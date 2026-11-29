@@ -1237,7 +1237,7 @@ impl Server {
             },
         ));
         failures.failures.retain(|name, _| names.contains(name));
-        self.track_removal(removal_revision, failures);
+        self.track_shared_removal(removal_revision, names, failures);
         conn.finish(self)
     }
 }

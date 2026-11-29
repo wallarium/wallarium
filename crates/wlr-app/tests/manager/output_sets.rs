@@ -720,6 +720,68 @@ fn stopping_one_output_of_a_shared_process_does_not_restart_the_other() {
 
 #[cfg(target_os = "linux")]
 #[test]
+fn shared_member_retirement_timeout_fails_the_accepted_removal_once() {
+    use wlr_control::protocol::ProblemCode;
+
+    for request in [
+        Request::Stop {
+            outputs: Some(set(&["B"])),
+        },
+        Request::RemoveAssignment {
+            outputs: set(&["B"]),
+        },
+    ] {
+        desk_planner();
+        let mut fixture = shown_desk();
+        let server = &mut fixture.base.server;
+        let ServerFrame::Result {
+            reply: Reply::Accepted { revision, .. },
+            ..
+        } = v1(server, request).unwrap()
+        else {
+            panic!("expected accepted removal");
+        };
+        assert_eq!(
+            read_stop(&mut fixture.peer, "shared-stop-member")["output"],
+            "B"
+        );
+        assert!(transactions(server).is_empty());
+        let group = server.groups.get_mut("desk").unwrap();
+        let detaching = group
+            .members
+            .iter_mut()
+            .find(|member| member.expected.address.output == "B")
+            .unwrap();
+        assert_eq!(detaching.stage, MemberStage::Detaching);
+        detaching.deadline = Some(Instant::now());
+
+        server.poll_groups().unwrap();
+        server.poll_groups().unwrap();
+
+        let events: Vec<_> = server.events.iter().filter(|event| matches!(event,
+            Event::Transaction { revision: event_revision, .. } if *event_revision == revision
+        )).collect();
+        assert!(
+            matches!(events.as_slice(), [Event::Transaction {
+            output, phase: TransactionPhase::Failed, code: Some(RejectedCode::ActivationFailed),
+            message: Some(message), applied: None, ..
+        }] if output == "B" && message.starts_with("owned worker retirement deadline elapsed")),
+            "expected one failed transaction at revision {revision}, got {events:?}"
+        );
+        assert_eq!(
+            server.state.outputs["B"]
+                .recovery_required
+                .as_ref()
+                .unwrap()
+                .code,
+            ProblemCode::CleanupUnconfirmed
+        );
+        assert_eq!(member(server, "A").stage, MemberStage::Active);
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
 fn a_shared_output_and_an_unknown_output_are_refused_together() {
     desk_planner();
     let mut fixture = shown_desk();

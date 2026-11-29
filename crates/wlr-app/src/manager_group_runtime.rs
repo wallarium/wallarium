@@ -2341,6 +2341,7 @@ impl Server {
                 result = crate::web::finish(result, polled);
                 if self.signal_group_retired(&candidate) {
                     result = crate::web::finish(result, self.record_group_shutdown(&mut candidate));
+                    self.release_group_removals(&candidate);
                     continue;
                 }
                 self.group_candidates.insert(id, candidate);
@@ -2407,6 +2408,7 @@ impl Server {
                     .group_generations(&candidate.owner.output)
                     .any(|request| request == candidate.worker.ticket.request);
             if retired {
+                self.release_group_removals(&candidate);
                 if candidate.crashed && candidate.candidate_took_over() {
                     for member in &candidate.members {
                         let address = &member.expected.address;
@@ -4116,6 +4118,7 @@ impl Server {
                 result = crate::web::finish(result, self.record_group_shutdown(&mut group));
             }
             if complete || extinct || signal_retired {
+                self.release_group_removals(&group);
                 let completion = if group
                     .terminal
                     .scope
@@ -4539,6 +4542,41 @@ impl Server {
         );
         self.advance_running_group(group)
     }
+
+    pub(super) fn track_shared_removal(
+        &mut self,
+        revision: u64,
+        outputs: &BTreeSet<String>,
+        mut failures: OutputFailures,
+    ) {
+        // Topology changes can already have sent the member stop by this point.
+        for member in self
+            .groups
+            .values()
+            .chain(self.group_candidates.values())
+            .flat_map(|group| &group.members)
+            .filter(|member| member.stage == MemberStage::Detaching)
+        {
+            let address = &member.expected.address;
+            if outputs.contains(&address.output) {
+                // Member tickets use the same request allocator as worker generations.
+                failures
+                    .workers
+                    .entry(address.output.clone())
+                    .or_default()
+                    .insert(address.ticket.request);
+            }
+        }
+        self.track_removal(revision, failures);
+    }
+
+    /// Scope retirement releases any member tickets still held by this root.
+    fn release_group_removals(&mut self, group: &GroupWorker) {
+        for member in &group.members {
+            self.complete_removal_worker(member.expected.address.ticket.request, None);
+        }
+    }
+
     /// Drains the root's events of any generation, running or candidate
     /// (decision `shared/group-make-before-break`): a candidate's member
     /// tickets are its own (`State::begin_candidate`), its sound waits for
@@ -4575,6 +4613,7 @@ impl Server {
         preparing_candidate: bool,
         address: &MemberAddress,
     ) -> Result<()> {
+        self.complete_removal_worker(address.ticket.request, None);
         if preparing_candidate || self.other_process_shows(&address.output) {
             self.state.cancel_ticket(&address.output, address.ticket);
             return Ok(());
@@ -4995,6 +5034,13 @@ impl Server {
                 group.dirty = true;
                 member.deadline = None;
                 member.stage = MemberStage::DetachUnconfirmed;
+                let diagnostic = group
+                    .worker
+                    .retirement_diagnostic("owned worker retirement deadline elapsed");
+                self.complete_removal_worker(
+                    member.expected.address.ticket.request,
+                    Some(&diagnostic),
+                );
                 let reason = MEMBER_DETACH_TIMEOUT;
                 let code = wlr_control::protocol::ProblemCode::CleanupUnconfirmed;
                 let owners = self.owners(&name);

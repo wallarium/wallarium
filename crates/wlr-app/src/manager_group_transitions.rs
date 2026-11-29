@@ -2600,7 +2600,7 @@ impl Server {
         );
         if activation.is_none() {
             let failures = self.stop_selection(&current, &touched, selected.is_none(), offer)?;
-            self.track_removal(offer, failures);
+            self.track_shared_removal(offer, &touched, failures);
             return conn.finish(self).map(|()| true);
         }
         if activation == Some(Activation::Recover) {
