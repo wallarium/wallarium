@@ -1,3 +1,6 @@
+#[cfg(target_os = "linux")]
+use std::{cell::Cell, sync::mpsc};
+
 use super::*;
 use crate::{CreatedLayer, LayerChanges};
 
@@ -140,6 +143,60 @@ fn appended_diagnostics_are_reported_once() {
         .apply(SceneDelta::between(Some(&noisy), &noisy))
         .unwrap();
     assert!(effect.diagnostics.is_empty());
+}
+
+#[cfg(target_os = "linux")]
+std::thread_local! {
+    // Installed on the retiring thread and moved into the reaper callback.
+    pub(super) static RETIRE_DIAGNOSTIC_SENDER: Cell<Option<mpsc::Sender<Option<String>>>> =
+        const { Cell::new(None) };
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn retire_reports_unconfirmed_group_shutdown_once() {
+    use std::time::Duration;
+
+    let setup = SceneSetup {
+        canvas: [1.0, 1.0],
+        epoch_millis: 0,
+        seed: 1,
+        layers: Vec::new(),
+        programs: Vec::new(),
+        user_properties: serde_json::Map::new(),
+    };
+    let reason_prefix = "simulated group signal failure\n";
+    let bounded_reason = format!("{reason_prefix}{}", "é".repeat(512 - reason_prefix.len()));
+    let reason = format!("{bounded_reason}text beyond the limit");
+
+    for failure in [Some(reason.as_str()), None] {
+        let mut worker = SceneLiveWorker::spawn(Path::new("/bin/true"), &setup, ScriptZone::Utc)
+            .expect("spawn scene worker fixture");
+        let child = worker.child.as_mut().expect("worker owns the child");
+        let pid = child.id();
+        if let Some(reason) = failure {
+            child.simulate_group_signal_failure(reason);
+        }
+
+        let (send, receive) = mpsc::channel();
+        RETIRE_DIAGNOSTIC_SENDER.set(Some(send));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        worker.retire(SceneWorkerError::Timeout);
+        let message = receive
+            .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+            .expect("retirement callback reports the diagnostic decision");
+        let expected = failure.map(|_| {
+            format!(
+                "scene worker: process group shutdown unconfirmed (pid/pgid {pid}): {bounded_reason:?}"
+            )
+        });
+        assert_eq!(message, expected, "unexpected diagnostic for child {pid}");
+        assert_eq!(
+            receive.recv_timeout(deadline.saturating_duration_since(Instant::now())),
+            Err(mpsc::RecvTimeoutError::Disconnected),
+            "retirement callback should report exactly once for child {pid}"
+        );
+    }
 }
 
 #[cfg(target_os = "linux")]
