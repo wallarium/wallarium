@@ -1,5 +1,6 @@
 //! Opt-in cumulative measurements of the unchanged full-frame path.
-use std::io::Write;
+#[cfg(not(target_os = "linux"))]
+use std::io::Write as _;
 use std::time::{Duration, Instant};
 
 pub(crate) fn enabled() -> bool {
@@ -230,7 +231,9 @@ impl IoMetrics {
                 // Host service must never wait for the engine's diagnostic destination.
                 self.host_summary.record(&line);
             } else {
-                // Helper pwrite still emits into the bounded, host-drained stderr pipe.
+                #[cfg(target_os = "linux")]
+                crate::cef::diagnostic::record(format_args!("{line}"));
+                #[cfg(not(target_os = "linux"))]
                 let _ = writeln!(std::io::stderr().lock(), "{line}");
             }
             self.reported = now;

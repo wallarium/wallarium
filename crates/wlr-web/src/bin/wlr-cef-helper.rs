@@ -52,8 +52,7 @@ fn main() {
     // SAFETY: this executable calls the entry exactly once on its original main
     // thread before creating Rust resources. Host launcher exclusively supplies fd3/4,
     // and no other code owns them. ABI-only mode consumes no descriptors.
-    if let Err(error) = unsafe { wlr_web::run_cef_helper() } {
-        eprintln!("CEF helper: {error}");
+    if unsafe { wlr_web::run_cef_helper() }.is_err() {
         std::process::exit(1);
     }
 }

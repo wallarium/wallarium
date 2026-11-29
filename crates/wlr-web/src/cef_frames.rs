@@ -1135,6 +1135,11 @@ impl FrameReceiver {
                         "stale immutable frame epoch/publication/sequence",
                     ));
                 }
+                if notice.generation > generation {
+                    return Err(WebError::Limit(
+                        "immutable frame has a future viewport generation",
+                    ));
+                }
                 self.last_serial = notice.serial;
                 self.last_sequence = notice.sequence;
                 if let Some(file) = &file {
@@ -1155,7 +1160,7 @@ impl FrameReceiver {
                             },
                         )?;
                 }
-                if notice.generation != generation {
+                if notice.generation < generation {
                     self.ack = Some(notice);
                     drop(file);
                     if !self.flush_ack()? {
@@ -1243,7 +1248,12 @@ impl FrameReceiver {
                 .copying
                 .as_mut()
                 .ok_or(WebError::Limit("missing immutable frame cursor"))?;
-            if copy.notice.generation != generation {
+            if copy.notice.generation > generation {
+                return Err(WebError::Limit(
+                    "immutable frame has a future viewport generation",
+                ));
+            }
+            if copy.notice.generation < generation {
                 let old = self
                     .copying
                     .take()
@@ -1689,6 +1699,46 @@ mod tests {
             error,
             WebError::Limit("GPU publication does not match a completed copy")
         ));
+    }
+
+    #[test]
+    fn future_generation_gpu_notice_does_not_consume_a_copy_token_or_ack() {
+        let (host, helper) = pair().unwrap();
+        let instance = CefSessionInstance::fresh().unwrap();
+        let mut receiver = FrameReceiver::with_identity(host, 0, instance, 0);
+        let mut slots = SlotTable::new(1, [1, 1]);
+        slots.record_fixture_copy(0, [1, 1]);
+        let slots = Arc::new(Mutex::new(slots));
+        receiver.allow_gpu(Arc::clone(&slots));
+        let future = Notice {
+            bytes: 0,
+            gpu: Some(GpuPaint {
+                slot: 0,
+                copy_sequence: 1,
+            }),
+            ..notice()
+        };
+        raw_packet(&helper, &future.encode(false), &[]);
+
+        assert!(matches!(
+            receiver.poll(0, [1, 1]),
+            Err(WebError::Limit(
+                "immutable frame has a future viewport generation"
+            ))
+        ));
+        assert!(receive(&helper, false).unwrap().is_none());
+        slots
+            .lock()
+            .unwrap()
+            .accept_notice(
+                0,
+                SlotFrame {
+                    generation: 1,
+                    extent: [1, 1],
+                    sequence: 1,
+                },
+            )
+            .unwrap();
     }
 
     #[test]

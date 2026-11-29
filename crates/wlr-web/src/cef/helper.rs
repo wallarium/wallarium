@@ -95,6 +95,7 @@ impl SpectrumBridge {
 
 const HASH: &str = "5b7c2284ed2542cf6212981d62ca9122fb2a4e88";
 const COMMIT: &str = "cbc1c5b766aec457ec3a565ea4c738bfc6066564";
+const CALLBACK_DRAIN_TIMEOUT: Duration = Duration::from_millis(10);
 
 // Aborting on unwind is intentional: CEF may retain callbacks/native threads. This
 // guard must outlive every post-initialize stack value and prevent Library::drop
@@ -105,7 +106,7 @@ struct InitializedLifetime {
 impl Drop for InitializedLifetime {
     fn drop(&mut self) {
         if self.armed {
-            std::process::abort();
+            abort_with_diagnostics(super::diagnostic::DRAIN_TIMEOUT);
         }
     }
 }
@@ -124,12 +125,17 @@ fn diagnostic(arguments: std::fmt::Arguments<'_>) {
     super::diagnostic::record(arguments);
 }
 
+fn abort_with_diagnostics(timeout: Duration) -> ! {
+    super::diagnostic::drain_before_exit(timeout);
+    std::process::abort();
+}
+
 /// No panic may unwind across a CEF callback. An internal callback failure kills only
 /// this isolated helper; the host diagnoses exit and tears down the owned namespace.
 pub(super) fn callback<T>(work: impl FnOnce() -> T) -> T {
     match catch_unwind(AssertUnwindSafe(work)) {
         Ok(result) => result,
-        Err(_) => std::process::abort(),
+        Err(_) => abort_with_diagnostics(CALLBACK_DRAIN_TIMEOUT),
     }
 }
 
@@ -390,6 +396,7 @@ fn fail_gpu_path(output: &File, fault: CopyFault) -> ! {
     unsafe extern "C" {
         fn _exit(status: std::ffi::c_int) -> !;
     }
+    super::diagnostic::drain_before_exit(CALLBACK_DRAIN_TIMEOUT);
     // SAFETY: _exit takes a process status and never returns or runs CEF's
     // atexit handlers. No GPU source lease is released back to CEF on failure.
     unsafe { _exit(i32::from(exit_code)) }
@@ -584,7 +591,7 @@ unsafe extern "C" fn add_ref<T>(base: *mut cef_base_ref_counted_t) {
         // holds a live reference while retaining; no exclusive Rust borrow is made.
         let object = unsafe { &*base.cast::<Object<T>>() };
         if object.refs.fetch_add(1, Ordering::Relaxed) >= isize::MAX as usize {
-            std::process::abort();
+            abort_with_diagnostics(CALLBACK_DRAIN_TIMEOUT);
         }
     });
 }
@@ -594,7 +601,7 @@ unsafe extern "C" fn release<T>(base: *mut cef_base_ref_counted_t) -> i32 {
         let object = unsafe { &*base.cast::<Object<T>>() };
         let previous = object.refs.fetch_sub(1, Ordering::AcqRel);
         if previous == 0 {
-            std::process::abort();
+            abort_with_diagnostics(CALLBACK_DRAIN_TIMEOUT);
         }
         if previous == 1 {
             // SAFETY: the last owned reference was removed atomically. Allocation
@@ -1858,7 +1865,7 @@ unsafe extern "C" fn after_created(
             }
         }
         if !shared.browser.swap(browser, Ordering::AcqRel).is_null() {
-            std::process::abort();
+            abort_with_diagnostics(CALLBACK_DRAIN_TIMEOUT);
         }
     });
 }
@@ -2152,7 +2159,24 @@ fn parse_windowless_frame_rate(arguments: &[String]) -> Result<WindowlessFrameRa
 }
 
 pub(crate) fn run() -> Result<(), WebError> {
-    let arguments: Vec<_> = std::env::args().collect();
+    let arguments: Vec<String> = std::env::args().collect();
+    let abi_only = arguments.get(1).is_some_and(|arg| arg == "--abi-check");
+    let browser_process = !arguments.iter().any(|arg| arg.starts_with("--type="));
+    // Chromium subprocesses can enter a sandbox or fork inside cef_execute_process.
+    // Start the writer only in the browser process or the ABI-only entry point.
+    let diagnostics = if browser_process || abi_only {
+        super::diagnostic::start()
+    } else {
+        None
+    };
+    let outcome = run_cef(&arguments, abi_only, browser_process);
+    if let Err(error) = &outcome {
+        super::diagnostic::report_exit_error(diagnostics, error);
+    }
+    outcome
+}
+
+fn run_cef(arguments: &[String], abi_only: bool, browser_process: bool) -> Result<(), WebError> {
     #[cfg(not(debug_assertions))]
     if arguments
         .iter()
@@ -2162,21 +2186,12 @@ pub(crate) fn run() -> Result<(), WebError> {
             "readiness fault injection requires a debug helper",
         ));
     }
-    let abi_only = arguments.get(1).is_some_and(|arg| arg == "--abi-check");
     // Before libcef constructors or execute_process: bwrap dev-bind must have
     // mounted exactly the retained host render inode. ABI-only loads no browser.
     let identity = if abi_only {
         None
     } else {
-        crate::cef_gpu::verify_entry(&arguments)?
-    };
-    let browser_process = !arguments.iter().any(|arg| arg.starts_with("--type="));
-    // Chromium subprocesses can enter a sandbox or fork inside cef_execute_process.
-    // Start the writer only in the browser process or the ABI-only entry point.
-    let diagnostics = if browser_process || abi_only {
-        super::diagnostic::start()
-    } else {
-        None
+        crate::cef_gpu::verify_entry(arguments)?
     };
     let accelerated =
         browser_process && arguments.iter().any(|arg| arg == cef_gpu_frames::PATH_ARG);
@@ -2317,10 +2332,10 @@ pub(crate) fn run() -> Result<(), WebError> {
             "local audio requires its dedicated owned pipe".into(),
         ));
     }
-    let frame_output = frame_socket(&arguments, "--wlr-frame-fd=", None)?
+    let frame_output = frame_socket(arguments, "--wlr-frame-fd=", None)?
         .ok_or(WebError::Limit("owned frame socket missing"))?;
     let gpu_socket = frame_socket(
-        &arguments,
+        arguments,
         cef_gpu_frames::FD_ARG,
         Some(frame_output.as_raw_fd()),
     )?;
@@ -2367,7 +2382,7 @@ pub(crate) fn run() -> Result<(), WebError> {
     let width = parse("--wlr-width=", 128)?;
     let height = parse("--wlr-height=", 96)?;
     let scale120 = parse("--wlr-scale120=", 120)?;
-    let frame_rate = parse_windowless_frame_rate(&arguments)?;
+    let frame_rate = parse_windowless_frame_rate(arguments)?;
     let viewport = crate::CefViewport::new([width, height], scale120)?;
     let (wayland, gpu_capture) = if let Some(socket) = gpu_socket {
         let render_node = identity
@@ -2407,7 +2422,7 @@ pub(crate) fn run() -> Result<(), WebError> {
         .find_map(|argument| argument.strip_prefix("--wlr-entry="))
         .map(|entry| AssetServer::open(entry, local_audio))
         .ok_or(WebError::Limit("rooted project entry missing"))??;
-    if let Some(imports) = crate::cef_imports::MountedImports::from_arguments(&arguments)? {
+    if let Some(imports) = crate::cef_imports::MountedImports::from_arguments(arguments)? {
         asset_server.install_imports(imports)?;
     }
     if lifetime.is_none() {
@@ -2486,7 +2501,7 @@ pub(crate) fn run() -> Result<(), WebError> {
         audio_test_sequence: AtomicU64::new(0),
         audio_test_reload: arguments.iter().any(|arg| arg == "--wlr-audio-test-reload"),
         #[cfg(debug_assertions)]
-        readiness_fault: ReadinessFault::parse(&arguments)?,
+        readiness_fault: ReadinessFault::parse(arguments)?,
     });
     if let Some(delay) = arguments
         .iter()
@@ -2607,7 +2622,7 @@ pub(crate) fn run() -> Result<(), WebError> {
             capture.fail(CopyFault::Startup);
         }
         // process::exit skips destructors; give queued diagnostics their bounded drain.
-        drop(diagnostics);
+        super::diagnostic::drain_before_exit(super::diagnostic::DRAIN_TIMEOUT);
         std::process::exit(1);
     }
     if arguments
@@ -2669,7 +2684,7 @@ pub(crate) fn run() -> Result<(), WebError> {
         diagnostic(format_args!(
             "CEF retained handler references after shutdown: {counts:?}"
         ));
-        std::process::abort();
+        abort_with_diagnostics(super::diagnostic::DRAIN_TIMEOUT);
     }
     lifetime_guard.armed = false;
     diagnostic(format_args!(
@@ -3022,7 +3037,7 @@ unsafe extern "C" fn renderer_message(
             }
             if let Some((active, sent)) = observed_old_ticket {
                 if bridge.inflight != Some((active, sent)) {
-                    std::process::abort();
+                    abort_with_diagnostics(CALLBACK_DRAIN_TIMEOUT);
                 }
                 diagnostic(format_args!(
                     "CEF TEST old-context ACK ignored active={active}"
@@ -3113,11 +3128,46 @@ fn send_activity_command(shared: &Shared, message: &str) -> bool {
     });
     sent
 }
+const ACTIVITY_QUIESCENCE_BUDGET: Duration = Duration::from_secs(3);
+
+struct PendingActivity {
+    serial: u64,
+    paused: bool,
+    received: Instant,
+}
+
+impl PendingActivity {
+    fn can_dispatch(
+        &self,
+        initial_ready: Option<Instant>,
+        now: Instant,
+        quiescent: impl FnOnce() -> bool,
+    ) -> Result<bool, WebError> {
+        let since = if self.paused {
+            let Some(ready) = initial_ready else {
+                // Readiness owns the startup deadline while capture is pending.
+                return Ok(false);
+            };
+            self.received.max(ready)
+        } else {
+            self.received
+        };
+        if now.saturating_duration_since(since) >= ACTIVITY_QUIESCENCE_BUDGET {
+            return Err(WebError::Limit(
+                "browser activity quiescence deadline exceeded",
+            ));
+        }
+        Ok(!self.paused || quiescent())
+    }
+}
+
 fn tick_activity(
     api: &CefApi,
     shared: &Shared,
-    pending: &mut Option<(u64, bool, Instant)>,
+    pending: &mut Option<PendingActivity>,
+    initial_ready: Option<Instant>,
 ) -> Result<(), WebError> {
+    let now = Instant::now();
     let page = shared
         .spectrum
         .lock()
@@ -3128,15 +3178,10 @@ fn tick_activity(
         .activity
         .lock()
         .unwrap_or_else(|_| std::process::abort())
-        .check(document, page, Instant::now())?;
-    if let Some((serial, paused, since)) = *pending {
-        if since.elapsed() >= Duration::from_secs(3) {
-            return Err(WebError::Limit(
-                "browser activity quiescence deadline exceeded",
-            ));
-        }
-        let quiescent = !paused
-            || (shared
+        .check(document, page, now)?;
+    if let Some(request) = pending {
+        let can_dispatch = request.can_dispatch(initial_ready, now, || {
+            shared
                 .readiness
                 .lock()
                 .unwrap_or_else(|_| std::process::abort())
@@ -3161,8 +3206,9 @@ fn tick_activity(
                     .lock()
                     .unwrap_or_else(|_| std::process::abort())
                     .inflight
-                    .is_none());
-        if quiescent
+                    .is_none()
+        })?;
+        if can_dispatch
             && document != 0
             && let Some((context, process)) = page
         {
@@ -3175,8 +3221,8 @@ fn tick_activity(
                         context,
                         process,
                         document,
-                        serial,
-                        paused,
+                        serial: request.serial,
+                        paused: request.paused,
                     },
                     Instant::now(),
                 )?;
@@ -3914,7 +3960,8 @@ fn run_browser(
     let mut last_control = started;
     let mut last_heartbeat = started;
     let mut property_status_sent = None;
-    let mut activity_input: Option<(u64, bool, Instant)> = None;
+    let mut activity_input = None;
+    let mut initial_ready = None;
     let mut activity_serial = 0u64;
     let mut activity_reply: Option<Header> = None;
     let mut activity_release_sent = false;
@@ -4296,7 +4343,11 @@ fn run_browser(
                     break;
                 }
                 activity_serial = serial;
-                activity_input = Some((serial, paused == 1, Instant::now()));
+                activity_input = Some(PendingActivity {
+                    serial,
+                    paused: paused == 1,
+                    received: Instant::now(),
+                });
                 begin_activity_quiescence(shared);
                 control_bytes.drain(..24);
                 continue;
@@ -4514,7 +4565,7 @@ fn run_browser(
             media_poll.finish();
         }
         if !shared.stopping.load(Ordering::Acquire)
-            && let Err(error) = tick_activity(api, shared, &mut activity_input)
+            && let Err(error) = tick_activity(api, shared, &mut activity_input, initial_ready)
         {
             fault = Some(error);
             shared.stopping.store(true, Ordering::Release);
@@ -4749,7 +4800,7 @@ fn run_browser(
             }
             // A broken creation/close must never lead to shutdown with live browsers.
             if close_started.is_some_and(|since| since.elapsed() > Duration::from_secs(2)) {
-                std::process::abort();
+                abort_with_diagnostics(super::diagnostic::DRAIN_TIMEOUT);
             }
         } else {
             #[cfg(debug_assertions)]
@@ -4771,6 +4822,7 @@ fn run_browser(
                 if let Some(sequence) = sender.published_sequence()
                     && let Some(cutoff) = startup_published(shared, sequence)
                 {
+                    initial_ready.get_or_insert_with(Instant::now);
                     last_damage_request = cutoff;
                 }
                 if let Some(sequence) = sender.published_sequence()
@@ -4881,7 +4933,7 @@ fn readiness_fault_tick(shared: &Shared) {
     {
         let id = fault.old_id.load(Ordering::Acquire);
         if id <= 0 {
-            std::process::abort();
+            abort_with_diagnostics(super::diagnostic::DRAIN_TIMEOUT);
         }
         let before = shared.sequence.load(Ordering::Acquire);
         // SAFETY: the root keeps this foreign CEF browser alive on its UI thread.
@@ -4901,7 +4953,7 @@ fn readiness_fault_tick(shared: &Shared) {
             );
         }
         if before != shared.sequence.load(Ordering::Acquire) {
-            std::process::abort();
+            abort_with_diagnostics(super::diagnostic::DRAIN_TIMEOUT);
         }
         fault.fired.store(true, Ordering::Release);
         diagnostic(format_args!(
@@ -5978,6 +6030,48 @@ mod tests {
         assert!(matches!(
             shared.readiness.lock().unwrap().terminal_fault(),
             Some(crate::cef::readiness::Fault::Timeout)
+        ));
+    }
+
+    #[test]
+    fn startup_pause_can_dispatch_when_ready_after_the_quiescence_budget() {
+        let received = Instant::now();
+        let pause = PendingActivity {
+            serial: 1,
+            paused: true,
+            received,
+        };
+        let ready = received + Duration::from_secs(6);
+        assert!(
+            !pause
+                .can_dispatch(None, ready - Duration::from_millis(1), || {
+                    panic!("startup pause checked quiescence before Ready");
+                })
+                .unwrap()
+        );
+        assert!(pause.can_dispatch(Some(ready), ready, || true).unwrap());
+    }
+
+    #[test]
+    fn startup_pause_times_out_if_quiescence_never_follows_ready() {
+        let received = Instant::now();
+        let pause = PendingActivity {
+            serial: 1,
+            paused: true,
+            received,
+        };
+        let ready = received + Duration::from_secs(6);
+        let deadline = ready + ACTIVITY_QUIESCENCE_BUDGET;
+        assert!(
+            !pause
+                .can_dispatch(Some(ready), deadline - Duration::from_nanos(1), || false)
+                .unwrap()
+        );
+        assert!(matches!(
+            pause.can_dispatch(Some(ready), deadline, || false),
+            Err(WebError::Limit(
+                "browser activity quiescence deadline exceeded"
+            ))
         ));
     }
 

@@ -4,7 +4,7 @@ mod activation;
 mod activity;
 mod activity_ipc;
 mod activity_v8;
-mod diagnostic;
+pub(crate) mod diagnostic;
 mod general_ipc;
 #[allow(
     non_camel_case_types,
