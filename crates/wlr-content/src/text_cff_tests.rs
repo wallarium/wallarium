@@ -403,6 +403,49 @@ fn synthetic_cff_and_cff2_glyphs_rasterize_with_lines_curves_and_subroutines() {
     check_font(&font(true)).unwrap();
 }
 
+#[test]
+fn space_fallback_glyph_rasterizes_in_line_and_paragraph() {
+    let (mut charstrings, global, local) = glyph_set(false);
+    charstrings.push(program(&[ENDCHAR]));
+    let bytes = otf(
+        b"CFF ",
+        cff1(&charstrings, &global, &local),
+        8,
+        &[('A', 1), ('B', 2), (' ', 3), ('X', 7)],
+    );
+    let face = Face::from_slice(&bytes, 0).unwrap();
+    let limits = Limits::default();
+
+    for space in ['\u{2009}', '\u{202f}'] {
+        assert_eq!(face.glyph_index(space), None);
+        // The empty glyph for X is neither this character's glyph nor the space fallback.
+        assert!(!is_space_glyph(&face, Some(space), GlyphId(7)));
+
+        let input = format!("A{space}B");
+        let line = rasterize_text(&input, &bytes, 100.0, limits).unwrap();
+        let paragraph =
+            rasterize_text_layout(&input, &bytes, 100.0, TextLayout::default(), limits).unwrap();
+        assert_eq!(line.glyph_count, 3);
+        assert!(line.advance[0] > 120.0, "the space advances the pen");
+        assert_eq!(paragraph.lines[0].glyph_count, 3);
+        assert_eq!(paragraph.lines[0].advance, line.advance[0]);
+        for (image, origin_x) in [
+            (&line.image, line.ink_origin[0]),
+            (&paragraph.image, paragraph.image_origin[0]),
+        ] {
+            // A occupies x=10..50. B starts after A's 60 px advance and the space.
+            let mut ink = [false; 2];
+            for (index, pixel) in image.rgba.as_chunks::<4>().0.iter().enumerate() {
+                let x = (index % image.width as usize) as i32 + origin_x;
+                ink[usize::from(x >= 60)] |= pixel[3] != 0;
+            }
+            assert_eq!(ink, [true, true], "both letters draw in {input:?}");
+        }
+    }
+    assert!(rasterize_text("AXB", &bytes, 100.0, limits).is_err());
+    assert!(rasterize_text_layout("AXB", &bytes, 100.0, TextLayout::default(), limits).is_err());
+}
+
 /// `depth` levels of subroutines, each calling the next `fanout` times; the
 /// innermost one runs `leaf`. Unbounded evaluation would be fanout^depth leaves.
 fn bomb(depth: usize, fanout: usize, leaf: &[Token]) -> Vec<Vec<u8>> {
