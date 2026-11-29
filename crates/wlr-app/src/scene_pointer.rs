@@ -100,7 +100,7 @@ impl ScenePointer {
         }
     }
 
-    pub(crate) fn present(&mut self, frame: PointerFrame) {
+    pub(crate) fn present(&mut self, frame: PointerFrame) -> Option<Arc<CursorGeometry>> {
         if self.inside
             && let Some(uv) = self.sample
         {
@@ -108,7 +108,9 @@ impl ScenePointer {
             // placement. Queued edges keep their points; a later Cancel must not.
             self.sample_in_scene = frame.placement.map(uv);
         }
-        self.presented = Some(frame);
+        self.presented
+            .replace(frame)
+            .and_then(|frame| frame.geometry)
     }
 
     pub(crate) fn presented_frame(&self) -> Option<&PointerFrame> {

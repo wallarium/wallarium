@@ -152,27 +152,45 @@ impl<'a> FrameInputs<'a> {
 type CursorHit = Option<CursorQuad>;
 
 /// The inverse quad transforms and clip state of one produced frame.
+#[derive(Default)]
 pub(crate) struct CursorGeometry {
     pub(crate) revision: HitGeometryRevision,
-    layers: BTreeMap<u32, CursorLayerGeometry>,
-    clips: BTreeMap<usize, Option<QuadProjection>>,
+    // Both buffers are sorted by their keys for lookup during cursor dispatch.
+    layers: Vec<(u32, CursorLayerGeometry)>,
+    clips: Vec<(usize, Option<QuadProjection>)>,
 }
 
 impl CursorGeometry {
     fn quad(&self, layer: u32, point: [f64; 2]) -> CursorHit {
-        let layer = self.layers.get(&layer)?;
+        let index = self
+            .layers
+            .binary_search_by_key(&layer, |(id, _)| *id)
+            .ok()?;
+        let layer = &self.layers[index].1;
         Some(CursorQuad {
             uv: layer.quad.uv(point),
             size: layer.size,
             inside_clip: layer.clip.is_none_or(|group| {
                 self.clips
-                    .get(&group)
-                    .and_then(Option::as_ref)
+                    .binary_search_by_key(&group, |(id, _)| *id)
+                    .ok()
+                    .and_then(|index| self.clips[index].1.as_ref())
                     .is_some_and(|clip| {
                         clip.uv(point).into_iter().all(|v| (0.0..=1.0).contains(&v))
                     })
             }),
         })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn capacities(&self) -> [usize; 2] {
+        [self.layers.capacity(), self.clips.capacity()]
+    }
+
+    /// Addresses of the layer and clip buffers, to detect reallocation.
+    #[cfg(test)]
+    pub(crate) fn buffer_addresses(&self) -> [usize; 2] {
+        [self.layers.as_ptr().addr(), self.clips.as_ptr().addr()]
     }
 }
 
@@ -582,29 +600,39 @@ impl LiveScripts {
     }
 
     /// Retains only cursor candidates and their clip owners from the produced frame.
+    #[cfg(test)]
     pub(crate) fn cursor_geometry(&self, renderer: &SceneRenderer) -> CursorGeometry {
-        let mut clips = BTreeMap::new();
-        let layers = self
-            .cursor_layers
-            .iter()
-            .filter_map(|&layer| {
+        let mut geometry = CursorGeometry::default();
+        self.refill_cursor_geometry(renderer, &mut geometry);
+        geometry
+    }
+
+    /// Samples the produced frame into the retained cursor layer and clip buffers.
+    pub(crate) fn refill_cursor_geometry(
+        &self,
+        renderer: &SceneRenderer,
+        target: &mut CursorGeometry,
+    ) {
+        target.layers.clear();
+        target.clips.clear();
+        target.layers.reserve(self.cursor_layers.len());
+        let clips = &mut target.clips;
+        target
+            .layers
+            .extend(self.cursor_layers.iter().filter_map(|&layer| {
                 let image = self.layers.image(layer as usize)?;
                 let size = self.layers.image_size(layer as usize)?;
                 let quad = QuadProjection::sample(renderer, image, self.canvas)?;
                 let clip = self.cursor_groups.get(&image).copied();
-                if let Some(group) = clip {
-                    clips
-                        .entry(group)
-                        .or_insert_with(|| QuadProjection::sample(renderer, group, self.canvas));
+                if let Some(group) = clip
+                    && let Err(index) = clips.binary_search_by_key(&group, |(id, _)| *id)
+                {
+                    let projection = QuadProjection::sample(renderer, group, self.canvas);
+                    clips.insert(index, (group, projection));
                 }
                 Some((layer, CursorLayerGeometry { quad, size, clip }))
-            })
-            .collect();
-        CursorGeometry {
-            revision: renderer.hit_geometry_revision(),
-            layers,
-            clips,
-        }
+            }));
+        target.revision = renderer.hit_geometry_revision();
     }
 
     /// Applies this renderer's admission and schedules restoration on its first commit.

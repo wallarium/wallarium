@@ -11,7 +11,7 @@ use wlr_render::{
 use crate::{
     media::{Received, ThumbnailImage},
     scene_pointer::{PointerFrame, PointerPlacement, ScenePointer},
-    scene_script_live::{FrameInputs, Inputs, TickSample},
+    scene_script_live::{CursorGeometry, FrameInputs, Inputs, TickSample},
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -92,6 +92,10 @@ pub(crate) struct SceneProducer {
     pointer: ScenePointer,
     /// Pointer state waiting for a matching native present.
     pending_pointer_frame: Option<PointerFrame>,
+    /// Buffer released by a superseded production or presentation.
+    spare_cursor_geometry: Option<Arc<CursorGeometry>>,
+    #[cfg(test)]
+    cursor_geometry_allocations: usize,
     clock: Option<ActiveSceneClock>,
     monitor: Option<Box<crate::scene_audio::SceneMonitor>>,
     /// A capture not opened yet: a Shared group candidate's root opens it
@@ -204,6 +208,9 @@ impl SceneProducer {
             parallax: scene.parallax.is_some(),
             pointer: ScenePointer::default(),
             pending_pointer_frame: None,
+            spare_cursor_geometry: None,
+            #[cfg(test)]
+            cursor_geometry_allocations: 0,
             clock,
             monitor: monitor.map(Box::new),
             held_monitor,
@@ -525,8 +532,8 @@ impl SceneProducer {
             .current_publication()
             .expect("render composes a successful production");
         let frame = self.pointer_frame(publication, output_size);
-        self.pending_pointer_frame = None;
-        self.pointer.present(frame);
+        let previous = self.pointer.present(frame);
+        self.recycle_cursor_geometry(previous);
         wlr_platform::bench::count(wlr_platform::bench::Counter::Productions);
         wlr_platform::bench::count(wlr_platform::bench::Counter::Compositions);
         Ok(())
@@ -547,7 +554,12 @@ impl SceneProducer {
         let time = self.media_time(elapsed);
         self.drive_pointer_and_camera(time, camera)?;
         let publication = self.renderer.produce(gpu, time)?;
-        self.pending_pointer_frame = camera.map(|output| self.pointer_frame(publication, output));
+        if let Some(output_size) = camera {
+            self.pending_pointer_frame = Some(self.pointer_frame(publication, output_size));
+        } else {
+            let previous = self.take_pending_cursor_geometry();
+            self.recycle_cursor_geometry(previous);
+        }
         wlr_platform::bench::count(wlr_platform::bench::Counter::Productions);
         Ok(Production {
             publication,
@@ -559,27 +571,58 @@ impl SceneProducer {
     }
 
     fn pointer_frame(&mut self, publication: Publication, output_size: [u32; 2]) -> PointerFrame {
+        let revision = self.renderer.hit_geometry_revision();
+        let mut previous = self.take_pending_cursor_geometry();
+        let cached = previous.take_if(|geometry| geometry.revision == revision);
+        self.recycle_cursor_geometry(previous);
         let geometry = self.live.as_mut().and_then(|lease| {
             let live = lease.get();
             if !live.reads_pointer() {
                 return None;
             }
-            let revision = self.renderer.hit_geometry_revision();
+            if let Some(geometry) = cached {
+                return Some(geometry);
+            }
             if let Some(geometry) = self
-                .pending_pointer_frame
-                .as_ref()
-                .and_then(|frame| frame.geometry.as_ref())
-                .or_else(|| self.pointer.presented_geometry())
+                .pointer
+                .presented_geometry()
                 .filter(|geometry| geometry.revision == revision)
             {
                 return Some(Arc::clone(geometry));
             }
-            Some(Arc::new(live.cursor_geometry(&self.renderer)))
+            if let Some(mut geometry) = self.spare_cursor_geometry.take()
+                && let Some(target) = Arc::get_mut(&mut geometry)
+            {
+                live.refill_cursor_geometry(&self.renderer, target);
+                return Some(geometry);
+            }
+            let mut geometry = CursorGeometry::default();
+            live.refill_cursor_geometry(&self.renderer, &mut geometry);
+            #[cfg(test)]
+            {
+                self.cursor_geometry_allocations += 1;
+            }
+            Some(Arc::new(geometry))
         });
         PointerFrame {
             publication,
             placement: self.pointer_placement(output_size),
             geometry,
+        }
+    }
+
+    fn take_pending_cursor_geometry(&mut self) -> Option<Arc<CursorGeometry>> {
+        self.pending_pointer_frame
+            .take()
+            .and_then(|frame| frame.geometry)
+    }
+
+    fn recycle_cursor_geometry(&mut self, geometry: Option<Arc<CursorGeometry>>) {
+        // A queued edge can still need the exact projection of a displaced frame.
+        if let Some(mut geometry) = geometry
+            && Arc::get_mut(&mut geometry).is_some()
+        {
+            self.spare_cursor_geometry = Some(geometry);
         }
     }
 
@@ -636,7 +679,8 @@ impl SceneProducer {
             .pending_pointer_frame
             .take_if(|frame| frame.publication == publication)
         {
-            self.pointer.present(frame);
+            let previous = self.pointer.present(frame);
+            self.recycle_cursor_geometry(previous);
         }
         if let Some(scripts) = &mut self.scripts {
             scripts.presented();
