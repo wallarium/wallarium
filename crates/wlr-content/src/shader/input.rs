@@ -550,6 +550,10 @@ pub(crate) struct TextureBindings {
     pub textures: BTreeMap<u32, TextureBinding>,
     /// A slot mapped to `None` explicitly selects the ordinary texture.
     pub media_thumbnails: BTreeMap<u32, Option<MediaThumbnailKind>>,
+    /// Authored names hidden by a property import in this pass.
+    replaced_literals: BTreeMap<u32, String>,
+    /// Empty declared properties also clear inherited imports.
+    cleared_property_slots: BTreeSet<u32>,
 }
 
 impl TextureBindings {
@@ -558,8 +562,20 @@ impl TextureBindings {
     }
 
     pub(crate) fn apply_overrides(&mut self, overrides: Self) {
+        self.restore_cleared_textures(&overrides);
         override_media_thumbnail_slots(&mut self.media_thumbnails, &overrides);
         self.textures.extend(overrides.textures);
+    }
+
+    /// Resolve cleared property imports before overlaying the instance textures.
+    fn restore_cleared_textures(&mut self, overrides: &Self) {
+        for slot in &overrides.cleared_property_slots {
+            if let Some(name) = self.replaced_literals.remove(slot) {
+                self.textures.insert(*slot, TextureBinding::Asset(name));
+            } else if matches!(self.textures.get(slot), Some(TextureBinding::Import { .. })) {
+                self.textures.remove(slot);
+            }
+        }
     }
 }
 
@@ -572,16 +588,15 @@ fn texture_bindings_with_fallback(
     props: &Value,
     fallback: Option<&BTreeMap<u32, TextureBinding>>,
 ) -> Result<TextureBindings, SpikeError> {
-    let mut ordinary = textures(pass.get("textures"))?
-        .into_iter()
-        .map(|(slot, name)| (slot, TextureBinding::Asset(name)))
-        .collect::<BTreeMap<_, _>>();
-    let mut media_thumbnails = BTreeMap::new();
+    let mut result = TextureBindings {
+        textures: textures(pass.get("textures"))?
+            .into_iter()
+            .map(|(slot, name)| (slot, TextureBinding::Asset(name)))
+            .collect(),
+        ..TextureBindings::default()
+    };
     let Some(bindings) = pass.get("usertextures") else {
-        return Ok(TextureBindings {
-            textures: ordinary,
-            media_thumbnails,
-        });
+        return Ok(result);
     };
     let bindings = bindings.as_array().ok_or_else(|| {
         err(
@@ -596,17 +611,18 @@ fn texture_bindings_with_fallback(
         if binding.is_null() {
             continue;
         }
+        let slot = slot as u32;
         if binding.is_object() {
             let name = system_texture(binding)?;
-            let slot = slot as u32;
             let kind = media_thumbnail_kind(name);
             if kind.is_none() {
-                let authored = ordinary
+                let authored = result
+                    .textures
                     .get(&slot)
                     .or_else(|| fallback.and_then(|slots| slots.get(&slot)));
                 report_media_stand_in(name, slot, authored.map(TextureBinding::name));
             }
-            media_thumbnails.insert(slot, kind);
+            result.media_thumbnails.insert(slot, kind);
             continue;
         }
         let key = binding
@@ -627,20 +643,24 @@ fn texture_bindings_with_fallback(
         }
         match definition.get("value") {
             Some(Value::String(value)) if value.is_empty() => {
-                media_thumbnails.insert(slot as u32, None);
+                result.media_thumbnails.insert(slot, None);
+                result.cleared_property_slots.insert(slot);
             }
             Some(Value::String(value)) => {
                 validate_path(value)?;
                 if !value.starts_with("files/") {
                     return Err(err("scene_texture_import", "import must be beneath files/"));
                 }
-                ordinary.insert(
-                    slot as u32,
+                let replaced = result.textures.insert(
+                    slot,
                     TextureBinding::Import {
                         property: key.to_owned(),
                         relative: value.to_owned(),
                     },
                 );
+                if let Some(TextureBinding::Asset(name)) = replaced {
+                    result.replaced_literals.insert(slot, name);
+                }
             }
             Some(Value::Null) => {
                 return Err(err(
@@ -657,10 +677,7 @@ fn texture_bindings_with_fallback(
             Some(_) => return Err(err("scene_texture_value", "replacement must be a string")),
         }
     }
-    Ok(TextureBindings {
-        textures: ordinary,
-        media_thumbnails,
-    })
+    Ok(result)
 }
 
 pub(crate) fn has_media_thumbnail_binding(pass: &Value) -> bool {
@@ -894,8 +911,9 @@ fn load_effect_inner(
     validate_path(shader)?;
     let vertex = sources.stage(&format!("shaders/{shader}.vert"))?;
     let fragment = sources.stage(&format!("shaders/{shader}.frag"))?;
-    let material = texture_bindings(pass, props)?;
+    let mut material = texture_bindings(pass, props)?;
     let overrides = texture_bindings(over, props)?;
+    material.restore_cleared_textures(&overrides);
     let media_thumbnails = media_thumbnail_slots(material.media_thumbnails, &overrides);
     let material_textures = textures.names(material.textures)?;
     let override_textures = textures.names(overrides.textures)?;
@@ -1351,6 +1369,42 @@ mod tests {
                 .names(texture_bindings(&pass, &empty).unwrap().textures)
                 .unwrap()[&0],
             "original"
+        );
+    }
+
+    #[test]
+    fn override_empty_property_restores_literal_slot() {
+        let props = json!({
+            "cover": {"type": "scenetexture", "value": "files/cover.png"},
+            "picture": {"type": "scenetexture", "value": ""}
+        });
+        let parse = |pass: &Value| texture_bindings(pass, &props).unwrap();
+        let material = json!({"textures": ["material"], "usertextures": ["cover"]});
+        let empty = json!({"textures": [null], "usertextures": ["picture"]});
+
+        let mut bindings = parse(&material);
+        bindings.apply_overrides(parse(&empty));
+        assert!(
+            matches!(bindings.textures.get(&0), Some(TextureBinding::Asset(name)) if name == "material")
+        );
+
+        let mut bindings = parse(&material);
+        bindings.apply_overrides(parse(
+            &json!({"textures": ["instance"], "usertextures": ["picture"]}),
+        ));
+        assert!(
+            matches!(bindings.textures.get(&0), Some(TextureBinding::Asset(name)) if name == "instance")
+        );
+
+        let mut bindings = parse(&json!({"usertextures": ["cover"]}));
+        bindings.apply_overrides(parse(&empty));
+        assert!(!bindings.textures.contains_key(&0));
+
+        let mut bindings = parse(&material);
+        bindings.apply_overrides(parse(&json!({"usertextures": [null]})));
+        assert!(
+            matches!(bindings.textures.get(&0), Some(TextureBinding::Import { property, relative })
+            if property == "cover" && relative == "files/cover.png")
         );
     }
 
