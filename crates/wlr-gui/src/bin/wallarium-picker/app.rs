@@ -19,7 +19,7 @@ use wlr_control::protocol::{
     TransactionPhase,
 };
 use wlr_gui::{
-    apply_truth::{self, Feedback, Kind, Notice, Sent},
+    apply_truth::{self, EarlyFailures, Feedback, Kind, Notice, Sent},
     assign::{self, ApplyChoice, Settings},
     capability,
     catalog::{
@@ -245,15 +245,43 @@ fn done_info_toast<'a>(
 struct PendingRequest {
     action: Pending,
     watch: Option<(apply_truth::Batch, Sent)>,
-    /// Retained across a subscription disconnect to catch a missing result.
-    disconnected: bool,
+    /// Evidence from this request's own subscription while its result is due.
+    disconnected: Option<Rc<EarlyFailures>>,
 }
 
-fn retain_disconnected_requests(pending: &mut HashMap<Ticket, PendingRequest>) {
+fn disconnect_requests(
+    pending: &mut HashMap<Ticket, PendingRequest>,
+    feedback: &mut Feedback,
+) -> Vec<Notice> {
+    let failures = Rc::new(feedback.take_early_failures());
     pending.retain(|_, request| {
-        request.disconnected = true;
-        request.watch.is_some()
+        if request.watch.is_none() {
+            return false;
+        }
+        // A later disconnect can carry the same revisions from a new manager.
+        request
+            .disconnected
+            .get_or_insert_with(|| Rc::clone(&failures));
+        true
     });
+    feedback.disconnected()
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum CommandScope {
+    Independent,
+    Subscription(Generation),
+}
+
+impl CommandScope {
+    fn for_request(request: &Request, generation: Option<Generation>) -> Option<Self> {
+        match request {
+            Request::SetAssignment { .. } | Request::SetSettings { .. } => {
+                generation.map(Self::Subscription)
+            }
+            _ => Some(Self::Independent),
+        }
+    }
 }
 
 struct DoneState<'a> {
@@ -347,8 +375,18 @@ impl PendingRequest {
         Self {
             action,
             watch,
-            disconnected: false,
+            disconnected: None,
         }
+    }
+
+    fn failure_toast(&self, failure: &Failure, online: bool) -> Option<CommandToast<'_>> {
+        if matches!(self.action, Pending::Forget { .. })
+            || sound_ui::quiet_failure(&self.action, failure)
+            || (self.disconnected.is_some() && failure.kind != FailureKind::Unavailable)
+        {
+            return None;
+        }
+        Some(command_failure_toast(failure, self, online))
     }
 
     fn finish_watch(
@@ -360,19 +398,21 @@ impl PendingRequest {
         let Some((batch, sent)) = &self.watch else {
             return Vec::new();
         };
-        match result {
-            Err(Failure {
-                kind: FailureKind::Pending { .. },
+        if let Some(failures) = &self.disconnected {
+            if let Err(Failure {
+                kind: FailureKind::Pending { revision },
                 ..
-            }) if self.disconnected => self
-                .action
-                .watch_label()
-                .map(|(label, _)| Notice::Unknown {
+            }) = result
+                && !failures.contains(sent, *revision)
+                && let Some((label, _)) = self.action.watch_label()
+            {
+                return vec![Notice::Unknown {
                     label: label.to_owned(),
-                })
-                .into_iter()
-                .collect(),
-            _ if self.disconnected => Vec::new(),
+                }];
+            }
+            return Vec::new();
+        }
+        match result {
             Ok(Reply::Accepted { revision, .. }) => feedback.accepted_in(*batch, sent, *revision),
             Err(Failure {
                 kind: FailureKind::Pending { revision },
@@ -2244,7 +2284,7 @@ impl App {
         self.refresh_expected();
         // An older status may arrive before a knob request updates the assignment.
         let knob_pending = self.pending.values().any(|pending| {
-            !pending.disconnected && matches!(
+            pending.disconnected.is_none() && matches!(
                 (&pending.action, &pending.watch),
                 (Pending::Knob { .. }, Some((_, sent)))
                     if sent.outputs().any(|output| self.form.own().iter().any(|(name, _)| name == output))
@@ -2494,14 +2534,12 @@ impl App {
                 self.assigned_details = None;
                 self.monitor_inspects.clear();
                 self.monitor_pointer_inspects.clear();
-                // The command connection can report AcceptedPending after
-                // the subscription has already disconnected.
-                retain_disconnected_requests(&mut self.pending);
+                let notices = disconnect_requests(&mut self.pending, &mut self.feedback);
                 self.pending_status.clear();
                 if let Some(loss) = self.manager_edits.disconnected() {
                     self.manager_edit_loss(loss);
                 }
-                for notice in self.feedback.disconnected() {
+                for notice in notices {
                     self.notice(notice);
                 }
                 self.refresh_applying();
@@ -2741,22 +2779,22 @@ impl App {
         }
     }
 
-    /// Queues a command. The wizard needs current status for its assignment precondition.
+    /// Queues a command. Snapshot-based writes require a subscription generation.
     fn send(&mut self, request: Request, action: Pending) -> Option<Ticket> {
         if self.status.is_none() && matches!(action, Pending::FirstWallpaper { .. }) {
             return None;
         }
         let link = self.link.as_ref()?;
+        let scope = CommandScope::for_request(&request, self.generation)?;
         let pending = PendingRequest::new(action, &request, &self.views, &mut self.feedback);
         if let (Pending::FirstWallpaper { .. }, Some((batch, _))) =
             (&pending.action, &pending.watch)
         {
             self.wizard_apply = Some(*batch);
         }
-        let ticket = if matches!(&request, Request::SetSettings { .. }) {
-            link.send_in_generation(request, self.generation?)
-        } else {
-            link.send(request)
+        let ticket = match scope {
+            CommandScope::Independent => link.send(request),
+            CommandScope::Subscription(generation) => link.send_in_generation(request, generation),
         };
         self.pending.insert(ticket, pending);
         self.refresh_applying();
@@ -2854,20 +2892,23 @@ impl App {
         ) else {
             return;
         };
-        if pending.disconnected {
+        let mut failure_toast = result
+            .as_ref()
+            .err()
+            .and_then(|failure| pending.failure_toast(failure, self.online));
+        if pending.disconnected.is_some() {
             for notice in pending.finish_watch(&mut self.feedback, &result, Instant::now()) {
                 self.notice(notice);
+            }
+            if let (Err(failure), Some(CommandToast::Error { code, error })) =
+                (&result, failure_toast)
+            {
+                self.error_toast(code, error, &failure.message);
             }
             self.refresh_applying();
             return;
         }
         let action = &pending.action;
-        let mut failure_toast = result
-            .as_ref()
-            .err()
-            .filter(|_| !matches!(action, Pending::Forget { .. }))
-            .filter(|failure| !sound_ui::quiet_failure(action, failure))
-            .map(|failure| command_failure_toast(failure, &pending, self.online));
         // Show info that does not depend on the assignment watch as soon as the reply arrives.
         if let Some((code, arg)) = done_info_toast(failure_toast.as_ref(), false) {
             self.toast(1, code, arg, "");
@@ -4429,7 +4470,7 @@ mod tests {
         let pending = PendingRequest {
             action: Pending::Stop,
             watch: None,
-            disconnected: false,
+            disconnected: None,
         };
         assert_eq!(
             command_failure_toast(&timeout, &pending, true),
@@ -4520,7 +4561,7 @@ mod tests {
                 &PendingRequest {
                     action: Pending::Stop,
                     watch: None,
-                    disconnected: false,
+                    disconnected: None,
                 },
                 true
             ),
@@ -4593,19 +4634,22 @@ mod tests {
             expected_assignment: None,
             wallpapers: BTreeMap::new(),
         };
-        let finished = PendingRequest {
+        let pending_request = PendingRequest {
             action: Pending::Apply {
                 label: label.into(),
             },
             watch: Some((batch, Sent::of(&request).unwrap())),
-            disconnected: true,
+            disconnected: None,
         };
         let failure = Failure::from(wlr_control::client::ClientError::AcceptedPending {
             revision: 7,
             cause: Box::new(wlr_control::client::ClientError::ClosedBeforeReply),
         });
         // The watcher can disconnect before the command reports the missing result.
-        assert!(feedback.disconnected().is_empty());
+        let ticket = Ticket(1);
+        let mut pending = HashMap::from([(ticket, pending_request)]);
+        assert!(disconnect_requests(&mut pending, &mut feedback).is_empty());
+        let finished = pending.remove(&ticket).unwrap();
         let commit = apply_truth::Transaction {
             output: "DP-1",
             phase: TransactionPhase::Committed,
@@ -4641,6 +4685,89 @@ mod tests {
             views,
             feedback,
         )
+    }
+
+    #[test]
+    fn assignment_needs_its_subscription_and_displays_a_late_unavailable_result() {
+        let request = Request::set_assignment(Assignment::new("DP-1", "/w/new")).unwrap();
+        let generation = Generation(7);
+        assert_eq!(
+            CommandScope::for_request(&request, Some(generation)),
+            Some(CommandScope::Subscription(generation))
+        );
+        assert_eq!(CommandScope::for_request(&request, None), None);
+
+        let mut feedback = Feedback::default();
+        let ticket = Ticket(1);
+        let mut pending = HashMap::from([(ticket, pending_apply(&[], &mut feedback))]);
+        assert!(disconnect_requests(&mut pending, &mut feedback).is_empty());
+        let finished = pending.remove(&ticket).unwrap();
+        let failure = Failure {
+            kind: FailureKind::Unavailable,
+            code: None,
+            rejection: None,
+            message: "the wallpaper service closed the connection".into(),
+            current: None,
+            audio: None,
+        };
+        assert_eq!(
+            finished.failure_toast(&failure, true),
+            Some(CommandToast::Error {
+                code: 13,
+                error: ErrorKey::ManagerUnavailable,
+            })
+        );
+        assert!(
+            finished
+                .finish_watch(&mut feedback, &Err(failure), Instant::now())
+                .is_empty()
+        );
+        assert!(!is_applying(&pending, &feedback));
+    }
+
+    #[test]
+    fn early_failed_apply_and_late_pending_reply_only_report_the_failure() {
+        const REVISION: u64 = 7;
+        let mut feedback = Feedback::default();
+        let ticket = Ticket(1);
+        let views = [OutputView {
+            name: "DP-1".into(),
+            info: None,
+            status: Some(OutputStatus {
+                name: "DP-1".into(),
+                connected: true,
+                ..OutputStatus::default()
+            }),
+        }];
+        let mut pending = HashMap::from([(ticket, pending_apply(&views, &mut feedback))]);
+        let mut notices = feedback.transaction(
+            None,
+            apply_truth::Transaction {
+                output: "DP-1",
+                phase: TransactionPhase::Failed,
+                revision: REVISION,
+                message: Some("failed to start"),
+                code: Some(RejectedCode::ActivationFailed),
+            },
+        );
+        notices.extend(disconnect_requests(&mut pending, &mut feedback));
+        // Another reconnect before Done cannot overwrite evidence for this ticket.
+        notices.extend(disconnect_requests(&mut pending, &mut feedback));
+        let finished = pending.remove(&ticket).unwrap();
+        let failure = Failure::from(wlr_control::client::ClientError::AcceptedPending {
+            revision: REVISION,
+            cause: Box::new(wlr_control::client::ClientError::ClosedBeforeReply),
+        });
+        notices.extend(finished.finish_watch(&mut feedback, &Err(failure), Instant::now()));
+        assert_eq!(
+            notices,
+            [Notice::NotStarted {
+                output: "DP-1".into(),
+                message: "failed to start".into(),
+                code: Some(RejectedCode::ActivationFailed),
+            }]
+        );
+        assert!(!is_applying(&pending, &feedback));
     }
 
     fn assert_no_applying_toast_after_early_failure(code: RejectedCode) {
@@ -4719,13 +4846,12 @@ mod tests {
     #[test]
     fn lost_result_releases_apply_retained_after_disconnect() {
         let mut feedback = Feedback::default();
-        let mut apply = pending_apply(&[], &mut feedback);
+        let apply = pending_apply(&[], &mut feedback);
         let batch = apply.watch.as_ref().unwrap().0;
-        apply.disconnected = true;
-        assert!(feedback.disconnected().is_empty());
 
         let ticket = Ticket(1);
         let mut pending = HashMap::from([(ticket, apply)]);
+        assert!(disconnect_requests(&mut pending, &mut feedback).is_empty());
         assert!(!feedback.is_waiting(batch));
         assert!(is_applying(&pending, &feedback));
 
@@ -4882,13 +5008,13 @@ mod tests {
                     output: "DP-2".into(),
                 },
                 watch: None,
-                disconnected: false,
+                disconnected: None,
             },
         )]);
 
         // Offline discards untracked requests while their controls stay busy.
         confirm.link_offline();
-        retain_disconnected_requests(&mut pending);
+        assert!(disconnect_requests(&mut pending, &mut Feedback::default()).is_empty());
         assert!(pending.is_empty());
         assert!(actions.busy(MonitorAction::Remove));
 
@@ -4903,7 +5029,7 @@ mod tests {
             PendingRequest {
                 action: Pending::Stop,
                 watch: None,
-                disconnected: false,
+                disconnected: None,
             },
         );
         let done = LinkEvent::Done {
@@ -4961,7 +5087,7 @@ mod tests {
             PendingRequest {
                 action: Pending::ManagerSwitch,
                 watch: None,
-                disconnected: false,
+                disconnected: None,
             },
         )]);
         let synced = std::cell::Cell::new(false);
