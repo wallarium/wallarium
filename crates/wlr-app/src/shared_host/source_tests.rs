@@ -32,6 +32,47 @@ fn source_setup(caps: Vec<u32>) -> SourceSetup {
     }
 }
 
+fn pointer_test_output(
+    gpu: &Gpu,
+    [width, height]: [u32; 2],
+    format: wgpu::TextureFormat,
+) -> wgpu::Texture {
+    gpu.device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("pointer-test-output"),
+        size: wgpu::Extent3d {
+            width,
+            height,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+        view_formats: &[],
+    })
+}
+
+fn compose_pointer_frame(
+    core: &mut SourceCore,
+    gpu: &Gpu,
+    output: &wgpu::Texture,
+    (lifetime, generation): (u64, u64),
+    frame: FrameTiming,
+) -> Receipt {
+    let composed = core
+        .compose(0, gpu, output, (lifetime, generation), frame, None)
+        .unwrap()
+        .expect("compose the current publication");
+    Receipt {
+        lifetime,
+        generation,
+        demand: composed.demand,
+        publication: composed.publication,
+        measurement_source: composed.measured,
+    }
+}
+
 #[test]
 fn recompose_after_resize_updates_pointer_fit() {
     use crate::{
@@ -61,26 +102,13 @@ fn recompose_after_resize_updates_pointer_fit() {
         (1, original, FrameTiming::default(), 0),
         (2, resized, FrameTiming::Reuse, 1),
     ] {
-        let [width, height] = size;
         let geometry = cursor_geometry(revision, size);
         core.surface_input(0, Some(SurfaceInputEvent::Geometry(geometry)));
-        let output = gpu.device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("pointer-fit-test-output"),
-            size: wgpu::Extent3d {
-                width,
-                height,
-                depth_or_array_layers: 1,
-            },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
-            view_formats: &[],
-        });
-        core.compose(0, &gpu, &output, (1, revision), frame, None)
-            .unwrap()
-            .expect("compose the current publication");
+        let output = pointer_test_output(&gpu, size, format);
+        let identity = (1, revision);
+        let receipt = compose_pointer_frame(&mut core, &gpu, &output, identity, frame);
+        core.presented(0, receipt, identity, Instant::now())
+            .unwrap();
         for (ordinal, kind) in [
             (1, SurfacePointerKind::LeftDown { position }),
             (2, SurfacePointerKind::LeftUp { position }),
@@ -105,6 +133,82 @@ fn recompose_after_resize_updates_pointer_fit() {
         assert_eq!(clicks, expected_clicks, "click on {size:?} output");
     }
     assert_eq!(core.totals.productions, 1);
+}
+
+#[test]
+fn skipped_composition_keeps_presented_pointer_geometry() {
+    use crate::{
+        scene_producer::live_static_tests::{cursor_geometry, cursor_scene, cursor_tick},
+        scene_script_live::tests::{SIZE, gpu},
+    };
+    use wlr_platform::{SurfaceInputEvent, SurfacePointerEvent, SurfacePointerKind};
+    use wlr_script::CursorEventKind;
+
+    let gpu = gpu();
+    let (producer, mut layers) = cursor_scene(&gpu, SIZE, &[[8, 16], [40, 16]]);
+    let format = wgpu::TextureFormat::Rgba8Unorm;
+    let mut core = core(vec![60]);
+    core.install(format, Some(GroupProducer::Scene(Box::new(producer))), None)
+        .unwrap();
+    let geometry = cursor_geometry(1, SIZE);
+    core.surface_input(0, Some(SurfaceInputEvent::Geometry(geometry)));
+
+    let identity = (1, 1);
+    let output = pointer_test_output(&gpu, SIZE, format);
+    let first = compose_pointer_frame(&mut core, &gpu, &output, identity, FrameTiming::default());
+    core.presented(0, first, identity, Instant::now()).unwrap();
+
+    // Move the two hit quads so the same click lands on a different layer.
+    let GroupProducer::Scene(producer) = core.producer.as_mut().unwrap() else {
+        panic!("expected a scene producer");
+    };
+    layers[0].origin[0] = 40.0;
+    layers[1].origin[0] = 8.0;
+    for (index, layer) in layers.iter().enumerate() {
+        producer
+            .renderer_mut()
+            .set_image_layer(&gpu, index, layer)
+            .unwrap();
+    }
+    let output = pointer_test_output(&gpu, SIZE, format);
+    let second = compose_pointer_frame(&mut core, &gpu, &output, identity, FrameTiming::default());
+    assert_ne!(first.publication, second.publication);
+
+    let click_layers = |core: &mut SourceCore, ordinal: u64| {
+        let position = [9.0, 16.0];
+        for (ordinal, left_pressed, kind) in [
+            (ordinal, true, SurfacePointerKind::LeftDown { position }),
+            (ordinal + 1, false, SurfacePointerKind::LeftUp { position }),
+        ] {
+            core.surface_input(
+                0,
+                Some(SurfaceInputEvent::Pointer(SurfacePointerEvent {
+                    geometry,
+                    ordinal,
+                    left_pressed,
+                    kind,
+                })),
+            );
+        }
+        let GroupProducer::Scene(producer) = core.producer.as_mut().unwrap() else {
+            panic!("expected a scene producer");
+        };
+        cursor_tick(producer)
+            .into_iter()
+            .filter(|event| event.kind == CursorEventKind::Click)
+            .map(|event| event.layer)
+            .collect::<Vec<_>>()
+    };
+
+    assert_eq!(click_layers(&mut core, 1), [0], "after a skipped present");
+    core.presented(0, first, identity, Instant::now()).unwrap();
+    assert_eq!(click_layers(&mut core, 3), [0], "after an older receipt");
+    core.presented(0, second, identity, Instant::now()).unwrap();
+    assert_eq!(
+        click_layers(&mut core, 5),
+        [1],
+        "after presenting frame two"
+    );
 }
 
 #[test]

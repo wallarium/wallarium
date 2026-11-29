@@ -10,7 +10,7 @@ use wlr_render::{
 
 use crate::{
     media::{Received, ThumbnailImage},
-    scene_pointer::{PointerPlacement, ScenePointer},
+    scene_pointer::{PointerFrame, PointerPlacement, ScenePointer},
     scene_script_live::{FrameInputs, Inputs, TickSample},
 };
 
@@ -90,6 +90,8 @@ pub(crate) struct SceneProducer {
     /// Authored camera parallax; the camera is advanced only when present.
     parallax: bool,
     pointer: ScenePointer,
+    /// Pointer state waiting for a matching native present.
+    pending_pointer_frame: Option<PointerFrame>,
     clock: Option<ActiveSceneClock>,
     monitor: Option<Box<crate::scene_audio::SceneMonitor>>,
     /// A capture not opened yet: a Shared group candidate's root opens it
@@ -201,6 +203,7 @@ impl SceneProducer {
             renderer: Box::new(renderer),
             parallax: scene.parallax.is_some(),
             pointer: ScenePointer::default(),
+            pending_pointer_frame: None,
             clock,
             monitor: monitor.map(Box::new),
             held_monitor,
@@ -514,14 +517,19 @@ impl SceneProducer {
     ) -> Result<(), RenderError> {
         let time = self.media_time(elapsed);
         self.commit_live(gpu, 0);
-        self.drive_pointer_and_camera(time, Some([output.width(), output.height()]))?;
-        let result = self.renderer.render(gpu, output, time, epoch);
-        if result.is_ok() {
-            self.remember_pointer_frame([output.width(), output.height()]);
-            wlr_platform::bench::count(wlr_platform::bench::Counter::Productions);
-            wlr_platform::bench::count(wlr_platform::bench::Counter::Compositions);
-        }
-        result
+        let output_size = [output.width(), output.height()];
+        self.drive_pointer_and_camera(time, Some(output_size))?;
+        self.renderer.render(gpu, output, time, epoch)?;
+        let publication = self
+            .renderer
+            .current_publication()
+            .expect("render composes a successful production");
+        let frame = self.pointer_frame(publication, output_size);
+        self.pending_pointer_frame = None;
+        self.pointer.present(frame);
+        wlr_platform::bench::count(wlr_platform::bench::Counter::Productions);
+        wlr_platform::bench::count(wlr_platform::bench::Counter::Compositions);
+        Ok(())
     }
     /// Produces one frame and returns a scoped handle for composing it into outputs.
     ///
@@ -539,9 +547,7 @@ impl SceneProducer {
         let time = self.media_time(elapsed);
         self.drive_pointer_and_camera(time, camera)?;
         let publication = self.renderer.produce(gpu, time)?;
-        if let Some(output) = camera {
-            self.remember_pointer_frame(output);
-        }
+        self.pending_pointer_frame = camera.map(|output| self.pointer_frame(publication, output));
         wlr_platform::bench::count(wlr_platform::bench::Counter::Productions);
         Ok(Production {
             publication,
@@ -552,21 +558,29 @@ impl SceneProducer {
         })
     }
 
-    fn remember_pointer_frame(&mut self, output_size: [u32; 2]) {
+    fn pointer_frame(&mut self, publication: Publication, output_size: [u32; 2]) -> PointerFrame {
         let geometry = self.live.as_mut().and_then(|lease| {
             let live = lease.get();
             if !live.reads_pointer() {
                 return None;
             }
-            if let Some(geometry) = self.pointer.presented_geometry()
-                && geometry.revision == self.renderer.hit_geometry_revision()
+            let revision = self.renderer.hit_geometry_revision();
+            if let Some(geometry) = self
+                .pending_pointer_frame
+                .as_ref()
+                .and_then(|frame| frame.geometry.as_ref())
+                .or_else(|| self.pointer.presented_geometry())
+                .filter(|geometry| geometry.revision == revision)
             {
                 return Some(Arc::clone(geometry));
             }
             Some(Arc::new(live.cursor_geometry(&self.renderer)))
         });
-        let placement = self.pointer_placement(output_size);
-        self.pointer.present(placement, geometry);
+        PointerFrame {
+            publication,
+            placement: self.pointer_placement(output_size),
+            geometry,
+        }
     }
 
     fn pointer_placement(&self, output_size: [u32; 2]) -> PointerPlacement {
@@ -593,8 +607,23 @@ impl SceneProducer {
         if let Some(output_size) = pointer_output {
             // Re-composition can change the fit while reusing the frame's hit geometry.
             let placement = self.pointer_placement(output_size);
-            let geometry = self.pointer.presented_geometry().map(Arc::clone);
-            self.pointer.present(placement, geometry);
+            if let Some(frame) = self
+                .pending_pointer_frame
+                .as_mut()
+                .filter(|frame| frame.publication == publication)
+            {
+                frame.placement = placement;
+            } else if let Some(frame) = self
+                .pointer
+                .presented_frame()
+                .filter(|frame| frame.publication == publication)
+            {
+                self.pending_pointer_frame = Some(PointerFrame {
+                    publication,
+                    placement,
+                    geometry: frame.geometry.as_ref().map(Arc::clone),
+                });
+            }
         }
         Ok(())
     }
@@ -602,7 +631,13 @@ impl SceneProducer {
     pub(crate) fn production_statistics(&self) -> Option<ProductionStatistics> {
         self.renderer.production_statistics()
     }
-    pub(crate) fn presented(&mut self) {
+    pub(crate) fn presented(&mut self, publication: Publication) {
+        if let Some(frame) = self
+            .pending_pointer_frame
+            .take_if(|frame| frame.publication == publication)
+        {
+            self.pointer.present(frame);
+        }
         if let Some(scripts) = &mut self.scripts {
             scripts.presented();
         }

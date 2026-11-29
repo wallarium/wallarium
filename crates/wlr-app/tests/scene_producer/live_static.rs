@@ -158,9 +158,10 @@ fn deferred_down_uses_presented_geometry() {
     let (mut producer, mut layers) = cursor_scene(&gpu, SIZE, &[[8, 16], [40, 16]]);
     let geometry = cursor_geometry(1, SIZE);
     producer.surface_input(SurfaceInputEvent::Geometry(geometry));
-    producer
+    let frame = producer
         .produce(&gpu, Duration::ZERO, 0, Some(SIZE))
         .unwrap();
+    producer.presented(frame.publication());
 
     // A write to the live renderer can precede the frame that shows it.
     layers[1].origin[0] = 8.0;
@@ -181,9 +182,10 @@ fn deferred_down_uses_presented_geometry() {
         .renderer
         .set_image_layer(&gpu, 0, &layers[0])
         .unwrap();
-    producer
+    let frame = producer
         .produce(&gpu, Duration::from_millis(16), 0, Some(SIZE))
         .unwrap();
+    producer.presented(frame.publication());
 
     let down = CursorEvent {
         kind: Down,
@@ -213,9 +215,10 @@ fn deferred_down_uses_presented_geometry() {
         .renderer
         .set_image_layer(&gpu, 0, &layers[0])
         .unwrap();
-    producer
+    let frame = producer
         .produce(&gpu, Duration::from_millis(32), 0, Some(SIZE))
         .unwrap();
+    producer.presented(frame.publication());
 
     let events = cursor_tick(&mut producer);
     assert_eq!(
@@ -248,9 +251,10 @@ fn captured_move_uses_presented_geometry() {
     let (mut producer, mut layers) = cursor_scene(&gpu, SIZE, &[[8, 16]]);
     let geometry = cursor_geometry(1, SIZE);
     producer.surface_input(SurfaceInputEvent::Geometry(geometry));
-    producer
+    let frame = producer
         .produce(&gpu, Duration::ZERO, 0, Some(SIZE))
         .unwrap();
+    producer.presented(frame.publication());
     cursor_button(
         &mut producer,
         geometry,
@@ -304,9 +308,10 @@ fn resize_cancel_keeps_last_world_position() {
     let (mut producer, _) = cursor_scene(&gpu, original, &[[50, 50]]);
     let geometry = cursor_geometry(1, original);
     producer.surface_input(SurfaceInputEvent::Geometry(geometry));
-    producer
+    let frame = producer
         .produce(&gpu, Duration::ZERO, 0, Some(original))
         .unwrap();
+    producer.presented(frame.publication());
     cursor_button(
         &mut producer,
         geometry,
@@ -326,9 +331,10 @@ fn resize_cancel_keeps_last_world_position() {
 
     let resized = [100, 100];
     producer.surface_input(SurfaceInputEvent::Geometry(cursor_geometry(2, resized)));
-    producer
+    let frame = producer
         .produce(&gpu, Duration::from_millis(16), 0, Some(resized))
         .unwrap();
+    producer.presented(frame.publication());
     assert_eq!(
         cursor_tick(&mut producer),
         [
@@ -343,6 +349,59 @@ fn resize_cancel_keeps_last_world_position() {
             },
         ]
     );
+}
+
+#[test]
+fn leave_after_a_presented_resize_cancels_at_the_presented_point() {
+    use crate::scene_pointer::{PointerEdge, SceneEdge};
+
+    let gpu = gpu();
+    let original = [200, 100];
+    let (mut producer, _) = cursor_scene(&gpu, original, &[[50, 50]]);
+    producer.surface_input(SurfaceInputEvent::Geometry(cursor_geometry(1, original)));
+    let frame = producer
+        .produce(&gpu, Duration::ZERO, 0, Some(original))
+        .unwrap();
+    producer.presented(frame.publication());
+
+    // The press for the resized surface arrives before the resized frame is shown.
+    let resized = [100, 100];
+    let geometry = cursor_geometry(2, resized);
+    producer.surface_input(SurfaceInputEvent::Geometry(geometry));
+    let frame = producer
+        .produce(&gpu, Duration::from_millis(16), 0, Some(resized))
+        .unwrap();
+    cursor_button(
+        &mut producer,
+        geometry,
+        1,
+        SurfacePointerKind::LeftDown {
+            position: [20.0, 50.0],
+        },
+    );
+    let before = producer.pointer.script_sample();
+    producer.presented(frame.publication());
+    let presented = producer.pointer.script_sample();
+    assert!(presented.is_some());
+    assert_ne!(
+        before, presented,
+        "the resized placement maps the sample elsewhere"
+    );
+
+    producer.surface_input(SurfaceInputEvent::Pointer(SurfacePointerEvent {
+        geometry,
+        ordinal: 2,
+        left_pressed: false,
+        kind: SurfacePointerKind::Leave,
+    }));
+    let Some(SceneEdge {
+        edge: PointerEdge::Cancel { point },
+        ..
+    }) = producer.pointer.scene_edges().back()
+    else {
+        panic!("Leave ends the held press with a Cancel edge");
+    };
+    assert_eq!(*point, presented);
 }
 
 fn update_tick(producer: &mut SceneProducer, time: Duration) -> Vec<Content> {

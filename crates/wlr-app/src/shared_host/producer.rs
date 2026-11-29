@@ -291,9 +291,9 @@ impl GroupProducer {
         }
     }
 
-    pub(super) fn presented(&mut self) {
+    pub(super) fn presented(&mut self, publication: Publication) {
         if let Self::Scene(producer) = self {
-            producer.presented();
+            producer.presented(publication);
         }
     }
 
