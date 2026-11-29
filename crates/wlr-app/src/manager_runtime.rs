@@ -6061,6 +6061,9 @@ impl Server {
             bail!("owned worker {stage:?} deadline elapsed");
         }
         apply_worker_events(worker, |worker, event| {
+            if event["event"] == "visual-withdrawn" {
+                return record_retirement(worker, event);
+            }
             record_visual(worker, event)?;
             record_interval(worker, event)?;
             record_frame_stats(worker, event)?;
@@ -6641,7 +6644,20 @@ fn desktop_stacking(event: &Value) -> Result<wlr_control::protocol::DesktopStack
     )?)
 }
 
-fn record_visual_withdrawal(worker: &mut Worker, event: &Value) -> Result<()> {
+fn record_visual_withdrawal(worker: &mut Worker, event: &Value) -> bool {
+    if let Err(error) = validate_visual_withdrawal(worker, event) {
+        journal(&format!(
+            "manager output {:?}: ignoring visual-withdrawn: {error:#}",
+            worker.output
+        ));
+        return false;
+    }
+    worker.visual.withdrawal = None;
+    worker.visual.withdrawn = true;
+    true
+}
+
+fn validate_visual_withdrawal(worker: &Worker, event: &Value) -> Result<()> {
     let pending = worker
         .visual
         .withdrawal
@@ -6656,14 +6672,13 @@ fn record_visual_withdrawal(worker: &mut Worker, event: &Value) -> Result<()> {
             && worker.visual.bound == Some((receipt.binding, true)),
         "stale/mismatched native withdrawal receipt"
     );
-    worker.visual.withdrawal = None;
-    worker.visual.withdrawn = true;
     Ok(())
 }
 
 fn record_retirement(worker: &mut Worker, event: &Value) -> Result<()> {
     if event["event"] == "visual-withdrawn" {
-        return record_visual_withdrawal(worker, event);
+        record_visual_withdrawal(worker, event);
+        return Ok(());
     }
     ensure!(
         event["request"] == worker.ticket.request,

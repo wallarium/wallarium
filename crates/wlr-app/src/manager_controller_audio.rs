@@ -1666,14 +1666,12 @@ impl Server {
                     .withdrawal
                     .is_some_and(|pending| pending.request.sequence == slot.request)
         });
-        let recorded = record_visual_withdrawal(old, event);
+        if !record_visual_withdrawal(old, event) {
+            return Ok(());
+        }
         let Some(slot) = slot else {
-            if let Err(error) = recorded {
-                eprintln!("manager output {name}: {error:#}");
-            }
             return Ok(());
         };
-        recorded?;
         let candidate = self
             .candidates
             .get_mut(name)

@@ -6486,38 +6486,88 @@ mod audio_withdrawal {
     }
 
     #[test]
-    fn foreign_binding_during_live_handoff_is_rejected_before_activation() {
-        for matching_receipt in [false, true] {
-            let mut handoff = Handoff::withdrawing();
-            let mut foreign_binding = handoff.withdrawal.expected;
-            foreign_binding.surface_generation += 1;
-            let foreign = handoff.withdrawal_event(foreign_binding);
-            let old = &handoff.fixture.server.active["A"];
-            let retired = json!({"event":"retired", "request":old.ticket.request,
-                "sequence":old.sequence, "clean":true, "ok":false, "error":"later worker failure"});
-            let mut batch = format!("{foreign}\n");
-            if matching_receipt {
-                let withdrawn = handoff.withdrawal_event(handoff.withdrawal.expected);
-                batch.push_str(&format!("{withdrawn}\n"));
-            }
-            batch.push_str(&format!("{retired}\n"));
-            handoff.old_peer.write_all(batch.as_bytes()).unwrap();
+    fn foreign_binding_in_batch_preserves_handoff_until_requested_withdrawal() {
+        use group_runtime::output_owners::{IndependentSlot, Owner};
 
-            let server = &mut handoff.fixture.server;
-            server.poll().unwrap();
-            let cause = "stale/mismatched native withdrawal receipt";
-            let old = &server.active["A"];
-            assert_eq!(old.error.as_deref(), Some(cause));
-            assert_eq!(old.clean, Some(true));
-            assert_eq!(old.visual.withdrawn, matching_receipt);
-            let recovery = server.state.outputs["A"]
-                .recovery_required
-                .as_ref()
-                .unwrap();
-            assert_eq!(recovery.code, ProblemCode::ObservationFailed);
-            assert!(recovery.message.as_deref().unwrap().contains(cause));
-            handoff.assert_no_activation();
-        }
+        let mut handoff =
+            Handoff::withdrawing_with_workers(Fixture::cpu_worker, Fixture::cpu_worker);
+        let mut foreign_binding = handoff.withdrawal.expected;
+        foreign_binding.surface_generation += 1;
+        let foreign = handoff.withdrawal_event(foreign_binding);
+        let server = &mut handoff.fixture.server;
+        let old_ticket = server.active["A"].ticket;
+        let interval =
+            json!({"event":"frame-interval", "request":old_ticket.request, "interval_ns":42});
+        let audio_before = server.audio["A"].status();
+        drop(take_journal());
+        handoff
+            .old_peer
+            .write_all(format!("{interval}\n{foreign}\n").as_bytes())
+            .unwrap();
+
+        server.poll().unwrap();
+        let old = &server.active["A"];
+        assert_eq!(old.stage, Stage::Active);
+        assert_eq!(old.applied_interval, Some(Duration::from_nanos(42)));
+        assert!(old.error.is_none());
+        assert!(!old.visual.withdrawn);
+        assert_eq!(old.visual.withdrawal.unwrap().request, handoff.withdrawal);
+        assert!(matches!(server.owners("A").showing,
+            Some(Owner::Independent { slot: IndependentSlot::Active, ticket }) if ticket == old_ticket));
+        assert_eq!(server.audio["A"].status(), audio_before);
+        assert_eq!(server.candidates["A"].stage, Stage::AudioHandoff);
+        assert!(server.state.outputs["A"].recovery_required.is_none());
+        assert_eq!(
+            take_journal(),
+            [
+                "manager output \"A\": ignoring visual-withdrawn: stale/mismatched native withdrawal receipt"
+            ]
+        );
+        handoff.assert_no_activation();
+
+        handoff.submit_first_present();
+    }
+
+    #[test]
+    fn withdrawal_on_candidate_socket_preserves_active_workers_pending_receipt() {
+        let mut handoff =
+            Handoff::withdrawing_with_workers(Fixture::cpu_worker, Fixture::cpu_worker);
+        let withdrawn = handoff.withdrawal_event(handoff.withdrawal.expected);
+        send(&mut handoff.candidate_peer, &withdrawn).unwrap();
+
+        let server = &mut handoff.fixture.server;
+        server.poll().unwrap();
+        let old = &server.active["A"];
+        assert_eq!(old.stage, Stage::Active);
+        assert!(!old.visual.withdrawn);
+        assert_eq!(old.visual.withdrawal.unwrap().request, handoff.withdrawal);
+        assert!(server.controller_withdrawal_pending("A"));
+        let candidate = &server.candidates["A"];
+        assert_eq!(candidate.stage, Stage::AudioHandoff);
+        assert!(candidate.error.is_none());
+        assert!(server.state.outputs["A"].recovery_required.is_none());
+
+        handoff.submit_first_present();
+    }
+
+    #[test]
+    fn stop_drain_ignores_stale_sequence_and_records_requested_withdrawal() {
+        let mut handoff =
+            Handoff::withdrawing_with_workers(Fixture::cpu_worker, Fixture::cpu_worker);
+        let withdrawn = handoff.withdrawal_event(handoff.withdrawal.expected);
+        let mut stale = withdrawn.clone();
+        stale["sequence"] = json!(handoff.fixture.server.active["A"].sequence + 1);
+        handoff
+            .old_peer
+            .write_all(format!("{stale}\n{withdrawn}\n").as_bytes())
+            .unwrap();
+
+        let old = handoff.fixture.server.active.get_mut("A").unwrap();
+        stop_worker(old).unwrap();
+        assert_eq!(old.stage, Stage::Retiring);
+        assert!(old.visual.withdrawal.is_none());
+        assert!(old.visual.withdrawn);
+        handoff.assert_no_activation();
     }
 }
 
