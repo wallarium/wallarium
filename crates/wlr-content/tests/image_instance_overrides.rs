@@ -378,6 +378,44 @@ fn nested_shader_constant_matches_with_and_without_prefetch() {
 }
 
 #[test]
+fn nested_constant_script_is_refused_not_frozen() {
+    let fixture = Fixture::new();
+    fixture.gain_material("cover");
+    fixture.write(
+        "project.json",
+        br#"{"type":"scene","file":"scene.json","general":{"properties":{
+        "speed":{"type":"slider","value":3,"min":0,"max":10}
+    }}}"#,
+    );
+    let script = "export function update(v){return v+1;}";
+    for nested in [
+        json!({"user": "also_missing", "script": script, "value": 1}),
+        json!({"script": script, "value": 1}),
+    ] {
+        fixture.scene(Some(json!({"constantshadervalues": {"gain": {
+            "user": "missing", "value": nested
+        }}})));
+        let error = fixture.load().unwrap_err();
+        assert!(
+            matches!(&error, ContentError::Unsupported { feature, .. }
+                if feature == "frontend: constant_nested_script: gain"),
+            "{nested}: {error}"
+        );
+
+        fixture.scene(Some(json!({"constantshadervalues": {"gain": {
+            "user": "speed", "value": nested
+        }}})));
+        assert_eq!(uniform_gain(authored_base(&fixture.load().unwrap())), 3.0);
+    }
+
+    // A nested wrapper exempt from the script check is still not a plain value.
+    fixture.scene(Some(json!({"constantshadervalues": {"gain": {
+        "user": "missing", "value": {"script": "", "animation": {}, "value": 1}
+    }}})));
+    assert!(fixture.load().is_err());
+}
+
+#[test]
 fn image_instance_constant_animation_reaches_the_base_uniform() {
     let fixture = Fixture::new();
     fixture.gain_material("cover");

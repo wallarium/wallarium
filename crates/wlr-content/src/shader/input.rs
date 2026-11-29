@@ -373,6 +373,14 @@ pub(crate) fn layered_combos<'a>(
     effective_combos(entries(material).chain(entries(instance)))
 }
 
+// Resolved constants carry this marker through the shader worker request. Authored
+// numeric and string values cannot produce it.
+const NESTED_SCRIPT_MARKER: &str = "nested_script";
+
+pub(super) fn has_nested_constant_script(value: &Value) -> bool {
+    value.get(NESTED_SCRIPT_MARKER).and_then(Value::as_bool) == Some(true)
+}
+
 fn constants(value: Option<&Value>, props: &Value) -> Result<BTreeMap<String, Value>, SpikeError> {
     let Some(value) = value else {
         return Ok(BTreeMap::new());
@@ -385,12 +393,16 @@ fn constants(value: Option<&Value>, props: &Value) -> Result<BTreeMap<String, Va
     }
     obj.iter()
         .map(|(k, v)| {
-            // A scripted constant keeps its static value here; the frontend refuses it
-            // only when the winning key binds an active uniform (`scripted_constants`).
             let mut warned = false;
+            let mut has_nested_script = false;
             let binding = walk_bindings(
                 v,
-                |_| Ok(()),
+                |level| {
+                    if !std::ptr::eq(level, v) && level.get("script").is_some() {
+                        has_nested_script |= constant_has_script(level);
+                    }
+                    Ok(())
+                },
                 |user| -> Result<_, SpikeError> {
                     // `"user": null` is an unbound property slot, like an absent key.
                     if user.is_null() {
@@ -414,15 +426,18 @@ fn constants(value: Option<&Value>, props: &Value) -> Result<BTreeMap<String, Va
                     Ok(bound)
                 },
             )?;
-            let v = match binding {
+            let resolved = match binding {
                 BindingResolution::Value(value) => value,
                 BindingResolution::MissingValue => return Err(err("constant_default", k)),
                 BindingResolution::DepthExceeded => return Err(err("constant_value_type", k)),
             };
-            if !v.is_number() && !v.is_string() {
+            if has_nested_script {
+                return Ok((k.clone(), serde_json::json!({(NESTED_SCRIPT_MARKER): true})));
+            }
+            if !resolved.is_number() && !resolved.is_string() {
                 return Err(err("constant_value_type", k));
             }
-            Ok((k.clone(), v.clone()))
+            Ok((k.clone(), resolved.clone()))
         })
         .collect()
 }
@@ -2033,5 +2048,58 @@ mod tests {
         let no_default = serde_json::json!({"orphan":{"user":"newproperty4"}});
         let (result, _) = crate::collect_warnings(|| super::constants(Some(&no_default), &props));
         assert_eq!(result.unwrap_err().feature, "constant_default");
+    }
+
+    #[test]
+    fn nested_constant_script_is_inert_for_a_combo_disabled_uniform() {
+        use crate::shader::{frontend, model::ConstantValue};
+
+        let authored =
+            json!({"gain": {"value": {"user": "speed", "script": "return 2;", "value": 1}}});
+        let props = json!({"speed": {"value": 3}});
+        let mut source = SourceProgram {
+            label: "nested-script".into(),
+            vertex: "void main() { gl_Position = vec4(0.0); }".into(),
+            fragment: r#"
+#if USE_GAIN
+uniform float u_Gain; // {"material":"gain"}
+void main() { gl_FragColor = vec4(u_Gain); }
+#else
+void main() { gl_FragColor = vec4(1.0); }
+#endif
+"#
+            .into(),
+            material_constants: constants(Some(&authored), &props).unwrap(),
+            override_constants: BTreeMap::new(),
+            material_combos: BTreeMap::from([("USE_GAIN".into(), 0)]),
+            override_combos: BTreeMap::new(),
+            material_textures: BTreeMap::new(),
+            override_textures: BTreeMap::new(),
+            closure: Vec::new(),
+            scripted_constants: scripted_constants(Some(&authored), None),
+        };
+        assert!(source.scripted_constants.is_empty());
+        let pipeline = frontend::prepare(&source).unwrap();
+        assert!(pipeline.uniform_blocks.is_empty());
+
+        source.material_combos.insert("USE_GAIN".into(), 1);
+        let error = frontend::prepare(&source).unwrap_err();
+        assert_eq!(error.feature, "constant_nested_script");
+        assert_eq!(error.detail, "gain");
+
+        source.override_constants.insert("gain".into(), json!(0.5));
+        let pipeline = frontend::prepare(&source).unwrap();
+        assert_eq!(
+            pipeline.uniform_blocks[0].fields[0].value,
+            Some(ConstantValue::Float(0.5))
+        );
+
+        let nested_script = source.material_constants.remove("gain").unwrap();
+        source
+            .material_constants
+            .insert("undeclared".into(), nested_script);
+        let error = frontend::prepare(&source).unwrap_err();
+        assert_eq!(error.feature, "constant_nested_script");
+        assert_eq!(error.detail, "undeclared");
     }
 }
