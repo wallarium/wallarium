@@ -106,10 +106,116 @@ fn write_messages(
 
 #[cfg(test)]
 mod tests {
+    use std::fs::File;
     use std::io::Read;
+    use std::os::unix::fs::FileExt;
     use std::os::unix::net::UnixStream;
+    use std::process::{Command, Stdio};
+    use std::time::Instant;
 
     use super::*;
+
+    const CHILD_MODE: &str = "WLR_WEB_TEST_DIAGNOSTIC_CHILD_MODE";
+    const CHILD_FILTER: &str = "cef::diagnostic::tests::diagnostic_child";
+    const STEP_TIMEOUT: Duration = Duration::from_secs(2);
+    const FALLBACK_LINE: &str = "diagnostic after writer failure";
+
+    fn child_stderr(mode: &str) -> String {
+        let stderr = File::from(
+            rustix::fs::memfd_create(c"cef-test-stderr", rustix::fs::MemfdFlags::CLOEXEC).unwrap(),
+        );
+        let mut child = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", CHILD_FILTER, "--nocapture"])
+            .env(CHILD_MODE, mode)
+            .env("WLR_WEB_TRACE", "1")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::from(stderr.try_clone().unwrap()))
+            .spawn()
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(12);
+        let status = loop {
+            if let Some(status) = child.try_wait().unwrap() {
+                break status;
+            }
+            if Instant::now() >= deadline {
+                let _ = child.kill();
+                let reap_deadline = Instant::now() + STEP_TIMEOUT;
+                while child.try_wait().unwrap().is_none() && Instant::now() < reap_deadline {
+                    thread::sleep(Duration::from_millis(5));
+                }
+                panic!("diagnostic child timed out in {mode}");
+            }
+            thread::sleep(Duration::from_millis(5));
+        };
+        let mut bytes = [0; 4096];
+        let count = stderr.read_at(&mut bytes, 0).unwrap();
+        assert!(count < bytes.len(), "unexpected diagnostic output volume");
+        let stderr = String::from_utf8(bytes[..count].to_vec()).unwrap();
+        assert!(
+            status.success(),
+            "diagnostic child {mode}: {status}\n{stderr}"
+        );
+        stderr
+    }
+
+    #[test]
+    fn diagnostic_child() {
+        let Ok(mode) = std::env::var(CHILD_MODE) else {
+            return;
+        };
+        match mode.as_str() {
+            "helper-metrics" => {
+                let mut metrics =
+                    crate::cef_metrics::IoMetrics::new("pwrite", crate::cef_metrics::enabled());
+                let diagnostics = start().expect("diagnostic writer started");
+                // IoMetrics first reports five seconds after construction.
+                thread::sleep(Duration::from_secs(5));
+                let stderr = io::stderr().lock();
+                let (serviced, done) = mpsc::channel();
+                let _worker = thread::spawn(move || {
+                    metrics.service();
+                    let _ = serviced.send(());
+                });
+                let progress = done.recv_timeout(STEP_TIMEOUT);
+                drop(stderr);
+                assert!(
+                    progress.is_ok(),
+                    "helper metrics waited for the stderr lock"
+                );
+                drop(diagnostics);
+            }
+            "failed-writer" => {
+                let (queue, finished) = Queue::spawn(1, |_| Err(io::ErrorKind::BrokenPipe.into()))
+                    .expect("diagnostic writer started");
+                assert!(ACTIVE.set(Arc::downgrade(&queue)).is_ok());
+                record(format_args!("make diagnostic writer fail"));
+                finished.recv_timeout(STEP_TIMEOUT).unwrap();
+                record(format_args!("{FALLBACK_LINE}"));
+            }
+            _ => panic!("unknown diagnostic child mode {mode}"),
+        }
+    }
+
+    #[test]
+    fn helper_io_metrics_report_while_stderr_is_locked() {
+        let output = child_stderr("helper-metrics");
+        assert!(
+            output
+                .lines()
+                .any(|line| line.starts_with("CEF-transfer side=pwrite ")),
+            "helper metrics summary was not drained: {output}"
+        );
+    }
+
+    #[test]
+    fn diagnostic_after_writer_failure_reaches_stderr() {
+        let output = child_stderr("failed-writer");
+        assert!(
+            output.lines().any(|line| line == FALLBACK_LINE),
+            "diagnostic was lost after the writer disconnected: {output}"
+        );
+    }
 
     #[test]
     fn full_sink_does_not_block_producer_and_reports_dropped_lines() {

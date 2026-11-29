@@ -2105,6 +2105,24 @@ mod tests {
         assert!(sender.has_credit());
     }
     #[test]
+    fn future_generation_cpu_frame_is_a_protocol_error_without_ack() {
+        let (host, helper) = pair().unwrap();
+        let mut sender = FrameSender::new(helper.try_clone().unwrap(), 0);
+        let mut receiver = FrameReceiver::new(host, 0);
+        publish(&mut sender, header(1, 1, 1, 2), 79);
+
+        let result = receiver.poll(1, [1, 1]);
+        assert!(
+            receive(&helper, false).unwrap().is_none(),
+            "a future-generation CPU frame must not release its sender credit as stale"
+        );
+        assert!(
+            matches!(result, Err(WebError::Limit(_))),
+            "a future-generation CPU frame must report a protocol error: {result:?}"
+        );
+    }
+
+    #[test]
     fn chunked_copy_resize_discards_and_acks_old_frame_before_current_frame() {
         let (host, helper) = pair().unwrap();
         let mut sender = FrameSender::new(helper, 0);

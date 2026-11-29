@@ -5932,6 +5932,56 @@ mod tests {
         );
     }
     #[test]
+    fn pending_pause_before_first_paint_keeps_the_startup_capture_deadline() {
+        let shared = state();
+        let deadline = crate::CEF_FIRST_PAINT_BUDGET;
+        {
+            let mut ready = shared.readiness.lock().unwrap();
+            *ready = Readiness::new(1, deadline, false);
+            ready.main_loaded();
+            ready.loading(false);
+        }
+        shared.pool.lock().unwrap().free = vec![vec![0; 4]; 3];
+
+        begin_activity_quiescence(&shared);
+        assert!(!shared.activity_gate.load(Ordering::Acquire));
+
+        let tick = |now| {
+            let (paused, activity_engaged) = {
+                let activity = shared.activity.lock().unwrap();
+                assert!(
+                    !activity.paused(),
+                    "closing the gate does not confirm pause"
+                );
+                assert!(activity.bootstrap_properties_allowed());
+                (activity.paused(), activity.engaged())
+            };
+            let free_buffers = shared.pool.lock().unwrap().free.len();
+            let properties_ready = shared.properties.lock().unwrap().capture_ready();
+            let mut ready = shared.readiness.lock().unwrap();
+            assert!(!ready.ready());
+            ready.tick(Tick {
+                paused,
+                activity_engaged,
+                properties_ready,
+                now,
+                paint_floor: shared.sequence.load(Ordering::Acquire),
+                free_buffers,
+            })
+        };
+
+        let request = tick(deadline - Duration::from_nanos(1))
+            .expect("startup capture can start while the pause is pending");
+        assert_eq!(request.capture, Capture::Seed);
+        assert!(shared.readiness.lock().unwrap().fault().is_none());
+        assert!(tick(deadline).is_none());
+        assert!(matches!(
+            shared.readiness.lock().unwrap().terminal_fault(),
+            Some(crate::cef::readiness::Fault::Timeout)
+        ));
+    }
+
+    #[test]
     fn pause_blocks_new_general_dispatch_but_preserves_inflight_ack_deadline() {
         use crate::cef_general::Outcome;
         let shared = state();

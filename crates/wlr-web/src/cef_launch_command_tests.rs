@@ -1033,6 +1033,89 @@ fn assert_accelerated_first_paint_timeout(
 }
 
 #[test]
+fn queued_gpu_frame_at_the_startup_deadline_keeps_acceleration_after_cpu_seed() {
+    use crate::cef_frames::{FrameSender, GpuPaint, Pixels};
+
+    let runtime = Runtime::new();
+    let (mut owner, config, copy_peer, frame_peer) = gpu_owner(&runtime, Arc::new(CopySink));
+    let (_status, _pcm_peer) = expire_first_paint_with_clean_status_and_pcm(&mut owner);
+    owner.startup_deadline_ns = u64::MAX;
+
+    let mut sender = FrameSender::new(frame_peer, owner.epoch());
+    let seed_header = Header {
+        kind: 1,
+        generation: owner.generation(),
+        sequence: 1,
+        nanos: 0,
+        width: 1,
+        height: 1,
+        payload: 4,
+    };
+    sender.begin(seed_header, vec![0x7f; 4]).unwrap();
+    send_paint(&mut sender, seed_header.sequence);
+    let until = Instant::now() + Duration::from_secs(1);
+    let seed = loop {
+        match owner.poll_frame().unwrap() {
+            CefPoll::Frame(seed) => break seed,
+            CefPoll::Pending => assert!(Instant::now() < until, "CPU seed was not delivered"),
+            CefPoll::Stopped => panic!("session stopped before the CPU seed was delivered"),
+        }
+    };
+    assert_eq!(seed.sequence, seed_header.sequence);
+    assert!(seed.gpu_slot().is_none());
+    assert!(owner.first_paint.is_some());
+    assert!(!owner.gpu_ready);
+    owner.activity.paint_floor = seed.sequence;
+    owner.recycle_paint(seed).unwrap();
+
+    let request = cef_gpu_frames::Request {
+        generation: owner.generation(),
+        sequence: seed_header.sequence + 1,
+        ..gpu_copy_request()
+    };
+    let source = File::open("/dev/null").unwrap();
+    assert_eq!(
+        cef_gpu_frames::copy(&copy_peer, request, source.as_fd()),
+        Ok(cef_gpu_frames::CopyOutcome::Copied)
+    );
+    sender
+        .begin_view_damage(
+            Header {
+                sequence: request.sequence,
+                payload: 0,
+                ..seed_header
+            },
+            Pixels::Gpu(GpuPaint {
+                slot: request.slot,
+                copy_sequence: request.sequence,
+            }),
+            crate::cef_damage::Damage::Full,
+            1,
+            0,
+            true,
+        )
+        .unwrap();
+    send_paint(&mut sender, request.sequence);
+    assert!(owner.paint_update_waiting());
+    owner.startup_deadline_ns = crate::audio::monotonic_nanos().saturating_sub(1);
+
+    let CefPoll::Frame(frame) = owner.poll_frame().unwrap() else {
+        panic!("expected the queued GPU frame at the startup deadline");
+    };
+    assert_eq!(frame.generation, owner.generation());
+    assert_eq!(frame.sequence, request.sequence);
+    assert_eq!(frame.gpu_slot().map(|slot| slot.index), Some(0));
+    assert!(owner.gpu_ready);
+    owner.recycle_paint(frame).unwrap();
+    assert!(
+        config
+            .launch_frame_path(true, |sink| Ok(sink.is_some()))
+            .unwrap(),
+        "a queued GPU frame above the paint floor must prevent the next launch from falling back"
+    );
+}
+
+#[test]
 fn first_frame_queued_at_the_accelerated_deadline_survives_audio_polling() {
     let runtime = Runtime::new();
     let (mut owner, _config, _copy_peer, frame_peer) = gpu_owner(&runtime, Arc::new(Sink));
