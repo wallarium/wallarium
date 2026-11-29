@@ -8,10 +8,12 @@
 //! errors (decision `scene/broken-refs-load-error`).
 
 use std::borrow::Cow;
+use std::cell::RefCell;
 
 use serde_json::Value;
 
-use crate::{ContentError, invalid, unsupported};
+use crate::warning::{DeferredWarnings, with_speculative};
+use crate::{ContentError, ContentWarning, invalid, unsupported};
 
 /// Longest accepted chain of ancestors above an object (upstream bound).
 pub(crate) const MAX_DEPTH: usize = 32;
@@ -257,6 +259,18 @@ pub(crate) fn local_placement(
     props: &Value,
     asset: &str,
 ) -> Result<Placement, ContentError> {
+    parse_local_placement(object, parented, centre, props, asset, None, false)
+}
+
+fn parse_local_placement(
+    object: &Value,
+    parented: bool,
+    centre: [f32; 3],
+    props: &Value,
+    asset: &str,
+    planned_visibility: Option<bool>,
+    light_already_parsed: bool,
+) -> Result<Placement, ContentError> {
     let default_origin = if !parented
         && (object.get("image").is_some()
             || object.get("text").is_some()
@@ -266,18 +280,56 @@ pub(crate) fn local_placement(
     } else {
         [0.0; 3]
     };
+    let vector = |key, default| {
+        let parse = || super::vector(object.get(key), default, props, asset);
+        // The lighting pass already reported these bindings for light objects.
+        if light_already_parsed && matches!(key, "origin" | "angles") {
+            with_speculative(parse)
+        } else {
+            parse()
+        }
+    };
+    let origin = vector("origin", default_origin)?;
+    let scale = vector("scale", [1.0; 3])?;
+    let angles = vector("angles", [0.0; 3])?;
+    let visible = match planned_visibility {
+        Some(visible) => visible,
+        None => local_visibility(object, props, asset, light_already_parsed)?,
+    };
     Ok(Placement {
-        origin: super::vector(object.get("origin"), default_origin, props, asset)?,
-        scale: super::vector(object.get("scale"), [1.0; 3], props, asset)?,
-        angles: super::vector(object.get("angles"), [0.0; 3], props, asset)?,
-        visible: super::boolean(object.get("visible"), true, props, asset)?,
+        origin,
+        scale,
+        angles,
+        visible,
     })
+}
+
+fn local_visibility(
+    object: &Value,
+    props: &Value,
+    asset: &str,
+    light_already_parsed: bool,
+) -> Result<bool, ContentError> {
+    let parse = || super::boolean(object.get("visible"), true, props, asset);
+    if light_already_parsed {
+        with_speculative(parse)
+    } else {
+        parse()
+    }
+}
+
+struct CachedPlacement {
+    placement: Placement,
+    warnings: Vec<ContentWarning>,
 }
 
 enum RewrittenObjects {
     None,
     Placed(Vec<Option<Value>>),
-    Live(Vec<Value>),
+    Live {
+        planned: Vec<Value>,
+        locals: RefCell<Vec<Option<CachedPlacement>>>,
+    },
 }
 
 /// World values for parented objects. Live planning only sets inherited
@@ -356,10 +408,13 @@ impl WorldObjects {
         while let Some((index, parent_visible)) = pending.pop() {
             // A hidden ancestor is enough to defer validation of local visibility.
             let visible = parent_visible
-                && super::boolean(objects[index].get("visible"), true, props, asset)?;
-            if links.parent(index).is_some() {
-                rewritten[index]["visible"] = Value::Bool(visible);
-            }
+                && local_visibility(
+                    &objects[index],
+                    props,
+                    asset,
+                    objects[index].get("light").is_some(),
+                )?;
+            rewritten[index]["visible"] = Value::Bool(visible);
             pending.extend(
                 links.children[index]
                     .iter()
@@ -368,34 +423,90 @@ impl WorldObjects {
             );
         }
         Ok(Self {
-            rewritten: RewrittenObjects::Live(rewritten),
+            rewritten: RewrittenObjects::Live {
+                planned: rewritten,
+                locals: RefCell::new((0..objects.len()).map(|_| None).collect()),
+            },
             links,
         })
     }
 
     pub(super) fn place_live<'a>(
-        &self,
+        &'a self,
         objects: &'a [Value],
         index: usize,
         scene_size: [u32; 2],
         props: &Value,
         asset: &str,
     ) -> Result<Cow<'a, Value>, ContentError> {
-        if self.links.parent(index).is_none() {
+        let RewrittenObjects::Live { planned, locals } = &self.rewritten else {
+            return Ok(Cow::Borrowed(&objects[index]));
+        };
+        if !self.links.linked(index) {
             return Ok(Cow::Borrowed(&objects[index]));
         }
         let centre = [scene_size[0] as f32 / 2.0, scene_size[1] as f32 / 2.0, 0.0];
-        // Validate the local visibility of each ancestor needed by the live tree.
-        let world = self.links.world(index, |i| {
-            local_placement(
-                &objects[i],
-                self.links.parent(i).is_some(),
-                centre,
-                props,
-                asset,
-            )
-        })?;
-        Ok(Cow::Owned(with_placement(&objects[index], world, asset)?))
+        // Publish through the scene's deduplication sink. In a hidden layer this
+        // forwards the warnings to the enclosing preparation for commit or discard.
+        let (world, warnings) = DeferredWarnings::collect(|| {
+            self.links.world(index, |i| {
+                let mut locals = locals.borrow_mut();
+                let slot = &mut locals[i];
+                let local = if let Some(local) = slot {
+                    local
+                } else {
+                    let parent = self.links.parent(i);
+                    // When an ancestor was hidden, planning only recorded inherited
+                    // visibility. Validate the local value during preparation.
+                    let parent_visible = parent
+                        .is_none_or(|parent| planned[parent]["visible"].as_bool() == Some(true));
+                    let visible = if parent_visible {
+                        planned[i]["visible"].as_bool()
+                    } else {
+                        None
+                    };
+                    let (placement, warnings) = crate::collect_warnings(|| {
+                        parse_local_placement(
+                            &objects[i],
+                            parent.is_some(),
+                            centre,
+                            props,
+                            asset,
+                            visible,
+                            objects[i].get("light").is_some(),
+                        )
+                    });
+                    let placement = match placement {
+                        Ok(placement) => placement,
+                        Err(error) => {
+                            for warning in warnings {
+                                crate::warning::warn(&warning.asset, warning.message);
+                            }
+                            return Err(error);
+                        }
+                    };
+                    slot.insert(CachedPlacement {
+                        placement,
+                        warnings,
+                    })
+                };
+                // An optional preparation may discard its warnings. Replay on reuse
+                // so the first successful preparation can publish the diagnostics.
+                for warning in &local.warnings {
+                    crate::warning::warn(&warning.asset, warning.message.clone());
+                }
+                Ok(local.placement)
+            })
+        });
+        if world.is_err() && self.links.parent(index).is_none() {
+            // The root's loader decides which fields it needs, such as for a
+            // zero-area solid or a sound object used as a parent.
+            return Ok(Cow::Borrowed(&planned[index]));
+        }
+        warnings.publish();
+        // Linked roots also use resolved values so their loaders do not report
+        // the same placement bindings again when they draw the root itself.
+        Ok(Cow::Owned(with_placement(&objects[index], world?, asset)?))
     }
 
     pub(super) fn linked(&self, index: usize) -> bool {
@@ -404,7 +515,7 @@ impl WorldObjects {
 
     pub(super) fn group_objects<'a>(&'a self, objects: &'a [Value]) -> &'a [Value] {
         match &self.rewritten {
-            RewrittenObjects::Live(planned) => planned,
+            RewrittenObjects::Live { planned, .. } => planned,
             _ => objects,
         }
     }
@@ -415,7 +526,7 @@ impl WorldObjects {
         match &self.rewritten {
             RewrittenObjects::None => &objects[index],
             RewrittenObjects::Placed(placed) => placed[index].as_ref().unwrap_or(&objects[index]),
-            RewrittenObjects::Live(planned) => &planned[index],
+            RewrittenObjects::Live { planned, .. } => &planned[index],
         }
     }
 }
