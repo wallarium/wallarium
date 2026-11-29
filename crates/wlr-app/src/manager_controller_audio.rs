@@ -1457,11 +1457,15 @@ impl Server {
                     // The actor accepted the cut. Forwarding can now fail independently.
                     let deadline = slot
                         .critical_deadline
-                        .take()
-                        .unwrap_or(Instant::now() + Duration::from_millis(50));
-                    if let Some(worker) = self.generation_worker(name, slot.request) {
-                        worker.command_value("audio-cut", "cut", cut.value(), deadline)?;
+                        .unwrap_or_else(|| Instant::now() + Duration::from_millis(50));
+                    if let Some(worker) = self.generation_worker(name, slot.request)
+                        && let Err(fault) =
+                            worker.command_value("audio-cut", "cut", cut.value(), deadline)
+                    {
+                        self.fail_cut_transaction(name, slot.request, &bounded(&fault));
+                        return Err(fault);
                     }
+                    slot.critical_deadline = None;
                     slot.cut = Some(cut);
                     if slot.phase == Phase::AwaitCut {
                         let retiring = slot

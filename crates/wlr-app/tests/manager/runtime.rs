@@ -5854,6 +5854,65 @@ mod audio_withdrawal {
     }
 
     #[test]
+    fn audio_cut_write_failure_fails_accepted_revision_once() {
+        use wlr_control::protocol::{Event, RejectedCode, TransactionPhase};
+
+        let mut handoff =
+            Handoff::withdrawing_with_workers(Fixture::cpu_worker, Fixture::cpu_worker);
+        let ticket = handoff.submit_first_present();
+        handoff.queue_cut(ticket.request);
+        handoff
+            .candidate_peer
+            .shutdown(std::net::Shutdown::Both)
+            .unwrap();
+
+        let server = &mut handoff.fixture.server;
+        let revision = server.revision;
+        server.owe_transactions(&["A".to_owned()].into());
+        server.candidates.get_mut("A").unwrap().transaction_revision = Some(revision);
+        server
+            .audio
+            .get_mut("A")
+            .unwrap()
+            .test_set_cut_deadline(Instant::now() + Duration::from_secs(60));
+        assert!(transaction_events(server).is_empty());
+
+        let fault = server.poll_controller_audio().unwrap_err();
+        assert_eq!(
+            fault
+                .downcast_ref::<std::io::Error>()
+                .map(std::io::Error::kind),
+            Some(ErrorKind::BrokenPipe),
+            "audio-cut must fail in the socket write: {fault:#}"
+        );
+        let reason = bounded(&fault);
+        let expected = [Event::Transaction {
+            output: "A".into(),
+            phase: TransactionPhase::Failed,
+            revision,
+            message: Some(reason.clone()),
+            code: Some(RejectedCode::ActivationFailed),
+            applied: None,
+        }];
+        assert_eq!(transaction_events(server), expected);
+        assert_eq!(server.rejections.owed("A"), None);
+        assert_eq!(server.audio["A"].status()["phase"], "Failed");
+        assert_eq!(server.active["A"].stage, Stage::Retiring);
+        assert_eq!(server.candidates["A"].stage, Stage::Retiring);
+        assert_eq!(
+            server.state.outputs["A"].recovery_required.as_ref(),
+            Some(&crate::manager::problem(ProblemCode::AudioFailed, &reason))
+        );
+
+        handoff.queue_cut(ticket.request);
+        let server = &mut handoff.fixture.server;
+        server.poll_controller_audio().unwrap();
+        server.settle_transactions();
+        assert_eq!(transaction_events(server), expected);
+        assert_eq!(server.rejections.owed("A"), None);
+    }
+
+    #[test]
     fn unmute_commits_hosted_scene_while_another_output_waits() {
         use crate::manager::Connection;
         use wlr_control::protocol::{Applied, Event, OutputAssignments, Reply, TransactionPhase};
