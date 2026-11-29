@@ -94,9 +94,10 @@ pub(super) fn finish<T>(
     captured: Option<RenderError>,
 ) -> Result<T, RenderError> {
     match candidate {
-        // A nested preparation already identified the originating stage. Outer
-        // validation fallout must not erase its category or source chain.
-        Err(error @ RenderError::Preparation { .. }) => Err(error),
+        // A nested preparation already identified the originating stage, and a
+        // failed upload flush is fatal for the device. Outer scope fallout must
+        // not erase either or turn it into a retryable failure.
+        Err(error @ (RenderError::Preparation { .. } | RenderError::UploadFlush(_))) => Err(error),
         candidate => match captured {
             Some(error) => Err(error), // Drops even a fully constructed candidate.
             None => candidate,
@@ -153,6 +154,24 @@ mod tests {
         );
         assert_eq!(dropped.get(), 3);
         assert_eq!(finish(Ok(17), None).unwrap(), 17);
+    }
+
+    #[test]
+    fn upload_flush_failure_survives_captured_scope_errors() {
+        let captured = RenderError::Preparation {
+            stage: "scene",
+            source: wgpu::Error::OutOfMemory {
+                source: Box::new(std::io::Error::other("submit fallout")),
+            },
+        };
+        let result: Result<(), _> = finish(
+            Err(RenderError::UploadFlush("wait: lost device".into())),
+            Some(captured),
+        );
+        assert!(
+            matches!(&result, Err(RenderError::UploadFlush(message)) if message == "wait: lost device"),
+            "{result:?}"
+        );
     }
 
     #[test]
