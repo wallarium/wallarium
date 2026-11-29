@@ -2878,7 +2878,7 @@ fn retirement_of_the_previous_group_preserves_the_committed_members_state() {
     .unwrap();
     send(
         &mut fixture.runtime.peer,
-        &json!({"event":"retired","request":unused,"clean":true}),
+        &json!({"event":"retired","request":unused,"clean":true,"ok":true}),
     )
     .unwrap();
     fixture.poll_until("the unused candidate retired", |server| {
@@ -2942,7 +2942,7 @@ fn retirement_of_the_previous_group_preserves_the_committed_members_state() {
     .unwrap();
     send(
         &mut fixture.running_peer,
-        &json!({"event":"retired","request":running,"clean":true}),
+        &json!({"event":"retired","request":running,"clean":true,"ok":true}),
     )
     .unwrap();
     fixture.poll_until("old root retired", |server| {

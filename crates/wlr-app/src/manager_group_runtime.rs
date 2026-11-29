@@ -4588,7 +4588,12 @@ impl Server {
         let result = apply_worker_event_batch(
             events,
             |event| {
-                is_worker_retirement_observation(event) || event["event"] == "shared-source-retired"
+                is_worker_retirement_observation(event)
+                    || matches!(
+                        event["event"].as_str(),
+                        Some("shared-source-retired" | "shared-member-unbound-cancelled")
+                    )
+                    || (event["event"] == "shared-member" && event["message"]["kind"] == "detached")
             },
             |event, phase| self.group_event(group, event, phase),
         );
@@ -4861,36 +4866,56 @@ impl Server {
                     .as_bool()
                     .context("source retirement result missing")?,
             );
-        } else if is_worker_terminal_receipt(&event)
-            && (matches!(phase, WorkerEventBatchPhase::AfterError) || group.worker.error.is_some())
-        {
-            // A failed generation can still prove cleanup. Its outcome was
-            // determined by the first error, including across polls.
-            if event["event"] == "retired" {
-                group.worker.clean = Some(
-                    event["clean"]
-                        .as_bool()
-                        .context("cleanup receipt missing")?,
-                );
-                group.worker.trace_handoff("retired-receipt");
-            } else {
-                let previous_error = group.worker.error.take();
-                let applied = record_retirement(&mut group.worker, &event);
-                group.worker.error = previous_error;
-                applied?;
-            }
         } else {
-            if event["event"] == "retired" && event["refusal"] == SHARED_CONTENT_REFUSAL {
-                let reason = event["error"]
-                    .as_str()
-                    .filter(|reason| !reason.is_empty())
-                    .context("shared content refusal diagnostic missing")?;
-                group.terminal.refused = Some(reason.chars().take(1024).collect());
-            }
-            record_retirement(&mut group.worker, &event)?;
+            Self::record_group_retirement(group, &event, phase)?;
         }
         Ok(())
     }
+
+    fn record_group_retirement(
+        group: &mut GroupWorker,
+        event: &Value,
+        phase: WorkerEventBatchPhase,
+    ) -> Result<()> {
+        let mut refusal = None;
+        if event["event"] == "retired" {
+            let ok = event["ok"].as_bool().context("retirement result missing")?;
+            if let Some(kind) = event.get("refusal") {
+                ensure!(
+                    kind.as_str() == Some(SHARED_CONTENT_REFUSAL),
+                    "invalid Shared retirement refusal"
+                );
+                ensure!(!ok, "successful retirement has a shared content refusal");
+                if event["clean"] == true {
+                    refusal = Some(
+                        event["error"]
+                            .as_str()
+                            .filter(|reason| !reason.is_empty())
+                            .context("shared content refusal diagnostic missing")?,
+                    );
+                }
+            }
+        }
+        // A later receipt can prove cleanup, while the first error still
+        // determines the outcome of the generation.
+        let preserve_error = is_worker_terminal_receipt(event)
+            && (matches!(phase, WorkerEventBatchPhase::AfterError) || group.worker.error.is_some());
+        let previous_error = if preserve_error {
+            group.worker.error.take()
+        } else {
+            None
+        };
+        let applied = record_retirement(&mut group.worker, event);
+        if preserve_error {
+            group.worker.error = previous_error;
+        }
+        applied?;
+        if !preserve_error && let Some(reason) = refusal {
+            group.terminal.refused = Some(reason.chars().take(1024).collect());
+        }
+        Ok(())
+    }
+
     /// The running generation after its events: activation, sound, commit,
     /// member gates and retirement.
     fn advance_running_group(&mut self, group: &mut GroupWorker) -> Result<()> {
