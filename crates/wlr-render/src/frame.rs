@@ -1,8 +1,7 @@
 use bytemuck::{Pod, Zeroable};
-use wgpu::util::DeviceExt;
 use wlr_content::{AlphaMode, CpuFrameView, CpuNv12FrameView, PixelFormat};
 
-use crate::{Gpu, ImageTarget, RenderError, shared_scene::Publication};
+use crate::{Gpu, ImageTarget, RenderError, preparation::buffer_init, shared_scene::Publication};
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Pod, Zeroable)]
@@ -102,16 +101,17 @@ impl FrameRenderer {
                 immediate_size: 0,
             });
         let pipeline = crate::pipeline(gpu, &shader, &pipeline_layout, output_format, None);
-        let uniform = gpu
-            .device
-            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        let uniform = buffer_init(
+            &gpu.device,
+            &wgpu::util::BufferInitDescriptor {
                 label: Some("CPU frame params"),
                 contents: bytemuck::bytes_of(&FrameParams {
                     crop: [1.; 2],
                     shift: [0.; 2],
                 }),
                 usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            });
+            },
+        )?;
         let sampler = gpu.device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("CPU frame sampling"),
             mag_filter: wgpu::FilterMode::Linear,

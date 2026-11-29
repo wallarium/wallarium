@@ -172,7 +172,6 @@ use std::{
     time::Duration,
 };
 pub use visible_crop::{ENV as VISIBLE_CROP_ENV, VisibleCrop};
-use wgpu::util::DeviceExt;
 use wlr_content::load_trace::{self, Phase};
 use wlr_content::{
     BlendMode, DecodedImage, ImageEffect, MAX_SCENE_IMAGES, Scene, SceneImage, Vec3Slot, Vec3Target,
@@ -1818,7 +1817,7 @@ impl ImagePreparation<'_> {
                         [snapshot, snapshot, snapshot],
                         target,
                         reflection_params(&frame, scene_size, [0.; 2]),
-                    )));
+                    )?));
                     Some(target)
                 } else {
                     None
@@ -2083,7 +2082,7 @@ impl ImagePreparation<'_> {
                                 [current, if mode == 1 { mask } else { base }, noise],
                                 out,
                                 p,
-                            )
+                            )?
                             .with_uniform_dependency(if mode == 1 {
                                 native_uniforms::Dependency::Time
                             } else {
@@ -2122,7 +2121,7 @@ impl ImagePreparation<'_> {
                         [current, mask, normal],
                         out,
                         p,
-                    )));
+                    )?));
                     current = out;
                 }
                 ImageEffect::AudioPulse(pulse) => {
@@ -2216,7 +2215,7 @@ impl ImagePreparation<'_> {
                             [current, mask, current],
                             out,
                             p,
-                        )
+                        )?
                         .with_uniform_dependency(native_uniforms::Dependency::Audio),
                     ));
                     current = out;
@@ -2241,7 +2240,7 @@ impl ImagePreparation<'_> {
                         p.v[5][..3].copy_from_slice(&binding.value);
                     }
                     let pass = authored::checked(gpu, || {
-                        Ok(make_pass(
+                        make_pass(
                             gpu,
                             layout,
                             [
@@ -2253,7 +2252,7 @@ impl ImagePreparation<'_> {
                             [current, mask, current],
                             out,
                             p,
-                        ))
+                        )
                     })?;
                     passes.push(PreparedPass::Native(
                         pass.with_uniform_dependency(native_uniforms::Dependency::Material),
@@ -2304,7 +2303,7 @@ impl ImagePreparation<'_> {
             [current, blend_prefix.unwrap_or(current), current],
             0,
             p,
-        );
+        )?;
         let frame_fixed = matches!(
             &image.source,
             wlr_content::ImageSource::AuthoredBase(pass)
@@ -2865,7 +2864,7 @@ impl SceneRenderer {
                 [target; 3],
                 target,
                 params,
-            );
+            )?;
             let rgb = prefix_color_writes();
             let mut prefix_pipelines = vec![
                 scene_pipeline_with_mask(
@@ -4810,7 +4809,7 @@ fn make_pass(
     inputs: [usize; 3],
     output: usize,
     params: Params,
-) -> Pass {
+) -> Result<Pass, RenderError> {
     make_pass_with_views(
         gpu,
         layout,
@@ -4830,16 +4829,17 @@ fn make_pass_with_views(
     inputs: [usize; 3],
     output: usize,
     params: Params,
-) -> Pass {
-    let uniform = gpu
-        .device
-        .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+) -> Result<Pass, RenderError> {
+    let uniform = preparation::buffer_init(
+        &gpu.device,
+        &wgpu::util::BufferInitDescriptor {
             label: Some("pass-uniform"),
             contents: bytemuck::bytes_of(&params),
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-        });
+        },
+    )?;
     let bind = pass_bind_group(gpu, layout, samplers, views, &uniform);
-    Pass {
+    Ok(Pass {
         bind,
         uniform,
         params,
@@ -4847,7 +4847,7 @@ fn make_pass_with_views(
         output,
         uploads: native_uniforms::State::initialized(native_uniforms::Dependency::Time),
         scissor: None,
-    }
+    })
 }
 
 fn pass_bind_group(

@@ -6,7 +6,6 @@ use std::{
     collections::{BTreeMap, BTreeSet},
 };
 
-use wgpu::util::DeviceExt;
 use wlr_content::{
     AuthoredPass, DecodedImage, ImageEffect, ImageSource, LocalHistoryId, LocalTargetId,
     MaterialLevel, MaterialTexture, MediaThumbnailKind, PassAttribute, PassContext, PassTexture,
@@ -22,7 +21,8 @@ use wlr_content::{
 };
 
 use super::{
-    Gpu, ImageTarget, RenderError, begin_timed_pass, effect_cache, scene_thumbnails, timed_image,
+    Gpu, ImageTarget, RenderError, begin_timed_pass, effect_cache, preparation::buffer_init,
+    scene_thumbnails, timed_image,
 };
 
 #[path = "scratch_targets.rs"]
@@ -1541,13 +1541,14 @@ impl PreparedPass {
                 uniforms.insert(
                     uniform.binding,
                     Uniform {
-                        buffer: gpu
-                            .device
-                            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                        buffer: buffer_init(
+                            &gpu.device,
+                            &wgpu::util::BufferInitDescriptor {
                                 label: Some("authored-prepacked-std140"),
                                 contents: &uniform.bytes,
                                 usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-                            }),
+                            },
+                        )?,
                         // The prepared GPU pass outlives the CPU scene's metadata.
                         time_offsets: uniform.time_offsets.clone(),
                         audio_spectrum: uniform.audio_spectrum.clone(),
@@ -1816,13 +1817,14 @@ impl PreparedPass {
                     })
                 })
                 .collect::<Result<_, RenderError>>()?;
-            let vertex = gpu
-                .device
-                .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            let vertex = buffer_init(
+                &gpu.device,
+                &wgpu::util::BufferInitDescriptor {
                     label: Some("authored-effect-local-geometry"),
                     contents: &pass.geometry.bytes,
                     usage: wgpu::BufferUsages::VERTEX,
-                });
+                },
+            )?;
             let pipeline = pipeline(
                 gpu,
                 &pass.program.vertex.wgsl,
@@ -2126,13 +2128,14 @@ impl PreparedPass {
                 0.0,
                 0.0,
             ];
-            let uniform = gpu
-                .device
-                .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            let uniform = buffer_init(
+                &gpu.device,
+                &wgpu::util::BufferInitDescriptor {
                     label: Some("logical-source-crop-scale"),
                     contents: bytemuck::cast_slice(&crop),
                     usage: wgpu::BufferUsages::UNIFORM,
-                });
+                },
+            )?;
             let sampling = sampler(gpu, info.sampling);
             let bind = gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("logical-source-copy"),
