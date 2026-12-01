@@ -63,7 +63,9 @@ class AurBinUpdate(unittest.TestCase):
 
     def test_the_released_pkgbuild_refuses_an_empty_checksum(self):
         pkgbuild = (PKGDIR / "PKGBUILD").read_text()
-        self.assertIn("\n_archive_sha256=''\n", pkgbuild)
+        # Empty until a release pins it; after that a full SHA-256, never SKIP.
+        self.assertRegex(pkgbuild, r"\n_archive_sha256='(|[0-9a-f]{64})'\n")
+        self.assertIn('[ -z "${_archive_sha256}" ]', pkgbuild)
         self.assertIn('sha256sums=("@{_archive_sha256}")'.replace("@", "$"), pkgbuild)
         self.assertNotIn("SKIP", pkgbuild)
 

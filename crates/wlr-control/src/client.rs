@@ -28,7 +28,7 @@
 //!
 //! # fn main() -> Result<(), wlr_control::client::ClientError> {
 //! let client = Client::discover(None, ClientOptions::new("example/0.1"))?;
-//! match client.begin(Request::Stop { output: Some("DP-1".into()) })? {
+//! match client.begin(Request::Stop { outputs: None })? {
 //!     Exchange::Done(reply) => println!("{reply:?}"),
 //!     Exchange::Offered(offer) => {
 //!         println!("manager offers: {}", offer.offer().meaning);
