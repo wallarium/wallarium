@@ -873,7 +873,7 @@ fn set_wallpaper_audio_owes_a_transaction_on_every_enabled_output_of_the_wallpap
     let reply = v1_reply(
         &mut fixture.server,
         Request::SetWallpaperAudio {
-            wallpaper: key,
+            wallpaper: key.clone(),
             audio: wire_volume(26),
             expected_audio: None,
         },

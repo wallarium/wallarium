@@ -1295,10 +1295,10 @@ fn failed_sigkill_then_clean_exit_fails_removal_once() {
         expire_kill_deadline(worker);
         server.poll().unwrap();
 
+        let failed_removal = transaction_events(server);
         let worker = server.active.get_mut(OUTPUT).unwrap();
         assert!(worker.exit.is_none());
         assert!(worker.stop_failures.kill.is_some());
-        let failed_removal = transaction_events(server);
         release.write_all(&[1]).unwrap();
         wait_for_cpu_worker_exit(worker);
         assert!(worker.exit.unwrap().success());
@@ -1603,7 +1603,7 @@ fn superseded_oom_candidate_fails_successor_when_sigkill_keeps_failing() {
     fs::write(project.join("index.html"), b"<html></html>").unwrap();
     let mut replacement = fixture.scene_assignment("A-next");
     replacement.output = OUTPUT.into();
-    replacement.audio.volume = 0;
+    fixture.server.set_test_volume(&replacement, 0, false);
 
     seam::record_separate_starts();
     let server = &mut fixture.server;

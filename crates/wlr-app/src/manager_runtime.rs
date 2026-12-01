@@ -639,12 +639,22 @@ fn check_peer(stream: &UnixStream, pid: Option<u32>) -> Result<()> {
     Ok(())
 }
 
-#[derive(Debug, thiserror::Error)]
-#[error("worker handshake failed: {source:#}")]
+#[derive(Debug)]
 struct WorkerHandshakeFailure {
     timed_out: bool,
-    #[source]
     source: anyhow::Error,
+}
+
+impl std::fmt::Display for WorkerHandshakeFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "worker handshake failed: {:#}", self.source)
+    }
+}
+
+impl std::error::Error for WorkerHandshakeFailure {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(self.source.as_ref())
+    }
 }
 
 impl WorkerHandshakeFailure {
