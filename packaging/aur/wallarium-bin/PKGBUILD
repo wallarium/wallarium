@@ -11,7 +11,7 @@
 
 # SHA-256 of the release archive. Filled by tools/package.py aur-bin-update from the archive's
 # .sha256 file when a release is cut; makepkg refuses an empty value.
-_archive_sha256=''
+_archive_sha256='0ed26a7c4b5658627ffd8eaf70516cf86e437ab64d1eaf039d2dbe15bfe60f2b'
 
 pkgname=wallarium-bin
 _name=wallarium

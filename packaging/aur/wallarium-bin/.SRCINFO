@@ -27,6 +27,6 @@ pkgbase = wallarium-bin
 	options = !strip
 	options = !debug
 	source = wallarium-0.0.1-x86_64-linux.tar.zst::https://github.com/wallarium/wallarium/releases/download/v0.0.1/wallarium-0.0.1-x86_64-linux.tar.zst
-	sha256sums = 
+	sha256sums = 0ed26a7c4b5658627ffd8eaf70516cf86e437ab64d1eaf039d2dbe15bfe60f2b
 
 pkgname = wallarium-bin
