@@ -7992,6 +7992,88 @@ fn destructive_candidate_failure_with_confirmed_cleanup_retries_once_and_becomes
     ))), "{lines:?}");
 }
 
+/// The retry after a destructive failure needs proven extinction of the
+/// failed candidate's processes, not a scope that holds its root: a Web
+/// candidate whose browser scope is owned by the manager arms it, an
+/// unscoped Web candidate does not (decision
+/// `manager/retry-once-after-destructive-retirement`).
+#[cfg(target_os = "linux")]
+#[test]
+fn destructive_web_candidate_failure_arms_the_retry_only_with_a_browser_scope() {
+    const OUTPUT: &str = "eDP-1";
+    for scoped in [true, false] {
+        let mut fixture = Fixture::new();
+        let old = fixture.scene_assignment(OUTPUT);
+        let next = Assignment {
+            output: OUTPUT.into(),
+            ..fixture.scene_assignment("candidate")
+        };
+        fixture.install(vec![old.clone()]);
+        let (mut active, mut active_peer) = fixture.cpu_worker(OUTPUT);
+        let (mut candidate, mut candidate_peer) = fixture.cpu_worker(OUTPUT);
+        let server = &mut fixture.server;
+        server.recovery.test_capability(&fixture.root);
+        active.ticket = prepare_independent_ticket(server, old);
+        active.sequence = active.ticket.connection;
+        server
+            .state
+            .activated(OUTPUT, active.ticket, Instant::now())
+            .unwrap();
+        server.state.retired_old(OUTPUT, active.ticket).unwrap();
+        server.state.committed(OUTPUT, active.ticket).unwrap();
+        server
+            .recovery
+            .test_hold_removable_generation(OUTPUT, active.ticket, &fixture.root);
+        server.active.insert(OUTPUT.into(), active);
+        server.enabled.insert(OUTPUT.into());
+        server.desired.insert(OUTPUT.into(), next.clone());
+
+        candidate.ticket = prepare_independent_ticket(server, next);
+        candidate.stage = Stage::Prepared;
+        candidate.sequence = candidate.ticket.connection;
+        let request = candidate.ticket.request;
+        let sequence = candidate.sequence;
+        server.recovery.test_hold_web_generation(
+            OUTPUT,
+            candidate.ticket,
+            scoped.then_some(fixture.root.as_path()),
+        );
+        assert!(!server.recovery.fenced(candidate.ticket));
+        assert_eq!(server.recovery.proves_extinction(candidate.ticket), scoped);
+        server.candidates.insert(OUTPUT.into(), candidate);
+        send(
+            &mut candidate_peer,
+            &json!({"event":"first-present-submitted","request":request,"sequence":sequence,"confirmation":1}),
+        )
+        .unwrap();
+        server.poll_workers().unwrap();
+        assert_eq!(server.candidates[OUTPUT].stage, Stage::RetiringOld);
+        expect_stop_command(&mut active_peer);
+        finish_clean_cpu_retirement(server.active.get_mut(OUTPUT).unwrap(), &mut active_peer);
+        server.poll_workers().unwrap();
+        assert_eq!(server.candidates[OUTPUT].stage, Stage::Confirming);
+        candidate_peer
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        assert_eq!(
+            receive(&mut candidate_peer, 4096).unwrap()["command"],
+            "confirm-active"
+        );
+        send(
+            &mut candidate_peer,
+            &json!({"event":"waiting-for-output","request":request,"preflight":"output disappeared"}),
+        )
+        .unwrap();
+        server.poll_workers().unwrap();
+        assert_eq!(server.candidates[OUTPUT].stage, Stage::Failed);
+        assert_eq!(
+            server.recovery.retry_after_retirement_armed(OUTPUT),
+            scoped,
+            "scoped={scoped}"
+        );
+    }
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 fn second_destructive_failure_after_automatic_retry_requires_recovery() {

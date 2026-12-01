@@ -73,7 +73,45 @@ impl Scope {
             "holds_root":self.holds_root})
     }
     fn empty(&self) -> Result<bool> {
-        Ok(!self.group.populated()?)
+        // A removed group has no interface files left to read and no members.
+        Ok(self.group.removed() || !self.group.populated()?)
+    }
+    /// Emptiness that also holds afterwards. A browser scope's members enter
+    /// it from `pre_exec` after fork, so a child of a worker that died in
+    /// that window can still join after `populated 0` was read; only the
+    /// removal of the whole empty subtree rules out a later member (decision
+    /// `web/browser-scope-in-generation`). A scope that holds the root has no
+    /// such window: its root is reaped.
+    fn settle_empty(&mut self) -> Result<bool> {
+        if self.holds_root || self.group.removed() {
+            return self.empty();
+        }
+        if self.group.populated()? {
+            return Ok(false);
+        }
+        match self.group.remove_empty() {
+            Ok(()) => Ok(true),
+            Err(cgroup::CgroupError::Populated) => Ok(false),
+            Err(cgroup::CgroupError::Io(error))
+                if matches!(
+                    error.raw_os_error(),
+                    Some(code) if code == rustix::io::Errno::BUSY.raw_os_error()
+                        || code == rustix::io::Errno::NOTEMPTY.raw_os_error()
+                ) =>
+            {
+                Ok(false)
+            }
+            Err(error) => Err(error.into()),
+        }
+    }
+    /// The extinction fact of this scope: empty for a root scope, removed
+    /// for a browser scope ([`Self::settle_empty`]).
+    fn proven_empty(&self) -> Result<bool> {
+        if self.holds_root {
+            self.empty()
+        } else {
+            Ok(self.group.removed())
+        }
     }
     fn kill(&self) -> Result<()> {
         Ok(self.group.kill()?)
@@ -235,7 +273,7 @@ impl Generation {
             closed: self.closed,
             launch_pending: self.launch_pending,
             root_reaped: self.root_reaped,
-            subtree_empty: scope.empty()?,
+            subtree_empty: scope.proven_empty()?,
             audio_terminal: self.audio.terminal(),
             all_paths_contained: true,
         };
@@ -377,6 +415,9 @@ pub(super) struct Recovery {
     shutdown: Option<Shutdown>,
     shutdown_unclean: bool,
     shutdown_escalated: bool,
+    /// A Web generation of this manager epoch was released without proof
+    /// that its browser ended: no later shutdown can certify clean cleanup.
+    unconfirmed_release: bool,
     intents: BTreeMap<String, u64>,
     next_intent: u64,
     generations: BTreeMap<u64, Generation>,
@@ -941,6 +982,25 @@ impl Recovery {
             .or_insert_with(|| Episode::new(current, true))
             .phase = RetryPhase::Retiring;
     }
+    /// Records the kind the bootstrap dispatches. The worker can start a
+    /// browser only with the Web helper paths of a Web bootstrap, so this
+    /// kind, not the one read at registration, marks a Web generation.
+    pub(super) fn set_dispatch_kind(
+        &mut self,
+        ticket: Ticket,
+        kind: Option<wlr_content::ProjectKind>,
+    ) {
+        if let Some(generation) = self.generations.get_mut(&ticket.request) {
+            generation.web = kind == Some(wlr_content::ProjectKind::Web);
+        }
+    }
+    /// The generation holds a manager scope whose extinction can be proven:
+    /// a root scope or a browser scope.
+    pub(super) fn proves_extinction(&self, ticket: Ticket) -> bool {
+        self.generations
+            .get(&ticket.request)
+            .is_some_and(|generation| generation.scope.is_some())
+    }
     pub(super) fn fenced(&self, ticket: Ticket) -> bool {
         self.generations
             .get(&ticket.request)
@@ -1444,6 +1504,21 @@ impl Server {
         self.complete_removal_scope(proof.request, removed)?;
         self.recovery.generations.remove(&proof.request);
         self.recovery.remember(proof.request, receipt);
+        // An Apply accepted while this generation retired waited for it
+        // (`defer_apply`); compositor loss brings it here instead of
+        // `consume_scope_extinction`. Launch it on the next pass through the
+        // ordinary restart path without counting a failure.
+        let output = proof.output;
+        if !output.starts_with("@shared:")
+            && !self.recovery.has_output(&output)
+            && self.recovery.queued_apply.remove(&output)
+        {
+            let intent = self.recovery.intents.get(&output).copied().unwrap_or(0);
+            let mut episode = Episode::new(intent, true);
+            episode.phase = RetryPhase::Backoff(Instant::now());
+            episode.durable = true;
+            self.recovery.episodes.insert(output, episode);
+        }
         Ok(())
     }
 
@@ -1542,13 +1617,19 @@ impl Server {
             }
             let cleanup_only =
                 shutdown.is_some_and(|mode| mode.cleanup_only_for(&generation.output));
-            if let Some(scope) = &generation.scope {
+            let clean_exit = generation.clean_exit();
+            if let Some(scope) = &mut generation.scope {
+                // After its worker root is reaped a browser scope has no root
+                // left to retire gracefully: its remaining members are killed
+                // at the generation's own deadline, also during shutdown.
+                let force = if scope.holds_root {
+                    force_allowed
+                } else {
+                    generation.root_reaped
+                };
                 let ready: Result<bool> =
                     'ready: {
-                        if force_allowed
-                            && (scope.holds_root || generation.root_reaped)
-                            && generation.force_at.is_some_and(|at| now >= at)
-                        {
+                        if force && generation.force_at.is_some_and(|at| now >= at) {
                             match scope.empty() {
                                 Ok(true) => {}
                                 Ok(false) => {
@@ -1564,13 +1645,10 @@ impl Server {
                         if generation.proof_committed {
                             break 'ready Ok(true);
                         }
-                        if !(generation.root_reaped
-                            && generation.audio.terminal()
-                            && generation.clean_exit())
-                        {
+                        if !(generation.root_reaped && generation.audio.terminal() && clean_exit) {
                             break 'ready Ok(false);
                         }
-                        match scope.empty() {
+                        match scope.settle_empty() {
                             Ok(true) => {}
                             Ok(false) => break 'ready Ok(false),
                             Err(error) => break 'ready Err(error),
@@ -1592,7 +1670,7 @@ impl Server {
                     if generation.force_at.is_none_or(|at| now < at) {
                         continue;
                     }
-                    self.recovery.shutdown_unclean |= shutdown.is_some();
+                    self.recovery.unconfirmed_release = true;
                     ready_to_release.push((request, true));
                     continue;
                 }
@@ -1669,6 +1747,28 @@ impl Server {
             self.quarantine
                 .retain(|worker| worker.ticket.request != request);
             exited?;
+        }
+        // A browser scope is proven empty only by its removal (decision
+        // `web/browser-scope-in-generation`); try it once every other
+        // barrier holds, before the proofs below read it.
+        let mut settle_failure = None;
+        for (&request, generation) in &mut self.recovery.generations {
+            if !(generation.closed
+                && !generation.launch_pending
+                && generation.root_reaped
+                && generation.audio.terminal())
+            {
+                continue;
+            }
+            if let Some(scope) = generation.scope.as_mut().filter(|scope| !scope.holds_root)
+                && let Err(error) = scope.settle_empty()
+            {
+                settle_failure = Some((request, error));
+                break;
+            }
+        }
+        if let Some((request, error)) = settle_failure {
+            return Err(self.fail_removal_scope(request, error));
         }
         let has_restart_episode = |generation: &Generation| {
             generation.role == Role::Ordinary && (shutdown.is_some() || !generation.compositor_lost)
@@ -2150,7 +2250,12 @@ impl Recovery {
     }
     /// CPU test input for a Web worker with its own or no held browser scope.
     #[cfg(all(test, target_os = "linux"))]
-    fn test_hold_web_generation(&mut self, output: &str, ticket: Ticket, parent: Option<&Path>) {
+    pub(super) fn test_hold_web_generation(
+        &mut self,
+        output: &str,
+        ticket: Ticket,
+        parent: Option<&Path>,
+    ) {
         let scope = parent.map(|parent| {
             let mut scope = stand_in_child_scope(parent, &format!("web-{}", ticket.request));
             scope.holds_root = false;
@@ -2236,7 +2341,7 @@ impl Recovery {
         episode.budget.running_since = Some(since);
     }
     pub(super) fn shutdown_unclean(&self) -> bool {
-        self.shutdown_unclean || self.shutdown_escalated
+        self.shutdown_unclean || self.shutdown_escalated || self.unconfirmed_release
     }
     pub(super) fn shutdown_started(&self) -> bool {
         self.shutdown.is_some()

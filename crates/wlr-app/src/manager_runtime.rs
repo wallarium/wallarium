@@ -4797,6 +4797,7 @@ impl Server {
         let muted = self.desktop.muted();
         message["desktop_muted"] = json!(muted);
         let kind = self.add_installation(assignment, &mut message);
+        self.recovery.set_dispatch_kind(ticket, kind);
         self.admit_service_launch(assignment, &mut message)?;
         if message["service_contained_web"] == true
             && let Some(name) = self.recovery.attach_browser_scope(ticket)?
@@ -5411,7 +5412,7 @@ impl Server {
                             && !withdrawal_requested
                             && worker.stage != Stage::CleanupUnconfirmed
                             && worker.clean != Some(false)
-                            && self.recovery.fenced(worker.ticket)
+                            && self.recovery.proves_extinction(worker.ticket)
                             && !self.output_held_by_group(&name)
                             && self.desired_group_of(&name).is_none()
                             && self.recovery.arm_retry_after_retirement(&name);

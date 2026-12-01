@@ -497,6 +497,13 @@ impl Group {
         }
     }
 
+    /// Whether [`Self::remove_empty`] has removed this group. A removed
+    /// group accepts no new member: a later write to its `cgroup.procs` fails.
+    #[must_use]
+    pub fn removed(&self) -> bool {
+        self.removed
+    }
+
     /// The group's directory name.
     #[must_use]
     pub fn name(&self) -> &str {

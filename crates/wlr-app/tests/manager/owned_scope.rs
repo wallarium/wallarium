@@ -468,6 +468,7 @@ fn linux_scope_root_exit_nested_descendant_and_independent_candidate() {
     let nested_scope = Scope {
         group: cgroup::Group::open(held.join(&name).to_str().unwrap()).unwrap(),
         epoch: "appointed-linux-fixture".into(),
+        holds_root: true,
     };
     fixture.roots[1].force_stop_for_test();
     let deadline = Instant::now() + Duration::from_secs(3);
@@ -952,6 +953,10 @@ fn unscoped_web_crash_releases_unconfirmed_after_force_deadline() {
     );
     assert!(!server.recovery.unfinished());
     assert!(server.validate_recovery(&[assignment]).is_ok());
+    // No shutdown has started, yet a later quiesce or SIGTERM cannot
+    // certify clean cleanup: the browser was never proven gone.
+    assert!(!server.recovery.shutdown_started());
+    assert!(server.recovery.shutdown_unclean());
 }
 
 /// Quiesce waits to account for the unconfirmed browser and refuses a clean
@@ -1049,6 +1054,164 @@ fn attach_browser_scope_create_error_withdraws_capability() {
     );
     assert!(recovery.generations[&ticket.request].scope.is_none());
     assert!(!recovery.generations[&ticket.request].root_created);
+}
+
+/// A browser child can enter its group from pre_exec after the manager read
+/// populated 0 (its worker died between fork and exec). The stand-in models
+/// the late member as a nested group that reports populated while the top
+/// reads empty: removal refuses, so no proof is taken and no error is
+/// recorded. Once the nested group is gone, removal proves the extinction.
+#[cfg(target_os = "linux")]
+#[test]
+fn web_browser_scope_is_proven_only_by_its_removal() {
+    let mut fixture = Fixture::new();
+    let (assignment, ticket, _peer) = showing_web(&mut fixture, true);
+    let scope = fixture.root.join(format!("web-{}", ticket.request));
+    let late = scope.join("wlr-web-0123456789abcdef0123456789abcdef.scope");
+    fs::create_dir(&late).unwrap();
+    fs::write(late.join("cgroup.events"), "populated 1\n").unwrap();
+    let server = &mut fixture.server;
+    let worker = server.active.get_mut("A").unwrap();
+    worker.owned.request_stop().unwrap();
+    revision_wait_unobserved(worker);
+    server.poll().unwrap();
+    let generation = &server.recovery.generations[&ticket.request];
+    assert!(generation.root_reaped && generation.closed);
+    assert!(!generation.scope.as_ref().unwrap().group.removed());
+    assert!(matches!(
+        server.recovery.episodes["A"].phase,
+        RetryPhase::Retiring
+    ));
+    assert!(server.last_error.is_none());
+    assert!(scope.exists());
+
+    fs::remove_dir_all(&late).unwrap();
+    server.poll_owned_recovery().unwrap();
+    web_retry_due(server, &assignment, ticket);
+    assert!(!scope.exists());
+    assert!(server.last_error.is_none());
+}
+
+/// The bootstrap kind, not the kind read at registration, marks a Web
+/// generation: only a Web bootstrap carries the browser helper paths.
+#[cfg(target_os = "linux")]
+#[test]
+fn dispatch_kind_marks_web_generations() {
+    let fixture = Fixture::new();
+    let assignment = fixture.scene_assignment("A");
+    let mut recovery = Recovery::default();
+    let scene = Ticket {
+        request: 21,
+        connection: 0,
+    };
+    recovery.register(&assignment, scene).unwrap();
+    assert!(!recovery.generations[&scene.request].web);
+    recovery.set_dispatch_kind(scene, Some(wlr_content::ProjectKind::Web));
+    let generation = recovery.generations.get_mut(&scene.request).unwrap();
+    assert!(generation.web);
+    generation.authorized = true;
+    assert!(
+        generation.unconfirmed_web(),
+        "an unclean exit without scope is released after force_at, not held"
+    );
+
+    fs::write(
+        assignment.project.join("project.json"),
+        br#"{"type":"web","file":"index.html"}"#,
+    )
+    .unwrap();
+    fs::write(assignment.project.join("index.html"), b"<html></html>").unwrap();
+    let web = Ticket {
+        request: 22,
+        connection: 0,
+    };
+    recovery.register(&assignment, web).unwrap();
+    assert!(recovery.generations[&web.request].web);
+    recovery.set_dispatch_kind(web, Some(wlr_content::ProjectKind::Scene));
+    assert!(!recovery.generations[&web.request].web);
+}
+
+/// An Apply deferred behind a retiring generation that lost its compositor
+/// is launched once that generation is proven gone, without a failure.
+#[cfg(target_os = "linux")]
+#[test]
+fn deferred_apply_after_compositor_loss_is_launched() {
+    let mut fixture = Fixture::new();
+    let assignment = fixture.scene_assignment("A");
+    fixture.install(vec![assignment]);
+    fixture.server.recovery.test_capability(&fixture.root);
+    let ticket = Ticket {
+        request: 31,
+        connection: 0,
+    };
+    let server = &mut fixture.server;
+    server
+        .recovery
+        .test_hold_removable_generation("A", ticket, &fixture.root);
+    let generation = server
+        .recovery
+        .generations
+        .get_mut(&ticket.request)
+        .unwrap();
+    generation.compositor_lost = true;
+    generation.root_reaped = true;
+    server.recovery.defer_apply("A");
+    assert!(server.recovery.apply_queued("A"));
+    // "A" is not enabled here, so the pass does not spawn the launch itself.
+    server.poll_owned_recovery().unwrap();
+    assert!(!server.recovery.has_generation(ticket.request));
+    assert!(!server.recovery.apply_queued("A"));
+    assert_eq!(server.recovery.episodes["A"].budget.failures, 0);
+    assert!(server.recovery.retry_due("A", Instant::now(), true));
+}
+
+/// During quiesce an orphaned browser of a reaped worker root is killed at
+/// the generation's own deadline; a root scope still waits for escalation.
+#[cfg(target_os = "linux")]
+#[test]
+fn quiesce_kills_an_orphaned_browser_without_escalation() {
+    let mut fixture = Fixture::new();
+    let web_project = web_assignment(&fixture);
+    let scene_project = fixture.scene_assignment("B");
+    fixture.install(vec![web_project, scene_project]);
+    fixture.server.recovery.test_capability(&fixture.root);
+    let web = Ticket {
+        request: 41,
+        connection: 0,
+    };
+    let scene = Ticket {
+        request: 42,
+        connection: 0,
+    };
+    let browser = fixture.root.join(format!("web-{}", web.request));
+    let root_scope = fixture.root.join(format!("worker-{}", scene.request));
+    let server = &mut fixture.server;
+    server
+        .recovery
+        .test_hold_web_generation("A", web, Some(&fixture.root));
+    server
+        .recovery
+        .test_hold_removable_generation("B", scene, &fixture.root);
+    server.recovery.stop_all(Shutdown::Quiesce);
+    let past = Instant::now() - Duration::from_secs(1);
+    for request in [web.request, scene.request] {
+        let generation = server.recovery.generations.get_mut(&request).unwrap();
+        generation.root_reaped = true;
+        generation.force_at = Some(past);
+    }
+    for scope in [&browser, &root_scope] {
+        fs::write(scope.join("cgroup.events"), "populated 1\n").unwrap();
+    }
+    server.poll_owned_recovery().unwrap();
+    assert_eq!(
+        fs::read_to_string(browser.join("cgroup.kill")).unwrap(),
+        "1"
+    );
+    assert_eq!(
+        fs::read_to_string(root_scope.join("cgroup.kill")).unwrap(),
+        ""
+    );
+    assert!(!server.recovery.shutdown_escalated);
 }
 
 /// A browser scope requires contained Web admission and binds dispatch to Web.
