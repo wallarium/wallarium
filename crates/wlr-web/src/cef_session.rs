@@ -548,7 +548,10 @@ pub struct CefSession {
     media: crate::cef_media_wire::Sender,
     priority: crate::cef_control::Priority,
     activity: crate::cef_activity::Host,
-    activity_ready_at: Option<Instant>,
+    /// Instant from which activity deadlines (the applied-ACK budget) run:
+    /// the first observed Ready, the first activity ACK, or the end of the
+    /// startup budget, whichever comes first.
+    activity_clock_from: Option<Instant>,
     pointer: crate::cef_pointer::Queue,
 }
 /// A launch command and the owned resource scope it will run in.
@@ -930,7 +933,7 @@ impl CefSession {
             media,
             priority: crate::cef_control::Priority::default(),
             activity: crate::cef_activity::Host::default(),
-            activity_ready_at: None,
+            activity_clock_from: None,
             pointer: crate::cef_pointer::Queue::default(),
             property_transfer: config.properties.as_ref().map(|properties| {
                 crate::cef_property_wire::Transfer::new(
@@ -1286,10 +1289,11 @@ impl CefSession {
         Ok(self.activity.status())
     }
     fn service_activity(&mut self, now: Instant) -> Result<(), WebError> {
-        // Startup readiness owns the wait before the first Ready. The ACK
-        // budget measures elapsed time from readiness for an early pause.
+        // Startup readiness owns the wait before the first Ready, but only
+        // while the startup budget runs. The ACK budget measures elapsed time
+        // from Ready, the first ACK or the end of that budget.
         let elapsed = self
-            .activity_ready_at
+            .activity_clock_from
             .map_or(Duration::ZERO, |ready| now.saturating_duration_since(ready));
         if let Some(control) = self.activity.control(self.started + elapsed)? {
             self.priority.activity(control);
@@ -2362,6 +2366,11 @@ impl CefSession {
         }
         let startup_expired =
             self.startup_paused_since_ns.is_none() && kernel_now >= self.startup_deadline_ns;
+        if startup_expired {
+            // Readiness no longer bounds a pause sent before Ready: a paint
+            // can precede Ready, which the host may then never observe.
+            self.activity_clock_from.get_or_insert(now);
+        }
         let accelerated_startup_expired = startup_expired
             && self.gpu_worker.is_some()
             && !self.gpu_ready
@@ -2674,7 +2683,7 @@ impl CefSession {
                     frames.document_state(),
                     crate::CefDocumentState::Ready { .. }
                 ) {
-                    self.activity_ready_at.get_or_insert_with(Instant::now);
+                    self.activity_clock_from.get_or_insert_with(Instant::now);
                 }
                 Ok(Some(frame))
             }
@@ -2781,7 +2790,7 @@ impl CefSession {
         // A pause ACK proves the helper published Ready even if the ordered
         // frame channel has not delivered the barrier to the host yet.
         let now = Instant::now();
-        self.activity_ready_at.get_or_insert(now);
+        self.activity_clock_from.get_or_insert(now);
         self.pcm.clear();
         self.pcm_frames = 0;
         // Status and PCM use independent pipes. Never rewind a new epoch already
@@ -4209,7 +4218,7 @@ impl CefSession {
             media: crate::cef_media_wire::Sender::default(),
             priority: crate::cef_control::Priority::default(),
             activity: crate::cef_activity::Host::default(),
-            activity_ready_at: None,
+            activity_clock_from: None,
             pointer: crate::cef_pointer::Queue::default(),
         }
     }
@@ -4963,7 +4972,7 @@ mod activity_pcm_tests {
         assert!(owner.priority.pending(), "send the pause before Ready");
         owner.service_activity(ready).unwrap();
 
-        owner.activity_ready_at = Some(ready);
+        owner.activity_clock_from = Some(ready);
         owner
             .service_activity(ready + Duration::from_secs(5) - Duration::from_nanos(1))
             .unwrap();

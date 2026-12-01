@@ -1490,6 +1490,71 @@ fn first_gpu_paint_while_pausing_prevents_startup_timeout_and_cpu_fallback() {
     }
 }
 
+#[test]
+fn startup_budget_end_starts_the_activity_ack_clock_without_ready() {
+    use crate::{CefBrowserActivity, CefBrowserActivityStatus};
+
+    let mut owner = CefSession::inert();
+    owner.terminal = None;
+    owner.cleanup_failure = None;
+    let (host, _frame_peer) = crate::cef_frames::pair().unwrap();
+    owner.frames = Some(crate::cef_frames::FrameReceiver::with_identity(
+        host,
+        owner.epoch(),
+        owner.instance,
+        owner.generation,
+    ));
+    // A paint was seen while the document is still Pending; Ready never arrives.
+    owner.first_paint = Some(Instant::now());
+    let deadline = 31_000_000_000;
+    owner.startup_deadline_ns = deadline;
+    resource_counters(&mut owner, false);
+    let mut status = status_pipe(&mut owner);
+    let (reader, writer) = std::io::pipe().unwrap();
+    owner.input = Some(File::from(OwnedFd::from(writer)));
+    owner.child = Some(
+        Command::new("/usr/bin/cat")
+            .stdin(Stdio::from(reader))
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+
+    owner
+        .request_browser_activity(CefBrowserActivity::Paused)
+        .unwrap();
+    assert_eq!(
+        owner.browser_activity().unwrap(),
+        CefBrowserActivityStatus::Pausing
+    );
+    assert_eq!(owner.activity_clock_from, None);
+
+    health_with_heartbeat(&mut owner, &mut status, deadline - 1).unwrap();
+    assert_eq!(
+        owner.browser_activity().unwrap(),
+        CefBrowserActivityStatus::Pausing
+    );
+    assert_eq!(owner.activity_clock_from, None);
+    owner
+        .service_activity(Instant::now() + Duration::from_secs(60))
+        .expect("startup readiness bounds the pause before its budget ends");
+
+    health_with_heartbeat(&mut owner, &mut status, deadline).unwrap();
+    let anchor = owner
+        .activity_clock_from
+        .expect("the end of the startup budget starts the activity clock");
+    owner
+        .service_activity(anchor + Duration::from_secs(5) - Duration::from_nanos(1))
+        .unwrap();
+    assert!(matches!(
+        owner.service_activity(anchor + Duration::from_secs(5)),
+        Err(WebError::Limit(
+            "browser activity applied acknowledgement timeout"
+        ))
+    ));
+    owner.stop().unwrap();
+}
+
 fn health_with_heartbeat(
     owner: &mut CefSession,
     status: &mut File,
