@@ -2940,22 +2940,20 @@ impl Server {
         output: &crate::manager::Output,
         pending: &crate::manager::Pending,
     ) -> bool {
-        let desired = self
-            .desired
-            .get(name)
-            .and_then(|desired| desired.value().ok());
+        let Some(desired) = self.desired.get(name) else {
+            return false;
+        };
         pending.awaits_output()
             && pending.assignment.output == name
             && output.connection != crate::manager::Connection::Present
             && !output.running
             && self.enabled.contains(name)
-            && desired.is_some()
-            && pending.assignment.value().ok() == desired
+            && pending.assignment == *desired
             && self.groups.values().any(|group| {
                 group.members.iter().any(|member| {
                     member.expected.address.output == name
                         && member.expected.address.ticket == pending.ticket
-                        && group.effective_assignment(member).value().ok() == desired
+                        && group.effective_assignment(member) == desired
                         && member.stage == MemberStage::Waiting
                         && !member.stop_requested
                         && !member.committed

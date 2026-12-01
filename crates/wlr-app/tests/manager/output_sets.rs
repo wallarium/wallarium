@@ -881,7 +881,7 @@ fn a_mixed_reset_reports_the_result_of_restoring_the_unchanged_output() {
         let previous = existing_debt.then(|| {
             let mut next = server.desired["B"].clone();
             next.fps -= 1;
-            let wire = crate::manager_runtime::control::wire_assignment(&next).unwrap();
+            let wire = next.to_wire();
             let reply = v1(server, Request::set_assignment(wire).unwrap())
                 .expect("B's replacement is accepted while cleanup is pending");
             let ServerFrame::Result {

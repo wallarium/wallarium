@@ -33,9 +33,9 @@ use super::super::rejection::process_changes;
 use super::{
     ApplyOrigin, ControlConn, ControlSender, ErrorCode, Event, Incoming, ManagerCommand, Queued,
     Refusal, Reply, ReplyKind, Request, Server, WIRE_VERSION, WRITE_WAIT, refuse_busy_v1, v1,
-    wire_assignment, write_error, write_reply,
+    write_error, write_reply,
 };
-use crate::config::Assignment;
+use crate::config::{self, Assignment};
 
 type StoreValues = BTreeMap<String, wlr_content::PropertyValue>;
 
@@ -82,7 +82,7 @@ impl Server {
                 mode,
             } => {
                 let subject = self.property_subject(one(&outputs))?;
-                let values = store_values(values)?;
+                let values = store_values(values);
                 self.validate_property_values(&subject.output, &values)?
                     .map_err(rejected)?;
                 if mode == v1::ApplyMode::Preview {
@@ -198,7 +198,7 @@ impl Server {
             .collect();
         match request {
             Request::SetProperty { values, mode, .. } => {
-                let values = store_values(values)?;
+                let values = store_values(values);
                 for subject in subjects {
                     self.validate_property_values(&subject.output, &values)?
                         .map_err(rejected)?;
@@ -441,8 +441,6 @@ impl Server {
         }
         let mut values = Vec::with_capacity(apply.len());
         for assignment in &apply {
-            wire_assignment(assignment)
-                .context("the changed assignment has no wire form (schema divergence)")?;
             values.push(assignment.value()?);
         }
         let outputs = apply
@@ -684,8 +682,6 @@ impl Server {
         assignment: &Assignment,
         stop: &wlr_platform::StopToken,
     ) -> Result<()> {
-        wire_assignment(assignment)
-            .context("the changed assignment has no wire form (schema divergence)")?;
         self.request_with(
             conn,
             ManagerCommand::Apply {
@@ -773,10 +769,11 @@ fn rejection_code(code: RejectionCode) -> v1::RejectionCode {
     }
 }
 
-/// Wire values to store values: the same JSON (decision `protocol/wire-assign-v3-fields`).
-fn store_values(values: BTreeMap<String, v1::PropertyValue>) -> Result<StoreValues> {
-    serde_json::from_value(serde_json::to_value(values)?)
-        .context("property values have no store form (schema divergence)")
+fn store_values(values: BTreeMap<String, v1::PropertyValue>) -> StoreValues {
+    values
+        .into_iter()
+        .map(|(name, value)| (name, config::property_from_wire(value)))
+        .collect()
 }
 
 /// The `property-applied` event of `output` for a worker's result. `sent` is
@@ -796,10 +793,7 @@ pub(in super::super) fn property_applied(
         },
         ApplyOutcome::NeedsReprepare => v1::LiveOutcome::NeedsReprepare {},
     };
-    let value = sent
-        .map(|(value, _)| serde_json::from_value(serde_json::to_value(value)?))
-        .transpose()
-        .context("property value has no wire form (schema divergence)")?;
+    let value = sent.map(|(value, _)| config::property_to_wire(value));
     let target = v1::Target::Output(output.to_owned());
     Ok(Event::PropertyApplied {
         target,

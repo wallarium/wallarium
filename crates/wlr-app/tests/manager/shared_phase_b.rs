@@ -259,7 +259,7 @@ fn set_fps(server: &mut Server, output: &str, fps: u32) -> u64 {
 
     let mut assignment = server.desired[output].clone();
     assignment.fps = fps;
-    let wire = crate::manager_runtime::control::wire_assignment(&assignment).unwrap();
+    let wire = assignment.to_wire();
     let request = Request::set_assignment(wire).unwrap();
     let reply = v1(server, request).expect("accepted set-assignment");
     let ServerFrame::Result {

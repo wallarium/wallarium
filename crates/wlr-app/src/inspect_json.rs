@@ -177,8 +177,7 @@ fn property_schema(
             .get(&schema.name)
             .and_then(wlr_content::PropertyDefinition::value)
             .and_then(|value| schema.typed_value(value))
-            .map(|value| serde_json::from_value(serde_json::to_value(value)?))
-            .transpose()?;
+            .map(|value| crate::config::property_to_wire(&value));
         let source = resolved
             .value_source(&schema.name)
             .map(|source| match source {

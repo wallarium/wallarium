@@ -1,5 +1,6 @@
 //! Synthetic wire samples exercise matching, never native-present provenance.
 use super::*;
+use crate::config::Config;
 
 fn member(output: &str, request: u64, fps: u32) -> ExpectedMember {
     let mut member = unbound(output, request, fps);

@@ -998,10 +998,7 @@ fn wallpaper_sound_of_the_previous_wallpaper_survives_a_rollback_before_first_fr
     let server = &mut fixture.server;
     let key = server.wallpaper_key_of("A").unwrap().to_owned();
     let running_pid = server.active["A"].owned.id();
-    let revision = accepted_revision(
-        server,
-        Request::set_assignment(control::wire_assignment(&next).unwrap()).unwrap(),
-    );
+    let revision = accepted_revision(server, Request::set_assignment(next.to_wire()).unwrap());
 
     let request = server.candidates["A"].ticket.request;
     send(
@@ -1060,10 +1057,7 @@ fn wallpaper_sound_record_of_the_replaced_wallpaper_goes_after_commit() {
     let key = server.wallpaper_key_of("A").unwrap().to_owned();
     let key_text = key.to_str().unwrap();
     let running = server.active["A"].ticket.request;
-    let revision = accepted_revision(
-        server,
-        Request::set_assignment(control::wire_assignment(&next).unwrap()).unwrap(),
-    );
+    let revision = accepted_revision(server, Request::set_assignment(next.to_wire()).unwrap());
 
     assert!(transactions(server, revision).is_empty());
     assert_eq!(
@@ -1115,7 +1109,7 @@ fn apply_wire(
     outputs: Option<OutputSet>,
     wallpapers: Option<Value>,
 ) -> u64 {
-    let mut document = json!({"version":DESIRED_VERSION, "assignments":[control::wire_assignment(assignment).unwrap()]});
+    let mut document = json!({"version":DESIRED_VERSION, "assignments":[assignment.to_wire()]});
     if let Some(wallpapers) = wallpapers {
         document["wallpapers"] = wallpapers;
     }
@@ -1212,8 +1206,7 @@ fn set_assignment_saves_new_wallpapers_with_their_sound_in_one_revision() {
     v1(
         &mut fixture.server,
         Request::SetAssignment {
-            assignments: OutputAssignments::new(vec![control::wire_assignment(&a).unwrap()])
-                .unwrap(),
+            assignments: OutputAssignments::new(vec![a.to_wire()]).unwrap(),
             wallpapers: std::collections::BTreeMap::from([(
                 key.clone(),
                 WallpaperSettings {

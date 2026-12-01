@@ -135,9 +135,9 @@ fn power_errors_name_the_assignment_and_field() {
         ),
         (
             json!({"fullscreen":{"mode":"sleep"}}),
-            "power.fullscreen.mode must be \"off\", \"reduce\" or \"pause\"",
+            "unknown variant `sleep`",
         ),
-        (json!({"fullscreen":{}}), "power.fullscreen.mode must be"),
+        (json!({"fullscreen":{}}), "missing field `mode`"),
         (
             json!({"occluded":{"mode":"off","after_s":60}}),
             "power.occluded: unknown field \"after_s\"",
@@ -146,7 +146,7 @@ fn power_errors_name_the_assignment_and_field() {
             json!({"idle":{"mode":"off"}}),
             "power: unknown field \"idle\"",
         ),
-        (json!("pause"), "power must be an object"),
+        (json!("pause"), "expected struct OutputPower"),
     ];
     for (power, expected) in cases {
         let message = error(&document(Some(power.clone()), None));

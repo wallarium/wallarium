@@ -137,7 +137,7 @@ fn accepted_revision(server: &mut Server, request: Request) -> u64 {
 }
 
 fn set_assignment(server: &mut Server, assignment: &Assignment) -> u64 {
-    let wire = crate::manager_runtime::control::wire_assignment(assignment).unwrap();
+    let wire = assignment.to_wire();
     accepted_revision(server, Request::set_assignment(wire).unwrap())
 }
 

@@ -45,9 +45,9 @@ use wlr_control::{
 };
 
 use super::{
-    ApplyOrigin, Assignment, CONTROL_REQUEST_WAIT, Config, ControlSender, MAX_BYTES,
-    ManagerCommand, OutputFailures, Queued, RuntimeConfig, Server, Stage, bounded, desktop_policy,
-    latency, receive_bytes_until, stop_output_worker,
+    ApplyOrigin, Assignment, CONTROL_REQUEST_WAIT, ControlSender, MAX_BYTES, ManagerCommand,
+    OutputFailures, Queued, RuntimeConfig, Server, Stage, bounded, desktop_policy, latency,
+    receive_bytes_until, stop_output_worker,
 };
 use crate::config::Durability;
 
@@ -861,7 +861,7 @@ impl Server {
 
     /// `conflict` when the client based its whole-assignment replacement on
     /// another assignment of any output of `expected_assignment` than the
-    /// current desired one, compared in the canonical wire form (decision
+    /// current desired one, compared as validated assignments (decision
     /// `protocol/assignment-precondition`). Atomic: one stale output refuses
     /// the whole request.
     fn check_expected_assignments(&self, request: &Request) -> Result<()> {
@@ -882,22 +882,15 @@ impl Server {
             .into());
         }
         for output in expected.keys() {
-            let current = self
-                .desired
-                .get(output)
-                .map(|assignment| {
-                    wire_assignment(assignment)
-                        .ok_or_else(|| anyhow::anyhow!("desired assignment has no wire form"))
-                })
-                .transpose()?;
-            // Both sides in the protocol's canonical form, so defaults
-            // written out or omitted compare equal; one the manager cannot
-            // store (the same check as a request) never equals what it stored.
-            let same = match (&expected[output], &current) {
+            let current = self.desired.get(output);
+            // The expected assignment goes through the same validator as a
+            // request, so defaults written out or omitted and dependencies in
+            // any order compare equal; one the manager cannot store never
+            // equals what it stored.
+            let same = match (&expected[output], current) {
                 (None, None) => true,
                 (Some(expected), Some(current)) => {
-                    store_assignment(expected).is_ok()
-                        && expected.clone().canonical() == current.clone().canonical()
+                    Assignment::from_wire(expected).is_ok_and(|expected| expected == *current)
                 }
                 _ => false,
             };
@@ -908,7 +901,7 @@ impl Server {
                         "the assignment of output {output} changed since the client read it; reapply the change to the current assignment in this error and send it again"
                     ),
                 );
-                refusal.assignment = current.map(Box::new);
+                refusal.assignment = current.map(|current| Box::new(current.to_wire()));
                 return Err(refusal.into());
             }
         }
@@ -1279,11 +1272,10 @@ impl Server {
 // ---------------------------------------------------------------------------
 // Typed status.
 
-/// Memo of wire conversions of assignments, so the per-iteration snapshot does
-/// not re-encode unchanged assignments.
+/// Caches wire conversions across status snapshots.
 #[derive(Default)]
 pub(super) struct WireCache {
-    entries: Vec<(Assignment, Option<v1::Assignment>)>,
+    entries: Vec<(Assignment, v1::Assignment)>,
 }
 
 /// The plan's reasons and inputs, shared by replies and the loop publisher.
@@ -1312,26 +1304,17 @@ impl StatusReasons {
 impl WireCache {
     const LIMIT: usize = 128;
 
-    fn wire(&mut self, assignment: &Assignment) -> Option<v1::Assignment> {
+    fn wire(&mut self, assignment: &Assignment) -> v1::Assignment {
         if let Some((_, wire)) = self.entries.iter().find(|(key, _)| key == assignment) {
             return wire.clone();
         }
-        let wire = wire_assignment(assignment);
+        let wire = assignment.to_wire();
         if self.entries.len() >= Self::LIMIT {
             self.entries.clear();
         }
         self.entries.push((assignment.clone(), wire.clone()));
         wire
     }
-}
-
-/// The wire form of a stored assignment: the same JSON as `desired.json`.
-///
-/// `None` only if the two schemas diverge (a field the wire type does not
-/// know); the unit test `stored_assignment_converts_to_wire` guards that.
-pub(super) fn wire_assignment(assignment: &Assignment) -> Option<v1::Assignment> {
-    let value = assignment.value().ok()?;
-    serde_json::from_value(value).ok()
 }
 
 /// Power state reported for an output in `stage`.
@@ -1613,11 +1596,11 @@ impl Server {
                     },
                     confirmed: state
                         .and_then(|state| state.confirmed.as_ref())
-                        .and_then(|assignment| cache.wire(assignment)),
+                        .map(|assignment| cache.wire(assignment)),
                     desired: self
                         .desired
                         .get(name)
-                        .and_then(|assignment| cache.wire(assignment)),
+                        .map(|assignment| cache.wire(assignment)),
                     // A Shared process's failure or silenced sound shows on
                     // each of its outputs (the former `groups[].error`); an
                     // independent output's silenced sound shows the same way.
@@ -2410,7 +2393,7 @@ impl Front {
                     format!("no assignment for output {output}"),
                 )
             })?;
-        store_assignment(wire)
+        Assignment::from_wire(wire)
             .map_err(|error| ErrorBody::new(ErrorCode::Internal, format!("{error:#}")))
     }
 
@@ -2494,12 +2477,11 @@ fn frame_id(bytes: &[u8]) -> Option<u64> {
         .as_u64()
 }
 
-/// Desired-config version of a wire assignment: the protocol carries only
-/// the current one (`DESIRED_VERSION`).
+/// Desired-config version of documents built for `ManagerCommand::Apply`.
 const WIRE_VERSION: u32 = v1::DESIRED_VERSION;
 
 /// Checks a mutating request before it is queued; failures are `invalid-request`.
-/// Assignments pass the manager's strict config validator (decision `protocol/wire-assignment-mirrors-desired`).
+/// Assignments pass the manager's typed validator (decision `protocol/one-assignment-validator-over-wire-type`).
 fn validate(request: &Request) -> Result<(), ErrorBody> {
     let invalid = |message: String| ErrorBody::new(ErrorCode::InvalidRequest, message);
     // Output names and sets are checked by `OutputSet` while parsing.
@@ -2523,10 +2505,7 @@ fn validate(request: &Request) -> Result<(), ErrorBody> {
                 })?;
             }
             for assignment in assignments.iter() {
-                let config = json!({"version":WIRE_VERSION,"assignments":[assignment]});
-                let bytes =
-                    serde_json::to_vec(&config).map_err(|error| invalid(error.to_string()))?;
-                Config::parse(&bytes).map_err(|error| {
+                Assignment::from_wire(assignment).map_err(|error| {
                     invalid(format!(
                         "invalid assignment of output {}: {error:#}",
                         assignment.output
@@ -2578,17 +2557,6 @@ enum Subject {
     },
     /// The saved assignment of an output, with effective values.
     Assignment(Box<Assignment>),
-}
-
-/// The store form of a wire assignment (the same JSON, strictly validated).
-pub(super) fn store_assignment(wire: &v1::Assignment) -> Result<Assignment> {
-    let config = json!({"version":WIRE_VERSION,"assignments":[wire]});
-    let mut config = Config::parse(&serde_json::to_vec(&config)?)?;
-    anyhow::ensure!(
-        config.assignments.len() == 1,
-        "one assignment expected in the wire conversion"
-    );
-    Ok(config.assignments.remove(0))
 }
 
 /// Waits for project analysis on a helper thread for up to `wait`.

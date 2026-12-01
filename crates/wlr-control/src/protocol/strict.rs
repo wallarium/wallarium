@@ -1,10 +1,10 @@
-//! Unknown-field check of requests, for types shared with replies.
+//! Unknown-field checks for requests and saved assignments and settings.
 //!
 //! The manager rejects unknown request fields so that misspelled settings
 //! produce an error.
 //! Most request types are request-only and simply `deny_unknown_fields`; the
 //! assignments, wallpaper audio and manager settings also appear in `status`,
-//! so they accept unknown fields and the manager-side frame parser checks their keys here,
+//! so they accept unknown fields and the manager checks input keys here,
 //! against the field lists serde derives for them.
 
 use std::path::Path;
@@ -103,19 +103,30 @@ static MANAGER: Shape = Shape {
     nested: &[("power", &MANAGER_POWER), ("audio", &MANAGER_AUDIO)],
 };
 
-fn check(value: &Value, shape: &Shape) -> Result<(), ShapeError> {
-    let Some(object) = value.as_object() else {
-        // Not an object: the typed parse reports the shape error.
-        return Ok(());
-    };
+struct UnknownKey<'a> {
+    parent: Option<String>,
+    key: &'a str,
+}
+
+fn unknown_key<'a>(value: &'a Value, shape: &Shape) -> Option<UnknownKey<'a>> {
+    let object = value.as_object()?;
     let known = (shape.fields)();
-    if object.keys().any(|key| !known.contains(&key.as_str())) {
-        return Err(ShapeError("unknown field in request"));
+    if let Some(key) = object.keys().find(|key| !known.contains(&key.as_str())) {
+        return Some(UnknownKey { parent: None, key });
     }
-    for (key, nested) in shape.nested {
-        if let Some(value) = object.get(*key) {
-            check(value, nested)?;
-        }
+    shape.nested.iter().find_map(|(key, nested)| {
+        let mut unknown = unknown_key(object.get(*key)?, nested)?;
+        unknown.parent = Some(match unknown.parent {
+            Some(parent) => format!("{key}.{parent}"),
+            None => (*key).to_owned(),
+        });
+        Some(unknown)
+    })
+}
+
+fn check(value: &Value, shape: &Shape) -> Result<(), ShapeError> {
+    if unknown_key(value, shape).is_some() {
+        return Err(ShapeError("unknown field in request"));
     }
     Ok(())
 }
@@ -245,6 +256,27 @@ fn check_manager(manager: &Value) -> Result<(), ShapeError> {
         }
     }
     Ok(())
+}
+
+/// Parses an assignment using the request's strict unknown-field check.
+///
+/// # Errors
+/// Rejects unknown keys, values that do not match the wire types and assignments
+/// that are not JSON objects.
+pub fn parse_assignment(value: Value) -> Result<Assignment, serde_json::Error> {
+    use de::Error as _;
+
+    if !value.is_object() {
+        return Err(serde_json::Error::custom("expected a config object"));
+    }
+    if let Some(UnknownKey { parent, key }) = unknown_key(&value, &ASSIGNMENT) {
+        let message = match parent {
+            Some(parent) => format!("{parent}: unknown field {key:?}"),
+            None => format!("unknown config field {key:?}"),
+        };
+        return Err(serde_json::Error::custom(message));
+    }
+    serde_json::from_value(value)
 }
 
 /// Parses a complete manager settings section using the request's strict shape check.

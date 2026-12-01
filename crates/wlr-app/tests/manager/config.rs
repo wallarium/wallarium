@@ -76,6 +76,62 @@ fn persisted_assignments_roundtrip() {
 }
 
 #[test]
+fn encode_omits_unset_assets_web_and_timezone() {
+    // Decision `protocol/one-assignment-validator-over-wire-type`: the saved
+    // form is the wire serialization, which leaves unset optional fields out.
+    let config = Config::parse(
+        &serde_json::to_vec(&json!({"version":11,"assignments":[
+            {"output":"eDP-1","project":"/fixture/scene","assets":null,"web":null},
+            {"output":"HDMI-A-1","project":"/fixture/web","web":{"renderer_policy":"software"}}
+        ]}))
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        String::from_utf8(config.encode().unwrap()).unwrap(),
+        r#"{
+  "assignments": [
+    {
+      "fps": 30,
+      "output": "eDP-1",
+      "project": "/fixture/scene"
+    },
+    {
+      "fps": 30,
+      "output": "HDMI-A-1",
+      "project": "/fixture/web",
+      "web": {
+        "renderer_policy": "software"
+      }
+    }
+  ],
+  "version": 11
+}
+"#
+    );
+}
+
+#[test]
+fn null_fps_is_the_same_as_an_absent_fps() {
+    let parse = |assignment| {
+        let value = json!({"version":11,"assignments":[assignment]});
+        Config::parse(&serde_json::to_vec(&value).unwrap()).unwrap()
+    };
+    let mut assignment = json!({"output":"A","project":"/fixture"});
+    let cap = parse(assignment.clone());
+    assert_eq!(cap.assignments[0].fps, 30);
+    assignment["fps"] = json!(null);
+    assert_eq!(parse(assignment.clone()), cap);
+
+    assignment["fps_mode"] = json!("refresh-divisor");
+    assignment["divisor"] = json!(3);
+    let divided = parse(assignment.clone());
+    assignment.as_object_mut().unwrap().remove("fps");
+    assert_eq!(parse(assignment), divided);
+    assert_eq!(divided.assignments[0].fps_mode.divisor().unwrap().get(), 3);
+}
+
+#[test]
 fn programmatic_non_utf8_path_is_fallible_without_lossy_conversion() {
     use std::{ffi::OsString, os::unix::ffi::OsStringExt};
     let mut config = Config::parse(&serde_json::to_vec(&example()).unwrap()).unwrap();
@@ -185,19 +241,28 @@ fn symlinks_hardlinks_and_public_directories_cannot_redirect_state() {
 
 #[test]
 fn desired_rejects_installation_helper_paths() {
-    for old in [
-        json!({"output":"A","project":"/p","shader_worker":"/w"}),
-        json!({"output":"A","project":"/p","script_worker":"/w"}),
-        json!({"output":"A","project":"/p","web":{"helper":"/h"}}),
-        json!({"output":"A","project":"/p","web":{"runtime":"/r"}}),
+    for (old, expected) in [
+        (
+            json!({"output":"A","project":"/p","shader_worker":"/w"}),
+            "unknown config field \"shader_worker\"",
+        ),
+        (
+            json!({"output":"A","project":"/p","script_worker":"/w"}),
+            "unknown config field \"script_worker\"",
+        ),
+        (
+            json!({"output":"A","project":"/p","web":{"helper":"/h"}}),
+            "web: unknown field \"helper\"",
+        ),
+        (
+            json!({"output":"A","project":"/p","web":{"runtime":"/r"}}),
+            "web: unknown field \"runtime\"",
+        ),
     ] {
         let error =
             Config::parse(&serde_json::to_vec(&json!({"version":11,"assignments":[old]})).unwrap())
                 .unwrap_err();
-        assert!(
-            format!("{error:#}").contains("unknown config field"),
-            "{error:#}"
-        );
+        assert!(format!("{error:#}").contains(expected), "{error:#}");
     }
 }
 
@@ -213,10 +278,15 @@ fn presentation_mode_defaults_and_roundtrips_without_changing_upper_cap() {
     parsed.assignments[0].presentation_mode = crate::presentation::Mode::Fixed;
     let bytes = parsed.encode().unwrap();
     assert_eq!(Config::parse(&bytes).unwrap(), parsed);
-    let mut bad: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
-    for value in [json!("auto"), json!(15), json!(null)] {
-        bad["assignments"][0]["presentation_mode"] = value;
-        assert!(Config::parse(&serde_json::to_vec(&bad).unwrap()).is_err());
+    let mut value: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    value["assignments"][0]["presentation_mode"] = json!(null);
+    assert_eq!(
+        Config::parse(&serde_json::to_vec(&value).unwrap()).unwrap(),
+        Config::parse(base).unwrap()
+    );
+    for invalid in [json!("auto"), json!(15)] {
+        value["assignments"][0]["presentation_mode"] = invalid;
+        assert!(Config::parse(&serde_json::to_vec(&value).unwrap()).is_err());
     }
 }
 
@@ -227,6 +297,12 @@ fn web_renderer_defaults_to_hardware_and_explicit_policies_roundtrip() {
     assert_eq!(
         default.assignments[0].web.as_ref().unwrap().renderer_policy,
         WebRendererPolicy::Hardware
+    );
+    let mut value = example();
+    value["assignments"][0]["web"]["renderer_policy"] = json!(null);
+    assert_eq!(
+        Config::parse(&serde_json::to_vec(&value).unwrap()).unwrap(),
+        default
     );
     for (name, expected) in [
         ("software", WebRendererPolicy::Software),
@@ -247,14 +323,8 @@ fn web_renderer_defaults_to_hardware_and_explicit_policies_roundtrip() {
 }
 
 #[test]
-fn web_renderer_rejects_unknown_null_and_nonstring_values() {
-    for invalid in [
-        json!("auto"),
-        json!("Hardware"),
-        json!(null),
-        json!(true),
-        json!(1),
-    ] {
+fn web_renderer_rejects_unknown_and_nonstring_values() {
+    for invalid in [json!("auto"), json!("Hardware"), json!(true), json!(1)] {
         let mut value = example();
         value["assignments"][0]["web"]["renderer_policy"] = invalid;
         assert!(
@@ -318,7 +388,7 @@ fn fps_mode_is_optional_per_output_closed_and_omitted_when_default() {
     assert!(Config::parse(newer.as_bytes()).is_err());
     let unknown_mode = br#"{"version":11,"assignments":[{"output":"A","project":"/fixture","fps":30,"fps_mode":"output"}]}"#;
     let error = format!("{:#}", Config::parse(unknown_mode).unwrap_err());
-    assert!(error.contains("fps_mode must be"), "{error}");
+    assert!(error.contains("unknown variant `output`"), "{error}");
 }
 
 #[test]
@@ -362,18 +432,22 @@ fn divisor_schema_requires_the_mode_and_refuses_fps_and_out_of_range() {
         r#"fps_mode "refresh-divisor" requires divisor 1..8"#,
     );
     // Out of range and not an integer.
-    for divisor in [json!(0), json!(9), json!(256)] {
+    for divisor in [json!(0), json!(9)] {
         refusal(
             json!({"fps_mode":"refresh-divisor","divisor":divisor}),
             "divisor must be in 1..8",
         );
     }
-    for divisor in [json!(-1), json!(2.5), json!("2"), json!(null)] {
+    for divisor in [json!(256), json!(-1), json!(2.5), json!("2")] {
         refusal(
             json!({"fps_mode":"refresh-divisor","divisor":divisor}),
-            "divisor must be an integer in 1..8",
+            "expected u8",
         );
     }
+    refusal(
+        json!({"fps_mode":"refresh-divisor","divisor":null}),
+        r#"fps_mode "refresh-divisor" requires divisor 1..8"#,
+    );
     // Every divisor 1..=8 is accepted.
     for divisor in 1..=8 {
         let config = json!({"version":11,"assignments":[
@@ -397,28 +471,12 @@ fn manager_refuses_bad_fps_and_fps_mode_naming_the_assignment_and_rule() {
     for (fps, mode, expected) in [
         (json!(0), json!("cap"), "fps must be in 1..240"),
         (json!(241), json!("cap"), "fps must be in 1..240"),
-        (
-            json!(60.5),
-            json!("cap"),
-            "fps must be an integer in 1..240",
-        ),
-        (
-            json!("60"),
-            json!("cap"),
-            "fps must be an integer in 1..240",
-        ),
-        (
-            json!(60),
-            json!("divisor"),
-            r#"fps_mode must be "cap" or "refresh-divisor""#,
-        ),
-        (json!(60), json!(2), "fps_mode must be a string"),
-        (
-            json!(60),
-            json!("Output"),
-            r#"fps_mode must be "cap" or "refresh-divisor""#,
-        ),
-        (json!(300), json!("output"), "fps must be in 1..240"),
+        (json!(60.5), json!("cap"), "expected u32"),
+        (json!("60"), json!("cap"), "expected u32"),
+        (json!(60), json!("divisor"), "unknown variant `divisor`"),
+        (json!(60), json!(2), "expected a FpsMode code"),
+        (json!(60), json!("Output"), "unknown variant `Output`"),
+        (json!(300), json!("output"), "unknown variant `output`"),
     ] {
         let config = json!({"version":11,"assignments":[
             {"output":"DP-1","project":"/fixture"},
@@ -598,17 +656,13 @@ fn playback_rate_is_written_only_when_not_normal() {
     };
     let rate = with_rate(json!(1.5)).unwrap().assignments[0].playback_rate;
     assert_eq!(rate.map(PlaybackRate::hundredths), Some(150));
-    assert_eq!(
-        with_rate(json!(1)).unwrap().assignments[0].playback_rate,
-        None
-    );
-    for bad in [
-        json!(0.24),
-        json!(4.01),
-        json!(1.005),
-        json!("2"),
-        json!(null),
-    ] {
+    for normal in [json!(1), json!(null)] {
+        assert_eq!(
+            with_rate(normal).unwrap().assignments[0].playback_rate,
+            None
+        );
+    }
+    for bad in [json!(0.24), json!(4.01), json!(1.005), json!("2")] {
         assert!(with_rate(bad.clone()).is_err(), "{bad}");
     }
     let config = parse(json!({"version":11,"assignments":[

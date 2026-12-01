@@ -104,7 +104,7 @@ pub use status::{
     SeparateReason, SoundStatus, StackingRule, StackingWarning, Stage, StatusV1, Transition,
     UnavailableCode, WallpaperStatus,
 };
-pub use strict::parse_manager_settings;
+pub use strict::{parse_assignment, parse_manager_settings};
 
 /// Shape violation of a frame whose JSON was otherwise valid.
 ///

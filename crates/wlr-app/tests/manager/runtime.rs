@@ -90,10 +90,7 @@ pub(super) fn apply_request(
 ) -> Request {
     Request::Apply {
         config: wlr_control::protocol::DesiredConfig {
-            assignments: assignments
-                .iter()
-                .map(|assignment| super::control::wire_assignment(assignment).unwrap())
-                .collect(),
+            assignments: assignments.iter().map(Assignment::to_wire).collect(),
             wallpapers: Default::default(),
             manager,
         },
@@ -6396,10 +6393,7 @@ mod audio_withdrawal {
         let reply = v1(
             server,
             Request::SetAssignment {
-                assignments: OutputAssignments::new(vec![
-                    control::wire_assignment(&unmuted).unwrap(),
-                ])
-                .unwrap(),
+                assignments: OutputAssignments::new(vec![unmuted.to_wire()]).unwrap(),
                 wallpapers: Default::default(),
                 expected_assignment: None,
             },

@@ -124,7 +124,7 @@ const OUTPUT: &str = "LATENCY";
 
 fn set_assignment(fixture: &Fixture) -> Request {
     let assignment = fixture.assignment(OUTPUT);
-    Request::set_assignment(control::wire_assignment(&assignment).unwrap()).unwrap()
+    Request::set_assignment(assignment.to_wire()).unwrap()
 }
 
 fn remove_assignment() -> Request {
@@ -237,7 +237,7 @@ fn worker_without_first_present_times_out_once() {
 fn client_gone_after_accept_keeps_transaction_outcome() {
     let mut fixture = Fixture::new();
     let desired = fixture.scene_assignment(OUTPUT);
-    let request = Request::set_assignment(control::wire_assignment(&desired).unwrap()).unwrap();
+    let request = Request::set_assignment(desired.to_wire()).unwrap();
     let server = &mut fixture.server;
     server.engine = fake_engine(&fixture.root);
     server.latency.clock = latency::Clock::manual();
@@ -319,10 +319,9 @@ fn stale_precondition_behind_slow_change_is_logged_as_conflict() {
         output: OUTPUT.into(),
         ..fixture.scene_assignment("LATENCY-replacement")
     };
-    let expected = control::wire_assignment(&base).unwrap();
+    let expected = base.to_wire();
     let based_on_original = |assignment: &Assignment| Request::SetAssignment {
-        assignments: OutputAssignments::new(vec![control::wire_assignment(assignment).unwrap()])
-            .unwrap(),
+        assignments: OutputAssignments::new(vec![assignment.to_wire()]).unwrap(),
         wallpapers: Default::default(),
         expected_assignment: Some(BTreeMap::from([(
             OUTPUT.to_owned(),
@@ -390,9 +389,7 @@ fn two_scene_outputs_reach_spawn_within_a_second_with_slow_analysis() {
     // keeps both outputs independent, so the fake engine starts twice.
     let request = Request::Apply {
         config: DesiredConfig {
-            assignments: [&first, &second]
-                .map(|assignment| control::wire_assignment(assignment).unwrap())
-                .into(),
+            assignments: [&first, &second].map(Assignment::to_wire).into(),
             wallpapers: Default::default(),
             manager: Some(ManagerSettings::default()),
         },

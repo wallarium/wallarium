@@ -292,9 +292,7 @@ pub(crate) fn cli(mut args: impl Iterator<Item = String>) -> Result<()> {
         if body.get("version").is_some() {
             crate::config::require_config_version(&body)?;
         }
-        // Each assignment passes the strict validator of a desired.json of
-        // the current version (fields, ranges, no `fps_mode` `output`),
-        // naming its output, before anything is sent.
+        // Check each assignment before sending and name its output on failure.
         let assignments = body["assignments"]
             .as_object()
             .context("set-assignment config needs an assignments object")?;
@@ -304,9 +302,7 @@ pub(crate) fn cli(mut args: impl Iterator<Item = String>) -> Result<()> {
             .chain(expected.into_iter().flatten())
             .filter(|(_, assignment)| !assignment.is_null())
         {
-            let document =
-                json!({"version":crate::config::CURRENT_VERSION,"assignments":[assignment]});
-            Config::parse(&serde_json::to_vec(&document)?)
+            Assignment::parse(assignment)
                 .with_context(|| format!("set-assignment config: assignment of {name}"))?;
         }
         crate::config::Wallpapers::edits_from_document(&body)
@@ -4568,15 +4564,15 @@ impl Server {
     /// Worker has no retained typed kind. Unknown/other messages fail closed.
     /// None of these observations is a cleanup receipt: shutdown still owns the
     /// child and must obtain actual terminal proof even if preparation races it.
-    fn quiesce_waiting_candidate(&self, name: &str, worker: &Worker, shared: bool) -> Result<bool> {
+    fn quiesce_waiting_candidate(&self, name: &str, worker: &Worker, shared: bool) -> bool {
         let Some(output) = self.state.outputs.get(name) else {
-            return Ok(false);
+            return false;
         };
         let Some(pending) = &output.pending else {
-            return Ok(false);
+            return false;
         };
         let Some(desired) = self.desired.get(name) else {
-            return Ok(false);
+            return false;
         };
         if worker.output != name
             || worker.stage != Stage::Waiting
@@ -4610,9 +4606,9 @@ impl Server {
             || worker.audio_hosted
             || self.audio.contains_key(name)
         {
-            return Ok(false);
+            return false;
         }
-        Ok(pending.assignment.value()? == desired.value()?)
+        pending.assignment == *desired
     }
 
     fn shared_quiesce_state(&self) -> Result<Option<Value>> {
@@ -4637,10 +4633,10 @@ impl Server {
                 && worker.exit.is_none()
                 && worker.clean.is_none()
                 && worker.stop_error.is_none()
-        }) && self.candidates.iter().all(|(name, worker)| {
-            self.quiesce_waiting_candidate(name, worker, true)
-                .unwrap_or(false)
-        });
+        }) && self
+            .candidates
+            .iter()
+            .all(|(name, worker)| self.quiesce_waiting_candidate(name, worker, true));
         ensure!(
             !self.unclean_owner
                 && !self.uncertain
@@ -4664,17 +4660,17 @@ impl Server {
         // groups (decision `shared/auto-topology`): it must be exactly the
         // assignments the Shared runtime runs, by output.
         let desired = RuntimeConfig::parse_saved(&serde_json::to_vec(&saved["desired"])?)?;
-        let by_output = |assignments: &[Assignment]| -> Result<BTreeMap<String, Value>> {
+        fn by_output<'a>(
+            assignments: impl Iterator<Item = &'a Assignment>,
+        ) -> BTreeMap<&'a str, &'a Assignment> {
             assignments
-                .iter()
-                .map(|assignment| Ok((assignment.output.clone(), assignment.value()?)))
+                .map(|assignment| (assignment.output.as_str(), assignment))
                 .collect()
-        };
+        }
         // The plan may hold no group any more while a root still retires
         // (review K7-1): the manager's assignments are the reference.
-        let current: Vec<Assignment> = self.desired.values().cloned().collect();
         ensure!(
-            by_output(desired.assignments())? == by_output(&current)?
+            by_output(desired.assignments().iter()) == by_output(self.desired.values())
                 && saved["revision"].as_u64() == Some(self.revision)
                 && saved["enabled"]
                     .as_array()
@@ -4754,8 +4750,7 @@ impl Server {
         );
         for (name, worker) in &self.candidates {
             ensure!(
-                worker.failed_or_finished()
-                    || self.quiesce_waiting_candidate(name, worker, false)?,
+                worker.failed_or_finished() || self.quiesce_waiting_candidate(name, worker, false),
                 "manager has unfinished owned work"
             );
         }

@@ -11,7 +11,7 @@ use wlr_control::protocol::{Event, RejectedCode, Request, SeparateReason, Transa
 use super::seam;
 use crate::config::Assignment;
 use crate::manager::{Connection, Phase};
-use crate::manager_runtime::control::{ControlConn, wire_assignment};
+use crate::manager_runtime::control::ControlConn;
 use crate::manager_runtime::group_edit::GroupEntry;
 use crate::manager_runtime::group_runtime::transitions::seam as runtime;
 use crate::manager_runtime::group_runtime::{CandidateFit, GroupSwitch, Launch};
@@ -871,7 +871,7 @@ fn pointer_toggle_assignment_merge_owes_one_terminal_per_output() {
     );
 
     a.pointer = false;
-    let wire = wire_assignment(&a).unwrap();
+    let wire = a.to_wire();
     let revision = server.revision + 1;
     server
         .request_v1(

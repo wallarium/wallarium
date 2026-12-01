@@ -11,7 +11,7 @@ use wlr_platform::{VisualBinding, VisualWithdrawalReceipt, VisualWithdrawalReque
 
 use super::{RenderReceipt, Ticket};
 use crate::{
-    config::{Assignment, Config, MAX_BYTES},
+    config::{Assignment, MAX_BYTES},
     manager_visual as visual,
 };
 
@@ -147,7 +147,8 @@ impl<'members> ExpectedGroup<'members> {
                 member.assignment.output == member.address.output,
                 "assignment output mismatch"
             );
-            assignment(&member.assignment.value()?)?;
+            // Members are built in code; check them with the one validator.
+            Assignment::from_wire(&member.assignment.to_wire())?;
             if let Some(current) = member.current {
                 binding(&visual::binding_value(current.binding))?;
             }
@@ -552,18 +553,9 @@ fn ticket(value: &Value) -> Result<Ticket> {
     Ok(ticket)
 }
 fn assignment(value: &Value) -> Result<Assignment> {
-    // Delegate the complete assignment schema; no second resolver. The wire
-    // carries `Assignment::value`, which is the newest (V6) form: it may hold
-    // a preset, user properties (V3), a refresh divisor (V4) or analysis off
-    // (V6). Parsing it as V1 refused every group whose common assignment had
-    // committed values.
-    let document = serde_json::to_vec(
-        &json!({"version":crate::config::CURRENT_VERSION,"assignments":[value]}),
-    )?;
-    Config::parse(&document)?
-        .assignments
-        .pop()
-        .context("missing attach assignment")
+    // The attach event carries `Assignment::value`; the one assignment
+    // validator reads it back (decision `protocol/one-assignment-validator-over-wire-type`).
+    Assignment::parse(value)
 }
 fn binding(value: &Value) -> Result<VisualBinding> {
     object(

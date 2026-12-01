@@ -7,7 +7,7 @@
 //!
 //! Defaults and ranges are the protocol's (`wlr_control::protocol`): the
 //! manager applies exactly what a client reads there.
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, anyhow, ensure};
 use serde_json::{Map, Value, json};
 use wlr_control::protocol::{self as wire, FPS_RANGE, IdlePolicy, PowerMode};
 
@@ -35,6 +35,7 @@ impl Action {
         let mode = fields
             .get("mode")
             .and_then(Value::as_str)
+            .and_then(PowerMode::from_code)
             .with_context(|| format!("{path}.mode must be \"off\", \"reduce\" or \"pause\""))?;
         let fps = fields
             .get("fps")
@@ -42,47 +43,49 @@ impl Action {
                 value
                     .as_u64()
                     .and_then(|fps| u32::try_from(fps).ok())
-                    .filter(|fps| FPS_RANGE.contains(fps))
-                    .with_context(|| {
-                        format!(
-                            "{path}.fps must be an integer in {}..{}",
-                            FPS_RANGE.start(),
-                            FPS_RANGE.end()
-                        )
-                    })
+                    .ok_or_else(|| Self::invalid_fps(path))
             })
             .transpose()?;
-        match mode {
-            "off" | "pause" => {
-                ensure!(
-                    fps.is_none(),
-                    "{path}.fps is only allowed with mode \"reduce\""
-                );
-                Ok(if mode == "off" {
-                    Self::Off
-                } else {
-                    Self::Pause
-                })
+        Self::from_wire(&wire::PowerPolicy { mode, fps }, path)
+    }
+
+    fn from_wire(policy: &wire::PowerPolicy, path: &str) -> Result<Self> {
+        if let Some(fps) = policy.fps {
+            if !FPS_RANGE.contains(&fps) {
+                return Err(Self::invalid_fps(path));
             }
-            "reduce" => Ok(Self::Reduce(
-                fps.unwrap_or(wire::PowerPolicy::DEFAULT_REDUCE_FPS),
-            )),
-            _ => bail!("{path}.mode must be \"off\", \"reduce\" or \"pause\""),
+            ensure!(
+                policy.mode == PowerMode::Reduce,
+                "{path}.fps is only allowed with mode \"reduce\""
+            );
+        }
+        Ok(Self::with_default_fps(policy))
+    }
+
+    fn invalid_fps(path: &str) -> anyhow::Error {
+        anyhow!(
+            "{path}.fps must be an integer in {}..{}",
+            FPS_RANGE.start(),
+            FPS_RANGE.end()
+        )
+    }
+
+    /// Converts a validated policy or a protocol default.
+    fn with_default_fps(policy: &wire::PowerPolicy) -> Self {
+        match &policy.mode {
+            PowerMode::Off => Self::Off,
+            PowerMode::Reduce => {
+                Self::Reduce(policy.fps.unwrap_or(wire::PowerPolicy::DEFAULT_REDUCE_FPS))
+            }
+            PowerMode::Pause => Self::Pause,
         }
     }
 
-    /// The manager form of a protocol default policy.
-    fn default_of(policy: &wire::PowerPolicy) -> Self {
-        match &policy.mode {
-            PowerMode::Off => Self::Off,
-            PowerMode::Reduce => Self::Reduce(
-                policy
-                    .reduce_fps()
-                    .unwrap_or(wire::PowerPolicy::DEFAULT_REDUCE_FPS),
-            ),
-            PowerMode::Pause => Self::Pause,
-            // Protocol defaults are constants of the same build and name
-            // only the modes above; `defaults_are_the_protocol_ones` pins it.
+    fn to_wire(self) -> wire::PowerPolicy {
+        match self {
+            Self::Off => wire::PowerPolicy::OFF,
+            Self::Reduce(fps) => wire::PowerPolicy::reduce(fps),
+            Self::Pause => wire::PowerPolicy::PAUSE,
         }
     }
 
@@ -107,40 +110,37 @@ pub(crate) struct OutputPower {
 impl Default for OutputPower {
     fn default() -> Self {
         Self {
-            occluded: Action::default_of(&wire::OutputPower::DEFAULT_OCCLUDED),
-            fullscreen: Action::default_of(&wire::OutputPower::DEFAULT_FULLSCREEN),
+            occluded: Action::with_default_fps(&wire::OutputPower::DEFAULT_OCCLUDED),
+            fullscreen: Action::with_default_fps(&wire::OutputPower::DEFAULT_FULLSCREEN),
         }
     }
 }
 
 impl OutputPower {
     /// Absent `power` means the defaults; so does an absent key inside it.
-    pub(crate) fn parse(value: Option<&Value>) -> Result<Self> {
+    pub(crate) fn from_wire(value: Option<&wire::OutputPower>) -> Result<Self> {
         let mut power = Self::default();
         let Some(value) = value else {
             return Ok(power);
         };
-        let fields = object(value, "power", &["occluded", "fullscreen"])?;
-        if let Some(value) = fields.get("occluded") {
-            power.occluded = Action::parse(value, "power.occluded", &[])?;
+        if let Some(policy) = &value.occluded {
+            power.occluded = Action::from_wire(policy, "power.occluded")?;
         }
-        if let Some(value) = fields.get("fullscreen") {
-            power.fullscreen = Action::parse(value, "power.fullscreen", &[])?;
+        if let Some(policy) = &value.fullscreen {
+            power.fullscreen = Action::from_wire(policy, "power.fullscreen")?;
         }
         Ok(power)
     }
 
     /// The `power` object, or `None` when everything is the default.
-    pub(crate) fn value(&self) -> Option<Value> {
+    pub(crate) fn to_wire(self) -> Option<wire::OutputPower> {
         let default = Self::default();
-        let mut fields = Map::new();
-        if self.occluded != default.occluded {
-            fields.insert("occluded".into(), self.occluded.value());
-        }
-        if self.fullscreen != default.fullscreen {
-            fields.insert("fullscreen".into(), self.fullscreen.value());
-        }
-        (!fields.is_empty()).then_some(Value::Object(fields))
+        let occluded = (self.occluded != default.occluded).then(|| self.occluded.to_wire());
+        let fullscreen = (self.fullscreen != default.fullscreen).then(|| self.fullscreen.to_wire());
+        (occluded.is_some() || fullscreen.is_some()).then_some(wire::OutputPower {
+            occluded,
+            fullscreen,
+        })
     }
 }
 
@@ -167,10 +167,10 @@ pub(crate) struct ManagerPower {
 impl Default for ManagerPower {
     fn default() -> Self {
         Self {
-            idle: Action::default_of(&wire::ManagerPower::DEFAULT_IDLE.policy()),
+            idle: Action::with_default_fps(&wire::ManagerPower::DEFAULT_IDLE.policy()),
             idle_after_s: wire::ManagerPower::DEFAULT_IDLE.after_s_or_default(),
-            locked: Action::default_of(&wire::ManagerPower::DEFAULT_LOCKED),
-            battery: Action::default_of(&wire::ManagerPower::DEFAULT_BATTERY),
+            locked: Action::with_default_fps(&wire::ManagerPower::DEFAULT_LOCKED),
+            battery: Action::with_default_fps(&wire::ManagerPower::DEFAULT_BATTERY),
             shared_processes: wire::ManagerSettings::DEFAULT_SHARED_PROCESSES,
             pointer: wire::ManagerSettings::DEFAULT_POINTER,
             automute: wire::ManagerAudio::DEFAULT_AUTOMUTE,

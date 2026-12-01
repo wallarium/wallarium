@@ -193,7 +193,7 @@ impl Raw {
 }
 
 fn wire(assignment: &Assignment) -> WireAssignment {
-    super::control::wire_assignment(assignment).unwrap()
+    assignment.to_wire()
 }
 
 #[test]
@@ -679,6 +679,13 @@ fn set_assignment_expected_assignment_guards_against_a_lost_update() {
     let other = fixture.assignment("B");
     let mut explicit_pointer = fixture.assignment("C");
     explicit_pointer.pointer = false;
+    let divisor = wlr_platform::RefreshDivisor::new(3).unwrap();
+    explicit_pointer.fps_mode = wlr_platform::FpsMode::RefreshDivisor(divisor);
+    explicit_pointer.fps = divisor.producer_fps();
+    explicit_pointer.dependencies = BTreeMap::from([
+        ("111".to_owned(), PathBuf::from("/deps/first")),
+        ("222".to_owned(), PathBuf::from("/deps/second")),
+    ]);
     let kept = fixture.assignment("KEEP");
     fixture.install(vec![
         gui_target.clone(),
@@ -762,9 +769,22 @@ fn set_assignment_expected_assignment_guards_against_a_lost_update() {
     // Compare a current, explicit pointer opt-out in the precondition.
     let current = desired_of(&client, "C").unwrap();
     assert_eq!(current.pointer, Some(false));
-    let mut volume = current.clone();
-    volume.fps = Some(60);
-    let Reply::Accepted { .. } = set_expecting(&client, &volume, Some(Some(&current))).unwrap()
+    assert_eq!(current.dependencies.len(), 2);
+    let mut changed = current.clone();
+    changed.divisor = Some(2);
+    // Any explicit fps is invalid alongside a refresh divisor, even the
+    // default one: such an expectation never equals what the manager stored.
+    let mut invalid = current.clone();
+    invalid.fps = Some(WireAssignment::DEFAULT_FPS);
+    assert_eq!(
+        conflict(set_expecting(&client, &changed, Some(Some(&invalid)))),
+        Some(current.clone())
+    );
+    // The same dependencies in another order are the same assignment.
+    let mut reordered = current.clone();
+    reordered.dependencies.reverse();
+    assert_ne!(reordered.dependencies, current.dependencies);
+    let Reply::Accepted { .. } = set_expecting(&client, &changed, Some(Some(&reordered))).unwrap()
     else {
         panic!("accepted");
     };

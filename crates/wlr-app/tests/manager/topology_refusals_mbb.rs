@@ -2122,9 +2122,7 @@ fn accepted_assignment_does_not_wait_for_the_full_socket_of_a_superseded_worker(
     }
     assert!(filled > 0);
 
-    let request =
-        Request::set_assignment(crate::manager_runtime::control::wire_assignment(&c).unwrap())
-            .unwrap();
+    let request = Request::set_assignment(c.to_wire()).unwrap();
     let started = Instant::now();
     let reply = v1_reply(server, request).unwrap();
     assert!(started.elapsed() < Duration::from_secs(1));
@@ -2748,7 +2746,7 @@ impl AudioHandoffFixture {
 }
 
 fn accept_assignment(server: &mut Server, assignment: &Assignment) -> u64 {
-    let assignment = crate::manager_runtime::control::wire_assignment(assignment).unwrap();
+    let assignment = assignment.to_wire();
     let request = Request::set_assignment(assignment).unwrap();
     match v1(server, request).unwrap() {
         ServerFrame::Result {

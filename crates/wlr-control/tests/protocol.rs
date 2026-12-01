@@ -20,7 +20,7 @@ use wlr_control::protocol::{
     SeparateReason, ServerFrame, ServerHello, SharedSupport, SoundStatus, Stage, Support, Target,
     TransactionPhase, Transform, ValueSource, Verdict, VideoColor, WallpaperAudio,
     WallpaperAudioApplied, WallpaperCapabilities, WallpaperSettings, WallpaperStatus,
-    WebRendererPolicy, WebSettings,
+    WebRendererPolicy, WebSettings, parse_assignment,
 };
 
 /// Serializes, checks the exact JSON, and decodes back to an equal value.
@@ -1297,6 +1297,46 @@ fn unknown_fields_and_types_are_refused() {
     refused::<ServerFrame>(json!({"result":{"type":"property","outcome":"applied"}}));
     refused::<ServerFrame>(json!({"id":1,"event":{"type":"lagged"}}));
     refused::<ServerFrame>(json!({}));
+}
+
+#[test]
+fn parse_assignment_refuses_unknown_nested_key() {
+    let valid = json!({
+        "output":"A","project":"/p","web":{"timezone":"UTC"},
+        "power":{"occluded":{"mode":"reduce","fps":8}}
+    });
+    let assignment = parse_assignment(valid.clone()).unwrap();
+    assert_eq!(assignment.web.unwrap().timezone.as_deref(), Some("UTC"));
+    assert_eq!(
+        assignment.power.unwrap().occluded,
+        Some(PowerPolicy::reduce(8))
+    );
+    for (path, key, value, expected) in [
+        (
+            "",
+            "colour",
+            json!("red"),
+            "unknown config field \"colour\"",
+        ),
+        (
+            "/web",
+            "helper",
+            json!("/h"),
+            "web: unknown field \"helper\"",
+        ),
+        ("/power", "idle", json!({}), "power: unknown field \"idle\""),
+        (
+            "/power/occluded",
+            "bogus",
+            json!(1),
+            "power.occluded: unknown field \"bogus\"",
+        ),
+    ] {
+        let mut invalid = valid.clone();
+        invalid.pointer_mut(path).unwrap()[key] = value;
+        let error = parse_assignment(invalid).unwrap_err();
+        assert_eq!(error.to_string(), expected, "field {path}/{key}");
+    }
 }
 
 /// Failed events carry the rejection code and committed events carry the application method.

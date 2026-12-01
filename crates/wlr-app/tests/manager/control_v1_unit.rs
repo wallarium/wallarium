@@ -101,67 +101,74 @@ fn worker_stages_map_to_typed_v1_stages() {
     }
 }
 
-/// Every field the store can hold must reach the wire type; a divergence
-/// would silently drop the assignment from v1 status.
 #[test]
-fn stored_assignment_converts_to_wire() {
-    let config = json!({"version":11,"assignments":[{
+fn assignment_round_trips_through_wire() {
+    let value = json!({
         "output":"DP-1","project":"/w/aurora","dependencies":[["123","/w/base"]],
         "assets":"/opt/assets","fps_mode":"refresh-divisor","divisor":3,"presentation_mode":"fixed",
         "web":{"timezone":"UTC","renderer_policy":"software"},
         "pointer":false,"video_color":"cpu",
-        "preset":"/w/presets/night","properties":{"speed":{"type":"number","value":2.5}},
-        "power":{"occluded":{"mode":"off"},"fullscreen":{"mode":"reduce","fps":5}}}]});
-    let parsed = Config::parse(&serde_json::to_vec(&config).unwrap()).unwrap();
-    let assignment = &parsed.assignments[0];
-    let wire = wire_assignment(assignment).expect("stored assignment converts to wire");
+        "preset":"/w/presets/night",
+        "properties":{
+            "enabled":{"type":"bool","value":true},
+            "speed":{"type":"number","value":2.5},
+            "tint":{"type":"color","value":[0.25,0.5,0.75]},
+            "label":{"type":"text","value":"night"},
+            "quality":{"type":"combo","value":2.5},
+            "palette":{"type":"combo","value":"blue"},
+            "image":{"type":"file","value":"moon.png"},
+            "folder":{"type":"directory","value":"images"},
+            "texture":{"type":"scenetexture","value":"moon"}
+        },
+        "power":{"occluded":{"mode":"off"},"fullscreen":{"mode":"reduce","fps":5}},
+        "position":[0.25,0.75],"playback_rate":1.5
+    });
+    let assignment = Assignment::parse(&value).unwrap();
+    let wire = assignment.to_wire();
     assert_eq!(wire.output, "DP-1");
-    // The divisor alone sets the rate: no fps on the wire either.
     assert_eq!(wire.fps, None);
     assert_eq!(wire.fps_mode, v1::FpsMode::RefreshDivisor);
     assert_eq!(wire.divisor, Some(3));
     assert_eq!(wire.pointer, Some(false));
     assert_eq!(wire.video_color, v1::VideoColor::Cpu);
-    // And back through the manager validator unchanged.
     assert_eq!(wire.preset.as_deref(), Some(Path::new("/w/presets/night")));
     assert_eq!(wire.properties["speed"], v1::PropertyValue::Number(2.5));
     let power = wire
         .power
-        .clone()
+        .as_ref()
         .expect("non-default power reaches the wire");
+    assert_eq!(power.occluded, Some(v1::PowerPolicy::OFF));
+    assert_eq!(power.fullscreen, Some(v1::PowerPolicy::reduce(5)));
+    assert_eq!(Assignment::from_wire(&wire).unwrap(), assignment);
+    assert_eq!(assignment.value().unwrap(), value);
     assert_eq!(
-        power.occluded,
-        Some(v1::PowerPolicy {
-            mode: v1::PowerMode::Off,
-            fps: None
-        })
+        Assignment::parse(&assignment.value().unwrap()).unwrap(),
+        assignment
     );
-    assert_eq!(
-        power.fullscreen,
-        Some(v1::PowerPolicy {
-            mode: v1::PowerMode::Reduce,
-            fps: Some(5)
-        })
+
+    let cap_value = json!({"output":"A","project":"/w","fps":72,"fit":"contain"});
+    let cap = Assignment::parse(&cap_value).unwrap();
+    let wire = cap.to_wire();
+    assert_eq!(wire.fps_mode, v1::FpsMode::Cap);
+    assert_eq!((wire.fps, wire.divisor), (Some(72), None));
+    assert_eq!(wire.fit, v1::Fit::Contain);
+    assert_eq!(Assignment::from_wire(&wire).unwrap(), cap);
+    assert_eq!(cap.value().unwrap(), cap_value);
+    assert_eq!(Assignment::parse(&cap.value().unwrap()).unwrap(), cap);
+}
+
+#[test]
+fn set_assignment_refusal_names_output() {
+    let mut assignment = v1::Assignment::new("A", "/w");
+    assignment.fps = Some(0);
+    let error = validate(&Request::set_assignment(assignment).unwrap()).unwrap_err();
+    assert_eq!(error.code, ErrorCode::InvalidRequest);
+    let message = error.message;
+    assert!(
+        message.contains("invalid assignment of output A"),
+        "{message}"
     );
-    let round = json!({"version":11,"assignments":[wire]});
-    let reparsed = Config::parse(&serde_json::to_vec(&round).unwrap()).unwrap();
-    assert_eq!(&reparsed.assignments[0], assignment);
-    let stored = store_assignment(&wire).expect("wire assignment is stored");
-    assert_eq!(&stored, assignment);
-    // Cap and a refresh divisor retain their per-output limits.
-    for (mode, fps, divisor) in [("cap", Some(72), None), ("refresh-divisor", None, Some(1))] {
-        let mut assignment = json!({"output":"A","project":"/w","fps_mode":mode});
-        if let Some(fps) = fps {
-            assignment["fps"] = json!(fps);
-        }
-        if let Some(divisor) = divisor {
-            assignment["divisor"] = json!(divisor);
-        }
-        let config = json!({"version":11,"assignments":[assignment]});
-        let parsed = Config::parse(&serde_json::to_vec(&config).unwrap()).unwrap();
-        let wire = wire_assignment(&parsed.assignments[0]).unwrap();
-        assert_eq!((wire.fps, wire.divisor), (fps, divisor), "{mode}");
-    }
+    assert!(message.contains("fps must be in 1..240"), "{message}");
 }
 
 #[test]
@@ -383,15 +390,15 @@ fn refresh_divisor_without_divisor_is_refused_by_every_assignment_command() {
     });
     invalid(Request::set_assignment(legacy.clone()).unwrap());
     assert!(
-        store_assignment(&legacy).is_err(),
-        "group commands refuse it too"
+        Assignment::from_wire(&legacy).is_err(),
+        "the typed validator refuses it too"
     );
     // With its divisor the same assignment passes every command.
     legacy.fps = None;
     legacy.divisor = Some(2);
     assert!(validate(&Request::set_assignment(legacy.clone()).unwrap()).is_ok());
     assert_eq!(
-        store_assignment(&legacy).unwrap().fps_mode,
+        Assignment::from_wire(&legacy).unwrap().fps_mode,
         wlr_platform::FpsMode::RefreshDivisor(
             wlr_platform::RefreshDivisor::new(2).expect("2 is a valid divisor")
         )

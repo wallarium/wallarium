@@ -13,7 +13,7 @@ use self::shared::SharedConfig;
 use anyhow::{Context, Result, bail, ensure};
 use rustix::fs::{Mode, OFlags};
 use serde_json::{Map, Value, json};
-use wlr_control::protocol::{FPS_RANGE, MAX_OUTPUT_NAME_BYTES, MAX_OUTPUTS};
+use wlr_control::protocol::{self as wire, FPS_RANGE, MAX_OUTPUT_NAME_BYTES, MAX_OUTPUTS};
 
 /// Private config/state has an explicit small bound independent of asset budgets.
 pub(crate) const MAX_BYTES: usize = 1 << 20;
@@ -513,129 +513,101 @@ pub(crate) mod shared;
 pub(crate) mod power;
 
 impl Assignment {
-    fn parse(value: &Value) -> Result<Self> {
-        const KEYS: &[&str] = &[
-            "output",
-            "project",
-            "dependencies",
-            "assets",
-            "fps",
-            "fps_mode",
-            "divisor",
-            "presentation_mode",
-            "web",
-            "pointer",
-            "video_color",
-            "power",
-            "preset",
-            "properties",
-            "fit",
-            "position",
-            "playback_rate",
-        ];
-        let fields = object(value, KEYS)?;
-        let output = text(fields, "output", MAX_OUTPUT_NAME_BYTES)?;
-        ensure!(
-            wlr_control::protocol::valid_output_name(&output),
-            "output must use ASCII letters, digits, hyphens, dots, colons or underscores"
-        );
-        let project = path(fields, "project")?;
-        let mut dependencies = BTreeMap::new();
-        if let Some(value) = fields.get("dependencies") {
-            let entries = value
-                .as_array()
-                .context("dependencies must be an array of [ID, absolute root] pairs")?;
-            for entry in entries {
-                let pair = entry
-                    .as_array()
-                    .filter(|pair| pair.len() == 2)
-                    .context("dependency requires [ID, absolute root]")?;
-                crate::project_selection::insert(
-                    &mut dependencies,
-                    pair[0].as_str().context("dependency ID must be a string")?,
-                    pair[1]
-                        .as_str()
-                        .context("dependency root must be a string")?,
-                )?;
-            }
+    pub(crate) fn parse(value: &Value) -> Result<Self> {
+        Self::from_wire(&wire::parse_assignment(value.clone())?)
+    }
+
+    /// Validates a decoded assignment and applies the manager's defaults.
+    pub(crate) fn from_wire(assignment: &wire::Assignment) -> Result<Self> {
+        if !wire::valid_output_name(&assignment.output) {
+            checked_text("output", &assignment.output, MAX_OUTPUT_NAME_BYTES)?;
+            bail!("output must use ASCII letters, digits, hyphens, dots, colons or underscores");
         }
-        let assets = optional_path(fields, "assets")?;
-        let preset = optional_path(fields, "preset")?;
-        let properties = match fields.get("properties") {
-            None => BTreeMap::new(),
-            Some(value) => parse_properties(value)?,
-        };
-        let pointer = match fields.get("pointer") {
-            None => wlr_control::protocol::Assignment::DEFAULT_POINTER,
-            Some(value) => value.as_bool().context("pointer must be a boolean")?,
-        };
-        let presentation_mode = match fields.get("presentation_mode") {
-            None => crate::presentation::Mode::Source,
-            Some(value) => crate::presentation::Mode::parse(
-                value
-                    .as_str()
-                    .context("presentation_mode must be a string")?,
-            )
-            .map_err(anyhow::Error::msg)?,
-        };
-        let (min_fps, max_fps) = (FPS_RANGE.start(), FPS_RANGE.end());
-        let fps = match fields.get("fps") {
-            Some(value) => value
-                .as_u64()
-                .with_context(|| format!("fps must be an integer in {min_fps}..{max_fps}"))?,
-            None => u64::from(wlr_control::protocol::Assignment::DEFAULT_FPS),
-        };
-        let fps = u32::try_from(fps)
-            .ok()
-            .filter(|fps| FPS_RANGE.contains(fps))
-            .with_context(|| format!("fps must be in {min_fps}..{max_fps}"))?;
-        let mode = match fields.get("fps_mode") {
-            None => "cap",
-            Some(value) => value.as_str().context("fps_mode must be a string")?,
-        };
-        let divisor = fields
-            .get("divisor")
-            .map(|value| value.as_u64().context("divisor must be an integer in 1..8"))
+        let project = checked_path("project", &assignment.project)?;
+        let mut dependencies = BTreeMap::new();
+        for dependency in &assignment.dependencies {
+            crate::project_selection::insert(
+                &mut dependencies,
+                &dependency.id,
+                dependency
+                    .root
+                    .to_str()
+                    .context("dependency root is not UTF-8")?,
+            )?;
+        }
+        let assets = assignment
+            .assets
+            .as_deref()
+            .map(|path| checked_path("assets", path))
             .transpose()?;
-        let fps_mode = wlr_platform::FpsMode::parse(mode, divisor).map_err(anyhow::Error::msg)?;
+        let preset = assignment
+            .preset
+            .as_deref()
+            .map(|path| checked_path("preset", path))
+            .transpose()?;
+        let fps_mode = wlr_platform::FpsMode::parse(
+            assignment.fps_mode.code(),
+            assignment.divisor.map(u64::from),
+        )
+        .map_err(anyhow::Error::msg)?;
         let fps = match fps_mode {
+            wlr_platform::FpsMode::Cap => {
+                let fps = assignment.fps.unwrap_or(wire::Assignment::DEFAULT_FPS);
+                ensure!(
+                    FPS_RANGE.contains(&fps),
+                    "fps must be in {}..{}",
+                    FPS_RANGE.start(),
+                    FPS_RANGE.end()
+                );
+                fps
+            }
             wlr_platform::FpsMode::RefreshDivisor(divisor) => {
                 ensure!(
-                    !fields.contains_key("fps"),
+                    assignment.fps.is_none(),
                     "fps is not valid with fps_mode \"refresh-divisor\"; the divisor sets the rate"
                 );
                 divisor.producer_fps()
             }
-            wlr_platform::FpsMode::Cap => fps,
         };
-        let web = match fields.get("web") {
-            None | Some(Value::Null) => None,
-            Some(value) => {
-                let web = object(value, &["timezone", "renderer_policy"])?;
-                Some(WebSettings {
-                    timezone: optional_text(web, "timezone", 255)?,
-                    renderer_policy: match web.get("renderer_policy") {
-                        None => WebRendererPolicy::default(),
-                        Some(value) => WebRendererPolicy::parse(
-                            value
-                                .as_str()
-                                .context("web renderer_policy must be a string")?,
-                        )?,
-                    },
-                })
+        let presentation_mode = match assignment.presentation_mode {
+            None | Some(wire::PresentationMode::Source) => crate::presentation::Mode::Source,
+            Some(wire::PresentationMode::Fixed) => crate::presentation::Mode::Fixed,
+        };
+        let web = if let Some(web) = &assignment.web {
+            if let Some(timezone) = &web.timezone {
+                checked_text("timezone", timezone, 255)?;
             }
+            Some(WebSettings {
+                timezone: web.timezone.clone(),
+                renderer_policy: match web.renderer_policy {
+                    None | Some(wire::WebRendererPolicy::Hardware) => WebRendererPolicy::Hardware,
+                    Some(wire::WebRendererPolicy::Software) => WebRendererPolicy::Software,
+                },
+            })
+        } else {
+            None
         };
-        let video_color = match fields.get("video_color") {
-            None => crate::video::VideoColor::default(),
-            Some(value) => crate::video::VideoColor::parse(
-                value.as_str().context("video_color must be a string")?,
-            )?,
+        let video_color = match assignment.video_color {
+            wire::VideoColor::Gpu => crate::video::VideoColor::Gpu,
+            wire::VideoColor::Cpu => crate::video::VideoColor::Cpu,
         };
-        let power = power::OutputPower::parse(fields.get("power"))?;
-        let (fit, position) = parse_placement(fields)?;
-        let playback_rate = parse_playback_rate(fields.get("playback_rate"))?;
+        let power = power::OutputPower::from_wire(assignment.power.as_ref())?;
+        ensure!(
+            assignment.fit.accepts_position(assignment.position),
+            "position is valid only with fit \"cover\", not with \"{}\"",
+            assignment.fit
+        );
+        ensure!(
+            assignment.properties.len() <= MAX_USER_PROPERTIES,
+            "properties exceed {MAX_USER_PROPERTIES} entries"
+        );
+        let mut properties = BTreeMap::new();
+        for (name, value) in &assignment.properties {
+            checked_text("property name", name, 1024)?;
+            properties.insert(name.clone(), property_from_wire(value.clone()));
+        }
         Ok(Self {
-            output,
+            output: assignment.output.clone(),
             project,
             dependencies,
             assets,
@@ -643,148 +615,115 @@ impl Assignment {
             fps_mode,
             presentation_mode,
             web,
-            pointer,
+            pointer: assignment.pointer_or_default(),
             video_color,
             preset,
             properties,
             power,
-            fit,
-            position,
-            playback_rate,
+            fit: assignment.fit.clone(),
+            position: assignment.position,
+            playback_rate: assignment.playback_rate.filter(|rate| !rate.is_normal()),
         })
     }
 
+    /// The form used by both status and the saved document.
+    pub(crate) fn to_wire(&self) -> wire::Assignment {
+        let (fps_mode, fps, divisor) = match self.fps_mode {
+            wlr_platform::FpsMode::Cap => (wire::FpsMode::Cap, Some(self.fps), None),
+            wlr_platform::FpsMode::RefreshDivisor(divisor) => (
+                wire::FpsMode::RefreshDivisor,
+                None,
+                Some(u8::try_from(divisor.get()).expect("refresh divisors are at most 8")),
+            ),
+        };
+        wire::Assignment {
+            output: self.output.clone(),
+            project: self.project.clone(),
+            dependencies: self
+                .dependencies
+                .iter()
+                .map(|(id, root)| wire::Dependency {
+                    id: id.clone(),
+                    root: root.clone(),
+                })
+                .collect(),
+            assets: self.assets.clone(),
+            fps,
+            fps_mode,
+            divisor,
+            presentation_mode: match self.presentation_mode {
+                crate::presentation::Mode::Source => None,
+                crate::presentation::Mode::Fixed => Some(wire::PresentationMode::Fixed),
+            },
+            web: self.web.as_ref().map(|web| wire::WebSettings {
+                timezone: web.timezone.clone(),
+                renderer_policy: Some(match web.renderer_policy {
+                    WebRendererPolicy::Hardware => wire::WebRendererPolicy::Hardware,
+                    WebRendererPolicy::Software => wire::WebRendererPolicy::Software,
+                }),
+            }),
+            pointer: (!self.pointer).then_some(false),
+            video_color: match self.video_color {
+                crate::video::VideoColor::Gpu => wire::VideoColor::Gpu,
+                crate::video::VideoColor::Cpu => wire::VideoColor::Cpu,
+            },
+            preset: self.preset.clone(),
+            properties: self
+                .properties
+                .iter()
+                .map(|(name, value)| (name.clone(), property_to_wire(value)))
+                .collect(),
+            power: self.power.to_wire(),
+            fit: self.fit.clone(),
+            position: self.position,
+            playback_rate: self.playback_rate.filter(|rate| !rate.is_normal()),
+        }
+    }
+
     /// The playback rate, normal speed when none is stored.
-    pub fn rate(&self) -> wlr_control::protocol::PlaybackRate {
+    pub fn rate(&self) -> wire::PlaybackRate {
         self.playback_rate.unwrap_or_default()
     }
 
     pub fn value(&self) -> Result<Value> {
-        let project = path_text(&self.project)?;
-        let assets = self.assets.as_deref().map(path_text).transpose()?;
-        let web = self.web.as_ref().map(
-            |web| json!({"timezone":web.timezone,"renderer_policy":web.renderer_policy.name()}),
-        );
-        let mut value = json!({"output":self.output,"project":project,"assets":assets,
-            "fps":self.fps,"web":web});
-        // Written only when chosen, so default configs stay byte-identical.
-        if self.fps_mode != wlr_platform::FpsMode::Cap {
-            value["fps_mode"] = json!(self.fps_mode.name());
-        }
-        if let Some(divisor) = self.fps_mode.divisor() {
-            // The divisor alone sets the rate; `fps` is refused beside it.
-            value["divisor"] = json!(divisor.get());
-            value
-                .as_object_mut()
-                .expect("assignment value is an object")
-                .remove("fps");
-        }
-        if self.presentation_mode != crate::presentation::Mode::Source {
-            value["presentation_mode"] = json!(self.presentation_mode.name());
-        }
-        if !self.dependencies.is_empty() {
-            let entries = self
-                .dependencies
-                .iter()
-                .map(|(id, root)| Ok(json!([id, path_text(root)?])))
-                .collect::<Result<Vec<_>>>()?;
-            value["dependencies"] = json!(entries);
-        }
-        if !self.pointer {
-            value["pointer"] = json!(false);
-        }
-        if self.video_color != crate::video::VideoColor::default() {
-            value["video_color"] = json!(self.video_color.name());
-        }
-        if let Some(preset) = &self.preset {
-            value["preset"] = json!(path_text(preset)?);
-        }
-        if !self.properties.is_empty() {
-            value["properties"] = serde_json::to_value(&self.properties)?;
-        }
-        if let Some(power) = self.power.value() {
-            value["power"] = power;
-        }
-        // Written only when chosen, like the wire form.
-        if !self.fit.is_cover() {
-            value["fit"] = json!(self.fit.name());
-        }
-        if !self.position.is_center() {
-            value["position"] = json!([self.position.x(), self.position.y()]);
-        }
-        if let Some(rate) = self.playback_rate.filter(|rate| !rate.is_normal()) {
-            // Normal speed is the absent key (one canonical form).
-            value["playback_rate"] = json!(rate.as_f64());
-        }
-        Ok(value)
+        Ok(serde_json::to_value(self.to_wire())?)
     }
 }
 
-fn parse_playback_rate(
-    value: Option<&Value>,
-) -> Result<Option<wlr_control::protocol::PlaybackRate>> {
-    let Some(value) = value else {
-        return Ok(None);
-    };
-    let speed = value
-        .as_f64()
-        .context("playback_rate must be a number in 0.25..=4 in steps of 0.01")?;
-    let rate = wlr_control::protocol::PlaybackRate::from_f64(speed)?;
-    Ok((!rate.is_normal()).then_some(rate))
+pub(crate) fn property_from_wire(value: wire::PropertyValue) -> wlr_content::PropertyValue {
+    use wlr_content::{ComboValue, PropertyValue};
+
+    match value {
+        wire::PropertyValue::Bool(value) => PropertyValue::Bool(value),
+        wire::PropertyValue::Number(value) => PropertyValue::Number(value),
+        wire::PropertyValue::Color(value) => PropertyValue::Color(value),
+        wire::PropertyValue::Text(value) => PropertyValue::Text(value),
+        wire::PropertyValue::Combo(value) => PropertyValue::Combo(match value {
+            wire::ComboValue::Number(value) => ComboValue::Number(value),
+            wire::ComboValue::Text(value) => ComboValue::Text(value),
+        }),
+        wire::PropertyValue::File(value) => PropertyValue::File(value),
+        wire::PropertyValue::Directory(value) => PropertyValue::Directory(value),
+        wire::PropertyValue::SceneTexture(value) => PropertyValue::SceneTexture(value),
+    }
 }
 
-/// A non-centred position is meaningful only with `cover`.
-fn parse_placement(
-    fields: &Map<String, Value>,
-) -> Result<(wlr_control::protocol::Fit, wlr_control::protocol::Position)> {
-    let fit = fields
-        .get("fit")
-        .map(|value| {
-            value
-                .as_str()
-                .and_then(wlr_control::protocol::Fit::from_name)
-                .context("fit must be \"cover\", \"contain\" or \"stretch\"")
-        })
-        .transpose()?;
-    let position = fields
-        .get("position")
-        .map(|value| {
-            serde_json::from_value(value.clone())
-                .context("position must be [x, y] with each number in 0..1")
-        })
-        .transpose()?;
-    let fit = fit.unwrap_or_default();
-    let position = position.unwrap_or_default();
-    ensure!(
-        fit.accepts_position(position),
-        "position is valid only with fit \"cover\", not with \"{fit}\""
-    );
-    Ok((fit, position))
-}
+pub(crate) fn property_to_wire(value: &wlr_content::PropertyValue) -> wire::PropertyValue {
+    use wlr_content::{ComboValue, PropertyValue};
 
-/// `{"name": {"type": "...", "value": ...}}`; types are checked again against
-/// the wallpaper schema when the project is resolved.
-fn parse_properties(value: &Value) -> Result<BTreeMap<String, wlr_content::PropertyValue>> {
-    let entries = value
-        .as_object()
-        .context("properties must be an object of typed values")?;
-    ensure!(
-        entries.len() <= MAX_USER_PROPERTIES,
-        "properties exceed 4096 entries"
-    );
-    entries
-        .iter()
-        .map(|(name, value)| {
-            ensure!(
-                !name.is_empty() && name.len() <= 1024 && !name.chars().any(char::is_control),
-                "property name must contain 1..1024 bytes without control characters"
-            );
-            let value = serde_json::from_value(value.clone()).with_context(|| {
-                format!("property {name:?} must be a typed value {{\"type\":..,\"value\":..}}")
-            })?;
-            Ok((name.clone(), value))
-        })
-        .collect()
+    match value {
+        PropertyValue::Bool(value) => wire::PropertyValue::Bool(*value),
+        PropertyValue::Number(value) => wire::PropertyValue::Number(*value),
+        PropertyValue::Color(value) => wire::PropertyValue::Color(*value),
+        PropertyValue::Text(value) => wire::PropertyValue::Text(value.clone()),
+        PropertyValue::Combo(value) => wire::PropertyValue::Combo(match value {
+            ComboValue::Number(value) => wire::ComboValue::Number(*value),
+            ComboValue::Text(value) => wire::ComboValue::Text(value.clone()),
+        }),
+        PropertyValue::File(value) => wire::PropertyValue::File(value.clone()),
+        PropertyValue::Directory(value) => wire::PropertyValue::Directory(value.clone()),
+        PropertyValue::SceneTexture(value) => wire::PropertyValue::SceneTexture(value.clone()),
+    }
 }
 
 fn path_text(path: &Path) -> Result<&str> {
@@ -807,11 +746,16 @@ fn text(fields: &Map<String, Value>, key: &str, limit: usize) -> Result<String> 
         .get(key)
         .and_then(Value::as_str)
         .with_context(|| format!("{key} must be a string"))?;
+    checked_text(key, value, limit)?;
+    Ok(value.to_owned())
+}
+
+fn checked_text(key: &str, value: &str, limit: usize) -> Result<()> {
     ensure!(
         !value.is_empty() && value.len() <= limit && !value.chars().any(char::is_control),
         "{key} must contain 1..{limit} bytes without control characters"
     );
-    Ok(value.to_owned())
+    Ok(())
 }
 
 fn optional_text(fields: &Map<String, Value>, key: &str, limit: usize) -> Result<Option<String>> {
@@ -821,17 +765,13 @@ fn optional_text(fields: &Map<String, Value>, key: &str, limit: usize) -> Result
     }
 }
 
-fn path(fields: &Map<String, Value>, key: &str) -> Result<PathBuf> {
-    let value = PathBuf::from(text(fields, key, 4096)?);
-    ensure!(value.is_absolute(), "{key} must be an absolute path");
-    Ok(value)
-}
-
-fn optional_path(fields: &Map<String, Value>, key: &str) -> Result<Option<PathBuf>> {
-    match fields.get(key) {
-        None | Some(Value::Null) => Ok(None),
-        Some(_) => path(fields, key).map(Some),
-    }
+fn checked_path(key: &str, path: &Path) -> Result<PathBuf> {
+    let value = path
+        .to_str()
+        .with_context(|| format!("{key} must be a UTF-8 path"))?;
+    checked_text(key, value, 4096)?;
+    ensure!(path.is_absolute(), "{key} must be an absolute path");
+    Ok(path.to_owned())
 }
 
 /// The validated boot Store fields needed to restore the in-memory manager.
