@@ -105,6 +105,8 @@ pub(crate) fn engine_executable() -> Result<fs::Metadata> {
 
 /// Window for one Shared ExecStop attestation, shared by both `systemctl show` queries.
 pub(crate) const UNIT_QUERY_WAIT: Duration = Duration::from_secs(3);
+/// Extra time to reap the failed query that ends a Shared ExecStop attestation.
+pub(crate) const UNIT_QUERY_REAP_WAIT: Duration = Duration::from_millis(500);
 
 /// `systemctl` for unit queries, admitted once by the trusted-tool rules
 /// (decision `platform/trusted-external-tool`: `WLR_TOOL_SYSTEMCTL` or the fixed
@@ -120,11 +122,43 @@ fn systemctl() -> Result<&'static Path> {
         Err(error) => bail!("no trusted systemctl: {error}"),
     }
 }
-struct Query(std::process::Child);
+struct Query(Option<std::process::Child>);
+
+impl Query {
+    fn reap(&mut self) -> Result<()> {
+        let Some(mut child) = self.0.take() else {
+            return Ok(());
+        };
+        // A successful query already collected the status. Otherwise SIGKILL
+        // can stay pending in a kernel wait, so never call Child::wait here.
+        if matches!(child.try_wait(), Ok(Some(_))) {
+            return Ok(());
+        }
+        let _ = child.kill();
+        let deadline = Instant::now() + UNIT_QUERY_REAP_WAIT;
+        loop {
+            if child
+                .try_wait()
+                .context("unit query did not end")?
+                .is_some()
+            {
+                return Ok(());
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            // No reaper keeps this Child after the bound. It can become a
+            // zombie until the manager exits and the kernel reparents it.
+            ensure!(!remaining.is_zero(), "unit query did not end");
+            thread::sleep(remaining.min(Duration::from_millis(2)));
+        }
+    }
+}
+
 impl Drop for Query {
     fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
+        if let Err(error) = self.reap() {
+            use std::io::Write as _;
+            let _ = writeln!(std::io::stderr(), "manager: {error:#}");
+        }
     }
 }
 
@@ -139,24 +173,50 @@ pub(crate) fn unit_properties(unit: &str, deadline: Instant) -> Result<BTreeMap<
         unit,
         &format!("--property={SHOW}"),
     ]);
-    parse_properties(&read_unit_query_output(&mut command, deadline)?)
+    parse_properties(&read_unit_query_output(command, deadline)?)
 }
 
-fn read_unit_query_output(command: &mut Command, deadline: Instant) -> Result<Vec<u8>> {
+fn read_unit_query_output(command: Command, deadline: Instant) -> Result<Vec<u8>> {
     ensure!(
         Instant::now() < deadline,
         "service property query timed out"
     );
-    let mut query = Query(
+    // Spawn can wait for the child's exec. Let the query worker own the
+    // Child so the manager can time out even if exec is stuck in the kernel.
+    let query = thread::Builder::new()
+        .name("unit-query".into())
+        .spawn(move || run_unit_query(command, deadline))
+        .context("starting unit query worker")?;
+    match crate::thread_stop::join_until(query, deadline + UNIT_QUERY_REAP_WAIT) {
+        Some(Ok(result)) => result,
+        Some(Err(_)) => bail!("unit query worker panicked"),
+        None => bail!("unit query did not end"),
+    }
+}
+
+fn run_unit_query(mut command: Command, deadline: Instant) -> Result<Vec<u8>> {
+    ensure!(
+        Instant::now() < deadline,
+        "service property query timed out"
+    );
+    let mut query = Query(Some(
         command
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .spawn()
             .context("querying own user service")?,
+    ));
+    let result = read_spawned_query(
+        query.0.as_mut().expect("query owns the child until reap"),
+        deadline,
     );
-    let mut pipe = query
-        .0
+    query.reap()?;
+    result
+}
+
+fn read_spawned_query(child: &mut std::process::Child, deadline: Instant) -> Result<Vec<u8>> {
+    let mut pipe = child
         .stdout
         .take()
         .context("service property query stdout unavailable")?;
@@ -174,7 +234,7 @@ fn read_unit_query_output(command: &mut Command, deadline: Instant) -> Result<Ve
             Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted) => {}
             Err(e) => return Err(e.into()),
         }
-        let status = query.0.try_wait()?;
+        let status = child.try_wait()?;
         let remaining = deadline.saturating_duration_since(Instant::now());
         ensure!(!remaining.is_zero(), "service property query timed out");
         if let Some(status) = status

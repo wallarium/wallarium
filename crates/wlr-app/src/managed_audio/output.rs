@@ -2,6 +2,7 @@
 use anyhow::{Result, ensure};
 use std::{
     collections::VecDeque,
+    io::Write as _,
     num::NonZeroU64,
     sync::{
         Arc,
@@ -464,6 +465,13 @@ impl Output {
         (output, release)
     }
 
+    #[cfg(test)]
+    pub(crate) fn cpu_panicked_actor() -> Self {
+        let (mut output, _events, _commands) = Self::cpu_channel();
+        output.join = Some(thread::spawn(|| panic!("test audio actor panicked")));
+        output
+    }
+
     /// `wake` is woken after every event and once more as the actor ends.
     pub(crate) fn spawn(start: Start, wake: crate::wake::Waker) -> Result<Self> {
         let (commands, receiver) = mpsc::sync_channel(8);
@@ -512,6 +520,8 @@ impl Output {
 
     /// Cancels every output before waiting under one deadline. Returns the
     /// number of actors detached so their outputs can be dropped immediately.
+    /// Producer workers belong to the actor thread, so their emergency
+    /// destructors cannot hold the manager beyond this join deadline.
     pub(crate) fn release_all(outputs: &mut [Self], bound: Duration) -> usize {
         let deadline = Instant::now() + bound;
         for output in outputs.iter() {
@@ -520,9 +530,8 @@ impl Output {
         let mut detached = 0;
         for output in outputs {
             if let Some(join) = output.join.take()
-                && let Err(join) = join_within(join, deadline)
+                && crate::thread_stop::join_until(join, deadline).is_none()
             {
-                drop(join);
                 detached += 1;
             }
         }
@@ -559,33 +568,18 @@ impl Drop for Output {
         // quarantine or a native open.
         if let Some(join) = self.join.take() {
             self.stop();
-            if let Err(join) = join_within(join, Instant::now() + Self::DROP_JOIN_BOUND) {
-                eprintln!(
+            if crate::thread_stop::join_until(join, Instant::now() + Self::DROP_JOIN_BOUND)
+                .is_none()
+            {
+                let _ = writeln!(
+                    std::io::stderr(),
                     "managed audio: output actor still retiring {} ms after its owner went away; \
                      it finishes on its own thread",
                     Self::DROP_JOIN_BOUND.as_millis()
                 );
-                drop(join);
             }
         }
     }
-}
-
-/// Joins a finished actor, or returns its handle once the deadline expires.
-fn join_within(
-    join: JoinHandle<Retirement>,
-    deadline: Instant,
-) -> std::result::Result<(), JoinHandle<Retirement>> {
-    while !join.is_finished() {
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        if remaining.is_zero() {
-            return Err(join);
-        }
-        thread::sleep(TICK.min(remaining));
-    }
-    // A panicked actor has nothing left to release.
-    let _ = join.join();
-    Ok(())
 }
 
 struct Running {

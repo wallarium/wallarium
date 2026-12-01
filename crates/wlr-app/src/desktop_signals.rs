@@ -274,6 +274,44 @@ impl Signals {
         }
     }
 
+    /// Requests stop for all desktop monitors and hands their joins to the manager.
+    pub(crate) fn request_close(&mut self) -> [Option<crate::thread_stop::ObserverThread>; 6] {
+        use crate::thread_stop::drop_observer;
+
+        let mut locked = self.locked.monitor.take();
+        let logind = locked
+            .as_mut()
+            .and_then(|lock| lock.logind.as_mut())
+            .and_then(session_lock::Monitor::request_close);
+        let screensaver = locked
+            .as_mut()
+            .and_then(|lock| lock.screensaver.as_mut())
+            .and_then(session_lock::Monitor::request_close);
+        let battery = self
+            .battery
+            .monitor
+            .take()
+            .and_then(|mut monitor| monitor.request_close());
+        // Dependency destructors join their workers. IPC/Wayland setup and
+        // native audio calls can run outside the respective stop polls.
+        [
+            logind.map(|join| ("logind", Ok(join))),
+            screensaver.map(|join| ("screensaver", Ok(join))),
+            battery.map(|join| ("power supply", Ok(join))),
+            self.layout
+                .take()
+                .map(|source| ("layout", drop_observer(source))),
+            self.idle
+                .monitor
+                .take()
+                .map(|source| ("idle", drop_observer(source))),
+            self.other_audio
+                .monitor
+                .take()
+                .map(|source| ("other audio", drop_observer(source))),
+        ]
+    }
+
     /// Starts the sources `wants` asks for and the environment provides, and
     /// stops the rest; a stopped source's end reaches the policy on the next
     /// [`Signals::poll`]. Cheap when nothing changed, so the manager calls it

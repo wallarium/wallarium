@@ -97,6 +97,10 @@ pub(super) const SUBSCRIBER_BUFFER: usize = 16;
 const WRITE_WAIT: Duration = Duration::from_secs(5);
 /// Bound on waiting for `accept` after an offer.
 const ACCEPT_WAIT: Duration = Duration::from_secs(5);
+/// One deadline for writing the quiesce offer and reading its accept.
+pub(super) const QUIESCE_ACCEPT_WAIT: Duration = Duration::from_secs(2);
+/// The final quiesce result or refusal is one small frame.
+pub(super) const QUIESCE_REPLY_WAIT: Duration = Duration::from_secs(1);
 /// `list-outputs` deadline.
 pub(super) const LIST_OUTPUTS_WAIT: Duration = Duration::from_secs(2);
 /// `inspect` deadline.
@@ -305,13 +309,36 @@ impl<'a> ControlConn<'a> {
         meaning: &str,
         stop: &wlr_platform::StopToken,
     ) -> Result<bool> {
+        self.offer_until(revision, meaning, stop, None)
+    }
+
+    pub(super) fn offer_quiesce(
+        &mut self,
+        revision: u64,
+        stop: &wlr_platform::StopToken,
+    ) -> Result<bool> {
+        self.offer_until(
+            revision,
+            "quiesce-request",
+            stop,
+            Some(Instant::now() + QUIESCE_ACCEPT_WAIT),
+        )
+    }
+
+    fn offer_until(
+        &mut self,
+        revision: u64,
+        meaning: &str,
+        stop: &wlr_platform::StopToken,
+        exchange_deadline: Option<Instant>,
+    ) -> Result<bool> {
         let Some((stream, exchange)) = self.exchange else {
             if let Some(marks) = self.latency_marks {
                 marks.accept(revision);
             }
             return Ok(true);
         };
-        write(
+        write_until(
             stream,
             &ServerFrame::Offer {
                 id: exchange.id,
@@ -320,10 +347,15 @@ impl<'a> ControlConn<'a> {
                     meaning: meaning.to_owned(),
                 },
             },
+            exchange_deadline.unwrap_or_else(|| Instant::now() + WRITE_WAIT),
         )
         .inspect_err(|_| self.record_reply(latency::ReplyDelivery::Lost))?;
         let mut reader = FrameReader::with_limit(
-            Deadline::new(stream, Instant::now() + ACCEPT_WAIT, Some(stop)),
+            Deadline::new(
+                stream,
+                exchange_deadline.unwrap_or_else(|| Instant::now() + ACCEPT_WAIT),
+                Some(stop),
+            ),
             framing::MAX_ACCEPT_FRAME_BYTES,
         );
         let accepted = matches!(
@@ -411,6 +443,10 @@ impl<'a> ControlConn<'a> {
 
     /// Best-effort error reply. Returns the same code for the latency record.
     pub(super) fn fail(&mut self, error: &anyhow::Error, uncertain: bool) -> ErrorCode {
+        self.fail_within(error, uncertain, WRITE_WAIT)
+    }
+
+    fn fail_within(&mut self, error: &anyhow::Error, uncertain: bool, wait: Duration) -> ErrorCode {
         // Coalesced previews also use this path. A result may already be
         // partially written, so there is no second reply on delivery failure.
         let body = error_body(error, uncertain);
@@ -422,7 +458,7 @@ impl<'a> ControlConn<'a> {
                 id: Some(exchange.id),
                 error: body,
             };
-            let delivery = if write(stream, &frame).is_ok() {
+            let delivery = if write_until(stream, &frame, Instant::now() + wait).is_ok() {
                 latency::ReplyDelivery::Sent
             } else {
                 latency::ReplyDelivery::Lost
@@ -434,19 +470,29 @@ impl<'a> ControlConn<'a> {
 }
 
 /// Final reply on a retained quiesce connection, after the manager stopped.
-pub(super) fn quiesce_reply(stream: &UnixStream, id: u64, result: Result<Reply, ErrorBody>) {
-    match result {
-        Ok(reply) => {
-            let _ = write_reply(stream, id, reply);
-        }
-        Err(error) => write_error(stream, Some(id), error),
-    }
+pub(super) fn quiesce_reply(
+    stream: &UnixStream,
+    id: u64,
+    result: Result<Reply, ErrorBody>,
+) -> Result<()> {
+    let frame = match result {
+        Ok(reply) => ServerFrame::Result { id, reply },
+        Err(error) => ServerFrame::Error {
+            id: Some(id),
+            error,
+        },
+    };
+    write_until(stream, &frame, Instant::now() + QUIESCE_REPLY_WAIT)
 }
 
 /// Writes one control frame, with the newline last and a deadline for the entire frame.
 fn write(stream: &UnixStream, frame: &ServerFrame) -> Result<()> {
+    write_until(stream, frame, Instant::now() + WRITE_WAIT)
+}
+
+fn write_until(stream: &UnixStream, frame: &ServerFrame, deadline: Instant) -> Result<()> {
     let bytes = framing::encode_frame(frame)?;
-    crate::manager::write_bounded(stream, &bytes, Instant::now() + WRITE_WAIT)
+    crate::manager::write_bounded(stream, &bytes, deadline)
 }
 
 /// Marks the delivery failure of a result produced by an executed command.
@@ -472,9 +518,13 @@ fn write_error(stream: &UnixStream, id: Option<u64>, error: ErrorBody) {
 
 /// Non-blocking `busy` for a request that was not executed.
 pub(super) fn refuse_busy_v1(stream: &UnixStream, id: u64, reason: &str) {
+    refuse_now(stream, id, ErrorCode::Busy, reason);
+}
+
+fn refuse_now(stream: &UnixStream, id: u64, code: ErrorCode, reason: &str) {
     let frame = ServerFrame::Error {
         id: Some(id),
-        error: ErrorBody::new(ErrorCode::Busy, reason),
+        error: ErrorBody::new(code, reason),
     };
     if let Ok(bytes) = framing::encode_frame(&frame) {
         let _ = rustix::net::send(stream, &bytes, crate::control_transport::SEND_NOW);
@@ -483,13 +533,12 @@ pub(super) fn refuse_busy_v1(stream: &UnixStream, id: u64, reason: &str) {
 
 /// `terminating` for a queued request dequeued during shutdown.
 pub(super) fn refuse_terminating_v1(stream: &UnixStream, id: u64) {
-    write_error(
+    // A queued client with a full receive buffer cannot delay worker reaping.
+    refuse_now(
         stream,
-        Some(id),
-        ErrorBody::new(
-            ErrorCode::Terminating,
-            "manager is terminating; owned work is being retired; mutations refused",
-        ),
+        id,
+        ErrorCode::Terminating,
+        "manager is terminating; owned work is being retired; mutations refused",
     );
 }
 
@@ -610,10 +659,15 @@ impl Server {
                 let marks = latency::ExchangeMarks::new(self.latency.clock.clone());
                 let mut conn = ControlConn::v1(&stream, id, ReplyKind::of(&request));
                 conn.latency_marks = Some(&marks);
+                let refusal_wait = if matches!(request, Request::Quiesce {}) {
+                    QUIESCE_REPLY_WAIT
+                } else {
+                    WRITE_WAIT
+                };
                 let code = self
                     .request_v1(&mut conn, request, stop)
                     .err()
-                    .map(|error| conn.fail(&error, self.uncertain));
+                    .map(|error| conn.fail_within(&error, self.uncertain, refusal_wait));
                 self.refresh_latency();
                 let mut trace = self
                     .latency
@@ -1869,7 +1923,13 @@ impl Hub {
     }
 
     /// Waits for writers to leave within the remaining graceful shutdown window.
-    pub(super) fn wait_for_subscribers(&self, deadline: Instant, urgent: &wlr_platform::StopToken) {
+    /// The hub and subscriber mutexes protect only in-memory queues. Writers
+    /// release them before socket I/O, so reacquiring the hub cannot wait on a peer.
+    pub(super) fn wait_for_subscribers(
+        &self,
+        deadline: Instant,
+        urgent: &wlr_platform::StopToken,
+    ) -> Result<()> {
         let mut state = self.lock();
         while !state.subscribers.is_empty() && !urgent.is_stopped() {
             let remaining = deadline.saturating_duration_since(Instant::now());
@@ -1882,6 +1942,19 @@ impl Hub {
                 .wait_timeout(state, remaining.min(Duration::from_millis(25)))
                 .expect("snapshot hub holders never panic while holding the lock");
         }
+        // Intake threads own the writers and are already detached. Any still
+        // draining here can finish on their own or be ended by process exit.
+        // Subscribers own no wallpaper resources, so a slow reader (a tray
+        // that does not read) is reported but does not make the stop unclean.
+        if !state.subscribers.is_empty() {
+            use std::io::Write as _;
+            let _ = writeln!(
+                std::io::stderr(),
+                "manager shutdown: {} subscriber writers still draining at the deadline",
+                state.subscribers.len()
+            );
+        }
+        Ok(())
     }
 }
 

@@ -2,7 +2,7 @@
 
 use std::{
     borrow::Cow,
-    cell::RefCell,
+    cell::{Cell, RefCell},
     collections::{BTreeMap, BTreeSet},
     fs::{self, File},
     io::Read,
@@ -362,9 +362,8 @@ pub(crate) fn cli(mut args: impl Iterator<Item = String>) -> Result<()> {
 
 /// Total time the CLI keeps retrying a request the controller has not taken yet.
 const CLIENT_RETRY_BUDGET: Duration = Duration::from_secs(2);
-/// Whole `quiesce` (unit ExecStop) budget: handshake, the manager's bounded
-/// termination (`SHUTDOWN_GRACE + ESCALATION_REAP + AudioOutput::DROP_JOIN_BOUND`),
-/// the durable quiescent save and its actual process exit. The save is
+/// Whole `quiesce` (unit ExecStop) budget: handshake, bounded manager
+/// steps, the durable quiescent save and actual process exit. The save is
 /// fsyncs that a loaded disk stalls for seconds (live 2026-11-23 13:34: a
 /// clean Shared stop answered after a 12 s budget had run out and the unit
 /// failed), so the budget is the release unit's stop window less the
@@ -378,35 +377,39 @@ const RELEASE_UNIT_TIMEOUT_STOP: Duration = Duration::from_secs(30);
 /// Part of the unit's stop window left to start the ExecStop client itself
 /// (shell launcher plus engine exec on a loaded machine).
 const QUIESCE_BUDGET_SPARE: Duration = Duration::from_secs(5);
-/// Bounded manager steps during quiesce. The Shared attestation before the
-/// offer has one window for both `systemctl show` queries, followed by the
-/// commit wait. The attestation after `accept` has its own shared query
-/// window, followed by the graceful shutdown window (including Shared root
-/// stop delivery), the escalation reap window, and one shared wait for any
-/// remaining controller audio actors.
-const QUIESCE_MANAGER_BOUNDED: Duration = Duration::from_secs(
-    crate::service_supervisor::UNIT_QUERY_WAIT.as_secs()
-        + QUIESCE_COMMIT_WAIT.as_secs()
-        + crate::service_supervisor::UNIT_QUERY_WAIT.as_secs()
-        + SHUTDOWN_GRACE.as_secs()
-        + ESCALATION_REAP.as_secs()
-        + AudioOutput::DROP_JOIN_BOUND.as_secs(),
+#[cfg(target_os = "linux")]
+use crate::service_supervisor::UNIT_QUERY_REAP_WAIT;
+#[cfg(not(target_os = "linux"))]
+const UNIT_QUERY_REAP_WAIT: Duration = Duration::ZERO;
+
+/// Bounded manager steps during quiesce. Each Shared ExecStop attestation
+/// shares a deadline between two unit queries and may reap one failed query.
+/// The first attestation precedes the commit and readiness window and the
+/// offer/accept exchange. The second precedes grace (including the final
+/// readiness check, Shared root stop delivery and subscriber drain),
+/// escalation reap, the shared audio and observer waits, and the final reply.
+/// Durable Store I/O uses the remaining client budget.
+const QUIESCE_MANAGER_BOUNDED: Duration = Duration::from_millis(
+    (2 * (crate::service_supervisor::UNIT_QUERY_WAIT.as_millis()
+        + UNIT_QUERY_REAP_WAIT.as_millis())
+        + QUIESCE_COMMIT_WAIT.as_millis()
+        + control::QUIESCE_ACCEPT_WAIT.as_millis()
+        + SHUTDOWN_GRACE.as_millis()
+        + ESCALATION_REAP.as_millis()
+        + AudioOutput::DROP_JOIN_BOUND.as_millis()
+        + crate::thread_stop::OBSERVER_CLOSE_BOUND.as_millis()
+        + control::QUIESCE_REPLY_WAIT.as_millis()) as u64,
 );
 /// How long a Shared quiesce waits for a group candidate past `RetiringOld`
-/// to commit before it is offered; inside the client's handshake budget and
-/// leaving the bounded termination its whole window.
+/// to commit and checks readiness before sending the offer.
 const QUIESCE_COMMIT_WAIT: Duration = Duration::from_secs(2);
 const _: () = assert!(
-    QUIESCE_CLIENT_BUDGET.as_secs() > QUIESCE_MANAGER_BOUNDED.as_secs(),
-    "every bounded manager step fits the ExecStop budget, with time left for the durable save"
+    QUIESCE_CLIENT_BUDGET.as_millis() > QUIESCE_MANAGER_BOUNDED.as_millis(),
+    "every bounded manager step must fit the ExecStop budget"
 );
 const _: () = assert!(
-    QUIESCE_CLIENT_BUDGET.as_secs()
-        > SHUTDOWN_GRACE.as_secs()
-            + ESCALATION_REAP.as_secs()
-            + AudioOutput::DROP_JOIN_BOUND.as_secs()
-            + 1,
-    "the ExecStop client must outlive the manager's bounded termination"
+    QUIESCE_CLIENT_BUDGET.as_millis() - QUIESCE_MANAGER_BOUNDED.as_millis() >= 1_000,
+    "the ExecStop budget must leave at least one second for the durable save"
 );
 
 /// Refusal text while `last_error` blocks a mutation: the error itself and
@@ -513,7 +516,33 @@ fn send(stream: &mut UnixStream, value: &Value) -> Result<()> {
 
 fn send_until(stream: &mut UnixStream, value: &Value, deadline: Instant) -> Result<()> {
     let bytes = encode_frame(value, MAX_BYTES)?;
-    crate::manager::write_bounded(stream, &bytes, deadline)
+    crate::manager::write_bounded(stream, &bytes, manager_io_deadline(deadline))
+}
+
+thread_local! {
+    static MANAGER_IO_DEADLINE: Cell<Option<Instant>> = const { Cell::new(None) };
+}
+
+fn manager_io_deadline(deadline: Instant) -> Instant {
+    MANAGER_IO_DEADLINE
+        .get()
+        .map_or(deadline, |limit| limit.min(deadline))
+}
+
+/// Caps the worker socket waits of a synchronous manager phase. Shared group
+/// polling can deliver commands and finish handoffs inside those phases.
+struct ManagerIoDeadline(Option<Instant>);
+
+impl ManagerIoDeadline {
+    fn within(deadline: Instant) -> Self {
+        Self(MANAGER_IO_DEADLINE.replace(Some(manager_io_deadline(deadline))))
+    }
+}
+
+impl Drop for ManagerIoDeadline {
+    fn drop(&mut self) {
+        MANAGER_IO_DEADLINE.set(self.0);
+    }
 }
 
 fn encode_frame(value: &Value, limit: usize) -> Result<Vec<u8>> {
@@ -2092,6 +2121,8 @@ struct Server {
     /// The last manager-wide error (decision `protocol/status-error-codes`).
     last_error: Option<wlr_control::protocol::Problem>,
     quiesce: Option<Quiesce>,
+    /// Once the peer is re-attested, settlement shares the shutdown grace.
+    quiesce_grace_deadline: Option<Instant>,
     quiesce_groups: Vec<u64>,
     audio: BTreeMap<String, controller_audio::Slot>,
     recovery: owned_scope::Recovery,
@@ -2426,11 +2457,7 @@ fn serve(directory: &Path, intent: Option<&Path>) -> Result<()> {
         )
     };
     server.stopping_since = Some(Instant::now());
-    let cause = if server.quiesce.is_some() {
-        "quiesce"
-    } else {
-        "signal"
-    };
+    let cause = stop_cause(server.quiesce.is_some(), stop.is_stopped(), result.is_ok());
     server.journal_stop_phase("loop-exit", format_args!(r#","cause":"{cause}""#));
     // Only a signal sets the stop flag inside the loop; quiesce breaks it with
     // `server.quiesce` and leaves the flag clear.
@@ -2442,19 +2469,20 @@ fn serve(directory: &Path, intent: Option<&Path>) -> Result<()> {
     };
     stop.stop();
     front.set_terminating();
-    server.media = None;
     // Installed only now: any SIGINT/SIGTERM recorded from here on repeats a
     // stop already in progress (or arrives during quiesce) and escalates it.
     // Failure to install must not skip cleanup; it only loses the shortcut.
     let (_urgent_signals, urgent) = match crate::termination::install_urgent() {
         Ok((registration, urgent)) => (Some(registration), urgent),
         Err(error) => {
-            eprintln!("manager shutdown: {error:#}");
+            journal(&format!("manager shutdown: {error:#}"));
             (None, wlr_platform::StopToken::default())
         }
     };
-    let deadline = Instant::now() + SHUTDOWN_GRACE;
-    let cleanup = server.terminate_until(Some(&receiver), &urgent, deadline);
+    let deadline = server
+        .quiesce_grace_deadline
+        .unwrap_or_else(|| Instant::now() + SHUTDOWN_GRACE);
+    let cleanup = server.retire_until(Some(&receiver), &urgent, deadline);
     server.latency.refresh(|_, _| false);
     publisher.close(&mut server);
     accept_stop.stop();
@@ -2462,6 +2490,9 @@ fn serve(directory: &Path, intent: Option<&Path>) -> Result<()> {
     // Never make shutdown depend on reconnecting through a mutable path/backlog.
     let wake = rustix::net::shutdown(&accept_wake, rustix::net::Shutdown::Both)
         .context("waking the owned manager listener");
+    // The accept thread only waits in accept on this listener. The shutdown
+    // above wakes it, and the stop flag also covers an accept already
+    // returning. Peer checks use socket options and intake runs separately.
     let accepted = match wake {
         Ok(()) => match accept.join() {
             Ok(result) => result,
@@ -2472,7 +2503,11 @@ fn serve(directory: &Path, intent: Option<&Path>) -> Result<()> {
             Err(error)
         }
     };
-    hub.wait_for_subscribers(deadline, &urgent);
+    let drained = hub.wait_for_subscribers(deadline, &urgent);
+    let cleanup = server.finish_stop(crate::web::finish(
+        crate::web::finish(cleanup, accepted),
+        drained,
+    ));
     let endpoint_cleanup = if cleanup.is_ok() {
         match fs::remove_file(&path) {
             Ok(()) => Ok(()),
@@ -2482,31 +2517,33 @@ fn serve(directory: &Path, intent: Option<&Path>) -> Result<()> {
     } else {
         Ok(())
     };
-    if let Some(quiesce) = &server.quiesce {
+    let reply = if let Some(quiesce) = &server.quiesce {
         use wlr_control::protocol::{ErrorBody, Reply};
 
-        let response =
-            if result.is_ok() && accepted.is_ok() && cleanup.is_ok() && endpoint_cleanup.is_ok() {
-                Ok(Reply::Quiesced {
-                    state_present: quiesce.saved.is_some(),
-                    from_revision: quiesce.from_revision,
-                    revision: server.revision,
-                })
-            } else {
-                Err(ErrorBody::new(
-                    ErrorCode::Internal,
-                    "quiesce failed; no quiescence certificate",
-                ))
-            };
-        control::quiesce_reply(&quiesce.stream, quiesce.id, response);
-    }
+        let response = if result.is_ok() && cleanup.is_ok() && endpoint_cleanup.is_ok() {
+            Ok(Reply::Quiesced {
+                state_present: quiesce.saved.is_some(),
+                from_revision: quiesce.from_revision,
+                revision: server.revision,
+            })
+        } else {
+            Err(ErrorBody::new(
+                ErrorCode::Internal,
+                "quiesce failed; no quiescence certificate",
+            ))
+        };
+        control::quiesce_reply(&quiesce.stream, quiesce.id, response)
+            .context("sending final quiesce reply")
+    } else {
+        Ok(())
+    };
     if let Some(link) = runtime_link {
         // Removed only if it still points at this manager's socket.
         let _ = link.remove();
     }
     let finished = crate::web::finish(
-        crate::web::finish(crate::web::finish(result, accepted), cleanup),
-        endpoint_cleanup,
+        crate::web::finish(result, cleanup),
+        crate::web::finish(endpoint_cleanup, reply),
     );
     let finished = match signal_failure {
         // Cleanup already ran; the failure only changes the exit status so the
@@ -2514,8 +2551,22 @@ fn serve(directory: &Path, intent: Option<&Path>) -> Result<()> {
         Some(error) => crate::web::finish(finished, Err(error)),
         None => finished,
     };
+    drop((_urgent_signals, _signal_wake, stop_origin, _signals));
+    // Server now holds only state and descriptors. OwnedProcess drops its
+    // Child and pidfd without waiting. The observer and audio joins were taken
+    // above, and accepting, subscriber drain and endpoint cleanup are over.
     server.journal_stop_phase("exit", format_args!(r#","ok":{}"#, finished.is_ok()));
     finished
+}
+
+fn stop_cause(quiesce: bool, signalled: bool, loop_ok: bool) -> &'static str {
+    if quiesce {
+        "quiesce"
+    } else if loop_ok && signalled {
+        "signal"
+    } else {
+        "error"
+    }
 }
 
 /// Logs every signal stop with its sender and returns an error for a stop that
@@ -2532,7 +2583,7 @@ fn signal_stop_error(
     let source = classify(origin, supervisor, own);
     let signal = origin.map_or("signal", |origin| signal_name(origin.signal));
     let sender = origin.and_then(|origin| origin.sender);
-    eprintln!(
+    journal(&format!(
         "manager-stop {}",
         json!({
             "event": "signal",
@@ -2547,7 +2598,7 @@ fn signal_stop_error(
                 StopSource::Unknown => "unknown",
             },
         })
-    );
+    ));
     match source {
         StopSource::Foreign(sender) => Some(anyhow::anyhow!(
             "manager stopped by {signal} from pid {} ({}), not by its supervisor; \
@@ -2800,15 +2851,19 @@ impl Server {
         receiver: Option<&ControlReceiver>,
         urgent: &wlr_platform::StopToken,
     ) -> Result<()> {
-        self.terminate_until(receiver, urgent, Instant::now() + SHUTDOWN_GRACE)
+        let deadline = self
+            .quiesce_grace_deadline
+            .unwrap_or_else(|| Instant::now() + SHUTDOWN_GRACE);
+        let cleanup = self.retire_until(receiver, urgent, deadline);
+        self.finish_stop(cleanup)
     }
 
     /// Gives workers and controller audio `SHUTDOWN_GRACE` to retire. A
     /// repeated signal (`urgent`) ends that wait early. If needed, SIGKILL
     /// is followed by `ESCALATION_REAP` to reap owned processes. Unconfirmed
-    /// cleanup keeps the runtime marker for startup recovery. After any final
-    /// Store write, leftover audio actors share one `AudioOutput::DROP_JOIN_BOUND`.
-    fn terminate_until(
+    /// cleanup keeps the runtime marker for startup recovery. Leftover audio
+    /// actors share one `AudioOutput::DROP_JOIN_BOUND` before the final Store write.
+    fn retire_until(
         &mut self,
         receiver: Option<&ControlReceiver>,
         urgent: &wlr_platform::StopToken,
@@ -2817,7 +2872,54 @@ impl Server {
         let cleanup = self.terminate_owned_until(receiver, urgent, deadline);
         let detached = self.release_controller_audio(AudioOutput::DROP_JOIN_BOUND);
         self.journal_stop_phase("audio-released", format_args!(r#","detached":{detached}"#));
-        cleanup
+        if detached == 0 {
+            cleanup
+        } else {
+            crate::web::finish(
+                cleanup,
+                Err(anyhow::anyhow!(
+                    "manager shutdown: {detached} audio actors detached"
+                )),
+            )
+        }
+    }
+
+    fn close_observers(&mut self) -> Result<()> {
+        use crate::thread_stop::{OBSERVER_CLOSE_BOUND, deferred_observer_detached, drop_observer};
+
+        let deadline = Instant::now() + OBSERVER_CLOSE_BOUND;
+        // Wayland dispatch and teardown can be inside the backend when stop
+        // is requested. Run the dependency's joining destructor off-thread.
+        let watch = self
+            .output_source
+            .watch
+            .take()
+            .map(|watch| ("output watch", drop_observer(watch)));
+        let signals = self.signals.request_close();
+        let media = self.media.take();
+        #[cfg(target_os = "linux")]
+        let media_detached = media.is_some_and(|source| source.close(deadline));
+        #[cfg(not(target_os = "linux"))]
+        let media_detached = {
+            drop(media); // The unsupported source has no thread.
+            false
+        };
+        let detached = usize::from(media_detached)
+            + signals
+                .into_iter()
+                .chain([watch])
+                .flatten()
+                .map(|observer| usize::from(deferred_observer_detached(observer, deadline)))
+                .sum::<usize>();
+        self.journal_stop_phase(
+            "observers-closed",
+            format_args!(r#","detached":{detached}"#),
+        );
+        ensure!(
+            detached == 0,
+            "manager shutdown: observers detached ({detached})"
+        );
+        Ok(())
     }
 
     fn terminate_owned_until(
@@ -2828,11 +2930,8 @@ impl Server {
     ) -> Result<()> {
         let mut cleanup = self.shutdown_until(deadline, Some(urgent));
         self.journal_stop_phase("grace-end", format_args!(r#","clean":{}"#, cleanup.is_ok()));
-        if cleanup.is_ok() {
+        if cleanup.is_ok() || !self.needs_recovery_hold() {
             return cleanup;
-        }
-        if !self.needs_recovery_hold() {
-            return self.keep_unclean_store(cleanup);
         }
         let kill = self.escalate_owned_exit();
         self.journal_stop_phase("escalated", format_args!(r#","kill_ok":{}"#, kill.is_ok()));
@@ -2840,6 +2939,7 @@ impl Server {
             cleanup = crate::web::finish(cleanup, Err(error));
         }
         let deadline = Instant::now() + ESCALATION_REAP;
+        let _io = ManagerIoDeadline::within(deadline);
         // Intake still serves read-only requests while owned work is reaped.
         loop {
             self.last_error = cleanup.as_ref().err().map(|error| {
@@ -2886,13 +2986,20 @@ impl Server {
         }
         let reaped = self.owned_processes_reaped().unwrap_or(false);
         self.journal_stop_phase("reap-end", format_args!(r#","reaped":{reaped}"#));
-        let cleanup = crate::web::finish(
+        crate::web::finish(
             cleanup,
             Err(anyhow::anyhow!(
                 "forced manager exit: owned cleanup unconfirmed after escalation (all owned processes reaped: {reaped}); runtime marker kept for startup recovery"
             )),
-        );
-        self.keep_unclean_store(cleanup)
+        )
+    }
+
+    fn finish_stop(&mut self, cleanup: Result<()>) -> Result<()> {
+        let cleanup = crate::web::finish(cleanup, self.close_observers());
+        if cleanup.is_err() {
+            return self.keep_unclean_store(cleanup);
+        }
+        self.save_clean_stop()
     }
 
     fn keep_unclean_store(&mut self, error: Result<()>) -> Result<()> {
@@ -3089,6 +3196,7 @@ impl Server {
             stopping_since: None,
             last_error: None,
             quiesce: None,
+            quiesce_grace_deadline: None,
             quiesce_groups: Vec::new(),
             audio: BTreeMap::new(),
             recovery: owned_scope::Recovery::default(),
@@ -4518,15 +4626,29 @@ impl Server {
         let shared = self.shared_quiesce();
         if shared {
             self.authorize_shared_quiesce(conn.peer()?.0)?;
-            self.await_group_commit()?;
         }
-        let saved = self.quiesce_ready(shared)?;
+        let saved = {
+            let deadline = Instant::now() + QUIESCE_COMMIT_WAIT;
+            let _io = ManagerIoDeadline::within(deadline);
+            if shared {
+                self.await_group_commit(deadline)?;
+            }
+            let saved = self.quiesce_ready(shared)?;
+            ensure!(
+                Instant::now() < deadline,
+                control::Refusal::new(
+                    ErrorCode::PendingTransaction,
+                    "quiesce readiness window elapsed before offer",
+                )
+            );
+            saved
+        };
         let offer = self
             .revision
             .checked_add(1)
             .context("manager revision exhausted")?;
         ensure!(
-            conn.offer(offer, "quiesce-request", stop)?,
+            conn.offer_quiesce(offer, stop)?,
             control::Refusal::new(ErrorCode::NotAccepted, "quiesce offer not accepted")
         );
         ensure!(
@@ -4539,11 +4661,20 @@ impl Server {
         if shared {
             self.authorize_shared_quiesce(conn.peer()?.0)?;
         }
+        let deadline = Instant::now() + SHUTDOWN_GRACE;
+        let _io = ManagerIoDeadline::within(deadline);
         ensure!(
             self.quiesce_ready(shared)? == saved,
             control::Refusal::new(
                 ErrorCode::PendingTransaction,
                 "saved state changed during quiesce offer"
+            )
+        );
+        ensure!(
+            Instant::now() < deadline,
+            control::Refusal::new(
+                ErrorCode::PendingTransaction,
+                "quiesce readiness window elapsed after accept"
             )
         );
         let (peer, id) = conn.peer()?;
@@ -4562,6 +4693,9 @@ impl Server {
     }
 
     fn enter_quiesce(&mut self, quiesce: Quiesce, offer: u64, shared: bool) {
+        let deadline = manager_io_deadline(Instant::now() + SHUTDOWN_GRACE);
+        self.quiesce_grace_deadline = Some(deadline);
+        let _io = ManagerIoDeadline::within(deadline);
         self.snapshot_stop_output_recovery();
         // Acceptance alone is not success. From here the owner must retire even
         // if the requester disconnects; no generic persist may rewrite history.
@@ -4584,11 +4718,10 @@ impl Server {
     /// `shared/group-candidate-generation-scope`). The loop goes on as the
     /// event loop would, bounded by [`QUIESCE_COMMIT_WAIT`]; whatever is not
     /// settled by then is refused by the usual quiesce checks.
-    fn await_group_commit(&mut self) -> Result<()> {
+    fn await_group_commit(&mut self, deadline: Instant) -> Result<()> {
         if !self.group_candidate_committing() {
             return Ok(());
         }
-        let deadline = Instant::now() + QUIESCE_COMMIT_WAIT;
         // Committed, and the group settled as its first frames are
         // confirmed and its sound cut in.
         while self.group_candidate_committing() || !self.shared_groups_quiesce_ready() {
@@ -4602,8 +4735,16 @@ impl Server {
                 ));
                 break;
             }
-            thread::sleep(Duration::from_millis(10));
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            thread::sleep(remaining.min(Duration::from_millis(10)));
         }
+        ensure!(
+            Instant::now() < deadline,
+            control::Refusal::new(
+                ErrorCode::PendingTransaction,
+                "Shared commit wait elapsed before quiesce offer",
+            )
+        );
         Ok(())
     }
 
@@ -4927,24 +5068,26 @@ impl Server {
         // Pin the unreaped child before polling or admitting it to a root scope.
         let mut owned = self.recovery.own_child(ticket, child)?;
         let handshake = (|| -> Result<UnixStream> {
-            let deadline = Instant::now() + Duration::from_secs(5);
+            let deadline = manager_io_deadline(Instant::now() + Duration::from_secs(5));
             let mut stream = loop {
                 match socket.accept() {
                     Ok((stream, _)) => break stream,
                     Err(error) if crate::manager::transient_io(&error) => {
-                        ensure!(Instant::now() < deadline, "worker handshake timed out");
+                        let remaining = deadline.saturating_duration_since(Instant::now());
+                        ensure!(!remaining.is_zero(), "worker handshake timed out");
                         ensure!(
                             owned.try_wait()?.is_none(),
                             "worker exited during handshake"
                         );
-                        thread::sleep(Duration::from_millis(10));
+                        thread::sleep(remaining.min(Duration::from_millis(10)));
                     }
                     Err(error) => return Err(error.into()),
                 }
             };
             stream.set_read_timeout(Some(Duration::from_secs(5)))?;
             stream.set_write_timeout(Some(Duration::from_secs(5)))?;
-            let hello = receive(&mut stream, 4096)?;
+            let deadline = manager_io_deadline(Instant::now() + Duration::from_secs(5));
+            let hello = receive_until(&mut stream, 4096, deadline, None)?;
             check_peer(&stream, Some(owned.id()))?;
             ensure!(
                 hello["token"] == token && hello["pid"] == owned.id(),
@@ -5062,7 +5205,7 @@ impl Server {
         crate::manager::write_bounded(
             &worker.stream,
             &frame,
-            Instant::now() + Duration::from_secs(5),
+            manager_io_deadline(Instant::now() + Duration::from_secs(5)),
         )?;
         // Keep the bootstrap covers alive through the write.
         drop(media_snapshot);
@@ -6132,10 +6275,11 @@ impl Server {
         Ok(())
     }
 
-    /// Graceful-only shutdown for tests; production uses [`Self::terminate_until`].
+    /// Graceful-only shutdown for tests; production uses [`Self::retire_until`].
     #[cfg(test)]
     fn shutdown(&mut self) -> Result<()> {
-        self.shutdown_until(Instant::now() + SHUTDOWN_GRACE, None)
+        self.shutdown_until(Instant::now() + SHUTDOWN_GRACE, None)?;
+        self.save_clean_stop()
     }
 
     fn begin_shutdown(&mut self) {
@@ -6165,6 +6309,7 @@ impl Server {
         deadline: Instant,
         urgent: Option<&wlr_platform::StopToken>,
     ) -> Result<()> {
+        let _io = ManagerIoDeadline::within(deadline);
         self.begin_shutdown();
         let group_stop = self.signal_group_roots();
         let mut errors = Vec::new();
@@ -6291,9 +6436,13 @@ impl Server {
             bail!("manager shutdown: {}", errors.join("; "));
         }
         ensure!(
-            cleanup_complete,
+            cleanup_complete && Instant::now() < deadline,
             "manager shutdown: owned cleanup is unconfirmed"
         );
+        Ok(())
+    }
+
+    fn save_clean_stop(&mut self) -> Result<()> {
         self.durable_stop_save(|server| {
             if server.quiesce.is_some() {
                 server.save_quiescent()

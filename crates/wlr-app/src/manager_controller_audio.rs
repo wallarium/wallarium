@@ -991,7 +991,14 @@ impl Server {
                 }
                 Ok(None) => false,
                 Err(fault) if slot.phase == Phase::Stopping => {
-                    eprintln!("manager output {name}: joining stopping audio actor: {fault:#}");
+                    let fault = fault.context(format!("joining stopping audio actor for {name}"));
+                    slot.failure = Some(bounded(&fault));
+                    if independent && !self.recovery.shutdown_started() {
+                        release_failed_slot = true;
+                        joined_failure = Some(fault);
+                    } else {
+                        slot_error = Some(fault);
+                    }
                     true
                 }
                 Err(fault) => {
@@ -2072,7 +2079,7 @@ impl Server {
         }
     }
 
-    /// Releases the slots still owned after the final shutdown Store write.
+    /// Releases slots still owned after retirement, before the final Store write.
     pub(super) fn release_controller_audio(&mut self, bound: Duration) -> usize {
         let mut outputs: Vec<_> = std::mem::take(&mut self.audio)
             .into_values()

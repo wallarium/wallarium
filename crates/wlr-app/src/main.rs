@@ -72,6 +72,7 @@ mod service_supervisor;
 #[allow(unsafe_code)]
 mod signal_origin;
 mod termination;
+mod thread_stop;
 mod trusted_worker;
 mod video;
 mod wake;

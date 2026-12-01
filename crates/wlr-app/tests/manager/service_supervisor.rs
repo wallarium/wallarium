@@ -37,13 +37,16 @@ impl Drop for Fixture {
 #[cfg(target_os = "linux")]
 #[test]
 fn one_attestation_window_bounds_both_unit_queries() {
-    let mut command = Command::new("/bin/sh");
-    command.args(["-c", "printf 'Id=x.service\\n' && exec /bin/sleep 2"]);
+    let query = || {
+        let mut command = Command::new("/bin/sh");
+        command.args(["-c", "printf 'Id=x.service\\n' && exec /bin/sleep 2"]);
+        command
+    };
 
     let start = Instant::now();
     let deadline = start + UNIT_QUERY_WAIT;
-    let first = read_unit_query_output(&mut command, deadline);
-    let second = read_unit_query_output(&mut command, deadline);
+    let first = read_unit_query_output(query(), deadline);
+    let second = read_unit_query_output(query(), deadline);
     let elapsed = start.elapsed();
 
     assert_eq!(
