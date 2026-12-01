@@ -185,6 +185,29 @@ class ArchCheckTests(unittest.TestCase):
         """)
         self.assert_clean()
 
+    def test_factory_from_another_file(self):
+        self.write("crates/wlr-video/src/tools.rs", """
+            use std::process::Command;
+            pub fn ffmpeg() -> Result<Command, E> { Ok(Command::new("ffmpeg")) }
+        """)
+        self.write(RUN, "fn run() -> Result<(), E> {\n    tools::ffmpeg()?.spawn()?;\n    Ok(())\n}\n")
+        self.assert_violation(f"{RUN}:2: spawn:")
+
+    def test_command_handed_to_supervised_is_allowed(self):
+        self.write(RUN, """
+            use std::process::Command;
+            fn ffmpeg() -> Result<Command, E> { Ok(Command::new("x")) }
+            fn run() -> Result<(), E> {
+                let command = ffmpeg()?;
+                let mut process = Supervised::spawn(command, &P)?;
+                let child = Some(process.child()).unwrap();
+                child.status();
+                process.status()?;
+                Ok(())
+            }
+        """)
+        self.assert_clean()
+
     def test_text_mentions_are_ignored(self):
         self.write(RUN, """
             // let _ = Command::new("x").spawn();
@@ -259,6 +282,29 @@ class ArchCheckTests(unittest.TestCase):
             ('fn cmd() -> Command { Command::new("x") }\nfn run() { cmd().arg("y").output(); }', 2),
             ('fn run(c: &mut std::process::Command) { c.spawn(); }', 1),
             ('struct Runner { command: Command }\nfn run(c: Runner) { c.command.status(); }', 2),
+            (
+                'fn ffmpeg() -> Result<Command, E> { Ok(Command::new("x")) }\n'
+                'fn run() -> Result<(), E> { let mut c = ffmpeg()?; c.spawn()?; Ok(()) }',
+                2,
+            ),
+            (
+                'fn ffmpeg() -> Option<std::process::Command> { None }\n'
+                'fn run() { ffmpeg().unwrap().output(); }',
+                2,
+            ),
+            (
+                'use std::process::Command;\nimpl Job {\n'
+                '    fn cmd(&self) -> Command { Command::new("x") }\n'
+                '    fn run(&self) { let mut c = self.cmd(); c.spawn(); }\n}',
+                4,
+            ),
+            (
+                'fn run() {\n    let mut c = Command::new("x");\n    let r = &mut c;\n'
+                '    let moved = r;\n    moved.status();\n}',
+                5,
+            ),
+            ('fn run() { Some(Command::new("x")).unwrap().spawn(); }', 1),
+            ('fn run() { let c = Box::new(Command::new("x")); (c).output(); }', 1),
         ):
             with self.subTest(source=source):
                 self.write(RUN, source)

@@ -38,10 +38,15 @@ COMMAND_TYPE = r"(?:(?:std\s*::\s*)?process\s*::\s*)?Command"
 COMMAND_NAME = re.compile(
     rf"\b(\w+)\s*:\s*(?:&\s*(?:'\w+\s+)?(?:mut\s+)?)?{COMMAND_TYPE}\b(?!\s*::)"
 )
-COMMAND_FACTORY = re.compile(rf"\bfn\s+(\w+)\s*\([^)]*\)\s*->\s*{COMMAND_TYPE}\b")
-LOCAL_CALL = re.compile(r"\blet\s+(?:mut\s+)?(\w+)\s*=\s*((?:\w+\s*::\s*)*\w+)\s*\(")
+COMMAND_USE = re.compile(
+    r"\bprocess\s*::\s*(?:Command\b|\{[^}]*\bCommand\b|\*)|\bCommand\s*::\s*new\b"
+)
+COMMAND_FACTORY = re.compile(r"\bfn\s+(\w+)\b[^{;]*?->([^{;]*)")
+RETURN_TYPE_END = re.compile(r"\bwhere\b")
+COMMAND_WORD = re.compile(r"\bCommand\b")
 RUN_METHOD = re.compile(r"\.\s*(?:spawn|output|status)\s*\(\s*\)")
 RUST_TOKEN = re.compile(r"::|\w+|[^\s]")
+BRACKETS = {")": "(", "]": "[", "}": "{"}
 
 
 @dataclass(frozen=True)
@@ -303,55 +308,139 @@ def is_constructor(path: list[str]) -> bool:
     )
 
 
-def command_receiver(tokens: list[str], parens: dict[int, int], receiver: int,
-                     names: set[str], factories: set[str]) -> bool:
-    """Walk a method chain back to its named receiver, constructor or factory."""
-    while receiver >= 0 and tokens[receiver] == ")":
-        opening = parens.get(receiver, 0)
-        if opening < 1:
-            return False
-        callee = opening - 1
-        if callee >= 1 and tokens[callee - 1] == ".":
-            receiver = callee - 2
-            continue
+def is_wrapper(path: list[str]) -> bool:
+    """A tuple struct, enum variant or Type::new call that may carry its argument."""
+    last = path[-1]
+    return last[:1].isupper() or (last == "new" and len(path) > 1 and path[-2][:1].isupper())
+
+
+def command_factories(code: str) -> set[str]:
+    """Name every function whose return type mentions Command, wrapped or not."""
+    if not COMMAND_USE.search(code):
+        return set()
+    return {
+        factory[1] for factory in COMMAND_FACTORY.finditer(code)
+        if COMMAND_WORD.search(RETURN_TYPE_END.split(factory[2], 1)[0])
+    }
+
+
+
+class CommandExpressions:
+    """Decide from tokens whether an expression evaluates to a Command.
+
+    Names come from Command-typed declarations and from let bindings whose
+    value is a Command, a reference to one or a wrapper around one. Calls of
+    factories (any function in the workspace returning a type that mentions
+    Command) count too. Shadowing, aliases and pattern bindings are not
+    resolved; ambiguous names are treated as Command.
+    """
+
+    def __init__(self, code: str, factories: set[str]):
+        self.factories = factories
+        self.tokens = []
+        self.offsets = []
+        self.opening = {}
+        self.closing = {}
+        stack = []
+        for token in RUST_TOKEN.finditer(code):
+            index = len(self.tokens)
+            self.tokens.append(token[0])
+            self.offsets.append(token.start())
+            if token[0] in "([{":
+                stack.append(index)
+            elif token[0] in BRACKETS:
+                while stack and self.tokens[stack[-1]] != BRACKETS[token[0]]:
+                    stack.pop()
+                if stack:
+                    self.opening[index] = stack.pop()
+                    self.closing[self.opening[index]] = index
+        self.names = set(COMMAND_NAME.findall(code))
+        self.bind_locals()
+
+    def skip_group(self, index: int) -> int:
+        return self.closing.get(index, index) if self.tokens[index] in "([{" else index
+
+    def bind_locals(self):
+        tokens = self.tokens
+        bindings = []
+        for index, token in enumerate(tokens):
+            if token != "let":
+                continue
+            name = index + 1
+            if name < len(tokens) and tokens[name] == "mut":
+                name += 1
+            if name >= len(tokens) or not tokens[name].isidentifier():
+                continue
+            cursor = name + 1
+            while cursor < len(tokens) and tokens[cursor] not in {"=", ";"}:
+                cursor = self.skip_group(cursor) + 1
+            if cursor >= len(tokens) or tokens[cursor] != "=":
+                continue
+            cursor += 1
+            while cursor < len(tokens) and tokens[cursor] != ";":
+                cursor = self.skip_group(cursor) + 1
+            bindings.append((tokens[name], cursor - 1))
+        changed = True
+        while changed:
+            changed = False
+            for name, end in bindings:
+                if name not in self.names and self.yields_command(end):
+                    self.names.add(name)
+                    changed = True
+
+    def call_path(self, callee: int) -> list[str]:
         beginning = callee
+        tokens = self.tokens
         while beginning >= 2 and tokens[beginning - 1] == "::" and tokens[beginning - 2].isidentifier():
             beginning -= 2
-        return tokens[callee] in factories or is_constructor(tokens[beginning:opening:2])
-    return receiver >= 0 and tokens[receiver] in names
+        return tokens[beginning:callee + 1:2]
+
+    def argument_ends(self, opening: int, closing: int) -> list[int]:
+        ends = []
+        cursor = opening + 1
+        while cursor < closing:
+            if self.tokens[cursor] == ",":
+                ends.append(cursor - 1)
+            cursor = self.skip_group(cursor) + 1
+        ends.append(closing - 1)
+        return [end for end in ends if end > opening]
+
+    def yields_command(self, end: int) -> bool:
+        tokens = self.tokens
+        while True:
+            while end >= 0 and tokens[end] == "?":
+                end -= 1
+            if end < 0:
+                return False
+            if tokens[end] != ")":
+                return tokens[end] in self.names
+            opening = self.opening.get(end)
+            if opening is None:
+                return False
+            callee = opening - 1
+            if callee < 0 or not tokens[callee].isidentifier():
+                return any(self.yields_command(item) for item in self.argument_ends(opening, end))
+            if tokens[callee] in self.factories:
+                return True
+            if callee >= 1 and tokens[callee - 1] == ".":
+                end = callee - 2
+                continue
+            path = self.call_path(callee)
+            if is_constructor(path):
+                return True
+            if is_wrapper(path):
+                return any(self.yields_command(item) for item in self.argument_ends(opening, end))
+            return False
 
 
-def first_launch(code: str) -> int | None:
-    """Identify Command receivers from local declarations and call chains.
-
-    This source check uses file-wide names and does not resolve Rust types,
-    aliases, shadowing or functions defined in other files.
-    """
+def first_launch(code: str, factories: set[str]) -> int | None:
+    """Return the line of the first run method called on a Command."""
     if not RUN_METHOD.search(code):
         return None
-    names = set(COMMAND_NAME.findall(code))
-    factories = set(COMMAND_FACTORY.findall(code))
-    for local in LOCAL_CALL.finditer(code):
-        path = re.split(r"\s*::\s*", local[2])
-        if path[-1] in factories or is_constructor(path):
-            names.add(local[1])
-
-    tokens = []
-    offsets = []
-    parens = {}
-    openings = []
-    for token in RUST_TOKEN.finditer(code):
-        index = len(tokens)
-        tokens.append(token[0])
-        offsets.append(token.start())
-        if token[0] == "(":
-            openings.append(index)
-        elif token[0] == ")" and openings:
-            parens[index] = openings.pop()
-
+    expressions = CommandExpressions(code, factories)
     for match in RUN_METHOD.finditer(code):
-        dot = bisect_left(offsets, match.start())
-        if command_receiver(tokens, parens, dot - 1, names, factories):
+        dot = bisect_left(expressions.offsets, match.start())
+        if expressions.yields_command(dot - 1):
             return code.count("\n", 0, match.start()) + 1
     return None
 
@@ -369,11 +458,11 @@ def check_spawn(root: Path, _config: Config) -> list[Violation]:
             test_modules.update(external)
             sources[path] = code
 
+    sources = {path: code for path, code in sources.items() if path.resolve() not in test_modules}
+    factories = set().union(*map(command_factories, sources.values()))
     violations = []
     for path, code in sources.items():
-        if path.resolve() in test_modules:
-            continue
-        line = first_launch(code)
+        line = first_launch(code, factories)
         if line is None:
             continue
         violations.append(Violation(
