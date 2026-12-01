@@ -51,8 +51,9 @@ the picker, the tray and the service must come from the same release.
   `steamapps/common/wallpaper_engine/assets`. Install Wallpaper Engine in Steam (see
   [install](install.md#before-you-start)) or point the picker to the folder: Settings, Library,
   **Resources folder…**.
-- **"Not supported by the engine" with a reason.** The scene uses a feature Wallarium does not have
-  yet. See [compatibility](compatibility.md).
+- **"Wallpaper “…” was not applied" after Apply.** The previous wallpaper stays. Open **Details**:
+  if the reason names an unsupported feature, the scene uses something Wallarium does not have yet.
+  See [supported features](features.md) and [compatibility](compatibility.md).
 - **"scene wallpapers are unavailable (path-missing)".** The shader or script worker named in
   `install.json` is missing or not trusted. Reinstall; on a source install, run `engine-install`
   again.

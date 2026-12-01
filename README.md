@@ -112,14 +112,16 @@ Full instructions, including the optional web-wallpaper runtime and uninstalling
 
 | Wallpaper type | Status |
 |---|---|
-| **Scene** | Supported. Images, effects and authored shaders, particles, text, puppet animation, lighting, camera parallax, sound and audio-reactive effects, user properties and presets, SceneScript. Not every scene works yet: unsupported features are refused with a clear reason instead of drawing garbage. |
+| **Scene** | Supported. Images, effects and authored shaders, particles, text, puppet animation, lighting, camera parallax, sound and audio-reactive effects, user properties and presets, SceneScript. Particles include trails, ropes and cursor-reactive effects (particles pulled towards or pushed away from the mouse). Not every scene works yet: unsupported features are refused with a clear reason instead of drawing garbage. Full list: [supported features](docs/user/features.md). |
 | **Video** | Supported. Hardware decoding through VA-API with a CPU fallback, looping, sound. HDR and high-bit-depth video are limited. |
 | **Web** | **Experimental.** HTML, CSS, JavaScript, Canvas and part of WebGL in a sandboxed browser, with properties, audio visualizers and mouse input. Slower than the other two types (see [Performance](#performance)). |
 | **Application** | **Not supported.** Wallarium never runs executables shipped inside wallpapers. Unity WebGL builds are treated as Web wallpapers. |
 
-The picker marks each wallpaper as supported, partial or unsupported before you apply it. In the
-developer's own library of 128 Workshop items, 105 played in the last full compatibility run.
-More: [docs/user/compatibility.md](docs/user/compatibility.md).
+Application wallpapers and presets without their base wallpaper are marked unsupported in the picker
+before you apply them; a scene that uses an unsupported feature is refused when you apply it, the
+previous wallpaper stays, and the picker shows the reason. In the latest check of the developer's own
+library, 68 of 70 scenes loaded and drew. More: [docs/user/features.md](docs/user/features.md) and
+[docs/user/compatibility.md](docs/user/compatibility.md).
 
 Desktop support:
 
@@ -204,8 +206,10 @@ Pick the one that suits your desktop; the numbers above should help.
 
 - **Web wallpapers are experimental.** They reach about 20 frames/s instead of 30, WebGL-heavy pages
   can be very slow, and each monitor runs its own browser, so two monitors cost twice as much.
-- **Not every scene works.** Some particle modes, shader features, perspective layers and video
-  textures inside scenes are still missing; the picker tells you which wallpapers are affected.
+- **Not every scene works.** Some particle operators, shader features, 3D-tilted layers, 3D models
+  and video textures inside scenes are still missing, and camera zoom and puppet physics are ignored.
+  Such a scene is refused with the reason when you apply it. See
+  [supported features](docs/user/features.md).
 - **Application wallpapers** (executables) are not supported and will not be.
 - **GNOME is not supported.** Hyprland, Sway and KDE should work but have not been tested on a
   real desktop yet; niri is the only desktop tested every day.
@@ -222,6 +226,7 @@ More symptoms and fixes: [docs/user/troubleshooting.md](docs/user/troubleshootin
 - [Installation](docs/user/install.md): release archive, AUR, web runtime, autostart, uninstall.
 - [Usage](docs/user/usage.md): the picker, the tray and the command line.
 - [Configuration](docs/user/configuration.md): frame rate, power policies, sound, where files live.
+- [Supported features](docs/user/features.md): a checklist of the scene, video and web features.
 - [Compatibility](docs/user/compatibility.md): what plays and what does not.
 - [Troubleshooting](docs/user/troubleshooting.md): logs and common problems.
 

@@ -6,38 +6,71 @@ Wallarium plays Wallpaper Engine projects of three types: **Scene**, **Video** a
 **Application** wallpapers are not supported. The type comes from the project's metadata, and
 anything Wallarium cannot play is refused with a reason instead of being drawn wrong.
 
-Before you apply a wallpaper, the picker asks the engine and marks the card **Supported by the
-engine**, **Partially supported** or **Not supported by the engine** with the reason. In the
-developer's library of 128 Workshop items (scenes, videos and web pages), 105 played in the last full
-compatibility run; most of the rest stop on one missing feature listed below.
+The full checklist of supported scene, video and web features is on
+[supported features](features.md).
+
+## How a refusal reaches you
+
+Before you apply a wallpaper, the picker checks only the project's metadata. It marks
+**Not supported by the engine** with the reason (hover the badge) for application wallpapers,
+projects of an unknown type and presets whose base wallpaper is not installed. For scenes, videos and
+web wallpapers the details panel says **Supported by the engine** once the project and its files can
+be read; the scene's features are not checked at this point, so a scene can still be refused when
+it starts.
+
+A scene that uses an unsupported feature is refused when you apply it: it does not start, the
+monitor goes back to its previous wallpaper, and the picker shows **Wallpaper “…” was not applied**.
+Open **Details** under that message to see the engine's reason, which names the file and the
+feature (for example `particle operator vortex`). The same reason is in the service log
+(`journalctl --user -u wallarium.service -b`). The command-line `wallarium preview` prints it in
+the terminal.
+
+In the latest check of the developer's library, 68 of its 70 scenes loaded and drew; the other two
+stop on a refraction normal map format and on a video texture inside the scene. Loading proves that
+nothing is refused, not that every frame matches Wallpaper Engine.
 
 ## Scene
 
-Supported:
+Supported, in short (details and limits: [supported features](features.md)):
 
 - packages (`scene.pkg`) and textures (`.tex`), image layers, blend modes, compositions and
-  groups;
+  groups, flat perspective layers and `shape` quads;
 - the built-in effects and the wallpaper's own shaders, compiled in a sandboxed worker;
-- particle systems with the common emitters, initializers, operators and renderers;
+- particle systems with the common emitters, initializers, operators and renderers, including
+  `upright` sprites, trails and ropes, and particles that are pulled towards or pushed away from
+  the mouse cursor;
 - text layers with fonts, including system font aliases;
-- puppet (skeletal) animation, models, lighting, the camera and parallax;
-- sound objects and audio-reactive effects;
+- puppet (skeletal) animation, lighting, camera shake and parallax;
+- sound objects, including several files played in order, and audio-reactive effects;
 - property animation, user properties and presets;
 - SceneScript, run in a sandboxed worker;
-- mouse input (parallax, cursor effects, clicks on the wallpaper).
+- mouse input (parallax, cursor effects, particles, clicks on the wallpaper).
 
-Not supported yet (the picker names the feature):
+Refused (the reason names the feature):
 
-- some particle modes (refraction on perspective sprites, `upright` sprites, certain atlas
-  combinations);
-- some shader features of individual wallpapers;
-- perspective image layers and `shape` layers;
+- some particle setups: `vortex` and other uncommon operators and initializers, more than one
+  emitter in a system, emitter delay and duration, refraction on perspective sprites or with an
+  unusual normal map, certain atlas combinations, child systems that inherit control points;
+- some shader features of individual wallpapers, and modified copies of a few built-in effects;
+- perspective layers with depth or tilted in 3D, layers rotated about the X or Y axis, shapes other
+  than `quad`;
+- 3D model objects;
 - video files used as textures inside a scene;
-- sound objects that play several files in a sequence;
-- text that is not valid UTF-8.
+- volumetric lights;
+- text in scripts other than Latin, Cyrillic, Arabic and CJK, Arabic mixed with left-to-right text,
+  non-zero letter or line spacing, variable fonts;
+- animated PNG and WebP images;
+- scripts attached directly to an object (the old style).
+
+Ignored without a refusal (the scene plays, but differs from Wallpaper Engine):
+
+- camera zoom;
+- puppet attachments and bone simulation (physics);
+- the HDR bloom settings (the standard bloom is used);
+- a particle emitter placed on a control point that follows the mouse emits from its own origin.
 
 Very large scenes can exceed the engine's memory budget for decoded textures and are refused with
-`BudgetExceeded`.
+`BudgetExceeded`; a hidden layer over the budget is skipped with a warning instead.
 
 ## Video
 
