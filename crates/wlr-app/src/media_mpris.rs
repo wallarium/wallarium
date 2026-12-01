@@ -142,6 +142,30 @@ impl Source {
             .cloned()
     }
 
+    /// Requests stop and returns whether the observer had to be detached.
+    pub(crate) fn close(mut self, deadline: Instant) -> bool {
+        self.close_thread(deadline)
+    }
+
+    fn close_thread(&mut self, deadline: Instant) -> bool {
+        let Some((stop, thread)) = self.thread.take() else {
+            return false;
+        };
+        // EOF wakes the async stop branch. The deadline also covers native
+        // setup and teardown before that branch can complete.
+        drop(stop);
+        crate::thread_stop::observer_detached("MPRIS", thread, deadline)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_thread(stop: UnixStream, thread: JoinHandle<()>) -> Self {
+        Self {
+            slot: Slot::default(),
+            discovery_deadline: Instant::now(),
+            thread: Some((stop, thread)),
+        }
+    }
+
     #[cfg(test)]
     pub(crate) fn fake() -> (Self, Slot) {
         Self::fake_pending(Duration::ZERO)
@@ -163,12 +187,7 @@ impl Source {
 
 impl Drop for Source {
     fn drop(&mut self) {
-        if let Some((stop, thread)) = self.thread.take() {
-            drop(stop);
-            if thread.join().is_err() {
-                eprintln!("manager MPRIS: observer thread panicked");
-            }
-        }
+        self.close_thread(Instant::now() + crate::thread_stop::OBSERVER_CLOSE_BOUND);
     }
 }
 

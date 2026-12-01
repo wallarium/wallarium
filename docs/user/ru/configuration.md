@@ -100,7 +100,7 @@ cat > settings.json <<'EOF'
 {"power": {"idle": {"mode": "pause", "after_s": 900},
            "battery": {"mode": "reduce", "fps": 20}}}
 EOF
-S=~/.local/state/wallarium-store/$(cut -c1-8 /proc/sys/kernel/random/boot_id)
+S="$XDG_RUNTIME_DIR/wallarium/store"
 wallarium manager set-settings --state-dir "$S" --config settings.json
 ```
 
@@ -190,8 +190,8 @@ wallarium manager apply --state-dir "$S" --config desired.json
 |---|---|
 | `~/.config/wallarium/gui.json` | Настройки окна выбора: язык, тема, каталоги библиотеки, каталог ресурсов |
 | `~/.cache/wallarium/` | Индекс каталога, миниатюры, результаты проверки совместимости |
-| `~/.local/state/wallarium/` | Сохранённые назначения и какие мониторы работают (переживают перезагрузку) |
-| `~/.local/state/wallarium-store/<boot>/` | Состояние текущей загрузки системы |
+| `~/.local/state/wallarium/` | Сохранённые назначения, настройки обоев и manager, включённые мониторы и их реестр (переживают выход и перезагрузку) |
+| `$XDG_RUNTIME_DIR/wallarium/store/` | Рабочее состояние службы Linux, сбрасывается при удалении runtime-каталога после выхода из последнего сеанса или при перезагрузке |
 | `~/.local/share/wallarium/install.json` | Где установлены движок, вспомогательные программы и среда CEF (`/usr/share/wallarium/install.json` для пакетов) |
 
 Каталоги состояния доступны только вам. Если файл записан версией с другим форматом, он

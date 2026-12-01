@@ -76,8 +76,7 @@ fn pointer_cli_accepts_on_and_off_and_checks_other_values() {
 struct Fixture {
     root: PathBuf,
     child: Option<Child>,
-    /// Name of the boot state directory; a new name stands in for a reboot
-    /// (the launcher keys it by boot_id).
+    /// Name of the Store directory. A new directory models losing runtime state.
     boot: &'static str,
     /// Extra `serve` arguments (`--intent-dir`).
     serve_args: Vec<std::ffi::OsString>,

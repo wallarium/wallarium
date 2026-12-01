@@ -178,10 +178,13 @@ wallarium preview "$P" --assets "$A" $WORKERS \
 
 ### Управление службой
 
-Служба хранит состояние текущей работы в каталоге, названном по текущей загрузке системы:
+Служба Linux хранит рабочее состояние в runtime-каталоге пользователя. При перезапуске
+службы Store сохраняется. После удаления runtime-каталога при выходе или перезагрузке
+служба загружает сохранённые обои, настройки и список включённых мониторов. Записи
+о сбоях и временный переключатель `desktop-policy` сбрасываются.
 
 ```sh
-S=~/.local/state/wallarium-store/$(cut -c1-8 /proc/sys/kernel/random/boot_id)
+S="$XDG_RUNTIME_DIR/wallarium/store"
 
 wallarium manager status --state-dir "$S"                    # мониторы, обои, состояние, проблемы
 wallarium manager pause  --state-dir "$S" --output eDP-1     # пауза на одном мониторе (--output можно повторять)

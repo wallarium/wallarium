@@ -703,11 +703,7 @@ fn running_stream_without_timing_counts_the_lead_from_written_frames() {
     assert!(!lead_available(&blind(START_FRAMES), 96_000, now).unwrap());
 }
 
-/// Dropping the handle waits for an actor that ends at stop, and gives up on
-/// one that does not (held in quarantine or a native call) after
-/// `DROP_JOIN_BOUND` instead of hanging the dropping thread.
-#[test]
-fn dropping_an_output_waits_for_its_actor_only_within_the_bound() {
+fn output_that_retires_at_stop() -> Output {
     let (mut output, _events, _commands) = Output::cpu_channel();
     let cancelled = Arc::clone(&output.cancelled);
     output.join = Some(thread::spawn(move || {
@@ -718,33 +714,81 @@ fn dropping_an_output_waits_for_its_actor_only_within_the_bound() {
             operational_fault: None,
         }
     }));
+    output
+}
+
+/// Dropping the handle waits for an actor that ends at stop, and gives up on
+/// one that does not (held in quarantine or a native call) after
+/// `DROP_JOIN_BOUND` instead of hanging the dropping thread.
+#[test]
+fn dropping_an_output_waits_for_its_actor_only_within_the_bound() {
+    let bound = Output::DROP_JOIN_BOUND;
+    let output = output_that_retires_at_stop();
     let started = Instant::now();
     drop(output);
     assert!(
-        started.elapsed() < DROP_JOIN_BOUND / 2,
+        started.elapsed() < bound / 2,
         "an actor that ends at stop is joined at once: {:?}",
         started.elapsed()
     );
 
-    let (mut output, _events, _commands) = Output::cpu_channel();
-    let (release, stuck) = mpsc::channel::<()>();
-    output.join = Some(thread::spawn(move || {
-        let _ = stuck.recv();
-        Retirement {
-            operational_fault: None,
-        }
-    }));
+    let (output, release) = Output::cpu_stuck_actor();
     let (dropped, done) = mpsc::channel();
     let started = Instant::now();
     thread::spawn(move || {
         drop(output);
         let _ = dropped.send(started.elapsed());
     });
-    let waited = done.recv_timeout(DROP_JOIN_BOUND + Duration::from_secs(3));
+    let waited = done.recv_timeout(bound + Duration::from_secs(3));
     drop(release);
     let waited = waited.expect("dropping the handle of a stuck actor returns");
     assert!(
-        waited >= DROP_JOIN_BOUND && waited < DROP_JOIN_BOUND + Duration::from_secs(1),
+        waited >= bound && waited < bound + Duration::from_secs(1),
         "{waited:?}"
     );
+}
+
+#[test]
+fn releasing_three_stuck_outputs_uses_one_deadline_even_including_drop() {
+    let [
+        (first, release_first),
+        (second, release_second),
+        (third, release_third),
+    ] = std::array::from_fn(|_| Output::cpu_stuck_actor());
+    let mut outputs = [first, second, third];
+    let bound = Output::DROP_JOIN_BOUND;
+    let started = Instant::now();
+    let detached = Output::release_all(&mut outputs, bound);
+    assert!(
+        outputs
+            .iter()
+            .all(|output| { output.cancelled.load(Ordering::Acquire) && output.join.is_none() })
+    );
+    // Keep the actors blocked until dropping their former owners has returned.
+    drop(outputs);
+    let elapsed = started.elapsed();
+    drop([release_first, release_second, release_third]);
+    assert_eq!(detached, 3);
+    assert!(
+        elapsed >= bound && elapsed < bound + Duration::from_secs(1),
+        "{elapsed:?}"
+    );
+}
+
+#[test]
+fn releasing_outputs_cancels_all_actors_before_waiting_for_the_stuck_one() {
+    let (stuck, release) = Output::cpu_stuck_actor();
+    let mut outputs = [
+        stuck,
+        output_that_retires_at_stop(),
+        output_that_retires_at_stop(),
+    ];
+    let bound = Output::DROP_JOIN_BOUND;
+    let started = Instant::now();
+    let detached = Output::release_all(&mut outputs, bound);
+    drop(outputs);
+    let elapsed = started.elapsed();
+    drop(release);
+    assert_eq!(detached, 1);
+    assert!(elapsed < bound + Duration::from_secs(1), "{elapsed:?}");
 }

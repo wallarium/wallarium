@@ -475,14 +475,24 @@ impl Monitor {
     pub(crate) fn snapshot(&self) -> Snapshot {
         *self.latest.lock().expect("power snapshot poisoned")
     }
+
+    pub(crate) fn request_close(&mut self) -> Option<JoinHandle<()>> {
+        let join = self.join.take()?;
+        // The socket wakes poll. A sysfs read in progress can still hold
+        // the thread in a driver until the kernel returns.
+        let _ = self.stop.shutdown(Shutdown::Both);
+        Some(join)
+    }
 }
 
 impl Drop for Monitor {
     fn drop(&mut self) {
-        let _ = self.stop.shutdown(Shutdown::Both);
-        if let Some(join) = self.join.take() {
-            // A panicked thread has already lost its state; nothing to recover.
-            let _ = join.join();
+        if let Some(join) = self.request_close() {
+            crate::thread_stop::observer_detached(
+                "power supply",
+                join,
+                Instant::now() + crate::thread_stop::OBSERVER_CLOSE_BOUND,
+            );
         }
     }
 }

@@ -991,7 +991,14 @@ impl Server {
                 }
                 Ok(None) => false,
                 Err(fault) if slot.phase == Phase::Stopping => {
-                    eprintln!("manager output {name}: joining stopping audio actor: {fault:#}");
+                    let fault = fault.context(format!("joining stopping audio actor for {name}"));
+                    slot.failure = Some(bounded(&fault));
+                    if independent && !self.recovery.shutdown_started() {
+                        release_failed_slot = true;
+                        joined_failure = Some(fault);
+                    } else {
+                        slot_error = Some(fault);
+                    }
                     true
                 }
                 Err(fault) => {
@@ -2071,6 +2078,22 @@ impl Server {
             slot.stop();
         }
     }
+
+    /// Releases slots still owned after retirement, before the final Store write.
+    pub(super) fn release_controller_audio(&mut self, bound: Duration) -> usize {
+        let mut outputs: Vec<_> = std::mem::take(&mut self.audio)
+            .into_values()
+            .map(|slot| slot.output)
+            .collect();
+        let detached = audio::Output::release_all(&mut outputs, bound);
+        if detached != 0 {
+            journal_stop(&format!(
+                "managed audio: detached {detached} output actors after a shared wait of {bound:?}"
+            ));
+        }
+        detached
+    }
+
     pub(super) fn set_desktop_controller_audio(&mut self, name: &str, paused: bool) -> Result<()> {
         let Some(slot) = self.audio.get_mut(name) else {
             return Ok(());

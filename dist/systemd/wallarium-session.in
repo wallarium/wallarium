@@ -2,17 +2,31 @@
 # Release launcher (decisions `groups/service-attestation-by-contract`, `manager/intent-stored-outside-boot-store`, `manager/serve-starts-saved-intent`, `manager/service-contract-no-execstartpost`). Installed as
 # ~/.local/bin/wallarium-session, mode 0700, with @ENGINE@ replaced by
 # the absolute path of the installed `wallarium`.
-# serve: the manager keeps runtime facts in a per-boot state directory and the
-# user's saved intent (assignments, which outputs run) in the intent
-# directory. To apply desired.json, run
+# serve and stop use the private Store at $XDG_RUNTIME_DIR/wallarium/store.
+# It lasts until the runtime directory is removed at logout or reboot.
+# The user's saved intent remains under ~/.local/state/wallarium. To apply desired.json, run
 # `wallarium manager apply --config ...`.
 set -eu
 engine='@ENGINE@'
-state="$HOME/.local/state/wallarium-store/$(cut -c1-8 /proc/sys/kernel/random/boot_id)"
 intent="$HOME/.local/state/wallarium"
 unset WLR_PRESENT_TRACE WLR_SCENE_AUDIO_TRACE
 case "${1:-start}" in
-  serve) mkdir -p "$HOME/.local/state/wallarium-store"; exec "$engine" manager serve --state-dir "$state" --intent-dir "$intent" ;;
+  serve|stop)
+    case "${XDG_RUNTIME_DIR:-}" in
+      /*) runtime="${XDG_RUNTIME_DIR%/}/wallarium" ;;
+      *) echo 'wallarium-session: XDG_RUNTIME_DIR must be an absolute path' >&2; exit 1 ;;
+    esac
+    state="$runtime/store" ;;
+esac
+case "${1:-start}" in
+  serve)
+    mkdir -p -m 0700 -- "$runtime"
+    if [ -L "$runtime" ] || [ ! -O "$runtime" ] || [ "$(stat -c %a -- "$runtime")" != 700 ]; then
+      echo "wallarium-session: $runtime must be a private directory owned by the user (mode 0700)" >&2
+      exit 1
+    fi
+    mkdir -p -m 0700 -- "$state"
+    exec "$engine" manager serve --state-dir "$state" --intent-dir "$intent" ;;
   stop) exec "$engine" manager quiesce --state-dir "$state" ;;
   start)
     # The session variables the manager reads (display, desktop, compositor IPC for the window

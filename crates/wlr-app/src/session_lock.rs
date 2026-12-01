@@ -7,7 +7,8 @@
 //! `AddMatch` and `Properties.Get`. A matching signal triggers another
 //! `Get` for the hint, so the watcher can ignore the signal body (`a{sv}` of any types).
 //! Without a bus or a session the state is unknown, which sets no reason;
-//! the thread retries every 30 s. Dropping the monitor stops and joins it.
+//! the thread retries every 30 s. Dropping the monitor requests stop and
+//! waits briefly for the thread.
 use std::{
     io::ErrorKind,
     net::Shutdown,
@@ -16,7 +17,7 @@ use std::{
     sync::{Arc, Mutex},
     task::Waker,
     thread::{self, JoinHandle},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use anyhow::Result;
@@ -281,14 +282,24 @@ impl Monitor {
     pub(crate) fn snapshot(&self) -> Snapshot {
         *self.latest.lock().expect("session-lock snapshot poisoned")
     }
+
+    pub(crate) fn request_close(&mut self) -> Option<JoinHandle<()>> {
+        let join = self.join.take()?;
+        // The socket wakes D-Bus I/O and retries. The initial connect can
+        // block before the thread starts polling this stop socket.
+        let _ = self.stop.shutdown(Shutdown::Both);
+        Some(join)
+    }
 }
 
 impl Drop for Monitor {
     fn drop(&mut self) {
-        let _ = self.stop.shutdown(Shutdown::Both);
-        if let Some(join) = self.join.take() {
-            // A panicked thread has already lost its state; nothing to recover.
-            let _ = join.join();
+        if let Some(join) = self.request_close() {
+            crate::thread_stop::observer_detached(
+                "session lock",
+                join,
+                Instant::now() + crate::thread_stop::OBSERVER_CLOSE_BOUND,
+            );
         }
     }
 }

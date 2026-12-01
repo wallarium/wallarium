@@ -2,6 +2,7 @@
 use anyhow::{Result, ensure};
 use std::{
     collections::VecDeque,
+    io::Write as _,
     num::NonZeroU64,
     sync::{
         Arc,
@@ -418,6 +419,10 @@ fn millis(duration: Duration) -> u64 {
 }
 
 impl Output {
+    /// Longest retirement wait for a single drop or the manager's whole batch.
+    /// One producer cleanup (`CLEANUP_BOUND`) and one native release fit within it.
+    pub(crate) const DROP_JOIN_BOUND: Duration = Duration::from_secs(2);
+
     #[cfg(test)]
     pub(crate) fn cpu_channel() -> (Self, SyncSender<Event>, Receiver<Command>) {
         let (commands, receiver) = mpsc::sync_channel(8);
@@ -445,6 +450,28 @@ impl Output {
             operational_fault: fault,
         }));
     }
+
+    /// CPU actor that stays blocked until its release sender is dropped.
+    #[cfg(test)]
+    pub(crate) fn cpu_stuck_actor() -> (Self, mpsc::Sender<()>) {
+        let (mut output, _events, _commands) = Self::cpu_channel();
+        let (release, stuck) = mpsc::channel();
+        output.join = Some(thread::spawn(move || {
+            let _ = stuck.recv();
+            Retirement {
+                operational_fault: None,
+            }
+        }));
+        (output, release)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn cpu_panicked_actor() -> Self {
+        let (mut output, _events, _commands) = Self::cpu_channel();
+        output.join = Some(thread::spawn(|| panic!("test audio actor panicked")));
+        output
+    }
+
     /// `wake` is woken after every event and once more as the actor ends.
     pub(crate) fn spawn(start: Start, wake: crate::wake::Waker) -> Result<Self> {
         let (commands, receiver) = mpsc::sync_channel(8);
@@ -491,6 +518,26 @@ impl Output {
         self.cancelled.store(true, Ordering::Release);
     }
 
+    /// Cancels every output before waiting under one deadline. Returns the
+    /// number of actors detached so their outputs can be dropped immediately.
+    /// Producer workers belong to the actor thread, so their emergency
+    /// destructors cannot hold the manager beyond this join deadline.
+    pub(crate) fn release_all(outputs: &mut [Self], bound: Duration) -> usize {
+        let deadline = Instant::now() + bound;
+        for output in outputs.iter() {
+            output.stop();
+        }
+        let mut detached = 0;
+        for output in outputs {
+            if let Some(join) = output.join.take()
+                && crate::thread_stop::join_until(join, deadline).is_none()
+            {
+                detached += 1;
+            }
+        }
+        detached
+    }
+
     /// The actor thread has returned or is about to: its join is due, but
     /// [`Output::poll_join`] may still see it running for a moment.
     pub(crate) fn exiting(&self) -> bool {
@@ -516,39 +563,23 @@ impl Drop for Output {
     fn drop(&mut self) {
         // Emergency teardown only; normal manager paths use Stop+poll_join and
         // retain quarantine. `cancelled` stops the actor; its own retirement
-        // still releases every producer and native stream it owns. The dropping thread waits for that only
-        // up to `DROP_JOIN_BOUND`: an actor held in quarantine, or inside a
-        // native open, would otherwise hang it without bound.
+        // still releases every producer and native stream it owns. The dropping
+        // thread waits up to `DROP_JOIN_BOUND` in case the actor is stuck in
+        // quarantine or a native open.
         if let Some(join) = self.join.take() {
             self.stop();
-            if let Err(join) = join_within(join, DROP_JOIN_BOUND) {
-                eprintln!(
+            if crate::thread_stop::join_until(join, Instant::now() + Self::DROP_JOIN_BOUND)
+                .is_none()
+            {
+                let _ = writeln!(
+                    std::io::stderr(),
                     "managed audio: output actor still retiring {} ms after its owner went away; \
                      it finishes on its own thread",
-                    DROP_JOIN_BOUND.as_millis()
+                    Self::DROP_JOIN_BOUND.as_millis()
                 );
-                drop(join);
             }
         }
     }
-}
-
-/// Longest wait of [`Output`]'s drop for its actor: one producer cleanup
-/// (`CLEANUP_BOUND`) and one native release fit within it.
-const DROP_JOIN_BOUND: Duration = Duration::from_secs(2);
-
-/// Joins `join` if its thread ends within `bound`; gives it back otherwise.
-fn join_within<T>(join: JoinHandle<T>, bound: Duration) -> std::result::Result<(), JoinHandle<T>> {
-    let deadline = Instant::now() + bound;
-    while !join.is_finished() {
-        if Instant::now() >= deadline {
-            return Err(join);
-        }
-        thread::sleep(TICK);
-    }
-    // A panicked actor has nothing left to release.
-    let _ = join.join();
-    Ok(())
 }
 
 struct Running {

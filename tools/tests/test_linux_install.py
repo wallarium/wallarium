@@ -48,13 +48,15 @@ class LinuxInstall(unittest.TestCase):
 
     def setUp(self):
         self.home = Path(tempfile.mkdtemp(dir=self.dir))
+        self.runtime = Path(tempfile.mkdtemp(dir=self.dir))
         self.stub = Path(tempfile.mkdtemp(dir=self.dir))
         self.systemctl = self.stub / "systemctl"
         self.systemctl.write_text(FAKE_SYSTEMCTL)
         self.systemctl.chmod(0o755)
 
     def run_script(self, name, *arguments):
-        env = {"HOME": str(self.home), "PATH": "/usr/bin:/bin", "TMPDIR": str(self.dir)}
+        env = {"HOME": str(self.home), "PATH": "/usr/bin:/bin", "TMPDIR": str(self.dir),
+               "XDG_RUNTIME_DIR": str(self.runtime)}
         return subprocess.run(["/bin/sh", str(self.archive / name), *arguments, "--systemctl", str(self.systemctl)],
                               env=env, capture_output=True, text=True, timeout=120, check=False)
 
@@ -88,6 +90,11 @@ class LinuxInstall(unittest.TestCase):
 
         (self.home / ".config/wallarium").mkdir(parents=True)
         (self.home / ".config/wallarium/desired.json").write_text("{}")
+        store = self.runtime / "wallarium/store"
+        store.mkdir(parents=True)
+        (store / "manager.json").touch()
+        discovery = store.parent / "manager.sock"
+        discovery.symlink_to(store / "manager.sock")
         gone = self.run_script("uninstall.sh")
         self.assertEqual(gone.returncode, 0, gone.stdout + gone.stderr)
         self.assertFalse((self.home / ".local/opt/wallarium").exists())
@@ -98,6 +105,8 @@ class LinuxInstall(unittest.TestCase):
         for name in ("wallarium", "wallarium-picker", "wallarium-tray"):
             self.assertFalse(os.path.lexists(self.home / ".local/bin" / name), name)
         self.assertTrue((self.home / ".config/wallarium/desired.json").exists())
+        self.assertFalse(store.exists())
+        self.assertTrue(discovery.is_symlink())
 
         purged = self.run_script("uninstall.sh", "--purge")
         self.assertEqual(purged.returncode, 0, purged.stdout + purged.stderr)

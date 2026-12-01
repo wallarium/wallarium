@@ -43,6 +43,7 @@ proc = Path({proc!r})
 launcher = Path({launcher!r})
 unit = Path({unit!r})
 install = Path({install!r})
+old_store = Path({old_store!r})
 pending = install.with_name("engine-install-pending.json")
 
 def get(name, default=""):
@@ -73,6 +74,8 @@ if prop is not None:
     entry["property"] = prop
 if verb == "stop":
     entry["pending"] = json.loads(pending.read_text()) if pending.exists() else None
+if verb in ("stop", "start"):
+    entry["old_store_present"] = old_store.exists() or old_store.is_symlink()
 with (state / "log").open("a") as log:
     log.write(json.dumps(entry) + "\n")
 
@@ -130,13 +133,16 @@ class InstallFixture(unittest.TestCase):
         self.home.mkdir()
         self.releases = self.home / ".local/opt/wallarium/releases"
         self.new = self.releases / "rust-bundle-new"
-        self.boot = "feedcafe"
+        self.runtime = self.root / "runtime"
+        self.environ = {"HOME": str(self.home), "PATH": "/usr/bin:/bin",
+                        "XDG_RUNTIME_DIR": str(self.runtime)}
         self.launcher = self.home / ".local/bin/wallarium-session"
         self.unit = self.home / ".config/systemd/user" / engine.UNIT
         self.desired = self.home / ".config/wallarium/desired.json"
         self.install_json = self.home / ".local/share/wallarium/install.json"
         self.pending = self.install_json.with_name("engine-install-pending.json")
-        self.store = self.home / ".local/state/wallarium-store" / self.boot
+        self.store = self.runtime / "wallarium/store"
+        self.old_store = self.home / ".local/state/wallarium-store"
         self.intent = self.home / ".local/state/wallarium/intent.json"
         self.fake = self.root / "systemd"
         self.fake.mkdir()
@@ -145,7 +151,8 @@ class InstallFixture(unittest.TestCase):
         self.systemctl = self.root / "systemctl"
         self.systemctl.write_text(FAKE_SYSTEMCTL.format(state=str(self.fake), proc=str(self.proc),
                                                         launcher=str(self.launcher), unit=str(self.unit),
-                                                        install=str(self.install_json)))
+                                                        install=str(self.install_json),
+                                                        old_store=str(self.old_store)))
         self.systemctl.chmod(0o755)
         self.probes = []
         self.sleeps = []
@@ -191,7 +198,7 @@ class InstallFixture(unittest.TestCase):
     def run_install(self, release=None, **options):
         out = io.StringIO()
         options = {"watch": 1, "status": self.status, "hello": self.hello,
-                   "environ": {"HOME": str(self.home), "PATH": "/usr/bin:/bin"}, **options}
+                   "environ": self.environ, **options}
         now = 0
 
         def sleep(seconds):
@@ -201,7 +208,7 @@ class InstallFixture(unittest.TestCase):
 
         with patch.object(engine.time, "monotonic", lambda: now):
             result = engine.install(str(release or self.new), systemctl=str(self.systemctl), out=out,
-                                    boot_id=self.boot, proc=str(self.proc), sleep=sleep, **options)
+                                    proc=str(self.proc), sleep=sleep, **options)
         return result, out.getvalue()
 
 
@@ -239,6 +246,7 @@ class EngineInstall(InstallFixture):
         self.assertEqual(snapshot(self.root), before)
 
     def test_dry_run_changes_nothing_and_prints_the_plan(self):
+        self.old_store.mkdir()
         before = snapshot(self.root)
         result, text = self.run_install(dry_run=True)
         self.assertEqual(result["status"], "dry-run")
@@ -289,6 +297,52 @@ class EngineInstall(InstallFixture):
         self.assertFalse((self.install_json.parent / "rollback").exists())
         self.assertFalse(self.pending.exists())
 
+    def test_install_removes_old_store_between_stop_and_start(self):
+        boot = self.old_store / "feedcafe"
+        boot.mkdir(parents=True)
+        (boot / "manager.json").touch()
+        (boot / "external").symlink_to(self.intent)
+
+        result, text = self.run_install()
+
+        self.assertEqual(result["status"], "installed", text)
+        self.assertFalse(self.old_store.exists())
+        self.assertEqual(self.intent.read_bytes(), self.original[self.intent])
+        self.assertIn(f"removed old on-disk store {self.old_store}", text)
+        self.assertEqual([(call["verb"], call["old_store_present"]) for call in self.calls()
+                          if call["verb"] in ("stop", "start")], [("stop", True), ("start", False)])
+
+    @unittest.skipIf(os.geteuid() == 0, "root removes entries of a read-only directory")
+    def test_install_continues_when_old_store_cannot_be_removed(self):
+        boot = self.old_store / "feedcafe"
+        boot.mkdir(parents=True)
+        (boot / "manager.json").touch()
+        boot.chmod(0o500)  # its entry cannot be unlinked by the owner
+        try:
+            result, text = self.run_install()
+        finally:
+            boot.chmod(0o700)
+
+        self.assertEqual(result["status"], "installed", text)
+        self.assertIn("not fully removed", text)
+        self.assertNotIn(f"removed old on-disk store {self.old_store}", text)
+        self.assertEqual([call["verb"] for call in self.calls()
+                          if call["verb"] in ("stop", "start")], ["stop", "start"])
+
+    def test_install_does_not_follow_symlink_at_old_store(self):
+        external = self.root / "external"
+        external.mkdir()
+        saved = external / "keep"
+        saved.write_text("external state")
+        self.old_store.symlink_to(external, target_is_directory=True)
+
+        result, text = self.run_install()
+
+        self.assertEqual(result["status"], "installed", text)
+        self.assertTrue(self.old_store.is_symlink())
+        self.assertEqual(saved.read_text(), "external state")
+        self.assertNotIn("removed old on-disk store", text)
+
     def test_clean_start_with_no_outputs_is_installed(self):
         result, text = self.run_install(status=lambda *_: status_reply())
         self.assertEqual(result["status"], "installed", text)
@@ -337,7 +391,7 @@ class EngineInstall(InstallFixture):
             (self.store / "bad.old-v-١").touch()
             return status_reply()
 
-        result, text = self.run_install(status=status, environ={"HOME": str(self.home),
+        result, text = self.run_install(status=status, environ={**self.environ,
                                                                "XDG_CONFIG_HOME": str(self.root / "xdg-config")})
         expected = sorted(map(str, (intent, store, negative, desired)))
         self.assertEqual(result["status"], "installed", text)
@@ -396,6 +450,7 @@ class EngineInstall(InstallFixture):
         self.assertEqual(self.probes, [])
 
     def test_unclean_stop_switches_nothing(self):
+        self.old_store.mkdir()
         (self.fake / "stop-fails").touch()
         result, text = self.run_install()
         self.assertEqual(result["status"], "aborted", text)
@@ -404,6 +459,7 @@ class EngineInstall(InstallFixture):
             self.assertEqual(path.read_bytes(), data, path)
         self.assertEqual(self.calls()[-1]["verb"], "start")
         self.assertEqual(self.calls()[-1]["launcher"], sha(self.original[self.launcher]))
+        self.assertTrue(self.old_store.is_dir())
         self.assertFalse(self.pending.exists())
 
     def test_service_started_by_someone_else_after_the_stop_switches_nothing(self):
@@ -643,7 +699,7 @@ class EngineInstall(InstallFixture):
                 self.assertEqual(snapshot(self.root), before)
 
     def test_cli_dry_run(self):
-        env = {**os.environ, "HOME": str(self.home)}
+        env = {**os.environ, **self.environ}
         env.pop("XDG_CONFIG_HOME", None)
         env.pop("XDG_DATA_HOME", None)
         before = snapshot(self.root)
@@ -657,6 +713,22 @@ class EngineInstall(InstallFixture):
 
 
 class FirstInstall(InstallFixture):
+    def test_locations_uses_xdg_runtime_dir_for_store(self):
+        loc = engine.locations({**self.environ, "XDG_RUNTIME_DIR": str(self.runtime) + "/"})
+        self.assertEqual(loc["store"], str(self.store))
+        self.assertEqual(loc["intent"], str(self.intent))
+
+    def test_locations_rejects_missing_or_relative_xdg_runtime_dir(self):
+        for value in (None, "", "relative/runtime"):
+            with self.subTest(value=value):
+                environ = self.environ.copy()
+                if value is None:
+                    del environ["XDG_RUNTIME_DIR"]
+                else:
+                    environ["XDG_RUNTIME_DIR"] = value
+                with self.assertRaisesRegex(engine.PackageError, "XDG_RUNTIME_DIR must be an absolute path"):
+                    engine.locations(environ)
+
     def make_target(self):
         target = self.root / "target/release"
         target.mkdir(parents=True)

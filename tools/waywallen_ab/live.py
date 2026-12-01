@@ -10,7 +10,6 @@ import time
 from measure import RUST_BIN, accumulate_drm_memory, observe, wait_until
 
 ROOT = Path("/sys/fs/cgroup")
-STATE = Path.home() / ".local/state/wallarium-store" / Path("/proc/sys/kernel/random/boot_id").read_text()[:8]
 
 
 def command(args):
@@ -193,8 +192,12 @@ def desktop(rust):
     for window in snapshot["windows"]:
         window.pop("title", None)
     if rust:
+        runtime = Path(os.environ.get("XDG_RUNTIME_DIR", ""))
+        if not runtime.is_absolute():
+            raise RuntimeError("XDG_RUNTIME_DIR must be an absolute path")
         engine = RUST_BIN / "wallarium"
-        status = json.loads(command([engine, "manager", "status", "--state-dir", STATE]))
+        status = json.loads(command([engine, "manager", "status", "--state-dir",
+                                     runtime / "wallarium/store"]))
         snapshot["manager"] = {k: status[k] for k in ("revision", "outputs", "groups") if k in status}
     return snapshot
 

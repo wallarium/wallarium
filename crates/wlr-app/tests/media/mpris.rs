@@ -11,6 +11,35 @@ const NEW: &str = ":1.5";
 const COVER_TEST_WAIT: Duration = Duration::from_secs(15);
 
 #[test]
+fn closing_mpris_detaches_a_stuck_observer_at_the_deadline() {
+    let (stop, mut peer) = UnixStream::pair().unwrap();
+    let (release, blocked) = mpsc::channel::<()>();
+    let (observed, eof) = mpsc::channel();
+    let worker = thread::spawn(move || {
+        assert_eq!(peer.read(&mut [0]).unwrap(), 0);
+        observed.send(()).unwrap();
+        let _ = blocked.recv();
+    });
+    let source = Source::with_thread(stop, worker);
+    let (report, outcome) = mpsc::channel();
+    let bound = crate::thread_stop::OBSERVER_CLOSE_BOUND;
+    thread::spawn(move || {
+        let start = Instant::now();
+        let detached = source.close(start + bound);
+        let _ = report.send((detached, start.elapsed()));
+    });
+
+    let limit = bound + Duration::from_secs(1);
+    let result = outcome.recv_timeout(limit);
+    drop(release);
+    let (detached, elapsed) = result.expect("MPRIS close is bounded");
+    assert!(detached);
+    assert!((bound..limit).contains(&elapsed), "{elapsed:?}");
+    eof.recv_timeout(Duration::from_secs(1))
+        .expect("closing the stop socket wakes its peer");
+}
+
+#[test]
 fn oversized_player_body_is_bounded_before_buffering() {
     use std::{os::unix::net::UnixListener, process::Command};
 

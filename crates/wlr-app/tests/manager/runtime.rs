@@ -586,6 +586,101 @@ fn assert_killed(worker: &Worker) {
     );
 }
 
+fn take_stop_phases() -> Vec<Value> {
+    take_journal()
+        .iter()
+        .filter_map(|line| line.strip_prefix("manager-stop "))
+        .map(|payload| serde_json::from_str::<Value>(payload).unwrap())
+        .filter(|line| line["event"] == "phase")
+        .collect()
+}
+
+#[test]
+fn stop_cause_prefers_quiesce_then_loop_error_then_signal() {
+    for (quiesce, signalled, loop_ok, expected) in [
+        (false, false, false, "error"),
+        (false, false, true, "error"),
+        (false, true, false, "error"),
+        (false, true, true, "signal"),
+        (true, false, false, "quiesce"),
+        (true, false, true, "quiesce"),
+        (true, true, false, "quiesce"),
+        (true, true, true, "quiesce"),
+    ] {
+        assert_eq!(stop_cause(quiesce, signalled, loop_ok), expected);
+    }
+}
+
+#[test]
+fn closing_observers_clears_sources_and_journals_the_phase() {
+    let mut fixture = Fixture::new();
+    let server = &mut fixture.server;
+    server.media = Some(media_source::Source::fake().0);
+    let layout = desktop_signals::TestSource::default();
+    server.signals.set_layout(Some(Box::new(layout.clone())));
+    assert!(server.signals.has_layout());
+
+    drop(take_journal());
+    server.close_observers().unwrap();
+
+    assert!(server.media.is_none());
+    assert!(server.output_source.watch.is_none());
+    assert_eq!(
+        server.signals.running(),
+        (false, false, false, false, false)
+    );
+    assert_eq!(std::sync::Arc::strong_count(&layout.0), 1);
+    let phases = take_stop_phases();
+    assert_eq!(phases.len(), 1);
+    assert_eq!(phases[0]["phase"], "observers-closed");
+    assert_eq!(phases[0]["detached"], 0);
+}
+
+#[test]
+fn clean_terminate_journals_resource_closure_before_the_durable_save() {
+    let mut fixture = Fixture::new();
+    drop(take_journal());
+    fixture
+        .server
+        .terminate(None, &wlr_platform::StopToken::default())
+        .unwrap();
+
+    let phases = take_stop_phases();
+    let names: Vec<_> = phases
+        .iter()
+        .map(|line| line["phase"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        names,
+        [
+            "shutdown-begin",
+            "grace-end",
+            "audio-released",
+            "observers-closed",
+            "durable-save-begin",
+            "durable-save-end",
+        ]
+    );
+    assert_eq!(phases[0]["quiesce"], false);
+    assert_eq!(phases[1]["clean"], true);
+    assert_eq!(phases[2]["detached"], 0);
+    assert_eq!(phases[3]["detached"], 0);
+    assert_eq!(phases[5]["ok"], true);
+    assert!(phases[5]["save_ms"].is_u64());
+}
+
+/// Review R3-1: retirement confirmed on the pass that crosses the grace
+/// deadline is clean; it used to be refused afterwards for the time it took.
+#[test]
+fn retirement_confirmed_on_the_pass_crossing_the_deadline_is_clean() {
+    let mut fixture = Fixture::new();
+    let elapsed = Instant::now() - Duration::from_millis(1);
+    fixture
+        .server
+        .shutdown_until(elapsed, None)
+        .expect("nothing owned is left, so the retirement is confirmed");
+}
+
 #[test]
 fn hung_worker_is_killed_and_manager_terminates_within_bound() {
     let mut fixture = Fixture::new();
@@ -594,6 +689,7 @@ fn hung_worker_is_killed_and_manager_terminates_within_bound() {
     let (worker, _peer) = fixture.hung_worker("A");
     fixture.server.active.insert("A".into(), worker);
     fixture.server.persist(None, true).unwrap();
+    drop(take_journal());
     let began = Instant::now();
     let error = fixture
         .server
@@ -616,6 +712,201 @@ fn hung_worker_is_killed_and_manager_terminates_within_bound() {
     let saved: Value =
         serde_json::from_slice(&fixture.server.store.read().unwrap().unwrap()).unwrap();
     assert_eq!(saved["runtime_active"], true);
+
+    let phases = take_stop_phases();
+    let names: Vec<_> = phases
+        .iter()
+        .map(|line| line["phase"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        names,
+        [
+            "shutdown-begin",
+            "grace-end",
+            "escalated",
+            "reap-end",
+            "audio-released",
+            "observers-closed",
+            "durable-save-begin",
+            "durable-save-end",
+        ]
+    );
+    assert_eq!(phases[1]["clean"], false);
+    assert_eq!(phases[2]["kill_ok"], true);
+    assert_eq!(phases[3]["reaped"], true);
+    assert_eq!(phases[4]["detached"], 0);
+    assert_eq!(phases[5]["detached"], 0);
+    assert_eq!(phases[7]["ok"], true);
+    let elapsed_ms: Vec<_> = phases
+        .iter()
+        .map(|line| line["elapsed_ms"].as_u64().unwrap())
+        .collect();
+    assert!(elapsed_ms.is_sorted(), "{elapsed_ms:?}");
+}
+
+#[test]
+fn escalation_detaches_two_stuck_controller_audio_slots_within_the_stop_bound() {
+    let mut fixture = Fixture::new();
+    let a = fixture.assignment("A");
+    let b = fixture.assignment("B");
+    let (audio_a, release_a) = AudioOutput::cpu_stuck_actor();
+    let (audio_b, release_b) = AudioOutput::cpu_stuck_actor();
+    fixture.server.audio.insert(
+        "A".into(),
+        controller_audio::Slot::test_live(audio_a, &a.project, None, 1),
+    );
+    fixture.server.audio.insert(
+        "B".into(),
+        controller_audio::Slot::test_live(audio_b, &b.project, None, 2),
+    );
+    fixture.install(vec![a, b]);
+    let (worker, _peer) = fixture.hung_worker("A");
+    fixture.server.active.insert("A".into(), worker);
+    fixture.server.persist(None, true).unwrap();
+
+    drop(take_journal());
+    let began = Instant::now();
+    let error = fixture
+        .server
+        .terminate(None, &wlr_platform::StopToken::default())
+        .unwrap_err();
+    let elapsed = began.elapsed();
+    drop([release_a, release_b]);
+
+    assert!(
+        error.to_string().contains("forced manager exit"),
+        "{error:#}"
+    );
+    assert!(
+        elapsed
+            < SHUTDOWN_GRACE
+                + ESCALATION_REAP
+                + AudioOutput::DROP_JOIN_BOUND
+                + crate::thread_stop::OBSERVER_CLOSE_BOUND
+                + Duration::from_secs(1),
+        "{elapsed:?}"
+    );
+    assert!(fixture.server.audio.is_empty());
+    let phases = take_stop_phases();
+    let release = phases
+        .iter()
+        .find(|line| line["phase"] == "audio-released")
+        .unwrap();
+    assert_eq!(release["detached"], 2);
+}
+
+#[test]
+fn panicked_stopping_audio_actor_prevents_quiescence_certificate() {
+    let mut fixture = Fixture::new();
+    let assignment = fixture.assignment("A");
+    let slot = controller_audio::Slot::test_live(
+        AudioOutput::cpu_panicked_actor(),
+        &assignment.project,
+        None,
+        1,
+    );
+    fixture.install(vec![assignment]);
+    let server = &mut fixture.server;
+    server.audio.insert("A".into(), slot);
+    server.persist(None, true).unwrap();
+    let saved = server.store.read().unwrap().unwrap();
+    let (stream, _peer) = UnixStream::pair().unwrap();
+    server.quiesce = Some(Quiesce {
+        id: 1,
+        stream,
+        saved: Some(serde_json::from_slice(&saved).unwrap()),
+        from_revision: server.revision,
+    });
+
+    let error = server
+        .terminate(None, &wlr_platform::StopToken::default())
+        .unwrap_err();
+    assert!(format!("{error:#}").contains("audio actor"), "{error:#}");
+    assert!(server.audio.is_empty());
+    let after = server.store.read().unwrap().unwrap();
+    assert_eq!(
+        serde_json::from_slice::<Value>(&after).unwrap()["runtime_active"],
+        true
+    );
+    assert_eq!(after, saved);
+}
+
+#[test]
+fn panicked_stopping_audio_actor_records_independent_output_failure() {
+    let mut fixture = Fixture::new();
+    let assignment = fixture.assignment("A");
+    let slot = controller_audio::Slot::test_live(
+        AudioOutput::cpu_panicked_actor(),
+        &assignment.project,
+        None,
+        1,
+    );
+    fixture.install(vec![assignment]);
+    let server = &mut fixture.server;
+    server.audio.insert("A".into(), slot);
+    server.stop_all_controller_audio();
+
+    let deadline = Instant::now() + Duration::from_secs(1);
+    while !server.audio.is_empty() {
+        server.poll_controller_audio().unwrap();
+        assert!(Instant::now() < deadline, "test audio actor did not retire");
+        thread::yield_now();
+    }
+
+    let problem = server.state.outputs["A"]
+        .recovery_required
+        .as_ref()
+        .unwrap();
+    assert_eq!(
+        problem.code,
+        wlr_control::protocol::ProblemCode::AudioFailed
+    );
+    assert!(server.store_owed);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn detached_observer_prevents_quiescence_certificate() {
+    let mut fixture = Fixture::new();
+    let server = &mut fixture.server;
+    server.persist(None, true).unwrap();
+    let saved = server.store.read().unwrap().unwrap();
+    let (stream, _peer) = UnixStream::pair().unwrap();
+    server.quiesce = Some(Quiesce {
+        id: 1,
+        stream,
+        saved: Some(serde_json::from_slice(&saved).unwrap()),
+        from_revision: server.revision,
+    });
+    let (stop, _stop_peer) = UnixStream::pair().unwrap();
+    let (release, blocked) = mpsc::channel::<()>();
+    server.media = Some(media_source::Source::with_thread(
+        stop,
+        thread::spawn(move || {
+            let _ = blocked.recv();
+        }),
+    ));
+
+    drop(take_journal());
+    let result = server.terminate(None, &wlr_platform::StopToken::default());
+    drop(release);
+
+    let error = result.unwrap_err();
+    assert!(
+        error.to_string().contains("observers detached (1)"),
+        "{error:#}"
+    );
+    assert!(server.media.is_none());
+    let after = server.store.read().unwrap().unwrap();
+    assert_eq!(
+        serde_json::from_slice::<Value>(&after).unwrap()["runtime_active"],
+        true
+    );
+    assert_eq!(after, saved);
+    let phases = take_stop_phases();
+    let closed = phases.last().unwrap();
+    assert_eq!(closed["phase"], "observers-closed");
+    assert_eq!(closed["detached"], 1);
 }
 
 #[cfg(target_os = "linux")]
@@ -3873,6 +4164,27 @@ fn accept_independent_quiesce(server: &mut Server) {
     dispatch_v1(server, &controller, Request::Quiesce {}).unwrap();
     requester.join().unwrap();
     assert!(server.quiesce.is_some());
+}
+
+#[test]
+fn accepted_quiesce_does_not_retry_pending_intent_write() {
+    let mut fixture = Fixture::new();
+    let assignment = fixture.assignment("A");
+    let server = &mut fixture.server;
+    server.desired.insert(assignment.output.clone(), assignment);
+    server.intent = Some(intent::IntentStore::open(&fixture.root.join("intent")).unwrap());
+    // Model an intent update that reached the runtime Store but not intent.json.
+    server.persist(None, false).unwrap();
+    server.intent_restored = true;
+    accept_independent_quiesce(server);
+
+    // Shared retirement can call the generic persist path to record a failure.
+    let revision = server.revision;
+    server.persist(None, true).unwrap();
+
+    assert_eq!(server.revision, revision + 1);
+    let intent = server.intent.as_ref().unwrap();
+    assert!(intent.store().read_intent().unwrap().is_none());
 }
 
 #[test]
@@ -8955,6 +9267,18 @@ fn quiesce_budget_follows_the_release_unit_stop_timeout() {
         .collect();
     assert_eq!(seconds, [RELEASE_UNIT_TIMEOUT_STOP.as_secs()]);
     assert!(QUIESCE_CLIENT_BUDGET < RELEASE_UNIT_TIMEOUT_STOP);
+}
+
+#[test]
+fn quiesce_budget_includes_the_shared_audio_release_bound() {
+    let attestations = 2 * (crate::service_supervisor::UNIT_QUERY_WAIT + UNIT_QUERY_REAP_WAIT);
+    let exchange = control::QUIESCE_ACCEPT_WAIT + control::QUIESCE_REPLY_WAIT;
+    let termination = SHUTDOWN_GRACE
+        + ESCALATION_REAP
+        + AudioOutput::DROP_JOIN_BOUND
+        + crate::thread_stop::OBSERVER_CLOSE_BOUND;
+    assert!(QUIESCE_MANAGER_BOUNDED >= attestations + QUIESCE_COMMIT_WAIT + exchange + termination);
+    assert!(QUIESCE_CLIENT_BUDGET - QUIESCE_MANAGER_BOUNDED >= Duration::from_secs(1));
 }
 
 #[path = "status_codes.rs"]

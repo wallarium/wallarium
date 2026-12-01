@@ -1,4 +1,4 @@
-"""dist/systemd launcher `session` action (decisions `platform/x11-service-env-from-launcher`, `platform/x11-stop-on-display-close`, `platform/x11-xdg-autostart`) with a fake systemctl and engine.
+"""dist/systemd launcher actions with a fake systemctl and engine.
 
 Nothing here touches the user service: systemctl and the engine are scripts in a temporary
 directory that log their arguments and environment.
@@ -58,6 +58,33 @@ class SessionLauncher(unittest.TestCase):
                                 capture_output=True, text=True, timeout=10)
         lines = self.log.read_text().splitlines() if self.log.exists() else []
         return result, lines
+
+    def test_serve_creates_private_store_under_xdg_runtime_dir(self):
+        runtime = self.dir / "runtime"
+        runtime.mkdir(mode=0o700)
+        state = runtime / "wallarium/store"
+        result, lines = self.run_launcher("serve", XDG_RUNTIME_DIR=str(runtime))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(lines, [
+            f"engine manager serve --state-dir {state} --intent-dir {self.dir}/.local/state/wallarium DISPLAY=",
+        ])
+        for directory in (state, state.parent):
+            self.assertEqual(directory.stat().st_mode & 0o777, 0o700)
+        self.assertNotIn("boot_id", self.launcher.read_text())
+
+        self.log.unlink()
+        result, lines = self.run_launcher("stop", XDG_RUNTIME_DIR=str(runtime))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(lines, [f"engine manager quiesce --state-dir {state} DISPLAY="])
+
+    def test_serve_and_stop_require_absolute_xdg_runtime_dir(self):
+        for action in ("serve", "stop"):
+            for env in ({}, {"XDG_RUNTIME_DIR": "relative/runtime"}):
+                with self.subTest(action=action, env=env):
+                    result, lines = self.run_launcher(action, **env)
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn("XDG_RUNTIME_DIR must be an absolute path", result.stderr)
+                    self.assertEqual(lines, [])
 
     def test_x11_session_imports_display_restarts_holds_and_stops_its_invocation(self):
         result, lines = self.run_launcher("session", DISPLAY=":0", XAUTHORITY="/run/x/auth",
