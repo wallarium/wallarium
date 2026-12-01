@@ -441,7 +441,14 @@ def remove_old_store(home, out):
         if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid():
             return
         # Anchor the symlink-safe recursive removal to the open parent directory.
-        shutil.rmtree(f"/proc/self/fd/{directory}/{name}")
+        # Best effort: the old Store is no longer read, so a leftover must not
+        # stop an install that has already stopped the service.
+        try:
+            shutil.rmtree(f"/proc/self/fd/{directory}/{name}")
+        except OSError as error:
+            log(out, f"warning: old on-disk store {os.path.join(home, '.local/state', name)} "
+                     f"not fully removed ({error}); it is no longer used and can be deleted by hand")
+            return
     log(out, f"removed old on-disk store {os.path.join(home, '.local/state', name)}")
 
 

@@ -2087,7 +2087,7 @@ impl Server {
             .collect();
         let detached = audio::Output::release_all(&mut outputs, bound);
         if detached != 0 {
-            journal(&format!(
+            journal_stop(&format!(
                 "managed audio: detached {detached} output actors after a shared wait of {bound:?}"
             ));
         }

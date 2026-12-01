@@ -1,8 +1,9 @@
 //! Boot-independent user intent: desired assignments plus which outputs are
 //! enabled (decision `manager/intent-stored-outside-boot-store`).
 //!
-//! The per-boot Store (`--state-dir`, keyed by boot_id in the launcher) keeps
-//! runtime facts: processes, `runtime_active`, failures, the service epoch.
+//! The per-boot Store (`--state-dir`, `$XDG_RUNTIME_DIR/wallarium/store` in the
+//! release launcher, so it ends with the runtime directory) keeps runtime
+//! facts: processes, `runtime_active`, failures, the service epoch.
 //! What the user asked for lives in `intent.json` of a separate private
 //! directory (`serve --intent-dir`), so a stop survives a reboot and a GUI
 //! change is not lost with the boot Store. The file is written after every

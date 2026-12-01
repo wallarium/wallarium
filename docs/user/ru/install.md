@@ -235,7 +235,8 @@ NoDisplay=true
 3. Только для AUR: по желанию удалите настройки и сохранённое состояние: `~/.config/wallarium`,
    `~/.cache/wallarium`, `~/.local/share/wallarium` и `~/.local/state/wallarium`.
    После остановки службы можно также удалить её runtime-хранилище
-   `$XDG_RUNTIME_DIR/wallarium/store`.
+   `$XDG_RUNTIME_DIR/wallarium/store` и хранилище прежних версий `~/.local/state/wallarium-store`,
+   которое больше не используется.
 
 ## Установка собственной сборки
 

@@ -211,8 +211,13 @@ fn run_unit_query(mut command: Command, deadline: Instant) -> Result<Vec<u8>> {
         query.0.as_mut().expect("query owns the child until reap"),
         deadline,
     );
-    query.reap()?;
-    result
+    // Keep the query's own failure when the killed child also fails to end:
+    // the attestation refusal must show the cause, not only its consequence.
+    match (result, query.reap()) {
+        (result, Ok(())) => result,
+        (Ok(_), Err(reap)) => Err(reap),
+        (Err(error), Err(reap)) => Err(error.context(format!("{reap:#}"))),
+    }
 }
 
 fn read_spawned_query(child: &mut std::process::Child, deadline: Instant) -> Result<Vec<u8>> {

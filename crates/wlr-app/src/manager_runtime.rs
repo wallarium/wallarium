@@ -2555,7 +2555,14 @@ fn serve(directory: &Path, intent: Option<&Path>) -> Result<()> {
     // Server now holds only state and descriptors. OwnedProcess drops its
     // Child and pidfd without waiting. The observer and audio joins were taken
     // above, and accepting, subscriber drain and endpoint cleanup are over.
-    server.journal_stop_phase("exit", format_args!(r#","ok":{}"#, finished.is_ok()));
+    server.journal_stop_phase(
+        "exit",
+        format_args!(
+            r#","ok":{},"dropped_lines":{}"#,
+            finished.is_ok(),
+            crate::thread_stop::dropped_stderr_lines()
+        ),
+    );
     finished
 }
 
@@ -2583,7 +2590,7 @@ fn signal_stop_error(
     let source = classify(origin, supervisor, own);
     let signal = origin.map_or("signal", |origin| signal_name(origin.signal));
     let sender = origin.and_then(|origin| origin.sender);
-    journal(&format!(
+    journal_stop(&format!(
         "manager-stop {}",
         json!({
             "event": "signal",
@@ -2816,6 +2823,15 @@ fn journal(line: &str) {
     JOURNAL.with(|lines| lines.borrow_mut().push(line.to_owned()));
 }
 
+/// [`journal`] for the stop path: never waits for the journal stream
+/// (`thread_stop::stderr_line_nonblocking`), so the stop phases cost no
+/// uncounted wait (decision `manager/quiesce-budget-unit-stop-window`).
+fn journal_stop(line: &str) {
+    crate::thread_stop::stderr_line_nonblocking(line);
+    #[cfg(test)]
+    JOURNAL.with(|lines| lines.borrow_mut().push(line.to_owned()));
+}
+
 #[cfg(test)]
 fn take_journal() -> Vec<String> {
     JOURNAL.with(|lines| std::mem::take(&mut *lines.borrow_mut()))
@@ -2840,7 +2856,7 @@ impl Server {
         let elapsed_ms = self
             .stopping_since
             .map_or(0, |since| stop_millis(since.elapsed()));
-        journal(&format!(
+        journal_stop(&format!(
             r#"manager-stop {{"event":"phase","phase":"{phase}","elapsed_ms":{elapsed_ms}{fields}}}"#
         ));
     }
@@ -4634,15 +4650,10 @@ impl Server {
             if shared {
                 self.await_group_commit(deadline)?;
             }
-            let saved = self.quiesce_ready(shared)?;
-            ensure!(
-                Instant::now() < deadline,
-                control::Refusal::new(
-                    ErrorCode::PendingTransaction,
-                    "quiesce readiness window elapsed before offer",
-                )
-            );
-            saved
+            // A readiness check that succeeded is not refused afterwards for
+            // the time it took: the waiting it bounds is already over, and the
+            // client's absolute exchange deadline still governs the offer.
+            self.quiesce_ready(shared)?
         };
         let offer = self
             .revision
@@ -4669,13 +4680,6 @@ impl Server {
             control::Refusal::new(
                 ErrorCode::PendingTransaction,
                 "saved state changed during quiesce offer"
-            )
-        );
-        ensure!(
-            Instant::now() < deadline,
-            control::Refusal::new(
-                ErrorCode::PendingTransaction,
-                "quiesce readiness window elapsed after accept"
             )
         );
         let (peer, id) = conn.peer()?;
@@ -4717,8 +4721,10 @@ impl Server {
     /// generation is already leaving) is waited for before a Shared quiesce
     /// is offered: its commit and settling take a short window (decision
     /// `shared/group-candidate-generation-scope`). The loop goes on as the
-    /// event loop would, bounded by [`QUIESCE_COMMIT_WAIT`]; whatever is not
-    /// settled by then is refused by the usual quiesce checks.
+    /// event loop would, until `deadline` (one [`QUIESCE_COMMIT_WAIT`]
+    /// window with the readiness check). A group still committing or not
+    /// settled at the deadline refuses the quiesce here; one that settled on
+    /// the pass crossing the deadline is accepted.
     fn await_group_commit(&mut self, deadline: Instant) -> Result<()> {
         if !self.group_candidate_committing() {
             return Ok(());
@@ -4740,7 +4746,7 @@ impl Server {
             thread::sleep(remaining.min(Duration::from_millis(10)));
         }
         ensure!(
-            Instant::now() < deadline,
+            !self.group_candidate_committing() && self.shared_groups_quiesce_ready(),
             control::Refusal::new(
                 ErrorCode::PendingTransaction,
                 "Shared commit wait elapsed before quiesce offer",
@@ -6436,8 +6442,12 @@ impl Server {
         if !errors.is_empty() {
             bail!("manager shutdown: {}", errors.join("; "));
         }
+        // The loop ends either on confirmed retirement (`all_exited`, which
+        // may be observed on the pass that crosses the deadline) or with an
+        // error pushed above. A confirmed retirement is not refused after
+        // the fact: waiting is over either way.
         ensure!(
-            cleanup_complete && Instant::now() < deadline,
+            cleanup_complete,
             "manager shutdown: owned cleanup is unconfirmed"
         );
         Ok(())

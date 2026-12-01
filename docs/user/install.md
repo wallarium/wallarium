@@ -229,7 +229,8 @@ Steam library is never touched.
    and saved wallpapers stay. `./uninstall.sh --purge` removes them too.
 3. AUR only: optionally remove your settings and saved state: `~/.config/wallarium`, `~/.cache/wallarium`,
    `~/.local/share/wallarium` and `~/.local/state/wallarium`. After stopping the service you can
-   also remove its runtime Store at `$XDG_RUNTIME_DIR/wallarium/store`.
+   also remove its runtime Store at `$XDG_RUNTIME_DIR/wallarium/store` and the store of earlier
+   versions at `~/.local/state/wallarium-store`, which is no longer used.
 
 ## Installing a source build
 

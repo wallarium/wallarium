@@ -669,6 +669,18 @@ fn clean_terminate_journals_resource_closure_before_the_durable_save() {
     assert!(phases[5]["save_ms"].is_u64());
 }
 
+/// Review R3-1: retirement confirmed on the pass that crosses the grace
+/// deadline is clean; it used to be refused afterwards for the time it took.
+#[test]
+fn retirement_confirmed_on_the_pass_crossing_the_deadline_is_clean() {
+    let mut fixture = Fixture::new();
+    let elapsed = Instant::now() - Duration::from_millis(1);
+    fixture
+        .server
+        .shutdown_until(elapsed, None)
+        .expect("nothing owned is left, so the retirement is confirmed");
+}
+
 #[test]
 fn hung_worker_is_killed_and_manager_terminates_within_bound() {
     let mut fixture = Fixture::new();

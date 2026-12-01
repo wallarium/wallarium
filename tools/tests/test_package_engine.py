@@ -312,6 +312,23 @@ class EngineInstall(InstallFixture):
         self.assertEqual([(call["verb"], call["old_store_present"]) for call in self.calls()
                           if call["verb"] in ("stop", "start")], [("stop", True), ("start", False)])
 
+    @unittest.skipIf(os.geteuid() == 0, "root removes entries of a read-only directory")
+    def test_install_continues_when_old_store_cannot_be_removed(self):
+        boot = self.old_store / "feedcafe"
+        boot.mkdir(parents=True)
+        (boot / "manager.json").touch()
+        boot.chmod(0o500)  # its entry cannot be unlinked by the owner
+        try:
+            result, text = self.run_install()
+        finally:
+            boot.chmod(0o700)
+
+        self.assertEqual(result["status"], "installed", text)
+        self.assertIn("not fully removed", text)
+        self.assertNotIn(f"removed old on-disk store {self.old_store}", text)
+        self.assertEqual([call["verb"] for call in self.calls()
+                          if call["verb"] in ("stop", "start")], ["stop", "start"])
+
     def test_install_does_not_follow_symlink_at_old_store(self):
         external = self.root / "external"
         external.mkdir()
