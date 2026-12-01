@@ -223,6 +223,9 @@ impl Server {
     /// steady state, a known deadline, or the poll tick while some state is
     /// observed only by polling.
     pub(super) fn next_poll(&self, now: Instant) -> Option<Instant> {
+        if self.media_retry {
+            return Some(now);
+        }
         let tick = Some(now + POLL_TICK);
         // A make-before-break candidate is transient: its phases, prepare
         // deadline and memory watch are observed by polling.

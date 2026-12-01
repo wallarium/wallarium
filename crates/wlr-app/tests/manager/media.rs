@@ -730,6 +730,79 @@ fn blocked_media_fanout_yields_to_control() {
 
 #[cfg(target_os = "linux")]
 #[test]
+fn starved_media_turn_defers_instead_of_disabling() {
+    use std::{
+        io::{self, Write},
+        os::fd::AsRawFd,
+    };
+
+    let mut fixture = tests::Fixture::new();
+    let (source, slot) = Source::fake();
+    fixture.server.media = Some(source);
+    // The active BTreeMap visits A before B.
+    let (mut stuck, stuck_peer) = fixture.cpu_worker("A");
+    let (mut deferred, mut deferred_peer) = fixture.cpu_worker("B");
+    stuck.media_sent = Some(0);
+    deferred.media_sent = Some(0);
+    let stuck_fd = stuck.stream.as_raw_fd();
+    let deferred_fd = deferred.stream.as_raw_fd();
+    let stuck_pid = stuck.owned.id();
+    fixture.server.active.insert("A".into(), stuck);
+    fixture.server.active.insert("B".into(), deferred);
+
+    let revision = 7;
+    *slot.lock().unwrap() = Some(sampled(revision));
+    let clock = latency::Clock::manual();
+    fixture.server.poll_media_with(
+        || clock.now(),
+        |stream, _, deadline| {
+            if stream.as_raw_fd() == stuck_fd {
+                assert_eq!(deadline, clock.now() + MEDIA_WRITE_LIMIT);
+                clock.advance(MEDIA_WRITE_LIMIT);
+            } else {
+                assert_eq!(stream.as_raw_fd(), deferred_fd);
+                assert_eq!(clock.now(), deadline);
+            }
+            Err(io::Error::from(io::ErrorKind::WouldBlock).into())
+        },
+    );
+
+    assert_eq!(fixture.server.active["A"].media_sent, None);
+    assert_eq!(fixture.server.active["B"].media_sent, Some(0));
+    no_frame(&stuck_peer);
+    no_frame(&deferred_peer);
+    let journal = take_journal();
+    let media_lines: Vec<_> = journal
+        .iter()
+        .filter(|line| line.contains("media disabled"))
+        .collect();
+    assert_eq!(media_lines.len(), 1);
+    assert!(media_lines[0].contains(&format!("pid={stuck_pid}:")));
+    assert!(fixture.server.media_retry);
+    let retry_at = clock.now();
+    assert_eq!(fixture.server.next_poll(retry_at), Some(retry_at));
+
+    fixture.server.poll_media_with(
+        || clock.now(),
+        |stream, frame, deadline| {
+            assert_eq!(stream.as_raw_fd(), deferred_fd);
+            assert_eq!(deadline, retry_at + MEDIA_WRITE_LIMIT);
+            let mut writer = stream;
+            writer.write_all(frame)?;
+            Ok(())
+        },
+    );
+    assert_eq!(fixture.server.active["B"].media_sent, Some(revision));
+    receive_media(&mut deferred_peer, revision);
+    assert!(!fixture.server.media_retry);
+    fixture.server.poll_media_with(
+        || clock.now(),
+        |_, _, _| panic!("the completed fanout should not write again"),
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
 fn full_worker_socket_disables_media_once_and_other_workers_keep_receiving() {
     let mut fixture = tests::Fixture::new();
     let (source, slot) = Source::fake();

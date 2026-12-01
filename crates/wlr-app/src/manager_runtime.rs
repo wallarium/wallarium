@@ -41,6 +41,8 @@ use crate::{
 const WORKER_BOOTSTRAP_BYTES: usize = MAX_BYTES + WORKER_COMMAND_BYTES;
 // Maximum wait for socket space across a whole media fanout.
 const MEDIA_WRITE_LIMIT: Duration = Duration::from_millis(20);
+/// Minimum time left at the start of a worker's turn for a failure to disable media.
+const MEDIA_WRITE_MIN_TURN: Duration = Duration::from_millis(10);
 /// Graceful stop window for an independent worker before SIGKILL.
 const WORKER_STOP_GRACE: Duration = Duration::from_secs(10);
 const WORKER_KILL_RETRY_DELAY: Duration = Duration::from_secs(1);
@@ -1678,23 +1680,37 @@ impl Worker {
         )
     }
 
+    /// Sends a standalone update with a full turn for the Shared wire test.
+    #[cfg(all(test, target_os = "linux"))]
     fn send_media(
         &mut self,
         snapshot: &media::Received,
         now: &impl Fn() -> Instant,
         write: impl FnOnce(&UnixStream, &[u8]) -> Result<()>,
     ) {
+        self.send_media_with_budget(snapshot, now(), MEDIA_WRITE_LIMIT, write);
+    }
+
+    /// Returns true if this worker still needs the update after a short turn.
+    fn send_media_with_budget(
+        &mut self,
+        snapshot: &media::Received,
+        now: Instant,
+        remaining: Duration,
+        write: impl FnOnce(&UnixStream, &[u8]) -> Result<()>,
+    ) -> bool {
         if self
             .media_sent
             .is_none_or(|sent| sent >= snapshot.update.revision)
             || self.failed_or_finished()
             || self.stage == Stage::Retiring
         {
-            return;
+            return false;
         }
-        let update = snapshot.update_at(now());
+        let update = snapshot.update_at(now);
         match self.send_media_frame(&update, write) {
             Ok(()) => self.media_sent = Some(update.revision),
+            Err(_) if remaining < MEDIA_WRITE_MIN_TURN => return true,
             Err(error) => {
                 self.media_sent = None;
                 journal(&format!(
@@ -1704,6 +1720,7 @@ impl Worker {
                 ));
             }
         }
+        false
     }
     /// Sparse controller observations, independent of renderer/frame callbacks.
     fn trace_handoff(&self, event: &str) {
@@ -2077,6 +2094,7 @@ struct Server {
     signals: desktop_signals::Signals,
     media: Option<media_source::Source>,
     media_seen: u64,
+    media_retry: bool,
     desktop_delivery: BTreeMap<(u64, u64), Value>,
     /// Activity policy was running and might still owe a final resume.
     desktop_activity_pending: bool,
@@ -3009,6 +3027,7 @@ impl Server {
             signals: desktop_signals::Signals::new(desktop_signals::Environment::for_manager()),
             media: None,
             media_seen: 0,
+            media_retry: false,
             desktop_delivery: BTreeMap::new(),
             desktop_activity_pending: false,
             desktop_wire_revision: 0,
@@ -4981,16 +5000,23 @@ impl Server {
         self.poll_media_with(Instant::now, crate::manager::write_bounded);
     }
 
+    /// Shares one write deadline across the fanout. Failed turns that start
+    /// with less than half the budget are retried with the latest snapshot.
     fn poll_media_with(
         &mut self,
         now: impl Fn() -> Instant,
         mut write: impl FnMut(&UnixStream, &[u8], Instant) -> Result<()>,
     ) {
-        let Some(snapshot) = self.media_snapshot_since(self.media_seen) else {
+        let retry = std::mem::take(&mut self.media_retry);
+        let seen = if retry { 0 } else { self.media_seen };
+        let Some(snapshot) = self.media_snapshot_since(seen) else {
             return;
         };
         self.media_seen = snapshot.update.revision;
         let deadline = now() + MEDIA_WRITE_LIMIT;
+        // The first lagging worker starts each retry with a fresh budget.
+        // It gets the frame or is disabled, so retries end.
+        let mut deferred = false;
         // write_bounded still attempts a nonblocking send after the deadline,
         // so a full socket cannot prevent delivery to later writable workers.
         for worker in self
@@ -5004,10 +5030,14 @@ impl Server {
                     .map(|group| &mut group.worker),
             )
         {
-            worker.send_media(&snapshot, &now, |stream, frame| {
-                write(stream, frame, deadline)
-            });
+            let started = now();
+            let remaining = deadline.saturating_duration_since(started);
+            deferred |=
+                worker.send_media_with_budget(&snapshot, started, remaining, |stream, frame| {
+                    write(stream, frame, deadline)
+                });
         }
+        self.media_retry = deferred;
     }
 
     fn poll(&mut self) -> Result<()> {
