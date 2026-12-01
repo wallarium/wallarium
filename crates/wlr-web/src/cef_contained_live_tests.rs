@@ -56,7 +56,8 @@ fn live_contained_scope_admits_before_exec_kills_the_subtree_and_removes_the_gro
     );
 
     let unit = crate::sandbox::new_unit().expect("browser scope name");
-    let mut scope = Scope::create(&unit, ScopeProfile::Software).expect("create contained scope");
+    let mut scope =
+        Scope::create(&unit, ScopeProfile::Software, None).expect("create contained scope");
     let group = format!("{service}/{unit}");
     let directory = Path::new("/sys/fs/cgroup").join(group.trim_start_matches('/'));
     assert!(directory.is_dir(), "{}", directory.display());

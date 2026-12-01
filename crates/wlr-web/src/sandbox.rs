@@ -248,8 +248,13 @@ pub(crate) struct Confined {
     pub(crate) contained: Option<Scope>,
 }
 
-/// Wraps a sealed bubblewrap command in a new owned scope: an exclusive group
-/// beneath the delegated service when `contained`, otherwise a transient
+pub(crate) enum ScopeLocation<'a> {
+    Systemd,
+    Contained(Option<&'a str>),
+}
+
+/// Wraps a sealed bubblewrap command in an exclusive group beneath the
+/// delegated service (optionally under a generation group) or a transient
 /// user-manager scope whose runtime ends two seconds after `timeout`.
 /// Descriptor handoffs must be registered on the returned command.
 pub(crate) fn confine(
@@ -258,12 +263,12 @@ pub(crate) fn confine(
     bwrap: Command,
     root: File,
     timeout: Option<Duration>,
-    contained: bool,
+    location: ScopeLocation<'_>,
     scope_profile: ScopeProfile,
 ) -> Result<Confined, WebError> {
     let unit = new_unit()?;
-    if contained {
-        let scope = Scope::create(&unit, scope_profile)?;
+    if let ScopeLocation::Contained(parent) = location {
+        let scope = Scope::create(&unit, scope_profile, parent)?;
         let mut command = contained_command(helper, &bwrap, &unit, scope_profile, root)?;
         // Admission is the last child-side step registered by confine: after the
         // root handoff, before the session's later descriptor handoffs.
@@ -445,7 +450,7 @@ mod tests {
             bwrap(Path::new("/test/bwrap"), MEMORY_MAX),
             root,
             None,
-            false,
+            ScopeLocation::Systemd,
             ScopeProfile::Software,
         )
         .err()

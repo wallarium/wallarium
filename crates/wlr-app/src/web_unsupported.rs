@@ -136,6 +136,9 @@ impl CefConfig {
     pub(crate) fn with_contained_service(self) -> Self {
         match self.0 {}
     }
+    pub(crate) fn with_contained_service_beneath(self, _parent: &str) -> Result<Self> {
+        match self.0 {}
+    }
     pub(crate) fn hardware_webgl(&self) -> Option<&str> {
         match self.0 {}
     }

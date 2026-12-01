@@ -16,6 +16,7 @@ fn config() -> CefConfig {
         tools: crate::cef_tools::CefTools::unexecuted(),
         injected_fault: None,
         contained_service: false,
+        contained_parent: None,
     }
 }
 #[test]

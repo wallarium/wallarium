@@ -26,7 +26,11 @@ pub(crate) struct Scope {
     events: (File, File),
 }
 impl Scope {
-    pub(crate) fn create(name: &str, scope_profile: ScopeProfile) -> Result<Self, WebError> {
+    pub(crate) fn create(
+        name: &str,
+        scope_profile: ScopeProfile,
+        parent: Option<&str>,
+    ) -> Result<Self, WebError> {
         if !name
             .strip_prefix("wlr-web-")
             .and_then(|s| s.strip_suffix(".scope"))
@@ -37,8 +41,13 @@ impl Scope {
             ));
         }
         let delegation = ServiceDelegation::probe().map_err(unavailable)?;
-        let mut group =
-            Group::create(&delegation, name, &Self::limits(scope_profile)).map_err(unavailable)?;
+        let limits = Self::limits(scope_profile);
+        let mut group = match parent {
+            Some(parent) => Group::open_delegated(&delegation, parent)
+                .and_then(|parent| parent.create_child(name, &limits)),
+            None => Group::create(&delegation, name, &limits),
+        }
+        .map_err(unavailable)?;
         let events = open_events(&group).inspect_err(|_| {
             let _ = group.remove_empty();
         })?;
@@ -118,19 +127,22 @@ mod tests {
         );
     }
 
+    /// An optional generation parent leaves the browser leaf-name check in place.
     #[test]
     fn contained_scope_rejects_external_or_unbounded_names_before_kernel_access() {
-        for name in [
-            "",
-            "other.scope",
-            "wlr-web-abc.scope",
-            "../wlr-web-0123456789abcdef0123456789abcdef.scope",
-            "wlr-web-0123456789abcdef0123456789abcdeg.scope",
-        ] {
-            assert!(
-                matches!(Scope::create(name, ScopeProfile::Software), Err(WebError::IsolationUnavailable(ref m)) if m == "invalid exclusive browser scope name"),
-                "{name}"
-            );
+        for parent in [None, Some("web-1-0011223344556677")] {
+            for name in [
+                "",
+                "other.scope",
+                "wlr-web-abc.scope",
+                "../wlr-web-0123456789abcdef0123456789abcdef.scope",
+                "wlr-web-0123456789abcdef0123456789abcdeg.scope",
+            ] {
+                assert!(
+                    matches!(Scope::create(name, ScopeProfile::Software, parent), Err(WebError::IsolationUnavailable(ref m)) if m == "invalid exclusive browser scope name"),
+                    "{name}"
+                );
+            }
         }
     }
 }

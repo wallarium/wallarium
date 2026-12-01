@@ -32,17 +32,23 @@ impl Capability {
         Ok(Self { delegation, epoch })
     }
     fn create(&self, request: u64) -> Result<Scope> {
+        self.create_scope(request, true)
+    }
+
+    fn create_scope(&self, request: u64, holds_root: bool) -> Result<Scope> {
         let mut random = [0; 8];
         File::open("/dev/urandom")?.read_exact(&mut random)?;
         let nonce: String = random.iter().map(|byte| format!("{byte:02x}")).collect();
+        let prefix = if holds_root { "worker" } else { "web" };
         let group = cgroup::Group::create(
             &self.delegation,
-            &format!("worker-{request}-{nonce}"),
+            &format!("{prefix}-{request}-{nonce}"),
             &cgroup::GroupLimits::default(),
         )?;
         Ok(Scope {
             group,
             epoch: self.epoch.clone(),
+            holds_root,
         })
     }
 }
@@ -51,6 +57,8 @@ impl Capability {
 struct Scope {
     group: cgroup::Group,
     epoch: String,
+    /// Web scopes hold browser launches while their worker root stays outside.
+    holds_root: bool,
 }
 impl Scope {
     fn admit_unreaped(&self, root: &OwnedProcess) -> Result<()> {
@@ -61,7 +69,8 @@ impl Scope {
     }
     fn identity(&self) -> Value {
         let (device, inode) = self.group.identity();
-        json!({"epoch":self.epoch,"name":self.group.name(),"device":device,"inode":inode})
+        json!({"epoch":self.epoch,"name":self.group.name(),"device":device,"inode":inode,
+            "holds_root":self.holds_root})
     }
     fn empty(&self) -> Result<bool> {
         Ok(!self.group.populated()?)
@@ -190,6 +199,7 @@ struct Generation {
     ticket: Ticket,
     intent: u64,
     role: Role,
+    web: bool,
     scope: Option<Scope>,
     partial: Option<PartialRoot>,
     launch_pending: bool,
@@ -209,6 +219,10 @@ struct Generation {
 impl Generation {
     fn clean_exit(&self) -> bool {
         clean_exit(self.clean, self.exit.as_ref())
+    }
+
+    fn unconfirmed_web(&self) -> bool {
+        self.web && self.scope.is_none() && self.authorized && self.clean != Some(true)
     }
 
     /// The extinction proof of this closed held generation once every
@@ -698,8 +712,9 @@ impl Recovery {
         );
         let resolved =
             crate::project_selection::resolve(&assignment.project, &assignment.dependencies)?;
+        let kind = resolved.project().kind();
         let eligible = matches!(
-            resolved.project().kind(),
+            kind,
             wlr_content::ProjectKind::Scene | wlr_content::ProjectKind::Video
         );
         // Capability/create precedes prepare_controller_audio and every spawn.
@@ -728,6 +743,7 @@ impl Recovery {
                 ticket,
                 intent,
                 role,
+                web: kind == wlr_content::ProjectKind::Web,
                 scope,
                 partial: None,
                 launch_pending: true,
@@ -747,6 +763,45 @@ impl Recovery {
         );
         Ok(())
     }
+    /// Holds the browser subtree of a Web launch admitted by the service epoch
+    /// (decision `web/browser-scope-in-generation`). The root remains in the
+    /// manager subgroup.
+    pub(super) fn attach_browser_scope(&mut self, ticket: Ticket) -> Result<Option<String>> {
+        self.attach_browser_scope_with(ticket, |capability, request| {
+            capability.create_scope(request, false)
+        })
+    }
+
+    fn attach_browser_scope_with(
+        &mut self,
+        ticket: Ticket,
+        create: impl FnOnce(&Capability, u64) -> Result<Scope>,
+    ) -> Result<Option<String>> {
+        let generation = self
+            .generations
+            .get_mut(&ticket.request)
+            .context("register generation before attaching browser scope")?;
+        ensure!(
+            generation.web && generation.launch_pending && generation.scope.is_none(),
+            "browser scope requires a pending Web launch without a scope"
+        );
+        let Some(capability) = &self.capability else {
+            return Ok(None);
+        };
+        match create(capability, ticket.request) {
+            Ok(scope) => {
+                let name = scope.group.name().to_owned();
+                generation.scope = Some(scope);
+                Ok(Some(name))
+            }
+            Err(error) => {
+                self.unavailable = Some(bounded(&error));
+                self.capability = None;
+                Err(error)
+            }
+        }
+    }
+
     pub(super) fn register_group(&mut self, assignment: &Assignment, ticket: Ticket) -> Result<()> {
         self.require_group_capability()?;
         self.register(assignment, ticket)?;
@@ -781,6 +836,7 @@ impl Recovery {
             }
         };
         if let Some(scope) = &generation.scope
+            && scope.holds_root
             && let Err(error) = scope.admit_unreaped(&root)
         {
             generation.partial = Some(PartialRoot::Pinned(root));
@@ -888,7 +944,8 @@ impl Recovery {
     pub(super) fn fenced(&self, ticket: Ticket) -> bool {
         self.generations
             .get(&ticket.request)
-            .is_some_and(|generation| generation.scope.is_some())
+            .and_then(|generation| generation.scope.as_ref())
+            .is_some_and(|scope| scope.holds_root)
     }
     /// Also while a group switch is in progress (a candidate or superseded
     /// generation is held): that is not a settled quiesce.
@@ -1488,7 +1545,10 @@ impl Server {
             if let Some(scope) = &generation.scope {
                 let ready: Result<bool> =
                     'ready: {
-                        if force_allowed && generation.force_at.is_some_and(|at| now >= at) {
+                        if force_allowed
+                            && (scope.holds_root || generation.root_reaped)
+                            && generation.force_at.is_some_and(|at| now >= at)
+                        {
                             match scope.empty() {
                                 Ok(true) => {}
                                 Ok(false) => {
@@ -1522,14 +1582,23 @@ impl Server {
                             ) && !self.recovery.queued_apply.contains(&generation.output)))
                     };
                 match ready {
-                    Ok(true) => ready_to_release.push(request),
+                    Ok(true) => ready_to_release.push((request, false)),
                     Ok(false) => {}
                     Err(error) => return Err(self.fail_removal_scope(request, error)),
                 }
-            } else if generation.root_reaped
-                && (!generation.authorized || generation.clean == Some(true) || cleanup_only)
-                && generation.audio.terminal()
-            {
+            } else if generation.root_reaped && generation.audio.terminal() {
+                let unconfirmed_web = generation.unconfirmed_web();
+                if unconfirmed_web {
+                    if generation.force_at.is_none_or(|at| now < at) {
+                        continue;
+                    }
+                    self.recovery.shutdown_unclean |= shutdown.is_some();
+                    ready_to_release.push((request, true));
+                    continue;
+                }
+                if generation.authorized && generation.clean != Some(true) && !cleanup_only {
+                    continue;
+                }
                 // Removing an unfenced generation also drops the worker.
                 // Preserve its cleanup outcome as for a scope extinction proof.
                 if generation.authorized
@@ -1542,10 +1611,10 @@ impl Server {
                 {
                     self.recovery.shutdown_unclean = true;
                 }
-                ready_to_release.push(request);
+                ready_to_release.push((request, false));
             }
         }
-        for request in ready_to_release {
+        for (request, unconfirmed_web) in ready_to_release {
             let scope_receipt = if let Some(generation) =
                 self.recovery.generations.get_mut(&request)
                 && let Some(scope) = &mut generation.scope
@@ -1590,7 +1659,13 @@ impl Server {
                 self.observe_group_scope(&output, request, receipt);
             }
             let exited = self.release_independent_worker(request);
-            self.recovery.generations.remove(&request);
+            let released = self.recovery.generations.remove(&request);
+            if unconfirmed_web && let Some(generation) = released {
+                journal(&format!(
+                    "manager output {} (request={request}): browser processes could not be proven gone",
+                    generation.output
+                ));
+            }
             self.quarantine
                 .retain(|worker| worker.ticket.request != request);
             exited?;
@@ -2058,7 +2133,7 @@ impl Recovery {
     /// under its current intent, holding a stand-in scope (not kernel proof).
     #[cfg(all(test, target_os = "linux"))]
     pub(super) fn test_hold_generation(&mut self, output: &str, ticket: Ticket, root: &Path) {
-        self.test_hold_worker(output, ticket, Some(stand_in_scope(root)));
+        self.test_hold_worker(output, ticket, Some(stand_in_scope(root)), false);
     }
     /// CPU test input only: [`Self::test_hold_generation`] with a removable
     /// stand-in scope `parent/worker-<request>`: its retirement is proven and
@@ -2071,12 +2146,22 @@ impl Recovery {
         parent: &Path,
     ) {
         let scope = stand_in_child_scope(parent, &format!("worker-{}", ticket.request));
-        self.test_hold_worker(output, ticket, Some(scope));
+        self.test_hold_worker(output, ticket, Some(scope), false);
+    }
+    /// CPU test input for a Web worker with its own or no held browser scope.
+    #[cfg(all(test, target_os = "linux"))]
+    fn test_hold_web_generation(&mut self, output: &str, ticket: Ticket, parent: Option<&Path>) {
+        let scope = parent.map(|parent| {
+            let mut scope = stand_in_child_scope(parent, &format!("web-{}", ticket.request));
+            scope.holds_root = false;
+            scope
+        });
+        self.test_hold_worker(output, ticket, scope, true);
     }
     /// Records a launched CPU worker whose child must be reaped without a scope.
     #[cfg(test)]
     pub(super) fn test_hold_unfenced_generation(&mut self, output: &str, ticket: Ticket) {
-        self.test_hold_worker(output, ticket, None);
+        self.test_hold_worker(output, ticket, None, false);
     }
     /// CPU test input only: a make-before-break candidate registered and
     /// launched next to the running generation of `assignment.output`.
@@ -2101,7 +2186,7 @@ impl Recovery {
         self.generations.remove(&request);
     }
     #[cfg(test)]
-    fn test_hold_worker(&mut self, output: &str, ticket: Ticket, scope: Option<Scope>) {
+    fn test_hold_worker(&mut self, output: &str, ticket: Ticket, scope: Option<Scope>, web: bool) {
         let intent = self.intents.get(output).copied().unwrap_or(0);
         self.generations.insert(
             ticket.request,
@@ -2110,6 +2195,7 @@ impl Recovery {
                 ticket,
                 intent,
                 role: Role::Ordinary,
+                web,
                 scope,
                 partial: None,
                 launch_pending: false,
@@ -2179,12 +2265,15 @@ impl Recovery {
     }
     /// No held generation can still change: every created root is reaped,
     /// every partial root retired and every held scope empty. Remaining
-    /// generations then have no clean outcome left to wait for.
+    /// generations then have no outcome left to wait for.
     pub(super) fn processes_extinct(&self) -> Result<bool> {
         for generation in self.generations.values() {
             if generation.partial.is_some()
                 || generation.launch_pending
                 || (generation.root_created && !generation.root_reaped)
+                // Let the shutdown poll release unconfirmed Web generations
+                // and account for their outcome before the early exit.
+                || generation.unconfirmed_web()
             {
                 return Ok(false);
             }
@@ -2230,6 +2319,7 @@ fn stand_in_scope(root: &Path) -> Scope {
         group: cgroup::Group::fixture(File::open(parent).expect("test scope parent"), name)
             .expect("test scope directory"),
         epoch: "CPU test generation".into(),
+        holds_root: true,
     }
 }
 
@@ -2248,6 +2338,7 @@ fn stand_in_child_scope(parent: &Path, name: &str) -> Scope {
         group: cgroup::Group::fixture(File::open(parent).expect("test scope parent"), name)
             .expect("test scope directory"),
         epoch: "CPU test removable scope".into(),
+        holds_root: true,
     }
 }
 

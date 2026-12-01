@@ -19,6 +19,7 @@ fn generation(output: &str, request: u64) -> Generation {
         },
         intent: 1,
         role: Role::Ordinary,
+        web: false,
         scope: None,
         partial: None,
         launch_pending: true,
@@ -589,6 +590,7 @@ fn recovery_contract_one_plan_uses_current_desired_preserves_history_and_barrier
     }
     fixture.server.quarantine.clear();
     let mut old_web = generation("A", 99);
+    old_web.web = true;
     old_web.root_created = true;
     old_web.root_reaped = true;
     old_web.authorized = true;
@@ -752,6 +754,335 @@ fn revision_wait_unobserved(worker: &mut Worker) {
         worker.exit.is_none(),
         "controller has not observed the actual wait yet"
     );
+}
+
+#[cfg(target_os = "linux")]
+fn web_assignment(fixture: &Fixture) -> Assignment {
+    let assignment = fixture.assignment("A");
+    fs::write(
+        assignment.project.join("project.json"),
+        br#"{"type":"web","file":"index.html"}"#,
+    )
+    .unwrap();
+    fs::write(assignment.project.join("index.html"), b"<html></html>").unwrap();
+    assignment
+}
+
+#[cfg(target_os = "linux")]
+fn showing_web(fixture: &mut Fixture, scoped: bool) -> (Assignment, Ticket, UnixStream) {
+    let assignment = web_assignment(fixture);
+    fixture.install(vec![assignment.clone()]);
+    fixture.server.enabled.insert("A".into());
+    fixture.server.state.outputs.get_mut("A").unwrap().running = true;
+    if scoped {
+        fixture.server.recovery.test_capability(&fixture.root);
+    }
+    let (worker, peer) = fixture.failing_worker("A");
+    let ticket = worker.ticket;
+    fixture.server.recovery.test_hold_web_generation(
+        "A",
+        ticket,
+        scoped.then_some(fixture.root.as_path()),
+    );
+    fixture.server.active.insert("A".into(), worker);
+    (assignment, ticket, peer)
+}
+
+#[cfg(target_os = "linux")]
+fn web_retry_due(server: &Server, assignment: &Assignment, ticket: Ticket) -> Instant {
+    assert!(!server.recovery.has_generation(ticket.request));
+    assert!(!server.recovery.fenced(ticket));
+    assert!(server.quarantine.is_empty());
+    let episode = &server.recovery.episodes["A"];
+    assert!(episode.durable && episode.auto_retry);
+    assert_eq!(episode.history[0]["clean_receipt"], Value::Null);
+    assert_eq!(episode.history[0]["scope"]["holds_root"], false);
+    let RetryPhase::Backoff(due) = &episode.phase else {
+        panic!("extinction should start the restart backoff");
+    };
+    assert!(
+        server
+            .recovery_assignments(*due - Duration::from_millis(1))
+            .is_empty()
+    );
+    assert_eq!(server.recovery_assignments(*due), [assignment.clone()]);
+    *due
+}
+
+/// A showing Web worker crashes after its browser is gone, releasing its
+/// generation and making its desired assignment ready after the normal backoff.
+#[cfg(target_os = "linux")]
+#[test]
+fn web_crash_with_empty_browser_scope_enters_restart_backoff() {
+    let mut fixture = Fixture::new();
+    let (assignment, ticket, _peer) = showing_web(&mut fixture, true);
+    let scope = fixture.root.join(format!("web-{}", ticket.request));
+    let server = &mut fixture.server;
+    assert!(!server.recovery.fenced(ticket));
+    let worker = server.active.get_mut("A").unwrap();
+    worker.owned.request_stop().unwrap();
+    revision_wait_unobserved(worker);
+    server.poll().unwrap();
+    let due = web_retry_due(server, &assignment, ticket);
+    assert!(!scope.exists());
+
+    // Take the planned retry and stand in for its successful presentation.
+    assert!(server.recovery.consume_retry("A", due, true));
+    server.state.recovered("A").unwrap();
+    server.state.outputs.get_mut("A").unwrap().running = true;
+    let (mut fresh, _fresh_peer) = fixture.cpu_worker("A");
+    fresh.ticket.request += 1;
+    let server = &mut fixture.server;
+    server
+        .recovery
+        .test_hold_web_generation("A", fresh.ticket, Some(&fixture.root));
+    assert!(!server.recovery.fenced(fresh.ticket));
+    server.active.insert("A".into(), fresh);
+    server.persist(None, true).unwrap();
+    assert!(!server.recovery.unfinished());
+    assert!(server.quiesce_state().is_ok());
+}
+
+/// A surviving browser is killed only after root reap and the force deadline.
+/// The kill write alone does not release the generation.
+#[cfg(target_os = "linux")]
+#[test]
+fn web_browser_force_kill_waits_for_reap_and_release_waits_for_empty_scope() {
+    let mut fixture = Fixture::new();
+    let (assignment, ticket, _peer) = showing_web(&mut fixture, true);
+    let scope = fixture.root.join(format!("web-{}", ticket.request));
+    let events = scope.join("cgroup.events");
+    let kill = scope.join("cgroup.kill");
+    fs::write(&events, "populated 1\n").unwrap();
+    let server = &mut fixture.server;
+    let request = ticket.request;
+    assert!(!server.recovery.fenced(ticket));
+    server
+        .recovery
+        .close(ticket, "test retirement", Instant::now());
+    server
+        .recovery
+        .generations
+        .get_mut(&request)
+        .unwrap()
+        .force_at = Some(Instant::now());
+    server.poll_owned_recovery().unwrap();
+    assert!(!server.recovery.generations[&request].root_reaped);
+    assert_eq!(fs::read_to_string(&kill).unwrap(), "");
+
+    server
+        .recovery
+        .generations
+        .get_mut(&request)
+        .unwrap()
+        .force_at = Some(Instant::now() + Duration::from_secs(60));
+    let worker = server.active.get_mut("A").unwrap();
+    worker.owned.request_stop().unwrap();
+    revision_wait_unobserved(worker);
+    server.poll().unwrap();
+    assert!(server.recovery.generations[&request].root_reaped);
+    assert!(matches!(
+        server.recovery.episodes["A"].phase,
+        RetryPhase::Retiring
+    ));
+    assert_eq!(fs::read_to_string(&kill).unwrap(), "");
+
+    let now = Instant::now();
+    server
+        .recovery
+        .generations
+        .get_mut(&request)
+        .unwrap()
+        .force_at = Some(now - Duration::from_secs(1));
+    server.poll_owned_recovery().unwrap();
+    assert_eq!(fs::read_to_string(&kill).unwrap(), "1");
+    assert!(server.recovery.generations[&request].force_at.unwrap() >= now + RETRY_DELAY);
+    assert!(server.recovery_assignments(Instant::now()).is_empty());
+    assert!(!server.recovery.fenced(ticket));
+
+    fs::write(&events, "populated 0\n").unwrap();
+    server.poll_owned_recovery().unwrap();
+    web_retry_due(server, &assignment, ticket);
+    assert!(!scope.exists());
+}
+
+/// An unscoped Web crash releases ownership after the grace period while
+/// retaining recovery-required and leaving the restart ledger empty.
+#[cfg(target_os = "linux")]
+#[test]
+fn unscoped_web_crash_releases_unconfirmed_after_force_deadline() {
+    let mut fixture = Fixture::new();
+    let (assignment, ticket, _peer) = showing_web(&mut fixture, false);
+    let server = &mut fixture.server;
+    server
+        .recovery
+        .close(ticket, "test retirement", Instant::now());
+    server
+        .recovery
+        .generations
+        .get_mut(&ticket.request)
+        .unwrap()
+        .force_at = Some(Instant::now() + Duration::from_secs(60));
+    let worker = server.active.get_mut("A").unwrap();
+    worker.owned.request_stop().unwrap();
+    revision_wait_unobserved(worker);
+    server.poll().unwrap();
+    assert!(server.recovery.generations[&ticket.request].root_reaped);
+    assert!(
+        server
+            .validate_recovery(std::slice::from_ref(&assignment))
+            .is_err()
+    );
+    let failure = server.state.outputs["A"].recovery_required.clone().unwrap();
+
+    server
+        .recovery
+        .generations
+        .get_mut(&ticket.request)
+        .unwrap()
+        .force_at = Some(Instant::now());
+    server.poll_owned_recovery().unwrap();
+    assert!(!server.recovery.has_generation(ticket.request));
+    assert!(server.quarantine.is_empty());
+    assert!(server.recovery.episodes.is_empty());
+    assert!(server.recovery_assignments(Instant::now()).is_empty());
+    assert_eq!(
+        server.state.outputs["A"].recovery_required.as_ref(),
+        Some(&failure)
+    );
+    assert!(!server.recovery.unfinished());
+    assert!(server.validate_recovery(&[assignment]).is_ok());
+}
+
+/// Quiesce waits to account for the unconfirmed browser and refuses a clean
+/// certificate after releasing the generation.
+#[cfg(target_os = "linux")]
+#[test]
+fn unscoped_web_crash_during_quiesce_marks_shutdown_unclean() {
+    let mut fixture = Fixture::new();
+    let (_, ticket, _peer) = showing_web(&mut fixture, false);
+    let server = &mut fixture.server;
+    server.recovery.stop_all(Shutdown::Quiesce);
+    server
+        .recovery
+        .generations
+        .get_mut(&ticket.request)
+        .unwrap()
+        .force_at = Some(Instant::now() + Duration::from_secs(60));
+    let worker = server.active.get_mut("A").unwrap();
+    worker.owned.request_stop().unwrap();
+    revision_wait_unobserved(worker);
+    server.poll_owned_recovery().unwrap();
+    assert!(server.recovery.generations[&ticket.request].root_reaped);
+    assert!(!server.recovery.shutdown_unclean());
+    assert!(!server.owned_processes_reaped().unwrap());
+
+    server
+        .recovery
+        .generations
+        .get_mut(&ticket.request)
+        .unwrap()
+        .force_at = Some(Instant::now());
+    server.poll_owned_recovery().unwrap();
+    assert!(!server.recovery.has_generation(ticket.request));
+    assert!(server.recovery.shutdown_unclean());
+    assert!(server.owned_processes_reaped().unwrap());
+    assert!(!server.recovery.unfinished());
+}
+
+/// Browser scope attachment is optional with no delegation. A held browser
+/// scope exposes its group name and leaves child admission to the root pidfd.
+#[cfg(target_os = "linux")]
+#[test]
+fn attach_browser_scope_leaves_worker_root_unfenced() {
+    let fixture = Fixture::new();
+    let assignment = web_assignment(&fixture);
+    let ticket = Ticket {
+        request: 17,
+        connection: 0,
+    };
+    let mut recovery = Recovery::default();
+    recovery.register(&assignment, ticket).unwrap();
+    assert!(recovery.generations[&ticket.request].web);
+    assert_eq!(recovery.attach_browser_scope(ticket).unwrap(), None);
+    assert!(recovery.generations[&ticket.request].scope.is_none());
+
+    recovery.test_capability(&fixture.root);
+    let name = "web-17-0011223344556677";
+    let attached = recovery
+        .attach_browser_scope_with(ticket, |_, request| {
+            assert_eq!(request, ticket.request);
+            let mut scope = stand_in_child_scope(&fixture.root, name);
+            scope.holds_root = false;
+            Ok(scope)
+        })
+        .unwrap();
+    assert_eq!(attached.as_deref(), Some(name));
+    let scope = recovery.generations[&ticket.request]
+        .scope
+        .as_ref()
+        .unwrap();
+    assert!(!scope.holds_root);
+    assert_eq!(scope.identity()["holds_root"], false);
+    assert!(!recovery.fenced(ticket));
+}
+
+/// A failed browser scope create withdraws the capability and aborts launch
+/// before a root or a browser can be authorized.
+#[cfg(target_os = "linux")]
+#[test]
+fn attach_browser_scope_create_error_withdraws_capability() {
+    let fixture = Fixture::new();
+    let assignment = web_assignment(&fixture);
+    let ticket = Ticket {
+        request: 17,
+        connection: 0,
+    };
+    let mut recovery = Recovery::default();
+    recovery.test_capability(&fixture.root);
+    recovery.register(&assignment, ticket).unwrap();
+    let error = recovery.attach_browser_scope(ticket).unwrap_err();
+    assert!(recovery.capability.is_none());
+    assert_eq!(
+        recovery.unavailable.as_deref(),
+        Some(bounded(&error).as_str())
+    );
+    assert!(recovery.generations[&ticket.request].scope.is_none());
+    assert!(!recovery.generations[&ticket.request].root_created);
+}
+
+/// A browser scope requires contained Web admission and binds dispatch to Web.
+#[test]
+fn browser_scope_bootstrap_requires_contained_web_dispatch() {
+    let ticket = Ticket {
+        request: 1,
+        connection: 0,
+    };
+    let (control, _events) =
+        WorkerControl::channel(ticket, wlr_platform::StopToken::default()).unwrap();
+    let scope = "web-1-0011223344556677";
+    let result =
+        super::super::prepare_worker_launch(&control, &json!({"browser_scope":scope}), ticket);
+    assert_eq!(
+        result.err().unwrap().to_string(),
+        "browser scope requires contained Web launch"
+    );
+    assert_eq!(control.browser_scope(), None);
+
+    // Check dispatch from the scope alone, independently of the admission flag.
+    control.set_browser_scope(scope).unwrap();
+    assert_eq!(control.browser_scope(), Some(scope));
+    assert!(
+        control
+            .validate_project_kind(wlr_content::ProjectKind::Web)
+            .is_ok()
+    );
+    for kind in [
+        wlr_content::ProjectKind::Scene,
+        wlr_content::ProjectKind::Video,
+    ] {
+        assert!(control.validate_project_kind(kind).is_err());
+    }
 }
 
 // The old opt-in refused independent launches after a failed fence probe

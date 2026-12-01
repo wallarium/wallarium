@@ -1088,6 +1088,7 @@ struct WorkerState {
     /// The kind the service epoch admitted this launch as (decision `shared/epoch-covers-video`).
     service_kind: std::sync::OnceLock<wlr_content::ProjectKind>,
     web_service_launch: AtomicBool,
+    browser_scope: std::sync::OnceLock<String>,
     desktop_mute: AtomicBool,
     /// The wallpaper's own volume (percent) and mute, set at launch and
     /// changed live by `wallpaper-sound` (decision `audio/sound-belongs-to-wallpaper`).
@@ -1598,11 +1599,23 @@ impl WorkerControl {
         self.0.web_service_launch.load(Ordering::Acquire)
     }
 
+    pub(crate) fn set_browser_scope(&self, name: &str) -> Result<()> {
+        self.0
+            .browser_scope
+            .set(name.to_owned())
+            .map_err(|_| anyhow::anyhow!("browser scope already set"))
+    }
+
+    pub(crate) fn browser_scope(&self) -> Option<&str> {
+        self.0.browser_scope.get().map(String::as_str)
+    }
+
     /// Must be called with the actual resolved dispatch kind before constructing
     /// any backend. Parent metadata alone cannot fence mutable project inputs.
     pub(crate) fn validate_project_kind(&self, kind: wlr_content::ProjectKind) -> Result<()> {
         ensure!(
-            !self.web_service_launch() || kind == wlr_content::ProjectKind::Web,
+            !(self.web_service_launch() || self.browser_scope().is_some())
+                || kind == wlr_content::ProjectKind::Web,
             "contained Web permission requires actual Web dispatch"
         );
         ensure!(
@@ -1727,6 +1740,7 @@ impl WorkerControl {
             contained_launch: AtomicBool::new(false),
             service_kind: std::sync::OnceLock::new(),
             web_service_launch: AtomicBool::new(false),
+            browser_scope: std::sync::OnceLock::new(),
             desktop_mute: AtomicBool::new(false),
             wallpaper_volume: std::sync::atomic::AtomicU8::new(0),
             wallpaper_mute: AtomicBool::new(false),
