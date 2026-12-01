@@ -63,6 +63,10 @@ export global ErrorText {
         if key == 56 { return @tr("The wallpaper was stopped because its browser reached its memory limit."); }
         return "";
     }
+    public pure function forget-what(key: int) -> string {
+        if key == 24 { return @tr("Result unknown — check the monitors"); }
+        return self.what(key);
+    }
     public pure function todo(key: int) -> string {
         if key == 1 { return @tr("Open the details; if the error repeats, restart the wallpaper service."); }
         if key == 2 { return @tr("Try again in a few seconds."); }

@@ -34,7 +34,7 @@ use wlr_gui::{
     errors::{self, ErrorKey},
     frame_ceiling,
     i18n::{self, LanguageChoice},
-    inflight::{Gate, Key as MonitorAction, Start},
+    inflight::{Gate, Start},
     instance::{Launch, Page},
     knobs, layout,
     link::{Failure, FailureKind, Generation, InspectJob, LinkEvent, ManagerLink, Ticket},
@@ -81,6 +81,7 @@ const TOAST_VERDICTS_NOT_SAVED: i32 = 41;
 const PREVIEW_INTERVAL: Duration = Duration::from_millis(70);
 /// Maximum wait for a status that includes an accepted machine-wide edit.
 const MANAGER_EDIT_PENDING_LIMIT: Duration = Duration::from_secs(150);
+const FORGET_STATUS_RETRY: Duration = Duration::from_secs(5);
 /// Largest preview size decoded for cards and the details panel (physical px).
 pub const CARD_THUMB_PX: u32 = 420;
 pub const PREVIEW_PX: u32 = 720;
@@ -289,6 +290,7 @@ struct DoneState<'a> {
     manager_edit: Option<Ticket>,
     monitor_actions: &'a mut Gate<Ticket>,
     forget_confirm: &'a mut ForgetConfirm,
+    forget_deadline: Instant,
 }
 
 impl DoneState<'_> {
@@ -297,16 +299,19 @@ impl DoneState<'_> {
         ticket: Ticket,
         result: Result<(), &Failure>,
         is_current_generation: impl FnOnce() -> bool,
-        sync_actions: impl FnOnce(&ForgetConfirm, &Gate<Ticket>),
+        sync_actions: impl FnOnce(&ForgetConfirm, &Gate<Ticket>, bool),
     ) -> Option<PendingRequest> {
         // Offline drops the pending entries of destructive actions, but their
-        // controls stay busy until their own Done.
-        if self
-            .forget_confirm
-            .finish_action(self.monitor_actions, ticket, result)
-            .is_some()
-        {
-            sync_actions(self.forget_confirm, self.monitor_actions);
+        // monitors stay reserved until their own Done.
+        if self.monitor_actions.finish(&ticket) {
+            let read_forget_status =
+                self.forget_confirm
+                    .finish_action(ticket, result, self.forget_deadline);
+            sync_actions(
+                self.forget_confirm,
+                self.monitor_actions,
+                read_forget_status,
+            );
         }
         if self.manager_edit == Some(ticket) && !is_current_generation() {
             // The watcher has already lost the subscription. Offline settles the queue.
@@ -519,6 +524,12 @@ enum ManagerEditWaitPhase {
 enum PendingStatus {
     Apply(apply_truth::Batch),
     ManagerEdit(Ticket),
+    Forget { requested_at: Instant },
+}
+
+enum ForgetStatusSource {
+    Subscription,
+    Read { requested_at: Instant },
 }
 
 impl ManagerEditQueue {
@@ -912,6 +923,7 @@ pub struct App {
     monitor_actions: Gate<Ticket>,
     /// The «Forget» question and its reply.
     forget_confirm: ForgetConfirm,
+    forget_status_timer: Timer,
 
     /// The «Speed of effects» card (see `rate_ui`).
     rate: rate_ui::RateUi,
@@ -1071,6 +1083,7 @@ impl App {
             wizard_demo_pick: false,
             monitor_actions: Gate::default(),
             forget_confirm: ForgetConfirm::default(),
+            forget_status_timer: Timer::default(),
             rate: rate_ui::RateUi::default(),
             knobs: knobs_ui::KnobsUi::default(),
             toast_stack: toasts::Stack::new(MAX_TOASTS),
@@ -2067,6 +2080,12 @@ impl App {
             b.set_waiting_names(activity.waiting.join(", ").into());
             b.set_desktop_policy(desktop_policy);
         });
+        sync_monitor_actions(
+            &self.window,
+            &self.forget_confirm,
+            &self.monitor_actions,
+            &checked,
+        );
         self.refresh_manager_settings();
         self.load_monitor_settings(false);
         self.sync_selected_inspect();
@@ -2204,7 +2223,7 @@ impl App {
                     .views
                     .iter()
                     .any(|v| v.name == output && !v.is_connected())
-                    && let Some(question) = self.forget_confirm.show_sending_for_demo(output)
+                    && self.forget_confirm.show_sending_for_demo(output).is_some()
                 {
                     // The first-run wizard is skipped for this window only.
                     self.wizard_shown = true;
@@ -2214,8 +2233,6 @@ impl App {
                     }
                     self.show_page(Page::Monitors);
                     self.choose_only(output);
-                    self.backend(|b| b.set_forget_question(question.into()));
-                    self.sync_monitor_actions();
                 }
             }
             // `knobs=STATE:A,B`: those monitors checked and the frame-rate
@@ -2514,6 +2531,7 @@ impl App {
                 self.inspect_selected();
                 self.refresh_details();
                 self.refresh_monitors();
+                self.request_forget_status();
                 self.start_prefetch();
                 self.refresh_wizard();
                 self.update_picks();
@@ -2527,6 +2545,7 @@ impl App {
                     apply.inspection = LaunchInspection::Needed;
                 }
                 self.forget_confirm.link_offline();
+                self.forget_status_timer.stop();
                 self.sync_monitor_actions();
                 self.sound_offline();
                 self.status = None;
@@ -2568,24 +2587,24 @@ impl App {
             }
             LinkEvent::Lagged => self.feedback.lagged(),
             LinkEvent::Status(status) => {
-                let first = self.status.is_none();
-                if !self.receive_status(status) {
-                    return;
-                }
-                self.reconcile_feedback();
-                self.refresh_monitors();
-                if first {
-                    self.inspect_selected();
-                }
-                self.refresh_details();
-                self.open_demo();
-                self.refresh_wizard();
+                self.on_status(status, Some(ForgetStatusSource::Subscription));
             }
             LinkEvent::StatusRead { ticket, status, .. } => {
                 match self.pending_status.remove(&ticket) {
                     Some(PendingStatus::Apply(batch)) => self.on_pending_status(batch, status),
                     Some(PendingStatus::ManagerEdit(edit)) => {
                         self.on_manager_edit_status(edit, status)
+                    }
+                    Some(PendingStatus::Forget { requested_at }) => {
+                        let updated = status.is_some_and(|status| {
+                            self.on_status(status, Some(ForgetStatusSource::Read { requested_at }))
+                        });
+                        let delay = if updated {
+                            Duration::ZERO
+                        } else {
+                            FORGET_STATUS_RETRY
+                        };
+                        self.schedule_forget_status(delay);
                     }
                     None => {}
                 }
@@ -2801,6 +2820,65 @@ impl App {
         Some(ticket)
     }
 
+    fn on_status(&mut self, status: StatusV1, forget_source: Option<ForgetStatusSource>) -> bool {
+        let first = self.status.is_none();
+        if !self.receive_status(status) {
+            return false;
+        }
+        if let (Some(status), Some(source)) = (&self.status, forget_source) {
+            let requested_at = match source {
+                ForgetStatusSource::Subscription => None,
+                ForgetStatusSource::Read { requested_at } => Some(requested_at),
+            };
+            let gone = self.forget_confirm.observe_status(status, requested_at);
+            self.outputs.retain(|info| !gone.contains(&info.name));
+            if self.forget_confirm.next_deadline().is_none() {
+                self.forget_status_timer.stop();
+            }
+        }
+        self.reconcile_feedback();
+        self.refresh_monitors();
+        if first {
+            self.inspect_selected();
+        }
+        self.refresh_details();
+        self.open_demo();
+        self.refresh_wizard();
+        true
+    }
+
+    fn request_forget_status(&mut self) {
+        if self.online
+            && self.forget_confirm.next_deadline().is_some()
+            && !self
+                .pending_status
+                .values()
+                .any(|pending| matches!(pending, PendingStatus::Forget { .. }))
+            && let Some((link, generation)) = self.link.as_ref().zip(self.generation)
+        {
+            self.forget_status_timer.stop();
+            let requested_at = Instant::now();
+            let ticket = link.refresh_status_in_generation(generation);
+            self.pending_status
+                .insert(ticket, PendingStatus::Forget { requested_at });
+        }
+    }
+
+    fn schedule_forget_status(&self, min_delay: Duration) {
+        self.forget_status_timer.stop();
+        if self.online
+            && let Some(deadline) = self.forget_confirm.next_deadline()
+        {
+            self.forget_status_timer.start(
+                TimerMode::SingleShot,
+                deadline
+                    .saturating_duration_since(Instant::now())
+                    .max(min_delay),
+                || with_app(App::request_forget_status),
+            );
+        }
+    }
+
     fn receive_status(&mut self, status: StatusV1) -> bool {
         let hotplug = model::connections_changed(self.status.as_ref(), &status);
         if !update_status(&mut self.status, status) {
@@ -2857,7 +2935,7 @@ impl App {
         let status = if self.status.is_some()
             && let Some(status) = deadline_status.take()
         {
-            self.on_link(LinkEvent::Status(status));
+            self.on_status(status, None);
             // The subscription may already have delivered a newer revision.
             self.status.as_ref()
         } else {
@@ -2875,21 +2953,31 @@ impl App {
     fn on_done(&mut self, ticket: Ticket, result: Result<Reply, Failure>) {
         let window = &self.window;
         let link_generation = self.link.as_ref().zip(self.generation);
+        let checked = self.checked();
+        let mut read_forget_status = false;
         let done = DoneState {
             pending: &mut self.pending,
             manager_edit: self.manager_edits.in_flight,
             monitor_actions: &mut self.monitor_actions,
             forget_confirm: &mut self.forget_confirm,
+            forget_deadline: Instant::now() + MANAGER_EDIT_PENDING_LIMIT,
         };
-        let Some(pending) = done.take_pending(
+        let pending = done.take_pending(
             ticket,
             result.as_ref().map(|_| ()),
             || {
                 link_generation
                     .is_none_or(|(link, generation)| link.is_current_generation(generation))
             },
-            |confirm, actions| sync_monitor_actions(window, confirm, actions),
-        ) else {
+            |confirm, actions, read| {
+                read_forget_status = read;
+                sync_monitor_actions(window, confirm, actions, &checked);
+            },
+        );
+        if read_forget_status {
+            self.request_forget_status();
+        }
+        let Some(pending) = pending else {
             return;
         };
         let mut failure_toast = result
@@ -3294,7 +3382,7 @@ impl App {
 
     fn on_manager_edit_status(&mut self, edit: Ticket, status: Option<StatusV1>) {
         if let Some(status) = status {
-            self.on_link(LinkEvent::Status(status));
+            self.on_status(status, None);
         }
         if let Some(loss) = self.manager_edits.finish_status_read(edit) {
             self.refresh_manager_settings();
@@ -3443,12 +3531,8 @@ impl App {
                 (name, connected)
             })
             .collect();
-        match self.forget_confirm.ask(&outputs) {
-            Ok(Some(question)) => {
-                self.backend(|b| b.set_forget_question(question.into()));
-            }
-            Ok(None) => {}
-            Err(connected) => self.toast(2, 32, &connected.join(", "), ""),
+        if let Err(connected) = self.forget_confirm.ask(&outputs) {
+            self.toast(2, 32, &connected.join(", "), "");
         }
         self.sync_monitor_actions();
     }
@@ -3463,7 +3547,7 @@ impl App {
         }) {
             let outputs = self.forget_confirm.pending().unwrap_or_default().to_vec();
             let pending = Pending::Forget { outputs };
-            let started = self.start_monitor_action(MonitorAction::Forget, request, pending);
+            let started = self.start_monitor_action(request, pending);
             self.forget_confirm.record_start(started);
         }
         self.sync_monitor_actions();
@@ -3486,45 +3570,27 @@ impl App {
     }
 
     pub fn monitor_command(&mut self, request: Request, pending: Pending) {
-        let key = match &request {
-            Request::RemoveAssignment { .. } => Some(MonitorAction::Remove),
-            Request::Stop { outputs: Some(_) } | Request::Start { outputs: Some(_) } => {
-                Some(MonitorAction::RunChecked)
-            }
-            Request::Stop { outputs: None } | Request::Start { outputs: None } => {
-                Some(MonitorAction::RunAll)
-            }
-            _ => None,
-        };
-        if let Some(key) = key {
-            self.start_monitor_action(key, request, pending);
-            self.sync_monitor_actions();
-        } else if self.online {
-            self.send(request, pending);
-        }
+        self.start_monitor_action(request, pending);
+        self.sync_monitor_actions();
     }
 
-    fn start_monitor_action(
-        &mut self,
-        key: MonitorAction,
-        request: Request,
-        pending: Pending,
-    ) -> Start {
+    fn start_monitor_action(&mut self, request: Request, pending: Pending) -> Start<Ticket> {
         // Sending updates the controller's pending requests. Link events arrive on a later UI turn.
         let mut gate = std::mem::take(&mut self.monitor_actions);
-        let started = gate.start(key, || {
-            if self.online {
-                self.send(request, pending)
-            } else {
-                None
-            }
+        let started = queue_monitor_command(&mut gate, self.online, request, |request| {
+            self.send(request, pending)
         });
         self.monitor_actions = gate;
         started
     }
 
     fn sync_monitor_actions(&self) {
-        sync_monitor_actions(&self.window, &self.forget_confirm, &self.monitor_actions);
+        sync_monitor_actions(
+            &self.window,
+            &self.forget_confirm,
+            &self.monitor_actions,
+            &self.checked(),
+        );
     }
 
     pub fn add_folder(&mut self) {
@@ -4091,19 +4157,43 @@ fn current_link_event(current: Option<Generation>, event: &LinkEvent) -> bool {
     }
 }
 
+fn queue_monitor_command(
+    gate: &mut Gate<Ticket>,
+    online: bool,
+    request: Request,
+    send: impl FnOnce(Request) -> Option<Ticket>,
+) -> Start<Ticket> {
+    if online {
+        gate.start(request, send)
+    } else {
+        Start::NotSent
+    }
+}
+
 fn sync_monitor_actions(
     window: &slint::Weak<AppWindow>,
     forget_confirm: &ForgetConfirm,
     monitor_actions: &Gate<Ticket>,
+    checked: &[String],
 ) {
     if let Some(window) = window.upgrade() {
         let b = window.global::<Backend>();
+        let dialog = forget_confirm.pending();
+        let checked_busy = monitor_actions.busy(Some(checked));
         b.set_forget_busy(forget_confirm.is_sending());
-        b.set_remove_busy(monitor_actions.busy(MonitorAction::Remove));
-        b.set_run_checked_busy(monitor_actions.busy(MonitorAction::RunChecked));
-        b.set_run_all_busy(monitor_actions.busy(MonitorAction::RunAll));
+        b.set_forget_blocked(
+            forget_confirm.result_unknown()
+                || dialog.is_some_and(|outputs| monitor_actions.busy(Some(outputs))),
+        );
+        b.set_remove_busy(checked_busy);
+        b.set_run_checked_busy(checked_busy);
+        b.set_run_all_busy(monitor_actions.busy(None));
         b.set_forget_error(forget_confirm.error().unwrap_or(ErrorKey::None).index());
-        b.set_forget_asking(forget_confirm.pending().is_some());
+        b.set_forget_detail(forget_confirm.detail().unwrap_or_default().into());
+        if let Some(question) = forget_confirm.question() {
+            b.set_forget_question(question.into());
+        }
+        b.set_forget_asking(dialog.is_some());
     }
 }
 
@@ -4995,11 +5085,16 @@ mod tests {
     fn destructive_done_after_reconnect_releases_only_its_ticket() {
         let remove = Ticket(1);
         let stop = Ticket(2);
+        let removed = OutputSet::one("DP-2").unwrap();
+        let stopped = OutputSet::one("DP-1").unwrap();
+        let remove_request = || Request::RemoveAssignment {
+            outputs: removed.clone(),
+        };
         let mut actions = Gate::default();
         let mut confirm = ForgetConfirm::default();
         assert_eq!(
-            actions.start(MonitorAction::Remove, || Some(remove)),
-            Start::Sent
+            actions.start(remove_request(), |_| Some(remove)),
+            Start::Sent(remove)
         );
         let mut pending = HashMap::from([(
             remove,
@@ -5012,17 +5107,22 @@ mod tests {
             },
         )]);
 
-        // Offline discards untracked requests while their controls stay busy.
+        // Offline discards the pending request while its monitor stays reserved.
         confirm.link_offline();
         assert!(disconnect_requests(&mut pending, &mut Feedback::default()).is_empty());
         assert!(pending.is_empty());
-        assert!(actions.busy(MonitorAction::Remove));
+        assert!(actions.busy(Some(removed.as_slice())));
 
-        // Online starts a new generation, which can already have sent a Stop.
+        // The new generation can send Stop for a different monitor.
         let reconnected = Some(Generation(3));
         assert_eq!(
-            actions.start(MonitorAction::RunAll, || Some(stop)),
-            Start::Sent
+            actions.start(
+                Request::Stop {
+                    outputs: Some(stopped.clone())
+                },
+                |_| Some(stop)
+            ),
+            Start::Sent(stop)
         );
         pending.insert(
             stop,
@@ -5050,35 +5150,43 @@ mod tests {
             manager_edit: None,
             monitor_actions: &mut actions,
             forget_confirm: &mut confirm,
+            forget_deadline: Instant::now() + MANAGER_EDIT_PENDING_LIMIT,
         }
         .take_pending(
             ticket,
             result.as_ref().map(|_| ()),
             || panic!("a monitor action does not check the settings generation"),
-            |_, actions| {
-                assert!(!actions.busy(MonitorAction::Remove));
-                assert!(actions.busy(MonitorAction::RunAll));
+            |_, actions, read_forget_status| {
+                assert!(!read_forget_status);
+                assert!(!actions.busy(Some(removed.as_slice())));
+                assert!(actions.busy(Some(stopped.as_slice())));
                 synced = true;
             },
         );
         assert!(finished.is_none(), "Offline removed the pending request");
         assert!(synced);
         assert_eq!(
-            actions.start(MonitorAction::Remove, || Some(Ticket(3))),
-            Start::Sent
+            actions.start(remove_request(), |_| Some(Ticket(3))),
+            Start::Sent(Ticket(3))
         );
-        assert!(actions.busy(MonitorAction::RunAll));
+        assert!(actions.busy(Some(stopped.as_slice())));
         assert!(pending.contains_key(&stop));
     }
 
     #[test]
     fn stale_manager_edit_done_releases_a_matching_monitor_ticket_before_filtering() {
         let ticket = Ticket(1);
+        let outputs = OutputSet::one("DP-2").unwrap();
         let mut actions = Gate::default();
         let mut confirm = ForgetConfirm::default();
         assert_eq!(
-            actions.start(MonitorAction::Remove, || Some(ticket)),
-            Start::Sent
+            actions.start(
+                Request::RemoveAssignment {
+                    outputs: outputs.clone()
+                },
+                |_| Some(ticket)
+            ),
+            Start::Sent(ticket)
         );
         // Tickets are normally unique. Use a match to exercise release on the
         // generation early return, with a pending entry still in the map.
@@ -5096,6 +5204,7 @@ mod tests {
             manager_edit: Some(ticket),
             monitor_actions: &mut actions,
             forget_confirm: &mut confirm,
+            forget_deadline: Instant::now() + MANAGER_EDIT_PENDING_LIMIT,
         }
         .take_pending(
             ticket,
@@ -5104,14 +5213,119 @@ mod tests {
                 assert!(synced.get(), "sync must precede the generation check");
                 false
             },
-            |_, actions| {
-                assert!(!actions.busy(MonitorAction::Remove));
+            |_, actions, read_forget_status| {
+                assert!(!read_forget_status);
+                assert!(!actions.busy(Some(outputs.as_slice())));
                 synced.set(true);
             },
         );
         assert!(finished.is_none());
         assert!(pending.contains_key(&ticket), "Offline settles the queue");
-        assert!(!actions.busy(MonitorAction::Remove));
+        assert!(!actions.busy(Some(outputs.as_slice())));
+    }
+
+    #[test]
+    fn queue_monitor_command_reserves_outputs_across_buttons_only_when_sent() {
+        let mut actions = Gate::default();
+        let first = OutputSet::one("DP-1").unwrap();
+        let second = OutputSet::one("DP-2").unwrap();
+        let stop = |outputs| Request::Stop { outputs };
+        let remove_first = || Request::RemoveAssignment {
+            outputs: first.clone(),
+        };
+
+        assert_eq!(
+            queue_monitor_command(&mut actions, true, stop(Some(first.clone())), |_| Some(
+                Ticket(1)
+            )),
+            Start::Sent(Ticket(1))
+        );
+        assert_eq!(
+            queue_monitor_command(&mut actions, true, stop(None), |_| panic!(
+                "Stop all overlaps DP-1"
+            )),
+            Start::Ignored
+        );
+        assert_eq!(
+            queue_monitor_command(&mut actions, true, remove_first(), |_| panic!(
+                "Remove overlaps Stop"
+            )),
+            Start::Ignored
+        );
+        assert_eq!(
+            queue_monitor_command(&mut actions, true, stop(Some(second.clone())), |_| Some(
+                Ticket(2)
+            )),
+            Start::Sent(Ticket(2))
+        );
+        assert!(actions.busy(Some(first.as_slice())));
+        assert!(actions.busy(Some(second.as_slice())));
+
+        let third = OutputSet::one("DP-3").unwrap();
+        assert_eq!(
+            queue_monitor_command(&mut actions, false, stop(Some(third.clone())), |_| panic!(
+                "offline"
+            )),
+            Start::NotSent
+        );
+        assert!(!actions.busy(Some(third.as_slice())));
+    }
+
+    #[test]
+    fn pending_forget_done_requests_status_and_blocks_retry() {
+        let output = "DP-2".to_owned();
+        let ticket = Ticket(1);
+        let mut actions = Gate::default();
+        let mut confirm = ForgetConfirm::default();
+        confirm.ask(&[(output.clone(), false)]).unwrap().unwrap();
+        let request = confirm.confirm(|_| false).unwrap().unwrap();
+        confirm.record_start(queue_monitor_command(&mut actions, true, request, |_| {
+            Some(ticket)
+        }));
+        let mut pending = HashMap::from([(
+            ticket,
+            PendingRequest {
+                action: Pending::Forget {
+                    outputs: vec![output],
+                },
+                watch: None,
+                disconnected: None,
+            },
+        )]);
+        let failure = Failure {
+            kind: FailureKind::Pending { revision: 12 },
+            code: None,
+            rejection: None,
+            message: "no final reply".into(),
+            current: None,
+            audio: None,
+        };
+        let deadline = Instant::now() + MANAGER_EDIT_PENDING_LIMIT;
+        let mut read_requested = false;
+        let finished = DoneState {
+            pending: &mut pending,
+            manager_edit: None,
+            monitor_actions: &mut actions,
+            forget_confirm: &mut confirm,
+            forget_deadline: deadline,
+        }
+        .take_pending(
+            ticket,
+            Err(&failure),
+            || panic!("Forget does not check the settings generation"),
+            |confirm, actions, read| {
+                read_requested = read;
+                assert!(!actions.busy(None));
+                assert!(!confirm.is_sending());
+                assert!(confirm.result_unknown());
+                assert_eq!(confirm.error(), Some(ErrorKey::ResultLost));
+            },
+        );
+        assert!(finished.is_some());
+        assert!(pending.is_empty());
+        assert!(read_requested);
+        assert_eq!(confirm.next_deadline(), Some(deadline));
+        assert_eq!(confirm.confirm(|_| false), Ok(None));
     }
 
     #[test]

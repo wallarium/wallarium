@@ -422,7 +422,11 @@ impl InspectJob {
 
 #[derive(Debug)]
 enum ReadJob {
-    Status(Ticket, Generation),
+    Status {
+        ticket: Ticket,
+        generation: Generation,
+        in_subscription: bool,
+    },
     Outputs(Generation),
     Inspect(InspectJob, Option<Ticket>, Generation),
     ApplyInspect(InspectJob, Ticket, Generation),
@@ -633,14 +637,26 @@ impl ManagerLink {
 
     /// Requests a fresh snapshot. [`LinkEvent::StatusRead`] carries the same ticket.
     pub fn refresh_status(&self) -> Ticket {
+        self.queue_status(self.shared.generation(), false)
+    }
+
+    /// Reads status from the manager of the specified subscription.
+    pub fn refresh_status_in_generation(&self, generation: Generation) -> Ticket {
+        self.queue_status(generation, true)
+    }
+
+    fn queue_status(&self, generation: Generation, in_subscription: bool) -> Ticket {
         let ticket = Ticket(self.shared.next_ticket.fetch_add(1, Ordering::Relaxed));
-        let generation = self.shared.generation();
         self.shared
             .queues
             .lock()
             .expect("link queue lock poisoned")
             .foreground
-            .push_front(ReadJob::Status(ticket, generation));
+            .push_front(ReadJob::Status {
+                ticket,
+                generation,
+                in_subscription,
+            });
         self.shared.reads_ready.notify_one();
         ticket
     }
@@ -950,11 +966,17 @@ fn read_worker(shared: &Shared) {
             }
         };
         match job {
-            ReadJob::Status(ticket, generation) => {
-                let status = match shared
-                    .client()
-                    .and_then(|client| client.request(Request::Status {}))
-                {
+            ReadJob::Status {
+                ticket,
+                generation,
+                in_subscription,
+            } => {
+                let result = execute_command(
+                    shared,
+                    Request::Status {},
+                    in_subscription.then_some(generation),
+                );
+                let status = match result {
                     Ok(Reply::Status(status)) => Some(status),
                     _ => None,
                 };
@@ -1423,6 +1445,49 @@ mod tests {
         drop(link);
         drop(subscriber);
         first_manager.join().unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn status_read_for_an_ended_subscription_reports_no_status() {
+        let dir = TempDir::new();
+        let socket = dir.path().join("manager.sock");
+        let listener = UnixListener::bind(&socket).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let server = thread::spawn(move || {
+            let subscriber = subscribe(&listener);
+            (listener, subscriber)
+        });
+        let (tx, events) = mpsc::channel();
+        let link = ManagerLink::start(Some(socket), "test/1", move |event| {
+            if matches!(
+                event,
+                LinkEvent::Online { .. } | LinkEvent::StatusRead { .. }
+            ) {
+                let _ = tx.send(event);
+            }
+        })
+        .unwrap();
+        let LinkEvent::Online { generation, .. } = events.recv_timeout(WAIT).unwrap() else {
+            panic!("expected Online for the scripted subscription");
+        };
+        let ended = Generation(generation.0.wrapping_add(1));
+        let ticket = link.refresh_status_in_generation(ended);
+        let LinkEvent::StatusRead {
+            ticket: read,
+            status,
+            ..
+        } = events.recv_timeout(WAIT).unwrap()
+        else {
+            panic!("expected the status read result");
+        };
+        assert_eq!(read, ticket);
+        assert!(
+            status.is_none(),
+            "a read bound to another subscription must not reach a manager"
+        );
+        drop(link);
+        drop(server.join().unwrap());
     }
 
     #[test]

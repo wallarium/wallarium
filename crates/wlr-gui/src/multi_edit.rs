@@ -7,15 +7,15 @@
 //! the user changes is written, into every monitor's own assignment, so the
 //! other fields of each monitor stay as they were.
 
-use std::collections::BTreeSet;
+use std::{collections::BTreeSet, time::Instant};
 
-use wlr_control::protocol::{Assignment, FpsMode, PowerMode, PresentationMode};
+use wlr_control::protocol::{Assignment, FpsMode, PowerMode, PresentationMode, Request, StatusV1};
 
 use crate::{
     assign::{Settings, edited_policy},
     errors::{self, ErrorKey},
-    inflight::{Gate, Key, Start},
-    link::{Failure, Ticket},
+    inflight::Start,
+    link::{Failure, FailureKind, Ticket},
     tr,
 };
 
@@ -238,17 +238,24 @@ pub fn forget_request(
     Ok(command(Action::Forget, &names))
 }
 
-/// The «Forget» question stays open from the first ask through the reply.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub enum ForgetConfirm {
+/// Keeps unanswered Forget commands across closing the dialog and reconnecting.
+#[derive(Debug, Default)]
+pub struct ForgetConfirm {
+    dialog: ForgetDialog,
+    unknown: Vec<ForgetWait>,
+}
+
+#[derive(Debug, Default)]
+enum ForgetDialog {
     #[default]
     Closed,
     Asking {
         outputs: Vec<String>,
-        error: Option<ErrorKey>,
+        error: Option<ForgetError>,
     },
     Sending {
         outputs: Vec<String>,
+        ticket: Ticket,
         offline: bool,
     },
     DemoSending {
@@ -256,37 +263,48 @@ pub enum ForgetConfirm {
     },
 }
 
+#[derive(Debug)]
+struct ForgetError {
+    key: ErrorKey,
+    detail: String,
+}
+
+impl ForgetError {
+    fn local(key: ErrorKey) -> Self {
+        Self {
+            key,
+            detail: String::new(),
+        }
+    }
+}
+
+#[derive(Debug)]
+struct ForgetWait {
+    outputs: Vec<String>,
+    accepted_revision: Option<u64>,
+    deadline: Instant,
+}
+
 impl ForgetConfirm {
-    /// The user asked to forget `outputs` (name, connected now): the question
-    /// to show («Forget DP-2?», «Forget 2 monitors? (DP-2, DP-3)»), or
-    /// nothing for no output.
+    /// The user asked to forget `outputs` (name, connected now).
     ///
     /// # Errors
     ///
-    /// The connected names: those cannot be forgotten, nothing is asked.
+    /// The connected names: those cannot be forgotten.
     pub fn ask(&mut self, outputs: &[(String, bool)]) -> Result<Option<String>, Vec<String>> {
         if self.is_sending() {
             return Ok(None);
         }
-        *self = Self::Closed;
-        if forget_request(outputs)?.is_none() {
+        self.dialog = ForgetDialog::Closed;
+        let names: Vec<String> = outputs.iter().map(|(name, _)| name.clone()).collect();
+        if !self.overlaps_unknown(&names) && forget_request(outputs)?.is_none() {
             return Ok(None);
         }
-        let names: Vec<String> = outputs.iter().map(|(name, _)| name.clone()).collect();
-        let question = match names.as_slice() {
-            [] => return Ok(None),
-            [one] => tr!("Forget {}?", one),
-            many => tr!(
-                "Forget {}? ({})",
-                crate::i18n::monitors(many.len()),
-                many.join(", ")
-            ),
-        };
-        *self = Self::Asking {
+        self.dialog = ForgetDialog::Asking {
             outputs: names,
             error: None,
         };
-        Ok(Some(question))
+        Ok(self.question())
     }
 
     /// Shows a locked Forget question for a screenshot without building a command.
@@ -294,10 +312,10 @@ impl ForgetConfirm {
         if self.is_sending() {
             return None;
         }
-        *self = Self::DemoSending {
+        self.dialog = ForgetDialog::DemoSending {
             outputs: vec![output.to_owned()],
         };
-        Some(tr!("Forget {}?", output))
+        self.question()
     }
 
     /// Confirmed: build the command after checking the current connections.
@@ -308,8 +326,11 @@ impl ForgetConfirm {
     pub fn confirm(
         &mut self,
         connected: impl Fn(&str) -> bool,
-    ) -> Result<Option<wlr_control::protocol::Request>, Vec<String>> {
-        let Self::Asking { outputs, error } = self else {
+    ) -> Result<Option<Request>, Vec<String>> {
+        if self.result_unknown() {
+            return Ok(None);
+        }
+        let ForgetDialog::Asking { outputs, error } = &mut self.dialog else {
             return Ok(None);
         };
         let connected: Vec<_> = outputs
@@ -318,92 +339,221 @@ impl ForgetConfirm {
             .cloned()
             .collect();
         if !connected.is_empty() {
-            *error = Some(ErrorKey::OutputConnected);
+            *error = Some(ForgetError::local(ErrorKey::OutputConnected));
             return Err(connected);
         }
         Ok(command(Action::Forget, outputs))
     }
 
     /// Locks the question after sending or reports that the manager is unavailable.
-    pub fn record_start(&mut self, start: Start) {
-        let Self::Asking { outputs, error } = self else {
+    pub fn record_start(&mut self, start: Start<Ticket>) {
+        let ForgetDialog::Asking { outputs, error } = &mut self.dialog else {
             return;
         };
         match start {
-            Start::Sent => {
-                *self = Self::Sending {
+            Start::Sent(ticket) => {
+                self.dialog = ForgetDialog::Sending {
                     outputs: std::mem::take(outputs),
+                    ticket,
                     offline: false,
                 };
             }
-            Start::NotSent => *error = Some(ErrorKey::ManagerUnavailable),
+            Start::NotSent => *error = Some(ForgetError::local(ErrorKey::ManagerUnavailable)),
             Start::Ignored => {}
         }
     }
 
     /// Shows that the link is unavailable while the sent command is still outstanding.
     pub fn link_offline(&mut self) {
-        if let Self::Sending { offline, .. } = self {
+        if let ForgetDialog::Sending { offline, .. } = &mut self.dialog {
             *offline = true;
         }
     }
 
-    /// Frees the action for this ticket and settles its Forget question from the outcome.
+    /// Settles the matching Forget question. Returns whether it needs a status read.
     pub fn finish_action(
         &mut self,
-        gate: &mut Gate<Ticket>,
         ticket: Ticket,
         result: Result<(), &Failure>,
-    ) -> Option<Key> {
-        let key = gate.finish(&ticket)?;
-        if key == Key::Forget
-            && let Self::Sending { outputs, .. } = self
-        {
-            *self = match result {
-                Ok(()) => Self::Closed,
-                Err(failure) => {
-                    let error = match errors::failure_key(failure) {
-                        // The manager accepted the request, but its reply never arrived.
-                        ErrorKey::None => ErrorKey::ResultLost,
-                        key => key,
-                    };
-                    Self::Asking {
-                        outputs: std::mem::take(outputs),
-                        error: Some(error),
-                    }
-                }
-            };
+        deadline: Instant,
+    ) -> bool {
+        let ForgetDialog::Sending {
+            outputs,
+            ticket: sent,
+            ..
+        } = &mut self.dialog
+        else {
+            return false;
+        };
+        if *sent != ticket {
+            return false;
         }
-        Some(key)
+        let Err(failure) = result else {
+            self.dialog = ForgetDialog::Closed;
+            return false;
+        };
+        // A bare Timeout can follow the request write, but Forget commits only
+        // after accept. The client wraps any timeout after accept in AcceptedPending.
+        let unknown_revision = match failure.kind {
+            FailureKind::Pending { revision } => Some(Some(revision)),
+            FailureKind::Lost => Some(None),
+            _ => None,
+        };
+        let outputs = std::mem::take(outputs);
+        if let Some(accepted_revision) = unknown_revision {
+            self.unknown.push(ForgetWait {
+                outputs: outputs.clone(),
+                accepted_revision,
+                deadline,
+            });
+            self.dialog = ForgetDialog::Asking {
+                outputs,
+                error: None,
+            };
+            return true;
+        }
+        let detail = if matches!(failure.kind, FailureKind::Refused | FailureKind::Failed) {
+            failure.message.clone()
+        } else {
+            String::new()
+        };
+        self.dialog = ForgetDialog::Asking {
+            outputs,
+            error: Some(ForgetError {
+                key: errors::failure_key(failure),
+                detail,
+            }),
+        };
+        false
     }
 
-    /// Cancelled (button or Esc): nothing is sent.
+    pub fn next_deadline(&self) -> Option<Instant> {
+        self.unknown.iter().map(|wait| wait.deadline).min()
+    }
+
+    /// Settles disappeared monitors from status. A read requested after the
+    /// deadline can also unlock a retry for monitors still listed.
+    pub fn observe_status(
+        &mut self,
+        status: &StatusV1,
+        read_started_at: Option<Instant>,
+    ) -> Vec<String> {
+        let present = |name: &str| status.outputs.iter().any(|output| output.name == name);
+        let mut gone = Vec::new();
+        let mut completed_dialog = false;
+        let mut expired_dialog = false;
+        let asking = match &self.dialog {
+            ForgetDialog::Asking { outputs, .. } => outputs.as_slice(),
+            _ => &[],
+        };
+        self.unknown.retain_mut(|wait| {
+            let forgotten = !wait.outputs.iter().any(|name| present(name));
+            let expired = read_started_at.is_some_and(|started| started >= wait.deadline);
+            if !forgotten && !expired {
+                return true;
+            }
+
+            if asking.iter().any(|name| wait.outputs.contains(name)) {
+                completed_dialog |= forgotten;
+                expired_dialog |= expired && !forgotten;
+            }
+            if !forgotten {
+                // A revision belongs to one manager instance. Use monitor
+                // presence for the outcome even after the manager restarts.
+                eprintln!(
+                    "wallarium-picker: forget-output for {:?} is still unconfirmed (accepted revision: {:?})",
+                    wait.outputs, wait.accepted_revision
+                );
+            }
+            gone.extend(std::mem::take(&mut wait.outputs).into_iter().filter(|name| !present(name)));
+            false
+        });
+        let mut close_dialog = false;
+        if (completed_dialog || expired_dialog)
+            && let ForgetDialog::Asking { outputs, error } = &mut self.dialog
+        {
+            outputs.retain(|name| !gone.contains(name) && (!expired_dialog || present(name)));
+            if expired_dialog {
+                *error = Some(ForgetError::local(ErrorKey::ResultLost));
+            }
+            let retry = error
+                .as_ref()
+                .is_some_and(|error| error.key == ErrorKey::ResultLost);
+            close_dialog = outputs.is_empty() || (completed_dialog && !retry);
+        }
+        if close_dialog && !self.result_unknown() {
+            self.dialog = ForgetDialog::Closed;
+        }
+        gone
+    }
+
+    /// Cancelled (button or Esc): keeps any unresolved Forget commands.
     pub fn cancel(&mut self) {
-        if matches!(self, Self::Asking { .. }) {
-            *self = Self::Closed;
+        if matches!(self.dialog, ForgetDialog::Asking { .. }) {
+            self.dialog = ForgetDialog::Closed;
         }
     }
 
     /// Whether the question is locked with a spinner.
     pub fn is_sending(&self) -> bool {
-        matches!(self, Self::Sending { .. } | Self::DemoSending { .. })
+        matches!(
+            self.dialog,
+            ForgetDialog::Sending { .. } | ForgetDialog::DemoSending { .. }
+        )
     }
 
     /// The asked monitors, while the question is open.
     pub fn pending(&self) -> Option<&[String]> {
-        match self {
-            Self::Closed => None,
-            Self::Asking { outputs, .. }
-            | Self::Sending { outputs, .. }
-            | Self::DemoSending { outputs } => Some(outputs),
+        match &self.dialog {
+            ForgetDialog::Closed => None,
+            ForgetDialog::Asking { outputs, .. }
+            | ForgetDialog::Sending { outputs, .. }
+            | ForgetDialog::DemoSending { outputs } => Some(outputs),
         }
+    }
+
+    pub fn question(&self) -> Option<String> {
+        match self.pending()? {
+            [] => None,
+            [one] => Some(tr!("Forget {}?", one)),
+            many => Some(tr!(
+                "Forget {}? ({})",
+                crate::i18n::monitors(many.len()),
+                many.join(", ")
+            )),
+        }
+    }
+
+    fn overlaps_unknown(&self, outputs: &[String]) -> bool {
+        self.unknown
+            .iter()
+            .any(|wait| outputs.iter().any(|name| wait.outputs.contains(name)))
+    }
+
+    /// Whether the open question overlaps a command with an unknown result.
+    pub fn result_unknown(&self) -> bool {
+        self.pending()
+            .is_some_and(|outputs| self.overlaps_unknown(outputs))
     }
 
     /// The reason shown while offline or after a failed attempt.
     pub fn error(&self) -> Option<ErrorKey> {
-        match self {
-            Self::Asking { error, .. } => *error,
-            Self::Sending { offline: true, .. } => Some(ErrorKey::ManagerUnavailable),
+        if self.result_unknown() {
+            return Some(ErrorKey::ResultLost);
+        }
+        match &self.dialog {
+            ForgetDialog::Asking { error, .. } => error.as_ref().map(|error| error.key),
+            ForgetDialog::Sending { offline: true, .. } => Some(ErrorKey::ManagerUnavailable),
+            _ => None,
+        }
+    }
+
+    /// The manager's text for a refusal or failure.
+    pub fn detail(&self) -> Option<&str> {
+        match &self.dialog {
+            ForgetDialog::Asking {
+                error: Some(error), ..
+            } if !error.detail.is_empty() => Some(error.detail.as_str()),
             _ => None,
         }
     }
@@ -411,12 +561,14 @@ impl ForgetConfirm {
 
 #[cfg(test)]
 mod tests {
-    use std::cell::Cell;
+    use std::time::Duration;
 
-    use wlr_control::protocol::{ErrorCode, PowerPolicy};
+    use wlr_control::protocol::{
+        DesktopMode, DesktopPolicyStatus, ErrorCode, OutputStatus, PowerPolicy,
+    };
 
     use super::*;
-    use crate::link::FailureKind;
+    use crate::inflight::Gate;
 
     fn at(fps: u32) -> Settings {
         Settings {
@@ -576,13 +728,10 @@ mod tests {
             serde_json::to_value(&request).expect("serializes"),
             serde_json::json!({"type": "forget-output", "outputs": ["DP-2", "DP-3"]})
         );
-        let mut gate = Gate::default();
-        confirm.record_start(gate.start(Key::Forget, || Some(Ticket(1))));
+        confirm.record_start(Start::Sent(Ticket(1)));
         assert_eq!(confirm.confirm(|_| false), Ok(None), "sent once");
-        assert_eq!(
-            confirm.finish_action(&mut gate, Ticket(1), Ok(())),
-            Some(Key::Forget)
-        );
+        assert!(!confirm.finish_action(Ticket(1), Ok(()), Instant::now()));
+        assert_eq!(confirm.pending(), None);
         let one = confirm.ask(&asked[..1]).expect("ok").expect("a question");
         assert_eq!(one, "Forget DP-2?");
         assert_eq!(
@@ -592,139 +741,229 @@ mod tests {
         assert_eq!(confirm.pending(), None, "nothing asked for a connected one");
     }
 
-    fn send_forget(
-        dialog: &mut ForgetConfirm,
-        gate: &mut Gate<Ticket>,
-        send: impl FnOnce() -> Option<Ticket>,
-    ) {
-        if dialog.confirm(|_| false).unwrap().is_some() {
-            dialog.record_start(gate.start(Key::Forget, send));
+    fn ask_and_send(dialog: &mut ForgetConfirm, names: &[&str], ticket: Ticket) {
+        ask_forget(dialog, names);
+        assert!(dialog.confirm(|_| false).unwrap().is_some());
+        dialog.record_start(Start::Sent(ticket));
+    }
+
+    fn ask_forget(dialog: &mut ForgetConfirm, names: &[&str]) {
+        let outputs: Vec<_> = names
+            .iter()
+            .map(|name| ((*name).to_owned(), false))
+            .collect();
+        assert!(dialog.ask(&outputs).unwrap().is_some());
+    }
+
+    fn status(revision: u64, names: &[&str]) -> StatusV1 {
+        StatusV1 {
+            revision,
+            durability_unknown: false,
+            previous_owner_unconfirmed: false,
+            last_error: None,
+            desktop_policy: DesktopPolicyStatus {
+                mode: DesktopMode::Off,
+            },
+            wallpapers: Vec::new(),
+            outputs: names
+                .iter()
+                .map(|name| OutputStatus {
+                    name: (*name).to_owned(),
+                    ..OutputStatus::default()
+                })
+                .collect(),
+            settings: Default::default(),
+            installation: Default::default(),
+            diagnostics: None,
+        }
+    }
+
+    fn uncertain_failure(kind: FailureKind) -> Failure {
+        Failure {
+            kind,
+            code: None,
+            rejection: None,
+            message: "transport detail".into(),
+            current: None,
+            audio: None,
         }
     }
 
     #[test]
     fn forget_stays_locked_after_offline_until_its_successful_done() {
-        let asked = [("DP-2".to_owned(), false)];
         let mut dialog = ForgetConfirm::default();
         let mut gate = Gate::default();
-        let sends = Cell::new(0);
-        let send = || {
-            sends.set(sends.get() + 1);
-            Some(Ticket(sends.get()))
-        };
-        assert!(dialog.ask(&asked).unwrap().is_some());
-        send_forget(&mut dialog, &mut gate, send);
+        ask_forget(&mut dialog, &["DP-2"]);
+        let request = dialog.confirm(|_| false).unwrap().unwrap();
+        let ticket = Ticket(1);
+        dialog.record_start(gate.start(request, |_| Some(ticket)));
         dialog.link_offline();
-        send_forget(&mut dialog, &mut gate, send);
+        assert_eq!(dialog.confirm(|_| false), Ok(None));
         dialog.cancel();
         assert_eq!(dialog.ask(&[("DP-3".to_owned(), false)]), Ok(None));
-        assert_eq!(sends.get(), 1);
-        assert!(gate.busy(Key::Forget));
+        assert!(gate.busy(dialog.pending()));
         assert!(dialog.is_sending());
         assert_eq!(dialog.pending(), Some(&["DP-2".to_owned()][..]));
         assert_eq!(dialog.error(), Some(ErrorKey::ManagerUnavailable));
-        assert_eq!(dialog.finish_action(&mut gate, Ticket(99), Ok(())), None);
-        assert!(gate.busy(Key::Forget));
+        assert!(!gate.finish(&Ticket(99)));
+        assert!(!dialog.finish_action(Ticket(99), Ok(()), Instant::now()));
         assert!(dialog.is_sending());
 
-        assert_eq!(
-            dialog.finish_action(&mut gate, Ticket(1), Ok(())),
-            Some(Key::Forget)
-        );
-        assert!(!gate.busy(Key::Forget));
-        assert_eq!(dialog, ForgetConfirm::Closed);
+        assert!(gate.finish(&ticket));
+        assert!(!dialog.finish_action(ticket, Ok(()), Instant::now()));
+        assert!(!gate.busy(None));
+        assert_eq!(dialog.pending(), None);
     }
 
     #[test]
-    fn forget_can_retry_after_offline_only_when_its_failure_arrives() {
-        let asked = [("DP-2".to_owned(), false)];
+    fn accepted_pending_forget_blocks_every_overlapping_retry_until_all_are_gone() {
         let mut dialog = ForgetConfirm::default();
-        let mut gate = Gate::default();
-        let sends = Cell::new(0);
-        let send = || {
-            sends.set(sends.get() + 1);
-            Some(Ticket(sends.get()))
-        };
-        assert!(dialog.ask(&asked).unwrap().is_some());
-        send_forget(&mut dialog, &mut gate, send);
-        assert_eq!(sends.get(), 1);
-        dialog.link_offline();
-        assert!(dialog.is_sending());
-        assert_eq!(dialog.error(), Some(ErrorKey::ManagerUnavailable));
-
-        // A reconnected link can send again, but this command still owns the key.
-        send_forget(&mut dialog, &mut gate, send);
-        assert_eq!(gate.start(Key::Forget, send), Start::Ignored);
-        assert_eq!(sends.get(), 1);
-
-        let failure = Failure {
-            kind: FailureKind::Refused,
-            code: Some(ErrorCode::OutputConnected),
-            rejection: None,
-            message: String::new(),
-            current: None,
-            audio: None,
-        };
-        assert_eq!(
-            dialog.finish_action(&mut gate, Ticket(1), Err(&failure)),
-            Some(Key::Forget)
-        );
-        assert!(!gate.busy(Key::Forget));
-        assert!(!dialog.is_sending());
-        assert_eq!(dialog.error(), Some(ErrorKey::OutputConnected));
-        assert_eq!(dialog.pending(), Some(&["DP-2".to_owned()][..]));
-
-        send_forget(&mut dialog, &mut gate, send);
-        assert_eq!(sends.get(), 2);
-        assert!(gate.busy(Key::Forget));
-        assert_eq!(dialog.error(), None);
-        let pending = Failure {
-            kind: FailureKind::Pending { revision: 2 },
-            code: None,
-            ..failure
-        };
-        assert_eq!(
-            dialog.finish_action(&mut gate, Ticket(2), Err(&pending)),
-            Some(Key::Forget)
-        );
-        assert!(!gate.busy(Key::Forget));
-        assert!(!dialog.is_sending());
+        let ticket = Ticket(1);
+        ask_and_send(&mut dialog, &["DP-2", "DP-3"], ticket);
+        let pending = uncertain_failure(FailureKind::Pending { revision: 12 });
+        let deadline = Instant::now() + Duration::from_secs(150);
+        assert!(dialog.finish_action(ticket, Err(&pending), deadline));
+        assert_eq!(dialog.unknown[0].accepted_revision, Some(12));
+        assert!(dialog.result_unknown());
         assert_eq!(dialog.error(), Some(ErrorKey::ResultLost));
-        assert!(dialog.ask(&asked).unwrap().is_some());
-        assert_eq!(dialog.error(), None);
+        assert_eq!(dialog.detail(), None);
+        assert_eq!(dialog.confirm(|_| false), Ok(None));
+
         dialog.cancel();
-        assert_eq!(dialog, ForgetConfirm::Closed);
+        assert_eq!(dialog.pending(), None);
+        dialog.link_offline();
+        ask_forget(&mut dialog, &["DP-2", "DP-4"]);
+        assert!(dialog.result_unknown());
+        assert_eq!(dialog.confirm(|_| false), Ok(None));
+        assert!(
+            dialog
+                .observe_status(&status(1, &["DP-3", "DP-4"]), None)
+                .is_empty()
+        );
+        assert!(
+            dialog.result_unknown(),
+            "one member of the original request is still listed"
+        );
+        assert_eq!(dialog.confirm(|_| false), Ok(None));
+
+        assert_eq!(
+            dialog.observe_status(&status(2, &["DP-4"]), None),
+            vec!["DP-2".to_owned(), "DP-3".to_owned()]
+        );
+        assert_eq!(dialog.pending(), None);
+        assert_eq!(dialog.next_deadline(), None);
     }
 
     #[test]
-    fn remove_stays_busy_after_offline_until_its_own_done() {
+    fn unknown_forget_can_retry_only_after_a_fresh_deadline_read() {
+        for kind in [FailureKind::Pending { revision: 12 }, FailureKind::Lost] {
+            let mut dialog = ForgetConfirm::default();
+            let ticket = Ticket(1);
+            ask_and_send(&mut dialog, &["DP-2", "DP-3"], ticket);
+            let pending = uncertain_failure(kind);
+            let now = Instant::now();
+            let deadline = now + Duration::from_secs(150);
+            assert!(dialog.finish_action(ticket, Err(&pending), deadline));
+
+            // An unrelated question can proceed while the first result is unknown.
+            dialog.cancel();
+            ask_forget(&mut dialog, &["DP-4"]);
+            assert!(!dialog.result_unknown());
+            assert!(dialog.confirm(|_| false).unwrap().is_some());
+            ask_forget(&mut dialog, &["DP-2", "DP-3"]);
+
+            let remaining = status(3, &["DP-3"]);
+            assert!(dialog.observe_status(&remaining, None).is_empty());
+            assert!(dialog.observe_status(&remaining, Some(now)).is_empty());
+            assert_eq!(dialog.confirm(|_| false), Ok(None));
+            assert_eq!(
+                dialog.observe_status(&remaining, Some(deadline)),
+                vec!["DP-2".to_owned()]
+            );
+            assert!(!dialog.result_unknown());
+            assert_eq!(dialog.next_deadline(), None);
+            assert_eq!(dialog.error(), Some(ErrorKey::ResultLost));
+            assert_eq!(dialog.detail(), None);
+            let Some(Request::ForgetOutput { outputs }) = dialog.confirm(|_| false).unwrap() else {
+                panic!("Forget should allow a retry for the remaining monitor");
+            };
+            assert_eq!(outputs.single(), Some("DP-3"));
+        }
+    }
+
+    #[test]
+    fn a_completed_forget_keeps_the_other_unknown_outputs_in_the_question() {
         let mut dialog = ForgetConfirm::default();
-        let mut gate = Gate::default();
-        let sends = Cell::new(0);
-        let send = || {
-            sends.set(sends.get() + 1);
-            Some(Ticket(sends.get()))
-        };
-        assert_eq!(gate.start(Key::Remove, send), Start::Sent);
-        dialog.link_offline();
-        assert!(gate.busy(Key::Remove));
-        assert_eq!(gate.start(Key::Remove, send), Start::Ignored);
-        assert_eq!(sends.get(), 1);
-        assert_eq!(dialog.finish_action(&mut gate, Ticket(99), Ok(())), None);
-        assert!(gate.busy(Key::Remove));
+        let first = Ticket(1);
+        let second = Ticket(2);
+        let lost = uncertain_failure(FailureKind::Lost);
+        let deadline = Instant::now() + Duration::from_secs(150);
+        ask_and_send(&mut dialog, &["DP-2"], first);
+        assert!(dialog.finish_action(first, Err(&lost), deadline));
+        dialog.cancel();
+        ask_and_send(&mut dialog, &["DP-3"], second);
+        assert!(dialog.finish_action(second, Err(&lost), deadline));
+        ask_forget(&mut dialog, &["DP-2", "DP-3"]);
+
+        let remaining = status(3, &["DP-3"]);
         assert_eq!(
-            dialog.finish_action(&mut gate, Ticket(1), Ok(())),
-            Some(Key::Remove)
+            dialog.observe_status(&remaining, None),
+            vec!["DP-2".to_owned()]
         );
-        assert!(!gate.busy(Key::Remove));
-        assert_eq!(gate.start(Key::Remove, send), Start::Sent);
-        assert_eq!(sends.get(), 2);
+        assert_eq!(dialog.pending(), Some(&["DP-3".to_owned()][..]));
+        assert_eq!(dialog.error(), Some(ErrorKey::ResultLost));
+        assert_eq!(dialog.confirm(|_| false), Ok(None));
+
+        assert!(dialog.observe_status(&remaining, Some(deadline)).is_empty());
+        assert!(!dialog.result_unknown());
+        assert_eq!(dialog.error(), Some(ErrorKey::ResultLost));
+        assert!(dialog.confirm(|_| false).unwrap().is_some());
+    }
+
+    #[test]
+    fn forget_timeout_before_accept_allows_retry_without_transport_details() {
+        let mut dialog = ForgetConfirm::default();
+        let ticket = Ticket(1);
+        ask_and_send(&mut dialog, &["DP-2"], ticket);
+        let timeout = uncertain_failure(FailureKind::TimedOut);
+        assert!(!dialog.finish_action(ticket, Err(&timeout), Instant::now()));
+        assert_eq!(dialog.next_deadline(), None);
+        assert_eq!(dialog.error(), Some(ErrorKey::ManagerUnavailable));
+        assert_eq!(dialog.detail(), None);
+        assert!(dialog.confirm(|_| false).unwrap().is_some());
+    }
+
+    #[test]
+    fn forget_refusal_allows_retry_and_exposes_only_the_managers_message() {
+        for (message, expected) in [
+            ("DP-2 is connected again", Some("DP-2 is connected again")),
+            ("", None),
+        ] {
+            let mut dialog = ForgetConfirm::default();
+            let ticket = Ticket(1);
+            ask_and_send(&mut dialog, &["DP-2"], ticket);
+            dialog.link_offline();
+            let refusal = Failure {
+                kind: FailureKind::Refused,
+                code: Some(ErrorCode::OutputConnected),
+                rejection: None,
+                message: message.into(),
+                current: None,
+                audio: None,
+            };
+            assert!(!dialog.finish_action(ticket, Err(&refusal), Instant::now()));
+            assert!(!dialog.is_sending());
+            assert!(!dialog.result_unknown());
+            assert_eq!(dialog.pending(), Some(&["DP-2".to_owned()][..]));
+            assert_eq!(dialog.error(), Some(ErrorKey::OutputConnected));
+            assert_eq!(dialog.detail(), expected);
+            assert!(dialog.confirm(|_| false).unwrap().is_some());
+        }
     }
 
     #[test]
     fn forget_demo_stays_sending_without_a_request_or_ticket() {
         let mut dialog = ForgetConfirm::default();
-        let mut gate = Gate::default();
         assert_eq!(
             dialog.show_sending_for_demo("DP-2").as_deref(),
             Some("Forget DP-2?")
@@ -733,12 +972,10 @@ mod tests {
         assert_eq!(dialog.confirm(|_| false), Ok(None));
         dialog.cancel();
         dialog.link_offline();
-        assert_eq!(dialog.finish_action(&mut gate, Ticket(1), Ok(())), None);
+        assert!(!dialog.finish_action(Ticket(1), Ok(()), Instant::now()));
         assert!(dialog.is_sending());
+        assert_eq!(dialog.question().as_deref(), Some("Forget DP-2?"));
         assert_eq!(dialog.error(), None);
-        for key in [Key::Forget, Key::Remove, Key::RunChecked, Key::RunAll] {
-            assert!(!gate.busy(key));
-        }
     }
 
     #[test]
