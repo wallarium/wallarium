@@ -1,0 +1,58 @@
+[package]
+name = "wlr-gui"
+version.workspace = true
+license.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+description = "Wallpaper picker GUI (Slint) and tray agent (ksni): clients of the manager control protocol 2"
+
+[dependencies]
+anyhow.workspace = true
+image.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+slint.workspace = true
+thiserror.workspace = true
+wlr-control.workspace = true
+# install.json (service.rs, errors.rs) on every OS: outside Linux and macOS it
+# answers Unsupported; trusted executables: systemctl (Linux), launchctl (macOS).
+wlr-host-env.workspace = true
+
+# flock, peer UID and the exit signal: single-instance and the picker's exit
+# deadline exist on Unix only (instance.rs, wallarium-picker main.rs).
+[target.'cfg(unix)'.dependencies]
+rustix = { workspace = true, features = ["fs", "net", "process"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+ksni.workspace = true
+zbus.workspace = true
+# Submit the supplied xdg-activation token on the picker's existing Wayland connection.
+wayland-client.workspace = true
+wayland-backend.workspace = true
+wayland-protocols.workspace = true
+
+# The menu-bar tray (bin/wallarium-tray/macos.rs, decision `platform/macos-tray-status-item`):
+# the same pinned versions as wlr-platform, all already in Cargo.lock; only the
+# AppKit classes the tray touches are enabled, none adds a dependency edge.
+[target.'cfg(target_os = "macos")'.dependencies]
+dispatch2 = { version = "=0.3.1", default-features = false, features = ["std", "objc2"] }
+objc2 = "=0.6.5"
+objc2-foundation = { version = "=0.3.2", default-features = false, features = ["std", "NSGeometry", "NSObject", "NSString"] }
+objc2-app-kit = { version = "=0.3.2", default-features = false, features = ["std", "NSApplication", "NSButton", "NSControl", "NSEvent", "NSGraphicsContext", "NSImage", "NSMenu", "NSMenuItem", "NSResponder", "NSRunningApplication", "NSStatusBar", "NSStatusBarButton", "NSStatusItem", "NSView", "objc2-core-foundation"] }
+
+# The interface language from the OS settings (i18n::system_language); Unix
+# reads the locale variables itself.
+[target.'cfg(any(windows, target_os = "macos"))'.dependencies]
+sys-locale.workspace = true
+
+# The desktop's light/dark preference from the registry (system_scheme.rs,
+# decision `gui/system-theme-windows-macos`); already in Cargo.lock.
+[target.'cfg(windows)'.dependencies]
+windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_System_Registry"] }
+
+[build-dependencies]
+slint-build.workspace = true
+
+[lints]
+workspace = true

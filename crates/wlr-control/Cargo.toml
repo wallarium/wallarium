@@ -1,0 +1,27 @@
+[package]
+name = "wlr-control"
+version.workspace = true
+license.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+description = "Manager control protocol v1: wire types, framing, socket discovery and a synchronous client"
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+rustix = { workspace = true, features = ["net", "process"] }
+
+# `getpeereid` for the client's peer-UID check: rustix has no wrapper on Apple.
+# Same pinned version as wlr-app, already in Cargo.lock.
+[target.'cfg(target_vendor = "apple")'.dependencies]
+libc = "=0.2.191"
+
+# `quiesce` waits for the manager's exit with kqueue `NOTE_EXIT` through the one
+# audited watch (decision `platform/macos-launchd-service`); a workspace crate.
+[target.'cfg(target_os = "macos")'.dependencies]
+wlr-process.workspace = true
+
+[lints]
+workspace = true

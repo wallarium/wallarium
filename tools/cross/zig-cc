@@ -1,0 +1,17 @@
+#!/bin/sh
+# C compiler wrapper for `cargo check --target` portability gates.
+# Usage via symlink name: zig-cc-<zig-target>, e.g. zig-cc-x86_64-windows-gnu.
+# cc-rs adds clang/Apple flags that conflict with zig's own -target; drop them.
+set -eu
+target=${0##*/zig-cc-}
+skip=0
+for arg do
+    shift
+    if [ "$skip" = 1 ]; then skip=0; continue; fi
+    case $arg in
+        --target=*|-mmacosx-version-min=*|-mmacos-version-min=*) continue ;;
+        -arch) skip=1; continue ;;
+    esac
+    set -- "$@" "$arg"
+done
+exec zig cc -target "$target" "$@"

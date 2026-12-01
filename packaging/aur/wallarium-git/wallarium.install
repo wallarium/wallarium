@@ -1,0 +1,27 @@
+post_install() {
+  cat <<'EOF'
+==> wallarium: nothing is started or enabled by the package.
+    Per user (opt-in autostart, docs/behavior/session.md):
+      niri:   spawn-at-startup "wallarium-session" "start"
+      other:  wallarium-session start   (from the graphical session)
+    The user unit is /usr/lib/systemd/user/wallarium.service.
+    Worker, helper and browser runtime paths are in /usr/share/wallarium/install.json;
+    a per-user ~/.local/share/wallarium/install.json replaces it as a whole.
+    Web wallpapers need wallarium-cef135-bin (/usr/lib/wallarium/cef135).
+    Before upgrading this package, stop the service from your session (systemctl --user stop wallarium.service) and start it after the upgrade.
+EOF
+}
+
+# post_upgrade NEW OLD follows decision
+# `packaging/no-pacman-hook-post-upgrade-advice` for every version change.
+post_upgrade() {
+  cat <<'EOF'
+==> wallarium
+    If the service was running during the upgrade, stop it first from your session
+    (systemctl --user stop wallarium.service). When the control protocol
+    changed, the old manager refuses the new stop and systemd ends it after the stop timeout.
+    Start the service from your session: systemctl --user start wallarium.service
+    If the installed version does not support the saved state format, the engine sets the file aside
+    as <name>.old-v<N> (see the service journal) and starts with defaults. Select wallpapers again.
+EOF
+}

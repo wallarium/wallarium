@@ -1,0 +1,21 @@
+{
+  "version": 1,
+  "activity": "5e0b1e2c-0000-4000-8000-000000000001",
+  "outputs": [
+    {"name": "DP-1", "x": 0, "y": 0, "width": 2560, "height": 1440, "desktop": "d1"},
+    {"name": "eDP-1", "x": 2560, "y": 0, "width": 2304, "height": 1440, "desktop": "d1"}
+  ],
+  "windows": [
+    {"x": 0, "y": 0, "width": 2560, "height": 1440, "output": "DP-1", "layer": 0, "kind": "desktop", "fullscreen": false, "minimized": false, "hidden": false, "showDesktop": false, "desktops": [], "activities": []},
+    {"x": 2560, "y": 0, "width": 2304, "height": 1440, "output": "eDP-1", "layer": 0, "kind": "desktop", "fullscreen": false, "minimized": false, "hidden": false, "showDesktop": false, "desktops": [], "activities": []},
+    {"x": 0, "y": 0, "width": 2560, "height": 1440, "output": "DP-1", "layer": 0, "kind": "normal", "fullscreen": false, "minimized": false, "hidden": false, "showDesktop": false, "desktops": [], "activities": []},
+    {"x": 2560, "y": 0, "width": 2304, "height": 1440, "output": "eDP-1", "layer": 0, "kind": "normal", "fullscreen": false, "minimized": false, "hidden": false, "showDesktop": false, "desktops": [], "activities": []},
+    {"x": 0, "y": 1396, "width": 2560, "height": 44, "output": "DP-1", "layer": 3, "kind": "dock", "fullscreen": false, "minimized": false, "hidden": false, "showDesktop": false, "desktops": [], "activities": []},
+    {"x": 0, "y": 0, "width": 1280, "height": 1396, "output": "DP-1", "layer": 2, "kind": "normal", "fullscreen": false, "minimized": false, "hidden": false, "showDesktop": false, "desktops": ["d1"], "activities": ["5e0b1e2c-0000-4000-8000-000000000001"]},
+    {"x": 1280, "y": 0, "width": 1280, "height": 1396, "output": "DP-1", "layer": 2, "kind": "normal", "fullscreen": false, "minimized": false, "hidden": false, "showDesktop": false, "desktops": ["d1"], "activities": []},
+    {"x": 2660, "y": 100, "width": 1000, "height": 800, "output": "eDP-1", "layer": 2, "kind": "normal", "fullscreen": false, "minimized": false, "hidden": false, "showDesktop": false, "desktops": ["d1"], "activities": []},
+    {"x": 2560, "y": 0, "width": 2304, "height": 1440, "output": "eDP-1", "layer": 5, "kind": "normal", "fullscreen": true, "minimized": false, "hidden": false, "showDesktop": false, "desktops": ["d2"], "activities": []},
+    {"x": 2560, "y": 0, "width": 2304, "height": 1396, "output": "eDP-1", "layer": 2, "kind": "normal", "fullscreen": false, "minimized": true, "hidden": false, "showDesktop": false, "desktops": ["d1"], "activities": []},
+    {"x": 3000, "y": 200, "width": 300, "height": 40, "output": "eDP-1", "layer": 6, "kind": "other", "fullscreen": false, "minimized": false, "hidden": false, "showDesktop": false, "desktops": ["d1"], "activities": []}
+  ]
+}

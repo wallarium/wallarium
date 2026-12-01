@@ -1,0 +1,40 @@
+[package]
+name = "wlr-content"
+version.workspace = true
+license.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[features]
+test-support = []
+
+[dependencies]
+ab_glyph_rasterizer.workspace = true
+harfrust.workspace = true
+image.workspace = true
+lz4_flex.workspace = true
+naga.workspace = true
+pp-rs.workspace = true
+regex.workspace = true
+skrifa.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+unicode-linebreak.workspace = true
+wlr-cpu.workspace = true
+wlr-script-protocol.workspace = true
+
+[dev-dependencies]
+wlr-content = { path = ".", features = ["test-support"] }
+
+# Unix only: anchored opens (fs_beneath).
+[target.'cfg(unix)'.dependencies]
+rustix.workspace = true
+
+# Windows only: anchored opens through NtOpenFile (fs_beneath, decision `platform/wgpu-backends-per-os`+).
+[target.'cfg(windows)'.dependencies]
+windows-sys = { workspace = true, features = ["Wdk_Foundation", "Wdk_Storage_FileSystem", "Win32_Foundation", "Win32_Security", "Win32_Storage_FileSystem", "Win32_System_IO"] }
+
+[lints]
+workspace = true

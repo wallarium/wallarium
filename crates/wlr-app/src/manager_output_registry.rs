@@ -1,0 +1,448 @@
+//! The registry of seen monitors (decisions `manager/output-registry`,
+//! `protocol/v2-without-groups`): every output the compositor ever reported,
+//! with the last make, model, description and mode, connected now or not.
+//!
+//! It is a fact, not intent: it lives in `outputs.json` next to the saved
+//! intent (the boot-independent directory), else in the boot Store, never in
+//! desired. Only `forget-output` removes an entry; the manager forgets
+//! nothing by itself. Whether a monitor is connected now is not saved: it
+//! is known only while a live source (the Wayland output watch) reports.
+
+use std::{
+    collections::{BTreeMap, BTreeSet, btree_map::Entry},
+    sync::{Arc, Mutex},
+};
+
+use anyhow::{Context, Result, ensure};
+use serde::{Deserialize, Serialize};
+use wlr_control::protocol::{MAX_OUTPUT_NAME_BYTES, MAX_OUTPUTS, OutputInfo, PhysicalSize};
+
+use crate::config::{OUTPUTS_FILE, Store, VersionedState};
+
+/// Current schema for the saved monitor registry.
+pub(crate) const SCHEMA: u64 = 1;
+/// Longest kept make, model or description, in bytes; longer text is cut
+/// on a char boundary.
+const MAX_TEXT_BYTES: usize = 256;
+/// Largest `outputs.json`.
+pub(crate) const MAX_FILE_BYTES: usize = 128 * 1024;
+
+/// What the compositor last reported about one monitor.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct SeenOutput {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) make: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) description: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) physical: Option<PhysicalSize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) refresh_mhz: Option<u32>,
+}
+
+impl SeenOutput {
+    fn from_info(info: &OutputInfo) -> Self {
+        Self {
+            make: info.make.as_deref().map(bounded),
+            model: info.model.as_deref().map(bounded),
+            description: info.description.as_deref().map(bounded),
+            physical: info.physical,
+            refresh_mhz: info.refresh_mhz,
+        }
+    }
+}
+
+fn bounded(text: &str) -> String {
+    let mut end = text.len().min(MAX_TEXT_BYTES);
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    text[..end].to_owned()
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct File {
+    version: u64,
+    outputs: BTreeMap<String, SeenOutput>,
+}
+
+/// Seen monitors and which of them are connected now.
+#[derive(Debug, Default)]
+pub(crate) struct OutputRegistry {
+    seen: BTreeMap<String, SeenOutput>,
+    /// The connected outputs as the live source reports them; `None`
+    /// without one (no watch, its connection lost, before its first round).
+    connected: Option<BTreeSet<String>>,
+}
+
+impl OutputRegistry {
+    fn decode(value: serde_json::Value) -> Result<Self> {
+        let file: File =
+            serde_json::from_value(value).context("the saved output registry is malformed")?;
+        ensure!(
+            file.outputs.len() <= MAX_OUTPUTS,
+            "the saved output registry exceeds {MAX_OUTPUTS} outputs"
+        );
+        for name in file.outputs.keys() {
+            ensure!(
+                !name.is_empty()
+                    && name.len() <= MAX_OUTPUT_NAME_BYTES
+                    && !name.chars().any(char::is_control),
+                "the saved output registry has an invalid output name"
+            );
+        }
+        Ok(Self {
+            seen: file.outputs,
+            connected: None,
+        })
+    }
+
+    /// The registry saved in `store`; empty without one.
+    pub(crate) fn load(store: &Store) -> Result<Self> {
+        Ok(store
+            .read_current_state(OUTPUTS_FILE, MAX_FILE_BYTES, "version", SCHEMA)?
+            .map(Self::decode)
+            .transpose()?
+            .unwrap_or_default())
+    }
+
+    /// The `outputs.json` bytes.
+    pub(crate) fn encode(&self) -> Result<Vec<u8>> {
+        let file = File {
+            version: SCHEMA,
+            outputs: self.seen.clone(),
+        };
+        let mut bytes = serde_json::to_vec_pretty(&file)?;
+        bytes.push(b'\n');
+        Ok(bytes)
+    }
+
+    /// Records what a source reported: every output in `outputs` is seen
+    /// with these facts; with `live` (the output watch) they are also the
+    /// connected set, the others disconnected. A one-shot enumeration
+    /// (`list-outputs`, start-up) only records facts: it is stale at once.
+    /// Returns whether the saved part changed. An output past the
+    /// [`MAX_OUTPUTS`] bound is not remembered.
+    pub(crate) fn observe(&mut self, outputs: &[OutputInfo], live: bool) -> bool {
+        let mut changed = false;
+        for info in outputs {
+            if info.name.is_empty() || info.name.len() > MAX_OUTPUT_NAME_BYTES {
+                continue;
+            }
+            let facts = SeenOutput::from_info(info);
+            let room = self.seen.len() < MAX_OUTPUTS;
+            match self.seen.get_mut(&info.name) {
+                Some(seen) if *seen == facts => {}
+                Some(seen) => {
+                    *seen = facts;
+                    changed = true;
+                }
+                None if room => {
+                    self.seen.insert(info.name.clone(), facts);
+                    changed = true;
+                }
+                None => {}
+            }
+        }
+        if live {
+            self.connected = Some(outputs.iter().map(|info| info.name.clone()).collect());
+        }
+        changed
+    }
+
+    /// The live source is gone: nothing is known about connections now.
+    pub(crate) fn lost(&mut self) {
+        self.connected = None;
+    }
+
+    /// Whether `name` is connected, as far as a live source knows.
+    pub(crate) fn connected(&self, name: &str) -> Option<bool> {
+        self.connected
+            .as_ref()
+            .map(|connected| connected.contains(name))
+    }
+
+    /// The last facts of `name`.
+    pub(crate) fn get(&self, name: &str) -> Option<&SeenOutput> {
+        self.seen.get(name)
+    }
+
+    /// Every seen output, in name order.
+    pub(crate) fn names(&self) -> impl Iterator<Item = &String> {
+        self.seen.keys()
+    }
+
+    /// Whether `name` was ever seen (and not forgotten).
+    pub(crate) fn contains(&self, name: &str) -> bool {
+        self.seen.contains_key(name)
+    }
+
+    /// Forgets `name`; returns whether it was seen.
+    pub(crate) fn forget(&mut self, name: &str) -> bool {
+        self.seen.remove(name).is_some()
+    }
+}
+
+/// Where the manager learns outputs: the live watch when the window system
+/// has one, else one-shot enumerations handed over by other threads
+/// (`list-outputs` answers, the start-up enumeration).
+#[derive(Default)]
+pub(crate) struct OutputSource {
+    pub(crate) watch: Option<wlr_platform::OutputWatch>,
+    /// A test compositor snapshot consumed by the next poll.
+    #[cfg(test)]
+    pub(crate) watch_snapshot: Option<wlr_platform::OutputsSnapshot>,
+    /// Revision of the last watch snapshot taken.
+    pub(crate) watch_revision: u64,
+    pub(crate) offered: OutputOffer,
+    /// Observations can be saved once the persistent registry has been loaded.
+    registry_loaded: bool,
+}
+
+/// The latest one-shot enumeration, waiting for the dispatch loop.
+#[derive(Clone, Default)]
+pub(crate) struct OutputOffer(Arc<Mutex<Option<Vec<OutputInfo>>>>);
+
+impl OutputOffer {
+    /// Hands `outputs` over; a newer offer replaces an untaken one.
+    pub(crate) fn offer(&self, outputs: Vec<OutputInfo>) {
+        *self.0.lock().expect("output offer poisoned") = Some(outputs);
+    }
+
+    pub(crate) fn take(&self) -> Option<Vec<OutputInfo>> {
+        self.0.lock().expect("output offer poisoned").take()
+    }
+}
+
+impl super::Server {
+    /// Where the registry is saved: next to the saved intent when the
+    /// manager has the boot-independent directory, else the boot Store.
+    fn registry_store(&self) -> &crate::config::Store {
+        self.intent
+            .as_ref()
+            .map_or(&self.store, super::intent::IntentStore::store)
+    }
+
+    /// Loads the registry from where it is saved (`serve`, once the
+    /// intent directory is known), keeping what this run already learned.
+    pub(crate) fn load_output_registry(&mut self) -> Result<()> {
+        let (mut saved, mut changed) = if let Some(intent) = &self.intent {
+            let store = intent.store();
+            match store.read_versioned_state(OUTPUTS_FILE, MAX_FILE_BYTES, "version", SCHEMA)? {
+                VersionedState::Current(value) => (OutputRegistry::decode(value)?, false),
+                // Keep the clean start authoritative after setting aside a file.
+                VersionedState::SetAside => (OutputRegistry::default(), true),
+                VersionedState::Missing => {
+                    let boot = OutputRegistry::load(&self.store)?;
+                    let seeded = !boot.seen.is_empty();
+                    (boot, seeded)
+                }
+            }
+        } else {
+            (OutputRegistry::load(&self.store)?, false)
+        };
+
+        let observed = std::mem::take(&mut self.seen_outputs);
+        for (name, facts) in observed.seen {
+            let room = saved.seen.len() < MAX_OUTPUTS;
+            match saved.seen.entry(name) {
+                Entry::Occupied(mut entry) if entry.get() != &facts => {
+                    entry.insert(facts);
+                    changed = true;
+                }
+                Entry::Vacant(entry) if room => {
+                    entry.insert(facts);
+                    changed = true;
+                }
+                _ => {}
+            }
+        }
+        saved.connected = observed.connected;
+        self.seen_outputs = saved;
+        if changed {
+            self.save_output_registry()?;
+        }
+        self.output_source.registry_loaded = true;
+        Ok(())
+    }
+
+    /// Writes the registry.
+    pub(crate) fn save_output_registry(&self) -> Result<()> {
+        match self
+            .registry_store()
+            .replace_outputs(&self.seen_outputs.encode()?)?
+        {
+            crate::config::Durability::Durable => Ok(()),
+            crate::config::Durability::VisibleNotSynced(reason) => {
+                anyhow::bail!(
+                    "the output registry is saved but its durability is unknown: {reason}"
+                )
+            }
+        }
+    }
+
+    /// Starts the live output watch; without one (X11, no display, other
+    /// OS) the registry learns from one-shot enumerations instead, the
+    /// first one right now on its own thread.
+    pub(crate) fn start_output_watch(&mut self) {
+        match wlr_platform::OutputWatch::start(Some(self.waker.task())) {
+            Ok(watch) => self.output_source.watch = Some(watch),
+            Err(error) => {
+                eprintln!(
+                    "manager: no output watch ({error}); outputs are learned from enumerations"
+                );
+                let offer = self.output_source.offered.clone();
+                let waker = self.waker.clone();
+                let spawned = std::thread::Builder::new()
+                    .name("output-enumerate".into())
+                    .spawn(move || {
+                        if let Ok(outputs) = crate::outputs::list(ENUMERATION_WAIT) {
+                            offer.offer(outputs);
+                            waker.wake();
+                        }
+                    });
+                if let Err(error) = spawned {
+                    eprintln!("manager: start-up output enumeration not started: {error}");
+                }
+            }
+        }
+    }
+
+    /// The `list-outputs` lister of `serve`: every answer also reaches the
+    /// registry.
+    pub(crate) fn registry_lister(&self) -> super::control::Lister {
+        let offer = self.output_source.offered.clone();
+        let waker = self.waker.clone();
+        Box::new(move |wait| {
+            let outputs = crate::outputs::list(wait)?;
+            offer.offer(outputs.clone());
+            waker.wake();
+            Ok(outputs)
+        })
+    }
+
+    /// Takes what the sources reported since the last iteration into the
+    /// registry and saves it when a monitor or its facts are new. The watch
+    /// is authoritative while it runs; one-shot offers only add facts.
+    pub(crate) fn poll_outputs(&mut self) -> Result<()> {
+        let mut changed = false;
+        let snapshot = self
+            .output_source
+            .watch
+            .as_ref()
+            .map(wlr_platform::OutputWatch::snapshot);
+        #[cfg(test)]
+        let snapshot = self.output_source.watch_snapshot.take().or(snapshot);
+        if let Some(snapshot) = snapshot
+            && snapshot.revision != self.output_source.watch_revision
+        {
+            self.output_source.watch_revision = snapshot.revision;
+            match snapshot.outputs {
+                Some(outputs) => {
+                    let outputs: Vec<OutputInfo> =
+                        outputs.into_iter().map(crate::outputs::info).collect();
+                    changed |= self.seen_outputs.observe(&outputs, true);
+                }
+                None => self.seen_outputs.lost(),
+            }
+        }
+        if let Some(outputs) = self.output_source.offered.take() {
+            changed |= self.seen_outputs.observe(&outputs, false);
+        }
+        if changed && self.output_source.registry_loaded {
+            self.save_output_registry()?;
+        }
+        Ok(())
+    }
+}
+
+/// Bound of the start-up enumeration without a watch.
+const ENUMERATION_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
+
+#[cfg(test)]
+#[path = "../tests/manager/output_registry.rs"]
+mod server_tests;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn info(name: &str, model: &str, refresh: u32) -> OutputInfo {
+        serde_json::from_value(serde_json::json!({
+            "name": name, "make": "Dell Inc.", "model": model,
+            "physical": {"width": 2560, "height": 1440}, "scale": 1.0,
+            "refresh_mhz": refresh, "transform": "normal"
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn a_live_round_sets_connected_and_keeps_the_disconnected_facts() {
+        let mut registry = OutputRegistry::default();
+        assert_eq!(registry.connected("DP-1"), None, "no live source yet");
+        assert!(registry.observe(
+            &[
+                info("DP-1", "U2720Q", 59_997),
+                info("HDMI-A-1", "P2419H", 60_000)
+            ],
+            true
+        ));
+        assert_eq!(registry.connected("DP-1"), Some(true));
+        assert!(
+            !registry.observe(&[info("DP-1", "U2720Q", 59_997)], true),
+            "facts unchanged"
+        );
+        assert_eq!(registry.connected("HDMI-A-1"), Some(false));
+        let gone = registry.get("HDMI-A-1").unwrap();
+        assert_eq!(gone.model.as_deref(), Some("P2419H"));
+        assert_eq!(gone.refresh_mhz, Some(60_000));
+        assert!(
+            registry.observe(&[info("DP-1", "U2720Q", 143_998)], true),
+            "a new mode is saved"
+        );
+        registry.lost();
+        assert_eq!(registry.connected("DP-1"), None);
+    }
+
+    #[test]
+    fn a_one_shot_enumeration_records_facts_only() {
+        let mut registry = OutputRegistry::default();
+        assert!(registry.observe(&[info("DP-1", "U2720Q", 59_997)], false));
+        assert!(registry.contains("DP-1"));
+        assert_eq!(registry.connected("DP-1"), None);
+    }
+
+    #[test]
+    fn the_file_round_trips_and_rejects_unknown_fields() {
+        let mut registry = OutputRegistry::default();
+        registry.observe(&[info("DP-1", "U2720Q", 59_997)], true);
+        let bytes = registry.encode().unwrap();
+        let read = OutputRegistry::decode(serde_json::from_slice(&bytes).unwrap()).unwrap();
+        assert_eq!(read.get("DP-1"), registry.get("DP-1"));
+        assert_eq!(read.connected("DP-1"), None, "connection is not saved");
+        assert!(
+            OutputRegistry::decode(serde_json::json!({"version":SCHEMA,"outputs":{},"x":1}))
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn long_text_is_cut_and_the_bound_holds() {
+        let mut registry = OutputRegistry::default();
+        let mut long = info("DP-1", &"é".repeat(400), 1);
+        long.description = Some("x".repeat(1000));
+        registry.observe(&[long], false);
+        let seen = registry.get("DP-1").unwrap();
+        assert!(seen.model.as_ref().unwrap().len() <= MAX_TEXT_BYTES);
+        assert_eq!(seen.description.as_ref().unwrap().len(), MAX_TEXT_BYTES);
+        let many: Vec<_> = (0..MAX_OUTPUTS + 3)
+            .map(|index| info(&format!("OUT-{index}"), "m", 1))
+            .collect();
+        registry.observe(&many, true);
+        assert_eq!(registry.names().count(), MAX_OUTPUTS);
+    }
+}

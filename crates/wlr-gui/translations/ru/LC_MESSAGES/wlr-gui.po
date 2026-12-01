@@ -1,0 +1,1955 @@
+# Russian translation of the wallpaper picker and the tray (wlr-gui).
+# msgids are English; one catalogue for @tr in ui/*.slint and tr! in src/.
+# Checked by i18n::tests: every msgid translated, nothing extra.
+msgid ""
+msgstr ""
+"Language: ru\n"
+"MIME-Version: 1.0\n"
+"Content-Type: text/plain; charset=UTF-8\n"
+"Content-Transfer-Encoding: 8bit\n"
+"Plural-Forms: nplurals=3; plural=(n%10==1 && n%100!=11 ? 0 : n%10>=2 && n%10<=4 && (n%100<10 || n%100>=20) ? 1 : 2);\n"
+
+# ui/app.slint
+msgid "Wallpaper applied: {}"
+msgstr "Обои применены: {}"
+
+msgid "Wallpaper removed from {}"
+msgstr "Обои убраны с {}"
+
+msgid "Wallpapers stopped"
+msgstr "Обои остановлены"
+
+msgid "Paused"
+msgstr "Пауза"
+
+msgid "Playback resumed"
+msgstr "Воспроизведение продолжено"
+
+msgid "Wallpapers started"
+msgstr "Обои запущены"
+
+msgid "Recovery started"
+msgstr "Восстановление запущено"
+
+msgid "The wallpaper service rejected the request — nothing changed"
+msgstr "Служба обоев отклонила запрос — ничего не изменилось"
+
+msgid "Could not apply — the previous wallpaper stays"
+msgstr "Не удалось применить — прежние обои сохранены"
+
+msgid "Result unknown — check the monitors"
+msgstr "Результат неизвестен — проверьте состояние мониторов"
+
+msgid "Wallpaper service unavailable"
+msgstr "Служба обоев недоступна"
+
+msgid "The wallpaper service did not answer the command in time"
+msgstr "Служба обоев не ответила на команду вовремя"
+
+msgid "Applying {}. The wallpaper service is still working and will report the result when ready."
+msgstr "Применяется {}. Служба обоев ещё работает. Итог появится, когда будет готов."
+
+msgid "Request accepted. The wallpaper service is still applying it."
+msgstr "Запрос принят. Служба обоев ещё применяет изменение."
+
+msgid "Result of {} is unknown: the wallpaper service did not confirm it. Check the monitors."
+msgstr "Результат применения {} неизвестен: служба обоев его не подтвердила. Проверьте мониторы."
+
+msgid "Error"
+msgstr "Ошибка"
+
+msgid "Folder added"
+msgstr "Папка добавлена"
+
+msgid "No such folder, or it is already listed"
+msgstr "Такой папки нет или она уже в списке"
+
+msgid "Connection to the wallpaper service restored"
+msgstr "Связь со службой обоев восстановлена"
+
+msgid "The property was not applied"
+msgstr "Свойство не применилось"
+
+msgid "Preset selected"
+msgstr "Пресет выбран"
+
+msgid "Power rules saved"
+msgstr "Правила питания сохранены"
+
+msgid "Wallpaper on {} did not start"
+msgstr "Обои на {} не запустились"
+
+msgid "Close"
+msgstr "Закрыть"
+
+msgid "Wallarium"
+msgstr "Wallarium"
+
+msgid "Library"
+msgstr "Библиотека"
+
+msgid "Monitors"
+msgstr "Мониторы"
+
+msgid "Settings"
+msgstr "Настройки"
+
+msgid "Wallpaper service running"
+msgstr "Служба обоев работает"
+
+msgid "Connecting…"
+msgstr "Подключение…"
+
+msgid "Wallpaper service not running"
+msgstr "Служба обоев не запущена"
+
+msgid "The catalog can be browsed"
+msgstr "Каталог доступен для просмотра"
+
+msgid "The wallpaper service is not running. You can still browse the catalog. Applying wallpapers requires the service."
+msgstr "Служба обоев не запущена. Каталог можно посмотреть, а применить обои пока нельзя."
+
+msgid "Lost connection to the wallpaper service — reconnecting…"
+msgstr "Нет связи со службой обоев — переподключаюсь…"
+
+msgid "Retry"
+msgstr "Повторить"
+
+# ui/backend.slint
+msgid "All tags"
+msgstr "Все теги"
+
+msgid "No preset (author's values)"
+msgstr "Без пресета (значения автора)"
+
+
+
+
+msgid "tag"
+msgstr "тег"
+
+msgid "Workshop ID"
+msgstr "ID Мастерской"
+
+# ui/catalog.slint
+msgid "Not supported"
+msgstr "Не поддерживается"
+
+msgid "Partly works"
+msgstr "Работает частично"
+
+msgid "All"
+msgstr "Все"
+
+msgid "Scenes"
+msgstr "Сцены"
+
+msgid "Video"
+msgstr "Видео"
+
+msgid "Web"
+msgstr "Веб"
+
+msgid "Other"
+msgstr "Другое"
+
+msgid "By title"
+msgstr "По названию"
+
+msgid "Newest first"
+msgstr "Сначала новые"
+
+msgid "By type"
+msgstr "По типу"
+
+msgid "Any rating"
+msgstr "Любой рейтинг"
+
+msgid "No 18+"
+msgstr "Без 18+"
+
+msgid "“Everyone” only"
+msgstr "Только «для всех»"
+
+msgid "Hide unsupported"
+msgstr "Скрыть неподдерживаемые"
+
+msgid "Scanning the library…"
+msgstr "Сканирую библиотеку…"
+
+msgid "{} of {} wallpapers"
+msgstr "{} из {} обоев"
+
+msgid "{} wallpapers"
+msgstr "{} обоев"
+
+msgid "checking compatibility: {}"
+msgstr "проверяю совместимость: {}"
+
+msgid "Search: title, tag, ID  (Ctrl+F)"
+msgstr "Поиск: название, тег, ID  (Ctrl+F)"
+
+msgid "found: {}"
+msgstr "найдено: {}"
+
+msgid "Looking for wallpapers"
+msgstr "Ищу обои"
+
+msgid "Scanning Steam libraries and your folders…"
+msgstr "Сканирую библиотеки Steam и ваши папки…"
+
+msgid "The library is empty"
+msgstr "Библиотека пуста"
+
+msgid "Neither the Wallpaper Engine Workshop nor your wallpaper folders were found.\nAdd a folder with projects (directories with project.json) in the settings."
+msgstr "Не найдено ни Мастерской Wallpaper Engine, ни ваших папок с обоями.\nДобавьте папку с проектами (каталоги с project.json) в настройках."
+
+msgid "Open settings"
+msgstr "Открыть настройки"
+
+msgid "Nothing found"
+msgstr "Ничего не найдено"
+
+msgid "No wallpaper matches the filters."
+msgstr "Под фильтры не подошли ни одни обои."
+
+msgid "Reset filters"
+msgstr "Сбросить фильтры"
+
+msgid "Nothing found for “{}”"
+msgstr "По запросу «{}» ничего не найдено"
+
+msgid "Search looks at the title, tags and Workshop ID, ignoring case. Filters are also active: try resetting them."
+msgstr "Поиск идёт по названию, тегам и ID Мастерской — без учёта регистра и ё/е. Ещё действуют фильтры: попробуйте их сбросить."
+
+msgid "Search looks at the title, tags and Workshop ID, ignoring case. Check the spelling or shorten the query."
+msgstr "Поиск идёт по названию, тегам и ID Мастерской — без учёта регистра и ё/е. Проверьте написание или сократите запрос."
+
+msgid "Clear search"
+msgstr "Очистить поиск"
+
+msgid "No monitors found"
+msgstr "Мониторы не найдены"
+
+msgid "The monitor list appears once connected to the wallpaper service"
+msgstr "Список мониторов появится после подключения к службе обоев"
+
+msgid "Choose a wallpaper"
+msgstr "Выберите обои"
+
+msgid "Arrows, Home/End, PageUp/PageDown move through the grid; Enter selects, Enter again applies; double-click applies at once; Ctrl+F searches."
+msgstr "Стрелки, Home/End, PageUp/PageDown — перемещение по сетке; Enter — выбрать, ещё раз — применить; двойной щелчок — применить сразу; Ctrl+F — поиск."
+
+msgid "Now on: {}"
+msgstr "Сейчас на: {}"
+
+msgid "Not supported by the engine"
+msgstr "Не поддерживается движком"
+
+msgid "Application wallpapers do not run: they are executable programs."
+msgstr "Обои-приложения не запускаются: это исполняемые программы."
+
+msgid "The project does not declare a known type (scene, video, web)."
+msgstr "Проект не указывает известный тип (сцена, видео, веб)."
+
+msgid "This is a preset, and its base wallpaper (ID {}) is not installed. Subscribe to it in the Workshop."
+msgstr "Это пресет, а базовые обои (ID {}) не установлены. Подпишитесь на них в Мастерской."
+
+msgid "Partially supported"
+msgstr "Поддерживается частично"
+
+msgid "Checking the project in the engine…"
+msgstr "Проверяю проект в движке…"
+
+msgid "Where to show"
+msgstr "Куда поставить"
+
+msgid "Click monitors to select them."
+msgstr "Щёлкните мониторы, чтобы выбрать."
+
+msgid "All monitors"
+msgstr "Все мониторы"
+
+msgid "Applying…"
+msgstr "Применяю…"
+
+msgid "Waiting for monitor status…"
+msgstr "Ожидание статуса мониторов…"
+
+msgid "Apply"
+msgstr "Применить"
+
+msgid "Apply on {}"
+msgstr "Применить на {}"
+
+msgid "Apply on selected ({})"
+msgstr "Применить на выбранные ({})"
+
+msgid "The wallpaper service is not running. Applying wallpapers is unavailable."
+msgstr "Служба обоев не запущена. Сейчас применить обои нельзя."
+
+msgid "Select at least one monitor."
+msgstr "Выберите хотя бы один монитор."
+
+msgid "The engine does not support this wallpaper."
+msgstr "Эти обои движок не поддерживает."
+
+msgid "The wallpaper service reported no monitors."
+msgstr "Служба обоев не сообщила ни об одном мониторе."
+
+msgid "Applying wallpapers is available once the service reports monitor status."
+msgstr "Обои можно будет применить, когда служба сообщит состояние мониторов."
+
+msgid "Description"
+msgstr "Описание"
+
+msgid "Properties"
+msgstr "Свойства"
+
+msgid "This wallpaper has no adjustable properties."
+msgstr "У этих обоев нет настраиваемых свойств."
+
+msgid "View only: properties change on a wallpaper that is on a monitor. Apply it first."
+msgstr "Только просмотр: свойства меняются у обоев, которые стоят на мониторе. Примените их сначала."
+
+msgid "View only: the wallpaper service is not running."
+msgstr "Только просмотр: служба обоев не запущена."
+
+msgid "Changes show at once and are saved on release."
+msgstr "Изменения видны сразу и сохраняются при отпускании."
+
+msgid "Preset"
+msgstr "Пресет"
+
+msgid "Playback rate"
+msgstr "Скорость воспроизведения"
+
+msgid "Reset to author's values"
+msgstr "Сбросить к значениям автора"
+
+msgid "Open folder"
+msgstr "Открыть папку"
+
+# ui/errors.slint
+msgid "The action could not be completed."
+msgstr "Не удалось выполнить действие."
+
+msgid "The wallpaper service is busy with other requests."
+msgstr "Служба обоев занята другими запросами."
+
+msgid "The wallpaper service is shutting down."
+msgstr "Служба обоев завершает работу."
+
+msgid "The app and wallpaper service versions do not match."
+msgstr "Версии приложения и службы обоев не совпадают."
+
+msgid "The wallpaper service rejected the request: invalid parameters."
+msgstr "Служба обоев отклонила запрос: неверные параметры."
+
+msgid "The wallpaper service cannot perform this action in its current state."
+msgstr "Служба обоев не может выполнить это действие в текущем состоянии."
+
+msgid "The monitor or its assignment was not found."
+msgstr "Монитор или его назначение не найдены."
+
+msgid "The window system is unavailable."
+msgstr "Оконная система недоступна."
+
+msgid "The wallpaper service is unsure whether it saved its state to disk."
+msgstr "Служба обоев не уверена, что сохранила своё состояние на диск."
+
+msgid "The previous wallpaper is still stopping."
+msgstr "Предыдущие обои ещё останавливаются."
+
+msgid "The monitor needs recovery after a failure."
+msgstr "Монитору нужно восстановление после сбоя."
+
+msgid "The wallpaper failed the engine's check."
+msgstr "Обои не прошли проверку движка."
+
+msgid "The property value or preset was not accepted."
+msgstr "Значение свойства или пресет не приняты."
+
+msgid "The confirmation did not reach the wallpaper service."
+msgstr "Подтверждение не дошло до службы обоев."
+
+msgid "The wallpaper service did not finish in time."
+msgstr "Служба обоев не уложилась в отведённое время."
+
+msgid "Internal error in the wallpaper service."
+msgstr "Внутренняя ошибка службы обоев."
+
+msgid "This wallpaper has no such property."
+msgstr "У этих обоев нет такого свойства."
+
+msgid "The value has the wrong type."
+msgstr "Значение не того типа."
+
+msgid "The value is out of range."
+msgstr "Значение вне допустимого диапазона."
+
+msgid "There is no such option in the list."
+msgstr "Такого варианта в списке нет."
+
+msgid "The preset does not fit this wallpaper."
+msgstr "Пресет не подходит к этим обоям."
+
+msgid "This value cannot be applied live."
+msgstr "Это значение нельзя применить на лету."
+
+msgid "No connection to the wallpaper service."
+msgstr "Нет связи со службой обоев."
+
+msgid "The connection broke after confirmation."
+msgstr "Связь оборвалась после подтверждения."
+
+msgid "No monitor is selected."
+msgstr "Не выбран ни один монитор."
+
+msgid "There is no wallpaper on this monitor."
+msgstr "На этом мониторе нет обоев."
+
+msgid "Open the details; if the error repeats, restart the wallpaper service."
+msgstr "Откройте подробности. Если ошибка повторяется, перезапустите службу обоев."
+
+msgid "Try again in a few seconds."
+msgstr "Повторите через несколько секунд."
+
+msgid "Wait for the service to restart and try again."
+msgstr "Дождитесь перезапуска службы и повторите."
+
+msgid "Update the app and the engine to the same build."
+msgstr "Обновите приложение и движок до одной сборки."
+
+msgid "This is an app bug — report it with the details attached."
+msgstr "Это ошибка приложения — сообщите о ней, приложив подробности."
+
+msgid "The details name the limitation; stopping the wallpaper on these monitors first often helps."
+msgstr "Подробности называют ограничение; часто помогает сначала остановить обои на этих мониторах."
+
+msgid "The monitors refresh by themselves; select the monitor again."
+msgstr "Мониторы обновятся сами; выберите монитор заново."
+
+msgid "Check that the Wayland session is running and try again."
+msgstr "Проверьте, что сеанс Wayland запущен, и повторите."
+
+msgid "Check the free disk space, then press “Recover” on the “Monitors” page."
+msgstr "Проверьте место на диске, затем нажмите «Восстановить» на странице «Мониторы»."
+
+msgid "Wait until the monitor stops and try again."
+msgstr "Подождите, пока монитор остановится, и повторите."
+
+msgid "Press “Recover” on the “Monitors” page."
+msgstr "Нажмите «Восстановить» на странице «Мониторы»."
+
+msgid "Check that the project is intact and accessible; the reason is in the details."
+msgstr "Проверьте, что проект цел и доступен; причина — в подробностях."
+
+msgid "Check the value or reset the properties to the author's values."
+msgstr "Проверьте значение или сбросьте свойства к значениям автора."
+
+msgid "Repeat the action."
+msgstr "Повторите действие."
+
+msgid "Try again; if it repeats, look at the wallpaper service log."
+msgstr "Повторите. Если ошибка повторится, посмотрите журнал службы обоев."
+
+msgid "Try again later and report the error with the details attached."
+msgstr "Повторите позже и сообщите об ошибке, приложив подробности."
+
+msgid "Rescan the library and choose the wallpaper again."
+msgstr "Пересканируйте библиотеку и выберите обои снова."
+
+msgid "Reset the properties to the author's values."
+msgstr "Сбросьте свойства к значениям автора."
+
+msgid "Choose a value within the slider's range."
+msgstr "Выберите значение в пределах регулятора."
+
+msgid "Choose an option from the list."
+msgstr "Выберите вариант из списка."
+
+msgid "Choose another preset or “no preset”."
+msgstr "Выберите другой пресет или «без пресета»."
+
+msgid "Release the slider: the value is saved and applied by restarting the wallpaper."
+msgstr "Отпустите регулятор: значение сохранится и применится перезапуском обоев."
+
+msgid "Start the wallpaper service — the app connects by itself."
+msgstr "Запустите службу обоев — приложение подключится само."
+
+msgid "Check the monitors: the change may have been applied."
+msgstr "Проверьте состояние мониторов: изменение могло примениться."
+
+msgid "Click a monitor on the map."
+msgstr "Щёлкните монитор на схеме."
+
+msgid "Apply a wallpaper to this monitor first."
+msgstr "Сначала примените обои на этот монитор."
+
+msgid "No wallpaper assigned"
+msgstr "Обои не назначены"
+
+msgid "Resume all"
+msgstr "Продолжить все"
+
+msgid "Pause all"
+msgstr "Пауза для всех"
+
+msgid "Stop all"
+msgstr "Остановить все"
+
+msgid "Start all"
+msgstr "Запустить все"
+
+msgid "Which wallpaper is where and how it is shown"
+msgstr "Где какие обои и как они показываются"
+
+msgid "waiting for monitor: {}"
+msgstr "ждёт монитор: {}"
+
+msgid "Wallpapers are starting…"
+msgstr "Обои запускаются…"
+
+msgid "Running {} of {}"
+msgstr "Работают {} из {}"
+
+msgid "Cancel"
+msgstr "Отмена"
+
+msgid "No connection to the wallpaper service"
+msgstr "Нет связи со службой обоев"
+
+msgid "Monitor settings appear once the wallpaper service starts."
+msgstr "Настройки мониторов появятся, когда служба обоев запустится."
+
+msgid "Monitor not connected"
+msgstr "Монитор не подключён"
+
+msgid " Hz"
+msgstr " Гц"
+
+msgid "scale {}"
+msgstr "масштаб {}"
+
+msgid "Recovery needed"
+msgstr "Нужно восстановление"
+
+msgid "Display failure"
+msgstr "Сбой показа"
+
+msgid "Recover"
+msgstr "Восстановить"
+
+msgid "The wallpaper is restarting…"
+msgstr "Обои перезапускаются…"
+
+msgid "To apply the change, the wallpaper starts anew; the screens stay blank for a moment. The buttons come back when it finishes."
+msgstr "Чтобы применить изменение, обои запускаются заново; экраны на мгновение пустеют. Кнопки снова заработают, когда перезапуск закончится."
+
+msgid "Wallpaper"
+msgstr "Обои"
+
+msgid "Not assigned"
+msgstr "Не назначены"
+
+msgid "Choose a wallpaper in the library."
+msgstr "Выберите обои в библиотеке."
+
+msgid "Resume"
+msgstr "Продолжить"
+
+msgid "Pause"
+msgstr "Пауза"
+
+msgid "Start"
+msgstr "Запустить"
+
+msgid "Stop"
+msgstr "Остановить"
+
+msgid "Remove"
+msgstr "Убрать"
+
+msgid "Choose wallpaper"
+msgstr "Выбрать обои"
+
+msgid "Frame rate"
+msgstr "Частота кадров"
+
+msgid "The wallpaper draws no more than this many frames per second. Fewer frames — less load."
+msgstr "Обои рисуют не больше стольких кадров в секунду. Меньше кадров — меньше нагрузка."
+
+msgid "Frames follow the monitor: every frame, every 2nd, 3rd… At 120 Hz that is 120, 60, 40, 30 frames/s."
+msgstr "Кадры идут в такт монитору: каждый, каждый 2-й, 3-й… При 120 Гц это 120, 60, 40, 30 кадров/с."
+
+
+
+
+
+msgid "{} fps"
+msgstr "{} к/с"
+
+msgid "Now {} frames/s"
+msgstr "Сейчас {} кадров/с"
+
+msgid "≈ {} frames/s at a refresh rate of {} Hz"
+msgstr "≈ {} кадров/с при частоте обновления {} Гц"
+
+msgid "≈ {} frames/s (monitor refresh rate unknown)"
+msgstr "≈ {} кадров/с (частота обновления монитора неизвестна)"
+
+msgid "Screen updates"
+msgstr "Обновление экрана"
+
+msgid "On change"
+msgstr "При изменении"
+
+msgid "Constant"
+msgstr "Постоянно"
+
+msgid "A frame goes to the screen only when the picture changes: a still picture costs almost nothing."
+msgstr "Кадр отправляется на экран, только когда картинка меняется: неподвижная картинка почти ничего не стоит."
+
+msgid "Frames go to the screen at the set frame rate even when the picture is still. More load."
+msgstr "Кадры отправляются на экран с заданной частотой, даже когда картинка стоит. Нагрузка выше."
+
+msgid "This wallpaper reacts to the mouse"
+msgstr "Эти обои реагируют на мышь"
+
+msgid "Parallax and interaction. Clicks on the wallpaper do not go to the desktop."
+msgstr "Параллакс и интерактив. Клики по обоям не уходят на рабочий стол."
+
+msgid "Off for all wallpapers in Settings"
+msgstr "Выключено для всех обоев в Настройках"
+
+msgid "Reacts to the mouse"
+msgstr "Реагируют на мышь"
+
+msgid "Mouse goes to the desktop"
+msgstr "Мышь уходит на рабочий стол"
+
+msgid "When windows cover the wallpaper"
+msgstr "Когда обои закрыты окнами"
+
+msgid "Works while “Save power automatically” is on in Settings; idle, lock and battery rules are there too."
+msgstr "Действует, когда в Настройках включено «Экономить энергию автоматически»; правила простоя, блокировки и батареи — там же."
+
+msgid "Covered by windows"
+msgstr "Закрыты окнами"
+
+msgid "Windows cover almost the whole monitor"
+msgstr "Окна закрывают почти весь монитор"
+
+msgid "Fullscreen window"
+msgstr "Полноэкранное окно"
+
+msgid "A game, video or other window fills the screen"
+msgstr "Игра, видео или другое окно на весь экран"
+
+msgid "Advanced"
+msgstr "Расширенные"
+
+msgid "Video color conversion on the CPU (compatibility)"
+msgstr "Обработка цвета видео на процессоре (совместимость)"
+
+msgid "Turn on if video colors are wrong or the video does not show. Uses more CPU."
+msgstr "Включайте, если цвета видео искажены или видео не показывается. Нагружает процессор сильнее."
+
+msgid "There are unsaved changes"
+msgstr "Есть несохранённые изменения"
+
+msgid "Reset"
+msgstr "Сбросить"
+
+msgid "Saving…"
+msgstr "Сохраняю…"
+
+msgid "Waiting for restart…"
+msgstr "Ждёт перезапуска…"
+
+# ui/service.slint
+msgid "Wallpaper service started"
+msgstr "Служба обоев запущена"
+
+msgid "Wallpaper service turned off"
+msgstr "Служба обоев выключена"
+
+msgid "Could not control the wallpaper service"
+msgstr "Не удалось управлять службой обоев"
+
+msgid "Starting the service…"
+msgstr "Запускаю службу…"
+
+msgid "Start the service"
+msgstr "Запустить службу"
+
+msgid "Service control unavailable: {}"
+msgstr "Управление службой недоступно: {}"
+
+msgid "Service {}"
+msgstr "Служба {}"
+
+msgid "Starting…"
+msgstr "Запускается…"
+
+msgid "Turning off…"
+msgstr "Выключается…"
+
+msgid "Running."
+msgstr "Работает."
+
+msgid "Off. The wallpapers come back once the service starts."
+msgstr "Выключена. Обои вернутся после запуска службы."
+
+msgid "Stopped after a failure."
+msgstr "Остановлена после сбоя."
+
+msgid "State unknown."
+msgstr "Состояние неизвестно."
+
+msgid "Turning the service off…"
+msgstr "Выключаю службу…"
+
+msgid "Turn the service off completely"
+msgstr "Выключить службу полностью"
+
+msgid "Installation file: {}"
+msgstr "Файл установки: {}"
+
+msgid "Turn the service off completely?"
+msgstr "Выключить службу полностью?"
+
+msgid "The wallpapers disappear from all monitors and the wallpaper service shuts down. Assignments are kept. To turn it back on, use “Start the service” here or in the tray."
+msgstr "Обои исчезнут со всех мониторов, а служба обоев выключится. Назначения сохранятся. Чтобы снова включить службу, нажмите «Запустить службу» здесь или в трее."
+
+msgid "Turn off"
+msgstr "Выключить"
+
+msgid "The tray icon is available."
+msgstr "Значок в трее доступен."
+
+msgid "The tray icon is unavailable: the session has no StatusNotifierWatcher (a panel for application icons). GNOME needs the “AppIndicator and KStatusNotifierItem Support” extension; without it, open the window from the applications menu."
+msgstr "Значок в трее недоступен: в сеансе нет StatusNotifierWatcher (панели для значков приложений). Для GNOME нужно расширение «AppIndicator and KStatusNotifierItem Support»; без него окно открывается из меню приложений."
+
+msgid "Could not check the tray icon: {}"
+msgstr "Не удалось проверить значок в трее: {}"
+
+# ui/settings.slint
+msgid "General wallpaper and app settings"
+msgstr "Общие параметры обоев и приложения"
+
+msgid "Language / Язык"
+msgstr "Язык / Language"
+
+msgid "Interface language"
+msgstr "Язык интерфейса"
+
+msgid "“System” follows the system locale; English is used for any language without a translation. The tray picks the change up when it starts again."
+msgstr "«Системный» следует локали системы; для языков без перевода — английский. Трей подхватит изменение при следующем запуске."
+
+msgid "System"
+msgstr "Системный"
+
+msgid "Save power automatically"
+msgstr "Экономить энергию автоматически"
+
+msgid "Pauses wallpapers or lowers their frame rate by the rules below and by each monitor's “When windows cover the wallpaper” rules. When off, wallpapers always run at full speed."
+msgstr "Ставит обои на паузу или снижает частоту кадров по правилам ниже и по правилам «Когда обои закрыты окнами» каждого монитора. Если выключено, обои всегда работают в полную силу."
+
+msgid "Where the app looks for wallpapers. Steam Workshop subscriptions are found automatically; add your own folders below."
+msgstr "Где приложение ищет обои. Подписки Мастерской Steam находятся сами; свои папки добавьте ниже."
+
+msgid "folder not found"
+msgstr "папка не найдена"
+
+msgid "Remove folder"
+msgstr "Убрать папку"
+
+msgid "Steam with Wallpaper Engine was not found."
+msgstr "Steam с Wallpaper Engine не найден."
+
+msgid "/path/to/wallpaper folder or project"
+msgstr "/путь/к/папке с обоями или к проекту"
+
+msgid "Add"
+msgstr "Добавить"
+
+msgid "Wallpaper Engine resources: {}"
+msgstr "Ресурсы Wallpaper Engine: {}"
+
+msgid "Wallpaper Engine resources not found — some scenes may not open."
+msgstr "Ресурсы Wallpaper Engine не найдены — часть сцен может не открыться."
+
+msgid "Rescan"
+msgstr "Пересканировать"
+
+msgid "Check all wallpapers in advance"
+msgstr "Заранее проверять все обои"
+
+msgid "The engine reads every wallpaper in the library once, so the cards show which ones will not run. Loads the computer for a while when new wallpapers appear; the result is remembered. When off, a wallpaper is checked when you select it."
+msgstr "Движок один раз разбирает все обои библиотеки, чтобы на карточках было видно, какие не запустятся. Какое-то время нагружает компьютер, когда появляются новые обои; результат запоминается. Если выключено, обои проверяются, когда вы их выбираете."
+
+msgid "Performance"
+msgstr "Производительность"
+
+msgid "Rules for all monitors. What to do when windows cover the wallpaper is set per monitor on the “Monitors” page."
+msgstr "Правила для всех мониторов. Что делать, когда обои закрыты окнами, задаётся у каждого монитора на странице «Мониторы»."
+
+msgid "Idle"
+msgstr "Простой"
+
+msgid "Nobody has touched the keyboard or mouse for the time below. Watching a video in a player that keeps the screen on does not count."
+msgstr "Клавиатуру и мышь не трогали указанное ниже время. Просмотр видео в плеере, который не даёт экрану погаснуть, простоем не считается."
+
+msgid "After"
+msgstr "Через"
+
+msgid "{} min"
+msgstr "{} мин"
+
+msgid "Screen locked"
+msgstr "Экран заблокирован"
+
+msgid "The lock screen is on."
+msgstr "Включён экран блокировки."
+
+msgid "On battery"
+msgstr "Работа от батареи"
+
+msgid "The laptop is not plugged in."
+msgstr "Ноутбук не подключён к сети."
+
+msgid "Wallpaper service"
+msgstr "Служба обоев"
+
+msgid "The background program that shows the wallpapers. “Stop all” on the “Monitors” page only stops the wallpapers; here the program itself is turned off."
+msgstr "Фоновая программа, которая показывает обои. «Остановить все» на странице «Мониторы» только останавливает обои, а здесь выключается сама программа."
+
+msgid "About"
+msgstr "О программе"
+
+msgid "Wallarium — picker, version {}"
+msgstr "Wallarium — приложение выбора, версия {}"
+
+msgid "Wallpaper service: {}"
+msgstr "Служба обоев: {}"
+
+msgid "Wallpaper service: no connection"
+msgstr "Служба обоев: нет связи"
+
+msgid "For developers"
+msgstr "Для разработчиков"
+
+msgid "Control protocol capabilities: {}"
+msgstr "Возможности протокола управления: {}"
+
+# ui/theme.slint
+msgid "Scene"
+msgstr "Сцена"
+
+msgid "Application"
+msgstr "Приложение"
+
+msgid "Unknown"
+msgstr "Неизвестно"
+
+msgid "Everyone"
+msgstr "Для всех"
+
+msgid "Questionable"
+msgstr "Сомнительное"
+
+msgid "18+"
+msgstr "18+"
+
+msgid "Unrated"
+msgstr "Без рейтинга"
+
+msgid "Steam Workshop"
+msgstr "Мастерская Steam"
+
+msgid "My Wallpaper Engine projects"
+msgstr "Мои проекты Wallpaper Engine"
+
+msgid "User folder"
+msgstr "Папка пользователя"
+
+msgid "Stopped"
+msgstr "Остановлено"
+
+msgid "Waiting for monitor"
+msgstr "Ждёт монитор"
+
+msgid "Reading project"
+msgstr "Разбор проекта"
+
+msgid "Preparing"
+msgstr "Подготовка"
+
+msgid "Ready to show"
+msgstr "Готово к показу"
+
+msgid "Activating"
+msgstr "Включение"
+
+msgid "Running"
+msgstr "Работает"
+
+msgid "Stopping"
+msgstr "Остановка"
+
+msgid "Failed"
+msgstr "Сбой"
+
+msgid "Applications do not run"
+msgstr "Приложения не запускаются"
+
+msgid "Unknown project type"
+msgstr "Неизвестный тип проекта"
+
+msgid "Base wallpaper {} missing"
+msgstr "Нет базовых обоев {}"
+
+msgid "manual"
+msgstr "вручную"
+
+msgid "fullscreen window"
+msgstr "полноэкранное окно"
+
+msgid "covered by windows"
+msgstr "закрыты окнами"
+
+msgid "idle"
+msgstr "простой"
+
+msgid "screen locked"
+msgstr "экран заблокирован"
+
+msgid "on battery"
+msgstr "работа от батареи"
+
+msgid "power policy"
+msgstr "политика питания"
+
+msgid "Reduced to {} fps: {}"
+msgstr "Снижено до {} к/с: {}"
+
+msgid "Paused: {}"
+msgstr "Пауза: {}"
+
+msgid "Reduce to {} fps"
+msgstr "Снижать до {} к/с"
+
+msgid "As usual"
+msgstr "Как обычно"
+
+msgid "Not connected"
+msgstr "Не подключён"
+
+msgid "Auto-pause"
+msgstr "Автопауза"
+
+msgid "No wallpaper"
+msgstr "Нет обоев"
+
+# ui/widgets.slint
+msgid "Details"
+msgstr "Подробнее"
+
+msgid "Clear"
+msgstr "Очистить"
+
+msgid "Fewer frames"
+msgstr "Меньше кадров"
+
+# src/frame_ceiling.rs
+msgid "Web wallpapers: up to {} fps"
+msgstr "Web-обои: не больше {} к/с"
+
+msgid "Web wallpapers are drawn by a built-in browser that shows at most {} frames per second. At higher rates it keeps using more and more memory. If you set a higher frame rate for the monitor, Web wallpapers still run at up to {} fps. Scene and video wallpapers can run faster."
+msgstr "Web-обои рисует встроенный браузер, который показывает не больше {} кадров в секунду. При большей частоте он забирает всё больше памяти. Если в настройках монитора указана частота выше, Web-обои всё равно идут с частотой до {} к/с. Обои-сцены и видео могут идти с большей частотой."
+
+# src/properties.rs
+msgid "Scheme color"
+msgstr "Цвет схемы"
+
+msgid "Alignment"
+msgstr "Выравнивание"
+
+msgid "Scaling"
+msgstr "Масштабирование"
+
+msgid "Position"
+msgstr "Положение"
+
+msgid "Speed"
+msgstr "Скорость"
+
+msgid "Volume"
+msgstr "Громкость"
+
+msgid "Clock"
+msgstr "Часы"
+
+msgid "Background color"
+msgstr "Цвет фона"
+
+# src/service.rs
+msgid "wallpaper service control exists only for systemd on Linux and launchd on macOS so far"
+msgstr "управление службой обоев пока доступно только через systemd в Linux и launchd в macOS"
+
+msgid "{} names no service (service_unit: null) — the engine was installed without one"
+msgstr "в {} не указана служба (service_unit: null) — движок установлен без службы"
+
+msgid "systemctl unavailable: {}"
+msgstr "systemctl недоступен: {}"
+
+msgid "launchctl unavailable: {}"
+msgstr "launchctl недоступен: {}"
+
+msgid "{} is not a launchd label — the service cannot be driven"
+msgstr "{} — не метка launchd, управлять службой нельзя"
+
+msgid "no home directory (HOME is unset, not absolute or not UTF-8) — the LaunchAgent {} cannot be found"
+msgstr "нет домашнего каталога (HOME не задан, не абсолютный или не в UTF-8) — LaunchAgent {} не найти"
+
+msgid "no installation file (looked for: {}) — the service is unknown (install the engine with tools/package.py gui-install or a package)"
+msgstr "нет файла установки (искали: {}) — служба неизвестна (установите движок через tools/package.py gui-install или пакетом)"
+
+msgid "ended by a signal"
+msgstr "завершён сигналом"
+
+msgid "code {}"
+msgstr "код {}"
+
+msgid "Yes, turn off: the wallpapers disappear until the wallpaper service starts again"
+msgstr "Да, выключить: обои исчезнут до следующего запуска службы обоев"
+
+msgid "Waiting for monitor: {}"
+msgstr "Ждёт монитор: {}"
+
+msgid "Running: {} / {}"
+msgstr "Работают: {} / {}"
+
+msgid "Open the wallpaper picker"
+msgstr "Открыть выбор обоев"
+
+msgid "Start wallpapers"
+msgstr "Запустить обои"
+
+msgid "Start stopped wallpapers"
+msgstr "Запустить остановленные"
+
+msgid "Stop wallpapers"
+msgstr "Остановить обои"
+
+msgid "Remove the tray icon"
+msgstr "Убрать значок из трея"
+
+msgid "No wallpaper chosen"
+msgstr "Обои не выбраны"
+
+msgid "Wallpapers starting"
+msgstr "Обои запускаются"
+
+msgid "Wallpaper display failed"
+msgstr "Сбой показа обоев"
+
+# src/tray_host.rs
+msgid "wallarium-tray: tray icon unavailable: no StatusNotifierWatcher (org.kde.StatusNotifierWatcher) on the session bus, i.e. no panel that shows application icons. On GNOME enable the “AppIndicator and KStatusNotifierItem Support” extension. Open the picker from the applications menu: “Wallarium”."
+msgstr "wallarium-tray: значок в трее недоступен: в сеансе нет StatusNotifierWatcher (org.kde.StatusNotifierWatcher) — панели, которая показывает значки приложений. В GNOME включите расширение «AppIndicator and KStatusNotifierItem Support». Окно выбора обоев открывается из меню приложений: «Wallarium»."
+
+# ui/onboarding.slint, first run
+msgid "/path/to/wallpaper_engine/assets"
+msgstr "/путь/к/wallpaper_engine/assets"
+
+msgid "A few wallpapers from your library that the engine fully supports. Choose one and set it — or finish and pick in the catalog."
+msgstr "Несколько обоев из вашей библиотеки, которые движок полностью поддерживает. Выберите и поставьте — или завершите и выберите в каталоге."
+
+msgid "Add folder"
+msgstr "Добавить папку"
+
+msgid "Another folder: the “assets” folder or the Wallpaper Engine folder that holds it."
+msgstr "Другая папка: сама «assets» или папка Wallpaper Engine, в которой она лежит."
+
+msgid "Ask again"
+msgstr "Спросить снова"
+
+msgid "Resources"
+msgstr "Ресурсы"
+
+msgid "Resources folder…"
+msgstr "Папка ресурсов…"
+
+msgid "Resources not found"
+msgstr "Ресурсы не найдены"
+
+msgid "Back"
+msgstr "Назад"
+
+msgid "Change it, its properties and monitor settings any time in the catalog and on the “Monitors” page."
+msgstr "Обои, их свойства и настройки монитора можно поменять в любой момент в каталоге и на странице «Мониторы»."
+
+msgid "Choose a monitor on the previous step."
+msgstr "Выберите монитор на предыдущем шаге."
+
+msgid "Choose a wallpaper."
+msgstr "Выберите обои."
+
+msgid "Choose the resources folder"
+msgstr "Указать папку ресурсов"
+
+msgid "Chosen by hand"
+msgstr "Выбрана вручную"
+
+msgid "Chosen: {}"
+msgstr "Выбран: {}"
+
+msgid "Finish"
+msgstr "Готово"
+
+msgid "First wallpaper"
+msgstr "Первые обои"
+
+msgid "Found in Steam"
+msgstr "Найдены в Steam"
+
+msgid "Four short steps; everything can be changed later in the settings."
+msgstr "Четыре коротких шага; всё можно поменять потом в настройках."
+
+msgid "Library, Wallpaper Engine resources, monitor and the first wallpaper, step by step."
+msgstr "Библиотека, ресурсы Wallpaper Engine, монитор и первые обои — по шагам."
+
+msgid "Many scenes take materials, shaders and effects from the shared “assets” folder of Wallpaper Engine (steamapps/common/wallpaper_engine/assets). Without it these scenes do not open; videos and web pages work anyway. The folder is passed to the engine with each wallpaper."
+msgstr "Многие сцены берут материалы, шейдеры и эффекты из общей папки «assets» Wallpaper Engine (steamapps/common/wallpaper_engine/assets). Без неё такие сцены не откроются; видео и веб-страницы работают и так. Папка передаётся движку вместе с каждыми обоями."
+
+msgid "Monitor"
+msgstr "Монитор"
+
+msgid "Next"
+msgstr "Далее"
+
+msgid "No Steam library has Wallpaper Engine (app 431960). You can still add your own folders with wallpapers. Without Wallpaper Engine its shared resources are missing, so scenes that use them will not open; videos and web pages work."
+msgstr "Ни в одной библиотеке Steam нет Wallpaper Engine (приложение 431960). Свои папки с обоями добавить можно. Без Wallpaper Engine нет его общих ресурсов, поэтому сцены, которым они нужны, не откроются; видео и веб-страницы работают."
+
+msgid "No resources there: the folder has none of materials, shaders, effects or models."
+msgstr "Здесь нет ресурсов: в папке нет ни materials, ни shaders, ни effects, ни models."
+
+msgid "Nothing to recommend yet"
+msgstr "Пока нечего предложить"
+
+msgid "Run the setup wizard again"
+msgstr "Запустить мастер заново"
+
+msgid "Scenes that take materials or shaders from them will not open; videos and web pages work."
+msgstr "Сцены, которые берут из них материалы или шейдеры, не откроются; видео и веб-страницы работают."
+
+msgid "Set on {}"
+msgstr "Поставить на {}"
+
+msgid "Set up Wallarium"
+msgstr "Настройка Wallarium"
+
+msgid "Set up the library"
+msgstr "Настроить библиотеку"
+
+msgid "Setting…"
+msgstr "Ставим…"
+
+msgid "Setup wizard"
+msgstr "Мастер настройки"
+
+msgid "Skip setup"
+msgstr "Пропустить настройку"
+
+msgid "Start it with “wallarium manager serve” or install the engine with its service. ({})"
+msgstr "Запустите службу командой «wallarium manager serve» или установите движок вместе со службой. ({})"
+
+msgid "Steam is here, Wallpaper Engine is not"
+msgstr "Steam есть, Wallpaper Engine нет"
+
+msgid "Steam was not found"
+msgstr "Steam не найден"
+
+msgid "Steam: {}"
+msgstr "Steam: {}"
+
+msgid "The Workshop is empty"
+msgstr "Мастерская пуста"
+
+msgid "The Workshop subscriptions and your own projects are in the catalog."
+msgstr "Подписки Мастерской и ваши проекты — в каталоге."
+
+msgid "The app finds Wallpaper Engine in Steam libraries and can show your own folders. The engine scans nothing itself: paths are passed to it explicitly."
+msgstr "Приложение находит Wallpaper Engine в библиотеках Steam и может показывать ваши папки. Движок сам ничего не сканирует: пути передаются ему явно."
+
+msgid "The app looks for Steam in the usual places: native, Flatpak and Snap. Install Steam, buy Wallpaper Engine (app 431960) and subscribe to wallpapers in its Workshop, then press “Rescan”. Or add a folder with wallpapers by hand."
+msgstr "Приложение ищет Steam в обычных местах: обычная установка, Flatpak и Snap. Установите Steam, купите Wallpaper Engine (приложение 431960) и подпишитесь на обои в его Мастерской, затем нажмите «Пересканировать». Или добавьте папку с обоями вручную."
+
+msgid "The engine has not confirmed full support for any wallpaper with a preview. Pick one in the catalog: cards show what is supported."
+msgstr "Движок пока не подтвердил полную поддержку ни одних обоев с превью. Выберите в каталоге: на карточках видно, что поддерживается."
+
+msgid "The engine is checking wallpapers from your library…"
+msgstr "Движок проверяет обои из вашей библиотеки…"
+
+msgid "The first wallpaper goes to this monitor. Others are set up later on the “Monitors” page."
+msgstr "Первые обои встанут на этот монитор. Остальные настраиваются потом на странице «Мониторы»."
+
+msgid "The wallpaper service reported no monitors"
+msgstr "Служба обоев не сообщила ни об одном мониторе"
+
+msgid "The wallpaper service returned an empty monitor list. Check that the monitors are on and your session uses a supported Wayland compositor. The list updates automatically."
+msgstr "Служба обоев вернула пустой список мониторов. Проверьте, что мониторы включены и в сеансе используется поддерживаемый Wayland-композитор. Список обновится сам."
+
+msgid "They come with Wallpaper Engine, which was not found. If it is installed somewhere else, point to its folder above; otherwise scenes that need the resources will not open."
+msgstr "Они поставляются с Wallpaper Engine, а он не найден. Если он установлен в другом месте, укажите его папку выше; иначе сцены, которым нужны ресурсы, не откроются."
+
+msgid "Use the one found in Steam"
+msgstr "Взять найденную в Steam"
+
+msgid "Use this folder"
+msgstr "Взять эту папку"
+
+msgid "Wallpaper Engine resources not found"
+msgstr "Ресурсы Wallpaper Engine не найдены"
+
+msgid "Wallpaper Engine found"
+msgstr "Wallpaper Engine найден"
+
+msgid "Wallpaper Engine has no “assets” folder where expected. Point to it above, or check the installation in Steam (Properties → Installed files → Verify)."
+msgstr "У Wallpaper Engine нет папки «assets» на обычном месте. Укажите её выше или проверьте установку в Steam (Свойства → Установленные файлы → Проверить)."
+
+msgid "Wallpaper Engine is installed, but there are no Workshop wallpapers yet. Subscribe to wallpapers in the Steam Workshop of Wallpaper Engine; once Steam downloads them, press “Rescan”."
+msgstr "Wallpaper Engine установлен, но обоев из Мастерской пока нет. Подпишитесь на обои в Мастерской Steam для Wallpaper Engine; когда Steam их скачает, нажмите «Пересканировать»."
+
+msgid "Wallpaper Engine shared resources"
+msgstr "Общие ресурсы Wallpaper Engine"
+
+msgid "Wallpaper set: {}"
+msgstr "Обои поставлены: {}"
+
+msgid "The wallpaper service shows your wallpapers. Start it in a terminal with “wallarium manager serve” or install the engine with its service. The window connects automatically."
+msgstr "Служба обоев показывает обои. Запустите её в терминале командой «wallarium manager serve» или установите движок вместе со службой. Окно подключится автоматически."
+
+msgid "Start the wallpaper service to show wallpapers. The window connects automatically."
+msgstr "Чтобы показывать обои, запустите службу обоев. Окно подключится автоматически."
+
+msgid "Where are your wallpapers?"
+msgstr "Где ваши обои?"
+
+msgid "Which monitor?"
+msgstr "Какой монитор?"
+
+msgid "Your first wallpaper"
+msgstr "Ваши первые обои"
+
+msgid "off"
+msgstr "выключено"
+
+msgid "The wallpaper runs scripts, but the engine started it without the script worker."
+msgstr "Обои используют скрипты, а движок запустил их без обработчика скриптов."
+
+msgid "Update or reinstall the engine so that the script worker is enabled, then press “Recover”. Or choose another wallpaper."
+msgstr "Обновите или переустановите движок, чтобы обработчик скриптов был включён, затем нажмите «Восстановить». Или выберите другие обои."
+
+msgid "The wallpaper failed before showing its first frame; a restart would fail the same way."
+msgstr "Обои упали, не показав первый кадр; перезапуск упадёт так же."
+
+msgid "The reason is in the details. Fix it and press “Recover”, or choose another wallpaper."
+msgstr "Причина — в подробностях. Устраните её и нажмите «Восстановить» или выберите другие обои."
+
+msgid "The wallpaper kept crashing, so automatic restart stopped."
+msgstr "Обои падали раз за разом, и автоматический перезапуск остановлен."
+
+msgid "Press “Recover” to start it again; if it keeps crashing, choose another wallpaper."
+msgstr "Нажмите «Восстановить», чтобы запустить их снова; если падения повторятся, выберите другие обои."
+
+msgid "The wallpaper service could not confirm that an earlier wallpaper process had ended."
+msgstr "Служба обоев не смогла подтвердить, что прежний процесс обоев завершился."
+
+msgid "Press “Recover”. If it does not help, restart the wallpaper service."
+msgstr "Нажмите «Восстановить». Если не поможет, перезапустите службу обоев."
+
+msgid "The wallpaper stopped after a failure and waits for recovery."
+msgstr "Обои остановились после сбоя и ждут восстановления."
+
+msgid "Press “Recover”. If the failure repeats, the reason is in the details."
+msgstr "Нажмите «Восстановить». Если сбой повторится, причина — в подробностях."
+
+msgid "The wallpaper failed to start or stopped with an error."
+msgstr "Обои не запустились или остановились с ошибкой."
+
+msgid "Press “Recover” to try again, or choose another wallpaper; the reason is in the details."
+msgstr "Нажмите «Восстановить», чтобы попробовать снова, или выберите другие обои; причина — в подробностях."
+
+msgid "The monitor settings changed meanwhile; your change was not saved."
+msgstr "Настройки монитора успели измениться — ваше изменение не сохранено."
+
+msgid "The window now shows the current settings; repeat your change."
+msgstr "Окно уже показывает текущие настройки; повторите изменение."
+
+msgid "Wallpaper failed"
+msgstr "Сбой обоев"
+
+msgid "Wallpapers are stopping…"
+msgstr "Обои останавливаются…"
+
+msgid "Message from the wallpaper service"
+msgstr "Сообщение службы обоев"
+
+# --- sound: "React to sound" (ui/sound.slint, src/sound.rs) ---
+msgid "React to sound"
+msgstr "Реакция на звук"
+
+msgid "The wallpaper listens to the sound the computer plays (music, video) and moves to its beat. The microphone is not used. The sound is not recorded or stored anywhere: it is analysed on the fly. The sound mixer may show this as a recording stream, and some desktops show a recording icon: this is the usual way to get the system sound, not a recording from the microphone."
+msgstr "Обои слушают звук, который играет компьютер (музыку, видео), и двигаются в такт. Микрофон не используется. Звук никуда не записывается и не сохраняется — анализируется на лету. В микшере звука это может отображаться как поток записи, а некоторые рабочие столы показывают значок записи: это обычный способ получить звук системы, а не запись с микрофона."
+
+msgid "Listens to the computer's sound, not the microphone. Nothing is recorded."
+msgstr "Слушает звук компьютера, не микрофон. Ничего не записывается."
+
+msgid "More"
+msgstr "Подробнее"
+
+msgid "Reacts to sound"
+msgstr "Реагирует на звук"
+
+msgid "Turned off"
+msgstr "Выключено"
+
+msgid "This wallpaper does not react to sound"
+msgstr "Эти обои не реагируют на звук"
+
+msgid "Unavailable: the sound server has no default output"
+msgstr "Недоступно: у звукового сервера нет вывода по умолчанию"
+
+msgid "Unavailable: the computer's sound cannot be read"
+msgstr "Недоступно: не удаётся прочитать звук компьютера"
+
+msgid "Unavailable: no sound server"
+msgstr "Недоступно: нет звукового сервера"
+
+# --- x11-warning (ui/desktop_warning.slint) ---
+
+msgid "an unknown program"
+msgstr "незнакомая программа"
+
+msgid "no desktop icons program"
+msgstr "без программы иконок"
+
+msgid "X11 desktop: {}, wallpaper under its icons"
+msgstr "Рабочий стол X11: {}, обои под его иконками"
+
+msgid "X11 desktop: {}, wallpaper above its window"
+msgstr "Рабочий стол X11: {}, обои над его окном"
+
+msgid "X11 desktop: {}, wallpaper at the bottom of the window stack"
+msgstr "Рабочий стол X11: {}, обои внизу стопки окон"
+
+msgid "Desktop icons are covered by the wallpaper"
+msgstr "Иконки рабочего стола перекрыты обоями"
+
+msgid "The wallpaper covers another program's desktop window"
+msgstr "Обои закрывают окно рабочего стола другой программы"
+
+msgid "The wallpaper cannot keep its place among windows"
+msgstr "Обоям не удаётся удержать место среди окон"
+
+msgid "{} draws an opaque desktop, so the wallpaper stands above its window, or it would not be seen."
+msgstr "{} рисует непрозрачный рабочий стол, поэтому обои встают над его окном, иначе их не было бы видно."
+
+msgid "The desktop program draws an opaque desktop, so the wallpaper stands above its window, or it would not be seen."
+msgstr "Программа рабочего стола рисует непрозрачный фон, поэтому обои встают над её окном, иначе их не было бы видно."
+
+msgid "This monitor has a desktop window of a program the engine does not know (it usually draws icons). The wallpaper stands above it, or it would not be seen."
+msgstr "На этом мониторе есть окно рабочего стола незнакомой программы (обычно оно рисует иконки). Обои встают над ним, иначе их не было бы видно."
+
+msgid "The program that controls windows or another wallpaper program keeps changing the window order. The engine has stopped correcting this for now, so the wallpaper may be hidden or cover the desktop icons."
+msgstr "Программа, управляющая окнами, или другая программа для обоев постоянно меняет порядок окон. Движок пока перестал его исправлять, поэтому обои могут оказаться скрытыми или закрывать значки на рабочем столе."
+
+msgid "If you need the icons on this monitor, remove the wallpaper from it. The engine does not change or stop other programs."
+msgstr "Если иконки на этом мониторе нужны, снимите с него обои. Движок не меняет и не останавливает чужие программы."
+
+msgid "If that window shows something you need, remove the wallpaper from this monitor or close that program."
+msgstr "Если в этом окне что-то нужное, снимите обои с этого монитора или закройте ту программу."
+
+msgid "Close the other wallpaper program if one is running. The order is checked again on every change of windows."
+msgstr "Закройте другую программу обоев, если она запущена. Порядок проверяется заново при каждом изменении окон."
+
+msgid "Icons covered"
+msgstr "Иконки перекрыты"
+
+msgid "Desktop window covered"
+msgstr "Окно стола перекрыто"
+
+msgid "Window order"
+msgstr "Порядок окон"
+
+# --- last_rejected ---
+msgid "The new wallpaper failed before its first frame. The wallpaper service restored the previous wallpaper."
+msgstr "Новые обои не показали первый кадр из-за сбоя, поэтому служба обоев вернула прежние."
+
+msgid "The new wallpaper runs scripts, but the engine started it without the script worker. The previous wallpaper is back."
+msgstr "Новые обои используют скрипты, но движок запустил их без обработчика скриптов. Прежние обои возвращены."
+
+msgid "Choose another wallpaper, or check that the project is intact and try again; the reason is in the details."
+msgstr "Выберите другие обои или проверьте, что проект цел, и попробуйте снова; причина — в подробностях."
+
+msgid "Update or reinstall the engine so that the script worker is enabled, then try again. Or choose another wallpaper."
+msgstr "Обновите или переустановите движок, чтобы обработчик скриптов был включён, и попробуйте снова. Или выберите другие обои."
+
+msgid "Wallpaper “{}” was not applied"
+msgstr "Обои «{}» не применены"
+
+# --- fit ---
+msgid "Placement"
+msgstr "Размещение"
+
+msgid "The whole picture is visible; bars fill the rest."
+msgstr "Видна вся картинка; остальное заполняют поля."
+
+msgid "Fills the monitor; the picture may be distorted."
+msgstr "Заполняет монитор; картинка может исказиться."
+
+msgid "Fills the monitor; the edges that do not fit are cropped."
+msgstr "Заполняет монитор; края, которые не помещаются, обрезаются."
+
+msgid "Fill"
+msgstr "Заполнить"
+
+msgid "Fit"
+msgstr "Вместить"
+
+msgid "Stretch"
+msgstr "Растянуть"
+
+# --- a11y ---
+msgid "Appearance"
+msgstr "Оформление"
+
+msgid "Theme"
+msgstr "Тема"
+
+msgid "“Follow system” uses the light or dark preference of the desktop."
+msgstr "«Как в системе» берёт светлую или тёмную тему из настроек рабочего стола."
+
+msgid "Follow system"
+msgstr "Как в системе"
+
+msgid "Light"
+msgstr "Светлая"
+
+msgid "Dark"
+msgstr "Тёмная"
+
+msgid "Hue"
+msgstr "Оттенок"
+
+msgid "Saturation"
+msgstr "Насыщенность"
+
+msgid "Brightness"
+msgstr "Яркость"
+
+msgid "Preset colour {}"
+msgstr "Готовый цвет {}"
+
+msgid "Text size"
+msgstr "Размер текста"
+
+msgid "Scales every text of the window."
+msgstr "Меняет размер всего текста в окне."
+
+msgid "Sort"
+msgstr "Сортировка"
+
+msgid "Tag"
+msgstr "Тег"
+
+msgid "Content rating"
+msgstr "Возрастной рейтинг"
+
+msgid "{}: frames per second"
+msgstr "{}: кадров в секунду"
+
+msgid "Settings file not read: the defaults are used and changes are not saved"
+msgstr "Файл настроек не прочитан: действуют значения по умолчанию, изменения не сохраняются"
+
+# --- arch-fixes ---
+
+msgid "Loading properties…"
+msgstr "Загрузка свойств…"
+
+msgid "No connection to the wallpaper service. Properties appear when it is running."
+msgstr "Нет связи со службой обоев. Свойства появятся, когда она заработает."
+
+msgid "Properties are unavailable because the wallpaper service could not inspect this wallpaper."
+msgstr "Свойства недоступны: служба обоев не смогла проверить эти обои."
+
+msgid "Settings were not saved"
+msgstr "Настройки не сохранены"
+
+msgid "The compatibility list was not saved"
+msgstr "Список совместимости не сохранён"
+
+msgid "Settings were not saved because the connection was lost. Try again when the service reconnects."
+msgstr "Настройки не сохранены: связь со службой прервалась. Повторите после восстановления связи."
+
+msgid "Could not confirm that the setting was saved. Check Settings when the service responds."
+msgstr "Результат сохранения настройки неизвестен. Проверьте настройки, когда служба ответит."
+
+msgid "Could not confirm that the setting was saved. The other changes were not sent. Check Settings when the service responds."
+msgstr "Результат сохранения настройки неизвестен. Остальные изменения не отправлены. Проверьте настройки, когда служба ответит."
+
+msgid "Could not find a wallpaper for “{}”. Check the title in the catalog and try again."
+msgstr "Обои по запросу «{}» не найдены. Проверьте название в каталоге и попробуйте снова."
+
+msgid "Could not apply “{}”. Check its availability and compatibility in the catalog."
+msgstr "Не удалось применить обои по запросу «{}». Проверьте их доступность и совместимость в каталоге."
+
+msgid "Could not apply the selected wallpaper. Choose an available wallpaper in the catalog."
+msgstr "Не удалось применить выбранные обои. Выберите доступные обои в каталоге."
+
+# --- install-record ---
+msgid "The installation file is not a regular file: a link, folder or device stands in its place."
+msgstr "Файл установки — не обычный файл: на его месте ссылка, папка или устройство."
+
+msgid "The installation file is too large to be genuine."
+msgstr "Файл установки слишком большой — это не настоящий файл установки."
+
+msgid "The installation file cannot be read."
+msgstr "Файл установки не читается."
+
+msgid "The installation file is from another version of the engine."
+msgstr "Файл установки — от другой версии движка."
+
+msgid "The installation file is damaged."
+msgstr "Файл установки повреждён."
+
+msgid "The installation file has an invalid value."
+msgstr "В файле установки недопустимое значение."
+
+msgid "This system has no installation file yet."
+msgstr "На этой системе файла установки пока нет."
+
+msgid "Reinstall the engine: the installer writes a plain file. A link is not followed on purpose."
+msgstr "Переустановите движок: установщик пишет обычный файл. По ссылке файл намеренно не читается."
+
+msgid "The installation is damaged — reinstall the engine."
+msgstr "Установка повреждена — переустановите движок."
+
+msgid "Check the file's permissions (the path is in the details) or reinstall the engine."
+msgstr "Проверьте права на файл (путь — в подробностях) или переустановите движок."
+
+msgid "The installation file has a field this build does not know."
+msgstr "В файле установки есть поле, которого эта сборка не знает."
+
+msgid "The installer and the app are from different builds: update them to the same build."
+msgstr "Установщик и приложение из разных сборок: обновите их до одной сборки."
+
+msgid "Service control unavailable: {} Field: {}."
+msgstr "Управление службой недоступно: {} Поле: {}."
+
+msgid "The installation is damaged — reinstall the engine; the details name the field."
+msgstr "Установка повреждена — переустановите движок; поле названо в подробностях."
+
+msgid "Details: {}"
+msgstr "Подробности: {}"
+
+msgid "{} — the user's file"
+msgstr "{} — файл пользователя"
+
+msgid "{} — the package's file"
+msgstr "{} — файл пакета"
+
+# --- playback-rate ---
+
+msgid "Speed of effects"
+msgstr "Скорость эффектов"
+
+msgid "How fast the wallpaper's animation, video and sound run. Applied right away."
+msgstr "Как быстро идут анимация, видео и звук обоев. Применяется сразу."
+
+msgid "Web wallpapers do not support changing the speed"
+msgstr "Веб-обои не поддерживают изменение скорости"
+
+msgid "Speed cannot be changed: {}"
+msgstr "Скорость изменить нельзя: {}"
+
+msgid "These wallpapers do not support changing the speed"
+msgstr "Эти обои не поддерживают изменение скорости"
+
+msgid "{}×"
+msgstr "{}×"
+
+msgid "{}× is outside what these wallpapers allow — set to {}×"
+msgstr "{}× — больше, чем позволяют эти обои; установлено {}×"
+
+msgid "Applied: {}×"
+msgstr "Применено: {}×"
+
+# --- rejected: activation-timeout ---
+
+msgid "The new wallpaper did not start in time, so the previous one stays."
+msgstr "Новые обои не успели запуститься, поэтому остались прежние."
+
+msgid "Try again, or choose another wallpaper."
+msgstr "Повторите или выберите другие обои."
+
+# --- apply-truth ---
+
+msgid "Wallpaper was not applied"
+msgstr "Обои не применены"
+
+msgid "Settings applied: {}"
+msgstr "Настройки применены: {}"
+
+# --- no-groups-in-ui ---
+
+msgid "Restarting…"
+msgstr "Перезапуск…"
+
+msgid "Restarting: {}"
+msgstr "Перезапуск: {}"
+
+msgid "Restarting… the screens blanked for a moment"
+msgstr "Перезапуск… экраны на мгновение погасли"
+
+# --- protocol-2-monitors-page ---
+
+msgid "on"
+msgstr "включено"
+
+msgid "as fast as the monitor"
+msgstr "как у монитора"
+
+msgid "In step with the monitor"
+msgstr "В такт монитору"
+
+msgid "Only rates that divide the monitor's refresh rate evenly: frames come at equal intervals, motion without jerks."
+msgstr "Только частоты, на которые частота монитора делится нацело: кадры идут через равные промежутки, без рывков."
+
+msgid "Frames come at uneven intervals: motion may jerk"
+msgstr "Кадры идут неравномерно — возможны рывки"
+
+msgid "Frames come at equal intervals"
+msgstr "Кадры идут равномерно"
+
+msgid "The app and wallpaper service versions do not match. Restart the app after updating."
+msgstr "Версии приложения и службы обоев не совпадают. Перезапустите приложение после обновления."
+
+msgid "turned off in Settings"
+msgstr "выключено в Настройках"
+
+msgid "no other monitor shows these wallpapers"
+msgstr "такие же обои больше нигде не показываются"
+
+msgid "the settings differ from the other monitors"
+msgstr "настройки отличаются от других мониторов"
+
+msgid "the wallpaper follows the mouse"
+msgstr "обои следят за мышью"
+
+msgid "wallpapers of this type are always drawn separately"
+msgstr "обои этого типа всегда рисуются отдельно"
+
+msgid "these wallpapers did not start when drawn together"
+msgstr "вместе эти обои не запустились"
+
+msgid "this installation cannot draw wallpapers together"
+msgstr "эта установка не умеет рисовать обои вместе"
+
+msgid "the wallpaper service chose so"
+msgstr "так выбрала служба обоев"
+
+
+msgid "Drawn together: {}"
+msgstr "Рисуются вместе: {}"
+
+msgid "Drawn separately: {}"
+msgstr "Рисуются отдельно: {}"
+
+msgid "different"
+msgstr "разные"
+
+msgid "Last wallpaper: {}"
+msgstr "Последние обои: {}"
+
+msgid "Forget"
+msgstr "Забыть"
+
+msgid "Forgetting…"
+msgstr "Забываю…"
+
+msgid "Different wallpapers"
+msgstr "Разные обои"
+
+msgid "The assignment applies when the monitor is connected."
+msgstr "Назначение применится, когда монитор подключат."
+
+msgid "The change applies to every checked monitor"
+msgstr "Изменение применится ко всем отмеченным мониторам"
+
+msgid "The change also shows on the other monitors where these wallpapers are drawn together"
+msgstr "Изменение видно и на других мониторах, где эти обои рисуются вместе"
+
+msgid "Draw identical wallpapers once for all monitors"
+msgstr "Рисовать одинаковые обои один раз на все мониторы"
+
+msgid "Less load, and the monitors show the same frame at the same moment. If it crashes, it goes out on all those monitors at once."
+msgstr "Меньше нагрузка, и мониторы показывают один и тот же кадр одновременно. При сбое обои гаснут сразу на всех этих мониторах."
+
+msgid "Each monitor draws its own copy: more load, but a crash on one monitor does not affect the others."
+msgstr "Каждый монитор рисует свою копию: нагрузка выше, зато сбой на одном мониторе не задевает остальные."
+
+msgid "Wallpapers react to the mouse"
+msgstr "Обои реагируют на мышь"
+
+msgid "Parallax and interactive wallpapers follow the cursor. Turning it off saves resources: such wallpapers can then be drawn once for several monitors."
+msgstr "Обои с параллаксом и интерактивом следят за курсором. Выключение экономит ресурсы: такие обои смогут рисоваться один раз на несколько мониторов."
+
+msgid "Wallpapers ignore the mouse; clicks always go to the desktop."
+msgstr "Обои не замечают мышь; клики всегда уходят на рабочий стол."
+
+msgid "drawn together"
+msgstr "рисуются вместе"
+
+msgid "drawn separately"
+msgstr "рисуются отдельно"
+
+msgid "Forgotten: {}"
+msgstr "Забыты: {}"
+
+msgid "Setting saved"
+msgstr "Настройка сохранена"
+
+msgid "Applies when the monitor is connected: {}"
+msgstr "Применится, когда монитор подключится: {}"
+
+msgid "{} is connected — only a disconnected monitor can be forgotten; remove its wallpaper instead"
+msgstr "{}: монитор подключён — забыть можно только отключённый; уберите обои"
+
+msgid "Forget {}?"
+msgstr "Забыть {}?"
+
+msgid "Forget {}? ({})"
+msgstr "Забыть {}? ({})"
+
+msgid "The monitor disappears from the list with its wallpaper and settings. If it is connected again, it comes back without them."
+msgstr "Монитор исчезнет из списка вместе с обоями и настройками. Если подключить его снова, он появится без прежних настроек."
+
+msgid "The monitor is connected — only a disconnected monitor can be forgotten."
+msgstr "Монитор подключён — забыть можно только отключённый; уберите обои."
+
+msgid "Remove its wallpaper instead, or disconnect it first."
+msgstr "Уберите обои или сначала отключите монитор."
+
+# --- problem codes (G10) ---
+
+msgid "The wallpaper process ended unexpectedly."
+msgstr "Процесс обоев неожиданно завершился."
+
+msgid "The wallpaper was stopped because its browser reached its memory limit."
+msgstr "Обои остановлены, потому что их браузер достиг лимита памяти."
+
+msgid "Press “Recover” to start it again; if it keeps happening, choose another wallpaper."
+msgstr "Нажмите «Восстановить», чтобы снова запустить обои. Если это повторяется, выберите другие обои."
+
+msgid "The engine could not start the wallpaper process."
+msgstr "Движок не смог запустить процесс обоев."
+
+msgid "Check that the engine is installed completely (reinstall it if needed), then press “Recover”."
+msgstr "Проверьте, что движок установлен полностью. При необходимости переустановите его, затем нажмите «Восстановить»."
+
+msgid "The new wallpaper failed before showing its first frame."
+msgstr "Новые обои завершились с ошибкой до показа первого кадра."
+
+msgid "Choose another wallpaper or press “Recover” to try again; the reason is in the details."
+msgstr "Выберите другие обои или нажмите «Восстановить», чтобы попробовать снова. Причина указана в подробностях."
+
+msgid "The new wallpaper did not get ready in time."
+msgstr "Новые обои не успели подготовиться к показу."
+
+msgid "Try again; a heavy wallpaper may need a moment more."
+msgstr "Попробуйте ещё раз. Сложным обоям может потребоваться больше времени."
+
+msgid "The wallpaper service lost contact with the wallpaper process."
+msgstr "Служба обоев потеряла связь с процессом обоев."
+
+msgid "Press “Recover”. If it repeats, restart the wallpaper service."
+msgstr "Нажмите «Восстановить». Если ошибка повторится, перезапустите службу обоев."
+
+msgid "The wallpaper service could not confirm that wallpapers from its previous run had stopped."
+msgstr "Служба обоев не смогла подтвердить, что обои, запущенные ею в прошлый раз, остановились."
+
+msgid "Sound kept failing, so the wallpaper plays without sound."
+msgstr "Звук несколько раз прерывался из-за ошибок, поэтому обои работают без звука."
+
+msgid "Sound returns after you apply the wallpaper again, change the volume or choose another wallpaper."
+msgstr "Чтобы вернуть звук, примените обои заново, измените громкость или выберите другие обои."
+
+msgid "Sound failed, and the wallpaper could not go on without it."
+msgstr "Из-за ошибки звука обои не смогли продолжить работу."
+
+msgid "Check the sound system, then press “Recover”."
+msgstr "Проверьте звуковую систему, затем нажмите «Восстановить»."
+
+msgid "The wallpaper service could not restore the saved wallpapers at start-up."
+msgstr "При запуске служба обоев не смогла восстановить сохранённые обои."
+
+msgid "Apply the wallpapers again; the reason is in the details."
+msgstr "Примените обои заново. Причина указана в подробностях."
+
+msgid "The wallpaper service could not apply the desktop settings."
+msgstr "Служба обоев не смогла применить настройки рабочего стола."
+
+msgid "Check the desktop settings and save them again."
+msgstr "Проверьте настройки рабочего стола и сохраните их заново."
+
+msgid "While shutting down, the wallpaper service could not confirm that all wallpaper processes had ended."
+msgstr "При выключении служба обоев не смогла подтвердить завершение всех процессов обоев."
+
+msgid "If a wallpaper is still visible, restart the wallpaper service."
+msgstr "Если обои всё ещё видны, перезапустите службу обоев."
+
+msgid "The wallpaper service encountered an internal error. Wallpapers on other monitors keep running."
+msgstr "Внутренний сбой службы обоев. На других мониторах обои продолжают работать."
+
+msgid "If the problem stays, restart the wallpaper service and report it with the details attached."
+msgstr "Если проблема сохраняется, перезапустите службу обоев и приложите подробности к отчёту об ошибке."
+
+msgid "The service is running, but did not reply in time."
+msgstr "Служба работает, но не успела ответить."
+
+msgid "The change may still take effect — check the monitor state."
+msgstr "Изменение может ещё примениться — проверьте состояние мониторов."
+
+# --- typed properties (G3) ---
+msgid "Properties of this type are not supported yet"
+msgstr "Свойства этого типа пока не поддерживаются"
+
+msgid "not set"
+msgstr "не задано"
+
+msgid "File: {}"
+msgstr "Файл: {}"
+
+msgid "File"
+msgstr "Файл"
+
+msgid "Folder"
+msgstr "Папка"
+
+msgid "Scene texture"
+msgstr "Текстура сцены"
+
+msgid "Choosing a file in the app is not available yet"
+msgstr "Выбор файла в приложении пока недоступен"
+
+# --- status-fps ---
+
+msgid "Shown {} frames/s"
+msgstr "Показано {} к/с"
+
+msgid "estimate"
+msgstr "оценка"
+
+msgid "discarded {} frames/s"
+msgstr "отброшено {} к/с"
+
+msgid "below target ({} frames/s)"
+msgstr "ниже цели ({} к/с)"
+
+msgid "discarded {}"
+msgstr "отброшено {}"
+
+msgid "{} of {} fps"
+msgstr "{} из {} к/с"
+
+# --- prop-reset ---
+
+msgid "Reset “{}” to default"
+msgstr "Сбросить «{}» к значению по умолчанию"
+
+# --- multi-knob ---
+msgid "{} and {} more"
+msgstr "{} и ещё {}"
+
+msgid "Release to merge · {}"
+msgstr "Отпустите — объединить · {}"
+
+msgid "{}: {}"
+msgstr "{}: {}"
+
+msgid "Detach {}"
+msgstr "Отделить {}"
+
+# --- service-texts ---
+msgid "could not run {}: {}"
+msgstr "не удалось выполнить {}: {}"
+
+msgid "{} gave no answer in {} s — the service state is unknown"
+msgstr "{} не ответил за {} с — состояние службы неизвестно"
+
+msgid "could not create a thread to control the wallpaper service: {}"
+msgstr "не удалось создать поток для управления службой обоев: {}"
+
+msgid "could not start the wallpaper service: {}"
+msgstr "не удалось запустить службу обоев: {}"
+
+msgid "could not stop the wallpaper service: {}"
+msgstr "не удалось остановить службу обоев: {}"
+
+msgid "could not read the state of the wallpaper service: {}"
+msgstr "не удалось узнать состояние службы обоев: {}"
+
+msgid "could not control the wallpaper service: {}"
+msgstr "не удалось управлять службой обоев: {}"
+
+msgid "Service control works with systemd on Linux and launchd on macOS; this system is not supported yet."
+msgstr "Управление службой доступно через systemd в Linux и launchd в macOS. Эта система пока не поддерживается."
+
+msgid "Checking the tray icon…"
+msgstr "Проверка значка в трее…"
+
+msgid "Supported by the engine"
+msgstr "Поддерживается движком"
+
+msgid "Select a monitor"
+msgstr "Выберите монитор"
+
+msgid "No monitors"
+msgstr "Мониторов нет"
+
+msgid "Scanning…"
+msgstr "Сканирование…"
+
+msgid "the wallpaper service closed the connection"
+msgstr "служба обоев закрыла соединение"
+
+msgid "Plays on {}. Changes apply at once."
+msgstr "Звучит на {}. Меняется сразу."
+
+msgid "One sound for every monitor with this wallpaper: {}. Changes apply at once."
+msgstr "Один звук на все мониторы с этими обоями: {}. Меняется сразу."
+
+msgid "Applied together with the wallpaper."
+msgstr "Применится вместе с обоями."
+
+msgid "Muted while another app plays sound"
+msgstr "Приглушено: звук играет другое приложение"
+
+msgid "Sound is recovering…"
+msgstr "Звук восстанавливается…"
+
+msgid "Saved. It plays when the wallpaper is shown again."
+msgstr "Сохранено: зазвучит, когда обои снова покажутся."
+
+msgid "Changed elsewhere; showing the current value."
+msgstr "Изменено в другом месте — показано текущее значение."
+
+msgid "Sound"
+msgstr "Звук"
+
+msgid "Mute"
+msgstr "Без звука"

@@ -1,0 +1,42 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><title>Animation cadence fixture</title>
+<style>html,body{margin:0;width:100%;height:100%;overflow:hidden;background:#102030}
+#bits{position:absolute;left:0;top:0;width:100%;height:25%;display:grid;grid-template-columns:repeat(16,1fr)}
+#bits>div{background:#000000}
+#field{position:absolute;left:0;top:25%;width:100%;height:50%;background:#102030}
+#anchors{position:absolute;left:0;top:75%;width:100%;height:20%;display:grid;grid-template-columns:repeat(4,1fr)}
+#anchors>div:nth-child(1){background:#ff0000}#anchors>div:nth-child(2){background:#00ff00}
+#anchors>div:nth-child(3){background:#0000ff}#anchors>div:nth-child(4){background:#ffffff}
+#counter{position:absolute;left:0;top:95%;width:100%;height:5%;overflow:hidden;color:#ffffff;background:#000000;font:12px monospace}
+</style></head><body>
+<div id="bits"></div><div id="field"></div>
+<div id="anchors"><div></div><div></div><div></div><div></div></div><div id="counter"></div>
+<script>
+(() => {
+const bits = document.getElementById('bits');
+const cells = [];
+for (let bit = 0; bit < 16; bit += 1) {
+    const cell = document.createElement('div');
+    bits.appendChild(cell);
+    cells.push(cell);
+}
+const field = document.getElementById('field');
+const counter = document.getElementById('counter');
+const palette = ['#102030', '#2050a0', '#d04020', '#20a060'];
+function paint(sequence, label) {
+    for (let bit = 0; bit < 16; bit += 1) {
+        cells[bit].style.backgroundColor = (sequence & (1 << bit)) === 0 ? '#000000' : '#ffffff';
+    }
+    field.style.backgroundColor = palette[sequence & 3];
+    counter.textContent = label + sequence;
+}
+let sequence = 0;
+paint(sequence, 'Animation callback ');
+function frame() {
+    sequence = (sequence + 1) & 65535;
+    paint(sequence, 'Animation callback ');
+    requestAnimationFrame(frame);
+}
+requestAnimationFrame(frame);
+})();
+</script></body></html>

@@ -1,0 +1,121 @@
+# Troubleshooting
+
+English | [Русский](ru/troubleshooting.md)
+
+Start with the service log and status; they almost always say what is wrong and what to do.
+
+```sh
+journalctl --user -u wallarium.service -b          # service log of this boot
+systemctl --user status wallarium.service          # is it running?
+S=~/.local/state/wallarium-store/$(cut -c1-8 /proc/sys/kernel/random/boot_id)
+wallarium manager status --state-dir "$S"           # per-monitor state, problems, sound, power
+```
+
+The picker shows the same problems in plain words on the Monitors page, with the original message
+under **Details**.
+
+## The service does not start
+
+- **`wallarium-session: command not found`.** With the release archive the launcher is in
+  `~/.local/bin`; add it to `PATH` or use the full path.
+- **The unit failed with `start-limit-hit`.** The service crashed five times within a minute. Read
+  the log, fix the cause, then `systemctl --user reset-failed wallarium.service` and start it again.
+- **Exit status 78.** The saved state was written by a newer version than the one you started. Start
+  the newer version again, or move `~/.local/state/wallarium` aside to start clean.
+- **"Recovery required" after a crash or a hard reboot.** The service could not prove that every
+  wallpaper process of the previous run has ended. Reboot, or make sure no `wallarium` processes are
+  left, then remove `manager.json` from the state folder (`$S`) and start the service again.
+
+## The picker says "No connection to the wallpaper service"
+
+The service is not running, or it runs under a different version. Press **Start the service** in the
+picker or tray, or run `wallarium-session start`. After an update, restart the picker and tray too:
+the picker, the tray and the service must come from the same release.
+
+## No wallpaper on the screen
+
+- **Nothing on any monitor on GNOME.** GNOME has no layer-shell, so Wallarium cannot draw a desktop
+  background there.
+- **The wallpaper is hidden behind another background.** Close other wallpaper programs (`swaybg`,
+  `hyprpaper`, `swww`, Waywallen, linux-wallpaperengine): they use the same background layer.
+- **The monitor shows "waiting for monitor".** The assignment is for a monitor name that is not
+  connected. Monitor names come from the compositor (`niri msg outputs`, `hyprctl monitors`,
+  `swaymsg -t get_outputs`).
+- **A wallpaper is paused although you are looking at it.** Check the reason in the picker ("Paused:
+  idle", "Paused: fullscreen"). A window that fills the monitor counts as fullscreen on niri. Change
+  the rule on the Monitors page or in Settings, Performance.
+
+## A scene does not open
+
+- **"Wallpaper Engine resources not found".** Many scenes use the shared assets from
+  `steamapps/common/wallpaper_engine/assets`. Install Wallpaper Engine in Steam (see
+  [install](install.md#before-you-start)) or point the picker to the folder: Settings, Library,
+  **Resources folder…**.
+- **"Not supported by the engine" with a reason.** The scene uses a feature Wallarium does not have
+  yet. See [compatibility](compatibility.md).
+- **"scene wallpapers are unavailable (path-missing)".** The shader or script worker named in
+  `install.json` is missing or not trusted. Reinstall; on a source install, run `engine-install`
+  again.
+
+## Web wallpapers do not work
+
+- **"web wallpapers are unavailable".** The CEF 135 runtime is not installed or not listed in
+  `install.json`. See [the CEF runtime](install.md#web-wallpapers-the-cef-runtime).
+- **"untrusted" path.** The runtime folder or one of its parents is writable by other users, or the
+  files are symbolic links. Copy real files and run `chmod -R go-w` on the folder.
+- **Errors naming `/bin`, `/lib` or `/sbin`.** The sandbox needs a merged-`/usr` system.
+- **The page stays black for a few seconds.** Many web wallpapers load slowly on first start; this is
+  the page loading, not a crash.
+- **Low frame rate.** Expected for now: web wallpapers reach about 20 frames/s, and WebGL-heavy pages
+  far less. See [Known limitations](../../README.md#known-limitations).
+- **A weather or news wallpaper shows nothing.** Network access is off for web wallpapers.
+
+## Video problems
+
+- **Video stutters or uses a lot of CPU.** Check the log for the decode path: Wallarium uses VA-API
+  when the GPU supports the codec and falls back to the CPU otherwise. Install your GPU's VA-API
+  driver (`intel-media-driver` for Intel, the Mesa VA-API driver for AMD).
+- **Colours look wrong.** On the Monitors page, Advanced, turn on **Video color conversion on the CPU
+  (compatibility)**.
+- **"Unsupported" video.** Some codecs and HDR or high-bit-depth formats are not supported; the
+  message names the format.
+
+## Sound
+
+- **No sound.** Wallpaper sound is off by default: raise the volume in the picker's Sound section.
+  While another application plays, wallpaper sound is muted automatically.
+- **"Sound kept failing, so the wallpaper plays without sound".** The PulseAudio or PipeWire server
+  was not reachable several times. Check `pactl info`, then press **Recover** or apply the wallpaper
+  again.
+- **A recording icon appears.** Audio-reactive wallpapers listen to the computer's output (never the
+  microphone). Turn off **React to sound** for that wallpaper if you do not want it.
+
+## The tray icon does not appear
+
+`wallarium-tray` needs a panel that shows StatusNotifierItem icons. Without one it exits with code 3.
+On Waybar add the `tray` module; on GNOME enable the "AppIndicator and KStatusNotifierItem Support"
+extension. If your panel starts after the tray, use `wallarium-tray --wait-for-host 30`. The picker
+works without the tray.
+
+## Fullscreen pause does not work on Hyprland or Sway
+
+The service needs the compositor's IPC socket in its environment. Start it with
+`systemctl --user import-environment HYPRLAND_INSTANCE_SIGNATURE` (Hyprland) or
+`SWAYSOCK` (Sway) before `wallarium-session start`, as shown in
+[Start with your session](install.md#start-with-your-session).
+
+## The wrong GPU is used
+
+On machines with two GPUs, set `WLR_RENDER_NODE`; see
+[Choosing the GPU](configuration.md#choosing-the-gpu-and-system-tools).
+
+## Reporting a problem
+
+Please open an issue at <https://github.com/wallarium/wallarium/issues> with:
+
+- your distribution, compositor and GPU;
+- the Workshop ID of the wallpaper;
+- the relevant part of `journalctl --user -u wallarium.service -b`;
+- the output of `wallarium inspect <project folder> --assets <assets folder>` for wallpaper problems.
+
+A frame from `wallarium capture` (see [usage](usage.md#command-line)) helps for rendering bugs.

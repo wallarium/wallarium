@@ -1,0 +1,16 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><title>Static cadence fixture</title>
+<style>html,body{margin:0;width:100%;height:100%;overflow:hidden;background:#102030}
+#bits{position:absolute;left:0;top:0;width:100%;height:25%;display:grid;grid-template-columns:repeat(16,1fr)}
+#bits>div{background:#000000}
+#field{position:absolute;left:0;top:25%;width:100%;height:50%;background:#102030}
+#anchors{position:absolute;left:0;top:75%;width:100%;height:20%;display:grid;grid-template-columns:repeat(4,1fr)}
+#anchors>div:nth-child(1){background:#ff0000}#anchors>div:nth-child(2){background:#00ff00}
+#anchors>div:nth-child(3){background:#0000ff}#anchors>div:nth-child(4){background:#ffffff}
+#counter{position:absolute;left:0;top:95%;width:100%;height:5%;overflow:hidden;color:#ffffff;background:#000000;font:12px monospace}
+#bits>div:nth-child(even){background:#ffffff}#field{background:#20c060}
+</style></head><body>
+<div id="bits"><div></div><div></div><div></div><div></div><div></div><div></div><div></div><div></div><div></div><div></div><div></div><div></div><div></div><div></div><div></div><div></div></div>
+<div id="field"></div><div id="anchors"><div></div><div></div><div></div><div></div></div>
+<div id="counter">Static opaque pattern</div>
+</body></html>

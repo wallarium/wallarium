@@ -1,0 +1,66 @@
+[
+    {
+        "address": "0x55e0a1b2c3d0",
+        "mapped": true,
+        "hidden": false,
+        "at": [
+            0,
+            0
+        ],
+        "size": [
+            2560,
+            1440
+        ],
+        "workspace": {
+            "id": 1,
+            "name": "1"
+        },
+        "floating": false,
+        "monitor": 0,
+        "class": "mpv",
+        "title": "mpv",
+        "initialClass": "mpv",
+        "initialTitle": "mpv",
+        "pid": 4242,
+        "xwayland": false,
+        "pinned": false,
+        "fullscreen": true,
+        "fullscreenMode": 0,
+        "fakeFullscreen": false,
+        "grouped": [],
+        "swallowing": "0x0",
+        "focusHistoryID": 0
+    },
+    {
+        "address": "0x55e0a1b2c3e0",
+        "mapped": true,
+        "hidden": false,
+        "at": [
+            10,
+            40
+        ],
+        "size": [
+            2540,
+            1390
+        ],
+        "workspace": {
+            "id": 1,
+            "name": "1"
+        },
+        "floating": false,
+        "monitor": 0,
+        "class": "kitty",
+        "title": "kitty",
+        "initialClass": "kitty",
+        "initialTitle": "kitty",
+        "pid": 4242,
+        "xwayland": false,
+        "pinned": false,
+        "fullscreen": true,
+        "fullscreenMode": 1,
+        "fakeFullscreen": false,
+        "grouped": [],
+        "swallowing": "0x0",
+        "focusHistoryID": 0
+    }
+]

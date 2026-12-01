@@ -1,0 +1,35 @@
+{
+  "general": {
+    "orthogonalprojection": {
+      "width": 512,
+      "height": 256
+    },
+    "clearcolor": [
+      0,
+      0,
+      0
+    ]
+  },
+  "objects": [
+    {
+      "text": "سلام عالم",
+      "font": "DejaVuSans.ttf",
+      "pointsize": 7.68,
+      "origin": [
+        250,
+        128,
+        0
+      ],
+      "scale": [
+        1.25,
+        0.75,
+        1
+      ],
+      "angles": [
+        0,
+        0,
+        0.3
+      ]
+    }
+  ]
+}

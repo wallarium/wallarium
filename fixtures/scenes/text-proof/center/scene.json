@@ -1,0 +1,25 @@
+{
+  "general": {
+    "orthogonalprojection": {
+      "width": 512,
+      "height": 256
+    },
+    "clearcolor": [
+      0,
+      0,
+      0
+    ]
+  },
+  "objects": [
+    {
+      "text": "AV gyp",
+      "font": "DejaVuSans.ttf",
+      "pointsize": 7.68,
+      "origin": [
+        170,
+        128,
+        0
+      ]
+    }
+  ]
+}

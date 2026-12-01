@@ -1,0 +1,11 @@
+[Desktop Entry]
+# XDG autostart entry (decision `platform/x11-xdg-autostart`): system packages install it as
+# /etc/xdg/autostart/wallarium.desktop. Only X11 desktops that do
+# not start graphical-session.target; niri starts `wallarium-session start`.
+Type=Application
+Name=Wallarium session
+Comment=Starts the wallpaper service for this session and stops it at logout
+Exec=wallarium-session session
+OnlyShowIn=X-Cinnamon;XFCE;MATE;
+NoDisplay=true
+Terminal=false

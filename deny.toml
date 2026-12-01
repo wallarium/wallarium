@@ -1,0 +1,118 @@
+# cargo-deny policy. Run: `cargo deny check`.
+
+[graph]
+# No `targets` filter: Windows/macOS crates already in Cargo.lock are checked too,
+# since those platforms are planned.
+all-features = false
+
+[advisories]
+# RustSec database. Every reported vulnerability, unmaintained or unsound crate
+# fails the check; an exception goes into `ignore` with a reason and a revisit date.
+unmaintained = "all"
+yanked = "deny"
+ignore = [
+    # GUI stack (crates/wlr-gui, decision `gui/deny-toml-per-crate-exceptions`). Unmaintained notices without a safe
+    # upgrade, all transitive; no known vulnerability. Revisit 2027-02-01 or with
+    # the next Slint/ksni release, whichever comes first.
+    # zbus family: D-Bus for accessibility (accesskit_unix/atspi) and the tray (ksni).
+    # Manager MPRIS needs nested variants (a{sv}/as) and concurrent bounded calls. The minimal client stays for logind/screensaver.
+    { id = "RUSTSEC-2026-0370", reason = "zvariant via zbus (accesskit, ksni, manager MPRIS); no maintained replacement in Slint 1.19/ksni 0.3.7; revisit 2027-02-01" },
+    { id = "RUSTSEC-2026-0371", reason = "zbus_names via zbus (accesskit, ksni, manager MPRIS); revisit 2027-02-01" },
+    { id = "RUSTSEC-2026-0372", reason = "zvariant_derive via zbus (accesskit, ksni, manager MPRIS); revisit 2027-02-01" },
+    # Font parsing for winit's Wayland client-side decorations (sctk-adwaita).
+    { id = "RUSTSEC-2026-0192", reason = "ttf-parser via winit sctk-adwaita CSD; revisit 2027-02-01" },
+    # Slint internals: chrono (date widgets) and pin-utils (skia renderer helper, not built on Linux).
+    { id = "RUSTSEC-2026-0543", reason = "chrono via i-slint-core; revisit 2027-02-01" },
+    { id = "RUSTSEC-2026-0441", reason = "pin-utils via spin_on in Slint renderers; revisit 2027-02-01" },
+]
+
+[licenses]
+# Permissive licences actually present in Cargo.lock (cargo deny list, 2026-11-18).
+# Wallarium itself is GPL-3.0-or-later; third-party crates must still be permissive
+# (or carry a per-crate exception below), so the Rust graph adds no further copyleft
+# terms. GPL/LGPL system runtimes (ffmpeg, libpulse) stay outside Cargo.lock.
+allow = [
+    "MIT",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    "Zlib",
+    "0BSD",
+    "Unlicense",
+    "Unicode-3.0",
+]
+confidence-threshold = 0.9
+
+# Licence exceptions are per crate, never added to the global `allow` list.
+# Decision `gui/deny-toml-per-crate-exceptions`.
+#
+# Slint (GUI toolkit of crates/wlr-gui) is offered as
+# `GPL-3.0-only OR LicenseRef-Slint-Royalty-free-2.0 OR LicenseRef-Slint-Software-3.0`;
+# the project takes the Royalty-free 2.0 option for desktop applications, which
+# requires attribution: the GUI shows the `AboutSlint` widget in its About section.
+# GPL-3.0 stays disallowed.
+[[licenses.exceptions]]
+crate = "slint"
+allow = ["LicenseRef-Slint-Royalty-free-2.0"]
+[[licenses.exceptions]]
+crate = "slint-build"
+allow = ["LicenseRef-Slint-Royalty-free-2.0"]
+[[licenses.exceptions]]
+crate = "slint-macros"
+allow = ["LicenseRef-Slint-Royalty-free-2.0"]
+[[licenses.exceptions]]
+crate = "i-slint-backend-selector"
+allow = ["LicenseRef-Slint-Royalty-free-2.0"]
+[[licenses.exceptions]]
+crate = "i-slint-backend-winit"
+allow = ["LicenseRef-Slint-Royalty-free-2.0"]
+[[licenses.exceptions]]
+crate = "i-slint-common"
+allow = ["LicenseRef-Slint-Royalty-free-2.0"]
+[[licenses.exceptions]]
+crate = "i-slint-compiler"
+allow = ["LicenseRef-Slint-Royalty-free-2.0"]
+[[licenses.exceptions]]
+crate = "i-slint-core"
+allow = ["LicenseRef-Slint-Royalty-free-2.0"]
+[[licenses.exceptions]]
+crate = "i-slint-core-macros"
+allow = ["LicenseRef-Slint-Royalty-free-2.0"]
+[[licenses.exceptions]]
+crate = "i-slint-renderer-femtovg"
+allow = ["LicenseRef-Slint-Royalty-free-2.0"]
+# Pulled by Slint for platforms where FemtoVG is not the default (not built on Linux).
+[[licenses.exceptions]]
+crate = "i-slint-renderer-skia"
+allow = ["LicenseRef-Slint-Royalty-free-2.0"]
+# Boost licence (permissive, OSI): Windows clipboard support of Slint's winit
+# backend (arboard → clipboard-win → error-code). Not built on Linux.
+[[licenses.exceptions]]
+crate = "clipboard-win"
+allow = ["BSL-1.0"]
+[[licenses.exceptions]]
+crate = "error-code"
+allow = ["BSL-1.0"]
+
+[licenses.private]
+# Workspace crates are `publish = false` and licensed GPL-3.0-or-later (root LICENSE);
+# the policy above applies to third-party crates only.
+ignore = true
+
+[bans]
+# Duplicates are visible but not fatal: they come from wgpu/image/wayland version
+# skew and are reviewed when Cargo.lock changes.
+multiple-versions = "warn"
+wildcards = "deny"
+allow-wildcard-paths = true
+highlight = "all"
+
+[sources]
+# Only crates.io. The vendored libpulse-binding is a path dependency
+# ([patch.crates-io] → vendor/libpulse-binding) and needs no source entry.
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = []

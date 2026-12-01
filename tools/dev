@@ -1,0 +1,10 @@
+#!/usr/bin/env bash
+set -euo pipefail
+project_root="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
+export PATH="$project_root/.local/build-tools/bin:$HOME/.cargo/bin:$PATH"
+cd "$project_root"
+if [[ $# -eq 0 ]]; then
+    echo 'Usage: tools/dev <command> [arguments...]' >&2
+    exit 2
+fi
+exec "$@"

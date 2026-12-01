@@ -1,0 +1,227 @@
+//! Synchronous GPU preparation transaction. Never publish a candidate before all
+//! error scopes have resolved. These scopes are thread-local in pinned wgpu30;
+//! callers must not move preparation to another thread or await inside it.
+use crate::{Gpu, RenderError, SceneRenderer};
+
+pub(super) fn checked<T>(
+    gpu: &Gpu,
+    stage: &'static str,
+    prepare: impl FnOnce() -> Result<T, RenderError>,
+) -> Result<T, RenderError> {
+    checked_with_scopes(
+        gpu,
+        stage,
+        prepare,
+        #[cfg(test)]
+        |_| None,
+    )
+}
+
+pub(super) fn checked_scene(
+    gpu: &Gpu,
+    prepare: impl FnOnce() -> Result<SceneRenderer, RenderError>,
+) -> Result<SceneRenderer, RenderError> {
+    checked_with_scopes(
+        gpu,
+        "scene",
+        prepare,
+        #[cfg(test)]
+        |renderer| crate::gpu_budget::injected_image_oom(renderer.images.len()),
+    )
+}
+
+fn checked_with_scopes<T>(
+    gpu: &Gpu,
+    stage: &'static str,
+    prepare: impl FnOnce() -> Result<T, RenderError>,
+    #[cfg(test)] inject_oom: impl FnOnce(&T) -> Option<wgpu::Error>,
+) -> Result<T, RenderError> {
+    let internal = gpu.device.push_error_scope(wgpu::ErrorFilter::Internal);
+    let memory = gpu.device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
+    let validation = gpu.device.push_error_scope(wgpu::ErrorFilter::Validation);
+    let candidate = prepare();
+    // Drain every scope, including on CPU Err. Do not short-circuit pop calls.
+    // ErrorScopeGuard also pops on Drop during unwinding; we do not catch panic.
+    let validation_error = pollster::block_on(validation.pop());
+    let memory_error = pollster::block_on(memory.pop());
+    let internal_error = pollster::block_on(internal.pop());
+    #[cfg(test)]
+    let memory_error = memory_error.or_else(|| candidate.as_ref().ok().and_then(inject_oom));
+    finish(
+        candidate,
+        memory_error
+            .or(internal_error)
+            .or(validation_error)
+            .map(|source| RenderError::Preparation { stage, source }),
+    )
+}
+
+pub(super) fn finish<T>(
+    candidate: Result<T, RenderError>,
+    captured: Option<RenderError>,
+) -> Result<T, RenderError> {
+    match candidate {
+        // A nested preparation already identified the originating stage. Outer
+        // validation fallout must not erase its category or source chain.
+        Err(error @ RenderError::Preparation { .. }) => Err(error),
+        candidate => match captured {
+            Some(error) => Err(error), // Drops even a fully constructed candidate.
+            None => candidate,
+        },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::Cell;
+
+    struct Resource<'a>(&'a Cell<usize>);
+    impl Drop for Resource<'_> {
+        fn drop(&mut self) {
+            self.0.set(self.0.get() + 1);
+        }
+    }
+
+    #[test]
+    fn preparation_failures_never_publish_partial_or_completed_candidates() {
+        // A CPU refusal at each stage drops resources already owned by the
+        // closure; a delayed scope failure drops the completed candidate too.
+        for failed_stage in 0..3 {
+            let dropped = Cell::new(0);
+            let candidate = (|| {
+                let mut owned = Vec::new();
+                for stage in 0..3 {
+                    owned.push(Resource(&dropped));
+                    if stage == failed_stage {
+                        return Err(RenderError::Input(format!("stage {stage}")));
+                    }
+                }
+                Ok(owned)
+            })();
+            assert!(matches!(
+                finish(candidate, None),
+                Err(RenderError::Input(_))
+            ));
+            assert_eq!(dropped.get(), failed_stage + 1);
+        }
+        let dropped = Cell::new(0);
+        let completed = Ok(vec![
+            Resource(&dropped),
+            Resource(&dropped),
+            Resource(&dropped),
+        ]);
+        assert!(
+            finish(
+                completed,
+                Some(RenderError::Initialization("delayed scope failure".into()))
+            )
+            .is_err()
+        );
+        assert_eq!(dropped.get(), 3);
+        assert_eq!(finish(Ok(17), None).unwrap(), 17);
+    }
+
+    #[test]
+    fn captured_categories_and_stage_survive_candidate_retirement() {
+        for stage in [
+            "scene",
+            "authored",
+            "global bloom",
+            "CPU frame",
+            "CPU frame input",
+        ] {
+            for category in 0..3 {
+                let source = Box::new(std::io::Error::other("injected backend failure"));
+                let source = match category {
+                    0 => wgpu::Error::Validation {
+                        source,
+                        description: "validation control".into(),
+                    },
+                    1 => wgpu::Error::OutOfMemory { source },
+                    _ => wgpu::Error::Internal {
+                        source,
+                        description: "internal control".into(),
+                    },
+                };
+                let dropped = Cell::new(0);
+                let result = finish(
+                    Ok(Resource(&dropped)),
+                    Some(RenderError::Preparation { stage, source }),
+                );
+                let Err(RenderError::Preparation {
+                    stage: actual,
+                    source,
+                }) = result
+                else {
+                    panic!("typed GPU failure required")
+                };
+                assert_eq!(actual, stage);
+                assert!(matches!(
+                    (category, source),
+                    (0, wgpu::Error::Validation { .. })
+                        | (1, wgpu::Error::OutOfMemory { .. })
+                        | (2, wgpu::Error::Internal { .. })
+                ));
+                assert_eq!(dropped.get(), 1);
+            }
+        }
+    }
+
+    #[test]
+    fn nested_origin_is_not_replaced_by_outer_validation_fallout() {
+        let source = Box::new(std::io::Error::other("inner OOM control"));
+        let result: Result<(), _> = finish(
+            Err(RenderError::Preparation {
+                stage: "authored",
+                source: wgpu::Error::OutOfMemory { source },
+            }),
+            Some(RenderError::Preparation {
+                stage: "scene",
+                source: wgpu::Error::Validation {
+                    source: Box::new(std::io::Error::other("invalid dependent resource")),
+                    description: "secondary validation".into(),
+                },
+            }),
+        );
+        assert!(matches!(
+            result,
+            Err(RenderError::Preparation {
+                stage: "authored",
+                source: wgpu::Error::OutOfMemory { .. }
+            })
+        ));
+    }
+
+    #[test]
+    #[ignore = "requires nominated offscreen Vulkan operator; no real OOM injection"]
+    fn gpu_preparation_validation_fault_is_typed_and_nested_scopes_are_drained() {
+        let gpu = Gpu::new(Gpu::instance(), None).expect("offscreen Vulkan GPU");
+        let dropped = Cell::new(0);
+        let result = checked(&gpu, "scene", || {
+            checked(&gpu, "authored control", || {
+                // A deterministic validation fault, without allocating texture memory.
+                let _invalid = gpu
+                    .device
+                    .create_shader_module(wgpu::ShaderModuleDescriptor {
+                        label: Some("preparation validation control"),
+                        source: wgpu::ShaderSource::Wgsl("this is invalid WGSL".into()),
+                    });
+                Ok(Resource(&dropped))
+            })
+        });
+        assert!(matches!(
+            result,
+            Err(RenderError::Preparation {
+                stage: "authored control",
+                source: wgpu::Error::Validation { .. }
+            })
+        ));
+        assert_eq!(dropped.get(), 1);
+        // A fresh outer and inner transaction must not inherit the old fault.
+        assert_eq!(
+            checked(&gpu, "scene", || checked(&gpu, "bloom", || Ok(17))).unwrap(),
+            17
+        );
+    }
+}

@@ -1,0 +1,12 @@
+<!doctype html><meta charset="utf-8"><title>Explicit native pointer ledger</title>
+<style>
+html { background:rgb(19,79,157); overflow-y:scroll; scrollbar-width:none; }
+::-webkit-scrollbar { display:none; }
+body { margin:0; height:1200px; user-select:none; }
+#a,#b,#nav { position:absolute; top:32px; width:64px; height:80px; }
+#a { left:16px; } #b { left:112px; } #nav { left:208px; width:40px; }
+#pixels { position:fixed; left:0; top:0; width:256px; height:192px; pointer-events:none; z-index:10; }
+#pixels i { position:absolute; display:block; width:4px; height:4px; }
+</style>
+<div id="a"></div><div id="b"></div><div id="nav"></div><div id="pixels"></div>
+<script src="ledger.js"></script>

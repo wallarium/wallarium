@@ -1,0 +1,786 @@
+// First run: the setup wizard over the window, the library states shared by
+// the wizard and the catalog, and the "manager not running" help.
+// Rust side: src/bin/wallarium-picker/onboarding_ui.rs, logic: wlr_gui::onboarding.
+
+import { ScrollView } from "std-widgets.slint";
+import { Theme, Labels } from "theme.slint";
+import { Backend } from "backend.slint";
+import { Button, Callout, Icon, IconButton, Spinner, TextField, Toggle } from "widgets.slint";
+import { ServiceBackend } from "service.slint";
+import { FocusTarget } from "focus.slint";
+
+// A recommended first wallpaper.
+export struct PickData {
+    title: string,
+    kind: int,
+    still: image,
+    loaded: bool,
+}
+
+export global Onboarding {
+    // The wizard is shown.
+    in-out property <bool> open: false;
+    // 0 library, 1 assets, 2 monitor, 3 first wallpaper (wlr_gui::onboarding::Step).
+    in property <int> step: 0;
+    // wlr_gui::onboarding::LibraryState::code: 0 ready, 1 no Steam,
+    // 2 Steam without Wallpaper Engine, 3 Workshop empty.
+    in property <int> library-state: 0;
+    // Steam installations found, as shown ("~/.local/share/Steam").
+    in property <string> steam-roots;
+    // The catalog has scenes but no assets: the catalog shows a banner.
+    in property <bool> assets-missing-scenes: false;
+    // Assets in use, as shown; origin: 0 none, 1 found in Steam, 2 chosen by hand.
+    in property <string> assets-dir;
+    in property <int> assets-origin: 0;
+    in-out property <string> assets-input;
+    // The typed folder holds no assets.
+    in property <bool> assets-error: false;
+    // The monitor chosen for the first wallpaper.
+    in property <string> output;
+    in property <[PickData]> picks: [];
+    in property <int> pick-index: -1;
+    // The engine is still checking candidates.
+    in property <bool> picks-checking: false;
+    // wlr_gui::onboarding::ApplyBlock::code: 0 ready, 1 offline, 2 no monitor,
+    // 3 no wallpaper chosen, 4 request in flight.
+    in property <int> apply-block: 0;
+    // The wallpaper set from the last step ("Aurora → HDMI-A-1"), empty before.
+    in property <string> applied;
+
+    callback next();
+    callback back();
+    callback skip();
+    callback go(int);
+    callback toggle-source(string, bool);
+    callback set-assets();
+    callback reset-assets();
+    callback choose-output(string);
+    callback refresh-outputs();
+    callback choose-pick(int);
+    callback apply-pick();
+    // Opens the wizard again (settings, catalog), at a step.
+    callback restart(int);
+    // Where the focus goes from an edge of the wizard (0 head, 1 tail):
+    // wlr_gui::onboarding::FocusStop::code (decision `gui/wizard-focus-trap`).
+    pure callback wrap-focus(int) -> int;
+    // The stop the wizard opens on (FocusStop::code), set before `open`;
+    // whoever puts the focus there sets it to -1.
+    in-out property <int> first-focus: -1;
+    // Bumped by WizardFocusGuard: the focus was lost, the wizard takes it.
+    in-out property <int> focus-request: 0;
+}
+
+// Texts of a library state (wlr_gui::onboarding::LibraryState).
+export global LibraryText {
+    public pure function title(state: int) -> string {
+        if state == 1 { return @tr("Steam was not found"); }
+        if state == 2 { return @tr("Steam is here, Wallpaper Engine is not"); }
+        if state == 3 { return @tr("The Workshop is empty"); }
+        return @tr("Wallpaper Engine found");
+    }
+    public pure function text(state: int) -> string {
+        if state == 1 {
+            return @tr("The app looks for Steam in the usual places: native, Flatpak and Snap. Install Steam, buy Wallpaper Engine (app 431960) and subscribe to wallpapers in its Workshop, then press “Rescan”. Or add a folder with wallpapers by hand.");
+        }
+        if state == 2 {
+            return @tr("No Steam library has Wallpaper Engine (app 431960). You can still add your own folders with wallpapers. Without Wallpaper Engine its shared resources are missing, so scenes that use them will not open; videos and web pages work.");
+        }
+        if state == 3 {
+            return @tr("Wallpaper Engine is installed, but there are no Workshop wallpapers yet. Subscribe to wallpapers in the Steam Workshop of Wallpaper Engine; once Steam downloads them, press “Rescan”.");
+        }
+        return @tr("The Workshop subscriptions and your own projects are in the catalog.");
+    }
+}
+
+// The manager is not running: start the service when it is known, else how to start it.
+export component ManagerHelp inherits Callout {
+    tone: 2;
+    title: @tr("Wallpaper service not running");
+    text: ServiceBackend.available
+        ? @tr("Start the wallpaper service to show wallpapers. The window connects automatically.")
+        : @tr("The wallpaper service shows your wallpapers. Start it in a terminal with “wallarium manager serve” or install the engine with its service. The window connects automatically.");
+    HorizontalLayout {
+        alignment: start;
+        spacing: 8px;
+        padding-top: 4px;
+        if ServiceBackend.available && ServiceBackend.state != 1 && ServiceBackend.state != 4: Button {
+            text: ServiceBackend.busy == 1 ? @tr("Starting the service…") : @tr("Start the service");
+            variant: 0;
+            compact: true;
+            has-icon: true;
+            icon: @image-url("icons/play.svg");
+            enabled: ServiceBackend.busy == 0;
+            clicked => { ServiceBackend.start(); }
+        }
+        Button {
+            text: @tr("Retry");
+            compact: true;
+            has-icon: true;
+            icon: @image-url("icons/refresh.svg");
+            clicked => { Backend.reconnect(); }
+        }
+    }
+}
+
+component StepDot inherits HorizontalLayout {
+    in property <int> index;
+    in property <string> label;
+    property <bool> current: Onboarding.step == index;
+    property <bool> passed: Onboarding.step > index;
+    spacing: 8px;
+    Rectangle {
+        width: 24px;
+        height: 24px;
+        y: (parent.height - self.height) / 2;
+        border-radius: 12px;
+        background: current ? Theme.accent-fill : passed ? Theme.accent-soft : Theme.surface2;
+        border-width: current || passed ? 0px : 1px;
+        border-color: Theme.border-strong;
+        animate background, border-width { duration: Theme.fast; }
+        accessible-role: tab;
+        accessible-label: root.label;
+        accessible-checked: current;
+        FocusTarget {
+            radius: 12px;
+            activated => { Onboarding.go(root.index); }
+        }
+        Icon {
+            opacity: root.passed ? 1 : 0;
+            visible: self.opacity > 0;
+            transform-scale: 0.75 + 0.25 * self.opacity;
+            animate opacity { duration: Theme.fast; }
+            source: @image-url("icons/check.svg");
+            tint: Theme.accent;
+            width: 13px;
+            height: 13px;
+        }
+        Text {
+            opacity: root.passed ? 0 : 1;
+            visible: self.opacity > 0;
+            animate opacity { duration: Theme.fast; }
+            text: index + 1;
+            color: current ? Theme.on-accent : Theme.muted;
+            font-size: Theme.font-xs;
+            font-weight: 700;
+        }
+    }
+    Text {
+        text: root.label;
+        color: current ? Theme.text : Theme.muted;
+        animate color { duration: Theme.fast; }
+        font-size: Theme.font-s;
+        font-weight: current ? 650 : 500;
+        vertical-alignment: center;
+        overflow: elide;
+    }
+    TouchArea {
+        mouse-cursor: pointer;
+        clicked => { Onboarding.go(root.index); }
+    }
+}
+
+component Heading inherits VerticalLayout {
+    in property <string> title;
+    in property <string> text;
+    spacing: 4px;
+    Text {
+        text: root.title;
+        color: Theme.text;
+        font-size: Theme.font-xl;
+        font-weight: 750;
+        wrap: word-wrap;
+    }
+    Text {
+        text: root.text;
+        color: Theme.muted;
+        font-size: Theme.font-s;
+        wrap: word-wrap;
+    }
+}
+
+component LibraryStep inherits VerticalLayout {
+    spacing: 12px;
+    Heading {
+        title: @tr("Where are your wallpapers?");
+        text: @tr("The app finds Wallpaper Engine in Steam libraries and can show your own folders. The engine scans nothing itself: paths are passed to it explicitly.");
+    }
+    // Opened with no source at all: the focus starts in the folder field.
+    init => {
+        if Onboarding.first-focus == 2 {
+            Onboarding.first-focus = -1;
+            folder-field.focus();
+        }
+    }
+    HorizontalLayout {
+        spacing: 8px;
+        folder-field := TextField {
+            horizontal-stretch: 1;
+            placeholder: @tr("/path/to/wallpaper folder or project");
+            text <=> Backend.new-folder;
+            accepted => { Backend.add-folder(); }
+        }
+        Button {
+            text: @tr("Add folder");
+            has-icon: true;
+            icon: @image-url("icons/plus.svg");
+            enabled: Backend.new-folder != "";
+            clicked => { Backend.add-folder(); }
+        }
+        rescan := Button {
+            property <string> idle-label: @tr("Rescan");
+            property <string> busy-label: @tr("Scanning…");
+            text: Backend.scanning ? rescan.busy-label : rescan.idle-label;
+            alt-text: Backend.scanning ? rescan.idle-label : rescan.busy-label;
+            accessible-description: Backend.scanning ? @tr("Scanning Steam libraries and your folders…") : "";
+            variant: 2;
+            has-icon: true;
+            icon: @image-url("icons/refresh.svg");
+            enabled: !Backend.scanning;
+            clicked => { Backend.rescan(); }
+        }
+        Rectangle {
+            width: 14px;
+            Spinner {
+                width: 14px;
+                height: 14px;
+                opacity: Backend.scanning ? 1 : 0;
+                visible: Backend.scanning || self.opacity > 0;
+                animate opacity { duration: Theme.normal; easing: ease-out; }
+            }
+        }
+    }
+    if Onboarding.steam-roots != "": Text {
+        text: @tr("Steam: {}", Onboarding.steam-roots);
+        color: Theme.faint;
+        font-size: Theme.font-xs;
+        wrap: word-wrap;
+    }
+    for source in Backend.sources: Rectangle {
+        height: 48px;
+        border-radius: Theme.radius-m;
+        background: Theme.surface2;
+        HorizontalLayout {
+            padding-left: 12px;
+            padding-right: 10px;
+            spacing: 10px;
+            Icon {
+                source: source.kind == 2 ? @image-url("icons/folder.svg") : @image-url("icons/layers.svg");
+                tint: source.missing ? Theme.danger : source.enabled ? Theme.accent : Theme.muted;
+                y: (parent.height - self.height) / 2;
+            }
+            VerticalLayout {
+                alignment: center;
+                spacing: 1px;
+                horizontal-stretch: 1;
+                Text {
+                    text: Labels.source(source.kind);
+                    color: source.enabled ? Theme.text : Theme.muted;
+                    font-size: Theme.font-s;
+                    font-weight: 600;
+                }
+                Text {
+                    text: source.label;
+                    color: Theme.faint;
+                    font-size: Theme.font-xs;
+                    overflow: elide;
+                }
+            }
+            Text {
+                text: source.missing ? @tr("folder not found") : !source.enabled ? @tr("off") : @tr("{} wallpapers", source.count);
+                color: source.missing ? Theme.danger : Theme.muted;
+                font-size: Theme.font-s;
+                vertical-alignment: center;
+            }
+            if source.kind != 2: Toggle {
+                y: (parent.height - self.height) / 2;
+                label: Labels.source(source.kind);
+                checked: source.enabled;
+                toggled(v) => { Onboarding.toggle-source(source.path, v); }
+            }
+            if source.kind == 2: IconButton {
+                y: (parent.height - self.height) / 2;
+                icon: @image-url("icons/trash.svg");
+                label: @tr("Remove folder");
+                clicked => { Backend.remove-folder(source.path); }
+            }
+        }
+    }
+    Callout {
+        tone: Onboarding.library-state == 0 ? 1 : Onboarding.library-state == 3 ? 0 : 2;
+        title: LibraryText.title(Onboarding.library-state);
+        text: LibraryText.text(Onboarding.library-state);
+    }
+}
+
+component AssetsStep inherits VerticalLayout {
+    spacing: 12px;
+    Heading {
+        title: @tr("Wallpaper Engine shared resources");
+        text: @tr("Many scenes take materials, shaders and effects from the shared “assets” folder of Wallpaper Engine (steamapps/common/wallpaper_engine/assets). Without it these scenes do not open; videos and web pages work anyway. The folder is passed to the engine with each wallpaper.");
+    }
+    Text {
+        text: @tr("Another folder: the “assets” folder or the Wallpaper Engine folder that holds it.");
+        color: Theme.muted;
+        font-size: Theme.font-s;
+        wrap: word-wrap;
+    }
+    // Opened without assets: the focus starts in their folder field.
+    init => {
+        if Onboarding.first-focus == 3 {
+            Onboarding.first-focus = -1;
+            assets-field.focus();
+        }
+    }
+    HorizontalLayout {
+        spacing: 8px;
+        assets-field := TextField {
+            horizontal-stretch: 1;
+            placeholder: @tr("/path/to/wallpaper_engine/assets");
+            text <=> Onboarding.assets-input;
+            accepted => { Onboarding.set-assets(); }
+        }
+        Button {
+            text: @tr("Use this folder");
+            enabled: Onboarding.assets-input != "";
+            clicked => { Onboarding.set-assets(); }
+        }
+    }
+    if Onboarding.assets-origin == 1: Callout {
+        tone: 1;
+        title: @tr("Found in Steam");
+        text: Onboarding.assets-dir;
+    }
+    if Onboarding.assets-origin == 2: Callout {
+        tone: 1;
+        title: @tr("Chosen by hand");
+        text: Onboarding.assets-dir;
+        HorizontalLayout {
+            alignment: start;
+            padding-top: 4px;
+            Button {
+                text: @tr("Use the one found in Steam");
+                compact: true;
+                clicked => { Onboarding.reset-assets(); }
+            }
+        }
+    }
+    if Onboarding.assets-origin == 0: Callout {
+        tone: 2;
+        title: @tr("Resources not found");
+        text: Onboarding.library-state == 1 || Onboarding.library-state == 2
+            ? @tr("They come with Wallpaper Engine, which was not found. If it is installed somewhere else, point to its folder above; otherwise scenes that need the resources will not open.")
+            : @tr("Wallpaper Engine has no “assets” folder where expected. Point to it above, or check the installation in Steam (Properties → Installed files → Verify).");
+    }
+    if Onboarding.assets-error: Text {
+        text: @tr("No resources there: the folder has none of materials, shaders, effects or models.");
+        color: Theme.danger;
+        font-size: Theme.font-s;
+        wrap: word-wrap;
+    }
+}
+
+component MonitorStep inherits VerticalLayout {
+    // Width of the step's column (set by the wizard, not by the layout).
+    in property <length> avail: 600px;
+    spacing: 12px;
+    property <length> map-w: min(root.avail, 600px);
+    Heading {
+        title: @tr("Which monitor?");
+        text: @tr("The first wallpaper goes to this monitor. Others are set up later on the “Monitors” page.");
+    }
+    if Backend.link-state != 1: ManagerHelp { }
+    if Backend.link-state == 1 && Backend.monitors.length == 0: Callout {
+        tone: 2;
+        title: @tr("The wallpaper service reported no monitors");
+        text: @tr("The wallpaper service returned an empty monitor list. Check that the monitors are on and your session uses a supported Wayland compositor. The list updates automatically.");
+        HorizontalLayout {
+            alignment: start;
+            padding-top: 4px;
+            Button {
+                text: @tr("Ask again");
+                compact: true;
+                has-icon: true;
+                icon: @image-url("icons/refresh.svg");
+                clicked => { Onboarding.refresh-outputs(); }
+            }
+        }
+    }
+    if Backend.link-state == 1 && Backend.monitors.length > 0: HorizontalLayout {
+        alignment: center;
+        Rectangle {
+            width: root.map-w;
+            height: root.map-w * Backend.map-aspect;
+            border-radius: Theme.radius-m;
+            background: Theme.surface2;
+            for m in Backend.monitors: Rectangle {
+                property <bool> chosen: m.name == Onboarding.output;
+                x: m.x * parent.width;
+                y: m.y * parent.height;
+                width: m.w * parent.width;
+                height: m.h * parent.height;
+                border-radius: 8px;
+                background: chosen ? Theme.accent-soft : touch.has-hover ? Theme.hover : Theme.surface3;
+                border-width: chosen ? 2px : 1px;
+                border-color: chosen ? Theme.accent : Theme.border-strong;
+                opacity: m.connected ? 1 : 0.5;
+                accessible-role: radio-button;
+                accessible-label: m.name;
+                accessible-description: m.title + " " + m.resolution;
+                accessible-checked: chosen;
+                FocusTarget {
+                    enabled: m.connected;
+                    activated => { Onboarding.choose-output(m.name); }
+                }
+                VerticalLayout {
+                    alignment: center;
+                    spacing: 2px;
+                    Text {
+                        text: m.name;
+                        color: Theme.text;
+                        font-size: Theme.font-m;
+                        font-weight: 700;
+                        horizontal-alignment: center;
+                    }
+                    Text {
+                        text: m.title;
+                        color: Theme.muted;
+                        font-size: Theme.font-xs;
+                        horizontal-alignment: center;
+                        overflow: elide;
+                    }
+                    Text {
+                        text: m.resolution;
+                        color: Theme.faint;
+                        font-size: Theme.font-xs;
+                        horizontal-alignment: center;
+                    }
+                }
+                touch := TouchArea {
+                    enabled: m.connected;
+                    mouse-cursor: pointer;
+                    clicked => { Onboarding.choose-output(m.name); }
+                }
+            }
+        }
+    }
+    if Backend.link-state == 1 && Onboarding.output != "": Text {
+        text: @tr("Chosen: {}", Onboarding.output);
+        color: Theme.muted;
+        font-size: Theme.font-s;
+        horizontal-alignment: center;
+    }
+}
+
+component PickCard inherits Rectangle {
+    in property <PickData> data;
+    in property <bool> selected;
+    callback clicked();
+    border-radius: Theme.radius-m;
+    background: Theme.surface2;
+    border-width: selected ? 2px : 1px;
+    border-color: selected ? Theme.accent : touch.has-hover ? Theme.border-strong : Theme.border;
+    clip: true;
+    accessible-role: radio-button;
+    accessible-label: root.data.title;
+    accessible-description: Labels.kind(root.data.kind);
+    accessible-checked: root.selected;
+    // The card clips: the ring is drawn inside its edge.
+    FocusTarget {
+        radius: root.border-radius;
+        ring-offset: -1px;
+        activated => { root.clicked(); }
+    }
+    VerticalLayout {
+        Rectangle {
+            vertical-stretch: 1;
+            background: Theme.surface3;
+            Image {
+                width: parent.width;
+                height: parent.height;
+                source: root.data.still;
+                image-fit: cover;
+            }
+            if !root.data.loaded: Spinner { }
+        }
+        VerticalLayout {
+            padding: 8px;
+            spacing: 1px;
+            Text {
+                text: root.data.title;
+                color: Theme.text;
+                font-size: Theme.font-s;
+                font-weight: 600;
+                overflow: elide;
+            }
+            Text {
+                text: Labels.kind(root.data.kind);
+                color: Theme.faint;
+                font-size: Theme.font-xs;
+            }
+        }
+    }
+    touch := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+}
+
+component FirstStep inherits VerticalLayout {
+    // Width of the step's column (set by the wizard, not by the layout).
+    in property <length> avail: 600px;
+    spacing: 12px;
+    property <length> card-w: (root.avail - 2 * 12px) / 3;
+    Heading {
+        title: @tr("Your first wallpaper");
+        text: @tr("A few wallpapers from your library that the engine fully supports. Choose one and set it — or finish and pick in the catalog.");
+    }
+    if Backend.link-state != 1: ManagerHelp { }
+    if Backend.link-state == 1 && Onboarding.picks.length == 0 && Onboarding.picks-checking: HorizontalLayout {
+        spacing: 10px;
+        Spinner { y: (parent.height - self.height) / 2; }
+        Text {
+            text: @tr("The engine is checking wallpapers from your library…");
+            color: Theme.muted;
+            font-size: Theme.font-s;
+            vertical-alignment: center;
+        }
+    }
+    if Backend.link-state == 1 && Onboarding.picks.length == 0 && !Onboarding.picks-checking: Callout {
+        tone: 0;
+        title: @tr("Nothing to recommend yet");
+        text: Backend.total == 0
+            ? LibraryText.text(Onboarding.library-state)
+            : @tr("The engine has not confirmed full support for any wallpaper with a preview. Pick one in the catalog: cards show what is supported.");
+    }
+    if Onboarding.picks.length > 0: GridLayout {
+        spacing: 12px;
+        for pick[i] in Onboarding.picks: PickCard {
+            row: i / 3;
+            col: mod(i, 3);
+            width: root.card-w;
+            height: root.card-w * 0.42 + 52px;
+            data: pick;
+            selected: i == Onboarding.pick-index;
+            clicked => { Onboarding.choose-pick(i); }
+        }
+    }
+    if Backend.link-state == 1 && Onboarding.picks.length > 0: HorizontalLayout {
+        spacing: 12px;
+        apply-pick := Button {
+            property <string> idle-label: @tr("Set on {}", Onboarding.output);
+            property <string> busy-label: @tr("Setting…");
+            text: Onboarding.apply-block == 4 ? apply-pick.busy-label : apply-pick.idle-label;
+            alt-text: Onboarding.apply-block == 4 ? apply-pick.idle-label : apply-pick.busy-label;
+            variant: 0;
+            has-icon: true;
+            icon: @image-url("icons/play.svg");
+            enabled: Onboarding.apply-block == 0 && Backend.apply-block != 6;
+            clicked => { Onboarding.apply-pick(); }
+        }
+        Text {
+            text: Backend.apply-block == 6 ? @tr("Waiting for monitor status…")
+                : Onboarding.apply-block == 2 ? @tr("Choose a monitor on the previous step.")
+                : Onboarding.apply-block == 3 ? @tr("Choose a wallpaper.")
+                : "";
+            color: Theme.muted;
+            font-size: Theme.font-s;
+            vertical-alignment: center;
+            horizontal-stretch: 1;
+            wrap: word-wrap;
+        }
+    }
+    if Onboarding.applied != "": Callout {
+        tone: 1;
+        title: @tr("Wallpaper set: {}", Onboarding.applied);
+        text: @tr("Change it, its properties and monitor settings any time in the catalog and on the “Monitors” page.");
+    }
+}
+
+// An invisible Tab stop at an end of the wizard (decision `gui/wizard-focus-trap`):
+// reaching it sends the focus on to the other end.
+component TrapEdge inherits FocusScope {
+    callback reached();
+    x: 0;
+    y: 0;
+    width: 1px;
+    height: 1px;
+    focus-on-click: false;
+    accessible-role: none;
+    focus-gained(reason) => { root.reached(); }
+}
+
+// The window's first Tab stop while the wizard is open: Tab with no focus
+// (the focused control was removed) starts here and goes back into the wizard.
+export component WizardFocusGuard inherits FocusScope {
+    x: 0;
+    y: 0;
+    width: 1px;
+    height: 1px;
+    enabled: Onboarding.open;
+    focus-on-click: false;
+    accessible-role: none;
+    focus-gained(reason) => { Onboarding.focus-request += 1; }
+}
+
+// A button that opens the wizard on `step` and takes the keyboard focus back
+// when the wizard closes.
+export component WizardButton inherits Button {
+    in property <int> step;
+    property <bool> opened-wizard: false;
+    property <bool> wizard-open: Onboarding.open;
+    changed wizard-open => {
+        if !root.wizard-open && root.opened-wizard {
+            root.opened-wizard = false;
+            root.focus();
+        }
+    }
+    clicked => {
+        root.opened-wizard = true;
+        Onboarding.restart(root.step);
+    }
+}
+
+// The wizard over the whole window.
+export component SetupWizard inherits Rectangle {
+    in property <length> enter-offset: 0px;
+    // The column inside the dialog: its width minus padding and a scroll bar.
+    property <length> body-w: min(860px, root.width - 48px) - 2 * 24px - 14px;
+    property <int> focus-request: Onboarding.focus-request;
+    background: #05070bd0;
+    // A stop the wizard puts the focus on (FocusStop::code; the fields are
+    // focused by their steps).
+    function focus-stop(code: int) {
+        if code == 0 {
+            close-button.focus();
+        } else if code == 1 {
+            next-button.focus();
+        }
+    }
+    // Opens with the focus on the first meaningful control.
+    init => {
+        if Onboarding.first-focus == 0 || Onboarding.first-focus == 1 {
+            root.focus-stop(Onboarding.first-focus);
+            Onboarding.first-focus = -1;
+        }
+    }
+    changed focus-request => { root.focus-stop(Onboarding.wrap-focus(1)); }
+    // Swallows clicks on the backdrop.
+    TouchArea { }
+    // Esc skips like the close button; the keys of every control inside come
+    // here when the control does not take them.
+    wizard-keys := FocusScope {
+        focus-on-click: false;
+        focus-on-tab-navigation: false;
+        key-pressed(event) => {
+            if event.text == Key.Escape {
+                Onboarding.skip();
+                return accept;
+            }
+            return reject;
+        }
+    TrapEdge {
+        reached => { root.focus-stop(Onboarding.wrap-focus(0)); }
+    }
+    Rectangle {
+        y: (parent.height - self.height) / 2 + root.enter-offset;
+        accessible-role: groupbox;
+        accessible-label: @tr("Set up Wallarium");
+        width: min(860px, root.width - 48px);
+        height: min(720px, root.height - 48px);
+        border-radius: Theme.radius-l;
+        background: Theme.surface;
+        border-width: 1px;
+        border-color: Theme.border;
+        drop-shadow-blur: 40px;
+        drop-shadow-color: #000000b0;
+        VerticalLayout {
+            // Header: title and steps.
+            VerticalLayout {
+                padding: 24px;
+                padding-bottom: 16px;
+                spacing: 16px;
+                HorizontalLayout {
+                    spacing: 12px;
+                    Image {
+                        source: @image-url("../data/wallarium.svg");
+                        width: 32px;
+                        height: 32px;
+                    }
+                    VerticalLayout {
+                        alignment: center;
+                        horizontal-stretch: 1;
+                        Text {
+                            text: @tr("Set up Wallarium");
+                            color: Theme.text;
+                            font-size: Theme.font-l;
+                            font-weight: 750;
+                        }
+                        Text {
+                            text: @tr("Four short steps; everything can be changed later in the settings.");
+                            color: Theme.muted;
+                            font-size: Theme.font-xs;
+                        }
+                    }
+                    close-button := IconButton {
+                        y: (parent.height - self.height) / 2;
+                        icon: @image-url("icons/close.svg");
+                        label: @tr("Skip setup");
+                        clicked => { Onboarding.skip(); }
+                    }
+                }
+                HorizontalLayout {
+                    spacing: 18px;
+                    StepDot { index: 0; label: @tr("Library"); }
+                    StepDot { index: 1; label: @tr("Resources"); }
+                    StepDot { index: 2; label: @tr("Monitor"); }
+                    StepDot { index: 3; label: @tr("First wallpaper"); }
+                }
+            }
+            Rectangle {
+                height: 1px;
+                background: Theme.border;
+            }
+            ScrollView {
+                vertical-stretch: 1;
+                VerticalLayout {
+                    padding: 24px;
+                    padding-right: 24px + 14px;
+                    alignment: start;
+                    if Onboarding.step == 0: LibraryStep { width: root.body-w; }
+                    if Onboarding.step == 1: AssetsStep { width: root.body-w; }
+                    if Onboarding.step == 2: MonitorStep { width: root.body-w; avail: root.body-w; }
+                    if Onboarding.step == 3: FirstStep { width: root.body-w; avail: root.body-w; }
+                }
+            }
+            Rectangle {
+                height: 1px;
+                background: Theme.border;
+            }
+            HorizontalLayout {
+                padding: 16px;
+                padding-left: 24px;
+                padding-right: 24px;
+                spacing: 8px;
+                Button {
+                    text: @tr("Skip setup");
+                    variant: 2;
+                    clicked => { Onboarding.skip(); }
+                }
+                Rectangle { horizontal-stretch: 1; }
+                if Onboarding.step > 0: Button {
+                    text: @tr("Back");
+                    clicked => { Onboarding.back(); }
+                }
+                next-button := Button {
+                    text: Onboarding.step == 3 ? @tr("Finish") : @tr("Next");
+                    variant: 0;
+                    clicked => { Onboarding.next(); }
+                }
+            }
+        }
+    }
+    TrapEdge {
+        reached => { root.focus-stop(Onboarding.wrap-focus(1)); }
+    }
+    }
+}

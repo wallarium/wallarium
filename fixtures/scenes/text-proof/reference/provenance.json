@@ -1,0 +1,243 @@
+{
+  "schema": 1,
+  "scope": "native masks copied byte-exact; selected metadata only; no candidate fit",
+  "comparison_fixed_before_gpu": {
+    "rgb_normalized_l1": 0.06,
+    "rgb_support_threshold": 16,
+    "rgb_support_iou": 0.9,
+    "alpha": 255
+  },
+  "cases": [
+    {
+      "case_id": "latin-32",
+      "text": "AV gyp",
+      "font_sha256": "6038a160b491e121c1f12c7bccb4a9c8730296e3adc1086a059404ed84b7451c",
+      "size_px": 32,
+      "direction": "ltr",
+      "language": "und",
+      "native_canvas": [
+        1024,
+        256
+      ],
+      "native_baseline": [
+        64,
+        128
+      ],
+      "native_advance": [
+        111.46875,
+        0
+      ],
+      "ink_extents_pango": [
+        256,
+        6528,
+        112096,
+        30704
+      ],
+      "layout_baseline_pango": 30416,
+      "pango_scale": 1024,
+      "font_face": 0,
+      "features": "default",
+      "fallback": false,
+      "dpi": 72,
+      "round_glyph_positions": false,
+      "versions": {
+        "pango": "1.58.2",
+        "harfbuzz": "15.1.0",
+        "cairo": "1.18.6",
+        "freetype": "2.15.0",
+        "fontconfig": 21803,
+        "glib": "2.90.1"
+      },
+      "mask_bytes": 262144,
+      "mask_sha256": "2a48c96d5df5c52fc679a319a2c0e8dec4ab06a371b25c76465347e1e1dacb88",
+      "source_metadata_sha256": "60ecad2fc34fc5ed5f808d1d43b2b216de86822098c1999485d5ef698cfcbf7e",
+      "source_artifact": "artifacts/validation/text-f08-cpu-20261115T164504Z-bfc89c1b2c3e484881c61d336685ca2a/checkout/artifacts/text/f08-output/latin-32-reference.json",
+      "native_effective_runs": [
+        {
+          "hint_style": "none",
+          "hint_metrics": "off",
+          "antialias": "gray",
+          "synthesize": 0,
+          "font_matrix": [
+            32,
+            0,
+            0,
+            32,
+            0,
+            0
+          ],
+          "ctm": [
+            1,
+            0,
+            0,
+            1,
+            0,
+            0
+          ],
+          "scale_matrix": [
+            32,
+            0,
+            0,
+            32,
+            0,
+            0
+          ]
+        }
+      ]
+    },
+    {
+      "case_id": "arabic-32",
+      "text": "سلام عالم",
+      "font_sha256": "6038a160b491e121c1f12c7bccb4a9c8730296e3adc1086a059404ed84b7451c",
+      "size_px": 32,
+      "direction": "rtl",
+      "language": "und",
+      "native_canvas": [
+        1024,
+        256
+      ],
+      "native_baseline": [
+        64,
+        128
+      ],
+      "native_advance": [
+        135.78125,
+        0
+      ],
+      "ink_extents_pango": [
+        2240,
+        5520,
+        134080,
+        32768
+      ],
+      "layout_baseline_pango": 30416,
+      "pango_scale": 1024,
+      "font_face": 0,
+      "features": "default",
+      "fallback": false,
+      "dpi": 72,
+      "round_glyph_positions": false,
+      "versions": {
+        "pango": "1.58.2",
+        "harfbuzz": "15.1.0",
+        "cairo": "1.18.6",
+        "freetype": "2.15.0",
+        "fontconfig": 21803,
+        "glib": "2.90.1"
+      },
+      "mask_bytes": 262144,
+      "mask_sha256": "bba09187dd82ab55268b70e931962e8f601b8dc4ec676b9db26c28d41be6ddf7",
+      "source_metadata_sha256": "d585d391b85adad70a7a4e48405cd68bf7d29cda3bb0940221b84c8422702b2f",
+      "source_artifact": "artifacts/validation/text-f08-cpu-20261115T164504Z-bfc89c1b2c3e484881c61d336685ca2a/checkout/artifacts/text/f08-output/arabic-32-reference.json",
+      "native_effective_runs": [
+        {
+          "hint_style": "none",
+          "hint_metrics": "off",
+          "antialias": "gray",
+          "synthesize": 0,
+          "font_matrix": [
+            32,
+            0,
+            0,
+            32,
+            0,
+            0
+          ],
+          "ctm": [
+            1,
+            0,
+            0,
+            1,
+            0,
+            0
+          ],
+          "scale_matrix": [
+            32,
+            0,
+            0,
+            32,
+            0,
+            0
+          ]
+        }
+      ]
+    },
+    {
+      "case_id": "arabic-marks-64",
+      "text": "سَلَام عَالَم",
+      "font_sha256": "6038a160b491e121c1f12c7bccb4a9c8730296e3adc1086a059404ed84b7451c",
+      "size_px": 64,
+      "direction": "rtl",
+      "language": "und",
+      "native_canvas": [
+        1024,
+        256
+      ],
+      "native_baseline": [
+        64,
+        128
+      ],
+      "native_advance": [
+        271.5625,
+        0
+      ],
+      "ink_extents_pango": [
+        4480,
+        32,
+        268160,
+        76544
+      ],
+      "layout_baseline_pango": 60832,
+      "pango_scale": 1024,
+      "font_face": 0,
+      "features": "default",
+      "fallback": false,
+      "dpi": 72,
+      "round_glyph_positions": false,
+      "versions": {
+        "pango": "1.58.2",
+        "harfbuzz": "15.1.0",
+        "cairo": "1.18.6",
+        "freetype": "2.15.0",
+        "fontconfig": 21803,
+        "glib": "2.90.1"
+      },
+      "mask_bytes": 262144,
+      "mask_sha256": "9720b65b1191aaa264a14540e50e2e3f75763dd6c8d107b15dd75bc4f3efd38d",
+      "source_metadata_sha256": "7e64580b0c46c976eaf0bc6ecc2792a8ea82d03ece49d25ac4c1e4a0564c10e2",
+      "source_artifact": "artifacts/validation/text-f08-cpu-20261115T164504Z-bfc89c1b2c3e484881c61d336685ca2a/checkout/artifacts/text/f08-output/arabic-marks-64-reference.json",
+      "native_effective_runs": [
+        {
+          "hint_style": "none",
+          "hint_metrics": "off",
+          "antialias": "gray",
+          "synthesize": 0,
+          "font_matrix": [
+            64,
+            0,
+            0,
+            64,
+            0,
+            0
+          ],
+          "ctm": [
+            1,
+            0,
+            0,
+            1,
+            0,
+            0
+          ],
+          "scale_matrix": [
+            64,
+            0,
+            0,
+            64,
+            0,
+            0
+          ]
+        }
+      ]
+    }
+  ]
+}

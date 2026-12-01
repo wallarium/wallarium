@@ -1,0 +1,12 @@
+html,body { margin:0; width:100%; height:100%; overflow:hidden; background:#123456; }
+.corner { position:fixed; width:8px; height:8px; }
+#tl { left:0; top:0; background:#ff0000; }
+#tr { right:0; top:0; background:#00ff00; }
+#bl { left:0; bottom:0; background:#0000ff; }
+#br { right:0; bottom:0; background:#ffff00; }
+#wide,#portrait { position:fixed; top:20px; width:8px; height:8px; }
+#wide { left:8px; background:#c80000; }
+#portrait { left:20px; background:#c86400; }
+@media (min-width:1000px) { #wide { background:#00c800; } }
+@media (orientation:portrait) { #portrait { background:#0064c8; } }
+.bit { position:fixed; width:4px; height:4px; background:#000; }

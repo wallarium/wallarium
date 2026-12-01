@@ -1,0 +1,301 @@
+//! Process termination requests routed through ordinary presenter retirement.
+
+use anyhow::{Context, Result};
+use signal_hook::{
+    SigId,
+    consts::signal::{SIGINT, SIGTERM},
+};
+use std::sync::{Arc, atomic::AtomicBool};
+use wlr_platform::StopToken;
+
+/// Keeps both actions installed until the live command has finished cleanup.
+pub(crate) struct Registration {
+    actions: Vec<SigId>,
+}
+
+impl Drop for Registration {
+    fn drop(&mut self) {
+        for action in self.actions.drain(..) {
+            signal_hook::low_level::unregister(action);
+        }
+    }
+}
+
+/// Installs before native resources are created; partial installation rolls back.
+///
+/// Call before cloning or sharing the token: installation replaces its flag.
+/// The live entry points pass fresh RunOptions before handing them to the loop.
+pub(crate) fn install(stop: &mut StopToken) -> Result<Registration> {
+    let flag = Arc::new(AtomicBool::new(stop.is_stopped()));
+    let mut registration = Registration {
+        actions: Vec::with_capacity(2),
+    };
+    for signal in [SIGINT, SIGTERM] {
+        // Registration allocates here, not in the signal action. The library's
+        // action only stores true; repeated signals never bypass normal cleanup.
+        registration.actions.push(
+            signal_hook::flag::register(signal, Arc::clone(&flag))
+                .with_context(|| format!("installing termination signal {signal}"))?,
+        );
+    }
+    *stop = StopToken::from_shared_flag(flag);
+    Ok(registration)
+}
+
+/// Records SIGINT/SIGTERM received from now on. Installed by the manager once
+/// its stop has been observed, so every signal it records is a repeated
+/// request: the owner shortens its graceful wait and escalates. The first
+/// registration stays installed; this one only adds a second flag.
+pub(crate) fn install_urgent() -> Result<(Registration, StopToken)> {
+    let flag = Arc::new(AtomicBool::new(false));
+    let mut registration = Registration {
+        actions: Vec::with_capacity(2),
+    };
+    for signal in [SIGINT, SIGTERM] {
+        registration.actions.push(
+            signal_hook::flag::register(signal, Arc::clone(&flag))
+                .with_context(|| format!("installing repeated termination signal {signal}"))?,
+        );
+    }
+    Ok((registration, StopToken::from_shared_flag(flag)))
+}
+
+/// Wakes a poll(2) loop on SIGINT/SIGTERM: each signal writes one byte into
+/// `wake` (a nonblocking socket; a full buffer drops the byte, never blocks).
+///
+/// Install after [`install`]: actions run in registration order, so the stop
+/// flag is already set when the woken loop looks at it.
+pub(crate) fn wake_on_termination(wake: &std::os::unix::net::UnixStream) -> Result<Registration> {
+    let mut registration = Registration {
+        actions: Vec::with_capacity(2),
+    };
+    for signal in [SIGINT, SIGTERM] {
+        registration.actions.push(
+            signal_hook::low_level::pipe::register(
+                signal,
+                wake.try_clone()
+                    .context("cloning termination wake endpoint")?,
+            )
+            .with_context(|| format!("installing termination wakeup for {signal}"))?,
+        );
+    }
+    Ok(registration)
+}
+
+/// An independent wake-only Stop endpoint, serviced by the script owner even if
+/// the presentation thread is blocked. The signal action never locks or runs JS.
+pub(crate) fn wake_scripts_on_stop(
+    scripts: &crate::scene_script::SceneScripts,
+) -> Result<Registration> {
+    let mut registration = Registration {
+        actions: Vec::with_capacity(2),
+    };
+    for signal in [SIGINT, SIGTERM] {
+        registration.actions.push(
+            signal_hook::low_level::pipe::register(signal, scripts.signal_stop_fd()?)
+                .with_context(|| format!("installing script Stop wakeup for {signal}"))?,
+        );
+    }
+    Ok(registration)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{
+        io::{BufRead, BufReader, Write},
+        process::{Child, Command, Stdio},
+        sync::mpsc,
+        thread,
+        time::{Duration, Instant},
+    };
+
+    const CHILD_MODE: &str = "WLR_TERMINATION_TEST_CHILD";
+    const LIMIT: Duration = Duration::from_secs(5);
+
+    struct OwnedChild(Child);
+
+    impl Drop for OwnedChild {
+        fn drop(&mut self) {
+            // Reap even on a failed assertion; this child owns no native resources.
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    fn line(value: &str) {
+        println!("{value}");
+        std::io::stdout().flush().expect("flush child protocol");
+    }
+
+    // Invoked only by the parent tests, with all signal state isolated in a process.
+    #[test]
+    #[ignore = "owned subprocess helper"]
+    fn signal_child() -> Result<()> {
+        let mode = std::env::var(CHILD_MODE).context("child mode required")?;
+        let mut stop = StopToken::default();
+        if mode == "prestopped" {
+            stop.stop();
+        }
+        let _registration = (mode != "baseline")
+            .then(|| install(&mut stop))
+            .transpose()?;
+        line("READY");
+        let deadline = Instant::now() + LIMIT;
+        while !stop.is_stopped() {
+            anyhow::ensure!(Instant::now() < deadline, "child stop deadline exceeded");
+            thread::sleep(Duration::from_millis(5));
+        }
+        line("CLEANUP");
+        if mode == "urgent" {
+            // Armed after the first stop: that signal must not count again.
+            let (_urgent_registration, urgent) = install_urgent()?;
+            anyhow::ensure!(!urgent.is_stopped(), "first signal counted as repeated");
+            line("ARMED");
+            while !urgent.is_stopped() {
+                anyhow::ensure!(Instant::now() < deadline, "repeated signal not recorded");
+                thread::sleep(Duration::from_millis(5));
+            }
+            line("URGENT");
+        }
+        if mode == "repeated" {
+            // Parent acknowledgement ensures the repeated signals arrive while
+            // registration is still alive and before explicit cleanup completes.
+            let mut input = String::new();
+            std::io::stdin().read_line(&mut input)?;
+            anyhow::ensure!(input.trim() == "finish", "cleanup acknowledgement missing");
+        }
+        line("RETIRED");
+        anyhow::ensure!(mode != "cleanup-error", "fake cleanup failed");
+        Ok(())
+    }
+
+    fn exercise(mode: &str, signal: Option<rustix::process::Signal>) {
+        let executable = std::env::current_exe().expect("test executable");
+        let mut child = OwnedChild(
+            Command::new(executable)
+                .args([
+                    "--exact",
+                    "termination::tests::signal_child",
+                    "--ignored",
+                    "--nocapture",
+                ])
+                .env(CHILD_MODE, mode)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .expect("spawn isolated signal child"),
+        );
+        let output = child.0.stdout.take().expect("child stdout");
+        let (sender, receiver) = mpsc::channel();
+        let reader = thread::spawn(move || {
+            for text in BufReader::new(output).lines() {
+                if sender.send(text.expect("read child protocol")).is_err() {
+                    break;
+                }
+            }
+        });
+        let await_line = |expected: &str| {
+            let deadline = Instant::now() + LIMIT;
+            loop {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                let text = receiver
+                    .recv_timeout(remaining)
+                    .expect("bounded child protocol");
+                if text == expected {
+                    break;
+                }
+            }
+        };
+        await_line("READY");
+        let pid = rustix::process::Pid::from_child(&child.0);
+        if let Some(signal) = signal {
+            rustix::process::kill_process(pid, signal).expect("signal owned ready child");
+        }
+        if mode != "baseline" {
+            await_line("CLEANUP");
+        }
+        if mode == "urgent" {
+            await_line("ARMED");
+            rustix::process::kill_process(pid, rustix::process::Signal::INT)
+                .expect("repeat signal after stop");
+            await_line("URGENT");
+        }
+        if mode == "repeated" {
+            for signal in [rustix::process::Signal::TERM, rustix::process::Signal::INT] {
+                rustix::process::kill_process(pid, signal).expect("repeat signal during cleanup");
+            }
+            writeln!(child.0.stdin.as_mut().expect("child stdin"), "finish")
+                .expect("acknowledge cleanup");
+        }
+        if mode != "baseline" {
+            await_line("RETIRED");
+        }
+        let deadline = Instant::now() + LIMIT;
+        let status = loop {
+            if let Some(status) = child.0.try_wait().expect("poll child exit") {
+                break status;
+            }
+            assert!(Instant::now() < deadline, "child did not finish cleanup");
+            thread::sleep(Duration::from_millis(5));
+        };
+        reader.join().expect("join child protocol reader");
+        let stderr = std::io::read_to_string(child.0.stderr.take().expect("child stderr"))
+            .expect("read child diagnostic");
+        let trailing_output = receiver.try_iter().collect::<Vec<_>>().join("\n");
+        let diagnostic = format!("{stderr}\n{trailing_output}");
+        if mode == "baseline" {
+            use std::os::unix::process::ExitStatusExt;
+            assert_eq!(status.signal(), Some(SIGTERM), "baseline: {diagnostic}");
+            assert!(!trailing_output.contains("RETIRED"), "baseline ran cleanup");
+        } else if mode == "cleanup-error" {
+            assert_eq!(
+                status.code(),
+                Some(101),
+                "test child must report failure: {stderr}"
+            );
+            assert!(
+                diagnostic.contains("fake cleanup failed"),
+                "cleanup diagnostic: {stderr}"
+            );
+        } else {
+            assert!(status.success(), "mode {mode}: {status}; {stderr}");
+        }
+    }
+
+    #[test]
+    fn baseline_sigterm_bypasses_cleanup() {
+        exercise("baseline", Some(rustix::process::Signal::TERM));
+    }
+
+    #[test]
+    fn sigterm_retires_before_exit() {
+        exercise("normal", Some(rustix::process::Signal::TERM));
+    }
+
+    #[test]
+    fn sigint_retires_before_exit() {
+        exercise("normal", Some(rustix::process::Signal::INT));
+    }
+
+    #[test]
+    fn repeated_signals_do_not_interrupt_cleanup() {
+        exercise("repeated", Some(rustix::process::Signal::TERM));
+    }
+
+    #[test]
+    fn signal_after_stop_is_recorded_as_urgent() {
+        exercise("urgent", Some(rustix::process::Signal::TERM));
+    }
+
+    #[test]
+    fn installation_preserves_prestopped_state() {
+        exercise("prestopped", None);
+    }
+
+    #[test]
+    fn cleanup_error_survives_signal_stop() {
+        exercise("cleanup-error", Some(rustix::process::Signal::TERM));
+    }
+}

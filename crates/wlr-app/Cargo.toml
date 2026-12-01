@@ -1,0 +1,73 @@
+[package]
+name = "wlr-app"
+version.workspace = true
+license.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "wallarium"
+path = "src/main.rs"
+
+[lints]
+workspace = true
+
+[features]
+# Offscreen bench: synthetic vblank Platform, offscreen output ring,
+# structural counters and the `bench` subcommand. Never enabled in production.
+bench = ["wlr-platform/sim"]
+
+[dependencies]
+wlr-content.workspace = true
+wlr-render.workspace = true
+wlr-shader-worker.workspace = true
+wlr-platform.workspace = true
+wlr-control.workspace = true
+wlr-host-env.workspace = true
+wlr-video.workspace = true
+wlr-web.workspace = true
+wlr-audio.workspace = true
+wlr-script.workspace = true
+# Trusted systemd/systemctl/launcher admission for service attestation.
+wgpu.workspace = true
+image.workspace = true
+anyhow.workspace = true
+signal-hook.workspace = true
+# Manager only: sigaction with siginfo to record who sent SIGTERM/SIGINT
+# (decision `manager/sigterm-sender-check`); already in the tree through signal-hook.
+signal-hook-registry.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+rustix = { workspace = true, features = ["process", "net", "event", "stdio"] }
+# perf_event_open for bench counters and `siginfo_t` for the manager stop
+# origin (decision `manager/sigterm-sender-check`); rustix wraps neither.
+libc = "=0.2.191"
+# X11 display hold (display_hold.rs) over the pure-Rust `RustConnection`;
+# the version wlr-platform pins.
+x11rb = { version = "=0.13.2", default-features = false, features = ["randr", "sync"] }
+
+[target.'cfg(unix)'.dependencies]
+# Worker exit handles and parent watches (decision `platform/macos-manager`).
+# Linux also uses delegated cgroup2 for owned scopes and service census
+# (decision `platform/os-logic-behind-adapters`).
+wlr-process.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+# MPRIS needs nested variants, as and a{sv}; use the same zbus pin as wlr-gui.
+zbus.workspace = true
+async-channel.workspace = true
+async-io.workspace = true
+futures-lite.workspace = true
+
+[dev-dependencies]
+# Simulated native output for the closed-loop clock tests; never in the shipped build.
+wlr-audio = { workspace = true, features = ["sim"] }
+sha2.workspace = true
+wlr-platform = { workspace = true, features = ["test-support"] }
+wlr-video = { workspace = true, features = ["test-support"] }
+# Helper-less CEF owners for the WebPlayback restart-limit tests.
+wlr-web = { workspace = true, features = ["test-support"] }
+
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+# Fixture delegation and groups over plain directories; never in a shipped build.
+wlr-process = { workspace = true, features = ["test-support"] }

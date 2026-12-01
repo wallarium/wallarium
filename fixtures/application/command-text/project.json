@@ -1,0 +1,1 @@
+{"title":"First-party command text refusal","type":"application","file":"not-present.exe --argument $(not-a-command); not-a-command"}

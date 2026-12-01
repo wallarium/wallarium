@@ -1,0 +1,16 @@
+{
+  "type": "scene",
+  "file": "scene.json",
+  "general": {
+    "properties": {
+      "caption": {
+        "type": "textinput",
+        "value": "AБ"
+      },
+      "pointsize": {
+        "type": "slider",
+        "value": 32
+      }
+    }
+  }
+}

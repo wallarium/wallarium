@@ -1,0 +1,382 @@
+#![cfg(unix)]
+//! Real-media decode tests; they open inputs through Unix descriptors.
+
+use std::{
+    fs::{self, File, OpenOptions},
+    net::TcpListener,
+    os::unix::fs::OpenOptionsExt,
+    path::PathBuf,
+    process::Command,
+    sync::atomic::{AtomicU64, Ordering},
+    thread,
+    time::{Duration, Instant},
+};
+
+use wlr_video::{DecodePoll, VideoDecoder, VideoFrame};
+
+static NEXT: AtomicU64 = AtomicU64::new(0);
+
+struct Fixture(PathBuf);
+impl Fixture {
+    fn new() -> Self {
+        let root = std::env::temp_dir().join(format!(
+            "wlr-video-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir(&root).unwrap();
+        Self(root)
+    }
+
+    fn clip(&self, filter: &str) -> PathBuf {
+        self.source_clip("testsrc=size=64x32:rate=10:duration=0.4", filter)
+    }
+
+    fn source_clip(&self, source: &str, filter: &str) -> PathBuf {
+        let path = self.0.join("clip ' $(touch NEVER) ;.mkv");
+        let status = Command::new("/usr/bin/ffmpeg")
+            .args([
+                "-nostdin",
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                source,
+                "-vf",
+                filter,
+                "-fps_mode",
+                "passthrough",
+                "-c:v",
+                "ffv1",
+                "-pix_fmt",
+                "bgr0",
+                "-threads",
+                "1",
+                "-y",
+            ])
+            .arg(&path)
+            .status()
+            .unwrap();
+        assert!(
+            status.success(),
+            "FFmpeg fixture generation failed: {status}"
+        );
+        path
+    }
+}
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn next(decoder: &mut VideoDecoder) -> Option<VideoFrame> {
+    let deadline = Instant::now() + Duration::from_secs(6);
+    loop {
+        match decoder.poll_frame().unwrap() {
+            DecodePoll::Frame(frame) => return Some(frame),
+            DecodePoll::Eof => return None,
+            DecodePoll::Nv12Frame(_) => panic!("RGBA-only test received NV12"),
+            DecodePoll::DmabufFrame(_) => panic!("RGBA-only test received dmabuf"),
+            DecodePoll::Pending => thread::sleep(Duration::from_millis(1)),
+        }
+        assert!(
+            Instant::now() < deadline,
+            "decoder did not produce a frame by deadline"
+        );
+    }
+}
+
+#[test]
+fn real_vfr_pixels_pts_eof_and_two_loops() {
+    let fixture = Fixture::new();
+    let path = fixture.clip("setpts=N*N/(10*TB)");
+    let mut decoder = VideoDecoder::open(File::open(&path).unwrap()).unwrap();
+    assert_eq!((decoder.info().width, decoder.info().height), (64, 32));
+    let mut first_loop = Vec::new();
+    for loop_index in 0..2 {
+        let mut frames = Vec::new();
+        while let Some(frame) = next(&mut decoder) {
+            frames.push(frame);
+        }
+        assert_eq!(frames.len(), 4, "loop {loop_index}");
+        for (frame, millis) in frames.iter().zip([0, 100, 400, 900]) {
+            assert_eq!(frame.pts, Duration::from_millis(millis));
+            assert_eq!(frame.duration, Duration::from_millis(100));
+            assert_eq!(frame.rgba.len(), 64 * 32 * 4);
+            assert_eq!(frame.stride, 64 * 4);
+            assert!(frame.rgba.as_chunks::<4>().0.iter().all(|v| v[3] == 255));
+            // Static top-row markers independently check RGBA channel ordering.
+            assert_eq!(&frame.rgba[12 * 4..12 * 4 + 4], &[255, 0, 0, 255]);
+            assert_eq!(&frame.rgba[40 * 4..40 * 4 + 4], &[0, 255, 0, 255]);
+            assert_eq!(&frame.rgba[24 * 4..24 * 4 + 4], &[0, 0, 255, 255]);
+        }
+        assert_ne!(
+            frames[0].rgba, frames[3].rgba,
+            "real image motion must survive decoding"
+        );
+        assert!(matches!(decoder.poll_frame().unwrap(), DecodePoll::Eof));
+        if loop_index == 0 {
+            first_loop = frames;
+            decoder.restart().unwrap();
+        } else {
+            for (first, second) in first_loop.iter().zip(&frames) {
+                assert_eq!(first.rgba, second.rgba, "loop restart changed pixels");
+                assert_eq!(first.pts, second.pts, "loop restart changed PTS");
+            }
+        }
+    }
+    decoder.stop().unwrap();
+}
+
+#[test]
+fn recycled_frame_storage_is_bit_identical_to_held_frames() {
+    // 30 frames of moving testsrc: every frame differs from its neighbours.
+    let fixture = Fixture::new();
+    let path = fixture.source_clip("testsrc=size=64x32:rate=30:duration=1", "null");
+    let mut decoder = VideoDecoder::open(File::open(&path).unwrap()).unwrap();
+    // Loop 1 holds every frame, so no storage can be recycled while it is readable.
+    let mut held = Vec::new();
+    let mut at_receipt = Vec::new();
+    while let Some(frame) = next(&mut decoder) {
+        at_receipt.push(frame.rgba.to_vec());
+        held.push(frame);
+    }
+    assert_eq!(held.len(), 30);
+    for (index, frame) in held.iter().enumerate() {
+        assert_eq!(
+            frame.rgba, at_receipt[index],
+            "held frame {index} was overwritten"
+        );
+        assert!(
+            held[..index]
+                .iter()
+                .all(|other| other.rgba.as_ptr() != frame.rgba.as_ptr())
+        );
+    }
+    assert_ne!(held[0].rgba, held[1].rgba, "fixture frames must differ");
+    // Loop 2 drops each frame at once, so decoding runs through recycled storage.
+    decoder.restart().unwrap();
+    let mut storage = std::collections::HashSet::new();
+    let mut index = 0;
+    while let Some(frame) = next(&mut decoder) {
+        assert_eq!(
+            frame.rgba, held[index].rgba,
+            "recycled frame {index} differs"
+        );
+        assert_eq!(frame.pts, held[index].pts);
+        storage.insert(frame.rgba.as_ptr() as usize);
+        index += 1;
+    }
+    assert_eq!(index, 30);
+    decoder.stop().unwrap();
+    drop(held);
+    // Held loop-1 storage stays live during loop 2, so reuse must come from the pool.
+    assert!(
+        storage.len() < 30,
+        "dropped frames were not recycled: {}",
+        storage.len()
+    );
+}
+
+#[test]
+fn secure_owned_file_survives_path_replacement_and_stop_is_idempotent() {
+    let fixture = Fixture::new();
+    let path = fixture.clip("null");
+    let file = File::open(&path).unwrap();
+    fs::remove_file(&path).unwrap();
+    fs::write(&path, b"replacement is not a video").unwrap();
+    let mut decoder = VideoDecoder::open(file).unwrap();
+    assert!(next(&mut decoder).is_some());
+    let start = Instant::now();
+    decoder.stop().unwrap();
+    assert!(start.elapsed() < Duration::from_secs(1));
+    decoder.stop().unwrap();
+    assert!(matches!(decoder.poll_frame().unwrap(), DecodePoll::Eof));
+    decoder.restart().unwrap();
+    assert_eq!(next(&mut decoder).unwrap().pts, Duration::ZERO);
+    decoder.stop().unwrap();
+}
+
+#[test]
+fn held_frame_backpressure_does_not_expire_decode_and_stop_joins_full_worker() {
+    let fixture = Fixture::new();
+    let path = fixture.source_clip("testsrc=size=64x32:rate=10:duration=4", "null");
+    let mut decoder = VideoDecoder::open(File::open(path).unwrap()).unwrap();
+    let first = next(&mut decoder).unwrap();
+    // Longer than the native no-progress budget: deliberate consumer backpressure
+    // must neither expire decode nor require an unbounded frame queue.
+    thread::sleep(Duration::from_millis(5250));
+    // The public queue holds at most 16 frames plus one worker-held frame.
+    // Frame 21 therefore requires new native reads after the paused queue drains;
+    // merely receiving its first old frame would not prove decode resumed.
+    for index in 1..=21 {
+        let resumed = next(&mut decoder).unwrap();
+        assert_eq!(
+            resumed.pts,
+            Duration::from_millis(index * 100),
+            "decode must resume beyond its bounded prefetched frames"
+        );
+    }
+    thread::sleep(Duration::from_millis(50));
+    let started = Instant::now();
+    decoder.stop().unwrap();
+    assert!(
+        started.elapsed() < Duration::from_secs(1),
+        "full frame channel blocked cancellation"
+    );
+    assert!(matches!(decoder.poll_frame().unwrap(), DecodePoll::Eof));
+    assert_eq!(&first.rgba[12 * 4..12 * 4 + 4], &[255, 0, 0, 255]);
+    decoder.restart().unwrap();
+    assert_eq!(next(&mut decoder).unwrap().pts, Duration::ZERO);
+    decoder.stop().unwrap();
+}
+
+#[test]
+fn malformed_empty_and_non_regular_inputs_are_errors() {
+    let fixture = Fixture::new();
+    let path = fixture.0.join("invalid.mp4");
+    fs::write(&path, b"malformed media").unwrap();
+    assert!(VideoDecoder::open(File::open(&path).unwrap()).is_err());
+    fs::write(&path, b"").unwrap();
+    assert!(VideoDecoder::open(File::open(&path).unwrap()).is_err());
+    assert!(VideoDecoder::open(File::open(&fixture.0).unwrap()).is_err());
+    let fifo = fixture.0.join("fifo.mp4");
+    assert!(
+        Command::new("/usr/bin/mkfifo")
+            .arg(&fifo)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let input = OpenOptions::new()
+        .read(true)
+        .custom_flags(rustix::fs::OFlags::NONBLOCK.bits() as i32)
+        .open(fifo)
+        .unwrap();
+    let start = Instant::now();
+    assert!(matches!(
+        VideoDecoder::open(input),
+        Err(wlr_video::VideoError::Unsupported(_))
+    ));
+    assert!(
+        start.elapsed() < Duration::from_millis(100),
+        "FIFO must fail before probe"
+    );
+    let oversized = File::create(&path).unwrap();
+    oversized.set_len(8 * 1024 * 1024 * 1024 + 1).unwrap();
+    assert!(matches!(
+        VideoDecoder::open(File::open(&path).unwrap()),
+        Err(wlr_video::VideoError::Limit(_))
+    ));
+    let playlist = fixture.0.join("external.m3u8");
+    let endpoint = TcpListener::bind("127.0.0.1:0").unwrap();
+    endpoint.set_nonblocking(true).unwrap();
+    fs::write(&playlist, format!("#EXTM3U\n#EXT-X-TARGETDURATION:1\n#EXTINF:1,\nhttp://{}/forbidden.ts\n#EXT-X-ENDLIST\n", endpoint.local_addr().unwrap())).unwrap();
+    let started = Instant::now();
+    assert!(
+        VideoDecoder::open(File::open(playlist).unwrap()).is_err(),
+        "playlist demuxers are forbidden"
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "playlist must fail before network I/O"
+    );
+    assert!(
+        matches!(endpoint.accept(), Err(error) if error.kind() == std::io::ErrorKind::WouldBlock),
+        "secondary URL in rejected media reached canary endpoint"
+    );
+}
+
+#[test]
+fn bt709_and_bt601_limited_gray_convert_to_full_srgb() {
+    // Independent transfer equation, not a second FFmpeg reference conversion.
+    fn expected(y: u8) -> u8 {
+        let encoded = (f64::from(y) - 16.0) / 219.0;
+        let linear = if encoded < 0.081 {
+            encoded / 4.5
+        } else {
+            ((encoded + 0.099) / 1.099).powf(1.0 / 0.45)
+        };
+        let srgb = if linear <= 0.0031308 {
+            12.92 * linear
+        } else {
+            1.055 * linear.powf(1.0 / 2.4) - 0.055
+        };
+        (srgb * 255.0).round() as u8
+    }
+    let fixture = Fixture::new();
+    let raw = fixture.0.join("gray.yuv");
+    let mut pixels = Vec::new();
+    for y in [16, 64, 126, 235] {
+        pixels.extend(vec![y; 16 * 16]);
+        pixels.extend(vec![128; 16 * 16 / 2]);
+    }
+    fs::write(&raw, pixels).unwrap();
+    for standard in ["bt709", "smpte170m"] {
+        let path = fixture.0.join(format!("{standard}.mp4"));
+        let status = Command::new("/usr/bin/ffmpeg")
+            .args([
+                "-nostdin",
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-f",
+                "rawvideo",
+                "-pixel_format",
+                "yuv420p",
+                "-video_size",
+                "16x16",
+                "-framerate",
+                "5",
+                "-i",
+            ])
+            .arg(&raw)
+            .args([
+                "-c:v",
+                "libx264",
+                "-qp",
+                "0",
+                "-threads",
+                "1",
+                // FFmpeg 9 output colour options (and x264 VUI params) leave raw
+                // input frames untagged; tag them in the graph.
+                "-vf",
+                &format!(
+                    "setparams=range=tv:color_primaries={standard}:color_trc={standard}:colorspace={standard}"
+                ),
+                "-y",
+            ])
+            .arg(&path)
+            .status()
+            .unwrap();
+        assert!(
+            status.success(),
+            "lossless H264 color fixture failed: {status}"
+        );
+        let mut decoder = VideoDecoder::open(File::open(&path).unwrap()).unwrap();
+        assert!(
+            decoder.info().color_assumptions.is_empty(),
+            "tagged fixture {standard}: {:?}",
+            decoder.info()
+        );
+        for y in [16, 64, 126, 235] {
+            let frame = next(&mut decoder).unwrap();
+            let target = expected(y);
+            // Two 8-bit YUV/RGB conversion quantizations allow at most three code values.
+            for pixel in frame.rgba.as_chunks::<4>().0 {
+                for channel in &pixel[..3] {
+                    assert!(
+                        channel.abs_diff(target) <= 3,
+                        "{standard} Y={y} expected sRGB={target}, actual={pixel:?}"
+                    );
+                }
+                assert_eq!(pixel[3], 255);
+            }
+        }
+        assert!(next(&mut decoder).is_none());
+        decoder.stop().unwrap();
+    }
+}

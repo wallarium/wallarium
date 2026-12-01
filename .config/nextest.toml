@@ -1,0 +1,24 @@
+# nextest configuration. A hung test must not hold the heavy lock:
+# every test is reported SLOW each 60 s and terminated after 5 periods (5 min).
+#
+# Measured on this host (artifacts/release-b-ignored-*.log, full --run-ignored all):
+# the slowest regular/GPU/CEF tests take ~15 s; the longest real-time one,
+# wlr-web::cef_daily exact_edp_animation_delivers_observable_progress_for_120_seconds,
+# takes ~121 s by design and fits the default.
+
+[profile.default]
+slow-timeout = { period = "60s", terminate-after = 5 }
+
+# CPU timing benchmark, ignored by default and meant for release
+# ("--ignored --nocapture"). In a debug --run-ignored pass it takes ~510 s,
+# so it gets 15 min instead of 5.
+[[profile.default.overrides]]
+filter = 'package(wlr-render) & test(=particles::wave2_bench_tests::wave2_bench_cpu_per_frame)'
+slow-timeout = { period = "60s", terminate-after = 15 }
+
+# Real-sink clock probe, ignored by default; WLR_CLOCK_PROBE_SECS sets its length.
+# The train gate runs it for 400 s (three 120 s loop boundaries of 2282120494),
+# so it gets 10 min instead of 5.
+[[profile.default.overrides]]
+filter = 'package(wlr-app) & test(=managed_audio::clock_runtime::hosted_clock_stays_fresh_on_a_real_sink_through_pause_cycles)'
+slow-timeout = { period = "60s", terminate-after = 10 }

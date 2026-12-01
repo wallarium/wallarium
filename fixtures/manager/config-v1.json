@@ -1,0 +1,19 @@
+{
+  "version": 1,
+  "assignments": [
+    {
+      "output": "eDP-1",
+      "project": "/wallpaper-manager-fixture/project",
+      "assets": null,
+      "fps": 60,
+      "audio": {
+        "volume": 0,
+        "mute": false,
+        "sink": null,
+        "source": null,
+        "group": null
+      },
+      "web": null
+    }
+  ]
+}

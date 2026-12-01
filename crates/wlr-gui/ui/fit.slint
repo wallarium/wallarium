@@ -1,0 +1,92 @@
+// Placement card of the monitor settings: how the wallpaper fills the
+// monitor (`fit`). Only the modes the wallpaper takes are shown
+// (`Backend.fit-cover/contain/stretch`, from inspect `capabilities.fit`).
+
+import { Theme } from "theme.slint";
+import { Backend } from "backend.slint";
+import { Icon, Section } from "widgets.slint";
+import { FocusTarget } from "focus.slint";
+
+component FitButton inherits Rectangle {
+    in property <image> icon;
+    in property <string> label;
+    in property <bool> selected;
+    in property <bool> enabled: true;
+    callback clicked();
+    height: 58px;
+    horizontal-stretch: 1;
+    border-radius: 10px;
+    border-width: 1px;
+    border-color: selected ? Theme.accent : Theme.border;
+    background: selected ? Theme.accent-soft : touch.has-hover ? Theme.surface2 : Theme.surface;
+    opacity: enabled ? 1 : 0.5;
+    animate background, border-color, opacity { duration: Theme.fast; }
+    accessible-role: button;
+    accessible-label: label;
+    accessible-checked: selected;
+    accessible-enabled: root.enabled;
+    accessible-action-default => { if root.enabled { root.clicked(); } }
+    // Keyboard: Tab reaches each mode, Enter or Space picks it.
+    FocusTarget {
+        enabled: root.enabled;
+        radius: root.border-radius;
+        activated => { root.clicked(); }
+    }
+    VerticalLayout {
+        padding: 6px;
+        spacing: 4px;
+        alignment: center;
+        HorizontalLayout {
+            alignment: center;
+            Icon {
+                source: root.icon;
+                width: 22px;
+                height: 22px;
+                tint: root.selected ? Theme.accent : Theme.muted;
+            }
+        }
+        Text {
+            text: root.label;
+            color: root.selected ? Theme.text : Theme.muted;
+            animate color { duration: Theme.fast; }
+            font-size: Theme.font-s;
+            font-weight: root.selected ? 600 : 500;
+            horizontal-alignment: center;
+            overflow: elide;
+        }
+    }
+    touch := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: MouseCursor.pointer;
+        clicked => { root.clicked(); }
+    }
+}
+
+export component FitCard inherits Section {
+    callback edited();
+    title: @tr("Placement");
+    subtitle: Backend.edit-fit == 1 ? @tr("The whole picture is visible; bars fill the rest.")
+        : Backend.edit-fit == 2 ? @tr("Fills the monitor; the picture may be distorted.")
+        : @tr("Fills the monitor; the edges that do not fit are cropped.");
+    HorizontalLayout {
+        spacing: 8px;
+        if Backend.fit-cover: FitButton {
+            icon: @image-url("icons/fit-cover.svg");
+            label: @tr("Fill");
+            selected: Backend.edit-fit == 0;
+            clicked => { if Backend.edit-fit != 0 { Backend.edit-fit = 0; root.edited(); } }
+        }
+        if Backend.fit-contain: FitButton {
+            icon: @image-url("icons/fit-contain.svg");
+            label: @tr("Fit");
+            selected: Backend.edit-fit == 1;
+            clicked => { if Backend.edit-fit != 1 { Backend.edit-fit = 1; root.edited(); } }
+        }
+        if Backend.fit-stretch: FitButton {
+            icon: @image-url("icons/fit-stretch.svg");
+            label: @tr("Stretch");
+            selected: Backend.edit-fit == 2;
+            clicked => { if Backend.edit-fit != 2 { Backend.edit-fit = 2; root.edited(); } }
+        }
+    }
+}

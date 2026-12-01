@@ -1,0 +1,20 @@
+[package]
+name = "wlr-host-env"
+version.workspace = true
+license.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+
+# Unix: install.json (decision `platform/macos-launchd-service`).
+# Linux and macOS: suspend-inclusive clock. Linux also uses rustix for kernel files and DRM nodes.
+[target.'cfg(unix)'.dependencies]
+rustix.workspace = true
+
+[lints]
+workspace = true

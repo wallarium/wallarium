@@ -1,0 +1,9 @@
+[package]
+name = "local-cef-binding-smoke"
+version = "0.0.0"
+edition = "2024"
+
+[dependencies]
+libloading = "=0.8.9"
+
+[workspace]

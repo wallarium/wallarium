@@ -1,0 +1,336 @@
+//! Trusted helper paths of the installation (decisions `packaging/worker-paths-install-property`, `packaging/untrusted-path-type-unavailable`).
+//!
+//! The shader and SceneScript workers, the browser helper and its runtime are
+//! a property of the installed engine, not of an assignment: the manager
+//! reads them once at `serve` from `install.json`, found by the rule of
+//! platform decision `packaging/system-install-json` (the user's file whole, else the system one; never
+//! merged), and admits each path by the trust rules of `wlr-host-env`
+//! (decision `platform/trusted-external-tool`, `verify_owned`). A kind whose paths are missing or refused
+//! is unavailable: its assignments are refused `preflight-failed` with the
+//! reason, and `status.installation` names the code and the file. Video needs
+//! no helper.
+//!
+//! The file is chosen and read by `wlr_host_env` ([`InstallCandidates`],
+//! decision `packaging/install-record-shared-reader`): a found file that is
+//! not admitted — not a regular file, over 64 KiB, another schema version, an
+//! unknown, repeated or mistyped key, a relative path — makes Scene and Web
+//! `install-file-invalid` with the reader's reason, and the next candidate is
+//! not tried (decision `packaging/manager-install-error-codes`).
+
+use std::path::{Path, PathBuf};
+
+use anyhow::{Context, Result, ensure};
+use serde_json::{Value, json};
+use wlr_content::ProjectKind;
+use wlr_control::protocol::{InstallationStatus, KindStatus, UnavailableCode};
+use wlr_host_env::{
+    InstallCandidates, InstallError, InstallRecord, MAX_PATH_BYTES, SysError, TrustedExecutable,
+};
+
+/// Why a kind cannot start, for `status` and refusals.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Unavailable {
+    pub(crate) code: UnavailableCode,
+    pub(crate) reason: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ScenePaths {
+    shader: PathBuf,
+    script: PathBuf,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct WebPaths {
+    helper: PathBuf,
+    runtime: PathBuf,
+}
+
+/// The installation as the manager admitted it at `serve`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Installation {
+    source: Option<PathBuf>,
+    scene: Result<ScenePaths, Unavailable>,
+    web: Result<WebPaths, Unavailable>,
+}
+
+impl Installation {
+    /// The installation of this user: `$XDG_DATA_HOME` (absolute) or
+    /// `~/.local/share`, then `/usr/share`; paths admitted for the effective user.
+    pub(crate) fn locate() -> Self {
+        Self::locate_in(
+            &InstallCandidates::from_env(),
+            rustix::process::geteuid().as_raw(),
+        )
+    }
+
+    /// [`Self::locate`] with explicit candidates (tests and probes).
+    pub(crate) fn locate_in(candidates: &InstallCandidates, uid: u32) -> Self {
+        match candidates.load() {
+            Ok(loaded) => Self::admit(&loaded.selected.path, &loaded.record, uid),
+            Err(error) => Self::whole(error.path().map(Path::to_owned), unreadable(&error)),
+        }
+    }
+
+    /// One admitted record of the file at `path`: its helper paths admitted for `uid`.
+    fn admit(path: &Path, record: &InstallRecord, uid: u32) -> Self {
+        let file = path.display();
+        let executable = |key: &str, value: Option<&Path>| -> Result<PathBuf, Unavailable> {
+            let value = value.ok_or_else(|| Unavailable {
+                code: UnavailableCode::PathMissing,
+                reason: format!("{file}: no {key}"),
+            })?;
+            TrustedExecutable::verify_owned(value, uid)
+                .map(|found| found.path().to_owned())
+                .map_err(|error| refused(&file, key, &error))
+        };
+        let workers = record.workers();
+        let scene = executable("workers.shader", workers.shader()).and_then(|shader| {
+            Ok(ScenePaths {
+                shader,
+                script: executable("workers.script", workers.script())?,
+            })
+        });
+        let web = executable("workers.cef_helper", workers.cef_helper()).and_then(|helper| {
+            let runtime = record.cef_runtime().ok_or_else(|| Unavailable {
+                code: UnavailableCode::PathMissing,
+                reason: format!("{file}: no cef_runtime"),
+            })?;
+            TrustedExecutable::verify_owned_directory(runtime, uid)
+                .map_err(|error| refused(&file, "cef_runtime", &error))?;
+            Ok(WebPaths {
+                helper,
+                runtime: runtime.to_owned(),
+            })
+        });
+        Self {
+            source: Some(path.to_owned()),
+            scene,
+            web,
+        }
+    }
+
+    fn whole(source: Option<PathBuf>, why: Unavailable) -> Self {
+        Self {
+            source,
+            scene: Err(why.clone()),
+            web: Err(why),
+        }
+    }
+
+    /// No installation: Scene and Web unavailable. The state of a `Server`
+    /// until `serve` locates the real one.
+    pub(crate) fn unconfigured() -> Self {
+        Self::whole(
+            None,
+            Unavailable {
+                code: UnavailableCode::NoInstallFile,
+                reason: "installation not located yet".into(),
+            },
+        )
+    }
+
+    /// Fixed paths without admission, for CPU tests of the manager.
+    #[cfg(test)]
+    pub(crate) fn fixture(root: &Path) -> Self {
+        Self {
+            source: Some(root.join("install.json")),
+            scene: Ok(ScenePaths {
+                shader: root.join("bin/wlr-shader-worker"),
+                script: root.join("bin/wlr-script-worker"),
+            }),
+            web: Ok(WebPaths {
+                helper: root.join("bin/wlr-cef-helper"),
+                runtime: root.join("cef"),
+            }),
+        }
+    }
+
+    /// Whether wallpapers of `kind` can start; why not.
+    pub(crate) fn check(&self, kind: ProjectKind) -> Result<(), Unavailable> {
+        match kind {
+            ProjectKind::Scene => self.scene.as_ref().map(drop).map_err(Clone::clone),
+            ProjectKind::Web => self.web.as_ref().map(drop).map_err(Clone::clone),
+            // Video, and any later kind, needs no helper of the installation.
+            _ => Ok(()),
+        }
+    }
+
+    /// The refusal text of an unavailable `kind`.
+    pub(crate) fn refusal(kind: ProjectKind, why: &Unavailable) -> String {
+        format!(
+            "{} wallpapers are unavailable ({}): {}",
+            kind_name(kind),
+            code_name(why.code),
+            why.reason
+        )
+    }
+
+    /// The helper paths a worker of `kind` gets in its bootstrap message
+    /// (`WorkerPaths`); empty for a kind without helpers or when unavailable.
+    pub(crate) fn bootstrap(&self, kind: Option<ProjectKind>) -> Value {
+        let text = |path: &Path| path.to_str().map(str::to_owned);
+        match (kind, &self.scene, &self.web) {
+            (Some(ProjectKind::Scene), Ok(scene), _) => {
+                json!({"shader_worker":text(&scene.shader),"script_worker":text(&scene.script)})
+            }
+            (Some(ProjectKind::Web), _, Ok(web)) => {
+                json!({"web_helper":text(&web.helper),"web_runtime":text(&web.runtime)})
+            }
+            _ => json!({}),
+        }
+    }
+
+    /// `status.installation`.
+    pub(crate) fn status(&self) -> InstallationStatus {
+        let kind = |result: Result<(), &Unavailable>| match result {
+            Ok(()) => KindStatus {
+                available: true,
+                code: None,
+                reason: None,
+            },
+            Err(why) => KindStatus {
+                available: false,
+                code: Some(why.code),
+                reason: Some(why.reason.clone()),
+            },
+        };
+        InstallationStatus {
+            source: self.source.as_ref().map(|path| path.display().to_string()),
+            scene: kind(self.scene.as_ref().map(drop)),
+            web: kind(self.web.as_ref().map(drop)),
+        }
+    }
+
+    /// One journal line at `serve`.
+    pub(crate) fn summary(&self) -> String {
+        let kind = |name: &str, result: Result<(), &Unavailable>| match result {
+            Ok(()) => format!("{name} available"),
+            Err(why) => format!(
+                "{name} unavailable ({}): {}",
+                code_name(why.code),
+                why.reason
+            ),
+        };
+        format!(
+            "manager: installation {}: {}; {}",
+            self.source
+                .as_ref()
+                .map_or_else(|| "none".to_owned(), |path| path.display().to_string()),
+            kind("scene", self.scene.as_ref().map(drop)),
+            kind("web", self.web.as_ref().map(drop))
+        )
+    }
+}
+
+/// Trusted helper paths a manager worker received with its bootstrap.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct WorkerPaths {
+    pub(crate) shader_worker: Option<PathBuf>,
+    pub(crate) script_worker: Option<PathBuf>,
+    pub(crate) web_helper: Option<PathBuf>,
+    pub(crate) web_runtime: Option<PathBuf>,
+}
+
+impl WorkerPaths {
+    /// From `input["installation"]` of the bootstrap: absolute paths the
+    /// manager admitted; an absent object carries none.
+    pub(crate) fn from_bootstrap(value: &Value) -> Result<Self> {
+        let fields = match value {
+            Value::Null => return Ok(Self::default()),
+            Value::Object(fields) => fields,
+            _ => anyhow::bail!("worker installation paths must be an object"),
+        };
+        let path = |key: &str| -> Result<Option<PathBuf>> {
+            fields
+                .get(key)
+                .map(|value| {
+                    let text = value
+                        .as_str()
+                        .with_context(|| format!("worker {key} must be a string"))?;
+                    ensure!(
+                        normal_absolute(text),
+                        "worker {key} must be an absolute normalized path"
+                    );
+                    Ok(PathBuf::from(text))
+                })
+                .transpose()
+        };
+        ensure!(
+            fields.keys().all(|key| matches!(
+                key.as_str(),
+                "shader_worker" | "script_worker" | "web_helper" | "web_runtime"
+            )),
+            "unknown worker installation path"
+        );
+        Ok(Self {
+            shader_worker: path("shader_worker")?,
+            script_worker: path("script_worker")?,
+            web_helper: path("web_helper")?,
+            web_runtime: path("web_runtime")?,
+        })
+    }
+}
+
+/// An absolute path without empty, `.` or `..` components and without NUL.
+fn normal_absolute(path: &str) -> bool {
+    path.len() <= MAX_PATH_BYTES
+        && !path.contains('\0')
+        && path.starts_with('/')
+        && path != "/"
+        && path[1..]
+            .split('/')
+            .all(|part| !matches!(part, "" | "." | ".."))
+}
+
+/// Why no record was obtained, as the code `status.installation` names
+/// (decision `packaging/manager-install-error-codes`).
+fn unreadable(error: &InstallError) -> Unavailable {
+    let code = match error {
+        InstallError::NotFound { .. } | InstallError::Unsupported => UnavailableCode::NoInstallFile,
+        InstallError::NotRegular { .. }
+        | InstallError::TooLarge { .. }
+        | InstallError::Io { .. }
+        | InstallError::Record { .. } => UnavailableCode::InstallFileInvalid,
+    };
+    Unavailable {
+        code,
+        reason: error.to_string(),
+    }
+}
+
+fn refused(file: &impl std::fmt::Display, key: &str, error: &SysError) -> Unavailable {
+    let not_found = matches!(error, SysError::Io { source, .. }
+        if source.kind() == std::io::ErrorKind::NotFound);
+    Unavailable {
+        code: if not_found {
+            UnavailableCode::NotFound
+        } else {
+            UnavailableCode::Untrusted
+        },
+        reason: format!("{file}: {key}: {error}"),
+    }
+}
+
+fn kind_name(kind: ProjectKind) -> &'static str {
+    match kind {
+        ProjectKind::Scene => "scene",
+        ProjectKind::Web => "web",
+        ProjectKind::Video => "video",
+        _ => "these",
+    }
+}
+
+fn code_name(code: UnavailableCode) -> &'static str {
+    match code {
+        UnavailableCode::NoInstallFile => "no-install-file",
+        UnavailableCode::InstallFileInvalid => "install-file-invalid",
+        UnavailableCode::PathMissing => "path-missing",
+        UnavailableCode::NotFound => "not-found",
+        UnavailableCode::Untrusted => "untrusted",
+    }
+}
+
+#[cfg(test)]
+#[path = "../tests/manager/install.rs"]
+mod tests;

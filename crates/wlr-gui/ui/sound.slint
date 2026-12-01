@@ -1,0 +1,119 @@
+// The "Sound" section of the wallpaper details panel (decision
+// `gui/wallpaper-sound-in-details-panel`): one volume, mute and "React to
+// sound" for every monitor that shows the wallpaper. What it shows comes from
+// wlr_gui::wallpaper_audio::card; edits go to Rust callbacks.
+import { Slider } from "std-widgets.slint";
+import { Theme } from "theme.slint";
+import { Backend } from "backend.slint";
+import { Reveal } from "notice.slint";
+import { DetailsLink, Icon, Row, Section, StatusNote, Toggle } from "widgets.slint";
+
+export component SoundAnalysis inherits VerticalLayout {
+    // The full hint is open.
+    in-out property <bool> more: false;
+    spacing: 10px;
+    Row {
+        label: @tr("React to sound");
+        Toggle {
+            label: @tr("React to sound");
+            enabled: Backend.sound-editable && Backend.analysis-switch-enabled;
+            y: (parent.height - self.height) / 2;
+            checked: Backend.edit-analysis;
+            toggled(v) => { Backend.sound-analysis-changed(v); }
+        }
+    }
+    StatusNote {
+        data: {
+            text: Backend.analysis-line,
+            icon: Backend.analysis-tone == 2 ? @image-url("icons/alert.svg") : Backend.analysis-tone == 1 ? @image-url("icons/check.svg") : @image-url("icons/info.svg"),
+            tint: Backend.analysis-tone == 2 ? Theme.warning : Backend.analysis-tone == 1 ? Theme.success : Theme.muted,
+        };
+    }
+    Text {
+        min-width: 0px;
+        text: @tr("Listens to the computer's sound, not the microphone. Nothing is recorded.");
+        color: Theme.faint;
+        font-size: Theme.font-s;
+        wrap: word-wrap;
+    }
+    VerticalLayout {
+        HorizontalLayout {
+            alignment: start;
+            DetailsLink {
+                expanded: root.more;
+                label: @tr("More");
+                clicked => { root.more = !root.more; }
+            }
+        }
+        Reveal {
+            shown: root.more;
+            top-gap: 10px;
+            Text {
+                min-width: 0px;
+                text: @tr("The wallpaper listens to the sound the computer plays (music, video) and moves to its beat. The microphone is not used. The sound is not recorded or stored anywhere: it is analysed on the fly. The sound mixer may show this as a recording stream, and some desktops show a recording icon: this is the usual way to get the system sound, not a recording from the microphone.");
+                color: Theme.faint;
+                font-size: Theme.font-s;
+                wrap: word-wrap;
+            }
+        }
+    }
+}
+
+export component WallpaperSound inherits Section {
+    title: @tr("Sound");
+    subtitle: Backend.sound-subtitle;
+    HorizontalLayout {
+        spacing: 10px;
+        Icon {
+            source: Backend.sound-mute || Backend.sound-volume < 0.5 ? @image-url("icons/mute.svg") : @image-url("icons/volume.svg");
+            tint: Theme.muted;
+            y: (parent.height - self.height) / 2;
+        }
+        volume := Slider {
+            horizontal-stretch: 1;
+            enabled: Backend.sound-editable && !Backend.sound-mute;
+            accessible-label: @tr("Volume");
+            minimum: 0;
+            maximum: 100;
+            step: 1;
+            value <=> Backend.sound-volume;
+            changed(v) => { Backend.sound-volume-changed(v, false); }
+            released(v) => { Backend.sound-volume-changed(v, true); }
+        }
+        Text {
+            min-width: 40px;
+            text: round(volume.value) + "%";
+            color: Theme.muted;
+            font-size: Theme.font-s;
+            horizontal-alignment: right;
+            vertical-alignment: center;
+        }
+    }
+    Row {
+        label: @tr("Mute");
+        Toggle {
+            label: @tr("Mute");
+            enabled: Backend.sound-editable;
+            y: (parent.height - self.height) / 2;
+            checked: Backend.sound-mute;
+            toggled(v) => { Backend.sound-mute-changed(v); }
+        }
+    }
+    // Playback health: muted by another app, recovering, off after failures.
+    StatusNote {
+        data: {
+            text: Backend.sound-health,
+            icon: Backend.sound-health-tone == 2 ? @image-url("icons/alert.svg") : @image-url("icons/info.svg"),
+            tint: Backend.sound-health-tone == 2 ? Theme.warning : Theme.muted,
+        };
+    }
+    SoundAnalysis { }
+    // The last result: saved for later, or changed elsewhere.
+    StatusNote {
+        data: {
+            text: Backend.sound-note,
+            icon: @image-url("icons/info.svg"),
+            tint: Theme.muted,
+        };
+    }
+}

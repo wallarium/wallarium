@@ -1,0 +1,321 @@
+//! Commit timing locked to the compositor's vblank clock (decision
+//! `power/divisor-vblank-lock`).
+//!
+//! A divisor frame (n refreshes each) is planned for a vblank, not for a timer
+//! started at the previous present: the target is the vblank n refreshes after
+//! the one the previous frame was shown at, and the commit goes in the middle
+//! of the window of commits that vblank latches. Presentation feedback gives
+//! each frame's vblank time and counter; the window comes from the observed
+//! commit-to-vblank leads. Nothing accumulates: every target is a whole number
+//! of periods from a reported vblank. Pure logic on the process clock, no I/O,
+//! the same on every platform; without vblank times the schedule keeps its
+//! timer floor.
+
+use std::time::{Duration, Instant};
+
+/// Signed nanoseconds from `earlier` to `later` (negative when `later` is first).
+fn signed_ns(later: Instant, earlier: Instant) -> i64 {
+    match later.checked_duration_since(earlier) {
+        Some(ahead) => i64::try_from(ahead.as_nanos()).unwrap_or(i64::MAX),
+        None => i64::try_from((earlier - later).as_nanos()).map_or(i64::MIN, |behind| -behind),
+    }
+}
+
+fn nanos(duration: Duration) -> i64 {
+    i64::try_from(duration.as_nanos()).unwrap_or(i64::MAX)
+}
+
+/// Whether the period differs from the reference by more than 5%.
+pub(crate) fn period_differs(period: Duration, reference: Duration) -> bool {
+    period.abs_diff(reference).as_nanos() * 20 > reference.as_nanos()
+}
+
+/// `at` moved by signed nanoseconds; `None` outside the clock's range.
+fn shifted(at: Instant, ns: i64) -> Option<Instant> {
+    let magnitude = Duration::from_nanos(ns.unsigned_abs());
+    if ns >= 0 {
+        at.checked_add(magnitude)
+    } else {
+        at.checked_sub(magnitude)
+    }
+}
+
+/// A presentation timestamp of the compositor's clock as a process instant:
+/// `clock_now` (that clock read at `now`) less the time since `stamp`. Both
+/// clocks advance alike (the caller pairs them only for the same clock), so a
+/// single reading converts every stamp.
+pub(crate) fn clock_instant(stamp_ns: u128, clock_now_ns: u128, now: Instant) -> Option<Instant> {
+    if stamp_ns <= clock_now_ns {
+        now.checked_sub(Duration::from_nanos(
+            u64::try_from(clock_now_ns - stamp_ns).ok()?,
+        ))
+    } else {
+        now.checked_add(Duration::from_nanos(
+            u64::try_from(stamp_ns - clock_now_ns).ok()?,
+        ))
+    }
+}
+
+/// What is known of the compositor's latch lead d: a commit made at least d
+/// before a vblank is shown at it, a later one at the next vblank. A frame
+/// committed `lead` before the vblank it was shown at says d ≤ lead (it made
+/// that vblank) and d ≥ lead − P (it missed the one before). `[lo, hi]` is
+/// the intersection of those intervals since d last changed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Latch {
+    lo: i64,
+    hi: i64,
+}
+
+impl Latch {
+    /// The interval one observation allows; d is never negative (a commit is
+    /// not shown at a vblank before it).
+    pub(crate) fn from_lead(lead_ns: i64, period_ns: i64) -> Self {
+        Self {
+            lo: lead_ns.saturating_sub(period_ns).max(0),
+            hi: lead_ns.max(0),
+        }
+    }
+
+    /// Adds one observation. A consistent one narrows the interval. One that
+    /// contradicts it means d moved (niri busy or idle, another client's frame
+    /// in flight); d moved just past the commits that saw it change, so it is
+    /// taken at the near edge of the new observation: the lower edge when d
+    /// grew (a frame missed its vblank), the upper one when it shrank (a frame
+    /// made the vblank before its target).
+    #[must_use]
+    pub(crate) fn observe(self, lead_ns: i64, period_ns: i64) -> Self {
+        let seen = Self::from_lead(lead_ns, period_ns);
+        let lo = self.lo.max(seen.lo);
+        let hi = self.hi.min(seen.hi);
+        if lo <= hi {
+            Self { lo, hi }
+        } else if seen.lo > self.hi {
+            Self {
+                lo: seen.lo,
+                hi: seen.lo,
+            }
+        } else {
+            Self {
+                lo: seen.hi,
+                hi: seen.hi,
+            }
+        }
+    }
+
+    /// Best estimate of d: the middle of what is known.
+    pub(crate) fn estimate(self) -> i64 {
+        self.lo + (self.hi - self.lo) / 2
+    }
+
+    /// Lead to aim commits at: the middle of the latch window `[d, d + P)` for
+    /// the estimated d, half a period from either edge.
+    pub(crate) fn aim(self, period_ns: i64) -> i64 {
+        self.estimate() + period_ns / 2
+    }
+}
+
+/// A presented frame: the vblank it was shown at and the compositor's counter.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Anchor {
+    pub(crate) vblank: Instant,
+    pub(crate) seq: u64,
+}
+
+/// When to start the next attempt and the vblank it is for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Plan {
+    /// Vblank counter the frame is meant to be shown at.
+    pub(crate) seq: u64,
+    /// When to start the attempt so its commit lands `aim` before that vblank.
+    pub(crate) start: Instant,
+}
+
+/// Plans the next frame: the vblank `earliest` (a counter value, at least
+/// the anchor's) or, when its commit could no longer land in the middle of
+/// that vblank's window (more than half a period late at `now`), the first
+/// later vblank where it can. The vblank time is the anchor's plus whole
+/// periods, the commit `aim` before it, the start `work` before the commit.
+/// Never earlier than `earliest`, so a late frame costs one refresh, not a
+/// shorter hold of the next.
+pub(crate) fn plan(
+    anchor: Anchor,
+    earliest: u64,
+    period: Duration,
+    aim_ns: i64,
+    work: Duration,
+    now: Instant,
+) -> Option<Plan> {
+    let period_ns = i128::from(nanos(period).max(1));
+    let periods = i128::from(earliest.saturating_sub(anchor.seq));
+    // Start relative to now, in nanoseconds.
+    let mut offset = i128::from(signed_ns(anchor.vblank, now)) + periods * period_ns
+        - i128::from(aim_ns)
+        - i128::from(nanos(work));
+    let mut seq = earliest.max(anchor.seq);
+    let late = -period_ns / 2 - offset;
+    if late > 0 {
+        let skip = (late + period_ns - 1) / period_ns;
+        seq = seq.saturating_add(u64::try_from(skip).ok()?);
+        offset += skip * period_ns;
+    }
+    Some(Plan {
+        seq,
+        start: shifted(now, i64::try_from(offset).ok()?)?,
+    })
+}
+
+/// A planned vblank on a particular clock.
+#[derive(Clone, Copy, Debug)]
+struct Target {
+    seq: u64,
+    period: Duration,
+}
+
+/// A committed frame awaiting or having its presentation feedback.
+#[derive(Clone, Copy, Debug)]
+struct Commit {
+    frame: u64,
+    at: Instant,
+    /// Vblank the frame was planned for, when it was.
+    target: Option<Target>,
+    /// Vblank it was shown at, once feedback said.
+    shown: Option<u64>,
+}
+
+/// Frames kept for feedback: more than the compositor ever has in flight.
+const COMMITS: usize = 8;
+/// Work durations the estimate looks at.
+const WORK: usize = 8;
+/// An anchor older than this is stale: the output stopped presenting (hidden,
+/// discarded frames); the timer floor takes over until feedback resumes.
+const FRESH: Duration = Duration::from_secs(1);
+
+/// Feedback-driven state of the vblank lock: commit times, the latch window,
+/// the last presented vblank, recent work durations.
+#[derive(Debug, Default)]
+pub(crate) struct VblankLock {
+    latch: Option<Latch>,
+    anchor: Option<Anchor>,
+    commits: [Option<Commit>; COMMITS],
+    work: [Duration; WORK],
+    works: usize,
+    /// Target of the planned, not yet committed frame.
+    next_target: Option<Target>,
+}
+
+impl VblankLock {
+    /// Forgets everything: a new divisor, period or surface.
+    pub(crate) fn reset(&mut self) {
+        *self = Self::default();
+    }
+
+    pub(crate) fn has_plan(&self) -> bool {
+        self.next_target.is_some()
+    }
+
+    pub(crate) fn clear_plan(&mut self) {
+        self.next_target = None;
+    }
+
+    /// Frame `frame` was committed; its attempt started at `started` and the
+    /// present returned at `completed` (no earlier than the commit).
+    pub(crate) fn committed(&mut self, frame: u64, started: Instant, completed: Instant) {
+        let commit = Commit {
+            frame,
+            at: completed,
+            target: self.next_target.take(),
+            shown: None,
+        };
+        let slot = usize::try_from(frame % COMMITS as u64).expect("below COMMITS");
+        self.commits[slot] = Some(commit);
+        self.work[self.works % WORK] = completed.saturating_duration_since(started);
+        self.works = self.works.wrapping_add(1);
+    }
+
+    /// Frame `frame` was shown at vblank `seq`, at `vblank`.
+    pub(crate) fn presented(&mut self, frame: u64, vblank: Instant, seq: u64, period: Duration) {
+        let slot = usize::try_from(frame % COMMITS as u64).expect("below COMMITS");
+        if let Some(commit) = self.commits[slot]
+            .as_mut()
+            .filter(|commit| commit.frame == frame)
+        {
+            commit.shown = Some(seq);
+            let lead = signed_ns(vblank, commit.at);
+            let period_ns = nanos(period);
+            self.latch = Some(match self.latch {
+                Some(latch) => latch.observe(lead, period_ns),
+                None => Latch::from_lead(lead, period_ns),
+            });
+        }
+        if self.anchor.is_none_or(|anchor| seq >= anchor.seq) {
+            self.anchor = Some(Anchor { vblank, seq });
+        }
+    }
+
+    /// Median of the recent work durations.
+    fn work(&self) -> Duration {
+        let len = self.works.min(WORK);
+        let mut recent = self.work;
+        let recent = &mut recent[..len];
+        recent.sort_unstable();
+        recent.get(len / 2).copied().unwrap_or_default()
+    }
+
+    /// The vblank the newest committed frame is, or will be, shown at: the
+    /// reported one, never earlier than a plan on the same clock, or
+    /// predicted from its commit time and d.
+    fn newest_shown(&self, anchor: Anchor, latch: Latch, period: Duration) -> Option<u64> {
+        let newest = self
+            .commits
+            .iter()
+            .flatten()
+            .max_by_key(|commit| commit.frame)?;
+        let target = newest
+            .target
+            .filter(|target| !period_differs(target.period, period))
+            .map(|target| target.seq);
+        Some(match (newest.shown, target) {
+            (Some(shown), Some(target)) => shown.max(target),
+            (Some(shown), None) => shown,
+            (None, Some(target)) => target,
+            (None, None) => {
+                let period_ns = i128::from(nanos(period).max(1));
+                let ahead =
+                    i128::from(signed_ns(newest.at, anchor.vblank)) + i128::from(latch.estimate());
+                let periods = ((ahead + period_ns - 1) / period_ns).max(1);
+                anchor.seq.saturating_add(u64::try_from(periods).ok()?)
+            }
+        })
+    }
+
+    /// When to start the next attempt for a steady n refreshes per frame on
+    /// `period`; `None` (keep the timer floor) without a fresh vblank anchor
+    /// or a latch estimate.
+    pub(crate) fn next(&mut self, n: u64, period: Duration, now: Instant) -> Option<Instant> {
+        // An expired anchor must not leave the previous target on the timer path.
+        self.clear_plan();
+        let (anchor, latch) = (self.anchor?, self.latch?);
+        if now.saturating_duration_since(anchor.vblank) > FRESH {
+            return None;
+        }
+        let earliest = self.newest_shown(anchor, latch, period)?.saturating_add(n);
+        let plan = plan(
+            anchor,
+            earliest,
+            period,
+            latch.aim(nanos(period)),
+            self.work(),
+            now,
+        )?;
+        self.next_target = Some(Target {
+            seq: plan.seq,
+            period,
+        });
+        Some(plan.start)
+    }
+}
+
+#[cfg(test)]
+#[path = "vblank_tests.rs"]
+mod tests;

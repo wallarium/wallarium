@@ -1,0 +1,50 @@
+// Accessibility: the appearance settings (theme, font scale) and the
+// keyboard focus ring shared by the picker's own controls (decision `gui/focus-target-keyboard-ring` and the theme ones).
+
+import { Theme } from "theme.slint";
+import { Row, Segmented } from "widgets.slint";
+import { MonitorData } from "backend.slint";
+
+export global A11y {
+    // 0 system, 1 light, 2 dark (a11y::ThemeChoice::index).
+    in-out property <int> theme-choice: 0;
+    callback theme-chosen(int);
+    // Position of the font scale among 90, 100, 110, 120, 130 % (a11y::FontScale::index).
+    in-out property <int> scale-index: 1;
+    callback scale-chosen(int);
+    // The monitor next to `from` on the desktop map in direction 0 left,
+    // 1 right, 2 up, 3 down; `from` when there is none (a11y::step_on_map).
+    pure callback map-step([MonitorData], int, int) -> int;
+    // Tile width and height, full and short text widths, desktop badge width.
+    // 0 hidden, 1 full, 2 short (frames::pill).
+    pure callback fps-pill(length, length, length, length, length) -> int;
+}
+
+// The rows of the "Appearance" settings card.
+export component AppearanceSection inherits VerticalLayout {
+    spacing: 14px;
+    Row {
+        label: @tr("Theme");
+        hint: @tr("“Follow system” uses the light or dark preference of the desktop.");
+        Segmented {
+            width: 330px * max(1, Theme.font-scale);
+            y: (parent.height - self.height) / 2;
+            accessible-label: @tr("Theme");
+            options: [@tr("Follow system"), @tr("Light"), @tr("Dark")];
+            current <=> A11y.theme-choice;
+            changed(i) => { A11y.theme-chosen(i); }
+        }
+    }
+    Row {
+        label: @tr("Text size");
+        hint: @tr("Scales every text of the window.");
+        Segmented {
+            width: 330px * max(1, Theme.font-scale);
+            y: (parent.height - self.height) / 2;
+            accessible-label: @tr("Text size");
+            options: ["90 %", "100 %", "110 %", "120 %", "130 %"];
+            current <=> A11y.scale-index;
+            changed(i) => { A11y.scale-chosen(i); }
+        }
+    }
+}

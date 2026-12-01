@@ -1,0 +1,447 @@
+#!/usr/bin/env python3
+"""Ignored tests (`#[ignore]`) on the train gate.
+
+Every `#[ignore]` test under `crates/` falls into exactly one group by its
+reason string, the `WLR_*` variables its body reads and the helpers it calls.
+Some groups run on this host at the train gate; the rest are listed with the
+reason they do not (decision `process/ignored-tests-gate`).
+
+Subcommands:
+  inventory [-v] [--json]
+           Counts per group (-v: every test; --json: machine-readable).
+           Exit 1 when a test is unclassified.
+  verify   Build the test binaries and list (never run) the ignored tests of
+           the runnable groups; fail when a classified test is not found by its
+           filter. Heavy: goes through `tools/heavy.sh --exclusive`.
+  run [--group G ...] [--dry-run]
+           Run the runnable groups (default: all) through
+           `tools/heavy.sh --exclusive`. Only at the train gate.
+
+Runnable groups:
+  gpu                Vulkan only; nextest with `--features wlr-app/bench`.
+  gpu-shader-worker  Vulkan plus WLR_SHADER_WORKER = the debug wlr-shader-worker.
+  vaapi              FFmpeg with libx264 and VA-API H.264 decode.
+  script-worker      WLR_SCRIPT_WORKER_BIN / WLR_APP_SCRIPT_WORKER = the debug
+                     wlr-script-worker; one test at a time.
+  kernel-scope       cgroup2 tests, each as the main process of a transient
+                     `Delegate=yes`, `DelegateSubgroup=manager` user unit named
+                     `wlr-owned-scope-test-<pid>` (never the live service).
+
+On this host run Python tools with /usr/bin/python3.
+"""
+
+from __future__ import annotations
+
+import argparse
+import dataclasses
+import json
+import os
+import re
+import shlex
+import subprocess
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+FEATURES = "wlr-app/bench"
+DEFAULT_HEAVY_TIMEOUT = "60m"
+UNIT_MAX_SECONDS = 300
+
+
+@dataclasses.dataclass(frozen=True)
+class Group:
+    name: str
+    runnable: bool
+    why: str
+    env: tuple[str, ...] = ()
+
+
+GROUPS = {g.name: g for g in (
+    Group("gpu", True, "Vulkan GPU only; bench tests need --features wlr-app/bench"),
+    Group("gpu-shader-worker", True, "Vulkan GPU and the matched wlr-shader-worker",
+          ("WLR_SHADER_WORKER",)),
+    Group("vaapi", True, "FFmpeg with libx264 and VA-API H.264 decode"),
+    Group("script-worker", True, "CPU, the matched wlr-script-worker; serial",
+          ("WLR_SCRIPT_WORKER_BIN", "WLR_APP_SCRIPT_WORKER")),
+    Group("kernel-scope", True,
+          "cgroup2 in an isolated delegated user unit (systemd-run), never the live service",
+          ("WLR_MANAGER_SCOPE_FIXTURE",)),
+    Group("helper", False,
+          "child-process helper of another ignored test; its parent runs it"),
+    Group("probe", False,
+          "runs inside a delegated unit under its own tools/*_probe.py, which owns the state dir"),
+    Group("measurement", False,
+          "measurement or benchmark: prints figures, no pass/fail; its report runs it in release"),
+    Group("never-run", False,
+          "authors marked it source-only / NOT_RUN; a first run is a separate task"),
+    Group("cef", False,
+          "needs the pinned CEF135 runtime and helper (WLR_CEF_RUNTIME/WLR_CEF_HELPER, "
+          "WLR_WEB_CHROMIUM) and an exclusive CEF/GPU slot; no runtime contract for the gate yet"),
+    Group("audio", False,
+          "creates or owns a sink on the audio server; on this host that is the user's "
+          "live desktop sound, and there is no isolated audio server for tests"),
+    Group("desktop", False,
+          "needs a live X server or Wayland compositor; the gate never touches the user's desktop"),
+    Group("local-content", False,
+          "reads the user's local Steam/Workshop content or private originals, which are "
+          "not in git; compat_run covers the corpus"),
+    Group("appointment", False,
+          "per-test evidence contract (fresh output dirs, pinned inputs/ELF, external "
+          "wall/RSS guard) with its own driver"),
+    Group("unclassified", False, "no rule matched: add a rule to tools/ignored_gate.py"),
+)}
+
+PROVIDED_ENV = {v for g in GROUPS.values() if g.runnable for v in g.env}
+
+IGNORE = re.compile(r'^\s*#\[ignore(?:\s*=\s*"((?:[^"\\]|\\.)*)")?\]')
+FN = re.compile(r'\bfn\s+(\w+)')
+ENV = re.compile(r'"(WLR_[A-Z0-9_]+)"')
+REASON_ENV = re.compile(r'\bWLR_[A-Z0-9_]+')
+SHADER_WORKER_HELPER = re.compile(r'\bworker\(\)')
+
+# Strong markers of a per-test evidence contract.
+APPOINTMENT = re.compile(r'(?i:appoint|evidence|fresh|\bbind)|\bRoot\b|\bSHA(256)?\b|procfd')
+LOCAL = re.compile(r'Steam|Workshop|corpus|Rick|private|local real|local Scene|receipt|original',
+                   re.I)
+LOCAL_ENV = re.compile(r'CORPUS|PROJECT|ASSETS|REAL_|_SOURCE|LOCAL_C')
+
+
+@dataclasses.dataclass
+class IgnoredTest:
+    package: str
+    path: str
+    line: int
+    name: str
+    reason: str
+    env: tuple[str, ...]
+    calls_shader_worker: bool
+    group: str = "unclassified"
+
+
+def _body(lines: list[str], start: int) -> str:
+    depth, opened, out = 0, False, []
+    for line in lines[start:]:
+        out.append(line)
+        depth += line.count("{") - line.count("}")
+        opened = opened or "{" in line
+        if opened and depth <= 0:
+            break
+    return "\n".join(out)
+
+
+def scan_source(package: str, path: str, text: str) -> list[IgnoredTest]:
+    lines = text.splitlines()
+    found = []
+    for index, line in enumerate(lines):
+        match = IGNORE.match(line)
+        if not match:
+            continue
+        for fn_index in range(index + 1, min(index + 20, len(lines))):
+            fn = FN.search(lines[fn_index])
+            if fn:
+                break
+        else:
+            raise ValueError(f"{path}:{index + 1}: #[ignore] without a following fn")
+        body = _body(lines, fn_index)
+        found.append(IgnoredTest(
+            package=package, path=path, line=index + 1, name=fn.group(1),
+            reason=(match.group(1) or "").replace('\\"', '"'),
+            env=tuple(sorted(set(ENV.findall(body)))),
+            calls_shader_worker=bool(SHADER_WORKER_HELPER.search(body))))
+    return found
+
+
+def classify(test: IgnoredTest) -> str:
+    """The group of a test; the first matching rule wins."""
+    reason = test.reason
+    env = set(test.env) | set(REASON_ENV.findall(reason))
+    if re.search(r'helper of|subprocess helper|in a child process', reason):
+        return "helper"
+    if "WLR_MANAGER_SCOPE_FIXTURE" in env:
+        return "kernel-scope"
+    if re.search(r'_probe\.py', reason):
+        return "probe"
+    if re.search(r'measurement|benchmark|timing|prints|uevent', reason, re.I):
+        return "measurement"
+    if re.search(r'NOT_RUN|source-only', reason):
+        return "never-run"
+    # After the child-process helpers above, "helper" is the CEF helper.
+    if (re.search(r'CEF|Chromium|browser|\bhelper\b', reason, re.I)
+            or any(v.startswith(("WLR_CEF_", "WLR_WEB_")) for v in env)):
+        return "cef"
+    # "Pulse" capitalised is the sound server; a lowercase pulse is the scene effect.
+    if (re.search(r'(?i:\bsink\b|monitor)|\bPulse\b', reason)
+            or any(v.startswith("WLR_AUDIO_") or v.endswith("_SINK") for v in env)):
+        return "audio"
+    if re.search(r'X server|Wayland', reason):
+        return "desktop"
+    if APPOINTMENT.search(reason):
+        return "appointment"
+    if LOCAL.search(reason) or any(LOCAL_ENV.search(v) for v in env):
+        return "local-content"
+    if env - PROVIDED_ENV:
+        return "appointment"
+    if env & {"WLR_SCRIPT_WORKER_BIN", "WLR_APP_SCRIPT_WORKER"}:
+        return "script-worker"
+    if "WLR_SHADER_WORKER" in env or test.calls_shader_worker:
+        return "gpu-shader-worker"
+    # "ENV only" with no variable named: a helper reads inputs the gate does not have.
+    if re.match(r'ENV', reason):
+        return "appointment"
+    if re.search(r'\bFFmpeg\b.*\blibx264\b.*\bVA-API H\.264 decode\b', reason, re.I):
+        return "vaapi"
+    if re.search(r'Vulkan|GPU|image gate', reason, re.I):
+        return "gpu"
+    if "cef" in Path(test.path).name:
+        return "cef"
+    return "unclassified"
+
+
+def scan(root: Path = ROOT) -> list[IgnoredTest]:
+    tests = []
+    for path in sorted((root / "crates").rglob("*.rs")):
+        rel = path.relative_to(root)
+        if "target" in rel.parts:
+            continue
+        for test in scan_source(rel.parts[1], str(rel), path.read_text(encoding="utf-8")):
+            test.group = classify(test)
+            tests.append(test)
+    return tests
+
+
+def problems(tests: list[IgnoredTest]) -> list[str]:
+    out = [f"{t.path}:{t.line} {t.name}: unclassified ({t.reason!r})"
+           for t in tests if t.group == "unclassified"]
+    seen: dict[tuple[str, str], str] = {}
+    for t in tests:
+        key = (t.package, t.name)
+        if key in seen and seen[key] != t.group and GROUPS[t.group].runnable:
+            out.append(f"{t.package}::{t.name}: in groups {seen[key]} and {t.group}; "
+                       "a name filter cannot tell them apart")
+        seen.setdefault(key, t.group)
+    return out
+
+
+def nextest_filter(tests: list[IgnoredTest]) -> str:
+    by_package: dict[str, list[str]] = {}
+    for t in tests:
+        by_package.setdefault(t.package, []).append(t.name)
+    parts = [f"(package({pkg}) & test(/(^|::)({'|'.join(sorted(set(names)))})$/))"
+             for pkg, names in sorted(by_package.items())]
+    return " | ".join(parts)
+
+
+def target_dir(root: Path = ROOT) -> Path:
+    value = os.environ.get("CARGO_TARGET_DIR")
+    return Path(value) if value else root / "target"
+
+
+def heavy(command: list[str], exclusive: bool = True) -> list[str]:
+    """The gate holds all three slots; `verify` (a listing) takes one, with cargo -j 4."""
+    if exclusive:
+        return [str(ROOT / "tools" / "heavy.sh"), "--exclusive", "--", *command]
+    jobs = [("4" if i and command[i - 1] in ("-j", "--build-jobs") else c)
+            for i, c in enumerate(command)]
+    return [str(ROOT / "tools" / "heavy.sh"), "--", *jobs]
+
+
+def nextest_command(tests: list[IgnoredTest], action: str, serial: bool = False) -> list[str]:
+    # In nextest `-j` is --test-threads; cargo's build jobs are --build-jobs.
+    cmd = ["cargo", "nextest", action, "--workspace", "--build-jobs", "6", "--features", FEATURES,
+           "--run-ignored", "only"]
+    if action == "run":
+        cmd += ["--no-fail-fast", "--test-threads", "1" if serial else "6"]
+    elif action == "list":
+        cmd += ["--message-format", "json"]
+    return [*cmd, "-E", nextest_filter(tests)]
+
+
+def worker_env(target: Path) -> dict[str, str]:
+    script = str(target / "debug" / "wlr-script-worker")
+    return {"WLR_SHADER_WORKER": str(target / "debug" / "wlr-shader-worker"),
+            "WLR_SCRIPT_WORKER_BIN": script, "WLR_APP_SCRIPT_WORKER": script}
+
+
+def build_workers_command() -> list[str]:
+    return ["cargo", "build", "-j", "6", "-p", "wlr-shader-worker", "--bin", "wlr-shader-worker",
+            "-p", "wlr-script", "--bin", "wlr-script-worker"]
+
+
+def unit_command(binary: str, full_name: str, pid: int) -> list[str]:
+    return ["systemd-run", "--user", "--wait", "--pipe", "--collect",
+            "-p", "Delegate=yes", "-p", "DelegateSubgroup=manager",
+            "-p", f"RuntimeMaxSec={UNIT_MAX_SECONDS}",
+            "-E", "WLR_MANAGER_SCOPE_FIXTURE=1",
+            f"--unit=wlr-owned-scope-test-{pid}",
+            binary, "--exact", full_name, "--ignored", "--test-threads=1"]
+
+
+def listed_matches(listing: dict) -> set[tuple[str, str]]:
+    """(package, full test name) of every test the filter matched in `nextest list` JSON."""
+    out = set()
+    for suite in listing.get("rust-suites", {}).values():
+        package = suite.get("package-name") or suite.get("binary-id", "").split("::")[0]
+        for name, case in suite.get("testcases", {}).items():
+            if case.get("filter-match", {}).get("status") == "matches":
+                out.add((package, name))
+    return out
+
+
+def missing_from_listing(tests: list[IgnoredTest], listed: set[tuple[str, str]]) -> list[str]:
+    missing = []
+    for t in tests:
+        if not any(pkg == t.package and (name == t.name or name.endswith("::" + t.name))
+                   for pkg, name in listed):
+            missing.append(f"{t.package}::{t.name} ({t.path}:{t.line})")
+    return missing
+
+
+def lib_test_binary(package: str, run, exclusive: bool = True) -> str:
+    """Path of the lib unit-test binary of `package`, built with the gate's features."""
+    out = run(heavy(["cargo", "test", "-j", "6", "-p", package, "--features", "bench",
+                     "--lib", "--no-run", "--message-format", "json"], exclusive), capture=True)
+    for line in out.splitlines():
+        try:
+            message = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        target = message.get("target", {})
+        if (message.get("reason") == "compiler-artifact" and message.get("executable")
+                and "lib" in target.get("kind", []) and message.get("profile", {}).get("test")):
+            return message["executable"]
+    raise SystemExit(f"ignored_gate: no lib test binary for {package}")
+
+
+def full_test_name(binary: str, name: str, run) -> str:
+    out = run([binary, "--list", "--ignored", "--format", "terse"], capture=True)
+    names = [line.rsplit(": ", 1)[0] for line in out.splitlines() if line.endswith(": test")]
+    matches = [n for n in names if n == name or n.endswith("::" + name)]
+    if len(matches) != 1:
+        raise SystemExit(f"ignored_gate: {name}: expected one test in {binary}, got {matches}")
+    return matches[0]
+
+
+def _runner(dry_run: bool, extra_env: dict[str, str]):
+    def run(cmd: list[str], capture: bool = False, check: bool = True) -> str:
+        print("+ " + " ".join([*(f"{k}={shlex.quote(v)}" for k, v in extra_env.items()),
+                               shlex.join(cmd)]), flush=True)
+        if dry_run:
+            return ""
+        env = {**os.environ, **extra_env}
+        env.setdefault("HEAVY_TIMEOUT", DEFAULT_HEAVY_TIMEOUT)
+        result = subprocess.run(cmd, cwd=ROOT, env=env, text=True,
+                                stdout=subprocess.PIPE if capture else None)
+        if check and result.returncode != 0:
+            raise subprocess.CalledProcessError(result.returncode, cmd)
+        return result.stdout or ""
+    return run
+
+
+def cmd_inventory(args) -> int:
+    tests = scan()
+    if args.json:
+        json.dump([dataclasses.asdict(t) for t in tests], sys.stdout, indent=1)
+        print()
+    else:
+        print(f"ignored tests: {len(tests)}")
+        for name, group in GROUPS.items():
+            members = [t for t in tests if t.group == name]
+            if not members:
+                continue
+            state = "RUN " if group.runnable else "skip"
+            print(f"  {state} {name:18} {len(members):4}  {group.why}")
+            if args.verbose:
+                for t in members:
+                    print(f"         {t.path}:{t.line} {t.name}")
+    issues = problems(tests)
+    for issue in issues:
+        print(f"ignored_gate: {issue}", file=sys.stderr)
+    return 1 if issues else 0
+
+
+def _selected(tests: list[IgnoredTest], groups: list[str]) -> dict[str, list[IgnoredTest]]:
+    return {g: [t for t in tests if t.group == g] for g in groups
+            if any(t.group == g for t in tests)}
+
+
+def _check(tests: list[IgnoredTest]) -> None:
+    issues = problems(tests)
+    if issues:
+        raise SystemExit("ignored_gate: " + "\nignored_gate: ".join(issues))
+
+
+def cmd_verify(args) -> int:
+    tests = scan()
+    _check(tests)
+    run = _runner(False, {})
+    selected = _selected(tests, [g for g in GROUPS if GROUPS[g].runnable])
+    nextest = [t for g, ts in selected.items() if g != "kernel-scope" for t in ts]
+    listing = run(heavy(nextest_command(nextest, "list"), exclusive=False), capture=True)
+    missing = missing_from_listing(nextest, listed_matches(json.loads(listing)))
+    for t in selected.get("kernel-scope", []):
+        binary = lib_test_binary(t.package, run, exclusive=False)
+        print(f"kernel-scope: {full_test_name(binary, t.name, run)}")
+    for line in missing:
+        print(f"ignored_gate: not found by the filter: {line}", file=sys.stderr)
+    found = len(nextest) - len(missing)
+    print(f"verify: {found}/{len(nextest)} nextest tests found; "
+          f"{len(selected.get('kernel-scope', []))} kernel-scope tests resolved")
+    return 1 if missing else 0
+
+
+def cmd_run(args) -> int:
+    tests = scan()
+    _check(tests)
+    groups = args.group or [g for g in GROUPS if GROUPS[g].runnable]
+    for g in groups:
+        if g not in GROUPS or not GROUPS[g].runnable:
+            raise SystemExit(f"ignored_gate: {g} is not a runnable group")
+    selected = _selected(tests, groups)
+    target = target_dir()
+    workers = worker_env(target)
+    if {"gpu-shader-worker", "script-worker"} & selected.keys():
+        _runner(args.dry_run, {})(heavy(build_workers_command()))
+    results: dict[str, str] = {}
+    for group, members in selected.items():
+        env = {k: v for k, v in workers.items() if k in GROUPS[group].env}
+        run = _runner(args.dry_run, env)
+        try:
+            if group == "kernel-scope":
+                for t in members:
+                    if args.dry_run:
+                        binary, full = f"<{t.package} lib test binary>", f"<...>::{t.name}"
+                    else:
+                        binary = lib_test_binary(t.package, run)
+                        full = full_test_name(binary, t.name, run)
+                    run(heavy(unit_command(binary, full, os.getpid())))
+            else:
+                run(heavy(nextest_command(members, "run", serial=group == "script-worker")))
+            results[group] = "dry-run" if args.dry_run else "ok"
+        except subprocess.CalledProcessError as error:
+            results[group] = f"FAILED (exit {error.returncode})"
+    print("\nignored-tests gate:")
+    for group, members in selected.items():
+        print(f"  {group:18} {len(members):4}  {results.get(group, 'not run')}")
+    skipped = [t for t in tests if not GROUPS[t.group].runnable]
+    print(f"  not run on this host: {len(skipped)} (`inventory -v` lists them with reasons)")
+    return 0 if all(r in ("ok", "dry-run") for r in results.values()) else 1
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    sub = parser.add_subparsers(dest="command", required=True)
+    inventory = sub.add_parser("inventory")
+    inventory.add_argument("-v", "--verbose", action="store_true")
+    inventory.add_argument("--json", action="store_true")
+    inventory.set_defaults(func=cmd_inventory)
+    sub.add_parser("verify").set_defaults(func=cmd_verify)
+    run = sub.add_parser("run")
+    run.add_argument("--group", action="append", choices=[g for g in GROUPS if GROUPS[g].runnable])
+    run.add_argument("--dry-run", action="store_true")
+    run.set_defaults(func=cmd_run)
+    args = parser.parse_args(argv)
+    return args.func(args)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

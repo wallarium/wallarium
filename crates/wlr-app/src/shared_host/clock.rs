@@ -1,0 +1,201 @@
+//! The source clock of a Shared group or an independent output: visual time
+//! from hosted sound while it drives the picture, else from local time at
+//! the playback rate.
+//!
+//! Local time is the wall time without intentional desktop pauses, scaled by
+//! the rate through [`RateClock`], the same link the ordinary presenter uses
+//! (decision `scene/playback-rate-clock`): a rate change keeps the position
+//! and changes only the slope. The host sets the rate at startup.
+use std::time::{Duration, Instant};
+
+use wlr_control::protocol::PlaybackRate;
+
+use super::single::ClockPolicy;
+use crate::managed_audio::clock::MediaTime;
+use crate::manager::WorkerControl;
+use crate::playback_rate::RateClock;
+
+/// Presenter-local elapsed time excludes intentional policy pauses. Hosted
+/// controller media time remains owned by App. Only media advance actually
+/// observed across a pause is excluded, so already-frozen PCM is not rebased twice.
+pub(super) struct SourceClock {
+    started: Instant,
+    paused_since: Option<Instant>,
+    paused_total: Duration,
+    hosted_pause_anchor: Option<Duration>,
+    hosted_excluded: Duration,
+    /// Last visual time derived from the hosted clock, including any look-ahead.
+    last_hosted: Option<Duration>,
+    /// The hosted sound was detached (decision `groups/sound-failure-keeps-picture`):
+    /// local time continued from the last hosted position, so the picture goes
+    /// on from where the sound left it instead of jumping.
+    detached: bool,
+    /// Local media time: pause-free elapsed time at the playback rate. Hosted
+    /// time is already scaled by the actor and never passes through it.
+    media: RateClock,
+    /// The manager was told this clock's rate (status `applied_playback_rate`).
+    rate_reported: bool,
+    policy: ClockPolicy,
+}
+
+impl SourceClock {
+    /// A clock at normal speed. A held clock ([`ClockPolicy::hold_until_audio`])
+    /// starts at its first sample with sound allowed; otherwise local time is
+    /// the elapsed time since `started`.
+    pub(super) fn new(started: Instant, policy: ClockPolicy) -> Self {
+        let media = if policy.hold_until_audio {
+            RateClock::new(PlaybackRate::NORMAL)
+        } else {
+            RateClock::from_zero(PlaybackRate::NORMAL)
+        };
+        Self {
+            started,
+            paused_since: None,
+            paused_total: Duration::ZERO,
+            hosted_pause_anchor: None,
+            hosted_excluded: Duration::ZERO,
+            last_hosted: None,
+            detached: false,
+            media,
+            rate_reported: false,
+            policy,
+        }
+    }
+
+    pub(super) fn with_rate(mut self, rate: PlaybackRate) -> Self {
+        self.media.set_rate(rate);
+        self
+    }
+
+    pub(super) fn rate(&self) -> PlaybackRate {
+        self.media.rate()
+    }
+
+    /// Changes the rate on the fly: local time reached at `now` stays where it
+    /// is and runs on at `rate`. The manager learns the new rate from the next
+    /// [`Self::report_rate`] (hosted sound reports its own).
+    pub(super) fn set_rate(&mut self, now: Instant, rate: PlaybackRate) {
+        if rate == self.media.rate() {
+            return;
+        }
+        let elapsed = self.elapsed(now);
+        self.media.set_rate_at(elapsed, rate);
+        self.rate_reported = false;
+    }
+
+    /// Tells the manager the source's rate once this clock is the picture's:
+    /// at once without hosted sound, else once the sound is detached (decision
+    /// `protocol/playback-rate-executed`: until then the actor reports the
+    /// audible rate; after the detach nobody else does).
+    pub(super) fn report_rate(&mut self, control: &WorkerControl) {
+        if self.rate_reported || control.controller_audio() {
+            return;
+        }
+        self.rate_reported = true;
+        if let Err(error) = control.playback_rate(self.rate()) {
+            eprintln!("shared group: playback rate report: {error:#}");
+        }
+    }
+
+    /// Visual time at `sample_at`, which can be a future commit deadline.
+    /// Hosted sound projects its current position toward `sample_at` through queued PCM.
+    pub(super) fn visual(
+        &mut self,
+        management: Option<&WorkerControl>,
+        sample_at: Instant,
+    ) -> Duration {
+        // Always validate the real hosted clock, including paused health
+        // updates. This visual offset neither owns nor rewrites audio time.
+        let allowed = management.is_none_or(WorkerControl::audio_allowed);
+        let predict_at =
+            (!self.paused() && (!self.policy.hold_until_audio || allowed)).then_some(sample_at);
+        match management.and_then(|control| control.hosted_media_sample(predict_at)) {
+            Some(observed) => self.hosted_visual(observed),
+            None => {
+                if let Some(control) = management {
+                    // A detached hosted sound hands the rate report to this clock.
+                    self.report_rate(control);
+                }
+                self.local_elapsed(sample_at, allowed)
+            }
+        }
+    }
+
+    fn hosted_visual(&mut self, observed: MediaTime) -> Duration {
+        let paused = self.paused();
+        let mut elapsed = self.hosted_elapsed(observed.position, paused);
+        if !paused {
+            let advance = observed
+                .projected_position
+                .saturating_sub(observed.position);
+            elapsed = elapsed.saturating_add(advance);
+        }
+        // A real-time sample can trail a previous prediction. Keep the
+        // visual position until the observed clock catches up.
+        elapsed = elapsed.max(self.last_hosted.unwrap_or_default());
+        self.last_hosted = Some(elapsed);
+        elapsed
+    }
+
+    /// Visual time without a hosted clock: local time at the rate, continued
+    /// from the last hosted position once hosted sound was detached. A held
+    /// clock does not run while `allowed` is false.
+    fn local_elapsed(&mut self, now: Instant, allowed: bool) -> Duration {
+        let elapsed = self.elapsed(now);
+        let local = if allowed || !self.policy.hold_until_audio {
+            // RateClock keeps its latest wall sample when a routine service
+            // runs before a frame's predicted commit time has been reached.
+            self.media.sample(elapsed)
+        } else {
+            self.media.hold();
+            self.media.media()
+        };
+        if !self.detached
+            && let Some(hosted) = self.last_hosted
+        {
+            self.detached = true;
+            self.media.set_media(hosted);
+            return hosted;
+        }
+        local
+    }
+
+    pub(super) fn paused(&self) -> bool {
+        self.paused_since.is_some()
+    }
+
+    pub(super) fn set_paused(&mut self, now: Instant, paused: bool) {
+        if paused {
+            self.paused_since.get_or_insert(now);
+        } else if let Some(since) = self.paused_since.take() {
+            self.paused_total = self
+                .paused_total
+                .saturating_add(now.saturating_duration_since(since));
+        }
+    }
+
+    /// Wall time since the start without the desktop pauses.
+    fn elapsed(&self, now: Instant) -> Duration {
+        let end = self.paused_since.unwrap_or(now);
+        end.saturating_duration_since(self.started)
+            .saturating_sub(self.paused_total)
+    }
+
+    pub(super) fn hosted_elapsed(&mut self, observed: Duration, paused: bool) -> Duration {
+        if paused {
+            let anchor = *self.hosted_pause_anchor.get_or_insert(observed);
+            anchor.saturating_sub(self.hosted_excluded)
+        } else {
+            if let Some(anchor) = self.hosted_pause_anchor.take() {
+                self.hosted_excluded = self
+                    .hosted_excluded
+                    .saturating_add(observed.saturating_sub(anchor));
+            }
+            observed.saturating_sub(self.hosted_excluded)
+        }
+    }
+}
+
+#[cfg(test)]
+#[path = "clock_tests.rs"]
+mod tests;

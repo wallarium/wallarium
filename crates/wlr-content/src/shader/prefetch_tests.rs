@@ -1,0 +1,365 @@
+use std::sync::atomic::AtomicUsize;
+
+use super::*;
+use crate::shader::model::SpikeError;
+
+#[test]
+fn helper_count_uses_worker_cpus_or_available_parallelism() {
+    for (cpus, available, expected) in [
+        (Some(14), 16, 4),
+        (Some(3), 16, 2),
+        (Some(1), 16, 0),
+        (None, 1, 0),
+        (None, 2, 1),
+        (None, 16, 4),
+    ] {
+        assert_eq!(
+            helper_count(cpus, available),
+            expected,
+            "{cpus:?}, {available}"
+        );
+    }
+}
+
+fn request(label: &str) -> CompileRequest {
+    CompileRequest::Prepare(SourceProgram {
+        label: label.into(),
+        vertex: String::new(),
+        fragment: String::new(),
+        material_constants: Default::default(),
+        override_constants: Default::default(),
+        material_combos: Default::default(),
+        override_combos: Default::default(),
+        material_textures: Default::default(),
+        override_textures: Default::default(),
+        closure: Vec::new(),
+        scripted_constants: Default::default(),
+    })
+}
+
+fn plan(labels: &[&str]) -> Plan {
+    let mut plan = Plan::default();
+    for label in labels {
+        let CompileRequest::Prepare(source) = request(label) else {
+            unreachable!();
+        };
+        assert!(plan.push(source));
+    }
+    plan
+}
+
+fn options(host: &(dyn ShaderCompileHost + Sync)) -> SceneLoadOptions<'_> {
+    SceneLoadOptions {
+        shader_host: host,
+        deadline: Instant::now() + Duration::from_secs(5),
+        cancel: &|| false,
+    }
+}
+
+fn run_worker(host: &PrefetchHost<'_>) {
+    thread::scope(|scope| scope.spawn(|| host.run_worker(1)).join().unwrap());
+}
+
+#[derive(Debug)]
+struct Cleanup {
+    retired: Arc<AtomicUsize>,
+    fail_first: bool,
+}
+
+impl ShaderWorkerCleanup for Cleanup {
+    fn retry_retire(&mut self, _: Instant) -> Result<(), CleanupError> {
+        if std::mem::take(&mut self.fail_first) {
+            return Err(CleanupError {
+                reason: "still running".into(),
+            });
+        }
+        self.retired.fetch_add(1, Relaxed);
+        Ok(())
+    }
+}
+
+struct Probe {
+    loader: thread::ThreadId,
+    loader_calls: AtomicUsize,
+    worker_calls: AtomicUsize,
+    loader_deadline: Mutex<Option<Instant>>,
+    speculative: Speculative,
+}
+
+enum Speculative {
+    Failed,
+    Unconfirmed(Arc<AtomicUsize>),
+}
+
+impl Probe {
+    fn new(speculative: Speculative) -> Self {
+        Self {
+            loader: thread::current().id(),
+            loader_calls: AtomicUsize::new(0),
+            worker_calls: AtomicUsize::new(0),
+            loader_deadline: Mutex::new(None),
+            speculative,
+        }
+    }
+}
+
+impl ShaderCompileHost for Probe {
+    fn transact(
+        &self,
+        _: &CompileRequest,
+        deadline: Instant,
+        cancel: &dyn Fn() -> bool,
+    ) -> Result<CompileResponse, ShaderHostError> {
+        if thread::current().id() == self.loader {
+            self.loader_calls.fetch_add(1, Relaxed);
+            *self
+                .loader_deadline
+                .lock()
+                .expect("fixture deadline poisoned") = Some(deadline);
+            return Ok(CompileResponse::Prepared(Err(SpikeError::new(
+                "fixture",
+                "loader",
+                if cancel() {
+                    "loader cancel"
+                } else {
+                    "loader result"
+                },
+            ))));
+        }
+        self.worker_calls.fetch_add(1, Relaxed);
+        match &self.speculative {
+            Speculative::Failed => Err(ShaderHostError::Failed("speculative failure".into())),
+            Speculative::Unconfirmed(retired) => Err(ShaderHostError::CleanupUnconfirmed {
+                reason: "speculative cleanup".into(),
+                cleanup: Box::new(Cleanup {
+                    retired: Arc::clone(retired),
+                    fail_first: false,
+                }),
+            }),
+        }
+    }
+}
+
+#[test]
+fn loader_claims_a_queued_key_and_the_pool_skips_it() {
+    let inner = Probe::new(Speculative::Failed);
+    let options = options(&inner);
+    let host = PrefetchHost::new(&options, plan(&["first", "first"]));
+    assert!(matches!(
+        host.transact(&request("first"), options.deadline, options.cancel),
+        Ok(CompileResponse::Prepared(Err(error))) if error.detail == "loader result"
+    ));
+    run_worker(&host);
+    assert_eq!(inner.loader_calls.load(Relaxed), 1);
+    assert_eq!(inner.worker_calls.load(Relaxed), 0);
+}
+
+#[test]
+fn same_label_with_different_request_bytes_misses() {
+    let inner = Probe::new(Speculative::Failed);
+    let options = options(&inner);
+    let host = PrefetchHost::new(&options, plan(&["first"]));
+    let mut changed = request("first");
+    let CompileRequest::Prepare(source) = &mut changed else {
+        unreachable!();
+    };
+    source.vertex.push_str("changed vertex stage");
+    host.transact(&changed, options.deadline, options.cancel)
+        .unwrap();
+    run_worker(&host);
+    assert_eq!(inner.loader_calls.load(Relaxed), 1);
+    assert_eq!(inner.worker_calls.load(Relaxed), 1);
+}
+
+#[test]
+fn failed_speculation_retries_with_the_loader_cancel_and_deadline() {
+    let inner = Probe::new(Speculative::Failed);
+    let options = options(&inner);
+    let host = PrefetchHost::new(&options, plan(&["first"]));
+    run_worker(&host);
+    let deadline = Instant::now() + Duration::from_secs(2);
+    assert!(matches!(
+        host.transact(&request("first"), deadline, &|| true),
+        Ok(CompileResponse::Prepared(Err(error))) if error.detail == "loader cancel"
+    ));
+    assert_eq!(
+        *inner
+            .loader_deadline
+            .lock()
+            .expect("fixture deadline poisoned"),
+        Some(deadline)
+    );
+    assert_eq!(inner.loader_calls.load(Relaxed), 1);
+    assert_eq!(inner.worker_calls.load(Relaxed), 1);
+}
+
+#[test]
+fn unconfirmed_result_transfers_its_owner_without_retrying_prepare() {
+    let retired = Arc::new(AtomicUsize::new(0));
+    let inner = Probe::new(Speculative::Unconfirmed(Arc::clone(&retired)));
+    let options = options(&inner);
+    let host = PrefetchHost::new(&options, plan(&["first"]));
+    run_worker(&host);
+    let Err(ShaderHostError::CleanupUnconfirmed {
+        reason,
+        mut cleanup,
+    }) = host.transact(&request("first"), options.deadline, options.cancel)
+    else {
+        panic!("the owner must be handed to the loader");
+    };
+    assert_eq!(reason, "speculative cleanup");
+    assert_eq!(inner.loader_calls.load(Relaxed), 0);
+    assert!(host.reconcile(Ok(())).is_ok());
+    cleanup.retry_retire(options.deadline).unwrap();
+    assert_eq!(retired.load(Relaxed), 1);
+}
+
+#[test]
+fn unconsumed_owners_join_the_loader_owner_even_when_one_retry_fails() {
+    let retired = Arc::new(AtomicUsize::new(0));
+    let inner = Probe::new(Speculative::Unconfirmed(Arc::clone(&retired)));
+    let options = options(&inner);
+    let host = PrefetchHost::new(&options, plan(&["second", "third"]));
+    run_worker(&host);
+    run_worker(&host);
+    let Err(ContentError::ShaderWorkerCleanupUnconfirmed {
+        asset,
+        reason,
+        mut cleanup,
+        load_error,
+    }) = host.reconcile::<()>(Err(ContentError::ShaderWorkerCleanupUnconfirmed {
+        asset: "first".into(),
+        reason: "loader cleanup".into(),
+        cleanup: Box::new(Cleanup {
+            retired: Arc::clone(&retired),
+            fail_first: true,
+        }),
+        load_error: Some(Box::new(crate::unsupported(
+            "materials/a.json",
+            "unsupported blend mode",
+        ))),
+    }))
+    else {
+        panic!("all cleanup owners must survive reconciliation");
+    };
+    assert_eq!(asset, "first");
+    assert_eq!(reason, "loader cleanup");
+    assert!(matches!(
+        load_error.as_deref(),
+        Some(ContentError::Unsupported { asset, feature })
+            if asset == "materials/a.json" && feature == "unsupported blend mode"
+    ));
+    assert!(cleanup.retry_retire(options.deadline).is_err());
+    assert_eq!(retired.load(Relaxed), 2);
+    cleanup.retry_retire(options.deadline).unwrap();
+    assert_eq!(retired.load(Relaxed), 3);
+}
+
+#[test]
+fn unconsumed_owner_replaces_an_otherwise_successful_load() {
+    let retired = Arc::new(AtomicUsize::new(0));
+    let inner = Probe::new(Speculative::Unconfirmed(Arc::clone(&retired)));
+    let options = options(&inner);
+    let host = PrefetchHost::new(&options, plan(&["first"]));
+    run_worker(&host);
+    let Err(ContentError::ShaderWorkerCleanupUnconfirmed {
+        asset,
+        reason,
+        mut cleanup,
+        load_error,
+    }) = host.reconcile(Ok(()))
+    else {
+        panic!("an unconsumed owner prevents a clean return");
+    };
+    assert_eq!(asset, "first");
+    assert_eq!(reason, "speculative cleanup");
+    assert!(load_error.is_none());
+    cleanup.retry_retire(options.deadline).unwrap();
+    assert_eq!(retired.load(Relaxed), 1);
+}
+
+#[test]
+fn unconsumed_owner_preserves_the_loader_error_and_asset() {
+    let retired = Arc::new(AtomicUsize::new(0));
+    let inner = Probe::new(Speculative::Unconfirmed(Arc::clone(&retired)));
+    let options = options(&inner);
+    let host = PrefetchHost::new(&options, plan(&["speculative-effect.json"]));
+    run_worker(&host);
+
+    let loader_error = crate::unsupported("materials/a.json", "unsupported blend mode");
+    let loader_text = loader_error.to_string();
+    let Err(ContentError::ShaderWorkerCleanupUnconfirmed {
+        asset,
+        reason,
+        mut cleanup,
+        load_error,
+    }) = host.reconcile::<()>(Err(loader_error))
+    else {
+        panic!("the speculative cleanup owner must reach the host");
+    };
+    assert_eq!(asset, "materials/a.json");
+    assert!(matches!(
+        load_error.as_deref(),
+        Some(ContentError::Unsupported { asset, feature })
+            if asset == "materials/a.json" && feature == "unsupported blend mode"
+    ));
+    assert_eq!(
+        reason,
+        format!(
+            "{loader_text}. Speculative shader worker retirement was unconfirmed (speculative cleanup)"
+        )
+    );
+    assert_eq!(retired.load(Relaxed), 0);
+    cleanup.retry_retire(options.deadline).unwrap();
+    assert_eq!(retired.load(Relaxed), 1);
+}
+
+#[test]
+fn leaving_the_load_cancels_and_joins_an_in_flight_worker() {
+    use std::sync::mpsc;
+
+    struct InFlight {
+        started: mpsc::Sender<()>,
+        observed_cancel: AtomicBool,
+    }
+
+    impl ShaderCompileHost for InFlight {
+        fn transact(
+            &self,
+            _: &CompileRequest,
+            deadline: Instant,
+            cancel: &dyn Fn() -> bool,
+        ) -> Result<CompileResponse, ShaderHostError> {
+            self.started.send(()).unwrap();
+            while Instant::now() < deadline {
+                if cancel() {
+                    self.observed_cancel.store(true, Relaxed);
+                    break;
+                }
+                thread::park_timeout(Duration::from_millis(1));
+            }
+            Err(ShaderHostError::Failed("fixture stopped".into()))
+        }
+    }
+
+    for load_succeeds in [true, false] {
+        let (started, signal) = mpsc::channel();
+        let inner = InFlight {
+            started,
+            observed_cancel: AtomicBool::new(false),
+        };
+        let options = options(&inner);
+        let helpers = with_scene_shader_prefetch_threads(1, Helpers::for_scene);
+        let result = plan(&["running", "queued"]).load(Some(&options), helpers, |_| {
+            signal.recv_timeout(Duration::from_secs(5)).unwrap();
+            if load_succeeds {
+                Ok(())
+            } else {
+                Err(crate::invalid("scene.json", "fixture error"))
+            }
+        });
+        assert_eq!(result.is_ok(), load_succeeds);
+        assert!(inner.observed_cancel.load(Relaxed));
+        assert!(matches!(signal.try_recv(), Err(mpsc::TryRecvError::Empty)));
+    }
+}

@@ -1,0 +1,1184 @@
+//! CPU-only controller checks. No wallpaper worker, GPU or compositor is launched.
+
+use rustix::process::{self, Pid, Signal};
+use std::{
+    fs,
+    os::unix::fs::{DirBuilderExt, PermissionsExt},
+    path::{Path, PathBuf},
+    process::{Child, Command, Output, Stdio},
+    sync::atomic::{AtomicU64, Ordering},
+    time::{Duration, Instant},
+};
+use wlr_control::protocol::DESIRED_VERSION;
+use wlr_process::exit_watch::ExitWatch;
+
+static NEXT: AtomicU64 = AtomicU64::new(0);
+/// Hang guard for controller startup/exit; waits end on the event itself.
+const CHILD_DEADLINE: Duration = Duration::from_secs(60);
+
+/// Waits for the listening socket to become readable before accepting a client.
+fn wait_readable(fd: &impl rustix::fd::AsFd, limit: Duration) -> bool {
+    let deadline = Instant::now() + limit;
+    loop {
+        let left = deadline.saturating_duration_since(Instant::now());
+        let timeout = rustix::event::Timespec::try_from(left).unwrap();
+        let mut fds = [rustix::event::PollFd::new(fd, rustix::event::PollFlags::IN)];
+        match rustix::event::poll(&mut fds, Some(&timeout)) {
+            Ok(0) => return false,
+            Ok(_) => return true,
+            Err(rustix::io::Errno::INTR) => continue,
+            Err(error) => panic!("poll: {error}"),
+        }
+    }
+}
+
+#[test]
+fn pointer_cli_accepts_on_and_off_and_checks_other_values() {
+    let fixture = Fixture::new();
+    let path = fixture.root.join("project.json");
+    fs::write(&path, br#"{"type":"video","file":"clip.mp4"}"#).unwrap();
+    let video = fixture
+        .isolate(&mut Command::new(env!("CARGO_BIN_EXE_wallarium")))
+        .arg("inspect")
+        .arg(&fixture.root)
+        .arg("--json")
+        .output()
+        .unwrap();
+    assert!(video.status.success(), "{video:?}");
+
+    fs::write(&path, br#"{"type":"web","file":"index.html"}"#).unwrap();
+    fs::write(fixture.root.join("index.html"), b"<!doctype html>").unwrap();
+    let web_guard = if cfg!(target_os = "linux") {
+        "web presentation requires explicit --web-helper PATH and --web-runtime DIR"
+    } else {
+        "there is no isolated browser runtime"
+    };
+    for (pointer, expected) in [
+        ("on", web_guard),
+        ("off", web_guard),
+        ("invalid", "--pointer expects on or off"),
+    ] {
+        let output = fixture
+            .isolate(&mut Command::new(env!("CARGO_BIN_EXE_wallarium")))
+            .arg("preview")
+            .arg(&fixture.root)
+            .args(["--pointer", pointer])
+            .output()
+            .unwrap();
+        assert!(!output.status.success(), "{pointer}: {output:?}");
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains(expected),
+            "{pointer}: {output:?}"
+        );
+    }
+}
+
+struct Fixture {
+    root: PathBuf,
+    child: Option<Child>,
+    /// Name of the boot state directory; a new name stands in for a reboot
+    /// (the launcher keys it by boot_id).
+    boot: &'static str,
+    /// Extra `serve` arguments (`--intent-dir`).
+    serve_args: Vec<std::ffi::OsString>,
+}
+impl Fixture {
+    fn new() -> Self {
+        let root = std::env::temp_dir().join(format!(
+            "wlr-manager-cli-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::DirBuilder::new().mode(0o700).create(&root).unwrap();
+        Self {
+            root,
+            child: None,
+            boot: "state",
+            serve_args: Vec::new(),
+        }
+    }
+    fn state(&self) -> PathBuf {
+        self.root.join(self.boot)
+    }
+    /// `XDG_DATA_HOME` with an `install.json` naming a fixture bundle: user-owned
+    /// 0700 executables (the manager admits paths, a worker checks the ELF).
+    fn data_home(&self) -> PathBuf {
+        let data = self.root.join("data");
+        if data.exists() {
+            return data;
+        }
+        let bin = self.root.join("bundle/bin");
+        fs::create_dir_all(&bin).unwrap();
+        fs::DirBuilder::new()
+            .mode(0o700)
+            .create(self.root.join("bundle/cef"))
+            .unwrap();
+        for name in ["wlr-shader-worker", "wlr-script-worker", "wlr-cef-helper"] {
+            let path = bin.join(name);
+            fs::write(&path, b"\x7fELF fixture").unwrap();
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let install = data.join("wallarium");
+        fs::create_dir_all(&install).unwrap();
+        fs::write(
+            install.join("install.json"),
+            serde_json::to_vec(&serde_json::json!({"version":1,
+                "service_unit":null,
+                "workers":{"shader":bin.join("wlr-shader-worker"),
+                    "script":bin.join("wlr-script-worker"),
+                    "cef_helper":bin.join("wlr-cef-helper")},
+                "cef_runtime":self.root.join("bundle/cef")}))
+            .unwrap(),
+        )
+        .unwrap();
+        data
+    }
+    /// Private runtime directory: a test manager never publishes or reads the
+    /// discovery link in the user's real runtime directory
+    /// ([`wlr_control::discovery::RUNTIME_DIR_ENV`]: `$XDG_RUNTIME_DIR`, `$TMPDIR`
+    /// on macOS; decision `manager/sigterm-sender-check`).
+    fn runtime(&self) -> PathBuf {
+        let runtime = self.root.join("runtime");
+        if !runtime.exists() {
+            fs::DirBuilder::new().mode(0o700).create(&runtime).unwrap();
+        }
+        runtime
+    }
+    /// Keeps the child off every live session resource: a private runtime
+    /// directory (discovery link; `XDG_RUNTIME_DIR` and, on macOS, `TMPDIR`
+    /// through [`wlr_control::discovery::RUNTIME_DIR_ENV`]), no niri IPC, no
+    /// Wayland, no inherited control socket, and a system bus address that
+    /// does not exist (no logind `LockedHint` watcher on the bus).
+    fn isolate<'a>(&self, command: &'a mut Command) -> &'a mut Command {
+        command
+            .env("XDG_RUNTIME_DIR", self.runtime())
+            .env(wlr_control::discovery::RUNTIME_DIR_ENV, self.runtime())
+            // Never the user's install.json: a private one with this
+            // fixture's bundle (decision `packaging/worker-paths-install-property`).
+            .env("XDG_DATA_HOME", self.data_home())
+            .env(
+                "DBUS_SYSTEM_BUS_ADDRESS",
+                format!("unix:path={}", self.root.join("no-system-bus").display()),
+            )
+            .env_remove("NIRI_SOCKET")
+            .env_remove("WAYLAND_DISPLAY")
+            .env_remove("DISPLAY")
+            .env_remove("WLR_CONTROL_SOCKET")
+    }
+    /// The controller's stderr goes to `serve.log` in the fixture root, shown
+    /// when the controller ends during startup.
+    fn serve(&mut self) {
+        let log = fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(self.root.join("serve.log"))
+            .unwrap();
+        self.serve_with(None, Stdio::from(log));
+    }
+    /// Clears inherited `$MANAGERPID` and sets it when `manager_pid` is provided.
+    /// On macOS `supervisor_pid` always uses the parent PID and ignores the
+    /// override, so the override test runs only on Linux.
+    fn serve_with(&mut self, manager_pid: Option<u32>, stderr: Stdio) {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_wallarium"));
+        self.isolate(&mut command)
+            .args(["manager", "serve", "--state-dir"])
+            .arg(self.state())
+            .args(&self.serve_args)
+            .env_remove("MANAGERPID")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(stderr);
+        if let Some(pid) = manager_pid {
+            command.env("MANAGERPID", pid.to_string());
+        }
+        self.child = Some(command.spawn().unwrap());
+        // Readiness is a completed read-only `status` request, i.e. the dispatch
+        // loop runs; a bare connect only proves the socket exists. (With the
+        // old single queue slot such a probe also made the next command fail
+        // with EPIPE; the bounded ControlQueue removed that.) Startup ends on
+        // readiness or controller exit; the bound is a hang guard, not a speed
+        // expectation.
+        let deadline = Instant::now() + CHILD_DEADLINE;
+        loop {
+            if self.state().join("manager.sock").exists()
+                && self.command("status", &[]).status.success()
+            {
+                break;
+            }
+            assert!(
+                self.child.as_mut().unwrap().try_wait().unwrap().is_none(),
+                "controller ended during startup: {}",
+                fs::read_to_string(self.root.join("serve.log")).unwrap_or_default()
+            );
+            assert!(Instant::now() < deadline, "controller startup deadline");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+    fn command(&self, action: &str, extra: &[&Path]) -> Output {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_wallarium"));
+        self.isolate(&mut command)
+            .args(["manager", action, "--state-dir"])
+            .arg(self.state());
+        if let Some(config) = extra.first() {
+            command.arg("--config").arg(config);
+        }
+        command.output().unwrap()
+    }
+    fn status(&self) -> serde_json::Value {
+        let output = self.command("status", &[]);
+        assert!(output.status.success(), "{:?}", output);
+        serde_json::from_slice(&output.stdout).unwrap()
+    }
+    fn stop_controller(&mut self) {
+        let status = self.signal_controller().expect("controller running");
+        assert!(
+            status.success(),
+            "controller cleanup status {status}: {}",
+            fs::read_to_string(self.root.join("serve.log")).unwrap_or_default()
+        );
+    }
+    /// SIGTERM from this test process; returns the controller's exit status.
+    fn signal_controller(&mut self) -> Option<std::process::ExitStatus> {
+        let child = self.child.as_ref()?;
+        let watch = ExitWatch::new(child).unwrap();
+        // We own this unreaped child, so its PID cannot be reused before the signal.
+        process::kill_process(Pid::from_child(child), Signal::TERM).unwrap();
+        Some(self.wait_for_controller_exit(watch))
+    }
+    fn wait_for_controller_exit(&mut self, mut watch: ExitWatch) -> std::process::ExitStatus {
+        // `wait` reports EINTR as "not yet": wait again until the deadline.
+        let deadline = Instant::now() + CHILD_DEADLINE;
+        let mut exited = false;
+        while !exited && Instant::now() < deadline {
+            exited = watch
+                .wait(deadline.saturating_duration_since(Instant::now()))
+                .unwrap();
+        }
+        if !exited {
+            let mut child = self.child.take().unwrap();
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("controller shutdown deadline");
+        }
+        self.child.take().unwrap().wait().unwrap()
+    }
+}
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.child.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        let _ = fs::remove_dir_all(&self.root);
+    }
+}
+
+#[test]
+fn private_controller_status_refuses_application_without_changing_state_or_starting_worker() {
+    let mut fixture = Fixture::new();
+    fixture.serve();
+    let initial = fixture.status();
+    assert_eq!(initial["revision"], 0);
+    assert_eq!(initial["outputs"], serde_json::json!([]));
+    let config = fixture.root.join("config.json");
+    let project =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/application/poison-package");
+    fs::write(
+        &config,
+        serde_json::to_vec(
+            &serde_json::json!({"version":DESIRED_VERSION,"assignments":[{
+        "output":"eDP-1","project":project}]}),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    let failed = fixture.command("apply", &[&config]);
+    assert!(!failed.status.success());
+    assert!(
+        String::from_utf8_lossy(&failed.stdout)
+            .contains("application wallpapers execute external programs")
+    );
+    assert_eq!(fixture.status(), initial);
+    assert!(
+        !fixture.state().join("manager.json").exists(),
+        "preflight refusal must not write state"
+    );
+    assert!(fs::read_dir(fixture.state()).unwrap().all(|entry| {
+        !entry
+            .unwrap()
+            .file_name()
+            .to_string_lossy()
+            .starts_with("w-")
+    }));
+    fixture.stop_controller();
+}
+
+#[test]
+fn a_second_serve_cannot_unlink_or_take_ownership_of_the_live_endpoint() {
+    let mut fixture = Fixture::new();
+    fixture.serve();
+    let refused = fixture.command("serve", &[]);
+    assert!(!refused.status.success());
+    assert_eq!(fixture.status()["revision"], 0);
+    fixture.stop_controller();
+}
+
+// The old parser accepted this option and reached the Store package marker.
+#[test]
+fn serve_refuses_removed_owned_recovery_option() {
+    let fixture = Fixture::new();
+    fs::DirBuilder::new()
+        .mode(0o700)
+        .create(fixture.state())
+        .unwrap();
+    fs::write(fixture.state().join("package-transaction.json"), b"{}").unwrap();
+    let mut command = Command::new(env!("CARGO_BIN_EXE_wallarium"));
+    let refused = fixture
+        .isolate(&mut command)
+        .args(["manager", "serve", "--state-dir"])
+        .arg(fixture.state())
+        .args(["--owned-recovery", "delegated-v1"])
+        .output()
+        .unwrap();
+    assert!(!refused.status.success());
+    let stderr = String::from_utf8_lossy(&refused.stderr);
+    assert!(stderr.contains("unknown manager option"), "{stderr}");
+    assert!(!fixture.state().join("manager.sock").exists());
+}
+
+#[test]
+fn controller_shutdown_does_not_depend_on_the_socket_path_remaining_present() {
+    let mut fixture = Fixture::new();
+    fixture.serve();
+    // Complete dispatch after the startup probe, proving the signal guard is
+    // installed. Make no further connections that could wake accept after stop.
+    assert_eq!(fixture.status()["revision"], 0);
+    fs::remove_file(fixture.state().join("manager.sock")).unwrap();
+    fixture.stop_controller();
+}
+
+// The old refusal left out the reboot option and the absolute Store path.
+#[test]
+fn interrupted_owner_state_refuses_startup_without_service_authority_or_saved_pids() {
+    // An unclean Store (runtime_active) is recovered only under the supported
+    // systemd service authority (manager_service_epoch::bootstrap). A plain
+    // `manager serve` must refuse before any endpoint exists, keep the Store
+    // bytes and never adopt or signal the saved diagnostic PID.
+    let fixture = Fixture::new();
+    fs::DirBuilder::new()
+        .mode(0o700)
+        .create(fixture.state())
+        .unwrap();
+    let config = serde_json::json!({"version":DESIRED_VERSION,"assignments":[{"output":"eDP-1","project":"/wallpaper-manager-fixture/project"}]});
+    let state = serde_json::json!({"version":5,"revision":7,"confirmed":config,"desired":config,
+        "enabled":["eDP-1"],"runtime_active":true,"saved_pid_is_diagnostic_only":std::process::id()});
+    let path = fixture.state().join("manager.json");
+    fs::write(&path, serde_json::to_vec(&state).unwrap()).unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+    let before = fs::read(&path).unwrap();
+    let output = fixture.command("serve", &[]);
+    assert!(!output.status.success(), "{output:?}");
+    assert_eq!(
+        output.status.code(),
+        Some(1),
+        "a refusal that can change is restartable"
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("unclean Store requires supported current-service authority"),
+        "{stderr}"
+    );
+    assert!(stderr.contains("reboot"), "{stderr}");
+    assert!(path.is_absolute());
+    assert!(stderr.contains(path.to_string_lossy().as_ref()), "{stderr}");
+    assert_eq!(fs::read(&path).unwrap(), before);
+    assert!(!fixture.state().join("manager.sock").exists());
+    assert!(!fixture.state().join("service-epoch.json").exists());
+}
+
+#[test]
+fn package_quiesce_waits_for_controller_exit_and_keeps_empty_store_absent() {
+    let mut fixture = Fixture::new();
+    fixture.serve();
+    let output = fixture.command("quiesce", &[]);
+    assert!(output.status.success(), "{output:?}");
+    let response: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(
+        response,
+        serde_json::json!({"ok":true,"quiescent":true,"state_present":false,"from_revision":0,"revision":0})
+    );
+    let mut child = fixture.child.take().unwrap();
+    assert!(
+        child.try_wait().unwrap().unwrap().success(),
+        "CLI success requires pinned controller exit"
+    );
+    assert!(!fixture.state().join("manager.json").exists());
+    assert!(!fixture.state().join("manager.sock").exists());
+}
+
+/// Decision `manager/sigterm-sender-check`: a SIGTERM from a sibling process
+/// still retires everything and exits with a failure that names the sender.
+#[test]
+fn foreign_sigterm_retires_and_exits_with_failure_naming_the_sender() {
+    let mut fixture = Fixture::new();
+    let log = fixture.root.join("serve.stderr");
+    fixture.serve_with(None, Stdio::from(fs::File::create(&log).unwrap()));
+    let controller = fixture.child.as_ref().unwrap();
+    let watch = ExitWatch::new(controller).unwrap();
+    // The fixture holds the unreaped controller while the sibling signals it.
+    let mut sender = Command::new("/bin/kill")
+        .args(["-TERM", &controller.id().to_string()])
+        .spawn()
+        .unwrap();
+    let sender_pid = sender.id();
+    assert!(sender.wait().unwrap().success());
+    let status = fixture.wait_for_controller_exit(watch);
+    let stderr = fs::read_to_string(&log).unwrap();
+    assert!(!status.success(), "foreign stop must fail: {stderr}");
+    assert!(stderr.contains(r#""source":"foreign""#), "{stderr}");
+    assert!(
+        stderr.contains(&format!(r#""sender_pid":{sender_pid}"#)),
+        "{stderr}"
+    );
+    assert!(stderr.contains("not by its supervisor"), "{stderr}");
+    assert!(
+        !fixture.state().join("manager.sock").exists(),
+        "cleanup still removes the endpoint"
+    );
+    assert!(
+        fs::symlink_metadata(fixture.runtime().join("wallarium/manager.sock")).is_err(),
+        "the private discovery link is removed"
+    );
+}
+
+/// The supervisor's own SIGTERM (systemd stop after a refused quiesce) stays
+/// an ordinary, successful stop and is logged as requested.
+#[test]
+fn supervisor_sigterm_is_a_requested_stop() {
+    let mut fixture = Fixture::new();
+    let log = fixture.root.join("serve.stderr");
+    fixture.serve_with(None, Stdio::from(fs::File::create(&log).unwrap()));
+    let status = fixture.signal_controller().unwrap();
+    let stderr = fs::read_to_string(&log).unwrap();
+    assert!(status.success(), "{status}: {stderr}");
+    assert!(stderr.contains(r#""source":"requested""#), "{stderr}");
+}
+
+/// An explicit `$MANAGERPID` makes a SIGTERM from the parent foreign.
+#[cfg(target_os = "linux")]
+#[test]
+fn managerpid_names_the_supervisor_over_the_parent() {
+    let mut fixture = Fixture::new();
+    let log = fixture.root.join("serve.stderr");
+    fixture.serve_with(Some(1), Stdio::from(fs::File::create(&log).unwrap()));
+    let status = fixture.signal_controller().expect("controller running");
+    let stderr = fs::read_to_string(&log).unwrap();
+    assert!(!status.success(), "foreign stop must fail: {stderr}");
+    assert!(stderr.contains(r#""source":"foreign""#), "{stderr}");
+    let sender_pid = std::process::id();
+    assert!(
+        stderr.contains(&format!(r#""sender_pid":{sender_pid},"#)),
+        "{stderr}"
+    );
+    assert!(stderr.contains("not by its supervisor"), "{stderr}");
+}
+
+/// A test manager publishes its discovery link only inside its private
+/// runtime directory, never in the user's real one.
+#[test]
+fn test_manager_publishes_discovery_only_in_its_private_runtime() {
+    let mut fixture = Fixture::new();
+    fixture.serve();
+    let link = fixture.runtime().join("wallarium/manager.sock");
+    assert_eq!(
+        fs::read_link(&link).unwrap(),
+        fixture.state().join("manager.sock")
+    );
+    fixture.stop_controller();
+}
+
+/// Saves two assignments, stops `CPU-1` through the control protocol and
+/// restarts the controller orderly on the same state directory. Workers fail
+/// on the fixture content (no compositor in the environment); only intent is
+/// under test.
+///
+/// The assignments come from seeded intent, so they survive the fixture
+/// workers' failures during restoration. The same-boot restart restores from
+/// the boot Store. Returns the desired file for explicit apply.
+fn stopped_output_across_orderly_restart(fixture: &mut Fixture) -> PathBuf {
+    let config = serve_with_intent(fixture);
+    // Stop only after both failed workers are retired: a stop meeting a dying
+    // worker reports its broken socket (`internal`) although intent is saved.
+    retired(fixture);
+    // A failed, stopped wallpaper reports no power effect, not `running`.
+    let status = fixture.status();
+    assert!(
+        status["outputs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|output| output["power"].is_null()),
+        "{status}"
+    );
+    protocol_stop(fixture, "CPU-1");
+    fixture.stop_controller();
+    fixture.serve();
+    // The manager restores the saved intent itself (decision `manager/serve-starts-saved-intent`); its
+    // workers fail on the fixture content like the first ones.
+    retired(fixture);
+    config
+}
+
+#[test]
+fn protocol_stop_survives_an_orderly_restart_in_the_store() {
+    let mut fixture = Fixture::new();
+    stopped_output_across_orderly_restart(&mut fixture);
+    assert_enabled(&fixture, "CPU-1", false);
+    assert_enabled(&fixture, "CPU-2", true);
+    fixture.stop_controller();
+}
+
+/// The GUI's reproduction (decision `gui/stopped-state-not-persisted` of gui/service): a protocol stop
+/// survives a manager restart. Since decision `manager/serve-starts-saved-intent` the manager restores its
+/// saved intent itself; nothing replays desired.json (708).
+#[test]
+fn restart_keeps_a_protocol_stop_without_any_apply() {
+    let mut fixture = Fixture::new();
+    let config = stopped_output_across_orderly_restart(&mut fixture);
+    assert_enabled(&fixture, "CPU-1", false);
+    assert_enabled(&fixture, "CPU-2", true);
+    // A user Apply of the same file still enables everything.
+    let applied = fixture.command("apply", &[&config]);
+    assert!(applied.status.success(), "{applied:?}");
+    assert_enabled(&fixture, "CPU-1", true);
+    assert_enabled(&fixture, "CPU-2", true);
+    fixture.stop_controller();
+}
+
+/// An Apply of an edited desired.json saves the edit and enables every
+/// output, the stopped one too. Checked on the apply answer, the status
+/// snapshot taken when the change was accepted: the fixture worker of the
+/// edited CPU-1 then fails before its first frame. The rollback is checked
+/// after the workers retire (decisions `manager/rollback-before-first-frame`
+/// and `shared/output-owners`).
+#[test]
+fn explicit_apply_of_an_edited_desired_json_enables_everything() {
+    let mut fixture = Fixture::new();
+    let config = stopped_output_across_orderly_restart(&mut fixture);
+    let mut document: serde_json::Value =
+        serde_json::from_slice(&fs::read(&config).unwrap()).unwrap();
+    document["assignments"][0]["fps"] = serde_json::json!(24);
+    fs::write(&config, serde_json::to_vec(&document).unwrap()).unwrap();
+    let applied = fixture.command("apply", &[&config]);
+    assert!(applied.status.success(), "{applied:?}");
+    let answer: serde_json::Value = serde_json::from_slice(&applied.stdout).unwrap();
+    assert_eq!(answer["type"], "accepted", "{answer}");
+    let revision = answer["revision"].as_u64().expect("accepted revision");
+    let accepted = |name: &str| {
+        answer["status"]["outputs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|output| output["name"] == name)
+            .unwrap_or_else(|| panic!("{name} missing in {answer}"))
+            .clone()
+    };
+    for name in ["CPU-1", "CPU-2"] {
+        let output = accepted(name);
+        assert_eq!(output["enabled"], true, "{name}: {answer}");
+        assert!(output["generation"].is_u64(), "{name} launched: {answer}");
+    }
+    assert_eq!(accepted("CPU-1")["desired"]["fps"], 24, "{answer}");
+    assert_eq!(
+        accepted("CPU-1").get("confirmed"),
+        Some(&serde_json::Value::Null),
+        "{answer}"
+    );
+    // The seeded CPU-1 assignment is saved while stopped. The rollback
+    // restores that assignment and its disabled state under a later revision.
+    retired(&fixture);
+    let status = fixture.status();
+    let output = |name: &str| {
+        status["outputs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|output| output["name"] == name)
+            .unwrap_or_else(|| panic!("{name} missing in {status}"))
+            .clone()
+    };
+    let rolled_back = output("CPU-1");
+    assert_eq!(rolled_back["enabled"], false, "{status}");
+    assert_eq!(rolled_back["desired"]["fps"], 30, "{status}");
+    let rejected = &rolled_back["last_rejected"];
+    assert_eq!(rejected["code"], "activation-failed", "{status}");
+    assert_eq!(rejected["target"]["output"], "CPU-1", "{status}");
+    assert!(
+        rejected["revision"].as_u64().unwrap() > revision,
+        "{status}"
+    );
+    assert_eq!(output("CPU-2")["enabled"], true, "{status}");
+    assert_eq!(output("CPU-2")["desired"]["fps"], 30, "{status}");
+    assert!(output("CPU-2")["last_rejected"].is_null(), "{status}");
+    fixture.stop_controller();
+}
+
+#[test]
+fn restart_keeps_a_full_stop() {
+    let mut fixture = Fixture::new();
+    stopped_output_across_orderly_restart(&mut fixture);
+    protocol_stop(&fixture, "CPU-2");
+    fixture.stop_controller();
+    fixture.serve();
+    assert_enabled(&fixture, "CPU-1", false);
+    assert_enabled(&fixture, "CPU-2", false);
+    fixture.stop_controller();
+}
+
+/// Seeds saved intent and returns the matching desired file for explicit apply.
+fn serve_with_intent(fixture: &mut Fixture) -> PathBuf {
+    let project = fixture.root.join("project");
+    fs::create_dir(&project).unwrap();
+    fs::write(
+        project.join("project.json"),
+        br#"{"type":"scene","file":"scene.json"}"#,
+    )
+    .unwrap();
+    let intent = fixture.root.join("intent");
+    fs::DirBuilder::new().mode(0o700).create(&intent).unwrap();
+    let path = intent.join("intent.json");
+    let desired = serde_json::json!({"version":DESIRED_VERSION,"assignments":[
+        {"output":"CPU-1","project":project},{"output":"CPU-2","project":project}]});
+    let config = write_json(fixture, "desired.json", &desired);
+    let document = serde_json::json!({"schema":8,"enabled":["CPU-1","CPU-2"],"desired":desired});
+    fs::write(&path, serde_json::to_vec(&document).unwrap()).unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+    fixture.serve_args = vec!["--intent-dir".into(), intent.into()];
+    fixture.serve();
+    config
+}
+
+#[test]
+fn stop_survives_a_restart_and_a_reboot_and_start_survives_a_reboot() {
+    let mut fixture = Fixture::new();
+    serve_with_intent(&mut fixture);
+    retired(&fixture);
+    protocol_stop(&fixture, "CPU-1");
+    // Same boot, manager restarted: it restores the stop by itself. (A crash
+    // leaves a dirty Store whose recovery needs an attested user service;
+    // that decision is `recovered_restore_starts_an_independent_enabled_subset`.)
+    fixture.stop_controller();
+    fixture.serve();
+    assert_enabled(&fixture, "CPU-1", false);
+    assert_enabled(&fixture, "CPU-2", true);
+    retired(&fixture);
+    fixture.stop_controller();
+    // A new boot: empty boot Store, the saved intent keeps the stop.
+    fixture.boot = "state-boot-2";
+    fixture.serve();
+    assert_enabled(&fixture, "CPU-1", false);
+    assert_enabled(&fixture, "CPU-2", true);
+    retired(&fixture);
+    let mut start = Command::new(env!("CARGO_BIN_EXE_wallarium"));
+    let started = fixture
+        .isolate(&mut start)
+        .args(["manager", "start", "--output", "CPU-1", "--state-dir"])
+        .arg(fixture.state())
+        .output()
+        .unwrap();
+    assert!(started.status.success(), "{started:?}");
+    retired(&fixture);
+    fixture.stop_controller();
+    fixture.boot = "state-boot-3";
+    fixture.serve();
+    assert_enabled(&fixture, "CPU-1", true);
+    assert_enabled(&fixture, "CPU-2", true);
+    fixture.stop_controller();
+}
+
+/// `manager stop --output NAME` on a controller whose workers are retired
+/// (`retired`): nothing can race it.
+fn protocol_stop(fixture: &Fixture, output: &str) {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_wallarium"));
+    let stopped = fixture
+        .isolate(&mut command)
+        .args(["manager", "stop", "--output", output, "--state-dir"])
+        .arg(fixture.state())
+        .output()
+        .unwrap();
+    assert!(stopped.status.success(), "{stopped:?}");
+}
+
+/// The published snapshot includes all commands that have replied.
+fn controller_state(fixture: &Fixture) -> wlr_control::protocol::StatusV1 {
+    use wlr_control::{
+        client::{Client, ClientOptions},
+        protocol::{Reply, Request},
+    };
+    let client = Client::new(
+        fixture.state().join("manager.sock"),
+        ClientOptions::new("manager-cli-test"),
+    );
+    match client.request(Request::Status {}).unwrap() {
+        Reply::Status(status) => status,
+        other => panic!("expected status: {other:?}"),
+    }
+}
+
+/// `output`'s saved intent, read after every earlier command took effect.
+fn assert_enabled(fixture: &Fixture, output: &str, expected: bool) {
+    let state = controller_state(fixture);
+    let entry = state
+        .outputs
+        .iter()
+        .find(|entry| entry.name == output)
+        .unwrap_or_else(|| panic!("{output} missing in {state:?}"));
+    assert_eq!(entry.enabled, expected, "{output}: {state:?}");
+}
+
+/// Waits for fixture workers to fail and retire, including deferred launches.
+#[track_caller]
+fn retired(fixture: &Fixture) {
+    let deadline = Instant::now() + CHILD_DEADLINE;
+    loop {
+        let state = controller_state(fixture);
+        let diagnostics = state
+            .diagnostics
+            .as_ref()
+            .unwrap_or_else(|| panic!("fixture ownership diagnostics missing in {state:#?}"));
+        let recovery = &diagnostics["owned_recovery"];
+        let no_owners = diagnostics["outputs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|output| {
+                output["worker"].is_null()
+                    && output["retiring_old"].is_null()
+                    && output["controller_audio"].is_null()
+            })
+            && diagnostics["groups"].as_array().is_some_and(Vec::is_empty)
+            && diagnostics["quarantine"]
+                .as_array()
+                .is_some_and(Vec::is_empty)
+            && recovery["held_generations"] == 0;
+        // An owed launch is visible as a transition even before it has a
+        // worker or generation. A retry can also be waiting in backoff.
+        let no_pending_launches = state
+            .outputs
+            .iter()
+            .all(|output| output.transition.is_none())
+            && recovery["episodes"].as_array().is_some_and(|episodes| {
+                episodes.iter().all(|episode| {
+                    episode["phase"]
+                        .as_str()
+                        .is_some_and(|phase| !matches!(phase, "retiring" | "backoff"))
+                })
+            });
+        if no_owners && no_pending_launches {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "workers not retired or launches still pending; last status snapshot: {state:#?}"
+        );
+        // Only paces the polling; the answer comes from the state above.
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+// ---------------------------------------------------------------------------
+// `manager quiesce` (the unit's ExecStop through the launcher) over protocol
+// v2 with the manager pinned (decision `protocol/v1-quiesce-pinned-pidfd`).
+
+/// A stand-in manager in its own process (so the CLI's pinned exit wait ends
+/// when it exits), started by [`quiesce_peer`]. It speaks v2 only.
+#[test]
+fn quiesce_peer_process() {
+    use wlr_control::{
+        framing::{FrameReader, write_frame},
+        protocol::{ClientFrame, Offer, Reply, Request, ServerFrame, ServerHello},
+    };
+    let Some(directory) = std::env::var_os("WLR_QUIESCE_PEER_DIRECTORY") else {
+        return;
+    };
+    let socket = PathBuf::from(directory).join("manager.sock");
+    let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+    fs::set_permissions(&socket, fs::Permissions::from_mode(0o600)).unwrap();
+    {
+        let (stream, _) = listener.accept().unwrap();
+        let mut peer = FrameReader::new(stream);
+        assert!(matches!(peer.read().unwrap(), Some(ClientFrame::Hello(_))));
+        write_frame(
+            peer.get_mut(),
+            &ServerFrame::Hello(ServerHello {
+                protocol: wlr_control::protocol::PROTOCOL_VERSION,
+                server: "quiesce-peer/1".into(),
+                capabilities: Vec::new(),
+            }),
+        )
+        .unwrap();
+        let Some(ClientFrame::Request {
+            id,
+            request: Request::Quiesce {},
+        }) = peer.read().unwrap()
+        else {
+            panic!("expected a v2 quiesce request");
+        };
+        let offer = Offer {
+            token: 4,
+            meaning: "quiesce-request".into(),
+        };
+        write_frame(peer.get_mut(), &ServerFrame::Offer { id, offer }).unwrap();
+        assert!(matches!(
+            peer.read().unwrap(),
+            Some(ClientFrame::Accept { token: 4, .. })
+        ));
+        let reply = Reply::Quiesced {
+            state_present: true,
+            from_revision: 3,
+            revision: 4,
+        };
+        write_frame(peer.get_mut(), &ServerFrame::Result { id, reply }).unwrap();
+    }
+    // Exits only after the result: the CLI must wait for this exit.
+    std::thread::sleep(Duration::from_millis(100));
+}
+
+/// Runs `manager quiesce` against a [`quiesce_peer_process`].
+/// returns the CLI output and whether the peer had exited when the CLI ended.
+fn quiesce_peer() -> (Output, Option<std::process::ExitStatus>) {
+    let fixture = Fixture::new();
+    let state = fixture.state();
+    fs::DirBuilder::new().mode(0o700).create(&state).unwrap();
+    let mut peer = Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "quiesce_peer_process", "--nocapture"])
+        .env("WLR_QUIESCE_PEER_DIRECTORY", &state)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .spawn()
+        .unwrap();
+    let deadline = Instant::now() + CHILD_DEADLINE;
+    while !state.join("manager.sock").exists() {
+        assert!(peer.try_wait().unwrap().is_none(), "peer exited early");
+        assert!(Instant::now() < deadline, "peer readiness deadline");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let output = fixture.command("quiesce", &[]);
+    let exited = peer.try_wait().unwrap();
+    if exited.is_none() {
+        let _ = peer.kill();
+        let _ = peer.wait();
+    }
+    (output, exited)
+}
+
+/// The launcher's `stop` runs `manager quiesce`: it speaks v2 to the manager, and succeeds only after that manager's process ended.
+#[test]
+fn cli_quiesce_succeeds_only_after_the_manager_exited() {
+    let (output, exited) = quiesce_peer();
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&output.stdout).unwrap(),
+        serde_json::json!({"ok":true,"quiescent":true,"state_present":true,
+            "from_revision":3,"revision":4})
+    );
+    assert!(
+        exited.is_some_and(|status| status.success()),
+        "success requires the pinned peer's exit, and the peer saw only v2"
+    );
+}
+
+#[test]
+fn cli_quiesce_reports_an_incompatible_protocol_without_retry() {
+    use std::{
+        io::{ErrorKind, Write as _},
+        os::unix::net::UnixListener,
+        thread,
+    };
+    use wlr_control::{framing::FrameReader, protocol::ClientFrame};
+
+    let fixture = Fixture::new();
+    let state = fixture.state();
+    fs::DirBuilder::new().mode(0o700).create(&state).unwrap();
+    let socket = state.join("manager.sock");
+    let listener = UnixListener::bind(&socket).unwrap();
+    fs::set_permissions(&socket, fs::Permissions::from_mode(0o600)).unwrap();
+    let output = thread::scope(|scope| {
+        let manager = scope.spawn(|| {
+            assert!(
+                wait_readable(&listener, CHILD_DEADLINE),
+                "client never connected"
+            );
+            let (stream, _) = listener.accept().unwrap();
+            stream.set_read_timeout(Some(CHILD_DEADLINE)).unwrap();
+            let mut peer = FrameReader::new(stream);
+            assert!(matches!(peer.read().unwrap(), Some(ClientFrame::Hello(_))));
+            peer.get_mut()
+                .write_all(b"{\"ok\":false,\"error\":\"unsupported manager command\"}\n")
+                .unwrap();
+            assert!(
+                peer.read::<ClientFrame>().unwrap().is_none(),
+                "client sent another frame after the incompatible hello"
+            );
+        });
+        let output = fixture.command("quiesce", &[]);
+        manager.join().unwrap();
+        listener.set_nonblocking(true).unwrap();
+        assert!(
+            matches!(listener.accept(), Err(error) if error.kind() == ErrorKind::WouldBlock),
+            "client connected again after the incompatible hello"
+        );
+        output
+    });
+    assert!(!output.status.success(), "{output:?}");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("different control protocol version"),
+        "{stderr}"
+    );
+    assert!(stderr.contains("Restart the service"), "{stderr}");
+}
+
+/// A real manager exits after the versioned CLI saves a clean Store and
+/// issues a quiescence certificate for the next revision.
+#[test]
+fn quiesce_preserves_saved_intent() {
+    let mut fixture = Fixture::new();
+    serve_with_intent(&mut fixture);
+    retired(&fixture);
+    protocol_stop(&fixture, "CPU-1");
+    protocol_stop(&fixture, "CPU-2");
+
+    // Retirement races can change the number of earlier Store writes.
+    let before = controller_state(&fixture).revision;
+    let path = fixture.state().join("manager.json");
+    let previous: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    let output = fixture.command("quiesce", &[]);
+    assert!(output.status.success(), "{output:?}");
+    let certificate: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+
+    let mut child = fixture.child.take().unwrap();
+    let deadline = Instant::now() + CHILD_DEADLINE;
+    let status = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break status;
+        }
+        assert!(Instant::now() < deadline, "manager exit deadline");
+        std::thread::sleep(Duration::from_millis(5));
+    };
+    assert!(status.success(), "manager exits 0 after quiesce");
+    let store: serde_json::Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+    assert_eq!(certificate["quiescent"], true, "{certificate}");
+    assert_eq!(certificate["state_present"], true);
+    assert_eq!(certificate["from_revision"], before, "{certificate}");
+    assert_eq!(certificate["revision"], before + 1, "{certificate}");
+    assert_eq!(store["revision"], before + 1, "{store}");
+    assert_eq!(store["runtime_active"], false, "{store}");
+    assert_eq!(store["enabled"], serde_json::json!([]), "{store}");
+    assert_eq!(
+        store["desired"]["assignments"].as_array().unwrap().len(),
+        2,
+        "{store}"
+    );
+    for key in ["enabled", "desired", "confirmed"] {
+        assert_eq!(store[key], previous[key], "quiesce preserves {key}");
+    }
+}
+
+/// `manager ACTION --state-dir DIR ARGS…` against the fixture's manager.
+fn cli(fixture: &Fixture, action: &str, args: &[&std::ffi::OsStr]) -> Output {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_wallarium"));
+    fixture
+        .isolate(&mut command)
+        .args(["manager", action, "--state-dir"])
+        .arg(fixture.state())
+        .args(args)
+        .output()
+        .unwrap()
+}
+
+/// A scene project the fixture's workers fail on (no GPU here).
+fn project(fixture: &Fixture) -> PathBuf {
+    let project = fixture.root.join("project");
+    if !project.exists() {
+        fs::create_dir(&project).unwrap();
+        fs::write(
+            project.join("project.json"),
+            br#"{"type":"scene","file":"scene.json"}"#,
+        )
+        .unwrap();
+    }
+    project
+}
+
+fn write_json(fixture: &Fixture, name: &str, value: &serde_json::Value) -> PathBuf {
+    let path = fixture.root.join(name);
+    fs::write(&path, serde_json::to_vec(value).unwrap()).unwrap();
+    path
+}
+
+/// Decision `protocol/v2-without-groups`: `set-assignment --config` takes
+/// the map output → assignment and changes exactly those outputs in one
+/// revision; a stale `expected_assignment` refuses the whole command as
+/// `conflict` and changes nothing.
+#[test]
+fn cli_set_assignment_takes_a_map_and_a_precondition() {
+    let mut fixture = Fixture::new();
+    fixture.serve();
+    let project = project(&fixture);
+    let config = write_json(
+        &fixture,
+        "set.json",
+        &serde_json::json!({"assignments":{
+            "CPU-1":{"output":"CPU-1","project":project,"fps":24},
+            "CPU-2":{"output":"CPU-2","project":project,"fps_mode":"refresh-divisor","divisor":2}}}),
+    );
+    let set = cli(
+        &fixture,
+        "set-assignment",
+        &["--config".as_ref(), config.as_ref()],
+    );
+    assert!(set.status.success(), "{set:?}");
+    // The accepted answer: one revision with both outputs as sent.
+    let answer: serde_json::Value = serde_json::from_slice(&set.stdout).unwrap();
+    assert_eq!(answer["type"], "accepted", "{answer}");
+    let desired = |name: &str| {
+        answer["status"]["outputs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|output| output["name"] == name)
+            .unwrap_or_else(|| panic!("{name} missing in {answer}"))["desired"]
+            .clone()
+    };
+    assert_eq!(desired("CPU-1")["fps"], 24, "{answer}");
+    assert_eq!(desired("CPU-2")["divisor"], 2, "{answer}");
+    retired(&fixture);
+    // A precondition no current assignment matches: the whole command is a
+    // conflict, CPU-2 is not changed either.
+    let stale = write_json(
+        &fixture,
+        "stale.json",
+        &serde_json::json!({
+            "assignments":{
+                "CPU-1":{"output":"CPU-1","project":project,"fps":12},
+                "CPU-2":{"output":"CPU-2","project":project,"fps":12}},
+            "expected_assignment":{"CPU-1":{"output":"CPU-1","project":project,"fps":77}}}),
+    );
+    let before = fixture.status()["revision"].clone();
+    let refused = cli(
+        &fixture,
+        "set-assignment",
+        &["--config".as_ref(), stale.as_ref()],
+    );
+    assert!(!refused.status.success(), "{refused:?}");
+    let error: serde_json::Value = serde_json::from_slice(&refused.stdout).unwrap();
+    assert_eq!(error["code"], "conflict", "{error}");
+    assert_eq!(fixture.status()["revision"], before, "nothing was saved");
+    fixture.stop_controller();
+}
+
+/// `set-settings` replaces the complete settings section from a file, and
+/// `--shared-processes` changes only that one setting.
+#[test]
+fn cli_set_settings_changes_shared_processes_and_keeps_the_rest() {
+    let mut fixture = Fixture::new();
+    fixture.serve();
+    let config = write_json(
+        &fixture,
+        "settings.json",
+        &serde_json::json!({"power":{"battery":{"mode":"pause"}}}),
+    );
+    let set = cli(
+        &fixture,
+        "set-settings",
+        &["--config".as_ref(), config.as_ref()],
+    );
+    assert!(set.status.success(), "{set:?}");
+    let settings = fixture.status()["settings"].clone();
+    assert_eq!(settings["power"]["battery"]["mode"], "pause", "{settings}");
+    assert!(
+        settings["shared_processes"].is_null(),
+        "default on: {settings}"
+    );
+    let off = cli(
+        &fixture,
+        "set-settings",
+        &["--shared-processes".as_ref(), "false".as_ref()],
+    );
+    assert!(off.status.success(), "{off:?}");
+    let settings = fixture.status()["settings"].clone();
+    assert_eq!(settings["shared_processes"], false, "{settings}");
+    assert_eq!(
+        settings["power"]["battery"]["mode"], "pause",
+        "the other settings stay: {settings}"
+    );
+    fixture.stop_controller();
+}
+
+/// Forms protocol 2 does not have, or that would be ambiguous, are refused
+/// by the CLI before anything is sent; nothing is saved. (That repeated
+/// `--output` reaches the manager as one set is checked against a fake
+/// manager in `manager_client`.)
+#[test]
+fn cli_refuses_malformed_protocol_2_forms_before_sending() {
+    let mut fixture = Fixture::new();
+    fixture.serve();
+    let project = project(&fixture);
+    let output_mode = write_json(
+        &fixture,
+        "output-mode.json",
+        &serde_json::json!({"assignments":{
+            "CPU-1":{"output":"CPU-1","project":project,"fps_mode":"output","fps":60}}}),
+    );
+    let settings = write_json(&fixture, "settings.json", &serde_json::json!({}));
+    let output: &std::ffi::OsStr = "--output".as_ref();
+    let cases: [(&str, Vec<&std::ffi::OsStr>, &str); 7] = [
+        (
+            "stop",
+            vec![output, "A".as_ref(), output, "A".as_ref()],
+            "must not repeat",
+        ),
+        ("forget-output", vec![], "forget-output requires --output"),
+        (
+            "set-settings",
+            vec![output, "A".as_ref()],
+            "--output is only valid with",
+        ),
+        (
+            "set-settings",
+            vec![],
+            "either --config FILE or --shared-processes",
+        ),
+        (
+            "set-settings",
+            vec![
+                "--config".as_ref(),
+                settings.as_ref(),
+                "--shared-processes".as_ref(),
+                "true".as_ref(),
+            ],
+            "either --config FILE or --shared-processes",
+        ),
+        (
+            "set-settings",
+            vec!["--shared-processes".as_ref(), "yes".as_ref()],
+            "takes true or false",
+        ),
+        (
+            "set-assignment",
+            vec!["--config".as_ref(), output_mode.as_ref()],
+            "assignment of CPU-1",
+        ),
+    ];
+    for (action, args, message) in cases {
+        let refused = cli(&fixture, action, &args);
+        assert!(!refused.status.success(), "{action} {args:?}: {refused:?}");
+        assert!(
+            String::from_utf8_lossy(&refused.stderr).contains(message),
+            "{action} {args:?}: {refused:?}"
+        );
+    }
+    assert_eq!(fixture.status()["revision"], 0, "nothing was sent");
+    fixture.stop_controller();
+}

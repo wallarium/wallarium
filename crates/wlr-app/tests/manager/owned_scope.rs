@@ -1,0 +1,1631 @@
+//! Synthetic CPU facts are not a kernel scope receipt. The ignored Linux
+//! fixture below is qualified only inside an appointed isolated delegated unit.
+use super::*;
+use crate::manager_runtime::tests::Fixture;
+#[cfg(target_os = "linux")]
+use crate::manager_runtime::tests::{accept_offer, apply_request, dispatch_v1, outputs, v1};
+#[cfg(target_os = "linux")]
+use wlr_control::protocol::Request;
+
+fn episode(intent: u64) -> Episode {
+    Episode::new(intent, true)
+}
+fn generation(output: &str, request: u64) -> Generation {
+    Generation {
+        output: output.into(),
+        ticket: Ticket {
+            request,
+            connection: 0,
+        },
+        intent: 1,
+        role: Role::Ordinary,
+        scope: None,
+        partial: None,
+        launch_pending: true,
+        authorized: false,
+        root_created: false,
+        root_reaped: false,
+        closed: false,
+        proof_committed: false,
+        audio: AudioOwnership::None,
+        clean: None,
+        exit: None,
+        failure: None,
+        retirement_observation: None,
+        force_at: None,
+        compositor_lost: false,
+    }
+}
+fn facts() -> ExtinctionFacts {
+    ExtinctionFacts {
+        closed: true,
+        launch_pending: false,
+        root_reaped: true,
+        subtree_empty: true,
+        audio_terminal: true,
+        all_paths_contained: true,
+    }
+}
+
+#[test]
+fn recovery_contract_every_extinction_barrier_is_required() {
+    assert!(facts().complete());
+    for missing in 0..6 {
+        let mut evidence = facts();
+        match missing {
+            0 => evidence.closed = false,
+            1 => evidence.launch_pending = true,
+            2 => evidence.root_reaped = false,
+            3 => evidence.subtree_empty = false,
+            4 => evidence.audio_terminal = false,
+            _ => evidence.all_paths_contained = false,
+        }
+        assert!(!evidence.complete(), "missing barrier {missing}");
+    }
+}
+
+#[test]
+fn recovery_contract_durable_current_intent_and_minimum_retirement_backoff() {
+    let now = Instant::now();
+    let mut retry = episode(4);
+    retry.retired(now);
+    assert!(
+        !retry.ready(now + Duration::from_secs(5), 4, true),
+        "visible/unsynced is not durable"
+    );
+    retry.durable = true;
+    assert!(!retry.ready(now + Duration::from_millis(999), 4, true));
+    assert!(retry.ready(now + Duration::from_secs(1), 4, true));
+    assert!(
+        !retry.ready(now + Duration::from_secs(2), 5, true),
+        "new Apply invalidates old intent"
+    );
+    assert!(
+        !retry.ready(now + Duration::from_secs(2), 4, false),
+        "Stop invalidates enabled intent"
+    );
+    retry.retired(now + Duration::from_secs(2));
+    retry.durable = true;
+    assert_eq!(retry.budget.failures, 2);
+    for failure in 3..=MAX_FAILURES {
+        retry.retired(now + Duration::from_secs(u64::from(failure) * 2));
+        retry.durable = true;
+    }
+    assert!(matches!(retry.phase, RetryPhase::Exhausted));
+    assert!(!retry.ready(now + Duration::from_secs(60), 4, true));
+    let mut owner = Recovery::default();
+    owner.intents.insert("A".into(), 4);
+    owner.next_intent = 4;
+    owner.episodes.insert("A".into(), retry);
+    owner.change_intent("A").unwrap();
+    assert!(
+        !owner.episodes.contains_key("A"),
+        "new user generation gets a fresh bounded episode"
+    );
+}
+
+#[test]
+fn recovery_contract_stop_apply_cancel_retry_without_neighbor_damage() {
+    let mut owner = Recovery::default();
+    owner.intents.extend([("A".into(), 1), ("B".into(), 2)]);
+    owner.next_intent = 2;
+    owner.episodes.insert("A".into(), episode(1));
+    owner.episodes.insert("B".into(), episode(2));
+    owner.queued_apply.insert("A".into());
+    owner.change_intent("A").unwrap();
+    assert!(!owner.queued_apply.contains("A") && !owner.episodes.contains_key("A"));
+    assert_eq!(owner.episodes["B"].intent, 2);
+    let mut active = generation("A", 10);
+    active.launch_pending = false;
+    active.authorized = true;
+    owner.generations.insert(10, active);
+    assert!(
+        !owner.can_defer("A"),
+        "a healthy old owner cannot be killed to manufacture proof"
+    );
+    assert!(!owner.restart_ready("A"));
+}
+
+#[test]
+fn recovery_contract_audio_receipts_match_output_request_and_actor() {
+    let mut owner = Recovery::default();
+    owner.generations.insert(10, generation("A", 10));
+    owner.generations.insert(11, generation("A", 11));
+    owner.generations.insert(12, generation("B", 12));
+    for (output, request, actor) in [("A", 10, 10), ("A", 11, 10), ("B", 12, 12)] {
+        owner.bind_audio(output, request, actor);
+        owner.submit_audio(output, request, actor);
+    }
+    assert!(!owner.audio_terminal("B", 11, 10));
+    assert!(!owner.audio_terminal("A", 11, 99));
+    assert!(!owner.audio_terminal("A", 99, 10));
+    assert!(!owner.generations[&11].audio.terminal());
+    assert!(owner.audio_terminal("A", 11, 10));
+    assert!(owner.generations[&11].audio.terminal());
+    assert!(
+        !owner.generations[&10].audio.terminal(),
+        "candidate cancellation must preserve old producer/native owner"
+    );
+    assert!(!owner.generations[&12].audio.terminal());
+    owner.actor_terminal("A", 99);
+    assert!(
+        !owner.generations[&10].audio.terminal(),
+        "wrong actor cannot close generation"
+    );
+    owner.actor_terminal("A", 10);
+    assert!(owner.generations[&10].audio.terminal());
+    assert!(
+        !owner.generations[&12].audio.terminal(),
+        "neighbor audio remains owned"
+    );
+}
+
+#[test]
+fn recovery_contract_actual_dispatch_guard_rejects_changed_web_kind() {
+    let (stream, peer) = UnixStream::pair().unwrap();
+    let (control, wire) = WorkerControl::connect(
+        stream,
+        Ticket {
+            request: 1,
+            connection: 0,
+        },
+        wlr_platform::StopToken::default(),
+    )
+    .unwrap();
+    assert!(
+        control
+            .validate_project_kind(wlr_content::ProjectKind::Web)
+            .is_ok(),
+        "explicit legacy path remains unfenced"
+    );
+    control.require_contained_launch();
+    assert!(
+        control
+            .validate_project_kind(wlr_content::ProjectKind::Scene)
+            .is_ok()
+    );
+    assert!(
+        control
+            .validate_project_kind(wlr_content::ProjectKind::Video)
+            .is_ok()
+    );
+    assert!(
+        control
+            .validate_project_kind(wlr_content::ProjectKind::Web)
+            .is_err(),
+        "parent Scene metadata does not authorize later Web dispatch"
+    );
+    drop(peer);
+    let _ = wire.join().unwrap();
+}
+
+#[test]
+fn recovery_contract_visible_unsynced_history_cannot_authorize_retry() {
+    let mut fixture = Fixture::new();
+    let assignment = fixture.assignment("A");
+    fixture.install(vec![assignment]);
+    fixture.server.enabled.insert("A".into());
+    let mut retry = episode(1);
+    retry
+        .history
+        .push(json!({"CPU":"synthetic history, not a kernel capability"}));
+    retry.retired(Instant::now() - Duration::from_secs(2));
+    fixture.server.recovery.episodes.insert("A".into(), retry);
+    fixture
+        .server
+        .state
+        .failed(
+            "A",
+            wlr_control::protocol::ProblemCode::ProcessExited,
+            "original unclean episode",
+        )
+        .unwrap();
+    fixture.server.store.fail_next_directory_sync();
+    assert!(fixture.server.persist(None, true).is_err());
+    assert!(fixture.server.uncertain);
+    assert!(!fixture.server.recovery.episodes["A"].ready(Instant::now(), 1, true));
+    let restored = Recovery::default();
+    assert!(
+        !restored.restart_ready("A"),
+        "saved history is not held kernel authority in a new manager"
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn recovery_contract_early_migration_failure_retains_exact_unreaped_child() {
+    let mut fixture = Fixture::new();
+    let mut registered = generation("A", 1);
+    // A deliberately missing interface exercises only the negative admission
+    // path. A regular temp directory can never provide positive kernel proof.
+    registered.scope = Some(stand_in_scope(&fixture.root));
+    fixture.server.recovery.generations.insert(1, registered);
+    let child = Command::new("/bin/sleep").arg("60").spawn().unwrap();
+    let pid = child.id();
+    assert!(
+        fixture
+            .server
+            .recovery
+            .own_child(
+                Ticket {
+                    request: 1,
+                    connection: 0
+                },
+                child
+            )
+            .is_err()
+    );
+    let owned = fixture.server.recovery.generations.get_mut(&1).unwrap();
+    assert!(owned.partial.is_some());
+    assert!(owned.launch_pending && !owned.authorized);
+    if let Some(PartialRoot::Pinned(root)) = &owned.partial {
+        assert_eq!(root.id(), pid);
+    } else {
+        panic!("exact child pidfd owner lost");
+    }
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while owned
+        .partial
+        .as_mut()
+        .unwrap()
+        .retire(true)
+        .unwrap()
+        .is_none()
+    {
+        assert!(Instant::now() < deadline);
+        thread::sleep(Duration::from_millis(5));
+    }
+    owned.partial = None;
+    owned.root_reaped = true;
+    assert!(owned.scope.as_ref().unwrap().empty().is_err());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "owned helper of the isolated delegated Linux fixture"]
+fn linux_scope_tree_helper() {
+    use std::io::Write;
+    assert_eq!(std::env::var("WLR_MANAGER_SCOPE_TREE").unwrap(), "1");
+    let mut permission = String::new();
+    std::io::stdin().read_line(&mut permission).unwrap();
+    assert_eq!(permission, "admit\n");
+    // Test-only inheritance of an already-held parent domain; production never
+    // takes a scope path from caller/config/environment.
+    let directory = File::open(std::env::var("WLR_MANAGER_SCOPE_PARENT_FD").unwrap()).unwrap();
+    assert_eq!(
+        rustix::fs::fstatfs(&directory).unwrap().f_type as u32,
+        0x6367_7270,
+        "inherited parent is a cgroup2 directory"
+    );
+    let capability = Capability {
+        delegation: cgroup::ServiceDelegation::fixture(directory.try_clone().unwrap(), directory),
+        epoch: "appointed-linux-fixture".into(),
+    };
+    let nested = capability.create(303).unwrap();
+    let child = Command::new("/bin/sleep")
+        .arg("60")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut child = match OwnedProcess::new_unreaped(child) {
+        Ok(child) => child,
+        Err((mut child, error)) => {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("{error:#}")
+        }
+    };
+    nested.admit_unreaped(&child).unwrap();
+    println!("TREE {}", nested.group.name());
+    std::io::stdout().flush().unwrap();
+    loop {
+        assert!(child.try_wait().unwrap().is_none());
+        thread::sleep(Duration::from_millis(20));
+    }
+}
+
+#[cfg(target_os = "linux")]
+struct KernelFixture {
+    scopes: Vec<Scope>,
+    roots: Vec<OwnedProcess>,
+}
+#[cfg(target_os = "linux")]
+impl KernelFixture {
+    fn finish(&mut self) -> Result<()> {
+        for scope in self.scopes.iter().rev() {
+            scope.kill()?;
+        }
+        for root in &mut self.roots {
+            root.force_stop_for_test();
+        }
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            let roots = self
+                .roots
+                .iter_mut()
+                .all(|root| root.try_wait().ok().flatten().is_some());
+            let empty = self
+                .scopes
+                .iter()
+                .all(|scope| scope.empty().unwrap_or(false));
+            if roots && empty {
+                break;
+            }
+            ensure!(
+                Instant::now() < deadline,
+                "fixture owned retirement timed out"
+            );
+            thread::sleep(Duration::from_millis(5));
+        }
+        for scope in self.scopes.iter_mut().rev() {
+            scope.remove()?;
+        }
+        self.scopes.clear();
+        self.roots.clear();
+        Ok(())
+    }
+}
+#[cfg(target_os = "linux")]
+impl Drop for KernelFixture {
+    fn drop(&mut self) {
+        let _ = self.finish();
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn pinned_test_child(child: Child) -> OwnedProcess {
+    match OwnedProcess::new_unreaped(child) {
+        Ok(root) => root,
+        Err((mut child, error)) => {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("{error:#}")
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "sole operator: isolated delegated *.service/manager only; never the live service"]
+fn linux_scope_root_exit_nested_descendant_and_independent_candidate() {
+    use std::io::{BufRead, BufReader, Write};
+    assert_eq!(std::env::var("WLR_MANAGER_SCOPE_FIXTURE").unwrap(), "1");
+    let own = cgroup::own_path().unwrap();
+    let service = own.parent().unwrap();
+    assert!(
+        own.ends_with("manager")
+            && service
+                .file_name()
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .starts_with("wlr-owned-scope-test-"),
+        "fixture refuses production/non-appointed service"
+    );
+    let capability = Capability::probe().expect("operator must qualify an isolated delegated unit");
+    let mut fixture = KernelFixture {
+        scopes: vec![
+            capability.create(301).unwrap(),
+            capability.create(302).unwrap(),
+        ],
+        roots: Vec::new(),
+    };
+    let held = service.join(fixture.scopes[1].group.name());
+    let held_directory =
+        File::open(Path::new("/sys/fs/cgroup").join(held.strip_prefix("/").unwrap())).unwrap();
+    let active = pinned_test_child(Command::new("/bin/sleep").arg("60").spawn().unwrap());
+    fixture.scopes[0].admit_unreaped(&active).unwrap();
+    fixture.roots.push(active);
+    let mut child = Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "manager_runtime::owned_scope::tests::linux_scope_tree_helper",
+            "--ignored",
+            "--nocapture",
+        ])
+        .env("WLR_MANAGER_SCOPE_TREE", "1")
+        .env(
+            "WLR_MANAGER_SCOPE_PARENT_FD",
+            format!(
+                "/proc/{}/fd/{}",
+                std::process::id(),
+                std::os::fd::AsRawFd::as_raw_fd(&held_directory)
+            ),
+        )
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit())
+        .spawn()
+        .unwrap();
+    let mut permission = child.stdin.take().unwrap();
+    let stdout = child.stdout.take().unwrap();
+    let root = pinned_test_child(child);
+    fixture.scopes[1].admit_unreaped(&root).unwrap();
+    fixture.roots.push(root);
+    let (sender, receiver) = mpsc::channel();
+    let reader = thread::spawn(move || {
+        for line in BufReader::new(stdout).lines() {
+            if sender.send(line.unwrap()).is_err() {
+                break;
+            }
+        }
+    });
+    writeln!(permission, "admit").unwrap();
+    drop(permission);
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let name = loop {
+        let line = receiver
+            .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+            .unwrap();
+        if let Some(name) = line.strip_prefix("TREE ") {
+            break name.to_owned();
+        }
+    };
+    assert!(name.starts_with("worker-303-") && !name.contains('/'));
+    let nested_scope = Scope {
+        group: cgroup::Group::open(held.join(&name).to_str().unwrap()).unwrap(),
+        epoch: "appointed-linux-fixture".into(),
+    };
+    fixture.roots[1].force_stop_for_test();
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let exit = loop {
+        if let Some(exit) = fixture.roots[1].try_wait().unwrap() {
+            break exit;
+        }
+        assert!(Instant::now() < deadline);
+        thread::sleep(Duration::from_millis(5));
+    };
+    assert_eq!(
+        WorkerExit::observed(exit),
+        WorkerExit::Signal {
+            number: 9,
+            core_dumped: false
+        }
+    );
+    assert!(
+        !fixture.scopes[1].empty().unwrap(),
+        "root reap does not prove its nested descendant extinct"
+    );
+    assert!(!nested_scope.empty().unwrap());
+    assert!(fixture.roots[0].try_wait().unwrap().is_none());
+    fixture.scopes[1].kill().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while !fixture.scopes[1].empty().unwrap() {
+        assert!(Instant::now() < deadline);
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert!(
+        fixture.roots[0].try_wait().unwrap().is_none(),
+        "candidate kill must not kill active root"
+    );
+    assert!(!fixture.scopes[0].empty().unwrap());
+    let mut evidence = facts();
+    evidence.subtree_empty = fixture.scopes[1].empty().unwrap();
+    assert!(evidence.complete());
+    // Scope proof does not manufacture a backend clean ACK or claim waits for
+    // orphan grandchildren; this helper owns no graphics/audio resources.
+    let receipt = ScopeExtinct {
+        request: 302,
+        output: "CPU".into(),
+        identity: fixture.scopes[1].identity(),
+        clean: None,
+        root_created: true,
+        exit: Some(WorkerExit::observed(exit).value()),
+        failure: "appointed controlled root SIGKILL".into(),
+    };
+    assert!(receipt.value()["clean_receipt"].is_null());
+    reader.join().unwrap();
+    fixture.finish().unwrap();
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn recovery_contract_one_plan_uses_current_desired_preserves_history_and_barriers() {
+    let mut fixture = Fixture::new();
+    let confirmed = fixture.assignment("A");
+    fixture.install(vec![confirmed.clone()]);
+    let mut desired = confirmed;
+    desired.fps = 15;
+    fixture.server.desired.insert("A".into(), desired.clone());
+    fixture.server.enabled.insert("A".into());
+    // CPU transition input only. Kernel qualification is exercised exclusively
+    // by the appointed ignored fixture; no positive cgroup claim is made here.
+    fixture.server.recovery.capability = Some(Capability {
+        delegation: cgroup::ServiceDelegation::fixture(
+            File::open(&fixture.root).unwrap(),
+            File::open(&fixture.root).unwrap(),
+        ),
+        epoch: "CPU planning input".into(),
+    });
+    fixture.server.recovery.intents.insert("A".into(), 7);
+    let now = Instant::now();
+    let mut retry = episode(7);
+    retry
+        .history
+        .push(json!({"clean_receipt":null,"CPU":"typed proof transition input"}));
+    retry.retired(now);
+    retry.durable = true;
+    fixture.server.recovery.episodes.insert("A".into(), retry);
+    assert!(
+        fixture
+            .server
+            .recovery_assignments(now + Duration::from_millis(999))
+            .is_empty()
+    );
+    let planned = fixture
+        .server
+        .recovery_assignments(now + Duration::from_secs(1));
+    assert_eq!(planned, vec![desired]);
+    fixture.server.uncertain = true;
+    assert!(
+        fixture
+            .server
+            .recovery_assignments(now + Duration::from_secs(1))
+            .is_empty()
+    );
+    fixture.server.uncertain = false;
+    let (worker, _peer) = fixture.cpu_worker("A");
+    fixture.server.quarantine.push(worker);
+    assert!(
+        fixture
+            .server
+            .recovery_assignments(now + Duration::from_secs(1))
+            .is_empty(),
+        "unverified old owner including Web blocks plan"
+    );
+    assert!(!fixture.server.recovery.episodes["A"].history[0]["clean_receipt"].is_boolean());
+    fixture.server.quarantine[0].owned.request_stop().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while fixture.server.quarantine[0]
+        .owned
+        .try_wait()
+        .unwrap()
+        .is_none()
+    {
+        assert!(Instant::now() < deadline);
+        thread::sleep(Duration::from_millis(5));
+    }
+    fixture.server.quarantine.clear();
+    let mut old_web = generation("A", 99);
+    old_web.root_created = true;
+    old_web.root_reaped = true;
+    old_web.authorized = true;
+    old_web.close("old unfenced Web has no external-scope proof", now);
+    fixture.server.recovery.generations.insert(99, old_web);
+    assert!(
+        fixture.server.validate_recovery(&planned).is_err(),
+        "explicit recover also cannot bypass registered unfenced ownership"
+    );
+    assert!(
+        fixture
+            .server
+            .recovery_assignments(now + Duration::from_secs(1))
+            .is_empty()
+    );
+    // CPU-only planning fixture teardown, not a production scope-extinction path.
+    fixture.server.recovery.generations.remove(&99);
+    assert!(
+        fixture
+            .server
+            .recovery
+            .consume_retry("A", now + Duration::from_secs(1), true)
+    );
+    assert!(
+        !fixture
+            .server
+            .recovery
+            .consume_retry("A", now + Duration::from_secs(2), true)
+    );
+    assert!(
+        fixture
+            .server
+            .recovery_assignments(now + Duration::from_secs(2))
+            .is_empty()
+    );
+    assert_eq!(fixture.server.recovery.episodes["A"].history.len(), 1);
+    assert!(fixture.server.enabled.contains("A"));
+    assert_eq!(fixture.server.desired["A"].fps, 15);
+}
+
+#[test]
+fn recovery_contract_broken_control_still_reaps_and_audio_ack_is_separate() {
+    use std::io::Write;
+    let mut fixture = Fixture::new();
+    let assignment = fixture.assignment("A");
+    fixture.install(vec![assignment]);
+    let (mut worker, mut peer) = fixture.cpu_worker("A");
+    let request = worker.ticket.request;
+    let mut owner = generation("A", request);
+    owner.ticket = worker.ticket;
+    owner.root_created = true;
+    owner.authorized = true;
+    owner.audio = AudioOwnership::Submitted(42);
+    owner.close("first actual failure", Instant::now());
+    fixture.server.recovery.generations.insert(request, owner);
+    // Malformed transport input prevents events() from reaching try_wait().
+    peer.write_all(b"not-json\n").unwrap();
+    worker.owned.force_stop_for_test();
+    fixture.server.quarantine.push(worker);
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        fixture.server.poll_owned_recovery().unwrap();
+        if fixture.server.recovery.generations[&request].root_reaped {
+            break;
+        }
+        assert!(Instant::now() < deadline);
+        thread::sleep(Duration::from_millis(5));
+    }
+    let owner = &fixture.server.recovery.generations[&request];
+    assert_eq!(owner.failure.as_deref(), Some("first actual failure"));
+    assert!(owner.clean.is_none());
+    assert!(fixture.server.quarantine[0].error.is_some());
+    assert!(owner.exit.is_some());
+    // Synthetic clean visual receipt remains insufficient while the separate
+    // exact hosted actor generation has no actual terminal receipt.
+    fixture.server.quarantine[0].clean = Some(true);
+    fixture.server.poll_owned_recovery().unwrap();
+    assert!(fixture.server.recovery.generations.contains_key(&request));
+    assert!(!fixture.server.recovery.audio_terminal("A", request, 43));
+    assert!(fixture.server.recovery.audio_terminal("A", request, 42));
+    fixture.server.poll_owned_recovery().unwrap();
+    assert!(!fixture.server.recovery.generations.contains_key(&request));
+    assert!(fixture.server.quarantine.is_empty());
+}
+
+/// For an independent worker without a scope, a clean receipt and reap prove
+/// cleanup. A primary failure remains visible after the certificate save.
+#[test]
+fn unscoped_nonzero_exit_during_quiesce_certifies_with_clean_receipt() {
+    for failing in [true, false] {
+        let mut fixture = Fixture::new();
+        let assignment = fixture.assignment("A");
+        fixture.install(vec![assignment]);
+        let (worker, mut peer) = if failing {
+            fixture.failing_worker("A")
+        } else {
+            fixture.cpu_worker("A")
+        };
+        let request = worker.ticket.request;
+        let mut owner = generation("A", request);
+        owner.ticket = worker.ticket;
+        owner.launch_pending = false;
+        owner.authorized = true;
+        owner.root_created = true;
+        fixture.server.recovery.generations.insert(request, owner);
+        send(
+            &mut peer,
+            &json!({"event":"retired","request":request,"clean":true,"ok":!failing}),
+        )
+        .unwrap();
+        drop(peer);
+        fixture.server.active.insert("A".into(), worker);
+        fixture.server.persist(None, true).unwrap();
+        let saved: Value =
+            serde_json::from_slice(&fixture.server.store.read().unwrap().unwrap()).unwrap();
+        let (stream, _client) = UnixStream::pair().unwrap();
+        fixture.server.quiesce = Some(Quiesce {
+            id: 1,
+            stream,
+            saved: Some(saved.clone()),
+            from_revision: fixture.server.revision,
+        });
+        fixture
+            .server
+            .terminate(None, &wlr_platform::StopToken::default())
+            .unwrap();
+        let actual: Value =
+            serde_json::from_slice(&fixture.server.store.read().unwrap().unwrap()).unwrap();
+        assert_eq!(actual["runtime_active"], false);
+        assert_eq!(actual["revision"], saved["revision"].as_u64().unwrap() + 1);
+        assert_eq!(actual["failures"]["A"].is_object(), failing);
+        if failing {
+            assert_eq!(actual["failures"]["A"]["code"], "process-exited");
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn revision_wait_unobserved(worker: &mut Worker) {
+    // This is still our unreaped Child: its reserved PID cannot be reused.
+    // A second wait-only pidfd makes the exit race deterministic WITHOUT reaping
+    // or updating Worker.exit before the production retirement path consumes it.
+    let pid = rustix::process::Pid::from_raw(worker.owned.id() as i32).unwrap();
+    let ready = rustix::process::pidfd_open(pid, rustix::process::PidfdFlags::empty()).unwrap();
+    let mut events = [rustix::event::PollFd::new(
+        &ready,
+        rustix::event::PollFlags::IN,
+    )];
+    assert_eq!(
+        rustix::event::poll(
+            &mut events,
+            Some(&rustix::event::Timespec {
+                tv_sec: 2,
+                tv_nsec: 0
+            })
+        )
+        .unwrap(),
+        1
+    );
+    assert!(
+        worker.exit.is_none(),
+        "controller has not observed the actual wait yet"
+    );
+}
+
+// The old opt-in refused independent launches after a failed fence probe
+// and reported the legacy policy when the flag was absent.
+#[test]
+fn failed_fence_probe_allows_independent_workers_but_no_sharing_or_retry() {
+    let mut fixture = Fixture::new();
+    let assignment = fixture.assignment("A");
+    let mut neighbor = assignment.clone();
+    neighbor.output = "B".into();
+    fixture.install(vec![assignment.clone(), neighbor]);
+    fixture.server.enabled.extend(["A".into(), "B".into()]);
+    fixture
+        .server
+        .recovery
+        .set_capability(Err(anyhow::anyhow!("forced probe failure")));
+    let status = fixture.server.recovery.status();
+    assert_eq!(status["policy"], "unsupported");
+    assert_eq!(status["unsupported_reason"], "forced probe failure");
+    assert_eq!(
+        fixture.server.separate_reasons(),
+        BTreeMap::from([
+            (
+                "A".into(),
+                wlr_control::protocol::SeparateReason::NoDelegation
+            ),
+            (
+                "B".into(),
+                wlr_control::protocol::SeparateReason::NoDelegation
+            ),
+        ]),
+    );
+
+    fixture.server.engine = super::super::control_v1_tests::recording_engine(&fixture.root);
+    let ticket = Ticket {
+        request: 11,
+        connection: 0,
+    };
+    let worker = fixture.server.spawn(&assignment, ticket).unwrap();
+    fixture.server.candidates.insert("A".into(), worker);
+    assert!(fixture.server.recovery.generations[&11].scope.is_none());
+
+    // An otherwise due retry on B cannot launch, even without another owner.
+    let now = Instant::now();
+    fixture.server.recovery.test_retired("B", now);
+    let due = now + Duration::from_secs(1);
+    assert!(fixture.server.recovery.retry_due("B", due, true));
+    assert!(fixture.server.recovery_assignments(due).is_empty());
+}
+
+// A scope create error used to make the service refuse every subsequent
+// independent launch even though an unfenced launch is possible.
+#[cfg(target_os = "linux")]
+#[test]
+fn scope_create_error_leaves_later_independent_launches_unfenced() {
+    let mut fixture = Fixture::new();
+    let assignment = fixture.assignment("A");
+    fixture.install(vec![assignment.clone()]);
+    fixture.server.recovery.test_capability(&fixture.root);
+    let status = fixture.server.recovery.status();
+    assert_eq!(status["policy"], "delegated-v1");
+    assert!(status["unsupported_reason"].is_null());
+
+    // The stand-in capability cannot create a kernel scope.
+    let ticket = Ticket {
+        request: 11,
+        connection: 0,
+    };
+    let error = fixture.server.spawn(&assignment, ticket).err().unwrap();
+    assert!(fixture.server.recovery.generations.is_empty());
+    let status = fixture.server.recovery.status();
+    assert_eq!(status["policy"], "unsupported");
+    assert_eq!(status["unsupported_reason"], bounded(&error));
+
+    fixture.server.engine = super::super::control_v1_tests::recording_engine(&fixture.root);
+    let worker = fixture.server.spawn(&assignment, ticket).unwrap();
+    fixture.server.candidates.insert("A".into(), worker);
+    assert!(fixture.server.recovery.generations[&11].scope.is_none());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn recovery_revision_r2_fast_old_exit_is_recorded_before_replacement_drops_child() {
+    let mut fixture = Fixture::new();
+    let assignment = fixture.assignment("A");
+    fixture.install(vec![assignment.clone()]);
+    let (mut old, mut old_peer) = fixture.cpu_worker("A");
+    old.ticket.request = 100;
+    let mut owner = generation("A", 100);
+    owner.ticket = old.ticket;
+    owner.root_created = true;
+    owner.authorized = true;
+    owner.launch_pending = false;
+    fixture.server.recovery.generations.insert(100, owner);
+    fixture.server.recovery.note(&old);
+    assert!(!fixture.server.recovery.generations[&100].root_reaped);
+    send(
+        &mut old_peer,
+        &json!({"event":"retired","request":100,"clean":true}),
+    )
+    .unwrap();
+    old.owned.request_stop().unwrap();
+    revision_wait_unobserved(&mut old);
+    fixture.server.active.insert("A".into(), old);
+
+    let now = Instant::now();
+    let first = fixture.server.state.begin(assignment, now).unwrap();
+    let ticket = fixture
+        .server
+        .state
+        .observed_connection(
+            "A",
+            first.request,
+            1,
+            Some(now + crate::manager::worker_prepare_limit(None)),
+        )
+        .unwrap();
+    fixture
+        .server
+        .state
+        .ready(
+            "A",
+            RenderReceipt {
+                ticket,
+                width: 1,
+                height: 1,
+                rgba_bytes: 4,
+            },
+            now,
+        )
+        .unwrap();
+    let (mut candidate, mut candidate_peer) = fixture.cpu_worker("A");
+    candidate.ticket = ticket;
+    candidate.stage = Stage::Prepared;
+    send(
+        &mut candidate_peer,
+        &json!({"event":"first-present-submitted","request":ticket.request,"sequence":1}),
+    )
+    .unwrap();
+    fixture.server.advance("A", &mut candidate).unwrap();
+    fixture.server.candidates.insert("A".into(), candidate);
+    assert!(!fixture.server.active.contains_key("A"));
+    let owner = &fixture.server.recovery.generations[&100];
+    assert!(owner.root_reaped && owner.closed);
+    assert_eq!(owner.clean, Some(true));
+    assert_eq!(owner.exit, Some(WorkerExit::Code(0).value()));
+    // Unfenced CPU owner has actual wait + synthetic clean transport receipt;
+    // this exercises ledger consumption without claiming kernel scope proof.
+    fixture.server.poll_owned_recovery().unwrap();
+    assert!(!fixture.server.recovery.generations.contains_key(&100));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn recovery_revision_r3_real_start_and_rejected_apply_keep_active_recovery_intent() {
+    for rejected_apply in [false, true] {
+        let mut fixture = Fixture::new();
+        let assignment = fixture.assignment("A");
+        fixture.install(vec![assignment.clone()]);
+        fixture.server.enabled.insert("A".into());
+        fixture.server.recovery.change_intent("A").unwrap();
+        let intent = fixture.server.recovery.intents["A"];
+        let (worker, _peer) = fixture.cpu_worker("A");
+        let mut owner = generation("A", worker.ticket.request);
+        owner.ticket = worker.ticket;
+        owner.intent = intent;
+        owner.root_created = true;
+        owner.authorized = true;
+        owner.launch_pending = false;
+        // Eligibility input only: missing events cannot prove positive extinction.
+        owner.scope = Some(stand_in_scope(&fixture.root));
+        fixture
+            .server
+            .recovery
+            .generations
+            .insert(worker.ticket.request, owner);
+        fixture.server.active.insert("A".into(), worker);
+        let mut previous = episode(intent);
+        previous.phase = RetryPhase::Monitoring;
+        previous
+            .history
+            .push(json!({"previous":"retained bounded history"}));
+        previous.durable = true;
+        fixture
+            .server
+            .recovery
+            .episodes
+            .insert("A".into(), previous);
+        let before_revision = fixture.server.revision;
+        let before_desired = fixture.server.desired.clone();
+        let state_path = fixture.root.join("state/manager.json");
+        let before_bytes = fs::read(&state_path).unwrap();
+        if rejected_apply {
+            fs::set_permissions(&state_path, fs::Permissions::from_mode(0o644)).unwrap();
+            let mut replacement = assignment.clone();
+            replacement.fps = 15;
+            assert!(
+                v1(
+                    &mut fixture.server,
+                    apply_request(&[replacement], Some("A"), None)
+                )
+                .is_err()
+            );
+            fs::set_permissions(&state_path, fs::Permissions::from_mode(0o600)).unwrap();
+            assert_eq!(fs::read(&state_path).unwrap(), before_bytes);
+            assert_eq!(fixture.server.revision, before_revision);
+            assert_eq!(fixture.server.desired, before_desired);
+        } else {
+            v1(
+                &mut fixture.server,
+                Request::Start {
+                    outputs: outputs(Some("A")),
+                },
+            )
+            .unwrap();
+            v1(
+                &mut fixture.server,
+                Request::Start {
+                    outputs: outputs(Some("A")),
+                },
+            )
+            .unwrap();
+        }
+        assert_eq!(fixture.server.recovery.intents["A"], intent);
+        assert_eq!(fixture.server.recovery.episodes["A"].history.len(), 1);
+        assert!(fixture.server.enabled.contains("A"));
+        assert!(
+            fixture
+                .server
+                .active
+                .get_mut("A")
+                .unwrap()
+                .owned
+                .try_wait()
+                .unwrap()
+                .is_none()
+        );
+        fixture
+            .server
+            .active
+            .get_mut("A")
+            .unwrap()
+            .owned
+            .force_stop_for_test();
+        revision_wait_unobserved(fixture.server.active.get_mut("A").unwrap());
+        // Actual poll drives failed_active before the deliberately unsupported
+        // synthetic scope interface refuses any positive retirement proof.
+        assert!(fixture.server.poll().is_err());
+        let episode = &fixture.server.recovery.episodes["A"];
+        assert!(episode.auto_retry && matches!(episode.phase, RetryPhase::Retiring));
+        assert_eq!(episode.intent, intent);
+        assert!(fixture.server.recovery.has_output("A"));
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn recovery_revision_r4_quiesce_commits_both_scope_receipts_in_one_revision() {
+    let mut fixture = Fixture::new();
+    let a = fixture.assignment("A");
+    let b = fixture.assignment("B");
+    fixture.install(vec![a, b]);
+    let mut peers = Vec::new();
+    for (name, request) in [("A", 101), ("B", 102)] {
+        let (mut worker, peer) = fixture.cpu_worker(name);
+        worker.ticket.request = request;
+        fixture
+            .server
+            .recovery
+            .test_hold_removable_generation(name, worker.ticket, &fixture.root);
+        fixture.server.active.insert(name.into(), worker);
+        fixture.server.enabled.insert(name.into());
+        peers.push(peer);
+    }
+    fixture.server.persist(None, true).unwrap();
+    let (controller, mut peer) = UnixStream::pair().unwrap();
+    let client = thread::spawn(move || accept_offer(&mut peer));
+    dispatch_v1(&mut fixture.server, &controller, Request::Quiesce {}).unwrap();
+    client.join().unwrap();
+    let accepted_revision = fixture.server.quiesce.as_ref().unwrap().from_revision;
+    for name in ["A", "B"] {
+        let worker = fixture.server.active.get_mut(name).unwrap();
+        worker.owned.force_stop_for_test();
+        revision_wait_unobserved(worker);
+        assert!(worker.clean.is_none() && worker.exit.is_none());
+    }
+    fixture.server.shutdown().unwrap();
+    assert_eq!(fixture.server.revision, accepted_revision + 1);
+    let durable = fixture.server.store.read().unwrap().unwrap();
+    let document: Value = serde_json::from_slice(&durable).unwrap();
+    assert_eq!(document["runtime_active"], false);
+    for name in ["A", "B"] {
+        let history: Value =
+            serde_json::from_str(document["failures"][name]["message"].as_str().unwrap()).unwrap();
+        assert!(history["receipts"][0]["clean_receipt"].is_null());
+        assert_eq!(history["receipts"][0]["root_exit"]["kind"], "signal");
+    }
+    drop(peers);
+}
+
+#[test]
+fn restart_backoff_doubles_from_one_to_eight_seconds_and_ends_at_the_limit() {
+    let now = Instant::now();
+    let mut retry = episode(1);
+    let mut at = now;
+    for (failure, delay) in [(1, 1), (2, 2), (3, 4), (4, 8)] {
+        retry.retired(at);
+        retry.durable = true;
+        assert_eq!(retry.budget.failures, failure);
+        let due = at + Duration::from_secs(delay);
+        assert!(
+            !retry.ready(due - Duration::from_millis(1), 1, true),
+            "failure {failure}: retry before {delay} s"
+        );
+        assert!(retry.ready(due, 1, true), "failure {failure}");
+        retry.phase = RetryPhase::Monitoring;
+        at = due + Duration::from_secs(1);
+    }
+    retry.retired(at);
+    retry.durable = true;
+    assert_eq!(retry.budget.failures, MAX_FAILURES);
+    assert!(matches!(retry.phase, RetryPhase::Exhausted));
+    assert!(!retry.ready(at + Duration::from_secs(3600), 1, true));
+    assert_eq!(retry_delay(9), MAX_RETRY_DELAY, "the delay stays capped");
+}
+
+#[test]
+fn restart_stable_run_resets_failures_in_a_row_but_not_the_window() {
+    let now = Instant::now();
+    let mut retry = episode(1);
+    retry.retired(now);
+    retry.retired(now + Duration::from_secs(2));
+    retry.phase = RetryPhase::Monitoring;
+    let start = now + Duration::from_secs(10);
+    retry.observe_running(true, start);
+    retry.observe_running(true, start + STABLE_RUN - Duration::from_millis(1));
+    assert_eq!(retry.budget.failures, 2, "not yet stable");
+    retry.observe_running(false, start + STABLE_RUN - Duration::from_millis(1));
+    retry.observe_running(true, start + STABLE_RUN);
+    assert_eq!(retry.budget.failures, 2, "an interrupted run starts over");
+    retry.observe_running(true, start + STABLE_RUN * 2);
+    assert_eq!(retry.budget.failures, 0, "a stable run resets the ladder");
+    assert_eq!(
+        retry.budget.recent.len(),
+        2,
+        "the window keeps both failures"
+    );
+    retry.retired(start + STABLE_RUN * 2 + Duration::from_secs(1));
+    assert_eq!(retry.budget.failures, 1);
+    assert!(
+        matches!(retry.phase, RetryPhase::Backoff(at) if at == start + STABLE_RUN * 2 + Duration::from_secs(2)),
+        "backoff starts again at one second"
+    );
+}
+
+#[test]
+fn restart_window_ends_a_periodic_crash_even_after_stable_runs() {
+    let now = Instant::now();
+    let mut retry = episode(1);
+    let mut at = now;
+    for _ in 0..MAX_WINDOW_FAILURES - 1 {
+        retry.retired(at);
+        assert!(matches!(retry.phase, RetryPhase::Backoff(_)));
+        retry.phase = RetryPhase::Monitoring;
+        retry.observe_running(true, at + Duration::from_secs(1));
+        retry.observe_running(true, at + Duration::from_secs(1) + STABLE_RUN);
+        assert_eq!(retry.budget.failures, 0);
+        at += Duration::from_secs(5 * 60);
+    }
+    retry.retired(at);
+    assert!(
+        matches!(retry.phase, RetryPhase::Exhausted),
+        "{MAX_WINDOW_FAILURES} failures within an hour"
+    );
+    // Failures older than the window no longer count.
+    let mut spaced = episode(1);
+    for hour in 0..(MAX_WINDOW_FAILURES as u64 + 2) {
+        spaced.retired(now + Duration::from_secs(hour * 3601));
+        spaced.budget.failures = 0;
+        assert!(
+            matches!(spaced.phase, RetryPhase::Backoff(_)),
+            "hour {hour}"
+        );
+    }
+}
+
+// Two live generations of one Shared group (decision
+// `shared/group-candidate-generation-scope`): the running one and its
+// make-before-break candidate. Stand-in scopes are regular directories under
+// the fixture; their `cgroup.events` is the synthetic kernel input.
+
+#[cfg(target_os = "linux")]
+const GROUP_KEY: &str = "@shared:desk";
+#[cfg(target_os = "linux")]
+const RUNNING: Ticket = Ticket {
+    request: 900,
+    connection: 0,
+};
+#[cfg(target_os = "linux")]
+const CANDIDATE: Ticket = Ticket {
+    request: 901,
+    connection: 0,
+};
+
+#[cfg(target_os = "linux")]
+struct GroupPair {
+    fixture: Fixture,
+    scopes: PathBuf,
+    owner: Assignment,
+}
+#[cfg(target_os = "linux")]
+impl GroupPair {
+    /// The running generation of `@shared:desk`, launched and authorized,
+    /// with a delegated capability; no candidate yet.
+    fn running() -> Self {
+        let mut fixture = Fixture::new();
+        let scopes = fixture.root.join("scopes");
+        fs::create_dir(&scopes).unwrap();
+        fixture.server.recovery.test_capability(&scopes);
+        let mut owner = fixture.assignment("A");
+        owner.output = GROUP_KEY.into();
+        let recovery = &mut fixture.server.recovery;
+        recovery.change_intent(GROUP_KEY).unwrap();
+        let intent = recovery.intents[GROUP_KEY];
+        let mut running = generation(GROUP_KEY, RUNNING.request);
+        running.intent = intent;
+        running.scope = Some(stand_in_child_scope(&scopes, "worker-900"));
+        running.launch_pending = false;
+        running.authorized = true;
+        running.root_created = true;
+        recovery.generations.insert(RUNNING.request, running);
+        Self {
+            fixture,
+            scopes,
+            owner,
+        }
+    }
+    /// [`Self::running`] plus a registered, launched candidate.
+    fn with_candidate() -> Self {
+        let mut pair = Self::running();
+        pair.register()
+            .expect("candidate next to the running generation");
+        let recovery = pair.recovery();
+        recovery
+            .generations
+            .get_mut(&CANDIDATE.request)
+            .unwrap()
+            .root_created = true;
+        recovery.launch_finished(CANDIDATE);
+        pair
+    }
+    fn register(&mut self) -> Result<()> {
+        let (owner, scopes) = (self.owner.clone(), self.scopes.clone());
+        self.recovery()
+            .test_register_group_candidate(&owner, CANDIDATE, &scopes)
+    }
+    fn recovery(&mut self) -> &mut Recovery {
+        &mut self.fixture.server.recovery
+    }
+    fn populated(&self, request: u64, populated: bool) {
+        fs::write(
+            self.scopes.join(format!("worker-{request}/cgroup.events")),
+            if populated {
+                "populated 1\n"
+            } else {
+                "populated 0\n"
+            },
+        )
+        .unwrap();
+    }
+    /// The root of `request` was reaped with `exit`; `clean` is its receipt.
+    fn reaped(&mut self, request: u64, clean: Option<bool>, exit: Value) {
+        let generation = self.recovery().generations.get_mut(&request).unwrap();
+        generation.root_reaped = true;
+        generation.clean = clean;
+        generation.exit = Some(exit);
+    }
+}
+#[cfg(target_os = "linux")]
+fn killed() -> Value {
+    json!({"kind":"signal","signal":9})
+}
+#[cfg(target_os = "linux")]
+fn exited_zero() -> Value {
+    json!({"kind":"exit-code","code":0})
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn group_candidate_is_a_second_held_generation_in_the_group_scope() {
+    let mut pair = GroupPair::running();
+    pair.register().unwrap();
+    let scopes = pair.scopes.clone();
+    let recovery = pair.recovery();
+    assert_eq!(
+        recovery.group_generations(GROUP_KEY).collect::<Vec<_>>(),
+        [RUNNING.request, CANDIDATE.request],
+        "oldest first"
+    );
+    // Both are held scopes of the same delegated root: the service census
+    // and the shutdown barriers see both.
+    assert!(recovery.fenced(RUNNING) && recovery.fenced(CANDIDATE));
+    assert!(scopes.join("worker-901").is_dir());
+    assert!(recovery.has_generation(CANDIDATE.request));
+    assert!(recovery.has_output(GROUP_KEY));
+    let candidate = &recovery.generations[&CANDIDATE.request];
+    assert_eq!(candidate.role, Role::Candidate);
+    assert!(candidate.launch_pending && !candidate.closed);
+    assert_eq!(
+        candidate.intent,
+        recovery.generations[&RUNNING.request].intent
+    );
+    let status = recovery.status();
+    let roles: Vec<_> = status["generations"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|generation| generation["role"].clone())
+        .collect();
+    assert_eq!(roles, [json!("ordinary"), json!("candidate")]);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn group_candidate_needs_one_settled_running_generation_of_its_group() {
+    let refused = |pair: &mut GroupPair, case: &str| {
+        let before: Vec<_> = pair.recovery().generations.keys().copied().collect();
+        assert!(pair.register().is_err(), "{case} must refuse");
+        let recovery = pair.recovery();
+        assert_eq!(
+            recovery.generations.keys().copied().collect::<Vec<_>>(),
+            before,
+            "{case} registers nothing"
+        );
+        assert!(
+            recovery.capability.is_some(),
+            "{case} is not a kernel failure"
+        );
+        assert!(!pair.scopes.join("worker-901").exists(), "{case}");
+    };
+    // No running generation: an ordinary launch, not a candidate.
+    let mut pair = GroupPair::running();
+    pair.recovery().generations.clear();
+    refused(&mut pair, "no running generation");
+    // Not a Shared group key.
+    let mut pair = GroupPair::running();
+    pair.owner.output = "A".into();
+    refused(&mut pair, "independent output");
+    // The running generation is still launching or already retiring.
+    let mut pair = GroupPair::running();
+    pair.recovery()
+        .generations
+        .get_mut(&RUNNING.request)
+        .unwrap()
+        .launch_pending = true;
+    refused(&mut pair, "launching generation");
+    let mut pair = GroupPair::running();
+    pair.recovery()
+        .close(RUNNING, "running root failed", Instant::now());
+    refused(&mut pair, "retiring generation");
+    // Shutdown has begun.
+    let mut pair = GroupPair::running();
+    pair.recovery().shutdown = Some(Shutdown::Quiesce);
+    refused(&mut pair, "shutdown");
+    // At most one candidate per group.
+    let mut pair = GroupPair::with_candidate();
+    let before = pair.recovery().generations.len();
+    let (owner, scopes) = (pair.owner.clone(), pair.scopes.clone());
+    let third = Ticket {
+        request: 902,
+        connection: 0,
+    };
+    assert!(
+        pair.recovery()
+            .test_register_group_candidate(&owner, third, &scopes)
+            .is_err()
+    );
+    assert_eq!(pair.recovery().generations.len(), before);
+    // No delegated capability: refused before any scope.
+    let mut pair = GroupPair::running();
+    pair.recovery().capability = None;
+    assert!(pair.register().is_err());
+    assert_eq!(pair.recovery().generations.len(), 1);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn group_candidate_failure_stays_out_of_the_group_restart_episode() {
+    let mut pair = GroupPair::with_candidate();
+    // The candidate's root fails before Activate: a rejected assignment.
+    let (mut worker, peer) = pair.fixture.cpu_worker(GROUP_KEY);
+    worker.ticket = CANDIDATE;
+    worker.error = Some("candidate failed before Activate".into());
+    pair.recovery().failed_active(&worker);
+    let recovery = pair.recovery();
+    assert!(recovery.generations[&CANDIDATE.request].closed);
+    assert!(!recovery.generations[&RUNNING.request].closed);
+    assert!(
+        !recovery.episodes.contains_key(GROUP_KEY),
+        "a candidate failure is not the group's failure"
+    );
+    // Extinction still needs every barrier of the candidate's own scope.
+    pair.populated(CANDIDATE.request, true);
+    pair.reaped(CANDIDATE.request, None, killed());
+    pair.fixture.server.poll_owned_recovery().unwrap();
+    assert!(pair.recovery().has_generation(CANDIDATE.request));
+    pair.populated(CANDIDATE.request, false);
+    pair.recovery()
+        .generations
+        .get_mut(&CANDIDATE.request)
+        .unwrap()
+        .root_reaped = false;
+    pair.fixture.server.poll_owned_recovery().unwrap();
+    assert!(pair.recovery().has_generation(CANDIDATE.request));
+    pair.reaped(CANDIDATE.request, None, killed());
+    pair.fixture.server.poll_owned_recovery().unwrap();
+    let recovery = pair.recovery();
+    assert!(!recovery.has_generation(CANDIDATE.request));
+    assert!(recovery.has_generation(RUNNING.request));
+    assert!(!pair.scopes.join("worker-901").exists());
+    let recovery = pair.recovery();
+    assert!(!recovery.episodes.contains_key(GROUP_KEY));
+    assert!(recovery.history(GROUP_KEY).is_none());
+    assert!(recovery.restart_status(GROUP_KEY, "p".into()).is_none());
+    // Its receipt is history of that generation.
+    let receipt = recovery
+        .generation_history(CANDIDATE.request)
+        .expect("candidate receipt")
+        .clone();
+    assert_eq!(receipt["kind"], "scope-extinct");
+    assert_eq!(receipt["request"], CANDIDATE.request);
+    assert_eq!(receipt["output"], GROUP_KEY);
+    assert!(receipt["clean_receipt"].is_null());
+    assert!(recovery.generation_history(RUNNING.request).is_none());
+    // Nothing was written to the Store: no durable group failure.
+    assert!(pair.fixture.server.store.read().unwrap().is_none());
+    drop(peer);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn group_candidate_clean_retirement_does_not_wait_for_the_group_episode() {
+    let mut pair = GroupPair::with_candidate();
+    // The running generation's restart episode is still retiring; that is
+    // its own business and does not hold the aborted candidate's scope.
+    let intent = pair.recovery().intents[GROUP_KEY];
+    pair.recovery()
+        .episodes
+        .insert(GROUP_KEY.into(), Episode::new(intent, true));
+    pair.recovery()
+        .close(CANDIDATE, "candidate aborted", Instant::now());
+    pair.reaped(CANDIDATE.request, Some(true), exited_zero());
+    pair.fixture.server.poll_owned_recovery().unwrap();
+    let recovery = pair.recovery();
+    assert!(!recovery.has_generation(CANDIDATE.request));
+    assert_eq!(
+        recovery.generation_history(CANDIDATE.request).unwrap()["kind"],
+        "clean-scope-retired"
+    );
+    assert!(matches!(
+        recovery.episodes[GROUP_KEY].phase,
+        RetryPhase::Retiring
+    ));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn group_takeover_hands_the_episode_to_the_candidate_and_retires_the_old_as_history() {
+    let mut pair = GroupPair::with_candidate();
+    let before = pair.recovery().intents[GROUP_KEY];
+    pair.recovery().take_over_group(CANDIDATE.request).unwrap();
+    let recovery = pair.recovery();
+    let intent = recovery.intents[GROUP_KEY];
+    assert!(intent > before, "the switch is a fresh user intent");
+    let candidate = &recovery.generations[&CANDIDATE.request];
+    assert_eq!((candidate.role, candidate.intent), (Role::Ordinary, intent));
+    assert_eq!(
+        recovery.generations[&RUNNING.request].role,
+        Role::Superseded
+    );
+    assert!(
+        recovery.take_over_group(CANDIDATE.request).is_err(),
+        "no candidate left"
+    );
+    assert!(recovery.take_over_group(RUNNING.request).is_err());
+    // The old root dies while retiring: history of that generation only.
+    pair.recovery()
+        .close(RUNNING, "old root killed while retiring", Instant::now());
+    pair.reaped(RUNNING.request, None, killed());
+    pair.fixture.server.poll_owned_recovery().unwrap();
+    let recovery = pair.recovery();
+    assert!(!recovery.has_generation(RUNNING.request));
+    assert!(!recovery.episodes.contains_key(GROUP_KEY));
+    assert_eq!(
+        recovery.generation_history(RUNNING.request).unwrap()["kind"],
+        "scope-extinct"
+    );
+    // The new generation owns the group's restart episode now.
+    assert!(!recovery.restart_ready_generation(GROUP_KEY, CANDIDATE.request));
+    let (mut worker, peer) = pair.fixture.cpu_worker(GROUP_KEY);
+    worker.ticket = CANDIDATE;
+    worker.error = Some("new generation crashed".into());
+    pair.recovery().failed_active(&worker);
+    assert!(matches!(
+        pair.recovery().episodes[GROUP_KEY].phase,
+        RetryPhase::Retiring
+    ));
+    pair.reaped(CANDIDATE.request, None, killed());
+    pair.fixture.server.poll_owned_recovery().unwrap();
+    let recovery = pair.recovery();
+    assert!(!recovery.has_generation(CANDIDATE.request));
+    assert!(recovery.restart_ready_generation(GROUP_KEY, CANDIDATE.request));
+    let history: Value = serde_json::from_str(&recovery.history(GROUP_KEY).unwrap()).unwrap();
+    assert_eq!(history["receipts"][0]["request"], CANDIDATE.request);
+    drop(peer);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn group_generation_restart_readiness_is_per_generation() {
+    // The running generation crashed while its candidate prepares: its own
+    // retirement is durable and complete although the group still holds a
+    // generation, so `restart_ready` of the key stays false.
+    let mut pair = GroupPair::with_candidate();
+    let (mut worker, peer) = pair.fixture.cpu_worker(GROUP_KEY);
+    worker.ticket = RUNNING;
+    worker.error = Some("running root crashed".into());
+    pair.recovery().failed_active(&worker);
+    pair.reaped(RUNNING.request, None, killed());
+    pair.fixture.server.poll_owned_recovery().unwrap();
+    let recovery = pair.recovery();
+    assert!(!recovery.has_generation(RUNNING.request));
+    assert!(recovery.has_generation(CANDIDATE.request));
+    assert!(!recovery.restart_ready(GROUP_KEY), "a generation is held");
+    assert!(recovery.restart_ready_generation(GROUP_KEY, RUNNING.request));
+    assert!(!recovery.restart_ready_generation(GROUP_KEY, CANDIDATE.request));
+    assert_eq!(
+        serde_json::from_str::<Value>(&recovery.history(GROUP_KEY).unwrap()).unwrap()["receipts"]
+            [0]["request"],
+        RUNNING.request
+    );
+    drop(peer);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn quiesce_and_shutdown_census_cover_both_generations() {
+    let mut pair = GroupPair::with_candidate();
+    assert!(
+        pair.recovery().unfinished(),
+        "a group switch in progress is not a settled quiesce"
+    );
+    pair.recovery().stop_all(Shutdown::Quiesce);
+    let recovery = pair.recovery();
+    assert!(
+        recovery
+            .generations
+            .values()
+            .all(|generation| generation.closed)
+    );
+    assert!(!recovery.processes_extinct().unwrap());
+    // Escalation kills both held scopes.
+    recovery.force_extinction().unwrap();
+    pair.populated(RUNNING.request, true);
+    pair.populated(CANDIDATE.request, true);
+    pair.fixture.server.poll_owned_recovery().unwrap();
+    for request in [RUNNING.request, CANDIDATE.request] {
+        assert_eq!(
+            fs::read_to_string(pair.scopes.join(format!("worker-{request}/cgroup.kill"))).unwrap(),
+            "1",
+            "scope of {request} killed"
+        );
+    }
+    // The running root is reaped and its scope empty: the candidate still
+    // holds the census open.
+    pair.populated(RUNNING.request, false);
+    pair.reaped(RUNNING.request, Some(true), exited_zero());
+    assert!(!pair.recovery().processes_extinct().unwrap());
+    pair.reaped(CANDIDATE.request, None, killed());
+    assert!(!pair.recovery().processes_extinct().unwrap());
+    pair.populated(CANDIDATE.request, false);
+    assert!(pair.recovery().processes_extinct().unwrap());
+    pair.fixture.server.poll_owned_recovery().unwrap();
+    let recovery = pair.recovery();
+    assert!(!recovery.has_owners());
+    assert!(
+        recovery.shutdown_unclean(),
+        "the candidate's unclean end is the shutdown's"
+    );
+    assert!(!recovery.unfinished());
+}
+
+// Rules of `wlr_process::cgroup` that the manager's former private copy did
+// not apply (F4): the adapter's rule is the product's.
+
+/// A generation scope is not created once the delegated service already
+/// holds the adapter's group bound of directories: refused before `mkdir`.
+#[cfg(target_os = "linux")]
+#[test]
+fn scope_creation_refuses_a_full_service_before_making_a_directory() {
+    let mut fixture = Fixture::new();
+    let assignment = fixture.assignment("A");
+    let service = fixture.root.join("service");
+    fs::create_dir(&service).unwrap();
+    for index in 0..wlr_process::cgroup::MAX_GROUPS {
+        fs::create_dir(service.join(format!("g{index}"))).unwrap();
+    }
+    fixture.server.recovery.test_capability(&service);
+    let error = fixture
+        .server
+        .recovery
+        .register(
+            &assignment,
+            Ticket {
+                request: 12,
+                connection: 0,
+            },
+        )
+        .unwrap_err();
+    assert!(
+        format!("{error:#}").contains("cgroup bound exceeded"),
+        "{error:#}"
+    );
+    assert_eq!(
+        fs::read_dir(&service).unwrap().count(),
+        wlr_process::cgroup::MAX_GROUPS,
+        "no generation directory was made"
+    );
+    assert!(fixture.server.recovery.capability.is_none());
+}
+
+/// Admitting the root confirms membership through the scope's name only
+/// while that name is still the held group: a substituted directory listing
+/// the pid is no confirmation.
+#[cfg(target_os = "linux")]
+#[test]
+fn admission_refuses_a_scope_name_that_no_longer_names_the_held_group() {
+    let mut fixture = Fixture::new();
+    let scopes = fixture.root.join("scopes");
+    fs::create_dir(&scopes).unwrap();
+    let mut registered = generation("A", 1);
+    registered.scope = Some(stand_in_child_scope(&scopes, "worker-1"));
+    fs::write(scopes.join("worker-1/cgroup.procs"), "").unwrap();
+    fixture.server.recovery.generations.insert(1, registered);
+    fs::rename(scopes.join("worker-1"), scopes.join("moved")).unwrap();
+    fs::create_dir(scopes.join("worker-1")).unwrap();
+    let child = Command::new("/bin/sleep").arg("60").spawn().unwrap();
+    fs::write(
+        scopes.join("worker-1/cgroup.procs"),
+        format!("{}\n", child.id()),
+    )
+    .unwrap();
+    let ticket = Ticket {
+        request: 1,
+        connection: 0,
+    };
+    let error = fixture
+        .server
+        .recovery
+        .own_child(ticket, child)
+        .err()
+        .expect("substituted scope name refused");
+    assert!(
+        format!("{error:#}").contains("identity changed"),
+        "{error:#}"
+    );
+    let owned = fixture.server.recovery.generations.get_mut(&1).unwrap();
+    let Some(PartialRoot::Pinned(root)) = &mut owned.partial else {
+        panic!("exact child pidfd owner lost");
+    };
+    root.force_stop_for_test();
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while root.try_wait().unwrap().is_none() {
+        assert!(Instant::now() < deadline);
+        thread::sleep(Duration::from_millis(5));
+    }
+}

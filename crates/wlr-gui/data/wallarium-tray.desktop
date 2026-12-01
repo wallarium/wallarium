@@ -1,0 +1,13 @@
+[Desktop Entry]
+Type=Application
+Version=1.5
+Name=Wallarium (tray)
+Name[ru]=Wallarium (значок в трее)
+Comment=Tray icon to open the wallpaper picker, pause or stop wallpapers
+Comment[ru]=Значок в трее: выбор обоев, пауза и остановка
+Exec=wallarium-tray
+Icon=wallarium
+Terminal=false
+Categories=Settings;DesktopSettings;
+NoDisplay=true
+X-GNOME-Autostart-enabled=true

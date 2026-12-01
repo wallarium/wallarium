@@ -1,0 +1,42 @@
+{
+  "general": {
+    "orthogonalprojection": {
+      "width": 320,
+      "height": 180
+    },
+    "clearcolor": "0.05 0.08 0.12"
+  },
+  "objects": [
+    {
+      "id": 1,
+      "text": {
+        "user": "caption"
+      },
+      "font": "DejaVuSans.ttf",
+      "pointsize": {
+        "user": "pointsize"
+      },
+      "origin": "160 140 0",
+      "color": "1 0.6 0.2"
+    },
+    {
+      "id": 2,
+      "text": "é",
+      "font": "DejaVuSans.ttf",
+      "pointsize": 32,
+      "origin": "160 90 0",
+      "scale": "1.25 1.25 1",
+      "angles": "0 0 0.2",
+      "color": "0.2 0.8 1",
+      "alpha": 0.75
+    },
+    {
+      "id": 3,
+      "text": "سلام",
+      "font": "DejaVuSans.ttf",
+      "pointsize": 32,
+      "origin": "160 40 0",
+      "color": "0.6 1 0.4"
+    }
+  ]
+}

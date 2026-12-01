@@ -1,0 +1,20 @@
+[package]
+name = "wlr-process"
+version.workspace = true
+license.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+description = "Process containment primitives for trusted worker launchers: worker-child supervisor, self-limit profiles, no_new_privs, delegated cgroup2 groups"
+
+[target.'cfg(unix)'.dependencies]
+thiserror.workspace = true
+rustix = { workspace = true, features = ["fs", "process", "thread"] }
+
+[features]
+# Hidden hooks and fixture constructors over plain directories for consumers'
+# tests (dev-dependencies only); never in a shipped build.
+test-support = []
+
+[lints]
+workspace = true

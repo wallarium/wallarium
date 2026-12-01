@@ -1,0 +1,454 @@
+// Data model and callbacks shared between the window and Rust.
+// Rust fills the properties and implements the callbacks (src/bin/wallarium-picker).
+
+import { DesktopInfo } from "desktop_warning.slint";
+import { RejectedData } from "rejected.slint";
+
+// Kind codes: 0 scene, 1 video, 2 web, 3 preset, 4 application, 5 unknown.
+// Compat codes: 0 unknown, 1 supported, 2 partial, 3 unsupported.
+export struct CardData {
+    title: string,
+    kind: int,
+    still: image,
+    loaded: bool,
+    animated: bool,
+    compat: int,
+    // 0 engine text in compat-note, 1 application, 2 unknown type, 3 missing dependency (id in compat-note).
+    reason-code: int,
+    compat-note: string,
+    // Outputs currently showing this wallpaper ("eDP-1, HDMI-A-1").
+    active-on: string,
+    // Search highlight: the title split around the first query word found
+    // in it (`title-hit` empty when none), and where another word matched
+    // ("tag: Nature", "Workshop ID"), empty when the title explains it.
+    title-pre: string,
+    title-hit: string,
+    title-post: string,
+    match-note: string,
+}
+
+export struct CardGridData {
+    columns: int,
+    rows: [[CardData]],
+}
+
+// Rating codes: 0 everyone, 1 questionable, 2 mature, 3 unrated.
+export struct DetailsData {
+    has: bool,
+    title: string,
+    kind: int,
+    rating: int,
+    // Tags joined for one wrapped line ("Nature · Anime").
+    tags-line: string,
+    description: string,
+    workshop-id: string,
+    source: int, // 0 workshop, 1 myprojects, 2 user folder
+    dir: string,
+    // `dir` as shown, with `~` for the home directory.
+    dir-label: string,
+    still: image,
+    animated: bool,
+    compat: int,
+    // Partial: engine reasons; unsupported: one reason.
+    compat-reasons: [string],
+    // 0 none, 1 application, 2 unknown type, 3 missing dependency, 4 engine.
+    unsupported-code: int,
+    unsupported-detail: string,
+    inspecting: bool,
+    active-on: string,
+    // Empty when this wallpaper type has no frame-rate ceiling.
+    fps-note: string,
+    fps-details: string,
+}
+
+// Tone codes: 0 idle, 1 busy, 2 active, 3 paused, 4 warning, 5 error.
+// Stage codes follow the protocol order: 0 stopped, 1 waiting-for-output,
+// 2 preparing-content, 3 preparing, 4 prepared, 5 activating, 6 active,
+// 7 retiring, 8 failed, 9 recovery-required.
+export struct MonitorData {
+    name: string,
+    title: string,
+    // Rectangle inside the map, fractions of the map width and height.
+    x: float,
+    y: float,
+    w: float,
+    h: float,
+    selected: bool,
+    connected: bool,
+    tone: int,
+    stage: int,
+    paused-manual: bool,
+    paused-auto: bool,
+    has-wallpaper: bool,
+    wallpaper-title: string,
+    wallpaper-thumb: image,
+    resolution: string,
+    refresh: float, // Hz, 0 when unknown
+    // Measured frames on the map tile (src/frames.rs); empty without data.
+    fps: string,
+    fps-short: string,
+    fps-below: bool,
+    fps-description: string,
+    scale: float,
+    // Monitor problem (ErrorText key, 0 for none) and its optional diagnostic.
+    error-key: int,
+    error: string,
+    // X11 desktop profile (outputs[].desktop, ui/desktop_warning.slint).
+    desktop: DesktopInfo,
+    // Power effect: -1 absent, 0 run, 1 cap, 2 pause; reason: 0 none, 1 manual,
+    // 2 fullscreen, 3 occluded, 4 idle, 5 locked, 6 battery, 7 other.
+    power-effect: int,
+    power-cap: int,
+    power-reason: int,
+    // The manager rebuilds what shows here (`transition: reconfiguring`).
+    reconfiguring: bool,
+    // The manager rolled back an assignment of the monitor
+    // (src/rejected.rs); key 0 without one.
+    rejected: RejectedData,
+    // The display process in a few words for its list row: «shared process»,
+    // «separate process» or empty (src/process.rs).
+    process: string,
+    // Palette index of the monitor (knobs::colors, Theme.monitor-color).
+    color: int,
+}
+
+// Kind codes: 0 slider, 1 bool, 2 color, 3 combo, 4 text input, 5 label, 6 unknown, 7 path.
+export struct PropRow {
+    name: string,
+    label: string,
+    kind: int,
+    value: float,
+    minimum: float,
+    maximum: float,
+    step: float,
+    precision: int,
+    number-field: bool,
+    checked: bool,
+    color: color,
+    options: [string],
+    selected: int,
+    text: string,
+    hint: string,
+    // 0 file, 1 directory, 2 scene texture.
+    path-kind: int,
+    resettable: bool,
+}
+
+// Kind codes: 0 info, 1 success, 2 error.
+// `error`: human text key of an error (ErrorText in app.slint, ErrorKey in
+// src/errors.rs), 0 none; with it `detail` is the manager's raw message, shown
+// under "Details" when `expanded`.
+export struct ToastData {
+    id: int,
+    kind: int,
+    code: int,
+    error: int,
+    expanded: bool,
+    placeholder: bool,
+    collapsing: bool,
+    arg: string,
+    detail: string,
+    // A rejected assignment (key != 0): the headline and texts of the monitor
+    // card's banner instead of `code` and `error`.
+    rejected: RejectedData,
+}
+
+export struct SourceRow {
+    kind: int, // 0 workshop, 1 myprojects, 2 user folder
+    path: string,
+    // `path` as shown, with `~` for the home directory.
+    label: string,
+    count: int,
+    missing: bool,
+    // A Steam source can be switched off (gui.json `disabled_sources`); own folders are removed instead.
+    enabled: bool,
+}
+
+export global Backend {
+    // Navigation: 0 catalog, 1 monitors, 2 settings.
+    in-out property <int> page: 0;
+
+    // Connection: 0 connecting, 1 online, 2 offline.
+    in property <int> link-state: 0;
+    // 0 not found, 1 unavailable, 2 other.
+    in property <int> offline-kind: 0;
+    in property <string> offline-detail;
+    in property <string> server-name;
+    in property <string> server-caps;
+    in property <string> app-version;
+
+    // Catalog.
+    in property <[CardData]> cards;
+    in property <CardGridData> card-grid: { columns: 1, rows: [] };
+    // The page reports its width-dependent count even before Rust wires callbacks.
+    in-out property <int> requested-grid-columns: 1;
+    in property <int> total: 0;
+    in property <bool> scanning: true;
+    in property <int> verdicts-pending: 0;
+    in property <[string]> tags: [];
+    in-out property <string> query;
+    in-out property <int> kind-filter: 0; // 0 all, 1 scene, 2 video, 3 web, 4 other
+    in-out property <int> tag-filter: 0; // 0 all, else index into tags + 1
+    in-out property <int> rating-filter: 0; // 0 all, 1 hide mature, 2 everyone only
+    in-out property <bool> hide-unsupported: false;
+    in-out property <int> sort: 0; // 0 title, 1 recent, 2 type
+    in-out property <int> selected-row: -1;
+    in-out property <int> hover-row: -1;
+    in property <image> hover-frame;
+    in property <bool> hover-frame-ready: false;
+    in property <image> selected-frame;
+    in property <bool> selected-frame-ready: false;
+
+    // Details of the selected card.
+    in property <DetailsData> details;
+    in property <[MonitorData]> monitors;
+    // Map aspect (height / width) the Rust side used for the rectangles.
+    in property <float> map-aspect: 0.42;
+    // Why applying is blocked: 0 not blocked, 1 offline, 2 no monitor selected,
+    // 3 unsupported wallpaper, 4 request in flight, 5 no monitors known,
+    // 6 waiting for the first monitor status.
+    in property <int> apply-block: 0;
+    in property <int> selected-monitor-count: 0;
+    in property <string> selected-monitor-names;
+
+    in property <[PropRow]> props;
+    // 0 editable, 1 wallpaper not assigned to any monitor, 2 offline.
+    in property <int> props-mode: 0;
+    // At least one property override can be reset.
+    in property <bool> props-resettable: false;
+    // Why the properties list is what it is (properties::PropsState): 0 rows
+    // from the manager's schema (maybe none), 1 loading (inspect pending),
+    // 2 no manager connection, 3 the manager cannot inspect this wallpaper.
+    in property <int> props-state: 0;
+    in property <[string]> presets: [];
+    in property <int> preset-selected: -1;
+    in property <bool> preset-editable: false;
+    // Playback rate: 0 hidden, 1 unsupported by the wallpaper (reason in playback-note).
+    in property <int> playback-mode: 0;
+    in property <string> playback-note;
+
+    // Monitors page. The panel sets up every checked monitor at once
+    // (decision `gui/protocol-2-monitors-page`): `monitor` is the first
+    // checked one (index monitor-index), checked-title «3 monitors» or its
+    // name, checked-names their names.
+    in-out property <int> monitor-index: 0;
+    in property <int> checked-count: 0;
+    in property <string> checked-title;
+    in property <string> checked-names;
+    // One line about the processes of the checked monitors (src/process.rs).
+    in property <string> process-line;
+    // Every checked monitor is disconnected: «Forget» is offered.
+    in property <bool> can-forget: false;
+    // Fields whose value differs between the checked monitors show
+    // «different» and the value of each (multi_edit); a control the user
+    // moves drops its mark and sets one value for all.
+    in property <bool> mixed-wallpaper: false;
+    in property <string> mixed-wallpaper-values;
+    in-out property <bool> mixed-frame: false;
+    in property <bool> mixed-frame-mode: false;
+    in-out property <bool> mixed-presentation: false;
+    in property <string> mixed-presentation-values;
+    in-out property <bool> mixed-pointer: false;
+    in property <string> mixed-pointer-values;
+    in-out property <bool> mixed-video: false;
+    in property <string> mixed-video-values;
+    in-out property <bool> mixed-occ: false;
+    in property <string> mixed-occ-values;
+    in-out property <bool> mixed-fs: false;
+    in property <string> mixed-fs-values;
+    in-out property <bool> mixed-fit: false;
+    in property <string> mixed-fit-values;
+    // A property preview on the chosen monitors shows on every monitor of
+    // their Shared process.
+    in property <bool> preview-spreads: false;
+    // «One process for identical wallpapers» (`manager.shared_processes`).
+    in property <bool> shared-processes: true;
+    in property <bool> pointer-enabled: true; // manager.pointer
+    in property <MonitorData> monitor;
+    in property <bool> monitor-has-assignment: false;
+    in property <string> monitor-wallpaper-dir;
+    in-out property <float> edit-fps: 30;
+    in-out property <int> edit-fps-mode: 0; // 0 cap, 1 refresh divisor
+    in-out property <int> edit-presentation: 0; // 0 source, 1 fixed
+    in-out property <bool> edit-pointer: true;
+    // Every checked wallpaper is confirmed to take pointer input.
+    in property <bool> pointer-available: false;
+    // Refresh-divisor mode: chosen divisor (sent as `divisor`).
+    in-out property <int> edit-divisor: 1;
+    // A cap that is not a whole number of refreshes (model::uneven_cap).
+    in property <bool> edit-fps-uneven: false;
+    // Prognosis for the edited settings (engine arithmetic, Rust side) and the
+    // fact the display process reports (`applied_hz`, 0 until it reports).
+    in property <float> edit-expected: 0;
+    // Refresh (Hz) the prognosis is for, 0 when unknown.
+    in property <float> edit-expected-refresh: 0;
+    in property <float> applied-hz: 0;
+    in-out property <bool> edit-video-cpu: false;
+    // Power policy modes: 0 off, 1 reduce, 2 pause.
+    in-out property <int> edit-occ-mode: 1;
+    in-out property <float> edit-occ-fps: 15;
+    in-out property <int> edit-fs-mode: 2;
+    in-out property <float> edit-fs-fps: 15;
+    in property <bool> monitor-is-video: false;
+    // Placement card (fit.slint): shown at all, which mode buttons, and the
+    // edited mode (0 cover, 1 contain, 2 stretch).
+    in property <bool> fit-visible: false;
+    in property <bool> fit-cover: true;
+    in property <bool> fit-contain: true;
+    in property <bool> fit-stretch: true;
+    in-out property <int> edit-fit: 0;
+    in-out property <bool> settings-dirty: false;
+    in property <bool> settings-busy: false;
+    in property <bool> settings-reconfiguring: false;
+    in property <bool> all-paused: false;
+    in property <bool> any-assignment: false;
+    // What the assigned outputs do (model::Activity): pause has an output on
+    // screen to act on, stop has a live assignment, start has a stopped one.
+    in property <bool> can-pause-all: false;
+    in property <bool> can-stop-all: false;
+    in property <bool> can-start-all: false;
+    // "Showing N of M": active outputs of the assigned ones whose monitor is
+    // present; unplugged monitors (waiting-for-output) are listed apart.
+    in property <int> showing-count: 0;
+    // The state line under the title (model::Headline): 0 none, 1 recovery
+    // needed, 2 failed, 3 running, 4 starting, 5 stopping, 6 stopped.
+    in property <int> headline: 0;
+    in property <int> present-count: 0;
+    in property <string> waiting-names;
+
+    // "Sound" of the selected wallpaper (sound.slint, wallpaper_audio::card):
+    // one volume, mute and "React to sound" for all its monitors.
+    in property <string> sound-subtitle;
+    in property <bool> sound-editable: false;
+    in-out property <float> sound-volume: 0;
+    in property <bool> sound-mute: false;
+    // Playback health and the last result; tone 0 neutral, 2 warning.
+    in property <string> sound-health;
+    in property <int> sound-health-tone: 0;
+    in property <string> sound-note;
+    // "React to sound". The state line is empty while unknown.
+    // analysis-tone colours it: 0 neutral, 1 active, 2 warning.
+    in property <bool> edit-analysis: true;
+    in property <bool> analysis-switch-enabled: false;
+    in property <string> analysis-line;
+    in property <int> analysis-tone: 0;
+
+    // Machine-wide power policies read from status.
+    in property <bool> global-power-known: false;
+    // Set from Rust at start (the protocol's defaults, view::global_fields_of)
+    // and from status.
+    in-out property <int> idle-mode;
+    in-out property <float> idle-fps;
+    in-out property <int> idle-after;
+    in-out property <int> locked-mode;
+    in-out property <float> locked-fps;
+    in-out property <int> battery-mode;
+    in-out property <float> battery-fps;
+    // Ranges of the controls, from the protocol (wlr_gui::limits::UiLimits), set at start.
+    in property <int> fps-min;
+    in property <int> reduce-fps-max;
+    // Idle delay presets, in seconds.
+    in property <[int]> idle-after-choices;
+
+    // Settings page.
+    in property <int> desktop-policy: 0; // 0 off, 1 auto
+    in property <[SourceRow]> sources: [];
+    in property <string> assets-dir;
+    in-out property <string> new-folder;
+    in-out property <bool> prefetch-verdicts: true;
+    // Interface language: 0 system, 1 English, 2 Russian (i18n::LanguageChoice).
+    in-out property <int> language-choice: 0;
+
+    // Toasts.
+    in property <[ToastData]> toasts: [];
+
+    // Labels Rust needs in the user's language.
+    out property <string> all-tags-label: @tr("All tags");
+    out property <string> no-preset-label: @tr("No preset (author's values)");
+
+    // "tag: Nature" on a card that matched by a tag.
+    out property <string> match-tag-label: @tr("tag");
+    out property <string> match-id-label: @tr("Workshop ID");
+
+    // Search text edited (the grid follows after a short pause) and the
+    // pause cut short (Enter or arrow down in the search field).
+    callback query-changed();
+    callback query-flush();
+    callback grid-columns-changed();
+    // Keyboard navigation in the grid (wlr_gui::grid::step): key code (0 left,
+    // 1 right, 2 up, 3 down, 4 Home, 5 End, 6 PageUp, 7 PageDown), selected
+    // row (-1 none), card count, columns, visible height and row height in
+    // px; returns the row to select (-1 for an empty grid).
+    pure callback grid-step(int, int, int, int, float, float) -> int;
+    callback filters-changed();
+    callback select-row(int);
+    callback hover-row-changed(int, bool);
+    callback toggle-monitor(string);
+    callback select-all-monitors();
+    callback apply();
+    callback open-folder(string);
+
+    callback prop-slider(string, float, bool);
+    callback prop-number(string, string);
+    callback prop-bool(string, bool);
+    callback prop-color(string, color, bool);
+    callback prop-combo(string, int);
+    callback prop-text(string, string);
+    callback prop-reset();
+    callback prop-reset-one(string);
+    callback preset-chosen(int);
+    // The selected wallpaper's sound: value and whether the gesture ended.
+    callback sound-volume-changed(float, bool);
+    callback sound-mute-changed(bool);
+    callback sound-analysis-changed(bool);
+
+    // A click on a monitor's tile or row: only it is checked.
+    callback choose-only(string);
+    callback settings-edited();
+    callback settings-apply();
+    callback settings-reset();
+    // Actions on every checked monitor (one command with outputs: [..]).
+    callback pause-checked(bool);
+    callback stop-checked();
+    callback start-checked();
+    callback remove-checked();
+    callback recover-checked();
+    callback forget-checked();
+    // «Forget» on the row of a disconnected monitor.
+    callback forget-monitor(string);
+    // The question and its result (decision `gui/protocol-2-monitors-page`):
+    // open while forget-asking, «Forget DP-2?» in forget-question.
+    in property <bool> forget-asking: false;
+    in property <string> forget-question;
+    in property <bool> forget-busy: false;
+    in property <int> forget-error: 0;
+    in property <bool> remove-busy: false;
+    in property <bool> run-checked-busy: false;
+    in property <bool> run-all-busy: false;
+    callback forget-confirmed();
+    callback forget-cancelled();
+    callback shared-processes-changed(bool);
+    callback pointer-enabled-changed(bool);
+    callback pause-all(bool);
+    callback stop-all();
+    // `recover` without an output: every failed output.
+    callback recover-all();
+    callback start-all();
+
+    callback set-desktop-policy(int);
+    callback global-power-changed();
+    callback add-folder();
+    callback remove-folder(string);
+    callback rescan();
+    callback prefetch-changed();
+    callback language-chosen(int);
+    callback reconnect();
+
+    callback dismiss-toast(int);
+    callback expand-toast(int);
+    callback toasts-hovered(bool);
+    callback toast-collapsed(int);
+    // «Multiple of the monitor rate» switched.
+    callback fps-multiple-toggled(bool);
+    callback page-changed(int);
+}

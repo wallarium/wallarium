@@ -1,0 +1,3 @@
+# Isolated native build tools; installed into .local/build-tools.
+cmake==4.4.4
+ninja==1.13.2

@@ -1,0 +1,476 @@
+// Application settings: desktop policy, library folders, performance, about.
+
+import { ScrollView, AboutSlint, Slider } from "std-widgets.slint";
+import { Theme, Labels } from "theme.slint";
+import { Backend } from "backend.slint";
+import { Badge, Button, Callout, DetailsLink, Divider, Icon, IconButton, PolicyRow, Row, Section, Segmented, TextField, Toggle } from "widgets.slint";
+import { Reveal } from "notice.slint";
+import { ServiceSection } from "service.slint";
+import { LibraryText, Onboarding, WizardButton } from "onboarding.slint";
+import { AppearanceSection } from "a11y.slint";
+import { FocusTarget } from "focus.slint";
+
+component Card inherits Rectangle {
+    in property <string> title;
+    in property <string> subtitle;
+    in property <image> icon;
+    border-radius: Theme.radius-l;
+    background: Theme.surface;
+    border-width: 1px;
+    border-color: Theme.border;
+    VerticalLayout {
+        padding: 20px;
+        spacing: 14px;
+        HorizontalLayout {
+            spacing: 12px;
+            Rectangle {
+                width: 36px;
+                height: 36px;
+                border-radius: 10px;
+                background: Theme.accent-soft;
+                Icon {
+                    source: root.icon;
+                    tint: Theme.accent;
+                    width: 18px;
+                    height: 18px;
+                }
+            }
+            VerticalLayout {
+                alignment: center;
+                spacing: 2px;
+                Text {
+                    text: root.title;
+                    color: Theme.text;
+                    font-size: Theme.font-l;
+                    font-weight: 700;
+                }
+                if root.subtitle != "": Text {
+                    text: root.subtitle;
+                    color: Theme.muted;
+                    font-size: Theme.font-s;
+                    wrap: word-wrap;
+                }
+            }
+        }
+        @children
+    }
+}
+
+component GlobalPolicyRow inherits VerticalLayout {
+    in property <string> label;
+    in property <string> hint;
+    in property <bool> enabled;
+    in-out property <int> mode;
+    in-out property <float> fps;
+    property <int> displayed-mode: Backend.global-power-known ? root.mode : -1;
+    spacing: 6px;
+
+    // Keep the unknown state local. Only a user edit updates the manager field.
+    init => { policy.mode = root.displayed-mode; }
+    changed displayed-mode => { policy.mode = root.displayed-mode; }
+    policy := PolicyRow {
+        label: root.label;
+        hint: root.hint;
+        enabled: root.enabled;
+        slider: false;
+        mode: -1;
+        edited => {
+            root.mode = policy.mode;
+            Backend.global-power-changed();
+        }
+    }
+    // A reconnect may reveal a saved Reduce rule. Its slider already has room.
+    cap := Reveal {
+        shown: root.displayed-mode == 1;
+        reserve: true;
+        slide: 0px;
+        HorizontalLayout {
+            spacing: 10px;
+            Slider {
+                horizontal-stretch: 1;
+                enabled: root.enabled && cap.shown;
+                accessible-label: @tr("{}: frames per second", root.label);
+                minimum: Backend.fps-min;
+                maximum: Backend.reduce-fps-max;
+                step: 1;
+                value <=> root.fps;
+                changed(v) => { root.fps = round(v); }
+                released => { Backend.global-power-changed(); }
+            }
+            Text {
+                width: 64px;
+                text: @tr("{} fps", round(root.fps));
+                color: Theme.muted;
+                font-size: Theme.font-s;
+                horizontal-alignment: right;
+                vertical-alignment: center;
+            }
+        }
+    }
+}
+
+export component SettingsPage inherits Rectangle {
+    property <bool> online: Backend.link-state == 1;
+    property <bool> power-editable: root.online && Backend.global-power-known;
+    property <bool> automatic-rules-editable: root.power-editable && Backend.desktop-policy == 1;
+    property <bool> show-caps: false;
+    ScrollView {
+        HorizontalLayout {
+            alignment: center;
+            VerticalLayout {
+                width: min(760px, root.width - 48px);
+                padding-top: 24px;
+                padding-bottom: 32px;
+                spacing: 16px;
+                alignment: start;
+                VerticalLayout {
+                    spacing: 2px;
+                    Text {
+                        text: @tr("Settings");
+                        color: Theme.text;
+                        font-size: Theme.font-xxl;
+                        font-weight: 750;
+                    }
+                    Text {
+                        text: @tr("General wallpaper and app settings");
+                        color: Theme.muted;
+                        font-size: Theme.font-s;
+                    }
+                }
+
+                Card {
+                    // Both names, so the switch is found in a language one cannot read.
+                    title: @tr("Language / Язык");
+                    icon: @image-url("icons/globe.svg");
+                    Row {
+                        label: @tr("Interface language");
+                        hint: @tr("“System” follows the system locale; English is used for any language without a translation. The tray picks the change up when it starts again.");
+                        Segmented {
+                            width: 300px;
+                            y: (parent.height - self.height) / 2;
+                            accessible-label: @tr("Interface language");
+                            // Language names stay in their own language.
+                            options: [@tr("System"), "English", "Русский"];
+                            current <=> Backend.language-choice;
+                            changed(i) => { Backend.language-chosen(i); }
+                        }
+                    }
+                }
+
+                Card {
+                    title: @tr("Appearance");
+                    icon: @image-url("icons/sparkle.svg");
+                    AppearanceSection { }
+                }
+
+                Card {
+                    title: @tr("Library");
+                    subtitle: @tr("Where the app looks for wallpapers. Steam Workshop subscriptions are found automatically; add your own folders below.");
+                    icon: @image-url("icons/folder.svg");
+                    for source in Backend.sources: Rectangle {
+                        height: 48px;
+                        border-radius: Theme.radius-m;
+                        background: Theme.surface2;
+                        HorizontalLayout {
+                            padding-left: 12px;
+                            padding-right: 6px;
+                            spacing: 10px;
+                            Icon {
+                                source: source.kind == 2 ? @image-url("icons/folder.svg") : @image-url("icons/layers.svg");
+                                tint: source.missing ? Theme.danger : Theme.muted;
+                                y: (parent.height - self.height) / 2;
+                            }
+                            VerticalLayout {
+                                alignment: center;
+                                spacing: 1px;
+                                horizontal-stretch: 1;
+                                Text {
+                                    text: Labels.source(source.kind);
+                                    color: Theme.text;
+                                    font-size: Theme.font-s;
+                                    font-weight: 600;
+                                }
+                                Text {
+                                    text: source.label;
+                                    color: Theme.faint;
+                                    font-size: Theme.font-xs;
+                                    overflow: elide;
+                                }
+                            }
+                            Text {
+                                text: source.missing ? @tr("folder not found") : !source.enabled ? @tr("off") : @tr("{} wallpapers", source.count);
+                                color: source.missing ? Theme.danger : Theme.muted;
+                                font-size: Theme.font-s;
+                                vertical-alignment: center;
+                            }
+                            if source.kind != 2: Toggle {
+                                y: (parent.height - self.height) / 2;
+                                label: Labels.source(source.kind);
+                                checked: source.enabled;
+                                toggled(v) => { Onboarding.toggle-source(source.path, v); }
+                            }
+                            if source.kind == 2: IconButton {
+                                y: (parent.height - self.height) / 2;
+                                icon: @image-url("icons/trash.svg");
+                                label: @tr("Remove folder");
+                                clicked => { Backend.remove-folder(source.path); }
+                            }
+                        }
+                    }
+                    if Backend.sources.length == 0: Text {
+                        text: @tr("Steam with Wallpaper Engine was not found.");
+                        color: Theme.faint;
+                        font-size: Theme.font-s;
+                    }
+                    HorizontalLayout {
+                        spacing: 8px;
+                        TextField {
+                            horizontal-stretch: 1;
+                            placeholder: @tr("/path/to/wallpaper folder or project");
+                            text <=> Backend.new-folder;
+                            accepted => { Backend.add-folder(); }
+                        }
+                        Button {
+                            text: @tr("Add");
+                            has-icon: true;
+                            icon: @image-url("icons/plus.svg");
+                            enabled: Backend.new-folder != "";
+                            clicked => { Backend.add-folder(); }
+                        }
+                    }
+                    HorizontalLayout {
+                        spacing: 8px;
+                        Text {
+                            text: Backend.assets-dir != "" ? @tr("Wallpaper Engine resources: {}", Backend.assets-dir) : @tr("Wallpaper Engine resources not found — some scenes may not open.");
+                            color: Theme.faint;
+                            font-size: Theme.font-xs;
+                            horizontal-stretch: 1;
+                            vertical-alignment: center;
+                            overflow: elide;
+                        }
+                        WizardButton {
+                            text: @tr("Resources folder…");
+                            compact: true;
+                            variant: 2;
+                            step: 1;
+                        }
+                        Button {
+                            text: @tr("Rescan");
+                            compact: true;
+                            variant: 2;
+                            has-icon: true;
+                            icon: @image-url("icons/refresh.svg");
+                            clicked => { Backend.rescan(); }
+                        }
+                    }
+                    Row {
+                        label: @tr("Setup wizard");
+                        hint: @tr("Library, Wallpaper Engine resources, monitor and the first wallpaper, step by step.");
+                        VerticalLayout {
+                            alignment: center;
+                            WizardButton {
+                                text: @tr("Run the setup wizard again");
+                                has-icon: true;
+                                icon: @image-url("icons/sparkle.svg");
+                                step: 0;
+                            }
+                        }
+                    }
+                    Divider { }
+                    Row {
+                        label: @tr("Check all wallpapers in advance");
+                        hint: @tr("The engine reads every wallpaper in the library once, so the cards show which ones will not run. Loads the computer for a while when new wallpapers appear; the result is remembered. When off, a wallpaper is checked when you select it.");
+                        Toggle {
+                            y: (parent.height - self.height) / 2;
+                            label: @tr("Check all wallpapers in advance");
+                            checked: Backend.prefetch-verdicts;
+                            toggled(v) => {
+                                Backend.prefetch-verdicts = v;
+                                Backend.prefetch-changed();
+                            }
+                        }
+                    }
+                    if Onboarding.library-state != 0: Callout {
+                        tone: 2;
+                        title: LibraryText.title(Onboarding.library-state);
+                        text: LibraryText.text(Onboarding.library-state);
+                    }
+                }
+
+                Card {
+                    title: @tr("Performance");
+                    subtitle: @tr("Rules for all monitors. What to do when windows cover the wallpaper is set per monitor on the “Monitors” page.");
+                    icon: @image-url("icons/bolt.svg");
+                    VerticalLayout {
+                        spacing: 14px;
+                        automatic-power := Row {
+                            label: @tr("Save power automatically");
+                            hint: @tr("Pauses wallpapers or lowers their frame rate by the rules below and by each monitor's “When windows cover the wallpaper” rules. When off, wallpapers always run at full speed.");
+                            Toggle {
+                                y: (parent.height - self.height) / 2;
+                                label: automatic-power.label;
+                                enabled: root.online;
+                                checked: Backend.desktop-policy == 1;
+                                toggled(v) => { Backend.set-desktop-policy(v ? 1 : 0); }
+                            }
+                        }
+                        Divider { }
+                        GlobalPolicyRow {
+                            enabled: root.automatic-rules-editable;
+                            label: @tr("Idle");
+                            hint: @tr("Nobody has touched the keyboard or mouse for the time below. Watching a video in a player that keeps the screen on does not count.");
+                            mode <=> Backend.idle-mode;
+                            fps <=> Backend.idle-fps;
+                        }
+                        HorizontalLayout {
+                            height: 26px;
+                            spacing: 8px;
+                            Text {
+                                text: @tr("After");
+                                color: Theme.muted;
+                                font-size: Theme.font-s;
+                                vertical-alignment: center;
+                            }
+                            for seconds in Backend.idle-after-choices: Rectangle {
+                                height: 26px;
+                                width: 46px;
+                                border-radius: 7px;
+                                property <int> minutes: floor(seconds / 60);
+                                property <bool> active: Backend.global-power-known && Backend.idle-after == seconds;
+                                background: active ? Theme.accent-soft : idle-touch.has-hover ? Theme.hover : Theme.surface2;
+                                border-width: 1px;
+                                border-color: active ? Theme.accent.with-alpha(0.6) : Theme.border;
+                                opacity: root.automatic-rules-editable ? 1 : 0.6;
+                                accessible-role: radio-button;
+                                accessible-enabled: root.automatic-rules-editable;
+                                accessible-label: @tr("{} min", minutes);
+                                accessible-checked: active;
+                                FocusTarget {
+                                    enabled: root.automatic-rules-editable;
+                                    radius: 7px;
+                                    activated => {
+                                        Backend.idle-after = seconds;
+                                        Backend.global-power-changed();
+                                    }
+                                }
+                                Text {
+                                    text: @tr("{} min", minutes);
+                                    color: Theme.muted;
+                                    font-size: Theme.font-xs;
+                                }
+                                idle-touch := TouchArea {
+                                    enabled: root.automatic-rules-editable;
+                                    mouse-cursor: pointer;
+                                    clicked => {
+                                        Backend.idle-after = seconds;
+                                        Backend.global-power-changed();
+                                    }
+                                }
+                            }
+                            Rectangle { horizontal-stretch: 1; }
+                        }
+                        Divider { }
+                        GlobalPolicyRow {
+                            enabled: root.automatic-rules-editable;
+                            label: @tr("Screen locked");
+                            hint: @tr("The lock screen is on.");
+                            mode <=> Backend.locked-mode;
+                            fps <=> Backend.locked-fps;
+                        }
+                        Divider { }
+                        GlobalPolicyRow {
+                            enabled: root.automatic-rules-editable;
+                            label: @tr("On battery");
+                            hint: @tr("The laptop is not plugged in.");
+                            mode <=> Backend.battery-mode;
+                            fps <=> Backend.battery-fps;
+                        }
+                        Divider { }
+                        // Shared drawing for identical wallpapers (`manager.shared_processes`,
+                        // decision `gui/protocol-2-monitors-page`).
+                        shared-process := Row {
+                            property <string> shared-hint: @tr("Less load, and the monitors show the same frame at the same moment. If it crashes, it goes out on all those monitors at once.");
+                            property <string> separate-hint: @tr("Each monitor draws its own copy: more load, but a crash on one monitor does not affect the others.");
+                            label: @tr("Draw identical wallpapers once for all monitors");
+                            hint: Backend.shared-processes ? shared-process.shared-hint : shared-process.separate-hint;
+                            alt-hint: Backend.shared-processes ? shared-process.separate-hint : shared-process.shared-hint;
+                            hint-shown: Backend.global-power-known;
+                            Toggle {
+                                label: @tr("Draw identical wallpapers once for all monitors");
+                                enabled: root.power-editable;
+                                y: (parent.height - self.height) / 2;
+                                checked: Backend.global-power-known && Backend.shared-processes;
+                                mixed: !Backend.global-power-known;
+                                toggled(on) => { Backend.shared-processes-changed(on); }
+                            }
+                        }
+                        Divider { }
+                        // Both hints reserve the row height: the switch does not move (decision
+                        // `gui/no-layout-shift-animated`).
+                        mouse := Row {
+                            property <string> on-hint: @tr("Parallax and interactive wallpapers follow the cursor. Turning it off saves resources: such wallpapers can then be drawn once for several monitors.");
+                            property <string> off-hint: @tr("Wallpapers ignore the mouse; clicks always go to the desktop.");
+                            label: @tr("Wallpapers react to the mouse");
+                            hint: Backend.pointer-enabled ? mouse.on-hint : mouse.off-hint;
+                            alt-hint: Backend.pointer-enabled ? mouse.off-hint : mouse.on-hint;
+                            Toggle {
+                                label: @tr("Wallpapers react to the mouse");
+                                enabled: root.power-editable;
+                                y: (parent.height - self.height) / 2;
+                                checked: Backend.pointer-enabled;
+                                toggled(on) => { Backend.pointer-enabled-changed(on); }
+                            }
+                        }
+                    }
+                }
+
+                Card {
+                    title: @tr("Wallpaper service");
+                    subtitle: @tr("The background program that shows the wallpapers. “Stop all” on the “Monitors” page only stops the wallpapers; here the program itself is turned off.");
+                    icon: @image-url("icons/bolt.svg");
+                    ServiceSection { }
+                }
+
+                Card {
+                    title: @tr("About");
+                    icon: @image-url("icons/info.svg");
+                    VerticalLayout {
+                        spacing: 4px;
+                        Text {
+                            text: @tr("Wallarium — picker, version {}", Backend.app-version);
+                            color: Theme.text;
+                            font-size: Theme.font-m;
+                        }
+                        Text {
+                            text: root.online ? @tr("Wallpaper service: {}", Backend.server-name) : @tr("Wallpaper service: no connection");
+                            color: Theme.muted;
+                            font-size: Theme.font-s;
+                        }
+                        // The raw capability list is for developers: folded away.
+                        if root.online: HorizontalLayout {
+                            alignment: start;
+                            DetailsLink {
+                                label: @tr("For developers");
+                                font-size: Theme.font-xs;
+                                expanded: root.show-caps;
+                                clicked => { root.show-caps = !root.show-caps; }
+                            }
+                        }
+                        if root.online && root.show-caps: Text {
+                            text: @tr("Control protocol capabilities: {}", Backend.server-caps);
+                            color: Theme.faint;
+                            font-size: Theme.font-xs;
+                            wrap: word-wrap;
+                        }
+                    }
+                    HorizontalLayout {
+                        alignment: start;
+                        AboutSlint {
+                            height: 120px;
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

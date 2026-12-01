@@ -1,0 +1,125 @@
+// Human texts of request errors and status problems, keyed by ErrorKey in
+// src/errors.rs (a unit test checks that every key has both texts).
+
+// `what` — what happened, `todo` — what to do. The manager's raw message
+// stays under "Details".
+export global ErrorText {
+    public pure function what(key: int) -> string {
+        if key == 1 { return @tr("The action could not be completed."); }
+        if key == 2 { return @tr("The wallpaper service is busy with other requests."); }
+        if key == 3 { return @tr("The wallpaper service is shutting down."); }
+        if key == 4 { return @tr("The app and wallpaper service versions do not match."); }
+        if key == 5 { return @tr("The wallpaper service rejected the request: invalid parameters."); }
+        if key == 6 { return @tr("The wallpaper service cannot perform this action in its current state."); }
+        if key == 7 { return @tr("The monitor or its assignment was not found."); }
+        if key == 8 { return @tr("The window system is unavailable."); }
+        if key == 9 { return @tr("The wallpaper service is unsure whether it saved its state to disk."); }
+        if key == 10 { return @tr("The previous wallpaper is still stopping."); }
+        if key == 11 { return @tr("The monitor needs recovery after a failure."); }
+        if key == 12 { return @tr("The wallpaper failed the engine's check."); }
+        if key == 13 { return @tr("The property value or preset was not accepted."); }
+        if key == 14 { return @tr("The confirmation did not reach the wallpaper service."); }
+        if key == 15 { return @tr("The wallpaper service did not finish in time."); }
+        if key == 16 { return @tr("Internal error in the wallpaper service."); }
+        if key == 17 { return @tr("This wallpaper has no such property."); }
+        if key == 18 { return @tr("The value has the wrong type."); }
+        if key == 19 { return @tr("The value is out of range."); }
+        if key == 20 { return @tr("There is no such option in the list."); }
+        if key == 21 { return @tr("The preset does not fit this wallpaper."); }
+        if key == 22 { return @tr("This value cannot be applied live."); }
+        if key == 23 { return @tr("No connection to the wallpaper service."); }
+        if key == 24 { return @tr("The connection broke after confirmation."); }
+        if key == 25 { return @tr("No monitor is selected."); }
+        if key == 26 { return @tr("There is no wallpaper on this monitor."); }
+        if key == 27 { return @tr("The wallpaper runs scripts, but the engine started it without the script worker."); }
+        if key == 28 { return @tr("The wallpaper failed before showing its first frame; a restart would fail the same way."); }
+        if key == 29 { return @tr("The wallpaper kept crashing, so automatic restart stopped."); }
+        if key == 30 { return @tr("The wallpaper service could not confirm that an earlier wallpaper process had ended."); }
+        if key == 31 { return @tr("The wallpaper stopped after a failure and waits for recovery."); }
+        if key == 32 { return @tr("The wallpaper failed to start or stopped with an error."); }
+        if key == 33 { return @tr("The installation file is not a regular file: a link, folder or device stands in its place."); }
+        if key == 34 { return @tr("The installation file is too large to be genuine."); }
+        if key == 35 { return @tr("The installation file cannot be read."); }
+        if key == 36 { return @tr("The installation file is from another version of the engine."); }
+        if key == 37 { return @tr("The installation file is damaged."); }
+        if key == 38 { return @tr("The installation file has an invalid value."); }
+        if key == 39 { return @tr("This system has no installation file yet."); }
+        if key == 40 { return @tr("The installation file has a field this build does not know."); }
+        if key == 41 { return @tr("The monitor settings changed meanwhile; your change was not saved."); }
+        if key == 42 { return @tr("The monitor is connected — only a disconnected monitor can be forgotten."); }
+        if key == 43 { return @tr("The wallpaper process ended unexpectedly."); }
+        if key == 44 { return @tr("The engine could not start the wallpaper process."); }
+        if key == 45 { return @tr("The new wallpaper failed before showing its first frame."); }
+        if key == 46 { return @tr("The new wallpaper did not get ready in time."); }
+        if key == 47 { return @tr("The wallpaper service lost contact with the wallpaper process."); }
+        if key == 48 { return @tr("The wallpaper service could not confirm that wallpapers from its previous run had stopped."); }
+        if key == 49 { return @tr("Sound kept failing, so the wallpaper plays without sound."); }
+        if key == 50 { return @tr("Sound failed, and the wallpaper could not go on without it."); }
+        if key == 51 { return @tr("The wallpaper service could not restore the saved wallpapers at start-up."); }
+        if key == 52 { return @tr("The wallpaper service could not apply the desktop settings."); }
+        if key == 53 { return @tr("While shutting down, the wallpaper service could not confirm that all wallpaper processes had ended."); }
+        if key == 54 { return @tr("The wallpaper service encountered an internal error. Wallpapers on other monitors keep running."); }
+        if key == 55 { return @tr("The service is running, but did not reply in time."); }
+        if key == 56 { return @tr("The wallpaper was stopped because its browser reached its memory limit."); }
+        return "";
+    }
+    public pure function todo(key: int) -> string {
+        if key == 1 { return @tr("Open the details; if the error repeats, restart the wallpaper service."); }
+        if key == 2 { return @tr("Try again in a few seconds."); }
+        if key == 3 { return @tr("Wait for the service to restart and try again."); }
+        if key == 4 { return @tr("Update the app and the engine to the same build."); }
+        if key == 5 { return @tr("This is an app bug — report it with the details attached."); }
+        if key == 6 { return @tr("The details name the limitation; stopping the wallpaper on these monitors first often helps."); }
+        if key == 7 { return @tr("The monitors refresh by themselves; select the monitor again."); }
+        if key == 8 { return @tr("Check that the Wayland session is running and try again."); }
+        if key == 9 { return @tr("Check the free disk space, then press “Recover” on the “Monitors” page."); }
+        if key == 10 { return @tr("Wait until the monitor stops and try again."); }
+        if key == 11 { return @tr("Press “Recover” on the “Monitors” page."); }
+        if key == 12 { return @tr("Check that the project is intact and accessible; the reason is in the details."); }
+        if key == 13 { return @tr("Check the value or reset the properties to the author's values."); }
+        if key == 14 { return @tr("Repeat the action."); }
+        if key == 15 { return @tr("Try again; if it repeats, look at the wallpaper service log."); }
+        if key == 16 { return @tr("Try again later and report the error with the details attached."); }
+        if key == 17 { return @tr("Rescan the library and choose the wallpaper again."); }
+        if key == 18 { return @tr("Reset the properties to the author's values."); }
+        if key == 19 { return @tr("Choose a value within the slider's range."); }
+        if key == 20 { return @tr("Choose an option from the list."); }
+        if key == 21 { return @tr("Choose another preset or “no preset”."); }
+        if key == 22 { return @tr("Release the slider: the value is saved and applied by restarting the wallpaper."); }
+        if key == 23 { return @tr("Start the wallpaper service — the app connects by itself."); }
+        if key == 24 { return @tr("Check the monitors: the change may have been applied."); }
+        if key == 25 { return @tr("Click a monitor on the map."); }
+        if key == 26 { return @tr("Apply a wallpaper to this monitor first."); }
+        if key == 27 { return @tr("Update or reinstall the engine so that the script worker is enabled, then press “Recover”. Or choose another wallpaper."); }
+        if key == 28 { return @tr("The reason is in the details. Fix it and press “Recover”, or choose another wallpaper."); }
+        if key == 29 { return @tr("Press “Recover” to start it again; if it keeps crashing, choose another wallpaper."); }
+        if key == 30 { return @tr("Press “Recover”. If it does not help, restart the wallpaper service."); }
+        if key == 31 { return @tr("Press “Recover”. If the failure repeats, the reason is in the details."); }
+        if key == 32 { return @tr("Press “Recover” to try again, or choose another wallpaper; the reason is in the details."); }
+        if key == 33 { return @tr("Reinstall the engine: the installer writes a plain file. A link is not followed on purpose."); }
+        if key == 34 { return @tr("The installation is damaged — reinstall the engine."); }
+        if key == 35 { return @tr("Check the file's permissions (the path is in the details) or reinstall the engine."); }
+        if key == 36 { return @tr("Update the app and the engine to the same build."); }
+        if key == 37 { return @tr("The installation is damaged — reinstall the engine."); }
+        if key == 38 { return @tr("The installation is damaged — reinstall the engine; the details name the field."); }
+        if key == 39 { return @tr("Service control works with systemd on Linux and launchd on macOS; this system is not supported yet."); }
+        if key == 40 { return @tr("The installer and the app are from different builds: update them to the same build."); }
+        if key == 41 { return @tr("The window now shows the current settings; repeat your change."); }
+        if key == 42 { return @tr("Remove its wallpaper instead, or disconnect it first."); }
+        if key == 43 { return @tr("Press “Recover” to start it again; if it keeps happening, choose another wallpaper."); }
+        if key == 44 { return @tr("Check that the engine is installed completely (reinstall it if needed), then press “Recover”."); }
+        if key == 45 { return @tr("Choose another wallpaper or press “Recover” to try again; the reason is in the details."); }
+        if key == 46 { return @tr("Try again; a heavy wallpaper may need a moment more."); }
+        if key == 47 { return @tr("Press “Recover”. If it repeats, restart the wallpaper service."); }
+        if key == 48 { return @tr("Press “Recover”. If it does not help, restart the wallpaper service."); }
+        if key == 49 { return @tr("Sound returns after you apply the wallpaper again, change the volume or choose another wallpaper."); }
+        if key == 50 { return @tr("Check the sound system, then press “Recover”."); }
+        if key == 51 { return @tr("Apply the wallpapers again; the reason is in the details."); }
+        if key == 52 { return @tr("Check the desktop settings and save them again."); }
+        if key == 53 { return @tr("If a wallpaper is still visible, restart the wallpaper service."); }
+        if key == 54 { return @tr("If the problem stays, restart the wallpaper service and report it with the details attached."); }
+        if key == 55 { return @tr("The change may still take effect — check the monitor state."); }
+        if key == 56 { return @tr("Press “Recover” to start it again; if it keeps happening, choose another wallpaper."); }
+        return "";
+    }
+}

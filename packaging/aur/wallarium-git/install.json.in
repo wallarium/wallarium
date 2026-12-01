@@ -1,0 +1,1 @@
+{"version":1,"service_unit":"wallarium.service","launcher":"@LIBDIR@/wallarium-session","engine":"@LIBDIR@/bin/wallarium","workers":{"shader":"@LIBDIR@/bin/wlr-shader-worker","script":"@LIBDIR@/bin/wlr-script-worker","cef_helper":"@LIBDIR@/bin/wlr-cef-helper"},"cef_runtime":"@LIBDIR@/cef135"}

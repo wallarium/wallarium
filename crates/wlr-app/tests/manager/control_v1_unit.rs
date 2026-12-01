@@ -1,0 +1,368 @@
+//! Unit checks of the v1 server pieces that need no socket: stage mapping,
+//! wire conversion of stored assignments, error classification, the hub.
+
+use super::*;
+use anyhow::Context as _;
+
+#[test]
+fn timed_out_inspects_hold_their_slots_until_the_workers_exit() {
+    let counter = Arc::new(AtomicUsize::new(0));
+    let inspect_wait = Duration::from_millis(5);
+    let sync_wait = Duration::from_secs(2);
+    let (started, starts) = mpsc::channel();
+    let mut releases = Vec::new();
+    for _ in 0..MAX_INSPECT_THREADS {
+        let (release, released) = mpsc::channel::<()>();
+        let started = started.clone();
+        let error = run_inspect(&counter, inspect_wait, move || {
+            let _ = started.send(());
+            let _ = released.recv();
+            anyhow::bail!("blocked inspect job was released")
+        })
+        .expect_err("blocked inspect must time out");
+        assert_eq!(error.code, ErrorCode::DeadlineExceeded);
+        starts
+            .recv_timeout(sync_wait)
+            .expect("timed-out inspect worker started");
+        releases.push(release);
+    }
+
+    let (called, calls) = mpsc::channel();
+    let error = run_inspect(&counter, inspect_wait, move || {
+        let _ = called.send(());
+        anyhow::bail!("inspect job ran at capacity")
+    })
+    .expect_err("inspect at capacity must be refused");
+    assert_eq!(error.code, ErrorCode::Busy);
+    assert_eq!(
+        calls.try_recv(),
+        Err(mpsc::TryRecvError::Disconnected),
+        "the refused job must be dropped without running"
+    );
+
+    releases
+        .pop()
+        .expect("a blocked inspect to release")
+        .send(())
+        .expect("blocked inspect still waiting");
+    let deadline = Instant::now() + sync_wait;
+    while counter.load(Ordering::Acquire) != MAX_INSPECT_THREADS - 1 {
+        assert!(
+            Instant::now() < deadline,
+            "released inspect still holds its slot"
+        );
+        thread::sleep(Duration::from_millis(1));
+    }
+    let inspect = run_inspect(&counter, sync_wait, || {
+        Ok(v1::InspectV1 {
+            kind: v1::ProjectKind::Scene,
+            title: None,
+            verdict: v1::Verdict::Supported {},
+            properties: Vec::new(),
+            preset: None,
+            capabilities: v1::WallpaperCapabilities {
+                playback_rate: v1::PlaybackRateSupport::Supported {
+                    min: 0.25,
+                    max: 4.0,
+                    step: 0.01,
+                },
+                audio: v1::Support::Supported {},
+                audio_reactive: v1::Support::Supported {},
+                pointer: v1::Support::Supported {},
+                shared: v1::SharedSupport::Supported {},
+                fit: v1::FitSupport::Supported {
+                    modes: vec![v1::Fit::Cover],
+                },
+            },
+        })
+    })
+    .expect("inspect with a free slot returns its result");
+    assert_eq!(inspect.kind, v1::ProjectKind::Scene);
+}
+
+#[test]
+fn worker_stages_map_to_typed_v1_stages() {
+    for (stage, expected) in [
+        (None, v1::Stage::Stopped),
+        (Some(Stage::Waiting), v1::Stage::WaitingForOutput),
+        (Some(Stage::Content), v1::Stage::PreparingContent),
+        (Some(Stage::Preparing), v1::Stage::Preparing),
+        (Some(Stage::Prepared), v1::Stage::Prepared),
+        (Some(Stage::Submitted), v1::Stage::Activating),
+        (Some(Stage::RetiringOld), v1::Stage::Activating),
+        (Some(Stage::Confirming), v1::Stage::Activating),
+        (Some(Stage::AudioHandoff), v1::Stage::Activating),
+        (Some(Stage::Active), v1::Stage::Active),
+        (Some(Stage::Retiring), v1::Stage::Retiring),
+        (Some(Stage::Failed), v1::Stage::Failed),
+        (Some(Stage::CleanupUnconfirmed), v1::Stage::RecoveryRequired),
+    ] {
+        assert_eq!(worker_stage(stage), expected, "{stage:?}");
+    }
+}
+
+/// Every field the store can hold must reach the wire type; a divergence
+/// would silently drop the assignment from v1 status.
+#[test]
+fn stored_assignment_converts_to_wire() {
+    let config = json!({"version":11,"assignments":[{
+        "output":"DP-1","project":"/w/aurora","dependencies":[["123","/w/base"]],
+        "assets":"/opt/assets","fps_mode":"refresh-divisor","divisor":3,"presentation_mode":"fixed",
+        "web":{"timezone":"UTC","renderer_policy":"software"},
+        "pointer":false,"video_color":"cpu",
+        "preset":"/w/presets/night","properties":{"speed":{"type":"number","value":2.5}},
+        "power":{"occluded":{"mode":"off"},"fullscreen":{"mode":"reduce","fps":5}}}]});
+    let parsed = Config::parse(&serde_json::to_vec(&config).unwrap()).unwrap();
+    let assignment = &parsed.assignments[0];
+    let wire = wire_assignment(assignment).expect("stored assignment converts to wire");
+    assert_eq!(wire.output, "DP-1");
+    // The divisor alone sets the rate: no fps on the wire either.
+    assert_eq!(wire.fps, None);
+    assert_eq!(wire.fps_mode, v1::FpsMode::RefreshDivisor);
+    assert_eq!(wire.divisor, Some(3));
+    assert!(wire.needs_v4());
+    assert_eq!(wire.pointer, Some(false));
+    assert_eq!(wire.video_color, v1::VideoColor::Cpu);
+    // And back through the manager validator unchanged.
+    assert_eq!(wire.preset.as_deref(), Some(Path::new("/w/presets/night")));
+    assert_eq!(wire.properties["speed"], v1::PropertyValue::Number(2.5));
+    let power = wire
+        .power
+        .clone()
+        .expect("non-default power reaches the wire");
+    assert_eq!(
+        power.occluded,
+        Some(v1::PowerPolicy {
+            mode: v1::PowerMode::Off,
+            fps: None
+        })
+    );
+    assert_eq!(
+        power.fullscreen,
+        Some(v1::PowerPolicy {
+            mode: v1::PowerMode::Reduce,
+            fps: Some(5)
+        })
+    );
+    let round = json!({"version":11,"assignments":[wire]});
+    let reparsed = Config::parse(&serde_json::to_vec(&round).unwrap()).unwrap();
+    assert_eq!(&reparsed.assignments[0], assignment);
+    let stored = store_assignment(&wire).expect("wire assignment is stored");
+    assert_eq!(&stored, assignment);
+    // Cap and a refresh divisor retain their per-output limits.
+    for (mode, fps, divisor) in [("cap", Some(72), None), ("refresh-divisor", None, Some(1))] {
+        let mut assignment = json!({"output":"A","project":"/w","fps_mode":mode});
+        if let Some(fps) = fps {
+            assignment["fps"] = json!(fps);
+        }
+        if let Some(divisor) = divisor {
+            assignment["divisor"] = json!(divisor);
+        }
+        let config = json!({"version":11,"assignments":[assignment]});
+        let parsed = Config::parse(&serde_json::to_vec(&config).unwrap()).unwrap();
+        let wire = wire_assignment(&parsed.assignments[0]).unwrap();
+        assert_eq!((wire.fps, wire.divisor), (fps, divisor), "{mode}");
+    }
+}
+
+#[test]
+fn refusal_keeps_error_context_and_carries_its_code() {
+    let marked =
+        anyhow::Error::new(Refusal::new(ErrorCode::PendingTransaction, "pending")).context("outer");
+    assert_eq!(format!("{marked:#}"), "outer: pending");
+    assert_eq!(error_code(&marked, false), ErrorCode::PendingTransaction);
+    let context = Err::<(), _>(anyhow::anyhow!("cause"))
+        .context(Refusal::new(
+            ErrorCode::PreflightFailed,
+            "manager selected project preflight",
+        ))
+        .unwrap_err();
+    assert_eq!(
+        format!("{context:#}"),
+        "manager selected project preflight: cause"
+    );
+    assert_eq!(error_code(&context, false), ErrorCode::PreflightFailed);
+    let plain = anyhow::anyhow!("unclassified");
+    assert_eq!(error_code(&plain, false), ErrorCode::Internal);
+    assert_eq!(error_code(&plain, true), ErrorCode::DurabilityUncertain);
+}
+
+fn status(revision: u64) -> StatusV1 {
+    StatusV1 {
+        revision,
+        durability_unknown: false,
+        previous_owner_unconfirmed: false,
+        last_error: None,
+        desktop_policy: v1::DesktopPolicyStatus {
+            mode: v1::DesktopMode::Off,
+        },
+        outputs: Vec::new(),
+        wallpapers: Vec::new(),
+        settings: v1::ManagerSettings::default(),
+        installation: wlr_control::protocol::InstallationStatus::default(),
+        diagnostics: None,
+    }
+}
+
+#[test]
+fn hub_publishes_only_changes_and_marks_a_full_subscriber_lagged() {
+    let hub = Arc::new(Hub::new(status(0)));
+    assert!(
+        !hub.publish(status(0)),
+        "an equal snapshot is not republished"
+    );
+    let mut subscription = hub.subscribe().unwrap();
+    assert_eq!(subscription.initial.0, 1);
+    assert!(hub.publish(status(1)));
+    match subscription.next(Duration::ZERO) {
+        Next::Event(HubItem::Changed(seq, status)) => {
+            assert_eq!(seq, 2);
+            assert_eq!(status.revision, 1);
+        }
+        _ => panic!("expected status-changed"),
+    }
+    for revision in 2..(2 + SUBSCRIBER_BUFFER as u64 + 1) {
+        hub.publish(status(revision));
+    }
+    assert!(matches!(subscription.next(Duration::ZERO), Next::Lagged));
+    assert!(matches!(subscription.next(Duration::ZERO), Next::Idle));
+    let others: Vec<_> = (1..MAX_SUBSCRIBERS)
+        .map(|_| hub.subscribe().unwrap())
+        .collect();
+    assert!(matches!(hub.subscribe(), Err(error) if error.code == ErrorCode::Busy));
+    drop(others);
+    assert!(
+        hub.subscribe().is_ok(),
+        "dropped subscriptions free their slots"
+    );
+    hub.publish(status(42));
+    hub.close_all(Vec::new());
+    assert!(matches!(hub.subscribe(), Err(error) if error.code == ErrorCode::Terminating));
+    assert!(matches!(
+        subscription.next(Duration::ZERO),
+        Next::Event(HubItem::Changed(_, status)) if status.revision == 42
+    ));
+    assert!(matches!(subscription.next(Duration::ZERO), Next::Closed));
+}
+
+#[test]
+fn lagged_resync_skips_status_changes_covered_by_the_snapshot() {
+    let hub = Arc::new(Hub::new(status(0)));
+    let mut subscription = hub.subscribe().unwrap();
+    let overflow_revision = SUBSCRIBER_BUFFER as u64 + 1;
+    for revision in 1..=overflow_revision {
+        assert!(hub.publish(status(revision)), "publish revision {revision}");
+    }
+    assert!(matches!(subscription.next(Duration::ZERO), Next::Lagged));
+
+    let snapshot_revision = overflow_revision + 2;
+    assert!(
+        hub.publish(status(snapshot_revision - 1)),
+        "publish before resync"
+    );
+    hub.emit(Event::OutputsChanged {
+        outputs: Vec::new(),
+    });
+    assert!(
+        hub.publish(status(snapshot_revision)),
+        "publish the resync revision"
+    );
+    let (snapshot_seq, snapshot) = subscription.resync();
+    assert_eq!(snapshot_seq, subscription.initial.0 + snapshot_revision);
+    assert_eq!(snapshot.revision, snapshot_revision);
+
+    let Next::Event(HubItem::Other(event)) = subscription.next(Duration::ZERO) else {
+        panic!("the outputs-changed event must survive an older queued status");
+    };
+    assert_eq!(
+        *event,
+        Event::OutputsChanged {
+            outputs: Vec::new()
+        }
+    );
+    assert!(
+        matches!(subscription.next(Duration::ZERO), Next::Idle),
+        "the queued status with the snapshot sequence must be skipped"
+    );
+
+    assert!(
+        hub.publish(status(snapshot_revision + 1)),
+        "publish a newer revision"
+    );
+    assert!(matches!(
+        subscription.next(Duration::ZERO),
+        Next::Event(HubItem::Changed(seq, _)) if seq == snapshot_seq + 1
+    ));
+}
+
+#[test]
+fn output_names_follow_the_protocol_alphabet() {
+    assert!(wlr_control::protocol::valid_output_name("HDMI-A-1"));
+    assert!(wlr_control::protocol::valid_output_name("eDP-1.2:x_y"));
+    assert!(!wlr_control::protocol::valid_output_name(""));
+    assert!(!wlr_control::protocol::valid_output_name("DP 1"));
+    assert!(!wlr_control::protocol::valid_output_name(&"a".repeat(256)));
+}
+
+#[test]
+fn power_is_reported_only_while_a_display_process_presents() {
+    use super::super::desktop_policy::{Decision, Effect};
+    let decision = Decision {
+        effect: Effect::Run,
+        reasons: Vec::new(),
+    };
+    for stage in [
+        v1::Stage::Prepared,
+        v1::Stage::Activating,
+        v1::Stage::Active,
+    ] {
+        let power = output_power(stage, &decision).expect("presenting stage reports power");
+        assert_eq!(power.effect, v1::PowerEffect::Run, "{stage:?}");
+    }
+    for stage in [
+        v1::Stage::Stopped,
+        v1::Stage::WaitingForOutput,
+        v1::Stage::PreparingContent,
+        v1::Stage::Preparing,
+        v1::Stage::Retiring,
+        v1::Stage::Failed,
+        v1::Stage::RecoveryRequired,
+    ] {
+        assert_eq!(output_power(stage, &decision), None, "{stage:?}");
+    }
+}
+
+/// Each assignment command requires a divisor for `refresh-divisor` mode.
+#[test]
+fn refresh_divisor_without_divisor_is_refused_by_every_assignment_command() {
+    let mut legacy = v1::Assignment::new("DP-1", "/w/aurora");
+    legacy.fps_mode = v1::FpsMode::RefreshDivisor;
+    legacy.fps = Some(60);
+    let invalid = |request: Request| {
+        let error = validate(&request).expect_err("refresh-divisor without a divisor is refused");
+        assert_eq!(error.code, ErrorCode::InvalidRequest, "{error:?}");
+    };
+    invalid(Request::Apply {
+        config: v1::DesiredConfig {
+            assignments: vec![legacy.clone()],
+            wallpapers: Default::default(),
+            manager: None,
+        },
+        outputs: None,
+    });
+    invalid(Request::set_assignment(legacy.clone()).unwrap());
+    assert!(
+        store_assignment(&legacy).is_err(),
+        "group commands refuse it too"
+    );
+    // With its divisor the same assignment passes every command.
+    legacy.fps = None;
+    legacy.divisor = Some(2);
+    assert!(validate(&Request::set_assignment(legacy.clone()).unwrap()).is_ok());
+    assert_eq!(
+        store_assignment(&legacy).unwrap().fps_mode,
+        wlr_platform::FpsMode::RefreshDivisor(
+            wlr_platform::RefreshDivisor::new(2).expect("2 is a valid divisor")
+        )
+    );
+}

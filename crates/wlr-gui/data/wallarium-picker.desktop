@@ -1,0 +1,28 @@
+[Desktop Entry]
+Type=Application
+Version=1.5
+Name=Wallarium
+Name[ru]=Wallarium
+GenericName=Wallpaper Picker
+GenericName[ru]=Выбор живых обоев
+Comment=Choose and configure animated wallpapers for each monitor
+Comment[ru]=Выбор и настройка живых обоев для каждого монитора
+Exec=wallarium-picker %U
+Icon=wallarium
+Terminal=false
+Categories=Settings;DesktopSettings;
+Keywords=wallpaper;background;live;animated;desktop;обои;фон;
+StartupNotify=true
+StartupWMClass=wallarium-picker
+SingleMainWindow=true
+Actions=Monitors;Settings;
+
+[Desktop Action Monitors]
+Name=Monitors
+Name[ru]=Мониторы
+Exec=wallarium-picker --page monitors
+
+[Desktop Action Settings]
+Name=Settings
+Name[ru]=Настройки
+Exec=wallarium-picker --page settings

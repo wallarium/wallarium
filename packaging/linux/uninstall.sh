@@ -1,0 +1,122 @@
+#!/bin/sh
+# Remove what install.sh installed. Settings and saved state stay unless --purge is given.
+set -eu
+
+CEF_VERSION=135.0.17
+UNIT=wallarium.service
+NIRI_BEGIN='// BEGIN wallarium tray'
+
+say() { printf '%s\n' "$*"; }
+warn() { printf 'uninstall.sh: warning: %s\n' "$*" >&2; }
+die() { printf 'uninstall.sh: %s\n' "$*" >&2; exit 1; }
+
+usage() {
+	cat <<'EOF'
+Usage: ./uninstall.sh [options]
+
+Stops the Wallarium service and removes the installed releases, the launcher,
+the user unit, menu entries, icons and the browser runtime. Settings, saved
+wallpaper choices and caches stay unless --purge is given.
+
+  --purge             also remove settings, saved state and caches
+  --systemctl PATH    systemctl binary to use (default: from PATH)
+  -h, --help          show this help
+EOF
+}
+
+purge=0 systemctl=''
+while [ $# -gt 0 ]; do
+	case $1 in
+	--purge) purge=1 ;;
+	--systemctl) [ $# -ge 2 ] || die "--systemctl needs a path"; systemctl=$2; shift ;;
+	-h | --help) usage; exit 0 ;;
+	*) usage >&2; die "unknown option: $1" ;;
+	esac
+	shift
+done
+case ${systemctl:-/} in /*) ;; *) die "--systemctl needs an absolute path" ;; esac
+sysctl=${systemctl:-systemctl}
+
+case ${HOME:-} in /?*) ;; *) die "HOME must be an absolute path" ;; esac
+data_home=${XDG_DATA_HOME:-}
+case $data_home in /*) ;; *) data_home=$HOME/.local/share ;; esac
+config_home=${XDG_CONFIG_HOME:-}
+case $config_home in /*) ;; *) config_home=$HOME/.config ;; esac
+cache_home=${XDG_CACHE_HOME:-}
+case $cache_home in /*) ;; *) cache_home=$HOME/.cache ;; esac
+opt=$HOME/.local/opt/wallarium
+bin_dir=$HOME/.local/bin
+launcher=$bin_dir/wallarium-session
+unit=$config_home/systemd/user/$UNIT
+niri_config=$config_home/niri/config.kdl
+
+remove() {
+	if [ -e "$1" ] || [ -L "$1" ]; then
+		rm -rf "$1"
+		say "removed $1"
+	fi
+}
+
+# The release the launcher runs, if it is one of ours.
+release=''
+if [ -f "$launcher" ]; then
+	engine=$(sed -n "s/^engine='\(.*\)'$/\1/p" "$launcher")
+	case $engine in "$opt"/releases/*/bin/wallarium) release=${engine%/bin/wallarium} ;; esac
+fi
+
+if command -v "$sysctl" >/dev/null 2>&1; then
+	"$sysctl" --user stop "$UNIT" 2>/dev/null || warn "systemctl --user stop $UNIT failed"
+else
+	warn "systemctl not found; the service was not stopped"
+fi
+
+python=$(command -v python3 2>/dev/null || true)
+if [ -n "$release" ] && [ -n "$python" ] && [ -f "$release/share/installer/package.py" ]; then
+	set -- gui-uninstall
+	if [ -f "$niri_config" ] && grep -qF "$NIRI_BEGIN" "$niri_config"; then set -- "$@" --niri-autostart; fi
+	"$python" -I -B "$release/share/installer/package.py" "$@" || warn "gui-uninstall failed; removing the menu entries directly"
+fi
+# Whatever gui-uninstall left: entries that point into our releases, our icons, install records.
+for name in wallarium-picker.desktop wallarium-tray.desktop; do
+	entry=$data_home/applications/$name
+	if [ -f "$entry" ] && grep -q "^X-Wallarium-Release=$opt/releases/" "$entry"; then remove "$entry"; fi
+done
+if [ -z "$release" ] || [ "$purge" = 1 ]; then
+	remove "$data_home/icons/hicolor/scalable/apps/wallarium.svg"
+	for size in 22 32 48 64 128 256; do
+		remove "$data_home/icons/hicolor/${size}x${size}/apps/wallarium.png"
+	done
+fi
+remove "$data_home/wallarium/install.json"
+remove "$data_home/wallarium/engine-install-pending.json"
+remove "$data_home/wallarium/gui-install.json"
+remove "$data_home/wallarium/.gui-install.lock"
+
+if [ -f "$launcher" ] && grep -q "^engine='$opt/releases/" "$launcher"; then remove "$launcher"; fi
+for name in wallarium wallarium-picker wallarium-tray; do
+	link=$bin_dir/$name
+	case $(readlink "$link" 2>/dev/null || true) in "$opt"/*) remove "$link" ;; esac
+done
+if [ -f "$unit" ] && grep -q 'wallarium-session serve$' "$unit"; then remove "$unit"; fi
+[ -d "$unit.d" ] && warn "$unit.d is left in place (not written by install.sh)"
+if command -v "$sysctl" >/dev/null 2>&1; then
+	"$sysctl" --user daemon-reload 2>/dev/null || warn "systemctl --user daemon-reload failed"
+fi
+
+remove "$opt"
+remove "$data_home/wallarium/runtime/cef135-$CEF_VERSION"
+rmdir "$data_home/wallarium/runtime" 2>/dev/null || true
+
+if [ "$purge" = 1 ]; then
+	remove "$config_home/wallarium"
+	remove "$HOME/.config/wallarium"
+	remove "$HOME/.local/state/wallarium"
+	remove "$HOME/.local/state/wallarium-store"
+	remove "$data_home/wallarium"
+	remove "$cache_home/wallarium"
+else
+	rmdir "$data_home/wallarium" 2>/dev/null || true
+	say "kept settings and saved state (~/.config/wallarium, ~/.local/state/wallarium*); --purge removes them"
+fi
+say "a running picker or tray is not stopped; quit it from its menu"
+say "Wallarium removed."

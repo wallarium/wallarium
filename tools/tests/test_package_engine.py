@@ -1,0 +1,900 @@
+"""engine-install on a fake HOME with a fake systemctl and process tree."""
+
+import hashlib
+import io
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+from contextlib import redirect_stdout
+from unittest.mock import patch
+
+TOOLS = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(TOOLS))
+import package_engine as engine  # noqa: E402
+
+DIST = TOOLS.parent / "dist/systemd"
+
+
+def output_status(name, stage, *, connected=True, enabled=True, assigned=True):
+    return {"name": name, "stage": stage, "connected": connected, "enabled": enabled,
+            "desired": {"output": name, "project": "/p/1"} if assigned else None}
+
+
+def status_reply(*outputs, automatic=True):
+    return {"type": "status", "outputs": list(outputs),
+            "diagnostics": {"service_recovery": {"automatic_supported": automatic}}}
+
+
+OUTPUTS = [output_status("eDP-1", "active"),
+           output_status("HDMI-A-1", "waiting-for-output", connected=False)]
+
+# Record what systemd would see at stop, daemon-reload and start.
+FAKE_SYSTEMCTL = r'''#!/usr/bin/python3 -I
+import hashlib, json, re, sys
+from pathlib import Path
+
+state = Path({state!r})
+proc = Path({proc!r})
+launcher = Path({launcher!r})
+unit = Path({unit!r})
+install = Path({install!r})
+pending = install.with_name("engine-install-pending.json")
+
+def get(name, default=""):
+    path = state / name
+    return path.read_text() if path.exists() else default
+
+def put(name, value):
+    (state / name).write_text(value)
+
+def digest(path):
+    return hashlib.sha256(path.read_bytes()).hexdigest() if path.exists() else None
+
+def launcher_engine():
+    return re.search(r"^engine='([^']+)'$", launcher.read_text(), re.M).group(1)
+
+def start(binary):
+    pid = "20001"
+    (proc / pid).mkdir()
+    (proc / pid / "exe").symlink_to(binary)
+    put("mainpid", pid)
+    put("active", "active")
+
+verb = sys.argv[2]
+prop = sys.argv[sys.argv.index("-p") + 1] if verb == "show" else None
+entry = {{"verb": verb, "launcher": digest(launcher), "unit": digest(unit),
+         "install": json.loads(install.read_text()) if install.exists() else None}}
+if prop is not None:
+    entry["property"] = prop
+if verb == "stop":
+    entry["pending"] = json.loads(pending.read_text()) if pending.exists() else None
+with (state / "log").open("a") as log:
+    log.write(json.dumps(entry) + "\n")
+
+if verb == "is-active":
+    print(get("active"))
+elif verb == "show":
+    print({{"ActiveState": get("active"), "MainPID": get("mainpid", "0"),
+           "Result": get("result", "success")}}[prop])
+    if prop == "Result" and (state / "foreign-start-after-stop").exists():
+        start(launcher_engine())
+elif verb == "stop":
+    put("stopped-engine", launcher_engine())
+    if (state / "stop-fails").exists():
+        put("result", "exit-code")
+        put("active", "failed")
+        sys.exit(1)
+    put("active", "inactive")
+elif verb == "daemon-reload":
+    if (state / "reload-fails").exists():
+        sys.exit(1)
+    if (state / "foreign-start-at-reload").exists():
+        start(get("stopped-engine"))
+elif verb == "start":
+    if (state / "start-fails").exists():
+        put("active", "failed")
+        print("fake start failed", file=sys.stderr)
+        sys.exit(1)
+    if get("active") != "active":
+        start(launcher_engine())
+'''
+
+
+def sha(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+def snapshot(root):
+    result = {}
+    for path in root.rglob("*"):
+        if path.is_symlink():
+            result[path] = ("link", os.readlink(path))
+        elif path.is_dir():
+            result[path] = ("dir",)
+        else:
+            result[path] = ("file", path.stat().st_mode, path.read_bytes())
+    return result
+
+
+class InstallFixture(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory(prefix="engine-install-")
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        self.home = self.root / "home"
+        self.home.mkdir()
+        self.releases = self.home / ".local/opt/wallarium/releases"
+        self.new = self.releases / "rust-bundle-new"
+        self.boot = "feedcafe"
+        self.launcher = self.home / ".local/bin/wallarium-session"
+        self.unit = self.home / ".config/systemd/user" / engine.UNIT
+        self.desired = self.home / ".config/wallarium/desired.json"
+        self.install_json = self.home / ".local/share/wallarium/install.json"
+        self.pending = self.install_json.with_name("engine-install-pending.json")
+        self.store = self.home / ".local/state/wallarium-store" / self.boot
+        self.intent = self.home / ".local/state/wallarium/intent.json"
+        self.fake = self.root / "systemd"
+        self.fake.mkdir()
+        self.proc = self.root / "proc"
+        self.proc.mkdir()
+        self.systemctl = self.root / "systemctl"
+        self.systemctl.write_text(FAKE_SYSTEMCTL.format(state=str(self.fake), proc=str(self.proc),
+                                                        launcher=str(self.launcher), unit=str(self.unit),
+                                                        install=str(self.install_json)))
+        self.systemctl.chmod(0o755)
+        self.probes = []
+        self.sleeps = []
+
+    def make_release(self, name):
+        release = self.releases / name
+        (release / "bin").mkdir(parents=True)
+        for binary in engine.ENGINE_BINARIES:
+            path = release / "bin" / binary
+            path.write_bytes(b"\x7fELF fake " + binary.encode() + name.encode())
+            path.chmod(0o755)
+        shipped = release / "share/systemd"
+        shipped.mkdir(parents=True)
+        for name in (engine.LAUNCHER_TEMPLATE, engine.UNIT):
+            shutil.copyfile(DIST / name, shipped / name)
+        return release
+
+    @staticmethod
+    def bin(release, name):
+        return str(release / "bin" / name)
+
+    def new_release_files(self, cef_runtime=None):
+        templates = self.new / engine.RELEASE_TEMPLATES
+        new_engine = self.bin(self.new, "wallarium")
+        launcher = engine.render_launcher((templates / engine.LAUNCHER_TEMPLATE).read_bytes(), new_engine)
+        unit = (templates / engine.UNIT).read_bytes()
+        record = engine.pkg.install_record(engine.UNIT, str(self.launcher), new_engine,
+                                           engine.release_workers(str(self.new)), cef_runtime)
+        return launcher, unit, record
+
+    def calls(self):
+        log = self.fake / "log"
+        return [json.loads(line) for line in log.read_text().splitlines()] if log.exists() else []
+
+    def status(self, engine_path, store):
+        self.probes.append(("status", engine_path, store))
+        return status_reply(*OUTPUTS)
+
+    def hello(self, store):
+        self.probes.append(("hello", store))
+        return json.dumps({"hello": {"protocol": engine.wlr_control_protocol(), "server": "fake"}})
+
+    def run_install(self, release=None, **options):
+        out = io.StringIO()
+        options = {"watch": 1, "status": self.status, "hello": self.hello,
+                   "environ": {"HOME": str(self.home), "PATH": "/usr/bin:/bin"}, **options}
+        now = 0
+
+        def sleep(seconds):
+            nonlocal now
+            self.sleeps.append(seconds)
+            now += seconds
+
+        with patch.object(engine.time, "monotonic", lambda: now):
+            result = engine.install(str(release or self.new), systemctl=str(self.systemctl), out=out,
+                                    boot_id=self.boot, proc=str(self.proc), sleep=sleep, **options)
+        return result, out.getvalue()
+
+
+class EngineInstall(InstallFixture):
+    def setUp(self):
+        super().setUp()
+        self.old = self.make_release("rust-bundle-old")
+        self.make_release(self.new.name)
+        for path in (self.launcher, self.unit, self.desired, self.install_json, self.intent):
+            path.parent.mkdir(parents=True, exist_ok=True)
+        self.store.mkdir(parents=True)
+        launcher_template = (DIST / engine.LAUNCHER_TEMPLATE).read_bytes()
+        self.launcher.write_bytes(engine.render_launcher(launcher_template, self.bin(self.old, "wallarium")))
+        self.launcher.chmod(0o700)
+        self.unit.write_bytes((DIST / engine.UNIT).read_bytes() + b"# previous unit\n")
+        # The installer treats these as opaque and only the manager can change them.
+        state_files = (self.desired, self.intent, self.store / "manager.json")
+        for path in state_files:
+            path.write_bytes(b"unread by the installer\n")
+        self.install_json.write_text(json.dumps({
+            "engine": self.bin(self.old, "wallarium"),
+            "launcher": str(self.launcher), "service_unit": engine.UNIT, "version": 1}))
+        self.original = {path: path.read_bytes()
+                         for path in (self.launcher, self.unit, self.install_json, *state_files)}
+        (self.proc / "20000").mkdir()
+        (self.proc / "20000/exe").symlink_to(self.bin(self.old, "wallarium"))
+        (self.fake / "active").write_text("active")
+        (self.fake / "mainpid").write_text("20000")
+
+    def test_engine_install_without_the_protocol_source_refuses(self):
+        before = snapshot(self.root)
+        with patch.object(engine, "PROTOCOL_SOURCE", str(self.root / "missing/envelope.rs")), \
+                self.assertRaisesRegex(engine.PackageError, "control protocol: cannot read"):
+            self.run_install()
+        self.assertEqual(snapshot(self.root), before)
+
+    def test_dry_run_changes_nothing_and_prints_the_plan(self):
+        before = snapshot(self.root)
+        result, text = self.run_install(dry_run=True)
+        self.assertEqual(result["status"], "dry-run")
+        self.assertEqual(snapshot(self.root), before)
+        self.assertEqual(self.calls(), [])
+        self.assertEqual(self.probes, [])
+        self.assertIn("old engine  " + self.bin(self.old, "wallarium"), text)
+        self.assertIn("replace   " + str(self.launcher), text)
+        self.assertIn(f"templates   {self.new}/share/systemd", text)
+        self.assertIn("order: systemctl --user stop", text)
+        for removed in ("rollback", "keep", "migrate", str(self.intent), str(self.desired)):
+            self.assertNotIn(removed, text)
+
+    def test_install_order_stop_files_start(self):
+        result, text = self.run_install()
+        self.assertEqual(result["status"], "installed", text)
+        new_launcher, new_unit = self.launcher.read_bytes(), self.unit.read_bytes()
+        old_record = json.loads(self.original[self.install_json])
+        new_record = json.loads(self.install_json.read_text())
+        calls = {call["verb"]: call for call in self.calls()
+                 if call["verb"] in ("stop", "daemon-reload", "reset-failed", "start")}
+        self.assertEqual(list(calls), ["stop", "daemon-reload", "reset-failed", "start"])
+        self.assertEqual(calls["stop"]["launcher"], sha(self.original[self.launcher]))
+        self.assertEqual(calls["stop"]["unit"], sha(self.original[self.unit]))
+        self.assertEqual(calls["stop"]["install"], old_record)
+        self.assertEqual(calls["stop"]["pending"], {"version": 2, "release": str(self.new), "start": True})
+        for verb in ("daemon-reload", "start"):
+            self.assertEqual(calls[verb]["launcher"], sha(new_launcher))
+            self.assertEqual(calls[verb]["unit"], sha(new_unit))
+            self.assertEqual(calls[verb]["install"], new_record)
+        new_engine = self.bin(self.new, "wallarium")
+        self.assertEqual(engine.pkg.launcher_engine(new_launcher), new_engine)
+        self.assertEqual(self.launcher.stat().st_mode & 0o777, 0o700)
+        self.assertEqual(new_unit, (DIST / engine.UNIT).read_bytes())
+        self.assertEqual(new_record["engine"], new_engine)
+        self.assertEqual(new_record["workers"], {"shader": self.bin(self.new, "wlr-shader-worker"),
+                                                 "script": self.bin(self.new, "wlr-script-worker"),
+                                                 "cef_helper": self.bin(self.new, "wlr-cef-helper")})
+        for path in (self.desired, self.intent, self.store / "manager.json"):
+            self.assertEqual(path.read_bytes(), self.original[path])
+        self.assertEqual(self.probes, [("hello", str(self.store)),
+                                       ("status", new_engine, str(self.store))])
+        self.assertEqual(result["outputs"], OUTPUTS)
+        self.assertIn(f"manager active (pid 20001, {new_engine})", text)
+        self.assertIn("eDP-1: active", text)
+        self.assertIn("HDMI-A-1: waiting-for-output", text)
+        self.assertIn("set aside: none", text)
+        self.assertFalse((self.install_json.parent / "rollback").exists())
+        self.assertFalse(self.pending.exists())
+
+    def test_clean_start_with_no_outputs_is_installed(self):
+        result, text = self.run_install(status=lambda *_: status_reply())
+        self.assertEqual(result["status"], "installed", text)
+        self.assertEqual(result["outputs"], [])
+        self.assertIn("outputs: none", text)
+
+    def test_idle_unassigned_or_disabled_outputs_are_ready(self):
+        value = status_reply(output_status("DP-1", "stopped", assigned=False),
+                             output_status("DP-2", "stopped", enabled=False))
+        result, text = self.run_install(status=lambda *_: value)
+        self.assertEqual(result["status"], "installed", text)
+
+    def test_failed_or_preparing_outputs_prevent_readiness(self):
+        for stage, reason in (("failed", "unhealthy outputs: DP-1 (failed)"),
+                              ("recovery-required", "unhealthy outputs: DP-1 (recovery-required)"),
+                              ("preparing", "not active: DP-1")):
+            with self.subTest(stage=stage):
+                self.assertEqual(engine.status_problem(status_reply(output_status("DP-1", stage))), reason)
+
+    def test_unattested_unit_is_not_ready_even_without_assignments(self):
+        result, text = self.run_install(status=lambda *_: status_reply(automatic=False))
+        self.assertEqual(result["status"], "not-up", text)
+        self.assertIn("service_recovery.automatic_supported is not true", result["reason"])
+
+    def test_set_aside_files_are_reported(self):
+        previous = self.intent.with_suffix(".json.old-v1")
+        previous.touch()
+        intent = self.intent.with_suffix(".json.old-v2")
+        store = self.store / "store.json.old-vunknown"
+        negative = self.store / "desktop-policy.json.old-v-1"
+        desired = self.desired.with_suffix(".json.old-v3")
+        desired.touch()
+
+        def status(*_):
+            self.assertIn("start", [call["verb"] for call in self.calls()])
+            intent.touch()
+            store.touch()
+            negative.touch()
+            replacement = self.desired.with_suffix(".tmp")
+            replacement.touch()
+            replacement.replace(desired)
+            (self.store / "linked.old-v8").symlink_to(store)
+            (self.store / "nested.old-v3").mkdir()
+            (self.store / "nested.old-v3/data.old-v9").touch()
+            (self.store / "bad.old-v1-extra").touch()
+            (self.store / "bad.old-v-١").touch()
+            return status_reply()
+
+        result, text = self.run_install(status=status, environ={"HOME": str(self.home),
+                                                               "XDG_CONFIG_HOME": str(self.root / "xdg-config")})
+        expected = sorted(map(str, (intent, store, negative, desired)))
+        self.assertEqual(result["status"], "installed", text)
+        self.assertEqual(result["set_aside"], expected)
+        self.assertEqual(text.split("set aside:\n")[1].splitlines(), [f"  {path}" for path in expected])
+
+    def test_not_up_when_the_unit_fails(self):
+        (self.fake / "start-fails").touch()
+        result, text = self.run_install()
+        self.assertEqual(result["status"], "not-up", text)
+        self.assertIn("unit is failed", result["reason"])
+        self.assertIn("fake start failed", result["reason"])
+        self.assertIn(f"See: journalctl --user -u {engine.UNIT} -b", text)
+        self.assertIn("nothing was rolled back", text)
+        self.assertEqual(self.probes, [])
+        self.assertEqual(self.sleeps, [])
+        self.assertFalse(self.pending.exists())
+        verbs = [call["verb"] for call in self.calls()]
+        self.assertEqual([verb for verb in verbs if verb in ("stop", "start")], ["stop", "start"])
+        for path in (self.launcher, self.unit, self.install_json):
+            self.assertNotEqual(path.read_bytes(), self.original[path])
+        out = io.StringIO()
+        with patch.object(engine, "install", return_value=result), redirect_stdout(out):
+            self.assertEqual(engine.main(["engine-install", "--release-dir", str(self.new)]), 3)
+        self.assertEqual(json.loads(out.getvalue()), result)
+
+    def test_not_up_when_control_speaks_another_protocol(self):
+        reply = '{"hello":{"protocol":99}}'
+        result, text = self.run_install(hello=lambda *_: reply)
+        self.assertEqual(result["status"], "not-up", text)
+        self.assertIn(f"expected hello protocol {engine.wlr_control_protocol()}", result["reason"])
+        self.assertIn(reply, result["reason"])
+        self.assertEqual(self.probes, [])
+
+    def test_not_up_when_status_is_not_typed(self):
+        status = {"outputs": []}
+        result, text = self.run_install(status=lambda *_: status)
+        self.assertEqual(result["status"], "not-up", text)
+        self.assertIn("expected a typed status", result["reason"])
+        self.assertIn(repr(status), result["reason"])
+
+    def test_readiness_retries_until_all_checks_pass(self):
+        retries = iter((None, status_reply()))
+        result, text = self.run_install(watch=2, status=lambda *_: next(retries))
+        self.assertEqual(result["status"], "installed", text)
+        self.assertEqual(self.sleeps, [1])
+        self.assertEqual(self.probes, [("hello", str(self.store))] * 2)
+
+    def test_main_process_must_be_the_new_engine(self):
+        (self.fake / "foreign-start-at-reload").touch()
+        result, text = self.run_install()
+        self.assertEqual(result["status"], "not-up", text)
+        self.assertIn("main process", result["reason"])
+        self.assertIn(self.bin(self.old, "wallarium"), result["reason"])
+        self.assertIn(self.bin(self.new, "wallarium"), result["reason"])
+        self.assertEqual(self.probes, [])
+
+    def test_unclean_stop_switches_nothing(self):
+        (self.fake / "stop-fails").touch()
+        result, text = self.run_install()
+        self.assertEqual(result["status"], "aborted", text)
+        self.assertIn("unclean stop", result["reason"])
+        for path, data in self.original.items():
+            self.assertEqual(path.read_bytes(), data, path)
+        self.assertEqual(self.calls()[-1]["verb"], "start")
+        self.assertEqual(self.calls()[-1]["launcher"], sha(self.original[self.launcher]))
+        self.assertFalse(self.pending.exists())
+
+    def test_service_started_by_someone_else_after_the_stop_switches_nothing(self):
+        (self.fake / "foreign-start-after-stop").touch()
+        result, text = self.run_install()
+        self.assertEqual(result["status"], "aborted", text)
+        self.assertIn("started by someone else", result["reason"])
+        for path, data in self.original.items():
+            self.assertEqual(path.read_bytes(), data, path)
+        self.assertEqual((self.proc / "20001/exe").readlink(), Path(self.bin(self.old, "wallarium")))
+        self.assertTrue({"daemon-reload", "start"}.isdisjoint(call["verb"] for call in self.calls()))
+        self.assertFalse(self.pending.exists())
+
+    def test_templates_from_the_release_are_used(self):
+        templates = self.new / "share/systemd"
+        for name in (engine.LAUNCHER_TEMPLATE, engine.UNIT):
+            with (templates / name).open("ab") as stream:
+                stream.write(b"# release marker\n")
+        result, text = self.run_install()
+        self.assertEqual(result["status"], "installed", text)
+        self.assertIn(b"# release marker", self.launcher.read_bytes())
+        self.assertEqual(self.unit.read_bytes(), (templates / engine.UNIT).read_bytes())
+
+    def test_release_without_templates_is_refused(self):
+        templates = self.new / "share/systemd"
+        for name in (engine.LAUNCHER_TEMPLATE, engine.UNIT):
+            (templates / name).unlink()
+            before = snapshot(self.root)
+            with self.subTest(name=name), self.assertRaisesRegex(
+                    engine.PackageError, "cannot be installed — build a new one with --from-target"):
+                self.run_install()
+            self.assertEqual(snapshot(self.root), before)
+            shutil.copyfile(DIST / name, templates / name)
+
+    def test_from_target_assembles_a_new_release(self):
+        target = self.root / "target/release"
+        target.mkdir(parents=True)
+        for binary in (*engine.ENGINE_BINARIES, "wallarium-tray"):
+            (target / binary).write_bytes(b"\x7fELF built " + binary.encode())
+            (target / binary).chmod(0o755)
+        (self.old / "licenses").mkdir()
+        (self.old / "licenses/CEF-LICENSE.txt").write_text("license")
+        fresh = self.releases / "rust-bundle-fresh"
+        result, text = self.run_install(fresh, target_dir=str(target))
+        self.assertEqual(result["status"], "installed", text)
+        self.assertIn(f"templates   {DIST}", text)
+        self.assertEqual((fresh / "bin/wallarium-tray").read_bytes(), b"\x7fELF built wallarium-tray")
+        self.assertEqual((fresh / "licenses/CEF-LICENSE.txt").read_text(), "license")
+        for name in (engine.LAUNCHER_TEMPLATE, engine.UNIT):
+            self.assertEqual((fresh / "share/systemd" / name).read_bytes(), (DIST / name).read_bytes())
+        info = json.loads((fresh / "release-info.json").read_text())
+        self.assertEqual(set(info["sha256"]), {*engine.ENGINE_BINARIES, "wallarium-tray"})
+        self.assertNotIn("control_protocol", info)
+        record = json.loads(self.install_json.read_text())
+        self.assertEqual(set(record), {"version", "service_unit", "launcher", "engine", "workers"})
+        self.assertEqual(record["workers"]["shader"], self.bin(fresh, "wlr-shader-worker"))
+
+    def test_dropins_refuse_before_any_change(self):
+        dropins = self.unit.parent / (self.unit.name + ".d")
+        dropins.mkdir()
+        before = snapshot(self.root)
+        with self.assertRaisesRegex(engine.PackageError, "drop-ins"):
+            self.run_install()
+        self.assertEqual(snapshot(self.root), before)
+
+
+    def test_inactive_service_is_installed_but_not_started(self):
+        (self.fake / "active").write_text("inactive")
+        result, _ = self.run_install()
+        self.assertEqual(result["status"], "installed-not-started")
+        verbs = [call["verb"] for call in self.calls()]
+        self.assertNotIn("start", verbs)
+        self.assertNotIn("stop", verbs)
+        self.assertIn("daemon-reload", verbs)
+        self.assertEqual(self.unit.read_bytes(), (DIST / "wallarium.service").read_bytes())
+
+    def test_start_flag_starts_an_originally_stopped_service(self):
+        (self.fake / "active").write_text("inactive")
+        result, text = self.run_install(start=True)
+        self.assertEqual(result["status"], "installed", text)
+        actions = {"stop", "daemon-reload", "reset-failed", "start"}
+        self.assertEqual([call["verb"] for call in self.calls() if call["verb"] in actions],
+                         ["daemon-reload", "reset-failed", "start"])
+
+
+    def test_cef_runtime_is_kept(self):
+        record = json.loads(self.install_json.read_text())
+        record["cef_runtime"] = "/opt/cef135"
+        self.install_json.write_text(json.dumps(record))
+        result, text = self.run_install()
+        self.assertEqual(result["status"], "installed", text)
+        self.assertEqual(json.loads(self.install_json.read_text())["cef_runtime"], "/opt/cef135")
+
+
+    def test_install_json_is_written_afresh(self):
+        record = json.loads(self.install_json.read_text())
+        record["zz_extra"] = "x"
+        self.install_json.write_text(json.dumps(record))
+        result, text = self.run_install()
+        self.assertEqual(result["status"], "installed", text)
+        written = json.loads(self.install_json.read_text())
+        self.assertEqual(set(written), {"version", "service_unit", "launcher", "engine", "workers"})
+        self.assertEqual(written["engine"], self.bin(self.new, "wallarium"))
+
+    def test_missing_install_json_is_created_with_the_workers(self):
+        self.install_json.unlink()
+        result, text = self.run_install(cef_runtime="/opt/cef135")
+        self.assertEqual(result["status"], "installed", text)
+        record = json.loads(self.install_json.read_text())
+        self.assertEqual(set(record), {"version", "service_unit", "launcher", "engine", "workers", "cef_runtime"})
+        self.assertEqual(record["version"], 1)
+        self.assertEqual(record["service_unit"], "wallarium.service")
+        self.assertEqual(record["workers"]["script"], self.bin(self.new, "wlr-script-worker"))
+        self.assertEqual(record["cef_runtime"], "/opt/cef135")
+
+
+    def test_same_release_is_refused(self):
+        launcher, unit, record = self.new_release_files()
+        self.launcher.write_bytes(launcher)
+        self.unit.write_bytes(unit)
+        self.install_json.write_bytes(record)
+        with self.assertRaisesRegex(engine.PackageError, "already the installed release"):
+            self.run_install()
+        self.assertEqual(self.calls(), [])
+
+    def test_same_release_with_incomplete_files_can_be_repaired_without_a_receipt(self):
+        launcher, unit, record = self.new_release_files()
+        self.launcher.write_bytes(launcher)
+
+        with patch.object(engine.pkg, "atomic_write", wraps=engine.pkg.atomic_write) as write:
+            result, text = self.run_install()
+
+        self.assertEqual(result["status"], "installed", text)
+        self.assertIn(f"note: updating installation files for {self.new}", text)
+        self.assertEqual([call.args[0] for call in write.call_args_list],
+                         [str(self.pending), str(self.unit), str(self.install_json)])
+        self.assertEqual(self.unit.read_bytes(), unit)
+        self.assertEqual(self.install_json.read_bytes(), record)
+        self.assertFalse(self.pending.exists())
+
+    def test_interrupted_install_of_the_same_release_is_completed(self):
+        launcher, unit, record = self.new_release_files()
+        self.launcher.write_bytes(launcher)
+        self.pending.write_text(json.dumps({"version": 2, "release": str(self.new), "start": True}))
+        new_engine = self.bin(self.new, "wallarium")
+        with patch.object(engine.pkg, "atomic_write", wraps=engine.pkg.atomic_write) as write:
+            result, text = self.run_install()
+        self.assertEqual(result["status"], "installed", text)
+        self.assertIn(f"note: completing an interrupted install of {self.new}", text)
+        self.assertIn(f"old engine  {new_engine}", text)
+        written = [call.args[0] for call in write.call_args_list]
+        self.assertEqual(written, [str(self.unit), str(self.install_json)])
+        self.assertEqual(self.unit.read_bytes(), unit)
+        self.assertEqual(self.install_json.read_bytes(), record)
+        self.assertEqual((self.fake / "stopped-engine").read_text(), new_engine)
+        operations = ["stop", "daemon-reload", "start"]
+        self.assertEqual([call["verb"] for call in self.calls() if call["verb"] in operations], operations)
+        self.assertEqual(self.probes, [("hello", str(self.store)),
+                                       ("status", new_engine, str(self.store))])
+        self.assertFalse(self.pending.exists())
+
+    def test_daemon_reload_failure_then_retry_starts_an_originally_active_service(self):
+        # A reload can fail even if the unit file was already up to date.
+        self.unit.write_bytes(self.new_release_files()[1])
+        failure = self.fake / "reload-fails"
+        failure.touch()
+        with self.assertRaisesRegex(engine.PackageError, "daemon-reload failed"):
+            self.run_install()
+        self.assertEqual((self.fake / "active").read_text(), "inactive")
+        self.assertEqual(json.loads(self.pending.read_bytes()),
+                         {"version": 2, "release": str(self.new), "start": True})
+        self.assertEqual(self.pending.stat().st_mode & 0o777, 0o600)
+        for path, data in zip((self.launcher, self.unit, self.install_json), self.new_release_files()):
+            self.assertEqual(path.read_bytes(), data, path)
+
+        failure.unlink()
+        prior_calls = len(self.calls())
+        with patch.object(engine.pkg, "atomic_write", wraps=engine.pkg.atomic_write) as write:
+            result, text = self.run_install()
+        self.assertEqual(result["status"], "installed", text)
+        self.assertIn(f"note: completing an interrupted install of {self.new}", text)
+        write.assert_not_called()
+        actions = {"stop", "daemon-reload", "reset-failed", "start"}
+        self.assertEqual([call["verb"] for call in self.calls()[prior_calls:] if call["verb"] in actions],
+                         ["daemon-reload", "reset-failed", "start"])
+        self.assertEqual(self.probes, [("hello", str(self.store)),
+                                       ("status", self.bin(self.new, "wallarium"), str(self.store))])
+        self.assertFalse(self.pending.exists())
+
+    def test_daemon_reload_failure_then_retry_keeps_an_originally_stopped_service_stopped(self):
+        (self.fake / "active").write_text("inactive")
+        failure = self.fake / "reload-fails"
+        failure.touch()
+        with self.assertRaisesRegex(engine.PackageError, "daemon-reload failed"):
+            self.run_install()
+        self.assertEqual(json.loads(self.pending.read_bytes()),
+                         {"version": 2, "release": str(self.new), "start": False})
+
+        failure.unlink()
+        with patch.object(engine.pkg, "atomic_write", wraps=engine.pkg.atomic_write) as write:
+            result, text = self.run_install()
+        self.assertEqual(result["status"], "installed-not-started", text)
+        self.assertIn(f"note: completing an interrupted install of {self.new}", text)
+        self.assertIn(f"--user start {engine.UNIT}", text)
+        write.assert_not_called()
+        actions = {"stop", "daemon-reload", "reset-failed", "start"}
+        self.assertEqual([call["verb"] for call in self.calls() if call["verb"] in actions],
+                         ["daemon-reload", "daemon-reload"])
+        self.assertEqual((self.fake / "active").read_text(), "inactive")
+        self.assertEqual(self.probes, [])
+        self.assertFalse(self.pending.exists())
+
+    def test_pending_install_of_another_release_refuses(self):
+        self.pending.write_text(json.dumps({"version": 2, "release": str(self.new), "start": True}))
+        before = snapshot(self.root)
+        with self.assertRaises(engine.PackageError) as raised:
+            self.run_install(self.old)
+        self.assertEqual(str(raised.exception),
+                         f"an interrupted install of {self.new} is pending ({self.pending}); "
+                         f"rerun engine-install --release-dir {self.new} first")
+        self.assertEqual(snapshot(self.root), before)
+
+    def test_broken_pending_receipt_refuses(self):
+        valid = {"version": 2, "release": str(self.new), "start": True}
+        invalid = [b"not JSON", b"[]", b'{"version":2}']
+        for change in ({"extra": None}, {"version": 1}, {"version": True},
+                       {"release": self.new.name}, {"start": "true"}):
+            invalid.append(json.dumps({**valid, **change}).encode())
+        for data in invalid:
+            with self.subTest(data=data):
+                self.pending.write_bytes(data)
+                before = snapshot(self.root)
+                with self.assertRaises(engine.PackageError) as raised:
+                    self.run_install()
+                self.assertIn(str(self.pending), str(raised.exception))
+                self.assertIn("remove it by hand", str(raised.exception))
+                self.assertEqual(snapshot(self.root), before)
+
+    def test_cli_dry_run(self):
+        env = {**os.environ, "HOME": str(self.home)}
+        env.pop("XDG_CONFIG_HOME", None)
+        env.pop("XDG_DATA_HOME", None)
+        before = snapshot(self.root)
+        done = subprocess.run(["/usr/bin/python3", str(TOOLS / "package.py"), "engine-install", "--release-dir",
+                               self.new.name, "--systemctl", str(self.systemctl), "--dry-run"],
+                              capture_output=True, text=True, env=env, timeout=30)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(json.loads(done.stdout.splitlines()[-1])["status"], "dry-run")
+        self.assertEqual(snapshot(self.root), before)
+
+
+
+class FirstInstall(InstallFixture):
+    def make_target(self):
+        target = self.root / "target/release"
+        target.mkdir(parents=True)
+        for binary in engine.ENGINE_BINARIES:
+            path = target / binary
+            path.write_bytes(b"\x7fELF built " + binary.encode())
+            path.chmod(0o755)
+        return target
+
+    def test_first_install_into_an_empty_home_writes_files_without_stop(self):
+        self.make_release(self.new.name)
+        result, text = self.run_install()
+        self.assertEqual(result["status"], "installed-not-started", text)
+        launcher, unit, record = self.new_release_files()
+        self.assertEqual(self.launcher.read_bytes(), launcher)
+        self.assertEqual(engine.pkg.launcher_engine(launcher), self.bin(self.new, "wallarium"))
+        self.assertEqual(self.launcher.stat().st_mode & 0o777, 0o700)
+        self.assertEqual(self.unit.read_bytes(), unit)
+        self.assertEqual(self.install_json.read_bytes(), record)
+        self.assertEqual([call["verb"] for call in self.calls() if call["verb"] != "is-active"],
+                         ["daemon-reload"])
+        self.assertIn(f"--user start {engine.UNIT}", text)
+        self.assertFalse(self.pending.exists())
+
+    def test_first_install_with_start_starts_and_checks_the_manager(self):
+        self.make_release(self.new.name)
+        result, text = self.run_install(start=True, cef_runtime="/opt/cef135")
+        self.assertEqual(result["status"], "installed", text)
+        actions = {"stop", "daemon-reload", "reset-failed", "start"}
+        calls = [call for call in self.calls() if call["verb"] in actions]
+        self.assertEqual([call["verb"] for call in calls], ["daemon-reload", "reset-failed", "start"])
+        launcher, unit, record = self.new_release_files("/opt/cef135")
+        for call in (calls[0], calls[-1]):
+            self.assertEqual(call["launcher"], sha(launcher))
+            self.assertEqual(call["unit"], sha(unit))
+            self.assertEqual(call["install"], json.loads(record))
+        self.assertEqual(self.probes, [("hello", str(self.store)),
+                                       ("status", self.bin(self.new, "wallarium"), str(self.store))])
+        self.assertFalse(self.pending.exists())
+
+    def test_first_install_from_target_assembles_the_release(self):
+        target = self.make_target()
+        self.assertFalse(self.releases.exists())
+        result, text = self.run_install(target_dir=str(target))
+        self.assertEqual(result["status"], "installed-not-started", text)
+        self.assertEqual(list(self.releases.iterdir()), [self.new])
+        for binary in engine.ENGINE_BINARIES:
+            self.assertEqual((self.new / "bin" / binary).read_bytes(), (target / binary).read_bytes())
+        for name in (engine.LAUNCHER_TEMPLATE, engine.UNIT):
+            self.assertEqual((self.new / engine.RELEASE_TEMPLATES / name).read_bytes(), (DIST / name).read_bytes())
+        self.assertFalse((self.new / "licenses").exists())
+
+    def test_first_install_dry_run_changes_nothing(self):
+        self.make_release(self.new.name)
+        before = snapshot(self.home)
+        result, text = self.run_install(dry_run=True)
+        self.assertEqual(result["status"], "dry-run", text)
+        self.assertEqual(snapshot(self.home), before)
+        self.assertEqual([call["verb"] for call in self.calls()], ["is-active"])
+        self.assertIn("old engine  none (first install)", text)
+        self.assertIn("order: files above -> daemon-reload -> start (only with --start) -> check manager", text)
+
+    def test_leftover_unit_without_launcher_is_replaced(self):
+        self.make_release(self.new.name)
+        (self.fake / "active").write_text("failed")
+        self.unit.parent.mkdir(parents=True)
+        self.unit.write_text("leftover unit")
+        self.install_json.parent.mkdir(parents=True)
+        self.install_json.write_text(json.dumps({"version": 1, "cef_runtime": "/opt/cef135", "extra": "old"}))
+        state_files = (self.desired, self.intent, self.store / "manager.json")
+        for path in state_files:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(b"unread by the installer\n")
+        result, text = self.run_install()
+        self.assertEqual(result["status"], "installed-not-started", text)
+        _, unit, record = self.new_release_files("/opt/cef135")
+        self.assertEqual(self.unit.read_bytes(), unit)
+        self.assertEqual(self.install_json.read_bytes(), record)
+        for path in (self.unit, self.install_json):
+            self.assertIn(f"replace   {path}", text)
+        for path in state_files:
+            self.assertEqual(path.read_bytes(), b"unread by the installer\n")
+        self.assertEqual([call["verb"] for call in self.calls() if call["verb"] != "is-active"],
+                         ["daemon-reload"])
+
+    def test_service_running_without_launcher_refuses_before_any_change(self):
+        target = self.make_target()
+        self.unit.parent.mkdir(parents=True)
+        self.unit.write_text("leftover unit")
+        before = snapshot(self.home)
+        states = ("active", "activating", "deactivating", "reloading")
+        for state in states:
+            (self.fake / "active").write_text(state)
+            for dry_run in (False, True):
+                with self.subTest(state=state, dry_run=dry_run), self.assertRaisesRegex(
+                        engine.PackageError, rf"running without a launcher \(state {state}\).*"
+                        r"systemctl --user stop wallarium\.service"):
+                    self.run_install(target_dir=str(target), dry_run=dry_run)
+                self.assertEqual(snapshot(self.home), before)
+                self.assertFalse(self.releases.exists())
+                self.assertFalse(self.pending.exists())
+        self.assertEqual([call["verb"] for call in self.calls()], ["is-active"] * (2 * len(states)))
+
+    def test_interrupted_first_install_is_completed(self):
+        self.make_release(self.new.name)
+        self.pending.parent.mkdir(parents=True)
+        self.pending.write_bytes(engine.pkg.encode({"version": 2, "release": str(self.new), "start": True}))
+        self.assertFalse(self.launcher.exists())
+        result, text = self.run_install()
+        self.assertEqual(result["status"], "installed", text)
+        self.assertIn(f"note: completing an interrupted install of {self.new}", text)
+        actions = {"stop", "daemon-reload", "reset-failed", "start"}
+        self.assertEqual([call["verb"] for call in self.calls() if call["verb"] in actions],
+                         ["daemon-reload", "reset-failed", "start"])
+        self.assertFalse(self.pending.exists())
+
+    def test_retry_after_first_reload_failure_keeps_the_recorded_start_decision(self):
+        self.make_release(self.new.name)
+        failure = self.fake / "reload-fails"
+        failure.touch()
+        with self.assertRaisesRegex(engine.PackageError, "daemon-reload failed"):
+            self.run_install()
+        self.assertEqual(json.loads(self.pending.read_bytes()),
+                         {"version": 2, "release": str(self.new), "start": False})
+        self.assertTrue(self.launcher.is_file())
+        failure.unlink()
+        result, text = self.run_install(start=True)
+        self.assertEqual(result["status"], "installed-not-started", text)
+        self.assertEqual([call["verb"] for call in self.calls() if call["verb"] != "is-active"],
+                         ["daemon-reload", "daemon-reload"])
+        self.assertFalse(self.pending.exists())
+
+    def test_pending_receipt_of_another_version_refuses(self):
+        self.make_release(self.new.name)
+        self.pending.parent.mkdir(parents=True)
+        self.pending.write_text(json.dumps({"version": 1, "release": str(self.new), "was_active": True}))
+        before = snapshot(self.root)
+        with self.assertRaisesRegex(engine.PackageError, "invalid pending engine install receipt .*remove it by hand"):
+            self.run_install()
+        self.assertEqual(snapshot(self.root), before)
+
+    def test_cli_start_is_passed_to_install(self):
+        result = {"status": "installed", "release": str(self.new)}
+        arguments = ["package.py", "engine-install", "--release-dir", str(self.new), "--start"]
+        with patch.object(sys, "argv", arguments), patch.object(engine, "install", return_value=result) as install, \
+                redirect_stdout(io.StringIO()):
+            self.assertEqual(engine.pkg.main(), 0)
+        self.assertIs(install.call_args.kwargs["start"], True)
+
+
+class ControlHello(unittest.TestCase):
+    def test_hello_uses_the_unix_socket_and_reads_only_the_first_line(self):
+        with patch.object(engine.socket, "socket") as socket:
+            connection = socket.return_value.__enter__.return_value
+            connection.recv.side_effect = [b'{"hello":', b'{"protocol":7}}\n{"ignored":true}\n']
+            reply = engine.hello("/state", 7)
+        socket.assert_called_once_with(engine.socket.AF_UNIX, engine.socket.SOCK_STREAM)
+        connection.connect.assert_called_once_with("/state/manager.sock")
+        self.assertEqual(connection.settimeout.call_args_list[0].args, (5,))
+        request = connection.sendall.call_args.args[0]
+        self.assertTrue(request.endswith(b"\n"))
+        self.assertEqual(json.loads(request), {"hello": {"protocol": 7, "client": "engine-install"}})
+        self.assertEqual(reply, '{"hello":{"protocol":7}}')
+
+
+class ControlProtocolSource(unittest.TestCase):
+    """The hello protocol is wlr-control's PROTOCOL_VERSION, read from the checkout's source by engine-install only."""
+
+    def source(self, text):
+        root = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, root)
+        path = root / "envelope.rs"
+        path.write_text(text)
+        return str(path)
+
+    def test_matches_the_rust_constant(self):
+        text = Path(engine.PROTOCOL_SOURCE).read_text()
+        found = [line for line in text.splitlines() if line.startswith("pub const PROTOCOL_VERSION: u32 = ")]
+        self.assertEqual(len(found), 1)
+        self.assertEqual(engine.wlr_control_protocol(), int(found[0].rsplit("= ", 1)[1].rstrip(";")))
+
+    def test_help_and_gui_uninstall_work_without_the_source(self):
+        # The protocol is read by engine-install only: a tools/ copy with no crates/ next to it.
+        root = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, root)
+        (root / "tools").mkdir()
+        for name in ("package.py", "package_engine.py"):
+            shutil.copy2(TOOLS / name, root / "tools" / name)
+        home = root / "home"
+        home.mkdir()
+        env = {"HOME": str(home), "PATH": "/usr/bin:/bin"}
+        for arguments in (["--help"], ["engine-install", "--help"],
+                          ["gui-uninstall", "--dry-run", "--data-home", str(home / "data"),
+                           "--niri-config", str(home / "niri.kdl")]):
+            with self.subTest(arguments=arguments):
+                done = subprocess.run(["/usr/bin/python3", str(root / "tools/package.py"), *arguments],
+                                      capture_output=True, text=True, env=env, timeout=30)
+                self.assertEqual(done.returncode, 0, done.stderr)
+
+    def test_reads_one_constant_in_range(self):
+        for value in (1, 2, 4294967295):
+            with self.subTest(value=value):
+                self.assertEqual(engine.wlr_control_protocol(
+                    self.source(f"pub const PROTOCOL_VERSION: u32 = {value};\n")), value)
+        for text in ("", "pub const PROTOCOL_VERSION: u32 = 0;\n", "pub const PROTOCOL_VERSION: u32 = 4294967296;\n",
+                     "pub const PROTOCOL_VERSION: u32 = 1;\npub const PROTOCOL_VERSION: u32 = 2;\n",
+                     "pub const PROTOCOL_VERSION: u64 = 2;\n", "pub const PROTOCOL_VERSION: u32 = x;\n"):
+            with self.subTest(text=text), self.assertRaises(engine.PackageError):
+                engine.wlr_control_protocol(self.source(text))
+        with self.assertRaises(engine.PackageError):
+            engine.wlr_control_protocol("/nonexistent/envelope.rs")
+
+
+
+class ReleaseProtocol(unittest.TestCase):
+    """A release from release-archive records its control protocol; the installer has no source then."""
+
+    def release(self, info):
+        folder = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, folder)
+        if info is not None:
+            (folder / "release-info.json").write_text(info if isinstance(info, str) else json.dumps(info))
+        return str(folder)
+
+    def test_recorded_protocol_wins(self):
+        self.assertEqual(engine.release_protocol(self.release({"release": "r", "control_protocol": 7})), 7)
+
+    def test_release_without_the_field_falls_back_to_the_source(self):
+        self.assertIsNone(engine.release_protocol(self.release({"release": "r"})))
+        self.assertIsNone(engine.release_protocol(self.release(None)))
+
+    def test_invalid_protocol_is_refused(self):
+        for value in ("3", 0, -1, 1 << 32, 2.0, True, None):
+            with self.subTest(value=value):
+                with self.assertRaises(engine.PackageError):
+                    engine.release_protocol(self.release({"control_protocol": value}))
+        with self.assertRaises(engine.PackageError):
+            engine.release_protocol(self.release("not json"))
+
+if __name__ == "__main__":
+    unittest.main()

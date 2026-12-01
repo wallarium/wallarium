@@ -1,0 +1,1633 @@
+//! One shared scene source under a mutex, produced and composed inline by the
+//! platform thread of each output.
+//!
+//! The source lock covers production, composition and its queue submit (the
+//! `write_buffer` ordering of решение `shared/shared-effect-outputs`). Acquire and native present stay
+//! outside it, in the output's own thread. There is no source thread, no frame
+//! channel and no polling: the thread that holds the lock does the work.
+//!
+//! A participant is one output slot (`index < MAX_MEMBERS`), held by that
+//! output's thread. Its surface attaches to and detaches from the slot (a lost
+//! or reconnected surface keeps the participant); joining and leaving only change
+//! a slot, and the last participant to leave retires the source. The scene is
+//! installed by the first surface that admits it, so a group never migrates or
+//! restarts its source when outputs come and go.
+use super::producer::GroupProducer;
+use super::{
+    Completion, SourceClock, Summary, Totals, add_count, invalid,
+    logic::{Budget, Progress, Receipt},
+    measurement, source_should_pause, sync_source_activity,
+};
+use crate::{
+    live_properties,
+    scene_producer::{Activity, AudioClock},
+};
+use std::{
+    sync::{
+        Arc, Mutex, MutexGuard, TryLockError,
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
+    },
+    task::{Wake, Waker},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+};
+use wlr_render::{Gpu, RenderError, shared_scene::Publication};
+
+/// Participant slots: the largest Shared process.
+pub(super) const MAX_MEMBERS: usize = crate::config::shared::GroupLimits::MAX_MEMBERS;
+
+/// Longest presentation interval the production rule takes from callbacks; a
+/// longer gap (pause, occlusion) is not a cadence.
+const MAX_CADENCE: Duration = Duration::from_secs(1);
+
+/// Initial service interval and fallback cap when no surface is attached.
+const DEFAULT_SERVICE_INTERVAL_NS: u64 = 1_000_000_000;
+const DEFAULT_SERVICE_INTERVAL: Duration = Duration::from_nanos(DEFAULT_SERVICE_INTERVAL_NS);
+
+/// An active output that has not presented for this many of its own intervals
+/// is blocked (acquire stuck, no callbacks) and stops counting as the fastest.
+const BLOCKED_INTERVALS: u32 = 3;
+
+const POISONED: &str = "shared source poisoned: an output thread panicked while it held the \
+     source, so production state may be torn; the group stops (решение `shared/poisoned-lock-panics`)";
+
+/// Observed presentation interval of one output, from its successful presents.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Cadence {
+    cap: Duration,
+    last: Option<Instant>,
+    interval: Option<Duration>,
+}
+
+impl Cadence {
+    pub(super) fn new(cap: Duration) -> Self {
+        Self {
+            cap,
+            last: None,
+            interval: None,
+        }
+    }
+    /// Records an actual present. The cap bounds the rate, so the interval is
+    /// never shorter than the cap interval.
+    pub(super) fn presented(&mut self, at: Instant) {
+        if let Some(last) = self.last {
+            let observed = at.saturating_duration_since(last);
+            if observed <= MAX_CADENCE {
+                self.interval = Some(observed.max(self.cap));
+            }
+        }
+        self.last = Some(at);
+    }
+    /// A pause, resize or fence breaks the callback chain; keep the interval.
+    pub(super) fn interrupt(&mut self) {
+        self.last = None;
+    }
+    pub(super) fn interval(&self) -> Duration {
+        self.interval.unwrap_or(self.cap)
+    }
+    /// The interval while this output keeps presenting; `None` once it has
+    /// not presented for [`BLOCKED_INTERVALS`] of its intervals.
+    pub(super) fn current(&self, now: Instant) -> Option<Duration> {
+        let interval = self.interval();
+        match self.last {
+            Some(last) if now.saturating_duration_since(last) > interval * BLOCKED_INTERVALS => {
+                None
+            }
+            _ => Some(interval),
+        }
+    }
+}
+
+/// Production rule (research §4, closes П7): an output reuses the current
+/// publication only when it has not composed it yet, the source has not changed
+/// since, and the publication is younger than half the interval of the fastest
+/// active output (paused, fenced and blocked outputs do not count). For a
+/// continuous source, "changed" is not a reason to produce: it changes with
+/// every service, and the age bound already limits staleness. The fastest output therefore drives production and a slower
+/// one shows a frame at most one fast interval old. With one output the first
+/// condition alone forces a new production for every frame.
+pub(super) fn reuse_publication(
+    age: Duration,
+    fastest: Option<Duration>,
+    composed_by_member: bool,
+    source_changed: bool,
+) -> bool {
+    !composed_by_member && !source_changed && fastest.is_some_and(|interval| age < interval / 2)
+}
+
+/// What a frame does about the source service ([`ServiceClock::frame`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum FrameService {
+    /// The routine service is not due before this output's next frame.
+    NotDue,
+    /// Due: this frame services the source.
+    Service,
+    /// Due, but serviced less than half an interval ago: the frame can count
+    /// that service as its own if it sampled the same scene time.
+    Recent,
+}
+
+/// When the source is serviced (scripts, sound, monitor). One clock for all
+/// participants, under the source lock: whoever finds it due services once and
+/// moves it, so a second participant at the same deadline finds it not due.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct ServiceClock {
+    next: Instant,
+    interval: Duration,
+    last: Option<Instant>,
+    member_intervals: [Option<Duration>; MAX_MEMBERS],
+}
+
+impl ServiceClock {
+    pub(super) fn new(now: Instant) -> Self {
+        Self {
+            next: now,
+            interval: DEFAULT_SERVICE_INTERVAL,
+            last: None,
+            member_intervals: [None; MAX_MEMBERS],
+        }
+    }
+    pub(super) fn next(&self) -> Instant {
+        self.next
+    }
+    pub(super) fn due(&self, now: Instant) -> bool {
+        now >= self.next
+    }
+    /// Records a service at `now`; the next is `interval` later.
+    pub(super) fn serviced(&mut self, now: Instant, interval: Duration) {
+        self.interval = interval;
+        self.next = now + interval;
+        self.last = Some(now);
+    }
+    /// A frame that serviced (or counted a recent service) re-anchors the
+    /// next deadline at its end, like the ordinary path's update timeout.
+    pub(super) fn reanchor(&mut self, end: Instant) {
+        self.next = end + self.interval;
+    }
+    /// Records the interval the platform applies to this participant.
+    pub(super) fn set_member_interval(&mut self, index: usize, interval: Duration) {
+        self.member_intervals[index] = Some(interval);
+    }
+    pub(super) fn member_interval(&self, index: usize) -> Option<Duration> {
+        self.member_intervals[index]
+    }
+    /// Repacing may advance the deadline. A longer interval leaves the
+    /// pending service in place and takes effect after it.
+    pub(super) fn repace(&mut self, interval: Duration) {
+        let previous = std::mem::replace(&mut self.interval, interval);
+        if interval <= previous
+            && let Some(next) = self.last.and_then(|last| last.checked_add(interval))
+        {
+            self.next = self.next.min(next);
+        }
+    }
+    /// After a pause edge, service at once and start a new cadence.
+    pub(super) fn restart(&mut self, now: Instant) {
+        self.next = now;
+        self.last = None;
+    }
+    /// The service decision of a frame of an output presenting every
+    /// `frame_interval`: service when the routine deadline would otherwise
+    /// come due before the next frame. Half, not a whole interval, bounds
+    /// "recent", so frame jitter below the cap does not suppress the per-frame
+    /// service of a continuous scene.
+    pub(super) fn frame(&self, now: Instant, frame_interval: Duration) -> FrameService {
+        if now + frame_interval < self.next {
+            FrameService::NotDue
+        } else if self.last.is_some_and(|last| now < last + self.interval / 2) {
+            FrameService::Recent
+        } else {
+            FrameService::Service
+        }
+    }
+}
+
+/// Whether a service that changed the source must wake the other
+/// participants: a continuous source presents on every output's own schedule,
+/// a changed static one (or a readiness edge) must be shown by all.
+pub(super) fn wakes_others(ready_changed: bool, changed: bool, continuous: bool) -> bool {
+    ready_changed || (changed && !continuous)
+}
+
+/// Outputs whose intervals differ by less than this share of the fastest
+/// interval are equally fast for [`service_owner`]; measured cadences of
+/// equal caps differ by jitter alone.
+const SAME_RATE: u32 = 16;
+
+/// The participant that owns the routine service wakeup: the fastest active
+/// output, and among equally fast ones the one whose frame serviced the
+/// source last (`servicer`). That frame re-anchored the deadline at its own
+/// end, so only its loop is sure to reach its next frame before the deadline;
+/// handing the wakeup to an equally fast neighbour by jitter woke that
+/// neighbour for a deadline the servicer's frame then moved (an idle loop
+/// iteration). Without an active output, the first attached surface owns it.
+pub(super) fn service_owner(
+    intervals: impl Iterator<Item = Option<Duration>> + Clone,
+    servicer: Option<usize>,
+    attached: Option<usize>,
+) -> usize {
+    let fastest = intervals
+        .clone()
+        .enumerate()
+        .filter_map(|(index, interval)| Some((index, interval?)))
+        .min_by_key(|(_, interval)| *interval);
+    let Some((fastest, interval)) = fastest else {
+        return attached.unwrap_or(0);
+    };
+    servicer
+        .filter(|servicer| {
+            intervals
+                .clone()
+                .nth(*servicer)
+                .flatten()
+                .is_some_and(|own| own <= interval + interval / SAME_RATE)
+        })
+        .unwrap_or(fastest)
+}
+
+/// The group pause request: the policy's, or no surface attached at all
+/// (nothing shows the source; it resumes without a time jump).
+pub(super) fn pause_requested(policy: bool, slots: &[Slot]) -> bool {
+    policy || !slots.iter().any(|slot| slot.attached)
+}
+
+/// One participant's view of the source, written by its own output thread
+/// under the source lock.
+#[derive(Debug)]
+pub(super) struct Slot {
+    pub(super) progress: Progress,
+    pub(super) cadence: Cadence,
+    /// Owns a configured surface lifetime (not retired).
+    pub(super) attached: bool,
+    /// Could present soon: running, unfenced, not on a requested desktop pause.
+    pub(super) bootstrap_candidate: bool,
+    /// Presents now: attached, source ready, unpaused and allowed to present.
+    pub(super) active: bool,
+}
+
+impl Slot {
+    fn new(cap: Duration) -> Self {
+        Self {
+            progress: Progress::default(),
+            cadence: Cadence::new(cap),
+            attached: false,
+            bootstrap_candidate: false,
+            active: false,
+        }
+    }
+}
+
+struct Current {
+    publication: Publication,
+    #[cfg(all(test, feature = "bench"))]
+    elapsed: Duration,
+    /// When the production started (the bench's production-age stamp).
+    produced_at: Instant,
+    /// When it became composable. The reuse window counts from here: an
+    /// output that waited for the lock while another produced gets the
+    /// freshest publication there is, whatever the production cost.
+    ready_at: Instant,
+}
+
+/// Result of a composition: what the receipt and bench stamp need.
+pub(super) struct Composed {
+    pub(super) publication: Publication,
+    pub(super) produced_at: Instant,
+    pub(super) demand: u64,
+    pub(super) is_scene: bool,
+    /// Source identity captured for an opt-in measurement run.
+    pub(super) measured: Option<measurement::Source>,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(super) struct FrameTime {
+    /// Wall time for service scheduling and supervision.
+    now: Instant,
+    /// Instant sampled for this frame, including commit look-ahead when eligible.
+    frame_at: Instant,
+    /// Clamped visual time for the script service and the render.
+    elapsed: Duration,
+}
+
+#[derive(Clone, Copy, Debug)]
+#[cfg_attr(test, derive(Default))]
+pub(super) enum FrameTiming {
+    Reuse,
+    Produce {
+        time: FrameTime,
+        serviced: bool,
+    },
+    /// Tests that compose directly without running a presenter iteration.
+    #[cfg(test)]
+    #[default]
+    Unserviced,
+}
+
+pub(super) struct SourceCore {
+    producer: Option<GroupProducer>,
+    gpu_budget: Option<Arc<Mutex<Budget>>>,
+    format: Option<wgpu::TextureFormat>,
+    clock: SourceClock,
+    mode: crate::presentation::Mode,
+    management: Option<crate::manager::WorkerControl>,
+    control: Option<Arc<crate::manager_runtime::group_runtime::Control>>,
+    /// Effective user property values of the one source; `None`: every
+    /// change needs a new preparation.
+    properties: Option<crate::live_properties::LiveProperties>,
+    replayed: bool,
+    signals: Arc<SourceSignals>,
+    service: ServiceClock,
+    /// Scene time handed to the most recent producer update.
+    last_service_elapsed: Option<Duration>,
+    /// Furthest sampled scene time.
+    last_scene_elapsed: Duration,
+    ready: bool,
+    current: Option<Current>,
+    changed: bool,
+    /// Participant whose frame serviced the source last ([`service_owner`]).
+    servicer: Option<usize>,
+    slots: Vec<Slot>,
+    totals: Totals,
+    failure: Option<RenderError>,
+    measurement: Option<measurement::Run>,
+    /// Pins the source time for pixel comparisons with the ordinary path.
+    #[cfg(test)]
+    pub(super) time_override: Option<Duration>,
+    #[cfg(test)]
+    source_time_reads: usize,
+}
+
+pub(super) struct SourceSetup {
+    pub(super) started: Instant,
+    pub(super) mode: crate::presentation::Mode,
+    pub(super) management: Option<crate::manager::WorkerControl>,
+    pub(super) control: Option<Arc<crate::manager_runtime::group_runtime::Control>>,
+    pub(super) properties: Option<crate::live_properties::LiveProperties>,
+    pub(super) measurement: Option<measurement::Run>,
+    /// Configured cap of every slot, in output order.
+    pub(super) caps: Vec<u32>,
+    pub(super) signals: Arc<SourceSignals>,
+    /// The group's one playback rate (members share it, `compatible_recipe`).
+    pub(super) rate: wlr_control::protocol::PlaybackRate,
+    /// How the source clock starts; a group never holds.
+    pub(super) clock: super::single::ClockPolicy,
+}
+
+impl SourceCore {
+    /// A source without a scene: the first surface installs it ([`Self::install`]).
+    pub(super) fn new(setup: SourceSetup) -> Self {
+        let now = Instant::now();
+        let core = Self {
+            producer: None,
+            gpu_budget: None,
+            format: None,
+            clock: SourceClock::new(setup.started, setup.clock).with_rate(setup.rate),
+            mode: setup.mode,
+            management: setup.management,
+            control: setup.control,
+            properties: setup.properties,
+            replayed: false,
+            signals: setup.signals,
+            service: ServiceClock::new(now),
+            last_service_elapsed: None,
+            last_scene_elapsed: Duration::ZERO,
+            ready: false,
+            current: None,
+            changed: false,
+            servicer: None,
+            slots: setup
+                .caps
+                .iter()
+                .map(|fps| Slot::new(Duration::from_secs_f64(1.0 / f64::from(*fps))))
+                .collect(),
+            totals: Totals::default(),
+            failure: None,
+            measurement: setup.measurement,
+            #[cfg(test)]
+            time_override: None,
+            #[cfg(test)]
+            source_time_reads: 0,
+        };
+        core.publish_service();
+        core
+    }
+
+    pub(super) fn with_gpu_budget(mut self, budget: Arc<Mutex<Budget>>) -> Self {
+        self.gpu_budget = Some(budget);
+        self
+    }
+
+    /// Installs the scene prepared for the first admitted surface `format`.
+    /// A preparation or admission failure is the source's failure: every
+    /// participant then reports it and the group stops. A prepared producer is
+    /// kept even then, so retirement still shuts it down.
+    pub(super) fn install(
+        &mut self,
+        format: wgpu::TextureFormat,
+        producer: Option<GroupProducer>,
+        failure: Option<RenderError>,
+    ) -> Result<(), RenderError> {
+        wlr_platform::bench::count(wlr_platform::bench::Counter::SourcePreparations);
+        self.format = Some(format);
+        self.producer = producer;
+        let rate = self.clock.rate();
+        let frame_interval = self.script_frame_interval();
+        if let Some(producer) = &mut self.producer {
+            producer.set_playback_rate(rate);
+            producer.set_frame_interval(frame_interval);
+        }
+        // The group's own clock runs at the rate; with hosted sound the
+        // manager's actor reports it instead, until the sound is detached.
+        if let Some(control) = &self.management {
+            self.clock.report_rate(control);
+        }
+        match failure {
+            Some(error) => Err(self.fail(error)),
+            None => Ok(()),
+        }
+    }
+
+    /// Format of the installed scene; `None` until the first surface admits one.
+    pub(super) fn format(&self) -> Option<wgpu::TextureFormat> {
+        self.format
+    }
+
+    fn source_time(&mut self, sample_at: Instant) -> Result<Duration, RenderError> {
+        #[cfg(test)]
+        {
+            self.source_time_reads += 1;
+            if let Some(time) = self.time_override {
+                return Ok(time);
+            }
+        }
+        Ok(self.clock.visual(self.management.as_ref(), sample_at))
+    }
+
+    pub(super) fn frame_time(
+        &mut self,
+        now: Instant,
+        commit_at: Option<Instant>,
+        by: usize,
+    ) -> Result<FrameTime, RenderError> {
+        let frame_at = self.commit_sample_at(now, commit_at, by).unwrap_or(now);
+        let elapsed = self
+            .source_time(frame_at)
+            .map_err(|error| self.fail(error))?
+            .max(self.last_scene_elapsed);
+        self.last_scene_elapsed = elapsed;
+        Ok(FrameTime {
+            now,
+            frame_at,
+            elapsed,
+        })
+    }
+
+    pub(super) fn frame_time_after_acquire(
+        &mut self,
+        now: Instant,
+        commit_at: Option<Instant>,
+        by: usize,
+        update_service: Option<FrameTime>,
+    ) -> Result<FrameTime, RenderError> {
+        // Another output may advance the source while this output has no source
+        // lock. Only reuse the update's sample if it still belongs to this frame.
+        if let Some(time) = update_service
+            && self.service.last == Some(time.now)
+            && self.last_service_elapsed == Some(time.elapsed)
+            && self.last_scene_elapsed == time.elapsed
+        {
+            return Ok(time);
+        }
+        self.frame_time(now, commit_at, by)
+    }
+
+    /// Only a sole presenting member can move the source clock ahead. If a
+    /// second member starts presenting, the clock keeps its last position
+    /// until real time catches up, by at most the previous commit's lead
+    /// (bounded by 100 ms on Wayland).
+    fn commit_sample_at(&self, now: Instant, at: Option<Instant>, by: usize) -> Option<Instant> {
+        let at = at?;
+        let presents = |slot: &Slot| slot.attached && slot.active;
+        (presents(&self.slots[by]) && self.slots.iter().filter(|slot| presents(slot)).count() == 1)
+            .then_some(at.max(now))
+    }
+
+    /// Changes the playback rate on the fly: the source's media position stays
+    /// where it is and runs on at `rate` (decision `shared/source-clock-rate-clock`);
+    /// the producer's wall-time budgets follow. A clock that drives the picture
+    /// reports the new rate; hosted sound reports its own.
+    #[cfg_attr(
+        not(test),
+        allow(
+            dead_code,
+            reason = "only continuity tests change the rate after startup"
+        )
+    )]
+    pub(super) fn set_playback_rate(&mut self, rate: wlr_control::protocol::PlaybackRate) {
+        self.clock.set_rate(Instant::now(), rate);
+        if let Some(producer) = &mut self.producer {
+            producer.set_playback_rate(rate);
+        }
+        // Before installation the rate is reported by `install`.
+        if self.format.is_some()
+            && let Some(control) = &self.management
+        {
+            self.clock.report_rate(control);
+        }
+    }
+
+    fn publish_service(&self) {
+        self.signals
+            .publish_service(self.service.next(), self.service.interval);
+    }
+
+    pub(super) fn slot(&mut self, index: usize) -> &mut Slot {
+        &mut self.slots[index]
+    }
+    pub(super) fn ready(&self) -> bool {
+        self.ready
+    }
+    pub(super) fn paused(&self) -> bool {
+        self.clock.paused()
+    }
+    pub(super) fn service_due(&self, now: Instant) -> bool {
+        self.service.due(now)
+    }
+    /// The media generation of a Video source (`None` for a Scene).
+    pub(super) fn media_generation(&self) -> Option<u64> {
+        self.producer
+            .as_ref()
+            .and_then(GroupProducer::media_generation)
+    }
+
+    pub(super) fn continuous(&self) -> bool {
+        self.producer
+            .as_ref()
+            .is_some_and(GroupProducer::continuous)
+            || self.mode == crate::presentation::Mode::Fixed
+    }
+    pub(super) fn check(&self) -> Result<(), RenderError> {
+        match &self.failure {
+            Some(error) => Err(invalid(&error.to_string())),
+            None => Ok(()),
+        }
+    }
+    /// Keeps the first failure; every participant then reports it, so all are
+    /// woken to see it.
+    pub(super) fn fail(&mut self, error: RenderError) -> RenderError {
+        let message = error.to_string();
+        self.failure.get_or_insert(error);
+        self.signals.notify(None);
+        invalid(&message)
+    }
+
+    /// Fallback service cap when no output can present. It uses every attached
+    /// output's applied interval or configured cap.
+    fn cap(&self) -> Duration {
+        self.attached_cap().unwrap_or(DEFAULT_SERVICE_INTERVAL)
+    }
+
+    fn attached_cap(&self) -> Option<Duration> {
+        self.slots
+            .iter()
+            .enumerate()
+            .filter(|(_, slot)| slot.attached)
+            .map(|(index, slot)| self.applied_member_interval(index, slot))
+            .min()
+    }
+
+    fn script_frame_interval(&self) -> Option<Duration> {
+        self.slots
+            .iter()
+            .enumerate()
+            .filter(|(_, slot)| slot.attached && (slot.active || slot.bootstrap_candidate))
+            .map(|(index, slot)| self.applied_member_interval(index, slot))
+            .min()
+    }
+
+    /// A recent successful present keeps a surface in the particles' budget.
+    /// Use the applied spacing so a stalled acquire cannot stretch its window.
+    fn particle_frame_interval(&self, now: Instant) -> Option<Duration> {
+        self.slots
+            .iter()
+            .enumerate()
+            .filter(|(_, slot)| slot.attached && slot.active)
+            .filter_map(|(index, slot)| {
+                let interval = self.applied_member_interval(index, slot);
+                let last = slot.cadence.last?;
+                (now.saturating_duration_since(last) <= interval.saturating_mul(BLOCKED_INTERVALS))
+                    .then_some(interval)
+            })
+            .min()
+    }
+
+    fn applied_member_interval(&self, index: usize, slot: &Slot) -> Duration {
+        self.service
+            .member_interval(index)
+            .unwrap_or(slot.cadence.cap)
+    }
+
+    /// Recomputes service cadence when the platform changes a member's spacing.
+    pub(super) fn set_member_interval(&mut self, index: usize, interval: Duration) {
+        self.service.set_member_interval(index, interval);
+        let cap = self.cap();
+        let frame_interval = self.script_frame_interval();
+        if let Some(producer) = &mut self.producer {
+            let audio = Self::audio_clock(self.management.as_ref());
+            producer.set_frame_interval(frame_interval);
+            let interval = producer.update_interval(audio, cap, frame_interval);
+            self.service.repace(interval);
+            self.publish_service();
+        }
+    }
+
+    fn audio_clock(management: Option<&crate::manager::WorkerControl>) -> AudioClock {
+        if management.is_some_and(crate::manager::WorkerControl::controller_audio) {
+            AudioClock::Hosted
+        } else {
+            AudioClock::Local
+        }
+    }
+
+    fn fastest_interval(&self, now: Instant) -> Option<Duration> {
+        self.slots
+            .iter()
+            .filter(|slot| slot.active)
+            .filter_map(|slot| slot.cadence.current(now))
+            .min()
+    }
+
+    /// The participant whose Platform loop wakes for the routine service
+    /// deadline (`SharedOutputPresenter::source_service_deadline`; the others
+    /// wake one own frame later as a backstop): see [`service_owner`].
+    pub(super) fn refresh_owner(&self) {
+        let intervals = self
+            .slots
+            .iter()
+            .map(|slot| slot.active.then(|| slot.cadence.interval()));
+        let attached = self.slots.iter().position(|slot| slot.attached);
+        self.signals
+            .set_owner(service_owner(intervals, self.servicer, attached));
+    }
+
+    /// Applies the group pause policy: the source pauses only when every
+    /// member is paused and no member still bootstraps (as in the group loop).
+    /// A source with no attached surface pauses too: nothing shows it, and it
+    /// resumes without a time jump when a surface comes back.
+    pub(super) fn sync_pause(&mut self, now: Instant) -> Result<(), RenderError> {
+        let result = self.sync_pause_inner(now);
+        result.map_err(|error| self.fail(error))
+    }
+    fn sync_pause_inner(&mut self, now: Instant) -> Result<(), RenderError> {
+        // Membership and activity can change even when no service is due.
+        let frame_interval = self.script_frame_interval();
+        let Some(producer) = self.producer.as_mut() else {
+            return Ok(());
+        };
+        producer.set_frame_interval(frame_interval);
+        producer.sync_desktop_mute(self.management.as_ref());
+        let policy = match &self.control {
+            Some(control) => control.source_desktop_paused(),
+            None => self
+                .management
+                .as_ref()
+                .is_some_and(crate::manager::WorkerControl::desktop_paused),
+        };
+        let requested = pause_requested(policy, &self.slots);
+        let pause = source_should_pause(
+            requested,
+            self.ready,
+            self.slots.iter().any(|slot| slot.bootstrap_candidate),
+        );
+        let activity_changed = sync_source_activity(
+            producer,
+            &mut self.clock,
+            self.management.as_ref(),
+            pause,
+            now,
+        )?;
+        let audio = Self::audio_clock(self.management.as_ref());
+        let repaced = producer
+            .frame_paced_service_interval(audio, frame_interval)
+            .filter(|&interval| interval != self.service.interval);
+        if let Some(interval) = repaced {
+            self.service.repace(interval);
+        }
+        if activity_changed {
+            // Do not replay old deadlines or show a pre-pause production.
+            self.service.restart(now);
+            self.last_service_elapsed = None;
+            self.publish_service();
+            self.current = None;
+            for slot in &mut self.slots {
+                slot.cadence.interrupt();
+            }
+            self.signals.notify(None);
+        } else if repaced.is_some() {
+            self.publish_service();
+        }
+        Ok(())
+    }
+
+    /// Samples and services the source for a routine update by participant `by`.
+    pub(super) fn service(
+        &mut self,
+        now: Instant,
+        commit_at: Option<Instant>,
+        by: usize,
+    ) -> Result<Option<FrameTime>, RenderError> {
+        if self.producer.is_none() {
+            return Ok(None);
+        }
+        let time = self.frame_time(now, commit_at, by)?;
+        self.service_at(time, by)?;
+        Ok(Some(time))
+    }
+
+    /// Services scripts, sound and monitor at the iteration's sampled time.
+    fn service_at(&mut self, time: FrameTime, by: usize) -> Result<(), RenderError> {
+        let result = self.service_inner(time, by, Activity::Running);
+        result.map_err(|error| self.fail(error))
+    }
+    fn service_inner(
+        &mut self,
+        FrameTime {
+            now,
+            frame_at,
+            elapsed,
+        }: FrameTime,
+        by: usize,
+        activity: Activity,
+    ) -> Result<(), RenderError> {
+        let cap = self.cap();
+        let frame_interval = self.script_frame_interval();
+        let Some(producer) = self.producer.as_mut() else {
+            return Ok(());
+        };
+        let timing = self
+            .measurement
+            .as_ref()
+            .zip(producer.scene())
+            .map(|(run, scene)| run.begin_stage(measurement::Source::capture(scene)));
+        producer.set_frame_interval(frame_interval);
+        // Video can open or recover its native stream during this service.
+        producer.sync_desktop_mute(self.management.as_ref());
+        let updated = producer.update(
+            elapsed,
+            if self.clock.paused() {
+                Activity::Paused
+            } else {
+                activity
+            },
+            frame_at,
+            now,
+        );
+        if let (Some(run), Some(timing)) = (self.measurement.as_mut(), timing) {
+            run.end_stage(measurement::SourceStage::Update, timing);
+        }
+        let mut changed = updated?;
+        self.last_service_elapsed = Some(elapsed);
+        producer.report_missing_audio(self.management.as_ref());
+        add_count(&mut self.totals.services, 1)?;
+        wlr_platform::bench::count(wlr_platform::bench::Counter::SourceServices);
+        let audio = Self::audio_clock(self.management.as_ref());
+        let interval = producer.update_interval(audio, cap, frame_interval);
+        let ready = producer.prepared_for_activation();
+        self.service.serviced(now, interval);
+        self.publish_service();
+        let ready_changed = ready != self.ready;
+        changed |= ready_changed;
+        self.ready = ready;
+        if ready {
+            self.announce_prepared()?;
+        }
+        if changed {
+            self.changed = true;
+            for slot in &mut self.slots {
+                slot.progress.invalidate()?;
+            }
+            if wakes_others(ready_changed, changed, self.continuous()) {
+                self.signals.notify(Some(by));
+            }
+        }
+        if let (Some(run), Some(scene)) = (
+            self.measurement.as_mut(),
+            self.producer.as_ref().and_then(GroupProducer::scene),
+        ) {
+            run.poll(scene, &self.totals);
+        }
+        Ok(())
+    }
+
+    /// Replays the worker's applied properties once after source installation,
+    /// then applies new changes from the inbox on behalf of participant `by`.
+    /// An applied Scene change invalidates every output and wakes the others
+    /// to show a static scene. Returns whether a Scene change was applied.
+    pub(super) fn apply_properties(&mut self, gpu: &Gpu, by: usize) -> Result<bool, RenderError> {
+        let result = self.apply_properties_inner(gpu, by);
+        result.map_err(|error| self.fail(error))
+    }
+    fn apply_properties_inner(&mut self, gpu: &Gpu, by: usize) -> Result<bool, RenderError> {
+        let (Some(control), Some(producer)) = (self.management.as_ref(), self.producer.as_mut())
+        else {
+            return Ok(false);
+        };
+        let properties = &mut self.properties;
+        let mut apply = |name: &str, value: &wlr_content::PropertyValue| match properties {
+            Some(properties) => properties.apply(producer.live_target(gpu), name, value),
+            None => wlr_content::ApplyOutcome::NeedsReprepare,
+        };
+        let mut applied = false;
+        if !self.replayed {
+            applied = live_properties::replay_applied_properties(control, &mut apply);
+            self.replayed = true;
+        }
+        applied |= live_properties::apply_property_changes(control, |change| {
+            apply(&change.name, &change.value)
+        });
+        if !applied || producer.scene().is_none() {
+            return Ok(false);
+        }
+        self.property_changed(by)?;
+        Ok(true)
+    }
+
+    /// A change applied in place: every output composes a new production,
+    /// and a static source wakes the others to show it.
+    fn property_changed(&mut self, by: usize) -> Result<(), RenderError> {
+        self.changed = true;
+        for slot in &mut self.slots {
+            slot.progress.invalidate()?;
+        }
+        if wakes_others(false, true, self.continuous()) {
+            self.signals.notify(Some(by));
+        }
+        Ok(())
+    }
+
+    /// Tells the manager that every attached member's binding has a ready
+    /// source. Idempotent per binding; a rebound surface is announced again.
+    pub(super) fn announce_prepared(&self) -> Result<(), RenderError> {
+        let Some(control) = self.control.as_ref().filter(|_| self.ready) else {
+            return Ok(());
+        };
+        for (index, slot) in self.slots.iter().enumerate() {
+            if slot.attached {
+                control
+                    .prepared(index)
+                    .map_err(|error| invalid(&format!("member prepared: {error:#}")))?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Services at present time when a live tick is available or the routine
+    /// service would come due before the next frame ([`ServiceClock::frame`]).
+    /// Continuous scenes then service once per frame on the frame's own
+    /// iteration instead of waking the loop again. A recent service at the
+    /// same scene time counts as this frame's, so the frame re-anchors the next
+    /// deadline at its end.
+    /// An update from this platform iteration is recent even after the window
+    /// expires, for example when acquiring the surface takes longer.
+    ///
+    /// Returns whether the source is serviced for this frame; pass it to
+    /// [`Self::compose`].
+    pub(super) fn service_before_frame(
+        &mut self,
+        time: FrameTime,
+        interval: Duration,
+        by: usize,
+        update_service: Option<FrameTime>,
+    ) -> Result<bool, RenderError> {
+        let now = time.now;
+        let decision = if self
+            .service
+            .last
+            .zip(update_service)
+            .is_some_and(|(last, updated)| last >= updated.now)
+        {
+            FrameService::Recent
+        } else {
+            self.service.frame(now, interval)
+        };
+        let service_needed = match decision {
+            FrameService::NotDue => false,
+            // This frame needs its own tick if the last service used an older sample.
+            FrameService::Recent => self.last_service_elapsed != Some(time.elapsed),
+            FrameService::Service => true,
+        };
+        // A routine wakeup may have polled scripts without charging the
+        // presentation slot. Check the frame even when routine service can wait.
+        let serviced = if service_needed
+            || (!self.clock.paused()
+                && self
+                    .producer
+                    .as_mut()
+                    .is_some_and(|producer| producer.presentation_tick_due(time.frame_at)))
+        {
+            let result = self.service_inner(time, by, Activity::Presenting);
+            result.map_err(|error| self.fail(error))?;
+            self.sync_pause(now)?;
+            true
+        } else {
+            decision == FrameService::Recent
+        };
+        if serviced && self.servicer != Some(by) {
+            // This frame re-anchors the deadline at its end: its loop owns
+            // the next wakeup among equally fast outputs.
+            self.servicer = Some(by);
+            self.refresh_owner();
+        }
+        Ok(serviced)
+    }
+
+    /// Whether participant `index` would reuse the current publication now.
+    /// A reusing frame does not service the source: the frame that produced
+    /// it did, so services follow productions, not the number of outputs.
+    pub(super) fn reusable(
+        &self,
+        index: usize,
+        (lifetime, generation): (u64, u64),
+        now: Instant,
+    ) -> bool {
+        self.current.as_ref().is_some_and(|current| {
+            reuse_publication(
+                now.saturating_duration_since(current.ready_at),
+                self.fastest_interval(now),
+                !self.slots[index].progress.composition_pending(
+                    lifetime,
+                    generation,
+                    current.publication.render_sample(),
+                ),
+                // A continuous source changes with every service; the age
+                // bound already limits how old a reused frame is, so a
+                // service between two frames must not force a production.
+                self.changed && !self.continuous(),
+            )
+        })
+    }
+
+    /// Composes the current publication into `output`, producing first when the
+    /// production rule says the current one cannot be reused. When the source
+    /// was serviced for this frame ([`Self::service_before_frame`]), schedule
+    /// the next service from the end of composition. A long production can
+    /// then finish without pulling a service deadline before the next frame.
+    pub(super) fn compose(
+        &mut self,
+        index: usize,
+        gpu: &Gpu,
+        output: &wgpu::Texture,
+        identity: (u64, u64),
+        frame: FrameTiming,
+        stages: Option<&measurement::Output>,
+    ) -> Result<Option<Composed>, RenderError> {
+        let result = self.compose_inner(index, gpu, output, identity, frame, stages);
+        result.map_err(|error| self.fail(error))
+    }
+    fn compose_inner(
+        &mut self,
+        index: usize,
+        gpu: &Gpu,
+        output: &wgpu::Texture,
+        (lifetime, generation): (u64, u64),
+        frame: FrameTiming,
+        stages: Option<&measurement::Output>,
+    ) -> Result<Option<Composed>, RenderError> {
+        let (elapsed, serviced) = match frame {
+            FrameTiming::Reuse => (None, false),
+            FrameTiming::Produce { time, serviced } => (Some(time.elapsed), serviced),
+            #[cfg(test)]
+            FrameTiming::Unserviced => {
+                let now = Instant::now();
+                let time = self.frame_time(now, None, index)?;
+                let reuse = self.reusable(index, (lifetime, generation), now);
+                ((!reuse).then_some(time.elapsed), false)
+            }
+        };
+        let pointer_output = self
+            .camera_output()
+            .then(|| [output.width(), output.height()]);
+        if let Some(elapsed) = elapsed {
+            self.produce(gpu, Instant::now(), elapsed, pointer_output)?;
+        }
+        let Some(current) = self.current.as_ref() else {
+            return Ok(None);
+        };
+        let (publication, produced_at) = (current.publication, current.produced_at);
+        let measured = self
+            .measurement
+            .as_ref()
+            .and(self.producer.as_ref())
+            .and_then(GroupProducer::scene)
+            .map(measurement::Source::capture);
+        let producer = self
+            .producer
+            .as_mut()
+            .expect("a current production implies a producer");
+        let before = producer.production_statistics().unwrap_or_default();
+        let timing = stages.map(|stages| {
+            stages.begin_stage(
+                measured,
+                Some(publication.render_sample()),
+                lifetime,
+                generation,
+            )
+        });
+        self.signals.holding(Holding::Compose);
+        #[cfg(feature = "bench")]
+        let started = Instant::now();
+        let composed = producer.compose_current(gpu, output, publication, pointer_output);
+        #[cfg(feature = "bench")]
+        wlr_platform::bench::add(
+            wlr_platform::bench::Counter::CompositionNanos,
+            u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX),
+        );
+        self.signals.holding(Holding::Other);
+        if let (Some(stages), Some(timing)) = (stages, timing) {
+            stages.end_stage(measurement::OutputStage::Compose, timing);
+        }
+        composed?;
+        let after = producer.production_statistics().unwrap_or_default();
+        let compositions = after.compositions - before.compositions;
+        wlr_platform::bench::add(wlr_platform::bench::Counter::Compositions, compositions);
+        add_count(&mut self.totals.compositions, compositions)?;
+        add_count(&mut self.totals.output_compositions[index], compositions)?;
+        add_count(
+            &mut self.totals.bloom_processings,
+            after.bloom_processings - before.bloom_processings,
+        )?;
+        add_count(
+            &mut self.totals.output_submissions[index],
+            after.outputs - before.outputs,
+        )?;
+        let is_scene = matches!(producer, GroupProducer::Scene(_));
+        if serviced {
+            self.service.reanchor(Instant::now());
+            self.publish_service();
+        }
+        let slot = &mut self.slots[index];
+        slot.progress
+            .composed(lifetime, generation, publication.render_sample());
+        Ok(Some(Composed {
+            publication,
+            produced_at,
+            demand: slot.progress.demand(),
+            is_scene,
+            measured,
+        }))
+    }
+
+    /// `camera`: the size of the output whose pointer drives the camera
+    /// ([`Self::camera_output`]).
+    fn produce(
+        &mut self,
+        gpu: &Gpu,
+        produced_at: Instant,
+        elapsed: Duration,
+        camera: Option<[u32; 2]>,
+    ) -> Result<(), RenderError> {
+        if self.producer.is_none() {
+            return Err(invalid("no shared source was admitted"));
+        }
+        let epoch = u64::try_from(
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_err(|error| invalid(&error.to_string()))?
+                .as_millis(),
+        )
+        .map_err(|_| invalid("scene epoch overflows milliseconds"))?;
+        let frame_interval = self.particle_frame_interval(produced_at);
+        let producer = self
+            .producer
+            .as_mut()
+            .expect("checked above: production needs a producer");
+        // Script service keeps its cadence even if the fastest surface stalls.
+        if let GroupProducer::Scene(scene) = producer {
+            scene.renderer_mut().set_frame_interval(frame_interval);
+        }
+        let timing = self
+            .measurement
+            .as_ref()
+            .zip(producer.scene())
+            .map(|(run, scene)| run.begin_stage(measurement::Source::capture(scene)));
+        self.current = None;
+        self.signals.holding(Holding::Produce);
+        #[cfg(feature = "bench")]
+        let started = Instant::now();
+        let production = producer.produce(gpu, elapsed, epoch, camera, self.gpu_budget.as_deref());
+        #[cfg(feature = "bench")]
+        wlr_platform::bench::add(
+            wlr_platform::bench::Counter::ProductionNanos,
+            u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX),
+        );
+        self.signals.holding(Holding::Other);
+        if let (Some(run), Some(timing)) = (self.measurement.as_mut(), timing) {
+            run.end_stage(measurement::SourceStage::PrepareLayers, timing);
+        }
+        let Some(production) = production? else {
+            // The first hardware frame was rejected. Keep servicing the source
+            // while its CPU replacement warms up and leave the output untouched.
+            self.ready = false;
+            return Ok(());
+        };
+        let publication = production.publication;
+        let statistics = production.statistics;
+        add_count(&mut self.totals.productions, statistics.productions)?;
+        // The shared summary counts every composition of the production:
+        // the prefix here and each output composition in `compose`.
+        add_count(&mut self.totals.compositions, statistics.compositions)?;
+        add_count(&mut self.totals.effect_passes, statistics.effect_passes)?;
+        add_count(
+            &mut self.totals.particle_snapshots,
+            statistics.particle_snapshots,
+        )?;
+        self.current = Some(Current {
+            publication,
+            #[cfg(all(test, feature = "bench"))]
+            elapsed,
+            produced_at,
+            ready_at: Instant::now(),
+        });
+        self.changed = false;
+        if let (Some(run), Some(scene)) = (
+            self.measurement.as_mut(),
+            self.producer.as_ref().and_then(GroupProducer::scene),
+        ) {
+            run.poll(scene, &self.totals);
+        }
+        Ok(())
+    }
+
+    /// An actual native present is a fact even when its publication is stale:
+    /// scripts and the native counter always see it. Only the matching latest
+    /// receipt clears the member's demand. Returns whether it did.
+    pub(super) fn presented(
+        &mut self,
+        index: usize,
+        receipt: Receipt,
+        (lifetime, generation): (u64, u64),
+        at: Instant,
+    ) -> Result<bool, RenderError> {
+        if let Some(producer) = self.producer.as_mut() {
+            producer.presented();
+        }
+        if let Err(error) = add_count(&mut self.totals.native_presented[index], 1) {
+            return Err(self.fail(error));
+        }
+        let slot = &mut self.slots[index];
+        slot.cadence.presented(at);
+        Ok(slot.progress.acknowledge(receipt, lifetime, generation))
+    }
+
+    /// This output's observed presentation interval.
+    pub(super) fn interval(&self, index: usize) -> Duration {
+        self.slots[index].cadence.interval()
+    }
+
+    pub(super) fn demand(&self, index: usize) -> u64 {
+        self.slots[index].progress.demand()
+    }
+
+    /// Whether the composing output drives the camera: a source of one
+    /// output advances it before each production. Several outputs pass
+    /// pointer input through and keep the camera centred (decision
+    /// `video/parallax-in-shared-passthrough`).
+    fn camera_output(&self) -> bool {
+        self.slots.len() == 1
+    }
+
+    /// Surface-local pointer input of output `index` (`None`: input stopped,
+    /// the held sample is dropped). Only the one output of a source of one
+    /// drives the camera; other input is ignored.
+    pub(super) fn surface_input(
+        &mut self,
+        index: usize,
+        event: Option<wlr_platform::SurfaceInputEvent>,
+    ) {
+        if index == 0
+            && self.camera_output()
+            && let Some(producer) = self.producer.as_mut()
+        {
+            producer.surface_input(event);
+        }
+    }
+
+    /// The source identity and upload count a measured independent output
+    /// claims under renderer generation `renderer` (one-presenter step 3e).
+    pub(super) fn measurement_source(
+        &self,
+        renderer: u64,
+    ) -> Result<(wlr_platform::measurement::SourceIdentity, u64), wlr_platform::measurement::Fault>
+    {
+        self.producer
+            .as_ref()
+            .ok_or(wlr_platform::measurement::Fault::CaptureFailed)?
+            .measurement_source(renderer)
+    }
+
+    fn member_lost(&mut self, index: usize) {
+        if let Some(run) = &mut self.measurement {
+            run.member_lost(index);
+        }
+    }
+
+    /// Clears a slot whose participant left or whose surface went away.
+    fn detach(&mut self, index: usize, now: Instant) -> Result<(), RenderError> {
+        let slot = &mut self.slots[index];
+        slot.attached = false;
+        slot.bootstrap_candidate = false;
+        slot.active = false;
+        slot.cadence.interrupt();
+        self.refresh_owner();
+        self.sync_pause(now)
+    }
+
+    /// Retires the source after its last participant left.
+    fn finish(&mut self) -> Completion {
+        let members = self.slots.len();
+        let mut failure = self.failure.take();
+        let mut measurement = self.measurement.take();
+        let mut producer = self.producer.take();
+        if let (Some(run), Some(scene)) = (
+            &mut measurement,
+            producer.as_ref().and_then(GroupProducer::scene),
+        ) {
+            run.final_source(scene, &self.totals);
+        }
+        let cleanup = producer.as_mut().map_or(Ok(()), GroupProducer::shutdown);
+        let source_cleanup_confirmed =
+            cleanup.is_ok() && !(self.format.is_some() && producer.is_none());
+        if let Some(group) = &self.control {
+            group.source_retired(source_cleanup_confirmed);
+            if let Some(control) = &self.management
+                && let Err(error) = control.shared_source_retired(source_cleanup_confirmed)
+            {
+                failure.get_or_insert_with(|| {
+                    invalid(&format!("source retirement notification: {error:#}"))
+                });
+            }
+        }
+        let summary = Summary {
+            totals: self.totals,
+            members,
+            uploads: producer
+                .as_ref()
+                .and_then(GroupProducer::source_upload_count),
+        };
+        let result = match (failure, cleanup) {
+            (None, result) => result,
+            (Some(primary), Ok(())) => Err(primary),
+            (Some(primary), Err(cleanup)) => Err(RenderError::Initialization(format!(
+                "{primary}; source cleanup: {cleanup}"
+            ))),
+        };
+        Completion {
+            result,
+            measurement,
+            cleanup_clean: source_cleanup_confirmed,
+            summary,
+        }
+    }
+}
+
+/// Lock-free signals between participants: Platform-loop wakers, per-slot
+/// "source changed" marks, the service clock and its owner.
+pub(super) struct SourceSignals {
+    participants: Mutex<[Option<Waker>; MAX_MEMBERS]>,
+    /// Set when the source changed in a way participant `i` has not exchanged
+    /// yet; its next `update` then waits for the lock instead of skipping it.
+    stale: [AtomicBool; MAX_MEMBERS],
+    /// Mirrors of the service clock for the dispatch wait.
+    next_service: AtomicU64,
+    service_interval_ns: AtomicU64,
+    owner: AtomicUsize,
+    origin: Instant,
+    /// What the lock holder is doing, for the bench's lock-wait attribution.
+    #[cfg(feature = "bench")]
+    holding: std::sync::atomic::AtomicU8,
+}
+
+/// Lock-holder activity a blocked participant's wait is attributed to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub(super) enum Holding {
+    /// Service, exchange, ACK or teardown.
+    Other = 0,
+    Produce = 1,
+    Compose = 2,
+}
+
+impl Default for SourceSignals {
+    fn default() -> Self {
+        Self {
+            participants: Mutex::default(),
+            stale: std::array::from_fn(|_| AtomicBool::new(false)),
+            next_service: AtomicU64::new(0),
+            service_interval_ns: AtomicU64::new(DEFAULT_SERVICE_INTERVAL_NS),
+            owner: AtomicUsize::new(0),
+            origin: Instant::now(),
+            #[cfg(feature = "bench")]
+            holding: std::sync::atomic::AtomicU8::new(Holding::Other as u8),
+        }
+    }
+}
+
+impl SourceSignals {
+    pub(super) fn join(&self, index: usize, waker: Waker) {
+        self.participants.lock().expect("source wake list poisoned")[index] = Some(waker);
+    }
+    pub(super) fn leave(&self, index: usize) {
+        let waker = self.participants.lock().expect("source wake list poisoned")[index].take();
+        // A Waker's destructor may re-enter; never drop it under the lock.
+        drop(waker);
+    }
+
+    /// Marks every participant except `except` stale and wakes it.
+    pub(super) fn notify(&self, except: Option<usize>) {
+        wlr_platform::bench::count(wlr_platform::bench::Counter::ControlWakes);
+        for (index, stale) in self.stale.iter().enumerate() {
+            if Some(index) != except {
+                stale.store(true, Ordering::Release);
+            }
+        }
+        let participants = self
+            .participants
+            .lock()
+            .expect("source wake list poisoned")
+            .clone();
+        for (index, waker) in participants.iter().enumerate() {
+            if Some(index) != except
+                && let Some(waker) = waker
+            {
+                waker.wake_by_ref();
+            }
+        }
+    }
+
+    /// Whether participant `index` was marked stale since its last call.
+    pub(super) fn take_stale(&self, index: usize) -> bool {
+        self.stale[index].swap(false, Ordering::AcqRel)
+    }
+
+    pub(super) fn mark_stale(&self, index: usize) {
+        self.stale[index].store(true, Ordering::Release);
+    }
+
+    /// One participant is enough to apply the group's mute to the source.
+    pub(super) fn desktop_mute_waker(self: &Arc<Self>) -> Waker {
+        struct DesktopMuteWake(Arc<SourceSignals>);
+        impl Wake for DesktopMuteWake {
+            fn wake(self: Arc<Self>) {
+                self.wake_by_ref();
+            }
+
+            fn wake_by_ref(self: &Arc<Self>) {
+                let signals = &self.0;
+                let wake = {
+                    let participants = signals
+                        .participants
+                        .lock()
+                        .expect("source wake list poisoned");
+                    let owner = signals.owner();
+                    participants[owner]
+                        .as_ref()
+                        .map(|waker| (owner, waker.clone()))
+                        .or_else(|| {
+                            participants.iter().enumerate().find_map(|(index, waker)| {
+                                waker.as_ref().map(|waker| (index, waker.clone()))
+                            })
+                        })
+                };
+                if let Some((index, waker)) = wake {
+                    signals.mark_stale(index);
+                    waker.wake();
+                }
+            }
+        }
+        Waker::from(Arc::new(DesktopMuteWake(Arc::clone(self))))
+    }
+
+    pub(super) fn publish_service(&self, deadline: Instant, interval: Duration) {
+        let interval_ns = u64::try_from(interval.as_nanos()).unwrap_or(u64::MAX);
+        let deadline_ns = u64::try_from(deadline.saturating_duration_since(self.origin).as_nanos())
+            .unwrap_or(u64::MAX);
+        self.service_interval_ns
+            .store(interval_ns, Ordering::Release);
+        self.next_service.store(deadline_ns, Ordering::Release);
+    }
+
+    pub(super) fn next_service(&self) -> Instant {
+        self.origin + Duration::from_nanos(self.next_service.load(Ordering::Acquire))
+    }
+
+    pub(super) fn service_interval(&self) -> Duration {
+        Duration::from_nanos(self.service_interval_ns.load(Ordering::Acquire))
+    }
+
+    fn set_owner(&self, index: usize) {
+        self.owner.store(index, Ordering::Relaxed);
+    }
+
+    pub(super) fn owner(&self) -> usize {
+        self.owner.load(Ordering::Relaxed)
+    }
+
+    /// Records what the lock holder does now (bench builds only).
+    #[inline(always)]
+    pub(super) fn holding(&self, activity: Holding) {
+        #[cfg(feature = "bench")]
+        self.holding.store(activity as u8, Ordering::Relaxed);
+        #[cfg(not(feature = "bench"))]
+        let _ = activity;
+    }
+
+    #[cfg(feature = "bench")]
+    fn holder(&self) -> Holding {
+        match self.holding.load(Ordering::Relaxed) {
+            1 => Holding::Produce,
+            2 => Holding::Compose,
+            _ => Holding::Other,
+        }
+    }
+}
+
+/// Source-level edges (stop, group policy) wake every participant's loop and
+/// mark it stale, so each services the source or its own state.
+impl Wake for SourceSignals {
+    fn wake(self: Arc<Self>) {
+        self.wake_by_ref();
+    }
+    fn wake_by_ref(self: &Arc<Self>) {
+        self.notify(None);
+    }
+}
+
+/// The shared source handle every participant holds.
+pub(super) struct SharedSource {
+    core: Mutex<SourceCore>,
+    signals: Arc<SourceSignals>,
+    members: Mutex<Membership>,
+    /// Set once by the retiring participant; the run owner takes it.
+    completion: Mutex<Option<Completion>>,
+}
+
+#[derive(Default)]
+struct Membership {
+    joined: [bool; MAX_MEMBERS],
+    retired: bool,
+}
+
+impl SharedSource {
+    pub(super) fn new(core: SourceCore) -> Self {
+        let signals = Arc::clone(&core.signals);
+        Self {
+            core: Mutex::new(core),
+            signals,
+            members: Mutex::default(),
+            completion: Mutex::new(None),
+        }
+    }
+
+    pub(super) fn signals(&self) -> &SourceSignals {
+        &self.signals
+    }
+
+    /// Blocks for the source. In bench builds the wait is counted; production
+    /// builds take the plain lock.
+    pub(super) fn lock(&self) -> MutexGuard<'_, SourceCore> {
+        #[cfg(feature = "bench")]
+        {
+            use wlr_platform::bench::{Counter, add, count};
+            count(Counter::RendererLockWaits);
+            match self.core.try_lock() {
+                Ok(core) => return core,
+                Err(TryLockError::Poisoned(_)) => panic!("{POISONED}"),
+                Err(TryLockError::WouldBlock) => {}
+            }
+            // The activity seen when the wait begins is its cause.
+            let cause = self.signals.holder();
+            let started = Instant::now();
+            let core = self.core.lock().expect(POISONED);
+            let waited = u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX);
+            add(Counter::RendererLockWaitNanos, waited);
+            match cause {
+                Holding::Produce => add(Counter::RendererLockWaitProduceNanos, waited),
+                Holding::Compose => add(Counter::RendererLockWaitComposeNanos, waited),
+                Holding::Other => {}
+            }
+            count(wlr_platform::bench::lock_wait_bucket(waited));
+            core
+        }
+        #[cfg(not(feature = "bench"))]
+        self.core.lock().expect(POISONED)
+    }
+
+    /// `None` when another participant holds the source; it does the work.
+    pub(super) fn try_lock(&self) -> Option<MutexGuard<'_, SourceCore>> {
+        match self.core.try_lock() {
+            Ok(core) => Some(core),
+            Err(TryLockError::WouldBlock) => None,
+            Err(TryLockError::Poisoned(_)) => panic!("{POISONED}"),
+        }
+    }
+
+    /// Blocks for the source unless it is poisoned. Only for teardown that
+    /// must not panic (a participant dropped during unwinding).
+    pub(super) fn lock_unless_poisoned(&self) -> Option<MutexGuard<'_, SourceCore>> {
+        self.core.lock().ok()
+    }
+
+    pub(super) fn poisoned(&self) -> bool {
+        self.core.is_poisoned()
+    }
+
+    pub(super) fn next_service(&self) -> Instant {
+        self.signals.next_service()
+    }
+
+    /// Takes slot `index` for one participant (an output thread). A source
+    /// that already retired takes no new participant: the group has ended.
+    pub(super) fn join(&self, index: usize) -> Result<(), RenderError> {
+        let mut members = self.members.lock().expect("source membership poisoned");
+        if members.retired {
+            return Err(invalid("shared source already retired"));
+        }
+        let slot = members
+            .joined
+            .get_mut(index)
+            .ok_or_else(|| invalid("shared output index exceeds four outputs"))?;
+        if std::mem::replace(slot, true) {
+            return Err(invalid("shared output slot already has a participant"));
+        }
+        Ok(())
+    }
+
+    /// Leaves the source: the participant's loss is counted and its slot
+    /// cleared. The last participant retires the source; the completion is kept
+    /// for the run owner. During unwinding a poisoned source is left alone
+    /// (решение `shared/poisoned-lock-panics`: the group falls anyway, and a second panic would abort).
+    pub(super) fn leave(&self, index: usize) -> Result<(), RenderError> {
+        let unwinding = std::thread::panicking();
+        {
+            let mut core = if unwinding {
+                match self.lock_unless_poisoned() {
+                    Some(core) => core,
+                    None => return Ok(()),
+                }
+            } else {
+                self.lock()
+            };
+            core.member_lost(index);
+            // A pause failure here is the source's failure (kept by `fail`)
+            // and reaches the completion; the slot must still be freed, or
+            // the source would never retire.
+            let _ = core.detach(index, Instant::now());
+        }
+        self.signals.leave(index);
+        let last = {
+            let mut members = self.members.lock().expect("source membership poisoned");
+            members.joined[index] = false;
+            let last = !members.joined.iter().any(|member| *member);
+            if last {
+                members.retired = true;
+            }
+            last
+        };
+        if last { self.retire(unwinding) } else { Ok(()) }
+    }
+
+    fn retire(&self, unwinding: bool) -> Result<(), RenderError> {
+        let completion = {
+            let mut core = if unwinding {
+                match self.lock_unless_poisoned() {
+                    Some(core) => core,
+                    None => return Ok(()),
+                }
+            } else {
+                self.lock()
+            };
+            core.finish()
+        };
+        let result = completion
+            .result
+            .as_ref()
+            .map(|_| ())
+            .map_err(|error| invalid(&error.to_string()));
+        *self.completion.lock().expect("source completion poisoned") = Some(completion);
+        result
+    }
+
+    pub(super) fn take_completion(&self) -> Option<Completion> {
+        self.completion
+            .lock()
+            .expect("source completion poisoned")
+            .take()
+    }
+}
+
+#[cfg(test)]
+#[path = "source_tests.rs"]
+mod tests;
+
+#[cfg(test)]
+#[path = "../../tests/shared_host/live_script.rs"]
+mod live_script_tests;

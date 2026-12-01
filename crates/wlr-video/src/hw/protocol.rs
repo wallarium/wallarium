@@ -1,0 +1,318 @@
+//! Wire format between the hardware decode helper and its owner.
+//!
+//! The helper speaks the CLI decoder's transport so that `Decoder` keeps one
+//! timing path: framecrc lines on stderr (timebase, dimensions, then one packet
+//! line per frame whose size is [`RECORD_BYTES`] and whose checksum is the
+//! Adler-32 of the record), and on stdout — a Unix stream socket — one fixed
+//! [`Record`] per frame with its dmabuf descriptors (SCM_RIGHTS) on the first byte.
+//! The owner writes 8-byte little-endian frame ids back on the same socket to
+//! release frames.
+
+use std::{ffi::OsString, path::PathBuf};
+
+use crate::VideoError;
+
+/// Size of one frame record on stdout.
+pub(crate) const RECORD_BYTES: usize = 64;
+const MAGIC: u32 = 0x574C_4844; // "WLHD"
+/// Dmabuf objects (descriptors) one frame may carry.
+pub(crate) const MAX_OBJECTS: usize = 4;
+
+/// Upper bound on the number of unreleased frames in one helper.
+pub(crate) const MAX_HELD_LIMIT: usize = 10;
+/// One future frame, up to two frames still sampled by the renderer, and one in transit.
+pub(crate) const RESERVED: usize = 4;
+
+/// Parsed helper arguments.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct Arguments {
+    pub(crate) node: PathBuf,
+    /// How many frames the helper may hold before waiting for a release.
+    pub(crate) max_held: usize,
+    /// Absolute source PTS (ns) of the first frame to publish.
+    pub(crate) seek_ns: Option<i64>,
+    /// Repeat the input, shifting each repetition by this many timebase ticks.
+    pub(crate) loop_ticks: Option<i64>,
+}
+
+impl Arguments {
+    pub(crate) fn to_args(&self) -> Vec<OsString> {
+        let mut args = vec![
+            "--node".into(),
+            self.node.clone().into_os_string(),
+            "--max-held".into(),
+            self.max_held.to_string().into(),
+        ];
+        if let Some(seek) = self.seek_ns {
+            args.extend(["--seek-ns".into(), seek.to_string().into()]);
+        }
+        if let Some(ticks) = self.loop_ticks {
+            args.extend(["--loop-ticks".into(), ticks.to_string().into()]);
+        }
+        args
+    }
+
+    pub(crate) fn parse(mut args: impl Iterator<Item = OsString>) -> Result<Self, String> {
+        let mut node = None;
+        let mut max_held = None;
+        let mut seek_ns = None;
+        let mut loop_ticks = None;
+        while let Some(flag) = args.next() {
+            let value = args
+                .next()
+                .ok_or_else(|| format!("{flag:?} needs a value"))?;
+            let number = |value: &OsString| {
+                value
+                    .to_str()
+                    .and_then(|text| text.parse::<i64>().ok())
+                    .ok_or_else(|| format!("{flag:?}: not an integer"))
+            };
+            match flag.to_str() {
+                Some("--node") => node = Some(PathBuf::from(value)),
+                Some("--max-held") => {
+                    let held = usize::try_from(number(&value)?)
+                        .ok()
+                        .filter(|held| (1..=MAX_HELD_LIMIT).contains(held))
+                        .ok_or_else(|| format!("--max-held must be in 1..={MAX_HELD_LIMIT}"))?;
+                    max_held = Some(held);
+                }
+                Some("--seek-ns") => seek_ns = Some(number(&value)?),
+                Some("--loop-ticks") => {
+                    loop_ticks = Some(number(&value)?).filter(|ticks| *ticks > 0);
+                    if loop_ticks.is_none() {
+                        return Err("--loop-ticks must be positive".into());
+                    }
+                }
+                _ => return Err(format!("unknown argument {flag:?}")),
+            }
+        }
+        Ok(Self {
+            node: node.ok_or("--node is required")?,
+            max_held: max_held.ok_or("--max-held is required")?,
+            seek_ns,
+            loop_ticks,
+        })
+    }
+}
+
+/// Exit status of the helper; the owner maps it to a fallback reason.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Exit {
+    Usage = 2,
+    CodecUnsupported = 3,
+    Device = 4,
+    Layout = 5,
+    Failure = 6,
+}
+
+impl Exit {
+    pub(crate) fn from_code(code: Option<i32>) -> Option<Self> {
+        [
+            Self::Usage,
+            Self::CodecUnsupported,
+            Self::Device,
+            Self::Layout,
+            Self::Failure,
+        ]
+        .into_iter()
+        .find(|exit| code == Some(*exit as i32))
+    }
+}
+
+/// One plane of a frame: which received object, where, and its row pitch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct PlaneRecord {
+    pub(crate) object: u8,
+    pub(crate) offset: u32,
+    pub(crate) pitch: u32,
+}
+
+/// Fixed description of one hardware frame.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Record {
+    pub(crate) id: u64,
+    pub(crate) width: u32,
+    pub(crate) height: u32,
+    pub(crate) modifier: u64,
+    pub(crate) objects: u8,
+    /// Y, then interleaved CbCr.
+    pub(crate) planes: [PlaneRecord; 2],
+}
+
+impl Record {
+    pub(crate) fn encode(&self) -> [u8; RECORD_BYTES] {
+        let mut bytes = [0; RECORD_BYTES];
+        bytes[0..4].copy_from_slice(&MAGIC.to_le_bytes());
+        bytes[4] = self.objects;
+        bytes[8..16].copy_from_slice(&self.id.to_le_bytes());
+        bytes[16..20].copy_from_slice(&self.width.to_le_bytes());
+        bytes[20..24].copy_from_slice(&self.height.to_le_bytes());
+        bytes[24..32].copy_from_slice(&self.modifier.to_le_bytes());
+        for (index, plane) in self.planes.iter().enumerate() {
+            let at = 32 + index * 12;
+            bytes[at] = plane.object;
+            bytes[at + 4..at + 8].copy_from_slice(&plane.offset.to_le_bytes());
+            bytes[at + 8..at + 12].copy_from_slice(&plane.pitch.to_le_bytes());
+        }
+        bytes
+    }
+
+    /// Validates a record against the probed extent: two planes inside the
+    /// received objects, NV12 pitches at least the row width.
+    pub(crate) fn decode(bytes: &[u8], width: u32, height: u32) -> Result<Self, VideoError> {
+        let bytes: &[u8; RECORD_BYTES] = bytes
+            .try_into()
+            .map_err(|_| VideoError::Protocol("hardware frame record size"))?;
+        let u32_at = |at: usize| u32::from_le_bytes(bytes[at..at + 4].try_into().expect("4"));
+        let u64_at = |at: usize| u64::from_le_bytes(bytes[at..at + 8].try_into().expect("8"));
+        if u32_at(0) != MAGIC {
+            return Err(VideoError::Protocol("hardware frame record magic"));
+        }
+        let record = Self {
+            id: u64_at(8),
+            width: u32_at(16),
+            height: u32_at(20),
+            modifier: u64_at(24),
+            objects: bytes[4],
+            planes: [0, 1].map(|index| {
+                let at = 32 + index * 12;
+                PlaneRecord {
+                    object: bytes[at],
+                    offset: u32_at(at + 4),
+                    pitch: u32_at(at + 8),
+                }
+            }),
+        };
+        if record.width != width || record.height != height {
+            return Err(VideoError::Unsupported("dynamic video dimensions"));
+        }
+        if record.objects == 0 || usize::from(record.objects) > MAX_OBJECTS {
+            return Err(VideoError::Protocol("hardware frame object count"));
+        }
+        if record
+            .planes
+            .iter()
+            .any(|plane| plane.object >= record.objects)
+        {
+            return Err(VideoError::Protocol("hardware frame plane object"));
+        }
+        // Luma rows are `width` bytes, chroma rows `width` bytes (two per pair).
+        if record.planes.iter().any(|plane| plane.pitch < width) {
+            return Err(VideoError::Protocol("hardware frame plane pitch"));
+        }
+        Ok(record)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn arguments_round_trip_and_refuse_malformed_input() {
+        let arguments = Arguments {
+            node: "/dev/dri/renderD128".into(),
+            max_held: 5,
+            seek_ns: Some(-5),
+            loop_ticks: Some(900_000),
+        };
+        assert_eq!(
+            Arguments::parse(arguments.to_args().into_iter()).unwrap(),
+            arguments
+        );
+        assert!(Arguments::parse(std::iter::empty()).is_err());
+        assert!(Arguments::parse(["--node".into()].into_iter()).is_err());
+        for (flag, value) in [("--seek-ns", "x"), ("--loop-ticks", "0"), ("--other", "1")] {
+            let bad = [
+                "--node",
+                "/dev/dri/renderD128",
+                "--max-held",
+                "5",
+                flag,
+                value,
+            ];
+            assert!(
+                Arguments::parse(bad.into_iter().map(OsString::from)).is_err(),
+                "{bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn max_held_is_required_and_bounded() {
+        let node = ["--node", "/dev/dri/renderD128"];
+        assert!(Arguments::parse(node.into_iter().map(OsString::from)).is_err());
+        for max_held in [0, 1, MAX_HELD_LIMIT, MAX_HELD_LIMIT + 1] {
+            let value = max_held.to_string();
+            let args = node.into_iter().chain(["--max-held", value.as_str()]);
+            let parsed = Arguments::parse(args.map(OsString::from));
+            if (1..=MAX_HELD_LIMIT).contains(&max_held) {
+                assert_eq!(parsed.unwrap().max_held, max_held);
+            } else {
+                assert!(parsed.is_err(), "accepted --max-held {max_held}");
+            }
+        }
+    }
+
+    fn record() -> Record {
+        Record {
+            id: 7,
+            width: 3840,
+            height: 2160,
+            modifier: 0x0100_0000_0000_0009,
+            objects: 1,
+            planes: [
+                PlaneRecord {
+                    object: 0,
+                    offset: 0,
+                    pitch: 3840,
+                },
+                PlaneRecord {
+                    object: 0,
+                    offset: 3840 * 2176,
+                    pitch: 3840,
+                },
+            ],
+        }
+    }
+
+    #[test]
+    fn record_round_trips_and_rejects_inconsistent_frames() {
+        let bytes = record().encode();
+        assert_eq!(Record::decode(&bytes, 3840, 2160).unwrap(), record());
+        assert!(Record::decode(&bytes[..63], 3840, 2160).is_err());
+        assert!(matches!(
+            Record::decode(&bytes, 1920, 1080),
+            Err(VideoError::Unsupported(_))
+        ));
+        let mut bad = bytes;
+        bad[0] ^= 1;
+        assert!(Record::decode(&bad, 3840, 2160).is_err());
+        for broken in [
+            Record {
+                objects: 0,
+                ..record()
+            },
+            Record {
+                objects: 5,
+                ..record()
+            },
+        ] {
+            assert!(Record::decode(&broken.encode(), 3840, 2160).is_err());
+        }
+        let mut outside = record();
+        outside.planes[1].object = 1;
+        assert!(Record::decode(&outside.encode(), 3840, 2160).is_err());
+        let mut narrow = record();
+        narrow.planes[0].pitch = 3839;
+        assert!(Record::decode(&narrow.encode(), 3840, 2160).is_err());
+    }
+
+    #[test]
+    fn exit_codes_map_back_and_success_is_not_a_failure() {
+        assert_eq!(Exit::from_code(Some(3)), Some(Exit::CodecUnsupported));
+        assert_eq!(Exit::from_code(Some(6)), Some(Exit::Failure));
+        assert_eq!(Exit::from_code(Some(0)), None);
+        assert_eq!(Exit::from_code(None), None);
+    }
+}

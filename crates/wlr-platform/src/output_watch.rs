@@ -1,0 +1,430 @@
+//! Desktop outputs as they come and go, for the manager's registry of seen
+//! monitors (decision `manager/output-registry`).
+//!
+//! On Linux, a dedicated thread owns its own Wayland connection, binds every
+//! `wl_output` (and its `xdg_output`) as the compositor announces it, and
+//! publishes the described outputs after each batch of events that changed
+//! them. The latest state is a snapshot; dropping the watch stops and joins
+//! the thread. On macOS, CoreGraphics notifications trigger an AppKit screen
+//! read on the main thread. Both watches are event-driven, so an idle desktop
+//! costs no wake. Other window systems have no watch ([`OutputWatch::start`]
+//! fails); the manager then learns outputs from one-shot enumerations.
+
+#[cfg(target_os = "linux")]
+use std::{
+    sync::{Arc, Mutex},
+    thread::JoinHandle,
+};
+
+#[cfg(target_os = "linux")]
+use smithay_client_toolkit::reexports::{
+    calloop::{
+        EventLoop,
+        ping::{Ping, make_ping},
+    },
+    calloop_wayland_source::WaylandSource,
+    protocols::xdg::xdg_output::zv1::client::{
+        zxdg_output_manager_v1::{self, ZxdgOutputManagerV1},
+        zxdg_output_v1::{self, ZxdgOutputV1},
+    },
+};
+#[cfg(target_os = "linux")]
+use wayland_client::{
+    Connection, Dispatch, Proxy, QueueHandle, WEnum,
+    protocol::{wl_callback, wl_output, wl_registry},
+};
+
+use crate::OutputDescription;
+#[cfg(target_os = "linux")]
+use crate::outputs::{RawMode, RawOutput, describe, non_empty};
+#[cfg(target_os = "linux")]
+use crate::{OutputTransform, OutputsError};
+
+#[cfg(target_os = "macos")]
+pub use crate::appkit_output_watch::OutputWatch;
+
+#[cfg(target_os = "linux")]
+/// Highest `wl_output` version this module understands (v4 adds `name`/`description`).
+const WL_OUTPUT_MAX_VERSION: u32 = 4;
+#[cfg(target_os = "linux")]
+/// Highest `zxdg_output_manager_v1` version this module understands.
+const XDG_OUTPUT_MANAGER_MAX_VERSION: u32 = 3;
+
+/// Latest observation of the watch.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct OutputsSnapshot {
+    /// Grows with every published change.
+    pub revision: u64,
+    /// The connected outputs; `None` while unknown (before the first
+    /// complete round, after the connection was lost or the watch stopped).
+    pub outputs: Option<Vec<OutputDescription>>,
+}
+
+/// Owns the watch thread; dropping it stops the thread.
+#[cfg(target_os = "linux")]
+pub struct OutputWatch {
+    stop: Ping,
+    join: Option<JoinHandle<()>>,
+    latest: Arc<Mutex<OutputsSnapshot>>,
+}
+
+/// No output watch on this OS.
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+pub struct OutputWatch {
+    _private: (),
+}
+
+#[cfg(target_os = "linux")]
+impl OutputWatch {
+    /// Connects to the Wayland display and starts watching. `wake`, if any,
+    /// is woken after every change of the snapshot.
+    ///
+    /// # Errors
+    /// [`OutputsError::NoDisplay`] without a reachable Wayland display (an
+    /// X11 session included: it has no watch), [`OutputsError::Io`] when the
+    /// event loop or the thread cannot be created. A connection lost later
+    /// shows as an unknown snapshot.
+    pub fn start(wake: Option<std::task::Waker>) -> Result<Self, OutputsError> {
+        if crate::backend::Backend::from_env() == crate::backend::Backend::X11 {
+            return Err(OutputsError::NoDisplay {
+                backend: "Wayland",
+                source: "an X11 session has no output watch".into(),
+            });
+        }
+        let connection = Connection::connect_to_env().map_err(|error| OutputsError::NoDisplay {
+            backend: "Wayland",
+            source: Box::new(error),
+        })?;
+        let (stop, stop_source) = make_ping().map_err(OutputsError::Io)?;
+        let latest = Arc::new(Mutex::new(OutputsSnapshot::default()));
+        let published = Arc::clone(&latest);
+        let join = std::thread::Builder::new()
+            .name("output-watch".into())
+            .spawn(move || {
+                let publish = |outputs: Option<Vec<OutputDescription>>| {
+                    let mut latest = published.lock().expect("output snapshot poisoned");
+                    if latest.outputs != outputs {
+                        latest.revision = latest.revision.saturating_add(1);
+                        latest.outputs = outputs;
+                        drop(latest);
+                        if let Some(wake) = &wake {
+                            wake.wake_by_ref();
+                        }
+                    }
+                };
+                // Lost, failed or stopped alike: nothing is known about the
+                // outputs afterwards.
+                let _ = (|| -> Result<(), ()> {
+                    let queue = connection.new_event_queue::<Watch>();
+                    let qh = queue.handle();
+                    let display = connection.display();
+                    let registry = display.get_registry(&qh, ());
+                    display.sync(&qh, SyncPhase::Globals);
+                    let mut events = EventLoop::<Watch>::try_new().map_err(drop)?;
+                    WaylandSource::new(connection.clone(), queue)
+                        .insert(events.handle())
+                        .map_err(drop)?;
+                    events
+                        .handle()
+                        .insert_source(stop_source, |(), (), state: &mut Watch| {
+                            state.stopped = true;
+                        })
+                        .map_err(drop)?;
+                    let mut state = Watch {
+                        registry,
+                        xdg_manager: None,
+                        outputs: Vec::new(),
+                        ready: false,
+                        dirty: false,
+                        stopped: false,
+                    };
+                    while !state.stopped {
+                        events.dispatch(None, &mut state).map_err(drop)?;
+                        if state.ready && std::mem::take(&mut state.dirty) {
+                            publish(Some(state.describe()));
+                        }
+                    }
+                    Ok(())
+                })();
+                publish(None);
+            })
+            .map_err(OutputsError::Io)?;
+        Ok(Self {
+            stop,
+            join: Some(join),
+            latest,
+        })
+    }
+
+    /// The latest snapshot.
+    pub fn snapshot(&self) -> OutputsSnapshot {
+        self.latest
+            .lock()
+            .expect("output snapshot poisoned")
+            .clone()
+    }
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+impl OutputWatch {
+    /// No output watch on this OS (decision `platform/cfg-module-boundary`).
+    ///
+    /// # Errors
+    /// Always: the caller learns outputs from one-shot enumerations.
+    pub fn start(_wake: Option<std::task::Waker>) -> Result<Self, crate::OutputsError> {
+        Err(unsupported())
+    }
+
+    /// Never reached: [`OutputWatch::start`] always fails.
+    pub fn snapshot(&self) -> OutputsSnapshot {
+        OutputsSnapshot::default()
+    }
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn unsupported() -> crate::OutputsError {
+    crate::OutputsError::Unsupported
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for OutputWatch {
+    fn drop(&mut self) {
+        self.stop.ping();
+        if let Some(join) = self.join.take() {
+            let _ = join.join();
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+/// Which `wl_display.sync` round a callback closes.
+#[derive(Clone, Copy, Debug)]
+enum SyncPhase {
+    /// All initial globals are announced (and bound as they came).
+    Globals,
+    /// All initial events of the bound outputs have arrived.
+    Outputs,
+}
+
+#[cfg(target_os = "linux")]
+struct Watched {
+    global: u32,
+    output: wl_output::WlOutput,
+    xdg: Option<ZxdgOutputV1>,
+    raw: RawOutput,
+}
+
+#[cfg(target_os = "linux")]
+struct Watch {
+    registry: wl_registry::WlRegistry,
+    xdg_manager: Option<ZxdgOutputManagerV1>,
+    outputs: Vec<Watched>,
+    /// The initial round is complete: snapshots are whole.
+    ready: bool,
+    /// Something changed since the last published snapshot.
+    dirty: bool,
+    stopped: bool,
+}
+
+#[cfg(target_os = "linux")]
+impl Watch {
+    fn raw(&mut self, global: u32) -> Option<&mut RawOutput> {
+        self.dirty = true;
+        self.outputs
+            .iter_mut()
+            .find(|output| output.global == global)
+            .map(|output| &mut output.raw)
+    }
+
+    fn describe(&self) -> Vec<OutputDescription> {
+        self.outputs
+            .iter()
+            .filter_map(|output| describe(output.raw.clone()))
+            .collect()
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Dispatch<wl_registry::WlRegistry, ()> for Watch {
+    fn event(
+        state: &mut Self,
+        registry: &wl_registry::WlRegistry,
+        event: wl_registry::Event,
+        _: &(),
+        _: &Connection,
+        qh: &QueueHandle<Self>,
+    ) {
+        match event {
+            wl_registry::Event::Global {
+                name,
+                interface,
+                version,
+            } => {
+                if interface == wl_output::WlOutput::interface().name {
+                    let output = registry.bind::<wl_output::WlOutput, _, _>(
+                        name,
+                        version.min(WL_OUTPUT_MAX_VERSION),
+                        qh,
+                        name,
+                    );
+                    let xdg = state
+                        .xdg_manager
+                        .as_ref()
+                        .map(|manager| manager.get_xdg_output(&output, qh, name));
+                    state.outputs.push(Watched {
+                        global: name,
+                        output,
+                        xdg,
+                        raw: RawOutput::default(),
+                    });
+                    state.dirty = true;
+                } else if interface == ZxdgOutputManagerV1::interface().name
+                    && state.xdg_manager.is_none()
+                {
+                    let manager = state.registry.bind::<ZxdgOutputManagerV1, _, _>(
+                        name,
+                        version.min(XDG_OUTPUT_MANAGER_MAX_VERSION),
+                        qh,
+                        (),
+                    );
+                    // Outputs announced before the manager get theirs now.
+                    for watched in state.outputs.iter_mut().filter(|o| o.xdg.is_none()) {
+                        watched.xdg =
+                            Some(manager.get_xdg_output(&watched.output, qh, watched.global));
+                    }
+                    state.xdg_manager = Some(manager);
+                }
+            }
+            wl_registry::Event::GlobalRemove { name } => {
+                if let Some(index) = state.outputs.iter().position(|o| o.global == name) {
+                    let watched = state.outputs.remove(index);
+                    if let Some(xdg) = watched.xdg {
+                        xdg.destroy();
+                    }
+                    if watched.output.version() >= 3 {
+                        watched.output.release();
+                    }
+                    state.dirty = true;
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Dispatch<wl_callback::WlCallback, SyncPhase> for Watch {
+    fn event(
+        state: &mut Self,
+        _: &wl_callback::WlCallback,
+        event: wl_callback::Event,
+        phase: &SyncPhase,
+        conn: &Connection,
+        qh: &QueueHandle<Self>,
+    ) {
+        let wl_callback::Event::Done { .. } = event else {
+            return;
+        };
+        match phase {
+            SyncPhase::Globals => {
+                conn.display().sync(qh, SyncPhase::Outputs);
+            }
+            SyncPhase::Outputs => {
+                state.ready = true;
+                state.dirty = true;
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Dispatch<wl_output::WlOutput, u32> for Watch {
+    fn event(
+        state: &mut Self,
+        _: &wl_output::WlOutput,
+        event: wl_output::Event,
+        global: &u32,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        let Some(raw) = state.raw(*global) else {
+            return;
+        };
+        match event {
+            wl_output::Event::Geometry {
+                make,
+                model,
+                transform,
+                ..
+            } => {
+                raw.make = non_empty(make);
+                raw.model = non_empty(model);
+                raw.transform = OutputTransform::from_protocol(transform);
+            }
+            wl_output::Event::Mode {
+                flags,
+                width,
+                height,
+                refresh,
+            } => {
+                let current = match flags {
+                    WEnum::Value(flags) => flags.contains(wl_output::Mode::Current),
+                    WEnum::Unknown(bits) => bits & wl_output::Mode::Current.bits() != 0,
+                };
+                if current {
+                    raw.current_mode = Some(RawMode {
+                        width,
+                        height,
+                        refresh_mhz: refresh,
+                    });
+                }
+            }
+            wl_output::Event::Scale { factor } => raw.integer_scale = factor,
+            wl_output::Event::Name { name } => raw.name = non_empty(name),
+            wl_output::Event::Description { description } => {
+                raw.description = non_empty(description);
+            }
+            _ => {}
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Dispatch<ZxdgOutputManagerV1, ()> for Watch {
+    fn event(
+        _: &mut Self,
+        _: &ZxdgOutputManagerV1,
+        _: zxdg_output_manager_v1::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Dispatch<ZxdgOutputV1, u32> for Watch {
+    fn event(
+        state: &mut Self,
+        _: &ZxdgOutputV1,
+        event: zxdg_output_v1::Event,
+        global: &u32,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        let Some(raw) = state.raw(*global) else {
+            return;
+        };
+        match event {
+            zxdg_output_v1::Event::LogicalPosition { x, y } => raw.logical_position = Some((x, y)),
+            zxdg_output_v1::Event::LogicalSize { width, height } => {
+                raw.logical_size = Some((width, height));
+            }
+            zxdg_output_v1::Event::Name { name } => raw.xdg_name = non_empty(name),
+            zxdg_output_v1::Event::Description { description } => {
+                raw.xdg_description = non_empty(description);
+            }
+            _ => {}
+        }
+    }
+}

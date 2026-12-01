@@ -1,0 +1,8 @@
+# Frame pointers make `perf record --call-graph fp` stacks complete without DWARF
+# unwinding (decision `perf/release-profile-settings`). Applies to every profile so debug and release builds
+# share one dependency cache layout per profile.
+#
+# Note: a RUSTFLAGS environment variable replaces this list entirely; add
+# `-C force-frame-pointers=yes` to it when setting one.
+[build]
+rustflags = ["-C", "force-frame-pointers=yes"]

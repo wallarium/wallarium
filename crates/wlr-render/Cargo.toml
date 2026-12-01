@@ -1,0 +1,41 @@
+[package]
+name = "wlr-render"
+version.workspace = true
+license.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+wlr-content.workspace = true
+wlr-cpu.workspace = true
+wgpu.workspace = true
+bytemuck.workspace = true
+pollster.workspace = true
+thiserror.workspace = true
+noise.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+ash.workspace = true
+rustix = { workspace = true, features = ["param"] }
+
+# Backend per OS (`Gpu::BACKENDS`): the workspace enables `vulkan` (Linux, and
+# Windows first); DX12 and Metal are compiled only for their OS, so a Linux
+# build pulls in nothing extra.
+[target.'cfg(windows)'.dependencies]
+wgpu = { workspace = true, features = ["dx12"] }
+
+[target.'cfg(target_vendor = "apple")'.dependencies]
+wgpu = { workspace = true, features = ["metal"] }
+
+[dev-dependencies]
+naga = { workspace = true }
+serde_json.workspace = true
+wlr-content = { workspace = true, features = ["test-support"] }
+wlr-shader-worker.workspace = true
+
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+rustix = { workspace = true, features = ["mm"] }
+wgpu = { workspace = true, features = ["counters"] }

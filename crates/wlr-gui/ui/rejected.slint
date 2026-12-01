@@ -1,0 +1,89 @@
+// "Assignment rejected" banner of a monitor (src/rejected.rs).
+// Texts are keyed like RejectedKey (a unit test checks that every key has both
+// texts in English and Russian).
+
+import { Reveal } from "notice.slint";
+import { Theme } from "theme.slint";
+import { Callout, DetailsLink, Notice } from "widgets.slint";
+
+// What the card of a monitor shows about its rejected assignment.
+export struct RejectedData {
+    // RejectedKey index, 0 no banner.
+    key: int,
+    // Wallpaper name (library title, else folder name).
+    title: string,
+    // Project directory and the manager's diagnostic, for "Details".
+    project: string,
+    detail: string,
+}
+
+// `what` — what happened, `todo` — what to do. The manager's raw message
+// stays under "Details".
+export global RejectedText {
+    // The headline: which wallpaper was not applied. The banner and the
+    // toast of a `transaction` `failed` event say the same. Without a known
+    // wallpaper (another client's assignment, before the status names it) it
+    // says only that.
+    public pure function title(title: string) -> string {
+        if title == "" {
+            return @tr("Wallpaper was not applied");
+        }
+        return @tr("Wallpaper “{}” was not applied", title);
+    }
+    public pure function what(key: int) -> string {
+        if key == 1 { return @tr("The new wallpaper failed before its first frame. The wallpaper service restored the previous wallpaper."); }
+        if key == 2 { return @tr("The new wallpaper runs scripts, but the engine started it without the script worker. The previous wallpaper is back."); }
+        if key == 3 { return @tr("The new wallpaper did not start in time, so the previous one stays."); }
+        return "";
+    }
+    public pure function todo(key: int) -> string {
+        if key == 1 { return @tr("Choose another wallpaper, or check that the project is intact and try again; the reason is in the details."); }
+        if key == 2 { return @tr("Update or reinstall the engine so that the script worker is enabled, then try again. Or choose another wallpaper."); }
+        if key == 3 { return @tr("Try again, or choose another wallpaper."); }
+        return "";
+    }
+}
+
+export component RejectedCallout inherits Notice {
+    in property <RejectedData> rejected;
+    in property <string> monitor-name;
+    callback details-toggled();
+    property <RejectedData> last-rejected;
+    property <bool> details: false;
+    property <string> identity: monitor-name + "/" + rejected.key + "/" + rejected.project + "/" + rejected.detail;
+    init => { if root.shown { root.last-rejected = root.rejected; } }
+    changed rejected => { if root.shown { root.last-rejected = root.rejected; } }
+    changed identity => { if root.shown { root.details = false; } }
+    shown: rejected.key != 0;
+    property <RejectedData> displayed: root.shown ? root.rejected : root.last-rejected;
+    Callout {
+        tone: 2;
+        title: RejectedText.title(root.displayed.title);
+        text: RejectedText.what(root.displayed.key);
+        Text {
+            text: RejectedText.todo(root.displayed.key);
+            color: Theme.muted;
+            font-size: Theme.font-s;
+            wrap: word-wrap;
+            min-width: 0px;
+        }
+        Reveal {
+            shown: root.details;
+            Text {
+                text: root.displayed.project + "\n" + root.displayed.detail;
+                color: Theme.faint;
+                font-size: Theme.font-xs;
+                wrap: word-wrap;
+                min-width: 0px;
+            }
+        }
+        DetailsLink {
+            expanded: root.details;
+            enabled: root.shown;
+            clicked => {
+                root.details-toggled();
+                root.details = !root.details;
+            }
+        }
+    }
+}

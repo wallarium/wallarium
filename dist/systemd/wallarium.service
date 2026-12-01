@@ -1,0 +1,34 @@
+# Release user unit (decision `manager/release-unit-restart-policy`). Installed by hand as
+# ~/.config/systemd/user/wallarium.service, next to the launcher
+# ~/.local/bin/wallarium-session; not enabled (niri starts it).
+# The manager admits only Restart=no or Restart=on-failure, no drop-ins.
+# No ExecStartPost (decision `manager/service-contract-no-execstartpost`): `serve` restores the saved intent itself
+# (decision `manager/serve-starts-saved-intent`); a unit that still has one is not an attested service.
+[Unit]
+Description=Wallarium session
+After=graphical-session-pre.target
+PartOf=graphical-session.target
+# Five starts in 60 s, then the unit stays failed (start-limit-hit).
+StartLimitIntervalSec=60
+StartLimitBurst=5
+
+[Service]
+Type=exec
+ExecStart=%h/.local/bin/wallarium-session serve
+ExecStop=%h/.local/bin/wallarium-session stop
+KillMode=control-group
+Delegate=yes
+DelegateSubgroup=manager
+TimeoutStartSec=45
+TimeoutStopSec=30
+UMask=0077
+# The manager exits 0 on every orderly path (quiesce, a stop from systemd) and
+# non-zero on a crash or a stop signal from a foreign process (decision `manager/sigterm-sender-check`).
+Restart=on-failure
+RestartSec=2
+# 78: serve refused a saved file written in a schema it does not read (a
+# rollback below the version that wrote it). Retrying cannot help, so the unit
+# stays failed with this status and the reason in the journal (decision `packaging/schema-refusal-exit-78`).
+RestartPreventExitStatus=78
+StandardOutput=journal
+StandardError=journal

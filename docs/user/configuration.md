@@ -1,0 +1,190 @@
+# Configuring Wallarium
+
+English | [Русский](ru/configuration.md)
+
+Almost everything here can be changed in the picker. This page explains what the settings do,
+their defaults, and how to set them from the command line or a file.
+
+- [Defaults](#defaults)
+- [Frame rate](#frame-rate)
+- [Placement](#placement)
+- [Power rules](#power-rules)
+- [Shared process](#shared-process)
+- [Mouse input](#mouse-input)
+- [Sound](#sound)
+- [Web wallpapers](#web-wallpapers)
+- [Assignments from a file](#assignments-from-a-file)
+- [Choosing the GPU and system tools](#choosing-the-gpu-and-system-tools)
+- [Files and folders](#files-and-folders)
+
+## Defaults
+
+| Setting | Default |
+|---|---|
+| Frame-rate limit | 30 frames/s |
+| Placement | Fill the monitor (`cover`), centred |
+| Wallpaper sound | Off (volume 0) |
+| React to sound | On for audio-reactive wallpapers, listening to the default output (never the microphone) |
+| Mute while other apps play | On |
+| Mouse input | On, for wallpapers that use it |
+| Monitor covered by windows | Lower to 15 frames/s |
+| Fullscreen window on the monitor | Pause |
+| Idle (no keyboard or mouse) | Pause after 10 minutes |
+| Screen locked | Pause |
+| On battery | No change |
+| Identical wallpapers on several monitors | Drawn once (shared process) |
+| Web wallpapers: network | Off (only files of the wallpaper itself) |
+| Web wallpapers: rendering | Hardware, if available |
+| Video decoding | Hardware (VA-API) when possible, CPU otherwise |
+| Start with the session | Off until you set it up ([install](install.md#start-with-your-session)) |
+
+Only values that differ from the defaults are saved.
+
+## Frame rate
+
+Each monitor has its own limit, 1 to 240 frames/s, default 30. It is an upper limit: a video plays
+at its own rate (24 or 30 frames/s) even with a limit of 60.
+
+- **Limit** (`fps_mode: cap`) keeps the average at or below the number. A limit that does not
+  divide the monitor's refresh rate (60 on a 144 Hz panel) gives slightly uneven frame spacing.
+- **In step with the monitor** (`fps_mode: refresh-divisor`, `divisor` 1 to 8) shows a frame on
+  every n-th refresh: 144 Hz with divisor 3 is an even 48 frames/s.
+
+30 frames/s is plenty for most wallpapers and halves the cost compared with 60.
+
+## Placement
+
+- **Fill** (`cover`, default): fills the monitor and crops the edges that do not fit.
+- **Fit** (`contain`): shows the whole picture with black bars.
+- **Stretch** (`stretch`): fills the monitor and changes the proportions.
+
+Web wallpapers always fill the monitor at its own resolution and scale.
+
+## Power rules
+
+Wallarium pauses or slows wallpapers when nobody can see them. A rule is one of: **off** (no change),
+**reduce** to a frame-rate limit, or **pause**. A paused wallpaper uses almost no CPU or GPU and
+resumes exactly where it stopped.
+
+| Situation | Applies to | Default | Where to change |
+|---|---|---|---|
+| Windows cover at least 90 % of the monitor | each monitor | reduce to 15 frames/s | Monitors page |
+| A fullscreen window on the monitor | each monitor | pause | Monitors page |
+| No keyboard or mouse input for a while | all monitors | pause after 600 s (30 s to 24 h) | Settings, Performance |
+| Screen locked | all monitors | pause | Settings, Performance |
+| On battery | all monitors | no change | Settings, Performance |
+
+- When several rules apply, the strongest wins (pause beats reduce, the lowest limit wins).
+- While a covering or fullscreen window is gone, the wallpaper returns to full speed at once. A
+  window has to stay for a second before it slows the wallpaper, so switching workspaces or Alt-Tab
+  does not cause flicker.
+- A video player that keeps the screen awake also holds off the idle pause.
+- "Reduce" only shows fewer frames: animation time and sound keep running normally.
+- Covered and fullscreen windows are detected through niri, Hyprland and Sway IPC and through a
+  read-only KWin script on KDE Plasma. Other wlroots compositors only report fullscreen windows. If
+  the window layout is unknown, the wallpaper runs at full speed.
+- The screen lock is read from logind (`LockedHint`, set by the compositor or the lock screen).
+- **Save power automatically** in Settings switches off all automatic rules at once; your manual
+  pause stays. `wallarium manager desktop-policy` does the same from the command line until the next
+  reboot.
+
+The same rules from the command line, replacing all machine-wide settings at once (keys you leave
+out go back to their defaults):
+
+```sh
+cat > settings.json <<'EOF'
+{"power": {"idle": {"mode": "pause", "after_s": 900},
+           "battery": {"mode": "reduce", "fps": 20}}}
+EOF
+S=~/.local/state/wallarium-store/$(cut -c1-8 /proc/sys/kernel/random/boot_id)
+wallarium manager set-settings --state-dir "$S" --config settings.json
+```
+
+## Shared process
+
+When several monitors show the same wallpaper with the same settings, the service draws it once and
+shows it on all of them. This is lighter and keeps the monitors in sync; the trade-off is that a
+crash takes the wallpaper off all those monitors at once (it restarts automatically). Switch it off
+in Settings, Performance, **Draw identical wallpapers once for all monitors**, or with
+`wallarium manager set-settings --state-dir "$S" --shared-processes false`.
+
+Web wallpapers always run one browser per monitor.
+
+## Mouse input
+
+Scenes with parallax or cursor effects and interactive web wallpapers react to the mouse while the
+pointer is over the visible part of the wallpaper. Windows always stay on top and get their clicks
+as usual; wallpapers never get keyboard focus or global input. Turn it off per monitor on the Monitors
+page, or for the whole machine in Settings (**Wallpapers react to the mouse**). Turning it off can
+save resources: identical scenes can then share one process.
+
+## Sound
+
+Wallpaper sound is off by default. Set the volume in the picker's **Sound** section; it belongs to
+the wallpaper and is the same on every monitor that shows it.
+
+- **Automatic mute:** while another application plays sound (for more than a second), wallpaper
+  sound is muted; it returns 3 seconds after the other application stops. The picture and audio
+  reaction keep going. Turn it off with `{"audio": {"automute": false}}` in the
+  `set-settings` file.
+- **Audio reaction** analyses the sound the computer plays through the default output's monitor
+  source. The microphone is never used and nothing is stored.
+
+## Web wallpapers
+
+- Web wallpapers run in a sandboxed CEF browser with limits on memory and processes and no access
+  to your files or to other wallpapers.
+- Network access is off: a page can load only its own files. Wallpapers that need the internet
+  (weather, feeds) do not get it, and the first refused request is logged.
+- Pages use your system time zone (`TZ` or `/etc/localtime`), or UTC if it cannot be read.
+- Each monitor runs its own browser, and web wallpapers are limited to 60 frames/s.
+
+## Assignments from a file
+
+The service saves your assignments itself; you do not have to write files. For scripting, a
+`desired.json` file can apply assignments in one step:
+
+```json
+{"version": 11,
+ "assignments": [
+   {"output": "eDP-1",
+    "project": "/home/you/.local/share/Steam/steamapps/workshop/content/431960/2282120494",
+    "assets": "/home/you/.local/share/Steam/steamapps/common/wallpaper_engine/assets",
+    "fps": 30,
+    "power": {"occluded": {"mode": "off"}}}
+ ],
+ "wallpapers": {
+   "/home/you/.local/share/Steam/steamapps/workshop/content/431960/2282120494": {"audio": {"volume": 30}}
+ }}
+```
+
+```sh
+wallarium manager apply --state-dir "$S" --config desired.json
+```
+
+Paths are absolute. Unknown fields and out-of-range values reject the whole file before anything
+changes, with a message naming the field. `wallarium manager --help` describes every field.
+
+## Choosing the GPU and system tools
+
+- The engine picks a GPU by itself, preferring the integrated one, and uses the same GPU for
+  rendering, video decoding and the browser. To pick one explicitly, set
+  `WLR_RENDER_NODE=/dev/dri/renderD129` (for example) in the service's environment:
+  `systemctl --user edit wallarium.service` is not allowed (the service refuses drop-ins), so use
+  `systemctl --user set-environment WLR_RENDER_NODE=/dev/dri/renderD129` before starting it.
+- `ffmpeg`, `ffprobe`, `bwrap` and other tools are taken only from system directories and must be
+  owned by root. To use another root-owned copy, set `WLR_TOOL_FFMPEG`, `WLR_TOOL_FFPROBE`,
+  `WLR_TOOL_BWRAP` and so on to its absolute path.
+
+## Files and folders
+
+| Path | Contents |
+|---|---|
+| `~/.config/wallarium/gui.json` | Picker settings: language, theme, library folders, assets folder |
+| `~/.cache/wallarium/` | Catalog index, thumbnails, compatibility results |
+| `~/.local/state/wallarium/` | Saved assignments and which monitors run (survive a reboot) |
+| `~/.local/state/wallarium-store/<boot>/` | Runtime state of the current boot |
+| `~/.local/share/wallarium/install.json` | Where the engine, its helpers and the CEF runtime are installed (`/usr/share/wallarium/install.json` for packages) |
+
+The state folders are private to you. When a file was written by a version with a different format,
+it is moved aside as `<name>.old-v<N>` and Wallarium starts with defaults.

@@ -1,0 +1,90 @@
+// Pieces of the monitor page for several checked monitors (decision
+// `gui/protocol-2-monitors-page`): the check box of a monitor and the
+// «different» line of a setting whose values differ between them.
+
+import { Reveal } from "notice.slint";
+import { Theme } from "theme.slint";
+import { Icon } from "widgets.slint";
+import { FocusTarget } from "focus.slint";
+
+// A check box; `mixed` draws a dash (some of the checked differ).
+export component Check inherits Rectangle {
+    in property <bool> checked;
+    in property <bool> mixed: false;
+    in property <bool> enabled: true;
+    // On a picture (the map tile): a light frame.
+    in property <bool> on-picture: false;
+    // What it checks, for screen readers.
+    in property <string> label;
+    // Fill and mark when checked (a monitor's own colour on the monitors page).
+    in property <color> tint: Theme.accent-fill;
+    in property <color> mark: Theme.on-accent;
+    callback toggled();
+    width: 18px;
+    height: 18px;
+    border-radius: 5px;
+    background: root.checked || root.mixed ? root.tint : root.on-picture ? #ffffffd8 : Theme.surface;
+    border-width: root.checked || root.mixed ? 0px : 1.5px;
+    border-color: touch.has-hover ? Theme.accent : Theme.border-strong;
+    opacity: root.enabled ? 1 : 0.5;
+    animate background, border-width, border-color, opacity { duration: Theme.fast; }
+    accessible-role: checkbox;
+    accessible-label: root.label;
+    accessible-checked: root.checked;
+    accessible-enabled: root.enabled;
+    accessible-action-default => { if root.enabled { root.toggled(); } }
+    FocusTarget {
+        enabled: root.enabled;
+        radius: root.border-radius;
+        activated => { root.toggled(); }
+    }
+    check-mark := Icon {
+        opacity: root.checked && !root.mixed ? 1 : 0;
+        visible: self.opacity > 0;
+        transform-scale: 0.75 + 0.25 * self.opacity;
+        animate opacity { duration: Theme.fast; easing: ease-out; }
+        source: @image-url("icons/check.svg");
+        width: 12px;
+        height: 12px;
+        tint: root.mark;
+    }
+    mixed-mark := Rectangle {
+        opacity: root.mixed ? 1 : 0;
+        visible: self.opacity > 0;
+        transform-scale: 0.75 + 0.25 * self.opacity;
+        animate opacity { duration: Theme.fast; easing: ease-out; }
+        width: 9px;
+        height: 2px;
+        border-radius: 1px;
+        background: Theme.on-accent;
+    }
+    touch := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: pointer;
+        clicked => { root.toggled(); }
+    }
+}
+
+// «different» and the value of each checked monitor
+// («HDMI-A-1: 60 fps · DP-1: 30 fps»), under a control that shows no value.
+export component MixedLine inherits Reveal {
+    in property <string> values;
+    reserve: values != "";
+    slide: 0px;
+    VerticalLayout {
+        spacing: 2px;
+        Text {
+            text: @tr("different");
+            color: Theme.muted;
+            font-size: Theme.font-s;
+            font-weight: 600;
+        }
+        Text {
+            text: root.values;
+            color: Theme.faint;
+            font-size: Theme.font-xs;
+            wrap: word-wrap;
+            min-width: 0px;
+        }
+    }
+}

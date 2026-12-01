@@ -1,0 +1,1271 @@
+// Monitors page: desktop map and display settings of one monitor.
+
+import { ScrollView } from "std-widgets.slint";
+import { PageEnter, Reveal } from "notice.slint";
+import { Theme, Labels } from "theme.slint";
+import { Backend, MonitorData } from "backend.slint";
+import { ErrorText } from "errors.slint";
+import { RejectedCallout } from "rejected.slint";
+import { Button, Callout, DetailsLink, Divider, Dot, EmptyState, Icon, Notice, PolicyRow, ReservedWrapText, Row, Section, Segmented, Spinner, StatusNote, Toggle } from "widgets.slint";
+import { MonitorMap } from "details.slint";
+import { FadingDesktopMapBadge, DesktopNotices, DesktopText } from "desktop_warning.slint";
+import { FitCard } from "fit.slint";
+import { FocusTarget } from "focus.slint";
+import { PlaybackRateCard, RateBackend } from "playback.slint";
+import { Check, MixedLine } from "checked.slint";
+import { KnobsBackend, MonitorDots, MultiKnobSlider } from "multi_knob_slider.slint";
+
+component StatusChip inherits Rectangle {
+    in property <MonitorData> m;
+    property <string> rebuilding: @tr("Restarting…");
+    property <length> indicator-size: 12px;
+    property <length> side-padding: 10px;
+    property <length> icon-gap: 7px;
+    height: 26px;
+    width: min(labels.preferred-width, 180px * Theme.font-scale)
+        + 2 * root.side-padding + root.icon-gap + root.indicator-size;
+    border-radius: 13px;
+    background: Theme.tone-color(m.tone).with-alpha(0.14);
+    animate background { duration: Theme.fast; }
+    // A vertical layout measures the widest localized label. Include all
+    // stage and pause variants, even if this monitor never enters them.
+    labels := VerticalLayout {
+        x: 0px;
+        y: 0px;
+        visible: false;
+        for stage in 10: Text {
+            text: Labels.stage(stage);
+            font-size: Theme.font-s;
+            font-weight: 600;
+        }
+        for reason in 6: Text {
+            text: Labels.monitor-state(6, false, true, true, true, reason + 2);
+            font-size: Theme.font-s;
+            font-weight: 600;
+        }
+        for label in [
+            Labels.monitor-state(0, false, false, false, false, 0),
+            Labels.monitor-state(0, false, false, true, false, 0),
+            Labels.monitor-state(6, true, false, true, true, 0),
+            Labels.monitor-state(6, false, true, true, true, 0),
+            root.rebuilding,
+        ]: Text {
+            text: label;
+            font-size: Theme.font-s;
+            font-weight: 600;
+        }
+    }
+    HorizontalLayout {
+        padding-left: root.side-padding;
+        padding-right: root.side-padding;
+        spacing: root.icon-gap;
+        Rectangle {
+            width: root.indicator-size;
+            Dot {
+                tint: Theme.tone-color(m.tone);
+                pulse: !m.reconfiguring && m.tone == 1;
+                opacity: m.reconfiguring ? 0 : 1;
+                animate opacity { duration: Theme.fast; }
+            }
+            Spinner {
+                tint: Theme.info;
+                width: root.indicator-size;
+                height: root.indicator-size;
+                opacity: m.reconfiguring ? 1 : 0;
+                visible: m.reconfiguring || self.opacity > 0;
+                animate opacity { duration: Theme.fast; }
+            }
+        }
+        Text {
+            text: m.reconfiguring ? root.rebuilding : Labels.monitor-state(m.stage, m.paused-manual, m.paused-auto, m.connected, m.has-wallpaper, m.power-reason);
+            color: Theme.text;
+            font-size: Theme.font-s;
+            font-weight: 600;
+            vertical-alignment: center;
+            overflow: elide;
+            horizontal-stretch: 1;
+        }
+    }
+}
+
+// Keep the opener's focus when the confirmation closes.
+component ForgetButton inherits Button {
+    property <bool> asking: Backend.forget-asking;
+    property <bool> opened: false;
+    busy: Backend.forget-busy;
+    callback ask();
+    clicked => {
+        root.ask();
+        root.opened = root.asking;
+    }
+    changed asking => {
+        if !root.asking && root.opened {
+            root.opened = false;
+            root.focus();
+        }
+    }
+}
+
+// A row of «All monitors»: every monitor the manager knows, a disconnected
+// one greyed with its last wallpaper. The box checks it for the panel; a
+// click on the row checks only it.
+component MonitorTile inherits Rectangle {
+    in property <MonitorData> m;
+    // Large text in a narrow window: the thumbnail gives way to the text.
+    in property <bool> thumbnail: true;
+    in property <bool> online;
+    callback clicked();
+    callback toggled();
+    callback forget();
+    height: 64px;
+    border-radius: Theme.radius-m;
+    background: m.selected ? Theme.monitor-color(m.color).with-alpha(0.1) : touch.has-hover ? Theme.hover : Theme.surface;
+    border-width: 1px;
+    border-color: m.selected ? Theme.monitor-color(m.color).with-alpha(0.6) : Theme.border;
+    clip: true;
+    // The monitor's colour on the left edge while it is checked.
+    selection-bar := Rectangle {
+        x: 0;
+        width: 4px;
+        background: Theme.monitor-color(m.color);
+        opacity: m.selected ? 1 : 0;
+        visible: self.opacity > 0;
+        animate opacity { duration: Theme.fast; easing: ease-out; }
+    }
+    animate background, border-color { duration: Theme.fast; }
+    accessible-role: list-item;
+    accessible-label: m.name;
+    accessible-description: !m.connected ? @tr("Not connected") : m.has-wallpaper ? m.wallpaper-title : @tr("No wallpaper assigned");
+    accessible-item-selectable: true;
+    accessible-item-selected: m.selected;
+    touch := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+    FocusTarget {
+        radius: root.border-radius;
+        activated => { root.clicked(); }
+    }
+    HorizontalLayout {
+        padding: 10px;
+        padding-left: 14px;
+        spacing: 12px;
+        VerticalLayout {
+            alignment: center;
+            Check {
+                checked: m.selected;
+                label: m.name;
+                tint: Theme.monitor-color(m.color);
+                mark: Theme.on-monitor;
+                toggled => { root.toggled(); }
+            }
+        }
+        if root.thumbnail: Rectangle {
+            width: 72px;
+            border-radius: 6px;
+            background: Theme.surface3;
+            clip: true;
+            opacity: m.connected ? 1 : 0.5;
+            if m.has-wallpaper: Image {
+                width: parent.width;
+                height: parent.height;
+                source: m.wallpaper-thumb;
+                image-fit: cover;
+            }
+            if !m.has-wallpaper: Icon {
+                source: @image-url("icons/monitor.svg");
+                tint: Theme.faint;
+            }
+        }
+        VerticalLayout {
+            alignment: center;
+            spacing: 3px;
+            horizontal-stretch: 1;
+            HorizontalLayout {
+                spacing: 8px;
+                Text {
+                    text: m.name;
+                    color: m.connected ? Theme.text : Theme.muted;
+                    font-size: Theme.font-m;
+                    font-weight: 700;
+                    overflow: elide;
+                }
+                Text {
+                    text: m.title;
+                    color: Theme.faint;
+                    font-size: Theme.font-s;
+                    overflow: elide;
+                    horizontal-stretch: 1;
+                }
+            }
+            Text {
+                text: !m.connected
+                    ? (m.has-wallpaper ? @tr("Last wallpaper: {}", m.wallpaper-title) : @tr("No wallpaper assigned"))
+                    : !m.has-wallpaper ? @tr("No wallpaper assigned")
+                    : Labels.power(m.power-effect, m.power-cap, m.power-reason) != "" ? m.wallpaper-title + " · " + Labels.power(m.power-effect, m.power-cap, m.power-reason)
+                    : m.process != "" ? m.wallpaper-title + " · " + m.process
+                    : m.wallpaper-title;
+                color: Theme.muted;
+                font-size: Theme.font-s;
+                overflow: elide;
+            }
+        }
+        HorizontalLayout {
+            Rectangle {
+                width: desktop-badge.shown ? desktop-badge.width + 12px : 0px;
+                animate width { duration: Theme.normal; easing: ease-out; }
+                desktop-badge := FadingDesktopMapBadge {
+                    current: m.desktop;
+                    tile-width: 200px;
+                    x: 0px;
+                    y: (parent.height - self.height) / 2 + 6px * (1 - self.opacity);
+                }
+            }
+            // Only a disconnected monitor can be forgotten (`forget-output`).
+            forget-slot := Rectangle {
+                property <bool> shown: !m.connected;
+                width: self.shown ? forget-monitor-button.preferred-width + 12px : 0px;
+                opacity: self.shown ? 1 : 0;
+                visible: self.shown || self.opacity > 0;
+                clip: true;
+                animate width, opacity { duration: Theme.normal; easing: ease-out; }
+                forget-monitor-button := ForgetButton {
+                    x: 0px;
+                    y: (parent.height - self.height) / 2 + 6px * (1 - forget-slot.opacity);
+                    width: self.preferred-width;
+                    height: self.preferred-height;
+                    text: @tr("Forget");
+                    compact: true;
+                    variant: 2;
+                    enabled: root.online && forget-slot.shown;
+                    ask => { root.forget(); }
+                }
+            }
+            StatusChip {
+                m: root.m;
+                y: (parent.height - self.height) / 2;
+            }
+        }
+    }
+}
+
+// This slot grows to the left of the row's anchor. Its contents stop
+// accepting input as soon as it closes.
+component BulkRecovery inherits Rectangle {
+    in property <bool> shown;
+    in property <bool> online;
+    width: root.shown ? recover.preferred-width + 10px : 0px;
+    height: 36px;
+    opacity: root.shown ? 1 : 0;
+    visible: root.shown || self.opacity > 0;
+    clip: true;
+    animate width, opacity { duration: Theme.normal; easing: ease-out; }
+    recover := Button {
+        x: parent.width - self.width - 10px;
+        width: self.preferred-width;
+        height: parent.height;
+        has-icon: true;
+        icon: @image-url("icons/refresh.svg");
+        text: @tr("Recover");
+        variant: 0;
+        enabled: root.online && root.shown;
+        clicked => { Backend.recover-all(); }
+    }
+}
+
+component BulkActions inherits HorizontalLayout {
+    in property <bool> online;
+    in property <bool> compact: false;
+    in property <bool> can-recover;
+    property <bool> starting: !Backend.can-stop-all && Backend.can-start-all;
+    alignment: root.compact ? start : end;
+    if !root.compact: BulkRecovery {
+        shown: root.can-recover;
+        online: root.online;
+    }
+    HorizontalLayout {
+        spacing: 10px;
+        Button {
+            height: 36px;
+            compact: root.compact;
+            has-icon: true;
+            icon: Backend.all-paused ? @image-url("icons/play.svg") : @image-url("icons/pause.svg");
+            text: Backend.all-paused ? @tr("Resume all") : @tr("Pause all");
+            alt-text: Backend.all-paused ? @tr("Pause all") : @tr("Resume all");
+            enabled: root.online && Backend.can-pause-all;
+            clicked => { Backend.pause-all(!Backend.all-paused); }
+        }
+        Button {
+            height: 36px;
+            compact: root.compact;
+            has-icon: true;
+            icon: root.starting ? @image-url("icons/play.svg") : @image-url("icons/stop.svg");
+            text: root.starting ? @tr("Start all") : @tr("Stop all");
+            alt-text: root.starting ? @tr("Stop all") : @tr("Start all");
+            variant: root.starting ? 0 : 3;
+            enabled: root.online && (root.starting || Backend.can-stop-all);
+            busy: Backend.run-all-busy;
+            clicked => {
+                if root.starting { Backend.start-all(); }
+                else { Backend.stop-all(); }
+            }
+        }
+    }
+}
+
+component MonitorError inherits Notice {
+    in property <MonitorData> monitor;
+    in property <bool> online;
+    callback details-toggled();
+    property <MonitorData> last-monitor;
+    property <MonitorData> displayed: root.shown ? root.monitor : root.last-monitor;
+    property <bool> details: false;
+    property <string> identity: monitor.name + "/" + monitor.error-key + "/" + monitor.error;
+    init => { if root.shown { root.last-monitor = root.monitor; } }
+    changed monitor => { if root.shown { root.last-monitor = root.monitor; } }
+    changed identity => { if root.shown { root.details = false; } }
+    shown: monitor.error-key != 0;
+    property <bool> can-recover: displayed.stage == 8 || displayed.stage == 9;
+    Callout {
+        tone: root.can-recover ? 3 : 2;
+        title: root.displayed.stage == 9 ? @tr("Recovery needed") : root.displayed.stage == 8 ? @tr("Display failure") : @tr("Message from the wallpaper service");
+        text: ErrorText.what(root.displayed.error-key);
+        Text {
+            text: ErrorText.todo(root.displayed.error-key);
+            color: Theme.muted;
+            font-size: Theme.font-s;
+            wrap: word-wrap;
+            min-width: 0px;
+        }
+        // The details expand above the actions, which stay at the bottom.
+        Reveal {
+            shown: root.details && root.displayed.error != "";
+            Text {
+                text: root.displayed.error;
+                color: Theme.faint;
+                font-size: Theme.font-xs;
+                wrap: word-wrap;
+                min-width: 0px;
+            }
+        }
+        if root.can-recover || root.displayed.error != "": HorizontalLayout {
+            spacing: 10px;
+            alignment: start;
+            if root.can-recover: Button {
+                text: @tr("Recover");
+                compact: true;
+                has-icon: true;
+                icon: @image-url("icons/refresh.svg");
+                enabled: root.online && root.shown;
+                clicked => { Backend.recover-checked(); }
+            }
+            if root.displayed.error != "": DetailsLink {
+                expanded: root.details;
+                enabled: root.shown;
+                clicked => {
+                    root.details-toggled();
+                    root.details = !root.details;
+                }
+            }
+        }
+    }
+}
+
+component MonitorNoticeDock inherits ScrollView {
+    in property <MonitorData> monitor;
+    in property <bool> online;
+    in property <length> height-limit;
+    out property <length> card-width: max(0px, root.content-width - 14px);
+    height: min(root.height-limit, notices.preferred-height);
+    visible: self.height > 0px;
+    enabled: monitor.error-key != 0 || monitor.rejected.key != 0
+        || monitor.reconfiguring || monitor.desktop.notices.length > 0;
+    horizontal-scrollbar-policy: always-off;
+    content-width: self.visible-width;
+    content-height: notices.preferred-height;
+    property <string> output: monitor.name;
+    property <length> scroll-range: max(0px, self.content-height - self.visible-height);
+    property <length> distance-from-bottom;
+    // While details expand above their link, keep the link at the same
+    // position even when the stack reaches the height limit.
+    function anchor-details() {
+        root.distance-from-bottom = root.scroll-range + root.content-y;
+        anchor.running = false;
+        anchor.running = true;
+    }
+    changed scroll-range => {
+        root.content-y = clamp(anchor.running
+            ? root.distance-from-bottom - root.scroll-range
+            : root.content-y, -root.scroll-range, 0px);
+    }
+    changed output => {
+        root.reset-scroll();
+    }
+    public function reset-scroll() {
+        anchor.running = false;
+        root.content-y = 0px;
+    }
+    scrolled => { anchor.running = false; }
+    anchor := Timer {
+        interval: 2 * Theme.normal + Theme.fast;
+        running: false;
+        triggered => { self.running = false; }
+    }
+    notices := VerticalLayout {
+        width: root.content-width;
+        height: self.preferred-height;
+        alignment: start;
+        // Keep text clear of the overlay scrollbar, including when it appears.
+        padding-right: 14px;
+        MonitorError {
+            monitor: root.monitor;
+            online: root.online;
+            details-toggled => { root.anchor-details(); }
+        }
+        RejectedCallout {
+            rejected: root.monitor.rejected;
+            monitor-name: root.monitor.name;
+            details-toggled => { root.anchor-details(); }
+        }
+        Notice {
+            shown: root.monitor.reconfiguring;
+            Callout {
+                tone: 0;
+                title: @tr("The wallpaper is restarting…");
+                text: @tr("To apply the change, the wallpaper starts anew; the screens stay blank for a moment. The buttons come back when it finishes.");
+            }
+        }
+        DesktopNotices {
+            desktop: root.monitor.desktop;
+            monitor-name: root.monitor.name;
+            details-toggled => { root.anchor-details(); }
+        }
+    }
+}
+
+// The mode switch always has the same space above it, including in divisor mode.
+component FrameRatePresets inherits Reveal {
+    property <[int]> presets: KnobsBackend.fps-presets;
+    property <[int]> last-presets;
+    init => { if root.shown { root.last-presets = root.presets; } }
+    changed presets => { if root.shown { root.last-presets = root.presets; } }
+    shown: presets.length > 0;
+    reserve: true;
+    slide: 0px;
+    HorizontalLayout {
+        height: 26px;
+        alignment: start;
+        spacing: 6px;
+        for preset in root.shown ? root.presets : root.last-presets: Rectangle {
+            height: 26px;
+            width: 46px;
+            border-radius: 7px;
+            background: Backend.edit-fps == preset && !Backend.mixed-frame ? Theme.accent-soft : pt.has-hover ? Theme.hover : Theme.surface2;
+            border-width: 1px;
+            border-color: Backend.edit-fps == preset && !Backend.mixed-frame ? Theme.accent.with-alpha(0.6) : Theme.border;
+            accessible-role: radio-button;
+            accessible-enabled: root.shown;
+            accessible-label: @tr("{} fps", preset);
+            accessible-checked: Backend.edit-fps == preset && !Backend.mixed-frame;
+            accessible-action-default => { if root.shown { KnobsBackend.preset(0, preset); } }
+            FocusTarget {
+                enabled: root.shown;
+                radius: 7px;
+                activated => { KnobsBackend.preset(0, preset); }
+            }
+            Text {
+                text: preset;
+                color: Theme.muted;
+                font-size: Theme.font-s;
+            }
+            pt := TouchArea {
+                enabled: root.shown;
+                mouse-cursor: pointer;
+                clicked => { KnobsBackend.preset(0, preset); }
+            }
+        }
+    }
+}
+
+export component MonitorsPage inherits Rectangle {
+    property <MonitorData> m: Backend.monitor;
+    property <bool> online: Backend.link-state == 1;
+    // Narrow windows put the primary actions under the title.
+    // Set by the window from its own width (a page's width comes from its layout).
+    in property <bool> compact: false;
+    property <bool> can-recover: Backend.headline == 1 || Backend.headline == 2;
+    property <bool> show-fact: Backend.applied-hz > 0 && !Backend.settings-dirty;
+    property <bool> active: Backend.page == 1;
+    changed active => {
+        if !root.active {
+            monitor-list.content-y = 0px;
+            dock.reset-scroll();
+        }
+    }
+
+    // "Showing 1 of 1 · waiting for a monitor: HDMI-A-1" under the title.
+    pure function activity() -> string {
+        if !root.online || !Backend.any-assignment {
+            return @tr("Which wallpaper is where and how it is shown");
+        }
+        let waiting = Backend.waiting-names == "" ? "" : @tr("waiting for monitor: {}", Backend.waiting-names);
+        // The stage comes from Rust (model::Headline): "starting" only while
+        // something prepares, a failure first.
+        let running = @tr("Running {} of {}", Backend.showing-count, Backend.present-count);
+        let head = Backend.headline == 1 ? (Backend.showing-count > 0 ? @tr("Recovery needed") + " · " + running : @tr("Recovery needed"))
+            : Backend.headline == 2 ? (Backend.showing-count > 0 ? @tr("Wallpaper failed") + " · " + running : @tr("Wallpaper failed"))
+            : Backend.headline == 3 ? running
+            : Backend.headline == 4 ? @tr("Wallpapers are starting…")
+            : Backend.headline == 5 ? @tr("Wallpapers are stopping…")
+            : Backend.headline == 6 ? @tr("Wallpapers stopped")
+            : "";
+        if head == "" { return waiting == "" ? @tr("Which wallpaper is where and how it is shown") : waiting; }
+        return waiting == "" ? head : head + " · " + waiting;
+    }
+
+    HorizontalLayout {
+        // Left: map and list.
+        VerticalLayout {
+            min-width: 0px;
+            horizontal-stretch: 1;
+            padding: 24px;
+            padding-right: 16px;
+            spacing: 16px;
+            VerticalLayout {
+                spacing: 12px;
+                HorizontalLayout {
+                    spacing: 10px;
+                    VerticalLayout {
+                        alignment: center;
+                        spacing: 2px;
+                        min-width: 0px;
+                        horizontal-stretch: 1;
+                        Text {
+                            text: @tr("Monitors");
+                            color: Theme.text;
+                            font-size: Theme.font-xxl;
+                            font-weight: 750;
+                            overflow: elide;
+                        }
+                        Text {
+                            text: root.activity();
+                            color: root.online && (Backend.headline == 1 || Backend.headline == 2) ? Theme.danger : Theme.muted;
+                            font-size: Theme.font-s;
+                            overflow: elide;
+                        }
+                    }
+                    if !root.compact: BulkActions {
+                        online: root.online;
+                        can-recover: root.can-recover;
+                        y: (parent.height - self.height) / 2;
+                        height: 36px;
+                    }
+                    if root.compact: BulkRecovery {
+                        shown: root.can-recover;
+                        online: root.online;
+                        y: (parent.height - self.height) / 2;
+                    }
+                }
+                if root.compact: BulkActions {
+                    online: root.online;
+                    compact: true;
+                }
+            }
+            // The map shows the connected monitors; the box on a tile checks
+            // it, a click checks only it.
+            map := MonitorMap {
+                monitors: Backend.monitors;
+                mode: 1;
+                show-fps: true;
+                current: Backend.monitor-index;
+                chosen(i) => { Backend.choose-only(Backend.monitors[i].name); }
+                toggled(name) => { Backend.toggle-monitor(name); }
+            }
+            monitor-list := ScrollView {
+                vertical-stretch: 1;
+                content-width: self.visible-width;
+                VerticalLayout {
+                    spacing: 8px;
+                    alignment: start;
+                    if Backend.monitors.length > 0: Text {
+                        text: @tr("All monitors");
+                        color: Theme.muted;
+                        font-size: Theme.font-s;
+                        font-weight: 700;
+                    }
+                    // Status updates change rows in place so mounted tiles can animate selection.
+                    for mon in Backend.monitors: MonitorTile {
+                        m: mon;
+                        online: root.online;
+                        thumbnail: !root.compact || Theme.font-scale < 1.15;
+                        clicked => { Backend.choose-only(mon.name); }
+                        toggled => { Backend.toggle-monitor(mon.name); }
+                        forget => { Backend.forget-monitor(mon.name); }
+                    }
+                }
+            }
+        }
+
+        // Right: settings of the chosen monitor.
+        right-panel := Rectangle {
+            property <length> apply-height: Backend.monitor-has-assignment && Backend.settings-dirty ? 64px : 0px;
+            animate apply-height { duration: Theme.normal; easing: ease-out; }
+            // Depends on the page width only, never on the header contents.
+            width: clamp(380px, root.width * 0.38, 480px);
+            background: Theme.surface;
+            if Backend.monitors.length == 0: PageEnter {
+                active: true;
+                veil-color: Theme.surface;
+                EmptyState {
+                    icon: @image-url("icons/monitor.svg");
+                    title: root.online ? @tr("No monitors found") : @tr("No connection to the wallpaper service");
+                    text: root.online ? @tr("The wallpaper service reported no monitors.") : @tr("Monitor settings appear once the wallpaper service starts.");
+                }
+            }
+            // Keep the separator above the empty-state veil.
+            Rectangle {
+                x: 0;
+                width: 1px;
+                background: Theme.border;
+            }
+            if Backend.monitors.length > 0: VerticalLayout {
+                x: 1px;
+                width: parent.width - 1px;
+                ScrollView {
+                    vertical-stretch: 1;
+                    // Content wraps to the panel; it never scrolls sideways.
+                    content-width: self.visible-width;
+                    VerticalLayout {
+                        padding: 22px;
+                        padding-bottom: 22px + dock.height;
+                        spacing: 18px;
+                        alignment: start;
+                        // Header.
+                        VerticalLayout {
+                            spacing: 8px;
+                            HorizontalLayout {
+                                spacing: 10px;
+                                Text {
+                                    text: Backend.checked-title;
+                                    min-width: 0px;
+                                    horizontal-stretch: 1;
+                                    overflow: elide;
+                                    color: Theme.text;
+                                    font-size: Theme.font-xl;
+                                    font-weight: 750;
+                                    vertical-alignment: center;
+                                }
+                                StatusChip {
+                                    m: root.m;
+                                    y: (parent.height - self.height) / 2;
+                                }
+                            }
+                            if Backend.checked-count > 1: MonitorDots {
+                                monitors: KnobsBackend.checked;
+                            }
+                            if Backend.checked-count <= 1: Text {
+                                text: m.title != "" ? m.title : @tr("Monitor not connected");
+                                color: Theme.muted;
+                                font-size: Theme.font-s;
+                                wrap: word-wrap;
+                            }
+                            if Backend.checked-count > 0: StatusNote {
+                                property <string> power: Labels.power(m.power-effect, m.power-cap, m.power-reason);
+                                data: {
+                                    text: self.power != "" ? self.power : Backend.process-line,
+                                    icon: self.power != "" ? @image-url("icons/bolt.svg") : @image-url("icons/info.svg"),
+                                    tint: self.power != "" ? Theme.warning : Theme.muted,
+                                };
+                            }
+                            if m.connected && Backend.checked-count == 1: Text {
+                                text: m.resolution + (m.refresh > 0 ? " · " + round(m.refresh * 100) / 100 + @tr(" Hz") : "") + " · " + @tr("scale {}", round(m.scale * 100) / 100);
+                                color: Theme.faint;
+                                font-size: Theme.font-s;
+                            }
+                            if m.desktop.present: Text {
+                                text: DesktopText.line(m.desktop);
+                                color: Theme.faint;
+                                font-size: Theme.font-s;
+                                wrap: word-wrap;
+                            }
+                        }
+                        // Current wallpaper.
+                        Section {
+                            title: @tr("Wallpaper");
+                            Rectangle {
+                                height: 76px;
+                                border-radius: Theme.radius-m;
+                                background: Theme.surface2;
+                                HorizontalLayout {
+                                    padding: 10px;
+                                    spacing: 12px;
+                                    Rectangle {
+                                        width: 100px;
+                                        border-radius: 7px;
+                                        clip: true;
+                                        background: Theme.surface3;
+                                        if m.has-wallpaper: Image {
+                                            width: parent.width;
+                                            height: parent.height;
+                                            source: m.wallpaper-thumb;
+                                            image-fit: cover;
+                                        }
+                                    }
+                                    VerticalLayout {
+                                        alignment: center;
+                                        spacing: 4px;
+                                        Text {
+                                            text: Backend.mixed-wallpaper ? @tr("Different wallpapers")
+                                                : m.has-wallpaper ? m.wallpaper-title : @tr("Not assigned");
+                                            color: Theme.text;
+                                            font-size: Theme.font-m;
+                                            font-weight: 600;
+                                            overflow: elide;
+                                        }
+                                        Text {
+                                            text: Backend.mixed-wallpaper ? Backend.mixed-wallpaper-values
+                                                : m.has-wallpaper ? Backend.monitor-wallpaper-dir : @tr("Choose a wallpaper in the library.");
+                                            color: Theme.faint;
+                                            font-size: Theme.font-xs;
+                                            overflow: elide;
+                                        }
+                                    }
+                                }
+                            }
+                            // Every action goes to all checked monitors at once.
+                            if Backend.monitor-has-assignment && !Backend.can-forget: HorizontalLayout {
+                                spacing: 8px;
+                                Button {
+                                    compact: true;
+                                    has-icon: true;
+                                    icon: m.paused-manual ? @image-url("icons/play.svg") : @image-url("icons/pause.svg");
+                                    text: m.paused-manual ? @tr("Resume") : @tr("Pause");
+                                    alt-text: m.paused-manual ? @tr("Pause") : @tr("Resume");
+                                    enabled: root.online && (m.stage == 6 || Backend.checked-count > 1) && !m.reconfiguring;
+                                    clicked => { Backend.pause-checked(!m.paused-manual); }
+                                }
+                                Button {
+                                    property <bool> starting: m.stage == 0;
+                                    compact: true;
+                                    has-icon: true;
+                                    icon: self.starting ? @image-url("icons/play.svg") : @image-url("icons/stop.svg");
+                                    text: self.starting ? @tr("Start") : @tr("Stop");
+                                    alt-text: self.starting ? @tr("Stop") : @tr("Start");
+                                    enabled: root.online && !m.reconfiguring;
+                                    busy: Backend.run-checked-busy;
+                                    clicked => {
+                                        if self.starting { Backend.start-checked(); }
+                                        else { Backend.stop-checked(); }
+                                    }
+                                }
+                                Rectangle { horizontal-stretch: 1; }
+                                Button {
+                                    compact: true;
+                                    variant: 3;
+                                    has-icon: true;
+                                    icon: @image-url("icons/trash.svg");
+                                    text: @tr("Remove");
+                                    enabled: root.online;
+                                    busy: Backend.remove-busy;
+                                    clicked => { Backend.remove-checked(); }
+                                }
+                            }
+                            // Only disconnected monitors checked: they can be forgotten
+                            // together with their assignment.
+                            if Backend.can-forget: HorizontalLayout {
+                                spacing: 8px;
+                                Text {
+                                    text: @tr("The assignment applies when the monitor is connected.");
+                                    color: Theme.faint;
+                                    font-size: Theme.font-s;
+                                    wrap: word-wrap;
+                                    horizontal-stretch: 1;
+                                    vertical-alignment: center;
+                                }
+                                ForgetButton {
+                                    compact: true;
+                                    variant: 3;
+                                    has-icon: true;
+                                    icon: @image-url("icons/trash.svg");
+                                    text: @tr("Forget");
+                                    enabled: root.online;
+                                    ask => { Backend.forget-checked(); }
+                                }
+                            }
+                            if !Backend.monitor-has-assignment: Button {
+                                text: @tr("Choose wallpaper");
+                                variant: 0;
+                                compact: true;
+                                clicked => { Backend.page = 0; Backend.page-changed(0); }
+                            }
+                        }
+
+                        if Backend.monitor-has-assignment: Divider { }
+
+                        // Frame rate: one slider and «In step with the monitor»
+                        // (decision `gui/protocol-2-monitors-page`).
+                        if Backend.monitor-has-assignment: Section {
+                            title: @tr("Frame rate");
+                            property <string> divisor-help: @tr("Frames follow the monitor: every frame, every 2nd, 3rd… At 120 Hz that is 120, 60, 40, 30 frames/s.");
+                            property <string> cap-help: @tr("The wallpaper draws no more than this many frames per second. Fewer frames — less load.");
+                            subtitle: Backend.edit-fps-mode == 1 ? self.divisor-help : self.cap-help;
+                            alt-subtitle: Backend.edit-fps-mode == 1 ? self.cap-help : self.divisor-help;
+                            if KnobsBackend.active: MultiKnobSlider {
+                                kind: 0;
+                            }
+                            FrameRatePresets { }
+                            Row {
+                                label: @tr("In step with the monitor");
+                                hint: @tr("Only rates that divide the monitor's refresh rate evenly: frames come at equal intervals, motion without jerks.");
+                                Toggle {
+                                    label: @tr("In step with the monitor");
+                                    y: (parent.height - self.height) / 2;
+                                    checked: Backend.edit-fps-mode == 1;
+                                    mixed: Backend.mixed-frame && Backend.mixed-frame-mode;
+                                    toggled(on) => { Backend.fps-multiple-toggled(on); }
+                                }
+                            }
+                            Reveal {
+                                shown: !Backend.mixed-frame;
+                                reserve: true;
+                                slide: 0px;
+                                Rectangle {
+                                    property <bool> uneven: Backend.edit-fps-mode == 0 && Backend.edit-fps-uneven;
+                                    height: max(48px, forecast.preferred-height + 12px);
+                                    border-radius: 8px;
+                                    background: Theme.surface2;
+                                    HorizontalLayout {
+                                        padding-left: 12px;
+                                        padding-right: 8px;
+                                        spacing: 8px;
+                                        Icon {
+                                            source: @image-url("icons/bolt.svg");
+                                            tint: Theme.accent;
+                                            width: 14px;
+                                            height: 14px;
+                                            y: (parent.height - self.height) / 2;
+                                        }
+                                        forecast := VerticalLayout {
+                                            alignment: center;
+                                            spacing: 2px;
+                                            Text {
+                                                text: root.show-fact
+                                                    ? @tr("Now {} frames/s", round(Backend.applied-hz * 10) / 10)
+                                                    : Backend.edit-expected-refresh > 0
+                                                    ? @tr("≈ {} frames/s at a refresh rate of {} Hz", round(Backend.edit-expected * 10) / 10, round(Backend.edit-expected-refresh * 100) / 100)
+                                                    : @tr("≈ {} frames/s (monitor refresh rate unknown)", round(Backend.edit-expected * 10) / 10);
+                                                color: Theme.muted;
+                                                font-size: Theme.font-s;
+                                                overflow: elide;
+                                            }
+                                            Text {
+                                                text: uneven ? @tr("Frames come at uneven intervals: motion may jerk") : @tr("Frames come at equal intervals");
+                                                color: uneven ? Theme.warning : Theme.faint;
+                                                font-size: Theme.font-xs;
+                                                overflow: elide;
+                                                animate color { duration: Theme.fast; }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        if Backend.monitor-has-assignment: Section {
+                            title: @tr("Screen updates");
+                            Segmented {
+                                accessible-label: @tr("Screen updates");
+                                options: [@tr("On change"), @tr("Constant")];
+                                dots: KnobsBackend.multiple ? KnobsBackend.presentation-dots : [];
+                                current <=> Backend.edit-presentation;
+                                changed => {
+                                    Backend.mixed-presentation = false;
+                                    Backend.settings-edited();
+                                }
+                            }
+                            Rectangle {
+                                property <string> source-help: @tr("A frame goes to the screen only when the picture changes: a still picture costs almost nothing.");
+                                property <string> fixed-help: @tr("Frames go to the screen at the set frame rate even when the picture is still. More load.");
+                                height: max(mixed.height, help.height);
+                                animate height { duration: Theme.normal; easing: ease-out; }
+                                mixed := MixedLine {
+                                    y: 0px;
+                                    width: parent.width;
+                                    shown: Backend.mixed-presentation;
+                                    values: Backend.mixed-presentation-values;
+                                }
+                                help := ReservedWrapText {
+                                    y: 0px;
+                                    width: parent.width;
+                                    text: Backend.edit-presentation == 1 ? fixed-help : source-help;
+                                    alt-text: Backend.edit-presentation == 1 ? source-help : fixed-help;
+                                    tint: Theme.faint;
+                                    visible: self.opacity > 0;
+                                    opacity: Backend.mixed-presentation ? 0 : 1;
+                                    animate opacity { duration: Theme.normal; }
+                                }
+                            }
+                        }
+
+                        if Backend.monitor-has-assignment: Section {
+                            title: @tr("When windows cover the wallpaper");
+                            subtitle: @tr("Works while “Save power automatically” is on in Settings; idle, lock and battery rules are there too.");
+                            PolicyRow {
+                                stacked: true;
+                                label: @tr("Covered by windows");
+                                hint: @tr("Windows cover almost the whole monitor");
+                                dots: KnobsBackend.multiple ? KnobsBackend.occluded-dots : [];
+                                slider: false;
+                                mode <=> Backend.edit-occ-mode;
+                                edited => {
+                                    Backend.mixed-occ = false;
+                                    Backend.settings-edited();
+                                }
+                            }
+                            if KnobsBackend.active && Backend.edit-occ-mode == 1: MultiKnobSlider {
+                                kind: 2;
+                            }
+                            MixedLine {
+                                shown: Backend.mixed-occ && Backend.edit-occ-mode != 1;
+                                values: Backend.mixed-occ-values;
+                            }
+                            PolicyRow {
+                                stacked: true;
+                                label: @tr("Fullscreen window");
+                                hint: @tr("A game, video or other window fills the screen");
+                                dots: KnobsBackend.multiple ? KnobsBackend.fullscreen-dots : [];
+                                slider: false;
+                                mode <=> Backend.edit-fs-mode;
+                                edited => {
+                                    Backend.mixed-fs = false;
+                                    Backend.settings-edited();
+                                }
+                            }
+                            if KnobsBackend.active && Backend.edit-fs-mode == 1: MultiKnobSlider {
+                                kind: 3;
+                            }
+                            MixedLine {
+                                shown: Backend.mixed-fs && Backend.edit-fs-mode != 1;
+                                values: Backend.mixed-fs-values;
+                            }
+                        }
+
+                        if Backend.monitor-has-assignment && Backend.monitor-is-video: Section {
+                            title: @tr("Advanced");
+                            Row {
+                                label: @tr("Video color conversion on the CPU (compatibility)");
+                                hint: @tr("Turn on if video colors are wrong or the video does not show. Uses more CPU.");
+                                Toggle {
+                                    y: (parent.height - self.height) / 2;
+                                    label: @tr("Video color conversion on the CPU (compatibility)");
+                                    checked: Backend.edit-video-cpu;
+                                    mixed: Backend.mixed-video;
+                                    toggled(v) => {
+                                        Backend.edit-video-cpu = v;
+                                        Backend.mixed-video = false;
+                                        Backend.settings-edited();
+                                    }
+                                }
+                            }
+                        }
+                        VerticalLayout {
+                            VerticalLayout {
+                                Reveal {
+                                    shown: Backend.monitor-has-assignment && Backend.fit-visible;
+                                    FitCard {
+                                        edited => {
+                                            Backend.mixed-fit = false;
+                                            Backend.settings-edited();
+                                        }
+                                    }
+                                    MixedLine {
+                                        top-gap: 10px;
+                                        shown: Backend.mixed-fit;
+                                        values: Backend.mixed-fit-values;
+                                    }
+                                }
+                                Reveal {
+                                    shown: Backend.monitor-has-assignment && RateBackend.mode != 0;
+                                    top-gap: Backend.fit-visible ? 18px : 0px;
+                                    PlaybackRateCard { }
+                                }
+                            }
+                            mouse-reveal := Reveal {
+                                shown: Backend.pointer-available;
+                                top-gap: Backend.monitor-has-assignment && (Backend.fit-visible || RateBackend.mode != 0) ? 18px : 0px;
+                                Section {
+                                    HorizontalLayout {
+                                        spacing: 12px;
+                                        VerticalLayout {
+                                            horizontal-stretch: 1;
+                                            alignment: center;
+                                            spacing: 2px;
+                                            pointer-label := Text {
+                                                text: @tr("This wallpaper reacts to the mouse");
+                                                color: Theme.text;
+                                                font-size: Theme.font-m;
+                                                wrap: word-wrap;
+                                            }
+                                            Rectangle {
+                                                // Reserve room for both hints at the current text width and scale.
+                                                height: max(pointer-hint.preferred-height, pointer-off-hint.preferred-height);
+                                                pointer-hint := Text {
+                                                    width: parent.width;
+                                                    y: 0px;
+                                                    text: @tr("Parallax and interaction. Clicks on the wallpaper do not go to the desktop.");
+                                                    color: Theme.muted;
+                                                    font-size: Theme.font-s;
+                                                    wrap: word-wrap;
+                                                    visible: Backend.pointer-enabled;
+                                                }
+                                                pointer-off-hint := Text {
+                                                    width: parent.width;
+                                                    y: 0px;
+                                                    text: @tr("Off for all wallpapers in Settings");
+                                                    color: Theme.muted;
+                                                    font-size: Theme.font-s;
+                                                    wrap: word-wrap;
+                                                    visible: !Backend.pointer-enabled;
+                                                }
+                                            }
+                                        }
+                                        Toggle {
+                                            label: pointer-label.text;
+                                            y: (parent.height - self.height) / 2;
+                                            checked: Backend.pointer-enabled && Backend.edit-pointer;
+                                            mixed: Backend.pointer-enabled && Backend.mixed-pointer;
+                                            enabled: Backend.pointer-enabled;
+                                            toggled(v) => {
+                                                Backend.edit-pointer = v;
+                                                Backend.mixed-pointer = false;
+                                                Backend.settings-edited();
+                                            }
+                                        }
+                                    }
+                                    MixedLine {
+                                        shown: Backend.mixed-pointer;
+                                        values: Backend.mixed-pointer-values;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                // Apply bar.
+                if Backend.monitor-has-assignment: Rectangle {
+                    height: right-panel.apply-height;
+                    visible: self.height > 0px;
+                    clip: true;
+                    background: Theme.surface2;
+                    Rectangle {
+                        y: 0;
+                        height: 1px;
+                        background: Theme.border;
+                    }
+                    HorizontalLayout {
+                        padding: 14px;
+                        spacing: 10px;
+                        VerticalLayout {
+                            horizontal-stretch: 1;
+                            alignment: center;
+                            spacing: 2px;
+                            Text {
+                                text: !root.online ? @tr("No connection to the wallpaper service")
+                                    : Backend.checked-count > 1 ? @tr("The change applies to every checked monitor")
+                                    : @tr("There are unsaved changes");
+                                color: Theme.muted;
+                                font-size: Theme.font-s;
+                            }
+                        }
+                        Button {
+                            text: @tr("Reset");
+                            variant: 2;
+                            compact: true;
+                            enabled: Backend.settings-dirty;
+                            clicked => { Backend.settings-reset(); }
+                        }
+                        Button {
+                            text: Backend.settings-busy ? @tr("Saving…")
+                                : Backend.settings-reconfiguring ? @tr("Waiting for restart…") : @tr("Apply");
+                            // Reserve space for the other two labels in every state.
+                            alt-text: Backend.settings-busy ? @tr("Apply") : @tr("Saving…");
+                            second-alt-text: !Backend.settings-busy && Backend.settings-reconfiguring
+                                ? @tr("Apply") : @tr("Waiting for restart…");
+                            variant: 0;
+                            compact: true;
+                            enabled: root.online && Backend.settings-dirty && !Backend.settings-busy && !Backend.settings-reconfiguring;
+                            clicked => { Backend.settings-apply(); }
+                        }
+                    }
+                }
+            }
+            notice-overlay := Rectangle {
+                x: 1px;
+                y: 0px;
+                width: parent.width - 1px;
+                height: max(0px, parent.height - right-panel.apply-height);
+                visible: dock.height > 0px;
+                clip: true;
+                // Hide settings behind the cards and through to the apply bar.
+                Rectangle {
+                    y: dock.y;
+                    height: parent.height - self.y;
+                    background: Theme.surface;
+                    TouchArea { }
+                }
+                // Cast one shadow around the scrollable stack, clear of the scrollbar.
+                Rectangle {
+                    x: dock.x;
+                    y: dock.y;
+                    width: dock.card-width;
+                    height: dock.height;
+                    background: Theme.surface;
+                    border-radius: Theme.radius-m;
+                    drop-shadow-blur: 16px;
+                    drop-shadow-offset-y: 4px;
+                    drop-shadow-color: #00000070;
+                }
+                dock := MonitorNoticeDock {
+                    monitor: root.m;
+                    online: root.online;
+                    x: 22px;
+                    width: parent.width - 30px;
+                    y: parent.height - self.height - min(10px, self.height);
+                    height-limit: Backend.monitors.length > 0 ? parent.height * 0.45 : 0px;
+                }
+            }
+        }
+    }
+    // Esc and Enter cancel while asking. The dialog holds focus while sending.
+    forget-dialog := Rectangle {
+        property <bool> shown: root.active && Backend.forget-asking;
+        property <bool> busy: Backend.forget-busy;
+        property <string> question: Backend.forget-question;
+        property <string> last-question;
+        property <float> progress: self.shown ? 1 : 0;
+        animate progress { duration: Theme.normal; easing: ease-out; }
+        visible: self.progress > 0 || self.shown;
+        init => {
+            let initial-progress = self.progress;
+            if self.shown {
+                self.last-question = self.question;
+                dialog-keys.focus();
+            }
+        }
+        changed question => {
+            if self.shown { self.last-question = self.question; }
+        }
+        changed shown => {
+            if self.shown {
+                self.last-question = self.question;
+                dialog-keys.focus();
+            }
+        }
+        changed busy => {
+            if self.shown && self.busy { dialog-keys.focus(); }
+        }
+        Rectangle {
+            background: #00000070;
+            opacity: forget-dialog.progress;
+        }
+        TouchArea { enabled: forget-dialog.shown; }
+        dialog-keys := FocusScope {
+            enabled: forget-dialog.shown;
+            key-pressed(event) => {
+                if forget-dialog.shown && forget-dialog.busy { return accept; }
+                if forget-dialog.shown && (event.text == Key.Escape || event.text == Key.Return) {
+                    Backend.forget-cancelled();
+                    return accept;
+                }
+                return reject;
+            }
+        }
+        Rectangle {
+            y: (parent.height - self.height) / 2 + 8px * (1 - forget-dialog.progress);
+            opacity: forget-dialog.progress;
+            width: min(440px, parent.width - 32px);
+            height: dialog.preferred-height;
+            border-radius: Theme.radius-m;
+            background: Theme.surface;
+            border-width: 1px;
+            border-color: Theme.border;
+            drop-shadow-blur: 24px;
+            drop-shadow-color: #00000060;
+            accessible-role: groupbox;
+            accessible-label: forget-dialog.last-question;
+            dialog := VerticalLayout {
+                padding: 20px;
+                spacing: 12px;
+                Text {
+                    text: forget-dialog.last-question;
+                    color: Theme.text;
+                    font-size: Theme.font-l;
+                    font-weight: 700;
+                    wrap: word-wrap;
+                }
+                Text {
+                    text: @tr("The monitor disappears from the list with its wallpaper and settings. If it is connected again, it comes back without them.");
+                    color: Theme.muted;
+                    font-size: Theme.font-s;
+                    wrap: word-wrap;
+                }
+                forget-status := Rectangle {
+                    property <bool> busy: forget-dialog.busy;
+                    property <int> error: Backend.forget-error;
+                    property <int> last-error: 0;
+                    // Two lines at the same line height used by StatusNote.
+                    height: Theme.font-s * 2.8;
+                    init => { self.last-error = self.error; }
+                    changed error => {
+                        if self.busy || self.error != 0 { self.last-error = self.error; }
+                    }
+                    changed busy => {
+                        if self.busy { self.last-error = self.error; }
+                    }
+                    HorizontalLayout {
+                        width: parent.width;
+                        height: parent.height;
+                        spacing: 7px;
+                        opacity: forget-status.busy || forget-status.error != 0 ? 1 : 0;
+                        visible: forget-status.busy || forget-status.error != 0 || self.opacity > 0;
+                        animate opacity { duration: Theme.normal; }
+                        if forget-status.busy: VerticalLayout {
+                            alignment: center;
+                            Spinner {
+                                width: 14px;
+                                height: 14px;
+                                tint: Theme.muted;
+                            }
+                        }
+                        Text {
+                            text: forget-status.last-error == 0 ? @tr("Forgetting…") : ErrorText.what(forget-status.last-error);
+                            color: forget-status.last-error == 0 ? Theme.muted : Theme.danger;
+                            font-size: Theme.font-s;
+                            vertical-alignment: center;
+                            wrap: word-wrap;
+                            overflow: elide;
+                        }
+                    }
+                }
+                HorizontalLayout {
+                    alignment: end;
+                    spacing: 8px;
+                    Button {
+                        text: @tr("Cancel");
+                        enabled: forget-dialog.shown && !forget-dialog.busy;
+                        clicked => { Backend.forget-cancelled(); }
+                    }
+                    Button {
+                        text: @tr("Forget");
+                        enabled: forget-dialog.shown;
+                        busy: Backend.forget-busy;
+                        variant: 3;
+                        has-icon: true;
+                        icon: @image-url("icons/trash.svg");
+                        clicked => { Backend.forget-confirmed(); }
+                    }
+                }
+            }
+        }
+    }
+}

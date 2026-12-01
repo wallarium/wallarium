@@ -1,0 +1,11 @@
+"use strict";
+const audio = new AudioContext({sampleRate:48000});
+const oscillator = audio.createOscillator();
+const gain = audio.createGain();
+oscillator.frequency.value = 440;
+gain.gain.value = 0.2;
+oscillator.connect(gain).connect(audio.destination);
+oscillator.start();
+audio.resume();
+let tick = 0;
+setInterval(function () { document.body.style.backgroundColor = (++tick % 2) ? "#123456" : "#654321"; }, 50);

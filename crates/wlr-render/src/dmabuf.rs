@@ -1,0 +1,1092 @@
+//! Vulkan DMA-BUF imports for NV12 video and LINEAR Web frames.
+#![allow(
+    unsafe_code,
+    reason = "raw Vulkan capability queries and DMA-BUF import"
+)]
+
+use std::{
+    collections::VecDeque,
+    fmt,
+    os::fd::{BorrowedFd, OwnedFd},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
+};
+
+use ash::vk;
+use wgpu::hal::api::Vulkan;
+
+use crate::{Gpu, RenderError};
+
+mod web_buffer;
+mod web_slots;
+pub use web_slots::{CopyOutcome, DmabufBgra, WEB_GPU_SLOTS, WebGpuSlots};
+
+pub(super) fn open_with_foreign_queue(
+    adapter: &wgpu::Adapter,
+    desc: &wgpu::DeviceDescriptor<'_>,
+) -> Result<Option<(wgpu::Device, wgpu::Queue)>, RenderError> {
+    // Let the normal request path handle limit errors and strict WebGPU limits.
+    if !desc.required_limits.check_limits(&adapter.limits()) {
+        return Ok(None);
+    }
+    let opened = {
+        // SAFETY: The guard keeps this adapter live for the entire device open.
+        let Some(hal) = (unsafe { adapter.as_hal::<Vulkan>() }) else {
+            return Ok(None);
+        };
+        let extension = ash::ext::queue_family_foreign::NAME;
+        let capabilities = hal.physical_device_capabilities();
+        // The HAL treats requesting an unadvertised extension as a usage error.
+        if !capabilities.supports_extension(extension) {
+            return Ok(None);
+        }
+        if hal.shared_instance().instance_api_version() < vk::API_VERSION_1_1
+            || capabilities.properties().api_version < vk::API_VERSION_1_1
+        {
+            return Ok(None);
+        }
+        // SAFETY: The descriptor requests features from this adapter and limits
+        // checked above. The callback only adds an advertised extension whose
+        // external-memory dependency is provided by Vulkan 1.1.
+        unsafe {
+            hal.open_with_callback(
+                desc.required_features,
+                &desc.required_limits,
+                &desc.memory_hints,
+                Some(Box::new(move |args| {
+                    if !args.extensions.contains(&extension) {
+                        args.extensions.push(extension);
+                    }
+                })),
+            )
+        }
+        .map_err(|error| RenderError::Initialization(error.to_string()))?
+    };
+    // SAFETY: The HAL device was opened from this adapter with the same descriptor.
+    unsafe { adapter.create_device_from_hal::<Vulkan>(opened, desc) }
+        .map(Some)
+        .map_err(|error| RenderError::Initialization(error.to_string()))
+}
+
+pub(super) fn has_foreign_queue(device: &wgpu::Device) -> bool {
+    // SAFETY: Only read the enabled extensions while the device guard is live.
+    unsafe { device.as_hal::<Vulkan>() }.is_some_and(|hal| {
+        hal.enabled_device_extensions()
+            .contains(&ash::ext::queue_family_foreign::NAME)
+    })
+}
+
+/// Borrowed DRM PRIME plane layout.
+#[derive(Debug, Clone, Copy)]
+pub struct DmabufPlane<'a> {
+    /// The object containing this plane.
+    pub fd: BorrowedFd<'a>,
+    /// Byte offset within the object.
+    pub offset: u32,
+    /// Byte pitch of one row.
+    pub pitch: u32,
+}
+
+/// An even-sized NV12 frame with separate luma and interleaved chroma layouts.
+#[derive(Debug, Clone, Copy)]
+pub struct DmabufNv12<'a> {
+    /// Luma extent in pixels.
+    pub extent: [u32; 2],
+    /// DRM format modifier shared by both planes.
+    pub modifier: u64,
+    /// Luma, then interleaved CbCr.
+    pub planes: [DmabufPlane<'a>; 2],
+}
+
+const CACHE_ENTRIES: usize = 24;
+const BIND_CACHE_ENTRIES: usize = CACHE_ENTRIES / 2;
+// A full NV12 surface ring revisits each plane within CACHE_ENTRIES / 2 frames.
+const STALE_FRAMES: usize = 2 * CACHE_ENTRIES;
+const MAX_PENDING: usize = 2;
+const GPU_WAIT: Duration = Duration::from_millis(250);
+
+#[derive(Debug, PartialEq, Eq)]
+struct ImportKey {
+    dev: rustix::fs::Dev,
+    ino: u64,
+    offset: u32,
+    pitch: u32,
+    modifier: u64,
+    extent: [u32; 2],
+    plane: PlaneFormat,
+}
+
+#[derive(Debug)]
+struct Import<P> {
+    id: u64,
+    key: ImportKey,
+    last_used_frame: usize,
+    plane: P,
+}
+
+#[derive(Debug)]
+struct ImportedPlane<T> {
+    image: T,
+    // Pin the DMA-BUF inode even if the driver only retains the backing GEM object.
+    _fd: OwnedFd,
+}
+
+/// Identities of the current luma and chroma imports for a frame.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct ImportedPair {
+    y: u64,
+    uv: u64,
+}
+
+#[derive(Debug)]
+struct PairBind<B> {
+    pair: ImportedPair,
+    binding: B,
+}
+
+#[derive(Debug)]
+struct Nv12Bind {
+    group: wgpu::BindGroup,
+    layout: wgpu::BindGroupLayout,
+}
+
+// Generic resource types let the unit tests exercise the same cache without GPU objects.
+#[derive(Debug)]
+struct ImportCache<P, B> {
+    // Drop bind groups before releasing the fd pins in the imports.
+    binds: VecDeque<PairBind<B>>,
+    planes: VecDeque<Import<P>>,
+    next_id: u64,
+    frame: usize,
+}
+
+impl<P, B> ImportCache<P, B> {
+    fn new() -> Self {
+        Self {
+            binds: VecDeque::new(),
+            planes: VecDeque::new(),
+            next_id: 0,
+            frame: 0,
+        }
+    }
+
+    fn import_frame(
+        &mut self,
+        y_key: ImportKey,
+        uv_key: ImportKey,
+        mut create: impl FnMut(&ImportKey) -> Result<P, RenderError>,
+    ) -> Result<ImportedPair, RenderError> {
+        self.frame = self.frame.wrapping_add(1);
+        // Hits move to the back, so stale imports are always at the front.
+        // Ages stay small even when the frame counter wraps.
+        while self
+            .planes
+            .front()
+            .is_some_and(|entry| self.frame.wrapping_sub(entry.last_used_frame) > STALE_FRAMES)
+        {
+            self.evict_oldest_plane();
+        }
+        let y = self.import(y_key, &mut create)?;
+        let uv = self.import(uv_key, create)?;
+        Ok(ImportedPair { y, uv })
+    }
+
+    fn clear(&mut self) {
+        self.binds.clear();
+        self.planes.clear();
+    }
+
+    fn evict_oldest_plane(&mut self) {
+        if let Some(evicted) = self.planes.pop_front() {
+            self.binds
+                .retain(|entry| entry.pair.y != evicted.id && entry.pair.uv != evicted.id);
+        }
+    }
+
+    fn import(
+        &mut self,
+        key: ImportKey,
+        create: impl FnOnce(&ImportKey) -> Result<P, RenderError>,
+    ) -> Result<u64, RenderError> {
+        if let Some(index) = self.planes.iter().position(|entry| entry.key == key) {
+            let mut entry = self
+                .planes
+                .remove(index)
+                .expect("the matched import is still in the queue");
+            let id = entry.id;
+            entry.last_used_frame = self.frame;
+            self.planes.push_back(entry);
+            return Ok(id);
+        }
+
+        let id = self.next_id;
+        let next_id = id
+            .checked_add(1)
+            .ok_or_else(|| RenderError::Input("DMA-BUF import IDs exhausted".into()))?;
+        let plane = create(&key)?;
+        self.next_id = next_id;
+        if self.planes.len() == CACHE_ENTRIES {
+            self.evict_oldest_plane();
+        }
+        self.planes.push_back(Import {
+            id,
+            key,
+            last_used_frame: self.frame,
+            plane,
+        });
+        Ok(id)
+    }
+
+    fn plane(&self, id: u64) -> &P {
+        &self
+            .planes
+            .iter()
+            .find(|entry| entry.id == id)
+            .expect("a just-imported plane is still cached")
+            .plane
+    }
+
+    fn bind(
+        &mut self,
+        pair: ImportedPair,
+        matches_layout: impl Fn(&B) -> bool,
+        create: impl FnOnce(&P, &P) -> Result<B, RenderError>,
+    ) -> Result<&B, RenderError> {
+        if let Some(index) = self
+            .binds
+            .iter()
+            .position(|entry| entry.pair == pair && matches_layout(&entry.binding))
+        {
+            return Ok(&self.binds[index].binding);
+        }
+
+        let binding = create(self.plane(pair.y), self.plane(pair.uv))?;
+        if self.binds.len() == BIND_CACHE_ENTRIES {
+            self.binds.pop_front();
+        }
+        self.binds.push_back(PairBind { pair, binding });
+        Ok(&self
+            .binds
+            .back()
+            .expect("the new bind group was just appended")
+            .binding)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PlaneFormat {
+    Y,
+    Uv,
+}
+
+impl PlaneFormat {
+    fn formats(self) -> (wgpu::TextureFormat, vk::Format) {
+        match self {
+            Self::Y => (wgpu::TextureFormat::R8Unorm, vk::Format::R8_UNORM),
+            Self::Uv => (wgpu::TextureFormat::Rg8Unorm, vk::Format::R8G8_UNORM),
+        }
+    }
+
+    fn bytes_per_pixel(self) -> u32 {
+        match self {
+            Self::Y => 1,
+            Self::Uv => 2,
+        }
+    }
+}
+
+#[derive(Debug)]
+struct ModifierSupport {
+    format: vk::Format,
+    modifier: u64,
+    max_extent: Option<[u32; 2]>,
+}
+
+struct SurfaceHold {
+    done: AtomicBool,
+    // The queue callback also owns this guard so dropping the renderer cannot
+    // return the VA surface while GPU work is still in flight.
+    _keep: Mutex<Box<dyn Send>>,
+}
+
+impl SurfaceHold {
+    fn new(keep: Box<dyn Send>) -> Self {
+        Self {
+            done: AtomicBool::new(false),
+            _keep: Mutex::new(keep),
+        }
+    }
+
+    fn complete(&self) {
+        self.done.store(true, Ordering::Release);
+    }
+
+    fn completed(&self) -> bool {
+        self.done.load(Ordering::Acquire)
+    }
+}
+
+impl fmt::Debug for SurfaceHold {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SurfaceHold")
+            .field("completed", &self.completed())
+            .finish_non_exhaustive()
+    }
+}
+
+#[derive(Debug)]
+pub(super) struct DmabufInput {
+    device: wgpu::Device,
+    extent: [u32; 2],
+    imports: ImportCache<ImportedPlane<wgpu::TextureView>, Nv12Bind>,
+    support: VecDeque<ModifierSupport>,
+    pending: Vec<Arc<SurfaceHold>>,
+}
+
+impl DmabufInput {
+    pub(super) fn new(device: &wgpu::Device) -> Self {
+        Self {
+            device: device.clone(),
+            extent: [0, 0],
+            imports: ImportCache::new(),
+            support: VecDeque::new(),
+            pending: Vec::new(),
+        }
+    }
+
+    pub(super) fn poll(&mut self) {
+        if !self.pending.is_empty() {
+            let _ = self.device.poll(wgpu::PollType::Poll);
+            self.reap();
+        }
+    }
+
+    pub(super) fn clear_imports(&mut self) {
+        self.imports.clear();
+    }
+
+    fn reap(&mut self) {
+        self.pending.retain(|surface| !surface.completed());
+    }
+
+    pub(super) fn retain(&mut self, queue: &wgpu::Queue, keep: Box<dyn Send>) {
+        debug_assert!(self.pending.len() < MAX_PENDING);
+        let surface = Arc::new(SurfaceHold::new(keep));
+        let completion = Arc::clone(&surface);
+        queue.on_submitted_work_done(move || completion.complete());
+        self.pending.push(surface);
+    }
+
+    /// Import both planes and return their cache identities for the next bind.
+    ///
+    /// # Safety
+    /// The frame must satisfy the DMA-BUF layout and synchronization contract of
+    /// [`crate::FrameRenderer::upload_nv12_dmabuf`].
+    pub(super) unsafe fn import_pair(
+        &mut self,
+        gpu: &Gpu,
+        frame: DmabufNv12<'_>,
+    ) -> Result<ImportedPair, RenderError> {
+        self.poll();
+        if !gpu.dmabuf_import() || self.device != gpu.device {
+            return Err(RenderError::Input(
+                "DMA-BUF import requires the renderer's Vulkan device".into(),
+            ));
+        }
+        if self.pending.len() == MAX_PENDING {
+            // The callback can cover other submissions made between the
+            // conversion and registration, so wait up to the queue's current tail.
+            self.device
+                .poll(wgpu::PollType::Wait {
+                    submission_index: None,
+                    timeout: Some(GPU_WAIT),
+                })
+                .map_err(|error| RenderError::Input(format!("DMA-BUF conversion wait: {error}")))?;
+            self.reap();
+            if self.pending.len() == MAX_PENDING {
+                return Err(RenderError::Input(
+                    "DMA-BUF conversion is still in flight".into(),
+                ));
+            }
+        }
+        let [width, height] = frame.extent;
+        let limit = gpu
+            .device
+            .limits()
+            .max_texture_dimension_2d
+            .min(crate::MAX_TEXTURE_SIDE);
+        if [width, height]
+            .into_iter()
+            .any(|side| side == 0 || side > limit || side % 2 != 0)
+        {
+            return Err(RenderError::Input("invalid NV12 DMA-BUF extent".into()));
+        }
+        if self.extent != frame.extent {
+            self.clear_imports();
+            self.extent = frame.extent;
+        }
+
+        let [y, uv] = frame.planes;
+        let y_key = plane_key(y, frame.modifier, frame.extent, PlaneFormat::Y)?;
+        let uv_key = plane_key(uv, frame.modifier, [width / 2, height / 2], PlaneFormat::Uv)?;
+        for key in [&y_key, &uv_key] {
+            self.check_support(gpu, key)?;
+        }
+
+        self.imports.import_frame(y_key, uv_key, |key| {
+            let fd = match key.plane {
+                PlaneFormat::Y => y.fd,
+                PlaneFormat::Uv => uv.fd,
+            };
+            crate::preparation::checked(gpu, "NV12 DMA-BUF plane", || {
+                // SAFETY: The caller supplies the producer's exact layout and surface lease.
+                // This image description passed the single-plane import query.
+                let ImportedPlane { image, _fd } = unsafe { import_texture(gpu, fd, key)? };
+                Ok(ImportedPlane {
+                    image: image.create_view(&Default::default()),
+                    _fd,
+                })
+            })
+        })
+    }
+
+    /// Reuse or create the binding for a just-imported pair and the given layout.
+    pub(super) fn bind(
+        &mut self,
+        pair: ImportedPair,
+        layout: &wgpu::BindGroupLayout,
+        create: impl FnOnce(
+            &wgpu::TextureView,
+            &wgpu::TextureView,
+        ) -> Result<wgpu::BindGroup, RenderError>,
+    ) -> Result<wgpu::BindGroup, RenderError> {
+        let bind = self.imports.bind(
+            pair,
+            |bind| &bind.layout == layout,
+            |y, uv| {
+                Ok(Nv12Bind {
+                    group: create(&y.image, &uv.image)?,
+                    layout: layout.clone(),
+                })
+            },
+        )?;
+        // Give the frame an owned handle while it prepares the conversion target.
+        Ok(bind.group.clone())
+    }
+
+    fn check_support(&mut self, gpu: &Gpu, key: &ImportKey) -> Result<(), RenderError> {
+        let (_, format) = key.plane.formats();
+        let modifier = key.modifier;
+        let max_extent = if let Some(cap) = self
+            .support
+            .iter()
+            .find(|cap| cap.format == format && cap.modifier == modifier)
+        {
+            cap.max_extent
+        } else {
+            let max_extent = query_support(gpu, format, modifier)?;
+            if self.support.len() == CACHE_ENTRIES {
+                self.support.pop_front();
+            }
+            self.support.push_back(ModifierSupport {
+                format,
+                modifier,
+                max_extent,
+            });
+            max_extent
+        };
+        if max_extent.is_some_and(|[w, h]| key.extent[0] <= w && key.extent[1] <= h) {
+            Ok(())
+        } else {
+            Err(RenderError::Input(format!(
+                "Vulkan cannot import {format:?} DMA-BUF modifier {modifier:#x} at {:?}",
+                key.extent
+            )))
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn seed_import_cache(
+        &mut self,
+        gpu: &Gpu,
+        layout: &wgpu::BindGroupLayout,
+        bind: impl FnOnce(&wgpu::TextureView, &wgpu::TextureView) -> wgpu::BindGroup,
+    ) {
+        use std::os::fd::AsFd;
+
+        let fd = rustix::fs::memfd_create("NV12 cache fixture", rustix::fs::MemfdFlags::CLOEXEC)
+            .unwrap();
+        rustix::fs::ftruncate(&fd, 6).unwrap();
+        let y = DmabufPlane {
+            fd: fd.as_fd(),
+            offset: 0,
+            pitch: 2,
+        };
+        let uv = DmabufPlane { offset: 4, ..y };
+        let pair = self
+            .imports
+            .import_frame(
+                plane_key(y, 0, [2, 2], PlaneFormat::Y).unwrap(),
+                plane_key(uv, 0, [1, 1], PlaneFormat::Uv).unwrap(),
+                |key| {
+                    let [width, height] = key.extent;
+                    Ok(ImportedPlane {
+                        image: crate::ImageTarget::new(gpu, width, height, key.plane.formats().0)?
+                            .view,
+                        _fd: duplicate(fd.as_fd())?,
+                    })
+                },
+            )
+            .unwrap();
+        self.bind(pair, layout, |y, uv| Ok(bind(y, uv))).unwrap();
+    }
+
+    #[cfg(test)]
+    pub(super) fn import_cache_size(&self) -> (usize, usize) {
+        (self.imports.planes.len(), self.imports.binds.len())
+    }
+}
+
+fn plane_key(
+    layout: DmabufPlane<'_>,
+    modifier: u64,
+    extent: [u32; 2],
+    plane: PlaneFormat,
+) -> Result<ImportKey, RenderError> {
+    let stat = rustix::fs::fstat(layout.fd)
+        .map_err(|error| RenderError::Input(format!("DMA-BUF fstat: {error}")))?;
+    let row_bytes = extent[0] * plane.bytes_per_pixel();
+    let min_end = u64::from(layout.offset)
+        + u64::from(extent[1] - 1) * u64::from(layout.pitch)
+        + u64::from(row_bytes);
+    if layout.pitch < row_bytes || !u64::try_from(stat.st_size).is_ok_and(|size| min_end <= size) {
+        return Err(RenderError::Input(format!(
+            "DMA-BUF {plane:?} plane exceeds its layout"
+        )));
+    }
+    Ok(ImportKey {
+        dev: stat.st_dev,
+        ino: stat.st_ino,
+        offset: layout.offset,
+        pitch: layout.pitch,
+        modifier,
+        extent,
+        plane,
+    })
+}
+
+fn duplicate(fd: BorrowedFd<'_>) -> Result<OwnedFd, RenderError> {
+    fd.try_clone_to_owned()
+        .map_err(|error| RenderError::Input(format!("DMA-BUF dup: {error}")))
+}
+
+fn query_support(
+    gpu: &Gpu,
+    format: vk::Format,
+    modifier: u64,
+) -> Result<Option<[u32; 2]>, RenderError> {
+    // SAFETY: The Vulkan adapter guard keeps the raw instance and physical device
+    // alive. This function only queries capabilities through those handles.
+    let adapter = unsafe { gpu.adapter.as_hal::<Vulkan>() }
+        .ok_or_else(|| RenderError::Input("DMA-BUF import requires a Vulkan adapter".into()))?;
+    let shared = adapter.shared_instance();
+    if shared.instance_api_version() < vk::API_VERSION_1_1 {
+        return Ok(None);
+    }
+    let instance = shared.raw_instance();
+    let physical = adapter.raw_physical_device();
+
+    // wgpu-hal passes exactly one VkSubresourceLayout to vkCreateImage.
+    let mut modifiers = vk::DrmFormatModifierPropertiesListEXT::default();
+    // SAFETY: Vulkan 1.1 is available, and the output chain is writable for the call.
+    unsafe {
+        instance.get_physical_device_format_properties2(
+            physical,
+            format,
+            &mut vk::FormatProperties2::default().push_next(&mut modifiers),
+        );
+    }
+    let mut properties = vec![
+        vk::DrmFormatModifierPropertiesEXT::default();
+        modifiers.drm_format_modifier_count as usize
+    ];
+    if properties.is_empty() {
+        return Ok(None);
+    }
+    let mut modifiers = vk::DrmFormatModifierPropertiesListEXT::default()
+        .drm_format_modifier_properties(&mut properties);
+    // SAFETY: The chained list borrows a live output array of the specified capacity.
+    unsafe {
+        instance.get_physical_device_format_properties2(
+            physical,
+            format,
+            &mut vk::FormatProperties2::default().push_next(&mut modifiers),
+        );
+    }
+    let count = modifiers.drm_format_modifier_count as usize;
+    if !properties.iter().take(count).any(|entry| {
+        entry.drm_format_modifier == modifier && entry.drm_format_modifier_plane_count == 1
+    }) {
+        return Ok(None);
+    }
+
+    let handle = vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT;
+    let mut drm = vk::PhysicalDeviceImageDrmFormatModifierInfoEXT::default()
+        .drm_format_modifier(modifier)
+        .sharing_mode(vk::SharingMode::EXCLUSIVE);
+    let mut external = vk::PhysicalDeviceExternalImageFormatInfo::default().handle_type(handle);
+    let info = vk::PhysicalDeviceImageFormatInfo2::default()
+        .format(format)
+        .ty(vk::ImageType::TYPE_2D)
+        .tiling(vk::ImageTiling::DRM_FORMAT_MODIFIER_EXT)
+        .usage(vk::ImageUsageFlags::SAMPLED)
+        .push_next(&mut drm)
+        .push_next(&mut external);
+    let mut external = vk::ExternalImageFormatProperties::default();
+    let mut properties = vk::ImageFormatProperties2::default().push_next(&mut external);
+    // SAFETY: This is the same live device and a single-mip 2D image
+    // description, with both input and output pNext chains kept live for the call.
+    match unsafe {
+        instance.get_physical_device_image_format_properties2(physical, &info, &mut properties)
+    } {
+        Ok(()) => {}
+        Err(vk::Result::ERROR_FORMAT_NOT_SUPPORTED) => return Ok(None),
+        Err(error) => {
+            return Err(RenderError::Input(format!(
+                "Vulkan DMA-BUF format query: {error}"
+            )));
+        }
+    }
+    let image = properties.image_format_properties;
+    let memory = external.external_memory_properties;
+    Ok((memory
+        .external_memory_features
+        .contains(vk::ExternalMemoryFeatureFlags::IMPORTABLE)
+        && memory.compatible_handle_types.contains(handle)
+        && image.max_mip_levels >= 1
+        && image.max_array_layers >= 1
+        && image.sample_counts.contains(vk::SampleCountFlags::TYPE_1))
+    .then_some([image.max_extent.width, image.max_extent.height]))
+}
+
+/// # Safety
+/// The fd and key must describe the same initialized, synchronized DMA-BUF plane.
+/// The Vulkan adapter must support this exact single-plane image description.
+unsafe fn import_texture(
+    gpu: &Gpu,
+    fd: BorrowedFd<'_>,
+    key: &ImportKey,
+) -> Result<ImportedPlane<wgpu::Texture>, RenderError> {
+    let label = "video DMA-BUF plane";
+    let pinned = duplicate(fd)?;
+    let fd = duplicate(fd)?;
+    let (format, _) = key.plane.formats();
+    let size = wgpu::Extent3d {
+        width: key.extent[0],
+        height: key.extent[1],
+        depth_or_array_layers: 1,
+    };
+    let texture = {
+        // SAFETY: Borrow the device only for the HAL import, with wgpu retaining ownership.
+        let device = unsafe { gpu.device.as_hal::<Vulkan>() }
+            .ok_or_else(|| RenderError::Input("Vulkan DMA-BUF device unavailable".into()))?;
+        let desc = wgpu::hal::TextureDescriptor {
+            label: Some(label),
+            size,
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format,
+            usage: wgpu::TextureUses::RESOURCE,
+            memory_flags: wgpu::hal::MemoryFlags::empty(),
+            view_formats: Vec::new(),
+        };
+        // SAFETY: The capability query matched this descriptor. The caller vouches
+        // for the DMA-BUF layout, and HAL consumes the owned fd on all paths.
+        unsafe {
+            device.texture_from_dmabuf_fd(
+                fd,
+                &desc,
+                key.modifier,
+                u64::from(key.pitch),
+                u64::from(key.offset),
+            )
+        }
+        .map_err(|error| RenderError::Input(format!("Vulkan DMA-BUF import: {error}")))?
+    };
+    let desc = wgpu::TextureDescriptor {
+        label: Some(label),
+        size,
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING,
+        view_formats: &[],
+    };
+    // SAFETY: Import used this device and an equivalent HAL descriptor. The
+    // exporter initialized the memory; the new VkImage starts in UNDEFINED.
+    // UNINITIALIZED tracks that layout; create_texture_from_hal skips zeroing.
+    let texture = unsafe {
+        gpu.device.create_texture_from_hal::<Vulkan>(
+            texture,
+            &desc,
+            wgpu::TextureUses::UNINITIALIZED,
+        )
+    };
+    Ok(ImportedPlane {
+        image: texture,
+        _fd: pinned,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{cell::Cell, sync::atomic::AtomicUsize};
+
+    struct Lease(Arc<AtomicUsize>);
+    impl Drop for Lease {
+        fn drop(&mut self) {
+            self.0.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    #[test]
+    fn retained_surface_survives_until_queue_completion_and_reap() {
+        let releases = Arc::new(AtomicUsize::new(0));
+        let renderer = Arc::new(SurfaceHold::new(Box::new(Lease(Arc::clone(&releases)))));
+        let callback = Arc::clone(&renderer);
+        assert!(!renderer.completed());
+        callback.complete();
+        drop(callback);
+        assert!(renderer.completed());
+        assert_eq!(releases.load(Ordering::Relaxed), 0);
+        drop(renderer);
+        assert_eq!(releases.load(Ordering::Relaxed), 1);
+
+        let renderer = Arc::new(SurfaceHold::new(Box::new(Lease(Arc::clone(&releases)))));
+        let callback = Arc::clone(&renderer);
+        drop(renderer);
+        assert_eq!(releases.load(Ordering::Relaxed), 1);
+        callback.complete();
+        drop(callback);
+        assert_eq!(releases.load(Ordering::Relaxed), 2);
+    }
+
+    #[derive(Default)]
+    struct BindCounts {
+        created: Cell<usize>,
+        dropped: Cell<usize>,
+    }
+
+    impl BindCounts {
+        fn bind<'a>(
+            &'a self,
+            cache: &mut ImportCache<(), TestBind<'a>>,
+            pair: ImportedPair,
+            layout: usize,
+        ) -> usize {
+            cache
+                .bind(
+                    pair,
+                    |bind| bind.layout == layout,
+                    |_, _| {
+                        let serial = self.created.get() + 1;
+                        self.created.set(serial);
+                        Ok(TestBind {
+                            serial,
+                            layout,
+                            dropped: &self.dropped,
+                        })
+                    },
+                )
+                .unwrap()
+                .serial
+        }
+    }
+
+    struct TestBind<'a> {
+        serial: usize,
+        layout: usize,
+        dropped: &'a Cell<usize>,
+    }
+
+    impl Drop for TestBind<'_> {
+        fn drop(&mut self) {
+            self.dropped.set(self.dropped.get() + 1);
+        }
+    }
+
+    fn key(surface: usize, plane: PlaneFormat) -> ImportKey {
+        ImportKey {
+            dev: 0,
+            ino: surface.try_into().unwrap(),
+            offset: 0,
+            pitch: 128,
+            modifier: 0,
+            extent: [128, 128],
+            plane,
+        }
+    }
+
+    fn import_plane(
+        cache: &mut ImportCache<(), TestBind<'_>>,
+        surface: usize,
+        plane: PlaneFormat,
+    ) -> u64 {
+        cache.import(key(surface, plane), |_| Ok(())).unwrap()
+    }
+
+    fn import_pair(cache: &mut ImportCache<(), TestBind<'_>>, surface: usize) -> ImportedPair {
+        cache
+            .import_frame(
+                key(surface, PlaneFormat::Y),
+                key(surface, PlaneFormat::Uv),
+                |_| Ok(()),
+            )
+            .unwrap()
+    }
+
+    #[test]
+    fn smaller_replacement_pool_releases_old_imports() {
+        let counts = BindCounts::default();
+        let mut cache = ImportCache::new();
+        let old_surfaces = CACHE_ENTRIES / 2;
+        let new_surfaces = 8;
+        for surface in 0..old_surfaces {
+            let pair = import_pair(&mut cache, surface);
+            counts.bind(&mut cache, pair, 0);
+        }
+
+        for frame in 0..=STALE_FRAMES {
+            if frame == STALE_FRAMES {
+                assert_eq!(
+                    counts.dropped.get(),
+                    old_surfaces - 1,
+                    "the last old surface is still cached at the age limit"
+                );
+            }
+            let surface = old_surfaces + frame % new_surfaces;
+            let pair = import_pair(&mut cache, surface);
+            assert_eq!(
+                counts.bind(&mut cache, pair, 0),
+                surface + 1,
+                "frame {frame}"
+            );
+        }
+
+        assert_eq!(
+            cache.planes.len(),
+            2 * new_surfaces,
+            "only new planes remain"
+        );
+        assert_eq!(cache.binds.len(), new_surfaces, "only new bindings remain");
+        assert_eq!(
+            counts.dropped.get(),
+            old_surfaces,
+            "all old bindings were dropped"
+        );
+        assert_eq!(
+            counts.created.get(),
+            old_surfaces + new_surfaces,
+            "new bindings were reused"
+        );
+    }
+
+    #[test]
+    fn frame_aging_keeps_full_surface_ring_cached() {
+        let counts = BindCounts::default();
+        let mut cache = ImportCache::new();
+        let surfaces = CACHE_ENTRIES / 2;
+        for frame in 0..(3 * STALE_FRAMES) {
+            let surface = frame % surfaces;
+            let pair = import_pair(&mut cache, surface);
+            assert_eq!(
+                counts.bind(&mut cache, pair, 0),
+                surface + 1,
+                "frame {frame}"
+            );
+        }
+
+        assert_eq!(
+            counts.created.get(),
+            surfaces,
+            "each binding was created once"
+        );
+        assert_eq!(counts.dropped.get(), 0, "all bindings are still live");
+    }
+
+    #[test]
+    fn bindings_distinguish_pairs_with_shared_y_plane() {
+        let counts = BindCounts::default();
+        let mut cache = ImportCache::new();
+        let y = import_plane(&mut cache, 0, PlaneFormat::Y);
+        let pair_a = ImportedPair {
+            y,
+            uv: import_plane(&mut cache, 0, PlaneFormat::Uv),
+        };
+        let pair_b = ImportedPair {
+            y,
+            uv: import_plane(&mut cache, 1, PlaneFormat::Uv),
+        };
+
+        let serial_a = counts.bind(&mut cache, pair_a, 0);
+        let serial_b = counts.bind(&mut cache, pair_b, 0);
+        assert_ne!(
+            serial_a, serial_b,
+            "different UV planes need distinct bindings"
+        );
+        assert_eq!(counts.bind(&mut cache, pair_a, 0), serial_a, "pair A hit");
+        assert_eq!(counts.bind(&mut cache, pair_b, 0), serial_b, "pair B hit");
+        assert_eq!(counts.created.get(), 2, "both bindings were reused");
+        assert_eq!(counts.dropped.get(), 0, "both bindings are live");
+
+        // Keep both planes of B recent so UV0 is the first plane evicted.
+        for surface in 2..CACHE_ENTRIES {
+            import_plane(&mut cache, 0, PlaneFormat::Y);
+            import_plane(&mut cache, 1, PlaneFormat::Uv);
+            import_plane(&mut cache, surface, PlaneFormat::Y);
+        }
+        assert_eq!(counts.dropped.get(), 1, "evicting UV0 drops binding A");
+
+        let surviving_pair = ImportedPair {
+            y: import_plane(&mut cache, 0, PlaneFormat::Y),
+            uv: import_plane(&mut cache, 1, PlaneFormat::Uv),
+        };
+        assert_eq!(surviving_pair, pair_b, "B keeps its Y and UV import IDs");
+        assert_ne!(
+            import_plane(&mut cache, 0, PlaneFormat::Uv),
+            pair_a.uv,
+            "UV0 was evicted"
+        );
+        assert_eq!(
+            counts.bind(&mut cache, surviving_pair, 0),
+            serial_b,
+            "binding B survived eviction of UV0"
+        );
+        assert_eq!(counts.created.get(), 2, "binding B was reused");
+        assert_eq!(counts.dropped.get(), 1, "only binding A was dropped");
+    }
+
+    #[test]
+    fn evicting_either_plane_drops_binding_and_reimport_rebinds() {
+        for (evicted, kept) in [
+            (PlaneFormat::Y, PlaneFormat::Uv),
+            (PlaneFormat::Uv, PlaneFormat::Y),
+        ] {
+            let counts = BindCounts::default();
+            let mut cache = ImportCache::new();
+            let pair = import_pair(&mut cache, 0);
+            assert_eq!(counts.bind(&mut cache, pair, 0), 1);
+            import_plane(&mut cache, 0, kept);
+
+            for surface in 1..CACHE_ENTRIES {
+                import_plane(&mut cache, surface, PlaneFormat::Y);
+            }
+            assert_eq!(counts.dropped.get(), 1, "evicted {evicted:?}");
+
+            // Keep the surviving plane recent while the other is imported again.
+            import_plane(&mut cache, 0, kept);
+            let reimported = import_pair(&mut cache, 0);
+            match evicted {
+                PlaneFormat::Y => {
+                    assert_ne!(reimported.y, pair.y);
+                    assert_eq!(reimported.uv, pair.uv);
+                }
+                PlaneFormat::Uv => {
+                    assert_eq!(reimported.y, pair.y);
+                    assert_ne!(reimported.uv, pair.uv);
+                }
+            }
+            assert_eq!(counts.bind(&mut cache, reimported, 0), 2);
+        }
+    }
+
+    #[test]
+    fn clearing_imports_drops_all_bindings() {
+        let counts = BindCounts::default();
+        let mut cache = ImportCache::new();
+        for surface in 0..3 {
+            let pair = import_pair(&mut cache, surface);
+            counts.bind(&mut cache, pair, 0);
+        }
+
+        cache.clear();
+
+        assert!(cache.planes.is_empty());
+        assert!(cache.binds.is_empty());
+        assert_eq!(counts.dropped.get(), 3);
+    }
+
+    #[test]
+    fn oversized_surface_ring_keeps_only_current_bindings() {
+        let counts = BindCounts::default();
+        let mut cache = ImportCache::new();
+        let limit = CACHE_ENTRIES / 2;
+        let surfaces = limit + 1;
+        let mut previous_pairs = vec![None; surfaces];
+        for frame in 0..(4 * surfaces) {
+            let surface = frame % surfaces;
+            let pair = import_pair(&mut cache, surface);
+            if let Some(previous) = previous_pairs[surface].replace(pair) {
+                assert_ne!(pair.y, previous.y, "frame {frame}");
+                assert_ne!(pair.uv, previous.uv, "frame {frame}");
+            }
+            assert_eq!(counts.bind(&mut cache, pair, 0), frame + 1);
+            assert_eq!(
+                counts.created.get() - counts.dropped.get(),
+                (frame + 1).min(limit)
+            );
+        }
+        drop(cache);
+        assert_eq!(counts.created.get(), counts.dropped.get());
+    }
+
+    #[test]
+    fn binding_limit_evicts_oldest_layout_for_live_pair() {
+        let counts = BindCounts::default();
+        let mut cache = ImportCache::new();
+        let pair = import_pair(&mut cache, 0);
+        let limit = CACHE_ENTRIES / 2;
+        for layout in 0..limit {
+            assert_eq!(counts.bind(&mut cache, pair, layout), layout + 1);
+        }
+        assert_eq!(counts.bind(&mut cache, pair, 0), 1);
+        assert_eq!(counts.bind(&mut cache, pair, limit), limit + 1);
+        assert_eq!(counts.dropped.get(), 1);
+        assert_eq!(counts.bind(&mut cache, pair, 1), 2);
+        assert_eq!(counts.bind(&mut cache, pair, 0), limit + 2);
+        assert_eq!(cache.binds.len(), limit);
+        assert_eq!(counts.dropped.get(), 2);
+    }
+
+    #[test]
+    fn failed_bind_creation_is_retried() {
+        let counts = BindCounts::default();
+        let mut cache = ImportCache::new();
+        let pair = import_pair(&mut cache, 0);
+        let mut attempts = 0;
+        let result = cache.bind(
+            pair,
+            |bind| bind.layout == 0,
+            |_, _| {
+                attempts += 1;
+                Err(RenderError::Input("injected bind failure".into()))
+            },
+        );
+        assert!(
+            matches!(result, Err(RenderError::Input(message)) if message == "injected bind failure")
+        );
+        assert_eq!(attempts, 1);
+        assert!(cache.binds.is_empty());
+
+        let pair = import_pair(&mut cache, 0);
+        assert_eq!(counts.bind(&mut cache, pair, 0), 1);
+        assert_eq!(counts.bind(&mut cache, pair, 0), 1);
+        assert_eq!(counts.created.get(), 1);
+    }
+}

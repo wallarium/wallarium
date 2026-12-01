@@ -1,0 +1,253 @@
+# Installing Wallarium
+
+English | [Русский](ru/install.md)
+
+This page covers installing Wallarium, the optional runtime for web wallpapers, starting it with
+your session and removing it. For what you need first, see
+[Requirements](../../README.md#requirements).
+
+- [Before you start](#before-you-start)
+- [Arch Linux (AUR)](#arch-linux-aur)
+- [Release archive (any distribution)](#release-archive-any-distribution)
+- [Web wallpapers: the CEF runtime](#web-wallpapers-the-cef-runtime)
+- [First run](#first-run)
+- [Start with your session](#start-with-your-session)
+- [Updating](#updating)
+- [Uninstalling](#uninstalling)
+- [Installing a source build](#installing-a-source-build)
+
+## Before you start
+
+1. **Wallpaper Engine in Steam.** Install Wallpaper Engine (app 431960) in Steam. It is a Windows
+   application, but you never run it: Wallarium only needs the files Steam downloads. If Steam does
+   not offer to install it, enable Steam Play for all other titles in Steam's Compatibility
+   settings. What matters is that `steamapps/common/wallpaper_engine` exists.
+2. **Subscribe to wallpapers** on the [Steam Workshop](https://steamcommunity.com/app/431960/workshop/).
+   Steam downloads them to `steamapps/workshop/content/431960`. Wallarium finds the regular,
+   Flatpak and Snap Steam installs and every Steam library folder by itself.
+3. **System packages.** The engine needs a Vulkan driver, FFmpeg, bubblewrap and the PulseAudio
+   client library (PipeWire's PulseAudio server works). For example:
+
+   | Distribution | Packages |
+   |---|---|
+   | Arch, CachyOS, EndeavourOS, Manjaro | `vulkan-icd-loader`, a Vulkan driver (`vulkan-intel`, `vulkan-radeon` or `nvidia-utils`), `ffmpeg`, `bubblewrap`, `libpulse` (the AUR package pulls these in) |
+   | Debian, Ubuntu | `libvulkan1`, `mesa-vulkan-drivers` (or the NVIDIA driver), `ffmpeg`, `bubblewrap`, `libpulse0` |
+   | Fedora | `vulkan-loader`, `mesa-vulkan-drivers` (or the NVIDIA driver), `ffmpeg` (RPM Fusion), `bubblewrap`, `pulseaudio-libs` |
+
+   Wallarium looks for `ffmpeg`, `ffprobe` and `bwrap` only in system directories (`/usr/bin` and
+   similar), owned by root. A copy in your home directory is not used.
+
+## Arch Linux (AUR)
+
+The packages are not published in the AUR yet. Their recipes live in this repository under
+`packaging/aur/`, and `makepkg` builds them the same way:
+
+- **`wallarium-bin`**: the prebuilt release.
+- **`wallarium-git`**: builds the latest `main` from source (takes a while; needs `cargo`).
+- **`wallarium-cef135-bin`**: the CEF runtime for web wallpapers.
+
+```sh
+git clone https://github.com/wallarium/wallarium.git
+cd wallarium/packaging/aur/wallarium-bin && makepkg -si
+```
+
+The package installs everything under `/usr`: the engine and helpers in `/usr/lib/wallarium`, the
+commands `wallarium`, `wallarium-picker`, `wallarium-tray` and `wallarium-session` in `/usr/bin`,
+the systemd user unit `wallarium.service` (not enabled), and menu entries for the picker and the
+tray. The CEF runtime for web wallpapers is a separate package that pacman lists as an optional
+dependency; install it if you want web wallpapers.
+
+Continue with [First run](#first-run).
+
+## Release archive (any distribution)
+
+Download `wallarium-0.0.1-x86_64-linux.tar.zst` and the `.sha256` file next to it from the
+[releases page](https://github.com/wallarium/wallarium/releases/latest). Then:
+
+```sh
+sha256sum -c wallarium-0.0.1-x86_64-linux.tar.zst.sha256
+tar --zstd -xf wallarium-0.0.1-x86_64-linux.tar.zst
+cd wallarium-0.0.1-x86_64-linux
+./install.sh
+```
+
+The installer works in your home directory and does not need root. It first checks the system
+dependencies and lists everything that is missing at once, then:
+
+- downloads the CEF 135.0.17 browser runtime for web wallpapers (about 370 MB), verifies its
+  SHA-256 and unpacks it into `~/.local/share/wallarium/runtime/` (skip with `--no-cef`);
+- puts the engine and its helpers in a versioned folder under `~/.local/opt/wallarium/releases/`;
+- installs the service launcher `~/.local/bin/wallarium-session` and the systemd user unit
+  `~/.config/systemd/user/wallarium.service`;
+- adds **Wallarium** (the picker) and **Wallarium tray** to your application menu;
+- records the installation in `~/.local/share/wallarium/install.json`;
+- links `wallarium`, `wallarium-picker` and `wallarium-tray` into `~/.local/bin`;
+- on a Wayland session, starts the service and the tray (`--no-start` skips that;
+  `--niri-autostart` also adds the tray to your niri config).
+
+`./install.sh --help` lists all options. Make sure `~/.local/bin` is on your `PATH`, or call the
+launcher by its full path.
+
+## Web wallpapers: the CEF runtime
+
+Scenes and videos work without it. Web wallpapers run in Chromium Embedded Framework, exactly
+version **CEF 135.0.17** (the system `cef` package of your distribution is a different version and
+will not work). If it is missing, the picker marks web wallpapers as unavailable and says why.
+
+- **AUR:** install the optional CEF runtime package that pacman suggests for `wallarium-bin` or
+  `wallarium-git`.
+- **Release archive:** `install.sh` installs it unless you passed `--no-cef`; run it again
+  without that flag to add it later (`--cef-archive FILE` uses an archive you already
+  downloaded). Only if you need a custom location, set it up by hand:
+
+  1. Download `cef_binary_135.0.17+gcbc1c5b+chromium-135.0.7049.52_linux64_minimal.tar.bz2` from
+     <https://cef-builds.spotifycdn.com/index.html> (Linux 64-bit, version 135.0.17, "Minimal
+     Distribution").
+  2. Copy its runtime files into one flat folder, for example `~/.local/opt/wallarium/cef135`:
+
+     ```sh
+     D=~/.local/opt/wallarium/cef135
+     tar -xjf cef_binary_135.0.17*_linux64_minimal.tar.bz2
+     cd cef_binary_135.0.17*_linux64_minimal
+     mkdir -p "$D/locales"
+     cp Release/libcef.so Release/libEGL.so Release/libGLESv2.so Release/libvk_swiftshader.so \
+        Release/v8_context_snapshot.bin Release/vk_swiftshader_icd.json \
+        Resources/icudtl.dat Resources/resources.pak \
+        Resources/chrome_100_percent.pak Resources/chrome_200_percent.pak "$D/"
+     cp Resources/locales/*.pak "$D/locales/"
+     chmod -R go-w "$D"
+     ```
+
+     Use real files, not symbolic links, and keep the folder writable only by you: Wallarium
+     refuses a runtime that someone else could modify.
+  3. Add the folder to `~/.local/share/wallarium/install.json` as `"cef_runtime"` (an absolute
+     path, for example `"cef_runtime": "/home/you/.local/opt/wallarium/cef135"`) and restart the
+     service: `systemctl --user restart wallarium.service`.
+
+Web wallpapers also need a distribution with merged `/usr` (`/bin`, `/lib` and `/sbin` are links
+into `/usr`). Nearly all current distributions qualify; on others the error names the entries that
+are in the way.
+
+## First run
+
+1. Start the service:
+
+   ```sh
+   wallarium-session start
+   ```
+
+   This passes your session's display variables to the systemd user manager and starts
+   `wallarium.service`. Check it with `systemctl --user status wallarium.service`.
+2. Open **Wallarium** from the application menu, or run `wallarium-picker`.
+3. The setup wizard walks you through four steps: your library (Steam folders found, your own
+   folders), the shared Wallpaper Engine assets (found automatically in
+   `steamapps/common/wallpaper_engine/assets`; many scenes need them), the monitor, and a first
+   wallpaper chosen from ones the engine reports as fully supported.
+4. Optional: start the tray icon with `wallarium-tray`.
+
+The picker works without the service too: you can browse the catalog, but applying needs the service.
+
+## Start with your session
+
+The unit is not enabled on install, because a wallpaper service has to start after your compositor,
+inside your graphical session. Ask your compositor to run `wallarium-session start` at login. The
+service then restores the wallpapers you had.
+
+**niri** (`~/.config/niri/config.kdl`):
+
+```kdl
+spawn-at-startup "wallarium-session" "start"
+spawn-at-startup "wallarium-tray" "--wait-for-host" "30"
+```
+
+Optionally, keep wallpapers visible in the overview backdrop with a layer rule. Anchor the pattern
+as shown: Wallarium uses a second, invisible surface named `wallarium-input` for mouse input, and
+an unanchored rule would move that one too.
+
+```kdl
+layer-rule {
+    match namespace="^wallarium$"
+    place-within-backdrop true
+}
+```
+
+**Hyprland** (`~/.config/hypr/hyprland.conf`). The first part lets the service see Hyprland's IPC,
+which it uses to pause under fullscreen windows:
+
+```ini
+exec-once = systemctl --user import-environment HYPRLAND_INSTANCE_SIGNATURE && wallarium-session start
+exec-once = wallarium-tray --wait-for-host 30
+```
+
+**Sway** (`~/.config/sway/config`):
+
+```
+exec systemctl --user import-environment SWAYSOCK && wallarium-session start
+exec wallarium-tray --wait-for-host 30
+```
+
+**KDE Plasma:** System Settings, Autostart, Add, Add Login Script, and pick a small script that runs
+`wallarium-session start`. Add **Wallarium tray** as an autostart application if you want the icon.
+
+**Cinnamon, MATE, XFCE (X11, experimental):** the AUR package installs an autostart entry for these
+desktops. With the release archive, create `~/.config/autostart/wallarium.desktop` yourself, with
+the absolute path of the launcher (replace `/home/you`):
+
+```ini
+[Desktop Entry]
+Type=Application
+Name=Wallarium session
+Exec=/home/you/.local/bin/wallarium-session session
+OnlyShowIn=X-Cinnamon;XFCE;MATE;
+NoDisplay=true
+```
+
+The `session` action starts the service with this session's display and stops it when you log out.
+
+`--wait-for-host 30` lets the tray wait up to 30 seconds for your panel to appear. Without a panel
+that shows tray icons the tray exits with code 3 and a message; that is expected, and the picker is
+still in the application menu.
+
+## Updating
+
+- **AUR:** update as usual (rebuild the package from the new recipe with `makepkg -si`).
+- **Release archive:** download the new archive and run its `install.sh`. It stops the running
+  service, switches to the new version, keeps the previous one next to it and starts the service
+  again if it was running.
+
+There are no migrations between versions: if the saved state format changed, the old file is moved
+aside as `<name>.old-v<N>`, the service starts clean and you choose your wallpapers again. Your
+Steam library is never touched.
+
+## Uninstalling
+
+1. Stop the service: `systemctl --user stop wallarium.service`, and remove the autostart lines you
+   added.
+2. **AUR:** `sudo pacman -R wallarium-bin` (or `wallarium-git`).
+   **Release archive:** run `./uninstall.sh` from the archive. It stops the service and removes the
+   releases, launcher, unit, menu entries, icons and the CEF runtime. Your settings and saved
+   wallpapers stay; `./uninstall.sh --purge` removes them too.
+3. AUR only: optionally remove your settings and saved state: `~/.config/wallarium`, `~/.cache/wallarium`,
+   `~/.local/share/wallarium`, `~/.local/state/wallarium` and `~/.local/state/wallarium-store`.
+
+## Installing a source build
+
+After [building from source](../../README.md#building-from-source), install the build as your user
+service and add the picker and tray. Run these from the repository; every command accepts
+`--dry-run` to print its plan first.
+
+```sh
+# Engine, helpers, launcher and systemd user unit; starts the service.
+python3 tools/package.py engine-install --release-dir wallarium-dev \
+  --from-target target/release --start
+
+# Picker and tray from the same release; add --niri-autostart to start the tray with niri.
+REL=~/.local/opt/wallarium/releases/wallarium-dev
+python3 tools/package.py gui-bundle --release-dir "$REL" \
+  --target-dir target/release --data-dir crates/wlr-gui/data
+python3 tools/package.py gui-install --release-dir "$REL"
+```
+
+Add `--cef-runtime /absolute/path/to/cef135` to `engine-install` to enable web wallpapers (see
+[the CEF runtime](#web-wallpapers-the-cef-runtime) for the folder layout). For a newer build, run
+`engine-install` again with a new `--release-dir` name; `gui-uninstall` removes the menu entries.

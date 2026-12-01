@@ -1,0 +1,90 @@
+// «Speed of effects»: playback rate of a monitor on the monitors
+// page. Rust side: src/bin/wallarium-picker/rate_ui.rs, logic: wlr_gui::playback.
+// Knobs send changes on release; presets send them immediately.
+
+import { FocusTarget } from "focus.slint";
+import { Theme } from "theme.slint";
+import { Section, StatusNote } from "widgets.slint";
+import { KnobRowData, KnobsBackend, MultiKnobSlider } from "multi_knob_slider.slint";
+
+export global RateBackend {
+    // 0 hidden (not inspected or unknown), 1 Web wallpaper,
+    // 2 unsupported (engine reason in `reason`), 3 slider.
+    in property <int> mode: 0;
+    in property <string> reason;
+    // Presets inside the range.
+    in property <[float]> presets: [];
+    // Rate the process applies now, 0 while it does not report one.
+    in property <float> applied: 0;
+    // A remembered rate that did not fit the new wallpaper: what the user had
+    // and what was set instead (0 when nothing was held to a limit).
+    in property <float> clamped-from: 0;
+    in property <float> clamped-to: 0;
+}
+
+export component PlaybackRateCard inherits Section {
+    property <KnobRowData> rate-row: KnobsBackend.rows[1];
+    title: @tr("Speed of effects");
+    subtitle: RateBackend.mode == 3 ? @tr("How fast the wallpaper's animation, video and sound run. Applied right away.") : "";
+
+    if RateBackend.mode == 1: Text {
+        text: @tr("Web wallpapers do not support changing the speed");
+        color: Theme.muted;
+        font-size: Theme.font-s;
+        wrap: word-wrap;
+    }
+    if RateBackend.mode == 2: Text {
+        text: RateBackend.reason != "" ? @tr("Speed cannot be changed: {}", RateBackend.reason) : @tr("These wallpapers do not support changing the speed");
+        color: Theme.muted;
+        font-size: Theme.font-s;
+        wrap: word-wrap;
+    }
+    if RateBackend.mode == 3 && KnobsBackend.active: MultiKnobSlider {
+        kind: 1;
+    }
+    if RateBackend.mode == 3 && KnobsBackend.active: HorizontalLayout {
+        spacing: 6px;
+        alignment: start;
+        for preset in RateBackend.presets: Rectangle {
+            property <bool> chosen: root.rate-row.knobs.length == 1
+                && abs(root.rate-row.knobs[0].numeric-value - preset) < 0.005;
+            height: 26px;
+            width: 52px;
+            border-radius: 7px;
+            background: chosen ? Theme.accent-soft : pt.has-hover ? Theme.hover : Theme.surface2;
+            border-width: 1px;
+            border-color: chosen ? Theme.accent.with-alpha(0.6) : Theme.border;
+            animate background, border-color { duration: Theme.fast; }
+            accessible-role: button;
+            accessible-label: @tr("{}×", preset);
+            accessible-checked: chosen;
+            accessible-action-default => { KnobsBackend.preset(1, preset); }
+            // Keyboard: Tab reaches each preset, Enter or Space picks it.
+            FocusTarget {
+                radius: 7px;
+                activated => { KnobsBackend.preset(1, preset); }
+            }
+            Text {
+                text: @tr("{}×", preset);
+                color: chosen ? Theme.text : Theme.muted;
+                animate color { duration: Theme.fast; }
+                font-size: Theme.font-s;
+                font-weight: chosen ? 600 : 500;
+            }
+            pt := TouchArea {
+                mouse-cursor: pointer;
+                clicked => { KnobsBackend.preset(1, preset); }
+            }
+        }
+    }
+    if RateBackend.mode == 3: StatusNote {
+        property <bool> clamped: RateBackend.clamped-from > 0;
+        has-icon: false;
+        data: {
+            text: self.clamped
+                ? @tr("{}× is outside what these wallpapers allow — set to {}×", round(RateBackend.clamped-from * 100) / 100, round(RateBackend.clamped-to * 100) / 100)
+                : RateBackend.applied > 0 ? @tr("Applied: {}×", round(RateBackend.applied * 100) / 100) : "",
+            tint: self.clamped ? Theme.warning : Theme.faint,
+        };
+    }
+}

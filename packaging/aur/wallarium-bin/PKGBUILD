@@ -1,0 +1,123 @@
+# Prebuilt Wallarium from the GitHub release archive (tools/package.py release-archive).
+#
+# Same layout as wallarium-git (everything root-owned beneath /usr):
+#   /usr/lib/wallarium/bin/        engine, helpers, workers, picker, tray
+#   /usr/lib/wallarium/wallarium-session   service launcher
+#   /usr/lib/systemd/user/wallarium.service       user unit (not enabled)
+#   /usr/bin/{wallarium,wallarium-picker,wallarium-tray,wallarium-session}
+#                                                             symlinks for the shell
+# The launcher and the unit come from the archive's share/systemd templates with the system paths
+# substituted. The CEF runtime for Web wallpapers is the separate package wallarium-cef135-bin.
+
+# SHA-256 of the release archive. Filled by tools/package.py aur-bin-update from the archive's
+# .sha256 file when a release is cut; makepkg refuses an empty value.
+_archive_sha256=''
+
+pkgname=wallarium-bin
+_name=wallarium
+pkgver=0.0.1
+pkgrel=1
+pkgdesc='Live wallpaper engine for Wayland (Wallpaper Engine scenes, video and web wallpapers), prebuilt'
+arch=('x86_64')
+url='https://github.com/wallarium/wallarium'
+license=('GPL-3.0-or-later')
+depends=(
+  'libgcc' 'glibc'
+  'libpulse'              # linked: audio playback and analysis
+  'fontconfig'            # linked by wallarium-picker
+  'wayland'               # libwayland-client, loaded at run time
+  'libxkbcommon'          # keyboard maps for the picker, loaded at run time
+  'vulkan-icd-loader'     # libvulkan.so.1 for wgpu, loaded at run time
+  'vulkan-driver'         # any system Vulkan ICD
+  'libglvnd'              # EGL/GL for the picker (FemtoVG), loaded at run time
+  'ffmpeg'                # /usr/bin/ffmpeg, ffprobe: video, scene sound (subprocess)
+  'bubblewrap'            # /usr/bin/bwrap: web sandbox, shader/script workers
+  'systemd'               # systemd-run, systemctl, the user manager
+  'coreutils'             # /usr/bin/timeout inside the sandbox
+  'bash'                  # /usr/bin/sh for the launcher
+)
+optdepends=(
+  'wallarium-cef135-bin: web wallpapers (CEF 135 runtime in /usr/lib/wallarium/cef135)'
+)
+provides=("${_name}")
+conflicts=("${_name}" "${_name}-git")
+options=('!strip' '!debug')   # the archive's binaries are already stripped of debug info
+install="${_name}.install"
+_archive="${_name}-${pkgver}-x86_64-linux.tar.zst"
+source=("${_archive}::https://github.com/wallarium/wallarium/releases/download/v${pkgver}/${_archive}")
+sha256sums=("${_archive_sha256}")
+
+_libdir="/usr/lib/${_name}"
+_bins=(wallarium wlr-cef-helper wlr-shader-worker wlr-script-worker wallarium-picker wallarium-tray)
+_top="${_name}-${pkgver}-x86_64-linux"
+
+# Fails when pattern $1 is in file $2. A plain `! grep` would not stop makepkg: errexit ignores a
+# negated command.
+_absent() {
+  if grep -q -- "$1" "$2"; then
+    echo "$2: unexpected $1" >&2
+    return 1
+  fi
+}
+
+prepare() {
+  if [ -z "${_archive_sha256}" ]; then
+    echo "_archive_sha256 is empty: run tools/package.py aur-bin-update --archive ${_archive}" >&2
+    return 1
+  fi
+  if ! grep -q "^  \"version\": \"${pkgver}\",\{0,1\}\$" "${_top}/release-info.json"; then
+    echo "${_top}/release-info.json is not version ${pkgver}" >&2
+    return 1
+  fi
+}
+
+package() {
+  cd "${_top}"
+
+  local bin
+  for bin in "${_bins[@]}"; do
+    install -Dm0755 "bin/${bin}" "${pkgdir}${_libdir}/bin/${bin}"
+  done
+
+  # Launcher: the release template with the installed engine path; root-owned 0755 (decision
+  # `groups/service-attestation-by-contract`).
+  sed "s|@ENGINE@|${_libdir}/bin/wallarium|" share/systemd/wallarium-session.in > "${srcdir}/wallarium-session"
+  grep -qx "engine='${_libdir}/bin/wallarium'" "${srcdir}/wallarium-session"
+  _absent '@ENGINE@' "${srcdir}/wallarium-session"
+  install -Dm0755 "${srcdir}/wallarium-session" "${pkgdir}${_libdir}/wallarium-session"
+
+  # Unit: the release unit with the launcher path (decision `manager/service-contract-no-execstartpost`).
+  sed -e "s|%h/.local/bin/wallarium-session|${_libdir}/wallarium-session|g" \
+    -e '1i # Packaged copy of dist/systemd/wallarium.service (launcher path substituted).' \
+    share/systemd/wallarium.service > "${srcdir}/wallarium.service"
+  grep -qx "ExecStart=${_libdir}/wallarium-session serve" "${srcdir}/wallarium.service"
+  grep -qx "ExecStop=${_libdir}/wallarium-session stop" "${srcdir}/wallarium.service"
+  _absent '^ExecStartPost' "${srcdir}/wallarium.service"
+  _absent '%h' "${srcdir}/wallarium.service"
+  install -Dm0644 "${srcdir}/wallarium.service" "${pkgdir}/usr/lib/systemd/user/wallarium.service"
+
+  # System install record (decision `packaging/system-install-json`).
+  sed "s|@LIBDIR@|${_libdir}|g" "${startdir}/install.json.in" > "${srcdir}/install.json"
+  _absent '@' "${srcdir}/install.json"
+  install -Dm0644 "${srcdir}/install.json" "${pkgdir}/usr/share/${_name}/install.json"
+
+  install -dm0755 "${pkgdir}/usr/bin"
+  for bin in wallarium wallarium-picker wallarium-tray; do
+    ln -s "../lib/${_name}/bin/${bin}" "${pkgdir}/usr/bin/${bin}"
+  done
+  ln -s "../lib/${_name}/wallarium-session" "${pkgdir}/usr/bin/wallarium-session"
+
+  install -Dm0644 -t "${pkgdir}/usr/share/applications" \
+    share/gui/wallarium-picker.desktop share/gui/wallarium-tray.desktop
+  # X11 session hook (decision `platform/x11-xdg-autostart`).
+  install -Dm0644 share/xdg/wallarium.desktop "${pkgdir}/etc/xdg/autostart/wallarium.desktop"
+  install -Dm0644 share/gui/wallarium.svg \
+    "${pkgdir}/usr/share/icons/hicolor/scalable/apps/wallarium.svg"
+  local size
+  for size in 22 32 48 64 128 256; do
+    install -Dm0644 "share/gui/icons/wallarium-${size}.png" \
+      "${pkgdir}/usr/share/icons/hicolor/${size}x${size}/apps/wallarium.png"
+  done
+
+  install -Dm0644 -t "${pkgdir}/usr/share/licenses/${pkgname}" share/licenses/* LICENSE THIRD-PARTY-NOTICES.md
+}

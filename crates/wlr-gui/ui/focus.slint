@@ -1,0 +1,55 @@
+// Keyboard focus for the picker's own controls (decision `gui/focus-target-keyboard-ring`): a visible
+// ring and one focus target that the controls put inside themselves.
+
+import { Theme } from "theme.slint";
+
+// A 2 px ring in Theme.focus, 3 px outside its parent's edge.
+export component FocusRing inherits Rectangle {
+    in property <bool> show;
+    in property <length> radius: 8px;
+    // Distance outside the parent's edge; negative draws inside (a parent that clips).
+    in property <length> offset: 3px;
+    // Fills the parent (the default size of a child); the ring is drawn around it.
+    opacity: root.show ? 1 : 0;
+    visible: self.opacity > 0;
+    animate opacity { duration: Theme.fast; }
+    accessible-role: none;
+    Rectangle {
+        x: -root.offset;
+        y: -root.offset;
+        width: root.width + 2 * root.offset;
+        height: root.height + 2 * root.offset;
+        border-radius: max(0px, root.radius + root.offset);
+        border-width: 2px;
+        border-color: Theme.focus;
+    }
+}
+
+// Fills its parent and makes it a Tab stop: Enter and Space activate, other
+// keys go to `keyed` first (arrows of a segmented control), the ring shows
+// while it has focus. A click does not focus it, so the ring appears only
+// when one works with the keyboard. Put it first among the parent's children:
+// the parent's TouchArea stays on top for the mouse.
+export component FocusTarget inherits FocusScope {
+    in property <length> radius: 8px;
+    in property <length> ring-offset: 3px;
+    callback activated();
+    // Return true when the key was handled.
+    callback keyed(KeyEvent) -> bool;
+    focus-on-click: false;
+    key-pressed(event) => {
+        if root.keyed(event) {
+            return accept;
+        }
+        if event.text == Key.Return || event.text == " " {
+            root.activated();
+            return accept;
+        }
+        return reject;
+    }
+    FocusRing {
+        show: root.has-focus;
+        radius: root.radius;
+        offset: root.ring-offset;
+    }
+}

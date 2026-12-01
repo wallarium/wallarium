@@ -1,0 +1,203 @@
+// Color property editor: swatch, hue / saturation / brightness strips and presets.
+
+import { Reveal } from "notice.slint";
+import { Theme } from "theme.slint";
+import { Icon } from "widgets.slint";
+import { FocusTarget } from "focus.slint";
+
+component Strip inherits Rectangle {
+    in property <brush> fill;
+    in-out property <float> value; // 0..1
+    in property <color> knob;
+    in property <bool> enabled: true;
+    in property <string> label;
+    callback moved(float, bool);
+    height: 14px;
+    border-radius: 7px;
+    background: fill;
+    border-width: 1px;
+    border-color: #ffffff18;
+    accessible-role: slider;
+    accessible-label: root.label;
+    accessible-value: round(root.value * 100) + "%";
+    accessible-value-minimum: 0;
+    accessible-value-maximum: 100;
+    accessible-value-step: 2;
+    accessible-enabled: root.enabled;
+    function nudge(delta: float) {
+        root.value = clamp(root.value + delta, 0, 1);
+        root.moved(root.value, true);
+    }
+    accessible-action-increment => { if root.enabled { root.nudge(0.02); } }
+    accessible-action-decrement => { if root.enabled { root.nudge(-0.02); } }
+    // Left/Right move by 2 %, Page Up/Down by 10 %, Home/End to the ends.
+    FocusTarget {
+        enabled: root.enabled;
+        radius: root.border-radius;
+        keyed(event) => {
+            if event.text == Key.LeftArrow || event.text == Key.DownArrow { root.nudge(-0.02); return true; }
+            if event.text == Key.RightArrow || event.text == Key.UpArrow { root.nudge(0.02); return true; }
+            if event.text == Key.PageDown { root.nudge(-0.1); return true; }
+            if event.text == Key.PageUp { root.nudge(0.1); return true; }
+            if event.text == Key.Home { root.nudge(-1); return true; }
+            if event.text == Key.End { root.nudge(1); return true; }
+            return false;
+        }
+    }
+    Rectangle {
+        x: root.value * (parent.width - self.width);
+        width: 16px;
+        height: 16px;
+        y: -1px;
+        border-radius: 8px;
+        background: root.knob;
+        border-width: 2px;
+        border-color: #ffffff;
+        drop-shadow-blur: 3px;
+        drop-shadow-color: #00000080;
+    }
+    touch := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: pointer;
+        pointer-event(event) => {
+            if event.kind == PointerEventKind.down {
+                root.value = clamp(self.mouse-x / self.width, 0, 1);
+                root.moved(root.value, false);
+            }
+            if event.kind == PointerEventKind.up {
+                root.moved(root.value, true);
+            }
+        }
+        moved => {
+            if self.pressed {
+                root.value = clamp(self.mouse-x / self.width, 0, 1);
+                root.moved(root.value, false);
+            }
+        }
+    }
+}
+
+export component ColorPicker inherits VerticalLayout {
+    in property <string> label;
+    in property <color> value;
+    in property <bool> enabled: true;
+    callback changed(color, bool);
+    property <bool> open: false;
+    property <float> hue: value.to-hsv().hue / 360;
+    property <float> sat: value.to-hsv().saturation;
+    property <float> val: value.to-hsv().value;
+    property <color> current: hsv(hue * 360, sat, val);
+    property <bool> palette-open: root.open && root.enabled;
+
+    function emit(final: bool) {
+        root.changed(root.current, final);
+    }
+
+    HorizontalLayout {
+        spacing: 10px;
+        Text {
+            text: root.label;
+            color: Theme.text;
+            font-size: Theme.font-m;
+            horizontal-stretch: 1;
+            vertical-alignment: center;
+            wrap: word-wrap;
+            min-width: 0px;
+        }
+        Rectangle {
+            width: 44px;
+            height: 26px;
+            border-radius: 7px;
+            background: root.current;
+            border-width: 1px;
+            border-color: touch.has-hover && root.enabled ? #ffffff80 : #ffffff30;
+            opacity: root.enabled ? 1 : 0.6;
+            animate border-color, opacity { duration: Theme.fast; }
+            accessible-role: button;
+            accessible-label: root.label;
+            accessible-expandable: true;
+            accessible-expanded: root.open;
+            FocusTarget {
+                enabled: root.enabled;
+                radius: 7px;
+                activated => { root.open = !root.open; }
+                keyed(event) => {
+                    if event.text == Key.Escape && root.open { root.open = false; return true; }
+                    return false;
+                }
+            }
+            touch := TouchArea {
+                enabled: root.enabled;
+                mouse-cursor: pointer;
+                clicked => { root.open = !root.open; }
+            }
+        }
+    }
+    Reveal {
+        shown: root.palette-open;
+        top-gap: 8px;
+        VerticalLayout {
+            spacing: 10px;
+            padding: 10px;
+            padding-top: 4px;
+            Strip {
+                enabled: root.palette-open;
+                fill: @linear-gradient(90deg, #ff0000 0%, #ffff00 17%, #00ff00 33%, #00ffff 50%, #0000ff 67%, #ff00ff 83%, #ff0000 100%);
+                label: @tr("Hue");
+                value <=> root.hue;
+                knob: hsv(root.hue * 360, 1, 1);
+                moved(v, final) => { root.emit(final); }
+            }
+            Strip {
+                enabled: root.palette-open;
+                fill: @linear-gradient(90deg, hsv(root.hue * 360, 0, root.val) 0%, hsv(root.hue * 360, 1, root.val) 100%);
+                label: @tr("Saturation");
+                value <=> root.sat;
+                knob: root.current;
+                moved(v, final) => { root.emit(final); }
+            }
+            Strip {
+                enabled: root.palette-open;
+                fill: @linear-gradient(90deg, #000000 0%, hsv(root.hue * 360, root.sat, 1) 100%);
+                label: @tr("Brightness");
+                value <=> root.val;
+                knob: root.current;
+                moved(v, final) => { root.emit(final); }
+            }
+            HorizontalLayout {
+                spacing: 6px;
+                for preset[i] in [#ffffff, #ff5a5a, #ffa53d, #ffe14d, #5be37d, #4cc9f0, #5b7cff, #b26bff, #ff6bcb, #000000]: Rectangle {
+                    width: 20px;
+                    height: 20px;
+                    border-radius: 10px;
+                    background: preset;
+                    border-width: 1px;
+                    border-color: #ffffff40;
+                    accessible-role: button;
+                    accessible-enabled: root.palette-open;
+                    accessible-label: @tr("Preset colour {}", i + 1);
+                    FocusTarget {
+                        enabled: root.palette-open;
+                        radius: 10px;
+                        activated => {
+                            root.hue = preset.to-hsv().hue / 360;
+                            root.sat = preset.to-hsv().saturation;
+                            root.val = preset.to-hsv().value;
+                            root.emit(true);
+                        }
+                    }
+                    TouchArea {
+                        enabled: root.palette-open;
+                        mouse-cursor: pointer;
+                        clicked => {
+                            root.hue = preset.to-hsv().hue / 360;
+                            root.sat = preset.to-hsv().saturation;
+                            root.val = preset.to-hsv().value;
+                            root.emit(true);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

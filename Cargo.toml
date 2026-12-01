@@ -1,0 +1,93 @@
+[workspace]
+resolver = "3"
+members = ["crates/wlr-content", "crates/wlr-cpu", "crates/wlr-render", "crates/wlr-app", "crates/wlr-platform", "crates/wlr-web", "crates/wlr-video", "crates/wlr-audio", "crates/wlr-script", "crates/wlr-script-protocol", "crates/wlr-control", "crates/wlr-shader-worker", "crates/wlr-host-env", "crates/wlr-gui", "crates/wlr-process"]
+
+[workspace.package]
+version = "0.0.1"
+edition = "2024"
+license = "GPL-3.0-or-later"
+publish = false
+rust-version = "1.100"
+
+[workspace.dependencies]
+wlr-content = { path = "crates/wlr-content" }
+wlr-cpu = { path = "crates/wlr-cpu" }
+wlr-render = { path = "crates/wlr-render" }
+wlr-platform = { path = "crates/wlr-platform" }
+wlr-video = { path = "crates/wlr-video" }
+wlr-web = { path = "crates/wlr-web" }
+wlr-audio = { path = "crates/wlr-audio" }
+wlr-script = { path = "crates/wlr-script" }
+wlr-script-protocol = { path = "crates/wlr-script-protocol" }
+wlr-control = { path = "crates/wlr-control" }
+wlr-shader-worker = { path = "crates/wlr-shader-worker" }
+wlr-host-env = { path = "crates/wlr-host-env" }
+wlr-process = { path = "crates/wlr-process" }
+wgpu = { version = "=30.0.2", default-features = false, features = ["std", "parking_lot", "vulkan", "wgsl"] }
+# Query DRM modifier and DMA-BUF import capabilities through wgpu-hal's Vulkan instance.
+ash = "=0.38.0"
+bytemuck = { version = "=1.25.2", features = ["derive"] }
+pollster = "=0.4.0"
+noise = { version = "=0.9.0", default-features = false }
+# Dedicated pool for per-frame CPU work.
+rayon = "=1.12.0"
+image = { version = "=0.25.10", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
+thiserror = "=2.0.18"
+# Windows FFI (fs_beneath, wlr-host-env); already in Cargo.lock through rustix/polling.
+windows-sys = "=0.61.2"
+rustix = { version = "=1.1.6", features = ["fs", "time", "event", "net", "thread"] }
+anyhow = "=1.0.103"
+signal-hook = { version = "=0.4.4", default-features = false }
+signal-hook-registry = "=1.4.8"
+serde_json = "=1.0.150"
+serde = { version = "=1.0.229", features = ["derive"] }
+naga = { version = "=30.0.2", features = ["glsl-in", "wgsl-in", "wgsl-out"] }
+pp-rs = "=0.2.1"
+regex = "=1.13.1"
+sha2 = "=0.10.9"
+rquickjs = { version = "=0.12.1", default-features = false, features = ["std", "loader"] }
+lz4_flex = "=0.11.6"
+harfrust = { version = "=0.16.0", default-features = false, features = ["std"] }
+skrifa = { version = "=0.50.0", default-features = false, features = ["std"] }
+ab_glyph_rasterizer = { version = "=0.1.10", default-features = false, features = ["std"] }
+unicode-linebreak = "=0.1.5"
+# Build of the VA-API decode shim in wlr-video (decision `video/vaapi-decode`); already in Cargo.lock.
+cc = "=1.11.1"
+pkg-config = "=0.3.34"
+# GUI (crates/wlr-gui): decision `gui/slint-ksni-toolkit`.
+slint = { version = "=1.19.0", default-features = false, features = ["std", "compat-1-2", "backend-winit", "renderer-femtovg", "accessibility", "unstable-winit-030"] }
+slint-build = "=1.19.0"
+ksni = { version = "=0.3.7", default-features = false, features = ["blocking", "async-io"] }
+# Already in the graph through ksni; used directly for NameHasOwner/NameOwnerChanged (decision `gui/zbus-direct-dependency`).
+zbus = { version = "=5.19.0", default-features = false, features = ["async-io", "blocking-api"] }
+# Already in zbus's graph. The MPRIS observer uses cancellable deadlines and stream waits.
+async-io = "=2.6.0"
+futures-lite = { version = "=2.6.1", default-features = false, features = ["std"] }
+# Already in zbus's graph. Cover workers send replies directly to the MPRIS observer's async loop.
+async-channel = "=2.5.0"
+# Already in the graph through slint; the system locale on Windows and macOS (decision `gui/system-locale-detection`).
+sys-locale = { version = "=0.3.2", default-features = false }
+# Already in the graph through winit/sctk; activate the existing picker surface (decision `gui/tray-focus-xdg-activation`).
+wayland-client = { version = "=0.31.14", default-features = false }
+wayland-backend = { version = "=0.3.15", default-features = false, features = ["client_system"] }
+wayland-protocols = { version = "=0.32.13", default-features = false, features = ["client", "staging"] }
+
+[workspace.lints.rust]
+unsafe_code = "deny"
+unsafe_op_in_unsafe_fn = "deny"
+
+[workspace.lints.clippy]
+undocumented_unsafe_blocks = "deny"
+
+[patch.crates-io]
+libpulse-binding = { path = "vendor/libpulse-binding" }
+
+# Shipped binaries: whole-program inlining across crates and symbols good enough
+# for perf/backtraces (file:line), without full debuginfo size. Frame pointers come
+# from .cargo/config.toml. `panic = "abort"` is deliberately absent: FFI callbacks
+# (CEF, PulseAudio) contain panics with `catch_unwind`, which abort would bypass.
+# Decision `perf/release-profile-settings` covers the rationale and build cost.
+[profile.release]
+lto = "thin"
+codegen-units = 1
+debug = "line-tables-only"

@@ -1,0 +1,6871 @@
+//! Concrete local manager controller and same-executable background workers.
+
+use std::{
+    borrow::Cow,
+    cell::RefCell,
+    collections::{BTreeMap, BTreeSet},
+    fs::{self, File},
+    io::Read,
+    os::{
+        fd::OwnedFd,
+        unix::{
+            fs::{FileTypeExt, MetadataExt, PermissionsExt},
+            net::{UnixListener, UnixStream},
+            process::ExitStatusExt,
+        },
+    },
+    path::{Path, PathBuf},
+    process::{Command, Stdio},
+    sync::mpsc,
+    thread,
+    time::{Duration, Instant},
+};
+
+use anyhow::{Context, Result, bail, ensure};
+use serde_json::{Value, json};
+use wlr_control::protocol::{ErrorCode, ProblemCode};
+
+use crate::{
+    config::{
+        Assignment, BootState, Config, Durability, MAX_BYTES, RuntimeConfig, Store,
+        parse_boot_state, recovery_state,
+    },
+    manager::{
+        ForceKillOutcome, Manager, MediaBootstrap, OwnedProcess, RenderReceipt, ResourceLimit,
+        Ticket, WORKER_COMMAND_BYTES, WorkerConnection, WorkerControl, WorkerFailureCause,
+    },
+    media, media_source,
+};
+
+// The private bootstrap carries the config and room for one media update.
+const WORKER_BOOTSTRAP_BYTES: usize = MAX_BYTES + WORKER_COMMAND_BYTES;
+// Maximum wait for socket space across a whole media fanout.
+const MEDIA_WRITE_LIMIT: Duration = Duration::from_millis(20);
+/// Graceful stop window for an independent worker before SIGKILL.
+const WORKER_STOP_GRACE: Duration = Duration::from_secs(10);
+const WORKER_KILL_RETRY_DELAY: Duration = Duration::from_secs(1);
+
+const HELP: &str = "manager serve|status|start|stop|apply|recover|quiesce|pause|resume|desktop-policy|set-assignment|set-wallpaper-audio|forget-output|set-settings --state-dir ABSOLUTE_DIR [--config FILE] [--output OUTPUT]...\nserve additionally accepts --intent-dir ABSOLUTE_DIR (boot-independent saved assignments and enabled outputs; serve starts what was enabled).\nmanager hold-display holds a connection to $DISPLAY and exits 0 when the X server closes it (the X11 session hook of the service launcher).\nserve is explicit; no OS autostart is installed. apply accepts pending intent; status distinguishes waiting/prepared/active/recovery.\nThe CLI speaks control protocol 3. --output may be repeated to select outputs for start, stop, recover, pause, resume and apply (one command, one accepted revision). Apply can also rebuild other enabled outputs that share the changed wallpaper sound. Implicit recover skips healthy running outputs in the independent path. Which outputs share one display process is the manager's choice (setting shared_processes), never a command.\npause/resume change an output-local manual reason without changing wallpaper intent.\napply --config takes a desired.json {\"version\":11,\"assignments\":[...],\"wallpapers\":{...},\"manager\":{...}}; apply merges the selected assignments into the saved state. Sound belongs to the wallpaper, not to an output: \"wallpapers\" maps the canonical base project directory of an assigned wallpaper (status.wallpapers[].key) to {\"audio\":{\"volume\":0..100,\"mute\":bool,\"sink\":NAME,\"analysis\":bool,\"source\":MONITOR}} (absent fields use defaults, including volume 0). Apply resets the sound of applied wallpapers when their record is missing or empty. Without --output, apply also replaces records explicitly listed in the file. With --output, records for wallpapers outside the selected assignments are ignored. An applied key without an assignment is refused. Shader/script worker and browser helper/runtime paths come from install.json. Per assignment (output) the frame rate is \"fps_mode\": \"cap\" (default) with \"fps\": integer 1..240 (default 30), the upper bound of the average frame rate with about 1% tolerance for panel clock error (up to about 1.01% above the cap). For example, 100 on a 144 Hz output averages 100 frames per second across one- and two-refresh holds. The other mode is \"refresh-divisor\" with \"divisor\": integer 1..8 and no fps, every divisor-th refresh (144 Hz and 3 give an even 48; 1 is every refresh). Only refresh-divisor gives even frame spacing. Invalid values are refused before the request is sent, naming the assignment.\nset-assignment --config FILE replaces the named assignments in one revision: {\"assignments\":{\"OUTPUT\":ASSIGNMENT,...},\"expected_assignment\":{\"OUTPUT\":ASSIGNMENT|null,...},\"wallpapers\":{...}}; ASSIGNMENT is one desired.json version 11 assignment whose \"output\" is its key. expected_assignment is optional; when given, any mismatch with an output's current assignment (null: none) refuses the whole command as conflict and changes nothing. The optional wallpaper records are saved in the same revision and rebuild all enabled outputs whose wallpaper sound changes.\nset-wallpaper-audio --config FILE replaces the sound of one wallpaper on every output that shows it: {\"wallpaper\":KEY,\"audio\":{...},\"expected_audio\":{...}}; KEY is status.wallpapers[].key, audio is the complete record ({} = defaults), expected_audio is optional and a mismatch refuses the command as conflict.\nforget-output --output OUTPUT... forgets disconnected monitors: their assignment and their entry among the seen outputs, in one revision; a connected one refuses the whole command.\nset-settings replaces the machine-wide manager settings: --config FILE takes the complete section {\"power\":{...},\"shared_processes\":true|false,\"pointer\":true|false,\"audio\":{\"automute\":true|false}} (absent keys = defaults); --shared-processes true|false changes only that setting, keeping the others as status reports them just before (a concurrent settings change in between is overwritten). shared_processes (default true) lets outputs that show the same wallpaper with the same recipe share one process; false gives every output its own process.\nPower policies: a policy is {\"mode\":\"off\"|\"reduce\"|\"pause\",\"fps\":1..240}; fps only with reduce (default 15); reduce caps presented frames (clocks and sound keep going), pause is the ordinary pause. Per assignment \"power\":{\"occluded\":P (default reduce 15),\"fullscreen\":P (default pause)}. Top level \"manager\":{\"power\":{\"idle\":P plus \"after_s\" 30..86400 (default pause after 600),\"locked\":P (default pause),\"battery\":P (default off)},\"shared_processes\":true|false}; apply without \"manager\" keeps the current settings, a present section is complete (absent keys = defaults). The manager and each assignment accept \"pointer\":true|false (default true). Both must be true for independent Web and pointer-reading Scene input. Only non-default keys are written.\ndesktop-policy --config FILE accepts version 2, mode off or auto, e.g. {\"version\":2,\"mode\":\"off\"}; default auto (automatic reasons on; layout without niri, sway, Hyprland or KWin IPC and idle without Wayland are unknown = open, full rate). off removes every automatic power reason (occluded, fullscreen, idle, locked, battery); manual pause stays.\nStatus reports the verified generation fence (owned_recovery) and attested recovery of a bound extinct prior epoch (service_recovery). Independent Scene/Video can be covered without delegation. Covered Web/Shared require the delegated unit policy, and Shared also requires a held generation scope.";
+
+#[path = "manager_controller_audio.rs"]
+mod controller_audio;
+
+#[path = "manager_group_runtime.rs"]
+pub(crate) mod group_runtime;
+
+#[path = "manager_group_fit.rs"]
+pub(crate) mod group_fit;
+
+#[path = "manager_group_edit.rs"]
+mod group_edit;
+
+#[path = "manager_topology.rs"]
+pub(crate) mod topology;
+
+#[path = "manager_topology_apply.rs"]
+mod topology_apply;
+#[path = "manager_topology_refusals.rs"]
+pub(crate) mod topology_refusals;
+
+#[path = "manager_owned_scope.rs"]
+mod owned_scope;
+
+#[path = "manager_cgroup.rs"]
+mod cgroup;
+
+#[path = "desktop_runtime.rs"]
+mod desktop_runtime;
+#[path = "desktop_signals.rs"]
+pub(crate) mod desktop_signals;
+#[path = "display_hold.rs"]
+mod display_hold;
+#[path = "manager_properties.rs"]
+mod properties;
+
+#[path = "desktop_policy.rs"]
+pub(crate) mod desktop_policy;
+
+#[path = "power_supply.rs"]
+#[cfg_attr(
+    not(target_os = "linux"),
+    allow(dead_code, reason = "sysfs polling and uevent filter are Linux-only")
+)]
+mod power_supply;
+
+#[path = "session_lock.rs"]
+#[cfg_attr(
+    not(target_os = "linux"),
+    allow(dead_code, reason = "the logind D-Bus client is Linux-only")
+)]
+mod session_lock;
+
+#[path = "manager_service_recovery.rs"]
+mod service_recovery;
+
+#[path = "manager_intent.rs"]
+mod intent;
+
+#[path = "manager_wallpapers.rs"]
+mod wallpapers;
+
+#[path = "manager_rejection.rs"]
+mod rejection;
+
+#[path = "manager_output_registry.rs"]
+pub(crate) mod output_registry;
+
+#[path = "manager_install.rs"]
+pub(crate) mod install;
+
+#[path = "manager_control.rs"]
+mod control;
+
+#[path = "manager_client.rs"]
+mod client;
+
+#[path = "manager_loop.rs"]
+mod event_loop;
+
+#[path = "manager_latency.rs"]
+mod latency;
+
+/// Commands that address outputs with `--output` (repeatable).
+const OUTPUT_ACTIONS: [&str; 7] = [
+    "start",
+    "stop",
+    "recover",
+    "pause",
+    "resume",
+    "apply",
+    "forget-output",
+];
+
+/// Reads a bounded JSON document from a regular file for a `--config` option.
+fn read_config_file(path: &Path) -> Result<Value> {
+    let file = File::from(rustix::fs::open(
+        path,
+        rustix::fs::OFlags::RDONLY
+            | rustix::fs::OFlags::NOFOLLOW
+            | rustix::fs::OFlags::NONBLOCK
+            | rustix::fs::OFlags::CLOEXEC,
+        rustix::fs::Mode::empty(),
+    )?);
+    ensure!(
+        file.metadata()?.is_file(),
+        "manager config must be a regular file"
+    );
+    let mut bytes = Vec::new();
+    file.take(MAX_BYTES as u64 + 1).read_to_end(&mut bytes)?;
+    ensure!(bytes.len() <= MAX_BYTES, "config exceeds 1 MiB");
+    serde_json::from_slice(&bytes).context("manager config is not JSON")
+}
+
+pub(crate) fn cli(mut args: impl Iterator<Item = String>) -> Result<()> {
+    let action = args.next().context(HELP)?;
+    if action == "--help" || action == "-h" {
+        println!("{HELP}");
+        return Ok(());
+    }
+    let mut options = BTreeMap::new();
+    // `--output` may repeat: protocol 2 addresses a set of outputs.
+    let mut outputs = Vec::new();
+    while let Some(key) = args.next() {
+        let value = args
+            .next()
+            .with_context(|| format!("missing value for {key}"))?;
+        if key == "--output" {
+            outputs.push(value);
+            continue;
+        }
+        ensure!(
+            options.insert(key, value).is_none(),
+            "duplicate manager option"
+        );
+    }
+    ensure!(
+        outputs.is_empty() || OUTPUT_ACTIONS.contains(&action.as_str()),
+        "--output is only valid with {}",
+        OUTPUT_ACTIONS.join(", ")
+    );
+    crate::process_supervisor::require_manager()?;
+    if action == "worker" {
+        return worker(options);
+    }
+    if action == "hold-display" {
+        ensure!(options.is_empty(), "hold-display takes no options");
+        return display_hold::cli();
+    }
+    ensure!(
+        [
+            "serve",
+            "status",
+            "start",
+            "stop",
+            "apply",
+            "recover",
+            "quiesce",
+            "pause",
+            "resume",
+            "desktop-policy",
+            "set-assignment",
+            "set-wallpaper-audio",
+            "forget-output",
+            "set-settings"
+        ]
+        .contains(&action.as_str()),
+        "{HELP}"
+    );
+    ensure!(
+        options.keys().all(|key| [
+            "--state-dir",
+            "--config",
+            "--shared-processes",
+            "--intent-dir"
+        ]
+        .contains(&key.as_str())),
+        "unknown manager option"
+    );
+    let directory = PathBuf::from(
+        options
+            .get("--state-dir")
+            .context("manager requires --state-dir")?,
+    );
+    ensure!(
+        directory.is_absolute(),
+        "manager state directory must be absolute"
+    );
+    if action == "serve" {
+        let intent = options.get("--intent-dir").map(PathBuf::from);
+        ensure!(
+            intent.as_ref().is_none_or(|path| path.is_absolute()),
+            "--intent-dir must be absolute"
+        );
+        ensure!(
+            intent.as_ref() != Some(&directory),
+            "--intent-dir must differ from the boot --state-dir"
+        );
+        ensure!(
+            options.len() == 1 + usize::from(intent.is_some()),
+            "serve only accepts --state-dir and --intent-dir"
+        );
+        return serve(&directory, intent.as_deref());
+    }
+    ensure!(
+        !options.contains_key("--intent-dir"),
+        "--intent-dir is serve-only"
+    );
+    if action == "quiesce" {
+        ensure!(options.len() == 1, "quiesce only accepts --state-dir");
+        return client::quiesce(&directory);
+    }
+    ensure!(
+        action != "forget-output" || !outputs.is_empty(),
+        "forget-output requires --output"
+    );
+    ensure!(
+        action == "set-settings" || !options.contains_key("--shared-processes"),
+        "--shared-processes is only valid with set-settings"
+    );
+    // Internal CLI request form, translated to a v2 command by manager_client.rs.
+    let mut request = json!({"command":action,"outputs":(!outputs.is_empty()).then_some(&outputs)});
+    if action == "set-settings" {
+        match (options.get("--config"), options.get("--shared-processes")) {
+            (Some(path), None) => request["config"] = read_config_file(Path::new(path))?,
+            (None, Some(value)) => {
+                request["shared_processes"] = json!(match value.as_str() {
+                    "true" => true,
+                    "false" => false,
+                    _ => bail!("--shared-processes takes true or false"),
+                });
+            }
+            _ => bail!("set-settings takes either --config FILE or --shared-processes true|false"),
+        }
+    } else if action == "set-assignment" {
+        let path = options
+            .get("--config")
+            .context("set-assignment requires --config")?;
+        let body = read_config_file(Path::new(path))?;
+        if body.get("version").is_some() {
+            crate::config::require_config_version(&body)?;
+        }
+        // Each assignment passes the strict validator of a desired.json of
+        // the current version (fields, ranges, no `fps_mode` `output`),
+        // naming its output, before anything is sent.
+        let assignments = body["assignments"]
+            .as_object()
+            .context("set-assignment config needs an assignments object")?;
+        let expected = body["expected_assignment"].as_object();
+        for (name, assignment) in assignments
+            .iter()
+            .chain(expected.into_iter().flatten())
+            .filter(|(_, assignment)| !assignment.is_null())
+        {
+            let document =
+                json!({"version":crate::config::CURRENT_VERSION,"assignments":[assignment]});
+            Config::parse(&serde_json::to_vec(&document)?)
+                .with_context(|| format!("set-assignment config: assignment of {name}"))?;
+        }
+        crate::config::Wallpapers::edits_from_document(&body)
+            .context("set-assignment config: wallpapers")?;
+        request["config"] = body;
+    } else if action == "set-wallpaper-audio" {
+        let path = options
+            .get("--config")
+            .context("set-wallpaper-audio requires --config")?;
+        let body = read_config_file(Path::new(path))?;
+        // The sound passes the same checks as a saved wallpaper record.
+        for key in ["audio", "expected_audio"] {
+            if let Some(audio) = body.get(key) {
+                crate::config::WallpaperAudio::parse(audio)
+                    .with_context(|| format!("set-wallpaper-audio config: {key}"))?;
+            }
+        }
+        request["config"] = body;
+    } else if matches!(action.as_str(), "apply" | "desktop-policy") {
+        let path = options
+            .get("--config")
+            .with_context(|| format!("{action} requires --config"))?;
+        request["config"] = if action == "desktop-policy" {
+            let file = File::from(rustix::fs::open(
+                path,
+                rustix::fs::OFlags::RDONLY
+                    | rustix::fs::OFlags::NOFOLLOW
+                    | rustix::fs::OFlags::NONBLOCK
+                    | rustix::fs::OFlags::CLOEXEC,
+                rustix::fs::Mode::empty(),
+            )?);
+            ensure!(
+                file.metadata()?.is_file(),
+                "manager config must be a regular file"
+            );
+            let mut bytes = Vec::new();
+            file.take(4097).read_to_end(&mut bytes)?;
+            ensure!(bytes.len() <= 4096, "desktop policy exceeds byte limit");
+            let value: Value = serde_json::from_slice(&bytes)?;
+            desktop_policy::Policy::parse_mode(&value)?;
+            value
+        } else {
+            intent::read_desired_file(Path::new(path))?
+        };
+    } else {
+        ensure!(
+            !options.contains_key("--config"),
+            "--config is only valid with apply, desktop-policy, set-assignment, set-wallpaper-audio or set-settings"
+        );
+    }
+    check_directory(&directory)?;
+    client::run(&directory, &request)
+}
+
+/// Total time the CLI keeps retrying a request the controller has not taken yet.
+const CLIENT_RETRY_BUDGET: Duration = Duration::from_secs(2);
+/// Whole `quiesce` (unit ExecStop) budget: handshake, the manager's bounded
+/// termination (`SHUTDOWN_GRACE + ESCALATION_REAP`, forced exit included),
+/// the durable quiescent save and its actual process exit. The save is
+/// fsyncs that a loaded disk stalls for seconds (live 2026-11-23 13:34: a
+/// clean Shared stop answered after a 12 s budget had run out and the unit
+/// failed), so the budget is the release unit's stop window less the
+/// ExecStop's own start: [`QUIESCE_BUDGET_SPARE`] seconds below
+/// [`RELEASE_UNIT_TIMEOUT_STOP`] (decision `manager/quiesce-budget-unit-stop-window`).
+const QUIESCE_CLIENT_BUDGET: Duration =
+    Duration::from_secs(RELEASE_UNIT_TIMEOUT_STOP.as_secs() - QUIESCE_BUDGET_SPARE.as_secs());
+/// `TimeoutStopSec=` of the release systemd unit; a test
+/// keeps the two equal.
+const RELEASE_UNIT_TIMEOUT_STOP: Duration = Duration::from_secs(30);
+/// Part of the unit's stop window left to start the ExecStop client itself
+/// (shell launcher plus engine exec on a loaded machine).
+const QUIESCE_BUDGET_SPARE: Duration = Duration::from_secs(5);
+/// Bounded manager steps during quiesce. The Shared attestation before the
+/// offer has one window for both `systemctl show` queries, followed by the
+/// commit wait. The attestation after `accept` has its own shared query
+/// window, followed by bounded termination. Shared root stop delivery is
+/// part of `SHUTDOWN_GRACE`.
+const QUIESCE_MANAGER_BOUNDED: Duration = Duration::from_secs(
+    crate::service_supervisor::UNIT_QUERY_WAIT.as_secs()
+        + QUIESCE_COMMIT_WAIT.as_secs()
+        + crate::service_supervisor::UNIT_QUERY_WAIT.as_secs()
+        + SHUTDOWN_GRACE.as_secs()
+        + ESCALATION_REAP.as_secs(),
+);
+/// How long a Shared quiesce waits for a group candidate past `RetiringOld`
+/// to commit before it is offered; inside the client's handshake budget and
+/// leaving the bounded termination its whole window.
+const QUIESCE_COMMIT_WAIT: Duration = Duration::from_secs(2);
+const _: () = assert!(
+    QUIESCE_CLIENT_BUDGET.as_secs() > QUIESCE_MANAGER_BOUNDED.as_secs(),
+    "every bounded manager step fits the ExecStop budget, with time left for the durable save"
+);
+const _: () = assert!(
+    QUIESCE_CLIENT_BUDGET.as_secs() > SHUTDOWN_GRACE.as_secs() + ESCALATION_REAP.as_secs() + 1,
+    "the ExecStop client must outlive the manager's bounded termination"
+);
+
+/// Refusal text while `last_error` blocks a mutation: the error itself and
+/// the way out, never a durability claim (decision `groups/last-error-refusal-recovery-required`).
+fn unrecovered_error(error: &str) -> String {
+    format!(
+        "manager has an unrecovered error ({error}); run recover, or stop until its processes have ended"
+    )
+}
+
+/// A command shared by the control dispatcher and the manager's internal callers.
+#[derive(Debug)]
+enum ManagerCommand {
+    Apply {
+        config: Value,
+        outputs: Option<BTreeSet<String>>,
+        origin: ApplyOrigin,
+    },
+    RemoveAssignment {
+        outputs: BTreeSet<String>,
+    },
+    Start {
+        outputs: Option<BTreeSet<String>>,
+    },
+    Stop {
+        outputs: Option<BTreeSet<String>>,
+    },
+    Recover {
+        outputs: Option<BTreeSet<String>>,
+    },
+    Pause {
+        outputs: Option<BTreeSet<String>>,
+    },
+    Resume {
+        outputs: Option<BTreeSet<String>>,
+    },
+    DesktopPolicy {
+        mode: desktop_policy::Mode,
+    },
+    Quiesce,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ApplyOrigin {
+    Requested,
+    /// Apply replaces the sound records in the selected document's scope.
+    Configuration {
+        restricted: bool,
+    },
+    WallpaperAudio,
+    /// Restore the saved intent during manager start-up.
+    Restore,
+}
+
+impl ManagerCommand {
+    /// The explicitly selected outputs, or every output when absent.
+    fn outputs(&self) -> Option<&BTreeSet<String>> {
+        match self {
+            Self::Apply { outputs, .. }
+            | Self::Start { outputs }
+            | Self::Stop { outputs }
+            | Self::Recover { outputs }
+            | Self::Pause { outputs }
+            | Self::Resume { outputs } => outputs.as_ref(),
+            Self::RemoveAssignment { outputs } => Some(outputs),
+            Self::DesktopPolicy { .. } | Self::Quiesce => None,
+        }
+    }
+
+    /// The desired document carried by an Apply.
+    fn config(&self) -> Option<&Value> {
+        match self {
+            Self::Apply { config, .. } => Some(config),
+            _ => None,
+        }
+    }
+
+    fn name(&self) -> &'static str {
+        match self {
+            Self::Apply { .. } => "apply",
+            Self::RemoveAssignment { .. } => "remove-assignment",
+            Self::Start { .. } => "start",
+            Self::Stop { .. } => "stop",
+            Self::Recover { .. } => "recover",
+            Self::Pause { .. } => "pause",
+            Self::Resume { .. } => "resume",
+            Self::DesktopPolicy { .. } => "desktop-policy",
+            Self::Quiesce => "quiesce",
+        }
+    }
+}
+
+/// The intent under which an assignment would be activated.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Activation {
+    Apply,
+    Start,
+    Recover,
+}
+
+fn send(stream: &mut UnixStream, value: &Value) -> Result<()> {
+    send_until(stream, value, Instant::now() + Duration::from_secs(5))
+}
+
+fn send_until(stream: &mut UnixStream, value: &Value, deadline: Instant) -> Result<()> {
+    let bytes = encode_frame(value, MAX_BYTES)?;
+    crate::manager::write_bounded(stream, &bytes, deadline)
+}
+
+fn encode_frame(value: &Value, limit: usize) -> Result<Vec<u8>> {
+    let mut bytes = serde_json::to_vec(value)?;
+    ensure!(bytes.len() < limit, "manager message exceeds byte limit");
+    bytes.push(b'\n');
+    Ok(bytes)
+}
+
+fn receive(stream: &mut UnixStream, limit: usize) -> Result<Value> {
+    receive_until(stream, limit, Instant::now() + Duration::from_secs(5), None)
+}
+
+fn receive_until(
+    stream: &mut UnixStream,
+    limit: usize,
+    deadline: Instant,
+    stop: Option<&wlr_platform::StopToken>,
+) -> Result<Value> {
+    let bytes = receive_bytes_until(stream, limit, deadline, stop)?;
+    serde_json::from_slice(&bytes).context("manager protocol JSON")
+}
+
+/// Reads one frame without its newline, consuming nothing past it.
+fn receive_bytes_until(
+    stream: &mut UnixStream,
+    limit: usize,
+    deadline: Instant,
+    stop: Option<&wlr_platform::StopToken>,
+) -> Result<Vec<u8>> {
+    stream.set_nonblocking(false)?;
+    let mut bytes = Vec::new();
+    loop {
+        ensure!(
+            !stop.is_some_and(wlr_platform::StopToken::is_stopped),
+            "manager request cancelled"
+        );
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        ensure!(!remaining.is_zero(), "manager frame deadline elapsed");
+        stream.set_read_timeout(Some(remaining.min(Duration::from_millis(100))))?;
+        let mut chunk = [0; 4096];
+        let count = match rustix::net::recv(&*stream, &mut chunk, rustix::net::RecvFlags::PEEK) {
+            Ok((count, _)) => count,
+            Err(rustix::io::Errno::AGAIN | rustix::io::Errno::INTR) => continue,
+            Err(error) => return Err(error.into()),
+        };
+        ensure!(count != 0, "manager peer disconnected");
+        let newline = chunk[..count].iter().position(|byte| *byte == b'\n');
+        let consume = newline.map_or(count, |end| end + 1);
+        ensure!(
+            bytes.len().saturating_add(newline.unwrap_or(count)) <= limit,
+            "manager message exceeds byte limit"
+        );
+        stream.read_exact(&mut chunk[..consume])?;
+        if let Some(end) = newline {
+            bytes.extend_from_slice(&chunk[..end]);
+            ensure!(
+                Instant::now() < deadline && !stop.is_some_and(wlr_platform::StopToken::is_stopped),
+                "manager frame completed after cancellation/deadline"
+            );
+            return Ok(bytes);
+        }
+        bytes.extend_from_slice(&chunk[..count]);
+    }
+}
+
+fn check_directory(path: &Path) -> Result<()> {
+    let info = fs::symlink_metadata(path)?;
+    ensure!(
+        info.is_dir()
+            && info.uid() == rustix::process::geteuid().as_raw()
+            && info.mode() & 0o077 == 0,
+        "manager endpoint directory must be private and user-owned"
+    );
+    Ok(())
+}
+
+fn check_peer(stream: &UnixStream, pid: Option<u32>) -> Result<()> {
+    // The UID check is the control transport's own (SO_PEERCRED / getpeereid).
+    ensure!(
+        wlr_control::peer_uid(stream)? == rustix::process::geteuid().as_raw(),
+        "manager socket peer has another UID"
+    );
+    if let Some(pid) = pid {
+        let peer = crate::control_transport::peer_credentials(stream)?;
+        ensure!(
+            peer.pid.as_raw_pid() as u32 == pid,
+            "manager worker peer PID mismatch"
+        );
+    }
+    Ok(())
+}
+
+fn listener(path: &Path) -> Result<UnixListener> {
+    ensure!(
+        path.as_os_str().len() < 104,
+        "manager socket path exceeds Unix socket limit"
+    );
+    let socket = UnixListener::bind(path)?;
+    fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
+    Ok(socket)
+}
+
+fn worker(options: BTreeMap<String, String>) -> Result<()> {
+    ensure!(options.len() == 2, "invalid worker launch options");
+    let socket = options
+        .get("--connect")
+        .context("worker control socket missing")?;
+    let directory = Path::new(socket)
+        .parent()
+        .context("worker control socket directory missing")?;
+    let token = options
+        .get("--token")
+        .context("worker control token missing")?;
+    let mut stream = UnixStream::connect(socket)?;
+    let parent = rustix::process::getppid().context("worker parent is no longer available")?;
+    check_peer(&stream, Some(parent.as_raw_pid() as u32))?;
+    stream.set_read_timeout(Some(Duration::from_secs(5)))?;
+    stream.set_write_timeout(Some(Duration::from_secs(5)))?;
+    send(
+        &mut stream,
+        &json!({"token":token,"pid":std::process::id()}),
+    )?;
+    let mut input = receive(&mut stream, WORKER_BOOTSTRAP_BYTES)?;
+    let ticket = Ticket {
+        request: input["request"]
+            .as_u64()
+            .context("worker request missing")?,
+        connection: input["connection"]
+            .as_u64()
+            .context("worker connection missing")?,
+    };
+    let muted = input["desktop_muted"]
+        .as_bool()
+        .context("worker desktop mute missing")?;
+    let media = worker_media_bootstrap(directory, &mut input)?;
+    let mut stop = wlr_platform::StopToken::default();
+    let _signals = crate::termination::install(&mut stop)?; // Before clones/thread creation.
+    // The manager's death stops this worker even if its socket end is missed
+    // (decision `platform/macos-manager`).
+    crate::process_supervisor::stop_with_parent(parent)?;
+    let run = |control: &WorkerControl,
+               WorkerLaunch {
+                   assignment,
+                   sound,
+                   shared,
+               }| {
+        let paths = install::WorkerPaths::from_bootstrap(&input["installation"])?;
+        let global_pointer = input
+            .get("pointer")
+            .map(|value| {
+                value
+                    .as_bool()
+                    .context("worker pointer switch must be a boolean")
+            })
+            .transpose()?
+            .unwrap_or(wlr_control::protocol::ManagerSettings::DEFAULT_POINTER);
+        let mut args = arguments(&assignment, &sound, &paths, global_pointer)?;
+        // Sound analysis only for a wallpaper that reads the spectrum
+        // (decision `audio/analysis-enabled-by-default`); the display process checks again after loading.
+        let reactivity = audio_reactivity(&assignment, &sound);
+        match analysis_source(&sound, &reactivity) {
+            Some(source) => args.extend(["--audio-source".into(), source.to_owned()]),
+            None if sound.analysis => {
+                crate::audio::AnalysisReporter::new(Some(control))
+                    .report(crate::audio::AnalysisReport::NotNeeded);
+            }
+            None => {}
+        }
+        let audio_endpoint = if input["controller_audio"] == true {
+            ensure!(
+                input["audio_endpoint"] == token.as_str(),
+                "clock bootstrap nonce mismatch"
+            );
+            let identity = crate::managed_audio::ipc::Identity::new(ticket.request, token)?;
+            // Retain an owned duplicate before closing the bootstrap descriptor.
+            let receiver =
+                crate::manager::audio_clock_reader::duplicate_endpoint(std::io::stdin())?;
+            rustix::stdio::dup2_stdin(File::open("/dev/null")?)?;
+            Some((receiver, identity))
+        } else {
+            None
+        };
+        let reader = match audio_endpoint {
+            Some((socket, identity)) => {
+                crate::manager::audio_clock_reader::attach(socket, identity, control)?
+            }
+            None => None,
+        };
+        let result = if let Some((shared, resolved)) = shared {
+            crate::run_wallpaper_group(
+                args.into_iter(),
+                Some(control.clone()),
+                Some(shared),
+                Some(resolved),
+            )
+        } else {
+            crate::run_wallpaper(args.into_iter(), Some(control.clone()))
+        };
+        let clock_joined = reader.map_or(Ok(()), |reader| reader.finish());
+        crate::web::finish(result, clock_joined)
+    };
+    run_worker_launch(stream, ticket, stop, muted, media, &input, run)
+}
+
+fn run_worker_launch(
+    stream: UnixStream,
+    ticket: Ticket,
+    stop: wlr_platform::StopToken,
+    muted: bool,
+    media: MediaBootstrap,
+    input: &Value,
+    run: impl FnOnce(&WorkerControl, WorkerLaunch) -> Result<()>,
+) -> Result<()> {
+    run_worker_with_media(
+        stream,
+        ticket,
+        stop,
+        input["controller_audio"] == true,
+        muted,
+        Some(media),
+        |control| {
+            let launch = prepare_worker_launch(control, input, ticket)?;
+            Ok(move |control: &WorkerControl| run(control, launch))
+        },
+    )
+}
+
+struct WorkerLaunch {
+    assignment: Assignment,
+    /// The sound of the wallpaper (decision `audio/sound-belongs-to-wallpaper`),
+    /// from the bootstrap: muted for a group launched without sound.
+    sound: crate::config::WallpaperAudio,
+    shared: Option<(
+        std::sync::Arc<group_runtime::Control>,
+        wlr_content::ResolvedProject,
+    )>,
+}
+
+fn prepare_worker_launch(
+    control: &WorkerControl,
+    input: &Value,
+    ticket: Ticket,
+) -> Result<WorkerLaunch> {
+    // A group candidate opens its analysis capture only after the handoff.
+    control.hold_analysis(input["analysis_held"] == true);
+    if input["scoped_scene_video"].as_bool().unwrap_or(false) {
+        control.require_contained_launch();
+    }
+    if input["service_contained_web"] == true {
+        control.require_web_service_launch();
+    }
+    match input["service_contained_kind"].as_str() {
+        None => {}
+        Some("scene") => control.require_service_kind(wlr_content::ProjectKind::Scene),
+        Some("video") => control.require_service_kind(wlr_content::ProjectKind::Video),
+        Some(other) => bail!("unknown service contained kind {other}"),
+    }
+    let config = RuntimeConfig::parse_plan(&serde_json::to_vec(&input["config"])?)?;
+    let sound = crate::config::WallpaperAudio::parse(&input["audio"])
+        .context("worker bootstrap wallpaper sound")?;
+    let (assignment, shared) = match config {
+        RuntimeConfig::Independent(config) => {
+            ensure!(
+                config.assignments.len() == 1,
+                "worker needs exactly one assignment"
+            );
+            (
+                config
+                    .assignments
+                    .into_iter()
+                    .next()
+                    .context("worker assignment missing")?,
+                None,
+            )
+        }
+        RuntimeConfig::Shared(config) => {
+            ensure!(
+                input["scoped_scene_video"] == true,
+                "group worker requires owned Scene scope"
+            );
+            let mut plan = config.plan()?;
+            ensure!(
+                plan.groups.len() == 1 && plan.independent.is_empty(),
+                "group bootstrap requires one explicit Scene group"
+            );
+            let recipe = plan.groups.remove(0);
+            ensure!(
+                input["shared_group"] == recipe.id.as_str(),
+                "group bootstrap stable ID mismatch"
+            );
+            let members = project_group_bootstrap(
+                &recipe,
+                &input["members"],
+                ticket,
+                &input["recovered_subset"],
+            )?;
+            let assignment = group_root_assignment(recipe.id.as_str(), &members)?;
+            let shared = control.install_group(members)?;
+            (assignment, Some((shared, recipe.source)))
+        }
+    };
+    Ok(WorkerLaunch {
+        assignment,
+        sound,
+        shared,
+    })
+}
+
+fn worker_media_bootstrap(directory: &Path, input: &mut Value) -> Result<MediaBootstrap> {
+    let pending_until = input
+        .get("media_pending_ms")
+        .map(|value| {
+            let ms = value
+                .as_u64()
+                .context("invalid worker media discovery wait")?;
+            Instant::now()
+                .checked_add(Duration::from_millis(ms))
+                .context("worker media discovery deadline overflow")
+        })
+        .transpose()?;
+    let update = input
+        .as_object_mut()
+        .and_then(|input| input.remove("media"));
+    ensure!(
+        update.is_none() || pending_until.is_none(),
+        "worker bootstrap contains both a media snapshot and a discovery wait"
+    );
+    Ok(MediaBootstrap {
+        directory: directory.to_owned(),
+        update,
+        pending_until,
+    })
+}
+
+#[cfg(test)]
+fn run_worker(
+    stream: UnixStream,
+    ticket: Ticket,
+    stop: wlr_platform::StopToken,
+    hosted: bool,
+    muted: bool,
+    run: impl FnOnce(&WorkerControl) -> Result<()>,
+) -> Result<()> {
+    run_worker_with_media(stream, ticket, stop, hosted, muted, None, |_| Ok(run))
+}
+
+fn run_worker_with_media<R>(
+    stream: UnixStream,
+    ticket: Ticket,
+    stop: wlr_platform::StopToken,
+    hosted: bool,
+    muted: bool,
+    media: Option<MediaBootstrap>,
+    prepare: impl FnOnce(&WorkerControl) -> Result<R>,
+) -> Result<()>
+where
+    R: FnOnce(&WorkerControl) -> Result<()>,
+{
+    // Preparation failures still retire over the wire. The run closure drops
+    // partial resources before finish emits retirement.
+    let discovery_pending = media
+        .as_ref()
+        .is_some_and(|media| media.pending_until.is_some());
+    let WorkerConnection {
+        control,
+        wire,
+        bootstrap,
+    } = WorkerControl::connect_with_bootstrap(stream, ticket, stop, hosted, muted, media, prepare)?;
+    let result = bootstrap.and_then(|run| {
+        if discovery_pending && !control.wait_for_media() {
+            return Ok(());
+        }
+        run(&control)
+    });
+    let notification = control.finish(&result);
+    let joined = wire
+        .join()
+        .map_err(|_| anyhow::anyhow!("worker control thread panicked"))?;
+    crate::web::finish(crate::web::finish(result, notification), joined)
+}
+
+fn project_group_bootstrap(
+    recipe: &crate::config::shared::GroupRecipe<'_>,
+    entries: &Value,
+    root: Ticket,
+    subset_marker: &Value,
+) -> Result<Vec<(Assignment, Ticket)>> {
+    let recovered_subset = match subset_marker {
+        Value::Null | Value::Bool(false) => false,
+        Value::Bool(true) => true,
+        _ => bail!("invalid private recovered subset marker"),
+    };
+    let entries = entries
+        .as_array()
+        .context("group bootstrap member tickets missing")?;
+    ensure!(
+        !entries.is_empty()
+            && if recovered_subset {
+                entries.len() < recipe.members.len()
+            } else {
+                entries.len() == recipe.members.len()
+            },
+        "invalid group bootstrap member count"
+    );
+    let mut names = BTreeSet::new();
+    let mut requests = BTreeSet::new();
+    for entry in entries {
+        let fields = entry.as_object().context("invalid member ticket")?;
+        ensure!(
+            fields.len() == 3
+                && fields.contains_key("output")
+                && fields.contains_key("request")
+                && fields.contains_key("connection"),
+            "unknown member ticket fields"
+        );
+        let name = entry["output"].as_str().context("invalid member name")?;
+        ensure!(
+            recipe.members.iter().any(|member| member.output == name) && names.insert(name),
+            "unknown/duplicate member name"
+        );
+    }
+    recipe
+        .members
+        .iter()
+        .filter(|member| names.contains(member.output.as_str()))
+        .zip(entries)
+        .map(|(assignment, entry)| {
+            ensure!(
+                entry["output"] == assignment.output,
+                "member ticket order mismatch"
+            );
+            let ticket = Ticket {
+                request: entry["request"]
+                    .as_u64()
+                    .context("member request missing")?,
+                connection: entry["connection"]
+                    .as_u64()
+                    .context("member connection missing")?,
+            };
+            ensure!(
+                ticket.request != 0
+                    && ticket.request != root.request
+                    && requests.insert(ticket.request),
+                "duplicate/shared root member ticket"
+            );
+            Ok(((*assignment).clone(), ticket))
+        })
+        .collect()
+}
+
+/// The assignment the root of Shared group `group` runs: the first member's,
+/// since the members share one recipe (`compatible_recipe`: project, `fit`,
+/// `position`, ...), under the group's output name and at the fastest
+/// member's cadence. Its [`arguments`] are the root's command line.
+fn group_root_assignment(group: &str, members: &[(Assignment, Ticket)]) -> Result<Assignment> {
+    let (first, _) = members.first().context("group has no members")?;
+    let mut assignment = first.clone();
+    assignment.output = format!("@shared:{group}");
+    assignment.fps = members
+        .iter()
+        .map(|(member, _)| member.fps)
+        .max()
+        .context("group has no cadence")?;
+    // The group process caps its source at the fastest member;
+    // each member's own mode and divisor travel in its view.
+    assignment.fps_mode = wlr_platform::FpsMode::Cap;
+    Ok(assignment)
+}
+
+/// The inputs to `resolve_assignment` and the content's pointer analysis.
+struct PointerContent {
+    project: PathBuf,
+    preset: Option<PathBuf>,
+    dependencies: BTreeMap<String, PathBuf>,
+    properties: BTreeMap<String, wlr_content::PropertyValue>,
+    assets: Option<PathBuf>,
+}
+
+impl PointerContent {
+    fn matches(&self, assignment: &Assignment) -> bool {
+        self.project == assignment.project
+            && self.preset == assignment.preset
+            && self.dependencies == assignment.dependencies
+            && self.properties == assignment.properties
+            && self.assets == assignment.assets
+    }
+
+    fn new(assignment: &Assignment) -> Self {
+        Self {
+            project: assignment.project.clone(),
+            preset: assignment.preset.clone(),
+            dependencies: assignment.dependencies.clone(),
+            properties: assignment.properties.clone(),
+            assets: assignment.assets.clone(),
+        }
+    }
+}
+
+fn analyze_assignment_pointer(assignment: &Assignment) -> Result<bool> {
+    let source = crate::project_selection::resolve_assignment(assignment)?;
+    crate::pointer_input::content_takes_pointer(&source, assignment.assets.as_deref())
+}
+
+/// Whether the wallpaper of `assignment` reads the sound spectrum, by the
+/// static analysis of its files (`wlr_content::audio_reactivity`); only asked
+/// when `sound` has analysis on. Runs in the worker process before the
+/// wallpaper loads, never in the manager loop.
+pub(crate) fn audio_reactivity(
+    assignment: &Assignment,
+    sound: &crate::config::WallpaperAudio,
+) -> Result<wlr_content::AudioReactivity> {
+    if !sound.analysis {
+        return Ok(wlr_content::AudioReactivity::NotReactive(
+            "sound analysis is off",
+        ));
+    }
+    let resolved = crate::project_selection::resolve_assignment(assignment)?;
+    Ok(wlr_content::audio_reactivity(
+        &resolved,
+        assignment.assets.as_deref(),
+    )?)
+}
+
+/// The `--audio-source` of the worker (decision `audio/analysis-enabled-by-default`): the configured monitor
+/// (`default-monitor` when none) if analysis is on and the wallpaper is
+/// audio-reactive, else none. An analysis error passes the source: the
+/// display process decides from the prepared wallpaper and opens no capture
+/// when nothing reads it, so the error never costs a reactive wallpaper its
+/// analysis.
+pub(crate) fn analysis_source<'a>(
+    sound: &'a crate::config::WallpaperAudio,
+    reactivity: &Result<wlr_content::AudioReactivity>,
+) -> Option<&'a str> {
+    let source = sound.analysis_source()?;
+    match reactivity {
+        Ok(reactivity) => reactivity.is_reactive().then_some(source),
+        Err(error) => {
+            eprintln!("sound analysis: audio reactivity unknown, keeping the monitor: {error:#}");
+            Some(source)
+        }
+    }
+}
+
+/// The `background` command line of a manager worker: the assignment, its
+/// wallpaper's sound, and the installation's helper paths the manager handed
+/// over (decision `packaging/worker-paths-install-property`). A managed
+/// worker has no `--audio-group`: its playback lease is its wallpaper's
+/// (decision `audio/sound-belongs-to-wallpaper`).
+fn arguments(
+    assignment: &Assignment,
+    sound: &crate::config::WallpaperAudio,
+    paths: &install::WorkerPaths,
+    global_pointer: bool,
+) -> Result<Vec<String>> {
+    fn path(path: &Path) -> Result<String> {
+        Ok(path
+            .to_str()
+            .context("manager worker path is not UTF-8")?
+            .to_owned())
+    }
+    let mut args = vec![
+        "background".into(),
+        path(&assignment.project)?,
+        "--monitor".into(),
+        assignment.output.clone(),
+        "--forever".into(),
+        "--presentation-mode".into(),
+        assignment.presentation_mode.name().into(),
+        "--audio-volume".into(),
+        sound.volume.to_string(),
+    ];
+    match assignment.fps_mode.divisor() {
+        // The divisor alone sets the rate; the worker refuses `--fps` beside it.
+        Some(divisor) => args.extend([
+            "--fps-mode".into(),
+            assignment.fps_mode.name().into(),
+            "--divisor".into(),
+            divisor.get().to_string(),
+        ]),
+        None => {
+            args.extend(["--fps".into(), assignment.fps.to_string()]);
+            if assignment.fps_mode != wlr_platform::FpsMode::Cap {
+                args.extend(["--fps-mode".into(), assignment.fps_mode.name().into()]);
+            }
+        }
+    }
+    for (id, root) in &assignment.dependencies {
+        args.extend(["--dependency".into(), format!("{id}={}", path(root)?)]);
+    }
+    args.extend(crate::project_selection::worker_arguments(assignment)?);
+    if sound.mute {
+        args.push("--mute".into());
+    }
+    // `--audio-source` is added by the caller from `analysis_source`.
+    if let Some(sink) = &sound.sink {
+        args.extend(["--audio-sink".to_owned(), sink.clone()]);
+    }
+    if let Some(assets) = &assignment.assets {
+        args.extend(["--assets".into(), path(assets)?]);
+    }
+    if let Some(worker) = &paths.shader_worker {
+        args.extend(["--shader-worker".into(), path(worker)?]);
+    }
+    if let Some(worker) = &paths.script_worker {
+        args.extend(["--script-worker".into(), path(worker)?]);
+    }
+    // This runs in the worker after spawn. Only known or possible pointer
+    // consumers need an explicit opt-out.
+    if !crate::pointer_input::pointer_enabled(global_pointer, assignment.pointer)
+        && crate::pointer_input::takes_pointer_or_assume(
+            analyze_assignment_pointer(assignment),
+            drop,
+        )
+    {
+        args.extend(["--pointer".into(), "off".into()]);
+    }
+    // Absent config keeps the worker default (GPU conversion for eligible Video).
+    if assignment.video_color != crate::video::VideoColor::default() {
+        args.extend(["--video-color".into(), assignment.video_color.name().into()]);
+    }
+    if let (Some(helper), Some(runtime)) = (&paths.web_helper, &paths.web_runtime) {
+        args.extend([
+            "--web-helper".into(),
+            path(helper)?,
+            "--web-runtime".into(),
+            path(runtime)?,
+        ]);
+    }
+    if let Some(web) = &assignment.web {
+        args.extend(["--web-renderer".into(), web.renderer_policy.name().into()]);
+        if let Some(zone) = &web.timezone {
+            args.extend(["--web-timezone".into(), zone.clone()]);
+        }
+    }
+    // Only when not the default; a group root gets the group's placement
+    // (one value for all members, `compatible_recipe`).
+    args.extend(crate::placement::worker_arguments(
+        &assignment.fit,
+        assignment.position,
+    ));
+    // Only when not normal speed; a group root gets the group's one rate.
+    // With hosted sound the worker's clock follows the actor, which gets the
+    // same rate in `Start`.
+    let rate = assignment.rate();
+    if !rate.is_normal() {
+        args.extend(["--playback-rate".into(), rate.to_string()]);
+    }
+    Ok(args)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Stage {
+    Waiting,
+    Content,
+    Preparing,
+    Prepared,
+    Submitted,
+    RetiringOld,
+    Confirming,
+    Active,
+    Retiring,
+    Failed,
+    CleanupUnconfirmed,
+    AudioHandoff,
+}
+
+impl Stage {
+    fn irreversible_handoff(self) -> bool {
+        matches!(
+            self,
+            Self::RetiringOld | Self::Confirming | Self::AudioHandoff
+        )
+    }
+}
+
+/// Kernel-observed termination is diagnostic evidence, never a cleanup receipt.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WorkerExit {
+    Code(i32),
+    Signal { number: i32, core_dumped: bool },
+    Unknown,
+}
+
+impl WorkerExit {
+    fn observed(status: std::process::ExitStatus) -> Self {
+        if let Some(code) = status.code() {
+            Self::Code(code)
+        } else if let Some(number) = status.signal() {
+            Self::Signal {
+                number,
+                core_dumped: status.core_dumped(),
+            }
+        } else {
+            Self::Unknown
+        }
+    }
+
+    fn value(self) -> Value {
+        match self {
+            Self::Code(code) => json!({"kind":"exit-code","code":code}),
+            Self::Signal {
+                number,
+                core_dumped,
+            } => {
+                json!({"kind":"signal","signal":number,"core_dumped":core_dumped})
+            }
+            Self::Unknown => json!({"kind":"unknown"}),
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WorkerStop {
+    NotRequested,
+    Requested { kill_at: Instant },
+    Escalated,
+}
+
+/// Where a worker observation error was read; names its journal entry.
+#[derive(Clone, Copy)]
+enum ObservationContext {
+    /// The poll that supervises a requested stop.
+    Stop,
+    /// Owned recovery or quarantine reading a retiring worker between polls.
+    Retirement,
+}
+
+impl ObservationContext {
+    fn journal_outcome(self) -> &'static str {
+        match self {
+            Self::Stop => "observing worker stop",
+            Self::Retirement => "observing worker retirement",
+        }
+    }
+}
+
+#[derive(Default)]
+struct WorkerStopFailures {
+    retirement_observation: Option<String>,
+    kill: Option<String>,
+    /// The observation and signal errors already included in the output failure.
+    recorded: std::cell::Cell<(bool, bool)>,
+}
+
+impl WorkerStopFailures {
+    fn any(&self) -> bool {
+        self.retirement_observation.is_some() || self.kill.is_some()
+    }
+
+    fn unrecorded(&self) -> bool {
+        self.present() != self.recorded.get()
+    }
+
+    fn mark_recorded(&self) {
+        self.recorded.set(self.present());
+    }
+
+    fn present(&self) -> (bool, bool) {
+        (self.retirement_observation.is_some(), self.kill.is_some())
+    }
+}
+
+struct Worker {
+    output: String,
+    owned: OwnedProcess,
+    stream: UnixStream,
+    ticket: Ticket,
+    /// The accepted output revision this independent candidate was launched for.
+    transaction_revision: Option<u64>,
+    /// The worker was stopped by a removal command.
+    removal_requested: bool,
+    /// Preserve the first refusal even if a clean receipt follows in the same drain.
+    removal_refusal: Option<String>,
+    sequence: u64,
+    /// The last sent media revision. Zero is an eligible scene with no update yet.
+    media_sent: Option<u64>,
+    /// The (ticket request, configure sequence) the last plain `activate` was sent for.
+    activated: Option<(u64, u64)>,
+    input: Vec<u8>,
+    stage: Stage,
+    /// Deadline for the current phase, including a graceful stop.
+    deadline: Option<Instant>,
+    prepare_limit: Duration,
+    clean: Option<bool>,
+    exit: Option<std::process::ExitStatus>,
+    error: Option<String>,
+    exhausted: Option<ResourceLimit>,
+    // Failure of the previous worker that this handoff was waiting on.
+    handoff_exhaustion: Option<String>,
+    compositor_lost: bool,
+    closed: bool,
+    stop: WorkerStop,
+    stop_error: Option<String>,
+    stop_failures: WorkerStopFailures,
+    /// The (stage, outcome) of the last failure reported by the poll loop.
+    /// Retirement observation and stop signal errors are deduplicated in `stop_failures`.
+    failure_reported: std::cell::Cell<Option<(Stage, &'static str)>>,
+    preflight: String,
+    degraded: Option<String>,
+    script_generation: u64,
+    script_restarting: bool,
+    audio_hosted: bool,
+    /// In-process Video or Web playback opened at launch (volume above 0,
+    /// muted or not) and still possible.
+    audio_audible: bool,
+    /// The worker's hosted sound failed and was detached in place: it runs
+    /// without sound (decision `audio/independent-sound-failure-keeps-picture`).
+    audio_detached: Option<controller_audio::Detached>,
+    visual: VisualRecord,
+    /// Presented-frame spacing the worker reported last (`frame-interval`).
+    applied_interval: Option<Duration>,
+    /// Measured frame rate the worker reported last (`frame-stats`).
+    frame_stats: Option<wlr_platform::FrameStats>,
+    /// Sound analysis state the worker reported last (`audio-analysis`).
+    analysis: Option<wlr_control::protocol::AnalysisState>,
+    /// Pointer capability and the policy the manager launched this worker with.
+    takes_pointer: bool,
+    pointer_enabled: bool,
+    /// Why requested surface-local pointer input is unavailable
+    /// (`pointer-input`), for diagnostics only.
+    pointer_unavailable: Option<String>,
+    /// The X11 desktop profile the worker reported last (`desktop-stacking`),
+    /// for diagnostics only.
+    desktop_stacking: Option<wlr_control::protocol::DesktopStacking>,
+    /// Playback rate the worker's own media clock runs at (`playback-rate`);
+    /// a worker whose clock follows the hosted sound reports none.
+    applied_rate: Option<wlr_control::protocol::PlaybackRate>,
+    /// This candidate replaces a member of a running Shared process on its
+    /// output, not an independent worker: past its first frame it waits in
+    /// `RetiringOld` for that member to detach (transition 2 of decision
+    /// `shared/auto-topology`), the other members keep running.
+    replaces_member: bool,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct PendingVisualWithdrawal {
+    ticket: Ticket,
+    sequence: u64,
+    request: wlr_platform::VisualWithdrawalRequest,
+}
+
+/// What the manager knows of a worker's native visual (decision `manager/worker-visual-state-per-configure`).
+#[derive(Debug, Default)]
+struct VisualRecord {
+    /// Exact binding and withdrawal-fence support of the current configure
+    /// sequence; a withdrawal names it, so it is cleared on every new sequence
+    /// until the worker restates it.
+    bound: Option<(wlr_platform::VisualBinding, bool)>,
+    /// Logical size of the last binding; survives a new configure sequence and
+    /// is dropped only with the surface (`waiting-for-output`), so a configure
+    /// never leaves the desktop policy without the output size.
+    logical: Option<[u32; 2]>,
+    /// The request remains matchable until acknowledged, even after the audio slot is gone.
+    withdrawal: Option<PendingVisualWithdrawal>,
+    /// The old presenter acknowledged native withdrawal during an audio cut.
+    withdrawn: bool,
+}
+
+impl VisualRecord {
+    /// A worker that already reported `binding` for its current sequence.
+    #[cfg(test)]
+    fn reported(binding: wlr_platform::VisualBinding, supported: bool) -> Self {
+        Self {
+            bound: Some((binding, supported)),
+            logical: Some(binding.size.css_size),
+            withdrawal: None,
+            withdrawn: false,
+        }
+    }
+
+    /// Apply one worker event; `sequence` is the worker's current configure
+    /// sequence (already advanced by a `configuring` event).
+    fn observe(&mut self, request: u64, sequence: u64, event: &Value) -> Result<()> {
+        ensure!(
+            event["request"] == request,
+            "visual worker request mismatch"
+        );
+        match event["event"].as_str() {
+            Some("visual-state") => {
+                ensure!(
+                    event["sequence"] == sequence,
+                    "visual binding geometry sequence mismatch"
+                );
+                let binding = crate::manager_visual::binding(&event["binding"])?;
+                let supported = event["supported"]
+                    .as_bool()
+                    .context("visual capability missing")?;
+                self.bound = Some((binding, supported));
+                self.logical = Some(binding.size.css_size);
+            }
+            Some("configuring") => self.bound = None,
+            Some("waiting-for-output") => {
+                self.bound = None;
+                self.logical = None;
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+}
+
+impl Worker {
+    const MAX_EVENT_BACKLOG: usize = 65_536;
+
+    /// Sends SIGKILL for an overdue unfenced stop and reports whether it was sent.
+    fn escalate_elapsed_stop(&mut self, now: Instant) -> bool {
+        let WorkerStop::Requested { kill_at } = self.stop else {
+            return false;
+        };
+        if self.exit.is_some() || now < kill_at {
+            return false;
+        }
+        match self.owned.force_kill_with_outcome() {
+            Ok(ForceKillOutcome::Signalled) => {
+                self.stop = WorkerStop::Escalated;
+                self.deadline = None;
+                true
+            }
+            Ok(ForceKillOutcome::Exited(exit)) => {
+                // The child may have sent its final receipt since the poll's
+                // first read. Drain it before the exit path decides cleanup.
+                self.observe_worker_stop();
+                if let Some(exit) = exit {
+                    self.exit = Some(exit);
+                }
+                false
+            }
+            Err(error) => {
+                self.stop = WorkerStop::Requested {
+                    kill_at: Instant::now() + WORKER_KILL_RETRY_DELAY,
+                };
+                if self.stop_failures.kill.is_none() {
+                    let reason = bounded(&error.context("worker stop escalation failed"));
+                    self.journal_failure(&reason, "retrying SIGKILL");
+                    self.stop_failures.kill = Some(reason);
+                }
+                false
+            }
+        }
+    }
+
+    fn observe_worker_stop(&mut self) {
+        let observed = apply_worker_events(self, record_retirement);
+        self.finish_retirement_observation(observed, ObservationContext::Stop);
+    }
+
+    /// Keeps the first observation failure across retirement polls.
+    fn record_observation_error(&mut self, error: &anyhow::Error, context: ObservationContext) {
+        if self.stop_failures.retirement_observation.is_none() {
+            let reason = bounded(error);
+            self.journal_failure(&reason, context.journal_outcome());
+            self.error.get_or_insert_with(|| reason.clone());
+            self.stop_failures.retirement_observation = Some(reason);
+        }
+    }
+
+    fn finish_retirement_observation(&mut self, observed: Result<()>, context: ObservationContext) {
+        if let Err(error) = observed {
+            self.record_observation_error(&error, context);
+            // A broken transport or an overfull backlog can interrupt the
+            // read before it gets to reap the child.
+            if self.exit.is_none()
+                && let Ok(exit) = self.owned.try_wait()
+            {
+                self.exit = exit;
+            }
+        }
+    }
+
+    /// A muted wallpaper keeps its playback open to unmute live, silent.
+    fn holds_audible_playback(&self) -> bool {
+        self.audio_audible
+            && !self.owned.wallpaper_audio.mute
+            && self.exit.is_none()
+            && self.clean != Some(true)
+    }
+
+    fn record_video_audio(&mut self, event: &Value) {
+        if event["request"] == self.ticket.request && video_without_audio(event) {
+            self.audio_audible = false;
+        }
+    }
+
+    fn retirement_diagnostic(&self, reason: &str) -> String {
+        let exit = self.exit.map(WorkerExit::observed).map(WorkerExit::value);
+        let mut diagnostic = format!(
+            "{reason}; exit={}; clean_retirement={:?}",
+            exit.map_or_else(|| "unobserved".into(), |exit| exit.to_string()),
+            self.clean,
+        );
+        for (label, error) in [
+            (
+                "; stop_observation_error=",
+                &self.stop_failures.retirement_observation,
+            ),
+            ("; stop_signal_error=", &self.stop_failures.kill),
+        ] {
+            if let Some(error) = error {
+                diagnostic.push_str(label);
+                diagnostic.extend(error.chars().take(256));
+            }
+        }
+        diagnostic.push_str("; first_error=");
+        diagnostic.push_str(self.error.as_deref().unwrap_or("none"));
+        // At most 1024 Unicode scalars keeps saved failures within 4096 bytes.
+        diagnostic.chars().take(1024).collect()
+    }
+
+    fn failure<'a>(&'a self, code: ProblemCode, reason: &'a str) -> (ProblemCode, Cow<'a, str>) {
+        match (self.exhausted, self.handoff_exhaustion.as_deref()) {
+            (Some(limit), _) => (
+                ProblemCode::ResourceExhausted,
+                Cow::Owned(format!("{} limit reached; {reason}", limit.name())),
+            ),
+            (None, Some(diagnostic)) => (ProblemCode::ResourceExhausted, Cow::Borrowed(diagnostic)),
+            (None, None) => (code, Cow::Borrowed(reason)),
+        }
+    }
+
+    fn record_quarantined_exhaustion(&self, state: &mut Manager) -> bool {
+        let Some(output) = state.outputs.get_mut(&self.output) else {
+            return false;
+        };
+        let diagnostic = self.retirement_diagnostic("owned worker failed during cleanup");
+        let (code, diagnostic) = self.failure(ProblemCode::CleanupUnconfirmed, &diagnostic);
+        let problem = crate::manager::problem(code, &diagnostic);
+        // Preserve the recovery barrier without changing ticket ownership.
+        if output.recovery_required.is_some() && output.group_cleanup_ticket.is_none() {
+            output.recovery_required = Some(problem.clone());
+        }
+        output.last_failure = Some(problem);
+        self.stop_failures.mark_recorded();
+        true
+    }
+
+    fn record_clean_quarantine_failure(&self, state: &mut Manager) -> Result<bool> {
+        if self.clean != Some(true) || self.exit.is_none() || !self.stop_failures.unrecorded() {
+            return Ok(false);
+        }
+        let diagnostic = self.retirement_diagnostic("quarantined worker failed during retirement");
+        let (code, diagnostic) = self.failure(ProblemCode::ProcessExited, &diagnostic);
+        state.failed(&self.output, code, &diagnostic)?;
+        self.stop_failures.mark_recorded();
+        Ok(true)
+    }
+
+    fn retirement_confirmed(&self) -> bool {
+        // A reported limit can explain a nonzero exit after acknowledged cleanup.
+        self.clean == Some(true)
+            && self
+                .exit
+                .is_some_and(|status| status.success() || self.exhausted.is_some())
+    }
+
+    fn removal_outcome(&mut self, recovery: &owned_scope::Recovery) -> Option<Result<(), String>> {
+        if !self.removal_requested {
+            return None;
+        }
+        if let Some(reason) = self.removal_refusal.take() {
+            return Some(Err(reason));
+        }
+        let confirmed = self.retirement_confirmed();
+        let refusal = if self.clean == Some(false) || (self.exit.is_some() && !confirmed) {
+            "owned worker cleanup was not confirmed"
+        } else if self.stop == WorkerStop::Escalated && self.exit.is_none() {
+            "owned worker retirement deadline elapsed"
+        } else {
+            // A held scope can still fail after the worker is reaped.
+            return (confirmed && !recovery.has_generation(self.ticket.request)).then_some(Ok(()));
+        };
+        Some(Err(self.retirement_diagnostic(refusal)))
+    }
+
+    fn reported_clean_exhaustion(&self) -> bool {
+        self.clean == Some(true) && self.exhausted.is_some()
+    }
+
+    fn confirmed_resource_exhaustion(&self) -> bool {
+        self.reported_clean_exhaustion() && self.exit.is_some()
+    }
+
+    fn shutdown_failure(&self) -> Option<&str> {
+        self.error
+            .as_deref()
+            .or(self.stop_failures.retirement_observation.as_deref())
+            .or(self.stop_failures.kill.as_deref())
+            .or_else(|| {
+                if self.exhausted.is_some() {
+                    Some("worker reported resource exhaustion")
+                } else if self.exit.is_some_and(|exit| !exit.success()) {
+                    Some("worker exited unsuccessfully")
+                } else if self.clean == Some(false) || (self.exit.is_some() && self.clean.is_none())
+                {
+                    Some("worker exited without a clean retirement receipt")
+                } else {
+                    None
+                }
+            })
+    }
+
+    fn failed_or_finished(&self) -> bool {
+        matches!(self.stage, Stage::Failed | Stage::CleanupUnconfirmed)
+            || self.closed
+            || self.exit.is_some()
+            || self.clean.is_some()
+            || self.error.is_some()
+            || self.stop_error.is_some()
+    }
+
+    fn keeps_running(&self) -> bool {
+        self.stage != Stage::Retiring && !self.failed_or_finished()
+    }
+
+    fn record_shutdown_failure(&self, state: &mut Manager) -> Result<()> {
+        // Decision `manager/sigterm-exit-reflects-cleanup`.
+        let Some(reason) = self.shutdown_failure() else {
+            return Ok(());
+        };
+        let previous = state
+            .outputs
+            .get(&self.output)
+            .and_then(|output| output.last_failure.as_ref());
+        let code = previous.map_or(
+            wlr_control::protocol::ProblemCode::ProcessExited,
+            |failure| failure.code.clone(),
+        );
+        let reason = if self.error.is_some() || self.stop_failures.any() {
+            "owned worker failed"
+        } else {
+            reason
+        };
+        let diagnostic = self.retirement_diagnostic(reason);
+        let (code, diagnostic) = self.failure(code, &diagnostic);
+        state.failed(&self.output, code, &diagnostic)?;
+        self.stop_failures.mark_recorded();
+        Ok(())
+    }
+
+    fn command_value(
+        &mut self,
+        command: &str,
+        key: &str,
+        value: Value,
+        deadline: Instant,
+    ) -> Result<()> {
+        let mut message = json!({"command":command,"sequence":self.sequence,"confirmation":1});
+        message[key] = value;
+        let deadline = deadline.min(Instant::now() + Duration::from_secs(5));
+        let result = send_until(&mut self.stream, &message, deadline);
+        crate::web::finish(
+            result,
+            self.stream.set_nonblocking(true).map_err(Into::into),
+        )
+    }
+
+    fn send_media_frame(
+        &self,
+        update: &media::Update,
+        write: impl FnOnce(&UnixStream, &[u8]) -> Result<()>,
+    ) -> Result<()> {
+        let message =
+            json!({"command":"media","sequence":self.sequence,"confirmation":1,"media":update});
+        let frame = encode_frame(&message, WORKER_COMMAND_BYTES)?;
+        // An optional frame must fit in one socket chunk so a timeout leaves no prefix.
+        media_source::check_media_frame(&self.stream, &frame)?;
+        let result = write(&self.stream, &frame);
+        crate::web::finish(
+            result,
+            self.stream.set_nonblocking(true).map_err(Into::into),
+        )
+    }
+
+    fn send_media(
+        &mut self,
+        snapshot: &media::Received,
+        now: &impl Fn() -> Instant,
+        write: impl FnOnce(&UnixStream, &[u8]) -> Result<()>,
+    ) {
+        if self
+            .media_sent
+            .is_none_or(|sent| sent >= snapshot.update.revision)
+            || self.failed_or_finished()
+            || self.stage == Stage::Retiring
+        {
+            return;
+        }
+        let update = snapshot.update_at(now());
+        match self.send_media_frame(&update, write) {
+            Ok(()) => self.media_sent = Some(update.revision),
+            Err(error) => {
+                self.media_sent = None;
+                journal(&format!(
+                    "{}: media disabled for worker pid={}: {error:#}",
+                    media_source::DIAGNOSTIC_PREFIX,
+                    self.owned.id()
+                ));
+            }
+        }
+    }
+    /// Sparse controller observations, independent of renderer/frame callbacks.
+    fn trace_handoff(&self, event: &str) {
+        self.trace_handoff_with_reason(event, None);
+    }
+
+    fn trace_handoff_with_reason(&self, event: &str, reason: Option<&str>) {
+        let wall_ns = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .ok()
+            .map(|elapsed| elapsed.as_nanos().to_string());
+        let mut trace = json!({
+            "event":event,"wall_unix_ns":wall_ns,"monotonic":format!("{:?}", Instant::now()),
+            "pid":self.owned.id(),"request":self.ticket.request,"sequence":self.sequence,
+            "stage":format!("{:?}", self.stage),"clean":self.clean,
+            "exit_success":self.exit.map(|status| status.success()),
+            "exit":self.exit.map(WorkerExit::observed).map(WorkerExit::value)
+        });
+        if let Some(reason) = reason {
+            trace["reason"] = json!(reason);
+        }
+        eprintln!("manager-handoff {trace}");
+    }
+
+    fn report_failure(&self, reason: &str, outcome: &'static str) {
+        let key = Some((self.stage, outcome));
+        if self.failure_reported.replace(key) == key {
+            return;
+        }
+        self.journal_failure(reason, outcome);
+    }
+
+    fn journal_failure(&self, reason: &str, outcome: &str) {
+        let reason = bounded_reason(reason);
+        journal(&format!(
+            "manager output {}: worker pid={} request={} stage={:?} failed ({outcome}): {reason:?}",
+            self.output,
+            self.owned.id(),
+            self.ticket.request,
+            self.stage,
+        ));
+        self.trace_handoff_with_reason("failed", Some(&reason));
+    }
+
+    fn command(&mut self, command: &str) -> Result<()> {
+        self.command_until(command, Instant::now() + Duration::from_secs(5))
+    }
+    fn command_until(&mut self, command: &str, deadline: Instant) -> Result<()> {
+        let result = send_until(
+            &mut self.stream,
+            &json!({"command":command,"sequence":self.sequence,"confirmation":1}),
+            deadline,
+        );
+        let restored = self
+            .stream
+            .set_nonblocking(true)
+            .context("restoring worker poll mode");
+        crate::web::finish(result, restored)?;
+        if matches!(command, "activate" | "confirm-active" | "permit-audio") {
+            self.trace_handoff(command);
+        }
+        Ok(())
+    }
+
+    fn activate_once(&mut self) -> Result<()> {
+        // A reused worker gets a new ticket and restarts its sequences.
+        let key = (self.ticket.request, self.sequence);
+        if self.activated != Some(key) {
+            self.command("activate")?;
+            self.activated = Some(key);
+        }
+        Ok(())
+    }
+
+    #[cfg(test)]
+    fn events(&mut self) -> Result<Vec<Value>> {
+        self.event_batch().into_iter().collect()
+    }
+
+    fn event_batch(&mut self) -> Vec<Result<Value>> {
+        let mut events = Vec::new();
+        if let Err(error) = self.read_events(&mut events) {
+            events.push(Err(error));
+        }
+        events
+    }
+
+    fn read_events(&mut self, events: &mut Vec<Result<Value>>) -> Result<()> {
+        let was_exited = self.exit.is_some();
+        // Quiesce can leave a complete line here for ordinary poll.
+        self.decode_events(events)?;
+        let mut chunk = [0; 4096];
+        loop {
+            match self.stream.read(&mut chunk) {
+                Ok(0) => {
+                    self.closed = true;
+                    break;
+                }
+                Ok(count) => {
+                    self.input.extend_from_slice(&chunk[..count]);
+                    self.decode_events(events)?;
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => break,
+                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(error) => return Err(error.into()),
+            }
+        }
+        self.exit = self.owned.try_wait()?;
+        if !was_exited && self.exit.is_some() {
+            self.trace_handoff("owned-exit-observed");
+            // Exit can race EAGAIN. Drain the completed stream before deciding
+            // that the worker failed to acknowledge native cleanup.
+            self.read_events(events)?;
+        }
+        Ok(())
+    }
+
+    fn decode_events(&mut self, events: &mut Vec<Result<Value>>) -> Result<()> {
+        ensure!(
+            self.input.len() <= Self::MAX_EVENT_BACKLOG,
+            "worker event backlog exceeded"
+        );
+        while let Some(end) = self.input.iter().position(|byte| *byte == b'\n') {
+            let event = serde_json::from_slice(&self.input[..end]).map_err(Into::into);
+            self.input.drain(..=end);
+            events.push(event);
+        }
+        Ok(())
+    }
+}
+
+fn apply_worker_events(
+    worker: &mut Worker,
+    mut apply: impl FnMut(&mut Worker, &Value) -> Result<()>,
+) -> Result<()> {
+    let events = worker.event_batch();
+    apply_worker_event_batch(
+        events,
+        is_worker_retirement_observation,
+        |event, phase| match phase {
+            WorkerEventBatchPhase::Normal => apply(worker, &event),
+            WorkerEventBatchPhase::AfterError => {
+                let previous_error = worker.error.take();
+                let applied = record_retirement(worker, &event);
+                worker.error = previous_error;
+                applied
+            }
+        },
+    )
+}
+
+enum WorkerEventBatchPhase {
+    Normal,
+    AfterError,
+}
+
+fn is_worker_terminal_receipt(event: &Value) -> bool {
+    matches!(
+        event["event"].as_str(),
+        Some("retired" | "cleanup-unconfirmed")
+    )
+}
+
+fn is_worker_retirement_observation(event: &Value) -> bool {
+    is_worker_terminal_receipt(event) || event["event"] == "visual-withdrawn"
+}
+
+/// Keeps the first observation error while accepting subsequent observations
+/// that can still establish retirement.
+fn apply_worker_event_batch(
+    events: Vec<Result<Value>>,
+    retirement_observation: impl Fn(&Value) -> bool,
+    mut apply: impl FnMut(Value, WorkerEventBatchPhase) -> Result<()>,
+) -> Result<()> {
+    let mut result = Ok(());
+    for event in events {
+        if result.is_ok() {
+            result = event.and_then(|event| apply(event, WorkerEventBatchPhase::Normal));
+        } else if let Ok(event) = event
+            && retirement_observation(&event)
+        {
+            let _ = apply(event, WorkerEventBatchPhase::AfterError);
+        }
+    }
+    result
+}
+
+/// Applies the status prefix before quiesce. Poll owns everything beyond it,
+/// including incomplete lines, EOF and process exit.
+fn refresh_quiesce_events<T>(
+    owner: &mut T,
+    worker_of: fn(&mut T) -> &mut Worker,
+    status_only: impl Fn(&T, &Value) -> bool,
+    apply: impl FnMut(&mut T, Value) -> Result<()>,
+    changed: &'static str,
+) -> Result<()> {
+    refresh_quiesce_events_with_retirement(owner, worker_of, status_only, apply, changed, false)
+}
+
+fn refresh_quiesce_events_with_retirement<T>(
+    owner: &mut T,
+    worker_of: fn(&mut T) -> &mut Worker,
+    status_only: impl Fn(&T, &Value) -> bool,
+    mut apply: impl FnMut(&mut T, Value) -> Result<()>,
+    changed: &'static str,
+    allow_retirement: bool,
+) -> Result<()> {
+    let worker = worker_of(owner);
+    ensure!(
+        worker.input.len() <= Worker::MAX_EVENT_BACKLOG
+            && !worker.input.contains(&b'\n')
+            && !worker.closed
+            && worker.exit.is_none(),
+        "{changed}"
+    );
+    let mut peeked = [0; Worker::MAX_EVENT_BACKLOG];
+    let mut budget = peeked.len();
+    let mut pending = Vec::new();
+    loop {
+        let worker = worker_of(owner);
+        let mut buffered = worker.input.len();
+        let room = Worker::MAX_EVENT_BACKLOG - buffered;
+        let count = match rustix::net::recv(
+            &worker.stream,
+            &mut peeked[..budget.min(room).max(1)],
+            rustix::net::RecvFlags::PEEK | rustix::net::RecvFlags::DONTWAIT,
+        ) {
+            Ok((count, _)) if count != 0 && budget != 0 && room != 0 => count,
+            Ok((0, _)) if allow_retirement => {
+                worker.closed = true;
+                return Ok(());
+            }
+            Ok(_) => bail!("{changed}"),
+            Err(rustix::io::Errno::INTR) => continue,
+            Err(rustix::io::Errno::AGAIN) => {
+                // Check the pidfd so ordinary poll can still reap the exit.
+                let fd = worker.owned.exit_fd();
+                let mut ready = [rustix::event::PollFd::new(
+                    &fd,
+                    rustix::event::PollFlags::IN,
+                )];
+                let timeout = rustix::event::Timespec {
+                    tv_sec: 0,
+                    tv_nsec: 0,
+                };
+                let exited = rustix::event::poll(&mut ready, Some(&timeout))? != 0;
+                if exited && allow_retirement {
+                    worker.exit = worker.owned.try_wait()?;
+                    return Ok(());
+                }
+                ensure!(buffered == 0 && !exited, "{changed}");
+                return Ok(());
+            }
+            Err(error) => return Err(error.into()),
+        };
+        budget -= count;
+        pending.clear();
+        pending.extend_from_slice(&worker.input);
+        pending.extend_from_slice(&peeked[..count]);
+        for line in pending.split_inclusive(|&byte| byte == b'\n') {
+            let json = line.strip_suffix(b"\n").context(changed)?;
+            let event: Value = serde_json::from_slice(json).context(changed)?;
+            if allow_retirement
+                && event["request"] == worker_of(owner).ticket.request
+                && is_worker_terminal_receipt(&event)
+            {
+                // The accepted shutdown, or ordinary poll after a refused
+                // offer, owns these receipts and all subsequent events.
+                return Ok(());
+            }
+            ensure!(status_only(owner, &event), "{changed}");
+            let consume = line
+                .len()
+                .checked_sub(buffered)
+                .filter(|&bytes| bytes != 0)
+                .context(changed)?;
+            // The manager is the only reader. Keep actual bytes in input until
+            // the handler succeeds so poll can handle a failed read or report.
+            let worker = worker_of(owner);
+            (&worker.stream)
+                .take(consume as u64)
+                .read_to_end(&mut worker.input)?;
+            ensure!(
+                worker.input.as_slice() == line,
+                "worker event bytes changed after peek"
+            );
+            apply(owner, event)?;
+            worker_of(owner).input.clear();
+            buffered = 0;
+        }
+        // Check the stream again for EOF or bytes beyond the peek.
+    }
+}
+
+struct Server {
+    state: Manager,
+    desired: BTreeMap<String, Assignment>,
+    /// Saved wallpaper records, written with `desired` (decision
+    /// `audio/sound-belongs-to-wallpaper`).
+    wallpapers: crate::config::Wallpapers,
+    /// The wallpaper key of each desired output, resolved while its project
+    /// was on disk.
+    wallpaper_keys: wallpapers::WallpaperKeys,
+    /// Records the command being executed replaces, saved by its intent write.
+    pending_wallpapers: Option<BTreeMap<PathBuf, crate::config::WallpaperAudio>>,
+    /// Outputs the command being applied takes only because their
+    /// wallpaper's sound changes: a running independent worker that can take
+    /// the sound live keeps running (decision `audio/sound-belongs-to-wallpaper`).
+    sound_only_outputs: BTreeSet<String>,
+    shared_desired: Option<crate::config::shared::SharedConfig>,
+    groups: BTreeMap<String, group_runtime::GroupWorker>,
+    /// Make-before-break candidate generations by group id, prepared next to
+    /// the running generation in `groups` (decision `shared/group-make-before-break`).
+    group_candidates: BTreeMap<String, group_runtime::GroupWorker>,
+    group_terminal: std::collections::VecDeque<group_runtime::TerminalRecord>,
+    /// Sound health of each Shared group in its restart episode (decision `groups/exhausted-sound-failures-start-silent`).
+    group_audio: BTreeMap<String, group_runtime::GroupAudioHealth>,
+    /// Launches owed after accepted changes, started once their outputs are
+    /// free (decision `groups/running-change-internal-action`).
+    launches: BTreeSet<group_runtime::Launch>,
+    enabled: BTreeSet<String>,
+    active: BTreeMap<String, Worker>,
+    candidates: BTreeMap<String, Worker>,
+    quarantine: Vec<Worker>,
+    store: Store,
+    directory: PathBuf,
+    engine: File,
+    revision: u64,
+    pointer_analyses: RefCell<Vec<(PointerContent, Result<bool, String>)>>,
+    status_reasons: RefCell<control::StatusReasons>,
+    latency: latency::Tracker,
+    #[cfg(test)]
+    test_delays: latency::TestDelays,
+    #[cfg(test)]
+    test_counts: latency::TestCounts,
+    #[cfg(test)]
+    test_shared_planning: bool,
+    unclean_owner: bool,
+    uncertain: bool,
+    /// The Store lags memory and was not written since: a worker left
+    /// `active` or `candidates` after its exit (`active_exited`,
+    /// `candidate_exited`) or `runtime_active` changed. The poll writes it
+    /// at its end.
+    store_owed: bool,
+    /// `runtime_active` of the last Store this manager read or wrote. A poll
+    /// that ends with another value owes a write (`poll_owned_recovery_saved`),
+    /// whatever path gave or dropped the ownership.
+    saved_runtime_active: bool,
+    /// Independent recovery requirements loaded from the Store.
+    saved_output_recovery: BTreeSet<String>,
+    /// The recovery requirements eligible for the final stop write.
+    stop_output_recovery: Option<BTreeMap<String, wlr_control::protocol::Problem>>,
+    /// The last manager-wide error (decision `protocol/status-error-codes`).
+    last_error: Option<wlr_control::protocol::Problem>,
+    quiesce: Option<Quiesce>,
+    quiesce_groups: Vec<u64>,
+    audio: BTreeMap<String, controller_audio::Slot>,
+    recovery: owned_scope::Recovery,
+    service_epoch: Option<service_recovery::Epoch>,
+    /// Boot-independent user intent (`serve --intent-dir`, decision `manager/intent-stored-outside-boot-store`).
+    intent: Option<intent::IntentStore>,
+    /// The start-up restore step is over: from now on every committed change
+    /// is also recorded in `intent`.
+    intent_restored: bool,
+    /// Trusted helper paths of the installation, located at `serve`
+    /// (decision `packaging/worker-paths-install-property`); unconfigured until then.
+    installation: install::Installation,
+    desktop: desktop_policy::Policy,
+    /// Desktop signal sources (layout, idle, lock, battery, other audio); each runs only
+    /// while the configuration can act on it and the desktop provides it.
+    signals: desktop_signals::Signals,
+    media: Option<media_source::Source>,
+    media_seen: u64,
+    desktop_delivery: BTreeMap<(u64, u64), Value>,
+    /// Activity policy was running and might still owe a final resume.
+    desktop_activity_pending: bool,
+    desktop_wire_revision: u64,
+    live_properties: properties::LiveProperties,
+    /// Subscription events (other than status) awaiting publication.
+    events: control::Outbox,
+    /// The snapshot hub of the control loop, once it serves: a mutating
+    /// command publishes its snapshot here before it answers, so a `status`
+    /// read after the answer never shows the state before the command.
+    hub: Option<std::sync::Arc<control::Hub>>,
+    /// Fallbacks of accepted assignments and their rejections (decision `manager/rollback-before-first-frame`).
+    rejections: rejection::Rejections,
+    /// Outputs `forget-output` forgot whose worker is still retiring: their
+    /// state record stays until the worker is reaped (the reap records its
+    /// outcome there), then goes unless the cleanup was unconfirmed. Hidden
+    /// from status meanwhile.
+    forgetting: BTreeSet<String>,
+    /// Every monitor the compositor ever reported (decision
+    /// `manager/output-registry`).
+    seen_outputs: output_registry::OutputRegistry,
+    /// Where `seen_outputs` learns of monitors.
+    output_source: output_registry::OutputSource,
+    /// Content a Shared process refused after preparing it (decision
+    /// `shared/auto-topology`, transition 7), read before anything is planned.
+    refusals: topology_refusals::Refusals,
+    /// Running Shared generations, by group id, whose candidate refused its
+    /// content (decision `shared/refusal-cache`): each member keeps showing
+    /// until the separate process of its output presents.
+    separating: BTreeSet<String>,
+    /// Wakes the dispatch loop for in-process sources without an fd of their
+    /// own (desktop signal sources, audio actors). `serve` replaces it with the control
+    /// queue's waker so one fd covers every such source.
+    waker: crate::wake::Waker,
+}
+
+/// Mutations enter the bounded dispatch queue in intake completion order.
+/// A full queue or a wait longer than `max_wait` returns `busy` before execution.
+#[derive(Clone, Copy)]
+struct ControlQueue {
+    capacity: usize,
+    max_wait: Duration,
+}
+
+/// Time allowed to read each intake frame (hello and request).
+const CONTROL_REQUEST_WAIT: Duration = Duration::from_secs(5);
+
+impl ControlQueue {
+    /// `max_wait` stays below the client's first-reply wait, so a queued
+    /// client gets an answer or an explicit refusal before it gives up.
+    const MANAGER: Self = Self {
+        capacity: 16,
+        max_wait: Duration::from_secs(8),
+    };
+
+    /// Starts the accept thread in front of the v2 intake. Intake threads
+    /// serve read-only requests and queue mutations for the dispatch loop.
+    /// `waker` is the loop's wake fd: every push and the accept thread's end
+    /// raise it, as do the in-process sources that already hold it.
+    fn spawn_v1(
+        self,
+        socket: UnixListener,
+        stop: wlr_platform::StopToken,
+        front: std::sync::Arc<control::Front>,
+        waker: crate::wake::Waker,
+    ) -> Result<(thread::JoinHandle<Result<()>>, ControlReceiver)> {
+        let (sender, receiver) = mpsc::sync_channel::<Queued>(self.capacity);
+        let clock = front.clock.clone();
+        let queue = ControlSender {
+            sender,
+            waker: waker.clone(),
+        };
+        let ended = crate::wake::WakeOnDrop(waker.clone());
+        let accept =
+            thread::Builder::new()
+                .name("manager-accept".into())
+                .spawn(move || -> Result<()> {
+                    // The loop notices a dead accept thread without a tick.
+                    let _ended = ended;
+                    loop {
+                        let (stream, _) = match socket.accept() {
+                            Ok(accepted) => accepted,
+                            Err(_) if stop.is_stopped() => return Ok(()),
+                            // A dead accept thread would end the manager.
+                            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {
+                                continue;
+                            }
+                            Err(error) => return Err(error.into()),
+                        };
+                        if stop.is_stopped() {
+                            return Ok(());
+                        }
+                        if check_peer(&stream, None).is_err() {
+                            continue;
+                        }
+                        front.admit(stream, &queue);
+                    }
+                })?;
+        Ok((
+            accept,
+            ControlReceiver {
+                receiver,
+                max_wait: self.max_wait,
+                waker,
+                clock,
+            },
+        ))
+    }
+}
+
+/// Producer side of the control queue. A successful push wakes the dispatch
+/// loop, so intake code needs nothing beyond `try_send`.
+#[derive(Clone)]
+pub(super) struct ControlSender {
+    sender: mpsc::SyncSender<Queued>,
+    waker: crate::wake::Waker,
+}
+
+impl ControlSender {
+    #[expect(
+        clippy::result_large_err,
+        reason = "the SyncSender::try_send contract: a refused request returns to its owner"
+    )]
+    pub(super) fn try_send(&self, queued: Queued) -> Result<(), mpsc::TrySendError<Queued>> {
+        self.sender.try_send(queued)?;
+        self.waker.wake();
+        Ok(())
+    }
+}
+
+pub(super) struct Queued {
+    stream: UnixStream,
+    /// Queue intake on the latency clock (real time for previews).
+    since: Instant,
+    incoming: control::Incoming,
+}
+
+struct ControlReceiver {
+    receiver: mpsc::Receiver<Queued>,
+    max_wait: Duration,
+    /// Woken by every push and by the accept thread's end.
+    waker: crate::wake::Waker,
+    clock: latency::Clock,
+}
+
+impl ControlReceiver {
+    /// Next connection with what the intake already read from it.
+    fn next_control(
+        &self,
+        wait: Duration,
+    ) -> Result<Option<control::Dispatch>, mpsc::RecvTimeoutError> {
+        let queued = self.receiver.recv_timeout(wait)?;
+        Ok(self.admit(queued))
+    }
+
+    /// Like [`ControlReceiver::next_control`] without waiting: `Ok(None)` is
+    /// an empty queue, `Ok(Some(None))` a connection refused as busy.
+    fn try_next_control(&self) -> Result<Option<Option<control::Dispatch>>, mpsc::TryRecvError> {
+        match self.receiver.try_recv() {
+            Ok(queued) => Ok(Some(self.admit(queued))),
+            Err(mpsc::TryRecvError::Empty) => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+
+    fn admit(&self, queued: Queued) -> Option<control::Dispatch> {
+        let real_since = match &queued.incoming {
+            control::Incoming::V1 { real_since, .. } => *real_since,
+            control::Incoming::Preview { .. } => queued.since,
+        };
+        if real_since.elapsed() > self.max_wait {
+            queued.incoming.refuse_busy(
+                &queued.stream,
+                "manager busy: request waited too long in the control queue",
+            );
+            return None;
+        }
+        Some(control::Dispatch {
+            stream: queued.stream,
+            incoming: queued.incoming,
+            since: queued.since,
+            dequeued: self.clock.now(),
+        })
+    }
+}
+
+struct Quiesce {
+    id: u64,
+    stream: UnixStream,
+    saved: Option<Value>,
+    from_revision: u64,
+}
+
+/// The boot-independent intent directory can seed a new boot store.
+fn serve(directory: &Path, intent: Option<&Path>) -> Result<()> {
+    let store = Store::open(directory)?;
+    store.prepare_boot_store()?;
+    // A new boot starts with an empty boot Store: seed it from the saved
+    // intent before the service epoch binds to it, so it is restored like a
+    // Store of this boot (decision `manager/intent-stored-outside-boot-store`).
+    let intent = match intent {
+        Some(intent_dir) => {
+            let intent = intent::IntentStore::open(intent_dir)?;
+            intent::seed_boot_store(&store, intent.intent())?;
+            Some(intent)
+        }
+        None => None,
+    };
+    let recovery = owned_scope::Recovery::probe_fence();
+    // Before listener, helper handshakes or any backend admission. The same
+    // writer lock remains held through recovery and the entire new manager.
+    let service_epoch = service_recovery::bootstrap(&store, directory)?;
+    let path = directory.join("manager.sock");
+    let stale = match fs::symlink_metadata(&path) {
+        Ok(info) => {
+            ensure!(
+                info.file_type().is_socket() && info.uid() == rustix::process::geteuid().as_raw(),
+                "manager endpoint is not an owned socket"
+            );
+            fs::remove_file(&path)?;
+            true
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+        Err(error) => return Err(error.into()),
+    };
+    let socket = listener(&path)?;
+    let accept_wake = socket.try_clone()?;
+    let mut stop = wlr_platform::StopToken::default();
+    let _signals = crate::termination::install(&mut stop)?;
+    // Records who sent the stop signal (decision `manager/sigterm-sender-check`); see `signal_stop_error`.
+    let stop_origin = crate::signal_origin::Recorder::install()?;
+    let supervisor = crate::signal_origin::supervisor_pid();
+    // The dispatch loop sleeps in poll(2); the signal actions wake it here.
+    let (signal_wake, signal_write) = UnixStream::pair()?;
+    signal_wake.set_nonblocking(true)?;
+    signal_write.set_nonblocking(true)?;
+    let _signal_wake = crate::termination::wake_on_termination(&signal_write)?;
+    drop(signal_write);
+    let mut endpoint = EndpointWatch::new(&path)?;
+    let accept_stop = wlr_platform::StopToken::default();
+    let mut server = Server::restore(store, directory, stale)?;
+    match media_source::Source::start(directory, server.waker.task()) {
+        Ok(source) => server.media = Some(source),
+        Err(error) => journal(&format!(
+            "{}: starting observer: {error}",
+            media_source::DIAGNOSTIC_PREFIX
+        )),
+    }
+    // Once per serve: the workers' paths are the installation's (decision `packaging/worker-paths-install-property`).
+    server.installation = install::Installation::locate();
+    eprintln!("{}", server.installation.summary());
+    server.service_epoch = Some(service_epoch);
+    server.recovery = recovery;
+    // Everything `status` reports is set before the Hub's first snapshot:
+    // `status` is answered from it outside the queue, so state set later would
+    // change the status without any request (decision `power/desktop-policy-before-first-snapshot`).
+    // Automatic power reasons are on unless `desktop-policy off` was saved
+    // (decision `power/auto-reasons-on-by-default`). A signal source the desktop does not provide (no
+    // compositor layout adapter, no Wayland idle, no logind) is unavailable,
+    // which counts as open at the full rate.
+    let mode = desktop_policy::Policy::load_saved(&server.store)?
+        .unwrap_or(desktop_policy::Mode::SERVICE_DEFAULT);
+    server.configure_desktop(mode)?;
+    server.intent = intent;
+    // Seen monitors live next to the intent; the watch reports from now on
+    // (decision `manager/output-registry`).
+    server.load_output_registry()?;
+    server.start_output_watch();
+    // The manager starts what the user left enabled itself; no external
+    // apply is needed (decision `manager/serve-starts-saved-intent`). A refusal stays visible in status and
+    // does not stop the manager.
+    if let Err(error) = server.restore_intent(&stop) {
+        eprintln!("manager: start-up restore failed: {error:#}");
+        server.last_error = Some(crate::manager::problem(
+            wlr_control::protocol::ProblemCode::RestoreFailed,
+            &bounded(&error),
+        ));
+    }
+    server.intent_restored = true;
+    let hub = std::sync::Arc::new(control::Hub::new(control::initial_snapshot(&server)));
+    let front = std::sync::Arc::new(control::Front::new(
+        std::sync::Arc::clone(&hub),
+        server.registry_lister(),
+        accept_stop.clone(),
+        server.latency.clock.clone(),
+    ));
+    // One wake fd for the queue and every in-process source (desktop
+    // signals, audio): the sources started above already hold it
+    // (decision `manager/control-queue-shared-wakeup`).
+    let (accept, receiver) = ControlQueue::MANAGER.spawn_v1(
+        socket,
+        accept_stop.clone(),
+        std::sync::Arc::clone(&front),
+        server.waker.clone(),
+    )?;
+    server.hub = Some(std::sync::Arc::clone(&hub));
+    let mut publisher = control::Publisher::new(std::sync::Arc::clone(&hub));
+    let runtime_link = publish_runtime_link(&path);
+    let result = {
+        publisher.publish(&mut server);
+        let mut inputs = event_loop::LoopInputs {
+            receiver: &receiver,
+            signals: Some(&signal_wake),
+            accept: Some(&accept),
+            endpoint: Some(&mut endpoint),
+        };
+        event_loop::run(
+            &mut server,
+            &mut inputs,
+            &mut publisher,
+            &stop,
+            &std::sync::atomic::AtomicU64::new(0),
+        )
+    };
+    // Only a signal sets the stop flag inside the loop; quiesce breaks it with
+    // `server.quiesce` and leaves the flag clear.
+    let signal_stop = stop.is_stopped() && server.quiesce.is_none();
+    let signal_failure = if signal_stop {
+        signal_stop_error(&stop_origin, supervisor)
+    } else {
+        None
+    };
+    stop.stop();
+    front.set_terminating();
+    server.media = None;
+    // Installed only now: any SIGINT/SIGTERM recorded from here on repeats a
+    // stop already in progress (or arrives during quiesce) and escalates it.
+    // Failure to install must not skip cleanup; it only loses the shortcut.
+    let (_urgent_signals, urgent) = match crate::termination::install_urgent() {
+        Ok((registration, urgent)) => (Some(registration), urgent),
+        Err(error) => {
+            eprintln!("manager shutdown: {error:#}");
+            (None, wlr_platform::StopToken::default())
+        }
+    };
+    let deadline = Instant::now() + SHUTDOWN_GRACE;
+    let cleanup = server.terminate_until(Some(&receiver), &urgent, deadline);
+    server.latency.refresh(|_, _| false);
+    publisher.close(&mut server);
+    accept_stop.stop();
+    // Wake the exact listening kernel socket, even if its pathname was removed.
+    // Never make shutdown depend on reconnecting through a mutable path/backlog.
+    let wake = rustix::net::shutdown(&accept_wake, rustix::net::Shutdown::Both)
+        .context("waking the owned manager listener");
+    let accepted = match wake {
+        Ok(()) => match accept.join() {
+            Ok(result) => result,
+            Err(_) => Err(anyhow::anyhow!("manager listener panicked")),
+        },
+        Err(error) => {
+            drop(accept);
+            Err(error)
+        }
+    };
+    hub.wait_for_subscribers(deadline, &urgent);
+    let endpoint_cleanup = if cleanup.is_ok() {
+        match fs::remove_file(&path) {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(error).context("removing owned manager endpoint"),
+        }
+    } else {
+        Ok(())
+    };
+    if let Some(quiesce) = &server.quiesce {
+        use wlr_control::protocol::{ErrorBody, Reply};
+
+        let response =
+            if result.is_ok() && accepted.is_ok() && cleanup.is_ok() && endpoint_cleanup.is_ok() {
+                Ok(Reply::Quiesced {
+                    state_present: quiesce.saved.is_some(),
+                    from_revision: quiesce.from_revision,
+                    revision: server.revision,
+                })
+            } else {
+                Err(ErrorBody::new(
+                    ErrorCode::Internal,
+                    "quiesce failed; no quiescence certificate",
+                ))
+            };
+        control::quiesce_reply(&quiesce.stream, quiesce.id, response);
+    }
+    if let Some(link) = runtime_link {
+        // Removed only if it still points at this manager's socket.
+        let _ = link.remove();
+    }
+    let finished = crate::web::finish(
+        crate::web::finish(crate::web::finish(result, accepted), cleanup),
+        endpoint_cleanup,
+    );
+    match signal_failure {
+        // Cleanup already ran; the failure only changes the exit status so the
+        // supervisor sees an unrequested stop (decision `manager/sigterm-sender-check`).
+        Some(error) => crate::web::finish(finished, Err(error)),
+        None => finished,
+    }
+}
+
+/// Logs every signal stop with its sender and returns an error for a stop that
+/// neither the supervisor, the terminal nor the manager itself requested
+/// (decision `manager/sigterm-sender-check`). A cleanup by process name once
+/// made the service manager exit 0 without a trace.
+fn signal_stop_error(
+    recorder: &crate::signal_origin::Recorder,
+    supervisor: Option<u32>,
+) -> Option<anyhow::Error> {
+    use crate::signal_origin::{StopSource, classify, process_name, signal_name};
+    let origin = recorder.origin(Duration::from_millis(50));
+    let own = std::process::id();
+    let source = classify(origin, supervisor, own);
+    let signal = origin.map_or("signal", |origin| signal_name(origin.signal));
+    let sender = origin.and_then(|origin| origin.sender);
+    eprintln!(
+        "manager-stop {}",
+        json!({
+            "event": "signal",
+            "signal": signal,
+            "sender_pid": sender.map(|sender| sender.pid),
+            "sender_uid": sender.map(|sender| sender.uid),
+            "sender_name": sender.map(|sender| process_name(sender.pid)),
+            "supervisor_pid": supervisor,
+            "source": match source {
+                StopSource::Requested => "requested",
+                StopSource::Foreign(_) => "foreign",
+                StopSource::Unknown => "unknown",
+            },
+        })
+    );
+    match source {
+        StopSource::Foreign(sender) => Some(anyhow::anyhow!(
+            "manager stopped by {signal} from pid {} ({}), not by its supervisor; \
+             workers were retired, exiting with failure so the service can restart",
+            sender.pid,
+            process_name(sender.pid)
+        )),
+        StopSource::Requested | StopSource::Unknown => None,
+    }
+}
+
+/// Notices when the manager's socket path is removed or replaced while the
+/// manager still listens on the old inode: clients (CLI, GUI, `ExecStop`) can
+/// no longer reach it. Reported once per change in the journal (decision `manager/sigterm-sender-check`).
+///
+/// The socket's directory is watched with inotify, whose fd wakes the event
+/// loop: an idle manager does not wake to look (decision `manager/socket-path-inotify`). Without the
+/// watch (inotify unavailable, the directory itself removed or moved) the
+/// path is checked every [`Self::PERIOD`] instead.
+struct EndpointWatch {
+    path: PathBuf,
+    identity: (u64, u64),
+    notify: Option<OwnedFd>,
+    next: Instant,
+    reported: Option<Option<(u64, u64)>>,
+}
+
+impl EndpointWatch {
+    const PERIOD: Duration = Duration::from_secs(1);
+
+    fn new(path: &Path) -> Result<Self> {
+        let identity = Self::identity(path).context("manager endpoint missing after bind")?;
+        let notify = match path.parent().map(Self::watch) {
+            Some(Ok(fd)) => Some(fd),
+            Some(Err(error)) => {
+                eprintln!(
+                    "manager: endpoint watch unavailable ({error}); checking {} every {:?}",
+                    path.display(),
+                    Self::PERIOD
+                );
+                None
+            }
+            None => None,
+        };
+        Ok(Self {
+            path: path.to_owned(),
+            identity,
+            notify,
+            next: Instant::now() + Self::PERIOD,
+            reported: None,
+        })
+    }
+
+    #[cfg(target_os = "linux")]
+    fn watch(directory: &Path) -> rustix::io::Result<OwnedFd> {
+        use rustix::fs::inotify::{self, CreateFlags, WatchFlags};
+        let fd = inotify::init(CreateFlags::CLOEXEC | CreateFlags::NONBLOCK)?;
+        inotify::add_watch(
+            &fd,
+            directory,
+            WatchFlags::CREATE
+                | WatchFlags::DELETE
+                | WatchFlags::MOVED_FROM
+                | WatchFlags::MOVED_TO
+                | WatchFlags::DELETE_SELF
+                | WatchFlags::MOVE_SELF
+                | WatchFlags::ONLYDIR,
+        )?;
+        Ok(fd)
+    }
+
+    /// No inotify off Linux: the endpoint is checked on the period
+    /// (the same fallback as a failed watch on Linux).
+    #[cfg(not(target_os = "linux"))]
+    fn watch(directory: &Path) -> rustix::io::Result<OwnedFd> {
+        let _ = directory;
+        Err(rustix::io::Errno::NOTSUP)
+    }
+
+    fn identity(path: &Path) -> Option<(u64, u64)> {
+        fs::symlink_metadata(path)
+            .ok()
+            .map(|info| (info.dev(), info.ino()))
+    }
+
+    /// The fd the event loop polls while the directory is watched.
+    fn fd(&self) -> Option<std::os::fd::BorrowedFd<'_>> {
+        self.notify.as_ref().map(std::os::fd::AsFd::as_fd)
+    }
+
+    /// When the event loop must check without an fd: only while unwatched.
+    fn next_check(&self) -> Option<Instant> {
+        self.notify.is_none().then_some(self.next)
+    }
+
+    /// Looks at the path after a directory change, or on the period while
+    /// unwatched; called once per loop iteration.
+    fn check(&mut self) {
+        let due = match &self.notify {
+            Some(fd) => {
+                let (changed, lost) = Self::drain(fd);
+                if lost {
+                    self.notify = None;
+                }
+                changed
+            }
+            None => Instant::now() >= self.next,
+        };
+        if !due {
+            return;
+        }
+        self.next = Instant::now() + Self::PERIOD;
+        if let Some(message) = self.observe(Self::identity(&self.path)) {
+            eprintln!("manager: {message}");
+        }
+    }
+
+    /// Reads every queued event. Returns whether the directory changed and
+    /// whether the watch is gone (directory removed or moved, read error).
+    #[cfg(target_os = "linux")]
+    fn drain(fd: &OwnedFd) -> (bool, bool) {
+        use rustix::fs::inotify::{ReadFlags, Reader};
+        let mut buffer = [std::mem::MaybeUninit::<u8>::uninit(); 1024];
+        let mut reader = Reader::new(fd, &mut buffer);
+        let (mut changed, mut lost) = (false, false);
+        loop {
+            match reader.next() {
+                Ok(event) => {
+                    changed = true;
+                    lost |= event.events().intersects(
+                        ReadFlags::IGNORED | ReadFlags::DELETE_SELF | ReadFlags::MOVE_SELF,
+                    );
+                }
+                Err(rustix::io::Errno::INTR) => {}
+                Err(rustix::io::Errno::AGAIN) => return (changed, lost),
+                Err(_) => return (true, true),
+            }
+        }
+    }
+
+    /// Never watched off Linux ([`Self::watch`] refuses); a watch is lost.
+    #[cfg(not(target_os = "linux"))]
+    fn drain(fd: &OwnedFd) -> (bool, bool) {
+        let _ = fd;
+        (true, true)
+    }
+
+    /// Returns a message when the endpoint changed since the last report.
+    fn observe(&mut self, current: Option<(u64, u64)>) -> Option<String> {
+        if current == Some(self.identity) {
+            if self.reported.take().is_some() {
+                return Some(format!("endpoint {} restored", self.path.display()));
+            }
+            return None;
+        }
+        if self.reported == Some(current) {
+            return None;
+        }
+        self.reported = Some(current);
+        Some(match current {
+            None => format!(
+                "endpoint {} was removed; this manager keeps running but clients cannot reach it",
+                self.path.display()
+            ),
+            Some(_) => format!(
+                "endpoint {} was replaced by another file; this manager keeps running but clients reach the other endpoint",
+                self.path.display()
+            ),
+        })
+    }
+}
+
+/// Publishes `$XDG_RUNTIME_DIR/wallarium/manager.sock` for client
+/// discovery (decision `protocol/socket-discovery-order`). A link to another live manager is left alone
+/// (decision `protocol/no-hijack-live-manager`), so a test or second manager cannot hijack discovery.
+fn publish_runtime_link(socket: &Path) -> Option<wlr_control::discovery::PublishedLink> {
+    let runtime = PathBuf::from(std::env::var_os(wlr_control::discovery::RUNTIME_DIR_ENV)?);
+    if !runtime.is_absolute() {
+        return None;
+    }
+    let link = wlr_control::discovery::runtime_link(&runtime);
+    if control::foreign_live_link(&link, socket) {
+        eprintln!(
+            "manager: {} points to another live manager; not replaced",
+            link.display()
+        );
+        return None;
+    }
+    match wlr_control::discovery::publish_runtime_link(&runtime, socket) {
+        Ok(published) => Some(published),
+        Err(error) => {
+            eprintln!("manager: runtime link not published: {error}");
+            None
+        }
+    }
+}
+
+fn bounded(error: &anyhow::Error) -> String {
+    bounded_reason(&format!("{error:#}"))
+}
+
+fn bounded_reason(reason: &str) -> String {
+    reason.chars().take(2048).collect()
+}
+
+#[cfg(test)]
+thread_local! {
+    static JOURNAL: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+fn journal(line: &str) {
+    eprintln!("{line}");
+    #[cfg(test)]
+    JOURNAL.with(|lines| lines.borrow_mut().push(line.to_owned()));
+}
+
+#[cfg(test)]
+fn take_journal() -> Vec<String> {
+    JOURNAL.with(|lines| std::mem::take(&mut *lines.borrow_mut()))
+}
+
+/// Graceful window for owned workers after a manager stop: their own native
+/// cleanup, clean receipt and exit, including delivery of the IPC stop to
+/// Shared roots. Normal retirement takes well under a second.
+const SHUTDOWN_GRACE: Duration = Duration::from_secs(6);
+/// After escalation (SIGKILL of every owned root and generation scope): bounded
+/// wait to reap them. Only an uninterruptible kernel wait outlives it.
+const ESCALATION_REAP: Duration = Duration::from_secs(3);
+
+impl Server {
+    #[cfg(test)]
+    fn terminate(
+        &mut self,
+        receiver: Option<&ControlReceiver>,
+        urgent: &wlr_platform::StopToken,
+    ) -> Result<()> {
+        self.terminate_until(receiver, urgent, Instant::now() + SHUTDOWN_GRACE)
+    }
+
+    /// Gives workers `SHUTDOWN_GRACE` to retire, including IPC stop delivery
+    /// to Shared roots, and `ESCALATION_REAP` to reap after SIGKILL through
+    /// their pidfds and generation scopes. A repeated signal (`urgent`) ends
+    /// the graceful wait early. Clean retirement is followed by a durable
+    /// save. Unconfirmed cleanup keeps the runtime marker for startup recovery.
+    fn terminate_until(
+        &mut self,
+        receiver: Option<&ControlReceiver>,
+        urgent: &wlr_platform::StopToken,
+        deadline: Instant,
+    ) -> Result<()> {
+        let mut cleanup = self.shutdown_until(deadline, Some(urgent));
+        if cleanup.is_ok() {
+            return cleanup;
+        }
+        if !self.needs_recovery_hold() {
+            return self.keep_unclean_store(cleanup);
+        }
+        if let Err(error) = self.escalate_owned_exit() {
+            cleanup = crate::web::finish(cleanup, Err(error));
+        }
+        let deadline = Instant::now() + ESCALATION_REAP;
+        // Intake still serves read-only requests while owned work is reaped.
+        loop {
+            self.last_error = cleanup.as_ref().err().map(|error| {
+                crate::manager::problem(
+                    wlr_control::protocol::ProblemCode::ShutdownIncomplete,
+                    &bounded(error),
+                )
+            });
+            if let Err(error) = self.observe_owned_retirement() {
+                self.last_error = Some(crate::manager::problem(
+                    wlr_control::protocol::ProblemCode::ShutdownIncomplete,
+                    &bounded(&error),
+                ));
+            }
+            // Reaping after escalation cannot make the epoch clean (decision
+            // `manager/sigterm-exit-reflects-cleanup`).
+            if self.owned_processes_reaped().unwrap_or(false) {
+                break;
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            let wait = remaining.min(Duration::from_millis(25));
+            match receiver.map(|receiver| receiver.next_control(wait)) {
+                Some(Ok(Some(control::Dispatch {
+                    stream, incoming, ..
+                }))) => match incoming {
+                    control::Incoming::V1 { id, .. } => {
+                        control::refuse_terminating_v1(&stream, id);
+                    }
+                    control::Incoming::Preview { previews, ticket } => {
+                        if let Some((stream, id)) = previews.take_waiter(ticket) {
+                            control::refuse_terminating_v1(&stream, id);
+                        }
+                    }
+                },
+                Some(
+                    Ok(None)
+                    | Err(mpsc::RecvTimeoutError::Timeout | mpsc::RecvTimeoutError::Disconnected),
+                ) => {}
+                None => thread::sleep(wait),
+            }
+        }
+        let reaped = self.owned_processes_reaped().unwrap_or(false);
+        let cleanup = crate::web::finish(
+            cleanup,
+            Err(anyhow::anyhow!(
+                "forced manager exit: owned cleanup unconfirmed after escalation (all owned processes reaped: {reaped}); runtime marker kept for startup recovery"
+            )),
+        );
+        self.keep_unclean_store(cleanup)
+    }
+
+    fn keep_unclean_store(&mut self, error: Result<()>) -> Result<()> {
+        if self.quiesce.is_some() || self.uncertain || self.unclean_owner {
+            return error;
+        }
+        // A failed generation without a scope may have gone away without an
+        // intermediate history write. Save its output failure with the marker.
+        crate::web::finish(error, self.persist(None, true))
+    }
+
+    /// SIGKILL every owned worker root through its pidfd and make every held
+    /// generation scope due for `cgroup.kill`.
+    fn escalate_owned_exit(&mut self) -> Result<()> {
+        let mut result = Ok(());
+        for worker in self
+            .active
+            .values_mut()
+            .chain(self.candidates.values_mut())
+            .chain(self.quarantine.iter_mut())
+            .chain(self.groups.values_mut().map(|group| &mut group.worker))
+            // A make-before-break candidate root (decision
+            // `shared/group-candidate-generation-scope`).
+            .chain(
+                self.group_candidates
+                    .values_mut()
+                    .map(|group| &mut group.worker),
+            )
+        {
+            if worker.exit.is_none() {
+                result = crate::web::finish(result, worker.owned.force_kill());
+            }
+        }
+        crate::web::finish(result, self.recovery.force_extinction())
+    }
+
+    /// Every owned worker exit is observed and no held generation process or
+    /// scope member remains.
+    fn owned_processes_reaped(&self) -> Result<bool> {
+        let workers = self
+            .active
+            .values()
+            .chain(self.candidates.values())
+            .chain(self.quarantine.iter())
+            .chain(self.groups.values().map(|group| &group.worker))
+            .chain(self.group_candidates.values().map(|group| &group.worker))
+            .all(|worker| worker.exit.is_some());
+        Ok(workers && self.recovery.processes_extinct()?)
+    }
+
+    fn observe_owned_retirement(&mut self) -> Result<()> {
+        let grouped = self.poll_groups();
+        let audio = self.poll_controller_audio();
+        let mut workers = Ok(());
+        for worker in self
+            .active
+            .values_mut()
+            .chain(self.candidates.values_mut())
+            .chain(self.quarantine.iter_mut())
+        {
+            let was_reaped = worker.exit.is_some();
+            workers = crate::web::finish(workers, observe_worker_retirement(worker));
+            if !was_reaped
+                && worker.exit.is_some()
+                && self.recovery.shutdown_started()
+                && !self.recovery.has_generation(worker.ticket.request)
+            {
+                workers =
+                    crate::web::finish(workers, worker.record_shutdown_failure(&mut self.state));
+            }
+        }
+        crate::web::finish(
+            crate::web::finish(crate::web::finish(grouped, audio), workers),
+            self.poll_owned_recovery(),
+        )
+    }
+    fn needs_recovery_hold(&self) -> bool {
+        self.has_unconfirmed_work() || (self.quiesce.is_some() && self.uncertain)
+    }
+
+    fn has_unconfirmed_work(&self) -> bool {
+        !self.groups.is_empty()
+            || !self.group_candidates.is_empty()
+            || self.recovery.has_owners()
+            || !self.audio.is_empty()
+            || self
+                .active
+                .values()
+                .chain(self.candidates.values())
+                .chain(self.quarantine.iter())
+                .any(|worker| worker.exit.is_none() || worker.clean != Some(true))
+    }
+    fn restore(store: Store, directory: &Path, _stale_socket: bool) -> Result<Self> {
+        let (saved, boot) = match store.read()? {
+            Some(bytes) => parse_boot_state(&bytes)?,
+            None => (Value::Null, BootState::default()),
+        };
+        let BootState {
+            confirmed,
+            desired,
+            wallpapers: saved_wallpapers,
+            enabled,
+            revision,
+            runtime_active: unclean,
+            failures,
+            manager_power,
+        } = boot;
+        let mut state = Manager::restore(confirmed);
+        let mut saved_output_recovery = BTreeSet::new();
+        for assignment in &desired.assignments {
+            state.outputs.entry(assignment.output.clone()).or_default();
+        }
+        for (name, reason) in failures {
+            let output = state.outputs.entry(name.clone()).or_default();
+            output.last_failure = Some(reason);
+            if let Some(required) = saved["failures"][&name].get("recovery_required") {
+                output.recovery_required = Some(crate::config::saved_failure(required)?);
+                saved_output_recovery.insert(name);
+            }
+        }
+        if unclean {
+            for output in state.outputs.values_mut() {
+                output.recovery_required = Some(wlr_control::protocol::Problem::new(
+                    wlr_control::protocol::ProblemCode::PreviousManagerUnconfirmed,
+                    "previous manager cleanup is unconfirmed; saved PIDs are not signalling authority",
+                ));
+            }
+        }
+        let mut desktop = desktop_policy::Policy::default();
+        desktop.set_manager(manager_power)?;
+        let engine = crate::process_supervisor::open_own_executable()?;
+        let refusals = topology_refusals::Refusals::load(
+            &store,
+            topology_refusals::EngineVersion::of_executable(&engine)?,
+        )?;
+        let desired: BTreeMap<String, Assignment> = desired
+            .assignments
+            .into_iter()
+            .map(|assignment| (assignment.output.clone(), assignment))
+            .collect();
+        let wallpaper_keys =
+            wallpapers::WallpaperKeys::default().refreshed(&desired, std::iter::empty());
+        Ok(Self {
+            state,
+            desired,
+            wallpapers: saved_wallpapers,
+            wallpaper_keys,
+            pending_wallpapers: None,
+            sound_only_outputs: BTreeSet::new(),
+            enabled,
+            shared_desired: None,
+            groups: BTreeMap::new(),
+            group_candidates: BTreeMap::new(),
+            group_terminal: std::collections::VecDeque::new(),
+            group_audio: BTreeMap::new(),
+            launches: BTreeSet::new(),
+            active: BTreeMap::new(),
+            candidates: BTreeMap::new(),
+            quarantine: Vec::new(),
+            store,
+            directory: directory.to_owned(),
+            engine,
+            revision,
+            latency: latency::Tracker::default(),
+            pointer_analyses: RefCell::default(),
+            status_reasons: RefCell::default(),
+            #[cfg(test)]
+            test_delays: latency::TestDelays::default(),
+            #[cfg(test)]
+            test_counts: latency::TestCounts::default(),
+            #[cfg(test)]
+            test_shared_planning: false,
+            unclean_owner: unclean,
+            uncertain: false,
+            store_owed: false,
+            saved_runtime_active: unclean,
+            saved_output_recovery,
+            stop_output_recovery: None,
+            last_error: None,
+            quiesce: None,
+            quiesce_groups: Vec::new(),
+            audio: BTreeMap::new(),
+            recovery: owned_scope::Recovery::default(),
+            service_epoch: None,
+            intent: None,
+            intent_restored: false,
+            installation: install::Installation::unconfigured(),
+            desktop,
+            signals: desktop_signals::Signals::new(desktop_signals::Environment::for_manager()),
+            media: None,
+            media_seen: 0,
+            desktop_delivery: BTreeMap::new(),
+            desktop_activity_pending: false,
+            desktop_wire_revision: 0,
+            live_properties: properties::LiveProperties::default(),
+            events: control::Outbox::default(),
+            hub: None,
+            rejections: rejection::Rejections::default(),
+            forgetting: BTreeSet::new(),
+            // Keep start-up observations here until `serve` selects the registry store.
+            seen_outputs: output_registry::OutputRegistry::default(),
+            output_source: output_registry::OutputSource::default(),
+            refusals,
+            separating: BTreeSet::new(),
+            waker: crate::wake::Waker::new().context("creating manager loop wake fd")?,
+        })
+    }
+
+    /// Applies this boot's saved desired state through the ordinary command
+    /// path on an internal connection: only the saved-enabled outputs start
+    /// (`saved_intent_decision`, or the recovered epoch's exactly-once
+    /// decision after a crash). Nothing saved, nothing to do.
+    fn restore_intent(&mut self, stop: &wlr_platform::StopToken) -> Result<()> {
+        let Some(bytes) = self.store.read()? else {
+            return Ok(());
+        };
+        let saved: Value = serde_json::from_slice(&bytes)?;
+        if saved["desired"]["assignments"]
+            .as_array()
+            .is_none_or(Vec::is_empty)
+        {
+            return Ok(());
+        }
+        let config = crate::config::canonical_desired(&saved["desired"])?;
+        self.request_with(
+            &mut control::ControlConn::internal(),
+            ManagerCommand::Apply {
+                config,
+                outputs: None,
+                origin: ApplyOrigin::Restore,
+            },
+            stop,
+        )
+    }
+
+    fn persist(&mut self, confirmed: Option<&Config>, runtime_active: bool) -> Result<()> {
+        // `desired` is the one source of every assignment; the Shared
+        // document follows it (independent outputs change next to groups).
+        self.sync_shared_desired()?;
+        self.desktop
+            .retain(&self.desired.keys().cloned().collect())?;
+        ensure!(
+            !self.uncertain,
+            "state replacement durability requires recovery"
+        );
+        let revision = self
+            .revision
+            .checked_add(1)
+            .context("manager revision exhausted")?;
+        let current = self.state.confirmed();
+        let failures = self.saved_output_failures(false);
+        // Groups are the manager's topology plan, never saved intent
+        // (decision `shared/auto-topology`).
+        let desired = Config {
+            assignments: self.desired.values().cloned().collect(),
+        }
+        .encode()?;
+        let mut desired = serde_json::from_slice::<Value>(&desired)?;
+        // Machine-wide power settings live in the desired document; written
+        // only when they differ from the defaults.
+        self.desktop.manager().store_into(&mut desired);
+        let (wallpapers, wallpaper_keys) = self.next_wallpapers();
+        wallpapers.store_into(&mut desired)?;
+        let doc = json!({"version":crate::config::STORE_VERSION,"revision":revision,
+            "confirmed":serde_json::from_slice::<Value>(&confirmed.unwrap_or(&current).encode()?)?,
+            "previous_confirmed":serde_json::from_slice::<Value>(&current.encode()?)?,
+            "desired":desired,
+            "enabled":self.enabled,"runtime_active":runtime_active,"failures":failures});
+        if let Some(epoch) = &mut self.service_epoch {
+            epoch.prepare_store(&self.store, &doc)?;
+        }
+        match self.store.replace(&serde_json::to_vec_pretty(&doc)?)? {
+            Durability::Durable => {
+                self.wallpapers = wallpapers;
+                self.wallpaper_keys = wallpaper_keys;
+                self.pending_wallpapers = None;
+                #[cfg(test)]
+                self.latency.clock.advance(self.test_delays.persist);
+                self.latency.intent_saved(revision);
+                #[cfg(test)]
+                if let Some(after_intent_saved) = self.test_delays.after_intent_saved.take() {
+                    after_intent_saved();
+                }
+                self.revision = revision;
+                self.saved_runtime_active = runtime_active;
+                self.saved_output_recovery
+                    .retain(|name| doc["failures"][name].get("recovery_required").is_some());
+                // The owed write is done only if this one carries the
+                // current `runtime_active`, not a caller's earlier value.
+                if runtime_active == self.runtime_active() {
+                    self.store_owed = false;
+                }
+                // The boot Store is committed; the boot-independent copy of
+                // the intent follows (decision `manager/intent-stored-outside-boot-store`). Before the start-up
+                // restore ran, the Server's enabled set is not yet the user's
+                // (a Shared group restores it), so nothing is recorded.
+                if self.intent_restored
+                    && let Some(intent) = &mut self.intent
+                {
+                    // Not a failure of this transaction: the boot Store already
+                    // holds it and rolling memory back would split the two. The
+                    // next change writes the whole intent again.
+                    if let Err(error) = intent.record(intent::Intent {
+                        desired: doc["desired"].clone(),
+                        enabled: self.enabled.clone(),
+                    }) {
+                        eprintln!("manager: saving boot-independent intent failed: {error:#}");
+                    }
+                }
+                Ok(())
+            }
+            Durability::VisibleNotSynced(reason) => {
+                // Visible: memory follows what a restart would read.
+                self.wallpapers = wallpapers;
+                self.wallpaper_keys = wallpaper_keys;
+                self.pending_wallpapers = None;
+                self.uncertain = true;
+                bail!("new manager state is visible but durability is unknown: {reason}")
+            }
+        }
+    }
+
+    fn snapshot_stop_output_recovery(&mut self) {
+        self.stop_output_recovery = Some(
+            self.state
+                .outputs
+                .iter()
+                .filter_map(|(name, output)| {
+                    Self::persistable_recovery_requirement(output)
+                        .map(|problem| (name.clone(), problem.clone()))
+                })
+                .collect(),
+        );
+    }
+
+    fn persistable_recovery_requirement(
+        output: &crate::manager::Output,
+    ) -> Option<&wlr_control::protocol::Problem> {
+        output.recovery_required.as_ref().filter(|problem| {
+            output.group_cleanup_ticket.is_none()
+                && problem.code != wlr_control::protocol::ProblemCode::PreviousManagerUnconfirmed
+        })
+    }
+
+    fn saved_output_failures(&self, independent_only: bool) -> serde_json::Map<String, Value> {
+        self.state
+            .outputs
+            .iter()
+            .filter_map(|(name, output)| {
+                let independent =
+                    self.desired_group_of(name).is_none() && !self.output_held_by_group(name);
+                if independent_only && !independent {
+                    return None;
+                }
+                let required = if independent {
+                    match &self.stop_output_recovery {
+                        Some(required) => required.get(name),
+                        None if self.saved_output_recovery.contains(name) => {
+                            Self::persistable_recovery_requirement(output)
+                        }
+                        None => None,
+                    }
+                } else {
+                    None
+                };
+                let mut failure = json!(output.last_failure.as_ref().or(required)?);
+                if let Some(required) = required {
+                    // The boot Store's failure object carries the explicit
+                    // recovery requirement separately from the last diagnostic.
+                    failure["recovery_required"] = json!(required);
+                }
+                Some((name.clone(), failure))
+            })
+            .collect()
+    }
+
+    /// Record unclean runtime before spawning, reusing the marker saved
+    /// with the accepted intent if it is already durable.
+    fn ensure_launch_marker(&mut self) -> Result<()> {
+        if self.saved_runtime_active && !self.uncertain {
+            return Ok(());
+        }
+        self.persist(None, true)
+    }
+
+    /// Save manager settings in the same Store write as the current intent.
+    fn persist_with_manager(
+        &mut self,
+        next: crate::config::power::ManagerPower,
+        runtime_active: bool,
+    ) -> Result<()> {
+        let previous = self.desktop.manager();
+        self.desktop.set_manager(next)?;
+        if let Err(error) = self.persist(None, runtime_active) {
+            if !self.uncertain {
+                self.desktop.set_manager(previous)?;
+            }
+            return Err(error);
+        }
+        if next != previous
+            && let Err(error) = self.sync_desktop_signals()
+        {
+            eprintln!("manager: syncing desktop signals after accepted settings: {error:#}");
+        }
+        Ok(())
+    }
+
+    /// No group, worker, held generation or audio actor is owned.
+    fn owns_nothing(&self) -> bool {
+        self.groups.is_empty()
+            && self.group_candidates.is_empty()
+            && !self.recovery.has_owners()
+            && self.audio.is_empty()
+            && self.active.is_empty()
+            && self.candidates.is_empty()
+            && self.quarantine.is_empty()
+    }
+
+    fn runtime_active(&self) -> bool {
+        // Intermediate retirement writes carry the epoch marker until the
+        // shutdown's final Store write can attest to the whole cleanup.
+        (self.recovery.shutdown_started() && self.saved_runtime_active)
+            || !self.groups.is_empty()
+            || !self.group_candidates.is_empty()
+            || self.recovery.has_owners()
+            || !self.audio.is_empty()
+            || !self.active.is_empty()
+            || !self.candidates.is_empty()
+            || !self.quarantine.is_empty()
+            || !self.launches.is_empty()
+            // An enabled independent output (a group is active only while
+            // its process runs: the restart path owns a failed group).
+            || self
+                .enabled
+                .iter()
+                .any(|name| self.desired_group_of(name).is_none())
+            || self.unclean_owner
+    }
+
+    fn status(&self) -> Result<Value> {
+        let now = Instant::now();
+        let mut names: BTreeSet<_> = self
+            .desired
+            .keys()
+            .chain(self.state.outputs.keys())
+            .cloned()
+            .collect();
+        names.extend(self.active.keys().chain(self.candidates.keys()).cloned());
+        let outputs = names.into_iter().map(|name| -> Result<Value> {
+            let state = self.state.outputs.get(&name);
+            let worker = self.candidates.get(&name).or_else(|| self.active.get(&name));
+            let stage = if self.unclean_owner || state.is_some_and(|state| state.recovery_required.is_some()) { "recovery-required" }
+                else if let Some(group_stage)=self.group_output_stage(&name) {group_stage}
+                else { match worker.map(|worker| worker.stage) {
+                    None => "stopped", Some(Stage::Waiting) => "waiting-for-output", Some(Stage::Content) => "preparing-content", Some(Stage::Preparing) => "preparing",
+                    Some(Stage::Prepared) => "prepared", Some(Stage::Submitted | Stage::RetiringOld | Stage::Confirming | Stage::AudioHandoff) => "activating",
+                    Some(Stage::Active) => "active-submitted-not-scanout", Some(Stage::Retiring) => "retiring", Some(Stage::Failed) => "failed", Some(Stage::CleanupUnconfirmed) => "recovery-required",
+                }};
+            Ok(json!({"output":name,"stage":stage,"enabled":self.enabled.contains(&name),
+                "confirmed":state.and_then(|state| state.confirmed.as_ref()).map(Assignment::value).transpose()?,
+                "desired":self.desired.get(&name).map(Assignment::value).transpose()?,
+                "last_failure":state.and_then(|state|state.last_failure.as_ref().and_then(|problem| problem.message.as_deref())),
+                "handoff_phase":worker.map(|worker| match worker.stage {
+                    Stage::RetiringOld => "retiring-old", Stage::Confirming => "confirming-post-retirement-submit",
+                    Stage::Submitted => "submitted", Stage::Active => "active", _ => "other"}),
+                "retiring_old":self.candidates.get(&name).and_then(|_| self.active.get(&name)).map(|old| json!({
+                    "pid":old.owned.id(),"request":old.ticket.request,"clean":old.clean,"exit_observed":old.exit.is_some(),
+                    "exit":old.exit.map(WorkerExit::observed).map(WorkerExit::value)})),
+                "worker":worker.map(|worker| json!({"pid":worker.owned.id(),"request":worker.ticket.request,
+                    "sequence":worker.sequence,"clean_retirement":worker.clean,"error":worker.error,"preflight":worker.preflight,"degraded":worker.degraded,
+                    "exit":worker.exit.map(WorkerExit::observed).map(WorkerExit::value),
+                    "source":match worker.stage {Stage::Waiting=>"not-started",Stage::Content=>"cpu-preflight",_=>"see lifecycle stage"},
+                    "renderer":if matches!(worker.stage,Stage::Waiting|Stage::Content) {"not-started"}else{"see lifecycle stage"}})),
+                "recovery":state.and_then(|state| state.recovery_required.as_ref().and_then(|problem| problem.message.as_deref())),
+                // Diagnostics only (not StatusV1): requested surface-local input
+                // the display cannot deliver, e.g. X11 click-through
+                // (decision `platform/x11-pointer-click-through`).
+                "pointer":worker.and_then(|worker| worker.pointer_unavailable.as_deref())
+                    .map(|reason| json!({"state":"unavailable","reason":reason})),
+                // Diagnostics only (not StatusV1): the X11 background's desktop
+                // manager, docking rule and warnings (covered icons).
+                "desktop_stacking":worker.and_then(|worker| worker.desktop_stacking.as_ref())
+                    .map(serde_json::to_value).transpose()?,
+                "controller_audio":self.audio.get(&name).map(controller_audio::Slot::status),
+                "audio":self.output_audio_status(&name),
+                // As in `output_power`, no power effect without a presenting
+                // display process, or a stopped wallpaper reads as running.
+                "power":matches!(stage, "prepared" | "activating" | "active-submitted-not-scanout")
+                    .then(|| self.desktop.output_status(&name, &self.desired.get(&name).map(|assignment| assignment.power).unwrap_or_default(), now))}))
+        }).collect::<Result<Vec<_>>>()?;
+        let quarantine: Vec<_> = self.quarantine.iter().map(|worker| json!({
+            "output":worker.output,"pid":worker.owned.id(),"request":worker.ticket.request,
+            "clean":worker.clean,"exited":worker.exit.is_some(),"error":worker.error,"stop_error":worker.stop_error,
+            "exit":worker.exit.map(WorkerExit::observed).map(WorkerExit::value)})).collect();
+        let mut desktop_policy = self.desktop.status();
+        desktop_policy["other_audio"] = self.signals.other_audio_status();
+        let mut status = json!({"ok":true,"revision":self.revision,"durability_unknown":self.uncertain,"last_error":self.last_error.as_ref().and_then(|problem| problem.message.as_deref()),
+            "unconfirmed_previous_owner":self.unclean_owner,"outputs":outputs,"groups":self.group_status(),"group_history":self.group_history(),"group_history_omitted":0,"quarantine":quarantine,"owned_recovery":self.recovery.status(),"desktop_policy":desktop_policy,"desktop_source":self.signals.layout_status(),"compositor":self.signals.compositor_status(),"power_supply":self.signals.power_supply_status(),"session_lock":self.signals.lock_status(),"idle":self.signals.idle_status(),"service_recovery":self.service_epoch.as_ref().map(service_recovery::Epoch::status),"installation":serde_json::to_value(self.installation.status())?});
+        let mut omitted = 0;
+        loop {
+            // send requires JSON < MAX_BYTES, then appends one newline. Only
+            // old historical records may be omitted; current facts stay intact.
+            if serde_json::to_vec(&status)?.len() < MAX_BYTES {
+                return Ok(status);
+            }
+            let history = status["group_history"]
+                .as_array_mut()
+                .expect("history is an array");
+            ensure!(
+                history.len() > 1,
+                "manager current status plus newest historical record exceed byte limit"
+            );
+            history.remove(0);
+            omitted += 1;
+            status["group_history_omitted"] = json!(omitted);
+        }
+    }
+
+    /// Stages wallpaper edits and expands them to the enabled outputs they affect.
+    fn request_with(
+        &mut self,
+        conn: &mut control::ControlConn<'_>,
+        mut command: ManagerCommand,
+        stop: &wlr_platform::StopToken,
+    ) -> Result<()> {
+        // The start-up restore brings the saved records back with the Store
+        // itself; its keys are not checked again (a directory may be gone).
+        let blocked = match &mut command {
+            ManagerCommand::Apply { config, origin, .. } if *origin != ApplyOrigin::Restore => {
+                self.stage_wallpaper_apply(config, *origin)?
+            }
+            _ => BTreeSet::new(),
+        };
+        let result = self.execute_command(conn, command, stop, &blocked);
+        // A command that saved no intent drops its records with it.
+        self.pending_wallpapers = None;
+        self.sound_only_outputs.clear();
+        result
+    }
+
+    /// [`Self::request_with`] after its wallpaper records are checked.
+    fn execute_command(
+        &mut self,
+        conn: &mut control::ControlConn<'_>,
+        command: ManagerCommand,
+        stop: &wlr_platform::StopToken,
+        blocked_sound_outputs: &BTreeSet<String>,
+    ) -> Result<()> {
+        // Only restore_intent constructs this origin (decision
+        // `manager/serve-starts-saved-intent`).
+        let (restore, startup_subset) = if let ManagerCommand::Apply {
+            config,
+            origin: ApplyOrigin::Restore,
+            ..
+        } = &command
+        {
+            let decision = match &mut self.service_epoch {
+                Some(epoch) if epoch.recovered_previous() => {
+                    epoch.recovered_restore(&self.store, config)?
+                }
+                _ => {
+                    let saved = self
+                        .store
+                        .read()?
+                        .map(|bytes| serde_json::from_slice::<Value>(&bytes))
+                        .transpose()?;
+                    service_recovery::saved_intent_decision(saved.as_ref(), config)
+                }
+            };
+            match decision {
+                service_recovery::StartupApply::Hold => return conn.finish(self),
+                service_recovery::StartupApply::Subset(enabled) => (true, Some(enabled)),
+                service_recovery::StartupApply::Ordinary => (true, None),
+            }
+        } else {
+            (false, None)
+        };
+        if matches!(command, ManagerCommand::Quiesce) {
+            return self.accept_quiesce(conn, stop);
+        }
+        ensure!(
+            !self.unclean_owner,
+            control::Refusal::new(
+                ErrorCode::RecoveryRequired,
+                "previous manager cleanup is unconfirmed; recovery requires owned-scope verification, never PID adoption"
+            )
+        );
+        // A manager-wide error blocks mutations until `recover`, except a
+        // fresh Start or Apply when nothing is owned any more: no process,
+        // scope or audio can conflict with it (decision `groups/start-apply-allowed-on-last-error`).
+        let owns_nothing = self.owns_nothing();
+        if !matches!(command, ManagerCommand::Stop { .. }) && self.uncertain {
+            return Err(control::Refusal::new(
+                ErrorCode::DurabilityUncertain,
+                "manager durability is uncertain; mutating requests refused",
+            )
+            .into());
+        }
+        ensure!(
+            matches!(command, ManagerCommand::Stop { .. })
+                || self.last_error.is_none()
+                || matches!(
+                    command,
+                    ManagerCommand::Recover { .. }
+                        | ManagerCommand::Pause { .. }
+                        | ManagerCommand::Resume { .. }
+                        | ManagerCommand::DesktopPolicy { .. }
+                )
+                || (matches!(
+                    command,
+                    ManagerCommand::Start { .. } | ManagerCommand::Apply { .. }
+                ) && owns_nothing),
+            control::Refusal::new(
+                ErrorCode::RecoveryRequired,
+                unrecovered_error(
+                    self.last_error
+                        .as_ref()
+                        .and_then(|problem| problem.message.as_deref())
+                        .unwrap_or("unknown")
+                )
+            )
+        );
+        let selected = command.outputs();
+        let selects = |name: &str| selected.is_none_or(|set| set.contains(name));
+        if let ManagerCommand::DesktopPolicy { mode } = command {
+            let bytes = serde_json::to_vec(&desktop_policy::Policy::saved_value(mode))?;
+            if let Durability::VisibleNotSynced(reason) =
+                self.store.replace_desktop_policy(&bytes)?
+            {
+                self.uncertain = true;
+                bail!("desktop policy durability uncertain: {reason}");
+            }
+            self.configure_desktop(mode)?;
+            self.poll_desktop_policy()?;
+            return conn.finish(self);
+        }
+        if matches!(
+            command,
+            ManagerCommand::Pause { .. } | ManagerCommand::Resume { .. }
+        ) {
+            // The whole set or nothing: an output without an assignment
+            // refuses the command before any pause changes. An output of a
+            // Shared process pauses alone: its member stops showing, the
+            // process lives on, and its source pauses once no member shows
+            // (decisions `shared/auto-topology`, transition 4, and
+            // `shared/pause-unattached-source`).
+            if let Some(name) = selected
+                .into_iter()
+                .flatten()
+                .find(|name| !self.desired.contains_key(*name))
+            {
+                return Err(control::Refusal::new(
+                    ErrorCode::UnknownOutput,
+                    format!("no desktop assignment for output {name}"),
+                )
+                .into());
+            }
+            let names: Vec<_> = self
+                .desired
+                .keys()
+                .filter(|name| selects(name))
+                .cloned()
+                .collect();
+            ensure!(
+                !names.is_empty(),
+                control::Refusal::new(ErrorCode::UnknownOutput, "no selected desktop assignments")
+            );
+            self.desktop
+                .retain(&self.desired.keys().cloned().collect())?;
+            self.desktop
+                .manual(&names, matches!(command, ManagerCommand::Pause { .. }))?;
+            self.poll_desktop_policy()?;
+            return conn.finish(self);
+        }
+        if let ManagerCommand::RemoveAssignment { outputs } = &command {
+            return self.remove_assignments(conn, outputs, stop);
+        }
+        if self.shared_request_with_subset(
+            conn,
+            stop,
+            &command,
+            startup_subset.as_ref(),
+            blocked_sound_outputs,
+        )? {
+            return Ok(());
+        }
+        let (assignments, activation) = match &command {
+            ManagerCommand::Apply { config, .. } => {
+                let bytes = serde_json::to_vec(config)?;
+                let assignments = if restore {
+                    Config::parse_saved(&bytes)
+                } else {
+                    Config::parse(&bytes)
+                }
+                .map_err(|error| {
+                    anyhow::Error::new(control::Refusal::new(
+                        ErrorCode::InvalidRequest,
+                        format!("{error:#}"),
+                    ))
+                })?
+                .assignments;
+                (assignments, Some(Activation::Apply))
+            }
+            ManagerCommand::Start { .. } => (
+                self.desired.values().cloned().collect(),
+                Some(Activation::Start),
+            ),
+            ManagerCommand::Recover { outputs } => {
+                let mut assignments = self.state.confirmed().assignments;
+                // A blocked assignment can be settled before ever showing a
+                // frame (decision `manager/rollback-before-first-frame`).
+                assignments.extend(
+                    self.desired
+                        .values()
+                        .filter(|assignment| {
+                            self.state
+                                .outputs
+                                .get(&assignment.output)
+                                .is_some_and(|output| {
+                                    output.confirmed.is_none() && output.recovery_required.is_some()
+                                })
+                        })
+                        .cloned(),
+                );
+                // The implicit independent selection skips steady owners
+                // (decision `manager/recover-all-skips-healthy-outputs`).
+                if outputs.is_none() {
+                    assignments
+                        .retain(|assignment| !self.healthy_running_output(&assignment.output));
+                    if assignments.is_empty()
+                        && !self.desired.is_empty()
+                        && self
+                            .desired
+                            .keys()
+                            .all(|name| self.healthy_running_output(name))
+                    {
+                        return conn.finish(self);
+                    }
+                }
+                (assignments, Some(Activation::Recover))
+            }
+            ManagerCommand::Stop { .. } => (Vec::new(), None),
+            _ => bail!("command {} already handled", command.name()),
+        };
+        let assignments: Vec<_> = assignments
+            .into_iter()
+            .filter(|assignment| selects(&assignment.output))
+            .filter(|assignment| {
+                startup_subset
+                    .as_ref()
+                    .is_none_or(|enabled| enabled.contains(&assignment.output))
+            })
+            // A saved independent recovery requirement holds that output's
+            // launch. Its assignment and enabled intent stay in the Store.
+            .filter(|assignment| !restore || !self.output_requires_recovery(&assignment.output))
+            .collect();
+        if restore && assignments.is_empty() {
+            return conn.finish(self);
+        }
+        // Validate the entire `stop` selection before offering to disable it.
+        let stopped: BTreeSet<String> = if matches!(command, ManagerCommand::Stop { .. }) {
+            let names: BTreeSet<_> = self
+                .desired
+                .keys()
+                .chain(self.active.keys())
+                .chain(self.candidates.keys())
+                .chain(self.quarantine.iter().map(|worker| &worker.output))
+                .chain(self.audio.keys())
+                .filter(|name| selects(name))
+                .cloned()
+                .collect();
+            ensure!(
+                !names.is_empty(),
+                control::Refusal::new(ErrorCode::UnknownOutput, "no selected owned output")
+            );
+            if let Some(name) = selected
+                .into_iter()
+                .flatten()
+                .find(|name| !names.contains(*name))
+            {
+                return Err(control::Refusal::new(
+                    ErrorCode::UnknownOutput,
+                    format!("no owned output {name}"),
+                )
+                .into());
+            }
+            names
+        } else {
+            BTreeSet::new()
+        };
+        if let Some(activation) = activation {
+            ensure!(
+                !assignments.is_empty() || self.pending_wallpapers.is_some(),
+                control::Refusal::new(ErrorCode::UnknownOutput, "no selected output assignments")
+            );
+            // Every output of the set or none (`apply` carries only the
+            // assignments of its set).
+            if activation != Activation::Apply
+                && let Some(name) = selected.into_iter().flatten().find(|name| {
+                    !assignments
+                        .iter()
+                        .any(|assignment| &assignment.output == *name)
+                })
+            {
+                return Err(control::Refusal::new(
+                    ErrorCode::UnknownOutput,
+                    format!("no {} assignment for output {name}", command.name()),
+                )
+                .into());
+            }
+            for assignment in &assignments {
+                // A new assignment is a new intent: it replaces one whose
+                // failure required recovery, for every output alike
+                // (decision `protocol/v2-without-groups`, review H N21).
+                let renewed = activation == Activation::Apply
+                    && self.desired.get(&assignment.output) != Some(assignment);
+                self.check_assignment(activation, assignment, renewed)?;
+            }
+        }
+        if activation == Some(Activation::Recover) {
+            self.validate_recovery(&assignments)?;
+        }
+        let offer = self
+            .revision
+            .checked_add(1)
+            .context("manager revision exhausted")?;
+        ensure!(
+            conn.offer(
+                offer,
+                "accept pending intent; not a readiness or active acknowledgement",
+                stop
+            )?,
+            control::Refusal::new(ErrorCode::NotAccepted, "manager intent not accepted")
+        );
+        ensure!(
+            !stop.is_stopped(),
+            control::Refusal::new(
+                ErrorCode::Terminating,
+                "manager shutdown cancelled the request"
+            )
+        );
+        if activation.is_none() {
+            let result = self.stop_outputs(&stopped);
+            // Command delivery is not cleanup proof. Keep every owner and save
+            // disabled intent even when a socket or exact stop signal failed.
+            let saved = self.persist(None, self.runtime_active());
+            if saved.is_ok() && result.is_err() {
+                self.settle_transactions();
+            }
+            let failures = crate::web::finish(result, saved)?;
+            self.track_removal(offer, failures);
+        } else {
+            let manager = command
+                .config()
+                .map(crate::config::power::ManagerPower::from_document)
+                .transpose()?
+                .flatten();
+            let manager = manager.unwrap_or_else(|| self.desktop.manager());
+            let recovery_before = self.recovery.snapshot_intent();
+            let mut accepted_transitions = Vec::new();
+            for assignment in &assignments {
+                // A live owner keeps its recovery intent on start.
+                if activation == Some(Activation::Start)
+                    && self
+                        .active
+                        .get(&assignment.output)
+                        .is_some_and(Worker::keeps_running)
+                {
+                    continue;
+                }
+                let restart_ready = self.recovery.restart_ready(&assignment.output)
+                    || (activation == Some(Activation::Apply)
+                        && self.recovery.replace_ready(&assignment.output));
+                let defer = activation == Some(Activation::Apply)
+                    && self.recovery.can_defer(&assignment.output);
+                let cooling_down = if restart_ready {
+                    self.recovery.retarget_closed(&assignment.output)
+                } else {
+                    self.recovery
+                        .change_intent(&assignment.output)
+                        .map(|()| false)
+                };
+                let cooling_down = match cooling_down {
+                    Ok(value) => value,
+                    Err(error) => {
+                        self.recovery.restore_intent(recovery_before);
+                        return Err(error);
+                    }
+                };
+                accepted_transitions.push((
+                    assignment.output.clone(),
+                    defer,
+                    restart_ready && !cooling_down,
+                ));
+            }
+            let previous_shared = self.shared_desired.clone();
+            let previous_desired = self.desired.clone();
+            let previous_enabled = self.enabled.clone();
+            let renewed: Vec<String> = assignments
+                .iter()
+                .filter(|assignment| {
+                    activation == Some(Activation::Apply)
+                        && previous_desired.get(&assignment.output) != Some(*assignment)
+                })
+                .map(|assignment| assignment.output.clone())
+                .collect();
+            for assignment in &assignments {
+                self.desired
+                    .insert(assignment.output.clone(), assignment.clone());
+                self.enabled.insert(assignment.output.clone());
+            }
+            let touched: BTreeSet<_> = assignments
+                .iter()
+                .map(|assignment| assignment.output.clone())
+                .collect();
+            let runtime_active = !assignments.is_empty() || self.runtime_active();
+            let save = |server: &mut Self| server.persist_with_manager(manager, runtime_active);
+            // Persist intent and rollback targets before any child can be spawned.
+            let saved = if activation == Some(Activation::Apply) && !restore {
+                self.save_with_rejections(
+                    |server| {
+                        server.arm_rejections_from(
+                            &group_edit::Desired::from_parts(
+                                &previous_desired,
+                                previous_shared.as_ref(),
+                            ),
+                            &previous_enabled,
+                            &touched,
+                            Some(&recovery_before),
+                        );
+                    },
+                    save,
+                )
+            } else {
+                save(self)
+            };
+            if let Err(error) = saved {
+                if !self.uncertain {
+                    self.shared_desired = previous_shared;
+                    self.desired = previous_desired;
+                    self.enabled = previous_enabled;
+                    self.recovery.restore_intent(recovery_before);
+                }
+                return Err(error);
+            }
+            self.fail_blocked_wallpaper_outputs(blocked_sound_outputs);
+            // End any superseded change before owing the new revision for
+            // each output (decision `protocol/superseded-change-failed`).
+            self.owe_transactions(&touched);
+            let owed: Vec<String> = assignments
+                .iter()
+                .map(|assignment| assignment.output.clone())
+                .collect();
+            // After the debt: a failure below is not the command's answer
+            // (review H N1, main 2026-11-23 U4). Each output that owes its
+            // event and got no process ends `failed`; the failure is that
+            // output's (its status), not a manager-wide `last_error` that
+            // would refuse commands on healthy outputs.
+            let started = (|| -> Result<()> {
+                // Owner closure/state mutation starts only after intent publication.
+                for (output, defer, recovered) in accepted_transitions {
+                    if defer {
+                        self.recovery.defer_apply(&output);
+                        self.state.cancel(&output);
+                    }
+                    if recovered {
+                        self.state.recovered(&output)?;
+                        self.store_owed |= self.saved_output_recovery.contains(&output);
+                    }
+                }
+                // A new intent replaces the one whose failure required
+                // recovery, as `recover` does (`check_assignment` let it in). A
+                // requirement next to a pending transaction is left to `recover`.
+                for name in &renewed {
+                    if self.state.outputs.get(name).is_some_and(|output| {
+                        output.recovery_required.is_some() && output.pending.is_none()
+                    }) {
+                        self.state.recovered(name)?;
+                        self.store_owed |= self.saved_output_recovery.contains(name);
+                    }
+                }
+                if activation == Some(Activation::Recover) || owns_nothing {
+                    // Accepted recover, or a fresh intent with nothing owned.
+                    self.last_error = None;
+                }
+                if activation == Some(Activation::Recover) {
+                    for assignment in &assignments {
+                        self.state.recovered(&assignment.output)?;
+                        self.store_owed |= self.saved_output_recovery.contains(&assignment.output);
+                    }
+                }
+                for assignment in assignments {
+                    if self.recovery.awaiting_retry(&assignment.output) {
+                        continue;
+                    }
+                    if self.recovery.can_defer(&assignment.output) {
+                        self.hand_over_or_stop_output_sound(&assignment.output);
+                        for worker in self
+                            .active
+                            .get_mut(&assignment.output)
+                            .into_iter()
+                            .chain(self.candidates.get_mut(&assignment.output))
+                            .chain(
+                                self.quarantine
+                                    .iter_mut()
+                                    .filter(|worker| worker.output == assignment.output),
+                            )
+                        {
+                            let _ = stop_worker(worker); // Exact held scope remains responsible for terminal proof.
+                        }
+                        continue;
+                    }
+                    if activation == Some(Activation::Start)
+                        && self
+                            .active
+                            .get(&assignment.output)
+                            .is_some_and(Worker::keeps_running)
+                    {
+                        continue;
+                    }
+                    // A previous owner whose retirement is not confirmed
+                    // still holds the output (quarantine, a partial launch,
+                    // a held generation without a live worker): the launch
+                    // is owed and waits for it like any owed launch
+                    // (`launch_output`), never a second owner next to it
+                    // (review K3 B1). Its failure ends the change there.
+                    let name = &assignment.output;
+                    if activation == Some(Activation::Apply) && self.takes_sound_live(&assignment) {
+                        // Its owed transaction settles `live` once the
+                        // worker took the sound (`settle_transactions`).
+                        continue;
+                    }
+                    self.retire_stale_output_candidate(name);
+                    if self.output_requires_recovery(name) {
+                        self.fail_recovery_blocked_launch(&group_runtime::Launch::Output(
+                            name.clone(),
+                        ));
+                        continue;
+                    }
+                    if self.candidates.contains_key(name)
+                        || self.active.get(name).is_some_and(|worker| {
+                            worker.stage == Stage::Retiring || activation == Some(Activation::Start)
+                        })
+                        || self.quarantine.iter().any(|worker| worker.output == *name)
+                        || self.recovery.partial_output(name)
+                        || (!self.active.contains_key(name) && self.recovery.has_output(name))
+                        || !self.output_audio_launch_ready(&assignment)
+                    {
+                        self.launches
+                            .insert(group_runtime::Launch::Output(name.clone()));
+                        continue;
+                    }
+                    let ticket = self.state.begin(assignment.clone(), Instant::now())?;
+                    if let Some(history) = self.recovery.history(&assignment.output) {
+                        self.state.failed(
+                            &assignment.output,
+                            wlr_control::protocol::ProblemCode::ProcessExited,
+                            &history,
+                        )?;
+                    }
+                    if let Err(error) = self.spawn_output_candidate(&assignment, ticket) {
+                        // Accepted: the launch failure ends the output's
+                        // change `failed` and is shown in its status; the
+                        // command is not answered with it on top (decision
+                        // `protocol/v2-without-groups`, review H N1).
+                        self.cancel_controller_candidate(name);
+                        self.state.cancel(name);
+                        let reason = bounded(&error);
+                        eprintln!("manager: launch of output {name} failed: {error:#}");
+                        self.fail_transaction(
+                            &rejection::Subject::Output(name.clone()),
+                            wlr_control::protocol::RejectedCode::ActivationFailed,
+                            &reason,
+                        );
+                        if self.quarantine.iter().any(|worker| worker.output == *name)
+                            || self.recovery.has_output(name)
+                        {
+                            self.state.cleanup_refused(
+                                name,
+                                wlr_control::protocol::ProblemCode::LaunchFailed,
+                                &reason,
+                            )?;
+                        } else {
+                            self.state.failed(
+                                name,
+                                wlr_control::protocol::ProblemCode::LaunchFailed,
+                                &reason,
+                            )?;
+                        }
+                    }
+                }
+                Ok(())
+            })();
+            if let Err(error) = started {
+                eprintln!(
+                    "manager: starting accepted revision {} failed: {error:#}",
+                    self.revision
+                );
+                let stranded: Vec<String> = owed
+                    .into_iter()
+                    // By fact (review K3 NB4): a candidate started, a
+                    // launch owed, a deferred apply queued, a restart in its
+                    // backoff, or the output already shows its assignment.
+                    .filter(|name| {
+                        !self.candidates.contains_key(name)
+                            && !self.launch_owed_for(name)
+                            && !self.recovery.apply_queued(name)
+                            && !self.recovery.awaiting_retry(name)
+                            && !(self.active.contains_key(name)
+                                && self
+                                    .state
+                                    .outputs
+                                    .get(name)
+                                    .and_then(|output| output.confirmed.as_ref())
+                                    == self.desired.get(name))
+                    })
+                    .collect();
+                self.fail_outputs(
+                    &stranded,
+                    wlr_control::protocol::RejectedCode::ActivationFailed,
+                    &bounded(&error),
+                );
+            }
+            // A start of an output that already shows its assignment ends here.
+            self.settle_transactions();
+        }
+        conn.finish(self)
+    }
+
+    /// Checks one independent assignment before an `apply`, `start` or
+    /// `recover` offer: no incompatible launch or transaction holds the
+    /// output, the project resolves for a background, and recovery is not
+    /// required (except for `recover` and a `renewed` intent). A sound change
+    /// can apply during a pending launch and either update or replace it.
+    fn check_assignment(
+        &self,
+        activation: Activation,
+        assignment: &Assignment,
+        renewed: bool,
+    ) -> Result<()> {
+        ensure!(
+            !self.recovery.partial_output(&assignment.output)
+                || (activation == Activation::Apply && self.recovery.can_defer(&assignment.output)),
+            control::Refusal::new(
+                ErrorCode::PendingTransaction,
+                "partial launch still owns this output"
+            )
+        );
+        ensure!(
+            self.candidates
+                .get(&assignment.output)
+                .is_none_or(|worker| {
+                    activation == Activation::Apply
+                        && (self.recovery.can_defer(&assignment.output)
+                            || (!renewed
+                                && (worker.owned.sound_rebuild
+                                    || worker.owned.wallpaper_audio
+                                        != self.wallpaper_audio_with_edits(
+                                            assignment,
+                                            self.pending_wallpapers.as_ref(),
+                                        )))
+                            || (renewed
+                                && matches!(
+                                    worker.stage,
+                                    Stage::Waiting
+                                        | Stage::Content
+                                        | Stage::Preparing
+                                        | Stage::Prepared
+                                        | Stage::Retiring
+                                )))
+                }),
+            control::Refusal::new(
+                ErrorCode::PendingTransaction,
+                "output has a pending transaction; stop it before replacing"
+            )
+        );
+        let resolved = crate::project_selection::resolve_assignment(assignment).context(
+            control::Refusal::new(
+                ErrorCode::PreflightFailed,
+                "manager selected project preflight",
+            ),
+        )?;
+        let metadata = resolved.project();
+        // A rate the project cannot play is refused, never dropped or clamped
+        // (also when only the project changed and the rate was kept).
+        crate::playback_rate::check(assignment.rate(), metadata.kind()).map_err(|error| {
+            anyhow::Error::new(control::Refusal::new(
+                ErrorCode::InvalidRequest,
+                format!("output {}: {error}", assignment.output),
+            ))
+        })?;
+        // Scene and Web need the installation's helpers (decision `packaging/untrusted-path-type-unavailable`).
+        self.installation.check(metadata.kind()).map_err(|why| {
+            anyhow::Error::new(control::Refusal::new(
+                ErrorCode::PreflightFailed,
+                install::Installation::refusal(metadata.kind(), &why),
+            ))
+        })?;
+        // A placement the project cannot show is refused, never dropped
+        // (also when only the project changed and the placement was kept).
+        crate::placement::check(&assignment.fit, assignment.position, metadata.kind()).map_err(
+            |error| {
+                anyhow::Error::new(control::Refusal::new(
+                    ErrorCode::InvalidRequest,
+                    format!("output {}: {error}", assignment.output),
+                ))
+            },
+        )?;
+        // `renewed`: a new intent for the output, which clears its recovery
+        // requirement like `recover` (`Server::commit_desired`).
+        if activation != Activation::Recover && !renewed {
+            ensure!(
+                ((self.recovery.restart_ready(&assignment.output)
+                    || (activation == Activation::Apply
+                        && self.recovery.replace_ready(&assignment.output)))
+                    && !self
+                        .recovery
+                        .episode(&assignment.output)
+                        .is_some_and(owned_scope::Episode::awaits_recover))
+                    || (activation == Activation::Apply
+                        && self.recovery.can_defer(&assignment.output)
+                        && matches!(
+                            metadata.kind(),
+                            wlr_content::ProjectKind::Scene | wlr_content::ProjectKind::Video
+                        ))
+                    || self
+                        .state
+                        .outputs
+                        .get(&assignment.output)
+                        .is_none_or(|state| state.recovery_required.is_none()),
+                control::Refusal::new(
+                    ErrorCode::RecoveryRequired,
+                    "output requires explicit recovery"
+                )
+            );
+        }
+        Ok(())
+    }
+
+    /// Disables and stops the independent owners of `names` (workers,
+    /// quarantine, controller audio); the caller persists the reduced intent.
+    /// Intent invalidation can fail before retirement. Once retirement starts,
+    /// failures belong to the output of the worker that failed to stop.
+    fn stop_outputs(&mut self, names: &BTreeSet<String>) -> Result<OutputFailures> {
+        // Invalidate the entire selection before requesting any retirement.
+        for name in names {
+            self.recovery.change_intent(name)?;
+            self.enabled.remove(name);
+            for worker in self
+                .candidates
+                .get(name)
+                .into_iter()
+                .chain(self.active.get(name))
+            {
+                self.state.cancel_ticket(name, worker.ticket);
+            }
+        }
+        let mut failures = OutputFailures::default();
+        for name in names {
+            self.hand_over_or_stop_output_sound(name);
+            for worker in self
+                .candidates
+                .get_mut(name)
+                .into_iter()
+                .chain(self.active.get_mut(name))
+                .chain(
+                    self.quarantine
+                        .iter_mut()
+                        .filter(|worker| &worker.output == name),
+                )
+            {
+                stop_output_worker(worker, &mut failures);
+            }
+        }
+        Ok(failures)
+    }
+
+    fn refresh_quiesce_workers(&mut self, shared: bool) -> Result<()> {
+        const ACTIVE_CHANGED: &str = "active worker changed before quiesce acceptance";
+        let names: Vec<_> = self.active.keys().cloned().collect();
+        for name in names {
+            if !shared
+                && self.active.get(&name).is_some_and(|worker| {
+                    worker.stage == Stage::Retiring || worker.failed_or_finished()
+                })
+            {
+                continue;
+            }
+            let Some(mut worker) = self.active.remove(&name) else {
+                continue;
+            };
+            let refreshed = refresh_quiesce_events_with_retirement(
+                &mut worker,
+                |worker| worker,
+                |worker, event| {
+                    event["request"] == worker.ticket.request
+                        && (video_without_audio(event)
+                            || matches!(
+                                event["event"].as_str(),
+                                Some(
+                                    "frame-stats"
+                                        | "frame-interval"
+                                        | "audio-analysis"
+                                        | "playback-rate"
+                                        | "pointer-input"
+                                        | "desktop-stacking"
+                                        | "property"
+                                )
+                            ))
+                },
+                |worker, event| {
+                    self.active_worker_event(&name, worker, &event)
+                        .context(ACTIVE_CHANGED)
+                },
+                ACTIVE_CHANGED,
+                !shared,
+            );
+            self.active.insert(name, worker);
+            refreshed?;
+        }
+        for worker in self.candidates.values_mut() {
+            if !shared && worker.failed_or_finished() {
+                continue;
+            }
+            // Refusal must not consume a live candidate's Configure/Prepared:
+            // ordinary poll still owns those transitions after this request.
+            let mut byte = [0];
+            let pending = match rustix::net::recv(
+                &worker.stream,
+                &mut byte,
+                rustix::net::RecvFlags::PEEK | rustix::net::RecvFlags::DONTWAIT,
+            ) {
+                Ok((count, _)) => Some(count),
+                Err(rustix::io::Errno::AGAIN) => None,
+                Err(error) => return Err(error.into()),
+            };
+            if worker.owned.try_wait()?.is_some() || pending == Some(0) {
+                apply_worker_events(worker, record_retirement)?;
+            }
+            ensure!(
+                pending.is_none() && !worker.closed && worker.exit.is_none(),
+                "candidate worker changed before quiesce acceptance"
+            );
+        }
+        Ok(())
+    }
+
+    /// Packaging may cancel only an initial, never-activated absent Scene here.
+    /// The existing authenticated Scene waiting message supplies backend kind;
+    /// Worker has no retained typed kind. Unknown/other messages fail closed.
+    /// None of these observations is a cleanup receipt: shutdown still owns the
+    /// child and must obtain actual terminal proof even if preparation races it.
+    fn quiesce_waiting_candidate(&self, name: &str, worker: &Worker, shared: bool) -> Result<bool> {
+        let Some(output) = self.state.outputs.get(name) else {
+            return Ok(false);
+        };
+        let Some(pending) = &output.pending else {
+            return Ok(false);
+        };
+        let Some(desired) = self.desired.get(name) else {
+            return Ok(false);
+        };
+        if worker.output != name
+            || worker.stage != Stage::Waiting
+            || worker.sequence != 0
+            || worker.ticket.connection != 0
+            || worker.closed
+            || worker.exit.is_some()
+            || worker.clean.is_some()
+            || worker.error.is_some()
+            || worker.stop_error.is_some()
+            || worker.deadline.is_some()
+            || !worker.input.is_empty()
+            || worker.degraded.is_some()
+            || worker.script_generation != 0
+            || worker.script_restarting
+            || worker.visual.bound.is_some()
+            || worker.visual.logical.is_some()
+            || worker.preflight != "scene CPU content validated; renderer not started"
+            || output.connection != crate::manager::Connection::Absent
+            || output.generation != 0
+            || output.running
+            || output.confirmed.is_some()
+            || (shared && (output.last_failure.is_some() || output.recovery_required.is_some()))
+            || pending.phase != crate::manager::Phase::WaitingForOutput
+            || pending.ticket != worker.ticket
+            || pending.assignment.output != name
+            || self.active.contains_key(name)
+            || !self.enabled.contains(name)
+            // Explicit first-slice product limit: no hosted audio to cancel.
+            || self.wallpaper_audio_for(&pending.assignment).audible()
+            || worker.audio_hosted
+            || self.audio.contains_key(name)
+        {
+            return Ok(false);
+        }
+        Ok(pending.assignment.value()? == desired.value()?)
+    }
+
+    fn shared_quiesce_state(&self) -> Result<Option<Value>> {
+        // Nothing owned (every process, scope and audio actor proven retired):
+        // a failed group, its restart backoff or exhausted limit and a
+        // manager error leave nothing to retire, so the service stops as a
+        // clean quiesce (decision `groups/execstop-dead-shared-clean-quiesce`). The next start is an ordinary start of
+        // the saved intent, as `systemctl restart` always was.
+        let idle = self.owns_nothing();
+        // Make-before-break candidates before `RetiringOld` are aborted once
+        // the quiesce is accepted (decision `shared/group-candidate-generation-scope`):
+        // their scope and the launch they owe do not refuse it.
+        let aborting = self.quiesce_abortable_candidates();
+        let aborting_requests: Vec<u64> = aborting.iter().map(|(_, request)| *request).collect();
+        let launches_settled = self.launches.iter().all(|launch| {
+            matches!(launch, group_runtime::Launch::Group(id) if aborting.iter().any(|(candidate, _)| candidate == id))
+        });
+        // Independent outputs next to groups: stably active, or a candidate
+        // that only waits for its output, as in the packaging quiesce.
+        let independent_settled = self.active.values().all(|worker| {
+            worker.stage == Stage::Active
+                && worker.exit.is_none()
+                && worker.clean.is_none()
+                && worker.stop_error.is_none()
+        }) && self.candidates.iter().all(|(name, worker)| {
+            self.quiesce_waiting_candidate(name, worker, true)
+                .unwrap_or(false)
+        });
+        ensure!(
+            !self.unclean_owner
+                && !self.uncertain
+                && self.quarantine.is_empty()
+                && independent_settled
+                && launches_settled
+                && !self.group_candidate_committing()
+                && (idle
+                    || (self.last_error.is_none()
+                        && !self.recovery.unfinished_besides(&aborting_requests)
+                        && self.shared_outputs_quiesce_settled())),
+            "Shared state is not settled for service quiesce"
+        );
+        ensure!(
+            self.shared_groups_quiesce_ready(),
+            "Shared source/member/audio state is not active or stably empty"
+        );
+        let saved =
+            crate::config::recovery_state(&self.store.read()?.context("Shared Store missing")?)?;
+        // Saved desired holds the members' assignments without the plan's
+        // groups (decision `shared/auto-topology`): it must be exactly the
+        // assignments the Shared runtime runs, by output.
+        let desired = RuntimeConfig::parse_saved(&serde_json::to_vec(&saved["desired"])?)?;
+        let by_output = |assignments: &[Assignment]| -> Result<BTreeMap<String, Value>> {
+            assignments
+                .iter()
+                .map(|assignment| Ok((assignment.output.clone(), assignment.value()?)))
+                .collect()
+        };
+        // The plan may hold no group any more while a root still retires
+        // (review K7-1): the manager's assignments are the reference.
+        let current: Vec<Assignment> = self.desired.values().cloned().collect();
+        ensure!(
+            by_output(desired.assignments())? == by_output(&current)?
+                && saved["revision"].as_u64() == Some(self.revision)
+                && saved["enabled"]
+                    .as_array()
+                    .context("enabled missing")?
+                    .iter()
+                    .map(|value| value.as_str().map(str::to_owned).context("invalid enabled"))
+                    .collect::<Result<BTreeSet<_>>>()?
+                    == self.enabled
+                && (!self.groups.is_empty() || idle || saved["runtime_active"] == false),
+            "Shared saved intent/revision changed"
+        );
+        self.revision.checked_add(1).context("revision exhausted")?;
+        Ok(Some(saved))
+    }
+    /// The requester is the attested ExecStop of the current service; any
+    /// other peer is refused `not-supported` (decision `protocol/quiesce-refusal-codes`).
+    /// Whether a quiesce is a Shared one, by the facts of the runtime and
+    /// not by the plan alone (review K7-1): the plan has groups, a Shared
+    /// root or candidate still runs or retires (a group already gone from
+    /// the plan: its last member moved to a separate process, or it was
+    /// refused after prepare), or the accepted quiesce waits for the
+    /// retirement of Shared generations (`quiesce_groups`).
+    fn shared_quiesce(&self) -> bool {
+        self.shared_desired.is_some()
+            || !self.groups.is_empty()
+            || !self.group_candidates.is_empty()
+            || !self.quiesce_groups.is_empty()
+    }
+    fn authorize_shared_quiesce(&self, stream: &UnixStream) -> Result<()> {
+        self.service_epoch
+            .as_ref()
+            .context("Shared quiesce requires attested current service ExecStop")
+            .and_then(|epoch| epoch.authorize_shared_execstop(&self.store, stream))
+            .map_err(|error| control::refuse_as(ErrorCode::NotSupported, error))
+    }
+    /// The code of a refused quiesce readiness check (decision `protocol/quiesce-refusal-codes`):
+    /// `durability-uncertain` while the Store is uncertain, `recovery-required`
+    /// while an error or unfinished owned work needs `recover`, otherwise
+    /// `pending-transaction` (work in progress; retry after it settles).
+    fn quiesce_not_ready(&self, shared: bool, error: anyhow::Error) -> anyhow::Error {
+        let code = if self.uncertain {
+            ErrorCode::DurabilityUncertain
+        } else if self.last_error.is_some()
+            || self.unclean_owner
+            || (shared && self.recovery.unfinished())
+        {
+            ErrorCode::RecoveryRequired
+        } else {
+            ErrorCode::PendingTransaction
+        };
+        control::refuse_as(code, error)
+    }
+    /// Refreshes the workers and reads the state a quiesce would save.
+    fn quiesce_ready(&mut self, shared: bool) -> Result<Option<Value>> {
+        let ready = (|| {
+            if shared {
+                self.refresh_shared_quiesce()?;
+            }
+            self.refresh_quiesce_workers(shared)?;
+            if shared {
+                self.shared_quiesce_state()
+            } else {
+                self.quiesce_state()
+            }
+        })();
+        ready.map_err(|error| self.quiesce_not_ready(shared, error))
+    }
+    fn quiesce_state(&self) -> Result<Option<Value>> {
+        ensure!(
+            self.shared_desired.is_none(),
+            "Shared state requires service quiesce"
+        );
+        // `last_error` is the manager fault. Output failures live on each output.
+        ensure!(
+            !self.unclean_owner && !self.uncertain && self.last_error.is_none(),
+            "manager requires recovery before quiesce"
+        );
+        for (name, worker) in &self.candidates {
+            ensure!(
+                worker.failed_or_finished()
+                    || self.quiesce_waiting_candidate(name, worker, false)?,
+                "manager has unfinished owned work"
+            );
+        }
+        let failed_output = |name: &str| {
+            self.output_requires_recovery(name)
+                || self
+                    .recovery
+                    .episode(name)
+                    .is_some_and(|episode| episode.retry_pending() || episode.awaits_recover())
+                || self
+                    .active
+                    .get(name)
+                    .is_some_and(Worker::failed_or_finished)
+                || self
+                    .candidates
+                    .get(name)
+                    .is_some_and(Worker::failed_or_finished)
+                || self
+                    .quarantine
+                    .iter()
+                    .any(|worker| worker.output == name && worker.failed_or_finished())
+        };
+        ensure!(
+            self.state.outputs.iter().all(|(name, output)| {
+                output.pending.is_none()
+                    || self.candidates.contains_key(name)
+                    || failed_output(name)
+            }) && self.launches.iter().all(|launch| {
+                matches!(launch, group_runtime::Launch::Output(name) if failed_output(name))
+            }) && self.active.values().all(|worker| matches!(
+                worker.stage,
+                Stage::Active | Stage::Retiring
+            ) || worker.failed_or_finished()),
+            "manager has unfinished owned work"
+        );
+        let saved = self
+            .store
+            .read()?
+            .map(|bytes| recovery_state(&bytes))
+            .transpose()?;
+        ensure!(
+            saved
+                .as_ref()
+                .map_or(0, |state| state["revision"].as_u64().unwrap_or(0))
+                == self.revision,
+            "saved revision changed"
+        );
+        ensure!(
+            saved.is_some()
+                || (self.revision == 0 && self.desired.is_empty() && self.owns_nothing()),
+            "empty Store has runtime state"
+        );
+        if saved.is_some() {
+            self.revision
+                .checked_add(1)
+                .context("manager revision exhausted")?;
+        }
+        Ok(saved)
+    }
+
+    fn accept_quiesce(
+        &mut self,
+        conn: &mut control::ControlConn<'_>,
+        stop: &wlr_platform::StopToken,
+    ) -> Result<()> {
+        let shared = self.shared_quiesce();
+        if shared {
+            self.authorize_shared_quiesce(conn.peer()?.0)?;
+            self.await_group_commit()?;
+        }
+        let saved = self.quiesce_ready(shared)?;
+        let offer = self
+            .revision
+            .checked_add(1)
+            .context("manager revision exhausted")?;
+        ensure!(
+            conn.offer(offer, "quiesce-request", stop)?,
+            control::Refusal::new(ErrorCode::NotAccepted, "quiesce offer not accepted")
+        );
+        ensure!(
+            !stop.is_stopped(),
+            control::Refusal::new(
+                ErrorCode::Terminating,
+                "shutdown cancelled quiesce acceptance"
+            )
+        );
+        if shared {
+            self.authorize_shared_quiesce(conn.peer()?.0)?;
+        }
+        ensure!(
+            self.quiesce_ready(shared)? == saved,
+            control::Refusal::new(
+                ErrorCode::PendingTransaction,
+                "saved state changed during quiesce offer"
+            )
+        );
+        let (peer, id) = conn.peer()?;
+        let retained = peer.try_clone()?;
+        self.enter_quiesce(
+            Quiesce {
+                id,
+                stream: retained,
+                saved,
+                from_revision: self.revision,
+            },
+            offer,
+            shared,
+        );
+        Ok(())
+    }
+
+    fn enter_quiesce(&mut self, quiesce: Quiesce, offer: u64, shared: bool) {
+        self.snapshot_stop_output_recovery();
+        // Acceptance alone is not success. From here the owner must retire even
+        // if the requester disconnects; no generic persist may rewrite history.
+        // serve breaks before poll/advance; shutdown cancels pending candidates
+        // and marks them Retiring before observing any late readiness frames.
+        // Preserve original enabled intent in saved, rather than user Stop's
+        // deliberate removal from enabled. Only actual cleanup permits its save.
+        self.settle_transactions();
+        self.interrupt_transactions(&format!("superseded by quiesce (revision {offer})"));
+        if shared {
+            self.quiesce_groups = self.shared_quiesce_generations();
+            self.abort_candidates_for_quiesce();
+        }
+        self.quiesce = Some(quiesce);
+    }
+
+    /// A make-before-break candidate past `RetiringOld` (the running
+    /// generation is already leaving) is waited for before a Shared quiesce
+    /// is offered: its commit and settling take a short window (decision
+    /// `shared/group-candidate-generation-scope`). The loop goes on as the
+    /// event loop would, bounded by [`QUIESCE_COMMIT_WAIT`]; whatever is not
+    /// settled by then is refused by the usual quiesce checks.
+    fn await_group_commit(&mut self) -> Result<()> {
+        if !self.group_candidate_committing() {
+            return Ok(());
+        }
+        let deadline = Instant::now() + QUIESCE_COMMIT_WAIT;
+        // Committed, and the group settled as its first frames are
+        // confirmed and its sound cut in.
+        while self.group_candidate_committing() || !self.shared_groups_quiesce_ready() {
+            if Instant::now() >= deadline {
+                break;
+            }
+            if let Err(error) = self.poll() {
+                self.last_error = Some(crate::manager::problem(
+                    wlr_control::protocol::ProblemCode::InternalError,
+                    &bounded(&error),
+                ));
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        Ok(())
+    }
+
+    fn save_quiescent(&mut self) -> Result<()> {
+        ensure!(
+            !self.uncertain,
+            "quiesce durability remains unknown; Store ownership retained"
+        );
+        let quiesce = self
+            .quiesce
+            .as_ref()
+            .context("missing quiesce transaction")?;
+        ensure!(
+            !self.recovery.shutdown_unclean() && self.revision == quiesce.from_revision,
+            "quiesce retirement changed durable history; clean certificate refused"
+        );
+        let Some(saved) = &quiesce.saved else {
+            return Ok(());
+        };
+        let mut saved = saved.clone(); // Preserve the entire validated envelope and assignment order.
+        let revision = quiesce
+            .from_revision
+            .checked_add(1)
+            .context("manager revision exhausted")?;
+        saved["revision"] = json!(revision);
+        saved["runtime_active"] = json!(false);
+        saved["failures"]
+            .as_object_mut()
+            .context("saved failures missing")?
+            .extend(self.saved_output_failures(true));
+        // A Shared quiesce certifies only after the genuine Shared
+        // retirement; saved desired has no groups any more to tell it
+        // (decision `shared/auto-topology`), runtime facts do (review K7-1).
+        if self.shared_quiesce() {
+            ensure!(
+                self.store
+                    .read()?
+                    .map(|bytes| serde_json::from_slice::<Value>(&bytes))
+                    .transpose()?
+                    .as_ref()
+                    == quiesce.saved.as_ref(),
+                "Shared Store changed during accepted quiesce"
+            );
+            self.validate_shared_quiescent_terminal()?;
+            self.service_epoch
+                .as_mut()
+                .context("Shared service epoch missing")?
+                .prepare_store(&self.store, &saved)?;
+        }
+        match self.store.replace(&serde_json::to_vec_pretty(&saved)?)? {
+            Durability::Durable => {
+                self.revision = revision;
+                self.saved_runtime_active = false;
+                Ok(())
+            }
+            Durability::VisibleNotSynced(reason) => {
+                self.uncertain = true;
+                bail!("quiescent state is visible but durability is unknown: {reason}")
+            }
+        }
+    }
+
+    pub(super) fn healthy_running_output(&self, name: &str) -> bool {
+        let Some(worker) = self.active.get(name) else {
+            return false;
+        };
+        worker.stage == Stage::Active
+            && !worker.failed_or_finished()
+            && self.state.outputs.get(name).is_some_and(|output| {
+                output.running
+                    && output.recovery_required.is_none()
+                    && output.pending.is_none()
+                    && output.candidate.is_none()
+            })
+            && !self.candidates.contains_key(name)
+            && !self.quarantine.iter().any(|worker| worker.output == name)
+            && !self.recovery.closed(worker.ticket)
+            && !self.recovery.partial_output(name)
+            && !self.recovery.apply_queued(name)
+            && !self
+                .recovery
+                .episode(name)
+                .is_some_and(|episode| episode.retry_pending() || episode.awaits_recover())
+            && self
+                .recovery
+                .group_generations(name)
+                .all(|request| request == worker.ticket.request)
+    }
+
+    fn validate_recovery(&self, assignments: &[Assignment]) -> Result<()> {
+        let recovery_required =
+            |message: &'static str| control::Refusal::new(ErrorCode::RecoveryRequired, message);
+        for assignment in assignments {
+            ensure!(
+                !self.recovery.has_output(&assignment.output),
+                recovery_required(
+                    "registered generation still requires owned retirement before recovery"
+                )
+            );
+            ensure!(
+                !self
+                    .quarantine
+                    .iter()
+                    .any(|worker| worker.output == assignment.output),
+                recovery_required("selected output cleanup remains unconfirmed")
+            );
+            ensure!(
+                !self.active.contains_key(&assignment.output),
+                recovery_required("stop owned active session before recovery")
+            );
+            let state = self
+                .state
+                .outputs
+                .get(&assignment.output)
+                .ok_or_else(|| recovery_required("unknown recovery output"))?;
+            ensure!(
+                state.pending.is_none(),
+                recovery_required("candidate still requires retirement")
+            );
+        }
+        ensure!(
+            self.recovery_audio_retired(assignments),
+            recovery_required(
+                "owned audio output still requires actual retirement before recovery"
+            )
+        );
+        Ok(())
+    }
+
+    fn spawn(&mut self, assignment: &Assignment, ticket: Ticket) -> Result<Worker> {
+        self.recovery.register(assignment, ticket)?;
+        let result = self.spawn_registered(assignment, ticket);
+        if let Err(error) = &result {
+            self.recovery.close(ticket, &bounded(error), Instant::now());
+            self.recovery.abort_unsubmitted_audio(ticket.request);
+            self.recovery.block(&assignment.output, &bounded(error));
+            self.cancel_controller_candidate(&assignment.output);
+        }
+        result
+    }
+
+    fn spawn_registered(&mut self, assignment: &Assignment, ticket: Ticket) -> Result<Worker> {
+        let mut entropy = [0; 16];
+        File::open("/dev/urandom")?.read_exact(&mut entropy)?;
+        let token: String = entropy.iter().map(|byte| format!("{byte:02x}")).collect();
+        let audio_receiver = self.prepare_controller_audio(assignment, ticket, &token)?;
+        let audio_hosted = audio_receiver.is_some();
+        let config = Config {
+            assignments: vec![assignment.clone()],
+        };
+        let sound = self.wallpaper_audio_for(assignment);
+        let message = json!({"config":serde_json::from_slice::<Value>(&config.encode()?)?,
+            "audio":sound.value(),
+            "request":ticket.request,"connection":ticket.connection,"controller_audio":audio_hosted,
+            "scoped_scene_video":self.recovery.fenced(ticket),
+            "audio_endpoint":audio_hosted.then_some(&token)});
+        let mut worker = self.launch_worker(assignment, ticket, &token, message, audio_receiver)?;
+        worker.owned.wallpaper_audio = sound;
+        worker.transaction_revision = self.rejections.owed(&assignment.output);
+        Ok(worker)
+    }
+
+    /// Resolves the project kind and adds its trusted helper paths to the bootstrap.
+    fn add_installation(
+        &self,
+        assignment: &Assignment,
+        message: &mut Value,
+    ) -> Option<wlr_content::ProjectKind> {
+        let kind = crate::project_selection::resolve(&assignment.project, &assignment.dependencies)
+            .ok()
+            .map(|project| project.project().kind());
+        message["installation"] = self.installation.bootstrap(kind);
+        kind
+    }
+
+    /// The service epoch's admission of one worker launch (decision `shared/epoch-covers-video`):
+    /// marks the bootstrap with the kind the worker must dispatch, or ends
+    /// the epoch's coverage before the launch.
+    fn admit_service_launch(&mut self, assignment: &Assignment, message: &mut Value) -> Result<()> {
+        if let Some(epoch) = &mut self.service_epoch {
+            let admission = epoch.admit(&self.store, assignment, message)?;
+            message["service_contained_kind"] = match admission {
+                service_recovery::Admission::Contained(wlr_content::ProjectKind::Scene) => {
+                    json!("scene")
+                }
+                service_recovery::Admission::Contained(wlr_content::ProjectKind::Video) => {
+                    json!("video")
+                }
+                service_recovery::Admission::Contained(kind) => {
+                    bail!("service epoch admitted an uncontained kind {kind:?}")
+                }
+                service_recovery::Admission::Web | service_recovery::Admission::Unsupported => {
+                    Value::Null
+                }
+            };
+            message["service_contained_web"] =
+                json!(matches!(admission, service_recovery::Admission::Web));
+        }
+        Ok(())
+    }
+
+    /// Content can change on disk even when its assignment stays the same.
+    fn clear_pointer_analyses(&mut self) {
+        self.pointer_analyses.get_mut().clear();
+    }
+
+    /// Whether the selected content uses or may use pointer input.
+    fn assignment_takes_pointer(&self, assignment: &Assignment) -> bool {
+        crate::pointer_input::takes_pointer_or_assume(
+            self.pointer_analysis(assignment, || analyze_assignment_pointer(assignment)),
+            drop,
+        )
+    }
+
+    /// Reuses the pointer analysis, including the error text shown by Shared admission.
+    fn pointer_analysis(
+        &self,
+        assignment: &Assignment,
+        analyze: impl FnOnce() -> Result<bool>,
+    ) -> Result<bool> {
+        let mut analyses = self.pointer_analyses.borrow_mut();
+        if let Some((_, analysis)) = analyses.iter().find(|(key, _)| key.matches(assignment)) {
+            return analysis
+                .as_ref()
+                .copied()
+                .map_err(|error| anyhow::anyhow!("{error}"));
+        }
+        #[cfg(test)]
+        {
+            self.latency
+                .clock
+                .advance(self.test_delays.pointer_analysis);
+            let count = &self.test_counts.pointer_analyses;
+            count.set(count.get() + 1);
+        }
+        let analysis = analyze();
+        let cached = analysis.as_ref().copied().map_err(ToString::to_string);
+        analyses.push((PointerContent::new(assignment), cached));
+        analysis
+    }
+
+    /// Whether an independent worker can serve the desired sound and pointer
+    /// policy. A queued replacement still needs to restore disabled sound.
+    fn output_worker_matches(&self, worker: &Worker, assignment: &Assignment) -> bool {
+        !(worker.wallpaper_sound_disabled() && self.launch_owed_for(&assignment.output))
+            && self.worker_sound_matches(worker, assignment)
+            && self.worker_pointer_matches(worker, assignment)
+    }
+
+    fn worker_pointer_matches(&self, worker: &Worker, assignment: &Assignment) -> bool {
+        worker.pointer_enabled
+            == (worker.takes_pointer
+                && crate::pointer_input::pointer_enabled(
+                    self.desktop.manager().pointer,
+                    assignment.pointer,
+                ))
+    }
+
+    fn launch_worker(
+        &mut self,
+        assignment: &Assignment,
+        ticket: Ticket,
+        token: &str,
+        mut message: Value,
+        audio_receiver: Option<std::os::unix::net::UnixDatagram>,
+    ) -> Result<Worker> {
+        let global_pointer = self.desktop.manager().pointer;
+        // Shared workers always pass input through. For independent workers,
+        // remember the launch policy for reuse and candidate supersession.
+        // The worker independently validates its content before exposing input.
+        let takes_pointer =
+            message.get("shared_group").is_none() && self.assignment_takes_pointer(assignment);
+        let pointer_enabled = takes_pointer
+            && crate::pointer_input::pointer_enabled(global_pointer, assignment.pointer);
+        message["pointer"] = json!(global_pointer);
+        let muted = self.desktop.muted();
+        message["desktop_muted"] = json!(muted);
+        let kind = self.add_installation(assignment, &mut message);
+        self.admit_service_launch(assignment, &mut message)?;
+        let audio_hosted = audio_receiver.is_some();
+        // The caller puts the wallpaper's sound (muted for a group launched
+        // without sound) into the bootstrap.
+        let sound = crate::config::WallpaperAudio::parse(&message["audio"])
+            .context("worker bootstrap without its wallpaper sound")?;
+        let audio_audible = matches!(
+            kind,
+            Some(wlr_content::ProjectKind::Video | wlr_content::ProjectKind::Web)
+        ) && crate::audio::native_output_available()
+            && sound.audible();
+        let path = self.directory.join(format!("w-{}.sock", &token[..16]));
+        let socket = listener(&path)?;
+        socket.set_nonblocking(true)?;
+        let engine = crate::process_supervisor::pinned_exec_path(&self.engine)?;
+        let stdin = audio_receiver.map_or_else(Stdio::null, |receiver| {
+            Stdio::from(File::from(OwnedFd::from(receiver)))
+        });
+        let mut command = Command::new(engine);
+        command
+            .args(["manager", "worker", "--connect"])
+            .arg(&path)
+            .args(["--token", token])
+            .stdin(stdin)
+            .stdout(Stdio::null())
+            // Retain panic/runtime diagnostics in the manager's configured sink
+            // (the service journal), including failures before a wire receipt.
+            .stderr(Stdio::inherit());
+        let entered = self.latency.spawn_enter();
+        let child = command.spawn();
+        if let Some(entered) = entered {
+            let pid = child.as_ref().ok().map(std::process::Child::id);
+            self.latency
+                .spawn_return(entered, &assignment.output, ticket.request, pid);
+        }
+        let child = child?;
+        // No try_wait/handshake poll precedes migration of this unreaped Child.
+        let mut owned = self.recovery.own_child(ticket, child)?;
+        let handshake = (|| -> Result<UnixStream> {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let mut stream = loop {
+                match socket.accept() {
+                    Ok((stream, _)) => break stream,
+                    Err(error) if crate::manager::transient_io(&error) => {
+                        ensure!(Instant::now() < deadline, "worker handshake timed out");
+                        ensure!(
+                            owned.try_wait()?.is_none(),
+                            "worker exited during handshake"
+                        );
+                        thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(error) => return Err(error.into()),
+                }
+            };
+            stream.set_read_timeout(Some(Duration::from_secs(5)))?;
+            stream.set_write_timeout(Some(Duration::from_secs(5)))?;
+            let hello = receive(&mut stream, 4096)?;
+            check_peer(&stream, Some(owned.id()))?;
+            ensure!(
+                hello["token"] == token && hello["pid"] == owned.id(),
+                "worker identity handshake mismatch"
+            );
+            self.latency
+                .mark_process(ticket.request, owned.id(), latency::Mark::Hello);
+            Ok(stream)
+        })();
+        let _ = fs::remove_file(&path);
+        let stream = match handshake {
+            Ok(stream) => stream,
+            Err(error) => {
+                self.recovery.retain_failed_root(ticket, owned);
+                return Err(error);
+            }
+        };
+        let mut worker = Worker {
+            output: assignment.output.clone(),
+            owned,
+            stream,
+            ticket,
+            transaction_revision: None,
+            removal_requested: false,
+            removal_refusal: None,
+            sequence: 0,
+            media_sent: None,
+            activated: None,
+            input: Vec::new(),
+            stage: Stage::Waiting,
+            deadline: None,
+            prepare_limit: crate::manager::worker_prepare_limit(kind),
+            clean: None,
+            exit: None,
+            error: None,
+            exhausted: None,
+            handoff_exhaustion: None,
+            compositor_lost: false,
+            closed: false,
+            stop: WorkerStop::NotRequested,
+            stop_error: None,
+            stop_failures: WorkerStopFailures::default(),
+            failure_reported: std::cell::Cell::new(None),
+            preflight: "manager metadata validated; worker validation pending".into(),
+            degraded: None,
+            script_generation: 0,
+            script_restarting: false,
+            audio_hosted,
+            audio_audible,
+            audio_detached: None,
+            visual: VisualRecord::default(),
+            applied_interval: None,
+            frame_stats: None,
+            analysis: None,
+            takes_pointer,
+            pointer_enabled,
+            pointer_unavailable: None,
+            desktop_stacking: None,
+            applied_rate: None,
+            replaces_member: false,
+        };
+        self.recovery.launch_finished(ticket);
+        let authorized = self.send_worker_bootstrap(&mut worker, kind, message);
+        if let Err(error) = authorized {
+            let _ = stop_worker(&mut worker);
+            worker.error = Some(bounded(&error));
+            self.quarantine.push(worker); // Never lose a live owned child on setup failure.
+            return Err(error);
+        }
+        if muted {
+            // A worker can inherit mute and need an unmute before its first policy delivery.
+            self.desktop_delivery
+                .insert((ticket.request, worker.sequence), json!({"muted":true}));
+        }
+        Ok(worker)
+    }
+
+    fn send_worker_bootstrap(
+        &self,
+        worker: &mut Worker,
+        kind: Option<wlr_content::ProjectKind>,
+        mut message: Value,
+    ) -> Result<()> {
+        use wlr_content::ProjectKind;
+        let consumes_media = match kind {
+            Some(ProjectKind::Scene | ProjectKind::Web) => true,
+            None => message.get("shared_group").is_some(),
+            _ => false,
+        };
+        let (media_sent, media_snapshot) = if consumes_media {
+            let now = Instant::now();
+            // Check pending first so a concurrent publication can still be
+            // picked up by the snapshot read below.
+            let pending = self
+                .media
+                .as_ref()
+                .and_then(|source| source.discovery_pending(now));
+            let snapshot = self.media_snapshot_since(0);
+            let revision = if let Some(snapshot) = &snapshot {
+                let update = snapshot.update_at(Instant::now());
+                let revision = update.revision;
+                message["media"] = json!(update);
+                revision
+            } else {
+                if let Some(remaining) = pending {
+                    message["media_pending_ms"] = json!(remaining.as_millis());
+                }
+                0
+            };
+            (Some(revision), snapshot)
+        } else {
+            (None, None)
+        };
+        let frame = encode_frame(&message, WORKER_BOOTSTRAP_BYTES)?;
+        crate::manager::write_bounded(
+            &worker.stream,
+            &frame,
+            Instant::now() + Duration::from_secs(5),
+        )?;
+        // Keep the bootstrap covers alive through the write.
+        drop(media_snapshot);
+        worker.stream.set_nonblocking(true)?;
+        worker.media_sent = media_sent;
+        Ok(())
+    }
+
+    fn media_snapshot_since(&self, seen: u64) -> Option<media::Received> {
+        self.media.as_ref()?.snapshot_since(seen)
+    }
+
+    fn poll_media(&mut self) {
+        self.poll_media_with(Instant::now, crate::manager::write_bounded);
+    }
+
+    fn poll_media_with(
+        &mut self,
+        now: impl Fn() -> Instant,
+        mut write: impl FnMut(&UnixStream, &[u8], Instant) -> Result<()>,
+    ) {
+        let Some(snapshot) = self.media_snapshot_since(self.media_seen) else {
+            return;
+        };
+        self.media_seen = snapshot.update.revision;
+        let deadline = now() + MEDIA_WRITE_LIMIT;
+        // write_bounded still attempts a nonblocking send after the deadline,
+        // so a full socket cannot prevent delivery to later writable workers.
+        for worker in self
+            .active
+            .values_mut()
+            .chain(self.candidates.values_mut())
+            .chain(
+                self.groups
+                    .values_mut()
+                    .chain(self.group_candidates.values_mut())
+                    .map(|group| &mut group.worker),
+            )
+        {
+            worker.send_media(&snapshot, &now, |stream, frame| {
+                write(stream, frame, deadline)
+            });
+        }
+    }
+
+    fn poll(&mut self) -> Result<()> {
+        let result = self.poll_workers();
+        if let Err(error) = self.settle_forgotten() {
+            self.report_forget_error(&error.context("settling forgotten outputs"));
+        }
+        self.refresh_latency();
+        result
+    }
+
+    fn refresh_latency(&mut self) {
+        let recovery = &self.recovery;
+        let active = &self.active;
+        let candidates = &self.candidates;
+        let groups = &self.groups;
+        let group_candidates = &self.group_candidates;
+        self.latency.refresh(|request, pid| {
+            // Quarantine and partial launches cannot reach first present.
+            let roots = groups
+                .values()
+                .chain(group_candidates.values())
+                .filter(|group| !group_runtime::transitions::group_retiring(group))
+                .map(|group| &group.worker);
+            active
+                .values()
+                .chain(candidates.values())
+                .chain(roots)
+                .any(|worker| {
+                    worker.ticket.request == request
+                        && worker.owned.id() == pid
+                        && worker.stage != Stage::Retiring
+                        && !worker.failed_or_finished()
+                        && !recovery.closed(worker.ticket)
+                })
+        });
+    }
+
+    fn active_worker_event(
+        &mut self,
+        name: &str,
+        worker: &mut Worker,
+        event: &Value,
+    ) -> Result<()> {
+        if event["event"] == "visual-withdrawn" {
+            return self.controller_visual_event(name, worker, event);
+        }
+        worker.record_video_audio(event);
+        record_visual(worker, event)?;
+        record_interval(worker, event)?;
+        record_frame_stats(worker, event)?;
+        record_analysis(worker, event);
+        record_pointer(worker, event)?;
+        record_desktop_stacking(worker, event)?;
+        record_rate(worker, event)?;
+        record_retirement(worker, event)?;
+        if matches!(worker.stage, Stage::CleanupUnconfirmed | Stage::Retiring) {
+            return Ok(());
+        }
+        match event["event"].as_str() {
+            Some("waiting-for-output") => {
+                worker.stage = Stage::Waiting;
+                worker.deadline = None;
+                worker.preflight = preflight(event)?;
+            }
+            Some("preparing-source") => {
+                worker.stage = Stage::Preparing;
+                worker.deadline = Some(Instant::now() + worker.prepare_limit);
+            }
+            Some("configuring") => {
+                worker.sequence = event["sequence"]
+                    .as_u64()
+                    .context("active worker generation missing")?;
+                worker.stage = Stage::Preparing;
+                worker
+                    .deadline
+                    .get_or_insert(Instant::now() + worker.prepare_limit);
+            }
+            Some("prepared") if event["sequence"] == worker.sequence => {
+                self.latency.mark(worker, latency::Mark::Ready);
+                worker.stage = Stage::Prepared;
+            }
+            Some("first-present-submitted") if event["sequence"] == worker.sequence => {
+                self.latency.mark(worker, latency::Mark::FirstPresent);
+                worker.stage = Stage::Active;
+                worker.deadline = None;
+                worker.visual.withdrawn = false;
+            }
+            // A malformed report is a worker defect, not a reason to
+            // retire a running wallpaper.
+            Some("property") => match properties::WorkerPropertyResult::parse(event) {
+                Ok(result) => self.on_worker_property_result(name, result),
+                Err(error) => eprintln!("manager property on {name}: {error:#}"),
+            },
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn poll_workers(&mut self) -> Result<()> {
+        use group_runtime::output_owners::{IndependentSlot, Owner};
+
+        if let Err(error) = self.poll_groups() {
+            // A failed group cannot starve actual audio terminal observations or
+            // held-scope extinction. Those barriers remain live despite EOF.
+            let audio = self.poll_controller_audio();
+            let scopes = self.poll_owned_recovery_saved();
+            return crate::web::finish(crate::web::finish(Err(error), audio), scopes);
+        }
+        if let Err(error) = self.poll_controller_audio() {
+            // An independent slot that still awaits join can report its
+            // output's failure here. Keep bookkeeping failures and Shared
+            // audio failures on the manager error path.
+            let fault = crate::manager::problem(
+                wlr_control::protocol::ProblemCode::AudioFailed,
+                &bounded(&error),
+            );
+            let output_fault = !self.shared_quiesce()
+                && self.state.outputs.iter().any(|(name, output)| {
+                    self.audio.contains_key(name)
+                        && output.recovery_required.as_ref() == Some(&fault)
+                });
+            if !output_fault {
+                return crate::web::finish(Err(error), self.poll_owned_recovery_saved());
+            }
+            self.store_owed = true;
+        }
+        // An error of the bookkeeping in the two loops below goes up only
+        // after them: every worker taken out of `active` or `candidates` is
+        // first stopped, noted and put back under supervision (`active`,
+        // `candidates` or `quarantine`), as a group's failed generation
+        // stays in `groups`. A `?` inside a loop dropped the worker, and its
+        // process (no `Drop`) ran on unsupervised until the manager restarted.
+        let mut deferred: Result<()> = Ok(());
+        let names: Vec<_> = self.active.keys().cloned().collect();
+        for name in names {
+            let Some(mut worker) = self.active.remove(&name) else {
+                continue;
+            };
+            let fenced = self.recovery.fenced(worker.ticket);
+            let stopping = !fenced && worker.stop != WorkerStop::NotRequested;
+            let result = (|| -> Result<()> {
+                if worker.stop == WorkerStop::Escalated {
+                    worker.observe_worker_stop();
+                    return Ok(());
+                }
+                let observed = apply_worker_events(&mut worker, |worker, event| {
+                    self.active_worker_event(&name, worker, event)
+                });
+                let now = Instant::now();
+                if stopping {
+                    worker.finish_retirement_observation(observed, ObservationContext::Stop);
+                    ensure!(
+                        !worker.escalate_elapsed_stop(now)
+                            || worker.compositor_lost
+                            || worker.reported_clean_exhaustion(),
+                        "owned active worker deadline elapsed"
+                    );
+                    return Ok(());
+                }
+                observed?;
+                ensure!(
+                    worker.compositor_lost || worker.stage != Stage::CleanupUnconfirmed,
+                    "owned worker cleanup unconfirmed: {:?}",
+                    worker.error
+                );
+                if !worker.compositor_lost
+                    && worker.deadline.is_some_and(|deadline| now >= deadline)
+                {
+                    ensure!(
+                        worker.reported_clean_exhaustion(),
+                        "owned active worker deadline elapsed"
+                    );
+                    if worker.exit.is_none() {
+                        // Enforce the deadline after acknowledged native cleanup.
+                        worker.owned.force_kill()?;
+                    }
+                }
+                ensure!(
+                    !(worker.closed && worker.exit.is_none() && worker.clean.is_none()),
+                    "active worker control closed without cleanup receipt"
+                );
+                Ok(())
+            })();
+            let unconfirmed = worker.stage == Stage::CleanupUnconfirmed && !stopping;
+            let observation_failed = result.is_err();
+            if let Err(error) = &result {
+                worker.error.get_or_insert_with(|| bounded(error));
+            }
+            if (observation_failed || worker.exit.is_some())
+                && !matches!(worker.stage, Stage::Retiring | Stage::Failed)
+            {
+                if !worker.compositor_lost && !worker.confirmed_resource_exhaustion() {
+                    self.recovery.failed_active(&worker);
+                }
+                self.controller_audio_owner_failed(&name, worker.ticket.request);
+            }
+            if let Err(error) = result {
+                let diagnostic = worker.retirement_diagnostic("active worker observation failed");
+                if worker.stop != WorkerStop::Escalated {
+                    let _ = stop_worker(&mut worker);
+                }
+                let (code, diagnostic) =
+                    worker.failure(ProblemCode::ObservationFailed, &diagnostic);
+                let refused = if worker.stop == WorkerStop::Escalated {
+                    // The exit path records the refusal with the final receipt
+                    // and exit status.
+                    Ok(())
+                } else {
+                    self.state
+                        .cleanup_refused(&name, code, &diagnostic)
+                        .map(|_| worker.stop_failures.mark_recorded())
+                };
+                let outcome = if refused.is_ok() {
+                    "recovery-required: active worker observation failed"
+                } else {
+                    "failed to record recovery-required after active worker observation failed"
+                };
+                if worker.stop != WorkerStop::Escalated || worker.failure_reported.get().is_none() {
+                    worker.report_failure(&bounded(&error), outcome);
+                }
+                deferred = crate::web::finish(deferred, refused);
+            }
+            self.observe_removal_worker(&mut worker);
+            self.recovery.note(&worker);
+            if unconfirmed && !worker.compositor_lost {
+                self.quarantine.push(worker);
+                let saved = self.persist(None, self.runtime_active());
+                deferred = crate::web::finish(deferred, saved);
+                continue;
+            }
+            if let Some(exit) = worker.exit
+                && (worker.stage != Stage::Retiring || !self.candidates.contains_key(&name))
+            {
+                // Unknown cleanup when its state could not be recorded: the
+                // worker stays quarantined rather than dropped.
+                let exited = self.active_exited(&name, &worker);
+                if !observation_failed && (!stopping || worker.failure_reported.get().is_none()) {
+                    if worker.compositor_lost {
+                        worker.report_failure(
+                            &worker.retirement_diagnostic("Wayland compositor lost"),
+                            "active worker exited after compositor loss",
+                        );
+                    } else if worker.stage != Stage::Retiring
+                        || worker.clean != Some(true)
+                        || !exit.success()
+                        || worker.exhausted.is_some()
+                    {
+                        let outcome = match exited {
+                            Ok(false)
+                                if worker.stage == Stage::Retiring
+                                    || worker.confirmed_resource_exhaustion() =>
+                            {
+                                "active worker stopped with confirmed cleanup"
+                            }
+                            Ok(_) => "recovery-required: active worker exited",
+                            Err(_) => "failed to record active worker exit",
+                        };
+                        let reason = if worker.stage != Stage::Retiring {
+                            "active worker ended unexpectedly"
+                        } else if worker.retirement_confirmed() {
+                            "active worker failed during retirement"
+                        } else {
+                            "active worker retirement was not confirmed"
+                        };
+                        let diagnostic = worker.retirement_diagnostic(reason);
+                        let (_, diagnostic) =
+                            worker.failure(ProblemCode::ProcessExited, &diagnostic);
+                        worker.report_failure(&diagnostic, outcome);
+                    }
+                }
+                if !matches!(exited, Ok(false)) {
+                    self.quarantine.push(worker);
+                }
+                let saved = self.persist(None, self.runtime_active());
+                let exited = crate::web::finish(exited.map(drop), saved);
+                deferred = crate::web::finish(deferred, exited);
+            } else {
+                self.active.insert(name, worker);
+            }
+        }
+        let names: Vec<_> = self.candidates.keys().cloned().collect();
+        for name in names {
+            // Advance may consume a current ticket before a subsequent
+            // command fails. Snapshot its authority before advancing.
+            let Some(ticket) = self.candidates.get(&name).map(|worker| worker.ticket) else {
+                continue;
+            };
+            let is_candidate = |owner| {
+                matches!(
+                    owner,
+                    Some(Owner::Independent {
+                        slot: IndependentSlot::Candidate,
+                        ticket: owner_ticket,
+                    }) if owner_ticket == ticket
+                )
+            };
+            let owners = self.owners(&name);
+            let showing = is_candidate(owners.showing);
+            let current = showing || is_candidate(owners.preparing);
+            let Some(mut worker) = self.candidates.remove(&name) else {
+                continue;
+            };
+            let carries_sound = self
+                .candidate_assignment(&name, ticket)
+                .is_none_or(|assignment| self.worker_sound_matches(&worker, assignment));
+            let result = if current || self.recovery.closed(worker.ticket) {
+                self.advance(&name, &mut worker)
+            } else {
+                if !matches!(
+                    worker.stage,
+                    Stage::Retiring | Stage::Failed | Stage::CleanupUnconfirmed
+                ) {
+                    self.stop_superseded_candidate(&name, &mut worker);
+                }
+                self.poll_retiring_candidate(&mut worker, false)
+            };
+            // A retirement receipt after an observation error may also report
+            // compositor loss. The observation error owns that failure path.
+            let compositor_failed =
+                result.is_ok() && worker.compositor_lost && current && !worker.stop_failures.any();
+            let failure_reported = compositor_failed || result.is_err();
+            let refusal = if compositor_failed {
+                let reason = worker.error.as_deref().unwrap_or("Wayland compositor lost");
+                worker.report_failure(reason, "candidate cancelled after compositor loss");
+                self.cancel_controller_candidate(&name);
+                self.state.cancel_ticket(&name, worker.ticket);
+                if carries_sound {
+                    self.fail_transaction(
+                        &rejection::Subject::Output(name.clone()),
+                        wlr_control::protocol::RejectedCode::ActivationFailed,
+                        reason,
+                    );
+                }
+                let (code, diagnostic) = worker.failure(ProblemCode::ActivationFailed, reason);
+                self.state.failed(&name, code, &diagnostic)
+            } else if let Err(error) = result {
+                // A refusal already reported before escalation still owns
+                // the journal entry for this candidate.
+                let report_refusal =
+                    worker.stop != WorkerStop::Escalated || worker.failure_reported.get().is_none();
+                let outcome = if current {
+                    let withdrawal_requested = self.controller_withdrawal_requested(&name);
+                    self.cancel_controller_candidate(&name);
+                    let diagnostic = bounded(&error);
+                    let reason = worker.error.as_deref().unwrap_or(&diagnostic);
+                    let irreversible =
+                        withdrawal_requested || showing || worker.stage.irreversible_handoff();
+                    let destructive = irreversible
+                        || worker.stage == Stage::CleanupUnconfirmed
+                        || worker.clean == Some(false);
+                    let subject = rejection::Subject::Output(name.clone());
+                    let code = wlr_control::protocol::RejectedCode::ActivationFailed;
+                    let (failure_code, failure_diagnostic) =
+                        worker.failure(ProblemCode::ActivationFailed, reason);
+                    let (outcome, disposition) = if irreversible
+                        && !withdrawal_requested
+                        && worker.stage != Stage::CleanupUnconfirmed
+                        && worker.reported_clean_exhaustion()
+                        && self.active.get(&name).is_none_or(|old| {
+                            worker.stage == Stage::RetiringOld
+                                && !worker.replaces_member
+                                && old.stage == Stage::Retiring
+                                && old.retirement_confirmed()
+                        })
+                        && !self.output_held_by_group(&name)
+                    {
+                        // A confirmed old worker can still occupy its handoff slot.
+                        if let Some(old) = self.active.remove(&name) {
+                            self.recovery.note(&old);
+                        }
+                        // The clean receipt can arrive before the child is reaped.
+                        self.state.cancel_ticket(&name, worker.ticket);
+                        if carries_sound && !self.launch_owed_for(&name) {
+                            self.fail_transaction(&subject, code, &failure_diagnostic);
+                        }
+                        let outcome = self.state.stopped(&name).and_then(|()| {
+                            self.state.failed(&name, failure_code, &failure_diagnostic)
+                        });
+                        (outcome, "candidate stopped with confirmed cleanup")
+                    } else if destructive {
+                        // Retirement can be irreversible before the first frame,
+                        // as when the old audio producer has been retired.
+                        // Nothing is left to roll back to: one automatic retry
+                        // of the same assignment once both workers are reaped
+                        // with confirmed cleanup (decision
+                        // `manager/retry-once-after-destructive-retirement`).
+                        let retry = irreversible
+                            && !withdrawal_requested
+                            && worker.stage != Stage::CleanupUnconfirmed
+                            && worker.clean != Some(false)
+                            && self.recovery.fenced(worker.ticket)
+                            && !self.output_held_by_group(&name)
+                            && self.desired_group_of(&name).is_none()
+                            && self.recovery.arm_retry_after_retirement(&name);
+                        if !retry {
+                            self.recovery.block(&name, reason);
+                        }
+                        if carries_sound {
+                            self.fail_transaction(&subject, code, reason);
+                        }
+                        self.store_owed |= withdrawal_requested;
+                        let outcome = if worker.stage == Stage::CleanupUnconfirmed {
+                            Ok(()) // Recorded with the quarantine below.
+                        } else {
+                            self.state.candidate_cleanup_refused(
+                                &name,
+                                worker.ticket,
+                                failure_code,
+                                &failure_diagnostic,
+                            )
+                        };
+                        let disposition = if outcome.is_err() {
+                            "failed to record recovery-required after destructive handoff failure"
+                        } else if retry {
+                            "automatic retry after previous wallpaper retirement already started"
+                        } else if irreversible {
+                            "recovery-required: previous wallpaper retirement already started"
+                        } else {
+                            "recovery-required: candidate cleanup unconfirmed"
+                        };
+                        (outcome, disposition)
+                    } else {
+                        // A separate process next to a Shared member holds the
+                        // candidate slot; the member keeps the running one.
+                        self.state.cancel_ticket(&name, worker.ticket);
+                        let failed = self.state.failed(&name, failure_code, &failure_diagnostic);
+                        // Before the old wallpaper retired: the saved intent goes
+                        // back to it (decision `manager/rollback-before-first-frame`),
+                        // whether its process still shows or already died; the
+                        // previous assignment then lives by its own recovery
+                        // policy, which the refused candidate does not block.
+                        // A rollback prevents the refused assignment from restarting.
+                        let rejected = self.reject_assignment(&subject, code, reason);
+                        if !matches!(rejected, Ok(true)) {
+                            self.recovery.block(&name, reason);
+                        }
+                        // reject_assignment settles the owed events on error.
+                        if matches!(rejected, Ok(false)) {
+                            self.fail_transaction(&subject, code, reason);
+                        }
+                        let disposition = match &rejected {
+                            Ok(true) => "rolled back to the previous assignment",
+                            Ok(false) => "blocked: no rollback available",
+                            Err(_) => "blocked: rollback failed",
+                        };
+                        (crate::web::finish(failed, rejected.map(drop)), disposition)
+                    };
+                    if report_refusal {
+                        worker.report_failure(reason, disposition);
+                    }
+                    worker.error.get_or_insert(diagnostic);
+                    outcome
+                } else {
+                    if report_refusal {
+                        worker.report_failure(&bounded(&error), "retiring superseded process");
+                    }
+                    Ok(())
+                };
+                if self.recovery.fenced(worker.ticket) || worker.stop == WorkerStop::NotRequested {
+                    let _ = stop_worker(&mut worker);
+                }
+                if worker.stage != Stage::CleanupUnconfirmed {
+                    worker.stage = Stage::Failed;
+                }
+                outcome
+            } else {
+                Ok(())
+            };
+            self.observe_removal_worker(&mut worker);
+            self.recovery.note(&worker);
+            let stopping =
+                !self.recovery.fenced(worker.ticket) && worker.stop != WorkerStop::NotRequested;
+            // A clean receipt accounts for native cleanup. A successor still
+            // needs the retiring process to be reaped within the stop window.
+            let blocked_successor = (!current
+                && worker.stop == WorkerStop::Escalated
+                && worker.exit.is_none()
+                && worker.reported_clean_exhaustion())
+            .then(|| {
+                self.desired_group_of(&name).map_or_else(
+                    || group_runtime::Launch::Output(name.clone()),
+                    group_runtime::Launch::Group,
+                )
+            })
+            .filter(|launch| self.launches.contains(launch));
+            let handled = if blocked_successor.is_some()
+                || (worker.stage == Stage::CleanupUnconfirmed
+                    && !worker.compositor_lost
+                    && !stopping)
+            {
+                let timeout = blocked_successor.is_some().then(|| {
+                    worker.retirement_diagnostic("owned worker retirement deadline elapsed")
+                });
+                let reason = timeout
+                    .as_deref()
+                    .or(worker.error.as_deref())
+                    .unwrap_or("candidate cleanup was not acknowledged");
+                let (code, diagnostic) = worker.failure(ProblemCode::CleanupUnconfirmed, reason);
+                let cleanup =
+                    self.state
+                        .candidate_cleanup_refused(&name, worker.ticket, code, &diagnostic);
+                if let Some(launch) = blocked_successor {
+                    self.fail_recovery_blocked_launch(&launch);
+                }
+                self.recovery.block_retry_after_retirement(&name);
+                if !failure_reported {
+                    worker
+                        .report_failure(reason, "recovery-required: candidate cleanup unconfirmed");
+                }
+                self.quarantine.push(worker);
+                crate::web::finish(cleanup, self.persist(None, self.runtime_active()))
+            } else if worker.stage == Stage::Active {
+                if self.recovery.retry_after_retirement_succeeded(&name) {
+                    journal(&format!(
+                        "manager output {name}: automatic retry after destructive retirement succeeded (request={})",
+                        worker.ticket.request
+                    ));
+                }
+                self.active.insert(name, worker);
+                Ok(())
+            } else if worker.exit.is_some() {
+                let cleanup_unconfirmed = worker.clean != Some(true);
+                let needs_recovery = cleanup_unconfirmed && !worker.compositor_lost;
+                let exited = self.candidate_exited(&name, &worker, needs_recovery);
+                if needs_recovery
+                    && !failure_reported
+                    && worker.stage != Stage::Failed
+                    && (!stopping || worker.failure_reported.get().is_none())
+                {
+                    let reason =
+                        worker.retirement_diagnostic("candidate cleanup was not acknowledged");
+                    worker.report_failure(
+                        &reason,
+                        "recovery-required: candidate cleanup unconfirmed",
+                    );
+                }
+                if cleanup_unconfirmed {
+                    self.quarantine.push(worker);
+                }
+                crate::web::finish(exited, self.persist(None, self.runtime_active()))
+            } else {
+                self.candidates.insert(name, worker);
+                Ok(())
+            };
+            let outcome = crate::web::finish(refusal, handled);
+            deferred = crate::web::finish(deferred, outcome);
+        }
+        let mut retained = Vec::new();
+        for mut worker in std::mem::take(&mut self.quarantine) {
+            let previous_exhaustion = worker.exhausted;
+            let observed = apply_worker_events(&mut worker, record_retirement);
+            worker.finish_retirement_observation(observed, ObservationContext::Retirement);
+            if !self.recovery.fenced(worker.ticket) && worker.stop != WorkerStop::NotRequested {
+                // Quarantine already owns the failure. A live worker placed
+                // here after a failed launch still has to finish its stop.
+                worker.escalate_elapsed_stop(Instant::now());
+            }
+            if previous_exhaustion.is_none() && worker.exhausted.is_some() {
+                self.store_owed |= worker.record_quarantined_exhaustion(&mut self.state);
+            }
+            self.observe_removal_worker(&mut worker);
+            self.recovery.note(&worker);
+            if worker.clean != Some(true) || worker.exit.is_none() {
+                retained.push(worker);
+            } else {
+                let recorded = worker.record_clean_quarantine_failure(&mut self.state);
+                deferred = crate::web::finish(
+                    deferred,
+                    recorded.map(|recorded| self.store_owed |= recorded),
+                );
+            }
+        }
+        self.quarantine = retained;
+        crate::web::finish(deferred, self.poll_owned_recovery_saved())
+    }
+
+    /// The active worker on `name` left `active` for good after its exit,
+    /// seen either by the active poll or by `poll_owned_recovery` retiring
+    /// its generation, whichever observes the exit first. The state records
+    /// the outcome and the Store is written by the end of the poll, as for
+    /// `candidate_exited`. A retiring worker with a candidate on `name` is
+    /// not passed here: that candidate's handoff owns its retirement.
+    /// Returns whether its cleanup is unconfirmed: the poll quarantines it,
+    /// while a retired generation has already proved it gone.
+    fn active_exited(&mut self, name: &str, worker: &Worker) -> Result<bool> {
+        let retiring = worker.stage == Stage::Retiring
+            || (!self.recovery.fenced(worker.ticket) && worker.stop != WorkerStop::NotRequested);
+        let unexpected = "active worker ended unexpectedly; confirmed settings retained";
+        let (unconfirmed, failure_reason) = if worker.compositor_lost
+            || (!retiring && worker.confirmed_resource_exhaustion())
+        {
+            self.state
+                .outputs
+                .get_mut(name)
+                .context("unknown output")?
+                .running = false;
+            let reason = if worker.compositor_lost {
+                "Wayland compositor lost"
+            } else {
+                unexpected
+            };
+            (worker.clean != Some(true), Some(reason))
+        } else if !retiring {
+            let diagnostic = worker.retirement_diagnostic(unexpected);
+            let (code, diagnostic) = worker.failure(ProblemCode::ProcessExited, &diagnostic);
+            self.state.cleanup_refused(name, code, &diagnostic)?;
+            (worker.clean != Some(true), None)
+        } else if worker.retirement_confirmed() {
+            self.state.stopped(name)?;
+            (
+                false,
+                (worker.exhausted.is_some() || worker.stop_failures.any())
+                    .then_some("active worker failed during retirement"),
+            )
+        } else {
+            let diagnostic =
+                worker.retirement_diagnostic("owned worker cleanup was not acknowledged");
+            let (code, diagnostic) = worker.failure(ProblemCode::CleanupUnconfirmed, &diagnostic);
+            self.state.cleanup_refused(name, code, &diagnostic)?;
+            (true, None)
+        };
+        let diagnostic = failure_reason.map(|reason| worker.retirement_diagnostic(reason));
+        let transaction_failure = if let Some(diagnostic) = diagnostic.as_deref() {
+            let (code, diagnostic) = worker.failure(ProblemCode::ProcessExited, diagnostic);
+            self.state.failed(name, code, &diagnostic)?;
+            diagnostic
+        } else {
+            Cow::Borrowed("active worker retired before the accepted change was shown")
+        };
+        if !worker.removal_requested {
+            self.fail_transaction_after_active_exit(name, worker, &transaction_failure);
+        }
+        worker.stop_failures.mark_recorded();
+        self.store_owed = true;
+        Ok(unconfirmed)
+    }
+
+    /// The candidate on `name` left `candidates` for good after its exit,
+    /// seen either by the candidate poll or by `poll_owned_recovery` retiring
+    /// its generation, whichever observes the exit first. Nothing of it stays
+    /// pending, and the Store is written by the end of the poll, so both
+    /// paths save the same `failures` and `runtime_active`.
+    /// The candidate `ticket` of `name` is gone. A separate process next to
+    /// a running Shared member holds the output's candidate slot; the
+    /// member's slot stays (decision `shared/refusal-cache`).
+    fn candidate_exited(
+        &mut self,
+        name: &str,
+        worker: &Worker,
+        cleanup_unconfirmed: bool,
+    ) -> Result<()> {
+        // Only this ticket's slot is released: a running member's slot next
+        // to it stays (decision `shared/output-owners`).
+        let (code, reason) = if cleanup_unconfirmed {
+            (
+                ProblemCode::CleanupUnconfirmed,
+                "candidate cleanup was not acknowledged",
+            )
+        } else {
+            (
+                ProblemCode::ProcessExited,
+                "candidate failed during retirement",
+            )
+        };
+        let diagnostic = if worker.exhausted.is_some() || worker.stop_failures.any() {
+            Cow::Owned(worker.retirement_diagnostic(reason))
+        } else {
+            Cow::Borrowed(reason)
+        };
+        let (code, diagnostic) = worker.failure(code, &diagnostic);
+        if cleanup_unconfirmed {
+            self.recovery.block_retry_after_retirement(name);
+        }
+        let outcome = if cleanup_unconfirmed {
+            self.state
+                .candidate_cleanup_refused(name, worker.ticket, code, &diagnostic)
+        } else if worker.stop_failures.unrecorded()
+            || (code == ProblemCode::ResourceExhausted && !worker.stop_failures.any())
+        {
+            self.state.failed(name, code, &diagnostic)
+        } else {
+            Ok(())
+        };
+        if outcome.is_ok() {
+            worker.stop_failures.mark_recorded();
+        }
+        self.state.cancel_ticket(name, worker.ticket);
+        self.store_owed = true;
+        outcome
+    }
+
+    /// `poll_owned_recovery`, then the Store write owed for a worker it
+    /// removed (`active_exited`, `candidate_exited`) or for a
+    /// `runtime_active` that differs from the saved one. With durability
+    /// unknown nothing is written; the owed write waits for the next
+    /// successful one.
+    fn poll_owned_recovery_saved(&mut self) -> Result<()> {
+        let recovered = self.poll_owned_recovery();
+        if self.runtime_active() != self.saved_runtime_active {
+            self.store_owed = true;
+        }
+        let saved = if self.store_owed && !self.uncertain {
+            self.persist(None, self.runtime_active())
+        } else {
+            Ok(())
+        };
+        crate::web::finish(recovered, saved)
+    }
+
+    /// Polls retirement without advancing the handoff. A closed generation
+    /// only has a worker deadline to enforce for an unfenced stop.
+    fn poll_retiring_candidate(&self, worker: &mut Worker, closed: bool) -> Result<()> {
+        if worker.stop == WorkerStop::Escalated {
+            worker.observe_worker_stop();
+            return Ok(());
+        }
+        let observed = apply_worker_events(worker, record_retirement);
+        let now = Instant::now();
+        if !self.recovery.fenced(worker.ticket)
+            && matches!(worker.stop, WorkerStop::Requested { .. })
+        {
+            worker.finish_retirement_observation(observed, ObservationContext::Stop);
+            ensure!(
+                !worker.escalate_elapsed_stop(now),
+                "owned worker retirement deadline elapsed"
+            );
+            return Ok(());
+        }
+        observed?;
+        let exhausted_during_stop = worker.stage == Stage::Retiring
+            && worker.exhausted.is_some()
+            && worker.retirement_confirmed();
+        ensure!(
+            closed
+                || exhausted_during_stop
+                || worker.deadline.is_none_or(|deadline| now < deadline),
+            "owned worker retirement deadline elapsed"
+        );
+        Ok(())
+    }
+
+    fn advance(&mut self, name: &str, worker: &mut Worker) -> Result<()> {
+        if self.recovery.closed(worker.ticket)
+            || (!self.recovery.fenced(worker.ticket) && worker.stop != WorkerStop::NotRequested)
+        {
+            // Closed admission cannot consume late Prepared/Present/activation
+            // messages. Continue consuming only actual retirement observations.
+            return self.poll_retiring_candidate(worker, true);
+        }
+        let staged = self.state.outputs.get(name).is_some_and(|output| {
+            output
+                .candidate
+                .as_ref()
+                .is_some_and(|slot| slot.ticket == worker.ticket)
+        });
+        let replaces_member = worker.replaces_member
+            || (!self.active.contains_key(name) && (staged || self.output_held_by_group(name)));
+        // A superseded handoff cannot act on the newer assignment, even
+        // if its deadline elapsed or its first frame is already queued.
+        if replaces_member
+            && !worker.stage.irreversible_handoff()
+            && !matches!(
+                worker.stage,
+                Stage::Retiring | Stage::Failed | Stage::CleanupUnconfirmed
+            )
+            && !self.member_replacement_wanted(name, worker)
+        {
+            self.stop_superseded_candidate(name, worker);
+            return Ok(());
+        }
+        let now = Instant::now();
+        if worker.deadline.is_some_and(|deadline| now >= deadline) {
+            let stage = worker.stage;
+            // Only retirement observations can affect the outcome after the deadline.
+            let _ = apply_worker_events(worker, |worker, event| {
+                if is_worker_retirement_observation(event) {
+                    record_retirement(worker, event)?;
+                }
+                Ok(())
+            });
+            bail!("owned worker {stage:?} deadline elapsed");
+        }
+        apply_worker_events(worker, |worker, event| {
+            record_visual(worker, event)?;
+            record_interval(worker, event)?;
+            record_frame_stats(worker, event)?;
+            record_analysis(worker, event);
+            record_pointer(worker, event)?;
+            record_desktop_stacking(worker, event)?;
+            record_rate(worker, event)?;
+            ensure!(
+                event["request"] == worker.ticket.request,
+                "worker response request mismatch"
+            );
+            worker.record_video_audio(event);
+            record_retirement(worker, event)?;
+            if worker.stage == Stage::CleanupUnconfirmed || worker.compositor_lost {
+                return Ok(()); // Still consume every terminal receipt in this drained batch.
+            }
+            match event["event"].as_str().context("worker event missing")? {
+                "preparing-content" if worker.stage == Stage::Waiting => {
+                    worker.stage = Stage::Content;
+                    worker.preflight = preflight(event)?;
+                    worker.deadline = Some(now + Duration::from_secs(30));
+                }
+                "preparing-source" if worker.stage == Stage::Waiting => {
+                    worker.stage = Stage::Preparing;
+                    worker.deadline = Some(now + worker.prepare_limit);
+                }
+                "waiting-for-output"
+                    if !matches!(worker.stage, Stage::Retiring | Stage::Failed) =>
+                {
+                    worker.preflight = preflight(event)?;
+                    ensure!(
+                        !worker.stage.irreversible_handoff(),
+                        "output removed after destructive retirement started"
+                    );
+                    worker.ticket = self.state.observed_connection(
+                        name,
+                        worker.ticket.request,
+                        worker.sequence,
+                        None,
+                    )?;
+                    worker.stage = Stage::Waiting;
+                    worker.deadline = None;
+                }
+                "configuring" if !matches!(worker.stage, Stage::Retiring | Stage::Failed) => {
+                    let sequence = event["sequence"]
+                        .as_u64()
+                        .context("worker geometry sequence missing")?;
+                    ensure!(
+                        sequence > worker.sequence,
+                        "worker configure sequence did not advance"
+                    );
+                    ensure!(
+                        !worker.stage.irreversible_handoff(),
+                        "candidate source changed after destructive retirement started"
+                    );
+                    worker.sequence = sequence;
+                    let deadline = if worker.stage == Stage::Preparing {
+                        worker.deadline.unwrap_or(now + worker.prepare_limit)
+                    } else {
+                        now + worker.prepare_limit
+                    };
+                    worker.ticket = self.state.observed_connection(
+                        name,
+                        worker.ticket.request,
+                        sequence,
+                        Some(deadline),
+                    )?;
+                    worker.stage = Stage::Preparing;
+                    worker.deadline = Some(deadline);
+                }
+                "prepared" if worker.stage == Stage::Preparing => {
+                    if event["sequence"] != worker.sequence {
+                        return Ok(());
+                    }
+                    let width = event["width"]
+                        .as_u64()
+                        .and_then(|value| u32::try_from(value).ok())
+                        .context("invalid renderer width")?;
+                    let height = event["height"]
+                        .as_u64()
+                        .and_then(|value| u32::try_from(value).ok())
+                        .context("invalid renderer height")?;
+                    let rgba_bytes = event["rgba_bytes"]
+                        .as_u64()
+                        .and_then(|value| usize::try_from(value).ok())
+                        .context("invalid renderer result")?;
+                    ensure!(
+                        self.state.ready(
+                            name,
+                            RenderReceipt {
+                                ticket: worker.ticket,
+                                width,
+                                height,
+                                rgba_bytes
+                            },
+                            now
+                        )?,
+                        "stale renderer result"
+                    );
+                    self.latency.mark(worker, latency::Mark::Ready);
+                    worker.stage = Stage::Prepared;
+                    if !self.controller_candidate_prepared(name, worker)? {
+                        worker.activate_once()?;
+                    }
+                }
+                "first-present-submitted" if event["sequence"] == worker.sequence => {
+                    self.latency.mark(worker, latency::Mark::FirstPresent);
+                    worker.trace_handoff("first-present-submitted");
+                    if self.controller_candidate_submitted(name, worker)? {
+                        return Ok(());
+                    } else if worker.stage == Stage::Prepared {
+                        self.state.activated(name, worker.ticket, now)?;
+                        worker.stage = Stage::Submitted;
+                        if let Some(old) = self.active.get_mut(name) {
+                            // Same-layer submission is not a compositor takeover proof.
+                            // This marks the explicit irreversible retirement boundary.
+                            worker.stage = Stage::RetiringOld;
+                            worker.deadline = Some(now + Duration::from_secs(10));
+                            let _ = stop_worker(old); // Reconcile request error with actual terminal ACK below.
+                        } else if replaces_member {
+                            // Both Shared handoffs detach the member after this
+                            // frame. Its siblings keep showing in the same root.
+                            worker.replaces_member = true;
+                            worker.stage = Stage::RetiringOld;
+                            worker.deadline = Some(now + Duration::from_secs(10));
+                            if let Err(error) = self.release_output_member(name) {
+                                if !staged {
+                                    return Err(error);
+                                }
+                                // The K6 handoff still waits for withdrawal or scope extinction.
+                                eprintln!(
+                                    "manager output {name}: detaching the Shared member: {error:#}"
+                                );
+                            }
+                        } else {
+                            self.state.retired_old(name, worker.ticket)?;
+                            worker.stage = Stage::Confirming;
+                            worker.command("confirm-active")?;
+                            worker.deadline = Some(now + Duration::from_secs(10));
+                        }
+                    } else if worker.stage == Stage::Confirming
+                        && event["confirmation"] == 1
+                        && !self.controller_confirmed_submit(name, worker)?
+                    {
+                        self.commit_output_frame(name, worker)?;
+                        worker.command("permit-audio")?;
+                        worker.stage = Stage::Active;
+                        worker.deadline = None;
+                    }
+                }
+                "retired" => {
+                    ensure!(
+                        matches!(worker.stage, Stage::Retiring | Stage::Failed),
+                        "candidate ended before activation completed"
+                    );
+                }
+                "status" | "audio-permitted" => {}
+                _ => {}
+            }
+            Ok(())
+        })?;
+        if worker.compositor_lost {
+            return Ok(()); // The caller records the compositor loss as the candidate failure.
+        }
+        ensure!(
+            worker.stage != Stage::CleanupUnconfirmed,
+            "owned worker cleanup unconfirmed: {:?}",
+            worker.error
+        );
+        self.advance_controller_candidate(name, worker)?;
+        if worker.stage == Stage::RetiringOld && worker.replaces_member {
+            if !self.output_held_by_group(name) {
+                // TRAIN: K6 starts in the candidate slot; transition 2
+                // already owns the pending slot and needs no promotion.
+                if staged {
+                    self.state.promote_candidate(name, worker.ticket)?;
+                }
+                self.state.retired_old(name, worker.ticket)?;
+                worker.command("confirm-active")?;
+                worker.stage = Stage::Confirming;
+                worker.deadline = Some(now + Duration::from_secs(10));
+            }
+        } else if worker.stage == Stage::RetiringOld {
+            let old = self
+                .active
+                .get(name)
+                .context("retiring old session identity missing")?;
+            if old.exit.is_some() {
+                let cleanup_confirmed = old.retirement_confirmed();
+                if old.exhausted.is_some() || (cleanup_confirmed && old.stop_failures.unrecorded())
+                {
+                    let reason = if cleanup_confirmed {
+                        "old session failed during retirement"
+                    } else {
+                        "old session cleanup was not acknowledged"
+                    };
+                    let diagnostic = old.retirement_diagnostic(reason);
+                    let (code, diagnostic) = old.failure(ProblemCode::ProcessExited, &diagnostic);
+                    if !cleanup_confirmed {
+                        let diagnostic = worker.handoff_exhaustion.insert(diagnostic.into_owned());
+                        bail!("{diagnostic}");
+                    }
+                    self.state.failed(name, code, &diagnostic)?;
+                    self.store_owed |= old.stop_failures.any();
+                }
+                ensure!(
+                    cleanup_confirmed,
+                    "old session cleanup refused: {}",
+                    old.error
+                        .as_deref()
+                        .unwrap_or("missing clean retirement acknowledgement")
+                );
+                self.recovery.note(old);
+                self.active.remove(name);
+                self.state.retired_old(name, worker.ticket)?;
+                worker.command("confirm-active")?;
+                worker.stage = Stage::Confirming;
+                worker.deadline = Some(now + Duration::from_secs(10));
+            }
+        }
+        if (worker.closed || worker.exit.is_some())
+            && !matches!(worker.stage, Stage::Retiring | Stage::Failed)
+        {
+            bail!("candidate process or control channel ended without completing activation");
+        }
+        if worker.deadline.is_some_and(|deadline| now >= deadline) {
+            bail!("owned worker {:?} deadline elapsed", worker.stage);
+        }
+        Ok(())
+    }
+
+    /// Graceful-only shutdown for tests; production uses [`Self::terminate_until`].
+    #[cfg(test)]
+    fn shutdown(&mut self) -> Result<()> {
+        self.shutdown_until(Instant::now() + SHUTDOWN_GRACE, None)
+    }
+
+    fn begin_shutdown(&mut self) {
+        if self.stop_output_recovery.is_none() {
+            self.snapshot_stop_output_recovery();
+        }
+        self.interrupt_transactions("superseded by manager shutdown");
+        self.recovery.stop_all(if self.quiesce.is_some() {
+            owned_scope::Shutdown::Quiesce
+        } else {
+            owned_scope::Shutdown::Signal
+        });
+    }
+
+    /// Graceful retirement of every owned worker until `deadline`; a repeated
+    /// termination signal (`urgent`) ends the wait early. Returns as soon as
+    /// nothing owned can still change, even if the outcome is unclean.
+    fn shutdown_until(
+        &mut self,
+        deadline: Instant,
+        urgent: Option<&wlr_platform::StopToken>,
+    ) -> Result<()> {
+        self.begin_shutdown();
+        let group_stop = self.signal_group_roots();
+        let mut errors = Vec::new();
+        if let Err(error) = group_stop {
+            errors.push(bounded(&error));
+        }
+        if self.unclean_owner {
+            errors.push(
+                "previous owner cleanup remains unconfirmed; refusing to clear its runtime marker"
+                    .into(),
+            );
+        }
+        for name in self.candidates.keys() {
+            self.state.cancel(name);
+        }
+        for worker in self
+            .candidates
+            .values_mut()
+            .chain(self.active.values_mut())
+            .chain(self.quarantine.iter_mut())
+        {
+            worker.stage = Stage::Retiring;
+            worker.deadline = Some(deadline);
+            let signal = worker.owned.request_stop();
+            #[cfg(all(test, target_os = "linux"))]
+            if signal.is_ok() {
+                journal(&format!("shutdown sent SIGTERM to {}", worker.output));
+            }
+            worker.stop_error = signal.err().map(|error| bounded(&error));
+        }
+        self.stop_all_controller_audio();
+        // All owners have been signalled. IPC also wakes Shared members that
+        // are waiting for an absent output, so retry it within the same grace.
+        let mut group_stop_frames = BTreeMap::new();
+        let interrupted = || urgent.is_some_and(wlr_platform::StopToken::is_stopped);
+        loop {
+            let last_pass = Instant::now() >= deadline;
+            if let Err(error) =
+                self.poll_group_stop_commands(&mut group_stop_frames, deadline, urgent)
+            {
+                errors.push(bounded(&error));
+            }
+            if interrupted() {
+                if self.has_unconfirmed_work() {
+                    errors.push(
+                        "repeated termination signal: owned worker shutdown escalated".into(),
+                    );
+                }
+                break;
+            }
+            if let Err(error) = self.poll_groups() {
+                errors.push(bounded(&error));
+            }
+            if let Err(error) = self.poll_controller_audio() {
+                errors.push(bounded(&error));
+            }
+            let mut all_exited = self.groups.is_empty() && self.group_candidates.is_empty();
+            for worker in self
+                .active
+                .values_mut()
+                .chain(self.candidates.values_mut())
+                .chain(self.quarantine.iter_mut())
+            {
+                if let Err(error) = observe_worker_retirement(worker) {
+                    worker.error.get_or_insert_with(|| bounded(&error));
+                }
+                all_exited &= worker.exit.is_some();
+            }
+            if let Err(error) = self.poll_owned_recovery() {
+                errors.push(bounded(&error));
+            }
+            // With every owned process gone and its stream drained, remaining
+            // generations cannot become clean by waiting longer. An interface
+            // error only disables this early exit; the deadline still applies.
+            if all_exited
+                && self.audio.is_empty()
+                && (!self.recovery.has_owners()
+                    || self.recovery.processes_extinct().unwrap_or(false))
+            {
+                break;
+            }
+            if interrupted() {
+                continue;
+            }
+            if last_pass {
+                errors.push("owned worker shutdown deadline elapsed".into());
+                break;
+            }
+            let wait = deadline
+                .saturating_duration_since(Instant::now())
+                .min(Duration::from_millis(10));
+            if !wait.is_zero() {
+                thread::sleep(wait);
+            }
+        }
+        let mut cleanup_complete = self.groups.is_empty()
+            && self.group_candidates.is_empty()
+            && !self.unclean_owner
+            && self.audio.is_empty()
+            && !self.recovery.has_owners();
+        for worker in self
+            .active
+            .values()
+            .chain(self.candidates.values())
+            .chain(self.quarantine.iter())
+        {
+            if let Err(error) = worker.record_shutdown_failure(&mut self.state) {
+                errors.push(bounded(&error));
+            }
+            // Held scopes are already accounted for by the generation ledger.
+            if worker.exit.is_none() || worker.clean != Some(true) {
+                cleanup_complete = false;
+                errors.push(format!(
+                    "owned worker {} cleanup is unconfirmed; stop request: {:?}",
+                    worker.owned.id(),
+                    worker.stop_error
+                ));
+            }
+        }
+        if self.recovery.shutdown_unclean() {
+            errors.push(
+                "owned scope became extinct without clean shutdown; durable history retained"
+                    .into(),
+            );
+        }
+        if !errors.is_empty() {
+            bail!("manager shutdown: {}", errors.join("; "));
+        }
+        ensure!(
+            cleanup_complete,
+            "manager shutdown: owned cleanup is unconfirmed"
+        );
+        if self.quiesce.is_some() {
+            self.save_quiescent()
+        } else {
+            self.persist(None, false)
+        }
+    }
+}
+
+fn observe_worker_retirement(worker: &mut Worker) -> Result<()> {
+    let mut result = Ok(());
+    let mut read_failed = false;
+    for event in worker.event_batch() {
+        match event {
+            Ok(event) => result = crate::web::finish(result, record_retirement(worker, &event)),
+            Err(error) => {
+                worker.error.get_or_insert_with(|| bounded(&error));
+                read_failed = true;
+            }
+        }
+    }
+    if read_failed {
+        // A broken stream cannot prevent reaping the exact child.
+        worker.exit = worker.owned.try_wait()?;
+    }
+    result
+}
+
+fn record_visual(worker: &mut Worker, event: &Value) -> Result<()> {
+    worker
+        .visual
+        .observe(worker.ticket.request, worker.sequence, event)
+}
+
+/// Keeps the presented-frame spacing a worker reports for the status; an
+/// output that went away has none until the worker reports again.
+fn record_interval(worker: &mut Worker, event: &Value) -> Result<()> {
+    match event["event"].as_str() {
+        Some("frame-interval") => {
+            let nanos = event["interval_ns"]
+                .as_u64()
+                .filter(|nanos| (1..=60_000_000_000).contains(nanos))
+                .context("frame interval must be 1 ns..60 s")?;
+            worker.applied_interval = Some(Duration::from_nanos(nanos));
+        }
+        Some("waiting-for-output") => worker.applied_interval = None,
+        _ => {}
+    }
+    Ok(())
+}
+
+/// Keeps the frame rate a worker measured for the status `frames`; an
+/// output that went away has none until the new surface reports.
+fn record_frame_stats(worker: &mut Worker, event: &Value) -> Result<()> {
+    match event["event"].as_str() {
+        Some("frame-stats") => worker.frame_stats = Some(crate::manager::frame_stats_from(event)?),
+        Some("waiting-for-output") => worker.frame_stats = None,
+        _ => {}
+    }
+    Ok(())
+}
+
+/// Keeps the playback rate a worker reports its media clock runs at, for the
+/// status `applied_playback_rate`. A rate off the schema grid is a worker
+/// defect.
+fn record_rate(worker: &mut Worker, event: &Value) -> Result<()> {
+    if event["event"] != "playback-rate" {
+        return Ok(());
+    }
+    let rate = event["rate"]
+        .as_u64()
+        .and_then(|rate| u16::try_from(rate).ok())
+        .and_then(wlr_control::protocol::PlaybackRate::from_hundredths)
+        .context("playback rate must be 25..=400 hundredths")?;
+    worker.applied_rate = Some(rate);
+    Ok(())
+}
+
+/// Keeps the sound analysis state a worker reports for the status. A
+/// malformed report is a worker defect, not a reason to retire a wallpaper.
+fn record_analysis(worker: &mut Worker, event: &Value) {
+    use wlr_control::protocol::AnalysisState;
+    if event["event"] != "audio-analysis" {
+        return;
+    }
+    let state = match (event["state"].as_str(), event["reason"].as_str()) {
+        (Some("active"), _) => AnalysisState::Active,
+        (Some("not-needed"), _) => AnalysisState::NotNeeded,
+        (Some("unavailable"), Some(reason)) if reason.len() <= 512 * 4 => {
+            let Ok(code) = serde_json::from_value(event["code"].clone()) else {
+                eprintln!("manager: malformed audio-analysis event ignored");
+                return;
+            };
+            AnalysisState::Unavailable {
+                code,
+                reason: reason.to_owned(),
+            }
+        }
+        _ => {
+            eprintln!("manager: malformed audio-analysis event ignored");
+            return;
+        }
+    };
+    worker.analysis = Some(state);
+}
+
+fn video_without_audio(event: &Value) -> bool {
+    event["event"] == "status" && event["video_has_audio"] == false
+}
+
+/// Keeps a worker's report that requested pointer input is unavailable; it
+/// lasts for the worker's life (the display does not change under it).
+fn record_pointer(worker: &mut Worker, event: &Value) -> Result<()> {
+    worker.pointer_unavailable = pointer_unavailable(event)?.or(worker.pointer_unavailable.take());
+    Ok(())
+}
+
+/// The reason in a `pointer-input` event; `None` for every other event.
+fn pointer_unavailable(event: &Value) -> Result<Option<String>> {
+    if event["event"] != "pointer-input" {
+        return Ok(None);
+    }
+    ensure!(
+        event["state"] == "unavailable",
+        "pointer input state must be unavailable"
+    );
+    let reason = event["reason"]
+        .as_str()
+        .filter(|reason| !reason.is_empty() && reason.len() <= 64)
+        .context("pointer input reason must be 1..64 bytes")?;
+    Ok(Some(reason.to_owned()))
+}
+
+/// Keeps the latest X11 desktop profile of a worker; a worker waiting for its
+/// output has no background window and so no profile.
+fn record_desktop_stacking(worker: &mut Worker, event: &Value) -> Result<()> {
+    match event["event"].as_str() {
+        Some("desktop-stacking") => worker.desktop_stacking = Some(desktop_stacking(event)?),
+        Some("waiting-for-output") => worker.desktop_stacking = None,
+        _ => {}
+    }
+    Ok(())
+}
+
+/// The status value (`outputs[].desktop`, diagnostics `desktop_stacking`)
+/// of a `desktop-stacking` event. The worker writes it from the same protocol
+/// types (`manager::desktop_stacking_status`), so the codes are decoded by
+/// the protocol itself. The number of warnings is bounded so status stays small.
+fn desktop_stacking(event: &Value) -> Result<wlr_control::protocol::DesktopStacking> {
+    /// More warnings than any profile has (three known codes today).
+    const MAX_WARNINGS: usize = 8;
+    let manager = &event["manager"];
+    ensure!(
+        manager.is_null() || manager.is_string(),
+        "desktop manager must be a code or null"
+    );
+    ensure!(
+        event["rule"].is_string(),
+        "desktop stacking rule must be a code"
+    );
+    ensure!(
+        event["held"].is_boolean(),
+        "desktop stacking held must be a boolean"
+    );
+    ensure!(
+        event["warnings"].as_array().is_some_and(|warnings| {
+            warnings.len() <= MAX_WARNINGS && warnings.iter().all(Value::is_string)
+        }),
+        "desktop stacking warnings must be at most {MAX_WARNINGS} codes"
+    );
+    Ok(serde_json::from_value(
+        json!({"manager":manager,"rule":event["rule"],
+        "held":event["held"],"warnings":event["warnings"]}),
+    )?)
+}
+
+fn record_visual_withdrawal(worker: &mut Worker, event: &Value) -> Result<()> {
+    let pending = worker
+        .visual
+        .withdrawal
+        .context("unexpected native withdrawal receipt")?;
+    let receipt = crate::manager_visual::receipt(&event["receipt"])?;
+    ensure!(
+        worker.ticket == pending.ticket
+            && worker.sequence == pending.sequence
+            && event["request"] == pending.ticket.request
+            && event["sequence"] == pending.sequence
+            && receipt.request == pending.request
+            && worker.visual.bound == Some((receipt.binding, true)),
+        "stale/mismatched native withdrawal receipt"
+    );
+    worker.visual.withdrawal = None;
+    worker.visual.withdrawn = true;
+    Ok(())
+}
+
+fn record_retirement(worker: &mut Worker, event: &Value) -> Result<()> {
+    if event["event"] == "visual-withdrawn" {
+        return record_visual_withdrawal(worker, event);
+    }
+    ensure!(
+        event["request"] == worker.ticket.request,
+        "worker receipt request mismatch"
+    );
+    if matches!(
+        event["event"].as_str(),
+        Some("source-degraded" | "script-lifecycle")
+    ) {
+        ensure!(
+            event["sequence"] == worker.sequence,
+            "script health sequence mismatch"
+        );
+        let generation = event["generation"]
+            .as_u64()
+            .filter(|n| *n != 0)
+            .context("script generation missing")?;
+        if event["event"] == "source-degraded" {
+            ensure!(
+                generation >= worker.script_generation,
+                "stale script degradation"
+            );
+        } else {
+            let phase = event["phase"]
+                .as_str()
+                .context("script lifecycle phase missing")?;
+            event["elapsed_ns"]
+                .as_u64()
+                .context("script lifecycle clock missing")?;
+            match phase {
+                "ready" => {
+                    ensure!(
+                        generation > worker.script_generation
+                            && worker.degraded.is_none()
+                            && !worker.script_restarting,
+                        "stale initial script readiness"
+                    );
+                    worker.script_generation = generation;
+                }
+                "fault" | "retired" => ensure!(
+                    generation == worker.script_generation,
+                    "stale script retirement"
+                ),
+                "restart" => {
+                    ensure!(
+                        worker.degraded.is_some()
+                            && worker.script_generation.checked_add(1) == Some(generation),
+                        "stale script restart"
+                    );
+                    worker.script_generation = generation;
+                    worker.script_restarting = true;
+                }
+                "recovered" => {
+                    ensure!(
+                        generation == worker.script_generation
+                            && worker.degraded.is_some()
+                            && worker.script_restarting,
+                        "stale script recovery"
+                    );
+                    worker.degraded = None;
+                    worker.script_restarting = false;
+                }
+                _ => bail!("invalid script lifecycle phase"),
+            }
+            eprintln!("scene-script-lifecycle {event}");
+            return Ok(());
+        }
+    }
+    if event["event"] == "source-degraded" {
+        let reason = event["reason"]
+            .as_str()
+            .context("source degradation diagnostic missing")?;
+        ensure!(
+            !reason.is_empty() && reason.len() <= 4096,
+            "invalid source degradation diagnostic"
+        );
+        worker.script_generation = event["generation"]
+            .as_u64()
+            .context("script generation missing")?;
+        worker.script_restarting = false;
+        worker.degraded = Some(reason.to_owned());
+    } else if event["event"] == "cleanup-unconfirmed" {
+        let error = event["error"]
+            .as_str()
+            .context("cleanup uncertainty reason missing")?;
+        ensure!(
+            !error.is_empty() && error.len() <= 4096,
+            "invalid cleanup uncertainty reason"
+        );
+        if worker.removal_requested {
+            worker
+                .removal_refusal
+                .get_or_insert_with(|| error.to_owned());
+        }
+        worker.clean = Some(false);
+        worker.error.get_or_insert_with(|| error.to_owned());
+        worker.stage = Stage::CleanupUnconfirmed;
+        worker.deadline = None;
+    } else if event["event"] == "retired" {
+        // The whole frame is checked before any state changes: a refused
+        // receipt leaves the worker as it was.
+        let compositor_lost = match event.get("cause") {
+            Some(cause) => {
+                ensure!(
+                    event["ok"] == false,
+                    "successful retirement has a failure cause"
+                );
+                <WorkerFailureCause as serde::Deserialize>::deserialize(cause)?
+                    == WorkerFailureCause::CompositorLost
+            }
+            None => false,
+        };
+        let exhausted = match event.get("exhausted") {
+            Some(limit) => {
+                ensure!(
+                    event["ok"] == false,
+                    "successful retirement has an exhausted resource"
+                );
+                Some(<ResourceLimit as serde::Deserialize>::deserialize(limit)?)
+            }
+            None => None,
+        };
+        let clean = event["clean"]
+            .as_bool()
+            .context("cleanup receipt missing")?;
+        worker.compositor_lost |= compositor_lost;
+        worker.exhausted = worker.exhausted.or(exhausted);
+        worker.clean = Some(clean);
+        if let Some(error) = event["error"].as_str().filter(|error| !error.is_empty()) {
+            worker.error.get_or_insert_with(|| error.to_owned());
+        } else if event["ok"] == false {
+            worker
+                .error
+                .get_or_insert_with(|| "worker reported unsuccessful retirement".into());
+        }
+        if !clean && worker.removal_requested {
+            worker.removal_refusal.get_or_insert_with(|| {
+                event["error"]
+                    .as_str()
+                    .filter(|reason| !reason.is_empty())
+                    .unwrap_or("worker refused cleanup")
+                    .to_owned()
+            });
+        }
+        worker.trace_handoff("retired-receipt");
+    }
+    Ok(())
+}
+
+fn preflight(event: &Value) -> Result<String> {
+    let value = event["preflight"]
+        .as_str()
+        .context("waiting preflight stage missing")?;
+    ensure!(
+        !value.is_empty() && value.len() <= 255,
+        "invalid waiting preflight stage"
+    );
+    Ok(value.to_owned())
+}
+
+/// Immediately known failures and independently retiring workers of a removal.
+#[derive(Default)]
+struct OutputFailures {
+    failures: BTreeMap<String, String>,
+    workers: BTreeMap<String, BTreeSet<u64>>,
+}
+
+impl OutputFailures {
+    fn record<'a>(&mut self, outputs: impl IntoIterator<Item = &'a String>, error: &anyhow::Error) {
+        for output in outputs {
+            self.failures
+                .entry(output.clone())
+                .or_insert_with(|| bounded(error));
+        }
+    }
+
+    fn merge(&mut self, other: Self) {
+        for (output, reason) in other.failures {
+            self.failures.entry(output).or_insert(reason);
+        }
+        for (output, requests) in other.workers {
+            self.workers.entry(output).or_default().extend(requests);
+        }
+    }
+}
+
+/// Topology and reconcile steps also serve commands that consume their
+/// aggregate error. Keep that error for those callers and address removal
+/// failures to the affected outputs.
+enum ExecutionFailures<'a> {
+    Command(&'a mut Result<()>),
+    Outputs(&'a mut OutputFailures),
+}
+
+impl ExecutionFailures<'_> {
+    /// Keep the aggregate of a multi-output step intact for command callers.
+    fn step(&mut self, execute: impl FnOnce(&mut ExecutionFailures<'_>)) {
+        if matches!(self, Self::Outputs(_)) {
+            execute(self);
+        } else {
+            let mut result = Ok(());
+            execute(&mut ExecutionFailures::Command(&mut result));
+            self.record(std::iter::empty::<&String>(), result);
+        }
+    }
+
+    fn record<'a>(&mut self, outputs: impl IntoIterator<Item = &'a String>, step: Result<()>) {
+        let Err(error) = step else { return };
+        match self {
+            Self::Command(result) => {
+                let previous = std::mem::replace(*result, Ok(()));
+                **result = crate::web::finish(previous, Err(error));
+            }
+            Self::Outputs(failures) => failures.record(outputs, &error),
+        }
+    }
+}
+
+fn stop_output_worker(worker: &mut Worker, failures: &mut OutputFailures) {
+    worker.removal_requested = true;
+    if let Err(error) = stop_worker(worker) {
+        let output = &worker.output;
+        let pid = worker.owned.id();
+        failures.record(
+            [output],
+            &error.context(format!("stopping owned worker {pid} on {output}")),
+        );
+    } else {
+        failures
+            .workers
+            .entry(worker.output.clone())
+            .or_default()
+            .insert(worker.ticket.request);
+    }
+}
+
+fn stop_worker(worker: &mut Worker) -> Result<()> {
+    let drained = apply_worker_events(worker, record_retirement);
+    request_worker_stop(worker, drained)
+}
+
+fn request_worker_stop(worker: &mut Worker, drained: Result<()>) -> Result<()> {
+    if worker.stop == WorkerStop::Escalated {
+        return drained;
+    }
+    let stop_by = Instant::now() + WORKER_STOP_GRACE;
+    if worker.stop == WorkerStop::NotRequested && worker.exit.is_none() {
+        worker.stop = WorkerStop::Requested { kill_at: stop_by };
+    }
+    if worker.stage == Stage::CleanupUnconfirmed {
+        worker.stop_error = worker
+            .owned
+            .request_stop()
+            .err()
+            .map(|error| bounded(&error));
+        return drained;
+    }
+    if worker.retirement_confirmed() {
+        worker.stage = Stage::Retiring;
+        worker.deadline = None;
+        return drained;
+    }
+    worker.stage = Stage::Retiring;
+    worker.deadline = Some(stop_by);
+    let signal = worker.owned.request_stop();
+    let command = worker.command("stop");
+    let result = crate::web::finish(crate::web::finish(drained, signal), command);
+    worker.stop_error = result.as_ref().err().map(bounded);
+    result
+}
+
+#[cfg(test)]
+#[path = "../tests/manager/runtime.rs"]
+mod tests;
+
+#[cfg(test)]
+#[test]
+fn incomplete_v3_store_is_refused_by_recovery_and_runtime() {
+    let fixture = tests::Fixture::new();
+    let empty = json!({"version": crate::config::CURRENT_VERSION, "assignments": []});
+    let complete = json!({
+        "version": crate::config::STORE_VERSION,
+        "revision": 0,
+        "confirmed": empty,
+        "previous_confirmed": empty,
+        "desired": empty,
+        "enabled": [],
+        "runtime_active": false,
+        "failures": {},
+    });
+    recovery_state(&serde_json::to_vec(&complete).unwrap()).unwrap();
+
+    for missing in ["previous_confirmed", "failures"] {
+        let mut incomplete = complete.clone();
+        incomplete.as_object_mut().unwrap().remove(missing);
+        let bytes = serde_json::to_vec(&incomplete).unwrap();
+        let recovery_error = recovery_state(&bytes).unwrap_err();
+
+        let directory = fixture.root.join(missing);
+        let store = Store::open(&directory).unwrap();
+        assert!(matches!(
+            store.replace(&bytes).unwrap(),
+            Durability::Durable
+        ));
+        let runtime_error = Server::restore(store, &directory, false)
+            .err()
+            .unwrap_or_else(|| panic!("runtime accepted Store without {missing}"));
+        assert_eq!(runtime_error.to_string(), recovery_error.to_string());
+    }
+}
+
+#[cfg(test)]
+#[path = "../tests/manager/bootstrap.rs"]
+mod bootstrap_tests;
+
+#[cfg(test)]
+#[path = "../tests/manager/media.rs"]
+mod media_tests;
+
+#[cfg(test)]
+#[path = "../tests/manager/control_queue.rs"]
+mod control_queue_tests;
+
+#[cfg(test)]
+#[path = "../tests/manager/control_v1.rs"]
+mod control_v1_tests;
+
+#[cfg(test)]
+#[path = "../tests/manager/latency.rs"]
+mod latency_tests;
+
+#[cfg(test)]
+mod pointer_event_tests {
+    use super::{desktop_stacking, pointer_unavailable};
+    use serde_json::json;
+
+    #[test]
+    fn desktop_stacking_event_reaches_diagnostics_bounded() {
+        use wlr_platform::{DesktopManager, DesktopStacking, StackingRule};
+        let event = crate::manager::desktop_stacking_event(DesktopStacking {
+            manager: Some(DesktopManager::Xfdesktop),
+            rule: StackingRule::AboveManager,
+            held: true,
+            budget_spent: false,
+        });
+        assert_eq!(
+            serde_json::to_value(desktop_stacking(&event).expect("valid")).expect("json"),
+            json!({"manager":"xfdesktop","rule":"above-manager","held":true,
+                "warnings":["desktop-icons-hidden"]})
+        );
+        let event = crate::manager::desktop_stacking_event(DesktopStacking {
+            manager: None,
+            rule: StackingRule::Bottom,
+            held: true,
+            budget_spent: false,
+        });
+        assert_eq!(
+            serde_json::to_value(desktop_stacking(&event).expect("valid")).expect("json"),
+            json!({"manager":null,"rule":"bottom","held":true,"warnings":[]})
+        );
+        for invalid in [
+            json!({"event":"desktop-stacking","manager":"future-manager","rule":"bottom","held":true,"warnings":[]}),
+            json!({"event":"desktop-stacking","manager":null,"rule":"future-rule","held":true,"warnings":[]}),
+            json!({"event":"desktop-stacking","manager":null,"rule":"bottom","held":true,"warnings":["future-warning"]}),
+            json!({"event":"desktop-stacking","manager":1,"rule":"bottom","held":true,"warnings":[]}),
+            json!({"event":"desktop-stacking","manager":null,"rule":null,"held":true,"warnings":[]}),
+            json!({"event":"desktop-stacking","manager":null,"rule":"bottom","warnings":[]}),
+            json!({"event":"desktop-stacking","manager":null,"rule":"bottom","held":true,"warnings":[1]}),
+            json!({"event":"desktop-stacking","manager":null,"rule":"bottom","held":true}),
+            json!({"event":"desktop-stacking","manager":null,"rule":"bottom","held":true,
+                "warnings":["a","a","a","a","a","a","a","a","a"]}),
+        ] {
+            assert!(desktop_stacking(&invalid).is_err(), "{invalid}");
+        }
+    }
+
+    /// Every platform variant maps to its protocol code, and the event
+    /// carries it unchanged into status.
+    #[test]
+    fn desktop_stacking_maps_every_platform_variant_to_its_code() {
+        use wlr_platform::{DesktopManager, DesktopStacking, StackingRule};
+        let status = |manager, rule, held, budget_spent| {
+            let stacking = DesktopStacking {
+                manager,
+                rule,
+                held,
+                budget_spent,
+            };
+            let mapped = serde_json::to_value(crate::manager::desktop_stacking_status(stacking))
+                .expect("json");
+            let event = crate::manager::desktop_stacking_event(stacking);
+            assert_eq!(
+                serde_json::to_value(desktop_stacking(&event).expect("valid")).expect("json"),
+                mapped
+            );
+            mapped
+        };
+        for (manager, code) in [
+            (Some(DesktopManager::NemoDesktop), json!("nemo-desktop")),
+            (Some(DesktopManager::Xfdesktop), json!("xfdesktop")),
+            (Some(DesktopManager::Caja), json!("caja")),
+            (Some(DesktopManager::Unknown), json!("unknown")),
+            (None, json!(null)),
+        ] {
+            assert_eq!(
+                status(manager, StackingRule::Bottom, true, false)["manager"],
+                code
+            );
+        }
+        for (rule, code) in [
+            (StackingRule::BelowManager, "below-manager"),
+            (StackingRule::AboveManager, "above-manager"),
+            (StackingRule::Bottom, "bottom"),
+        ] {
+            assert_eq!(status(None, rule, true, false)["rule"], code);
+        }
+        // Each warning variant: hidden icons, an unknown manager, spent budget.
+        assert_eq!(
+            status(
+                Some(DesktopManager::Caja),
+                StackingRule::AboveManager,
+                false,
+                true
+            )["warnings"],
+            json!(["desktop-icons-hidden", "stacking-not-held"])
+        );
+        assert_eq!(
+            status(
+                Some(DesktopManager::Unknown),
+                StackingRule::AboveManager,
+                true,
+                false
+            )["warnings"],
+            json!(["unknown-desktop-manager"])
+        );
+    }
+
+    #[test]
+    fn pointer_input_event_carries_a_bounded_reason() {
+        let event =
+            json!({"event":"pointer-input","state":"unavailable","reason":"x11 click-through"});
+        assert_eq!(
+            pointer_unavailable(&event).expect("valid"),
+            Some("x11 click-through".to_owned())
+        );
+        // Other events say nothing about the pointer.
+        assert_eq!(
+            pointer_unavailable(&json!({"event":"frame-interval","interval_ns":1})).expect("valid"),
+            None
+        );
+        for invalid in [
+            json!({"event":"pointer-input","state":"available","reason":"x"}),
+            json!({"event":"pointer-input","state":"unavailable"}),
+            json!({"event":"pointer-input","state":"unavailable","reason":""}),
+            json!({"event":"pointer-input","state":"unavailable","reason":"x".repeat(65)}),
+        ] {
+            assert!(pointer_unavailable(&invalid).is_err(), "{invalid}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod endpoint_watch_tests {
+    use super::*;
+
+    fn watch() -> EndpointWatch {
+        EndpointWatch {
+            path: PathBuf::from("/state/manager.sock"),
+            identity: (1, 10),
+            notify: None,
+            next: Instant::now(),
+            reported: None,
+        }
+    }
+
+    #[test]
+    fn removal_and_replacement_are_reported_once_each() {
+        let mut watch = watch();
+        assert_eq!(watch.observe(Some((1, 10))), None);
+        let removed = watch.observe(None).unwrap();
+        assert!(removed.contains("was removed"), "{removed}");
+        assert_eq!(watch.observe(None), None, "reported once");
+        let replaced = watch.observe(Some((1, 11))).unwrap();
+        assert!(replaced.contains("was replaced"), "{replaced}");
+        assert_eq!(watch.observe(Some((1, 11))), None);
+        let restored = watch.observe(Some((1, 10))).unwrap();
+        assert!(restored.contains("restored"), "{restored}");
+        assert_eq!(watch.observe(Some((1, 10))), None);
+    }
+}

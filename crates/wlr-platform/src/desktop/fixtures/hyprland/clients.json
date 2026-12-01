@@ -1,0 +1,233 @@
+[
+    {
+        "address": "0x5d1a00000010",
+        "mapped": true,
+        "hidden": false,
+        "visible": true,
+        "acceptsInput": true,
+        "at": [
+            10,
+            40
+        ],
+        "size": [
+            1265,
+            1390
+        ],
+        "workspace": {
+            "address": "1",
+            "id": 1,
+            "type": "regular",
+            "name": "1"
+        },
+        "floating": false,
+        "monitor": 0,
+        "class": "kitty",
+        "title": "kitty",
+        "initialClass": "kitty",
+        "initialTitle": "kitty",
+        "pid": 1016,
+        "xwayland": false,
+        "pinned": false,
+        "pinFullscreened": false,
+        "fullscreen": 0,
+        "fullscreenClient": 0,
+        "fullscreenHandler": "none",
+        "allowedOverFullscreen": false,
+        "grouped": [
+            "0x5d1a00000010",
+            "0x5d1a00000013"
+        ],
+        "tags": [],
+        "swallowing": "0x0",
+        "focusHistoryID": 0,
+        "inhibitingIdle": false,
+        "xdgTag": "",
+        "xdgDescription": "",
+        "contentType": "none",
+        "tearingHint": false,
+        "stableId": "10"
+    },
+    {
+        "address": "0x5d1a00000013",
+        "mapped": true,
+        "hidden": true,
+        "visible": false,
+        "acceptsInput": true,
+        "at": [
+            10,
+            40
+        ],
+        "size": [
+            1265,
+            1390
+        ],
+        "workspace": {
+            "address": "1",
+            "id": 1,
+            "type": "regular",
+            "name": "1"
+        },
+        "floating": false,
+        "monitor": 0,
+        "class": "kitty",
+        "title": "kitty",
+        "initialClass": "kitty",
+        "initialTitle": "kitty",
+        "pid": 1019,
+        "xwayland": false,
+        "pinned": false,
+        "pinFullscreened": false,
+        "fullscreen": 0,
+        "fullscreenClient": 0,
+        "fullscreenHandler": "none",
+        "allowedOverFullscreen": false,
+        "grouped": [
+            "0x5d1a00000010",
+            "0x5d1a00000013"
+        ],
+        "tags": [],
+        "swallowing": "0x0",
+        "focusHistoryID": 0,
+        "inhibitingIdle": false,
+        "xdgTag": "",
+        "xdgDescription": "",
+        "contentType": "none",
+        "tearingHint": false,
+        "stableId": "13"
+    },
+    {
+        "address": "0x5d1a00000011",
+        "mapped": true,
+        "hidden": false,
+        "visible": true,
+        "acceptsInput": true,
+        "at": [
+            1285,
+            40
+        ],
+        "size": [
+            1265,
+            1390
+        ],
+        "workspace": {
+            "address": "1",
+            "id": 1,
+            "type": "regular",
+            "name": "1"
+        },
+        "floating": false,
+        "monitor": 0,
+        "class": "firefox",
+        "title": "firefox",
+        "initialClass": "firefox",
+        "initialTitle": "firefox",
+        "pid": 1017,
+        "xwayland": false,
+        "pinned": false,
+        "pinFullscreened": false,
+        "fullscreen": 0,
+        "fullscreenClient": 0,
+        "fullscreenHandler": "none",
+        "allowedOverFullscreen": false,
+        "grouped": [],
+        "tags": [],
+        "swallowing": "0x0",
+        "focusHistoryID": 0,
+        "inhibitingIdle": false,
+        "xdgTag": "",
+        "xdgDescription": "",
+        "contentType": "none",
+        "tearingHint": false,
+        "stableId": "11"
+    },
+    {
+        "address": "0x5d1a00000012",
+        "mapped": true,
+        "hidden": false,
+        "visible": true,
+        "acceptsInput": true,
+        "at": [
+            2900,
+            200
+        ],
+        "size": [
+            800,
+            600
+        ],
+        "workspace": {
+            "address": "2",
+            "id": 2,
+            "type": "regular",
+            "name": "2"
+        },
+        "floating": true,
+        "monitor": 1,
+        "class": "pavucontrol",
+        "title": "pavucontrol",
+        "initialClass": "pavucontrol",
+        "initialTitle": "pavucontrol",
+        "pid": 1018,
+        "xwayland": false,
+        "pinned": false,
+        "pinFullscreened": false,
+        "fullscreen": 0,
+        "fullscreenClient": 0,
+        "fullscreenHandler": "none",
+        "allowedOverFullscreen": false,
+        "grouped": [],
+        "tags": [],
+        "swallowing": "0x0",
+        "focusHistoryID": 0,
+        "inhibitingIdle": false,
+        "xdgTag": "",
+        "xdgDescription": "",
+        "contentType": "none",
+        "tearingHint": false,
+        "stableId": "12"
+    },
+    {
+        "address": "0x5d1a00000014",
+        "mapped": true,
+        "hidden": false,
+        "visible": true,
+        "acceptsInput": true,
+        "at": [
+            2560,
+            0
+        ],
+        "size": [
+            2304,
+            1440
+        ],
+        "workspace": {
+            "address": "3",
+            "id": 3,
+            "type": "regular",
+            "name": "3"
+        },
+        "floating": false,
+        "monitor": 1,
+        "class": "mpv",
+        "title": "mpv",
+        "initialClass": "mpv",
+        "initialTitle": "mpv",
+        "pid": 1020,
+        "xwayland": false,
+        "pinned": false,
+        "pinFullscreened": false,
+        "fullscreen": 2,
+        "fullscreenClient": 2,
+        "fullscreenHandler": "default",
+        "allowedOverFullscreen": false,
+        "grouped": [],
+        "tags": [],
+        "swallowing": "0x0",
+        "focusHistoryID": 0,
+        "inhibitingIdle": false,
+        "xdgTag": "",
+        "xdgDescription": "",
+        "contentType": "none",
+        "tearingHint": false,
+        "stableId": "14"
+    }
+]

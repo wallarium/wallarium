@@ -1,0 +1,474 @@
+use std::{
+    ops::Deref,
+    sync::{
+        Arc,
+        atomic::{AtomicU8, Ordering},
+    },
+    time::Duration,
+};
+
+use crate::WebError;
+
+pub(crate) const HEADER_BYTES: usize = 64;
+pub(crate) const CONTROL_BYTES: usize = 24;
+pub(crate) const MAX_WIDTH: u32 = 8192;
+pub(crate) const MAX_HEIGHT: u32 = 8192;
+pub(crate) const MAX_FRAME_BYTES: usize = 16 * 1024 * 1024 * 4;
+const MAGIC: [u8; 8] = *b"WLCEF\0\0\x01";
+
+/// A CEF paint copied into host-owned top-left BGRA8 bytes or a GPU slot.
+/// RGB is encoded sRGB; this initial profile uses an opaque background and alpha.
+#[derive(Debug)]
+pub struct OwnedPaint {
+    /// Actual viewport width.
+    pub width: u32,
+    /// Actual viewport height.
+    pub height: u32,
+    /// Bytes per row. GPU paints have stride zero.
+    pub stride: usize,
+    /// Immutable pixels. Check `gpu_slot()` before reading bytes. Return the
+    /// paint with `CefSession::recycle_paint` after consumption.
+    pub pixels: PaintPixels,
+    /// Helper snapshot/callback time since initialization, not compositor PTS.
+    /// Requeued ordinary snapshots retain their original time.
+    pub timestamp: Duration,
+    /// Monotonically increasing transport publication ordinal. Held ordinary pixels
+    /// may receive a later ordinal while retaining their original timestamp.
+    pub sequence: u64,
+    /// Viewport generation assigned by the host.
+    pub generation: u64,
+}
+
+impl OwnedPaint {
+    /// Gives the host GPU slot while this paint's lease is held. Check this
+    /// before reading pixels. GPU paints expose an empty byte slice.
+    #[cfg(target_os = "linux")]
+    pub fn gpu_slot(&self) -> Option<GpuSlot> {
+        self.pixels.gpu_slot()
+    }
+    /// Exact capture-after-dispatch witness for these immutable pixels only.
+    /// Ordinary paints and legacy diagnostic buffers return None.
+    pub fn activation_receipt(&self) -> Option<crate::CefActivationReceipt> {
+        self.pixels.lease.as_ref().and_then(|lease| {
+            lease
+                .activation
+                .then(|| crate::CefActivationReceipt::copied(lease.identity, lease.id.sequence))
+        })
+    }
+    /// Immutable project provenance from its private lease; mutable public headers
+    /// cannot retag an accepted canvas. Unleased diagnostic buffers return None.
+    pub fn source_identity(&self) -> Option<crate::CefFrameIdentity> {
+        self.pixels.lease.as_ref().map(|lease| lease.identity)
+    }
+    /// Canvas region that differs from the last paint of this transport marked with
+    /// [`OwnedPaint::mark_uploaded`]. Paints recycled without the mark keep their damage
+    /// in the next paint. Diagnostic buffers and every base reset report `Full`.
+    pub fn damage(&self) -> PaintDamage {
+        self.pixels
+            .lease
+            .as_ref()
+            .and_then(|lease| lease.damage)
+            .map_or(PaintDamage::Full, |(base, [x, y, width, height])| {
+                PaintDamage::Region {
+                    base_sequence: base.get(),
+                    x: x.into(),
+                    y: y.into(),
+                    width: width.into(),
+                    height: height.into(),
+                }
+            })
+    }
+    /// Records that the consumer's texture now holds exactly these pixels, so the
+    /// next paint's [`OwnedPaint::damage`] is relative to this one. Call only after a
+    /// successful upload and before returning the paint with `recycle_paint`.
+    pub fn mark_uploaded(&mut self) {
+        if let Some(lease) = self.pixels.lease.as_mut() {
+            lease.uploaded = true;
+        }
+    }
+}
+
+/// What changed in a leased canvas since the last paint marked uploaded.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PaintDamage {
+    /// The whole canvas must be uploaded: no uploaded base, or the base was reset.
+    Full,
+    /// Only this rectangle differs from the uploaded paint `base_sequence` of the same
+    /// source identity; pixels outside it are bit-identical to that paint.
+    Region {
+        /// Sequence of the last paint marked uploaded.
+        base_sequence: u64,
+        /// Left edge in pixels.
+        x: u32,
+        /// Top edge in pixels.
+        y: u32,
+        /// Width in pixels, nonzero.
+        width: u32,
+        /// Height in pixels, nonzero.
+        height: u32,
+    },
+}
+
+/// A host GPU slot leased by an immutable paint.
+#[cfg(target_os = "linux")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GpuSlot {
+    /// Index passed to the session's GPU frame sink.
+    pub index: usize,
+    /// Physical frame dimensions in pixels.
+    pub extent: [u32; 2],
+}
+
+/// Immutable owned pixels. Transport-backed pixels carry an opaque canvas lease;
+/// return their owning paint with `CefSession::recycle_paint` after consumption.
+/// Dropping such a lease without returning it makes subsequent polling fail explicitly.
+/// On Linux, check `gpu_slot()` before reading bytes. GPU paints dereference to an
+/// empty slice.
+#[derive(Debug)]
+pub struct PaintPixels {
+    storage: PaintStorage,
+    pub(crate) lease: Option<PaintLease>,
+}
+#[derive(Debug, PartialEq)]
+pub(crate) enum PaintStorage {
+    Cpu(Vec<u8>),
+    #[cfg(target_os = "linux")]
+    Gpu(GpuSlot),
+}
+impl Deref for PaintPixels {
+    type Target = [u8];
+    fn deref(&self) -> &[u8] {
+        match &self.storage {
+            PaintStorage::Cpu(bytes) => bytes,
+            #[cfg(target_os = "linux")]
+            PaintStorage::Gpu(_) => &[],
+        }
+    }
+}
+impl AsRef<[u8]> for PaintPixels {
+    fn as_ref(&self) -> &[u8] {
+        self
+    }
+}
+impl From<Vec<u8>> for PaintPixels {
+    /// Diagnostic pixels have no transport lease and cannot establish a receiver base.
+    fn from(bytes: Vec<u8>) -> Self {
+        Self {
+            storage: PaintStorage::Cpu(bytes),
+            lease: None,
+        }
+    }
+}
+impl PartialEq for PaintPixels {
+    fn eq(&self, other: &Self) -> bool {
+        self.storage == other.storage
+    }
+}
+impl PartialEq<Vec<u8>> for PaintPixels {
+    fn eq(&self, other: &Vec<u8>) -> bool {
+        self.as_ref() == other.as_slice()
+    }
+}
+impl Drop for PaintPixels {
+    fn drop(&mut self) {
+        if let Some(lease) = &self.lease {
+            lease.state.store(2, Ordering::Release);
+        }
+    }
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct CanvasId {
+    pub(crate) epoch: u64,
+    pub(crate) generation: u64,
+    pub(crate) sequence: u64,
+    pub(crate) width: u32,
+    pub(crate) height: u32,
+    pub(crate) document: u64,
+    pub(crate) properties: u64,
+}
+impl CanvasId {
+    /// Same canvas extent and content lineage; only the sequence may differ.
+    pub(crate) fn same_canvas(self, other: Self) -> bool {
+        Self {
+            sequence: other.sequence,
+            ..self
+        } == other
+    }
+}
+#[derive(Debug)]
+pub(crate) struct PaintLease {
+    pub(crate) state: Arc<AtomicU8>,
+    pub(crate) id: CanvasId,
+    pub(crate) identity: crate::CefFrameIdentity,
+    // Exact marker only; identity and sequence already belong to this private lease.
+    pub(crate) activation: bool,
+    pub(crate) patch_base: bool,
+    /// Uploaded base sequence and `[x, y, width, height]` changed since it; `None` is
+    /// full damage. Compact (extent <= 8192) to keep `CefPoll` small.
+    pub(crate) damage: Option<(std::num::NonZeroU64, [u16; 4])>,
+    pub(crate) uploaded: bool,
+}
+impl PaintPixels {
+    /// Host GPU slot with dimensions from the immutable lease.
+    #[cfg(target_os = "linux")]
+    pub fn gpu_slot(&self) -> Option<GpuSlot> {
+        match self.storage {
+            PaintStorage::Cpu(_) => None,
+            PaintStorage::Gpu(slot) => Some(slot),
+        }
+    }
+    pub(crate) fn leased(
+        storage: PaintStorage,
+        state: Arc<AtomicU8>,
+        id: CanvasId,
+        identity: crate::CefFrameIdentity,
+    ) -> Self {
+        Self {
+            storage,
+            lease: Some(PaintLease {
+                state,
+                id,
+                identity,
+                activation: false,
+                patch_base: true,
+                damage: None,
+                uploaded: false,
+            }),
+        }
+    }
+    pub(crate) fn take_lease(mut self) -> (PaintStorage, Option<PaintLease>) {
+        let storage = std::mem::replace(&mut self.storage, PaintStorage::Cpu(Vec::new()));
+        (storage, self.lease.take())
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Header {
+    pub kind: u16,
+    pub generation: u64,
+    pub sequence: u64,
+    pub nanos: u64,
+    pub width: u32,
+    pub height: u32,
+    pub payload: u32,
+}
+impl Header {
+    pub fn encode(self) -> [u8; HEADER_BYTES] {
+        let mut data = [0; HEADER_BYTES];
+        data[..8].copy_from_slice(&MAGIC);
+        data[8..10].copy_from_slice(&1u16.to_le_bytes());
+        data[10..12].copy_from_slice(&self.kind.to_le_bytes());
+        data[12..16].copy_from_slice(&(HEADER_BYTES as u32).to_le_bytes());
+        data[16..24].copy_from_slice(&self.generation.to_le_bytes());
+        data[24..32].copy_from_slice(&self.sequence.to_le_bytes());
+        data[32..40].copy_from_slice(&self.nanos.to_le_bytes());
+        data[40..44].copy_from_slice(&self.width.to_le_bytes());
+        data[44..48].copy_from_slice(&self.height.to_le_bytes());
+        data[48..52].copy_from_slice(&(self.width * 4).to_le_bytes());
+        data[52..56].copy_from_slice(&self.payload.to_le_bytes());
+        if self.kind == 1 {
+            data[56..60].copy_from_slice(&1u32.to_le_bytes()); // BGRA8
+            data[60..64].copy_from_slice(&0u32.to_le_bytes()); // opaque
+        } else if self.kind == 4 {
+            data[48..52].copy_from_slice(&8u32.to_le_bytes()); // stereo frame bytes
+            data[56..60].copy_from_slice(&2u32.to_le_bytes()); // f32 little-endian
+            data[60..64].copy_from_slice(&2u32.to_le_bytes()); // two channels
+        }
+        data
+    }
+
+    pub fn decode(data: &[u8; HEADER_BYTES]) -> Result<Self, WebError> {
+        let u16_at = |offset| u16::from_le_bytes([data[offset], data[offset + 1]]);
+        let u32_at = |offset| {
+            u32::from_le_bytes([
+                data[offset],
+                data[offset + 1],
+                data[offset + 2],
+                data[offset + 3],
+            ])
+        };
+        let u64_at = |offset: usize| {
+            let mut value = [0; 8];
+            value.copy_from_slice(&data[offset..offset + 8]);
+            u64::from_le_bytes(value)
+        };
+        if data[..8] != MAGIC || u16_at(8) != 1 || u32_at(12) != HEADER_BYTES as u32 {
+            return Err(WebError::Browser(
+                "invalid CEF IPC magic/version/header length".into(),
+            ));
+        }
+        let header = Self {
+            kind: u16_at(10),
+            generation: u64_at(16),
+            sequence: u64_at(24),
+            nanos: u64_at(32),
+            width: u32_at(40),
+            height: u32_at(44),
+            payload: u32_at(52),
+        };
+        match header.kind {
+            1 => {
+                let expected = frame_bytes(header.width, header.height)?;
+                if u32_at(48) != header.width * 4
+                    || header.payload as usize != expected
+                    || u32_at(56) != 1
+                    || u32_at(60) != 0
+                {
+                    return Err(WebError::Browser(
+                        "invalid CEF IPC frame stride/length/format/alpha".into(),
+                    ));
+                }
+            }
+            4 if header.width == 48000
+                && (1..=4096).contains(&header.height)
+                && header.payload == header.height * 8
+                && u32_at(48) == 8
+                && u32_at(56) == 2
+                && u32_at(60) == 2 => {}
+            8 if header.payload == 0
+                && header.width == 0
+                && header.height <= 1
+                && header.sequence != 0
+                && u32_at(48) == 0
+                && u32_at(56) == 0
+                && u32_at(60) == 0 => {}
+            6 if header.payload == 0
+                && header.width == 0
+                && header.height == 0
+                && header.generation != 0
+                && header.sequence != 0
+                && matches!(header.nanos, 1 | 2)
+                && u32_at(48) == 0
+                && u32_at(56) == 0
+                && u32_at(60) == 0 => {}
+            7 if header.payload == 0
+                && header.width == 0
+                && header.height == 0
+                && header.generation != 0
+                && header.generation <= u64::from(u32::MAX)
+                && u32_at(48) == 0
+                && u32_at(56) == 0
+                && u32_at(60) == 0 => {}
+            #[cfg(target_os = "linux")]
+            crate::cef_gpu_frames::FAULT_STATUS
+                if header.payload == 0
+                    && header.width == 0
+                    && header.height == 0
+                    && header.generation == 0
+                    && header.nanos == 0
+                    && u32_at(48) == 0
+                    && u32_at(56) == 0
+                    && u32_at(60) == 0
+                    && crate::cef_gpu_frames::CopyFault::decode(header.sequence).is_some() => {}
+            2 | 3 | 5 if header.payload == 0 && header.width == 0 && header.height == 0 => {}
+            _ => {
+                return Err(WebError::Browser(
+                    "invalid CEF IPC message kind or control payload".into(),
+                ));
+            }
+        }
+        Ok(header)
+    }
+}
+
+pub(crate) fn frame_bytes(width: u32, height: u32) -> Result<usize, WebError> {
+    if width == 0
+        || height == 0
+        || width > MAX_WIDTH
+        || height > MAX_HEIGHT
+        || u64::from(width) * u64::from(height) > 16 * 1024 * 1024
+    {
+        return Err(WebError::Limit(
+            "CEF physical paint exceeds8192axis/16MiPixel budget",
+        ));
+    }
+    Ok(width as usize * height as usize * 4)
+}
+
+pub(crate) fn viewport_control(viewport: crate::CefViewport, generation: u64) -> [u8; 32] {
+    let mut data = [0; 32];
+    data[..4].copy_from_slice(b"WLVP");
+    data[4..8].copy_from_slice(&viewport.css_size()[0].to_le_bytes());
+    data[8..12].copy_from_slice(&viewport.css_size()[1].to_le_bytes());
+    data[12..20].copy_from_slice(&generation.to_le_bytes());
+    data[20..24].copy_from_slice(&1u32.to_le_bytes());
+    data[24..28].copy_from_slice(&viewport.scale120().to_le_bytes());
+    data
+}
+
+pub(crate) fn control(width: u32, height: u32, generation: u64) -> [u8; CONTROL_BYTES] {
+    let mut data = [0; CONTROL_BYTES];
+    data[..4].copy_from_slice(b"WLCC");
+    data[4..8].copy_from_slice(&width.to_le_bytes());
+    data[8..12].copy_from_slice(&height.to_le_bytes());
+    data[12..20].copy_from_slice(&generation.to_le_bytes());
+    data[20..24].copy_from_slice(&1u32.to_le_bytes());
+    data
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn malformed_frames_fail_before_payload_allocation() {
+        let valid = Header {
+            kind: 1,
+            generation: 3,
+            sequence: 7,
+            nanos: 123,
+            width: 128,
+            height: 96,
+            payload: 128 * 96 * 4,
+        }
+        .encode();
+        assert_eq!(Header::decode(&valid).expect("valid header").sequence, 7);
+        for range in [0..8, 8..10, 12..16, 40..44, 48..52, 52..56, 56..60, 60..64] {
+            let mut invalid = valid;
+            invalid[range.clone()].fill(255);
+            assert!(
+                Header::decode(&invalid).is_err(),
+                "corrupted field {range:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn pcm_header_rejects_wrong_rate_channels_format_and_oversized_blocks() {
+        let valid = Header {
+            kind: 4,
+            generation: 1,
+            sequence: 0,
+            nanos: 0,
+            width: 48000,
+            height: 1024,
+            payload: 8192,
+        }
+        .encode();
+        assert_eq!(
+            Header::decode(&valid).expect("stereo PCM header").payload,
+            8192
+        );
+        for offset in [40, 44, 48, 52, 56, 60] {
+            let mut corrupt = valid;
+            corrupt[offset..offset + 4].copy_from_slice(&u32::MAX.to_le_bytes());
+            assert!(
+                Header::decode(&corrupt).is_err(),
+                "reject PCM field {offset} before allocation"
+            );
+        }
+        let oversized = Header {
+            kind: 4,
+            generation: 1,
+            sequence: 0,
+            nanos: 0,
+            width: 48000,
+            height: 4097,
+            payload: 4097 * 8,
+        }
+        .encode();
+        assert!(
+            Header::decode(&oversized).is_err(),
+            "CEF callback block cap enforced before allocation"
+        );
+    }
+}

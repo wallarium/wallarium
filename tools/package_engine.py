@@ -1,0 +1,599 @@
+"""Install or switch an engine release (decision `packaging/engine-install-first-install`).
+
+Plan first. With an installed launcher, stop a running service before switching.
+Without a launcher, require a stopped service for first install. Write the
+launcher, unit and install.json and reload systemd. Start if the service was
+running or --start was given, then check and report the new manager's readiness.
+"""
+
+import argparse
+import json
+import os
+import re
+import shutil
+import socket
+import stat
+import subprocess
+import sys
+import time
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import package as pkg  # noqa: E402  (shared file helpers; package.py dispatches here)
+from package import PackageError, require  # noqa: E402
+
+UNIT = "wallarium.service"
+LAUNCHER = "wallarium-session"
+LAUNCHER_TEMPLATE = "wallarium-session.in"
+RELEASE_TEMPLATES = "share/systemd"
+CHECKOUT_DIST = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "dist/systemd")
+ENGINE_BINARIES = ("wallarium", "wlr-cef-helper", "wlr-shader-worker", "wlr-script-worker")
+GUI_BINARIES = ("wallarium-picker", "wallarium-tray")
+RELEASE_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._+-]{0,127}")
+SET_ASIDE_NAME = re.compile(r"^.+\.old-v(?:-?[0-9]+|unknown)$")
+MAX_TEXT = 64 << 10
+MAX_JSON_FILE = 1 << 20
+DEFAULT_WATCH = 45
+# The control protocol the binaries of this checkout speak: wlr-control's PROTOCOL_VERSION. The
+# installer always runs from the checkout (tools/ next to crates/), so it is read from the source
+# instead of a literal that drifts with every protocol change; lazily, by engine-install only, so
+# --help and the GUI commands work without the source.
+PROTOCOL_SOURCE = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+                               "crates/wlr-control/src/protocol/envelope.rs")
+
+
+def wlr_control_protocol(source=PROTOCOL_SOURCE):
+    """`pub const PROTOCOL_VERSION: u32 = N;` of wlr-control, exactly once, 1..4294967295."""
+    try:
+        with open(source, encoding="utf-8") as stream:
+            text = stream.read()
+    except OSError as error:
+        raise PackageError(f"control protocol: cannot read {source}: {error}") from error
+    found = re.findall(r"^pub const PROTOCOL_VERSION: u32 = ([0-9]{1,10});$", text, re.M)
+    require(len(found) == 1, f"control protocol: {source}: expected one `pub const PROTOCOL_VERSION: u32 = N;`")
+    protocol = int(found[0])
+    require(1 <= protocol <= 0xFFFFFFFF,
+            f"control protocol: {source}: PROTOCOL_VERSION must be in 1..4294967295: {protocol}")
+    return protocol
+
+
+def release_protocol(release):
+    """`control_protocol` of the release's release-info.json (written by release-archive, whose
+    archives install without the source), or None when the release does not record it."""
+    data, _ = read(release + "/release-info.json", "release-info.json")
+    if data is None:
+        return None
+    info = pkg.decode(data)
+    require(isinstance(info, dict), f"{release}/release-info.json: expected an object")
+    if "control_protocol" not in info:
+        return None
+    protocol = info["control_protocol"]
+    require(type(protocol) is int and 1 <= protocol <= 0xFFFFFFFF,
+            f"{release}/release-info.json: control_protocol must be an integer in 1..4294967295: {protocol!r}")
+    return protocol
+
+
+HELLO_TIMEOUT = 5
+STATUS_TIMEOUT = 4
+
+
+def log(out, text):
+    out.write(text + "\n")
+    out.flush()
+
+
+# ---------------------------------------------------------------- locations
+
+
+def locations(environ, boot_id=None, releases_dir=None):
+    home = environ.get("HOME")
+    require(home and home.startswith("/"), "HOME must be an absolute path")
+    home = home.rstrip("/")
+
+    def xdg(name, fallback):
+        value = environ.get(name)
+        return value.rstrip("/") if value and value.startswith("/") else home + fallback
+
+    config, data = xdg("XDG_CONFIG_HOME", "/.config"), xdg("XDG_DATA_HOME", "/.local/share")
+    install = data + "/" + pkg.INSTALL_FILE
+    if boot_id is None:
+        with open("/proc/sys/kernel/random/boot_id", encoding="ascii") as stream:
+            boot_id = stream.read().strip()
+    boot = boot_id[:8]
+    require(re.fullmatch(r"[0-9a-f]{8}", boot) is not None, f"unexpected boot id {boot_id!r}")
+    return {
+        "launcher": home + "/.local/bin/" + LAUNCHER,
+        "unit": config + "/systemd/user/" + UNIT,
+        "dropins": config + "/systemd/user/" + UNIT + ".d",
+        # The launcher imports this file under HOME, independently of XDG_CONFIG_HOME.
+        "desired": home + "/.config/wallarium/desired.json",
+        "install": install,
+        "pending": os.path.join(os.path.dirname(install), "engine-install-pending.json"),
+        "store": home + "/.local/state/wallarium-store/" + boot,
+        "intent": home + "/.local/state/wallarium/intent.json",
+        "releases": pkg.absolute(releases_dir or home + "/.local/opt/wallarium/releases"),
+    }
+
+
+def read(path, label, absent=True, limit=MAX_JSON_FILE):
+    return pkg.read_small(path, limit, label, absent=absent)
+
+
+# ---------------------------------------------------------------- pure parts
+
+
+def render_launcher(template, engine):
+    """Substitute the engine line only; the template's comment that names @ENGINE@ stays."""
+    text = template.decode("utf-8")
+    require(text.count("\nengine='@ENGINE@'\n") == 1, "launcher template must have one engine='@ENGINE@' line")
+    require("'" not in engine and "\n" not in engine, f"unsupported character in engine path: {engine!r}")
+    return text.replace("\nengine='@ENGINE@'\n", f"\nengine='{engine}'\n").encode()
+
+
+def release_workers(release, target_dir=None):
+    """`workers` of the release: its helper binaries, or those `--from-target` will copy into it."""
+    return {key: release + "/" + rel for key, rel in pkg.INSTALL_WORKERS.items()
+            if os.path.isfile(release + "/" + rel)
+            or (target_dir is not None and os.path.isfile(target_dir + "/" + os.path.basename(rel)))}
+
+
+# ---------------------------------------------------------------- systemctl and readiness
+
+
+class Systemd:
+    def __init__(self, systemctl):
+        self.systemctl = systemctl
+
+    def run(self, *arguments, check=True, timeout=90):
+        command = [self.systemctl, "--user", *arguments]
+        result = subprocess.run(command, capture_output=True, text=True, timeout=timeout)
+        if check and result.returncode != 0:
+            raise PackageError(f"{' '.join(command)} failed ({result.returncode}): {result.stderr.strip()[-400:]}")
+        return result
+
+    def active(self):
+        return self.run("is-active", UNIT, check=False).stdout.strip()
+
+    def show(self, prop, timeout=90):
+        return self.run("show", "-p", prop, "--value", UNIT, check=False, timeout=timeout).stdout.strip()
+
+
+def hello(store, protocol, timeout=HELLO_TIMEOUT):
+    """Send an installer hello and return the first line from the control socket."""
+    request = json.dumps({"hello": {"protocol": protocol, "client": "engine-install"}}) + "\n"
+    deadline = time.monotonic() + timeout
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as connection:
+        connection.settimeout(timeout)
+        connection.connect(os.path.join(store, "manager.sock"))
+        connection.settimeout(max(0, deadline - time.monotonic()))
+        connection.sendall(request.encode("utf-8"))
+        reply = bytearray()
+        while len(reply) < MAX_TEXT:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError("control hello timed out")
+            connection.settimeout(remaining)
+            chunk = connection.recv(min(4096, MAX_TEXT - len(reply)))
+            if not chunk:
+                break
+            line, newline, _ = chunk.partition(b"\n")
+            reply.extend(line)
+            if newline:
+                return reply.decode("utf-8", errors="replace")
+    raise PackageError(f"control hello returned no complete line: {bytes(reply[:400])!r}")
+
+
+def engine_status(engine, store, timeout=STATUS_TIMEOUT):
+    """Read the JSON reply from the new engine's manager status command."""
+    result = subprocess.run([engine, "manager", "status", "--state-dir", store],
+                            capture_output=True, timeout=timeout)
+    require(result.returncode == 0, f"exit {result.returncode}; reply: "
+            f"{(result.stderr or result.stdout)[-400:].decode('utf-8', errors='replace').strip()!r}")
+    try:
+        return json.loads(result.stdout)
+    except (ValueError, RecursionError) as error:
+        raise PackageError(f"invalid JSON reply: {result.stdout[:400]!r}") from error
+
+
+def status_problem(value):
+    """Return the readiness failure, if any, from the new CLI's typed status."""
+    if not (isinstance(value, dict) and value.get("type") == "status"
+            and isinstance(value.get("outputs"), list)):
+        return f"expected a typed status with an outputs list, received {repr(value)[:400]}"
+    diagnostics = value.get("diagnostics")
+    recovery = diagnostics.get("service_recovery") if isinstance(diagnostics, dict) else None
+    if not (isinstance(recovery, dict) and recovery.get("automatic_supported") is True):
+        return "service_recovery.automatic_supported is not true"
+
+    failed, pending = [], []
+    for output in value["outputs"]:
+        if not (isinstance(output, dict) and isinstance(output.get("name"), str)
+                and isinstance(output.get("stage"), str) and isinstance(output.get("connected"), bool)
+                and isinstance(output.get("enabled"), bool) and "desired" in output):
+            return "invalid output in typed manager status"
+        name, stage = output["name"], output["stage"]
+        if stage in ("failed", "recovery-required"):
+            failed.append(f"{name} ({stage})")
+        elif stage != "active" and output["connected"] and output["enabled"] and output["desired"] is not None:
+            pending.append(name)
+    if failed:
+        return "unhealthy outputs: " + ", ".join(sorted(failed))
+    if pending:
+        return "not active: " + ", ".join(sorted(pending))
+    return None
+
+
+def wait_for_manager(systemd, engine, store, protocol, seconds, sleep, proc, status, read_hello):
+    deadline = time.monotonic() + seconds
+
+    def timeout(limit=90):
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError("wait budget exhausted")
+        return min(limit, remaining)
+
+    reason = "unit state: wait budget exhausted"
+    while time.monotonic() < deadline:
+        condition = "unit state"
+        try:
+            state = systemd.show("ActiveState", timeout())
+            if state in ("failed", "inactive"):
+                return None, None, f"unit is {state}"
+            require(state == "active", f"expected active, received {state!r}")
+
+            condition = "main process"
+            pid = systemd.show("MainPID", timeout())
+            require(re.fullmatch(r"[1-9][0-9]*", pid) is not None, f"invalid MainPID {pid!r}")
+            exe = os.path.join(proc, pid, "exe")
+            try:
+                matches = os.path.samefile(exe, engine)
+            except OSError as error:
+                raise PackageError(f"cannot identify MainPID {pid} at {exe}: {error}") from error
+            if not matches:
+                raise PackageError(f"{pid} runs {os.readlink(exe)}, expected {engine}")
+
+            condition = "control protocol"
+            reply = (hello(store, protocol, timeout(HELLO_TIMEOUT)) if read_hello is None
+                     else read_hello(store))
+            try:
+                response = json.loads(reply)
+            except (ValueError, RecursionError):
+                response = None
+            greeting = response.get("hello") if isinstance(response, dict) else None
+            version = greeting.get("protocol") if isinstance(greeting, dict) else None
+            require(type(version) is int and version == protocol,
+                    f"expected hello protocol {protocol}, received {reply[:400]!r}")
+
+            condition = "manager status"
+            value = (engine_status(engine, store, timeout(STATUS_TIMEOUT)) if status is None
+                     else status(engine, store))
+            problem = status_problem(value)
+            require(problem is None, problem)
+
+            # The same process must still be active after both replies.
+            condition = "unit state"
+            state = systemd.show("ActiveState", timeout())
+            if state in ("failed", "inactive"):
+                return None, None, f"unit is {state}"
+            require(state == "active", f"expected active, received {state!r}")
+            condition = "main process"
+            current_pid = systemd.show("MainPID", timeout())
+            require(current_pid == pid and os.path.samefile(exe, engine),
+                    f"main process changed during readiness checks (MainPID {current_pid!r})")
+            return int(pid), value["outputs"], None
+        except (PackageError, OSError, subprocess.TimeoutExpired) as error:
+            reason = f"{condition}: {error}"
+
+        remaining = deadline - time.monotonic()
+        if remaining > 0:
+            sleep(min(1, remaining))
+    return None, None, reason
+
+
+# ---------------------------------------------------------------- release
+
+
+def check_release(release):
+    require(os.path.isdir(release) and not os.path.islink(release), f"release directory missing: {release}")
+    for name in ENGINE_BINARIES:
+        pkg.check_elf(release + "/bin/" + name, "release binary")
+
+
+def assemble_release(target_dir, release, licenses_from, out, templates):
+    """Copy binaries from target/release and systemd templates into a new release."""
+    require(not os.path.lexists(release), f"release already exists (releases are immutable): {release}")
+    names = [*ENGINE_BINARIES, *[name for name in GUI_BINARIES if os.path.exists(target_dir + "/" + name)]]
+    digests = {}
+    for name in names:
+        pkg.check_elf(target_dir + "/" + name, "built binary")
+        digests[name] = pkg.file_digest(target_dir + "/" + name, "built binary")
+    staging = release + ".partial"
+    require(not os.path.lexists(staging), f"leftover partial release: {staging}")
+    os.makedirs(staging + "/bin", mode=0o755)
+    for name in names:
+        pkg.copy_file(target_dir + "/" + name, staging + "/bin/" + name, 0o755, digests[name])
+    os.makedirs(staging + "/" + RELEASE_TEMPLATES, mode=0o755)
+    for name, data in templates.items():
+        pkg.atomic_write(f"{staging}/{RELEASE_TEMPLATES}/{name}", data, 0o644)
+    if licenses_from and os.path.isdir(licenses_from + "/licenses"):
+        shutil.copytree(licenses_from + "/licenses", staging + "/licenses", symlinks=False)
+    info = {"release": os.path.basename(release),
+            "assembled": time.strftime("%Y-%m-%dT%H:%M:%S%z"), "sha256": digests}
+    pkg.atomic_write(staging + "/release-info.json", pkg.encode(info), 0o644)
+    os.rename(staging, release)
+    log(out, f"assembled release {release} ({len(names)} binaries)")
+
+
+# ---------------------------------------------------------------- install
+
+
+def read_pending_install(path):
+    try:
+        data, _ = read(path, "pending engine install receipt", limit=MAX_TEXT)
+        if data is None:
+            return None
+        receipt = pkg.decode(data)
+        pkg.fields(receipt, ("version", "release", "start"), "receipt")
+        require(type(receipt["version"]) is int and receipt["version"] == 2, "expected version 2")
+        release = pkg.absolute(receipt["release"])
+        require(RELEASE_ID.fullmatch(os.path.basename(release)) is not None, "invalid release name")
+        require(type(receipt["start"]) is bool, "start must be a boolean")
+        return receipt
+    except (PackageError, OSError) as error:
+        raise PackageError(f"invalid pending engine install receipt {path}: {error}; remove it by hand") from error
+
+
+def plan(loc, release, out, cef_runtime=None, target_dir=None, *, completing=False):
+    """Everything engine-install would write, computed without changing anything."""
+    first_install = not os.path.lexists(loc["launcher"])
+    old_launcher, old_release = None, None
+    old_engine = "none (first install)"
+    if not first_install:
+        old_launcher, _ = read(loc["launcher"], "launcher", absent=False, limit=MAX_TEXT)
+        old_engine = pkg.launcher_engine(old_launcher)
+        old_release = os.path.dirname(os.path.dirname(old_engine))
+        releases = os.path.dirname(release)
+        require(os.path.dirname(old_release) == releases,
+                f"old release {old_release} is not in {releases}; pass --release-dir inside the same releases directory")
+    old_unit, _ = read(loc["unit"], "unit", limit=MAX_TEXT)
+    templates_dir = CHECKOUT_DIST if target_dir is not None else release + "/" + RELEASE_TEMPLATES
+    if target_dir is None:
+        require(all(os.path.isfile(templates_dir + "/" + name) for name in (LAUNCHER_TEMPLATE, UNIT)),
+                f"{release} lacks one or both templates in {RELEASE_TEMPLATES} and cannot be installed — "
+                "build a new one with --from-target")
+    templates = {name: read(templates_dir + "/" + name, "systemd template", absent=False, limit=MAX_TEXT)[0]
+                 for name in (LAUNCHER_TEMPLATE, UNIT)}
+    engine = release + "/bin/wallarium"
+    install, install_mode = read(loc["install"], "install.json")
+    if cef_runtime is None:
+        cef_runtime = pkg.cef_runtime_from_record(install)
+    record = pkg.install_record(UNIT, loc["launcher"], engine, release_workers(release, target_dir), cef_runtime)
+    files = [
+        (loc["launcher"], old_launcher, render_launcher(templates[LAUNCHER_TEMPLATE], engine), 0o700),
+        (loc["unit"], old_unit, templates[UNIT], 0o644),
+        (loc["install"], install, record, install_mode or 0o600),
+    ]
+    same_release = old_release == release
+    if same_release and not completing:
+        require(any(before != after for _, before, after, _ in files),
+                f"{release} is already the installed release")
+    require(not os.path.lexists(loc["dropins"]),
+            f"unit drop-ins {loc['dropins']} exist; the manager refuses them — remove them by hand first")
+    lines = [f"engine-install {release}:",
+             f"  old engine  {old_engine}",
+             f"  new engine  {engine}",
+             f"  templates   {templates_dir}"]
+    for path, before, after, _ in files:
+        kind = "create" if before is None else "replace"
+        if not first_install and after == before:
+            kind = "unchanged"
+        lines.append(f"  {kind:<9} {path}")
+    if first_install:
+        lines.append("  order: files above -> daemon-reload -> start (only with --start) -> check manager")
+    else:
+        lines.append(f"  order: systemctl --user stop {UNIT} (old launcher) -> files above"
+                     " -> daemon-reload -> start (if previously running or with --start) -> check manager")
+    lines.append("State of another version is set aside as *.old-v<N>. "
+                 "Choose wallpapers again after a clean start.")
+    if completing:
+        lines.append(f"note: completing an interrupted install of {release}")
+    elif same_release:
+        lines.append(f"note: updating installation files for {release}")
+    if install is None:
+        lines.append(f"note: no install.json (gui-install not run); created for {UNIT} with the workers")
+    log(out, "\n".join(lines))
+    return old_release, engine, templates, files
+
+
+def set_aside_files(loc):
+    """The paths and inodes of regular set-aside files in the manager's state directories."""
+    files = set()
+    directories = {os.path.dirname(loc["intent"]), loc["store"], os.path.dirname(loc["desired"])}
+    for directory in directories:
+        try:
+            entries = os.scandir(directory)
+        except (FileNotFoundError, NotADirectoryError):
+            continue
+        with entries:
+            for entry in entries:
+                if not SET_ASIDE_NAME.fullmatch(entry.name):
+                    continue
+                try:
+                    info = entry.stat(follow_symlinks=False)
+                except FileNotFoundError:
+                    continue
+                if stat.S_ISREG(info.st_mode):
+                    files.add((entry.path, info.st_ino))
+    return files
+
+
+def install(release, environ=None, systemctl=None, watch=DEFAULT_WATCH, dry_run=False,
+            target_dir=None, boot_id=None, releases_dir=None, status=None,
+            out=sys.stdout, sleep=time.sleep, cef_runtime=None, proc="/proc", hello=None, *, start=False):
+    environ = os.environ if environ is None else environ
+    loc = locations(environ, boot_id, releases_dir)
+    release = pkg.absolute(release if "/" in release else loc["releases"] + "/" + release)
+    require(RELEASE_ID.fullmatch(os.path.basename(release)) is not None, f"bad release name: {release}")
+    require(os.path.dirname(release) == loc["releases"],
+            f"release must be in {loc['releases']} (or pass --releases-dir)")
+    pending_path = loc["pending"]
+    pending = read_pending_install(pending_path)
+    completing = pending is not None
+    if pending is not None:
+        interrupted = pending["release"]
+        require(interrupted == release, f"an interrupted install of {interrupted} is pending ({pending_path}); "
+                f"rerun engine-install --release-dir {interrupted} first")
+        # A receipt is written only after the release has been assembled.
+        target_dir = None
+    systemctl = systemctl or shutil.which("systemctl", path=environ.get("PATH"))
+    require(systemctl and systemctl.startswith("/"), "systemctl not found")
+    protocol = release_protocol(release) if target_dir is None else None
+    if protocol is None:
+        protocol = wlr_control_protocol(PROTOCOL_SOURCE)
+    if target_dir is None:
+        check_release(release)
+    else:
+        require(not os.path.lexists(release), f"release already exists: {release}")
+        for name in ENGINE_BINARIES:
+            pkg.check_elf(target_dir + "/" + name, "built binary")
+    old_release, engine, templates, files = plan(loc, release, out, cef_runtime, target_dir,
+                                                completing=completing)
+    first_install = old_release is None
+    systemd = Systemd(systemctl)
+    if first_install:
+        state = systemd.active()
+        require(state in ("inactive", "failed", ""),
+                f"{UNIT} is running without a launcher (state {state}); the installer cannot stop it. "
+                f"Run systemctl --user stop {UNIT} by hand, then retry")
+    if dry_run:
+        log(out, "dry-run: nothing changed")
+        return {"status": "dry-run", "release": release}
+    if target_dir is not None:
+        assemble_release(target_dir, release, old_release, out, templates)
+
+    active = not first_install and systemd.active() == "active"
+    if pending is None:
+        pending = {"version": 2, "release": release, "start": active or start}
+        os.makedirs(os.path.dirname(pending_path), mode=0o700, exist_ok=True)
+        pkg.atomic_write(pending_path, pkg.encode(pending), 0o600)
+
+    result = switch_release(loc, release, engine, files, systemd, out, watch, sleep, proc, status, hello,
+                            protocol=protocol, active=active, first_install=first_install,
+                            completing=completing, start=pending["start"])
+    os.unlink(pending_path)
+    return result
+
+
+def switch_release(loc, release, engine, files, systemd, out, watch, sleep, proc, status, hello,
+                   *, protocol, active, first_install, completing, start):
+    if active:
+        log(out, f"stopping {UNIT} (old launcher)")
+        systemd.run("stop", UNIT, check=False)
+        state, result = systemd.active(), systemd.show("Result")
+        if state == "active" or result not in ("success", ""):
+            systemd.run("reset-failed", UNIT, check=False)
+            restarted = systemd.run("start", UNIT, check=False)
+            outcome = "old release restarted" if restarted.returncode == 0 else "old release restart failed"
+            reason = f"unclean stop (state {state}, result {result}); {outcome}, nothing switched"
+            log(out, f"aborted: {reason}")
+            return {"status": "aborted", "release": release, "reason": reason}
+    before = set_aside_files(loc)
+    # Check for an external start before replacing the installation files (audit C5).
+    state = systemd.active()
+    stopped_states = ("inactive", "failed")
+    if (first_install or completing) and not active:
+        # The first daemon-reload may still be pending even if the launcher was written.
+        stopped_states += ("",)
+    if state not in stopped_states:
+        reason = f"service started by someone else during the switch (state {state}); nothing switched"
+        log(out, f"aborted: {reason}")
+        return {"status": "aborted", "release": release, "reason": reason}
+    for path, before_data, data, mode in files:
+        if not first_install and before_data == data:
+            continue
+        os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
+        pkg.atomic_write(path, data, mode)
+        log(out, f"wrote {path}")
+    systemd.run("daemon-reload")
+    if not start:
+        log(out, f"{UNIT} installed without starting it. "
+                 f"Start: {systemd.systemctl} --user start {UNIT}")
+        return {"status": "installed-not-started", "release": release}
+
+    try:
+        systemd.run("reset-failed", UNIT, check=False)
+        started = systemd.run("start", UNIT, check=False)
+    except (OSError, subprocess.TimeoutExpired) as error:
+        reason = f"systemctl start: {error}"
+    else:
+        pid, outputs, reason = wait_for_manager(systemd, engine, loc["store"], protocol,
+                                                watch, sleep, proc, status, hello)
+        if reason is not None and started.returncode != 0:
+            reason += f"; systemctl start exited {started.returncode}: {started.stderr.strip()[-400:]}"
+    if reason is not None:
+        log(out, f"the new release did not come up: {reason}; nothing was rolled back. "
+                 f"See: journalctl --user -u {UNIT} -b")
+        return {"status": "not-up", "release": release, "reason": reason}
+
+    set_aside = sorted(path for path, _ in set_aside_files(loc) - before)
+    log(out, f"manager active (pid {pid}, {engine})")
+    log(out, f"control protocol {protocol}")
+    if outputs:
+        log(out, "outputs:")
+        for output in outputs:
+            log(out, f"  {output.get('name')}: {output.get('stage')}" if isinstance(output, dict)
+                else f"  {output!r}")
+    else:
+        log(out, "outputs: none")
+    if set_aside:
+        log(out, "set aside:")
+        for path in set_aside:
+            log(out, f"  {path}")
+    else:
+        log(out, "set aside: none")
+    return {"status": "installed", "release": release, "pid": pid, "engine": engine,
+            "control_protocol": protocol, "outputs": outputs, "set_aside": set_aside}
+
+
+# ---------------------------------------------------------------- CLI
+
+
+def add_parser(commands):
+    description = "install or switch the engine service to a new release"
+    child = commands.add_parser("engine-install", help=description, description=description)
+    child.add_argument("--release-dir", required=True,
+                       help="release directory (or its name) in the releases directory")
+    child.add_argument("--from-target", help="cargo target/release to assemble the release from "
+                                             "(the release directory must not exist yet)")
+    child.add_argument("--releases-dir", help="default ~/.local/opt/wallarium/releases")
+    child.add_argument("--systemctl", help="systemctl binary (default: from PATH)")
+    child.add_argument("--watch", type=int, default=DEFAULT_WATCH,
+                       help=f"seconds to wait for the new manager to come up (default {DEFAULT_WATCH})")
+    child.add_argument("--cef-runtime", help="absolute CEF runtime directory written to install.json "
+                                             "(default: kept from install.json)")
+    child.add_argument("--start", action="store_true", help="start the service even if it was stopped or absent")
+    child.add_argument("--dry-run", action="store_true", help="print the plan and change nothing")
+
+
+def run(args):
+    try:
+        require(1 <= args.watch <= 600, "--watch must be 1..600 seconds")
+        result = install(args.release_dir, systemctl=args.systemctl,
+                         watch=args.watch, dry_run=args.dry_run,
+                         target_dir=pkg.absolute(args.from_target) if args.from_target else None,
+                         releases_dir=args.releases_dir,
+                         cef_runtime=args.cef_runtime, start=args.start)
+    except (PackageError, OSError, UnicodeError, subprocess.TimeoutExpired) as error:
+        print(f"package: {error}", file=sys.stderr)
+        return 1
+    print(json.dumps(result, sort_keys=True))
+    return 0 if result["status"] in ("installed", "dry-run", "installed-not-started") else 3
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    add_parser(parser.add_subparsers(dest="command", required=True))
+    return run(parser.parse_args(argv))
+
+
+if __name__ == "__main__":
+    sys.exit(main())

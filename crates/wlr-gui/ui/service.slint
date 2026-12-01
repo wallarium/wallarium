@@ -1,0 +1,202 @@
+// The manager's OS service (systemd user unit): start it when the manager is not
+// running, turn it off completely. Rust side: src/bin/wallarium-picker/service_ui.rs,
+// logic: wlr_gui::service. Shown only when the capability is available.
+
+import { Reveal } from "notice.slint";
+import { Theme } from "theme.slint";
+import { Backend } from "backend.slint";
+import { Button, Callout, Row } from "widgets.slint";
+import { ErrorText } from "errors.slint";
+
+export global ServiceBackend {
+    in property <bool> available: false;
+    in property <string> unit;
+    // The installation file the unit came from: its path and whose it is (user's or the package's).
+    in property <string> install-source;
+    // Why the capability is unavailable (shown as a muted line in settings).
+    in property <string> reason;
+    // ErrorKey of an installation file error (wlr_gui::errors::install_key): when
+    // not 0, ErrorText.what/todo are shown and `reason` goes under "Details".
+    in property <int> reason-key: 0;
+    // The field the installation file error names (from the error, not its text); "" — none.
+    in property <string> reason-field;
+    // Last known unit state: 0 unknown, 1 running, 2 stopped, 3 failed, 4 starting, 5 stopping.
+    in property <int> state: 0;
+    // 0 idle, 1 starting, 2 stopping.
+    in property <int> busy: 0;
+    // Can this session show the tray icon (wlr_gui::tray_host::HostStatus::code):
+    // 0 not asked yet or no tray on this OS, 1 available,
+    // 2 no StatusNotifierWatcher, 3 the session bus could not be asked.
+    in property <int> tray-host: 0;
+    // Why the session bus could not be asked (tray-host 3).
+    in property <string> tray-host-detail;
+
+    // Toast headlines Rust needs in the user's language.
+    out property <string> started-label: @tr("Wallpaper service started");
+    out property <string> stopped-label: @tr("Wallpaper service turned off");
+    out property <string> failed-label: @tr("Could not control the wallpaper service");
+
+    callback start();
+    callback stop();
+    // Reads the state once (on a user action, never on a timer).
+    callback query();
+    // The connection to the manager entered the offline state.
+    callback offline();
+    // Asks once whether a StatusNotifierWatcher is in the session (page opened, never a timer).
+    callback probe-tray-host();
+}
+
+// "Start the service" for the offline notice.
+export component ServiceStartButton inherits VerticalLayout {
+    in property <bool> enabled: true;
+    alignment: center;
+    if ServiceBackend.available && ServiceBackend.state != 1 && ServiceBackend.state != 4: Button {
+        height: 28px;
+        text: ServiceBackend.busy == 1 ? @tr("Starting the service…") : @tr("Start the service");
+        alt-text: ServiceBackend.busy == 1 ? @tr("Start the service") : @tr("Starting the service…");
+        variant: 0;
+        compact: true;
+        has-icon: true;
+        icon: @image-url("icons/play.svg");
+        enabled: root.enabled && ServiceBackend.busy == 0;
+        clicked => { ServiceBackend.start(); }
+    }
+}
+
+// Body of the "Wallpaper service" card in settings.
+export component ServiceSection inherits VerticalLayout {
+    property <bool> online: Backend.link-state == 1;
+    property <bool> running: online || ServiceBackend.state == 1 || ServiceBackend.state == 4;
+    property <bool> confirming: false;
+    spacing: 12px;
+    init => {
+        if ServiceBackend.available {
+            ServiceBackend.query();
+        }
+        ServiceBackend.probe-tray-host();
+    }
+
+    if !ServiceBackend.available && ServiceBackend.reason-key == 0: Text {
+        text: @tr("Service control unavailable: {}", ServiceBackend.reason);
+        color: Theme.faint;
+        font-size: Theme.font-s;
+        wrap: word-wrap;
+    }
+    if !ServiceBackend.available && ServiceBackend.reason-key != 0: VerticalLayout {
+        spacing: 4px;
+        Text {
+            text: ServiceBackend.reason-field == ""
+                ? @tr("Service control unavailable: {}", ErrorText.what(ServiceBackend.reason-key))
+                : @tr("Service control unavailable: {} Field: {}.", ErrorText.what(ServiceBackend.reason-key), ServiceBackend.reason-field);
+            color: Theme.muted;
+            font-size: Theme.font-s;
+            wrap: word-wrap;
+        }
+        Text {
+            text: ErrorText.todo(ServiceBackend.reason-key);
+            color: Theme.faint;
+            font-size: Theme.font-s;
+            wrap: word-wrap;
+        }
+        Text {
+            text: @tr("Details: {}", ServiceBackend.reason);
+            color: Theme.faint;
+            font-size: Theme.font-s;
+            wrap: word-wrap;
+        }
+    }
+    if ServiceBackend.available: Row {
+        label: @tr("Service {}", ServiceBackend.unit);
+        hint: ServiceBackend.busy == 1 ? @tr("Starting…")
+            : ServiceBackend.busy == 2 ? @tr("Turning off…")
+            : root.running ? @tr("Running.")
+            : ServiceBackend.state == 2 ? @tr("Off. The wallpapers come back once the service starts.")
+            : ServiceBackend.state == 3 ? @tr("Stopped after a failure.")
+            : @tr("State unknown.");
+        alt-hint: @tr("Off. The wallpapers come back once the service starts.");
+        VerticalLayout {
+            alignment: center;
+            Button {
+                text: root.running
+                    ? (ServiceBackend.busy == 2 ? @tr("Turning the service off…") : @tr("Turn the service off completely"))
+                    : (ServiceBackend.busy == 1 ? @tr("Starting the service…") : @tr("Start the service"));
+                alt-text: @tr("Turn the service off completely");
+                variant: root.running ? 3 : 0;
+                has-icon: true;
+                icon: root.running ? @image-url("icons/stop.svg") : @image-url("icons/play.svg");
+                enabled: ServiceBackend.busy == 0 && (!root.running || !root.confirming);
+                clicked => {
+                    if root.running {
+                        root.confirming = true;
+                    } else {
+                        ServiceBackend.start();
+                    }
+                }
+            }
+        }
+    }
+    if ServiceBackend.available: Text {
+        text: @tr("Installation file: {}", ServiceBackend.install-source);
+        color: Theme.faint;
+        font-size: Theme.font-s;
+        wrap: word-wrap;
+    }
+    VerticalLayout {
+        confirm-reveal := Reveal {
+            shown: ServiceBackend.available && root.confirming && root.running;
+            VerticalLayout {
+                spacing: 8px;
+                Callout {
+                    tone: 2;
+                    title: @tr("Turn the service off completely?");
+                    text: @tr("The wallpapers disappear from all monitors and the wallpaper service shuts down. Assignments are kept. To turn it back on, use “Start the service” here or in the tray.");
+                }
+                HorizontalLayout {
+                    alignment: end;
+                    spacing: 8px;
+                    Button {
+                        text: @tr("Cancel");
+                        enabled: confirm-reveal.shown;
+                        clicked => { root.confirming = false; }
+                    }
+                    Button {
+                        text: @tr("Turn off");
+                        enabled: confirm-reveal.shown;
+                        variant: 3;
+                        clicked => {
+                            root.confirming = false;
+                            ServiceBackend.stop();
+                        }
+                    }
+                }
+            }
+            Rectangle { height: 12px; }
+        }
+        Rectangle {
+            // Reserve the height of the longest status from the first layout.
+            height: tray-missing.preferred-height;
+            tray-missing := Text {
+                x: 0px;
+                y: 0px;
+                width: parent.width;
+                visible: false;
+                text: @tr("The tray icon is unavailable: the session has no StatusNotifierWatcher (a panel for application icons). GNOME needs the “AppIndicator and KStatusNotifierItem Support” extension; without it, open the window from the applications menu.");
+                font-size: Theme.font-s;
+                wrap: word-wrap;
+            }
+            Text {
+                width: parent.width;
+                height: parent.height;
+                text: ServiceBackend.tray-host == 0 ? @tr("Checking the tray icon…")
+                    : ServiceBackend.tray-host == 1 ? @tr("The tray icon is available.")
+                    : ServiceBackend.tray-host == 2 ? tray-missing.text
+                    : @tr("Could not check the tray icon: {}", ServiceBackend.tray-host-detail);
+                color: ServiceBackend.tray-host <= 1 ? Theme.faint : Theme.muted;
+                font-size: Theme.font-s;
+                wrap: word-wrap;
+                overflow: elide;
+                vertical-alignment: top;
+            }
+        }
+    }
+}

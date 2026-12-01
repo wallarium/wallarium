@@ -1,0 +1,652 @@
+//! The browser sandbox on Linux: one bubblewrap profile shared by CEF sessions
+//! and the `WebProbe` diagnostic, and the owned resource scope a rooted CEF
+//! session runs in.
+//!
+//! A scope is either a transient user-manager scope (`systemd-run --user
+//! --scope`, "scoped") or an exclusive group beneath the current delegated
+//! service ("contained", [`crate::cef_contained::Scope`] over
+//! `wlr_process::cgroup`). Both run the same trusted bootstrap
+//! (`wlr-cef-helper --caps-bootstrap`), which checks the kernel limits before
+//! executing bubblewrap. Every host tool is a `TrustedExecutable` resolved once
+//! by [`crate::cef_tools`]; nothing here consults `PATH`.
+
+use std::fs::File;
+use std::io::Read;
+use std::os::unix::ffi::OsStringExt;
+use std::os::unix::process::CommandExt;
+use std::path::Path;
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
+
+use rustix::io::FdFlags;
+
+use crate::WebError;
+use crate::cef_contained::Scope;
+
+/// Aggregate memory cap of a software-frame browser scope.
+pub(crate) const MEMORY_MAX: u64 = 1024 * 1024 * 1024;
+/// Aggregate memory cap when GPU composition and capture GEM buffers are charged to the scope.
+/// Sakura at 2880×1800 and 60 fps holds 600–715 MiB of anon + shmem and peaks at
+/// up to 1160 MiB during the startup captures; 1.75 GiB leaves at least 30% headroom
+/// over that peak (decision `web/cef-dmabuf-frame-path`).
+pub(crate) const MEMORY_MAX_ACCELERATED: u64 = 1792 * 1024 * 1024;
+/// Aggregate task cap of one browser scope.
+pub(crate) const PIDS_MAX: u32 = 128;
+
+/// Resource limits for a single CEF launch, selected by its frame path.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum ScopeProfile {
+    Software,
+    Accelerated,
+}
+
+impl ScopeProfile {
+    const SOFTWARE_ARG: &str = "--wlr-scope-profile=software";
+    const ACCELERATED_ARG: &str = "--wlr-scope-profile=accelerated";
+
+    pub(crate) fn memory_max(self) -> u64 {
+        match self {
+            Self::Software => MEMORY_MAX,
+            Self::Accelerated => MEMORY_MAX_ACCELERATED,
+        }
+    }
+
+    fn bootstrap_arg(self) -> &'static str {
+        match self {
+            Self::Software => Self::SOFTWARE_ARG,
+            Self::Accelerated => Self::ACCELERATED_ARG,
+        }
+    }
+
+    pub(crate) fn from_bootstrap_arg(arg: &str) -> Option<Self> {
+        match arg {
+            Self::SOFTWARE_ARG => Some(Self::Software),
+            Self::ACCELERATED_ARG => Some(Self::Accelerated),
+            _ => None,
+        }
+    }
+}
+
+/// The isolation every sandbox starts from: all namespaces unshared, a cleared
+/// environment, the host `/usr` read-only and private bounded `/tmp`, `/home`.
+fn profile(tmp_size: &str) -> [&str; 29] {
+    [
+        "--unshare-all",
+        "--die-with-parent",
+        "--new-session",
+        "--clearenv",
+        "--ro-bind",
+        "/usr",
+        "/usr",
+        "--symlink",
+        "usr/lib",
+        "/lib",
+        "--symlink",
+        "usr/lib64",
+        "/lib64",
+        "--proc",
+        "/proc",
+        "--dev",
+        "/dev",
+        "--size",
+        tmp_size,
+        "--tmpfs",
+        "/tmp",
+        "--size",
+        "16777216",
+        "--tmpfs",
+        "/home",
+        "--dir",
+        "/run",
+        "--dir",
+        "/etc",
+    ]
+}
+
+/// Root entries that a merged-`/usr` host keeps only as links into `/usr`.
+const MERGED_USR_ENTRIES: [&str; 4] = ["bin", "lib", "lib64", "sbin"];
+
+/// One entry of the host root, read without following it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum RootEntry {
+    Absent,
+    Symlink(std::path::PathBuf),
+    /// A directory or any other non-link object.
+    Other,
+}
+
+/// Why `/name` breaks the profile's merged-`/usr` assumption; `None` when it
+/// is absent or a link into `/usr`.
+pub(crate) fn merged_usr_violation(name: &str, entry: &RootEntry) -> Option<String> {
+    use std::path::Component;
+    match entry {
+        RootEntry::Absent => None,
+        RootEntry::Other => Some(format!(
+            "/{name} is a directory or file, not a symlink into /usr"
+        )),
+        RootEntry::Symlink(target) => {
+            let mut components = target.components().peekable();
+            components.next_if_eq(&Component::RootDir);
+            let into_usr = components.next() == Some(Component::Normal("usr".as_ref()))
+                && components.peek().is_some()
+                && components.all(|part| matches!(part, Component::Normal(_)));
+            (!into_usr).then(|| format!("/{name} links to {}, not into /usr", target.display()))
+        }
+    }
+}
+
+/// The host root as an `O_PATH` directory descriptor, the base of
+/// [`require_merged_usr`].
+pub(crate) fn host_root() -> Result<std::os::fd::OwnedFd, WebError> {
+    use rustix::fs::{Mode, OFlags};
+    rustix::fs::open(
+        "/",
+        OFlags::PATH | OFlags::DIRECTORY | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(|error| {
+        WebError::IsolationUnavailable(format!("host root unreadable for /usr check: {error}"))
+    })
+}
+
+/// Refuses a host the profile cannot project: it binds only `/usr` and
+/// recreates `/lib`, `/lib64` as links into it. Each entry is read by one
+/// `readlinkat` beneath `root` (the host root, [`host_root`]), never followed,
+/// so no check and use of the same name can disagree.
+pub(crate) fn require_merged_usr(root: std::os::fd::BorrowedFd<'_>) -> Result<(), WebError> {
+    use rustix::io::Errno;
+    let mut violations = Vec::new();
+    for name in MERGED_USR_ENTRIES {
+        let entry = match rustix::fs::readlinkat(root, name, Vec::new()) {
+            Ok(target) => RootEntry::Symlink(std::path::PathBuf::from(
+                std::ffi::OsString::from_vec(target.into_bytes()),
+            )),
+            Err(Errno::NOENT) => RootEntry::Absent,
+            Err(Errno::INVAL) => RootEntry::Other,
+            Err(error) => {
+                return Err(WebError::IsolationUnavailable(format!(
+                    "host /{name} unreadable for /usr check: {error}"
+                )));
+            }
+        };
+        violations.extend(merged_usr_violation(name, &entry));
+    }
+    if violations.is_empty() {
+        return Ok(());
+    }
+    Err(WebError::IsolationUnavailable(format!(
+        "browser sandbox requires a merged /usr host (it projects only /usr): {}",
+        violations.join("; ")
+    )))
+}
+
+/// The sandbox `HOME`, a private tmpfs.
+pub(crate) const HOME: (&str, &str) = ("HOME", "/home");
+/// The sandbox `PATH`; only the projected host `/usr` exists.
+pub(crate) const PATH: (&str, &str) = ("PATH", "/usr/bin");
+
+/// A bubblewrap command with the base profile; the caller adds its mounts,
+/// then [`seal`]s it.
+pub(crate) fn bwrap(program: &Path, tmp_bytes: u64) -> Command {
+    let mut command = Command::new(program);
+    command.args(profile(&tmp_bytes.to_string()));
+    command
+}
+
+/// Ends the mounts: remounts the root read-only, sets exactly `environment`
+/// in order and starts in `/tmp`. The next argument is the sandboxed program.
+pub(crate) fn seal(command: &mut Command, environment: &[(&str, &str)]) {
+    command.args(["--remount-ro", "/"]);
+    for (name, value) in environment {
+        command.args(["--setenv", name, value]);
+    }
+    command.args(["--chdir", "/tmp"]);
+}
+
+/// Runs the sandboxed program under the in-sandbox coreutils `timeout`, which
+/// kills it after `seconds` even while the host is idle.
+pub(crate) fn deadline(command: &mut Command, timeout: &Path, seconds: f64) {
+    command
+        .arg(timeout)
+        .arg("--signal=KILL")
+        .arg(format!("{seconds}s"));
+}
+
+/// Capturing the owned File keeps this exact descriptor valid until Command::spawn.
+/// Only the forked child's copy loses CLOEXEC; parent descriptor flags never change.
+#[allow(
+    unsafe_code,
+    reason = "the sole child-after-fork OS boundary passes an owned root fd without reopening a mutable pathname"
+)]
+pub(crate) fn inherit_file(command: &mut Command, root: File) -> Result<(), WebError> {
+    let flags = rustix::io::fcntl_getfd(&root).map_err(std::io::Error::from)?;
+    // SAFETY: the closure owns root. std runs it in the forked child immediately
+    // before exec; it performs only async-signal-safe fcntl(F_SETFD), with no allocation,
+    // locks, formatting or user callbacks. No parent-global descriptor flags change.
+    unsafe {
+        command.pre_exec(move || {
+            rustix::io::fcntl_setfd(&root, flags & !FdFlags::CLOEXEC).map_err(std::io::Error::from)
+        });
+    }
+    Ok(())
+}
+
+/// A fresh owned scope name, also the contained group's directory name.
+pub(crate) fn new_unit() -> Result<String, WebError> {
+    let mut random = [0; 16];
+    File::open("/dev/urandom")?.read_exact(&mut random)?;
+    let suffix: String = random.iter().map(|byte| format!("{byte:02x}")).collect();
+    Ok(format!("wlr-web-{suffix}.scope"))
+}
+
+/// A sandbox command wrapped in its owned resource scope.
+pub(crate) struct Confined {
+    pub(crate) command: Command,
+    /// The scope name the bootstrap verifies its own membership against.
+    pub(crate) unit: String,
+    /// The exclusive group of a contained launch; `None` for a systemd scope.
+    pub(crate) contained: Option<Scope>,
+}
+
+/// Wraps a sealed bubblewrap command in a new owned scope: an exclusive group
+/// beneath the delegated service when `contained`, otherwise a transient
+/// user-manager scope whose runtime ends two seconds after `timeout`.
+/// Descriptor handoffs must be registered on the returned command.
+pub(crate) fn confine(
+    tools: &crate::cef_tools::CefTools,
+    helper: &Path,
+    bwrap: Command,
+    root: File,
+    timeout: Option<Duration>,
+    contained: bool,
+    scope_profile: ScopeProfile,
+) -> Result<Confined, WebError> {
+    let unit = new_unit()?;
+    if contained {
+        let scope = Scope::create(&unit, scope_profile)?;
+        let mut command = contained_command(helper, &bwrap, &unit, scope_profile, root)?;
+        // Admission is the last child-side step registered by confine: after the
+        // root handoff, before the session's later descriptor handoffs.
+        scope.command(&mut command)?;
+        return Ok(Confined {
+            command,
+            unit,
+            contained: Some(scope),
+        });
+    }
+    let mut command = Command::new(tools.systemd_run.path()?);
+    command
+        .args(["--user", "--scope", "--quiet", "--collect", "--unit"])
+        .arg(&unit)
+        .arg("-p")
+        .arg(format!("MemoryMax={}", scope_profile.memory_max()))
+        .args(["-p", "MemorySwapMax=0", "-p"])
+        .arg(format!("TasksMax={PIDS_MAX}"))
+        .args([
+            "-p",
+            "OOMPolicy=stop",
+            "-p",
+            "TimeoutStopSec=2s",
+            "-p",
+            "KillMode=control-group",
+        ])
+        .arg("-p")
+        .arg(timeout.map_or_else(
+            || "RuntimeMaxSec=infinity".to_owned(),
+            |duration| format!("RuntimeMaxSec={}s", duration.as_secs_f64() + 2.0),
+        ));
+    let bootstrap = bootstrap(helper, &bwrap, &unit, scope_profile, true);
+    command
+        .arg(bootstrap.get_program())
+        .args(bootstrap.get_args());
+    user_bus(&mut command)?;
+    inherit_file(&mut command, root)?;
+    command
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    Ok(Confined {
+        command,
+        unit,
+        contained: None,
+    })
+}
+
+/// A contained launch before its group admission: the bootstrap with an empty
+/// environment and the project root handed to the child only.
+fn contained_command(
+    helper: &Path,
+    bwrap: &Command,
+    unit: &str,
+    scope_profile: ScopeProfile,
+    root: File,
+) -> Result<Command, WebError> {
+    let mut command = bootstrap(helper, bwrap, unit, scope_profile, false);
+    command.env_clear();
+    inherit_file(&mut command, root)?;
+    Ok(command)
+}
+
+/// The trusted bootstrap that verifies the scope, then executes `bwrap`.
+fn bootstrap(
+    helper: &Path,
+    bwrap: &Command,
+    unit: &str,
+    scope_profile: ScopeProfile,
+    systemd: bool,
+) -> Command {
+    let mut command = Command::new(helper);
+    command
+        .arg("--caps-bootstrap")
+        .arg(unit)
+        .arg(scope_profile.bootstrap_arg());
+    if systemd {
+        command.arg("--systemd-scope");
+    }
+    command.arg(bwrap.get_program()).args(bwrap.get_args());
+    command
+}
+
+/// The minimal environment of a user-manager client.
+fn user_bus(command: &mut Command) -> Result<(), WebError> {
+    let runtime = std::env::var_os("XDG_RUNTIME_DIR").ok_or_else(|| {
+        WebError::IsolationUnavailable(
+            "user manager XDG_RUNTIME_DIR unavailable for browser resource scope".into(),
+        )
+    })?;
+    command
+        .env_clear()
+        .env("PATH", "/usr/bin")
+        .env("LC_ALL", "C")
+        .env("XDG_RUNTIME_DIR", runtime);
+    if let Some(bus) = std::env::var_os("DBUS_SESSION_BUS_ADDRESS") {
+        command.env("DBUS_SESSION_BUS_ADDRESS", bus);
+    }
+    Ok(())
+}
+
+/// Stops a user-manager scope within 2.5 seconds and resets its failed state
+/// within one more; an already absent unit counts as stopped.
+pub(crate) fn stop_scope(
+    systemctl: &crate::cef_tools::ScopeTool,
+    unit: &str,
+) -> Result<(), WebError> {
+    let systemctl = systemctl.path()?;
+    let mut command = Command::new(systemctl);
+    command
+        .args(["--user", "stop", unit])
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped());
+    user_bus(&mut command)?;
+    let mut child = command.spawn()?;
+    let until = Instant::now() + Duration::from_millis(2500);
+    let status = loop {
+        if let Some(status) = child.try_wait()? {
+            break status;
+        }
+        if Instant::now() >= until {
+            let _ = child.kill();
+            child.wait()?;
+            return Err(WebError::IsolationUnavailable(
+                "owned browser scope stop timed out".into(),
+            ));
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    };
+    let mut diagnostic = String::new();
+    if let Some(stderr) = child.stderr.take() {
+        stderr.take(8192).read_to_string(&mut diagnostic)?;
+    }
+    if !status.success() && !diagnostic.contains("not loaded") && !diagnostic.contains("not found")
+    {
+        return Err(WebError::IsolationUnavailable(format!(
+            "owned browser scope stop failed: {diagnostic}"
+        )));
+    }
+    let mut reset = Command::new(systemctl);
+    reset
+        .args(["--user", "reset-failed", unit])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    user_bus(&mut reset)?;
+    let mut child = reset.spawn()?;
+    let until = Instant::now() + Duration::from_secs(1);
+    loop {
+        if child.try_wait()?.is_some() {
+            break;
+        }
+        if Instant::now() >= until {
+            let _ = child.kill();
+            child.wait()?;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::fd::AsRawFd;
+
+    /// A scoped launch without a trusted `systemd-run` fails before spawning
+    /// anything; the contained path never consults it.
+    #[test]
+    fn scoped_confine_without_systemd_run_is_isolation_unavailable() {
+        let mut tools = crate::cef_tools::CefTools::unexecuted();
+        tools.systemd_run =
+            crate::cef_tools::ScopeTool::Unavailable("trusted systemd-run: absent".into());
+        let root = File::open("/").expect("root fd");
+        let error = confine(
+            &tools,
+            Path::new("/test/wlr-cef-helper"),
+            bwrap(Path::new("/test/bwrap"), MEMORY_MAX),
+            root,
+            None,
+            false,
+            ScopeProfile::Software,
+        )
+        .err()
+        .expect("scoped path needs systemd-run");
+        assert!(
+            matches!(&error, WebError::IsolationUnavailable(reason) if reason.contains("systemd-run: absent")),
+            "{error:?}"
+        );
+    }
+
+    /// This development host is merged-/usr; the live probe must admit it.
+    #[test]
+    fn merged_usr_host_is_admitted() {
+        use std::os::fd::AsFd;
+        require_merged_usr(host_root().unwrap().as_fd()).expect("merged /usr host");
+    }
+
+    #[test]
+    fn merged_usr_classification() {
+        use std::path::PathBuf;
+        let link = |target: &str| RootEntry::Symlink(PathBuf::from(target));
+        // (entry name, host entry, violation expected)
+        let table = [
+            ("lib", link("usr/lib"), false),
+            ("lib64", link("usr/lib"), false),
+            ("lib64", link("usr/lib64"), false),
+            ("sbin", link("usr/bin"), false),
+            ("bin", link("/usr/bin"), false),
+            ("lib64", RootEntry::Absent, false),
+            ("lib", RootEntry::Other, true),
+            ("bin", link("usr"), true),
+            ("lib", link("opt/lib"), true),
+            ("lib", link("/lib32"), true),
+            ("lib", link("usr/../lib"), true),
+            ("lib", link("./usr/lib"), true),
+            ("lib", link("../usr/lib"), true),
+            ("lib", link(""), true),
+        ];
+        for (name, entry, violates) in table {
+            let violation = merged_usr_violation(name, &entry);
+            assert_eq!(
+                violation.is_some(),
+                violates,
+                "/{name} {entry:?}: {violation:?}"
+            );
+            if let Some(text) = violation {
+                assert!(
+                    text.contains(&format!("/{name}")),
+                    "names the entry: {text}"
+                );
+            }
+        }
+    }
+    #[test]
+    fn scope_name_is_owned_unique_and_valid_for_systemd() {
+        let first = new_unit().expect("owned scope name");
+        let second = new_unit().expect("second owned scope");
+        assert_ne!(first, second);
+        assert!(first.starts_with("wlr-web-") && first.ends_with(".scope"));
+    }
+    #[test]
+    fn root_inheritance_does_not_modify_parent_descriptor_flags() {
+        let root = File::open("/").expect("trusted root fd");
+        let fd = root.as_raw_fd();
+        let mut command = Command::new("/usr/bin/true");
+        inherit_file(&mut command, root).expect("register child-only fcntl");
+        command.status().expect("owned child");
+        // The command closure retains root in the parent, so /proc gives a safe way
+        // to duplicate that still-valid descriptor without borrowing an arbitrary fd.
+        let duplicate =
+            File::open(format!("/proc/self/fd/{fd}")).expect("parent descriptor retained");
+        assert!(
+            rustix::io::fcntl_getfd(&duplicate)
+                .expect("duplicate flags")
+                .contains(FdFlags::CLOEXEC)
+        );
+        // Inspect the original descriptor via the owned root captured by Command is
+        // covered by the kernel fdinfo close-on-exec flag, without creating a raw borrow.
+        let info =
+            std::fs::read_to_string(format!("/proc/self/fdinfo/{fd}")).expect("original fdinfo");
+        let flags = info
+            .lines()
+            .find_map(|line| line.strip_prefix("flags:\t"))
+            .expect("kernel flags");
+        let flags = u32::from_str_radix(flags, 8).expect("octal flags");
+        assert_ne!(flags & 0o2000000, 0, "parent original fd stays CLOEXEC");
+    }
+
+    /// The contained launch before `admit_on_exec`: literal program and argv,
+    /// and, executed with a fixture helper, an empty environment and the root
+    /// descriptor inherited by the child. No cgroup is touched.
+    #[test]
+    fn contained_command_is_the_bootstrap_with_empty_environment_and_root_handoff() {
+        let directory = std::env::temp_dir().join(format!(
+            "wlr-web-contained-command-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("clock after epoch")
+                .as_nanos()
+        ));
+        std::fs::create_dir(&directory).expect("fixture directory");
+        let root = File::open(&directory).expect("fixture project root");
+        let fd = root.as_raw_fd();
+        let helper = directory.join("wlr-cef-helper");
+        // Reports what the bootstrap would receive: argv, environment and the
+        // target of the inherited root descriptor.
+        std::fs::write(
+            &helper,
+            format!(
+                "#!/bin/sh\nprintf 'arg=%s\\n' \"$@\"\n/usr/bin/env | /usr/bin/sort | /usr/bin/sed 's/^/env=/'\nprintf 'root=%s\\n' \"$(/usr/bin/readlink /proc/self/fd/{fd})\"\n"
+            ),
+        )
+        .expect("fixture helper");
+        std::fs::set_permissions(&helper, std::os::unix::fs::PermissionsExt::from_mode(0o700))
+            .expect("executable fixture helper");
+        let mut bwrap = bwrap(
+            Path::new("/test/bwrap"),
+            ScopeProfile::Accelerated.memory_max(),
+        );
+        bwrap.args(["--ro-bind-fd", &fd.to_string(), "/assets"]);
+        seal(&mut bwrap, &[HOME, PATH]);
+        bwrap.args(["/usr/test/sh", "-c", "exec /app/wlr-cef-helper", "wlr-cef"]);
+        let unit = "wlr-web-0123456789abcdef0123456789abcdef.scope";
+        let mut command = contained_command(&helper, &bwrap, unit, ScopeProfile::Accelerated, root)
+            .expect("contained command");
+
+        let mut argv = vec![
+            command
+                .get_program()
+                .to_str()
+                .expect("UTF-8 program")
+                .to_owned(),
+        ];
+        argv.extend(
+            command
+                .get_args()
+                .map(|a| a.to_str().expect("UTF-8 argument").to_owned()),
+        );
+        let fd = fd.to_string();
+        let mut expected = vec![
+            helper.to_str().expect("UTF-8 fixture path"),
+            "--caps-bootstrap",
+            unit,
+            "--wlr-scope-profile=accelerated",
+            "/test/bwrap",
+        ];
+        expected.extend(profile("1879048192"));
+        expected.extend([
+            "--ro-bind-fd",
+            &fd,
+            "/assets",
+            "--remount-ro",
+            "/",
+            "--setenv",
+            "HOME",
+            "/home",
+            "--setenv",
+            "PATH",
+            "/usr/bin",
+            "--chdir",
+            "/tmp",
+            "/usr/test/sh",
+            "-c",
+            "exec /app/wlr-cef-helper",
+            "wlr-cef",
+        ]);
+        assert_eq!(argv, expected);
+        assert_eq!(command.get_envs().count(), 0, "no variable is added");
+
+        // The shell itself exports only its own bookkeeping variables; the
+        // contained command must add nothing on top of a cleared environment.
+        let baseline = Command::new("/bin/sh")
+            .args([
+                "-c",
+                "/usr/bin/env | /usr/bin/sort | /usr/bin/sed 's/^/env=/'",
+            ])
+            .env_clear()
+            .output()
+            .expect("baseline shell");
+        let output = command.output().expect("fixture helper");
+        let _ = std::fs::remove_dir_all(&directory);
+        assert!(output.status.success(), "{output:?}");
+        let report = String::from_utf8(output.stdout).expect("UTF-8 report");
+        let lines: Vec<&str> = report.lines().collect();
+        let arguments: Vec<&str> = lines
+            .iter()
+            .filter_map(|l| l.strip_prefix("arg="))
+            .collect();
+        assert_eq!(arguments, expected[1..]);
+        let environment: Vec<&str> = lines
+            .iter()
+            .copied()
+            .filter(|l| l.starts_with("env="))
+            .collect();
+        let baseline = String::from_utf8(baseline.stdout).expect("UTF-8 baseline");
+        let baseline: Vec<&str> = baseline.lines().collect();
+        assert_eq!(environment, baseline, "host environment is not inherited");
+        assert!(
+            lines.contains(&format!("root={}", directory.display()).as_str()),
+            "root descriptor inherited: {report}"
+        );
+    }
+}

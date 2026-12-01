@@ -1,0 +1,51 @@
+#!/bin/sh
+# Release launcher (decisions `groups/service-attestation-by-contract`, `manager/intent-stored-outside-boot-store`, `manager/serve-starts-saved-intent`, `manager/service-contract-no-execstartpost`). Installed as
+# ~/.local/bin/wallarium-session, mode 0700, with @ENGINE@ replaced by
+# the absolute path of the installed `wallarium`.
+# serve: the manager keeps runtime facts in a per-boot state directory and the
+# user's saved intent (assignments, which outputs run) in the intent
+# directory. To apply desired.json, run
+# `wallarium manager apply --config ...`.
+set -eu
+engine='@ENGINE@'
+state="$HOME/.local/state/wallarium-store/$(cut -c1-8 /proc/sys/kernel/random/boot_id)"
+intent="$HOME/.local/state/wallarium"
+unset WLR_PRESENT_TRACE WLR_SCENE_AUDIO_TRACE
+case "${1:-start}" in
+  serve) mkdir -p "$HOME/.local/state/wallarium-store"; exec "$engine" manager serve --state-dir "$state" --intent-dir "$intent" ;;
+  stop) exec "$engine" manager quiesce --state-dir "$state" ;;
+  start)
+    # The session variables the manager reads (display, desktop, compositor IPC for the window
+    # layout), only those set here; in a Wayland session the compositor sockets that are not set
+    # are cleared, so a stale one from an earlier session does not pick the wrong compositor.
+    set --
+    stale=''
+    for name in WAYLAND_DISPLAY XDG_CURRENT_DESKTOP XDG_SESSION_TYPE NIRI_SOCKET SWAYSOCK HYPRLAND_INSTANCE_SIGNATURE; do
+      if eval "[ -n \"\${$name:-}\" ]"; then
+        set -- "$@" "$name"
+      else
+        case $name in NIRI_SOCKET|SWAYSOCK|HYPRLAND_INSTANCE_SIGNATURE) stale="$stale $name" ;; esac
+      fi
+    done
+    if [ -n "${WAYLAND_DISPLAY:-}" ] && [ -n "$stale" ]; then
+      # shellcheck disable=SC2086 # names without spaces, one argument each
+      systemctl --user unset-environment $stale
+    fi
+    if [ "$#" -gt 0 ]; then systemctl --user import-environment "$@"; fi
+    exec systemctl --user start wallarium.service ;;
+  session)
+    # XDG autostart of X11 desktops without graphical-session.target (decisions
+    # `platform/x11-service-env-from-launcher`, `platform/x11-stop-on-display-close`,
+    # `platform/x11-xdg-autostart`): fresh X11 environment, restart (a running unit keeps the old
+    # one), then hold the display and stop this invocation when it closes.
+    if [ -n "${WAYLAND_DISPLAY:-}" ]; then exec "$0" start; fi
+    : "${DISPLAY:?session needs DISPLAY}"
+    systemctl --user unset-environment WAYLAND_DISPLAY NIRI_SOCKET SWAYSOCK HYPRLAND_INSTANCE_SIGNATURE XAUTHORITY XDG_CURRENT_DESKTOP XDG_SESSION_TYPE
+    systemctl --user import-environment DISPLAY XAUTHORITY XDG_CURRENT_DESKTOP XDG_SESSION_TYPE
+    systemctl --user restart wallarium.service
+    invocation=$(systemctl --user show -P InvocationID wallarium.service)
+    "$engine" manager hold-display
+    [ "$(systemctl --user show -P InvocationID wallarium.service)" = "$invocation" ] || exit 0
+    exec systemctl --user stop wallarium.service ;;
+  *) echo 'usage: wallarium-session [start|serve|stop|session]' >&2; exit 2 ;;
+esac

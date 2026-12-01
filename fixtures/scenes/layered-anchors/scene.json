@@ -1,0 +1,53 @@
+{
+  "general": {
+    "orthogonalprojection": {
+      "width": 8,
+      "height": 8
+    }
+  },
+  "objects": [
+    {
+      "id": 90,
+      "image": "models/blue.json",
+      "origin": "4 4 0",
+      "size": "8 8"
+    },
+    {
+      "id": 2,
+      "image": "models/red.json",
+      "origin": "2 2 0",
+      "size": "2 2",
+      "scale": "2 1 1",
+      "alignment": "bottomleft",
+      "alpha": 0.5
+    },
+    {
+      "id": 1,
+      "image": "models/cyan.json",
+      "origin": "4 3 0",
+      "size": "2 2"
+    },
+    {
+      "id": 12,
+      "image": "models/yellow.json",
+      "origin": "2 6 0",
+      "size": "4 2",
+      "angles": "0 0 1.5707963267948966"
+    },
+    {
+      "id": 7,
+      "image": "models/white.json",
+      "origin": "8 8 0",
+      "size": "2 2",
+      "alignment": "left",
+      "horizontalalign": "topright"
+    },
+    {
+      "id": 0,
+      "image": "models/missing-hidden.json",
+      "visible": {
+        "user": "hide"
+      }
+    }
+  ]
+}

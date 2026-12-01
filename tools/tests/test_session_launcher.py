@@ -1,0 +1,139 @@
+"""dist/systemd launcher `session` action (decisions `platform/x11-service-env-from-launcher`, `platform/x11-stop-on-display-close`, `platform/x11-xdg-autostart`) with a fake systemctl and engine.
+
+Nothing here touches the user service: systemctl and the engine are scripts in a temporary
+directory that log their arguments and environment.
+"""
+
+import configparser
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import unittest
+
+TOOLS = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(TOOLS))
+import package_engine as engine  # noqa: E402
+
+DIST = TOOLS.parent / "dist"
+
+# InvocationID comes from a file the fake engine may rewrite (another start meanwhile).
+FAKE_SYSTEMCTL = """#!/bin/sh
+echo "systemctl $*" >> "$LOG"
+case "$*" in
+  "--user show -P InvocationID wallarium.service") cat "$INVOCATION" ;;
+  "--user import-environment"*) for name in $(echo "$*" | cut -d' ' -f3-); do
+      eval "echo \\"env $name=\\${$name-<unset>}\\"" >> "$LOG"; done ;;
+esac
+"""
+FAKE_ENGINE = """#!/bin/sh
+echo "engine $* DISPLAY=$DISPLAY" >> "$LOG"
+if [ -n "${NEXT_INVOCATION:-}" ]; then echo "$NEXT_INVOCATION" > "$INVOCATION"; fi
+exit "${HOLD_EXIT:-0}"
+"""
+
+
+class SessionLauncher(unittest.TestCase):
+    def setUp(self):
+        self.dir = Path(tempfile.mkdtemp())
+        self.addCleanup(lambda: subprocess.run(["rm", "-rf", str(self.dir)], check=True))
+        bin_dir = self.dir / "bin"
+        bin_dir.mkdir()
+        for name, text in (("systemctl", FAKE_SYSTEMCTL), ("engine", FAKE_ENGINE)):
+            (bin_dir / name).write_text(text)
+            (bin_dir / name).chmod(0o700)
+        self.launcher = bin_dir / "wallarium-session"
+        template = (DIST / "systemd" / engine.LAUNCHER_TEMPLATE).read_bytes()
+        self.launcher.write_bytes(engine.render_launcher(template, str(bin_dir / "engine")))
+        self.launcher.chmod(0o700)
+        self.log = self.dir / "log"
+        self.invocation = self.dir / "invocation"
+        self.invocation.write_text("a" * 32 + "\n")
+        self.env = {"PATH": f"{bin_dir}:/usr/bin:/bin", "HOME": str(self.dir), "LOG": str(self.log),
+                    "INVOCATION": str(self.invocation)}
+
+    def run_launcher(self, action, **env):
+        result = subprocess.run([str(self.launcher), action], env={**self.env, **env},
+                                capture_output=True, text=True, timeout=10)
+        lines = self.log.read_text().splitlines() if self.log.exists() else []
+        return result, lines
+
+    def test_x11_session_imports_display_restarts_holds_and_stops_its_invocation(self):
+        result, lines = self.run_launcher("session", DISPLAY=":0", XAUTHORITY="/run/x/auth",
+                                          XDG_CURRENT_DESKTOP="XFCE", XDG_SESSION_TYPE="x11")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(lines, [
+            "systemctl --user unset-environment WAYLAND_DISPLAY NIRI_SOCKET SWAYSOCK HYPRLAND_INSTANCE_SIGNATURE "
+            "XAUTHORITY XDG_CURRENT_DESKTOP XDG_SESSION_TYPE",
+            "systemctl --user import-environment DISPLAY XAUTHORITY XDG_CURRENT_DESKTOP XDG_SESSION_TYPE",
+            "env DISPLAY=:0", "env XAUTHORITY=/run/x/auth", "env XDG_CURRENT_DESKTOP=XFCE",
+            "env XDG_SESSION_TYPE=x11",
+            "systemctl --user restart wallarium.service",
+            "systemctl --user show -P InvocationID wallarium.service",
+            "engine manager hold-display DISPLAY=:0",
+            "systemctl --user show -P InvocationID wallarium.service",
+            "systemctl --user stop wallarium.service",
+        ])
+
+    def test_a_newer_invocation_is_not_stopped(self):
+        result, lines = self.run_launcher("session", DISPLAY=":0", NEXT_INVOCATION="b" * 32)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("engine manager hold-display DISPLAY=:0", lines)
+        self.assertNotIn("systemctl --user stop wallarium.service", lines)
+
+    def test_a_failed_hold_leaves_the_service_running(self):
+        result, lines = self.run_launcher("session", DISPLAY=":0", HOLD_EXIT="1")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertNotIn("systemctl --user stop wallarium.service", lines)
+
+    def test_session_without_display_changes_nothing(self):
+        result, lines = self.run_launcher("session")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(lines, [])
+
+    def test_session_under_wayland_is_the_start_action(self):
+        result, lines = self.run_launcher("session", WAYLAND_DISPLAY="wayland-1", DISPLAY=":0",
+                                          NIRI_SOCKET="/run/niri", XDG_CURRENT_DESKTOP="niri",
+                                          XDG_SESSION_TYPE="wayland")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(lines[0], "systemctl --user unset-environment SWAYSOCK HYPRLAND_INSTANCE_SIGNATURE")
+        self.assertEqual(lines[1], "systemctl --user import-environment WAYLAND_DISPLAY "
+                                   "XDG_CURRENT_DESKTOP XDG_SESSION_TYPE NIRI_SOCKET")
+        self.assertEqual(lines[-1], "systemctl --user start wallarium.service")
+        self.assertFalse(any("hold-display" in line for line in lines))
+
+    def test_start_passes_the_set_compositor_variables_and_clears_the_others(self):
+        for compositor, value in (("HYPRLAND_INSTANCE_SIGNATURE", "abc_123"), ("SWAYSOCK", "/run/sway.sock")):
+            with self.subTest(compositor=compositor):
+                self.log.unlink(missing_ok=True)
+                result, lines = self.run_launcher("start", WAYLAND_DISPLAY="wayland-1",
+                                                  XDG_CURRENT_DESKTOP="X", **{compositor: value})
+                self.assertEqual(result.returncode, 0, result.stderr)
+                stale = [name for name in ("NIRI_SOCKET", "SWAYSOCK", "HYPRLAND_INSTANCE_SIGNATURE")
+                         if name != compositor]
+                self.assertEqual(lines, [
+                    "systemctl --user unset-environment " + " ".join(stale),
+                    f"systemctl --user import-environment WAYLAND_DISPLAY XDG_CURRENT_DESKTOP {compositor}",
+                    "env WAYLAND_DISPLAY=wayland-1", "env XDG_CURRENT_DESKTOP=X", f"env {compositor}={value}",
+                    "systemctl --user start wallarium.service",
+                ])
+
+    def test_start_outside_wayland_imports_only_what_is_set(self):
+        result, lines = self.run_launcher("start", XDG_CURRENT_DESKTOP="X")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(lines, ["systemctl --user import-environment XDG_CURRENT_DESKTOP",
+                                 "env XDG_CURRENT_DESKTOP=X", "systemctl --user start wallarium.service"])
+
+    def test_autostart_entry_runs_the_session_action_only_in_x11_desktops(self):
+        entry = configparser.ConfigParser(interpolation=None)
+        entry.optionxform = str
+        entry.read(DIST / "xdg/wallarium.desktop")
+        desktop = entry["Desktop Entry"]
+        self.assertEqual(desktop["Type"], "Application")
+        self.assertEqual(desktop["Exec"], "wallarium-session session")
+        self.assertEqual(desktop["OnlyShowIn"], "X-Cinnamon;XFCE;MATE;")
+
+
+if __name__ == "__main__":
+    unittest.main()

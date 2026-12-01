@@ -1,0 +1,612 @@
+// Main window of the wallpaper picker.
+
+import { Palette } from "std-widgets.slint";
+import { Theme } from "theme.slint";
+import { ErrorText } from "errors.slint";
+import { RejectedText } from "rejected.slint";
+import { Backend, CardData, DetailsData, MonitorData, PropRow, ToastData, SourceRow } from "backend.slint";
+import { Button, Callout, DetailsLink, Dot, Icon, IconButton, Notice } from "widgets.slint";
+import { PageEnter, Reveal } from "notice.slint";
+import { FocusTarget } from "focus.slint";
+import { CatalogPage } from "catalog.slint";
+import { MonitorsPage } from "monitors.slint";
+import { SettingsPage } from "settings.slint";
+import { ServiceBackend, ServiceStartButton } from "service.slint";
+import { RateBackend } from "playback.slint";
+import { Onboarding, PickData, SetupWizard, WizardButton, WizardFocusGuard } from "onboarding.slint";
+
+export { Backend, CardData, DetailsData, MonitorData, PropRow, ToastData, SourceRow }
+export { ServiceBackend }
+export { DesktopInfo } from "desktop_warning.slint";
+export { RateBackend }
+export { KnobsBackend, KnobRowData, KnobData, KnobSector, KnobMark, KnobListItem, DotList, MonitorDot } from "multi_knob_slider.slint";
+export { Onboarding, PickData }
+export { Theme }
+export { A11y } from "a11y.slint";
+
+component NavItem inherits Rectangle {
+    in property <string> label;
+    in property <image> icon;
+    in property <bool> active;
+    in property <int> badge: 0;
+    in property <bool> compact: false;
+    property <int> last-badge;
+    init => { if root.badge > 0 { root.last-badge = root.badge; } }
+    changed badge => { if root.badge > 0 { root.last-badge = root.badge; } }
+    callback clicked();
+    height: 40px;
+    border-radius: 10px;
+    background: active ? Theme.accent-soft : touch.has-hover ? Theme.hover : transparent;
+    animate background { duration: Theme.fast; }
+    accessible-role: tab;
+    accessible-label: label;
+    accessible-checked: active;
+    FocusTarget {
+        radius: root.border-radius;
+        activated => { root.clicked(); }
+    }
+    Rectangle {
+        x: 0;
+        width: 3px;
+        height: active ? 18px : 0px;
+        border-radius: 2px;
+        background: Theme.accent;
+        animate height { duration: Theme.normal; easing: ease-out; }
+    }
+    HorizontalLayout {
+        padding-left: 14px;
+        padding-right: 10px + badge-pill.opacity * (badge-pill.width + 12px);
+        spacing: 12px;
+        Icon {
+            source: root.icon;
+            tint: active ? Theme.accent : Theme.muted;
+            width: 18px;
+            height: 18px;
+            y: (parent.height - self.height) / 2;
+        }
+        if !root.compact: Text {
+            text: root.label;
+            color: active ? Theme.text : Theme.muted;
+            font-size: Theme.font-m;
+            font-weight: active ? 650 : 500;
+            vertical-alignment: center;
+            horizontal-stretch: 1;
+        }
+    }
+    badge-pill := Rectangle {
+        x: parent.width - self.width - 10px;
+        y: (parent.height - self.height) / 2 + 6px * (1 - self.opacity);
+        height: 18px;
+        width: max(18px, badge-label.preferred-width + 10px);
+        border-radius: 9px;
+        background: Theme.danger;
+        opacity: root.badge > 0 ? 1 : 0;
+        visible: self.opacity > 0;
+        animate width, opacity { duration: Theme.normal; easing: ease-out; }
+        badge-label := Text {
+            text: root.last-badge;
+            color: Theme.on-danger;
+            font-size: Theme.font-xs;
+            font-weight: 700;
+        }
+    }
+    touch := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+}
+
+// Toast headlines by code (see src/bin/wallarium-picker/app.rs).
+global ToastText {
+    public pure function title(code: int, arg: string) -> string {
+        if code == 1 { return @tr("Wallpaper applied: {}", arg); }
+        if code == 3 { return @tr("Wallpaper removed from {}", arg); }
+        if code == 4 { return @tr("Wallpapers stopped"); }
+        if code == 5 { return @tr("Paused"); }
+        if code == 6 { return @tr("Playback resumed"); }
+        if code == 7 { return @tr("Wallpapers started"); }
+        if code == 8 { return @tr("Setting saved"); }
+        if code == 9 { return @tr("Recovery started"); }
+        if code == 10 { return @tr("The wallpaper service rejected the request — nothing changed"); }
+        if code == 11 { return @tr("Could not apply — the previous wallpaper stays"); }
+        if code == 12 { return @tr("Result unknown — check the monitors"); }
+        if code == 13 { return @tr("Wallpaper service unavailable"); }
+        if code == 15 { return @tr("Error"); }
+        if code == 17 { return @tr("Folder added"); }
+        if code == 18 { return @tr("No such folder, or it is already listed"); }
+        if code == 19 { return @tr("Connection to the wallpaper service restored"); }
+        if code == 20 { return @tr("The property was not applied"); }
+        if code == 21 { return @tr("Preset selected"); }
+        if code == 22 { return @tr("Power rules saved"); }
+        if code == 27 { return @tr("Wallpaper on {} did not start", arg); }
+        if code == 28 { return @tr("Settings applied: {}", arg); }
+        if code == 29 { return @tr("Forgotten: {}", arg); }
+        if code == 30 { return @tr("Setting saved"); }
+        if code == 31 { return @tr("Applies when the monitor is connected: {}", arg); }
+        if code == 32 { return @tr("{} is connected — only a disconnected monitor can be forgotten; remove its wallpaper instead", arg); }
+        if code == 33 { return @tr("The wallpaper service did not answer the command in time"); }
+        if code == 34 { return @tr("Applying {}. The wallpaper service is still working and will report the result when ready.", arg); }
+        if code == 35 { return @tr("Request accepted. The wallpaper service is still applying it."); }
+        if code == 36 { return @tr("Result of {} is unknown: the wallpaper service did not confirm it. Check the monitors.", arg); }
+        // 40–41: failed writes of the picker's own files (decision `gui/write-errors-reported`).
+        if code == 40 { return @tr("Settings were not saved"); }
+        if code == 41 { return @tr("The compatibility list was not saved"); }
+        if code == 42 { return @tr("Settings were not saved because the connection was lost. Try again when the service reconnects."); }
+        if code == 43 { return @tr("Could not confirm that the setting was saved. Check Settings when the service responds."); }
+        if code == 44 { return @tr("Could not confirm that the setting was saved. The other changes were not sent. Check Settings when the service responds."); }
+        if code == 45 { return @tr("Could not find a wallpaper for “{}”. Check the title in the catalog and try again.", arg); }
+        if code == 46 { return @tr("Could not apply “{}”. Check its availability and compatibility in the catalog.", arg); }
+        if code == 47 { return @tr("Could not apply the selected wallpaper. Choose an available wallpaper in the catalog."); }
+        return arg;
+    }
+}
+
+component ToastCard inherits Rectangle {
+    in property <ToastData> data;
+    in property <bool> interactive;
+    // A rejected assignment (`transaction` `failed`) reads like the monitor
+    // card's banner (ui/rejected.slint); other errors take ErrorText.
+    property <bool> rejected: data.rejected.key != 0;
+    property <bool> explained: data.error != 0 || rejected;
+    property <color> tint: data.kind == 1 ? Theme.success : data.kind == 2 ? Theme.danger : Theme.info;
+    height: layout.preferred-height;
+    border-radius: Theme.radius-m;
+    background: Theme.surface3;
+    border-width: 1px;
+    border-color: tint.with-alpha(0.35);
+    drop-shadow-blur: 24px;
+    drop-shadow-offset-y: 8px;
+    drop-shadow-color: #000000a0;
+    layout := HorizontalLayout {
+        padding: 12px;
+        spacing: 12px;
+        Rectangle {
+            width: 28px;
+            height: 28px;
+            border-radius: 14px;
+            background: tint.with-alpha(0.16);
+            Icon {
+                source: data.kind == 1 ? @image-url("icons/check.svg") : data.kind == 2 ? @image-url("icons/alert.svg") : @image-url("icons/info.svg");
+                tint: tint;
+                width: 15px;
+                height: 15px;
+            }
+        }
+        VerticalLayout {
+            spacing: 3px;
+            horizontal-stretch: 1;
+            alignment: center;
+            Text {
+                text: root.rejected ? RejectedText.title(data.rejected.title) : ToastText.title(data.code, data.arg);
+                color: Theme.text;
+                font-size: Theme.font-m;
+                font-weight: 650;
+                wrap: word-wrap;
+                min-width: 0px;
+            }
+            if root.explained: Text {
+                text: root.rejected ? RejectedText.what(data.rejected.key) : ErrorText.what(data.error);
+                color: Theme.text;
+                font-size: Theme.font-s;
+                wrap: word-wrap;
+                min-width: 0px;
+            }
+            if root.explained: Text {
+                text: root.rejected ? RejectedText.todo(data.rejected.key) : ErrorText.todo(data.error);
+                color: Theme.muted;
+                font-size: Theme.font-s;
+                wrap: word-wrap;
+                min-width: 0px;
+            }
+            if root.explained && root.data.detail != "": VerticalLayout {
+                Reveal {
+                    shown: root.data.expanded;
+                    bottom-anchored: true;
+                    Text {
+                        text: root.data.detail;
+                        color: Theme.faint;
+                        font-size: Theme.font-xs;
+                        wrap: word-wrap;
+                        min-width: 0px;
+                    }
+                    Rectangle { height: 3px; }
+                }
+                HorizontalLayout {
+                    alignment: start;
+                    DetailsLink {
+                        expanded: root.data.expanded;
+                        enabled: root.interactive;
+                        clicked => { Backend.expand-toast(root.data.id); }
+                    }
+                }
+            }
+            if !root.explained && data.detail != "": Text {
+                text: data.detail;
+                color: Theme.muted;
+                font-size: Theme.font-s;
+                wrap: word-wrap;
+                min-width: 0px;
+            }
+        }
+        IconButton {
+            width: 24px;
+            height: 24px;
+            icon: @image-url("icons/close.svg");
+            label: @tr("Close");
+            enabled: root.interactive;
+            clicked => { Backend.dismiss-toast(root.data.id); }
+        }
+    }
+}
+
+component Toast inherits Notice {
+    in property <ToastData> data;
+    property <bool> entered: false;
+    property <bool> collapse-finished: root.data.collapsing && root.height <= 0px;
+    shown: root.entered && !root.data.placeholder && !root.data.collapsing;
+    reserve: !root.data.collapsing;
+    top-gap: 10px;
+    fill: transparent;
+    changed collapse-finished => {
+        if root.collapse-finished { Backend.toast-collapsed(root.data.id); }
+    }
+    init => {
+        if root.collapse-finished { Backend.toast-collapsed(root.data.id); }
+    }
+    // Reserve the whole slot immediately, then animate only the card on entry.
+    Timer {
+        interval: 16ms;
+        running: !root.entered && !root.data.placeholder && !root.data.collapsing;
+        triggered => { root.entered = true; }
+    }
+    ToastCard {
+        data: root.data;
+        visible: !root.data.placeholder;
+        interactive: root.shown;
+    }
+}
+
+component OfflineNotice inherits Notice {
+    shown: Backend.link-state == 2;
+    top-gap: 10px;
+    Rectangle {
+        height: offline-layout.preferred-height;
+        border-radius: Theme.radius-m;
+        background: Theme.warning-soft;
+        border-width: 1px;
+        border-color: Theme.warning.with-alpha(0.3);
+        offline-layout := VerticalLayout {
+            padding: 12px;
+            spacing: 8px;
+            HorizontalLayout {
+                spacing: 12px;
+                Icon {
+                    source: @image-url("icons/wifi-off.svg");
+                    tint: Theme.warning;
+                }
+                VerticalLayout {
+                    horizontal-stretch: 1;
+                    spacing: 3px;
+                    Text {
+                        text: Backend.offline-kind == 0 ? @tr("The wallpaper service is not running. You can still browse the catalog. Applying wallpapers requires the service.")
+                            : Backend.offline-kind == 3 ? @tr("The app and wallpaper service versions do not match. Restart the app after updating.")
+                            : @tr("Lost connection to the wallpaper service — reconnecting…");
+                        color: Theme.text;
+                        font-size: Theme.font-s;
+                        font-weight: 600;
+                        wrap: word-wrap;
+                        min-width: 0px;
+                    }
+                    Text {
+                        text: !ServiceBackend.available && Backend.offline-kind == 0
+                            ? @tr("Start it with “wallarium manager serve” or install the engine with its service. ({})", Backend.offline-detail)
+                            : Backend.offline-detail;
+                        color: Theme.muted;
+                        font-size: Theme.font-xs;
+                        wrap: word-wrap;
+                        overflow: elide;
+                        min-width: 0px;
+                        max-height: Theme.font-xs * 4.2;
+                    }
+                }
+            }
+            HorizontalLayout {
+                alignment: end;
+                spacing: 8px;
+                ServiceStartButton { enabled: root.shown; }
+                Button {
+                    text: @tr("Retry");
+                    compact: true;
+                    has-icon: true;
+                    icon: @image-url("icons/refresh.svg");
+                    enabled: root.shown;
+                    clicked => { Backend.reconnect(); }
+                }
+            }
+        }
+    }
+}
+
+component AssetsNotice inherits Notice {
+    property <bool> dismissed: false;
+    shown: Onboarding.assets-missing-scenes && !root.dismissed;
+    top-gap: 10px;
+    Callout {
+        tone: 2;
+        title: @tr("Wallpaper Engine resources not found");
+        text: @tr("Scenes that take materials or shaders from them will not open; videos and web pages work.");
+        HorizontalLayout {
+            padding-top: 4px;
+            spacing: 8px;
+            WizardButton {
+                text: @tr("Choose the resources folder");
+                compact: true;
+                step: 1;
+                enabled: root.shown;
+            }
+            Rectangle { horizontal-stretch: 1; }
+            IconButton {
+                width: 24px;
+                height: 24px;
+                icon: @image-url("icons/close.svg");
+                label: @tr("Close");
+                enabled: root.shown;
+                clicked => { root.dismissed = true; }
+            }
+        }
+    }
+}
+
+enum PageWarmup { waiting, monitors, settings, done }
+
+export component AppWindow inherits Window {
+    title: @tr("Wallarium");
+    icon: @image-url("../data/wallarium.svg");
+    preferred-width: 1440px;
+    preferred-height: 900px;
+    min-width: 880px;
+    min-height: 620px;
+    background: Theme.bg;
+    default-font-size: Theme.font-m;
+    // Narrow windows get an icon-only sidebar.
+    property <bool> narrow: root.width < 1320px;
+    // Pages narrower than about 1000 px stack their header rows.
+    property <bool> compact-pages: root.width < 1068px;
+    // The std widgets (sliders, combo boxes, scroll bars) follow the theme.
+    property <bool> dark-theme: Theme.dark;
+    property <bool> monitors-active: Backend.page == 1;
+    property <bool> monitors-visited: false;
+    property <bool> settings-active: Backend.page == 2;
+    property <bool> settings-visited: false;
+    property <PageWarmup> warmup-phase: PageWarmup.waiting;
+    property <bool> warmup-allowed: Backend.page == 0 && !Onboarding.open && !Backend.scanning;
+    property <bool> monitors-warm: root.warmup-allowed && root.warmup-phase == PageWarmup.monitors;
+    property <bool> settings-warm: root.warmup-allowed && root.warmup-phase == PageWarmup.settings;
+    property <bool> dock-hovered: !Onboarding.open && pointer.has-hover && dock.height > 0px
+        && pointer.mouse-x >= dock.x && pointer.mouse-x < dock.x + dock.width
+        && pointer.mouse-y >= dock.y && pointer.mouse-y < dock.y + dock.height;
+    init => {
+        Palette.color-scheme = root.dark-theme ? ColorScheme.dark : ColorScheme.light;
+        root.monitors-visited = root.monitors-active;
+        root.settings-visited = root.settings-active;
+    }
+    changed dark-theme => { Palette.color-scheme = root.dark-theme ? ColorScheme.dark : ColorScheme.light; }
+    changed monitors-active => {
+        if root.monitors-active { root.monitors-visited = true; }
+    }
+    changed settings-active => {
+        if root.settings-active { root.settings-visited = true; }
+    }
+    changed warmup-allowed => {
+        if !root.warmup-allowed && root.warmup-phase != PageWarmup.waiting {
+            root.warmup-phase = PageWarmup.done;
+        }
+    }
+    changed dock-hovered => { Backend.toasts-hovered(root.dock-hovered); }
+
+    // Keep the first glyph uploads out of navigation by drawing each unvisited page during idle.
+    warmup-idle := Timer {
+        interval: 1500ms;
+        running: root.warmup-allowed && root.warmup-phase == PageWarmup.waiting;
+        triggered => {
+            if !self.running { return; }
+            if !root.monitors-visited {
+                root.monitors-visited = true;
+                root.warmup-phase = PageWarmup.monitors;
+            } else {
+                root.warmup-phase = root.settings-visited ? PageWarmup.done : PageWarmup.settings;
+            }
+        }
+    }
+    Timer {
+        // Leave each phase active across several refresh intervals so it can be drawn.
+        interval: 120ms;
+        running: root.monitors-warm || root.settings-warm;
+        triggered => {
+            root.warmup-phase = root.monitors-warm && !root.settings-visited
+                ? PageWarmup.settings : PageWarmup.done;
+        }
+    }
+
+    public function focus-search() {
+        catalog.focus-search();
+    }
+
+    public function reveal-selected() {
+        catalog.reveal-selected();
+    }
+
+    // Scrolls the catalog grid by `px`, back to the top at the end
+    // (`WLR_GUI_DEMO=scroll=PX`, measurements only).
+    public function demo-scroll(px: float) {
+        catalog.scroll-by(px * 1px);
+    }
+
+    // First Tab stop while the setup wizard is open (decision `gui/wizard-focus-trap`).
+    WizardFocusGuard { }
+
+    // Observe the pointer before dispatch to the overlay or the page underneath.
+    // An empty toast slot has no input handler of its own.
+    pointer := TouchArea {
+        changed mouse-x => { if warmup-idle.running { warmup-idle.restart(); } }
+        changed mouse-y => { if warmup-idle.running { warmup-idle.restart(); } }
+        changed has-hover => { if warmup-idle.running { warmup-idle.restart(); } }
+        HorizontalLayout {
+            x: 0;
+            y: 0;
+            width: root.width;
+            height: root.height;
+            // Sidebar.
+            Rectangle {
+                // Wider with larger text (a11y font scale), so its labels still fit.
+                width: root.narrow ? 68px : 208px * max(1, Theme.font-scale);
+                background: Theme.sidebar;
+                Rectangle {
+                    x: parent.width - 1px;
+                    width: 1px;
+                    background: Theme.border;
+                }
+                VerticalLayout {
+                    x: 0;
+                    y: 0;
+                    width: parent.width;
+                    height: parent.height;
+                    padding: root.narrow ? 10px : 14px;
+                    padding-top: 20px;
+                    spacing: 4px;
+                    HorizontalLayout {
+                        padding-left: root.narrow ? 9px : 8px;
+                        padding-bottom: 18px;
+                        spacing: 10px;
+                        Image {
+                            source: @image-url("../data/wallarium.svg");
+                            width: 30px;
+                            height: 30px;
+                        }
+                        if !root.narrow: VerticalLayout {
+                            alignment: center;
+                            Text {
+                                text: @tr("Wallarium");
+                                color: Theme.text;
+                                font-size: Theme.font-l;
+                                font-weight: 750;
+                            }
+                        }
+                    }
+                    NavItem {
+                        compact: root.narrow;
+                        label: @tr("Library");
+                        icon: @image-url("icons/grid.svg");
+                        active: Backend.page == 0;
+                        clicked => { Backend.page = 0; Backend.page-changed(0); }
+                    }
+                    NavItem {
+                        compact: root.narrow;
+                        label: @tr("Monitors");
+                        icon: @image-url("icons/monitor.svg");
+                        active: Backend.page == 1;
+                        clicked => { Backend.page = 1; Backend.page-changed(1); }
+                    }
+                    NavItem {
+                        compact: root.narrow;
+                        label: @tr("Settings");
+                        icon: @image-url("icons/settings.svg");
+                        active: Backend.page == 2;
+                        clicked => { Backend.page = 2; Backend.page-changed(2); }
+                    }
+                    Rectangle { vertical-stretch: 1; }
+                    // Connection state.
+                    Rectangle {
+                        height: conn.preferred-height;
+                        border-radius: Theme.radius-m;
+                        background: Theme.surface;
+                        border-width: 1px;
+                        border-color: Theme.border;
+                        conn := VerticalLayout {
+                            padding: 12px;
+                            spacing: 4px;
+                            HorizontalLayout {
+                                spacing: 8px;
+                                Dot {
+                                    y: (parent.height - self.height) / 2;
+                                    tint: Backend.link-state == 1 ? Theme.success : Backend.link-state == 0 ? Theme.info : Theme.danger;
+                                    pulse: Backend.link-state == 0;
+                                }
+                                if !root.narrow: Text {
+                                    text: Backend.link-state == 1 ? @tr("Wallpaper service running") : Backend.link-state == 0 ? @tr("Connecting…") : @tr("Wallpaper service not running");
+                                    color: Theme.text;
+                                    font-size: Theme.font-s;
+                                    font-weight: 600;
+                                }
+                            }
+                            if !root.narrow: Text {
+                                text: Backend.link-state == 1 ? Backend.server-name : @tr("The catalog can be browsed");
+                                color: Theme.faint;
+                                font-size: Theme.font-xs;
+                                overflow: elide;
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Content.
+            Rectangle {
+                horizontal-stretch: 1;
+                PageEnter {
+                    active: Backend.page == 0;
+                    duration: 150ms;
+                    veil-color: Theme.bg;
+                    catalog := CatalogPage { compact: root.compact-pages; }
+                }
+                if root.monitors-visited: PageEnter {
+                    active: root.monitors-active;
+                    warm: root.monitors-warm;
+                    duration: 150ms;
+                    veil-color: Theme.bg;
+                    MonitorsPage { compact: root.compact-pages; }
+                    // Prime fontconfig fallback before a catalog title needs these scripts.
+                    if root.monitors-warm: Text {
+                        x: 0px;
+                        y: 0px;
+                        text: "▸ 漢字 かな 한글 ✓";
+                        color: Theme.text;
+                    }
+                }
+                if Backend.page == 2 || root.settings-warm: PageEnter {
+                    active: Backend.page == 2;
+                    warm: root.settings-warm;
+                    duration: 150ms;
+                    veil-color: Theme.bg;
+                    SettingsPage { }
+                }
+            }
+        }
+
+        dock := VerticalLayout {
+            x: parent.width - self.width - 24px;
+            y: parent.height - self.height - 24px;
+            width: 380px;
+            height: self.preferred-height;
+            alignment: end;
+            for toast in Backend.toasts: Toast {
+                data: toast;
+            }
+            AssetsNotice { }
+            OfflineNotice { }
+        }
+
+        // First run (and «Run the setup wizard again»).
+        if Onboarding.open: wizard-entry := PageEnter {
+            x: 0;
+            y: 0;
+            width: root.width;
+            height: root.height;
+            active: true;
+            slide: 0px;
+            SetupWizard {
+                enter-offset: 6px * (1 - wizard-entry.progress);
+            }
+        }
+    }
+}

@@ -1,0 +1,3146 @@
+//! Review K6-3 (decision `shared/refusal-cache`): a make-before-break
+//! candidate that refuses its content does not turn the switch into
+//! break-before-make. The running generation keeps showing; each output's
+//! separate process starts next to its running member and the member
+//! detaches only at that process's first frame.
+use super::*;
+use crate::manager_runtime::group_runtime::output_owners::{GroupSlot, IndependentSlot, Owner};
+use crate::manager_runtime::group_runtime::transitions::seam;
+use crate::manager_runtime::tests::{Fixture, apply_request, prepare_independent_ticket, v1};
+use std::io::Write as _;
+use std::net::Shutdown;
+use wlr_control::protocol::{
+    Event, OutputSet, RejectedCode, Reply, Request, ServerFrame, TransactionPhase,
+};
+
+/// The candidate root's `retired` receipt with the content refusal, then
+/// its exit.
+fn refuse_candidate(fixture: &mut MbbFixture) {
+    let server = &mut fixture.runtime.base.server;
+    let candidate = server.group_candidates.get_mut("desk").unwrap();
+    let receipt = json!({"event":"retired","clean":true,"ok":false,
+        "error":"content unfit for a Shared process: unknown/output-local authored uniform",
+        "refusal":crate::manager_runtime::group_runtime::SHARED_CONTENT_REFUSAL,
+        "request":candidate.worker.ticket.request,
+        "connection":candidate.worker.ticket.connection});
+    let mut line = serde_json::to_vec(&receipt).unwrap();
+    line.push(b'\n');
+    fixture.runtime.peer.write_all(&line).unwrap();
+    kill_root(candidate);
+}
+
+/// The separate process of `name` as `launch_output` started it: a CPU
+/// worker on the recorded ticket, still waiting for its output.
+fn place_separate(fixture: &mut MbbFixture, name: &str, ticket: Ticket) -> UnixStream {
+    let (worker, peer) = fixture.runtime.base.cpu_worker(name);
+    install_separate(fixture, name, ticket, worker);
+    peer
+}
+
+fn install_separate(fixture: &mut MbbFixture, name: &str, ticket: Ticket, mut worker: Worker) {
+    worker.ticket = ticket;
+    worker.sequence = 0;
+    worker.stage = Stage::Waiting;
+    fixture.server().candidates.insert(name.to_owned(), worker);
+}
+
+fn transactions(server: &Server, phase: TransactionPhase) -> Vec<String> {
+    server
+        .events
+        .iter()
+        .filter_map(|event| match event {
+            Event::Transaction {
+                output, phase: p, ..
+            } if *p == phase => Some(output.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+fn assert_superseded(server: &Server, changes: &[(&str, u64)]) {
+    let failures: Vec<_> = server
+        .events
+        .iter()
+        .filter_map(|event| match event {
+            Event::Transaction {
+                output,
+                phase: TransactionPhase::Failed,
+                revision,
+                code,
+                ..
+            } => Some((output.as_str(), *revision, *code)),
+            _ => None,
+        })
+        .collect();
+    let expected: Vec<_> = changes
+        .iter()
+        .map(|&(output, revision)| (output, revision, Some(RejectedCode::Superseded)))
+        .collect();
+    assert_eq!(failures, expected);
+}
+
+/// The running member of `name` in the running generation.
+fn running_member(server: &Server, name: &str) -> (MemberStage, bool) {
+    let member = server.groups["desk"]
+        .members
+        .iter()
+        .find(|member| member.expected.address.output == name)
+        .unwrap();
+    (member.stage, member.stop_requested)
+}
+
+#[test]
+fn a_refused_candidate_keeps_the_old_picture_until_each_separate_process_presents() {
+    seam::record_separate_starts();
+    let mut fixture = MbbFixture::new();
+    let running = fixture.running;
+    fixture.arm();
+    let names = ["A", "B"].map(String::from);
+    fixture.server().owe_transactions(&names.clone().into());
+
+    refuse_candidate(&mut fixture);
+    fixture.poll();
+
+    // Nothing failed and the old picture stays on both outputs.
+    let server = fixture.server();
+    assert!(transactions(server, TransactionPhase::Failed).is_empty());
+    assert_eq!(server.groups["desk"].worker.ticket.request, running);
+    for name in &names {
+        assert_eq!(
+            running_member(server, name),
+            (MemberStage::Active, false),
+            "{name}: the running member keeps showing"
+        );
+        assert!(server.state.outputs[name].recovery_required.is_none());
+    }
+    // Each output's separate process starts next to it.
+    let starts = seam::separate_starts();
+    assert_eq!(
+        starts
+            .iter()
+            .map(|(name, _)| name.clone())
+            .collect::<Vec<_>>(),
+        names.to_vec()
+    );
+
+    for (name, ticket) in starts {
+        let mut peer = place_separate(&mut fixture, &name, ticket);
+        let request = ticket.request;
+        for event in [
+            json!({"event":"configuring","request":request,"sequence":1}),
+            json!({"event":"prepared","request":request,"sequence":1,"width":1,"height":1,"rgba_bytes":4}),
+        ] {
+            send(&mut peer, &event).unwrap();
+        }
+        fixture.poll();
+        // Prepared and activated, not yet presented: the old member shows.
+        assert_eq!(
+            running_member(fixture.server(), &name),
+            (MemberStage::Active, false),
+            "{name}: before the separate first frame"
+        );
+        send(
+            &mut peer,
+            &json!({"event":"first-present-submitted","request":request,"sequence":1,"confirmation":0}),
+        )
+        .unwrap();
+        fixture.poll();
+        // Its first frame: now the running member detaches.
+        assert!(running_member(fixture.server(), &name).1, "{name}");
+        assert_eq!(fixture.server().candidates[&name].stage, Stage::RetiringOld);
+        // The running root withdraws the member (the CPU fixture never
+        // bound it: an unbound cancellation).
+        let address = fixture.server().groups["desk"]
+            .members
+            .iter()
+            .find(|member| member.expected.address.output == name)
+            .unwrap()
+            .expected
+            .address
+            .clone();
+        send(
+            &mut fixture.running_peer,
+            &json!({"event":"shared-member-unbound-cancelled","request":running,
+                "output":name,"member_request":address.ticket.request,
+                "member_connection":address.ticket.connection}),
+        )
+        .unwrap();
+        fixture.poll();
+        // With its last member gone the running root stops. As the real one,
+        // it reports its source and cleanup receipts before it exits; the
+        // fixture child can exit as soon as it is stopped, so the receipts
+        // must not wait for later polls.
+        if fixture.server().groups["desk"].stopping {
+            send(
+                &mut fixture.running_peer,
+                &json!({"event":"shared-source-retired","request":running,"clean":true}),
+            )
+            .unwrap();
+            send(
+                &mut fixture.running_peer,
+                &json!({"event":"retired","request":running,"clean":true,"ok":true,"error":null}),
+            )
+            .unwrap();
+        }
+        assert_eq!(
+            fixture.server().candidates[&name].stage,
+            Stage::Confirming,
+            "{name}: confirmed once the old member is gone"
+        );
+        send(
+            &mut peer,
+            &json!({"event":"first-present-submitted","request":request,"sequence":1,"confirmation":1}),
+        )
+        .unwrap();
+        fixture.poll();
+        let server = fixture.server();
+        assert!(server.active.contains_key(&name), "{name} runs separately");
+        let output = &server.state.outputs[&name];
+        assert!(output.recovery_required.is_none() && output.pending.is_none());
+        assert_eq!(output.confirmed.as_ref(), server.desired.get(&name));
+        // The worker stays in `active`: the fixture reaps it.
+        std::mem::forget(peer);
+    }
+    let server = fixture.server();
+    let mut committed = transactions(server, TransactionPhase::Committed);
+    committed.sort();
+    assert_eq!(committed, names.to_vec(), "one committed per output");
+    assert!(transactions(server, TransactionPhase::Failed).is_empty());
+}
+
+#[test]
+fn status_drops_the_separating_member_once_its_own_process_takes_over() {
+    use super::super::topology_detach as detach;
+    use wlr_control::protocol::ProcessKind;
+
+    let mut fixture = MbbFixture::new();
+    let (ticket, mut peer) = prepare_separate_a(&mut fixture);
+    assert_eq!(detach::process(fixture.server(), "B").peers, ["A"]);
+
+    send(
+        &mut peer,
+        &json!({"event":"first-present-submitted","request":ticket.request,"sequence":1,"confirmation":0}),
+    )
+    .unwrap();
+    fixture.poll();
+    assert_eq!(
+        running_member(fixture.server(), "A").0,
+        MemberStage::Detaching
+    );
+    acknowledge_a_detach(&mut fixture);
+    fixture.poll();
+    send(
+        &mut peer,
+        &json!({"event":"first-present-submitted","request":ticket.request,"sequence":1,"confirmation":1}),
+    )
+    .unwrap();
+    fixture.poll();
+
+    let server = fixture.server();
+    assert_eq!(running_member(server, "A").0, MemberStage::CancelledUnbound);
+    assert_eq!(server.active["A"].ticket, ticket);
+    let b = detach::process(server, "B");
+    assert!(b.peers.is_empty(), "released A is no longer a peer: {b:?}");
+    assert_eq!(b.kind, ProcessKind::Separate);
+    assert_eq!(b.id.0, "shared:desk");
+    let a = detach::process(server, "A");
+    assert_eq!(a.kind, ProcessKind::Separate);
+    assert_eq!(a.id.0, "output:A");
+    assert!(a.peers.is_empty());
+}
+
+#[test]
+fn a_refused_merge_releases_only_its_member_of_another_group() {
+    use super::super::topology_detach as detach;
+    use crate::manager_runtime::group_edit::GroupEntry;
+
+    let mut fixture = detach::running();
+    let mut recipe = fixture.base.assignment("C");
+    let mut peer = detach::hand_in(&mut fixture, "A");
+    let server = &mut fixture.base.server;
+    let mut desired = server.desired_edit();
+    desired.assignments.insert("C".into(), recipe.clone());
+    recipe.output = "A".into();
+    desired.assignments.insert("A".into(), recipe.clone());
+    desired.groups = vec![
+        GroupEntry {
+            id: "desk".into(),
+            members: vec!["B".into()],
+        },
+        GroupEntry {
+            id: "merge".into(),
+            members: vec!["A".into(), "C".into()],
+        },
+    ];
+    server.set_desired(&desired).unwrap();
+    server.enabled.insert("C".into());
+    let before = detach::root(server);
+    let revision = server.revision;
+    let members = ["A", "C"].map(String::from);
+    server.owe_transactions(&members.clone().into());
+
+    server
+        .group_candidate_refused_content("merge", &members, &recipe, "refused")
+        .unwrap();
+
+    assert!(server.candidates.contains_key("A"), "A starts separately");
+    assert!(!detach::member(server, "A").stop_requested);
+    assert!(server.launches.contains(&Launch::Output("C".into())));
+    server.settle_transactions();
+    assert_eq!(server.rejections.owed("A"), Some(revision));
+    assert_eq!(server.rejections.owed("C"), Some(revision));
+    assert!(transactions(server, TransactionPhase::Failed).is_empty());
+
+    detach::first_frame(server, &mut peer, "A");
+    assert!(detach::member(server, "A").stop_requested);
+    detach::member_stopped(&mut fixture, "A");
+    let server = &mut fixture.base.server;
+    detach::confirm(server, &mut peer, "A");
+    assert_eq!(detach::root(server), before, "B stays in the same root");
+    assert!(!detach::member(server, "B").stop_requested);
+    assert_eq!(transactions(server, TransactionPhase::Committed), ["A"]);
+    assert!(transactions(server, TransactionPhase::Failed).is_empty());
+}
+
+#[test]
+fn a_refusal_also_replaces_members_showing_the_refused_recipe() {
+    let mut fixture = MbbFixture::new();
+    let shown = running_assignment(fixture.server(), "A");
+    let names = ["A", "B"].map(String::from);
+    let server = fixture.server();
+    assert!(server.group_member_shows("A", &shown));
+    let revision = server.revision;
+    server.owe_transactions(&names.clone().into());
+
+    server
+        .group_candidate_refused_content("desk", &names, &shown, "refused")
+        .unwrap();
+    server.settle_transactions();
+
+    for name in &names {
+        assert!(server.launches.contains(&Launch::Output(name.clone())));
+        assert_eq!(server.rejections.owed(name), Some(revision));
+        assert!(!server.group_member_shows(name, &server.desired[name]));
+    }
+    assert!(transactions(server, TransactionPhase::Failed).is_empty());
+}
+
+/// Review K6-4: the separate process of A fails before its first frame;
+/// the rollback restores the assignment the running group member still
+/// shows. The member keeps showing it from the same root (same pid), and no
+/// new process starts for A, also when a launch of A is owed later: a group
+/// member showing the wanted assignment counts as shown, like a running
+/// independent worker.
+#[test]
+fn a_failed_separate_process_leaves_the_old_picture_without_a_new_process() {
+    seam::record_separate_starts();
+    let mut fixture = MbbFixture::new();
+    let running = fixture.running;
+    let pid = fixture.server().groups["desk"].worker.owned.id();
+    let shown = running_assignment(fixture.server(), "A");
+    fixture.arm();
+    let names = ["A", "B"].map(String::from);
+    let accepted = fixture.server().revision;
+    fixture.server().owe_transactions(&names.clone().into());
+    refuse_candidate(&mut fixture);
+    fixture.poll();
+    let starts = seam::separate_starts();
+    assert_eq!(
+        starts
+            .iter()
+            .map(|(name, _)| name.as_str())
+            .collect::<Vec<_>>(),
+        ["A", "B"]
+    );
+    let ticket = starts[0].1;
+    let mut peer = place_separate(&mut fixture, "A", ticket);
+    // B is also preparing independently. Its ticket must have a worker
+    // behind it before A's rollback replans the other outputs.
+    let _b_peer = place_separate(&mut fixture, "B", starts[1].1);
+    for event in [
+        json!({"event":"configuring","request":ticket.request,"sequence":1}),
+        json!({"event":"prepared","request":ticket.request,"sequence":1,"width":1,"height":1,"rgba_bytes":4}),
+    ] {
+        send(&mut peer, &event).unwrap();
+    }
+    fixture.poll();
+    // Before its first frame, the separate process of A fails (its cleanup
+    // acknowledged, so nothing of it needs `recover`).
+    send(
+        &mut peer,
+        &json!({"event":"retired","request":ticket.request,"clean":true,"ok":false,
+            "error":"device lost"}),
+    )
+    .unwrap();
+    let worker = fixture.server().candidates.get_mut("A").unwrap();
+    worker.owned.force_stop_for_test();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while worker.owned.try_wait().unwrap().is_none() {
+        assert!(Instant::now() < deadline, "separate worker did not exit");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    fixture.poll();
+    let server = fixture.server();
+    assert!(!server.candidates.contains_key("A"));
+    assert_eq!(server.desired.get("A"), Some(&shown), "rolled back");
+    assert_eq!(transactions(server, TransactionPhase::Failed), ["A"]);
+    assert_eq!(planned_group(server, &["A"]), "desk");
+    assert_eq!(server.candidates["B"].ticket, starts[1].1);
+    assert_eq!(server.rejections.owed("B"), Some(accepted));
+
+    // A launch of A owed later (a start, a recover) starts nothing new.
+    server.launches.insert(Launch::Output("A".into()));
+    fixture.poll();
+    fixture.poll();
+    let server = fixture.server();
+    assert_eq!(
+        seam::separate_starts(),
+        starts,
+        "no new separate process for A: {:?}",
+        seam::separate_starts()
+    );
+    assert!(!server.candidates.contains_key("A") && !server.active.contains_key("A"));
+    assert!(!server.launches.contains(&Launch::Output("A".into())));
+    let group = &server.groups["desk"];
+    assert_eq!(group.worker.ticket.request, running);
+    assert_eq!(group.worker.owned.id(), pid, "the same root shows A");
+    assert_eq!(running_member(server, "A"), (MemberStage::Active, false));
+    assert!(server.state.outputs["A"].recovery_required.is_none());
+    std::mem::forget(peer);
+}
+
+/// Review K6-5: the separate process of A still prepares wallpaper B when
+/// `set-assignment` puts A back on the wallpaper its running member shows.
+/// The stale process retires before it could detach the member; the same
+/// root (same pid) keeps showing A; the change ends with one `committed`
+/// for A and B is never committed there.
+#[test]
+fn a_stale_separate_process_retires_when_the_output_goes_back_to_the_shown_assignment() {
+    let mut fixture = MbbFixture::new();
+    let running = fixture.running;
+    let pid = fixture.server().groups["desk"].worker.owned.id();
+    let shown = running_assignment(fixture.server(), "A");
+    let member_ticket = running_member_ticket(fixture.server());
+    let (ticket, mut peer) = prepare_separate_a(&mut fixture);
+    let superseded = fixture.server().rejections.owed("A").unwrap();
+    let revision = set_assignment_a(fixture.server(), shown.clone());
+
+    // The stale process is stopping; its ticket left the candidate slot,
+    // the member still shows A.
+    let server = fixture.server();
+    assert_eq!(server.candidates["A"].stage, Stage::Retiring);
+    assert!(server.state.outputs["A"].candidate.is_none());
+    assert_eq!(running_member(server, "A"), (MemberStage::Active, false));
+    // Its clean retirement, then its exit.
+    send(
+        &mut peer,
+        &json!({"event":"retired","request":ticket.request,"clean":true,"ok":true}),
+    )
+    .unwrap();
+    fixture.poll_until("the stale separate process exited", |server| {
+        !server.candidates.contains_key("A")
+    });
+    fixture.server().settle_transactions();
+
+    let server = fixture.server();
+    assert!(
+        !server.active.contains_key("A"),
+        "no separate process for A"
+    );
+    assert_eq!(seam::separate_starts().len(), 2, "no new separate start");
+    let group = &server.groups["desk"];
+    assert_eq!(group.worker.ticket.request, running);
+    assert_eq!(group.worker.owned.id(), pid, "the same root shows A");
+    assert_eq!(running_member(server, "A"), (MemberStage::Active, false));
+    assert_member_ticket(server, member_ticket);
+    assert_eq!(server.state.outputs["A"].confirmed.as_ref(), Some(&shown));
+    assert!(server.state.outputs["A"].recovery_required.is_none());
+    assert_eq!(
+        committed_a(server),
+        [revision],
+        "one committed for A, of set-assignment A"
+    );
+    assert_superseded(server, &[("A", superseded)]);
+    std::mem::forget(peer);
+}
+
+#[test]
+fn stop_and_poll_errors_from_a_stale_separate_process_do_not_fail_the_new_assignment() {
+    let mut fixture = MbbFixture::new();
+    let shown = running_assignment(fixture.server(), "A");
+    let member_ticket = running_member_ticket(fixture.server());
+    let (ticket, mut peer) = prepare_separate_a(&mut fixture);
+    let superseded = fixture.server().rejections.owed("A").unwrap();
+
+    // Reject the Stop write while leaving the worker's receipt side usable.
+    peer.shutdown(Shutdown::Read).unwrap();
+    let revision = set_assignment_a(fixture.server(), shown.clone());
+    let worker = fixture.server().candidates.get_mut("A").unwrap();
+    assert_eq!(worker.stage, Stage::Retiring);
+    assert!(worker.stop_error.is_some(), "Stop could not be written");
+    // A later observation fails too, before reading the clean receipt.
+    worker.deadline = Some(Instant::now());
+    fixture.server().settle_transactions();
+    assert!(committed_a(fixture.server()).is_empty());
+
+    finish_stale_retirement(&mut fixture, ticket, &mut peer);
+    fixture.server().settle_transactions();
+    fixture.server().settle_transactions();
+    let server = fixture.server();
+    assert_member_ticket(server, member_ticket);
+    assert_eq!(server.desired.get("A"), Some(&shown));
+    assert_eq!(server.state.outputs["A"].confirmed.as_ref(), Some(&shown));
+    assert!(server.state.outputs["A"].recovery_required.is_none());
+    assert_eq!(committed_a(server), [revision]);
+    assert_superseded(server, &[("A", superseded)]);
+}
+
+// не запускался
+#[test]
+fn an_unclean_stale_separate_exit_defers_commit_until_recover() {
+    let mut fixture = MbbFixture::new();
+    let shown = running_assignment(fixture.server(), "A");
+    // Model the showing member after its first-frame commit consumed the pending slot.
+    let output = fixture.server().state.outputs.get_mut("A").unwrap();
+    output.pending = None;
+    output.running = true;
+    output.connection = crate::manager::Connection::Present;
+
+    let (ticket, _peer) = prepare_separate_a(&mut fixture);
+    let (name, other_ticket) = seam::separate_starts()[1].clone();
+    let _other_peer = place_separate(&mut fixture, &name, other_ticket);
+    let scopes = fixture.runtime.base.root.join("scopes");
+    fixture
+        .server()
+        .recovery
+        .test_hold_removable_generation("A", ticket, &scopes);
+    let scope_events = scopes
+        .join(format!("worker-{}", ticket.request))
+        .join("cgroup.events");
+    fs::write(&scope_events, b"populated 1\n").unwrap();
+
+    let superseded = fixture.server().rejections.owed("A").unwrap();
+    let revision = set_assignment_a(fixture.server(), shown.clone());
+    assert_eq!(fixture.server().candidates["A"].stage, Stage::Retiring);
+    fixture.poll_until("the stale process exited without a receipt", |server| {
+        !server.candidates.contains_key("A")
+    });
+    let server = fixture.server();
+    assert!(
+        server
+            .quarantine
+            .iter()
+            .any(|worker| worker.ticket == ticket),
+        "the unclean worker {ticket:?} is quarantined"
+    );
+    assert!(server.state.outputs["A"].recovery_required.is_some());
+    assert_eq!(running_member(server, "A"), (MemberStage::Active, false));
+    server.settle_transactions();
+    assert!(committed_a(server).is_empty());
+    assert_superseded(server, &[("A", superseded)]);
+
+    // An empty scope supplies extinction proof, but recovery still requires
+    // an accepted command. It ends the outstanding change as superseded.
+    fs::write(&scope_events, b"populated 0\n").unwrap();
+    fixture.poll_until("the stale process scope retired", |server| {
+        !server
+            .quarantine
+            .iter()
+            .any(|worker| worker.ticket == ticket)
+    });
+    let server = fixture.server();
+    assert!(server.state.outputs["A"].recovery_required.is_some());
+    server.settle_transactions();
+    assert!(committed_a(server).is_empty());
+
+    let sibling = server.rejections.owed("B").unwrap();
+    let reply =
+        v1(server, Request::Recover { outputs: None }).expect("recover after scope extinction");
+    let ServerFrame::Result {
+        reply: Reply::Accepted {
+            revision: accepted_revision,
+            ..
+        },
+        ..
+    } = reply
+    else {
+        panic!("expected accepted recover, got {reply:?}");
+    };
+    assert_eq!(accepted_revision, server.revision);
+    assert!(accepted_revision > revision);
+    assert!(server.state.outputs["A"].recovery_required.is_none());
+    assert_eq!(server.desired.get("A"), Some(&shown));
+    server.settle_transactions();
+    assert_eq!(committed_a(server), [accepted_revision]);
+    assert_superseded(
+        server,
+        &[("A", superseded), ("A", revision), ("B", sibling)],
+    );
+}
+
+fn committed_a(server: &Server) -> Vec<u64> {
+    server
+        .events
+        .iter()
+        .filter_map(|event| match event {
+            Event::Transaction {
+                output,
+                phase: TransactionPhase::Committed,
+                revision,
+                ..
+            } if output == "A" => Some(*revision),
+            _ => None,
+        })
+        .collect()
+}
+
+// не запускался
+#[test]
+fn a_failed_assignment_rolls_back_to_the_picture_reselected_during_preparation() {
+    let mut fixture = Fixture::new();
+    let shown = fixture.assignment("A");
+    let second = Assignment {
+        output: "A".into(),
+        ..fixture.assignment("B")
+    };
+    let third = Assignment {
+        output: "A".into(),
+        ..fixture.assignment("C")
+    };
+    fixture.install(vec![shown.clone()]);
+    let (mut active, _active_peer) = fixture.cpu_worker("A");
+    let (second_worker, mut second_peer) = fixture.cpu_worker("A");
+    let server = &mut fixture.server;
+    server.enabled.insert("A".into());
+    server.state.outputs.get_mut("A").unwrap().running = true;
+    let shown_ticket = server.state.reserve_group_root().unwrap();
+    active.ticket = shown_ticket;
+    server.active.insert("A".into(), active);
+    let accept = |server: &mut Server, assignment: &Assignment| {
+        let mut next = server.desired_edit();
+        next.assignments.insert("A".into(), assignment.clone());
+        server
+            .commit_desired(
+                &next,
+                server.enabled.clone(),
+                &Intent {
+                    touched: ["A".to_owned()].into(),
+                    start: true,
+                },
+            )
+            .unwrap();
+        server.output_owners_invariant().unwrap();
+        server.revision
+    };
+
+    seam::hand_in_output_candidate(second_worker);
+    let displaced = accept(server, &second);
+    assert_eq!(server.rejections.owed("A"), Some(displaced));
+    let request = server.candidates["A"].ticket.request;
+    for event in [
+        json!({"event":"configuring","request":request,"sequence":1}),
+        json!({"event":"prepared","request":request,"sequence":1,"width":1,"height":1,"rgba_bytes":4}),
+    ] {
+        send(&mut second_peer, &event).unwrap();
+    }
+    server.poll().unwrap();
+    assert_eq!(server.candidates["A"].stage, Stage::Prepared);
+
+    let reselected = accept(server, &shown);
+    assert_superseded(server, &[("A", displaced)]);
+    assert_eq!(server.rejections.owed("A"), Some(reselected));
+    assert_eq!(server.candidates["A"].stage, Stage::Retiring);
+    send(
+        &mut second_peer,
+        &json!({"event":"retired","request":request,"clean":true,"ok":true}),
+    )
+    .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while server.candidates.contains_key("A") {
+        assert!(Instant::now() < deadline, "second worker did not retire");
+        server.poll().unwrap();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    server.launch_owed(false).unwrap();
+    server.settle_transactions();
+    assert_eq!(committed_a(server), [reselected]);
+    assert_eq!(server.rejections.owed("A"), None);
+    assert!(
+        !server.rejections.armed("A"),
+        "the live commit clears its fallback"
+    );
+
+    server.events = Default::default();
+    let (third_worker, mut third_peer) = fixture.cpu_worker("A");
+    seam::hand_in_output_candidate(third_worker);
+    let server = &mut fixture.server;
+    let accepted = accept(server, &third);
+    let request = server.candidates["A"].ticket.request;
+    send(
+        &mut third_peer,
+        &json!({"event":"retired","request":request,"clean":true,"ok":false,
+            "error":"third wallpaper failed before first frame"}),
+    )
+    .unwrap();
+    server.poll().unwrap();
+
+    assert_eq!(server.desired.get("A"), Some(&shown));
+    assert_eq!(server.state.outputs["A"].confirmed.as_ref(), Some(&shown));
+    assert_eq!(server.active["A"].ticket, shown_ticket);
+    let saved: Value = serde_json::from_slice(&server.store.read().unwrap().unwrap()).unwrap();
+    assert_eq!(
+        saved["desired"]["assignments"],
+        json!([shown.value().unwrap()])
+    );
+    let rejected = server.rejections.wire("A").unwrap();
+    assert_eq!(rejected.project, third.project.to_str().unwrap());
+    assert!(rejected.revision > accepted);
+    assert_eq!(transactions(server, TransactionPhase::Failed), ["A"]);
+    assert!(server.events.iter().any(|event| matches!(event,
+        Event::Transaction {
+            output,
+            phase: TransactionPhase::Failed,
+            revision,
+            code: Some(RejectedCode::ActivationFailed),
+            ..
+        } if output == "A" && *revision == rejected.revision
+    )));
+    assert_eq!(server.rejections.owed("A"), None);
+    server.output_owners_invariant().unwrap();
+}
+
+/// A stopped assignment can be settled without ever showing a frame
+/// (decision `manager/rollback-before-first-frame`).
+#[test]
+fn a_failed_apply_restores_the_saved_assignment_of_a_stopped_output() {
+    let mut fixture = Fixture::new();
+    let saved_assignment = fixture.assignment("A");
+    let replacement = Assignment {
+        output: "A".into(),
+        ..fixture.assignment("B")
+    };
+    let (worker, mut peer) = fixture.cpu_worker("A");
+    let server = &mut fixture.server;
+    let mut stopped = server.desired_edit();
+    stopped
+        .assignments
+        .insert("A".into(), saved_assignment.clone());
+    server
+        .commit_desired(
+            &stopped,
+            BTreeSet::new(),
+            &Intent {
+                touched: ["A".to_owned()].into(),
+                start: false,
+            },
+        )
+        .unwrap();
+    assert!(!server.enabled.contains("A"));
+    assert!(server.state.outputs["A"].confirmed.is_none());
+    assert!(server.owners("A").preparing.is_none());
+    assert_eq!(server.rejections.owed("A"), None);
+
+    seam::hand_in_output_candidate(worker);
+    let apply = apply_request(std::slice::from_ref(&replacement), None, None);
+    let reply = v1(server, apply).unwrap();
+    let ServerFrame::Result {
+        reply: Reply::Accepted { revision, .. },
+        ..
+    } = reply
+    else {
+        panic!("expected an accepted apply, got {reply:?}");
+    };
+    assert_eq!(server.desired.get("A"), Some(&replacement));
+    assert!(server.enabled.contains("A"));
+    assert_eq!(server.rejections.owed("A"), Some(revision));
+
+    let request = server.candidates["A"].ticket.request;
+    send(
+        &mut peer,
+        &json!({"event":"retired","request":request,"clean":true,"ok":false,
+            "error":"new wallpaper failed before its first frame"}),
+    )
+    .unwrap();
+    server.poll().unwrap();
+
+    assert_eq!(server.desired.get("A"), Some(&saved_assignment));
+    assert!(!server.enabled.contains("A"));
+    let saved: Value = serde_json::from_slice(&server.store.read().unwrap().unwrap()).unwrap();
+    assert_eq!(
+        saved["desired"]["assignments"],
+        json!([saved_assignment.value().unwrap()])
+    );
+    assert_eq!(saved["enabled"], json!([]));
+    let rollback = server.rejections.wire("A").unwrap().revision;
+    assert!(rollback > revision);
+    let events: Vec<_> = server
+        .events
+        .iter()
+        .filter_map(|event| match event {
+            Event::Transaction {
+                output,
+                phase,
+                revision,
+                code,
+                ..
+            } => Some((output.as_str(), *phase, *revision, *code)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        events,
+        [(
+            "A",
+            TransactionPhase::Failed,
+            rollback,
+            Some(RejectedCode::ActivationFailed),
+        )]
+    );
+    assert_eq!(server.rejections.owed("A"), None);
+    server.output_owners_invariant().unwrap();
+}
+
+/// An enabled assignment awaiting explicit recovery is settled even without a
+/// first frame (decision `manager/rollback-before-first-frame`).
+#[test]
+fn a_failed_apply_restores_the_enabled_assignment_waiting_for_recover() {
+    use wlr_control::protocol::{Problem, ProblemCode, RestartState};
+
+    const OLD_FAILURE: &str = "saved wallpaper failed and requires recover";
+    const NEW_FAILURE: &str = "replacement failed before its first frame";
+    let mut fixture = Fixture::new();
+    let saved_assignment = fixture.assignment("A");
+    let replacement = Assignment {
+        output: "A".into(),
+        ..fixture.assignment("B")
+    };
+    let (worker, mut peer) = fixture.failing_worker("A");
+    let scopes = fixture.root.join("scopes");
+    fs::create_dir(&scopes).unwrap();
+    let server = &mut fixture.server;
+    server.recovery.test_capability(&scopes);
+    let mut blocked = server.desired_edit();
+    blocked
+        .assignments
+        .insert("A".into(), saved_assignment.clone());
+    let outputs = BTreeSet::from(["A".to_owned()]);
+    server
+        .commit_desired(
+            &blocked,
+            outputs.clone(),
+            &Intent {
+                touched: outputs,
+                start: false,
+            },
+        )
+        .unwrap();
+    server
+        .recovery
+        .test_retired("A", Instant::now() - 2 * crate::restart_policy::RETRY_DELAY);
+    server.recovery.block("A", OLD_FAILURE);
+    server
+        .state
+        .cleanup_refused("A", ProblemCode::RestartBlocked, OLD_FAILURE)
+        .unwrap();
+    let previous_problem = Problem::new(ProblemCode::RestartBlocked, OLD_FAILURE);
+    let project = saved_assignment.project.display().to_string();
+    let previous_restart = server
+        .recovery
+        .restart_status("A", project.clone())
+        .unwrap();
+    assert_eq!(previous_restart.state, RestartState::Blocked);
+    assert!(server.enabled.contains("A"));
+    assert!(server.state.outputs["A"].confirmed.is_none());
+    assert!(server.owners("A").showing.is_none() && server.owners("A").preparing.is_none());
+    assert_eq!(server.rejections.owed("A"), None);
+
+    seam::hand_in_output_candidate(worker);
+    let reply = v1(
+        server,
+        apply_request(std::slice::from_ref(&replacement), None, None),
+    )
+    .unwrap();
+    let ServerFrame::Result {
+        reply: Reply::Accepted { revision, .. },
+        ..
+    } = reply
+    else {
+        panic!("expected an accepted apply, got {reply:?}");
+    };
+    assert_eq!(server.desired.get("A"), Some(&replacement));
+    assert!(server.state.outputs["A"].recovery_required.is_none());
+    assert_eq!(server.rejections.owed("A"), Some(revision));
+    let ticket = server.candidates["A"].ticket;
+    server
+        .recovery
+        .test_hold_removable_generation("A", ticket, &scopes);
+    send(
+        &mut peer,
+        &json!({"event":"retired","request":ticket.request,"clean":true,"ok":false,
+            "error":NEW_FAILURE}),
+    )
+    .unwrap();
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        server.poll().unwrap();
+        assert!(!server.launch_owed_for("A"));
+        if !server.recovery.has_generation(ticket.request) {
+            break;
+        }
+        assert!(Instant::now() < deadline, "replacement did not retire");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    for _ in 0..3 {
+        server.poll().unwrap();
+        assert!(!server.candidates.contains_key("A"));
+        assert!(!server.active.contains_key("A"));
+        assert!(!server.launch_owed_for("A"));
+    }
+    server.output_owners_invariant().unwrap();
+
+    assert_eq!(server.desired.get("A"), Some(&saved_assignment));
+    assert!(server.enabled.contains("A"));
+    let saved: Value = serde_json::from_slice(&server.store.read().unwrap().unwrap()).unwrap();
+    assert_eq!(
+        saved["desired"]["assignments"],
+        json!([saved_assignment.value().unwrap()])
+    );
+    assert_eq!(saved["enabled"], json!(["A"]));
+    assert_eq!(saved["failures"]["A"], json!(previous_problem));
+    let status = server.status_v1(&mut crate::manager_runtime::control::WireCache::default());
+    let output = status
+        .outputs
+        .iter()
+        .find(|output| output.name == "A")
+        .unwrap();
+    assert_eq!(output.stage, wlr_control::protocol::Stage::RecoveryRequired);
+    assert!(output.enabled);
+    assert!(output.confirmed.is_none());
+    assert_eq!(output.recovery.as_ref(), Some(&previous_problem));
+    assert_eq!(output.last_failure.as_ref(), Some(&previous_problem));
+    assert_eq!(
+        server.recovery.restart_status("A", project),
+        Some(previous_restart)
+    );
+    let rejection = output.last_rejected.as_ref().unwrap();
+    assert_eq!(rejection.project, replacement.project.display().to_string());
+    assert_eq!(rejection.code, RejectedCode::ActivationFailed);
+    assert_eq!(rejection.message, NEW_FAILURE);
+    assert!(rejection.revision > revision);
+    let events: Vec<_> = server
+        .events
+        .iter()
+        .filter(|event| matches!(event, Event::Transaction { .. }))
+        .collect();
+    assert!(
+        matches!(
+            events.as_slice(),
+            [Event::Transaction {
+                output,
+                phase: TransactionPhase::Failed,
+                revision,
+                code: Some(RejectedCode::ActivationFailed),
+                message: Some(message),
+                applied: None,
+            }] if output == "A" && *revision == rejection.revision && message == NEW_FAILURE
+        ),
+        "{events:?}"
+    );
+    assert_eq!(server.rejections.owed("A"), None);
+    assert!(!server.rejections.armed("A"));
+
+    for request in [
+        Request::Start { outputs: None },
+        apply_request(std::slice::from_ref(&saved_assignment), None, None),
+    ] {
+        let error = v1(server, request).unwrap_err();
+        assert_eq!(
+            crate::manager_runtime::control::error_code(&error, server.uncertain),
+            wlr_control::protocol::ErrorCode::RecoveryRequired
+        );
+    }
+    let (worker, _peer) = fixture.cpu_worker("A");
+    let server = &mut fixture.server;
+    seam::hand_in_output_candidate(worker);
+    let reply = v1(server, Request::Recover { outputs: None }).unwrap();
+    assert!(matches!(
+        reply,
+        ServerFrame::Result {
+            reply: Reply::Accepted { .. },
+            ..
+        }
+    ));
+    assert!(server.state.outputs["A"].recovery_required.is_none());
+    assert!(!server.rejections.armed("A"));
+    let ticket = server.candidates["A"].ticket;
+    assert_eq!(
+        server.candidate_assignment("A", ticket),
+        Some(&saved_assignment)
+    );
+}
+
+#[test]
+fn a_failed_shared_replacement_retires_without_unblocking_the_restored_assignment() {
+    use wlr_control::protocol::{Problem, ProblemCode, Stage as WireStage};
+
+    const OLD_FAILURE: &str = "saved wallpaper failed and requires recover";
+    let mut fixture = Fixture::new();
+    let saved = fixture.assignment("A");
+    let peer = fixture.assignment("B");
+    fs::write(
+        peer.project.join("scene.json"),
+        br#"{"general":{"orthogonalprojection":{"width":64,"height":64}},"objects":[]}"#,
+    )
+    .unwrap();
+    let replacement = Assignment {
+        output: "A".into(),
+        ..peer.clone()
+    };
+    let assignments = [replacement.clone(), peer];
+    let both = BTreeSet::from(["A".into(), "B".into()]);
+    let scopes = fixture.root.join("scopes");
+    fs::create_dir(&scopes).unwrap();
+    let server = &mut fixture.server;
+    server.recovery.test_capability(&scopes);
+    let mut blocked = server.desired_edit();
+    blocked.assignments.insert("A".into(), saved.clone());
+    server
+        .commit_desired(
+            &blocked,
+            BTreeSet::from(["A".into()]),
+            &Intent {
+                touched: BTreeSet::from(["A".into()]),
+                start: false,
+            },
+        )
+        .unwrap();
+    server
+        .recovery
+        .test_retired("A", Instant::now() - 2 * crate::restart_policy::RETRY_DELAY);
+    server.recovery.block("A", OLD_FAILURE);
+    server
+        .state
+        .cleanup_refused("A", ProblemCode::RestartBlocked, OLD_FAILURE)
+        .unwrap();
+
+    let planned_assignments = assignments
+        .iter()
+        .map(|assignment| (assignment.output.clone(), assignment.clone()))
+        .collect();
+    let plan = server.planned(&planned_assignments, &both);
+    let group = plan.group_of("A").expect("the two replacements are Shared");
+    assert_eq!(group.members, ["A", "B"]);
+    let id = group.id.clone();
+    let (worker, mut root_peer) = fixture.failing_worker(&format!("@shared:{id}"));
+    seam::hand_in_group_root(worker, scopes);
+    let server = &mut fixture.server;
+    let reply = v1(server, apply_request(&assignments, None, None)).unwrap();
+    assert!(matches!(
+        reply,
+        ServerFrame::Result {
+            reply: Reply::Accepted { .. },
+            ..
+        }
+    ));
+    assert_eq!(server.desired.get("A"), Some(&replacement));
+    assert!(server.state.outputs["A"].recovery_required.is_none());
+    assert!(server.state.outputs["A"].pending.is_some());
+    let group = server.groups.get_mut(&id).expect("Shared Y launched");
+    let root = group.worker.ticket.request;
+    assert!(server.recovery.has_generation(root));
+    assert_eq!(group.worker.stage, Stage::Waiting);
+    assert!(!group.stopping);
+
+    seam::assume_group_launches(true);
+    seam::record_separate_starts();
+    let launch_count = seam::launches().len();
+    send(
+        &mut root_peer,
+        &json!({"event":"shared-source-retired","request":root,"clean":true}),
+    )
+    .unwrap();
+    send(
+        &mut root_peer,
+        &json!({"event":"retired","request":root,"clean":true,"ok":false,
+            "error":"Shared replacement failed before its first frame"}),
+    )
+    .unwrap();
+    group.worker.owned.request_stop().unwrap();
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while server.groups.contains_key(&id) {
+        server.poll().unwrap();
+        assert!(Instant::now() < deadline, "Shared Y did not retire");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(!server.recovery.has_generation(root));
+    assert!(
+        server
+            .group_terminal
+            .iter()
+            .any(|record| record.generation == root)
+    );
+    // A's binding was released by the retired root as well as its scope.
+    assert_eq!(
+        server.state.outputs["A"].connection,
+        crate::manager::Connection::Absent
+    );
+
+    let previous_problem = Problem::new(ProblemCode::RestartBlocked, OLD_FAILURE);
+    for _ in 0..3 {
+        server.poll().unwrap();
+        assert_eq!(server.desired.get("A"), Some(&saved));
+        assert!(server.enabled.contains("A"));
+        let a = &server.state.outputs["A"];
+        assert_eq!(a.recovery_required.as_ref(), Some(&previous_problem));
+        assert_eq!(a.last_failure.as_ref(), Some(&previous_problem));
+        assert!(a.pending.is_none() && a.candidate.is_none() && !a.running);
+        assert!(!server.candidates.contains_key("A"));
+        assert!(!server.active.contains_key("A"));
+        assert!(!server.launch_owed_for("A"));
+        assert!(server.desired_group_of("A").is_none());
+        assert!(!server.output_held_by_group("A"));
+        assert!(seam::separate_starts().iter().all(|(name, _)| name != "A"));
+        assert_eq!(seam::launches().len(), launch_count);
+    }
+    let status = server.status_v1(&mut crate::manager_runtime::control::WireCache::default());
+    let output = status
+        .outputs
+        .iter()
+        .find(|output| output.name == "A")
+        .unwrap();
+    assert_eq!(output.stage, WireStage::RecoveryRequired);
+    assert!(output.enabled);
+    assert_eq!(output.recovery.as_ref(), Some(&previous_problem));
+    let rejection = output
+        .last_rejected
+        .as_ref()
+        .expect("Shared Y was rejected");
+    assert_eq!(rejection.code, RejectedCode::ActivationFailed);
+    assert_eq!(rejection.project, replacement.project.display().to_string());
+    server.output_owners_invariant().unwrap();
+}
+
+// не запускался
+#[test]
+fn a_superseded_independent_candidate_cannot_reject_a_reconciled_assignment() {
+    assert_superseded_independent_candidate(set_assignment_a);
+}
+
+// не запускался
+#[test]
+fn set_assignment_replaces_an_independent_candidate_before_its_first_frame() {
+    assert_superseded_independent_candidate(|server, assignment| {
+        let assignment = crate::manager_runtime::control::wire_assignment(&assignment).unwrap();
+        let request = Request::set_assignment(assignment).unwrap();
+        match v1(server, request).unwrap() {
+            ServerFrame::Result {
+                reply: Reply::Accepted { revision, .. },
+                ..
+            } => revision,
+            frame => panic!("expected accepted set-assignment, got {frame:?}"),
+        }
+    });
+}
+
+fn assert_superseded_independent_candidate(accept: impl FnOnce(&mut Server, Assignment) -> u64) {
+    let mut fixture = crate::manager_runtime::tests::Fixture::new();
+    let shown = fixture.assignment("A");
+    fixture.install(vec![shown]);
+    let mut second = fixture.assignment("B");
+    second.output = "A".into();
+    let mut third = fixture.assignment("C");
+    third.output = "A".into();
+    let (worker, mut peer) = fixture.hung_worker("A");
+    seam::hand_in_output_candidate(worker);
+
+    let server = &mut fixture.server;
+    let touched = [String::from("A")].into();
+    let previous = server.desired_edit();
+    server.enabled.insert("A".into());
+    let enabled = server.enabled.clone();
+    server.desired.insert("A".into(), second.clone());
+    server.persist(None, true).unwrap();
+    let second_revision = server.revision;
+    server.arm_rejections(&previous, &enabled, &touched);
+    server.owe_transactions(&touched);
+    server.start_output_candidate(&second).unwrap();
+    server.output_owners_invariant().unwrap();
+    let request = server.candidates["A"].ticket.request;
+    send(
+        &mut peer,
+        &json!({"event":"configuring","request":request,"sequence":1}),
+    )
+    .unwrap();
+    send(
+        &mut peer,
+        &json!({"event":"prepared","request":request,"sequence":1,
+        "width":1,"height":1,"rgba_bytes":4}),
+    )
+    .unwrap();
+    server.poll().unwrap();
+    server.output_owners_invariant().unwrap();
+    let old = &server.candidates["A"];
+    assert_eq!(old.stage, Stage::Prepared);
+    let ticket = old.ticket;
+    assert!(
+        matches!(server.owners("A").preparing, Some(Owner::Independent {
+        slot: IndependentSlot::Candidate, ticket: owner,
+    }) if owner == ticket)
+    );
+
+    let (replacement, mut replacement_peer) = fixture.cpu_worker("A");
+    seam::hand_in_output_candidate(replacement);
+    let server = &mut fixture.server;
+    let revision = accept(server, third.clone());
+    server.output_owners_invariant().unwrap();
+    assert!(revision > second_revision);
+    assert!(matches!(server.owners("A").preparing, Some(Owner::Launch)));
+    assert_superseded(server, &[("A", second_revision)]);
+
+    send(
+        &mut peer,
+        &json!({"event":"retired","request":request,"clean":true,"ok":false,
+        "error":"device lost before first frame"}),
+    )
+    .unwrap();
+    let worker = server.candidates.get_mut("A").unwrap();
+    worker.owned.force_stop_for_test();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while worker.owned.try_wait().unwrap().is_none() {
+        assert!(Instant::now() < deadline, "superseded worker did not exit");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    server.poll().unwrap();
+    server.output_owners_invariant().unwrap();
+    assert_eq!(server.desired.get("A"), Some(&third));
+    assert!(server.state.outputs["A"].last_failure.is_none());
+    assert!(server.rejections.wire("A").is_none());
+    let replacement = &server.candidates["A"];
+    assert_ne!(replacement.ticket, ticket);
+    assert_eq!(
+        server.candidate_assignment("A", replacement.ticket),
+        Some(&third)
+    );
+    assert_superseded(server, &[("A", second_revision)]);
+    assert!(committed_a(server).is_empty());
+    assert_eq!(server.rejections.owed("A"), Some(revision));
+
+    let request = replacement.ticket.request;
+    for event in [
+        json!({"event":"configuring","request":request,"sequence":1}),
+        json!({"event":"prepared","request":request,"sequence":1,"width":1,"height":1,"rgba_bytes":4}),
+        json!({"event":"first-present-submitted","request":request,"sequence":1,"confirmation":0}),
+        json!({"event":"first-present-submitted","request":request,"sequence":1,"confirmation":1}),
+    ] {
+        send(&mut replacement_peer, &event).unwrap();
+        server.poll().unwrap();
+        server.output_owners_invariant().unwrap();
+    }
+    assert_eq!(server.state.outputs["A"].confirmed.as_ref(), Some(&third));
+    assert_eq!(committed_a(server), [revision]);
+    assert_superseded(server, &[("A", second_revision)]);
+}
+
+// не запускался
+#[test]
+fn an_independent_handoff_transfers_showing_before_the_old_worker_stops() {
+    let mut fixture = crate::manager_runtime::tests::Fixture::new();
+    let assignment = fixture.assignment("A");
+    fixture.install(vec![assignment.clone()]);
+    let (mut old, _old_peer) = fixture.cpu_worker("A");
+    let (mut candidate, _candidate_peer) = fixture.cpu_worker("A");
+    let server = &mut fixture.server;
+    let old_ticket = server
+        .state
+        .begin(assignment.clone(), Instant::now())
+        .unwrap();
+    server.state.cancel_ticket("A", old_ticket).unwrap();
+    let ticket = server.state.begin(assignment, Instant::now()).unwrap();
+    old.ticket = old_ticket;
+    old.stage = Stage::Active;
+    candidate.ticket = ticket;
+    candidate.stage = Stage::Prepared;
+    server.active.insert("A".into(), old);
+    server.candidates.insert("A".into(), candidate);
+    server.enabled.insert("A".into());
+
+    server.output_owners_invariant().unwrap();
+    assert!(
+        matches!(server.owners("A").showing, Some(Owner::Independent {
+        slot: IndependentSlot::Active, ticket,
+    }) if ticket == old_ticket)
+    );
+    for stage in [Stage::RetiringOld, Stage::Confirming] {
+        server.candidates.get_mut("A").unwrap().stage = stage;
+        server.output_owners_invariant().unwrap();
+        assert_independent_candidate_shows(server, ticket);
+        assert!(server.owners("A").preparing.is_none(), "{stage:?}");
+    }
+}
+
+// не запускался
+#[test]
+fn an_audio_handoff_transfers_showing_only_on_the_fresh_frame() {
+    use crate::managed_audio::{Command as AudioCommand, Event as AudioEvent, Output};
+    use crate::manager_runtime::controller_audio::Slot;
+    use std::num::NonZeroU64;
+
+    let mut fixture = Fixture::new();
+    let assignment = fixture.assignment("A");
+    fixture.install(vec![assignment.clone()]);
+    let (mut old, mut old_peer) = fixture.cpu_worker("A");
+    let (mut candidate, mut candidate_peer) = fixture.cpu_worker("A");
+    let server = &mut fixture.server;
+    server.enabled.insert("A".into());
+    let old_ticket = server.state.reserve_group_root().unwrap();
+    let binding = binding(7);
+    old.ticket = old_ticket;
+    old.visual = VisualRecord::reported(binding, true);
+    old.audio_hosted = true;
+    server.active.insert("A".into(), old);
+
+    let ticket = prepare_independent_ticket(server, assignment.clone());
+    candidate.ticket = ticket;
+    candidate.stage = Stage::Prepared;
+    candidate.audio_hosted = true;
+    server.candidates.insert("A".into(), candidate);
+
+    let (output, events, commands) = Output::cpu_channel();
+    server.audio.insert(
+        "A".into(),
+        Slot::test_group_candidate(
+            output,
+            &assignment.project,
+            old_ticket.request,
+            ticket.request,
+        ),
+    );
+    let request = NonZeroU64::new(ticket.request).unwrap();
+    events.send(AudioEvent::CandidateReady(request)).unwrap();
+    events.send(AudioEvent::ReserveReady(request)).unwrap();
+    server.poll_controller_audio().unwrap();
+    assert!(
+        matches!(commands.try_recv().unwrap(), AudioCommand::RetireProducer(value) if value == request)
+    );
+    assert_eq!(server.candidates["A"].stage, Stage::AudioHandoff);
+    server.output_owners_invariant().unwrap();
+    assert!(
+        matches!(server.owners("A").showing, Some(Owner::Independent {
+        slot: IndependentSlot::Active, ticket,
+    }) if ticket == old_ticket)
+    );
+    assert!(
+        matches!(server.owners("A").preparing, Some(Owner::Independent {
+        slot: IndependentSlot::Candidate, ticket: owner,
+    }) if owner == ticket)
+    );
+
+    events
+        .send(AudioEvent::ProducerJoined {
+            request,
+            epoch: NonZeroU64::new(old_ticket.request).unwrap(),
+        })
+        .unwrap();
+    server.poll_controller_audio().unwrap();
+    let command = receive(&mut old_peer, 4096).unwrap();
+    let withdrawal = crate::manager_visual::request(&command["withdrawal"]).unwrap();
+    let receipt = crate::manager_visual::receipt_value(wlr_platform::VisualWithdrawalReceipt {
+        request: withdrawal,
+        binding,
+    });
+    send(
+        &mut old_peer,
+        &json!({"event":"visual-withdrawn", "request":old_ticket.request,
+        "sequence":1, "receipt":receipt}),
+    )
+    .unwrap();
+    server.poll().unwrap();
+    assert!(
+        matches!(commands.try_recv().unwrap(), AudioCommand::VisualWithdrawn(value) if value == request)
+    );
+    assert_eq!(
+        receive(&mut candidate_peer, 4096).unwrap()["command"],
+        "activate"
+    );
+    server.output_owners_invariant().unwrap();
+    assert!(server.owners("A").showing.is_none());
+    assert!(
+        matches!(server.owners("A").preparing, Some(Owner::Independent {
+        slot: IndependentSlot::Candidate, ticket: owner,
+    }) if owner == ticket)
+    );
+
+    send(
+        &mut candidate_peer,
+        &json!({"event":"first-present-submitted", "request":ticket.request,
+        "sequence":1, "confirmation":0}),
+    )
+    .unwrap();
+    server.poll().unwrap();
+    assert!(
+        matches!(commands.try_recv().unwrap(), AudioCommand::VisualWindow { request: value, .. } if value == request)
+    );
+    assert!(
+        matches!(commands.try_recv().unwrap(), AudioCommand::FreshSubmit(value) if value == request)
+    );
+    assert_eq!(server.active["A"].ticket, old_ticket);
+    assert_eq!(server.candidates["A"].stage, Stage::AudioHandoff);
+    server.output_owners_invariant().unwrap();
+    assert_independent_candidate_shows(server, ticket);
+    assert!(server.owners("A").preparing.is_none());
+}
+
+#[test]
+fn initial_hosted_audio_activates_once_per_configure_sequence() {
+    use crate::managed_audio::{Event as AudioEvent, Output};
+    use crate::manager_runtime::controller_audio::Slot;
+    use std::io::{BufRead as _, BufReader, ErrorKind};
+    use std::num::NonZeroU64;
+
+    let mut fixture = Fixture::new();
+    let assignment = fixture.assignment("A");
+    fixture.install(vec![assignment.clone()]);
+    let (mut candidate, mut peer) = fixture.cpu_worker("A");
+    let server = &mut fixture.server;
+    server.enabled.insert("A".into());
+    let (output, events, _commands) = Output::cpu_channel();
+    let project = assignment.project.clone();
+    let ticket = server.state.begin(assignment, Instant::now()).unwrap();
+    let request = ticket.request;
+    candidate.ticket = ticket;
+    candidate.sequence = 0;
+    candidate.stage = Stage::Waiting;
+    candidate.audio_hosted = true;
+    server.candidates.insert("A".into(), candidate);
+    server
+        .audio
+        .insert("A".into(), Slot::test_initial(output, &project, request));
+    events
+        .send(AudioEvent::InitialReady(NonZeroU64::new(request).unwrap()))
+        .unwrap();
+    server.poll_controller_audio().unwrap();
+    let audio = server.audio["A"].status();
+    assert_eq!(audio["phase"], "Initial");
+    assert_eq!(audio["ready"], true);
+    peer.set_nonblocking(true).unwrap();
+
+    for sequence in 1_u64..=2 {
+        send(
+            &mut peer,
+            &json!({"event":"configuring","request":request,"sequence":sequence}),
+        )
+        .unwrap();
+        server.poll().unwrap();
+        assert_eq!(server.candidates["A"].stage, Stage::Preparing);
+        send(
+            &mut peer,
+            &json!({"event":"prepared","request":request,"sequence":sequence,
+                "width":1,"height":1,"rgba_bytes":4}),
+        )
+        .unwrap();
+        server.poll().unwrap();
+        for _ in 0..8 {
+            server.poll().unwrap();
+        }
+        assert_eq!(server.candidates["A"].stage, Stage::Prepared);
+
+        let mut activations = Vec::new();
+        for line in BufReader::new(&mut peer).lines() {
+            let line = match line {
+                Ok(line) => line,
+                Err(error) if error.kind() == ErrorKind::WouldBlock => break,
+                Err(error) => panic!("reading worker commands for sequence {sequence}: {error}"),
+            };
+            let command: Value = serde_json::from_str(&line).unwrap();
+            if command["command"] == "activate" {
+                activations.push(command["sequence"].as_u64().unwrap());
+            }
+        }
+        assert_eq!(activations, [sequence], "activate for sequence {sequence}");
+    }
+}
+
+// не запускался
+#[test]
+fn an_audio_handoff_timeout_before_the_first_frame_requires_recovery() {
+    let mut fixture = Fixture::new();
+    let shown = fixture.assignment("A");
+    let mut next = fixture.assignment("B");
+    next.output = "A".into();
+    fixture.install(vec![shown]);
+    let (mut old, _old_peer) = fixture.cpu_worker("A");
+    let (mut candidate, _candidate_peer) = fixture.hung_worker("A");
+    let server = &mut fixture.server;
+    server.enabled.insert("A".into());
+    let previous = server.desired_edit();
+    let enabled = server.enabled.clone();
+    let touched = ["A".to_owned()].into();
+    server.desired.insert("A".into(), next.clone());
+    server.persist(None, true).unwrap();
+    server.arm_rejections(&previous, &enabled, &touched);
+    server.owe_transactions(&touched);
+    old.ticket = server.state.reserve_group_root().unwrap();
+    candidate.ticket = prepare_independent_ticket(server, next.clone());
+    candidate.stage = Stage::AudioHandoff;
+    candidate.audio_hosted = true;
+    candidate.deadline = Some(Instant::now());
+    server.active.insert("A".into(), old);
+    server.candidates.insert("A".into(), candidate);
+    server.output_owners_invariant().unwrap();
+    assert!(matches!(
+        server.owners("A").showing,
+        Some(Owner::Independent {
+            slot: IndependentSlot::Active,
+            ..
+        })
+    ));
+
+    server.poll().unwrap();
+    server.output_owners_invariant().unwrap();
+    assert_eq!(server.candidates["A"].stage, Stage::Failed);
+    assert_eq!(server.desired["A"], next);
+    assert!(server.state.outputs["A"].recovery_required.is_some());
+    assert_eq!(transactions(server, TransactionPhase::Failed), ["A"]);
+}
+
+// не запускался
+#[test]
+fn a_showing_independent_candidate_finishes_its_handoff_before_the_next_launch() {
+    let mut fixture = MbbFixture::new();
+    let shown = running_assignment(fixture.server(), "A");
+    let (ticket, mut peer) = prepare_separate_a(&mut fixture);
+    let first_assignment = fixture.server().desired["A"].clone();
+    submit_separate_first_frame(&mut fixture, ticket, &mut peer);
+    let superseded = fixture.server().rejections.owed("A").unwrap();
+
+    let (next_worker, mut next_peer) = fixture.runtime.base.cpu_worker("A");
+    seam::hand_in_output_candidate(next_worker);
+    let revision = set_assignment_a(fixture.server(), shown.clone());
+    let server = fixture.server();
+    server.output_owners_invariant().unwrap();
+    assert_independent_candidate_shows(server, ticket);
+    assert!(server.shown_outside("desk", "A"));
+    assert!(matches!(server.owners("A").preparing, Some(Owner::Launch)));
+    assert_eq!(server.candidates["A"].stage, Stage::RetiringOld);
+
+    acknowledge_a_detach(&mut fixture);
+    fixture.poll();
+    assert_eq!(fixture.server().candidates["A"].stage, Stage::Confirming);
+    send(
+        &mut peer,
+        &json!({"event":"first-present-submitted","request":ticket.request,"sequence":1,"confirmation":1}),
+    )
+    .unwrap();
+    fixture.poll();
+
+    let server = fixture.server();
+    server.output_owners_invariant().unwrap();
+    assert_eq!(server.active["A"].ticket, ticket);
+    assert_eq!(
+        server.state.outputs["A"].confirmed.as_ref(),
+        Some(&first_assignment)
+    );
+    assert_eq!(server.desired.get("A"), Some(&shown));
+    let next = server.candidates["A"].ticket;
+    assert_ne!(next.request, ticket.request);
+    assert_eq!(server.candidate_assignment("A", next), Some(&shown));
+    assert!(committed_a(server).is_empty());
+
+    for event in [
+        json!({"event":"configuring","request":next.request,"sequence":1}),
+        json!({"event":"prepared","request":next.request,"sequence":1,"width":1,"height":1,"rgba_bytes":4}),
+    ] {
+        send(&mut next_peer, &event).unwrap();
+    }
+    fixture.poll();
+    assert_eq!(fixture.server().candidates["A"].stage, Stage::Prepared);
+    assert_eq!(fixture.server().rejections.owed("A"), Some(revision));
+    assert_superseded(fixture.server(), &[("A", superseded)]);
+}
+
+// не запускался
+#[test]
+fn a_showing_independent_candidate_failure_requires_recovery_for_newer_intent() {
+    let mut fixture = MbbFixture::new();
+    let shown = running_assignment(fixture.server(), "A");
+    let member_ticket = running_member_ticket(fixture.server());
+    let (ticket, mut peer) = prepare_separate_a(&mut fixture);
+    submit_separate_first_frame(&mut fixture, ticket, &mut peer);
+
+    let revision = set_assignment_a(fixture.server(), shown.clone());
+    peer.shutdown(Shutdown::Write).unwrap();
+    fixture.poll();
+
+    let server = fixture.server();
+    server.output_owners_invariant().unwrap();
+    assert_eq!(server.desired.get("A"), Some(&shown));
+    let output = &server.state.outputs["A"];
+    assert_eq!(
+        output
+            .recovery_required
+            .as_ref()
+            .map(|problem| &problem.code),
+        Some(&wlr_control::protocol::ProblemCode::ActivationFailed)
+    );
+    assert!(output.candidate.is_none());
+    assert_member_ticket(server, member_ticket);
+    assert!(
+        server
+            .events
+            .iter()
+            .any(|event| matches!(event, Event::Transaction {
+        output, phase: TransactionPhase::Failed, revision: failed, ..
+    } if output == "A" && *failed == revision))
+    );
+    assert_eq!(running_member(server, "B"), (MemberStage::Active, false));
+}
+
+fn submit_separate_first_frame(fixture: &mut MbbFixture, ticket: Ticket, peer: &mut UnixStream) {
+    send(
+        peer,
+        &json!({"event":"first-present-submitted","request":ticket.request,"sequence":1,"confirmation":0}),
+    )
+    .unwrap();
+    fixture.poll();
+    assert_eq!(fixture.server().candidates["A"].stage, Stage::RetiringOld);
+}
+
+fn assert_independent_candidate_shows(server: &Server, ticket: Ticket) {
+    assert!(
+        matches!(server.owners("A").showing, Some(Owner::Independent {
+        slot: IndependentSlot::Candidate, ticket: owner,
+    }) if owner == ticket)
+    );
+}
+
+// не запускался
+#[test]
+fn the_group_candidate_owns_showing_after_its_first_frames() {
+    let mut fixture = MbbFixture::new();
+    let previous = fixture.server().desired_edit();
+    fixture.arm();
+    let server = fixture.server();
+    server.launches.insert(Launch::Group("desk".into()));
+    server.output_owners_invariant().unwrap();
+    assert!(matches!(
+        server.owners("A").showing,
+        Some(Owner::Member {
+            slot: GroupSlot::Running,
+            ..
+        })
+    ));
+    assert!(matches!(
+        server.owners("A").preparing,
+        Some(Owner::Member {
+            slot: GroupSlot::Candidate,
+            ..
+        })
+    ));
+
+    fixture.present_all();
+    let server = fixture.server();
+    server.output_owners_invariant().unwrap();
+    for member in &server.group_candidates["desk"].members {
+        let address = &member.expected.address;
+        assert!(
+            matches!(server.owners(&address.output).showing, Some(Owner::Member {
+            id: "desk", slot: GroupSlot::Candidate, address: owner, ..
+        }) if owner == address)
+        );
+        assert!(server.owners(&address.output).preparing.is_none());
+    }
+
+    // A newer plan can arrive while the previous generation is withdrawing.
+    server.set_desired(&previous).unwrap();
+    assert!(!server.supersede_group_candidate("desk").unwrap());
+    server.output_owners_invariant().unwrap();
+    assert!(matches!(
+        server.owners("A").showing,
+        Some(Owner::Member {
+            slot: GroupSlot::Candidate,
+            ..
+        })
+    ));
+    assert!(matches!(server.owners("A").preparing, Some(Owner::Launch)));
+}
+
+fn reconfigure_running_a(fixture: &mut MbbFixture) -> (MemberAddress, wlr_platform::VisualBinding) {
+    let address = fixture.server().groups["desk"]
+        .members
+        .iter()
+        .find(|member| member.expected.address.output == "A")
+        .unwrap()
+        .expected
+        .address
+        .clone();
+    let binding = crate::manager_visual::binding(&json!({"connection":1,"surface":1,"geometry":2,
+            "physical":[16,8],"logical":[16,8],"scale120":120}))
+    .unwrap();
+    send_member(
+        &mut fixture.running_peer,
+        fixture.running,
+        &address,
+        MemberEvent::VisualState {
+            binding,
+            sequence: 2,
+        },
+    );
+    fixture.poll();
+    fixture.server().output_owners_invariant().unwrap();
+    (address, binding)
+}
+
+// не запускался
+#[test]
+fn a_live_property_change_keeps_a_reconfiguring_member_on_its_ticket() {
+    use crate::manager_runtime::group_runtime::transitions::{Fit, fit};
+
+    super::topology_command::desk_planner();
+    let mut fixture = super::topology_detach::running();
+    let server = &mut fixture.base.server;
+    for name in ["A", "B"] {
+        super::topology_detach::bind(server, name);
+    }
+    server.output_owners_invariant().unwrap();
+    let group = &server.groups["desk"];
+    let root = group.worker.ticket;
+    let address = group.members[0].expected.address.clone();
+    assert_eq!(address.output, "A");
+    assert_eq!(running_member(server, "A"), (MemberStage::Active, false));
+
+    let project = &server.desired["A"].project;
+    std::fs::write(
+        project.join("project.json"),
+        br#"{"type":"scene","file":"scene.json","general":{"properties":{"tint":{"type":"color","value":"1 1 1","text":"Tint","order":1}}}}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        project.join("scene.json"),
+        br#"{"general":{"orthogonalprojection":{"width":64,"height":64}},"objects":[{"image":"models/a.json","color":{"user":"tint","value":"1 1 1"}}]}"#,
+    )
+    .unwrap();
+    change_members(server, |assignment| {
+        assignment["properties"] = json!({"tint":{"type":"color","value":[1.0,0.0,0.0]}});
+    })
+    .unwrap();
+    server.output_owners_invariant().unwrap();
+    let launched = &server.groups["desk"].members[0].expected.assignment;
+    assert_ne!(launched, &server.desired["A"]);
+    assert_eq!(fit(launched, launched, &server.desired["A"]), Fit::Live);
+    assert_eq!(server.groups["desk"].worker.ticket, root);
+    assert!(server.group_candidates.is_empty() && server.launches.is_empty());
+    assert!(
+        received_commands(&mut fixture.peer)
+            .iter()
+            .any(|command| command == "set-property")
+    );
+
+    let binding = crate::manager_visual::binding(&json!({"connection":1,"surface":1,"geometry":2,
+        "physical":[16,8],"logical":[16,8],"scale120":120}))
+    .unwrap();
+    send_member(
+        &mut fixture.peer,
+        root.request,
+        &address,
+        MemberEvent::VisualState {
+            binding,
+            sequence: 2,
+        },
+    );
+    server.poll_groups().unwrap();
+    server.output_owners_invariant().unwrap();
+    assert_eq!(running_member(server, "A"), (MemberStage::Preparing, false));
+
+    send_member(
+        &mut fixture.peer,
+        root.request,
+        &address,
+        MemberEvent::Prepared {
+            binding,
+            sequence: 2,
+            receipt: RenderReceipt {
+                ticket: address.ticket,
+                width: 16,
+                height: 8,
+                rgba_bytes: 16 * 8 * 4,
+            },
+        },
+    );
+    server.poll_groups().unwrap();
+    server.output_owners_invariant().unwrap();
+    assert_eq!(running_member(server, "A"), (MemberStage::Submitted, false));
+
+    for (confirmation, stage) in [(0, MemberStage::Confirming), (1, MemberStage::Active)] {
+        send_member(
+            &mut fixture.peer,
+            root.request,
+            &address,
+            MemberEvent::FirstPresent(SentFrame {
+                context: FrameContext {
+                    binding,
+                    sequence: 2,
+                    confirmation,
+                },
+                lane: LaneSample {
+                    lifetime: 1,
+                    generation: 1,
+                    demand: 0,
+                    publication: [1, confirmation + 1],
+                },
+            }),
+        );
+        server.poll_groups().unwrap();
+        server.output_owners_invariant().unwrap();
+        assert_eq!(running_member(server, "A"), (stage, false));
+    }
+
+    assert_eq!(running_member_ticket(server), address.ticket);
+    assert_eq!(server.groups["desk"].worker.ticket, root);
+    assert!(server.state.outputs["A"].running);
+    assert!(server.group_member_shows("A", &server.desired["A"]));
+    assert_eq!(running_member(server, "B"), (MemberStage::Active, false));
+}
+
+// не запускался
+#[test]
+fn a_member_failure_without_output_authority_keeps_the_shared_sibling_showing() {
+    let mut fixture = MbbFixture::new();
+    let (ticket, _peer) = prepare_separate_a(&mut fixture);
+    let pid = fixture.server().groups["desk"].worker.owned.id();
+    let (address, _) = reconfigure_running_a(&mut fixture);
+    assert_eq!(
+        running_member(fixture.server(), "A"),
+        (MemberStage::Detaching, true)
+    );
+    assert!(matches!(
+        fixture.server().owners("A").preparing,
+        Some(Owner::Independent { slot: IndependentSlot::Candidate, ticket: owner }) if owner == ticket
+    ));
+
+    send_member(
+        &mut fixture.running_peer,
+        fixture.running,
+        &address,
+        MemberEvent::MemberFailed(
+            "old geometry failed while the separate candidate prepared".into(),
+        ),
+    );
+    fixture.poll();
+
+    let server = fixture.server();
+    server.output_owners_invariant().unwrap();
+    assert_eq!(server.groups["desk"].worker.owned.id(), pid);
+    assert_eq!(running_member(server, "B"), (MemberStage::Active, false));
+    assert!(matches!(
+        server.owners("B").showing,
+        Some(Owner::Member { id: "desk", .. })
+    ));
+    assert_eq!(server.candidates["A"].ticket, ticket);
+    assert_eq!(server.candidates["A"].stage, Stage::Prepared);
+    assert!(server.state.outputs["A"].last_failure.is_none());
+    assert!(server.state.outputs["B"].last_failure.is_none());
+    assert!(transactions(server, TransactionPhase::Failed).is_empty());
+}
+
+// не запускался
+#[test]
+fn a_stale_first_frame_does_not_detach_a_member_preparing_new_geometry() {
+    let mut fixture = MbbFixture::new();
+    let shown = running_assignment(fixture.server(), "A");
+    let member_ticket = running_member_ticket(fixture.server());
+    let root_ticket = fixture.server().groups["desk"].worker.ticket;
+    let pid = fixture.server().groups["desk"].worker.owned.id();
+    fixture.server().output_owners_invariant().unwrap();
+    let (mut exit_gate, child_gate) = UnixStream::pair().unwrap();
+    let (ticket, mut peer) = prepare_separate_a_with(&mut fixture, |fixture, ticket| {
+        let (worker, peer) = fixture
+            .runtime
+            .base
+            .cpu_worker_with_exit_gate("A", child_gate);
+        install_separate(fixture, "A", ticket, worker);
+        peer
+    });
+    fixture.server().output_owners_invariant().unwrap();
+
+    let superseded = fixture.server().rejections.owed("A").unwrap();
+    let revision = set_assignment_a(fixture.server(), shown.clone());
+    fixture.server().output_owners_invariant().unwrap();
+    let (address, binding) = reconfigure_running_a(&mut fixture);
+    assert_eq!(
+        running_member(fixture.server(), "A"),
+        (MemberStage::Preparing, false),
+        "the running member is preparing its new geometry"
+    );
+
+    submit_stale_first_frame(&mut fixture, ticket, &mut peer);
+    fixture.server().output_owners_invariant().unwrap();
+    assert_eq!(
+        running_member(fixture.server(), "A"),
+        (MemberStage::Preparing, false),
+        "the stale frame leaves the reconfiguring member in place"
+    );
+    finish_stale_retirement_with(&mut fixture, ticket, &mut peer, || {
+        exit_gate.write_all(&[1]).unwrap();
+    });
+    let server = fixture.server();
+    server.output_owners_invariant().unwrap();
+    assert_eq!(
+        seam::separate_starts().len(),
+        2,
+        "no new separate start for A"
+    );
+    assert_member_ticket(server, member_ticket);
+    assert_eq!(running_member(server, "A"), (MemberStage::Preparing, false));
+    assert_eq!(server.state.outputs["A"].confirmed.as_ref(), Some(&shown));
+    assert!(!transactions(server, TransactionPhase::Committed).contains(&"A".to_owned()));
+    assert_superseded(server, &[("A", superseded)]);
+    assert!(matches!(server.owners("A").preparing, Some(Owner::Member {
+        id: "desk", slot: GroupSlot::Running, address: owner, ..
+    }) if owner == &address));
+
+    send_member(
+        &mut fixture.running_peer,
+        fixture.running,
+        &address,
+        MemberEvent::Prepared {
+            binding,
+            sequence: 2,
+            receipt: RenderReceipt {
+                ticket: member_ticket,
+                width: 16,
+                height: 8,
+                rgba_bytes: 16 * 8 * 4,
+            },
+        },
+    );
+    fixture.poll();
+    fixture.server().output_owners_invariant().unwrap();
+    assert_eq!(
+        running_member(fixture.server(), "A").0,
+        MemberStage::Submitted
+    );
+    for confirmation in [0, 1] {
+        send_member(
+            &mut fixture.running_peer,
+            fixture.running,
+            &address,
+            MemberEvent::FirstPresent(SentFrame {
+                context: FrameContext {
+                    binding,
+                    sequence: 2,
+                    confirmation,
+                },
+                lane: LaneSample {
+                    lifetime: 1,
+                    generation: 1,
+                    demand: 0,
+                    publication: [1, confirmation + 1],
+                },
+            }),
+        );
+        fixture.poll();
+        fixture.server().output_owners_invariant().unwrap();
+    }
+    let server = fixture.server();
+    server.settle_transactions();
+    server.output_owners_invariant().unwrap();
+    assert_eq!(running_member(server, "A"), (MemberStage::Active, false));
+    assert_member_ticket(server, member_ticket);
+    assert_eq!(server.groups["desk"].worker.ticket, root_ticket);
+    assert_eq!(server.groups["desk"].worker.owned.id(), pid);
+    assert_eq!(seam::separate_starts().len(), 2);
+    assert_eq!(committed_a(server), [revision]);
+    assert_superseded(server, &[("A", superseded)]);
+}
+
+// не запускался
+#[test]
+fn stopping_a_separating_member_discards_its_late_prepared_without_failing_its_sibling() {
+    let mut fixture = RuntimeFixture::new();
+    fixture.base.server.enabled = ["A", "B"].map(String::from).into();
+    fixture.bind_and_prepare(1);
+    fixture.advance().unwrap();
+    fixture.present(1, 0).unwrap();
+    fixture.present(1, 1).unwrap();
+    fixture.advance().unwrap();
+    let group = fixture.group.take().unwrap();
+    let address = group.members[0].expected.address.clone();
+    let sibling = group.members[1].expected.address.clone();
+    let root_ticket = group.worker.ticket;
+    let pid = group.worker.owned.id();
+    let server = &mut fixture.base.server;
+    server.groups.insert("desk".into(), group);
+    server.separating.insert("desk".into());
+    server.output_owners_invariant().unwrap();
+    assert_eq!(running_member(server, "B"), (MemberStage::Active, false));
+
+    let binding = binding(1);
+    send_member(
+        &mut fixture.peer,
+        root_ticket.request,
+        &address,
+        MemberEvent::VisualState {
+            binding,
+            sequence: 1,
+        },
+    );
+    server.poll_groups().unwrap();
+    server.output_owners_invariant().unwrap();
+    assert_eq!(running_member(server, "A"), (MemberStage::Preparing, false));
+    assert_eq!(
+        server.state.outputs["A"].pending.as_ref().unwrap().ticket,
+        address.ticket
+    );
+
+    let request = Request::Stop {
+        outputs: Some(OutputSet::new(vec!["A".into()]).unwrap()),
+    };
+    let reply = v1(server, request).unwrap();
+    assert!(matches!(
+        reply,
+        ServerFrame::Result {
+            reply: Reply::Accepted { .. },
+            ..
+        }
+    ));
+    server.output_owners_invariant().unwrap();
+    assert_eq!(running_member(server, "A"), (MemberStage::Detaching, true));
+    assert!(server.state.outputs["A"].pending.is_none());
+
+    send_member(
+        &mut fixture.peer,
+        root_ticket.request,
+        &address,
+        MemberEvent::Prepared {
+            binding,
+            sequence: 1,
+            receipt: RenderReceipt {
+                ticket: address.ticket,
+                width: 8,
+                height: 4,
+                rgba_bytes: 8 * 4 * 4,
+            },
+        },
+    );
+    server.poll_groups().unwrap();
+    server.output_owners_invariant().unwrap();
+    let group = &server.groups["desk"];
+    assert!(!group.stopping && !group.crashed && group.error.is_none());
+    assert_eq!(group.worker.ticket, root_ticket);
+    assert_eq!(group.worker.owned.id(), pid);
+    assert_eq!(running_member(server, "B"), (MemberStage::Active, false));
+    assert!(matches!(server.owners("B").showing, Some(Owner::Member {
+        id: "desk", slot: GroupSlot::Running, address: owner, ..
+    }) if owner == &sibling));
+    assert!(server.state.outputs["B"].last_failure.is_none());
+    assert!(transactions(server, TransactionPhase::Failed).is_empty());
+}
+
+// не запускался
+#[test]
+fn a_detaching_member_failure_releases_only_its_own_ticket() {
+    let mut fixture = RuntimeFixture::new();
+    fixture.bind_and_prepare(1);
+    fixture.advance().unwrap();
+    fixture.present(1, 0).unwrap();
+    fixture.present(1, 1).unwrap();
+    fixture.advance().unwrap();
+    fixture.bind_and_prepare(0);
+
+    let group = fixture.group.take().unwrap();
+    let address = group.members[0].expected.address.clone();
+    let root = group.worker.ticket.request;
+    let server = &mut fixture.base.server;
+    server.enabled = ["A", "B"].map(String::from).into();
+    server.groups.insert("desk".into(), group);
+    // A leaves Shared while its member still holds a preparing ticket.
+    server.apply_detach("desk", "A").unwrap();
+    assert_eq!(running_member(server, "A"), (MemberStage::Detaching, true));
+    assert_member_ticket(server, address.ticket);
+
+    let next = server.desired["A"].clone();
+    let ticket = server.state.begin_candidate(next, Instant::now()).unwrap();
+    server
+        .state
+        .group_member_bound("A", ticket, Instant::now())
+        .unwrap();
+    send_member(
+        &mut fixture.peer,
+        root,
+        &address,
+        MemberEvent::MemberFailed("member failed during detach".into()),
+    );
+    server.poll_groups().unwrap();
+
+    server.output_owners_invariant().unwrap();
+    let output = &server.state.outputs["A"];
+    assert!(output.pending.is_none());
+    assert_eq!(
+        output.candidate.as_ref().map(|slot| slot.ticket),
+        Some(ticket)
+    );
+    assert_eq!(output.connection, crate::manager::Connection::Present);
+    assert!(output.last_failure.is_none() && output.recovery_required.is_none());
+    assert_eq!(running_member(server, "B"), (MemberStage::Active, false));
+    assert_eq!(server.groups["desk"].worker.ticket.request, root);
+    assert!(transactions(server, TransactionPhase::Failed).is_empty());
+}
+
+fn send_member(peer: &mut UnixStream, root: u64, address: &MemberAddress, event: MemberEvent) {
+    let message = Message::Member {
+        address: address.clone(),
+        event,
+    };
+    let message: Value = serde_json::from_slice(&message.encode().unwrap()).unwrap();
+    send(
+        peer,
+        &json!({"event":"shared-member","request":root,"message":message}),
+    )
+    .unwrap();
+}
+
+// не запускался
+#[test]
+fn a_stale_first_frame_retires_before_a_third_assignment_starts() {
+    let mut fixture = MbbFixture::new();
+    let shown = running_assignment(fixture.server(), "A");
+    let member_ticket = running_member_ticket(fixture.server());
+    let (ticket, mut peer) = prepare_separate_a(&mut fixture);
+    let mut third = fixture.runtime.base.assignment("D");
+    third.output = "A".into();
+    assert_ne!(&third, &shown);
+    assert_ne!(&third, &fixture.server().desired["A"]);
+
+    let superseded = fixture.server().rejections.owed("A").unwrap();
+    // A deadline that expired during preparation is stale by the time C
+    // is accepted. Retirement gets a separate cleanup deadline.
+    let expired_preparation = Instant::now();
+    let worker = fixture.server().candidates.get_mut("A").unwrap();
+    assert_eq!(worker.stage, Stage::Prepared);
+    worker.deadline = Some(expired_preparation);
+    set_assignment_a(fixture.server(), third.clone());
+    assert!(fixture.server().candidates["A"].deadline.unwrap() > expired_preparation);
+    submit_stale_first_frame(&mut fixture, ticket, &mut peer);
+    assert_eq!(
+        running_member(fixture.server(), "A"),
+        (MemberStage::Active, false)
+    );
+    assert_eq!(
+        seam::separate_starts().len(),
+        2,
+        "the third assignment waits for retirement"
+    );
+
+    finish_stale_retirement(&mut fixture, ticket, &mut peer);
+    fixture.poll_until("the third assignment started", |_| {
+        seam::separate_starts().len() == 3
+    });
+    let starts = seam::separate_starts();
+    let (name, third_ticket) = &starts[2];
+    assert_eq!(name, "A");
+    assert_ne!(third_ticket.request, ticket.request);
+    let server = fixture.server();
+    assert_member_ticket(server, member_ticket);
+    assert_eq!(running_member(server, "A"), (MemberStage::Active, false));
+    assert_eq!(server.state.outputs["A"].confirmed.as_ref(), Some(&shown));
+    let candidate = server.state.outputs["A"].candidate.as_ref().unwrap();
+    assert_eq!(candidate.ticket, *third_ticket);
+    assert_eq!(candidate.assignment, third);
+    assert!(!transactions(server, TransactionPhase::Committed).contains(&"A".to_owned()));
+    assert_superseded(server, &[("A", superseded)]);
+}
+
+// не запускался
+#[test]
+fn an_expired_stale_cleanup_keeps_the_worker_until_receipt_and_exit() {
+    let mut fixture = MbbFixture::new();
+    let (ticket, mut peer) = prepare_separate_a_with(&mut fixture, |fixture, ticket| {
+        let (worker, peer) = fixture.runtime.base.hung_worker("A");
+        install_separate(fixture, "A", ticket, worker);
+        peer
+    });
+    let mut third = fixture.runtime.base.assignment("D");
+    third.output = "A".into();
+    let superseded = fixture.server().rejections.owed("A").unwrap();
+    let revision = set_assignment_a(fixture.server(), third.clone());
+    let worker = fixture.server().candidates.get_mut("A").unwrap();
+    assert_eq!(worker.stage, Stage::Retiring);
+    // The stale process has no scope: its stop expires at the SIGKILL deadline.
+    // Its clean receipt is already in flight; once SIGKILL is sent, the exit
+    // can be observed at any later poll, so the receipt must not race it.
+    worker.stop = crate::manager_runtime::WorkerStop::Requested {
+        kill_at: Instant::now(),
+    };
+    send(
+        &mut peer,
+        &json!({"event":"retired", "request":ticket.request, "clean":true, "ok":true}),
+    )
+    .unwrap();
+    fixture.poll();
+
+    let server = fixture.server();
+    server.output_owners_invariant().unwrap();
+    assert_eq!(server.desired["A"], third);
+    assert_eq!(server.rejections.owed("A"), Some(revision));
+    if let Some(worker) = server.candidates.get_mut("A") {
+        assert_eq!(worker.ticket, ticket);
+        assert_eq!(worker.stage, Stage::Failed);
+        assert_eq!(worker.clean, Some(true));
+        if worker.exit.is_none() {
+            assert_eq!(seam::separate_starts().len(), 2, "the exit still holds A");
+        }
+        worker.owned.force_stop_for_test();
+    }
+    fixture.poll_until(
+        "cleaned up the old worker and started the third assignment",
+        |server| {
+            server.output_owners_invariant().unwrap();
+            !server.candidates.contains_key("A") && seam::separate_starts().len() == 3
+        },
+    );
+    let server = fixture.server();
+    assert_eq!(server.desired["A"], third);
+    assert_eq!(server.rejections.owed("A"), Some(revision));
+    assert_superseded(server, &[("A", superseded)]);
+}
+
+// не запускался
+#[test]
+fn losing_the_shared_root_requeues_the_assignment_waiting_for_stale_retirement() {
+    let mut fixture = MbbFixture::new();
+    let shown = running_assignment(fixture.server(), "A");
+    let (stale_ticket, mut stale_peer) =
+        prepare_separate_a_with(&mut fixture, |fixture, ticket| {
+            // Delay the stale process exit until the manager has seen the root's crash.
+            let (worker, peer) = fixture.runtime.base.hung_worker("A");
+            install_separate(fixture, "A", ticket, worker);
+            peer
+        });
+    let (other, other_ticket) = seam::separate_starts()[1].clone();
+    let _other_peer = place_separate(&mut fixture, &other, other_ticket);
+    let superseded = fixture.server().rejections.owed("A").unwrap();
+    let revision = set_assignment_a(fixture.server(), shown.clone());
+    let running = fixture.running;
+    let server = fixture.server();
+    let launch = Launch::Output("A".into());
+    assert!(
+        !server.launches.contains(&launch),
+        "the member still shows A"
+    );
+    assert_eq!(server.candidates["A"].stage, Stage::Retiring);
+    kill_root(server.groups.get_mut("desk").unwrap());
+    server.poll_groups().unwrap();
+    server
+        .test_extinguish(RESTART_KEY, running, Instant::now())
+        .unwrap();
+    server.poll_groups().unwrap();
+    assert!(!server.groups.contains_key("desk"));
+    assert!(
+        server
+            .candidates
+            .get_mut("A")
+            .unwrap()
+            .owned
+            .try_wait()
+            .unwrap()
+            .is_none()
+    );
+    server.launch_owed(false).unwrap();
+    server.settle_transactions();
+    assert!(
+        server.launches.contains(&launch),
+        "A waits for the stale process"
+    );
+    assert!(committed_a(server).is_empty());
+    assert_eq!(seam::separate_starts().len(), 2);
+
+    let stale = fixture.server().candidates.get_mut("A").unwrap();
+    stale.owned.force_stop_for_test();
+    finish_stale_retirement(&mut fixture, stale_ticket, &mut stale_peer);
+    let starts = seam::separate_starts();
+    assert_eq!(starts.len(), 3, "the normal poll retries A once");
+    let (name, ticket) = &starts[2];
+    assert_eq!(name, "A");
+    assert_ne!(ticket.request, stale_ticket.request);
+    let server = fixture.server();
+    assert!(!server.launches.contains(&launch));
+    assert_eq!(
+        server.state.outputs["A"]
+            .pending
+            .as_ref()
+            .unwrap()
+            .assignment,
+        shown
+    );
+
+    let mut peer = place_separate(&mut fixture, "A", *ticket);
+    for event in [
+        json!({"event":"configuring","request":ticket.request,"sequence":1}),
+        json!({"event":"prepared","request":ticket.request,"sequence":1,"width":1,"height":1,"rgba_bytes":4}),
+        json!({"event":"first-present-submitted","request":ticket.request,"sequence":1,"confirmation":0}),
+        json!({"event":"first-present-submitted","request":ticket.request,"sequence":1,"confirmation":1}),
+    ] {
+        send(&mut peer, &event).unwrap();
+        fixture.poll();
+    }
+    let server = fixture.server();
+    server.settle_transactions();
+    server.settle_transactions();
+    assert_eq!(server.active["A"].ticket.request, ticket.request);
+    assert_eq!(server.state.outputs["A"].confirmed.as_ref(), Some(&shown));
+    assert_eq!(committed_a(server), [revision]);
+    assert_superseded(server, &[("A", superseded)]);
+}
+
+// не запускался
+#[test]
+fn removing_the_reselected_assignment_detaches_the_separating_member() {
+    let mut fixture = MbbFixture::new();
+    let shown = running_assignment(fixture.server(), "A");
+    let (ticket, mut stale_peer) = prepare_separate_a(&mut fixture);
+    let superseded = fixture.server().rejections.owed("A").unwrap();
+    let reselected_revision = set_assignment_a(fixture.server(), shown);
+    assert_eq!(
+        running_member(fixture.server(), "A"),
+        (MemberStage::Active, false)
+    );
+
+    let request = Request::RemoveAssignment {
+        outputs: OutputSet::new(vec!["A".into()]).unwrap(),
+    };
+    let server = fixture.server();
+    let reply = v1(server, request).expect("remove assignment for A");
+    let ServerFrame::Result {
+        reply: Reply::Accepted {
+            revision: accepted_revision,
+            ..
+        },
+        ..
+    } = reply
+    else {
+        panic!("expected accepted assignment removal, got {reply:?}");
+    };
+    assert_eq!(accepted_revision, server.revision);
+    assert!(accepted_revision > reselected_revision);
+    assert_eq!(
+        running_member(fixture.server(), "A"),
+        (MemberStage::Detaching, true)
+    );
+    acknowledge_a_detach(&mut fixture);
+    finish_stale_retirement(&mut fixture, ticket, &mut stale_peer);
+
+    let server = fixture.server();
+    assert!(!server.desired.contains_key("A"));
+    assert!(!server.output_held_by_group("A"));
+    assert!(server.state.outputs["A"].confirmed.is_none());
+    assert_eq!(seam::separate_starts().len(), 2);
+    assert_eq!(running_member(server, "B"), (MemberStage::Active, false));
+    assert_eq!(server.rejections.owed("A"), None);
+    assert_superseded(server, &[("A", superseded), ("A", reselected_revision)]);
+    assert!(committed_a(server).is_empty());
+}
+
+// не запускался
+#[test]
+fn enabling_shared_waits_for_the_independent_preparation_of_the_same_assignment() {
+    use crate::manager_runtime::topology::{PlannedProcess, TopologyPlan};
+    use crate::manager_runtime::topology_apply::merge::seam::plan_with;
+    use wlr_control::protocol::{ManagerSettings, SeparateReason};
+
+    plan_with(|assignments, environment, _| {
+        let outputs: Vec<_> = assignments.keys().cloned().collect();
+        let processes = if environment.shared_processes && environment.shared_capability {
+            vec![PlannedProcess::Shared {
+                id: "desk".into(),
+                outputs,
+            }]
+        } else {
+            outputs
+                .into_iter()
+                .map(|output| PlannedProcess::Separate {
+                    output,
+                    reason: SeparateReason::Disabled,
+                })
+                .collect()
+        };
+        TopologyPlan { processes }
+    });
+    seam::force_fit(CandidateFit::Fits);
+    // Start without any Shared roots, using the MBB fixture to reap the merge root.
+    let (runtime_peer, running_peer) = UnixStream::pair().unwrap();
+    let mut fixture = MbbFixture {
+        runtime: RuntimeFixture {
+            base: Fixture::new(),
+            group: None,
+            peer: runtime_peer,
+        },
+        running_peer,
+        running: 0,
+        candidate: 0,
+    };
+    let base = &mut fixture.runtime.base;
+    let a = base.assignment("A");
+    let mut b = a.clone();
+    b.output = "B".into();
+    base.install(vec![a.clone(), b]);
+    let (candidate, mut a_peer) = base.cpu_worker("A");
+    let (mut b_worker, _b_peer) = base.cpu_worker("B");
+    let scopes = base.root.join("scopes");
+    std::fs::create_dir(&scopes).unwrap();
+    let server = &mut base.server;
+    let mut settings = server.desktop.manager();
+    settings.shared_processes = false;
+    server.desktop.set_manager(settings).unwrap();
+    server.recovery.test_capability(&scopes);
+    server.enabled = ["A", "B"].map(String::from).into();
+    let b_state = server.state.outputs.get_mut("B").unwrap();
+    b_state.connection = crate::manager::Connection::Present;
+    b_state.running = true;
+    let b_ticket = server.state.reserve_group_root().unwrap();
+    b_worker.ticket = b_ticket;
+    server.active.insert("B".into(), b_worker);
+    seam::hand_in_output_candidate(candidate);
+    server.start_output_candidate(&a).unwrap();
+    let request = server.candidates["A"].ticket.request;
+    send(
+        &mut a_peer,
+        &json!({"event":"configuring", "request":request, "sequence":1}),
+    )
+    .unwrap();
+    send(
+        &mut a_peer,
+        &json!({"event":"prepared", "request":request, "sequence":1,
+        "width":1, "height":1, "rgba_bytes":4}),
+    )
+    .unwrap();
+    fixture.poll();
+    let server = fixture.server();
+    assert_eq!(server.candidates["A"].stage, Stage::Prepared);
+    let a_ticket = server.candidates["A"].ticket;
+    server.output_owners_invariant().unwrap();
+
+    let mut group_peer = supply_group_root(&mut fixture, "desk");
+    let server = fixture.server();
+    let before = server.revision;
+    let reply = v1(
+        server,
+        Request::SetSettings {
+            manager: ManagerSettings {
+                shared_processes: Some(true),
+                ..ManagerSettings::default()
+            },
+        },
+    )
+    .unwrap();
+    let ServerFrame::Result {
+        reply: Reply::Status(status),
+        ..
+    } = reply
+    else {
+        panic!("expected settings status, got {reply:?}");
+    };
+    assert_eq!(status.revision, server.revision);
+    assert!(status.revision > before);
+    assert!(status.settings.shared_processes_or_default());
+    server.output_owners_invariant().unwrap();
+    assert_eq!(server.desired_group_of("A").as_deref(), Some("desk"));
+    assert!(server.launches.contains(&Launch::Group("desk".into())));
+    assert!(server.group_candidates.is_empty());
+    assert!(
+        matches!(server.owners("A").preparing, Some(Owner::Independent {
+        slot: IndependentSlot::Candidate, ticket,
+    }) if ticket == a_ticket)
+    );
+    assert!(server.state.outputs["A"].candidate.is_none());
+
+    send(
+        &mut a_peer,
+        &json!({"event":"first-present-submitted", "request":request,
+        "sequence":1, "confirmation":0}),
+    )
+    .unwrap();
+    fixture.poll();
+    let server = fixture.server();
+    server.output_owners_invariant().unwrap();
+    assert_independent_candidate_shows(server, a_ticket);
+    assert!(
+        server.group_candidates.is_empty(),
+        "the handoff must finish first"
+    );
+
+    send(
+        &mut a_peer,
+        &json!({"event":"first-present-submitted", "request":request,
+        "sequence":1, "confirmation":1}),
+    )
+    .unwrap();
+    fixture.poll();
+    let root = fixture.server().group_candidates["desk"].worker.ticket;
+    prepare_group_frames(&mut fixture, "desk", root, &mut group_peer);
+    let server = fixture.server();
+    server.output_owners_invariant().unwrap();
+    for (name, old_ticket) in [("A", a_ticket), ("B", b_ticket)] {
+        assert!(
+            matches!(server.owners(name).showing, Some(Owner::Independent {
+            slot: IndependentSlot::Active, ticket,
+        }) if ticket == old_ticket)
+        );
+        assert!(matches!(
+            server.owners(name).preparing,
+            Some(Owner::Member {
+                id: "desk",
+                slot: GroupSlot::Candidate,
+                ..
+            })
+        ));
+    }
+}
+
+// не запускался
+#[test]
+fn regrouping_the_reselected_assignment_releases_its_old_member() {
+    let mut fixture = MbbFixture::new();
+    let (ticket, mut stale_peer) = prepare_regrouping(&mut fixture);
+    let old_pid = fixture.server().groups["desk"].worker.owned.id();
+    let id = "new-desk";
+    let mut peer = supply_group_root(&mut fixture, id);
+    regroup_with_c(&mut fixture, id);
+    assert!(
+        fixture
+            .server()
+            .launches
+            .contains(&Launch::Group(id.into()))
+    );
+    assert_showing_old_a(&mut fixture, old_pid);
+    assert!(!fixture.server().group_candidates.contains_key(id));
+
+    finish_stale_retirement(&mut fixture, ticket, &mut stale_peer);
+    assert_showing_old_a(&mut fixture, old_pid);
+    let server = fixture.server();
+    let root = server.group_candidates[id].worker.ticket;
+    assert!(matches!(
+        server.owners("A").preparing,
+        Some(Owner::Member {
+            id: "new-desk",
+            slot: GroupSlot::Candidate,
+            ..
+        })
+    ));
+    assert_ne!(root.request, fixture.running);
+    prepare_group_frames(&mut fixture, id, root, &mut peer);
+    assert_eq!(
+        fixture.server().group_candidates[id].candidate_phase,
+        Some(CandidatePhase::Activating)
+    );
+    assert_showing_old_a(&mut fixture, old_pid);
+    present_group_frames(&mut fixture, id, root, 0, &mut peer);
+    assert_showing_old_a(&mut fixture, old_pid);
+    present_group_frames(&mut fixture, id, root, 1, &mut peer);
+    assert_eq!(
+        running_member(fixture.server(), "A"),
+        (MemberStage::Detaching, true)
+    );
+    assert!(matches!(
+        fixture.server().owners("A").showing,
+        Some(Owner::Member {
+            id: "new-desk",
+            slot: GroupSlot::Candidate,
+            ..
+        })
+    ));
+
+    acknowledge_a_detach(&mut fixture);
+    fixture.poll();
+    fixture.server().output_owners_invariant().unwrap();
+    assert_eq!(
+        running_member(fixture.server(), "A"),
+        (MemberStage::CancelledUnbound, true)
+    );
+    fixture.poll();
+    assert_regrouped_active(&mut fixture, id, root);
+    assert_eq!(fixture.server().groups["desk"].worker.owned.id(), old_pid);
+    assert_eq!(
+        running_member(fixture.server(), "B"),
+        (MemberStage::Active, false)
+    );
+
+    let old_root = fixture.running;
+    let server = fixture.server();
+    kill_root(server.groups.get_mut("desk").unwrap());
+    server.poll_groups().unwrap();
+    server.output_owners_invariant().unwrap();
+    server
+        .test_extinguish(RESTART_KEY, old_root, Instant::now())
+        .unwrap();
+    server.output_owners_invariant().unwrap();
+    fixture.poll();
+    assert!(!fixture.server().groups.contains_key("desk"));
+    assert_regrouped_active(&mut fixture, id, root);
+}
+
+// не запускался
+#[test]
+fn a_reconfigured_old_member_leaves_preparation_to_the_new_group() {
+    let mut fixture = MbbFixture::new();
+    let (stale, mut stale_peer) = prepare_regrouping(&mut fixture);
+    super::topology_detach::bind(fixture.server(), "A");
+    let id = "new-desk";
+    let mut peer = supply_group_root(&mut fixture, id);
+    regroup_with_c(&mut fixture, id);
+    finish_stale_retirement(&mut fixture, stale, &mut stale_peer);
+
+    let server = fixture.server();
+    let candidate = &server.group_candidates[id];
+    let root = candidate.worker.ticket;
+    let address = candidate.members[0].expected.address.clone();
+    assert_eq!(address.output, "A");
+    assert_eq!(running_member(server, "A"), (MemberStage::Active, false));
+    assert!(matches!(server.owners("A").preparing,
+        Some(Owner::Member { address: owner, .. }) if owner == &address));
+
+    reconfigure_running_a(&mut fixture);
+    let server = fixture.server();
+    assert_eq!(running_member(server, "A"), (MemberStage::Detaching, true));
+    assert!(server.state.outputs["A"].pending.is_none());
+    assert!(server.owners("A").showing.is_none());
+    assert!(matches!(server.owners("A").preparing,
+        Some(Owner::Member { address: owner, .. }) if owner == &address));
+
+    prepare_group_frames(&mut fixture, id, root, &mut peer);
+    present_group_frames(&mut fixture, id, root, 0, &mut peer);
+    present_group_frames(&mut fixture, id, root, 1, &mut peer);
+    let server = fixture.server();
+    let candidate = &server.group_candidates[id];
+    assert_eq!(candidate.candidate_phase, Some(CandidatePhase::RetiringOld));
+    assert!(candidate.members[0].actual_confirmed);
+    assert!(matches!(server.owners("A").showing,
+        Some(Owner::Member { address: owner, .. }) if owner == &address));
+    assert_eq!(running_member(server, "B"), (MemberStage::Active, false));
+}
+
+// не запускался
+#[test]
+fn retirement_of_the_previous_group_preserves_the_committed_members_state() {
+    let mut fixture = MbbFixture::new();
+    let unused = fixture.candidate;
+    fixture
+        .server()
+        .abort_group_candidate("desk", "discard the fixture's unselected candidate")
+        .unwrap();
+    send(
+        &mut fixture.runtime.peer,
+        &json!({"event":"shared-source-retired","request":unused,"clean":true}),
+    )
+    .unwrap();
+    send(
+        &mut fixture.runtime.peer,
+        &json!({"event":"retired","request":unused,"clean":true}),
+    )
+    .unwrap();
+    fixture.poll_until("the unused candidate retired", |server| {
+        server.group_candidates.is_empty()
+    });
+
+    let id = "new-desk";
+    let mut peer = supply_group_root(&mut fixture, id);
+    regroup_with_c(&mut fixture, id);
+    let root = fixture.server().group_candidates[id].worker.ticket;
+    prepare_group_frames(&mut fixture, id, root, &mut peer);
+    present_group_frames(&mut fixture, id, root, 0, &mut peer);
+    present_group_frames(&mut fixture, id, root, 1, &mut peer);
+    acknowledge_a_detach(&mut fixture);
+    fixture.poll_until("A committed its frame in the new group", |server| {
+        server.groups.get(id).is_some_and(|group| {
+            group.members.iter().any(|member| {
+                member.expected.address.output == "A" && member.stage == MemberStage::Active
+            })
+        })
+    });
+    assert_regrouped_active(&mut fixture, id, root);
+    let server = fixture.server();
+    assert!(!server.separating.contains("desk"));
+    let ticket = server.groups[id].members[0].expected.address.ticket;
+    assert_eq!(server.groups[id].members[0].expected.address.output, "A");
+    let a = &server.state.outputs["A"];
+    assert_eq!(a.connection, crate::manager::Connection::Present);
+    assert!(a.running);
+
+    let reply = v1(
+        server,
+        Request::Stop {
+            outputs: Some(OutputSet::new(vec!["B".into()]).unwrap()),
+        },
+    )
+    .unwrap();
+    assert!(matches!(
+        reply,
+        ServerFrame::Result {
+            reply: Reply::Accepted { .. },
+            ..
+        }
+    ));
+    let b = fixture.server().groups["desk"].members[1]
+        .expected
+        .address
+        .ticket;
+    let running = fixture.running;
+    send(
+        &mut fixture.running_peer,
+        &json!({"event":"shared-member-unbound-cancelled","request":running,
+            "output":"B","member_request":b.request,"member_connection":b.connection}),
+    )
+    .unwrap();
+    fixture.poll_until("old root stopping", |server| server.groups["desk"].stopping);
+    send(
+        &mut fixture.running_peer,
+        &json!({"event":"shared-source-retired","request":running,"clean":true}),
+    )
+    .unwrap();
+    send(
+        &mut fixture.running_peer,
+        &json!({"event":"retired","request":running,"clean":true}),
+    )
+    .unwrap();
+    fixture.poll_until("old root retired", |server| {
+        !server.groups.contains_key("desk")
+    });
+
+    assert_regrouped_active(&mut fixture, id, root);
+    let server = fixture.server();
+    let a = &server.state.outputs["A"];
+    assert_eq!(a.connection, crate::manager::Connection::Present);
+    assert!(a.running);
+    assert_eq!(a.confirmed.as_ref(), server.desired.get("A"));
+    assert!(matches!(server.owners("A").showing,
+        Some(Owner::Member { address, .. }) if address.ticket == ticket));
+}
+
+// не запускался
+#[test]
+fn regrouping_with_a_reused_id_waits_for_the_retiring_root() {
+    let mut fixture = MbbFixture::new();
+    let (ticket, mut stale_peer) = prepare_regrouping(&mut fixture);
+    finish_stale_retirement(&mut fixture, ticket, &mut stale_peer);
+    fixture.server().output_owners_invariant().unwrap();
+    let old_root = fixture.running;
+    for name in ["A", "B"] {
+        let server = fixture.server();
+        assert!(server.release_group_member("desk", name).unwrap());
+        server.output_owners_invariant().unwrap();
+    }
+
+    let mut peer = supply_group_root(&mut fixture, "desk");
+    regroup_with_c(&mut fixture, "desk");
+    let launch = Launch::Group("desk".into());
+    let server = fixture.server();
+    assert!(
+        server.launches.contains(&launch),
+        "the new generation is owed"
+    );
+    assert_eq!(server.groups["desk"].worker.ticket.request, old_root);
+    assert!(!server.group_candidates.contains_key("desk"));
+    assert!(server.owners("A").showing.is_none());
+    assert!(matches!(server.owners("A").preparing, Some(Owner::Launch)));
+
+    kill_root(server.groups.get_mut("desk").unwrap());
+    server.poll_groups().unwrap();
+    server.output_owners_invariant().unwrap();
+    assert!(server.groups["desk"].crashed);
+    assert!(server.launches.contains(&launch));
+    assert!(server.recovery.has_output(RESTART_KEY));
+    server
+        .test_extinguish(RESTART_KEY, old_root, Instant::now())
+        .unwrap();
+    server.output_owners_invariant().unwrap();
+    assert!(server.launches.contains(&launch));
+
+    fixture.poll();
+    let server = fixture.server();
+    server.output_owners_invariant().unwrap();
+    assert!(
+        !server.launches.contains(&launch),
+        "the normal poll launches it"
+    );
+    let root = server.groups["desk"].worker.ticket;
+    assert_ne!(root.request, old_root);
+    assert!(!server.separating.contains("desk"));
+    prepare_group_frames(&mut fixture, "desk", root, &mut peer);
+    present_group_frames(&mut fixture, "desk", root, 0, &mut peer);
+    present_group_frames(&mut fixture, "desk", root, 1, &mut peer);
+    assert_regrouped_active(&mut fixture, "desk", root);
+}
+
+// не запускался
+#[test]
+fn regrouping_when_generations_do_not_fit_detaches_before_preparation() {
+    let mut fixture = MbbFixture::new();
+    let (ticket, mut stale_peer) = prepare_regrouping(&mut fixture);
+    seam::force_fit(CandidateFit::Exceeds {
+        reason: "test: no room for another generation".into(),
+    });
+    let old_root = fixture.running;
+    let mut peer = supply_group_root(&mut fixture, "desk");
+    regroup_with_c(&mut fixture, "desk");
+    let server = fixture.server();
+    assert_eq!(running_member(server, "A"), (MemberStage::Detaching, true));
+    assert!(server.owners("A").showing.is_none());
+    assert!(!server.group_candidates.contains_key("desk"));
+    assert!(server.launches.contains(&Launch::Group("desk".into())));
+
+    finish_stale_retirement(&mut fixture, ticket, &mut stale_peer);
+    fixture.server().output_owners_invariant().unwrap();
+    assert_eq!(
+        fixture.server().groups["desk"].worker.ticket.request,
+        old_root
+    );
+    fixture.withdraw_running();
+    fixture.server().output_owners_invariant().unwrap();
+    fixture.poll_until("the regrouped root launched", |server| {
+        server.output_owners_invariant().unwrap();
+        server
+            .groups
+            .get("desk")
+            .is_some_and(|group| group.worker.ticket.request != old_root)
+    });
+    let root = fixture.server().groups["desk"].worker.ticket;
+    prepare_group_frames(&mut fixture, "desk", root, &mut peer);
+    present_group_frames(&mut fixture, "desk", root, 0, &mut peer);
+    present_group_frames(&mut fixture, "desk", root, 1, &mut peer);
+    assert_regrouped_active(&mut fixture, "desk", root);
+}
+
+fn prepare_regrouping(fixture: &mut MbbFixture) -> (Ticket, UnixStream) {
+    fixture.server().output_owners_invariant().unwrap();
+    seam::force_fit(CandidateFit::Fits);
+    let shown = running_assignment(fixture.server(), "A");
+    let stale = prepare_separate_a(fixture);
+    fixture.server().output_owners_invariant().unwrap();
+    set_assignment_a(fixture.server(), shown);
+    fixture.server().output_owners_invariant().unwrap();
+    assert!(fixture.server().separating.contains("desk"));
+    assert_eq!(
+        running_member(fixture.server(), "A"),
+        (MemberStage::Active, false)
+    );
+    stale
+}
+
+fn supply_group_root(fixture: &mut MbbFixture, id: &str) -> UnixStream {
+    let scopes = fixture.runtime.base.root.join("scopes");
+    let (worker, peer) = fixture.runtime.base.cpu_worker(&format!("@shared:{id}"));
+    seam::hand_in_group_root(worker, scopes);
+    peer
+}
+
+fn regroup_with_c(fixture: &mut MbbFixture, id: &str) {
+    use crate::manager_runtime::group_edit::GroupEntry;
+
+    let server = fixture.server();
+    let previous = server.desired_edit();
+    let mut next = previous.clone();
+    let mut sibling = running_assignment(server, "A");
+    sibling.output = "C".into();
+    next.assignments.insert(sibling.output.clone(), sibling);
+    next.groups
+        .retain(|group| !group.members.iter().any(|name| name == "A"));
+    next.groups.push(GroupEntry {
+        id: id.into(),
+        members: vec!["A".into(), "C".into()],
+    });
+    // Supply the accepted topology directly: this fixture exercises
+    // reconciliation of a sibling-only edit, with no live planner facts.
+    server.set_desired(&next).unwrap();
+    server.enabled.insert("C".into());
+    server.state.outputs.entry("C".into()).or_default();
+    server.output_owners_invariant().unwrap();
+    server
+        .reconcile(
+            &previous,
+            &Intent {
+                touched: ["C".to_owned()].into(),
+                start: true,
+            },
+            &mut BTreeMap::new(),
+        )
+        .unwrap();
+    server.output_owners_invariant().unwrap();
+}
+
+fn assert_showing_old_a(fixture: &mut MbbFixture, pid: u32) {
+    let server = fixture.server();
+    server.output_owners_invariant().unwrap();
+    assert_eq!(server.groups["desk"].worker.owned.id(), pid);
+    assert_eq!(running_member(server, "A"), (MemberStage::Active, false));
+    assert!(matches!(
+        server.owners("A").showing,
+        Some(Owner::Member {
+            id: "desk",
+            slot: GroupSlot::Running,
+            ..
+        })
+    ));
+}
+
+fn preparing_group<'a>(server: &'a Server, id: &str, root: Ticket) -> &'a GroupWorker {
+    server
+        .group_candidates
+        .get(id)
+        .filter(|group| group.worker.ticket == root)
+        .or_else(|| {
+            server
+                .groups
+                .get(id)
+                .filter(|group| group.worker.ticket == root)
+        })
+        .unwrap()
+}
+
+fn prepare_group_frames(fixture: &mut MbbFixture, id: &str, root: Ticket, peer: &mut UnixStream) {
+    send(
+        peer,
+        &json!({"event":"shared-profile-prepared","request":root.request}),
+    )
+    .unwrap();
+    for (index, member) in preparing_group(fixture.server(), id, root)
+        .members
+        .iter()
+        .enumerate()
+    {
+        let address = &member.expected.address;
+        let binding = binding(index as u64 + 11);
+        let physical = binding.size.physical;
+        send_member(
+            peer,
+            root.request,
+            address,
+            MemberEvent::VisualState {
+                binding,
+                sequence: 1,
+            },
+        );
+        send_member(
+            peer,
+            root.request,
+            address,
+            MemberEvent::Prepared {
+                binding,
+                sequence: 1,
+                receipt: RenderReceipt {
+                    ticket: address.ticket,
+                    width: physical.width,
+                    height: physical.height,
+                    rgba_bytes: physical.width as usize * physical.height as usize * 4,
+                },
+            },
+        );
+    }
+    fixture.poll();
+    let server = fixture.server();
+    server.output_owners_invariant().unwrap();
+    assert!(
+        preparing_group(server, id, root)
+            .members
+            .iter()
+            .all(|member| member.stage == MemberStage::Submitted)
+    );
+}
+
+fn present_group_frames(
+    fixture: &mut MbbFixture,
+    id: &str,
+    root: Ticket,
+    confirmation: u64,
+    peer: &mut UnixStream,
+) {
+    for (index, member) in preparing_group(fixture.server(), id, root)
+        .members
+        .iter()
+        .enumerate()
+    {
+        let mut context = member.expected.current.unwrap();
+        context.confirmation = confirmation;
+        send_member(
+            peer,
+            root.request,
+            &member.expected.address,
+            MemberEvent::FirstPresent(SentFrame {
+                context,
+                lane: LaneSample {
+                    lifetime: index as u64 + 11,
+                    generation: 1,
+                    demand: 0,
+                    publication: [1, confirmation + 1],
+                },
+            }),
+        );
+    }
+    fixture.poll();
+    fixture.server().output_owners_invariant().unwrap();
+}
+
+fn assert_regrouped_active(fixture: &mut MbbFixture, id: &str, root: Ticket) {
+    let server = fixture.server();
+    server.output_owners_invariant().unwrap();
+    assert!(!server.launches.contains(&Launch::Group(id.into())));
+    let group = &server.groups[id];
+    assert_eq!(group.worker.ticket, root);
+    assert_eq!(group.worker.stage, Stage::Active);
+    assert_eq!(group.members.len(), 2);
+    for name in ["A", "C"] {
+        let member = group
+            .members
+            .iter()
+            .find(|member| member.expected.address.output == name)
+            .unwrap();
+        assert_eq!(member.stage, MemberStage::Active);
+        assert!(!member.stop_requested);
+        assert!(matches!(server.owners(name).showing,
+            Some(Owner::Member { id: owner, slot: GroupSlot::Running, address, .. })
+            if owner == id && address == &member.expected.address
+        ));
+    }
+}
+
+fn acknowledge_a_detach(fixture: &mut MbbFixture) {
+    let ticket = running_member_ticket(fixture.server());
+    send(
+        &mut fixture.running_peer,
+        &json!({"event":"shared-member-unbound-cancelled","request":fixture.running,
+            "output":"A","member_request":ticket.request,"member_connection":ticket.connection}),
+    )
+    .unwrap();
+}
+
+fn prepare_separate_a(fixture: &mut MbbFixture) -> (Ticket, UnixStream) {
+    prepare_separate_a_with(fixture, |fixture, ticket| {
+        place_separate(fixture, "A", ticket)
+    })
+}
+
+fn prepare_separate_a_with(
+    fixture: &mut MbbFixture,
+    place: impl FnOnce(&mut MbbFixture, Ticket) -> UnixStream,
+) -> (Ticket, UnixStream) {
+    seam::record_separate_starts();
+    let shown = running_assignment(fixture.server(), "A");
+    fixture.arm();
+    let names = ["A", "B"].map(String::from);
+    fixture.server().owe_transactions(&names.into());
+    refuse_candidate(fixture);
+    fixture.poll();
+    let (name, launch_ticket) = seam::separate_starts()[0].clone();
+    assert_eq!(name, "A");
+    assert_ne!(&fixture.server().desired["A"], &shown);
+
+    let mut peer = place(fixture, launch_ticket);
+    let request = launch_ticket.request;
+    for event in [
+        json!({"event":"configuring","request":request,"sequence":1}),
+        json!({"event":"prepared","request":request,"sequence":1,"width":1,"height":1,"rgba_bytes":4}),
+    ] {
+        send(&mut peer, &event).unwrap();
+    }
+    fixture.poll();
+    let worker = &fixture.server().candidates["A"];
+    assert_eq!(worker.stage, Stage::Prepared);
+    (worker.ticket, peer)
+}
+
+// Apply the accepted edit as the command core does.
+fn set_assignment_a(server: &mut Server, assignment: Assignment) -> u64 {
+    let previous = server.desired_edit();
+    let enabled = server.enabled.clone();
+    let mut next = previous.clone();
+    next.assignments.insert("A".into(), assignment);
+    server.set_desired(&next).unwrap();
+    server.revision += 1;
+    let touched: BTreeSet<String> = ["A".to_owned()].into();
+    server.arm_rejections(&previous, &enabled, &touched);
+    server.owe_transactions(&touched);
+    server
+        .reconcile(
+            &previous,
+            &crate::manager_runtime::group_runtime::Intent {
+                touched,
+                start: true,
+            },
+            &mut BTreeMap::new(),
+        )
+        .unwrap();
+    server.revision
+}
+
+fn submit_stale_first_frame(fixture: &mut MbbFixture, ticket: Ticket, peer: &mut UnixStream) {
+    send(
+        peer,
+        &json!({"event":"first-present-submitted","request":ticket.request,"sequence":1,"confirmation":0}),
+    )
+    .unwrap();
+    fixture.poll();
+    let server = fixture.server();
+    assert_eq!(server.candidates["A"].stage, Stage::Retiring);
+    assert!(server.state.outputs["A"].candidate.is_none());
+    assert!(!server.active.contains_key("A"));
+}
+
+fn finish_stale_retirement(fixture: &mut MbbFixture, ticket: Ticket, peer: &mut UnixStream) {
+    finish_stale_retirement_with(fixture, ticket, peer, || {});
+}
+
+fn finish_stale_retirement_with(
+    fixture: &mut MbbFixture,
+    ticket: Ticket,
+    peer: &mut UnixStream,
+    after_receipt: impl FnOnce(),
+) {
+    send(
+        peer,
+        &json!({"event":"retired","request":ticket.request,"clean":true,"ok":true}),
+    )
+    .unwrap();
+    after_receipt();
+    fixture.poll_until("the stale separate process exited", |server| {
+        !server.candidates.contains_key("A")
+    });
+}
+
+fn running_member_ticket(server: &Server) -> Ticket {
+    server.groups["desk"]
+        .members
+        .iter()
+        .find(|member| member.expected.address.output == "A")
+        .unwrap()
+        .expected
+        .address
+        .ticket
+}
+
+fn assert_member_ticket(server: &Server, ticket: Ticket) {
+    assert_eq!(
+        running_member_ticket(server),
+        ticket,
+        "the original Shared member stays"
+    );
+    assert_eq!(
+        server.state.outputs["A"]
+            .pending
+            .as_ref()
+            .map(|pending| pending.ticket),
+        Some(ticket),
+        "the Shared member keeps its output slot"
+    );
+}
+
+/// The assignment the running member of `name` shows.
+fn running_assignment(server: &Server, name: &str) -> Assignment {
+    server.groups["desk"]
+        .members
+        .iter()
+        .find(|member| member.expected.address.output == name)
+        .unwrap()
+        .expected
+        .assignment
+        .clone()
+}

@@ -1,0 +1,45 @@
+[package]
+name = "wlr-web"
+version.workspace = true
+license.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "wlr-cef-helper"
+path = "src/bin/wlr-cef-helper.rs"
+
+[features]
+# Helper-less CefSession/CefRecovery fixtures for callers' restart-policy tests.
+test-support = []
+
+[dependencies]
+base64 = "=0.22.1"
+image.workspace = true
+libloading = "=0.8.9"
+rustix = { workspace = true, features = ["time", "net"] }
+serde_json.workspace = true
+thiserror.workspace = true
+wlr-content.workspace = true
+wlr-host-env.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+# Only the CEF helper (Linux-only `cef` module) reads WEB_MAX_FPS.
+wlr-control.workspace = true
+wayland-protocols = { version = "=0.32.13", features = ["server"] }
+wayland-server = "=0.31.14"
+wlr-process.workspace = true
+
+[dev-dependencies]
+# pidfd of the grandchild in the live contained-scope test.
+rustix = { workspace = true, features = ["process"] }
+wlr-audio.workspace = true
+wlr-render.workspace = true
+wgpu.workspace = true
+
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+wayland-client = "=0.31.14"
+wayland-protocols = { version = "=0.32.13", features = ["client"] }
+
+[lints]
+workspace = true

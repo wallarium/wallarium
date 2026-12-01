@@ -1,0 +1,665 @@
+// Catalog page: search, filters and the card grid.
+
+import { ListView, ComboBox } from "std-widgets.slint";
+import { Theme, Labels } from "theme.slint";
+import { Backend, CardData } from "backend.slint";
+import { PageEnter, Reveal } from "notice.slint";
+import { Badge, Chip, Icon, SearchField, EmptyState, Button, Spinner, Toggle } from "widgets.slint";
+import { LibraryText, Onboarding, WizardButton } from "onboarding.slint";
+import { DetailsPanel } from "details.slint";
+import { FocusRing } from "focus.slint";
+
+component CardShadow inherits Image {
+    in property <length> card-width;
+    in property <length> card-height;
+    in property <length> blur-pad;
+    in property <length> offset-y;
+    x: -blur-pad;
+    y: offset-y - blur-pad;
+    // Slint uses the source slice widths as logical lengths. Draw at 2× and
+    // scale from the top left to keep the 2× asset's padding and radius.
+    width: 2 * (card-width + 2 * blur-pad);
+    height: 2 * (card-height + 2 * blur-pad);
+    transform-scale: 0.5;
+    transform-origin: { x: 0px, y: 0px };
+    visible: self.opacity > 0;
+    accessible-role: none;
+}
+
+component Card inherits Rectangle {
+    in property <CardData> data;
+    in property <int> index;
+    in property <bool> selected;
+    // The grid has the keyboard focus on this card (decision `gui/focus-target-keyboard-ring`).
+    in property <bool> focused;
+    callback clicked();
+    callback double-clicked();
+    property <string> active-label: data.active-on;
+    property <string> last-active-label;
+    init => { if root.active-label != "" { root.last-active-label = root.active-label; } }
+    changed active-label => { if root.active-label != "" { root.last-active-label = root.active-label; } }
+    property <bool> hovered: touch.has-hover;
+    property <bool> playing-hover: index == Backend.hover-row && Backend.hover-frame-ready && data.animated;
+    property <bool> playing-selected: selected && Backend.selected-frame-ready && data.animated;
+    property <bool> playing: root.playing-hover || root.playing-selected;
+    property <bool> still-released: false;
+    property <float> preview-opacity: data.loaded ? 1 : 0;
+    animate preview-opacity { duration: 240ms; }
+    accessible-role: list-item;
+    accessible-label: data.title;
+    accessible-item-selectable: true;
+    accessible-item-selected: selected;
+
+    Timer {
+        interval: 8ms * (1 + mod(root.index, 6));
+        running: !root.still-released;
+        triggered => {
+            // Prime the fade while the hidden Image still has zero opacity.
+            let initial-opacity = still-image.opacity;
+            let initial-preview-opacity = root.preview-opacity;
+            root.still-released = true;
+        }
+    }
+
+    // Padding and slice cuts match images/generate-card-shadows.py.
+    CardShadow {
+        source: @image-url("images/card-shadow.png", nine-slice(82));
+        card-width: root.width;
+        card-height: root.height;
+        blur-pad: 14px;
+        offset-y: 3px;
+        opacity: root.hovered ? 0 : 1;
+        animate opacity { duration: Theme.normal; easing: ease-out; }
+    }
+    CardShadow {
+        source: @image-url("images/card-shadow-hover.png", nine-slice(166));
+        card-width: root.width;
+        card-height: root.height;
+        blur-pad: 35px;
+        offset-y: 8px;
+        opacity: root.hovered ? 1 : 0;
+        animate opacity { duration: Theme.normal; easing: ease-out; }
+    }
+    clipper := Rectangle {
+        background: Theme.surface2;
+        border-radius: Theme.radius-l;
+        clip: true;
+        if !data.loaded || (!root.still-released && !root.playing): Rectangle {
+            background: @linear-gradient(135deg, Theme.surface2 0%, Theme.surface3 50%, Theme.surface2 100%);
+        }
+        still-image := Image {
+            width: parent.width;
+            height: parent.height;
+            image-fit: cover;
+            source: data.still;
+            // Transparent GIF frames should show the card background.
+            visible: root.still-released && !root.playing;
+            transform-scale: hovered ? 1.06 : 1.0;
+            transform-origin: { x: self.width / 2, y: self.height / 2 };
+            animate transform-scale { duration: 260ms; easing: ease-out; }
+            opacity: root.still-released && data.loaded ? 1 : 0;
+            animate opacity { duration: 240ms; }
+        }
+        if root.playing: Image {
+            width: parent.width;
+            height: parent.height;
+            image-fit: cover;
+            source: root.playing-hover ? Backend.hover-frame : Backend.selected-frame;
+            transform-scale: still-image.transform-scale;
+            transform-origin: still-image.transform-origin;
+            opacity: root.preview-opacity;
+        }
+        Rectangle {
+            background: #0c0e13a0;
+            opacity: data.compat == 3 ? 1 : 0;
+            visible: self.opacity > 0;
+            animate opacity { duration: Theme.normal; easing: ease-out; }
+        }
+        // Bottom gradient with the title.
+        Rectangle {
+            y: parent.height - self.height;
+            height: (hovered && (data.compat-note != "" || data.reason-code != 0)) || data.match-note != "" ? 84px : 64px;
+            animate height { duration: Theme.normal; easing: ease-out; }
+            background: @linear-gradient(0deg, #000000e6 0%, #00000099 55%, #00000000 100%);
+            VerticalLayout {
+                padding: 10px;
+                padding-top: 0px;
+                alignment: end;
+                spacing: 0px;
+                if data.title-hit == "": Text {
+                    text: data.title;
+                    color: #ffffff;
+                    font-size: Theme.font-m;
+                    font-weight: 650;
+                    overflow: elide;
+                }
+                // Search hit: the found word on an accent background.
+                if data.title-hit != "": HorizontalLayout {
+                    alignment: start;
+                    if data.title-pre != "": Text {
+                        text: data.title-pre;
+                        color: #ffffff;
+                        font-size: Theme.font-m;
+                        font-weight: 650;
+                        overflow: elide;
+                        horizontal-stretch: 1;
+                    }
+                    Rectangle {
+                        min-width: hit-text.preferred-width + 4px;
+                        horizontal-stretch: 0;
+                        border-radius: 4px;
+                        background: Theme.accent.with-alpha(0.55);
+                        hit-text := Text {
+                            text: data.title-hit;
+                            color: #ffffff;
+                            font-size: Theme.font-m;
+                            font-weight: 750;
+                        }
+                    }
+                    Text {
+                        text: data.title-post;
+                        color: #ffffff;
+                        font-size: Theme.font-m;
+                        font-weight: 650;
+                        overflow: elide;
+                        horizontal-stretch: 1;
+                    }
+                }
+                VerticalLayout {
+                    if data.match-note != "": VerticalLayout {
+                        padding-top: 2px;
+                        Text {
+                            text: data.match-note;
+                            color: #ffffffc0;
+                            font-size: Theme.font-xs;
+                            overflow: elide;
+                        }
+                    }
+                    Reveal {
+                        shown: root.hovered && (data.compat-note != "" || data.reason-code != 0);
+                        top-gap: 2px;
+                        Text {
+                            text: Labels.reason(data.reason-code, data.compat-note);
+                            color: data.compat == 3 ? #ffb4b4 : #ffe2a0;
+                            font-size: Theme.font-xs;
+                            overflow: elide;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    HorizontalLayout {
+        x: 8px;
+        y: 8px;
+        width: parent.width - 16px;
+        height: 20px;
+        spacing: 4px;
+        Badge {
+            label: Labels.kind(data.kind);
+        }
+        if data.animated: Badge {
+            label: "GIF";
+            tint: #ffffffc0;
+        }
+        Rectangle {
+            horizontal-stretch: 1;
+            Badge {
+                x: parent.width - self.width;
+                y: 4px * (1 - self.opacity);
+                opacity: data.compat == 3 ? 1 : 0;
+                visible: self.opacity > 0;
+                animate opacity { duration: Theme.normal; easing: ease-out; }
+                label: @tr("Not supported");
+                tint: #ffffff;
+                fill: #d94848e0;
+                has-icon: true;
+                icon: @image-url("icons/alert.svg");
+            }
+            Badge {
+                x: parent.width - self.width;
+                y: 4px * (1 - self.opacity);
+                opacity: data.compat == 2 ? 1 : 0;
+                visible: self.opacity > 0;
+                animate opacity { duration: Theme.normal; easing: ease-out; }
+                label: @tr("Partly works");
+                tint: #1a1300;
+                fill: #f5b82ee6;
+            }
+        }
+    }
+    Badge {
+        x: 8px;
+        y: parent.height - 64px - 4px + 4px * (1 - self.opacity);
+        opacity: root.active-label != "" ? 1 : 0;
+        visible: self.opacity > 0;
+        animate opacity { duration: Theme.normal; easing: ease-out; }
+        label: root.last-active-label;
+        fill: #2f9e5ee6;
+        has-icon: true;
+        icon: @image-url("icons/monitor.svg");
+    }
+    // Selection ring and hover outline.
+    Rectangle {
+        border-radius: Theme.radius-l;
+        border-width: selected ? 2.5px : (hovered ? 1px : 0px);
+        border-color: selected ? Theme.accent : #ffffff40;
+        animate border-width, border-color { duration: Theme.fast; }
+    }
+    FocusRing {
+        show: root.focused;
+        radius: Theme.radius-l;
+        offset: 3px;
+    }
+    Rectangle {
+        opacity: root.selected ? 1 : 0;
+        visible: self.opacity > 0;
+        animate opacity { duration: Theme.fast; }
+        x: -3px;
+        y: -3px;
+        width: parent.width + 6px;
+        height: parent.height + 6px;
+        border-radius: Theme.radius-l + 3px;
+        border-width: 1px;
+        border-color: Theme.accent.with-alpha(0.35);
+    }
+    touch := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+        double-clicked => { root.double-clicked(); }
+        changed has-hover => {
+            Backend.hover-row-changed(root.index, self.has-hover);
+        }
+    }
+}
+
+component KindChips inherits HorizontalLayout {
+    // Narrow windows drop the chip icons (the labels stay).
+    in property <bool> compact: false;
+    spacing: 6px;
+    Chip { label: @tr("All"); active: Backend.kind-filter == 0; clicked => { Backend.kind-filter = 0; Backend.filters-changed(); } }
+    Chip { label: @tr("Scenes"); has-icon: !root.compact; icon: @image-url("icons/cube.svg"); active: Backend.kind-filter == 1; clicked => { Backend.kind-filter = 1; Backend.filters-changed(); } }
+    Chip { label: @tr("Video"); has-icon: !root.compact; icon: @image-url("icons/film.svg"); active: Backend.kind-filter == 2; clicked => { Backend.kind-filter = 2; Backend.filters-changed(); } }
+    Chip { label: @tr("Web"); has-icon: !root.compact; icon: @image-url("icons/globe.svg"); active: Backend.kind-filter == 3; clicked => { Backend.kind-filter = 3; Backend.filters-changed(); } }
+    Chip { label: @tr("Other"); active: Backend.kind-filter == 4; clicked => { Backend.kind-filter = 4; Backend.filters-changed(); } }
+}
+
+component SortBox inherits ComboBox {
+    height: 30px;
+    accessible-label: @tr("Sort");
+    model: [@tr("By title"), @tr("Newest first"), @tr("By type")];
+    current-index <=> Backend.sort;
+    selected => { Backend.filters-changed(); }
+}
+
+component TagBox inherits ComboBox {
+    height: 30px;
+    accessible-label: @tr("Tag");
+    model: Backend.tags;
+    current-index <=> Backend.tag-filter;
+    selected => { Backend.filters-changed(); }
+}
+
+component RatingBox inherits ComboBox {
+    height: 30px;
+    accessible-label: @tr("Content rating");
+    model: [@tr("Any rating"), @tr("No 18+"), @tr("“Everyone” only")];
+    current-index <=> Backend.rating-filter;
+    selected => { Backend.filters-changed(); }
+}
+
+component SupportedToggle inherits HorizontalLayout {
+    spacing: 8px;
+    Text {
+        text: @tr("Hide unsupported");
+        color: Theme.muted;
+        font-size: Theme.font-s;
+        vertical-alignment: center;
+    }
+    Toggle {
+        y: (parent.height - self.height) / 2;
+        label: @tr("Hide unsupported");
+        checked: Backend.hide-unsupported;
+        toggled(v) => {
+            Backend.hide-unsupported = v;
+            Backend.filters-changed();
+        }
+    }
+}
+
+export component CatalogPage inherits Rectangle {
+    // Narrow windows stack the filters in more rows.
+    // Set by the window from its own width (a page's width comes from its layout).
+    in property <bool> compact: false;
+    property <length> gap: 16px;
+    property <length> min-card: 190px;
+    property <length> grid-w: grid.visible-width - 4px;
+    property <int> cols: max(1, floor((grid-w + gap) / (min-card + gap)));
+    // Use the column count published with the repeater rows until Rust re-chunks.
+    property <int> grid-cols: Backend.card-grid.columns;
+    property <length> card-w: (grid-w - (grid-cols - 1) * gap) / grid-cols;
+    property <length> row-h: card-w + gap;
+    property <bool> other-filters: Backend.kind-filter != 0 || Backend.tag-filter != 0 || Backend.rating-filter != 0 || Backend.hide-unsupported;
+    property <bool> filtered: Backend.query != "" || root.other-filters;
+    // The grid was last used with the mouse: no focus ring on the selection.
+    property <bool> pointer-used: false;
+
+    function report-columns() {
+        Backend.requested-grid-columns = root.cols;
+        Backend.grid-columns-changed();
+    }
+    init => { root.report-columns(); }
+    changed cols => { root.report-columns(); }
+
+    public function focus-search() {
+        search.focus-input();
+    }
+
+    // Scrolls the grid by `dy`, back to the top past the end.
+    public function scroll-by(dy: length) {
+        let bottom = max(0px, grid.content-height - grid.visible-height);
+        grid.content-y = -grid.content-y + dy > bottom ? 0px : grid.content-y - dy;
+    }
+
+    // Scrolls the grid so the selected card is visible.
+    public function reveal-selected() {
+        if Backend.selected-row >= 0 {
+            root.select(Backend.selected-row);
+        }
+    }
+
+    // Moves the selection by a navigation key (code as in Backend.grid-step).
+    function step(code: int) {
+        root.select(Backend.grid-step(code, Backend.selected-row, Backend.cards.length, root.grid-cols, grid.visible-height / 1px, root.row-h / 1px));
+    }
+
+    // From the search field into the grid: the first result unless the
+    // selection is among the results.
+    function enter-grid() {
+        Backend.query-flush();
+        keys.focus();
+        root.select(Backend.selected-row >= 0 ? Backend.selected-row : 0);
+    }
+
+    function clear-search() {
+        Backend.query = "";
+        Backend.query-changed();
+    }
+
+    function select(row: int) {
+        if Backend.cards.length == 0 || row < 0 { return; }
+        let r = clamp(row, 0, Backend.cards.length - 1);
+        Backend.select-row(r);
+        // Keep the selected row on screen.
+        let top = floor(r / grid-cols) * row-h;
+        if top < -grid.content-y {
+            grid.content-y = -top;
+        } else if top + row-h > -grid.content-y + grid.visible-height {
+            grid.content-y = -(top + row-h - grid.visible-height);
+        }
+    }
+
+    function reset-filters() {
+        Backend.query = "";
+        Backend.kind-filter = 0;
+        Backend.tag-filter = 0;
+        Backend.rating-filter = 0;
+        Backend.hide-unsupported = false;
+        Backend.filters-changed();
+        Backend.query-changed();
+    }
+
+    HorizontalLayout {
+        keys := FocusScope {
+            horizontal-stretch: 1;
+            key-pressed(event) => {
+                root.pointer-used = false;
+                if event.text == Key.LeftArrow { root.step(0); return accept; }
+                if event.text == Key.RightArrow { root.step(1); return accept; }
+                if event.text == Key.UpArrow { root.step(2); return accept; }
+                if event.text == Key.DownArrow { root.step(3); return accept; }
+                if event.text == Key.Home { root.step(4); return accept; }
+                if event.text == Key.End { root.step(5); return accept; }
+                if event.text == Key.PageUp { root.step(6); return accept; }
+                if event.text == Key.PageDown { root.step(7); return accept; }
+                // Enter: the first press selects, the next applies.
+                if event.text == Key.Return {
+                    if Backend.selected-row < 0 { root.select(0); }
+                    else if Backend.apply-block == 0 { Backend.apply(); }
+                    return accept;
+                }
+                // Esc: clears the search first.
+                if event.text == Key.Escape && Backend.query != "" { root.clear-search(); return accept; }
+                if (event.modifiers.control && (event.text == "f" || event.text == "F")) || event.text == "/" { search.focus-input(); return accept; }
+                return reject;
+            }
+
+            VerticalLayout {
+                padding: 24px;
+                padding-right: 12px;
+                padding-bottom: 0px;
+                spacing: 14px;
+
+                // The search field is anchored to the header, independently of its status text.
+                Rectangle {
+                    height: max(heading.preferred-height, search.height);
+                    heading := VerticalLayout {
+                        x: 0px;
+                        y: (parent.height - self.height) / 2;
+                        width: max(0px, parent.width - search.width - 16px);
+                        height: self.preferred-height;
+                        spacing: 2px;
+                        Text {
+                            text: @tr("Library");
+                            color: Theme.text;
+                            font-size: Theme.font-xxl;
+                            font-weight: 750;
+                            overflow: elide;
+                            min-width: 0px;
+                        }
+                        Rectangle {
+                            height: max(12px, Theme.font-s * 1.4);
+                            Text {
+                                x: 0px;
+                                width: max(0px, parent.width - compatibility.width - 8px);
+                                height: parent.height;
+                                text: Backend.scanning && Backend.total == 0 ? @tr("Scanning the library…")
+                                    : root.filtered ? @tr("{} of {} wallpapers", Backend.cards.length, Backend.total)
+                                    : @tr("{} wallpapers", Backend.total);
+                                color: Theme.muted;
+                                font-size: Theme.font-s;
+                                vertical-alignment: center;
+                                overflow: elide;
+                            }
+                            compatibility := Rectangle {
+                                x: parent.width - self.width;
+                                width: min(180px * Theme.font-scale, parent.width * 0.55);
+                                height: parent.height;
+                                property <int> pending: Backend.verdicts-pending;
+                                property <int> last-pending;
+                                init => { self.last-pending = self.pending; }
+                                changed pending => {
+                                    if self.pending > 0 { self.last-pending = self.pending; }
+                                }
+                                opacity: self.pending > 0 ? 1 : 0;
+                                visible: self.pending > 0 || self.opacity > 0;
+                                animate opacity { duration: Theme.normal; easing: ease-out; }
+                                if compatibility.visible: Spinner {
+                                    x: 0px;
+                                    y: (parent.height - self.height) / 2;
+                                    width: 12px;
+                                    height: 12px;
+                                    tint: Theme.faint;
+                                }
+                                Text {
+                                    x: 17px;
+                                    width: max(0px, parent.width - self.x);
+                                    height: parent.height;
+                                    text: @tr("checking compatibility: {}", compatibility.pending > 0 ? compatibility.pending : compatibility.last-pending);
+                                    color: Theme.faint;
+                                    font-size: Theme.font-s;
+                                    vertical-alignment: center;
+                                    overflow: elide;
+                                }
+                            }
+                        }
+                    }
+                    search := SearchField {
+                        x: parent.width - self.width;
+                        y: (parent.height - self.height) / 2;
+                        width: min(420px, parent.width * (root.compact ? 0.45 : 0.5));
+                        placeholder: @tr("Search: title, tag, ID  (Ctrl+F)");
+                        text <=> Backend.query;
+                        note: Backend.query != "" ? @tr("found: {}", Backend.cards.length) : "";
+                        edited => { Backend.query-changed(); }
+                        escape => {
+                            root.clear-search();
+                            keys.focus();
+                        }
+                        leave => { root.enter-grid(); }
+                    }
+                }
+
+                // Type chips and sort; tag, rating and support filters. Narrow
+                // windows move the sort under the chips and stretch the boxes.
+                HorizontalLayout {
+                    spacing: 6px;
+                    KindChips { compact: root.compact; }
+                    Rectangle { horizontal-stretch: 1; }
+                    if !root.compact: SortBox { width: 168px; }
+                }
+                if !root.compact: HorizontalLayout {
+                    spacing: 8px;
+                    TagBox { width: 168px; }
+                    RatingBox { width: 168px; }
+                    Rectangle { horizontal-stretch: 1; }
+                    SupportedToggle { }
+                }
+                if root.compact: HorizontalLayout {
+                    spacing: 8px;
+                    TagBox { horizontal-stretch: 1; }
+                    RatingBox { horizontal-stretch: 1; }
+                }
+                if root.compact: HorizontalLayout {
+                    spacing: 8px;
+                    SortBox { horizontal-stretch: 1; }
+                    SupportedToggle { }
+                }
+
+                // Grid or empty state.
+                Rectangle {
+                    vertical-stretch: 1;
+                    grid := ListView {
+                        visible: Backend.cards.length > 0;
+                        for cards[r] in Backend.card-grid.rows: HorizontalLayout {
+                            padding-top: 4px;
+                            padding-bottom: root.gap - 4px;
+                            padding-left: 2px;
+                            spacing: root.gap;
+                            alignment: start;
+                            height: root.row-h;
+                            // A new grid model stages another first draw. An in-place
+                            // update of a card keeps that delegate mounted.
+                            for card[c] in cards: Card {
+                                width: root.card-w;
+                                height: root.card-w;
+                                data: card;
+                                index: r * root.grid-cols + c;
+                                selected: self.index == Backend.selected-row;
+                                focused: self.selected && keys.has-focus && !root.pointer-used;
+                                clicked => {
+                                    root.pointer-used = true;
+                                    keys.focus();
+                                    Backend.select-row(self.index);
+                                }
+                                double-clicked => {
+                                    Backend.select-row(self.index);
+                                    if Backend.apply-block == 0 { Backend.apply(); }
+                                }
+                            }
+                        }
+                    }
+                    if Backend.cards.length == 0 && Backend.scanning: PageEnter {
+                        active: true;
+                        veil-color: Theme.bg;
+                        EmptyState {
+                            loading: true;
+                            title: @tr("Looking for wallpapers");
+                            text: @tr("Scanning Steam libraries and your folders…");
+                        }
+                    }
+                    if Backend.cards.length == 0 && !Backend.scanning && Backend.total == 0: PageEnter {
+                        active: true;
+                        veil-color: Theme.bg;
+                        EmptyState {
+                            icon: Onboarding.library-state == 3 ? @image-url("icons/sparkle.svg") : @image-url("icons/folder.svg");
+                            title: Onboarding.library-state == 0 ? @tr("The library is empty") : LibraryText.title(Onboarding.library-state);
+                            text: Onboarding.library-state == 0
+                                ? @tr("Neither the Wallpaper Engine Workshop nor your wallpaper folders were found.\nAdd a folder with projects (directories with project.json) in the settings.")
+                                : LibraryText.text(Onboarding.library-state);
+                            WizardButton {
+                                text: @tr("Set up the library");
+                                variant: 0;
+                                step: 0;
+                            }
+                            Button {
+                                text: @tr("Rescan");
+                                has-icon: true;
+                                icon: @image-url("icons/refresh.svg");
+                                clicked => { Backend.rescan(); }
+                            }
+                            Button {
+                                text: @tr("Open settings");
+                                variant: 2;
+                                clicked => { Backend.page = 2; Backend.page-changed(2); }
+                            }
+                        }
+                    }
+                    if Backend.cards.length == 0 && !Backend.scanning && Backend.total > 0 && Backend.query == "": PageEnter {
+                        active: true;
+                        veil-color: Theme.bg;
+                        EmptyState {
+                            icon: @image-url("icons/search.svg");
+                            title: @tr("Nothing found");
+                            text: @tr("No wallpaper matches the filters.");
+                            Button {
+                                text: @tr("Reset filters");
+                                clicked => { root.reset-filters(); }
+                            }
+                        }
+                    }
+                    if Backend.cards.length == 0 && !Backend.scanning && Backend.total > 0 && Backend.query != "": PageEnter {
+                        active: true;
+                        veil-color: Theme.bg;
+                        EmptyState {
+                            icon: @image-url("icons/search.svg");
+                            title: @tr("Nothing found for “{}”", Backend.query);
+                            text: root.other-filters
+                                ? @tr("Search looks at the title, tags and Workshop ID, ignoring case. Filters are also active: try resetting them.")
+                                : @tr("Search looks at the title, tags and Workshop ID, ignoring case. Check the spelling or shorten the query.");
+                            HorizontalLayout {
+                                spacing: 8px;
+                                alignment: center;
+                                Button {
+                                    text: @tr("Clear search");
+                                    clicked => { root.clear-search(); search.focus-input(); }
+                                }
+                                if root.other-filters: Button {
+                                    text: @tr("Reset filters");
+                                    variant: 1;
+                                    clicked => { root.reset-filters(); }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // Narrow windows give the grid more room (the panel wraps and scrolls).
+        DetailsPanel {
+            min-width: root.compact ? 300px : 360px;
+            max-width: 460px;
+            horizontal-stretch: 0.35;
+        }
+    }
+}

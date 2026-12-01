@@ -1,0 +1,60 @@
+<!doctype html>
+<html lang="en">
+<head>
+    <meta charset="utf-8">
+    <title>Media listener contract</title>
+    <style>html { background: #000; }</style>
+</head>
+<body>
+    <img id="cover" alt="" hidden>
+    <script>
+        const types = window.receivedMediaTypes = Object.create(null);
+        const expected = {
+            status: ["boolean"],
+            playback: ["number"],
+            properties: Array(7).fill("string"),
+            thumbnail: Array(6).fill("string"),
+            timeline: ["number", "number"],
+        };
+        const cover = document.getElementById("cover");
+        let coverDecoded = false;
+        function verify() {
+            const playback = window.wallpaperMediaIntegration;
+            if (coverDecoded && Object.isFrozen(playback) &&
+                playback.PLAYBACK_STOPPED === 0 &&
+                playback.PLAYBACK_PLAYING === 1 &&
+                playback.PLAYBACK_PAUSED === 2 &&
+                Object.keys(expected).every(kind =>
+                    String(types[kind]) === String(expected[kind]))) {
+                document.documentElement.style.backgroundColor = "#00ff00";
+            }
+        }
+        function record(kind, fields) {
+            types[kind] = fields.map(value => typeof value);
+            verify();
+        }
+        window.wallpaperRegisterMediaStatusListener(({enabled}) => record("status", [enabled]));
+        window.wallpaperRegisterMediaPlaybackListener(({state}) => record("playback", [state]));
+        window.wallpaperRegisterMediaPropertiesListener(value => record("properties", [
+            value.title, value.artist, value.subTitle, value.albumTitle, value.albumArtist,
+            value.genres, value.contentType,
+        ]));
+        window.wallpaperRegisterMediaThumbnailListener(value => {
+            const colors = [value.primaryColor, value.secondaryColor, value.tertiaryColor,
+                value.textColor, value.highContrastColor];
+            record("thumbnail", [value.thumbnail, ...colors]);
+            if (!value.thumbnail.startsWith("data:image/png;base64,") ||
+                !colors.every(color => /^rgb\(\d+, \d+, \d+\)$/.test(color))) {
+                return;
+            }
+            cover.src = value.thumbnail;
+            cover.decode().then(() => {
+                coverDecoded = cover.naturalWidth === 2 && cover.naturalHeight === 2;
+                verify();
+            });
+        });
+        window.wallpaperRegisterMediaTimelineListener(({position, duration}) =>
+            record("timeline", [position, duration]));
+    </script>
+</body>
+</html>

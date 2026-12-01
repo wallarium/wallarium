@@ -1,0 +1,11 @@
+{
+  "type": "scene",
+  "file": "scene.json",
+  "general": {
+    "properties": {
+      "hide": {
+        "value": false
+      }
+    }
+  }
+}

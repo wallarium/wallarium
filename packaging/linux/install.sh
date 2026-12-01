@@ -1,0 +1,353 @@
+#!/bin/sh
+# Install or update Wallarium from this unpacked archive into the home directory, without root:
+#   ~/.local/opt/wallarium/releases/<release>   binaries and data of this archive
+#   ~/.local/bin/wallarium-session              service launcher (engine-install)
+#   ~/.config/systemd/user/wallarium.service    user unit, not enabled
+#   ~/.local/share/wallarium/install.json       paths the manager, picker and tray read
+#   ~/.local/share/wallarium/runtime/cef135-*   browser runtime for Web wallpapers (unless --no-cef)
+# Running it again, from this or a newer archive, updates the installation.
+set -eu
+
+CEF_VERSION=135.0.17
+CEF_DIST=cef_binary_135.0.17+gcbc1c5b+chromium-135.0.7049.52_linux64_minimal
+CEF_URL=https://cef-builds.spotifycdn.com/cef_binary_135.0.17%2Bgcbc1c5b%2Bchromium-135.0.7049.52_linux64_minimal.tar.bz2
+CEF_SHA256=24ac1980e62be7b1aea2c337d6bd4bc770dccd8b37e47c6db94b397f13ec4dc6
+CEF_MARKER=.wallarium-cef-sha256
+UNIT=wallarium.service
+GUI_LINKS='wallarium wallarium-picker wallarium-tray'
+
+say() { printf '%s\n' "$*"; }
+warn() { printf 'install.sh: warning: %s\n' "$*" >&2; }
+die() { printf 'install.sh: %s\n' "$*" >&2; exit 1; }
+
+usage() {
+	cat <<'EOF'
+Usage: ./install.sh [options]
+
+Installs Wallarium into your home directory (no root). Run it again from a
+newer archive to update.
+
+  --no-cef            do not download the browser runtime; Web wallpapers stay unavailable
+  --cef-archive FILE  use an already downloaded CEF archive (its SHA-256 is still checked)
+  --no-start          do not start the service or the tray; the niri config is not touched
+  --niri-autostart    start the tray from the niri config (spawn-at-startup block)
+  --skip-checks       do not check system dependencies
+  --systemctl PATH    systemctl binary to use (default: from PATH)
+  -h, --help          show this help
+EOF
+}
+
+with_cef=1 start=1 checks=1 niri=0 systemctl='' cef_archive=''
+while [ $# -gt 0 ]; do
+	case $1 in
+	--no-cef) with_cef=0 ;;
+	--cef-archive) [ $# -ge 2 ] || die "--cef-archive needs a file"; cef_archive=$2; shift ;;
+	--no-start) start=0 ;;
+	--niri-autostart) niri=1 ;;
+	--skip-checks) checks=0 ;;
+	--systemctl) [ $# -ge 2 ] || die "--systemctl needs a path"; systemctl=$2; shift ;;
+	-h | --help) usage; exit 0 ;;
+	*) usage >&2; die "unknown option: $1" ;;
+	esac
+	shift
+done
+[ "$niri" = 0 ] || [ "$start" = 1 ] || die "--niri-autostart and --no-start contradict each other"
+[ "$with_cef" = 1 ] || [ -z "$cef_archive" ] || die "--cef-archive and --no-cef contradict each other"
+case $cef_archive in '' | /*) ;; *) cef_archive=$(pwd)/$cef_archive ;; esac
+case ${systemctl:-/} in /*) ;; *) die "--systemctl needs an absolute path" ;; esac
+sysctl=${systemctl:-systemctl}
+
+case ${HOME:-} in /?*) ;; *) die "HOME must be an absolute path" ;; esac
+data_home=${XDG_DATA_HOME:-}
+case $data_home in /*) ;; *) data_home=$HOME/.local/share ;; esac
+config_home=${XDG_CONFIG_HOME:-}
+case $config_home in /*) ;; *) config_home=$HOME/.config ;; esac
+here=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd -P)
+releases=$HOME/.local/opt/wallarium/releases
+cef_dir=$data_home/wallarium/runtime/cef135-$CEF_VERSION
+bin_dir=$HOME/.local/bin
+launcher=$bin_dir/wallarium-session
+
+[ -f "$here/release-info.json" ] && [ -d "$here/bin" ] && [ -f "$here/share/installer/package.py" ] ||
+	die "run install.sh from the unpacked wallarium archive ($here has no release-info.json, bin/ or share/installer/)"
+release_id=$(sed -n 's/^  "release": "\([A-Za-z0-9][A-Za-z0-9._+-]*\)",\{0,1\}$/\1/p' "$here/release-info.json")
+[ -n "$release_id" ] || die "$here/release-info.json has no release id"
+release=$releases/$release_id
+
+# ---------------------------------------------------------------- dependencies
+
+missing='' notes=''
+need() { missing="$missing
+  - $1"; }
+note() { notes="$notes
+  - $1"; }
+
+find_lib() {
+	for ldconfig in ldconfig /sbin/ldconfig /usr/sbin/ldconfig; do
+		if command -v "$ldconfig" >/dev/null 2>&1; then
+			if "$ldconfig" -p 2>/dev/null | awk '{print $1}' | grep -qx "$1"; then return 0; fi
+			break
+		fi
+	done
+	for dir in /usr/lib /usr/lib64 /lib /lib64 /usr/lib/x86_64-linux-gnu /lib/x86_64-linux-gnu /usr/local/lib; do
+		[ -e "$dir/$1" ] && return 0
+	done
+	return 1
+}
+
+check_dependencies() {
+	[ "$(uname -m)" = x86_64 ] || need "an x86_64 machine (this is $(uname -m))"
+	python=$(command -v python3 2>/dev/null || true)
+	if [ -z "$python" ] || ! "$python" -c 'import sys; sys.exit(sys.version_info < (3, 9))' 2>/dev/null; then
+		need "python3 >= 3.9: runs the installer (package python / python3)"
+	fi
+	find_lib libvulkan.so.1 ||
+		need "Vulkan loader libvulkan.so.1 and a Vulkan driver: render wallpapers (Arch: vulkan-icd-loader, Debian/Ubuntu: libvulkan1 mesa-vulkan-drivers, Fedora: vulkan-loader mesa-vulkan-drivers)"
+	find_lib libpulse.so.0 ||
+		need "libpulse.so.0: wallpaper sound and audio visualizers (Arch: libpulse, Debian/Ubuntu: libpulse0, Fedora: pulseaudio-libs)"
+	for tool in ffmpeg ffprobe; do
+		[ -x /usr/bin/$tool ] ||
+			need "/usr/bin/$tool: video wallpapers and scene sound; the engine runs it from /usr/bin only (package ffmpeg; Fedora: ffmpeg-free or ffmpeg from RPM Fusion)"
+	done
+	[ -x /usr/bin/bwrap ] ||
+		need "/usr/bin/bwrap: sandbox of the browser and of the shader and script workers (package bubblewrap)"
+	{ [ -x /usr/bin/timeout ] && [ -x /usr/bin/sh ]; } ||
+		need "/usr/bin/timeout and /usr/bin/sh (coreutils and a POSIX shell)"
+	if ! command -v "$sysctl" >/dev/null 2>&1; then
+		need "systemctl: the engine runs as a systemd user service"
+	elif ! "$sysctl" --user show-environment >/dev/null 2>&1; then
+		need "a running systemd user manager ('systemctl --user' fails; log in through a systemd session)"
+	fi
+	[ "$(stat -fc %T /sys/fs/cgroup 2>/dev/null || true)" = cgroup2fs ] ||
+		need "cgroup v2 on /sys/fs/cgroup (unified hierarchy): the manager confines wallpaper processes with it"
+
+	find_lib libwayland-client.so.0 || note "libwayland-client.so.0 not found: needed on Wayland (package wayland / libwayland-client0)"
+	find_lib libxkbcommon.so.0 || note "libxkbcommon.so.0 not found: the picker needs it (package libxkbcommon / libxkbcommon0)"
+	find_lib libEGL.so.1 || note "libEGL.so.1 not found: the picker needs EGL (package libglvnd / libegl1)"
+	if command -v ldd >/dev/null 2>&1; then
+		for binary in "$here"/bin/*; do
+			unresolved=$(ldd "$binary" 2>/dev/null | sed -n 's/^[[:space:]]*\([^[:space:]]*\) => not found$/\1/p' | tr '\n' ' ')
+			[ -z "$unresolved" ] || note "$(basename "$binary") cannot find: $unresolved"
+		done
+	fi
+	if [ "$with_cef" = 1 ] && [ -z "$cef_archive" ] && ! [ -f "$cef_dir/$CEF_MARKER" ]; then
+		command -v curl >/dev/null 2>&1 || command -v wget >/dev/null 2>&1 ||
+			need "curl or wget: downloads the browser runtime (or pass --no-cef / --cef-archive FILE)"
+	fi
+	if [ "$with_cef" = 1 ]; then
+		command -v bzip2 >/dev/null 2>&1 || need "bzip2: unpacks the browser runtime (or pass --no-cef)"
+	fi
+	command -v sha256sum >/dev/null 2>&1 || need "sha256sum (coreutils)"
+
+	[ -z "$notes" ] || printf 'install.sh: warnings (the matching features may not work):%s\n' "$notes" >&2
+	if [ -n "$missing" ]; then
+		printf 'install.sh: missing dependencies:%s\nInstall them and run install.sh again (--skip-checks skips this check).\n' "$missing" >&2
+		exit 1
+	fi
+}
+
+if [ "$checks" = 1 ]; then
+	check_dependencies
+	say "dependencies: ok"
+else
+	python=$(command -v python3 2>/dev/null || true)
+	[ -n "$python" ] || die "python3 not found: it runs the installer"
+fi
+
+work=''
+cleanup() { [ -z "$work" ] || rm -rf "$work"; }
+trap cleanup EXIT
+trap 'exit 130' INT TERM
+work=$(mktemp -d "${TMPDIR:-/tmp}/wallarium-install.XXXXXX")
+
+# ---------------------------------------------------------------- CEF
+
+install_cef() {
+	if [ -f "$cef_dir/$CEF_MARKER" ] && [ "$(cat "$cef_dir/$CEF_MARKER")" = "$CEF_SHA256" ]; then
+		say "CEF $CEF_VERSION already installed: $cef_dir"
+		return
+	fi
+	archive=$cef_archive
+	if [ -z "$archive" ]; then
+		archive=$work/cef.tar.bz2
+		say "downloading CEF $CEF_VERSION (about 370 MB): $CEF_URL"
+		if command -v curl >/dev/null 2>&1; then
+			curl -fL --retry 3 -o "$archive" "$CEF_URL" || die "CEF download failed"
+		else
+			wget -O "$archive" "$CEF_URL" || die "CEF download failed"
+		fi
+	fi
+	[ -f "$archive" ] || die "CEF archive not found: $archive"
+	sum=$(sha256sum "$archive" | cut -d' ' -f1)
+	[ "$sum" = "$CEF_SHA256" ] ||
+		die "CEF archive $archive has SHA-256 $sum, expected $CEF_SHA256; nothing was installed"
+	say "CEF archive SHA-256 verified"
+	mkdir "$work/cef"
+	tar -xjf "$archive" -C "$work/cef" "$CEF_DIST/Release" "$CEF_DIST/Resources" \
+		"$CEF_DIST/LICENSE.txt" "$CEF_DIST/CREDITS.html" || die "cannot unpack $archive"
+	from=$work/cef/$CEF_DIST
+	mkdir -p "$(dirname "$cef_dir")"
+	chmod 0700 "$data_home/wallarium"
+	stage=$cef_dir.partial
+	rm -rf "$stage"
+	mkdir -m 0700 "$stage" "$stage/locales"
+	# What CEF loads, flat and without symlinks. chrome-sandbox is left out: the engine confines
+	# CEF with bubblewrap.
+	for file in Release/libcef.so Release/libEGL.so Release/libGLESv2.so Release/libvk_swiftshader.so; do
+		cp "$from/$file" "$stage/" && chmod 0755 "$stage/$(basename "$file")"
+	done
+	for file in Release/v8_context_snapshot.bin Release/vk_swiftshader_icd.json Resources/icudtl.dat \
+		Resources/resources.pak Resources/chrome_100_percent.pak Resources/chrome_200_percent.pak \
+		LICENSE.txt CREDITS.html; do
+		cp "$from/$file" "$stage/" && chmod 0644 "$stage/$(basename "$file")"
+	done
+	# The upstream libraries carry about 1.3 GB of debug info; drop it when binutils is there.
+	if command -v strip >/dev/null 2>&1; then
+		for file in libcef.so libEGL.so libGLESv2.so libvk_swiftshader.so; do
+			strip --strip-debug "$stage/$file" || warn "strip --strip-debug $file failed; kept as it is"
+		done
+	fi
+	cp "$from"/Resources/locales/*.pak "$stage/locales/"
+	chmod 0644 "$stage"/locales/*.pak
+	printf '%s\n' "$CEF_SHA256" >"$stage/$CEF_MARKER"
+	rm -rf "$cef_dir"
+	mv "$stage" "$cef_dir"
+	say "installed CEF $CEF_VERSION: $cef_dir"
+}
+
+# ---------------------------------------------------------------- release
+
+# Every file under bin/ and share/ of directory $1 matches release-info.json, and nothing else is there.
+verify_release() {
+	"$python" -I -B - "$1" <<'EOF'
+import hashlib, json, os, sys
+root = sys.argv[1]
+with open(os.path.join(root, "release-info.json"), encoding="utf-8") as stream:
+    expected = json.load(stream)["sha256"]
+actual = {}
+for folder in ("bin", "share"):
+    for parent, folders, names in os.walk(os.path.join(root, folder)):
+        folders[:] = [name for name in folders if name != "__pycache__"]
+        for name in names:
+            path = os.path.join(parent, name)
+            digest = hashlib.sha256()
+            with open(path, "rb") as stream:
+                for block in iter(lambda: stream.read(1 << 20), b""):
+                    digest.update(block)
+            actual[os.path.relpath(path, root)] = digest.hexdigest()
+if actual != expected:
+    wrong = sorted((set(actual) ^ set(expected)) | {k for k in set(actual) & set(expected) if actual[k] != expected[k]})
+    sys.exit("differs from release-info.json: " + ", ".join(wrong[:8]))
+EOF
+}
+
+install_release() {
+	if [ -d "$release" ]; then
+		verify_release "$release" ||
+			die "$release exists but differs from this archive; run uninstall.sh or remove it by hand, then retry"
+		say "release $release_id already unpacked: $release"
+		return
+	fi
+	verify_release "$here" || die "the unpacked archive is damaged: unpack it again"
+	mkdir -p "$releases"
+	stage=$releases/.$release_id.partial
+	rm -rf "$stage"
+	mkdir -m 0755 "$stage"
+	cp -R "$here/bin" "$here/share" "$here/release-info.json" "$stage/"
+	verify_release "$stage" || die "the copy in $stage is damaged"
+	mv "$stage" "$release"
+	say "unpacked release $release_id: $release"
+}
+
+# The release directory the installed launcher runs, if any.
+launcher_release() {
+	[ -f "$launcher" ] || return 0
+	engine=$(sed -n "s/^engine='\(.*\)'$/\1/p" "$launcher")
+	case $engine in */bin/wallarium) printf '%s\n' "${engine%/bin/wallarium}" ;; esac
+}
+
+# ---------------------------------------------------------------- steps
+
+[ "$with_cef" = 0 ] || install_cef
+install_release
+previous=$(launcher_release)
+installer=$release/share/installer/package.py
+
+engine_start=$start
+if [ "$start" = 1 ] && [ -z "${WAYLAND_DISPLAY:-}" ]; then
+	engine_start=0
+	if [ -n "${DISPLAY:-}" ]; then
+		say "X11 session: the service is not started now; start it with: wallarium-session session"
+	else
+		say "no graphical session here: the service is not started; start it from your session: wallarium-session start"
+	fi
+fi
+if [ "$engine_start" = 1 ]; then
+	# The same session variables the launcher's 'start' passes, so the service finds the compositor.
+	stale='' imported=''
+	for name in WAYLAND_DISPLAY XDG_CURRENT_DESKTOP XDG_SESSION_TYPE NIRI_SOCKET SWAYSOCK HYPRLAND_INSTANCE_SIGNATURE; do
+		if eval "[ -n \"\${$name:-}\" ]"; then
+			imported="$imported $name"
+		else
+			case $name in NIRI_SOCKET | SWAYSOCK | HYPRLAND_INSTANCE_SIGNATURE) stale="$stale $name" ;; esac
+		fi
+	done
+	# shellcheck disable=SC2086 # names without spaces, one argument each
+	[ -z "$stale" ] || "$sysctl" --user unset-environment $stale || true
+	# shellcheck disable=SC2086
+	"$sysctl" --user import-environment $imported || true
+fi
+
+set -- engine-install --release-dir "$release"
+[ -z "$systemctl" ] || set -- "$@" --systemctl "$systemctl"
+[ "$with_cef" = 0 ] || set -- "$@" --cef-runtime "$cef_dir"
+[ "$engine_start" = 0 ] || set -- "$@" --start
+if ! "$python" -I -B "$installer" "$@" 2>"$work/engine.err"; then
+	if [ "$previous" = "$release" ] && grep -q 'is already the installed release' "$work/engine.err"; then
+		say "engine: release $release_id is already installed"
+		if [ "$engine_start" = 1 ] && ! "$sysctl" --user is-active --quiet "$UNIT"; then
+			"$sysctl" --user start "$UNIT" || die "systemctl --user start $UNIT failed; see journalctl --user -u $UNIT -b"
+		fi
+	else
+		cat "$work/engine.err" >&2
+		die "engine-install failed"
+	fi
+fi
+
+set -- gui-install --release-dir "$release"
+[ "$with_cef" = 0 ] || set -- "$@" --cef-runtime "$cef_dir"
+[ "$niri" = 0 ] || set -- "$@" --niri-autostart
+[ "$start" = 1 ] || set -- "$@" --tray-autostart off --no-tray-restart
+"$python" -I -B "$installer" "$@" || die "gui-install failed"
+
+mkdir -p "$bin_dir"
+for name in $GUI_LINKS; do
+	link=$bin_dir/$name
+	if [ -e "$link" ] || [ -L "$link" ]; then
+		case $(readlink "$link" 2>/dev/null || true) in
+		"$HOME"/.local/opt/wallarium/*) ;;
+		*) warn "$link exists and is not a link into $HOME/.local/opt/wallarium; left as it is"; continue ;;
+		esac
+	fi
+	ln -sfn "$release/bin/$name" "$link"
+done
+
+# Keep this release and the one it replaced.
+for dir in "$releases"/*; do
+	{ [ -d "$dir" ] && [ -f "$dir/release-info.json" ]; } || continue
+	{ [ "$dir" = "$release" ] || [ "$dir" = "$previous" ]; } && continue
+	rm -rf "$dir"
+	say "removed old release $dir"
+done
+
+say ""
+say "Wallarium $release_id installed:"
+say "  release   $release"
+say "  launcher  $launcher"
+say "  unit      $config_home/systemd/user/$UNIT (not enabled)"
+if [ "$with_cef" = 1 ]; then say "  browser   $cef_dir"; else say "  browser   none (--no-cef): Web wallpapers are unavailable"; fi
+say "Start the service from your graphical session: wallarium-session start"
+say "  niri: spawn-at-startup \"wallarium-session\" \"start\" in the niri config starts it at login"
+say "Choose wallpapers in Wallarium from the applications menu (wallarium-picker)."
+say "Remove: ./uninstall.sh"
+case ":$PATH:" in *":$bin_dir:"*) ;; *) warn "$bin_dir is not in PATH; add it to run wallarium-session, wallarium-picker and wallarium-tray by name" ;; esac

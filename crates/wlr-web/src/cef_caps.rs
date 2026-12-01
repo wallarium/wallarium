@@ -1,0 +1,1005 @@
+use std::fs::File;
+use std::io::{Read, Write};
+use std::os::fd::AsFd;
+use std::path::{Component, Path};
+use std::process::{Command, ExitStatus, Stdio};
+use std::time::{Duration, Instant};
+
+use crate::WebError;
+use crate::cef_ipc::Header;
+use crate::sandbox::{PIDS_MAX, ScopeProfile};
+
+#[path = "cef_supervisor.rs"]
+pub(crate) mod supervisor;
+
+// These diagnostics never participate in recovery classification.
+const STOP_PREFIX: &str = "WLR_CAPS_STOP1 ";
+const STOP_LINE_MAX: usize = 512;
+const HOST_LEASE: Duration = Duration::from_secs(5);
+const CLOSE_GRACE: Duration = Duration::from_secs(2);
+const FORWARD_MAX: usize = 16384;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum StopCause {
+    HostEof,
+    HostReadError,
+    HostLeaseExpired,
+    SandboxInputClosed,
+    SandboxInputError,
+    ChildExit,
+    ChildSignal,
+}
+
+fn wrapper_exit_code(
+    status: ExitStatus,
+    first_cause: Option<StopCause>,
+    counts: ResourceCounts,
+) -> i32 {
+    use std::os::unix::process::ExitStatusExt;
+
+    let code = status.code();
+    let gpu_exit = code == Some(i32::from(crate::cef_gpu_frames::FAILURE_EXIT_CODE));
+    // Preserve the GPU exit diagnostic only for a clean child exit.
+    if !counts.within_limits() || gpu_exit && first_cause != Some(StopCause::ChildExit) {
+        return 78;
+    }
+    code.unwrap_or_else(|| 128 + status.signal().unwrap_or(1))
+}
+impl StopCause {
+    fn name(self) -> &'static str {
+        match self {
+            Self::HostEof => "host_eof",
+            Self::HostReadError => "host_read_error",
+            Self::HostLeaseExpired => "host_lease_expired",
+            Self::SandboxInputClosed => "sandbox_input_closed",
+            Self::SandboxInputError => "sandbox_input_error",
+            Self::ChildExit => "child_exit",
+            Self::ChildSignal => "child_signal",
+        }
+    }
+}
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct FirstStop {
+    cause: StopCause,
+    host_age_ms: u64,
+    queued: usize,
+    io_errno: Option<i32>,
+}
+struct Forwarding {
+    queued: Vec<u8>,
+    last_host: Instant,
+    first: Option<FirstStop>,
+    close_started: Option<Instant>,
+}
+impl Forwarding {
+    fn new(now: Instant) -> Self {
+        Self {
+            queued: Vec::with_capacity(FORWARD_MAX),
+            last_host: now,
+            first: None,
+            close_started: None,
+        }
+    }
+    fn note(
+        &mut self,
+        cause: StopCause,
+        io_errno: Option<i32>,
+        now: Instant,
+        observe: &mut impl FnMut(FirstStop),
+    ) {
+        if self.first.is_none() {
+            let first = FirstStop {
+                cause,
+                host_age_ms: u64::try_from(now.duration_since(self.last_host).as_millis())
+                    .unwrap_or(u64::MAX),
+                queued: self.queued.len(),
+                io_errno,
+            };
+            self.first = Some(first); // Before observer emission or any stdin close action.
+            observe(first);
+        }
+    }
+    fn child_exit(
+        &mut self,
+        status: std::process::ExitStatus,
+        now: Instant,
+        observe: &mut impl FnMut(FirstStop),
+    ) {
+        use std::os::unix::process::ExitStatusExt;
+        self.note(
+            if status.signal().is_some() {
+                StopCause::ChildSignal
+            } else {
+                StopCause::ChildExit
+            },
+            None,
+            now,
+            observe,
+        );
+    }
+    /// Same read -> lease -> close/grace -> write order as the bootstrap loop.
+    /// The supplied clock makes this production path controllable without sleeping in CPU controls.
+    #[cfg(test)]
+    fn step<R: Read, W: Write>(
+        &mut self,
+        source: &mut R,
+        sink: &mut Option<W>,
+        now: impl FnMut() -> Instant,
+        observe: &mut impl FnMut(FirstStop),
+    ) -> Result<bool, WebError> {
+        self.step_observing_close(source, sink, now, observe, &mut |_, _| {})
+    }
+    fn step_observing_close<R: Read, W: Write>(
+        &mut self,
+        source: &mut R,
+        sink: &mut Option<W>,
+        mut now: impl FnMut() -> Instant,
+        observe: &mut impl FnMut(FirstStop),
+        closing: &mut impl FnMut(FirstStop, Instant),
+    ) -> Result<bool, WebError> {
+        let mut bytes = [0; 8192];
+        let available = FORWARD_MAX - self.queued.len();
+        if self.first.is_none() && available > 0 {
+            let limit = available.min(bytes.len());
+            match source.read(&mut bytes[..limit]) {
+                Ok(0) => self.note(StopCause::HostEof, None, now(), observe),
+                Ok(count) => {
+                    self.last_host = now(); // Any command bytes, not only WLHB, renew the host lease.
+                    self.queued.extend_from_slice(&bytes[..count]);
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {}
+                Err(error) => self.note(
+                    StopCause::HostReadError,
+                    error.raw_os_error(),
+                    now(),
+                    observe,
+                ),
+            }
+        }
+        let at = now();
+        if available == 0 && self.first.is_none() {
+            // Pause host lease accounting while a full queue prevents reading.
+            self.last_host = at;
+        } else if at.duration_since(self.last_host) > HOST_LEASE {
+            self.note(StopCause::HostLeaseExpired, None, at, observe);
+        }
+        if let Some(first) = self.first {
+            let since = match self.close_started {
+                Some(since) => since,
+                None => {
+                    let since = now();
+                    self.close_started = Some(since);
+                    // Original close-grace anchor, reported before closing the sink.
+                    closing(first, since);
+                    since
+                }
+            };
+            sink.take();
+            if now().duration_since(since) >= CLOSE_GRACE {
+                return Ok(true);
+            }
+        }
+        if self.first.is_none() && !self.queued.is_empty() {
+            match sink.as_mut().ok_or(WebError::Stopped)?.write(&self.queued) {
+                Ok(0) => self.note(StopCause::SandboxInputClosed, None, now(), observe),
+                Ok(count) => {
+                    self.queued.drain(..count);
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {}
+                Err(error) => self.note(
+                    StopCause::SandboxInputError,
+                    error.raw_os_error(),
+                    now(),
+                    observe,
+                ),
+            }
+        }
+        Ok(false)
+    }
+}
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct ResourceCounts {
+    pub(crate) oom: Option<u64>,
+    pub(crate) oom_kill: Option<u64>,
+    pub(crate) pids_max: Option<u64>,
+}
+
+impl ResourceCounts {
+    fn from_text(memory: Option<&str>, pids: Option<&str>) -> Self {
+        fn value<'a>(text: &'a str, key: &str) -> Option<&'a str> {
+            text.lines().find_map(|line| line.strip_prefix(key))
+        }
+        let memory = memory.and_then(|text| {
+            let oom = value(text, "oom ")?.parse::<u64>().ok()?;
+            let kills = value(text, "oom_kill ")?.parse::<u64>().ok()?;
+            let group_kills = value(text, "oom_group_kill ").unwrap_or("0").parse().ok()?;
+            Some((oom, kills.saturating_add(group_kills)))
+        });
+        Self {
+            oom: memory.map(|(oom, _)| oom),
+            oom_kill: memory.map(|(_, kills)| kills),
+            pids_max: pids.and_then(|text| value(text, "max ")?.parse().ok()),
+        }
+    }
+
+    pub(crate) fn read(memory: Option<&File>, pids: Option<&File>) -> Self {
+        fn read<'a>(file: Option<&File>, bytes: &'a mut [u8]) -> Option<&'a str> {
+            let count = rustix::io::pread(file?, &mut *bytes, 0).ok()?;
+            std::str::from_utf8(&bytes[..count]).ok()
+        }
+        Self::from_text(read(memory, &mut [0; 4096]), read(pids, &mut [0; 4096]))
+    }
+
+    pub(crate) fn max(self, other: Self) -> Self {
+        Self {
+            oom: self.oom.max(other.oom),
+            oom_kill: self.oom_kill.max(other.oom_kill),
+            pids_max: self.pids_max.max(other.pids_max),
+        }
+    }
+
+    pub(crate) fn complete(self) -> bool {
+        self.oom.is_some() && self.oom_kill.is_some() && self.pids_max.is_some()
+    }
+
+    pub(crate) fn memory_exhausted(self) -> bool {
+        self.oom.is_some_and(|oom| oom > 0) && self.oom_kill.is_some_and(|kills| kills > 0)
+    }
+
+    pub(crate) fn task_limit_reached(self) -> bool {
+        self.pids_max.is_some_and(|max| max > 0)
+    }
+
+    pub(crate) fn within_limits(self) -> bool {
+        self.oom == Some(0) && self.oom_kill == Some(0) && self.pids_max == Some(0)
+    }
+}
+
+fn stop_line(
+    first: FirstStop,
+    phase: &str,
+    status: Option<std::process::ExitStatus>,
+    counts: ResourceCounts,
+) -> String {
+    use std::os::unix::process::ExitStatusExt;
+    let value = serde_json::json!({
+        "pid": std::process::id(), "phase": phase, "first": first.cause.name(),
+        "host_age_ms": first.host_age_ms, "queued": first.queued, "io_errno": first.io_errno,
+        "child_code": status.and_then(|s| s.code()), "child_signal": status.and_then(|s| s.signal()),
+        "oom": counts.oom, "oom_kill": counts.oom_kill, "pids_max": counts.pids_max,
+    });
+    format!("\n{STOP_PREFIX}{value}\n")
+}
+fn independent_report_pipe() -> Option<File> {
+    use rustix::fs::{FileType, Mode, OFlags};
+    let errors = std::io::stderr();
+    let original = rustix::fs::fstat(&errors).ok()?;
+    if FileType::from_raw_mode(original.st_mode) != FileType::Fifo {
+        return None;
+    }
+    // Opening proc-fd creates a new open-file description; no shared stderr flag is changed.
+    let fd = rustix::fs::open(
+        "/proc/self/fd/2",
+        OFlags::WRONLY | OFlags::NONBLOCK | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .ok()?;
+    let opened = rustix::fs::fstat(&fd).ok()?;
+    if FileType::from_raw_mode(opened.st_mode) != FileType::Fifo
+        || (opened.st_dev, opened.st_ino) != (original.st_dev, original.st_ino)
+    {
+        return None;
+    }
+    Some(File::from(fd))
+}
+fn emit_stop(pipe: &mut Option<File>, line: &str) {
+    if line.len() <= STOP_LINE_MAX
+        && let Some(pipe) = pipe
+    {
+        // One <=PIPE_BUF write on the separately-owned NONBLOCK pipe. No retry/flush/lock.
+        let _ = rustix::io::write(pipe, line.as_bytes());
+    }
+}
+
+/// Stderr is untrusted diagnostic input, never lifecycle/recovery authority.
+/// Retains four provisional reports before verified supervisor binding; afterwards
+/// only matching first/final reports survive. All records/partial lines are <=512B.
+#[derive(Debug, Default)]
+pub(crate) struct StopDiagnostics {
+    partial: Vec<u8>,
+    discarding: bool,
+    expected_pid: Option<u32>,
+    provisional: Vec<String>,
+    first: Option<String>,
+    final_report: Option<String>,
+}
+impl StopDiagnostics {
+    pub(crate) fn feed(&mut self, bytes: &[u8]) {
+        for byte in bytes {
+            if *byte == b'\n' {
+                if !self.discarding && report_identity(&self.partial).is_some() {
+                    let text = String::from_utf8_lossy(&self.partial).into_owned();
+                    if self.expected_pid.is_some() {
+                        self.retain_matching(text);
+                    } else {
+                        // Unverified startup text cannot establish its own supervisor identity.
+                        if self.provisional.len() == 4 {
+                            self.provisional.remove(0);
+                        }
+                        self.provisional.push(text);
+                    }
+                }
+                self.partial.clear();
+                self.discarding = false;
+            } else if !self.discarding {
+                if self.partial.len() == STOP_LINE_MAX {
+                    self.partial.clear();
+                    self.discarding = true;
+                } else {
+                    self.partial.push(*byte);
+                }
+            }
+        }
+    }
+    pub(crate) fn bind_verified_pid(&mut self, pid: u32) {
+        if pid == 0 || self.expected_pid.is_some() {
+            return;
+        }
+        self.expected_pid = Some(pid);
+        for text in std::mem::take(&mut self.provisional) {
+            self.retain_matching(text);
+        }
+    }
+    fn retain_matching(&mut self, text: String) {
+        let Some((pid, phase)) = report_identity(text.as_bytes()) else {
+            return;
+        };
+        if Some(pid) != self.expected_pid {
+            return;
+        }
+        if self.first.is_none() {
+            self.first = Some(text.clone());
+        }
+        if phase == "final" && self.final_report.is_none() {
+            self.final_report = Some(text);
+        }
+    }
+    pub(crate) fn append_unverified(&self, output: &mut String) {
+        if let Some(first) = &self.first {
+            output.push_str("unverified_caps_stop_first=");
+            output.push_str(first);
+            output.push('\n');
+        }
+        if let Some(final_report) = &self.final_report {
+            output.push_str("unverified_caps_stop_final=");
+            output.push_str(final_report);
+            output.push('\n');
+        }
+    }
+}
+fn report_identity(line: &[u8]) -> Option<(u32, &'static str)> {
+    let body = line.strip_prefix(STOP_PREFIX.as_bytes())?;
+    let value: serde_json::Value = serde_json::from_slice(body).ok()?;
+    let object = value.as_object()?;
+    const KEYS: [&str; 11] = [
+        "pid",
+        "phase",
+        "first",
+        "host_age_ms",
+        "queued",
+        "io_errno",
+        "child_code",
+        "child_signal",
+        "oom",
+        "oom_kill",
+        "pids_max",
+    ];
+    if object.len() != KEYS.len() || KEYS.iter().any(|key| !object.contains_key(*key)) {
+        return None;
+    }
+    let pid = value["pid"].as_u64()?;
+    if pid == 0
+        || pid > u64::from(u32::MAX)
+        || value["queued"].as_u64()? > FORWARD_MAX as u64
+        || value["host_age_ms"].as_u64().is_none()
+    {
+        return None;
+    }
+    if ![
+        "host_eof",
+        "host_read_error",
+        "host_lease_expired",
+        "sandbox_input_closed",
+        "sandbox_input_error",
+        "child_exit",
+        "child_signal",
+    ]
+    .contains(&value["first"].as_str()?)
+    {
+        return None;
+    }
+    for key in ["io_errno", "child_code", "child_signal"] {
+        if !value[key].is_null()
+            && value[key]
+                .as_i64()
+                .and_then(|n| i32::try_from(n).ok())
+                .is_none()
+        {
+            return None;
+        }
+    }
+    for key in ["oom", "oom_kill", "pids_max"] {
+        if !value[key].is_null() && value[key].as_u64().is_none() {
+            return None;
+        }
+    }
+    match value["phase"].as_str()? {
+        "first" => Some((pid as u32, "first")),
+        "final" => Some((pid as u32, "final")),
+        _ => None,
+    }
+}
+
+fn verify_scope_limits(
+    scope_profile: ScopeProfile,
+    mut read_limit: impl FnMut(&str) -> std::io::Result<String>,
+) -> Result<(), WebError> {
+    for (name, expected) in [
+        ("memory.max", scope_profile.memory_max().to_string()),
+        ("memory.swap.max", "0".to_owned()),
+        ("pids.max", PIDS_MAX.to_string()),
+    ] {
+        if read_limit(name)?.trim() != expected {
+            return Err(WebError::IsolationUnavailable(format!(
+                "browser aggregate resource limit not enforced: {name}"
+            )));
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn bootstrap() -> Result<(), WebError> {
+    let arguments: Vec<_> = std::env::args_os().collect();
+    let unit = arguments
+        .get(2)
+        .and_then(|value| value.to_str())
+        .ok_or_else(|| WebError::IsolationUnavailable("resource scope identity missing".into()))?;
+    if !unit.starts_with("wlr-web-")
+        || !unit.ends_with(".scope")
+        || !unit
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b".-".contains(&byte))
+    {
+        return Err(WebError::IsolationUnavailable(
+            "invalid owned scope identity".into(),
+        ));
+    }
+    let scope_profile = arguments
+        .get(3)
+        .and_then(|value| value.to_str())
+        .and_then(ScopeProfile::from_bootstrap_arg)
+        .ok_or_else(|| WebError::IsolationUnavailable("invalid browser scope profile".into()))?;
+    let cgroups = std::fs::read_to_string("/proc/self/cgroup")?;
+    let path = cgroups
+        .lines()
+        .find_map(|line| line.strip_prefix("0::"))
+        .ok_or_else(|| WebError::IsolationUnavailable("unified cgroup v2 unavailable".into()))?;
+    let path = Path::new(path);
+    if path.file_name().and_then(|value| value.to_str()) != Some(unit)
+        || path
+            .components()
+            .any(|part| matches!(part, Component::ParentDir))
+    {
+        return Err(WebError::IsolationUnavailable(
+            "helper was not placed in its owned resource scope before execution".into(),
+        ));
+    }
+    let root =
+        Path::new("/sys/fs/cgroup")
+            .join(path.strip_prefix("/").map_err(|_| {
+                WebError::IsolationUnavailable("invalid kernel cgroup path".into())
+            })?);
+    verify_scope_limits(scope_profile, |name| {
+        std::fs::read_to_string(root.join(name))
+    })?;
+    let systemd = arguments.get(4).is_some_and(|arg| arg == "--systemd-scope");
+    let executable_index = if systemd { 5 } else { 4 };
+    let executable = arguments
+        .get(executable_index)
+        .ok_or_else(|| WebError::IsolationUnavailable("sandbox command missing".into()))?;
+    crate::cef_tools::verify_bootstrap_sandbox(Path::new(executable))?;
+    let sigterm = systemd.then(scope_sigterm::Blocked::install).transpose()?;
+    // The ready header is written only after reading actual kernel limits. No CEF
+    // library, browser code or project asset is loaded in this trusted bootstrap.
+    let ready = Header {
+        kind: 2,
+        generation: 1,
+        sequence: u64::from(std::process::id()),
+        nanos: 0,
+        width: 0,
+        height: 0,
+        payload: 0,
+    }
+    .encode();
+    {
+        let mut output = std::io::stdout().lock();
+        output.write_all(&ready)?;
+        output.flush()?; // exec never drops/flushed Rust's line-buffered stdout.
+    }
+    let mut command = Command::new(executable);
+    command
+        .args(&arguments[executable_index + 1..])
+        .env_clear()
+        .stdin(Stdio::piped());
+    if let Some(sigterm) = &sigterm {
+        sigterm.restore_in_child(&mut command);
+    }
+    let child = command.spawn();
+    if let Some(sigterm) = sigterm {
+        sigterm.unblock()?;
+    }
+    let mut child = child?;
+    let sink = child
+        .stdin
+        .take()
+        .ok_or(WebError::Limit("bootstrap command pipe missing"))?;
+    // Read directly from the pipe so stdin buffering cannot read beyond the queue's free space.
+    let mut source = File::from(std::io::stdin().as_fd().try_clone_to_owned()?);
+    for fd in [&source as &dyn AsFd, &sink] {
+        let flags = rustix::fs::fcntl_getfl(fd).map_err(std::io::Error::from)?;
+        rustix::fs::fcntl_setfl(fd, flags | rustix::fs::OFlags::NONBLOCK)
+            .map_err(std::io::Error::from)?;
+    }
+    let mut sink = Some(sink);
+    let mut forwarding = Forwarding::new(Instant::now());
+    let mut report_pipe = independent_report_pipe();
+    let mut outcomes = supervisor::Reports::new();
+    let mut close_timed_out = false;
+    loop {
+        if let Some(status) = child.try_wait()? {
+            forwarding.child_exit(status, Instant::now(), &mut |first| {
+                emit_stop(
+                    &mut report_pipe,
+                    &stop_line(first, "first", None, ResourceCounts::default()),
+                );
+            });
+            let memory = std::fs::read_to_string(root.join("memory.events")).ok();
+            let pids = std::fs::read_to_string(root.join("pids.events")).ok();
+            let counts = ResourceCounts::from_text(memory.as_deref(), pids.as_deref());
+            if let Some(first) = forwarding.first {
+                outcomes.final_child(first.cause, status, counts, &mut report_pipe);
+                emit_stop(
+                    &mut report_pipe,
+                    &stop_line(first, "final", Some(status), counts),
+                );
+            }
+            report_pipe.take(); // No diagnostic endpoint outlives final child observation.
+            if close_timed_out {
+                return Err(WebError::Limit(
+                    "host EOF/lease expired; close grace exhausted; sandbox reaped",
+                ));
+            }
+            if status.success() {
+                return Ok(());
+            }
+            let code = wrapper_exit_code(status, forwarding.first.map(|first| first.cause), counts);
+            // The typed Final above is the only terminal status record; the
+            // bounded first/final diagnostic JSON already contains status/caps.
+            // No blocking terminal stdout/stderr write can delay wrapper retirement.
+            std::process::exit(code);
+        }
+        if forwarding.step_observing_close(
+            &mut source,
+            &mut sink,
+            Instant::now,
+            &mut |first| {
+                emit_stop(
+                    &mut report_pipe,
+                    &stop_line(first, "first", None, ResourceCounts::default()),
+                );
+            },
+            &mut |first, since| outcomes.closing(first.cause, since),
+        )? {
+            let _ = child.kill();
+            child.wait()?; // try_wait returns this status on the next iteration.
+            close_timed_out = true;
+        } else {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+}
+
+#[allow(
+    unsafe_code,
+    reason = "libc signal mask and handler for the dedicated bootstrap"
+)]
+mod scope_sigterm {
+    use std::ffi::{c_int, c_ulong};
+    use std::io;
+    use std::marker::PhantomData;
+    use std::os::unix::process::CommandExt;
+    use std::process::Command;
+    use std::ptr;
+
+    use rustix::process::Signal;
+
+    // Linux libc sigset_t storage. Only libc accesses the bits.
+    #[derive(Clone, Copy, Default)]
+    #[repr(C)]
+    struct SigSet([c_ulong; 128 / size_of::<c_ulong>()]);
+
+    const MASK_OPS: (c_int, c_int, c_int) = if cfg!(any(
+        target_arch = "mips",
+        target_arch = "mips32r6",
+        target_arch = "mips64",
+        target_arch = "mips64r6"
+    )) {
+        (1, 2, 3)
+    } else {
+        (0, 1, 2)
+    };
+    const SIG_BLOCK: c_int = MASK_OPS.0;
+    const SIG_UNBLOCK: c_int = MASK_OPS.1;
+    const SIG_SETMASK: c_int = MASK_OPS.2;
+    const SIG_DFL: usize = 0;
+    const SIG_ERR: usize = usize::MAX;
+
+    unsafe extern "C" {
+        fn sigemptyset(set: *mut SigSet) -> c_int;
+        fn sigaddset(set: *mut SigSet, sig: c_int) -> c_int;
+        fn sigdelset(set: *mut SigSet, sig: c_int) -> c_int;
+        fn pthread_sigmask(how: c_int, set: *const SigSet, old: *mut SigSet) -> c_int;
+        fn signal(sig: c_int, handler: usize) -> usize;
+    }
+    extern "C" fn handle_sigterm(_: c_int) {}
+
+    fn set_mask(how: c_int, set: &SigSet, old: Option<&mut SigSet>) -> io::Result<()> {
+        // SAFETY: Sets are initialized libc storage. The old mask destination may be null.
+        let result =
+            unsafe { pthread_sigmask(how, set, old.map_or(ptr::null_mut(), ptr::from_mut)) };
+        match result {
+            0 => Ok(()),
+            errno => Err(io::Error::from_raw_os_error(errno)),
+        }
+    }
+
+    pub(super) struct Blocked {
+        previous: SigSet,
+        term: SigSet,
+        restore_on_drop: bool,
+        _same_thread: PhantomData<*mut ()>,
+    }
+
+    impl Blocked {
+        pub(super) fn install() -> io::Result<Self> {
+            let mut term = SigSet::default();
+            // SAFETY: The set is writable and SIGTERM is a valid signal number.
+            if unsafe {
+                sigemptyset(&mut term) != 0 || sigaddset(&mut term, Signal::TERM.as_raw()) != 0
+            } {
+                return Err(io::Error::last_os_error());
+            }
+            let mut previous = SigSet::default();
+            set_mask(SIG_BLOCK, &term, Some(&mut previous))?;
+            let blocked = Self {
+                previous,
+                term,
+                restore_on_drop: true,
+                _same_thread: PhantomData,
+            };
+
+            // SAFETY: SIGTERM is blocked on the bootstrap thread and the C handler does no work.
+            let previous_handler =
+                unsafe { signal(Signal::TERM.as_raw(), handle_sigterm as *const () as usize) };
+            if previous_handler == SIG_ERR {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(blocked)
+        }
+
+        pub(super) fn restore_in_child(&self, command: &mut Command) {
+            let previous = self.previous;
+            // SAFETY: The callback uses only async-signal-safe libc calls and errno conversion.
+            // SIGTERM is valid and blocked until its disposition is reset and the copied mask applied.
+            unsafe {
+                command.pre_exec(move || {
+                    let term = Signal::TERM.as_raw();
+                    let mut mask = previous;
+                    if signal(term, SIG_DFL) == SIG_ERR || sigdelset(&mut mask, term) != 0 {
+                        return Err(io::Error::last_os_error());
+                    }
+                    set_mask(SIG_SETMASK, &mask, None)
+                })
+            };
+        }
+
+        pub(super) fn unblock(mut self) -> io::Result<()> {
+            // The wrapper survives SIGTERM to reap the sandbox and send Final.
+            set_mask(SIG_UNBLOCK, &self.term, None)?;
+            self.restore_on_drop = false;
+            Ok(())
+        }
+    }
+
+    impl Drop for Blocked {
+        fn drop(&mut self) {
+            if self.restore_on_drop {
+                let _ = set_mask(SIG_SETMASK, &self.previous, None);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod classification_tests {
+    use super::*;
+
+    #[test]
+    fn scope_counts_distinguish_memory_exhaustion_from_recovery_denial() {
+        for (memory, pids, exhausted, tasks, clean) in [
+            ("oom 1\noom_kill 2\n", "max 0\n", true, false, false),
+            (
+                "oom 1\noom_kill 0\noom_group_kill 1\n",
+                "max 0\n",
+                true,
+                false,
+                false,
+            ),
+            ("oom 0\noom_kill 1\n", "max 0\n", false, false, false),
+            ("oom 1\noom_kill 0\n", "max 0\n", false, false, false),
+            ("oom 0\noom_kill 0\n", "max 5\n", false, true, false),
+            ("oom 0\noom_kill 0\n", "max 0\n", false, false, true),
+            ("oom 0\n", "max 0\n", false, false, false),
+            ("oom 0\noom_kill 0\n", "", false, false, false),
+        ] {
+            let counts = ResourceCounts::from_text(Some(memory), Some(pids));
+            assert_eq!(counts.memory_exhausted(), exhausted, "{memory:?}");
+            assert_eq!(counts.task_limit_reached(), tasks, "{pids:?}");
+            assert_eq!(counts.within_limits(), clean, "{counts:?}");
+        }
+    }
+
+    #[test]
+    fn group_kill_count_saturates_when_combined_with_individual_kills() {
+        let memory = format!("oom 1\noom_kill {}\noom_group_kill 2\n", u64::MAX);
+        let counts = ResourceCounts::from_text(Some(&memory), None);
+        assert_eq!(counts.oom_kill, Some(u64::MAX));
+        assert!(counts.memory_exhausted());
+    }
+
+    #[test]
+    #[allow(unsafe_code, reason = "raise SIGTERM on the probe thread")]
+    fn scope_sigterm_handler_survives_and_resets_on_exec() {
+        use rustix::process::Signal;
+        use std::ffi::c_int;
+        use std::os::unix::process::ExitStatusExt;
+
+        unsafe extern "C" {
+            fn raise(sig: c_int) -> c_int;
+        }
+        fn has_sigterm(status: &str, field: &str) -> bool {
+            let mask = status
+                .lines()
+                .find_map(|line| line.strip_prefix(field))
+                .unwrap();
+            let mask = u64::from_str_radix(mask.trim(), 16).unwrap();
+            mask & (1 << (Signal::TERM.as_raw() - 1)) != 0
+        }
+
+        const PROBE: &str = "WLR_TEST_SCOPE_SIGTERM";
+        if std::env::var_os(PROBE).is_some() {
+            let thread_status = || std::fs::read_to_string("/proc/thread-self/status").unwrap();
+            assert!(!has_sigterm(&thread_status(), "SigBlk:"));
+            let blocked = scope_sigterm::Blocked::install().unwrap();
+            // SAFETY: SIGTERM is valid and this isolated probe installed its handler.
+            assert_eq!(unsafe { raise(Signal::TERM.as_raw()) }, 0);
+            assert!(has_sigterm(&thread_status(), "SigPnd:"));
+
+            let mut command = Command::new("/usr/bin/sh");
+            command
+                .args(["-c", "while IFS= read -r line; do case $line in SigBlk:*) printf '%s\\n' \"$line\";; esac; done < /proc/self/status; kill -TERM $$"])
+                .stdout(Stdio::piped());
+            blocked.restore_in_child(&mut command);
+            let child = command.spawn().unwrap();
+            assert!(has_sigterm(&thread_status(), "SigPnd:"));
+            blocked.unblock().unwrap();
+            assert!(!has_sigterm(&thread_status(), "SigPnd:"));
+            assert!(!has_sigterm(&thread_status(), "SigBlk:"));
+
+            let child = child.wait_with_output().unwrap();
+            assert!(!has_sigterm(
+                std::str::from_utf8(&child.stdout).unwrap(),
+                "SigBlk:"
+            ));
+            assert_eq!(child.status.signal(), Some(Signal::TERM.as_raw()));
+            println!("{PROBE}");
+            return;
+        }
+
+        const TEST: &str =
+            "cef_caps::classification_tests::scope_sigterm_handler_survives_and_resets_on_exec";
+        let output = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", TEST, "--nocapture"])
+            .env(PROBE, "1")
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        assert!(String::from_utf8_lossy(&output.stdout).contains(PROBE));
+    }
+
+    fn child_sigterm_probe(test: &str, check: impl FnOnce()) {
+        const PROBE: &str = "WLR_TEST_CEF_CHILD_SIGTERM";
+        if std::env::var_os(PROBE).as_deref() == Some(std::ffi::OsStr::new(test)) {
+            check();
+            println!("{PROBE}");
+            return;
+        }
+
+        let output = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                &format!("cef_caps::classification_tests::{test}"),
+                "--nocapture",
+            ])
+            .env(PROBE, test)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        assert!(String::from_utf8_lossy(&output.stdout).contains(PROBE));
+    }
+
+    #[test]
+    #[allow(
+        unsafe_code,
+        reason = "raise SIGTERM between fork and exec in the probe"
+    )]
+    fn child_sigterm_has_default_disposition_before_exec() {
+        use rustix::process::Signal;
+        use std::ffi::c_int;
+        use std::os::unix::process::{CommandExt, ExitStatusExt};
+
+        unsafe extern "C" {
+            fn raise(sig: c_int) -> c_int;
+        }
+
+        child_sigterm_probe("child_sigterm_has_default_disposition_before_exec", || {
+            scope_sigterm::Blocked::install()
+                .unwrap()
+                .unblock()
+                .unwrap();
+            let blocked = scope_sigterm::Blocked::install().unwrap();
+            let mut command = Command::new("/usr/bin/true");
+            blocked.restore_in_child(&mut command);
+            // SAFETY: The child callback only raises a valid signal and reads errno on failure.
+            unsafe {
+                command.pre_exec(|| {
+                    if raise(Signal::TERM.as_raw()) == 0 {
+                        Ok(())
+                    } else {
+                        Err(std::io::Error::last_os_error())
+                    }
+                });
+            }
+            let status = command.status().unwrap();
+            assert_eq!(status.signal(), Some(Signal::TERM.as_raw()), "{status}");
+        });
+    }
+
+    #[test]
+    fn child_sigterm_is_unblocked_after_exec_with_inherited_block() {
+        use rustix::process::Signal;
+
+        child_sigterm_probe(
+            "child_sigterm_is_unblocked_after_exec_with_inherited_block",
+            || {
+                // Keep SIGTERM blocked when the wrapper saves its previous mask.
+                let _inherited_mask = scope_sigterm::Blocked::install().unwrap();
+                let blocked = scope_sigterm::Blocked::install().unwrap();
+                let mut command = Command::new("/usr/bin/cat");
+                command.arg("/proc/self/status");
+                blocked.restore_in_child(&mut command);
+
+                let output = command.output().unwrap();
+                assert!(output.status.success(), "{output:?}");
+                let status = std::str::from_utf8(&output.stdout).unwrap();
+                let mask = status
+                    .lines()
+                    .find_map(|line| line.strip_prefix("SigBlk:"))
+                    .unwrap();
+                let mask = u64::from_str_radix(mask.trim(), 16).unwrap();
+                assert_eq!(mask & (1 << (Signal::TERM.as_raw() - 1)), 0);
+            },
+        );
+    }
+
+    #[test]
+    fn scope_limit_check_requires_memory_max_for_the_launched_profile() {
+        for (scope_profile, matching, other) in [
+            (ScopeProfile::Software, "1073741824\n", "1879048192\n"),
+            (ScopeProfile::Accelerated, "1879048192\n", "1073741824\n"),
+        ] {
+            let check = |memory_max: &str| {
+                verify_scope_limits(scope_profile, |name| {
+                    Ok(match name {
+                        "memory.max" => memory_max,
+                        "memory.swap.max" => "0\n",
+                        "pids.max" => "128\n",
+                        _ => panic!("unexpected limit {name}"),
+                    }
+                    .to_owned())
+                })
+            };
+            assert!(check(matching).is_ok(), "{scope_profile:?}: {matching}");
+            assert!(
+                matches!(check(other), Err(WebError::IsolationUnavailable(ref reason))
+                    if reason == "browser aggregate resource limit not enforced: memory.max"),
+                "{scope_profile:?}: {other}"
+            );
+        }
+    }
+
+    #[test]
+    fn wrapper_preserves_only_clean_recoverable_exit_statuses() {
+        use std::os::unix::process::ExitStatusExt;
+
+        let counts = ResourceCounts::from_text(Some("oom 0\noom_kill 0\n"), Some("max 0\n"));
+        let code = i32::from(crate::cef_gpu_frames::FAILURE_EXIT_CODE);
+        let status = ExitStatus::from_raw(code << 8);
+        assert_eq!(
+            wrapper_exit_code(status, Some(StopCause::ChildExit), counts),
+            code
+        );
+        assert_eq!(
+            wrapper_exit_code(status, Some(StopCause::HostReadError), counts),
+            78
+        );
+        let killed = ExitStatus::from_raw(9);
+        assert_eq!(
+            wrapper_exit_code(killed, Some(StopCause::ChildSignal), counts),
+            137
+        );
+        assert_eq!(
+            wrapper_exit_code(
+                killed,
+                Some(StopCause::ChildSignal),
+                ResourceCounts::default()
+            ),
+            78
+        );
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod supervisor_fixture {
+    use super::*;
+    use rustix::process::Signal;
+    use std::ffi::c_int;
+    use std::os::unix::process::ExitStatusExt;
+
+    #[allow(
+        unsafe_code,
+        reason = "redirect stdout inside the isolated supervisor probe"
+    )]
+    pub(crate) fn report_oom_to_status_pipe_and_exit() -> ! {
+        unsafe extern "C" {
+            fn dup2(old_fd: c_int, new_fd: c_int) -> c_int;
+        }
+
+        // SAFETY: Both descriptors are open in the probe. The test harness has
+        // already printed its startup output, and this function exits the probe.
+        assert_eq!(unsafe { dup2(2, 1) }, 1);
+        let counts = ResourceCounts {
+            oom: Some(1),
+            oom_kill: Some(1),
+            pids_max: Some(0),
+        };
+        let cause = StopCause::ChildSignal;
+        let status = ExitStatus::from_raw(Signal::KILL.as_raw());
+        supervisor::Reports::new().final_child(cause, status, counts, &mut None);
+        std::process::exit(wrapper_exit_code(status, Some(cause), counts));
+    }
+}
+
+#[cfg(test)]
+#[path = "cef_caps_observability_tests.rs"]
+mod observability_tests;

@@ -1,0 +1,1184 @@
+//! The connection to the manager, run on background threads.
+//!
+//! The UI thread never touches a socket. [`ManagerLink`] owns three threads:
+//!
+//! * **watcher** — handshake, outputs, then the event subscription; on loss it
+//!   reports [`LinkEvent::Offline`] and reconnects with a growing pause
+//!   (0.5 s … 5 s).
+//! * **commands** — mutating requests, strictly one after another in the order
+//!   the user made them; offers are accepted once (the user already confirmed
+//!   the action in the UI).
+//! * **reader** — `status`, `inspect` and `list-outputs`: foreground reads precede
+//!   background verdict prefetch, which is dropped while the manager is offline.
+//!
+//! Results arrive through the sink closure given to [`ManagerLink::start`];
+//! the GUI forwards them to its event loop.
+
+use std::{
+    collections::VecDeque,
+    path::PathBuf,
+    sync::{
+        Arc, Condvar, Mutex,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+    },
+    thread,
+    time::Duration,
+};
+
+use wlr_control::{
+    client::{Client, ClientError, ClientOptions, Exchange, SubscriptionCloser},
+    protocol::{
+        Capability, Dependency, ErrorCode, Event, InspectV1, OutputInfo, RejectionCode, Reply,
+        Request, ServerHello, StatusV1, WallpaperAudio,
+    },
+};
+
+/// First pause before reconnecting; doubles up to [`MAX_RECONNECT_PAUSE`].
+const FIRST_RECONNECT_PAUSE: Duration = Duration::from_millis(500);
+/// Longest pause between reconnection attempts.
+const MAX_RECONNECT_PAUSE: Duration = Duration::from_secs(5);
+/// Most queued background inspections.
+const MAX_BACKGROUND_JOBS: usize = 4096;
+
+/// Capabilities required by the GUI's protocol 3 contract.
+pub const REQUIRED_CAPABILITIES: [Capability; 15] = [
+    Capability::Status,
+    Capability::Subscribe,
+    Capability::ListOutputs,
+    Capability::Inspect,
+    Capability::SetAssignment,
+    Capability::WallpaperAudio,
+    Capability::RemoveAssignment,
+    Capability::SetProperty,
+    Capability::SelectPreset,
+    Capability::ResetProperties,
+    Capability::Settings,
+    Capability::Fit,
+    Capability::PlaybackRate,
+    Capability::AssignmentPrecondition,
+    Capability::TransactionTerminal,
+];
+
+/// Identifies a command or foreground read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct Ticket(pub u64);
+
+/// Identifies the subscription period on which a request depends.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Generation(pub u64);
+
+/// What the link reports to the UI.
+#[derive(Debug, Clone)]
+pub enum LinkEvent {
+    /// Trying to reach the manager.
+    Connecting,
+    /// Handshake completed.
+    Online {
+        /// The manager's handshake.
+        hello: ServerHello,
+        /// Generation of the new subscription.
+        generation: Generation,
+    },
+    /// The manager cannot be reached; the link keeps retrying.
+    Offline(Failure),
+    /// A status snapshot from the subscription.
+    Status(StatusV1),
+    /// The result of a one-off status read.
+    StatusRead {
+        /// The request this snapshot answers.
+        ticket: Ticket,
+        /// Generation at the time of the request.
+        generation: Generation,
+        /// Fresh status, if the manager answered.
+        status: Option<StatusV1>,
+    },
+    /// Desktop outputs.
+    Outputs {
+        /// Generation at the time of the request.
+        generation: Generation,
+        /// The desktop's outputs.
+        outputs: Vec<OutputInfo>,
+    },
+    /// A transaction phase of an output.
+    Transaction {
+        /// Output name.
+        output: String,
+        /// Phase.
+        phase: wlr_control::protocol::TransactionPhase,
+        /// Failure detail.
+        message: Option<String>,
+        /// Revision of the saved change.
+        revision: u64,
+        /// `failed`: why, including when the output needs `recover`.
+        code: Option<wlr_control::protocol::RejectedCode>,
+        /// `committed`: first frame or live.
+        applied: Option<wlr_control::protocol::Applied>,
+    },
+    /// The subscription lost events (`lagged`); a full snapshot follows as
+    /// [`LinkEvent::Status`].
+    Lagged,
+    /// Result of a command.
+    Done {
+        /// The command.
+        ticket: Ticket,
+        /// The request kind (`set-assignment`, …).
+        kind: &'static str,
+        /// Reply, accepted change still in progress, or failure.
+        result: Result<Reply, Failure>,
+    },
+    /// Result of an inspection.
+    Inspected {
+        /// Generation at the time of the request.
+        generation: Generation,
+        /// Foreground inspection identifier, for ignoring a superseded reply.
+        ticket: Option<Ticket>,
+        /// The project.
+        project: PathBuf,
+        /// The output whose saved assignment was inspected (its effective
+        /// values and their sources), `None` for the project alone.
+        output: Option<String>,
+        /// Analysis or failure.
+        result: Result<Box<InspectV1>, Failure>,
+    },
+}
+
+/// Why a request returned without a successful reply, in terms the UI can explain.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Failure {
+    /// What happened.
+    pub kind: FailureKind,
+    /// Manager error code, when it refused or failed the request.
+    pub code: Option<ErrorCode>,
+    /// Which property check failed, with [`ErrorCode::PropertyRejected`].
+    pub rejection: Option<RejectionCode>,
+    /// Details: the manager's message or the client error text.
+    pub message: String,
+    /// With [`ErrorCode::Conflict`]: the target's current assignment
+    /// (`None`: it has none). `None` with every other failure.
+    pub current: Option<Box<wlr_control::protocol::Assignment>>,
+    /// With [`ErrorCode::Conflict`] for `set-wallpaper-audio`: the wallpaper's
+    /// current canonical audio (`{}` on the wire means default audio).
+    /// `None` with every other failure.
+    pub audio: Option<WallpaperAudio>,
+}
+
+/// Category of a [`Failure`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum FailureKind {
+    /// No manager socket was found.
+    NotFound,
+    /// The manager is unreachable or busy; nothing changed.
+    Unavailable,
+    /// The client did not receive a reply in time; the outcome may be unknown.
+    TimedOut,
+    /// The manager refused before committing; nothing changed.
+    Refused,
+    /// The manager failed after `accept`; the previous state was kept.
+    Failed,
+    /// The accept was sent and the result is still pending.
+    Pending {
+        /// Follow this accepted revision in the subscription.
+        revision: u64,
+    },
+    /// The result after `accept` was lost; the outcome is unknown.
+    Lost,
+    /// Protocol or other unexpected error.
+    Other,
+}
+
+/// Why the window is offline, for the banner over it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Offline {
+    /// No manager runs (no socket, nobody listening).
+    NotRunning,
+    /// The connection was lost or refused; reconnecting.
+    Lost,
+    /// The manager speaks another protocol version (decision
+    /// `protocol/v2-without-groups`): «manager of another version».
+    OtherVersion,
+}
+
+impl Offline {
+    /// The banner of a connection failure.
+    pub fn of(failure: &Failure) -> Self {
+        if failure.code == Some(wlr_control::protocol::ErrorCode::UnsupportedProtocol) {
+            return Self::OtherVersion;
+        }
+        let not_running = [
+            "os error 2)",
+            "os error 111)",
+            "No such file",
+            "Connection refused",
+        ];
+        match failure.kind {
+            FailureKind::NotFound => Self::NotRunning,
+            FailureKind::Unavailable | FailureKind::TimedOut
+                if not_running
+                    .iter()
+                    .any(|needle| failure.message.contains(needle)) =>
+            {
+                Self::NotRunning
+            }
+            _ => Self::Lost,
+        }
+    }
+
+    /// `Backend.offline-kind`: 0 not running, 1 and 2 lost, 3 another version.
+    pub fn code(self) -> i32 {
+        match self {
+            Self::NotRunning => 0,
+            Self::Lost => 2,
+            Self::OtherVersion => 3,
+        }
+    }
+}
+
+impl From<ClientError> for Failure {
+    fn from(error: ClientError) -> Self {
+        let message = error_chain(&error);
+        let (kind, code) = match &error {
+            ClientError::Discovery(_) => (FailureKind::NotFound, None),
+            ClientError::Connect { .. } | ClientError::Unavailable { .. } => {
+                (FailureKind::Unavailable, None)
+            }
+            ClientError::Timeout { .. } => (FailureKind::TimedOut, None),
+            ClientError::Refused(body) => {
+                return Self {
+                    kind: FailureKind::Refused,
+                    code: Some(body.code),
+                    rejection: body.rejection,
+                    message: body.message.clone(),
+                    current: body.assignment.clone(),
+                    audio: body.audio.clone(),
+                };
+            }
+            ClientError::FailedAfterAccept(body) => {
+                return Self {
+                    kind: FailureKind::Failed,
+                    code: Some(body.code),
+                    rejection: body.rejection,
+                    message: body.message.clone(),
+                    current: None,
+                    audio: None,
+                };
+            }
+            ClientError::AcceptedPending { revision, .. } => (
+                FailureKind::Pending {
+                    revision: *revision,
+                },
+                None,
+            ),
+            ClientError::ResultLost { .. } | ClientError::ClosedBeforeReply => {
+                (FailureKind::Lost, None)
+            }
+            ClientError::UnsupportedProtocol { .. } => {
+                (FailureKind::Other, Some(ErrorCode::UnsupportedProtocol))
+            }
+            ClientError::MissingCapability { .. } => {
+                (FailureKind::Other, Some(ErrorCode::NotSupported))
+            }
+            _ => (FailureKind::Other, None),
+        };
+        Self {
+            kind,
+            code,
+            rejection: None,
+            message,
+            current: None,
+            audio: None,
+        }
+    }
+}
+
+fn error_chain(error: &dyn std::error::Error) -> String {
+    let mut text = error.to_string();
+    let mut source = error.source();
+    while let Some(cause) = source {
+        text.push_str(": ");
+        text.push_str(&cause.to_string());
+        source = cause.source();
+    }
+    text
+}
+
+/// One `inspect` job.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InspectJob {
+    /// Absolute project directory.
+    pub project: PathBuf,
+    /// Dependency roots for presets.
+    pub dependencies: Vec<Dependency>,
+    /// Assets directory.
+    pub assets: Option<PathBuf>,
+    /// Inspect the saved assignment of this output instead: the reply
+    /// carries the effective values and their sources (`value`, `source`).
+    /// `project` then only labels the result.
+    pub output: Option<String>,
+}
+
+impl InspectJob {
+    /// The request for a saved assignment, labeled with the catalog project.
+    pub fn for_output(project: PathBuf, output: String) -> Self {
+        Self {
+            project,
+            dependencies: Vec::new(),
+            assets: None,
+            output: Some(output),
+        }
+    }
+
+    /// The wire request needs either a project or an output.
+    pub fn request(&self) -> Request {
+        Request::Inspect {
+            project: self.output.is_none().then(|| self.project.clone()),
+            output: self.output.clone(),
+            dependencies: self.dependencies.clone(),
+            assets: self.assets.clone(),
+        }
+    }
+}
+
+#[derive(Debug)]
+enum ReadJob {
+    Status(Ticket, Generation),
+    Outputs(Generation),
+    Inspect(InspectJob, Option<Ticket>, Generation),
+    ApplyInspect(InspectJob, Ticket, Generation),
+}
+
+#[derive(Default)]
+struct Queues {
+    commands: VecDeque<Command>,
+    foreground: VecDeque<ReadJob>,
+    background: VecDeque<(InspectJob, Generation)>,
+}
+
+struct Command {
+    ticket: Ticket,
+    request: Request,
+    generation: Option<Generation>,
+}
+
+type Sink = Box<dyn Fn(LinkEvent) + Send + Sync>;
+
+struct Shared {
+    socket: Option<PathBuf>,
+    client_name: String,
+    sink: Sink,
+    stop: AtomicBool,
+    online: AtomicBool,
+    generation: AtomicU64,
+    queues: Mutex<Queues>,
+    commands_ready: Condvar,
+    reads_ready: Condvar,
+    /// Wakes the watcher early (stop or reconnect request).
+    nudge: (Mutex<bool>, Condvar),
+    closer: Mutex<Option<SubscriptionCloser>>,
+    next_ticket: AtomicU64,
+}
+
+/// Background connection to the manager. Dropping it stops the threads
+/// (without waiting for a blocked request to time out).
+pub struct ManagerLink {
+    shared: Arc<Shared>,
+}
+
+impl std::fmt::Debug for ManagerLink {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ManagerLink")
+            .field("socket", &self.shared.socket)
+            .finish_non_exhaustive()
+    }
+}
+
+impl ManagerLink {
+    /// Starts the threads. `socket` overrides discovery (`$WLR_CONTROL_SOCKET`,
+    /// then the runtime link); `sink` receives every [`LinkEvent`] on a
+    /// background thread.
+    ///
+    /// # Errors
+    ///
+    /// If a thread cannot be spawned.
+    pub fn start(
+        socket: Option<PathBuf>,
+        client_name: &str,
+        sink: impl Fn(LinkEvent) + Send + Sync + 'static,
+    ) -> std::io::Result<Self> {
+        let shared = Arc::new(Shared {
+            socket,
+            client_name: client_name.to_owned(),
+            sink: Box::new(sink),
+            stop: AtomicBool::new(false),
+            online: AtomicBool::new(false),
+            generation: AtomicU64::new(0),
+            queues: Mutex::new(Queues::default()),
+            commands_ready: Condvar::new(),
+            reads_ready: Condvar::new(),
+            nudge: (Mutex::new(false), Condvar::new()),
+            closer: Mutex::new(None),
+            next_ticket: AtomicU64::new(1),
+        });
+        for (name, body) in [
+            ("wlr-link-watch", watcher as fn(&Shared)),
+            ("wlr-link-cmd", command_worker),
+            ("wlr-link-read", read_worker),
+        ] {
+            let shared = Arc::clone(&shared);
+            thread::Builder::new()
+                .name(name.into())
+                .spawn(move || body(&shared))?;
+        }
+        Ok(Self { shared })
+    }
+
+    /// Queues a command; its result arrives as [`LinkEvent::Done`] with the returned ticket.
+    pub fn send(&self, request: Request) -> Ticket {
+        self.queue_command(request, None)
+    }
+
+    /// Queues a command that depends on a snapshot from this subscription.
+    pub fn send_in_generation(&self, request: Request, generation: Generation) -> Ticket {
+        self.queue_command(request, Some(generation))
+    }
+
+    /// Whether the watcher still has this subscription generation.
+    pub fn is_current_generation(&self, generation: Generation) -> bool {
+        self.shared.generation() == generation
+    }
+
+    fn queue_command(&self, request: Request, generation: Option<Generation>) -> Ticket {
+        let ticket = Ticket(self.shared.next_ticket.fetch_add(1, Ordering::Relaxed));
+        self.shared
+            .queues
+            .lock()
+            .expect("link queue lock poisoned")
+            .commands
+            .push_back(Command {
+                ticket,
+                request,
+                generation,
+            });
+        self.shared.commands_ready.notify_one();
+        ticket
+    }
+
+    /// Inspects the selected project ahead of everything else, returning the reply's ticket.
+    pub fn inspect_now(&self, job: InspectJob) -> Ticket {
+        let ticket = Ticket(self.shared.next_ticket.fetch_add(1, Ordering::Relaxed));
+        let generation = self.shared.generation();
+        let mut queues = self.shared.queues.lock().expect("link queue lock poisoned");
+        // Only the latest selection matters (a target re-read and a project
+        // inspection do not replace each other).
+        queues.foreground.retain(|queued| {
+            !matches!(queued, ReadJob::Inspect(other, _, _) if other.output.is_some() == job.output.is_some())
+        });
+        if job.output.is_none() {
+            queues
+                .background
+                .retain(|(queued, _)| queued.project != job.project);
+        }
+        queues
+            .foreground
+            .push_back(ReadJob::Inspect(job, Some(ticket), generation));
+        drop(queues);
+        self.shared.reads_ready.notify_one();
+        ticket
+    }
+
+    /// Checks the wallpaper named by the latest apply request, independently of the selection.
+    pub fn inspect_for_apply(&self, job: InspectJob) -> Ticket {
+        let ticket = Ticket(self.shared.next_ticket.fetch_add(1, Ordering::Relaxed));
+        let generation = self.shared.generation();
+        let mut queues = self.shared.queues.lock().expect("link queue lock poisoned");
+        queues
+            .foreground
+            .retain(|job| !matches!(job, ReadJob::ApplyInspect(..)));
+        queues
+            .foreground
+            .push_back(ReadJob::ApplyInspect(job, ticket, generation));
+        drop(queues);
+        self.shared.reads_ready.notify_one();
+        ticket
+    }
+
+    /// Queues inspections to run when nothing else is waiting.
+    pub fn inspect_later(&self, jobs: impl IntoIterator<Item = InspectJob>) {
+        let generation = self.shared.generation();
+        let mut queues = self.shared.queues.lock().expect("link queue lock poisoned");
+        for job in jobs {
+            if queues.background.len() >= MAX_BACKGROUND_JOBS {
+                break;
+            }
+            if !queues
+                .background
+                .iter()
+                .any(|(queued, from)| *from == generation && queued.project == job.project)
+            {
+                queues.background.push_back((job, generation));
+            }
+        }
+        drop(queues);
+        self.shared.reads_ready.notify_one();
+    }
+
+    /// Queues inspections ahead of the other background ones (the first-run
+    /// wizard's candidates go before the library prefetch).
+    pub fn inspect_soon(&self, jobs: Vec<InspectJob>) {
+        let generation = self.shared.generation();
+        let mut queues = self.shared.queues.lock().expect("link queue lock poisoned");
+        queues
+            .background
+            .retain(|(queued, _)| !jobs.iter().any(|job| job.project == queued.project));
+        for job in jobs.into_iter().rev() {
+            queues.background.push_front((job, generation));
+        }
+        queues.background.truncate(MAX_BACKGROUND_JOBS);
+        drop(queues);
+        self.shared.reads_ready.notify_one();
+    }
+
+    /// Drops queued background inspections.
+    pub fn clear_background(&self) {
+        self.shared
+            .queues
+            .lock()
+            .expect("link queue lock poisoned")
+            .background
+            .clear();
+    }
+
+    /// Requests a fresh snapshot. [`LinkEvent::StatusRead`] carries the same ticket.
+    pub fn refresh_status(&self) -> Ticket {
+        let ticket = Ticket(self.shared.next_ticket.fetch_add(1, Ordering::Relaxed));
+        let generation = self.shared.generation();
+        self.shared
+            .queues
+            .lock()
+            .expect("link queue lock poisoned")
+            .foreground
+            .push_front(ReadJob::Status(ticket, generation));
+        self.shared.reads_ready.notify_one();
+        ticket
+    }
+
+    /// Re-reads the desktop outputs.
+    pub fn refresh_outputs(&self) {
+        let generation = self.shared.generation();
+        let mut queues = self.shared.queues.lock().expect("link queue lock poisoned");
+        if !queues
+            .foreground
+            .iter()
+            .any(|job| matches!(job, ReadJob::Outputs(from) if *from == generation))
+        {
+            queues.foreground.push_back(ReadJob::Outputs(generation));
+        }
+        drop(queues);
+        self.shared.reads_ready.notify_one();
+    }
+
+    /// Asks the watcher to reconnect now instead of waiting out its pause.
+    pub fn reconnect_now(&self) {
+        self.shared.nudge();
+    }
+}
+
+impl Drop for ManagerLink {
+    fn drop(&mut self) {
+        self.shared.stop.store(true, Ordering::Release);
+        if let Some(closer) = self
+            .shared
+            .closer
+            .lock()
+            .expect("closer lock poisoned")
+            .take()
+        {
+            let _ = closer.close();
+        }
+        self.shared.commands_ready.notify_all();
+        self.shared.reads_ready.notify_all();
+        self.shared.nudge();
+    }
+}
+
+impl Shared {
+    fn generation(&self) -> Generation {
+        Generation(self.generation.load(Ordering::Acquire))
+    }
+
+    fn stopped(&self) -> bool {
+        self.stop.load(Ordering::Acquire)
+    }
+
+    fn emit(&self, event: LinkEvent) {
+        if !self.stopped() {
+            (self.sink)(event);
+        }
+    }
+
+    fn client(&self) -> Result<Client, ClientError> {
+        let options = ClientOptions::new(self.client_name.clone());
+        match &self.socket {
+            Some(socket) => Ok(Client::new(socket.clone(), options)),
+            None => Client::discover(None, options),
+        }
+    }
+
+    fn nudge(&self) {
+        let (flag, wake) = &self.nudge;
+        *flag.lock().expect("nudge lock poisoned") = true;
+        wake.notify_all();
+    }
+
+    /// Sleeps up to `pause`; returns early on [`Shared::nudge`].
+    fn pause(&self, pause: Duration) {
+        let (flag, wake) = &self.nudge;
+        let guard = flag.lock().expect("nudge lock poisoned");
+        let (mut guard, _) = wake
+            .wait_timeout_while(guard, pause, |nudged| !*nudged && !self.stopped())
+            .expect("nudge lock poisoned");
+        *guard = false;
+    }
+}
+
+fn watcher(shared: &Shared) {
+    let mut pause = FIRST_RECONNECT_PAUSE;
+    while !shared.stopped() {
+        shared.emit(LinkEvent::Connecting);
+        let failure = match watch_once(shared, &mut pause) {
+            Ok(()) => Failure {
+                kind: FailureKind::Unavailable,
+                code: None,
+                rejection: None,
+                message: crate::tr!("the wallpaper service closed the connection").into(),
+                current: None,
+                audio: None,
+            },
+            Err(error) => Failure::from(error),
+        };
+        shared.generation.fetch_add(1, Ordering::AcqRel);
+        shared.online.store(false, Ordering::Release);
+        shared
+            .queues
+            .lock()
+            .expect("link queue lock poisoned")
+            .background
+            .clear();
+        if shared.stopped() {
+            break;
+        }
+        shared.emit(LinkEvent::Offline(failure));
+        shared.pause(pause);
+        pause = (pause * 2).min(MAX_RECONNECT_PAUSE);
+    }
+}
+
+/// One connected period: returns when the subscription ends.
+fn watch_once(shared: &Shared, pause: &mut Duration) -> Result<(), ClientError> {
+    let client = shared.client()?;
+    let hello = client.hello()?;
+    if !REQUIRED_CAPABILITIES
+        .iter()
+        .all(|capability| hello.capabilities.contains(capability))
+    {
+        return Err(ClientError::UnsupportedProtocol { supported: None });
+    }
+    let generation = Generation(shared.generation.fetch_add(1, Ordering::AcqRel) + 1);
+    shared.online.store(true, Ordering::Release);
+    *pause = FIRST_RECONNECT_PAUSE;
+    shared.emit(LinkEvent::Online { hello, generation });
+    if let Ok(Reply::Outputs { outputs }) = client.request(Request::ListOutputs {}) {
+        shared.emit(LinkEvent::Outputs {
+            generation,
+            outputs,
+        });
+    }
+    // Background inspections may have been queued while offline.
+    shared.reads_ready.notify_one();
+
+    let subscription = client.subscribe()?;
+    if let Ok(closer) = subscription.closer() {
+        *shared.closer.lock().expect("closer lock poisoned") = Some(closer);
+    }
+    for event in subscription {
+        if shared.stopped() {
+            break;
+        }
+        match event? {
+            Event::Snapshot { status, .. } | Event::StatusChanged { status, .. } => {
+                shared.emit(LinkEvent::Status(status));
+            }
+            Event::Transaction {
+                output,
+                phase,
+                message,
+                revision,
+                code,
+                applied,
+                ..
+            } => shared.emit(LinkEvent::Transaction {
+                output,
+                phase,
+                message,
+                revision,
+                code,
+                applied,
+            }),
+            Event::Lagged {} => shared.emit(LinkEvent::Lagged),
+            Event::OutputsChanged { .. } | Event::PropertyApplied { .. } => {}
+        }
+    }
+    shared.closer.lock().expect("closer lock poisoned").take();
+    Ok(())
+}
+
+fn command_worker(shared: &Shared) {
+    loop {
+        let job = {
+            let mut queues = shared.queues.lock().expect("link queue lock poisoned");
+            loop {
+                if shared.stopped() {
+                    return;
+                }
+                if let Some(job) = queues.commands.pop_front() {
+                    break job;
+                }
+                queues = shared
+                    .commands_ready
+                    .wait(queues)
+                    .expect("link queue lock poisoned");
+            }
+        };
+        let Command {
+            ticket,
+            request,
+            generation,
+        } = job;
+        let kind = request.kind();
+        let result = execute_command(shared, request, generation);
+        if let Err(failure) = &result
+            && matches!(
+                failure.kind,
+                FailureKind::NotFound | FailureKind::Unavailable | FailureKind::TimedOut
+            )
+        {
+            shared.nudge();
+        }
+        shared.emit(LinkEvent::Done {
+            ticket,
+            kind,
+            result,
+        });
+    }
+}
+
+fn execute_command(
+    shared: &Shared,
+    request: Request,
+    generation: Option<Generation>,
+) -> Result<Reply, Failure> {
+    let Some(generation) = generation else {
+        return shared
+            .client()
+            .and_then(|client| client.request(request))
+            .map_err(Failure::from);
+    };
+    let check_generation = || {
+        if shared.generation() == generation {
+            Ok(())
+        } else {
+            Err(Failure {
+                kind: FailureKind::Unavailable,
+                code: None,
+                rejection: None,
+                message: crate::tr!("the wallpaper service closed the connection").into(),
+                current: None,
+                audio: None,
+            })
+        }
+    };
+    check_generation()?;
+    let client = shared.client().map_err(Failure::from)?;
+    match client.begin(request).map_err(Failure::from)? {
+        Exchange::Done(reply) => Ok(reply),
+        Exchange::Offered(offer) => {
+            // The handshake can outlast the subscription. Only accept the
+            // replacement if the snapshot's subscription still stands.
+            check_generation()?;
+            offer.accept().map_err(Failure::from)
+        }
+    }
+}
+
+fn read_worker(shared: &Shared) {
+    loop {
+        let job = {
+            let mut queues = shared.queues.lock().expect("link queue lock poisoned");
+            loop {
+                if shared.stopped() {
+                    return;
+                }
+                if let Some(job) = queues.foreground.pop_front() {
+                    break job;
+                }
+                if shared.online.load(Ordering::Acquire)
+                    && let Some((job, generation)) = queues.background.pop_front()
+                {
+                    break ReadJob::Inspect(job, None, generation);
+                }
+                queues = shared
+                    .reads_ready
+                    .wait(queues)
+                    .expect("link queue lock poisoned");
+            }
+        };
+        match job {
+            ReadJob::Status(ticket, generation) => {
+                let status = match shared
+                    .client()
+                    .and_then(|client| client.request(Request::Status {}))
+                {
+                    Ok(Reply::Status(status)) => Some(status),
+                    _ => None,
+                };
+                shared.emit(LinkEvent::StatusRead {
+                    ticket,
+                    generation,
+                    status,
+                });
+            }
+            ReadJob::Outputs(generation) => {
+                if let Ok(Reply::Outputs { outputs }) = shared
+                    .client()
+                    .and_then(|client| client.request(Request::ListOutputs {}))
+                {
+                    shared.emit(LinkEvent::Outputs {
+                        generation,
+                        outputs,
+                    });
+                }
+            }
+            ReadJob::Inspect(job, ticket, generation) => {
+                inspect(shared, job, ticket, generation);
+            }
+            ReadJob::ApplyInspect(job, ticket, generation) => {
+                inspect(shared, job, Some(ticket), generation);
+            }
+        }
+    }
+}
+
+fn inspect(shared: &Shared, job: InspectJob, ticket: Option<Ticket>, generation: Generation) {
+    let result = shared
+        .client()
+        .and_then(|client| client.request(job.request()))
+        .map_err(Failure::from)
+        .and_then(|reply| match reply {
+            Reply::Inspect(inspect) => Ok(Box::new(inspect)),
+            _ => Err(Failure {
+                kind: FailureKind::Other,
+                code: None,
+                rejection: None,
+                message: "inspect returned another result".into(),
+                current: None,
+                audio: None,
+            }),
+        });
+    shared.emit(LinkEvent::Inspected {
+        generation,
+        ticket,
+        project: job.project,
+        output: job.output,
+        result,
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_support::TempDir;
+    use std::{collections::BTreeSet, io, sync::mpsc, time::Instant};
+
+    #[test]
+    fn every_queued_command_gets_a_done_when_the_manager_is_unreachable() {
+        let dir = TempDir::new();
+        let socket = dir.path().join("missing-manager.sock");
+        assert!(!socket.exists());
+        let (tx, events) = mpsc::channel();
+        let link = ManagerLink::start(Some(socket), "test/1", move |event| {
+            if let LinkEvent::Done { ticket, result, .. } = event {
+                let _ = tx.send((ticket, result));
+            }
+        })
+        .expect("start link");
+
+        let first = link.send(Request::Pause { outputs: None });
+        let second = link.send(Request::Stop { outputs: None });
+        assert_ne!(first, second);
+        let mut remaining = BTreeSet::from([first, second]);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !remaining.is_empty() {
+            let (ticket, result) = events
+                .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                .unwrap_or_else(|error| panic!("no Done for {remaining:?}: {error}"));
+            assert!(remaining.remove(&ticket), "unexpected Done for {ticket:?}");
+            assert!(result.is_err(), "expected failure for {ticket:?}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn queued_command_gets_its_own_done_after_an_accepted_result_is_lost() {
+        use std::os::unix::net::{UnixListener, UnixStream};
+        use wlr_control::{
+            framing::{FrameReader, write_frame},
+            protocol::{ClientFrame, Offer, PROTOCOL_VERSION, ServerFrame},
+        };
+
+        const WAIT: Duration = Duration::from_secs(10);
+        const REVISION: u64 = 7;
+
+        fn handshake(listener: &UnixListener) -> (UnixStream, FrameReader<UnixStream>) {
+            let deadline = Instant::now() + WAIT;
+            let mut writer = loop {
+                match listener.accept() {
+                    Ok((stream, _)) => break stream,
+                    Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                        assert!(Instant::now() < deadline, "expected a connection");
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(error) => panic!("accept: {error}"),
+                }
+            };
+            writer.set_nonblocking(false).unwrap();
+            writer.set_read_timeout(Some(WAIT)).unwrap();
+            writer.set_write_timeout(Some(WAIT)).unwrap();
+            let mut reader = FrameReader::new(writer.try_clone().unwrap());
+            assert!(matches!(
+                reader.read::<ClientFrame>().unwrap(),
+                Some(ClientFrame::Hello(_))
+            ));
+            write_frame(
+                &mut writer,
+                &ServerFrame::Hello(ServerHello {
+                    protocol: PROTOCOL_VERSION,
+                    server: "scripted/1".into(),
+                    capabilities: REQUIRED_CAPABILITIES.to_vec(),
+                }),
+            )
+            .unwrap();
+            (writer, reader)
+        }
+
+        let dir = TempDir::new();
+        let socket = dir.path().join("manager.sock");
+        let listener = UnixListener::bind(&socket).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let (queued, may_close) = mpsc::channel();
+        let (finished, keep_subscription) = mpsc::channel();
+        let server = thread::spawn(move || {
+            drop(handshake(&listener));
+            let (mut outputs, mut reader) = handshake(&listener);
+            let Some(ClientFrame::Request {
+                id,
+                request: Request::ListOutputs {},
+            }) = reader.read().unwrap()
+            else {
+                panic!("expected list-outputs");
+            };
+            write_frame(
+                &mut outputs,
+                &ServerFrame::Result {
+                    id,
+                    reply: Reply::Outputs {
+                        outputs: Vec::new(),
+                    },
+                },
+            )
+            .unwrap();
+
+            let (mut subscriber, mut reader) = handshake(&listener);
+            assert!(matches!(
+                reader.read::<ClientFrame>().unwrap(),
+                Some(ClientFrame::Request {
+                    request: Request::Subscribe {},
+                    ..
+                })
+            ));
+            write_frame(
+                &mut subscriber,
+                &ServerFrame::Event(Event::Snapshot {
+                    seq: 1,
+                    status: crate::test_support::empty_status(),
+                }),
+            )
+            .unwrap();
+
+            let (mut first, mut reader) = handshake(&listener);
+            let Some(ClientFrame::Request {
+                id,
+                request: Request::Stop { .. },
+            }) = reader.read().unwrap()
+            else {
+                panic!("expected the first command");
+            };
+            write_frame(
+                &mut first,
+                &ServerFrame::Offer {
+                    id,
+                    offer: Offer {
+                        token: REVISION,
+                        meaning: "Stop wallpapers".into(),
+                    },
+                },
+            )
+            .unwrap();
+            assert_eq!(
+                reader.read::<ClientFrame>().unwrap(),
+                Some(ClientFrame::Accept {
+                    id,
+                    token: REVISION,
+                })
+            );
+            may_close.recv_timeout(WAIT).unwrap();
+            drop((first, reader));
+
+            // The final pause is a marker from the same serial command worker.
+            for revision in [REVISION, REVISION + 1] {
+                let (mut writer, mut reader) = handshake(&listener);
+                let Some(ClientFrame::Request {
+                    id,
+                    request: Request::Pause { .. },
+                }) = reader.read().unwrap()
+                else {
+                    panic!("expected a queued pause");
+                };
+                write_frame(
+                    &mut writer,
+                    &ServerFrame::Result {
+                        id,
+                        reply: Reply::Status(StatusV1 {
+                            revision,
+                            ..crate::test_support::empty_status()
+                        }),
+                    },
+                )
+                .unwrap();
+            }
+            keep_subscription.recv_timeout(WAIT).unwrap();
+            drop(subscriber);
+        });
+
+        let (tx, events) = mpsc::channel();
+        let link = ManagerLink::start(Some(socket), "test/1", move |event| {
+            if matches!(event, LinkEvent::Status(_) | LinkEvent::Done { .. }) {
+                let _ = tx.send(event);
+            }
+        })
+        .unwrap();
+        assert!(matches!(
+            events.recv_timeout(WAIT).unwrap(),
+            LinkEvent::Status(_)
+        ));
+        let first = link.send(Request::Stop { outputs: None });
+        let second = link.send(Request::Pause { outputs: None });
+        let marker = link.send(Request::Pause { outputs: None });
+        queued.send(()).unwrap();
+
+        let done = || {
+            let LinkEvent::Done { ticket, result, .. } = events.recv_timeout(WAIT).unwrap() else {
+                panic!("expected a command result");
+            };
+            (ticket, result)
+        };
+        let (ticket, result) = done();
+        assert_eq!(ticket, first);
+        assert_eq!(
+            result.unwrap_err().kind,
+            FailureKind::Pending { revision: REVISION }
+        );
+        for (expected, revision) in [(second, REVISION), (marker, REVISION + 1)] {
+            let (ticket, result) = done();
+            assert_eq!(ticket, expected);
+            assert!(matches!(result, Ok(Reply::Status(s)) if s.revision == revision));
+        }
+        finished.send(()).unwrap();
+        server.join().unwrap();
+        drop(link);
+        assert!(events.try_recv().is_err(), "unexpected extra completion");
+    }
+
+    #[test]
+    fn a_wallpaper_audio_conflict_keeps_the_current_audio() {
+        use serde_json::json;
+        use wlr_control::protocol::ServerFrame;
+
+        for (audio, expected) in [
+            (
+                json!({"volume": 77}),
+                WallpaperAudio {
+                    volume: Some(77),
+                    ..WallpaperAudio::default()
+                },
+            ),
+            (json!({}), WallpaperAudio::default()),
+        ] {
+            let frame = serde_json::from_value::<ServerFrame>(json!({
+                "id": 7,
+                "error": {
+                    "code": "conflict",
+                    "message": "the wallpaper's sound changed",
+                    "audio": audio,
+                },
+            }))
+            .unwrap();
+            let ServerFrame::Error { error, .. } = frame else {
+                panic!("expected a conflict error frame");
+            };
+            let failure = Failure::from(ClientError::Refused(error));
+            assert_eq!(failure.kind, FailureKind::Refused);
+            assert_eq!(failure.code, Some(ErrorCode::Conflict));
+            assert_eq!(failure.audio, Some(expected));
+        }
+    }
+
+    #[test]
+    fn accepted_pending_keeps_its_revision() {
+        let failure = Failure::from(ClientError::AcceptedPending {
+            revision: 7,
+            cause: Box::new(ClientError::ClosedBeforeReply),
+        });
+        assert_eq!(failure.kind, FailureKind::Pending { revision: 7 });
+        assert_eq!(
+            Failure::from(ClientError::ClosedBeforeReply).kind,
+            FailureKind::Lost
+        );
+        assert_eq!(
+            Failure::from(ClientError::ResultLost {
+                cause: Box::new(ClientError::ClosedBeforeReply),
+            })
+            .kind,
+            FailureKind::Lost
+        );
+    }
+
+    #[test]
+    fn only_a_client_timeout_maps_to_timed_out() {
+        let wait = Duration::from_secs(10);
+        let timeout = Failure::from(ClientError::Timeout { wait });
+        assert_eq!(timeout.kind, FailureKind::TimedOut);
+        assert_eq!(Offline::of(&timeout), Offline::Lost);
+
+        let connect = Failure::from(ClientError::Connect {
+            path: PathBuf::from("manager.sock"),
+            source: io::Error::from(io::ErrorKind::ConnectionRefused),
+        });
+        assert_eq!(connect.kind, FailureKind::Unavailable);
+
+        let unavailable = Failure::from(ClientError::Unavailable {
+            attempts: 2,
+            budget: wait,
+            last: Box::new(ClientError::Timeout { wait }),
+        });
+        assert_eq!(unavailable.kind, FailureKind::Unavailable);
+    }
+}

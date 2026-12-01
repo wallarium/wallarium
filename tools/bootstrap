@@ -1,0 +1,16 @@
+#!/usr/bin/env bash
+# Installs user/project tools only; never modifies system packages or shell startup.
+set -euo pipefail
+project_root="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
+cd "$project_root"
+export PATH="$HOME/.cargo/bin:$PATH"
+if ! command -v rustup >/dev/null; then
+    echo 'Install rustup first: https://rust-lang.org/tools/install/' >&2
+    exit 1
+fi
+python3 -c 'import sys; assert sys.version_info >= (3, 11), "Python >=3.11 required"'
+rustup toolchain install
+python3 -m venv .local/build-tools
+.local/build-tools/bin/python -m pip install --only-binary=:all: -r tools/build-requirements.txt
+tools/dev python3 tools/harness.py native
+tools/dev python3 tools/harness.py toolchain

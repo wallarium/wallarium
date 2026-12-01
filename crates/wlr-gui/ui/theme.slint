@@ -1,0 +1,180 @@
+// Colors, sizes and motion of the picker, in a dark and a light variant.
+//
+// Every colour token has the form `out property <color> NAME: dark ? #DARK : #LIGHT;`
+// on one line: src/a11y.rs reads this file in its tests and checks the WCAG AA
+// contrast of the pairs the interface draws, for both themes. Keep the form.
+
+export global Theme {
+    // Set from Rust (a11y::ThemeChoice resolved against the system scheme).
+    in-out property <bool> dark: true;
+    // Font scale 0.9–1.3 (a11y::FontScale::factor); every font-size token follows it.
+    in-out property <float> font-scale: 1.0;
+
+    out property <color> bg: dark ? #0c0e13 : #f4f5f9;
+    out property <color> sidebar: dark ? #10131a : #eceef4;
+    out property <color> surface: dark ? #151922 : #ffffff;
+    out property <color> surface2: dark ? #1b202b : #f3f4f8;
+    out property <color> surface3: dark ? #232937 : #e6e9f0;
+    out property <color> hover: dark ? #ffffff0f : #1519220d;
+    out property <color> border: dark ? #262c3a : #dfe2ea;
+    out property <color> border-strong: dark ? #343c4e : #c3c8d4;
+    out property <color> text: dark ? #e9ecf4 : #151922;
+    out property <color> muted: dark ? #a3abbe : #4b5263;
+    out property <color> faint: dark ? #8b93a7 : #5c6375;
+    out property <color> accent: dark ? #7b8cff : #3d4ccc;
+    out property <color> accent-strong: dark ? #6474f5 : #3240b8;
+    out property <color> accent-soft: dark ? #7b8cff26 : #3d4ccc1f;
+    // Filled controls (primary button, switch on) and what is drawn on them.
+    out property <color> accent-fill: dark ? #5466e8 : #3d4ccc;
+    out property <color> on-accent: dark ? #ffffff : #ffffff;
+    out property <color> success: dark ? #4ade80 : #136c34;
+    out property <color> success-soft: dark ? #4ade8022 : #136c341f;
+    out property <color> warning: dark ? #fbbf24 : #8a5300;
+    out property <color> warning-soft: dark ? #fbbf2422 : #8a53001f;
+    out property <color> danger: dark ? #f87171 : #b42323;
+    out property <color> danger-soft: dark ? #f8717122 : #b423231f;
+    out property <color> on-danger: dark ? #1a0a0a : #ffffff;
+    out property <color> info: dark ? #60a5fa : #1d5fc0;
+    out property <color> overlay: dark ? #000000b0 : #1519228c;
+    // Track of a switch that is off (the white knob sits on it).
+    out property <color> track: dark ? #687084 : #7d8496;
+    // A monitor on the desktop map: dark in both themes, its name is white.
+    out property <color> screen: dark ? #1b202b : #394052;
+    // Measured FPS over the map's screen or wallpaper thumbnail.
+    out property <color> map-pill: dark ? #000000a6 : #000000a6;
+    out property <color> map-pill-text: dark ? #ffffff : #ffffff;
+    out property <color> map-pill-warning: dark ? #ffd166 : #ffd166;
+    // Keyboard focus ring (a11y.slint FocusRing).
+    out property <color> focus: dark ? #9aa6ff : #3346d6;
+    // Checked monitors on the monitors page (decision `gui/multi-knob-slider`, «UI»):
+    // indigo, teal, orange, pink, lime by the monitor's place in name order.
+    out property <color> monitor-0: dark ? #8c96ff : #4352d0;
+    out property <color> monitor-1: dark ? #2dd4bf : #0f766e;
+    out property <color> monitor-2: dark ? #fb923c : #c2410c;
+    out property <color> monitor-3: dark ? #f472b6 : #be185d;
+    out property <color> monitor-4: dark ? #a3e635 : #4d7c0f;
+    // A check mark drawn on a monitor colour.
+    out property <color> on-monitor: dark ? #10131a : #ffffff;
+
+    out property <length> radius-s: 6px;
+    out property <length> radius-m: 10px;
+    out property <length> radius-l: 14px;
+
+    out property <length> font-xs: round(11 * font-scale) * 1px;
+    out property <length> font-s: round(12 * font-scale) * 1px;
+    out property <length> font-m: round(13 * font-scale) * 1px;
+    out property <length> font-l: round(15 * font-scale) * 1px;
+    out property <length> font-xl: round(20 * font-scale) * 1px;
+    out property <length> font-xxl: round(24 * font-scale) * 1px;
+
+    out property <duration> fast: 120ms;
+    out property <duration> normal: 200ms;
+
+    // Tone colors: 0 idle, 1 busy, 2 active, 3 paused, 4 warning, 5 error.
+    public pure function tone-color(tone: int) -> color {
+        if tone == 1 { return Theme.info; }
+        if tone == 2 { return Theme.success; }
+        if tone == 3 { return Theme.warning; }
+        if tone == 4 { return Theme.warning; }
+        if tone == 5 { return Theme.danger; }
+        return Theme.faint;
+    }
+
+    // Palette colour `i` (knobs::colors); the accent for -1.
+    public pure function monitor-color(i: int) -> color {
+        if i < 0 { return Theme.accent; }
+        let k = mod(i, 5);
+        if k == 0 { return Theme.monitor-0; }
+        if k == 1 { return Theme.monitor-1; }
+        if k == 2 { return Theme.monitor-2; }
+        if k == 3 { return Theme.monitor-3; }
+        return Theme.monitor-4;
+    }
+
+    public pure function compat-color(compat: int) -> color {
+        if compat == 1 { return Theme.success; }
+        if compat == 2 { return Theme.warning; }
+        if compat == 3 { return Theme.danger; }
+        return Theme.faint;
+    }
+}
+
+// Translated labels shared by several pages.
+export global Labels {
+    public pure function kind(kind: int) -> string {
+        if kind == 0 { return @tr("Scene"); }
+        if kind == 1 { return @tr("Video"); }
+        if kind == 2 { return @tr("Web"); }
+        if kind == 3 { return @tr("Preset"); }
+        if kind == 4 { return @tr("Application"); }
+        return @tr("Unknown");
+    }
+
+    public pure function rating(rating: int) -> string {
+        if rating == 0 { return @tr("Everyone"); }
+        if rating == 1 { return @tr("Questionable"); }
+        if rating == 2 { return @tr("18+"); }
+        return @tr("Unrated");
+    }
+
+    public pure function source(source: int) -> string {
+        if source == 0 { return @tr("Steam Workshop"); }
+        if source == 1 { return @tr("My Wallpaper Engine projects"); }
+        return @tr("User folder");
+    }
+
+    public pure function stage(stage: int) -> string {
+        if stage == 0 { return @tr("Stopped"); }
+        if stage == 1 { return @tr("Waiting for monitor"); }
+        if stage == 2 { return @tr("Reading project"); }
+        if stage == 3 { return @tr("Preparing"); }
+        if stage == 4 { return @tr("Ready to show"); }
+        if stage == 5 { return @tr("Activating"); }
+        if stage == 6 { return @tr("Running"); }
+        if stage == 7 { return @tr("Stopping"); }
+        if stage == 8 { return @tr("Failed"); }
+        return @tr("Recovery needed");
+    }
+
+    public pure function reason(code: int, note: string) -> string {
+        if code == 1 { return @tr("Applications do not run"); }
+        if code == 2 { return @tr("Unknown project type"); }
+        if code == 3 { return @tr("Base wallpaper {} missing", note); }
+        return note;
+    }
+
+    public pure function power-reason(reason: int) -> string {
+        if reason == 1 { return @tr("manual"); }
+        if reason == 2 { return @tr("fullscreen window"); }
+        if reason == 3 { return @tr("covered by windows"); }
+        if reason == 4 { return @tr("idle"); }
+        if reason == 5 { return @tr("screen locked"); }
+        if reason == 6 { return @tr("on battery"); }
+        return @tr("power policy");
+    }
+
+    // Current power effect: "" when running normally.
+    public pure function power(effect: int, cap: int, reason: int) -> string {
+        if effect == 1 { return @tr("Reduced to {} fps: {}", cap, Labels.power-reason(reason)); }
+        if effect == 2 && reason != 1 { return @tr("Paused: {}", Labels.power-reason(reason)); }
+        return "";
+    }
+
+    public pure function policy(mode: int, fps: int) -> string {
+        if mode == 1 { return @tr("Reduce to {} fps", fps); }
+        if mode == 2 { return @tr("Pause"); }
+        return @tr("As usual");
+    }
+
+    // Status chip of a monitor. An unplugged monitor whose assignment waits
+    // for it is "waiting for the monitor", not a failure; an automatic pause
+    // names its reason (power-reason codes as in MonitorData).
+    public pure function monitor-state(m-stage: int, paused-manual: bool, paused-auto: bool, connected: bool, has-wallpaper: bool, power-reason: int) -> string {
+        if !connected { return @tr("Not connected"); }
+        if m-stage == 6 && paused-manual { return @tr("Paused"); }
+        if m-stage == 6 && paused-auto && power-reason > 1 { return @tr("Paused: {}", Labels.power-reason(power-reason)); }
+        if m-stage == 6 && paused-auto { return @tr("Auto-pause"); }
+        if m-stage == 0 && !has-wallpaper { return @tr("No wallpaper"); }
+        return Labels.stage(m-stage);
+    }
+}

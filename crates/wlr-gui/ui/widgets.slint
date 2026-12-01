@@ -1,0 +1,955 @@
+// Small building blocks in the picker's own style.
+
+import { Slider } from "std-widgets.slint";
+import { Theme } from "theme.slint";
+import { Reveal } from "notice.slint";
+import { FocusRing, FocusTarget } from "focus.slint";
+import { DotList, OptionDots } from "multi_knob_slider.slint";
+
+export component Icon inherits Image {
+    in property <color> tint: Theme.text;
+    width: 16px;
+    height: 16px;
+    colorize: tint;
+    image-fit: contain;
+}
+
+// Pill-shaped tag on top of images (type, GIF, "on eDP-1").
+export component Badge inherits Rectangle {
+    in property <string> label;
+    in property <color> tint: #ffffff;
+    in property <color> fill: #0b0d12c8;
+    in property <image> icon;
+    in property <bool> has-icon: false;
+    height: 20px;
+    width: badge-row.preferred-width;
+    border-radius: 10px;
+    background: fill;
+    badge-row := HorizontalLayout {
+        padding-left: 7px;
+        padding-right: 8px;
+        spacing: 4px;
+        alignment: center;
+        if has-icon: Icon {
+            source: icon;
+            width: 11px;
+            height: 11px;
+            tint: tint;
+            y: (parent.height - self.height) / 2;
+        }
+        Text {
+            text: label;
+            color: tint;
+            font-size: Theme.font-xs;
+            font-weight: 600;
+            vertical-alignment: center;
+        }
+    }
+}
+
+// Round status dot with an optional soft pulse for busy states.
+export component Dot inherits Rectangle {
+    in property <color> tint: Theme.success;
+    in property <bool> pulse: false;
+    width: 8px;
+    height: 8px;
+    border-radius: self.width / 2;
+    background: tint;
+    halo := Rectangle {
+        width: parent.width * 2.4;
+        height: parent.height * 2.4;
+        border-radius: self.width / 2;
+        background: tint.with-alpha(0.25);
+        visible: pulse;
+        opacity: pulse ? 0.25 + 0.75 * abs(sin(animation-tick() * 360deg / 1.6s)) : 0;
+    }
+}
+
+// Indeterminate spinner.
+export component Spinner inherits Rectangle {
+    in property <color> tint: Theme.accent;
+    width: 18px;
+    height: 18px;
+    Image {
+        source: @image-url("icons/refresh.svg");
+        colorize: tint;
+        width: parent.width;
+        height: parent.height;
+        transform-rotation: animation-tick() * 360deg / 1s;
+    }
+}
+
+// Buttons. Variant: 0 primary, 1 secondary, 2 ghost, 3 danger.
+export component Button inherits Rectangle {
+    in property <string> text;
+    in property <string> alt-text;
+    in property <string> second-alt-text;
+    in property <int> variant: 1;
+    in property <image> icon;
+    in property <bool> has-icon: false;
+    in property <bool> enabled: true;
+    in property <bool> busy: false;
+    in property <bool> compact: false;
+    callback clicked();
+    property <bool> interactive: enabled && !busy;
+    property <color> base: variant == 0 ? Theme.accent-fill : variant == 3 ? Theme.danger-soft : variant == 2 ? transparent : Theme.surface3;
+    property <color> fg: variant == 0 ? Theme.on-accent : variant == 3 ? Theme.danger : Theme.text;
+    min-height: compact ? 28px : 36px;
+    property <length> side-padding: compact ? 10px : 16px;
+    property <length> icon-size: compact ? 14px : 16px;
+    property <length> icon-gap: 7px;
+    property <length> alternate-width: max(alt-text == "" ? 0px : alt-label.preferred-width,
+        second-alt-text == "" ? 0px : second-alt-label.preferred-width);
+    min-width: alternate-width == 0px ? layout.min-width
+        : max(layout.min-width, alternate-width + 2 * side-padding + (has-icon ? icon-size + icon-gap : 0px));
+    border-radius: compact ? 8px : 10px;
+    background: !enabled ? Theme.surface2 : touch.pressed ? base.darker(0.25) : touch.has-hover ? (variant == 2 ? Theme.hover : base.brighter(0.12)) : base;
+    border-width: variant == 1 ? 1px : 0px;
+    border-color: Theme.border-strong;
+    opacity: enabled ? 1 : 0.55;
+    animate background { duration: Theme.fast; }
+    animate opacity { duration: Theme.fast; }
+    accessible-role: button;
+    accessible-label: text;
+    accessible-enabled: root.interactive;
+    accessible-action-default => { if root.interactive { root.clicked(); } }
+    forward-focus: target;
+    target := FocusTarget {
+        enabled: root.interactive;
+        radius: root.border-radius;
+        activated => { if root.interactive { root.clicked(); } }
+    }
+    alt-label := Text {
+        x: 0px;
+        y: 0px;
+        visible: false;
+        text: root.alt-text;
+        font-size: root.compact ? Theme.font-s : Theme.font-m;
+        font-weight: 600;
+    }
+    second-alt-label := Text {
+        x: 0px;
+        y: 0px;
+        visible: false;
+        text: root.second-alt-text;
+        font-size: root.compact ? Theme.font-s : Theme.font-m;
+        font-weight: 600;
+    }
+    layout := HorizontalLayout {
+        padding-left: root.side-padding;
+        padding-right: root.side-padding;
+        spacing: root.icon-gap;
+        alignment: center;
+        if has-icon: Rectangle {
+            width: root.icon-size;
+            height: root.icon-size;
+            y: (parent.height - self.height) / 2;
+            if !root.busy: Icon {
+                source: root.icon;
+                tint: root.enabled ? root.fg : Theme.faint;
+                width: parent.width;
+                height: parent.height;
+            }
+            if root.busy: Spinner {
+                tint: root.enabled ? root.fg : Theme.faint;
+                width: parent.width;
+                height: parent.height;
+            }
+        }
+        if text != "": Text {
+            text: root.text;
+            color: enabled ? fg : Theme.faint;
+            font-size: compact ? Theme.font-s : Theme.font-m;
+            font-weight: 600;
+            vertical-alignment: center;
+        }
+    }
+    touch := TouchArea {
+        enabled: root.interactive;
+        mouse-cursor: root.interactive ? pointer : default;
+        clicked => { if root.interactive { root.clicked(); } }
+    }
+}
+
+// Icon-only round button.
+export component IconButton inherits Rectangle {
+    in property <image> icon;
+    in property <color> tint: Theme.muted;
+    in property <bool> enabled: true;
+    in property <string> label;
+    callback clicked();
+    width: 32px;
+    height: 32px;
+    border-radius: 8px;
+    background: touch.has-hover && enabled ? Theme.hover : transparent;
+    animate background { duration: Theme.fast; }
+    accessible-role: button;
+    accessible-label: label;
+    accessible-enabled: root.enabled;
+    accessible-action-default => { if root.enabled { root.clicked(); } }
+    forward-focus: target;
+    target := FocusTarget {
+        enabled: root.enabled;
+        activated => { root.clicked(); }
+    }
+    Icon {
+        source: icon;
+        tint: enabled ? (touch.has-hover ? Theme.text : tint) : Theme.faint;
+    }
+    touch := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+}
+
+// Filter chip.
+export component Chip inherits Rectangle {
+    in property <string> label;
+    in property <bool> active;
+    in property <image> icon;
+    in property <bool> has-icon: false;
+    callback clicked();
+    height: 30px;
+    min-width: row.min-width;
+    border-radius: 15px;
+    background: active ? Theme.accent-soft : touch.has-hover ? Theme.hover : transparent;
+    border-width: 1px;
+    border-color: active ? Theme.accent.with-alpha(0.6) : Theme.border;
+    animate background, border-color { duration: Theme.fast; }
+    accessible-role: button;
+    accessible-label: label;
+    accessible-checked: active;
+    accessible-action-default => { root.clicked(); }
+    FocusTarget {
+        radius: 15px;
+        activated => { root.clicked(); }
+    }
+    row := HorizontalLayout {
+        padding-left: 12px;
+        padding-right: 12px;
+        spacing: 6px;
+        alignment: center;
+        if has-icon: Icon {
+            source: icon;
+            width: 13px;
+            height: 13px;
+            tint: active ? Theme.accent : Theme.muted;
+            y: (parent.height - self.height) / 2;
+        }
+        Text {
+            text: label;
+            color: active ? Theme.text : Theme.muted;
+            font-size: Theme.font-s;
+            font-weight: active ? 600 : 500;
+            vertical-alignment: center;
+        }
+    }
+    touch := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+}
+
+// Segmented control with up to four options.
+export component Segmented inherits Rectangle {
+    in property <[string]> options;
+    in-out property <int> current: 0;
+    in property <bool> enabled: true;
+    // One option that cannot be chosen (dimmed, not clickable); -1 none.
+    in property <int> disabled-index: -1;
+    // Colours of the checked monitors on each option (multi_knob_slider.slint).
+    in property <[DotList]> dots: [];
+    callback changed(int);
+    height: 34px;
+    border-radius: 10px;
+    background: Theme.surface;
+    border-width: 1px;
+    border-color: Theme.border;
+    opacity: enabled ? 1 : 0.5;
+    // A radio group: its label is set by the user of the component.
+    accessible-role: radio-group;
+    property <length> seg-w: (self.width - 6px) / max(1, options.length);
+    property <int> last-current;
+    init => { if root.current >= 0 { root.last-current = root.current; } }
+    changed current => { if root.current >= 0 { root.last-current = root.current; } }
+    // Arrow keys move to the next option that can be chosen.
+    function choose(i: int) {
+        if root.enabled && i >= 0 && i < root.options.length && i != root.disabled-index && i != root.current {
+            root.current = i;
+            root.changed(i);
+        }
+    }
+    function step(delta: int) {
+        let next = root.current + delta;
+        if next == root.disabled-index { root.choose(next + delta); } else { root.choose(next); }
+    }
+    FocusTarget {
+        enabled: root.enabled;
+        radius: root.border-radius;
+        keyed(event) => {
+            if event.text == Key.LeftArrow || event.text == Key.UpArrow { root.step(-1); return true; }
+            if event.text == Key.RightArrow || event.text == Key.DownArrow { root.step(1); return true; }
+            if event.text == Key.Home { root.choose(0); return true; }
+            if event.text == Key.End { root.choose(root.options.length - 1); return true; }
+            return false;
+        }
+    }
+    Rectangle {
+        // Fade the highlight when there is no common selection.
+        opacity: root.current >= 0 ? 1 : 0;
+        visible: self.opacity > 0;
+        animate opacity { duration: Theme.fast; }
+        x: 3px + root.last-current * root.seg-w;
+        y: 3px;
+        width: root.seg-w;
+        height: parent.height - 6px;
+        border-radius: 8px;
+        background: Theme.surface3;
+        drop-shadow-blur: 4px;
+        drop-shadow-color: #00000060;
+        animate x { duration: Theme.normal; easing: ease-out; }
+    }
+    for option[i] in options: Rectangle {
+        x: 3px + i * root.seg-w;
+        y: 3px;
+        width: root.seg-w;
+        height: parent.height - 6px;
+        accessible-role: radio-button;
+        accessible-label: option;
+        accessible-checked: i == root.current;
+        HorizontalLayout {
+            alignment: center;
+            spacing: 6px;
+            padding-left: 4px;
+            padding-right: 4px;
+            Text {
+                text: option;
+                color: i == root.disabled-index ? Theme.faint.with-alpha(0.6)
+                    : i == root.current ? Theme.text : Theme.muted;
+                font-size: Theme.font-s;
+                font-weight: i == root.current ? 600 : 500;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+                overflow: elide;
+            }
+            if i < root.dots.length && root.dots[i].colors.length > 0: OptionDots {
+                colors: root.dots[i].colors;
+            }
+        }
+        TouchArea {
+            enabled: root.enabled && i != root.disabled-index;
+            mouse-cursor: i == root.disabled-index ? MouseCursor.not-allowed : MouseCursor.pointer;
+            clicked => {
+                if root.current != i {
+                    root.current = i;
+                    root.changed(i);
+                }
+            }
+        }
+    }
+}
+
+// A wrapping label whose height accounts for both possible texts.
+export component ReservedWrapText inherits Rectangle {
+    in property <string> text;
+    in property <string> alt-text;
+    in property <color> tint: Theme.muted;
+    height: max(label.preferred-height, alternate.preferred-height);
+    label := Text {
+        y: 0px;
+        width: parent.width;
+        text: root.text;
+        color: root.tint;
+        font-size: Theme.font-s;
+        wrap: word-wrap;
+    }
+    alternate := Text {
+        y: 0px;
+        width: parent.width;
+        visible: false;
+        text: root.alt-text;
+        font-size: Theme.font-s;
+        wrap: word-wrap;
+    }
+}
+
+// Titled block in side panels.
+export component Section inherits VerticalLayout {
+    in property <string> title;
+    in property <string> subtitle;
+    in property <string> alt-subtitle;
+    spacing: 10px;
+    if title != "": VerticalLayout {
+        spacing: 2px;
+        Text {
+            text: root.title;
+            color: Theme.text;
+            font-size: Theme.font-m;
+            font-weight: 700;
+        }
+        if root.subtitle != "" && root.alt-subtitle == "": Text {
+            min-width: 0px;
+            text: root.subtitle;
+            color: Theme.muted;
+            font-size: Theme.font-s;
+            wrap: word-wrap;
+        }
+        if root.alt-subtitle != "": ReservedWrapText {
+            text: root.subtitle;
+            alt-text: root.alt-subtitle;
+        }
+    }
+    @children
+}
+
+// Thin divider.
+export component Divider inherits Rectangle {
+    height: 1px;
+    background: Theme.border;
+}
+
+// Colored callout with an icon: 0 info, 1 success, 2 warning, 3 danger.
+// An icon in front of wrapped text, centred on the text's first line: a
+// column as wide as the icon whose top cell is one line of that font high
+// (an empty probe Text measures it, so it follows the font and the scale).
+export component LineIcon inherits VerticalLayout {
+    in property <image> source;
+    in property <color> tint: Theme.text;
+    in property <length> size: 16px;
+    in property <length> font-size: Theme.font-s;
+    in property <int> font-weight: 400;
+    alignment: start;
+    Rectangle {
+        width: root.size;
+        height: max(probe.preferred-height, root.size);
+        probe := Text {
+            text: "Ag";
+            font-size: root.font-size;
+            font-weight: root.font-weight;
+            color: transparent;
+            accessible-role: none;
+        }
+        Icon {
+            source: root.source;
+            tint: root.tint;
+            width: root.size;
+            height: root.size;
+        }
+    }
+}
+
+// A short line with an icon in front (a warning under a button, a power
+// note): the icon on the first line, the text wrapping beside it.
+export component Note inherits HorizontalLayout {
+    in property <image> icon;
+    in property <color> tint: Theme.warning;
+    in property <string> text;
+    in property <bool> has-icon: true;
+    in property <bool> single-line: false;
+    spacing: 6px;
+    if root.has-icon: LineIcon {
+        source: root.icon;
+        tint: root.tint;
+        size: 13px;
+    }
+    Text {
+        text: root.text;
+        color: root.tint;
+        font-size: Theme.font-s;
+        wrap: root.single-line ? no-wrap : word-wrap;
+        overflow: root.single-line ? TextOverflow.elide : TextOverflow.clip;
+        vertical-alignment: root.single-line ? center : top;
+        min-width: 0px;
+        horizontal-stretch: 1;
+    }
+}
+
+// Place in an overlay or its stack. Callers retain the last payload and
+// bind interactive descendants' enabled state to shown.
+export component Notice inherits Reveal {
+    bottom-anchored: true;
+    top-gap: 8px;
+    fill: Theme.surface;
+    shield-clicks: true;
+}
+
+export component DetailsLink inherits Rectangle {
+    in property <bool> expanded;
+    in property <bool> enabled: true;
+    in property <string> label: @tr("Details");
+    in property <length> font-size: Theme.font-s;
+    callback clicked();
+    property <color> foreground: touch.has-hover ? Theme.text : Theme.accent;
+    animate foreground { duration: Theme.fast; }
+    accessible-role: button;
+    accessible-label: root.label;
+    accessible-enabled: root.enabled;
+    accessible-expandable: true;
+    accessible-expanded: root.expanded;
+    accessible-action-default => { if root.enabled { root.clicked(); } }
+    FocusTarget {
+        enabled: root.enabled;
+        radius: 4px;
+        activated => { root.clicked(); }
+    }
+    min-width: row.min-width;
+    preferred-width: row.preferred-width;
+    min-height: row.min-height;
+    preferred-height: row.preferred-height;
+    row := HorizontalLayout {
+        alignment: start;
+        spacing: 4px;
+        Icon {
+            source: @image-url("icons/chevron-down.svg");
+            width: root.font-size;
+            height: root.font-size;
+            y: (parent.height - self.height) / 2;
+            tint: root.foreground;
+            transform-rotation: root.expanded ? 0deg : -90deg;
+            animate transform-rotation { duration: Theme.fast; }
+            accessible-role: none;
+        }
+        Text {
+            text: root.label;
+            font-size: root.font-size;
+            color: root.foreground;
+            vertical-alignment: center;
+            accessible-role: none;
+        }
+    }
+    touch := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+}
+
+// Fixed one-line status with an optional leading icon. Retain the text and
+// styling when it clears so the fade can finish.
+export struct StatusNoteData { text: string, icon: image, tint: color }
+
+export component StatusNote inherits Reveal {
+    in property <StatusNoteData> data;
+    in property <bool> has-icon: true;
+    property <StatusNoteData> last-data;
+    init => { if root.shown { root.last-data = root.data; } }
+    changed data => { if root.shown { root.last-data = root.data; } }
+    property <StatusNoteData> displayed: root.shown ? data : last-data;
+    shown: data.text != "";
+    // One line of Theme.font-s text (line height about 1.4 em).
+    height: max(Theme.font-s * 1.4, root.has-icon ? 13px : 0px);
+    slide: 0px;
+    Note {
+        has-icon: root.has-icon;
+        single-line: true;
+        text: root.displayed.text.replace-all("\n", " ");
+        icon: root.displayed.icon;
+        tint: root.displayed.tint;
+        animate tint { duration: Theme.fast; }
+    }
+}
+
+export component Callout inherits Rectangle {
+    in property <int> tone: 0;
+    in property <string> title;
+    in property <string> text;
+    property <color> tint: tone == 1 ? Theme.success : tone == 2 ? Theme.warning : tone == 3 ? Theme.danger : Theme.info;
+    border-radius: Theme.radius-m;
+    background: tint.with-alpha(0.1);
+    border-width: 1px;
+    border-color: tint.with-alpha(0.28);
+    HorizontalLayout {
+        padding: 10px;
+        padding-left: 12px;
+        spacing: 10px;
+        // The icon sits on the first line of text, whatever wraps below it.
+        LineIcon {
+            source: tone == 2 || tone == 3 ? @image-url("icons/alert.svg") : tone == 1 ? @image-url("icons/check.svg") : @image-url("icons/info.svg");
+            tint: tint;
+            font-weight: title != "" ? 600 : 400;
+        }
+        VerticalLayout {
+            spacing: 3px;
+            if title != "": Text {
+                text: root.title;
+                color: Theme.text;
+                font-size: Theme.font-s;
+                font-weight: 600;
+                wrap: word-wrap;
+                min-width: 0px;
+            }
+            if text != "": Text {
+                text: root.text;
+                color: Theme.muted;
+                font-size: Theme.font-s;
+                wrap: word-wrap;
+                min-width: 0px;
+            }
+            @children
+        }
+    }
+}
+
+// Label on the left, control on the right.
+export component Row inherits HorizontalLayout {
+    in property <string> label;
+    in property <string> hint;
+    in property <string> alt-hint;
+    in property <bool> reserve-hint: false;
+    in property <bool> hint-shown: true;
+    spacing: 12px;
+    VerticalLayout {
+        horizontal-stretch: 1;
+        alignment: center;
+        Text {
+            text: root.label;
+            color: Theme.text;
+            font-size: Theme.font-m;
+            wrap: word-wrap;
+        }
+        Reveal {
+            shown: root.hint-shown && root.hint != "";
+            reserve: root.hint != "" || root.alt-hint != "" || root.reserve-hint;
+            top-gap: 2px;
+            slide: 0px;
+            ReservedWrapText {
+                text: root.hint;
+                alt-text: root.alt-hint == "" ? "Ag" : root.alt-hint;
+            }
+        }
+    }
+    @children
+}
+
+// Toggle switch in the theme colors.
+export component Toggle inherits Rectangle {
+    // Controlled: the value comes from its owner (the status, a field); a
+    // click only asks for the other value through `toggled` — the switch
+    // never sets `checked` itself, so it keeps following its binding.
+    in property <bool> checked;
+    in property <bool> enabled: true;
+    // Neither on nor off: the checked monitors differ (the knob in the middle).
+    in property <bool> mixed: false;
+    // What it switches, for screen readers (the visible label is beside it).
+    in property <string> label;
+    callback toggled(bool);
+    width: 40px;
+    height: 22px;
+    border-radius: 11px;
+    background: checked && !mixed ? Theme.accent-fill : Theme.track;
+    opacity: enabled ? 1 : 0.5;
+    animate background { duration: Theme.normal; }
+    animate opacity { duration: Theme.fast; }
+    accessible-role: switch;
+    accessible-label: root.label;
+    accessible-checked: checked;
+    accessible-enabled: root.enabled;
+    accessible-action-default => {
+        if root.enabled {
+            root.toggled(!root.checked);
+        }
+    }
+    FocusTarget {
+        enabled: root.enabled;
+        radius: root.border-radius;
+        activated => {
+            root.toggled(!root.checked);
+        }
+    }
+    Rectangle {
+        x: root.mixed ? (parent.width - self.width) / 2 : root.checked ? parent.width - self.width - 3px : 3px;
+        y: 3px;
+        width: 16px;
+        height: 16px;
+        border-radius: 8px;
+        background: #ffffff;
+        drop-shadow-blur: 3px;
+        drop-shadow-color: #00000070;
+        animate x { duration: Theme.normal; easing: ease-out; }
+    }
+    TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: pointer;
+        clicked => {
+            root.toggled(!root.checked);
+        }
+    }
+}
+
+// Empty or loading state in the middle of a page.
+export component EmptyState inherits VerticalLayout {
+    in property <image> icon;
+    in property <string> title;
+    in property <string> text;
+    in property <bool> loading: false;
+    alignment: center;
+    spacing: 12px;
+    HorizontalLayout {
+        alignment: center;
+        Rectangle {
+            width: 64px;
+            height: 64px;
+            border-radius: 32px;
+            background: Theme.surface2;
+            if !loading: Icon {
+                source: root.icon;
+                width: 28px;
+                height: 28px;
+                tint: Theme.muted;
+            }
+            if loading: Spinner {
+                width: 28px;
+                height: 28px;
+            }
+        }
+    }
+    Text {
+        text: root.title;
+        color: Theme.text;
+        font-size: Theme.font-l;
+        font-weight: 700;
+        horizontal-alignment: center;
+    }
+    Text {
+        text: root.text;
+        color: Theme.muted;
+        font-size: Theme.font-m;
+        horizontal-alignment: center;
+        wrap: word-wrap;
+    }
+    HorizontalLayout {
+        alignment: center;
+        spacing: 8px;
+        @children
+    }
+}
+
+// Text field with a leading icon and a clear button.
+export component SearchField inherits Rectangle {
+    in-out property <string> text;
+    in property <string> placeholder;
+    // Short text at the right edge (the result count), empty for none.
+    in property <string> note;
+    callback edited(string);
+    callback escape();
+    // Enter or arrow down: on to the results.
+    callback leave();
+    height: 36px;
+    border-radius: 10px;
+    background: Theme.surface;
+    border-width: 1px;
+    border-color: input.has-focus ? Theme.accent.with-alpha(0.7) : Theme.border;
+    animate border-color { duration: Theme.fast; }
+    public function focus-input() {
+        input.focus();
+    }
+    FocusRing {
+        show: input.has-focus;
+        radius: root.border-radius;
+    }
+    Icon {
+        x: 12px;
+        source: @image-url("icons/search.svg");
+        tint: Theme.faint;
+        width: 15px;
+        height: 15px;
+    }
+    Text {
+        opacity: root.text == "" ? 1 : 0;
+        visible: self.opacity > 0 && root.text == "";
+        animate opacity { duration: root.text == "" ? Theme.normal : 0ms; easing: ease-out; }
+        x: 36px;
+        width: parent.width - 36px - 10px;
+        overflow: elide;
+        text: root.placeholder;
+        color: Theme.faint;
+        font-size: Theme.font-m;
+        vertical-alignment: center;
+        height: parent.height;
+    }
+    input := TextInput {
+        x: 36px;
+        width: parent.width - 36px - 34px - (root.note != "" ? note-text.preferred-width + 8px : 0px);
+        height: parent.height;
+        text <=> root.text;
+        color: Theme.text;
+        font-size: Theme.font-m;
+        vertical-alignment: center;
+        single-line: true;
+        selection-background-color: Theme.accent.with-alpha(0.4);
+        edited => { root.edited(self.text); }
+        key-pressed(event) => {
+            if event.text == Key.Escape {
+                root.escape();
+                return accept;
+            }
+            if event.text == Key.Return || event.text == Key.DownArrow {
+                root.leave();
+                return accept;
+            }
+            return reject;
+        }
+    }
+    note-text := Text {
+        visible: root.note != "";
+        x: parent.width - 34px - self.width;
+        width: self.preferred-width;
+        height: parent.height;
+        text: root.note;
+        color: Theme.faint;
+        font-size: Theme.font-s;
+        vertical-alignment: center;
+    }
+    IconButton {
+        x: parent.width - self.width - 2px;
+        y: (parent.height - self.height) / 2 + 4px * (1 - self.opacity);
+        opacity: root.text != "" ? 1 : 0;
+        visible: root.text != "" || self.opacity > 0;
+        enabled: root.text != "";
+        animate opacity { duration: Theme.normal; easing: ease-out; }
+        width: 30px;
+        height: 30px;
+        icon: @image-url("icons/close.svg");
+        label: @tr("Clear");
+        clicked => {
+            root.text = "";
+            root.edited("");
+        }
+    }
+}
+
+// Text field without an icon.
+export component TextField inherits Rectangle {
+    in-out property <string> text;
+    in property <string> placeholder;
+    in property <bool> enabled: true;
+    out property <bool> has-focus: input.has-focus;
+    callback edited(string);
+    callback accepted(string);
+    height: 36px;
+    border-radius: 10px;
+    background: Theme.surface;
+    border-width: 1px;
+    border-color: input.has-focus ? Theme.accent.with-alpha(0.7) : Theme.border;
+    opacity: enabled ? 1 : 0.5;
+    animate border-color, opacity { duration: Theme.fast; }
+    forward-focus: input;
+    FocusRing {
+        show: input.has-focus;
+        radius: root.border-radius;
+    }
+    if root.text == "" && !input.has-focus: Text {
+        x: 12px;
+        text: root.placeholder;
+        color: Theme.faint;
+        font-size: Theme.font-m;
+        vertical-alignment: center;
+        height: parent.height;
+        width: parent.width - 24px;
+        overflow: elide;
+    }
+    input := TextInput {
+        x: 12px;
+        width: parent.width - 24px;
+        height: parent.height;
+        text <=> root.text;
+        enabled: root.enabled;
+        color: Theme.text;
+        font-size: Theme.font-m;
+        vertical-alignment: center;
+        single-line: true;
+        selection-background-color: Theme.accent.with-alpha(0.4);
+        edited => { root.edited(self.text); }
+        accepted => { root.accepted(self.text); }
+    }
+}
+
+// Power policy: off / reduce (with a cap) / pause. `stacked` puts the choice
+// under the label, for narrow side panels.
+export component PolicyRow inherits VerticalLayout {
+    in property <bool> enabled: true;
+    in property <bool> stacked: false;
+    in property <string> label;
+    in property <string> hint;
+    in-out property <int> mode;
+    in-out property <float> fps;
+    // Range of the `reduce` cap slider (Backend.fps-min, Backend.reduce-fps-max).
+    in property <int> fps-minimum;
+    in property <int> fps-maximum;
+    // Monitor dots on the mode options; `slider: false` leaves the cap to a
+    // MultiKnobSlider placed after the row (several checked monitors).
+    in property <[DotList]> dots: [];
+    in property <bool> slider: true;
+    callback edited();
+    HorizontalLayout {
+        spacing: 12px;
+        VerticalLayout {
+            horizontal-stretch: 1;
+            alignment: center;
+            spacing: 1px;
+            Text {
+                text: root.label;
+                color: Theme.text;
+                font-size: Theme.font-m;
+                wrap: word-wrap;
+                min-width: 0px;
+            }
+            Text {
+                text: root.hint;
+                color: Theme.faint;
+                font-size: Theme.font-xs;
+                wrap: word-wrap;
+                min-width: 0px;
+            }
+        }
+        if !root.stacked: Segmented {
+            accessible-label: root.label;
+            width: 372px;
+            y: (parent.height - self.height) / 2;
+            options: [@tr("As usual"), @tr("Fewer frames"), @tr("Pause")];
+            enabled: root.enabled;
+            current <=> root.mode;
+            changed => { root.edited(); }
+        }
+    }
+    if root.stacked: VerticalLayout {
+        padding-top: 6px;
+        Segmented {
+            accessible-label: root.label;
+            dots: root.dots;
+            options: [@tr("As usual"), @tr("Fewer frames"), @tr("Pause")];
+            enabled: root.enabled;
+            current <=> root.mode;
+            changed => { root.edited(); }
+        }
+    }
+    cap-reveal := Reveal {
+        shown: root.mode == 1 && root.slider;
+        top-gap: 6px;
+        HorizontalLayout {
+            spacing: 10px;
+            Slider {
+                horizontal-stretch: 1;
+                enabled: root.enabled && cap-reveal.shown;
+                accessible-label: @tr("{}: frames per second", root.label);
+                minimum: root.fps-minimum;
+                maximum: root.fps-maximum;
+                step: 1;
+                value <=> root.fps;
+                changed(v) => {
+                    root.fps = round(v);
+                }
+                released => { root.edited(); }
+            }
+            Text {
+                width: 64px;
+                text: @tr("{} fps", round(root.fps));
+                color: Theme.muted;
+                font-size: Theme.font-s;
+                horizontal-alignment: right;
+                vertical-alignment: center;
+            }
+        }
+    }
+}

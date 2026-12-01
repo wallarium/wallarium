@@ -1,0 +1,135 @@
+"""packaging/linux/install.sh and uninstall.sh on a temporary HOME with a fake systemctl.
+
+The archive holds fake ELF binaries; nothing is started and the user's systemd is never asked:
+the fake systemctl answers every call itself and logs it.
+"""
+
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+
+TOOLS = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(TOOLS))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import package_release as release  # noqa: E402
+from test_package_release import ENVIRON, make_checkout, make_target, BINARIES  # noqa: E402
+
+FAKE_SYSTEMCTL = """#!/bin/sh
+echo "systemctl $*" >> "$(dirname "$0")/systemctl.log"
+case "$*" in
+  *is-active*) echo inactive; exit 3 ;;
+esac
+exit 0
+"""
+
+
+class LinuxInstall(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.dir = Path(tempfile.mkdtemp())
+        checkout = make_checkout(cls.dir / "checkout")
+        target = make_target(cls.dir / "target")
+        result = release.build(str(target), str(cls.dir / "out"), "0.0.1", checkout=str(checkout),
+                               environ=ENVIRON, strip=None)
+        cls.release_id = result["release"]
+        unpack = cls.dir / "unpack"
+        unpack.mkdir()
+        subprocess.run(["tar", "--zstd", "-xf", result["archive"], "-C", str(unpack)], check=True)
+        cls.archive = unpack / "wallarium-0.0.1-x86_64-linux"
+
+    @classmethod
+    def tearDownClass(cls):
+        shutil.rmtree(cls.dir)
+
+    def setUp(self):
+        self.home = Path(tempfile.mkdtemp(dir=self.dir))
+        self.stub = Path(tempfile.mkdtemp(dir=self.dir))
+        self.systemctl = self.stub / "systemctl"
+        self.systemctl.write_text(FAKE_SYSTEMCTL)
+        self.systemctl.chmod(0o755)
+
+    def run_script(self, name, *arguments):
+        env = {"HOME": str(self.home), "PATH": "/usr/bin:/bin", "TMPDIR": str(self.dir)}
+        return subprocess.run(["/bin/sh", str(self.archive / name), *arguments, "--systemctl", str(self.systemctl)],
+                              env=env, capture_output=True, text=True, timeout=120, check=False)
+
+    def install(self, *arguments):
+        return self.run_script("install.sh", "--no-cef", "--no-start", "--skip-checks", *arguments)
+
+    def test_install_reinstall_and_uninstall(self):
+        done = self.install()
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        release_dir = self.home / ".local/opt/wallarium/releases" / self.release_id
+        self.assertTrue((release_dir / "release-info.json").is_file())
+        launcher = (self.home / ".local/bin/wallarium-session").read_text()
+        self.assertIn(f"\nengine='{release_dir}/bin/wallarium'\n", launcher)
+        self.assertTrue((self.home / ".config/systemd/user/wallarium.service").is_file())
+        record = json.loads((self.home / ".local/share/wallarium/install.json").read_text())
+        self.assertEqual(record["engine"], f"{release_dir}/bin/wallarium")
+        self.assertEqual(set(record["workers"]), {"shader", "script", "cef_helper"})
+        self.assertTrue(all(path.startswith(str(release_dir) + "/") for path in record["workers"].values()))
+        self.assertNotIn("cef_runtime", record)
+        picker = (self.home / ".local/share/applications/wallarium-picker.desktop").read_text()
+        self.assertIn(f"Exec={release_dir}/bin/wallarium-picker", picker)
+        for name in ("wallarium", "wallarium-picker", "wallarium-tray"):
+            self.assertEqual(os.readlink(self.home / ".local/bin" / name), f"{release_dir}/bin/{name}")
+        log = (self.stub / "systemctl.log").read_text()
+        self.assertNotIn(" start ", log)
+        self.assertNotIn("import-environment", log)
+
+        again = self.install()
+        self.assertEqual(again.returncode, 0, again.stdout + again.stderr)
+        self.assertIn("already", again.stdout)
+
+        (self.home / ".config/wallarium").mkdir(parents=True)
+        (self.home / ".config/wallarium/desired.json").write_text("{}")
+        gone = self.run_script("uninstall.sh")
+        self.assertEqual(gone.returncode, 0, gone.stdout + gone.stderr)
+        self.assertFalse((self.home / ".local/opt/wallarium").exists())
+        self.assertFalse((self.home / ".local/bin/wallarium-session").exists())
+        self.assertFalse((self.home / ".config/systemd/user/wallarium.service").exists())
+        self.assertFalse((self.home / ".local/share/wallarium/install.json").exists())
+        self.assertFalse((self.home / ".local/share/applications/wallarium-picker.desktop").exists())
+        for name in ("wallarium", "wallarium-picker", "wallarium-tray"):
+            self.assertFalse(os.path.lexists(self.home / ".local/bin" / name), name)
+        self.assertTrue((self.home / ".config/wallarium/desired.json").exists())
+
+        purged = self.run_script("uninstall.sh", "--purge")
+        self.assertEqual(purged.returncode, 0, purged.stdout + purged.stderr)
+        self.assertFalse((self.home / ".config/wallarium").exists())
+
+    def test_a_cef_archive_with_a_wrong_sha256_installs_nothing(self):
+        fake = self.dir / "fake-cef.tar.bz2"
+        fake.write_bytes(b"not cef")
+        done = self.run_script("install.sh", "--no-start", "--skip-checks", "--cef-archive", str(fake))
+        self.assertNotEqual(done.returncode, 0)
+        self.assertIn("SHA-256", done.stderr)
+        self.assertFalse((self.home / ".local/opt").exists())
+        self.assertFalse((self.home / ".local/bin/wallarium-session").exists())
+
+    def test_a_damaged_unpacked_archive_is_refused(self):
+        copy = self.dir / "damaged"
+        shutil.copytree(self.archive, copy)
+        self.addCleanup(shutil.rmtree, copy)
+        (copy / "bin/wallarium-tray").write_bytes(b"\x7fELF changed")
+        env = {"HOME": str(self.home), "PATH": "/usr/bin:/bin", "TMPDIR": str(self.dir)}
+        done = subprocess.run(["/bin/sh", str(copy / "install.sh"), "--no-cef", "--no-start", "--skip-checks",
+                               "--systemctl", str(self.systemctl)], env=env, capture_output=True, text=True,
+                              timeout=120, check=False)
+        self.assertNotEqual(done.returncode, 0)
+        self.assertIn("damaged", done.stderr)
+        self.assertFalse((self.home / ".local/opt/wallarium/releases" / self.release_id).exists())
+
+    def test_contradicting_flags_are_refused(self):
+        done = self.run_script("install.sh", "--no-start", "--niri-autostart")
+        self.assertNotEqual(done.returncode, 0)
+        self.assertIn("contradict", done.stderr)
+
+
+if __name__ == "__main__":
+    unittest.main()

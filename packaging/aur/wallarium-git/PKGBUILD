@@ -1,0 +1,171 @@
+# Layout (decisions `platform/wlr-host-env-crate`, `platform/trusted-external-tool`, `groups/service-attestation-by-contract`: everything root-owned beneath /usr):
+#   /usr/lib/wallarium/bin/        engine, helpers, workers, picker, tray
+#   /usr/lib/wallarium/wallarium-session   service launcher
+#   /usr/lib/systemd/user/wallarium.service       user unit (not enabled)
+#   /usr/bin/{wallarium,wallarium-picker,wallarium-tray,wallarium-session}
+#                                                             symlinks for the shell
+# The launcher and the unit are generated from dist/systemd (the same templates
+# engine-install uses), only with the system paths substituted. The CEF runtime
+# for Web wallpapers is the separate package wallarium-cef135-bin.
+
+pkgname=wallarium-git
+_name=wallarium
+pkgver=0.0.1.r0.g0000000
+pkgrel=1
+pkgdesc='Live wallpaper engine for Wayland (Wallpaper Engine scenes, video and web wallpapers)'
+arch=('x86_64')
+url='https://github.com/wallarium/wallarium'
+license=('GPL-3.0-or-later')
+depends=(
+  'libgcc' 'glibc'
+  'libpulse'              # linked: audio playback and analysis
+  'fontconfig'            # linked by wallarium-picker
+  'wayland'               # libwayland-client, loaded at run time
+  'libxkbcommon'          # keyboard maps for the picker, loaded at run time
+  'vulkan-icd-loader'     # libvulkan.so.1 for wgpu, loaded at run time
+  'vulkan-driver'         # any system Vulkan ICD
+  'libglvnd'              # EGL/GL for the picker (FemtoVG), loaded at run time
+  'ffmpeg'                # /usr/bin/ffmpeg, ffprobe: video, scene sound (subprocess)
+  'bubblewrap'            # /usr/bin/bwrap: web sandbox, shader/script workers
+  'systemd'               # systemd-run, systemctl, the user manager
+  'coreutils'             # /usr/bin/timeout inside the sandbox
+  'bash'                  # /usr/bin/sh for the launcher
+)
+makedepends=('git' 'cargo')
+optdepends=(
+  'wallarium-cef135-bin: web wallpapers (CEF 135 runtime in /usr/lib/wallarium/cef135)'
+)
+provides=("${_name}")
+conflicts=("${_name}")
+options=('!lto')        # the workspace sets its own thin LTO in [profile.release]
+install="${_name}.install"
+# A local build may override it: WLR_SOURCE='git+file:///abs/repo#commit=<sha>'.
+source=("${_name}::${WLR_SOURCE:-git+https://github.com/wallarium/wallarium.git}")
+sha256sums=('SKIP')
+
+_libdir="/usr/lib/${_name}"
+_bins=(wallarium wlr-cef-helper wlr-shader-worker wlr-script-worker wallarium-picker wallarium-tray)
+
+# Fails when pattern $1 is in file $2. A plain `! grep` would not stop makepkg: errexit ignores a
+# negated command.
+_absent() {
+  if grep -q -- "$1" "$2"; then
+    echo "$2: unexpected $1" >&2
+    return 1
+  fi
+}
+
+# The package's install.json for libdir $1, from install.json.in (also read by the manager's test
+# `aur_package_install_json_admits_scene_and_web`). `workers` and `cef_runtime` are the manager's
+# trusted helper paths (decision `packaging/worker-paths-install-property`); without them Scene and Web
+# are unavailable. cef_runtime points into wallarium-cef135-bin (optional): without that
+# package the manager reports Web wallpapers unavailable with the reason, no path is guessed.
+# Run in the source checkout.
+_install_json() {
+  sed "s|@LIBDIR@|$1|g" packaging/aur/wallarium-git/install.json.in
+}
+
+pkgver() {
+  cd "${_name}"
+  local version
+  version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n1)
+  printf '%s.r%s.g%s' "${version}" "$(git rev-list --count HEAD)" "$(git rev-parse --short=8 HEAD)"
+}
+
+prepare() {
+  cd "${_name}"
+  # rust-toolchain.toml pins the toolchain; with rustup it is used, with the
+  # distribution rust its version must be at least the workspace rust-version.
+  cargo fetch --locked --target "$(rustc -vV | sed -n 's/host: //p')"
+}
+
+_flags() {
+  export CARGO_TARGET_DIR=target
+  # makepkg's RUSTFLAGS replace .cargo/config.toml: keep its frame pointers
+  # (decision `perf/release-profile-settings`). Remap build paths (build-script OUT_DIR sources of
+  # rquickjs-sys, glutin, slint) so the package carries no $srcdir.
+  # The rustup rust-src paths of inlined std code too.
+  local sysroot commit
+  sysroot=$(rustc --print sysroot)
+  commit=$(rustc -vV | sed -n 's/^commit-hash: //p')
+  export RUSTFLAGS="${RUSTFLAGS:-} -C force-frame-pointers=yes --remap-path-prefix=${srcdir}=/usr/src/${_name}"
+  RUSTFLAGS+=" --remap-path-prefix=${sysroot}/lib/rustlib/src/rust=/rustc/${commit}"
+  export CFLAGS="${CFLAGS:-} -ffile-prefix-map=${srcdir}=/usr/src/${_name}"
+}
+
+build() {
+  cd "${_name}"
+  _flags
+  cargo build --frozen --release --workspace --bins
+}
+
+check() {
+  cd "${_name}"
+  _flags
+  # CPU-only checks of the trusted-path rules the installed layout depends on.
+  # The engine's GPU, compositor and CEF tests cannot run in a build chroot.
+  cargo test --frozen --release -p wlr-host-env
+}
+
+package() {
+  cd "${_name}"
+
+  local bin
+  for bin in "${_bins[@]}"; do
+    install -Dm0755 "target/release/${bin}" "${pkgdir}${_libdir}/bin/${bin}"
+  done
+
+  # Launcher: the release template with the installed engine path. Mode 0755
+  # root-owned satisfies decision `groups/service-attestation-by-contract` (owned by root, no group/other write).
+  sed "s|@ENGINE@|${_libdir}/bin/wallarium|" dist/systemd/wallarium-session.in \
+    > wallarium-session
+  grep -qx "engine='${_libdir}/bin/wallarium'" wallarium-session
+  _absent '@ENGINE@' wallarium-session
+  install -Dm0755 wallarium-session "${pkgdir}${_libdir}/wallarium-session"
+
+  # Unit: the release unit with the launcher path; same contract (decision `manager/service-contract-no-execstartpost`).
+  sed -e "s|%h/.local/bin/wallarium-session|${_libdir}/wallarium-session|g" \
+    -e '1i # Packaged copy of dist/systemd/wallarium.service (launcher path substituted).' \
+    dist/systemd/wallarium.service > wallarium.service
+  grep -qx "ExecStart=${_libdir}/wallarium-session serve" wallarium.service
+  grep -qx "ExecStop=${_libdir}/wallarium-session stop" wallarium.service
+  _absent '^ExecStartPost' wallarium.service
+  _absent '%h' wallarium.service
+  install -Dm0644 wallarium.service \
+    "${pkgdir}/usr/lib/systemd/user/wallarium.service"
+
+  # System install record (decision `packaging/system-install-json`): read-only fallback for package installs; a user
+  # $XDG_DATA_HOME/wallarium/install.json takes precedence as a whole file.
+  _install_json "${_libdir}" > install.json
+  _absent '@' install.json
+  install -Dm0644 install.json "${pkgdir}/usr/share/${_name}/install.json"
+
+  install -dm0755 "${pkgdir}/usr/bin"
+  for bin in wallarium wallarium-picker wallarium-tray; do
+    ln -s "../lib/${_name}/bin/${bin}" "${pkgdir}/usr/bin/${bin}"
+  done
+  ln -s "../lib/${_name}/wallarium-session" "${pkgdir}/usr/bin/wallarium-session"
+
+  # Desktop entries keep Exec=<name>, resolved through /usr/bin.
+  install -Dm0644 -t "${pkgdir}/usr/share/applications" \
+    crates/wlr-gui/data/wallarium-picker.desktop crates/wlr-gui/data/wallarium-tray.desktop
+  # X11 session hook (decision `platform/x11-xdg-autostart`): OnlyShowIn keeps it
+  # to Cinnamon, XFCE and MATE; Exec=wallarium-session resolves through /usr/bin.
+  install -Dm0644 dist/xdg/wallarium.desktop \
+    "${pkgdir}/etc/xdg/autostart/wallarium.desktop"
+  install -Dm0644 crates/wlr-gui/data/wallarium.svg \
+    "${pkgdir}/usr/share/icons/hicolor/scalable/apps/wallarium.svg"
+  local size
+  for size in 22 32 48 64 128 256; do
+    install -Dm0644 "crates/wlr-gui/data/icons/wallarium-${size}.png" \
+      "${pkgdir}/usr/share/icons/hicolor/${size}x${size}/apps/wallarium.png"
+  done
+
+  install -Dm0644 -t "${pkgdir}/usr/share/licenses/${pkgname}" \
+    LICENSE THIRD-PARTY-NOTICES.md \
+    crates/wlr-gui/data/licenses/Slint-Royalty-free-2.0.md \
+    crates/wlr-gui/data/licenses/ksni-UNLICENSE.txt
+  install -Dm0644 crates/wlr-web/tools/cef135/CEF-LICENSE.txt \
+    "${pkgdir}/usr/share/licenses/${pkgname}/CEF-bindings-LICENSE.txt"
+  install -Dm0644 -t "${pkgdir}/usr/share/licenses/${pkgname}" LICENSE THIRD-PARTY-NOTICES.md
+}

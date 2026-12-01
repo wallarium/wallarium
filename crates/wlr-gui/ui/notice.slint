@@ -1,0 +1,77 @@
+import { Theme } from "theme.slint";
+
+// A content slot that stays mounted through the fade. In a layout its
+// height can collapse, or stay reserved while the content is hidden.
+export component Reveal inherits Rectangle {
+    in property <bool> shown;
+    in property <bool> reserve: false;
+    in property <length> slide: 8px;
+    in property <bool> bottom-anchored: false;
+    in property <length> top-gap: 0px;
+    in property <brush> fill: transparent;
+    in property <bool> shield-clicks: false;
+    property <length> offset: root.shown ? 0px : root.slide;
+    height: root.shown || root.reserve ? body.preferred-height + top-gap : 0px;
+    clip: true;
+    animate height, offset { duration: Theme.normal; easing: ease-out; }
+    pane := Rectangle {
+        x: 0px;
+        y: (root.bottom-anchored ? root.height - self.height : root.top-gap) + root.offset;
+        width: parent.width;
+        height: body.preferred-height;
+        opacity: root.shown ? 1 : 0;
+        visible: root.shown || self.opacity > 0;
+        background: root.fill;
+        border-radius: Theme.radius-m;
+        animate opacity { duration: Theme.normal; easing: ease-out; }
+        TouchArea { enabled: root.shield-clicks && root.shown; }
+        body := VerticalLayout {
+            @children
+        }
+    }
+}
+
+export component PageEnter inherits Rectangle {
+    in property <bool> active;
+    in property <bool> warm: false;
+    in property <length> slide: 6px;
+    in property <duration> duration: Theme.normal;
+    in property <color> veil-color: transparent;
+    property <bool> has-veil: root.veil-color.alpha > 0;
+    property <bool> warming: root.warm && !root.active;
+    property <bool> entered: false;
+    out property <float> progress: root.entered ? 1 : 0;
+    visible: root.active || root.warm;
+    animate progress { duration: root.entered ? root.duration : 0ms; easing: ease-out; }
+    changed active => {
+        if !root.active { root.entered = false; }
+    }
+    Timer {
+        interval: 8ms;
+        running: root.active && !root.entered;
+        triggered => {
+            // Read the starting value even if this page has never been painted.
+            let initial-progress = root.progress;
+            root.entered = true;
+        }
+    }
+    // Full opacity on the content and a childless veil avoid a compositing layer.
+    Rectangle {
+        // Clip the warming subtree above the window to keep it out of hit tests and Tab traversal.
+        // Femtovg still draws the opacity layer into a texture at the content's full size.
+        y: root.warming ? -root.absolute-position.y - root.height - 1px : root.slide * (1 - root.progress);
+        clip: root.warming;
+        opacity: root.warming ? 0 : root.has-veil ? 1 : root.progress;
+        visible: root.warming || self.opacity > 0;
+        @children
+    }
+    Rectangle {
+        x: 0px;
+        y: 0px;
+        width: root.width;
+        height: root.height;
+        background: root.veil-color;
+        opacity: 1 - root.progress;
+        visible: root.active && root.has-veil && root.progress < 1;
+    }
+}

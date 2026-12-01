@@ -1,0 +1,712 @@
+//! The manager CLI speaks control protocol v2 through `wlr_control::client`.
+//! A successful hello is required before any command. `quiesce` pins the
+//! manager before hello and succeeds only after that process exits.
+
+use std::{
+    path::Path,
+    time::{Duration, Instant},
+};
+
+use anyhow::{Context, Result, bail, ensure};
+use serde_json::{Value, json};
+use wlr_control::{
+    client::{Client, ClientError, ClientOptions},
+    protocol::{
+        DesiredConfig, DesktopMode, ErrorBody, OutputSet, Reply, Request, parse_manager_settings,
+    },
+};
+
+use super::{CLIENT_RETRY_BUDGET, QUIESCE_CLIENT_BUDGET, check_directory};
+
+const CLIENT_NAME: &str = concat!("wallarium-cli/", env!("CARGO_PKG_VERSION"));
+const PROTOCOL_MISMATCH: &str = "manager is running a different control protocol version. Restart the service with the matching version";
+
+/// Sends the CLI request `cli` (`command`, `outputs`, `config`, validated by
+/// `manager_runtime::cli`) as a v2 command, printing the result as JSON on
+/// stdout. A refusal is printed as `{"ok":false,"code":…,"error":…}` and
+/// fails the command.
+pub(super) fn run(directory: &Path, cli: &Value) -> Result<()> {
+    let client = Client::new(
+        directory.join("manager.sock"),
+        ClientOptions::new(CLIENT_NAME),
+    );
+    let request = match v2_request(cli)? {
+        Some(request) => request,
+        // `set-settings --shared-processes`: the other settings as status
+        // reports them, with this one changed.
+        None => {
+            let shared = cli["shared_processes"]
+                .as_bool()
+                .context("set-settings needs a setting")?;
+            let mut manager = match client.request(Request::Status {}) {
+                Ok(Reply::Status(status)) => status.settings,
+                Ok(other) => bail!("status answered {other:?}"),
+                Err(error) => return answer(Err(error)),
+            };
+            manager.shared_processes = Some(shared);
+            Request::SetSettings { manager }
+        }
+    };
+    answer(client.request(request))
+}
+
+/// Prints the reply to a CLI request or reports the failure.
+fn answer(reply: Result<Reply, ClientError>) -> Result<()> {
+    match reply {
+        Ok(reply) => {
+            println!("{}", serde_json::to_string_pretty(&reply)?);
+            Ok(())
+        }
+        Err(ClientError::Refused(error)) => refused(&error, false),
+        Err(ClientError::FailedAfterAccept(error)) => refused(&error, true),
+        Err(error) => {
+            let context = request_error_context(&error, "manager request failed");
+            Err(error).context(context)
+        }
+    }
+}
+
+/// Fail promptly if a connected manager does not answer the initial hello.
+const QUIESCE_HELLO_WAIT: Duration = Duration::from_secs(7);
+const _: () = assert!(
+    QUIESCE_HELLO_WAIT.as_secs() < QUIESCE_CLIENT_BUDGET.as_secs(),
+    "the hello wait must be shorter than the whole ExecStop budget"
+);
+
+/// `manager quiesce`: stop the manager and wait for its process to exit,
+/// within the whole ExecStop budget.
+pub(super) fn quiesce(directory: &Path) -> Result<()> {
+    quiesce_with_deadline(
+        directory,
+        Instant::now() + QUIESCE_CLIENT_BUDGET,
+        QUIESCE_HELLO_WAIT,
+    )
+}
+
+/// [`quiesce`] with an explicit deadline and hello wait. The offer, result
+/// and process exit share that deadline. Prints the
+/// certificate `{"ok":true,"quiescent":true,"state_present",
+/// "from_revision","revision"}` (the form installers read) only after the
+/// pinned manager exited. A refusal is printed as `{"ok":false,"code",
+/// "error","after_accept"}` and fails the command.
+pub(super) fn quiesce_with_deadline(
+    directory: &Path,
+    deadline: Instant,
+    hello_wait: Duration,
+) -> Result<()> {
+    check_directory(directory)?;
+    let mut options = ClientOptions::new(CLIENT_NAME);
+    options.retry_budget = CLIENT_RETRY_BUDGET;
+    options.reply_wait = hello_wait;
+    let client = Client::new(directory.join("manager.sock"), options);
+    match client.quiesce(deadline) {
+        Ok(done) => {
+            println!(
+                "{}",
+                json!({"ok":true,"quiescent":true,"state_present":done.state_present,
+                    "from_revision":done.from_revision,"revision":done.revision})
+            );
+            Ok(())
+        }
+        Err(ClientError::Refused(error)) => refused_quiesce(&error, false),
+        Err(ClientError::FailedAfterAccept(error)) => refused_quiesce(&error, true),
+        Err(error) => {
+            let context = request_error_context(&error, "manager quiesce failed");
+            Err(error).context(context)
+        }
+    }
+}
+
+fn request_error_context(error: &ClientError, otherwise: &'static str) -> &'static str {
+    match error {
+        ClientError::UnsupportedProtocol { .. } => PROTOCOL_MISMATCH,
+        _ => otherwise,
+    }
+}
+
+fn refused_quiesce(error: &ErrorBody, accepted: bool) -> Result<()> {
+    println!(
+        "{}",
+        json!({"ok":false,"code":error.code,"error":error.message,"after_accept":accepted})
+    );
+    if accepted {
+        bail!(
+            "manager did not prove quiescence ({}): {}",
+            error.code,
+            error.message
+        )
+    }
+    bail!(
+        "manager refused quiesce ({}): {}",
+        error.code,
+        error.message
+    )
+}
+
+fn refused(error: &ErrorBody, accepted: bool) -> Result<()> {
+    let mut report = json!({
+        "ok": false,
+        "code": error.code,
+        "error": error.message,
+        "after_accept": accepted,
+    });
+    // A stale precondition shows what to base the next attempt on.
+    if let Some(assignment) = &error.assignment {
+        report["assignment"] = serde_json::to_value(assignment)?;
+    }
+    if let Some(audio) = &error.audio {
+        report["audio"] = serde_json::to_value(audio)?;
+    }
+    println!("{}", serde_json::to_string_pretty(&report)?);
+    bail!("manager request refused ({})", error.code)
+}
+
+/// The v2 form of a CLI request already validated by `manager_runtime::cli`;
+/// `None` for `set-settings --shared-processes`, which needs the current
+/// settings first.
+fn v2_request(cli: &Value) -> Result<Option<Request>> {
+    let outputs = cli["outputs"]
+        .as_array()
+        .map(|names| {
+            let names = names
+                .iter()
+                .map(|name| {
+                    name.as_str()
+                        .map(str::to_owned)
+                        .context("invalid output name")
+                })
+                .collect::<Result<Vec<_>>>()?;
+            OutputSet::new(names).map_err(|error| anyhow::anyhow!("--output: {error}"))
+        })
+        .transpose()?;
+    Ok(Some(
+        match cli["command"].as_str().context("manager command missing")? {
+            "status" => Request::Status {},
+            "start" => Request::Start { outputs },
+            "stop" => Request::Stop { outputs },
+            "recover" => Request::Recover { outputs },
+            "pause" => Request::Pause { outputs },
+            "resume" => Request::Resume { outputs },
+            "apply" => Request::Apply {
+                config: serde_json::from_value::<DesiredConfig>(cli["config"].clone())
+                    .context("apply config does not fit the control protocol")?,
+                outputs,
+            },
+            "desktop-policy" => Request::DesktopPolicy {
+                mode: match cli["config"]["mode"].as_str() {
+                    Some("off") => DesktopMode::Off,
+                    Some("auto") => DesktopMode::Auto,
+                    Some("niri") => bail!("desktop policy mode \"niri\" was renamed to \"auto\""),
+                    _ => bail!("unsupported desktop policy mode"),
+                },
+            },
+            "set-assignment" => {
+                let mut body = cli["config"].clone();
+                let fields = body
+                    .as_object_mut()
+                    .context("set-assignment config must be a JSON object")?;
+                ensure!(
+                    !fields.contains_key("type"),
+                    "set-assignment config takes only assignments, expected_assignment and wallpapers"
+                );
+                fields.insert("type".into(), json!("set-assignment"));
+                let request = serde_json::from_value::<Request>(body)
+                    .context("set-assignment config does not fit the control protocol")?;
+                ensure!(
+                    matches!(request, Request::SetAssignment { .. }),
+                    "set-assignment config is not a set-assignment"
+                );
+                request
+            }
+            "set-wallpaper-audio" => {
+                let mut body = cli["config"].clone();
+                let fields = body
+                    .as_object_mut()
+                    .context("set-wallpaper-audio config must be a JSON object")?;
+                ensure!(
+                    !fields.contains_key("type"),
+                    "set-wallpaper-audio config takes only wallpaper, audio and expected_audio"
+                );
+                fields.insert("type".into(), json!("set-wallpaper-audio"));
+                let request = serde_json::from_value::<Request>(body)
+                    .context("set-wallpaper-audio config does not fit the control protocol")?;
+                ensure!(
+                    matches!(request, Request::SetWallpaperAudio { .. }),
+                    "set-wallpaper-audio config is not a set-wallpaper-audio"
+                );
+                request
+            }
+            "forget-output" => Request::ForgetOutput {
+                outputs: outputs.context("forget-output requires --output")?,
+            },
+            "set-settings" if cli.get("config").is_none() => return Ok(None),
+            "set-settings" => Request::SetSettings {
+                // The section is complete: a misspelt key would silently
+                // reset that setting to its default.
+                manager: parse_manager_settings(cli["config"].clone())
+                    .context("invalid set-settings config")?,
+            },
+            other => bail!("{other} is not a CLI command of the control protocol"),
+        },
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{
+        fs::{self, DirBuilder},
+        io::{BufRead, BufReader, Write},
+        os::unix::{
+            fs::DirBuilderExt,
+            net::{UnixListener, UnixStream},
+        },
+        process::{Command, Stdio},
+        sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        },
+        thread,
+    };
+
+    use wlr_control::{
+        framing::{FrameError, FrameReader, write_frame},
+        protocol::{Capability, ClientFrame, Offer, PROTOCOL_VERSION, ServerFrame, ServerHello},
+    };
+
+    use super::*;
+
+    /// A v2 manager executes `pause`, then answers with a frame the client
+    /// cannot decode. The command may have run, so the CLI must report the
+    /// failure without repeating the command.
+    #[test]
+    fn undecodable_reply_after_the_request_fails_without_retry() {
+        let directory = std::env::temp_dir().join(format!(
+            "wlr-app-manager-client-{}-{:?}",
+            std::process::id(),
+            thread::current().id()
+        ));
+        std::fs::create_dir_all(&directory).unwrap();
+        let socket = directory.join("manager.sock");
+        let _ = std::fs::remove_file(&socket);
+        let listener = UnixListener::bind(&socket).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let connections = Arc::new(AtomicUsize::new(0));
+        let executed = Arc::new(AtomicUsize::new(0));
+        let (seen, ran) = (Arc::clone(&connections), Arc::clone(&executed));
+        let server = thread::spawn(move || {
+            let until = Instant::now() + Duration::from_secs(3);
+            while Instant::now() < until {
+                let Ok((stream, _)) = listener.accept() else {
+                    thread::sleep(Duration::from_millis(5));
+                    continue;
+                };
+                if seen.fetch_add(1, Ordering::SeqCst) > 0 {
+                    continue; // a repeat: counted, then dropped
+                }
+                stream.set_nonblocking(false).unwrap();
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut writer = stream;
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                assert!(line.contains("\"hello\""), "{line}");
+                writer
+                    .write_all(
+                        b"{\"hello\":{\"protocol\":3,\"server\":\"test/1\",\"capabilities\":[]}}\n",
+                    )
+                    .unwrap();
+                line.clear();
+                reader.read_line(&mut line).unwrap();
+                assert!(line.contains("\"pause\""), "{line}");
+                ran.fetch_add(1, Ordering::SeqCst);
+                let id: Value = serde_json::from_str(&line).unwrap();
+                writer
+                    .write_all(
+                        format!(
+                            "{{\"id\":{},\"result\":{{\"type\":\"from-the-future\"}}}}\n",
+                            id["id"]
+                        )
+                        .as_bytes(),
+                    )
+                    .unwrap();
+            }
+        });
+        let result = run(&directory, &json!({"command":"pause"}));
+        server.join().unwrap();
+        let _ = std::fs::remove_dir_all(&directory);
+        assert!(result.is_err(), "an undecodable reply is a failure");
+        assert_eq!(executed.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            connections.load(Ordering::SeqCst),
+            1,
+            "the executed command was sent again"
+        );
+    }
+
+    /// A private directory for a fake manager socket.
+    fn directory(tag: &str) -> std::path::PathBuf {
+        let directory = std::env::temp_dir().join(format!(
+            "wlr-app-manager-client-{tag}-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&directory);
+        DirBuilder::new().mode(0o700).create(&directory).unwrap();
+        directory
+    }
+
+    /// A v2 manager that serves `answers.len()` connections in turn: hello,
+    /// one request, then the frame `answers[i]` gives for that request's id.
+    /// Returns the `request` members it read.
+    fn fake_manager(
+        directory: &Path,
+        answers: Vec<fn(u64) -> Value>,
+    ) -> thread::JoinHandle<Vec<Value>> {
+        let listener = UnixListener::bind(directory.join("manager.sock")).unwrap();
+        thread::spawn(move || {
+            let mut requests = Vec::new();
+            for answer in answers {
+                let mut peer = fake_manager_peer(&listener);
+                let frame: Value = peer.read().unwrap().unwrap();
+                requests.push(frame["request"].clone());
+                let id = frame["id"].as_u64().unwrap();
+                write_frame(peer.get_mut(), &answer(id)).unwrap();
+            }
+            requests
+        })
+    }
+
+    fn fake_manager_peer(listener: &UnixListener) -> FrameReader<UnixStream> {
+        let (stream, _) = listener.accept().unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let mut peer = FrameReader::new(stream);
+        assert!(matches!(peer.read().unwrap(), Some(ClientFrame::Hello(_))));
+        write_frame(
+            peer.get_mut(),
+            &ServerFrame::Hello(ServerHello {
+                protocol: PROTOCOL_VERSION,
+                server: "test/1".into(),
+                capabilities: vec![
+                    Capability::SetAssignment,
+                    Capability::AssignmentPrecondition,
+                    Capability::Settings,
+                    Capability::WallpaperAudio,
+                ],
+            }),
+        )
+        .unwrap();
+        peer
+    }
+
+    fn quiesce_request(listener: &UnixListener) -> (FrameReader<UnixStream>, u64) {
+        use rustix::event::{PollFd, PollFlags, Timespec, poll};
+
+        let mut fds = [PollFd::new(listener, PollFlags::IN)];
+        let timeout = Timespec::try_from(Duration::from_secs(5)).unwrap();
+        assert_eq!(
+            poll(&mut fds, Some(&timeout)).unwrap(),
+            1,
+            "quiesce client did not connect"
+        );
+        let mut peer = fake_manager_peer(listener);
+        let Some(ClientFrame::Request {
+            id,
+            request: Request::Quiesce {},
+        }) = peer.read().unwrap()
+        else {
+            panic!("expected a quiesce request");
+        };
+        (peer, id)
+    }
+
+    const QUIESCE_HELLO_WAIT_TEST: Duration = Duration::from_millis(200);
+    const QUIESCE_PEER_DIRECTORY: &str = "WLR_TEST_LATE_QUIESCE_PEER_DIRECTORY";
+
+    fn quiesce_offer(id: u64) -> ServerFrame {
+        ServerFrame::Offer {
+            id,
+            offer: Offer {
+                token: 4,
+                meaning: "quiesce-request".into(),
+            },
+        }
+    }
+
+    #[test]
+    fn late_quiesce_offer_within_budget_is_accepted() {
+        // Run the fake manager in a separate process so the pinned peer can exit.
+        if let Some(directory) = std::env::var_os(QUIESCE_PEER_DIRECTORY) {
+            let listener = UnixListener::bind(Path::new(&directory).join("manager.sock")).unwrap();
+            println!("QUIESCE-PEER-READY");
+            let (mut peer, id) = quiesce_request(&listener);
+            thread::sleep(Duration::from_millis(600));
+            write_frame(peer.get_mut(), &quiesce_offer(id)).unwrap();
+            assert!(matches!(
+                peer.read().unwrap(),
+                Some(ClientFrame::Accept { id: accept_id, token: 4 }) if accept_id == id
+            ));
+            write_frame(
+                peer.get_mut(),
+                &ServerFrame::Result {
+                    id,
+                    reply: Reply::Quiesced {
+                        state_present: true,
+                        from_revision: 3,
+                        revision: 4,
+                    },
+                },
+            )
+            .unwrap();
+            return;
+        }
+
+        let directory = directory("late-offer");
+        let mut child = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "manager_runtime::client::tests::late_quiesce_offer_within_budget_is_accepted",
+                "--nocapture",
+            ])
+            .env(QUIESCE_PEER_DIRECTORY, &directory)
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut stdout = BufReader::new(child.stdout.take().unwrap());
+        let mut line = String::new();
+        loop {
+            assert_ne!(
+                stdout.read_line(&mut line).unwrap(),
+                0,
+                "fake manager did not start"
+            );
+            if line.contains("QUIESCE-PEER-READY") {
+                break;
+            }
+            line.clear();
+        }
+        let result = quiesce_with_deadline(
+            &directory,
+            Instant::now() + Duration::from_secs(5),
+            QUIESCE_HELLO_WAIT_TEST,
+        );
+        if result.is_err() {
+            let _ = child.kill();
+        }
+        let status = child.wait().unwrap();
+        fs::remove_dir_all(&directory).unwrap();
+        assert!(
+            result.is_ok(),
+            "the late offer should be accepted: {result:?}"
+        );
+        assert!(status.success(), "fake manager failed: {status}");
+    }
+
+    #[test]
+    fn quiesce_offer_after_the_deadline_is_rejected() {
+        let directory = directory("expired-offer");
+        let listener = UnixListener::bind(directory.join("manager.sock")).unwrap();
+        let started = Instant::now();
+        let budget = Duration::from_millis(800);
+        let deadline = started + budget;
+        let manager = thread::spawn(move || {
+            let (mut peer, id) = quiesce_request(&listener);
+            let offer_at = deadline + Duration::from_millis(200);
+            thread::sleep(offer_at.saturating_duration_since(Instant::now()));
+            match write_frame(peer.get_mut(), &quiesce_offer(id)) {
+                Ok(()) => {}
+                Err(FrameError::Io(error))
+                    if matches!(
+                        error.kind(),
+                        std::io::ErrorKind::BrokenPipe | std::io::ErrorKind::ConnectionReset
+                    ) => {}
+                Err(error) => panic!("sending late offer: {error:?}"),
+            }
+            peer.read::<ClientFrame>().unwrap()
+        });
+        let result = quiesce_with_deadline(&directory, deadline, QUIESCE_HELLO_WAIT_TEST);
+        let finished = Instant::now();
+        let after_offer = manager.join().unwrap();
+        fs::remove_dir_all(&directory).unwrap();
+
+        let error = result.expect_err("an offer after the deadline must fail");
+        assert!(
+            matches!(
+                error.downcast_ref::<ClientError>(),
+                Some(ClientError::Timeout { .. })
+            ),
+            "{error:#}"
+        );
+        assert!(
+            finished >= deadline,
+            "client stopped after {:?} of the {budget:?} exchange",
+            finished - started
+        );
+        assert!(after_offer.is_none(), "client sent {after_offer:?}");
+    }
+
+    fn refused(id: u64) -> Value {
+        json!({"id":id,"error":{"code":"not-supported","message":"fake manager"}})
+    }
+
+    /// The CLI forms reach the manager as protocol commands: several
+    /// outputs as one set, `set-assignment` with its map, precondition and
+    /// wallpaper records, `set-wallpaper-audio`, `forget-output`,
+    /// `set-settings` with the complete section.
+    #[test]
+    fn cli_forms_reach_the_manager_as_protocol_commands() {
+        let assignment = json!({"output":"A","project":"/p/a","fps":24});
+        let cases = [
+            (
+                json!({"command":"stop","outputs":["A","B"]}),
+                json!({"type":"stop","outputs":["A","B"]}),
+            ),
+            (
+                json!({"command":"start","outputs":null}),
+                json!({"type":"start"}),
+            ),
+            (
+                json!({"command":"forget-output","outputs":["DP-9"]}),
+                json!({"type":"forget-output","outputs":["DP-9"]}),
+            ),
+            (
+                json!({"command":"set-assignment","outputs":null,"config":{
+                    "assignments":{"A":assignment},
+                    "expected_assignment":{"A":null}}}),
+                json!({"type":"set-assignment","assignments":{"A":assignment},
+                    "expected_assignment":{"A":null}}),
+            ),
+            (
+                json!({"command":"set-assignment","outputs":null,"config":{
+                    "assignments":{"A":assignment},
+                    "wallpapers":{"/p/a":{"audio":{"volume":30}}}}}),
+                json!({"type":"set-assignment","assignments":{"A":assignment},
+                    "wallpapers":{"/p/a":{"audio":{"volume":30}}}}),
+            ),
+            (
+                json!({"command":"set-wallpaper-audio","outputs":null,"config":{
+                    "wallpaper":"/p/a","audio":{"volume":40},"expected_audio":{"volume":26}}}),
+                json!({"type":"set-wallpaper-audio","wallpaper":"/p/a","audio":{"volume":40},
+                    "expected_audio":{"volume":26}}),
+            ),
+            (
+                json!({"command":"set-settings","outputs":null,
+                    "config":{"shared_processes":false}}),
+                json!({"type":"set-settings","manager":{"shared_processes":false}}),
+            ),
+        ];
+        for (index, (cli, expected)) in cases.into_iter().enumerate() {
+            let directory = directory(&format!("forms-{index}"));
+            let manager = fake_manager(&directory, vec![refused]);
+            let result = run(&directory, &cli);
+            let requests = manager.join().unwrap();
+            let _ = std::fs::remove_dir_all(&directory);
+            assert!(result.is_err(), "the fake manager refuses: {cli}");
+            assert_eq!(requests, [expected], "{cli}");
+        }
+    }
+
+    /// `set-settings --shared-processes` changes only that setting: the
+    /// others are sent back as status reports them.
+    #[test]
+    fn set_settings_shared_processes_keeps_the_other_settings() {
+        fn status(id: u64) -> Value {
+            json!({"id":id,"result":{"type":"status","revision":3,
+                "durability_unknown":false,"previous_owner_unconfirmed":false,
+                "last_error":null,"desktop_policy":{"mode":"auto"},"outputs":[],"wallpapers":[],
+                "installation":wlr_control::protocol::InstallationStatus::default(),
+                "settings":{"power":{"battery":{"mode":"pause"}},"shared_processes":true}}})
+        }
+        let directory = directory("shared-processes");
+        let manager = fake_manager(&directory, vec![status, refused]);
+        let result = run(
+            &directory,
+            &json!({"command":"set-settings","outputs":null,"shared_processes":false}),
+        );
+        let requests = manager.join().unwrap();
+        let _ = std::fs::remove_dir_all(&directory);
+        assert!(result.is_err());
+        assert_eq!(requests[0], json!({"type":"status"}));
+        assert_eq!(
+            requests[1],
+            json!({"type":"set-settings","manager":{
+                "power":{"battery":{"mode":"pause"}},"shared_processes":false}})
+        );
+    }
+
+    #[test]
+    fn set_settings_config_passes_automute_to_the_manager() {
+        let request = v2_request(&json!({
+            "command":"set-settings",
+            "outputs":null,
+            "config":{"audio":{"automute":false}},
+        }))
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            serde_json::to_value(request).unwrap(),
+            json!({"type":"set-settings","manager":{"audio":{"automute":false}}}),
+        );
+    }
+
+    #[test]
+    fn malformed_settings_config_never_builds_a_request() {
+        for (config, diagnostic) in [
+            (json!({"audio":{"automuet":false}}), "unknown field"),
+            (json!({"audio":null}), "manager.audio must be an object"),
+            (json!({"audio":{"automute":null}}), "manager.audio.automute"),
+            (json!({"shared_processes":null}), "manager.shared_processes"),
+            (
+                json!({"power":{"idle":{"mode":"reduce","fps":null}}}),
+                "manager.power.idle.fps",
+            ),
+            (
+                json!({"power":{"idle":{"mode":"pause","after_s":null}}}),
+                "manager.power.idle.after_s",
+            ),
+            (
+                json!({"power":{"locked":{"mode":"reduce","fps":null}}}),
+                "manager.power.locked.fps",
+            ),
+            (
+                json!({"power":{"battery":{"mode":"reduce","fps":null}}}),
+                "manager.power.battery.fps",
+            ),
+            (json!({"power":{"idlee":{}}}), "unknown field"),
+            (
+                json!({"power":{"idle":{"mode":"pause","after_secs":60}}}),
+                "unknown field",
+            ),
+            (json!({"power":null}), "manager.power must be an object"),
+            (
+                json!({"power":{"idle":null}}),
+                "manager.power.idle must be an object",
+            ),
+            (Value::Null, "manager settings must be an object"),
+        ] {
+            let cli = json!({"command":"set-settings","outputs":null,"config":config});
+            let error = v2_request(&cli).expect_err("malformed settings must fail before sending");
+            assert!(
+                format!("{error:#}").contains(diagnostic),
+                "{cli}: {error:#}"
+            );
+        }
+    }
+
+    /// Forms protocol 2 refuses are refused before anything is sent: a
+    /// repeated output, `set-assignment` with an output keyed by another
+    /// name or an unknown field, a misspelt settings key.
+    #[test]
+    fn malformed_forms_are_refused_before_sending() {
+        let assignment = |output: &str| json!({"output":output,"project":"/p/a"});
+        for cli in [
+            json!({"command":"stop","outputs":["A","A"]}),
+            json!({"command":"set-assignment","outputs":null,
+                "config":{"assignments":{"B":assignment("A")}}}),
+            json!({"command":"set-assignment","outputs":null,
+                "config":{"assignments":{"A":assignment("A")},"group":"desk"}}),
+            json!({"command":"set-settings","outputs":null,"config":{"shared_process":false}}),
+        ] {
+            assert!(v2_request(&cli).is_err(), "{cli}");
+        }
+    }
+}

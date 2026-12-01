@@ -1,0 +1,8 @@
+{
+  "general":{"orthogonalprojection":{"width":64,"height":32},"clearcolor":"0 0 0"},
+  "objects":[
+    {"id":1,"image":"models/panel.json","origin":"32 16 0","size":"64 32","effects":[{"file":"effects/pulse/effect.json","visible":true,"passes":[{"combos":{"AUDIOPROCESSING":1,"BLENDMODE":31,"PULSEALPHA":0,"PULSECOLOR":1},"constantshadervalues":{"frequencymin":0,"frequencymax":15,"audiobounds":"0 0.001","audioexponent":1,"audioamount":1,"tintlow":"1 1 1","tinthigh":"1 1 1"},"textures":[null,null,"fixture/mask"]}]}]},
+    {"id":2,"sound":["sounds/left.wav"],"playbackmode":"loop","volume":0.5,"startsilent":false},
+    {"id":3,"sound":["sounds/right.wav"],"playbackmode":"loop","volume":0.25,"startsilent":false}
+  ]
+}

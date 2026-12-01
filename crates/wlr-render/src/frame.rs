@@ -1,0 +1,904 @@
+use bytemuck::{Pod, Zeroable};
+use wgpu::util::DeviceExt;
+use wlr_content::{AlphaMode, CpuFrameView, CpuNv12FrameView, PixelFormat};
+
+use crate::{Gpu, ImageTarget, RenderError, shared_scene::Publication};
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Pod, Zeroable)]
+struct FrameParams {
+    crop: [f32; 2],
+    shift: [f32; 2],
+}
+
+#[derive(Debug)]
+struct Input {
+    target: ImageTarget,
+    format: PixelFormat,
+    size: [u32; 2],
+    bind: wgpu::BindGroup,
+}
+
+/// Reuses an uploaded media texture and presents placed encoded SDR frames.
+#[derive(Debug)]
+pub struct FrameRenderer {
+    pipeline: wgpu::RenderPipeline,
+    layout: wgpu::BindGroupLayout,
+    uniform: wgpu::Buffer,
+    sampler: wgpu::Sampler,
+    input: Option<Input>,
+    converted: Vec<u8>,
+    nv12: Option<Nv12Input>,
+    cpu_nv12: Option<CpuNv12Planes>,
+    #[cfg(target_os = "linux")]
+    dmabuf: crate::dmabuf::DmabufInput,
+    output_format: wgpu::TextureFormat,
+    /// Identity of this renderer's uploads, like a scene producer's: a
+    /// recreated renderer never aliases a retired one's publications.
+    producer: u64,
+    /// Successful uploads so far; the revision of [`Self::publication`].
+    uploads: u64,
+    /// The current upload, `None` before the first one and after a failed one
+    /// (its pixels may be partial).
+    publication: Option<Publication>,
+    /// How frames are placed on outputs; cover by default.
+    placement: crate::Placement,
+}
+impl FrameRenderer {
+    /// Prepares presentation without borrowing or starting a media backend.
+    ///
+    /// # Errors
+    /// Rejects output formats that would reinterpret or implicitly encode SDR colors.
+    pub fn new(gpu: &Gpu, output_format: wgpu::TextureFormat) -> Result<Self, RenderError> {
+        super::capture_is_bgra(output_format)?;
+        crate::preparation::checked(gpu, "CPU frame", || Self::prepare(gpu, output_format))
+    }
+
+    fn prepare(gpu: &Gpu, output_format: wgpu::TextureFormat) -> Result<Self, RenderError> {
+        let shader = gpu
+            .device
+            .create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some("CPU frame shader"),
+                source: wgpu::ShaderSource::Wgsl(include_str!("frame.wgsl").into()),
+            });
+        let layout = gpu
+            .device
+            .create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("CPU frame layout"),
+                entries: &[
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 0,
+                        visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+                        ty: wgpu::BindingType::Buffer {
+                            ty: wgpu::BufferBindingType::Uniform,
+                            has_dynamic_offset: false,
+                            min_binding_size: None,
+                        },
+                        count: None,
+                    },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 1,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Texture {
+                            sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                            view_dimension: wgpu::TextureViewDimension::D2,
+                            multisampled: false,
+                        },
+                        count: None,
+                    },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 2,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                        count: None,
+                    },
+                ],
+            });
+        let pipeline_layout = gpu
+            .device
+            .create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("CPU frame pipeline layout"),
+                bind_group_layouts: &[Some(&layout)],
+                immediate_size: 0,
+            });
+        let pipeline = crate::pipeline(gpu, &shader, &pipeline_layout, output_format, None);
+        let uniform = gpu
+            .device
+            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("CPU frame params"),
+                contents: bytemuck::bytes_of(&FrameParams {
+                    crop: [1.; 2],
+                    shift: [0.; 2],
+                }),
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            });
+        let sampler = gpu.device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("CPU frame sampling"),
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            ..Default::default()
+        });
+        Ok(Self {
+            pipeline,
+            layout,
+            uniform,
+            sampler,
+            input: None,
+            converted: Vec::new(),
+            nv12: None,
+            cpu_nv12: None,
+            #[cfg(target_os = "linux")]
+            dmabuf: crate::dmabuf::DmabufInput::new(&gpu.device),
+            output_format,
+            producer: crate::shared_scene::producer_identity()?,
+            uploads: 0,
+            publication: None,
+            placement: crate::Placement::default(),
+        })
+    }
+
+    /// The current upload as a publication: one decoded frame that any number
+    /// of outputs may compose ([`Self::compose`]) without uploading it again.
+    /// Changes with every successful upload; `None` before the first and after
+    /// a failed one.
+    pub fn publication(&self) -> Option<Publication> {
+        self.publication
+    }
+
+    /// Records the end of an upload attempt: a success becomes the current
+    /// publication, a failure retires it (the texture may be partial).
+    fn published<T>(&mut self, result: Result<T, RenderError>) -> Result<T, RenderError> {
+        match &result {
+            Ok(_) => {
+                self.uploads = self.uploads.checked_add(1).ok_or_else(|| {
+                    RenderError::Input("CPU frame upload counter overflow".into())
+                })?;
+                self.publication = Some(Publication::frame(self.producer, self.uploads));
+            }
+            Err(_) => self.publication = None,
+        }
+        result
+    }
+
+    fn published_cpu<T>(&mut self, result: Result<T, RenderError>) -> Result<T, RenderError> {
+        let result = self.published(result);
+        #[cfg(target_os = "linux")]
+        if result.is_ok() {
+            self.dmabuf.clear_imports();
+        }
+        result
+    }
+
+    /// Composes `publication` into `output` at the output's own extent, with
+    /// the same placement as [`Self::render`]. Several outputs of different
+    /// sizes compose one upload; nothing is uploaded or decoded again.
+    ///
+    /// # Errors
+    /// [`RenderError::StalePublication`] when `publication` is not the current
+    /// upload; an output of another format or an extent outside the budget.
+    pub fn compose(
+        &self,
+        gpu: &Gpu,
+        output: &wgpu::Texture,
+        publication: Publication,
+    ) -> Result<(), RenderError> {
+        if self.publication != Some(publication) {
+            return Err(RenderError::StalePublication {
+                requested: publication,
+                current: self.publication,
+            });
+        }
+        if output.format() != self.output_format
+            || output.dimension() != wgpu::TextureDimension::D2
+            || output.sample_count() != 1
+            || !output
+                .usage()
+                .contains(wgpu::TextureUsages::RENDER_ATTACHMENT)
+        {
+            return Err(RenderError::Input(
+                "CPU frame output requires a single-sample D2 render attachment of the renderer format"
+                    .into(),
+            ));
+        }
+        let view = output.create_view(&wgpu::TextureViewDescriptor::default());
+        self.render(gpu, &view, [output.width(), output.height()])
+    }
+
+    /// Copies validated visible rows; the borrowed decoder buffer may be released afterward.
+    ///
+    /// Same-size/same-format uploads retain the existing texture and bind group.
+    /// Straight-alpha RGB is premultiplied in encoded space before linear sampling;
+    /// the conversion reuses a bounded buffer and never reads row padding.
+    ///
+    /// # Errors
+    /// Rejects malformed or excessive input before allocation or GPU upload.
+    pub fn upload(&mut self, gpu: &Gpu, frame: CpuFrameView<'_>) -> Result<(), RenderError> {
+        self.upload_region(gpu, frame, None).map(drop)
+    }
+
+    /// Like [`FrameRenderer::upload`], but when `region` is given and the existing
+    /// texture keeps its extent and format, writes only that `[x, y, width, height]`
+    /// rectangle of `frame`. The caller guarantees that the texture already holds
+    /// `frame` outside the region. A new texture, or straight alpha, uploads the
+    /// whole frame. Returns the number of source pixel bytes written.
+    ///
+    /// # Errors
+    /// Rejects malformed frames and regions outside the frame before any GPU upload.
+    pub fn upload_region(
+        &mut self,
+        gpu: &Gpu,
+        frame: CpuFrameView<'_>,
+        region: Option<[u32; 4]>,
+    ) -> Result<u64, RenderError> {
+        let result = self.write_region(gpu, frame, region);
+        self.published_cpu(result)
+    }
+
+    /// Copies a full opaque BGRA8 Web frame into the presentation canvas.
+    ///
+    /// Returns the number of pixel bytes copied. The caller may recycle the
+    /// slot after success if subsequent writes use the same queue.
+    ///
+    /// # Errors
+    /// Rejects a mismatched source, an unsupported extent or a GPU copy failure.
+    #[cfg(target_os = "linux")]
+    pub fn present_web_texture(
+        &mut self,
+        gpu: &Gpu,
+        texture: &wgpu::Texture,
+        extent: [u32; 2],
+    ) -> Result<u64, RenderError> {
+        let [width, height] = extent;
+        let size = wgpu::Extent3d {
+            width,
+            height,
+            depth_or_array_layers: 1,
+        };
+        let result = crate::preparation::checked(gpu, "Web canvas copy", || {
+            if texture.size() != size
+                || texture.dimension() != wgpu::TextureDimension::D2
+                || texture.sample_count() != 1
+                || texture.format() != wgpu::TextureFormat::Bgra8Unorm
+                || !texture.usage().contains(wgpu::TextureUsages::COPY_SRC)
+            {
+                return Err(RenderError::Input(
+                    "Web canvas requires a matching single-sample BGRA8 D2 copy source".into(),
+                ));
+            }
+            self.ensure_input(gpu, extent, PixelFormat::Bgra8)?;
+            let input = self
+                .input
+                .as_ref()
+                .expect("valid Web extent allocated input");
+            let mut encoder = gpu.device.create_command_encoder(&Default::default());
+            encoder.copy_texture_to_texture(
+                texture.as_image_copy(),
+                input.target.texture.as_image_copy(),
+                size,
+            );
+            gpu.queue.submit([encoder.finish()]);
+            Ok(u64::from(width) * u64::from(height) * 4)
+        });
+        self.published(result)
+    }
+
+    fn write_region(
+        &mut self,
+        gpu: &Gpu,
+        frame: CpuFrameView<'_>,
+        region: Option<[u32; 4]>,
+    ) -> Result<u64, RenderError> {
+        frame
+            .validate()
+            .map_err(|e| RenderError::Input(e.to_string()))?;
+        let size = [frame.width, frame.height];
+        if let Some([x, y, width, height]) = region
+            && (width == 0
+                || height == 0
+                || x.checked_add(width).is_none_or(|end| end > frame.width)
+                || y.checked_add(height).is_none_or(|end| end > frame.height))
+        {
+            return Err(RenderError::Input(format!(
+                "CPU frame region {x},{y} {width}x{height} outside {}x{}",
+                frame.width, frame.height
+            )));
+        }
+        let reused = self
+            .input
+            .as_ref()
+            .is_some_and(|input| input.size == size && input.format == frame.format);
+        self.ensure_input(gpu, size, frame.format)?;
+        if let Some([x, y, width, height]) = region
+            && reused
+            && frame.alpha != AlphaMode::Straight
+        {
+            let input = self.input.as_ref().expect("valid upload allocates input");
+            gpu.queue.write_texture(
+                wgpu::TexelCopyTextureInfo {
+                    texture: &input.target.texture,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d { x, y, z: 0 },
+                    aspect: wgpu::TextureAspect::All,
+                },
+                frame.pixels,
+                // wgpu stages only `width` texels of each row; Queue::write_texture needs
+                // no 256-byte alignment of the offset or of the source row pitch.
+                wgpu::TexelCopyBufferLayout {
+                    offset: y as u64 * frame.stride as u64 + u64::from(x) * 4,
+                    bytes_per_row: Some(frame.stride as u32),
+                    rows_per_image: Some(height),
+                },
+                wgpu::Extent3d {
+                    width,
+                    height,
+                    depth_or_array_layers: 1,
+                },
+            );
+            return Ok(u64::from(width) * u64::from(height) * 4);
+        }
+        let (pixels, stride) = if frame.alpha == AlphaMode::Straight {
+            let row = frame.width as usize * 4;
+            self.converted.resize(row * frame.height as usize, 0);
+            for y in 0..frame.height as usize {
+                let source = &frame.pixels[y * frame.stride..y * frame.stride + row];
+                let target = &mut self.converted[y * row..(y + 1) * row];
+                for (input, output) in source
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .zip(target.as_chunks_mut::<4>().0)
+                {
+                    // Premultiply encoded channels before filtering, so transparent RGB
+                    // cannot bleed into neighboring opaque pixels during scaling.
+                    for channel in 0..3 {
+                        output[channel] =
+                            ((u16::from(input[channel]) * u16::from(input[3]) + 127) / 255) as u8;
+                    }
+                    output[3] = input[3];
+                }
+            }
+            (self.converted.as_slice(), frame.width * 4)
+        } else {
+            (frame.pixels, frame.stride as u32)
+        };
+        let input = self.input.as_ref().expect("valid upload allocates input");
+        gpu.queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: &input.target.texture,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            pixels,
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(stride),
+                rows_per_image: Some(frame.height),
+            },
+            wgpu::Extent3d {
+                width: frame.width,
+                height: frame.height,
+                depth_or_array_layers: 1,
+            },
+        );
+        Ok(u64::from(frame.width) * u64::from(frame.height) * 4)
+    }
+
+    fn ensure_input(
+        &mut self,
+        gpu: &Gpu,
+        size: [u32; 2],
+        format: PixelFormat,
+    ) -> Result<(), RenderError> {
+        if self
+            .input
+            .as_ref()
+            .is_none_or(|input| input.size != size || input.format != format)
+        {
+            let texture_format = match format {
+                PixelFormat::Rgba8 => wgpu::TextureFormat::Rgba8Unorm,
+                PixelFormat::Bgra8 => wgpu::TextureFormat::Bgra8Unorm,
+            };
+            let candidate = crate::preparation::checked(gpu, "CPU frame input", || {
+                let target = ImageTarget::new(gpu, size[0], size[1], texture_format)?;
+                let bind = gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("CPU frame bind"),
+                    layout: &self.layout,
+                    entries: &[
+                        wgpu::BindGroupEntry {
+                            binding: 0,
+                            resource: self.uniform.as_entire_binding(),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 1,
+                            resource: wgpu::BindingResource::TextureView(&target.view),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 2,
+                            resource: wgpu::BindingResource::Sampler(&self.sampler),
+                        },
+                    ],
+                });
+                Ok(Input {
+                    target,
+                    format,
+                    size,
+                    bind,
+                })
+            })?;
+            self.input = Some(candidate);
+        }
+        Ok(())
+    }
+
+    /// Convert an explicitly tagged opaque NV12 frame into the same encoded-sRGB
+    /// intermediate used by packed frames, BEFORE existing crop/linear sampling.
+    /// Upload borrows end before return. Same-size textures/pipeline are reused.
+    /// # Errors
+    /// Invalid planes or GPU preparation/validation failure; no implicit CPU retry.
+    pub fn upload_nv12(
+        &mut self,
+        gpu: &Gpu,
+        frame: CpuNv12FrameView<'_>,
+    ) -> Result<(), RenderError> {
+        let result = self.write_nv12(gpu, frame);
+        self.published_cpu(result)
+    }
+
+    fn write_nv12(&mut self, gpu: &Gpu, frame: CpuNv12FrameView<'_>) -> Result<(), RenderError> {
+        frame
+            .validate()
+            .map_err(|e| RenderError::Input(e.to_string()))?;
+        let size = [frame.width, frame.height];
+        self.ensure_input(gpu, size, PixelFormat::Rgba8)?;
+        self.ensure_nv12(gpu)?;
+        let input = self.nv12.as_ref().expect("prepared NV12 pipeline");
+        if self
+            .cpu_nv12
+            .as_ref()
+            .is_none_or(|planes| planes.size != size)
+        {
+            self.cpu_nv12 = Some(crate::preparation::checked(gpu, "NV12 conversion", || {
+                CpuNv12Planes::new(gpu, size, input)
+            })?);
+        }
+        let planes = self.cpu_nv12.as_ref().expect("prepared NV12 CPU planes");
+        for (target, bytes, stride, w, h) in [
+            (
+                &planes.y,
+                frame.y,
+                frame.y_stride,
+                frame.width,
+                frame.height,
+            ),
+            (
+                &planes.uv,
+                frame.uv,
+                frame.uv_stride,
+                frame.width / 2,
+                frame.height / 2,
+            ),
+        ] {
+            gpu.queue.write_texture(
+                wgpu::TexelCopyTextureInfo {
+                    texture: &target.texture,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::All,
+                },
+                bytes,
+                wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(stride as u32),
+                    rows_per_image: Some(h),
+                },
+                wgpu::Extent3d {
+                    width: w,
+                    height: h,
+                    depth_or_array_layers: 1,
+                },
+            );
+        }
+        self.convert_nv12(gpu, &planes.bind);
+        Ok(())
+    }
+
+    /// Imports and converts a completed DRM PRIME NV12 frame. The lease in
+    /// `keep` is released after the GPU has finished sampling both planes.
+    ///
+    /// # Errors
+    /// Returns a layout, Vulkan import or GPU preparation error before replacing
+    /// the current publication, or an exhausted publication counter.
+    ///
+    /// # Safety
+    /// The planes must be initialized DMA-BUFs with the exact NV12 layouts
+    /// exported by the producer. The producer must have finished writing and
+    /// must keep both planes valid and read-only for Vulkan until `keep` drops.
+    /// The producer and renderer must support read-only interop through the
+    /// imported image's first layout transition. Use the GPU that owns this renderer.
+    #[cfg(target_os = "linux")]
+    #[allow(
+        unsafe_code,
+        reason = "passes the producer's DMA-BUF lease to the Vulkan boundary"
+    )]
+    pub unsafe fn upload_nv12_dmabuf(
+        &mut self,
+        gpu: &Gpu,
+        frame: crate::DmabufNv12<'_>,
+        keep: Box<dyn Send>,
+    ) -> Result<(), RenderError> {
+        // SAFETY: The caller supplied the producer's completed planes and
+        // retains their surface through the lease passed to this method.
+        let pair = unsafe { self.dmabuf.import_pair(gpu, frame)? };
+        self.ensure_nv12(gpu)?;
+        let input = self.nv12.as_ref().expect("prepared NV12 pipeline");
+        let bind = self.dmabuf.bind(pair, &input.layout, |y, uv| {
+            crate::preparation::checked(gpu, "NV12 DMA-BUF bind", || Ok(input.bind(gpu, y, uv)))
+        })?;
+        // Every fallible import stage precedes the write to the RGBA intermediate,
+        // so a rejected frame leaves a previous publication available to compose.
+        self.ensure_input(gpu, frame.extent, PixelFormat::Rgba8)?;
+        self.convert_nv12(gpu, &bind);
+        self.dmabuf.retain(&gpu.queue, keep);
+        self.published(Ok(()))
+    }
+
+    /// Services DMA-BUF lease completions even when no new frame is uploaded.
+    #[cfg(target_os = "linux")]
+    pub fn poll_dmabuf(&mut self) {
+        self.dmabuf.poll();
+    }
+
+    fn ensure_nv12(&mut self, gpu: &Gpu) -> Result<(), RenderError> {
+        if self.nv12.is_none() {
+            self.nv12 = Some(crate::preparation::checked(gpu, "NV12 conversion", || {
+                Ok(Nv12Input::new(gpu))
+            })?);
+        }
+        Ok(())
+    }
+
+    fn convert_nv12(&self, gpu: &Gpu, bind: &wgpu::BindGroup) {
+        let mut encoder = gpu.device.create_command_encoder(&Default::default());
+        {
+            let target = self.input.as_ref().expect("prepared RGBA intermediate");
+            let input = self.nv12.as_ref().expect("prepared NV12 pipeline");
+            let mut pass = crate::begin_pass(
+                &mut encoder,
+                &target.target.view,
+                wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+            );
+            pass.set_pipeline(&input.pipeline);
+            pass.set_bind_group(0, bind, &[]);
+            pass.draw(0..3, 0..1);
+        }
+        gpu.queue.submit([encoder.finish()]);
+    }
+
+    /// Places later frames on outputs by `placement` (cover by default).
+    pub fn set_placement(&mut self, placement: crate::Placement) {
+        self.placement = placement;
+    }
+
+    /// Draws the last uploaded frame by the placement (cover: aspect kept,
+    /// cropped; contain: aspect kept, black margins; stretch: whole frame).
+    ///
+    /// # Errors
+    /// Reports missing input and output sizes outside the renderer budget.
+    pub fn render(
+        &self,
+        gpu: &Gpu,
+        view: &wgpu::TextureView,
+        size: [u32; 2],
+    ) -> Result<(), RenderError> {
+        let input = self
+            .input
+            .as_ref()
+            .ok_or_else(|| RenderError::Input("no CPU frame uploaded".into()))?;
+        if size.contains(&0) || size.iter().any(|side| *side > 8192) {
+            return Err(RenderError::Input(
+                "CPU frame output extent outside 1..8192".into(),
+            ));
+        }
+        let (crop, shift) = self.placement.frame_window(input.size, size);
+        let params = FrameParams { crop, shift };
+        gpu.queue
+            .write_buffer(&self.uniform, 0, bytemuck::bytes_of(&params));
+        let mut encoder = gpu.device.create_command_encoder(&Default::default());
+        {
+            let mut pass =
+                crate::begin_pass(&mut encoder, view, wgpu::LoadOp::Clear(wgpu::Color::BLACK));
+            pass.set_pipeline(&self.pipeline);
+            pass.set_bind_group(0, &input.bind, &[]);
+            pass.draw(0..3, 0..1);
+        }
+        gpu.queue.submit([encoder.finish()]);
+        Ok(())
+    }
+
+    /// Renders to RGBA8 pixels without a window or compositor.
+    ///
+    /// # Errors
+    /// Reports invalid size, missing uploaded input or failed GPU readback.
+    pub fn capture(&self, gpu: &Gpu, size: [u32; 2]) -> Result<Vec<u8>, RenderError> {
+        let target = crate::preparation::checked(gpu, "CPU frame capture target", || {
+            ImageTarget::new(gpu, size[0], size[1], self.output_format)
+        })?;
+        self.render(gpu, &target.view, size)?;
+        let mut pixels = crate::readback(gpu, &target, size)?;
+        if self.output_format == wgpu::TextureFormat::Bgra8Unorm {
+            for pixel in pixels.as_chunks_mut::<4>().0 {
+                pixel.swap(0, 2);
+            }
+        }
+        Ok(pixels)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "requires Vulkan"]
+    fn cpu_uploads_clear_dmabuf_imports() {
+        let gpu = Gpu::new(Gpu::instance(), None).expect("explicit Vulkan gate");
+        let mut renderer = FrameRenderer::new(&gpu, wgpu::TextureFormat::Bgra8Unorm).unwrap();
+        renderer.ensure_nv12(&gpu).unwrap();
+        let seed = |renderer: &mut FrameRenderer| {
+            let input = renderer.nv12.as_ref().unwrap();
+            renderer
+                .dmabuf
+                .seed_import_cache(&gpu, &input.layout, |y, uv| input.bind(&gpu, y, uv));
+            assert_eq!(renderer.dmabuf.import_cache_size(), (2, 1));
+        };
+
+        seed(&mut renderer);
+        renderer
+            .upload(
+                &gpu,
+                CpuFrameView {
+                    pixels: &[255; 16],
+                    width: 2,
+                    height: 2,
+                    stride: 8,
+                    timestamp: std::time::Duration::ZERO,
+                    format: PixelFormat::Rgba8,
+                    alpha: AlphaMode::Opaque,
+                    color: wlr_content::ColorSpace::Srgb,
+                },
+            )
+            .unwrap();
+        assert_eq!(renderer.dmabuf.import_cache_size(), (0, 0), "CPU RGBA");
+
+        seed(&mut renderer);
+        renderer
+            .upload_nv12(
+                &gpu,
+                CpuNv12FrameView {
+                    y: &[16; 4],
+                    uv: &[128; 2],
+                    width: 2,
+                    height: 2,
+                    y_stride: 2,
+                    uv_stride: 2,
+                    timestamp: std::time::Duration::ZERO,
+                },
+            )
+            .unwrap();
+        assert_eq!(renderer.dmabuf.import_cache_size(), (0, 0), "CPU NV12");
+    }
+
+    #[test]
+    #[ignore = "requires Vulkan; resource reuse and BGRA output contract"]
+    fn same_layout_reuses_texture_and_bgra_capture_returns_rgba() {
+        let gpu = Gpu::new(Gpu::instance(), None).expect("explicit Vulkan gate");
+        let mut renderer = FrameRenderer::new(&gpu, wgpu::TextureFormat::Bgra8Unorm).unwrap();
+        let frame = CpuFrameView {
+            pixels: &[17, 31, 57, 255],
+            width: 1,
+            height: 1,
+            stride: 4,
+            timestamp: std::time::Duration::ZERO,
+            format: PixelFormat::Rgba8,
+            alpha: AlphaMode::Opaque,
+            color: wlr_content::ColorSpace::Srgb,
+        };
+        renderer.upload(&gpu, frame).unwrap();
+        // Retain only a GPU handle to assert identity, not a copy of frame pixels.
+        let original = renderer.input.as_ref().unwrap().target.texture.clone();
+        renderer
+            .upload(
+                &gpu,
+                CpuFrameView {
+                    pixels: &[3, 5, 7, 255],
+                    ..frame
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            renderer.input.as_ref().unwrap().target.texture,
+            original,
+            "same layout must reuse upload storage"
+        );
+        assert_eq!(renderer.capture(&gpu, [1, 1]).unwrap(), [3, 5, 7, 255]);
+        renderer
+            .upload(
+                &gpu,
+                CpuFrameView {
+                    pixels: &[0; 8],
+                    width: 2,
+                    stride: 8,
+                    ..frame
+                },
+            )
+            .unwrap();
+        assert_ne!(
+            renderer.input.as_ref().unwrap().target.texture,
+            original,
+            "extent change must replace storage"
+        );
+    }
+
+    fn texel(seed: u32, x: u32, y: u32) -> [u8; 4] {
+        let v = seed.wrapping_mul(2_654_435_761) ^ x.wrapping_mul(97) ^ y.wrapping_mul(131);
+        [
+            v as u8,
+            (v >> 8) as u8,
+            (v >> 16) as u8,
+            (v >> 24) as u8 | 1,
+        ]
+    }
+
+    #[test]
+    #[ignore = "requires Vulkan; partial upload equals full upload bit for bit"]
+    fn region_uploads_equal_full_upload_bit_for_bit() {
+        let gpu = Gpu::new(Gpu::instance(), None).expect("explicit Vulkan gate");
+        // Odd extent and odd regions: rows are 4*67 = 268 bytes, never 256-aligned,
+        // and region offsets start mid-row.
+        let [width, height] = [67u32, 29];
+        let mut canvas: Vec<u8> = (0..height)
+            .flat_map(|y| (0..width).flat_map(move |x| texel(1, x, y)))
+            .collect();
+        fn bgra(pixels: &[u8], width: u32, height: u32) -> CpuFrameView<'_> {
+            CpuFrameView {
+                pixels,
+                width,
+                height,
+                stride: width as usize * 4,
+                timestamp: std::time::Duration::ZERO,
+                format: PixelFormat::Bgra8,
+                alpha: AlphaMode::Opaque,
+                color: wlr_content::ColorSpace::Srgb,
+            }
+        }
+        let mut partial = FrameRenderer::new(&gpu, wgpu::TextureFormat::Bgra8Unorm).unwrap();
+        // A region on a new texture is ignored: the base must be a full upload.
+        assert_eq!(
+            partial
+                .upload_region(&gpu, bgra(&canvas, width, height), Some([3, 3, 1, 1]))
+                .unwrap(),
+            u64::from(width * height * 4)
+        );
+        let mut bytes = 0;
+        for (seed, [x, y, w, h]) in [
+            [0, 0, 1, 1],
+            [66, 28, 1, 1],
+            [5, 7, 13, 3],
+            [1, 0, 66, 29],
+            [17, 11, 31, 17],
+            [0, 14, 67, 1],
+            [40, 0, 1, 29],
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            for row in y..y + h {
+                for column in x..x + w {
+                    let at = ((row * width + column) * 4) as usize;
+                    canvas[at..at + 4].copy_from_slice(&texel(seed as u32 + 2, column, row));
+                }
+            }
+            bytes += partial
+                .upload_region(&gpu, bgra(&canvas, width, height), Some([x, y, w, h]))
+                .unwrap();
+        }
+        assert!(bytes < u64::from(width * height * 4) * 7);
+        let mut full = FrameRenderer::new(&gpu, wgpu::TextureFormat::Bgra8Unorm).unwrap();
+        full.upload(&gpu, bgra(&canvas, width, height)).unwrap();
+        let read = |renderer: &FrameRenderer| {
+            let target = &renderer.input.as_ref().unwrap().target;
+            crate::readback(&gpu, target, [width, height]).unwrap()
+        };
+        let expected = read(&full);
+        assert_eq!(expected, canvas, "full upload stores source bytes");
+        assert_eq!(read(&partial), expected, "partial chain equals full upload");
+        assert!(
+            partial
+                .upload_region(&gpu, bgra(&canvas, width, height), Some([60, 0, 8, 1]))
+                .is_err(),
+            "region outside the frame"
+        );
+    }
+}
+
+#[derive(Debug)]
+struct Nv12Input {
+    layout: wgpu::BindGroupLayout,
+    pipeline: wgpu::RenderPipeline,
+}
+impl Nv12Input {
+    fn new(gpu: &Gpu) -> Self {
+        let layout = gpu
+            .device
+            .create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("NV12 planes"),
+                entries: &[0, 1].map(|binding| wgpu::BindGroupLayoutEntry {
+                    binding,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                }),
+            });
+        let pipeline_layout = gpu
+            .device
+            .create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("NV12 conversion"),
+                bind_group_layouts: &[Some(&layout)],
+                immediate_size: 0,
+            });
+        let shader = gpu
+            .device
+            .create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some("BT709 limited NV12"),
+                source: wgpu::ShaderSource::Wgsl(include_str!("yuv420.wgsl").into()),
+            });
+        let pipeline = crate::pipeline(
+            gpu,
+            &shader,
+            &pipeline_layout,
+            wgpu::TextureFormat::Rgba8Unorm,
+            None,
+        );
+        Self { layout, pipeline }
+    }
+
+    fn bind(&self, gpu: &Gpu, y: &wgpu::TextureView, uv: &wgpu::TextureView) -> wgpu::BindGroup {
+        gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("NV12 planes"),
+            layout: &self.layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(y),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::TextureView(uv),
+                },
+            ],
+        })
+    }
+}
+
+#[derive(Debug)]
+struct CpuNv12Planes {
+    size: [u32; 2],
+    y: ImageTarget,
+    uv: ImageTarget,
+    bind: wgpu::BindGroup,
+}
+
+impl CpuNv12Planes {
+    fn new(gpu: &Gpu, size: [u32; 2], input: &Nv12Input) -> Result<Self, RenderError> {
+        let y = ImageTarget::new(gpu, size[0], size[1], wgpu::TextureFormat::R8Unorm)?;
+        let uv = ImageTarget::new(gpu, size[0] / 2, size[1] / 2, wgpu::TextureFormat::Rg8Unorm)?;
+        let bind = input.bind(gpu, &y.view, &uv.view);
+        Ok(Self { size, y, uv, bind })
+    }
+}

@@ -1,0 +1,179 @@
+// The X11 desktop profile of a monitor (`outputs[].desktop`, platform commit db693b34):
+// notices in the monitor card, a badge on the map and a quiet line naming the
+// desktop manager. Codes come from src/desktop_warning.rs; absent profile
+// (Wayland, not reported yet) — `present` false, nothing is shown.
+
+import { Reveal } from "notice.slint";
+import { Theme } from "theme.slint";
+import { Callout, DetailsLink, Icon, Notice } from "widgets.slint";
+
+// manager: -1 none, 0 nemo-desktop, 1 xfdesktop, 2 caja, 3 unknown program.
+// rule: 0 below the manager, 1 above it, 2 bottom of the stack.
+// notices: 0 icons hidden, 1 unknown desktop manager, 2 stacking not held.
+// codes: the profile as codes, for "Details".
+export struct DesktopInfo {
+    present: bool,
+    manager: int,
+    rule: int,
+    notices: [int],
+    codes: string,
+}
+
+export global DesktopText {
+    public pure function manager(code: int) -> string {
+        if code == 0 { return "nemo-desktop (Cinnamon)"; }
+        if code == 1 { return "xfdesktop (XFCE)"; }
+        if code == 2 { return "caja (MATE)"; }
+        if code == 3 { return @tr("an unknown program"); }
+        return @tr("no desktop icons program");
+    }
+
+    // The quiet line under the monitor's resolution.
+    public pure function line(d: DesktopInfo) -> string {
+        if d.rule == 0 { return @tr("X11 desktop: {}, wallpaper under its icons", DesktopText.manager(d.manager)); }
+        if d.rule == 1 { return @tr("X11 desktop: {}, wallpaper above its window", DesktopText.manager(d.manager)); }
+        if d.rule == 2 { return @tr("X11 desktop: {}, wallpaper at the bottom of the window stack", DesktopText.manager(d.manager)); }
+        return "";
+    }
+
+    public pure function title(notice: int) -> string {
+        if notice == 0 { return @tr("Desktop icons are covered by the wallpaper"); }
+        if notice == 1 { return @tr("The wallpaper covers another program's desktop window"); }
+        if notice == 2 { return @tr("The wallpaper cannot keep its place among windows"); }
+        return "";
+    }
+
+    public pure function what(notice: int, who: int) -> string {
+        if notice == 0 {
+            return who >= 0 && who <= 2
+                ? @tr("{} draws an opaque desktop, so the wallpaper stands above its window, or it would not be seen.", DesktopText.manager(who))
+                : @tr("The desktop program draws an opaque desktop, so the wallpaper stands above its window, or it would not be seen.");
+        }
+        if notice == 1 { return @tr("This monitor has a desktop window of a program the engine does not know (it usually draws icons). The wallpaper stands above it, or it would not be seen."); }
+        if notice == 2 { return @tr("The program that controls windows or another wallpaper program keeps changing the window order. The engine has stopped correcting this for now, so the wallpaper may be hidden or cover the desktop icons."); }
+        return "";
+    }
+
+    public pure function todo(notice: int) -> string {
+        if notice == 0 { return @tr("If you need the icons on this monitor, remove the wallpaper from it. The engine does not change or stop other programs."); }
+        if notice == 1 { return @tr("If that window shows something you need, remove the wallpaper from this monitor or close that program."); }
+        if notice == 2 { return @tr("Close the other wallpaper program if one is running. The order is checked again on every change of windows."); }
+        return "";
+    }
+
+    // A few words for the badge on the map.
+    public pure function short(notice: int) -> string {
+        if notice == 0 { return @tr("Icons covered"); }
+        if notice == 1 { return @tr("Desktop window covered"); }
+        if notice == 2 { return @tr("Window order"); }
+        return "";
+    }
+}
+
+// One notice per warning in the monitor card; "Details" shows the codes.
+export component DesktopNotices inherits VerticalLayout {
+    in property <DesktopInfo> desktop;
+    in property <string> monitor-name;
+    callback details-toggled();
+    // There are at most three distinct warning codes. Keep each slot mounted
+    // so a removed warning can finish fading in the manager's order.
+    for index in 3: card := Notice {
+        property <int> notice: index < root.desktop.notices.length ? root.desktop.notices[index] : -1;
+        property <int> last-notice: -1;
+        property <int> last-manager: -1;
+        property <string> last-codes;
+        property <bool> details: false;
+        property <string> identity: root.monitor-name + "/" + self.notice;
+        function remember() {
+            if self.shown {
+                self.last-notice = self.notice;
+                self.last-manager = root.desktop.manager;
+                self.last-codes = root.desktop.codes;
+            }
+        }
+        init => { self.remember(); }
+        changed notice => { self.remember(); }
+        property <string> codes: root.desktop.codes;
+        changed codes => { self.remember(); }
+        changed identity => { if self.shown { self.details = false; } }
+        shown: self.notice >= 0;
+        property <int> displayed-notice: self.shown ? self.notice : self.last-notice;
+        Callout {
+            tone: 2;
+            title: DesktopText.title(card.displayed-notice);
+            text: DesktopText.what(card.displayed-notice, card.shown ? root.desktop.manager : card.last-manager);
+            Text {
+                text: DesktopText.todo(card.displayed-notice);
+                color: Theme.muted;
+                font-size: Theme.font-s;
+                wrap: word-wrap;
+                min-width: 0px;
+            }
+            Reveal {
+                shown: card.details;
+                Text {
+                    text: card.shown ? root.desktop.codes : card.last-codes;
+                    color: Theme.faint;
+                    font-size: Theme.font-xs;
+                    wrap: word-wrap;
+                    min-width: 0px;
+                }
+            }
+            DetailsLink {
+                expanded: card.details;
+                enabled: card.shown;
+                clicked => {
+                    root.details-toggled();
+                    card.details = !card.details;
+                }
+            }
+        }
+    }
+}
+
+// The badge in the bottom-right corner of a monitor on the map: the first
+// (most important) warning, "+N" for the others; only the icon on a narrow tile.
+export component DesktopMapBadge inherits Rectangle {
+    in property <DesktopInfo> desktop;
+    in property <length> tile-width;
+    property <bool> wide: tile-width > 130px;
+    property <string> label: desktop.notices.length == 0 ? ""
+        : DesktopText.short(desktop.notices[0]) + (desktop.notices.length > 1 ? " +" + (desktop.notices.length - 1) : "");
+    width: wide ? row.preferred-width + 12px : 20px;
+    height: 18px;
+    border-radius: 9px;
+    background: Theme.warning;
+    accessible-role: text;
+    accessible-label: desktop.notices.length == 0 ? "" : DesktopText.title(desktop.notices[0]);
+    row := HorizontalLayout {
+        x: wide ? 6px : (parent.width - 11px) / 2;
+        spacing: 4px;
+        Icon {
+            source: @image-url("icons/alert.svg");
+            width: 11px;
+            height: 11px;
+            tint: Theme.bg;
+            y: (parent.height - self.height) / 2;
+        }
+        if wide: Text {
+            text: root.label;
+            color: Theme.bg;
+            font-size: Theme.font-xs;
+            font-weight: 700;
+            vertical-alignment: center;
+        }
+    }
+}
+
+// The map and list keep the last warning during its exit.
+export component FadingDesktopMapBadge inherits DesktopMapBadge {
+    in property <DesktopInfo> current;
+    out property <bool> shown: root.current.notices.length > 0;
+    property <DesktopInfo> last-desktop;
+    desktop: root.last-desktop;
+    opacity: root.shown ? 1 : 0;
+    visible: root.shown || self.opacity > 0;
+    animate opacity { duration: Theme.normal; easing: ease-out; }
+    init => { if root.shown { root.last-desktop = root.current; } }
+    changed current => { if root.shown { root.last-desktop = root.current; } }
+}

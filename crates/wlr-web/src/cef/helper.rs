@@ -1,0 +1,6111 @@
+use std::ffi::{CStr, CString};
+use std::fs::File;
+use std::io::{ErrorKind, Read, Write};
+use std::mem;
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd};
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::ptr;
+use std::sync::atomic::{
+    AtomicBool, AtomicI32, AtomicPtr, AtomicU32, AtomicU64, AtomicUsize, Ordering,
+};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use rustix::fs::OFlags;
+use rustix::io::FdFlags;
+
+use super::generated::*;
+use super::navigation::Navigation;
+use super::readiness::{Capture, Readiness, Tick};
+use super::refs::Ref;
+use crate::WebError;
+use crate::cef_damage::Damage;
+use crate::cef_frames::{GpuPaint, Pixels};
+use crate::cef_gpu_frames::{self, CopyFault, CopyOutcome, RejectReason, Request};
+use crate::cef_http::AssetServer;
+use crate::cef_ipc::{self, CONTROL_BYTES, Header, MAX_FRAME_BYTES};
+use crate::cef_metrics::{UiPhase, UiPhases};
+use crate::cef_pcm::PcmFault;
+use crate::cef_wayland::WaylandStub;
+
+#[derive(Debug)]
+struct SpectrumBridge {
+    levels: [f32; 128],
+    generation: u64,
+    deadline: u64,
+    available: bool,
+    dirty: bool,
+    page: Option<(i32, i32)>,
+    serial: u64,
+    inflight: Option<(u64, Instant)>,
+    last_sent: Instant,
+    trace: Option<SpectrumTrace>,
+    release_reported: bool,
+    test_old_page: Option<(i32, i32)>,
+    test_replayed: bool,
+}
+impl SpectrumBridge {
+    fn release_page(&mut self, page: (i32, i32)) -> bool {
+        if self.page != Some(page) {
+            return false;
+        }
+        self.page = None;
+        self.reset_inflight();
+        self.available = false;
+        self.deadline = 0;
+        self.dirty = true;
+        true
+    }
+    fn reset_inflight(&mut self) {
+        self.inflight = None;
+        self.trace = None;
+    }
+    fn ack_expired(&self, now: Instant) -> bool {
+        self.inflight
+            .is_some_and(|(_, sent)| now.saturating_duration_since(sent) > Duration::from_secs(2))
+    }
+    fn acknowledge(&mut self, page: (i32, i32), serial: u64, now: Option<Instant>) -> bool {
+        if self.page != Some(page) || !self.inflight.is_some_and(|(sent, _)| sent == serial) {
+            return false;
+        }
+        if let (Some(trace), Some(now)) = (self.trace.as_mut(), now) {
+            trace.ack_received = Some(now.saturating_duration_since(trace.started));
+        }
+        self.inflight = None;
+        true
+    }
+    fn new() -> Self {
+        Self {
+            levels: [0.0; 128],
+            generation: 0,
+            deadline: 0,
+            available: false,
+            dirty: true,
+            page: None,
+            serial: 0,
+            inflight: None,
+            last_sent: Instant::now(),
+            trace: None,
+            release_reported: false,
+            test_old_page: None,
+            test_replayed: false,
+        }
+    }
+}
+
+const HASH: &str = "5b7c2284ed2542cf6212981d62ca9122fb2a4e88";
+const COMMIT: &str = "cbc1c5b766aec457ec3a565ea4c738bfc6066564";
+
+// Aborting on unwind is intentional: CEF may retain callbacks/native threads. This
+// guard must outlive every post-initialize stack value and prevent Library::drop
+// until the explicit main-thread shutdown has completed.
+struct InitializedLifetime {
+    armed: bool,
+}
+impl Drop for InitializedLifetime {
+    fn drop(&mut self) {
+        if self.armed {
+            std::process::abort();
+        }
+    }
+}
+struct UnloadSentinel {
+    enabled: bool,
+}
+impl Drop for UnloadSentinel {
+    fn drop(&mut self) {
+        if self.enabled {
+            diagnostic(format_args!("CEF135: library-unload sentinel dropped"));
+        }
+    }
+}
+
+fn diagnostic(arguments: std::fmt::Arguments<'_>) {
+    super::diagnostic::record(arguments);
+}
+
+/// No panic may unwind across a CEF callback. An internal callback failure kills only
+/// this isolated helper; the host diagnoses exit and tears down the owned namespace.
+pub(super) fn callback<T>(work: impl FnOnce() -> T) -> T {
+    match catch_unwind(AssertUnwindSafe(work)) {
+        Ok(result) => result,
+        Err(_) => std::process::abort(),
+    }
+}
+
+#[derive(Debug)]
+struct Paint {
+    header: Header,
+    pixels: Pixels,
+    force_cutoff: u64,
+    revision: u64,
+    document: u64,
+    properties: u64,
+    ready_barrier: bool,
+    activation: u8,
+}
+impl Paint {
+    fn gpu_slot(&self) -> Option<u32> {
+        match &self.pixels {
+            Pixels::Cpu(_) => None,
+            Pixels::Gpu(gpu) => Some(gpu.slot),
+        }
+    }
+}
+#[derive(Debug)]
+struct Pool {
+    free: Vec<Vec<u8>>,
+    gpu_free: Vec<u32>,
+    gpu_extent: Option<[u32; 2]>,
+    pending: Option<Paint>,
+    held: Option<Paint>,
+    metrics: crate::cef_metrics::PaintMetrics,
+    damage: crate::cef_damage::Damage,
+    force_transferred: u64,
+}
+impl Pool {
+    fn paint_target(&mut self, held: bool) -> &mut Option<Paint> {
+        if held {
+            &mut self.held
+        } else {
+            &mut self.pending
+        }
+    }
+
+    fn recycle(&mut self, pixels: Pixels) {
+        match pixels {
+            Pixels::Cpu(buffer) => self.free.push(buffer),
+            Pixels::Gpu(gpu) => self.gpu_free.push(gpu.slot),
+        }
+    }
+    fn take_gpu_slot(&mut self, extent: [u32; 2]) -> Option<u32> {
+        // An extent change can rebuild the sink's slot textures. Wait for every
+        // old lease before requesting any write of a different extent.
+        if self.gpu_extent != Some(extent) {
+            if self.gpu_free.len() != cef_gpu_frames::SLOTS as usize {
+                return None;
+            }
+            self.gpu_extent = Some(extent);
+        }
+        self.gpu_free.pop()
+    }
+    fn take_publication(&mut self) -> Option<(Paint, crate::cef_damage::Damage)> {
+        self.pending.take().map(|paint| {
+            let cutoff = paint.force_cutoff;
+            let damage = if cutoff != self.force_transferred {
+                self.metrics.forced_full = self.metrics.forced_full.saturating_add(1);
+                crate::cef_damage::Damage::Full
+            } else {
+                self.damage
+            };
+            // Coverage is owned by the Preparing lease until sent or terminal failure.
+            // Never consume a request newer than this snapshot's capture cutoff.
+            self.force_transferred = cutoff;
+            self.damage = crate::cef_damage::Damage::Empty;
+            (paint, damage)
+        })
+    }
+}
+/// Only helper-local arrival times; renderer execution durations remain unknown.
+#[derive(Debug)]
+struct SpectrumTrace {
+    page: (i32, i32),
+    serial: u64,
+    generation: u64,
+    entry: Option<(Duration, i32, bool)>,
+    reject: Option<(Duration, i32, bool)>,
+    started: Instant,
+    dispatch: &'static str,
+    send: Option<super::renderer::SendOutcome>,
+    stages: [Option<Duration>; 5],
+    ack_send: Option<i32>,
+    ack_received: Option<Duration>,
+    reported: bool,
+}
+impl SpectrumTrace {
+    fn new(page: (i32, i32), serial: u64, generation: u64, started: Instant) -> Self {
+        Self {
+            page,
+            serial,
+            generation,
+            entry: None,
+            reject: None,
+            started,
+            dispatch: "not_attempted",
+            send: None,
+            stages: [None; 5],
+            ack_send: None,
+            ack_received: None,
+            reported: false,
+        }
+    }
+    fn entry_observation(
+        &mut self,
+        header: super::renderer::AudioTraceHeader,
+        kind: i32,
+        detail: i32,
+        pid_matches: bool,
+        now: Instant,
+        active: bool,
+    ) {
+        if !active
+            || header.page != self.page
+            || header.serial != self.serial
+            || header.generation != self.generation
+        {
+            return;
+        }
+        let value = (
+            now.saturating_duration_since(self.started),
+            detail,
+            pid_matches,
+        );
+        if kind == 8 && detail > 0 && pid_matches == (detail == self.page.1) && self.entry.is_none()
+        {
+            self.entry = Some(value);
+        }
+        if kind == 9 && (1..=5).contains(&detail) && self.reject.is_none() {
+            self.reject = Some(value);
+        }
+    }
+    fn stage(
+        &mut self,
+        page: (i32, i32),
+        serial: u64,
+        kind: i32,
+        outcome: i32,
+        now: Instant,
+        active: bool,
+    ) {
+        if !active || self.page != page || self.serial != serial || !(3..=7).contains(&kind) {
+            return;
+        }
+        let slot = &mut self.stages[(kind - 3) as usize];
+        if slot.is_none() {
+            *slot = Some(now.saturating_duration_since(self.started));
+            if kind == 7 {
+                self.ack_send = Some(outcome);
+            }
+        }
+    }
+    fn fault(&mut self, now: Instant) -> Option<String> {
+        if self.reported {
+            return None;
+        }
+        self.reported = true;
+        let arrivals = self.stages.map(|stage| stage.map(|age| age.as_micros()));
+        let entry = self
+            .entry
+            .map(|(age, pid, matches)| (age.as_micros(), pid, matches));
+        let reject = self
+            .reject
+            .map(|(age, reason, matches)| (age.as_micros(), reason, matches));
+        let mut line = format!(
+            "CEF audio-ticket timeout page={}:{} serial={} helper_age_us={} dispatch={} send={:?} entry_us_pid_matches={entry:?} reject_us_code_matches={reject:?} arrivals_us={arrivals:?} ack_send_code={:?} ack_recv_us={:?} order=receive,context_enter,callback_before,callback_after,ack_send clocks=helper_arrivals_only delivery=UNKNOWN",
+            self.page.0,
+            self.page.1,
+            self.serial,
+            now.saturating_duration_since(self.started).as_micros(),
+            self.dispatch,
+            self.send,
+            self.ack_send,
+            self.ack_received.map(|age| age.as_micros())
+        );
+        if line.len() > 480 {
+            line.truncate(480);
+            line.push_str(" truncated=true");
+        }
+        Some(line)
+    }
+}
+
+#[derive(Debug)]
+struct GpuCapture {
+    socket: File,
+    fault_output: File,
+    rejected: AtomicU64,
+    reject_streak: Mutex<RejectStreak>,
+}
+
+const PERSISTENT_REJECT_LIMIT: u8 = 30;
+
+#[derive(Debug, Default)]
+struct RejectStreak(Option<(RejectReason, u8)>);
+
+impl RejectStreak {
+    fn reject(&mut self, reason: RejectReason) -> Option<CopyFault> {
+        let (first, count) = self.0.get_or_insert((reason, 0));
+        *count = count.saturating_add(1);
+        (*count >= PERSISTENT_REJECT_LIMIT).then_some(CopyFault::PersistentReject(*first))
+    }
+
+    fn accept(&mut self) {
+        self.0 = None;
+    }
+}
+
+impl GpuCapture {
+    fn reject(&self, reason: RejectReason) {
+        self.rejected.fetch_add(1, Ordering::Relaxed);
+        let fault = self
+            .reject_streak
+            .lock()
+            .expect("CEF GPU reject streak mutex poisoned")
+            .reject(reason);
+        if let Some(fault) = fault {
+            self.fail(fault);
+        }
+    }
+
+    fn accept(&self) {
+        self.reject_streak
+            .lock()
+            .expect("CEF GPU reject streak mutex poisoned")
+            .accept();
+    }
+
+    fn fail(&self, fault: CopyFault) -> ! {
+        fail_gpu_path(&self.fault_output, fault)
+    }
+}
+
+fn fail_gpu_path(output: &File, fault: CopyFault) -> ! {
+    let exit_code = if let Some(sequence) = fault.encode() {
+        let status = Header {
+            kind: cef_gpu_frames::FAULT_STATUS,
+            generation: 0,
+            sequence,
+            nanos: 0,
+            width: 0,
+            height: 0,
+            payload: 0,
+        }
+        .encode();
+        // fd4 is nonblocking. One atomic write can be dropped if the pipe is full.
+        let _ = rustix::io::write(output, &status);
+        cef_gpu_frames::FAILURE_EXIT_CODE
+    } else {
+        cef_gpu_frames::PROTOCOL_EXIT_CODE
+    };
+    unsafe extern "C" {
+        fn _exit(status: std::ffi::c_int) -> !;
+    }
+    // SAFETY: _exit takes a process status and never returns or runs CEF's
+    // atexit handlers. No GPU source lease is released back to CEF on failure.
+    unsafe { _exit(i32::from(exit_code)) }
+}
+
+#[derive(Debug)]
+struct Shared {
+    gpu_capture: Option<GpuCapture>,
+    wayland: Option<WaylandStub>,
+    width: AtomicU32,
+    height: AtomicU32,
+    scale120: AtomicU32,
+    generation: AtomicU64,
+    sequence: AtomicU64,
+    paint_extent: AtomicU64,
+    transfer_trace: bool,
+    paint_callbacks: AtomicU64,
+    paint_lock_drop: AtomicU64,
+    paint_no_buffer: AtomicU64,
+    force_full: AtomicU64,
+    browser: AtomicPtr<cef_browser_t>,
+    render: AtomicPtr<cef_render_handler_t>,
+    life: AtomicPtr<cef_life_span_handler_t>,
+    load: AtomicPtr<cef_load_handler_t>,
+    request: AtomicPtr<cef_request_handler_t>,
+    observer: AtomicPtr<cef_dev_tools_message_observer_t>,
+    startup_diagnostic: Mutex<super::startup_diagnostic::FirstError>,
+    readiness: Mutex<Readiness>,
+    startup_cutoff: AtomicU64,
+    document_ready: AtomicBool,
+    document_revision: AtomicU64,
+    property_revision: AtomicU64,
+    property_fence: AtomicBool,
+    properties: Mutex<crate::cef_property_state::Properties>,
+    general: Mutex<crate::cef_general::General>,
+    media: Mutex<crate::cef_media_state::Browser>,
+    activation: Mutex<super::activation::ActivationCapture>,
+    activity: Mutex<super::activity::Activity>,
+    activity_gate: AtomicBool,
+    target_url: String,
+    navigation: Mutex<Navigation>,
+    document_response: Mutex<Option<crate::cef_http::DocumentResponse>>,
+    free_string: unsafe extern "C" fn(cef_string_userfree_utf16_t),
+    closed: AtomicBool,
+    stopping: AtomicBool,
+    pool: Mutex<Pool>,
+    started: Instant,
+    spectrum: Mutex<SpectrumBridge>,
+    audio: crate::cef_pcm::PcmMailbox,
+    audio_handler: AtomicPtr<cef_audio_handler_t>,
+    // Lock order: audio_edge -> PcmMailbox producer. No native calls or I/O while held.
+    // Couples gate observation, source position, mailbox epoch and frame commit.
+    audio_edge: Mutex<()>,
+    audio_generation: AtomicU64,
+    audio_frames: AtomicU64,
+    audio_packet_frames: AtomicI32,
+    audio_active: AtomicBool,
+    audio_fault: AtomicU32,
+    /// Finite samples clamped into [-1, 1]; reported, never a fault.
+    audio_clamped: AtomicU64,
+    audio_test_delay: AtomicI32,
+    audio_test_sequence: AtomicU64,
+    audio_test_reload: bool,
+    #[cfg(debug_assertions)]
+    readiness_fault: ReadinessFault,
+}
+
+#[cfg(debug_assertions)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ReadinessFaultKind {
+    None,
+    NoResult,
+    LateResult,
+    ResizeCancel,
+    NegativeResult,
+}
+#[cfg(debug_assertions)]
+#[derive(Debug)]
+struct ReadinessFault {
+    kind: ReadinessFaultKind,
+    old_id: AtomicI32,
+    fired: AtomicBool,
+    withheld: AtomicBool,
+}
+#[cfg(debug_assertions)]
+impl ReadinessFault {
+    fn parse(arguments: &[String]) -> Result<Self, WebError> {
+        let kind = match arguments
+            .iter()
+            .find_map(|arg| arg.strip_prefix("--wlr-readiness-test="))
+        {
+            None => ReadinessFaultKind::None,
+            Some("no-result") => ReadinessFaultKind::NoResult,
+            Some("late-result") => ReadinessFaultKind::LateResult,
+            Some("resize-cancel") => ReadinessFaultKind::ResizeCancel,
+            Some("negative-result") => ReadinessFaultKind::NegativeResult,
+            Some(_) => return Err(WebError::Limit("invalid readiness test fault")),
+        };
+        if kind != ReadinessFaultKind::None {
+            diagnostic(format_args!("CEF TEST readiness debug_fault={kind:?}"));
+        }
+        Ok(Self {
+            kind,
+            old_id: AtomicI32::new(0),
+            fired: AtomicBool::new(false),
+            withheld: AtomicBool::new(false),
+        })
+    }
+}
+
+impl Shared {
+    fn resize_view(&self, viewport: crate::CefViewport, generation: u64) {
+        let [width, height] = viewport.css_size();
+        self.width.store(width, Ordering::Release);
+        self.height.store(height, Ordering::Release);
+        self.scale120.store(viewport.scale120(), Ordering::Release);
+        self.generation.store(generation, Ordering::Release);
+        self.document_ready.store(false, Ordering::Release);
+        // Queue the display update before arming captures for the new generation.
+        let output_changed = self
+            .wayland
+            .as_ref()
+            .is_some_and(|stub| stub.set_physical(viewport.physical_size()));
+        self.readiness
+            .lock()
+            .unwrap_or_else(|_| std::process::abort())
+            .resize(generation, super::readiness::now(), output_changed);
+        clear_pending_paints(self);
+    }
+
+    fn paint_viewport(&self) -> Option<crate::CefViewport> {
+        crate::CefViewport::new(
+            [
+                self.width.load(Ordering::Acquire),
+                self.height.load(Ordering::Acquire),
+            ],
+            self.scale120.load(Ordering::Acquire),
+        )
+        .ok()
+    }
+    fn force_full(&self) {
+        if self
+            .force_full
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |value| {
+                value.checked_add(1)
+            })
+            .is_err()
+        {
+            self.stopping.store(true, Ordering::Release);
+        }
+    }
+    fn reset_audio_epoch(&self) -> Result<u64, WebError> {
+        let _edge = self
+            .audio_edge
+            .lock()
+            .map_err(|_| WebError::Limit("CEF audio edge poisoned"))?;
+        let previous = self
+            .audio_generation
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |value| {
+                (value as u32 != u32::MAX)
+                    .then(|| value.checked_add(1))
+                    .flatten()
+            })
+            .map_err(|_| WebError::Limit("activity PCM epoch exhausted"))?;
+        let epoch = previous + 1;
+        self.audio.start(epoch)?;
+        self.audio_frames.store(0, Ordering::Release);
+        Ok(epoch)
+    }
+    fn fail_audio(&self, fault: PcmFault) {
+        // Preserve the first failure without allocating, formatting or I/O in callbacks.
+        let _ =
+            self.audio_fault
+                .compare_exchange(0, fault.code(), Ordering::AcqRel, Ordering::Acquire);
+    }
+}
+
+// All published API headers are immutable at stable addresses. The atomics provide
+// thread-safe retain/release; callbacks borrow shared Object/Shared only. Arc exists
+// specifically to keep state alive through independent CEF-owned handler references.
+#[repr(C)]
+struct Object<T> {
+    api: T,
+    refs: AtomicUsize,
+    shared: Arc<Shared>,
+}
+
+unsafe extern "C" fn add_ref<T>(base: *mut cef_base_ref_counted_t) {
+    callback(|| {
+        // SAFETY: each registered callback is monomorphized for the actual Object<T>.
+        // Its repr(C) API header and that header's base both have offset zero. CEF
+        // holds a live reference while retaining; no exclusive Rust borrow is made.
+        let object = unsafe { &*base.cast::<Object<T>>() };
+        if object.refs.fetch_add(1, Ordering::Relaxed) >= isize::MAX as usize {
+            std::process::abort();
+        }
+    });
+}
+unsafe extern "C" fn release<T>(base: *mut cef_base_ref_counted_t) -> i32 {
+    callback(|| {
+        // SAFETY: same live Object<T>/offset-zero CEF callback contract as add_ref.
+        let object = unsafe { &*base.cast::<Object<T>>() };
+        let previous = object.refs.fetch_sub(1, Ordering::AcqRel);
+        if previous == 0 {
+            std::process::abort();
+        }
+        if previous == 1 {
+            // SAFETY: the last owned reference was removed atomically. Allocation
+            // originated in Box::into_raw once and no other reference can access it.
+            unsafe {
+                drop(Box::from_raw(base.cast::<Object<T>>()));
+            }
+            1
+        } else {
+            0
+        }
+    })
+}
+unsafe extern "C" fn has_one<T>(base: *mut cef_base_ref_counted_t) -> i32 {
+    // SAFETY: registered typed callback receives a live Object<T> base, at offset zero.
+    let object = unsafe { &*base.cast::<Object<T>>() };
+    i32::from(object.refs.load(Ordering::Acquire) == 1)
+}
+unsafe extern "C" fn has_any<T>(base: *mut cef_base_ref_counted_t) -> i32 {
+    // SAFETY: registered typed callback receives a live Object<T> base, at offset zero.
+    let object = unsafe { &*base.cast::<Object<T>>() };
+    i32::from(object.refs.load(Ordering::Acquire) > 0)
+}
+fn base<T>() -> cef_base_ref_counted_t {
+    cef_base_ref_counted_t {
+        size: mem::size_of::<T>(),
+        add_ref: Some(add_ref::<T>),
+        release: Some(release::<T>),
+        has_one_ref: Some(has_one::<T>),
+        has_at_least_one_ref: Some(has_any::<T>),
+    }
+}
+
+unsafe extern "C" fn get_render(this: *mut cef_client_t) -> *mut cef_render_handler_t {
+    callback(|| {
+        // SAFETY: this is a live immutable Object<cef_client_t> API header at offset zero.
+        let shared = &unsafe { &*this.cast::<Object<cef_client_t>>() }.shared;
+        let render = shared.render.load(Ordering::Acquire);
+        // SAFETY: the root owner retains this stable render Object until CEF shutdown.
+        // The returned pointer transfers one new retained reference to the CEF caller.
+        unsafe {
+            add_ref::<cef_render_handler_t>(render.cast());
+        }
+        render
+    })
+}
+unsafe extern "C" fn get_life(this: *mut cef_client_t) -> *mut cef_life_span_handler_t {
+    callback(|| {
+        // SAFETY: live Object<cef_client_t> header, immutable and held by caller reference.
+        let shared = &unsafe { &*this.cast::<Object<cef_client_t>>() }.shared;
+        let life = shared.life.load(Ordering::Acquire);
+        // SAFETY: the root retains life until shutdown; return transfers one CEF reference.
+        unsafe {
+            add_ref::<cef_life_span_handler_t>(life.cast());
+        }
+        life
+    })
+}
+unsafe extern "C" fn get_load(this: *mut cef_client_t) -> *mut cef_load_handler_t {
+    callback(|| {
+        // SAFETY: live stable client Object at offset zero, CEF owns a caller reference.
+        let shared = &unsafe { &*this.cast::<Object<cef_client_t>>() }.shared;
+        let load = shared.load.load(Ordering::Acquire);
+        // SAFETY: the root retains this handler through shutdown; transfer a new ref.
+        unsafe {
+            add_ref::<cef_load_handler_t>(load.cast());
+        }
+        load
+    })
+}
+
+unsafe extern "C" fn get_request(this: *mut cef_client_t) -> *mut cef_request_handler_t {
+    callback(|| {
+        // SAFETY: retained immutable client root, called on CEF UI thread.
+        let shared = &unsafe { &*this.cast::<Object<cef_client_t>>() }.shared;
+        let request = shared.request.load(Ordering::Acquire);
+        // SAFETY: transfer one additional handler ref while keeping the Rust root.
+        unsafe {
+            add_ref::<cef_request_handler_t>(request.cast());
+        }
+        request
+    })
+}
+
+/// # Safety
+/// `value` is null or a CEF UTF16 string borrowed for this callback scope.
+unsafe fn url_text(value: *const cef_string_t) -> Option<String> {
+    // SAFETY: the caller guarantees a live borrowed CEF string descriptor.
+    let value = unsafe { value.as_ref() }?;
+    if value.length == 0 || value.length > 8192 || value.str_.is_null() {
+        return None;
+    }
+    // SAFETY: CEF owns length readable UTF16 elements until callback return.
+    String::from_utf16(unsafe { std::slice::from_raw_parts(value.str_, value.length) }).ok()
+}
+
+/// # Safety
+/// The caller retains the generated frame on the CEF UI thread for this call.
+unsafe fn frame_url(shared: &Shared, frame: *mut cef_frame_t) -> Option<String> {
+    // SAFETY: caller supplies the live typed frame and generated API13500 table.
+    let get = unsafe { (*frame).get_url }?;
+    // SAFETY: caller retains frame for the generated get_url call.
+    let url = unsafe { get(frame) };
+    // SAFETY: get_url returns a live userfree string, owned until the release below.
+    let text = unsafe { url_text(url) };
+    if !url.is_null() {
+        // SAFETY: release exactly this get_url userfree allocation, including failure.
+        unsafe {
+            (shared.free_string)(url);
+        }
+    }
+    text
+}
+
+fn advance_document(shared: &Shared) -> bool {
+    if shared
+        .document_revision
+        .try_update(Ordering::AcqRel, Ordering::Acquire, |revision| {
+            revision.checked_add(1)
+        })
+        .is_err()
+    {
+        shared
+            .readiness
+            .lock()
+            .unwrap_or_else(|_| std::process::abort())
+            .fail("CEF document revision exhausted");
+        shared.document_ready.store(false, Ordering::Release);
+        clear_pending_paints(shared);
+        return false;
+    }
+    true
+}
+fn navigation_started(shared: &Shared) {
+    if !advance_document(shared) {
+        return;
+    }
+    shared.document_ready.store(false, Ordering::Release);
+    shared.property_revision.store(0, Ordering::Release);
+    shared.property_fence.store(false, Ordering::Release);
+    shared
+        .properties
+        .lock()
+        .unwrap_or_else(|_| std::process::abort())
+        .context(None);
+    shared
+        .general
+        .lock()
+        .unwrap_or_else(|_| std::process::abort())
+        .context(None);
+    shared
+        .activation
+        .lock()
+        .unwrap_or_else(|_| std::process::abort())
+        .context(None);
+    *shared
+        .document_response
+        .lock()
+        .unwrap_or_else(|_| std::process::abort()) = None;
+    let revision = {
+        let mut readiness = shared
+            .readiness
+            .lock()
+            .unwrap_or_else(|_| std::process::abort());
+        readiness.navigate(super::readiness::now());
+        readiness.revision()
+    };
+    clear_pending_paints(shared);
+    let mut bridge = shared
+        .spectrum
+        .lock()
+        .unwrap_or_else(|_| std::process::abort());
+    if shared.audio_test_reload && bridge.page.is_some() {
+        bridge.test_old_page = bridge.page;
+    }
+    bridge.page = None;
+    bridge.reset_inflight();
+    bridge.available = false;
+    bridge.deadline = 0;
+    bridge.dirty = true;
+    drop(bridge);
+    diagnostic(format_args!("CEF navigation intent revision={revision}"));
+}
+
+unsafe extern "C" fn before_browse(
+    this: *mut cef_request_handler_t,
+    browser: *mut cef_browser_t,
+    frame: *mut cef_frame_t,
+    request: *mut cef_request_t,
+    user_gesture: i32,
+    is_redirect: i32,
+) -> i32 {
+    use super::navigation::{BrowseDecision, browse_decision};
+
+    callback(|| {
+        // SAFETY: all three incoming CefRefPtr arguments transfer +1 independently.
+        let _browser = unsafe { Ref::owned(browser) };
+        // SAFETY: transferred frame ref is adopted even for all early exits.
+        let frame = unsafe { Ref::owned(frame) };
+        // SAFETY: request also transfers its own native reference, not the string.
+        let request = unsafe { Ref::owned(request) };
+        let (Some(frame), Some(request)) = (frame, request) else {
+            return 1;
+        };
+        // SAFETY: exact generated live UI callback frame method table.
+        let main_frame = unsafe { frame.is_main.is_some_and(|call| call(frame.ptr()) != 0) };
+        match browse_decision(main_frame, user_gesture != 0, is_redirect != 0) {
+            BrowseDecision::Allow => return 0,
+            BrowseDecision::Cancel => {
+                diagnostic(format_args!("CEF canceled gesture navigation"));
+                return 1;
+            }
+            BrowseDecision::CheckIntent => {}
+        }
+        // SAFETY: our retained stable request handler root is live for this callback.
+        let shared = &unsafe { &*this.cast::<Object<cef_request_handler_t>>() }.shared;
+        if shared.stopping.load(Ordering::Acquire) {
+            return 1;
+        }
+        // SAFETY: owned request lives across get_url; its result is owned userfree.
+        let url = unsafe {
+            request
+                .get_url
+                .map(|call| call(request.ptr()))
+                .unwrap_or(ptr::null_mut())
+        };
+        // SAFETY: borrowed string remains alive until exactly one release below.
+        let target = unsafe { url_text(url) };
+        if !url.is_null() {
+            // SAFETY: matching release of the get_url userfree allocation.
+            unsafe {
+                (shared.free_string)(url);
+            }
+        }
+        let allowed = target
+            .as_deref()
+            .ok_or(WebError::Limit("invalid CEF main navigation URL"))
+            .and_then(|url| {
+                shared
+                    .navigation
+                    .lock()
+                    .unwrap_or_else(|_| std::process::abort())
+                    .intent(url)
+            });
+        if let Err(error) = allowed {
+            let reason = match error {
+                WebError::Limit(reason) => reason,
+                _ => "invalid CEF main navigation",
+            };
+            shared
+                .readiness
+                .lock()
+                .unwrap_or_else(|_| std::process::abort())
+                .fail(reason);
+            shared.document_ready.store(false, Ordering::Release);
+            clear_pending_paints(shared);
+            return 1;
+        }
+        navigation_started(shared);
+        0
+    })
+}
+
+/// # Safety
+/// CEF calls this on its UI thread. Nonnull browser and frame pointers and the
+/// nonnull contents of client and extra_info slots each transfer a live +1.
+/// Nonnull slots must be readable for this call. Other pointers are borrowed.
+unsafe extern "C" fn before_popup(
+    _: *mut cef_life_span_handler_t,
+    browser: *mut cef_browser_t,
+    frame: *mut cef_frame_t,
+    _: i32,
+    _: *const cef_string_t,
+    _: *const cef_string_t,
+    _: cef_window_open_disposition_t,
+    _: i32,
+    _: *const cef_popup_features_t,
+    _: *mut cef_window_info_t,
+    client: *mut *mut cef_client_t,
+    _: *mut cef_browser_settings_t,
+    extra_info: *mut *mut _cef_dictionary_value_t,
+    _: *mut i32,
+) -> i32 {
+    callback(|| {
+        // SAFETY: each nonnull by-value CefRefPtr argument transfers one UI-thread reference.
+        let (_browser, _frame) = unsafe { (Ref::owned(browser), Ref::owned(frame)) };
+        if !client.is_null() {
+            // SAFETY: CEF lends the readable slot for the call and transfers one
+            // reference to its nonnull value. The wrapper skips unchanged slots.
+            let _client = unsafe { Ref::owned(*client) };
+        }
+        if !extra_info.is_null() {
+            // SAFETY: CEF lends this readable slot and transfers its nonnull
+            // value just as for the client slot.
+            let _extra_info = unsafe { Ref::owned(*extra_info) };
+        }
+        1
+    })
+}
+
+/// # Safety
+/// CEF calls this on its UI thread and transfers one live reference for each
+/// nonnull browser and frame pointer. The handler and target URL are borrowed.
+unsafe extern "C" fn open_url_from_tab(
+    _: *mut cef_request_handler_t,
+    browser: *mut cef_browser_t,
+    frame: *mut cef_frame_t,
+    _: *const cef_string_t,
+    _: cef_window_open_disposition_t,
+    _: i32,
+) -> i32 {
+    callback(|| {
+        // SAFETY: each nonnull by-value CefRefPtr argument transfers one UI-thread reference.
+        let (_browser, _frame) = unsafe { (Ref::owned(browser), Ref::owned(frame)) };
+        1
+    })
+}
+
+unsafe extern "C" fn load_start(
+    this: *mut cef_load_handler_t,
+    browser: *mut cef_browser_t,
+    frame: *mut cef_frame_t,
+    _: cef_transition_type_t,
+) {
+    callback(|| {
+        // SAFETY: generated callback CefRefPtr arguments transfer one reference;
+        // adopt them for this call, preserving separately retained long-lived roots.
+        let _browser_owner = unsafe { Ref::owned(browser) };
+        // SAFETY: frame is also a transferred callback reference, not the handler self.
+        let _frame_owner = unsafe { Ref::owned(frame) };
+        if frame.is_null() {
+            return;
+        }
+        // SAFETY: adopted frame owner and borrowed handler remain live on the UI thread.
+        let main = unsafe { (*frame).is_main.is_some_and(|is_main| is_main(frame) != 0) };
+        if main {
+            // SAFETY: live immutable handler root; mutable flag uses atomic access.
+            let shared = &unsafe { &*this.cast::<Object<cef_load_handler_t>>() }.shared;
+            // SAFETY: callback owner retains frame throughout this copied URL read.
+            if let Some(url) = unsafe { frame_url(shared, frame) } {
+                shared
+                    .navigation
+                    .lock()
+                    .unwrap_or_else(|_| std::process::abort())
+                    .commit(&url);
+            }
+        }
+    });
+}
+unsafe extern "C" fn load_end(
+    this: *mut cef_load_handler_t,
+    browser: *mut cef_browser_t,
+    frame: *mut cef_frame_t,
+    status: i32,
+) {
+    callback(|| {
+        // SAFETY: every incoming CefRefPtr transfers one independent reference.
+        let _browser = unsafe { Ref::owned(browser) };
+        // SAFETY: adopt the transferred frame before checking any method/early exit.
+        let frame = unsafe { Ref::owned(frame) };
+        let Some(frame) = frame else {
+            return;
+        };
+        // SAFETY: our stable handler root and adopted frame are live on CEF UI.
+        let shared = &unsafe { &*this.cast::<Object<cef_load_handler_t>>() }.shared;
+        // SAFETY: exact generated frame method table, adopted owner keeps it live.
+        if !unsafe { frame.is_main.is_some_and(|call| call(frame.ptr()) != 0) } {
+            return;
+        }
+        // SAFETY: frame is retained and used on its CEF UI thread.
+        let Some(url) = (unsafe { frame_url(shared, frame.ptr()) }) else {
+            return;
+        };
+        let result = shared
+            .navigation
+            .lock()
+            .unwrap_or_else(|_| std::process::abort())
+            .completed(&url, status);
+        if shared.stopping.load(Ordering::Acquire) {
+            return;
+        }
+        match result {
+            Ok(true) => shared
+                .readiness
+                .lock()
+                .unwrap_or_else(|_| std::process::abort())
+                .main_loaded(),
+            Ok(false) => {} // superseded load-end cannot open the current intent
+            Err(error) => {
+                let intent = shared
+                    .navigation
+                    .lock()
+                    .unwrap_or_else(|_| std::process::abort())
+                    .revision();
+                diagnostic(format_args!(
+                    "CEF main load HTTP status={status} revision={intent} source=load_end"
+                ));
+                let reason = match error {
+                    WebError::Limit(reason) => reason,
+                    _ => "CEF main load failed",
+                };
+                shared.document_ready.store(false, Ordering::Release);
+                shared
+                    .readiness
+                    .lock()
+                    .unwrap_or_else(|_| std::process::abort())
+                    .fail(reason);
+                clear_pending_paints(shared);
+            }
+        }
+    });
+}
+
+fn clear_pending_paints(shared: &Shared) {
+    let mut pool = shared.pool.lock().unwrap_or_else(|_| std::process::abort());
+    if let Some(paint) = pool.pending.take() {
+        pool.recycle(paint.pixels);
+    }
+    if let Some(paint) = pool.held.take() {
+        pool.recycle(paint.pixels);
+    }
+    pool.damage = crate::cef_damage::Damage::Full;
+    shared.force_full();
+}
+
+fn begin_activity_quiescence(shared: &Shared) {
+    shared.activity_gate.store(false, Ordering::Release);
+    // Host output is already gated. Keep admitted startup/activation paints and
+    // the sender's preparing lease: their real publication settles quiescence.
+    // Dropping either here strands Ready/Activation in Queued forever. Pending
+    // output is discarded only after those proofs settle, at Activity::Done.
+    let mut spectrum = shared
+        .spectrum
+        .lock()
+        .unwrap_or_else(|_| std::process::abort());
+    spectrum.available = false;
+    spectrum.deadline = 0;
+    spectrum.dirty = false;
+}
+
+fn startup_published(shared: &Shared, sequence: u64) -> Option<u64> {
+    let ready = shared
+        .readiness
+        .lock()
+        .unwrap_or_else(|_| std::process::abort())
+        .published(sequence, super::readiness::now());
+    if !ready {
+        return None;
+    }
+    let mut pool = shared.pool.lock().unwrap_or_else(|_| std::process::abort());
+    // A final ordinary Draw between Q completion and catch-up publication also
+    // needs a bounded final snapshot, even if no further callback ever arrives.
+    if let Some(held) = pool.held.take() {
+        if let Some(old) = pool.pending.replace(held) {
+            pool.recycle(old.pixels);
+        }
+        pool.damage = crate::cef_damage::Damage::Full;
+    }
+    shared.document_ready.store(true, Ordering::Release);
+    Some(shared.startup_cutoff.load(Ordering::Acquire))
+}
+
+unsafe extern "C" fn loading_changed(
+    this: *mut cef_load_handler_t,
+    browser: *mut cef_browser_t,
+    loading: i32,
+    _: i32,
+    _: i32,
+) {
+    callback(|| {
+        // SAFETY: callback transfers browser +1; the handler self remains borrowed.
+        let _browser = unsafe { Ref::owned(browser) };
+        // SAFETY: generated stable UI-thread handler root is live during callback.
+        let shared = &unsafe { &*this.cast::<Object<cef_load_handler_t>>() }.shared;
+        shared
+            .readiness
+            .lock()
+            .unwrap_or_else(|_| std::process::abort())
+            .loading(loading != 0);
+    });
+}
+
+unsafe extern "C" fn load_error(
+    this: *mut cef_load_handler_t,
+    browser: *mut cef_browser_t,
+    frame: *mut cef_frame_t,
+    error: cef_errorcode_t,
+    _: *const cef_string_t,
+    failed_url: *const cef_string_t,
+) {
+    callback(|| {
+        // SAFETY: generated callback transfers browser/frame +1 on the UI thread.
+        let _browser = unsafe { Ref::owned(browser) };
+        // SAFETY: same transferred ownership for frame, including error exits.
+        let frame = unsafe { Ref::owned(frame) };
+        if let Some(frame) = frame {
+            // SAFETY: adopted live frame and generated is_main signature.
+            if unsafe { frame.is_main.is_some_and(|call| call(frame.ptr()) != 0) } {
+                // SAFETY: live stable UI-thread load handler.
+                let shared = &unsafe { &*this.cast::<Object<cef_load_handler_t>>() }.shared;
+                // SAFETY: failed_url is borrowed UTF16 for this callback, unlike
+                // frame.get_url which may already refer to a replacement document.
+                let Some(failed_url) = (unsafe { url_text(failed_url) }) else {
+                    return;
+                };
+                if !shared
+                    .navigation
+                    .lock()
+                    .unwrap_or_else(|_| std::process::abort())
+                    .failed(&failed_url, error)
+                {
+                    return;
+                }
+                shared.document_ready.store(false, Ordering::Release);
+                let intent_revision = shared
+                    .navigation
+                    .lock()
+                    .unwrap_or_else(|_| std::process::abort())
+                    .revision();
+                let mut readiness = shared
+                    .readiness
+                    .lock()
+                    .unwrap_or_else(|_| std::process::abort());
+                let status = shared
+                    .document_response
+                    .lock()
+                    .unwrap_or_else(|_| std::process::abort())
+                    .as_ref()
+                    .and_then(|response| response.failure_status(intent_revision, &failed_url));
+                let reason = if let Some(status) = status {
+                    diagnostic(format_args!(
+                        "CEF main load error code={error} HTTP status={status} revision={}",
+                        intent_revision
+                    ));
+                    "CEF main document returned unsuccessful HTTP status"
+                } else {
+                    diagnostic(format_args!(
+                        "CEF main load error code={error} HTTP status=unknown revision={} current_intent=true failed_url_bytes={}",
+                        intent_revision,
+                        failed_url.len()
+                    ));
+                    "CEF main document failed to load"
+                };
+                readiness.fail(reason);
+                drop(readiness);
+                clear_pending_paints(shared);
+            }
+        }
+    });
+}
+
+unsafe extern "C" fn startup_event(
+    this: *mut cef_dev_tools_message_observer_t,
+    browser: *mut cef_browser_t,
+    method: *const cef_string_t,
+    params: *const std::ffi::c_void,
+    size: usize,
+) {
+    callback(|| {
+        // SAFETY: CEF transfers one browser reference, as for capture_result.
+        let _browser = unsafe { Ref::owned(browser) };
+        if method.is_null() || params.is_null() {
+            return;
+        }
+        // SAFETY: CEF borrows the method string for this callback.
+        let method = unsafe { &*method };
+        if method.str_.is_null() || method.length > 32 {
+            return;
+        }
+        // SAFETY: validated bounded length; CEF retains method units until return.
+        let method = unsafe { std::slice::from_raw_parts(method.str_, method.length) };
+        let Some(event) = super::startup_diagnostic::Event::from_method(method) else {
+            return;
+        };
+        // SAFETY: this is our retained exact generated observer Object.
+        let shared = &unsafe { &*this.cast::<Object<cef_dev_tools_message_observer_t>>() }.shared;
+        if !shared.transfer_trace {
+            return;
+        }
+        // Never wait for the helper loop or write to stderr from this callback.
+        let Ok(mut first) = shared.startup_diagnostic.try_lock() else {
+            return;
+        };
+        if first.finished() {
+            return;
+        }
+        let bounded = size.min(super::startup_diagnostic::MAX_EVENT_BYTES);
+        // SAFETY: nonnull CEF-owned params have size readable bytes until return;
+        // only the bounded prefix is accessed, even for oversized events.
+        let bytes = unsafe { std::slice::from_raw_parts(params.cast::<u8>(), bounded) };
+        first.observe(event, bytes, size > bounded);
+    });
+}
+
+unsafe extern "C" fn capture_result(
+    this: *mut cef_dev_tools_message_observer_t,
+    browser: *mut cef_browser_t,
+    id: i32,
+    success: i32,
+    result: *const std::ffi::c_void,
+    size: usize,
+) {
+    callback(|| {
+        // SAFETY: CEF transfers one browser reference; result bytes are borrowed
+        // only until this UI-thread callback returns, and never escape that scope.
+        let _browser = unsafe { Ref::owned(browser) };
+        // SAFETY: this is our retained exact generated observer Object.
+        let shared = &unsafe { &*this.cast::<Object<cef_dev_tools_message_observer_t>>() }.shared;
+        {
+            let mut activity = shared
+                .activity
+                .lock()
+                .unwrap_or_else(|_| std::process::abort());
+            if activity.expected(id) {
+                if result.is_null() || size > 4096 {
+                    activity.fail("browser activity result exceeds4096bytes or missing");
+                } else {
+                    // SAFETY: CEF borrows exactly size result bytes for this callback;
+                    // the cap is checked before creating a slice or parsing JSON.
+                    let bytes = unsafe { std::slice::from_raw_parts(result.cast::<u8>(), size) };
+                    if activity.result(id, success != 0, bytes).is_err() {
+                        activity.fail("browser activity inspector result rejected");
+                    }
+                }
+                return;
+            }
+        }
+        if shared.transfer_trace
+            && let Ok(mut first) = shared.startup_diagnostic.try_lock()
+            && first.acknowledge(id, success != 0)
+        {
+            return;
+        }
+        let activation = shared
+            .activation
+            .lock()
+            .unwrap_or_else(|_| std::process::abort())
+            .expected(id);
+        if let Some(request) = activation {
+            // SAFETY: same observer callback owns readable result bytes until return.
+            unsafe {
+                activation_result(shared, request, success, result, size);
+            }
+            return;
+        }
+        let request = {
+            let mut readiness = shared
+                .readiness
+                .lock()
+                .unwrap_or_else(|_| std::process::abort());
+            readiness.check_deadline(super::readiness::now());
+            readiness.expected(id)
+        };
+        let Some(request) = request else {
+            return;
+        };
+        #[cfg(debug_assertions)]
+        if shared.readiness_fault.kind == ReadinessFaultKind::NoResult
+            || (shared.readiness_fault.kind == ReadinessFaultKind::ResizeCancel
+                && shared.readiness_fault.old_id.load(Ordering::Acquire) == id)
+        {
+            if !shared.readiness_fault.withheld.swap(true, Ordering::AcqRel) {
+                diagnostic(format_args!("CEF TEST readiness withheld-result id={id}"));
+            }
+            return;
+        }
+        #[cfg(debug_assertions)]
+        let success = if shared.readiness_fault.kind == ReadinessFaultKind::NegativeResult {
+            diagnostic(format_args!("CEF TEST readiness negative-result id={id}"));
+            0
+        } else {
+            success
+        };
+        if shared.stopping.load(Ordering::Acquire) {
+            return;
+        }
+        if success == 0 || result.is_null() || size > super::readiness::MAX_RESULT_BYTES {
+            shared
+                .readiness
+                .lock()
+                .unwrap_or_else(|_| std::process::abort())
+                .fail("CEF startup capture failed or exceeded result budget");
+            return;
+        }
+        let extent = crate::CefViewport::new(
+            [
+                shared.width.load(Ordering::Acquire),
+                shared.height.load(Ordering::Acquire),
+            ],
+            shared.scale120.load(Ordering::Acquire),
+        )
+        .map(|view| view.physical_size())
+        .unwrap_or_else(|_| std::process::abort());
+        let mut bytes = shared
+            .pool
+            .lock()
+            .unwrap_or_else(|_| std::process::abort())
+            .free
+            .pop();
+        let Some(mut bytes) = bytes.take() else {
+            shared
+                .readiness
+                .lock()
+                .unwrap_or_else(|_| std::process::abort())
+                .fail("CEF startup capture has no bounded pixel buffer");
+            return;
+        };
+        // SAFETY: CEF documents size readable result bytes until callback return;
+        // null and the independent JSON/base64/PNG cap were checked above.
+        let json = unsafe { std::slice::from_raw_parts(result.cast::<u8>(), size) };
+        let decoded = super::readiness::decode_result(json, extent, &mut bytes);
+        let mut pool = shared.pool.lock().unwrap_or_else(|_| std::process::abort());
+        let mut readiness = shared
+            .readiness
+            .lock()
+            .unwrap_or_else(|_| std::process::abort());
+        let now = super::readiness::now();
+        if let Err(error) = decoded {
+            pool.free.push(bytes);
+            if readiness.capture_decode_failed(id, error, now)
+                && let Some(paint) = pool.held.take()
+            {
+                // A retried Drain gets its own paint floor and must see a new Draw.
+                pool.recycle(paint.pixels);
+            }
+            return;
+        }
+        readiness.check_deadline(now);
+        if readiness.expected(id) != Some(request) {
+            pool.free.push(bytes);
+            return;
+        }
+        match request.capture {
+            Capture::Seed => {
+                let [width, height] = extent;
+                let sequence = shared.sequence.fetch_add(1, Ordering::Relaxed) + 1;
+                let paint = Paint {
+                    header: Header {
+                        kind: 1,
+                        generation: request.generation,
+                        sequence,
+                        nanos: shared.started.elapsed().as_nanos().min(u64::MAX as u128) as u64,
+                        width,
+                        height,
+                        payload: bytes.len() as u32,
+                    },
+                    pixels: Pixels::Cpu(bytes),
+                    revision: request.revision,
+                    document: shared.document_revision.load(Ordering::Acquire),
+                    properties: shared.property_revision.load(Ordering::Acquire),
+                    ready_barrier: false,
+                    activation: 0,
+                    force_cutoff: shared.force_full.load(Ordering::Acquire),
+                };
+                if let Some(old) = pool.pending.replace(paint) {
+                    pool.recycle(old.pixels);
+                }
+                pool.damage = crate::cef_damage::Damage::Full;
+                readiness.seed_queued(id, sequence);
+            }
+            Capture::Drain => {
+                // Q's PNG is validation-only. Using it as the base would place it
+                // ahead of possibly queued OnPaint callbacks again. Use the held
+                // Draw or request one if the copy was skipped.
+                pool.free.push(bytes);
+                complete_startup_drain(shared, &mut pool, &mut readiness, id);
+            }
+        }
+    });
+}
+
+fn complete_startup_drain(shared: &Shared, pool: &mut Pool, readiness: &mut Readiness, id: i32) {
+    readiness.drain_completed(id);
+    if let Some(paint) = pool.held.take() {
+        if readiness.catchup_queued(paint.revision, paint.header.sequence) {
+            queue_startup_catchup(shared, pool, paint);
+        } else {
+            pool.recycle(paint.pixels);
+            readiness.fail("CEF startup capture has no current held Draw");
+        }
+    } else {
+        shared.force_full();
+    }
+}
+
+fn queue_startup_catchup(shared: &Shared, pool: &mut Pool, mut paint: Paint) {
+    paint.ready_barrier = true;
+    shared
+        .startup_cutoff
+        .store(paint.force_cutoff, Ordering::Release);
+    if let Some(old) = pool.pending.replace(paint) {
+        pool.recycle(old.pixels);
+    }
+    pool.damage = Damage::Full;
+}
+
+unsafe extern "C" fn view_rect(
+    this: *mut cef_render_handler_t,
+    browser: *mut cef_browser_t,
+    rect: *mut cef_rect_t,
+) {
+    callback(|| {
+        // SAFETY: generated callback CefRefPtr arguments transfer one reference;
+        // adopt them for this call, preserving separately retained long-lived roots.
+        let _browser_owner = unsafe { Ref::owned(browser) };
+        // SAFETY: CEF supplies live typed handler and a writable rect for this callback.
+        let shared = &unsafe { &*this.cast::<Object<cef_render_handler_t>>() }.shared;
+        if !rect.is_null() {
+            // SAFETY: output rect is writable for the callback duration; no alias is retained.
+            unsafe {
+                *rect = cef_rect_t {
+                    x: 0,
+                    y: 0,
+                    width: shared.width.load(Ordering::Acquire) as i32,
+                    height: shared.height.load(Ordering::Acquire) as i32,
+                };
+            }
+        }
+    });
+}
+unsafe extern "C" fn screen_info(
+    this: *mut cef_render_handler_t,
+    browser: *mut cef_browser_t,
+    info: *mut cef_screen_info_t,
+) -> i32 {
+    callback(|| {
+        // SAFETY: CEF transfers browser +1 and borrows the live handler and writable
+        // generated screen_info POD for this callback; no foreign pointer is retained.
+        unsafe {
+            let _browser = Ref::owned(browser);
+            if info.is_null() {
+                return 0;
+            }
+            let shared = &(*this.cast::<Object<cef_render_handler_t>>()).shared;
+            let rect = cef_rect_t {
+                x: 0,
+                y: 0,
+                width: shared.width.load(Ordering::Acquire) as i32,
+                height: shared.height.load(Ordering::Acquire) as i32,
+            };
+            *info = cef_screen_info_t {
+                size: mem::size_of::<cef_screen_info_t>(),
+                device_scale_factor: shared.scale120.load(Ordering::Acquire) as f32 / 120.0,
+                depth: 32,
+                depth_per_component: 8,
+                is_monochrome: 0,
+                rect,
+                available_rect: rect,
+            };
+            1
+        }
+    })
+}
+
+unsafe extern "C" fn on_paint(
+    this: *mut cef_render_handler_t,
+    browser: *mut cef_browser_t,
+    kind: cef_paint_element_type_t,
+    dirty_count: usize,
+    dirty_rects: *const cef_rect_t,
+    buffer: *const std::ffi::c_void,
+    width: i32,
+    height: i32,
+) {
+    callback(|| {
+        // SAFETY: generated callback CefRefPtr arguments transfer one reference;
+        // adopt them for this call, preserving separately retained long-lived roots.
+        let _browser_owner = unsafe { Ref::owned(browser) };
+        if kind != 0 || buffer.is_null() || width <= 0 || height <= 0 {
+            return;
+        }
+        let Ok(length) = cef_ipc::frame_bytes(width as u32, height as u32) else {
+            return;
+        };
+        // SAFETY: CEF holds this callback handler reference throughout this call.
+        let shared = &unsafe { &*this.cast::<Object<cef_render_handler_t>>() }.shared;
+        accept_paint(
+            shared,
+            [width as u32, height as u32],
+            |pool, held, header| {
+                let target = if held {
+                    &mut pool.held
+                } else {
+                    &mut pool.pending
+                };
+                let mut bytes = match pool.free.pop() {
+                    Some(bytes) => bytes,
+                    None if target
+                        .as_ref()
+                        .is_some_and(|paint| matches!(paint.pixels, Pixels::Cpu(_))) =>
+                    {
+                        let Paint {
+                            pixels: Pixels::Cpu(bytes),
+                            ..
+                        } = target.take()?
+                        else {
+                            unreachable!("CPU paint selected for buffer reuse");
+                        };
+                        if shared.transfer_trace {
+                            pool.metrics.pending_replacements =
+                                pool.metrics.pending_replacements.saturating_add(1);
+                        }
+                        bytes
+                    }
+                    None => {
+                        no_paint_buffer(shared);
+                        return None;
+                    }
+                };
+                let (damage, area) =
+                    if dirty_count > 0 && dirty_count <= 256 && !dirty_rects.is_null() {
+                        // SAFETY: CEF135 supplies dirty_count readable cef_rect_t entries until
+                        // OnPaint returns. Count is bounded before creating this borrowed slice.
+                        let rects = unsafe { std::slice::from_raw_parts(dirty_rects, dirty_count) };
+                        let values = || rects.iter().map(|r| [r.x, r.y, r.width, r.height]);
+                        let (width, height) = (header.width, header.height);
+                        (
+                            Damage::from_rects(values(), width, height),
+                            if shared.transfer_trace {
+                                crate::cef_metrics::damage_areas(values(), width, height)
+                            } else {
+                                None
+                            },
+                        )
+                    } else {
+                        (Damage::Full, None)
+                    };
+                bytes.resize(length, 0);
+                let measured = shared.transfer_trace.then(Instant::now);
+                // SAFETY: CEF135 supplies width*height*4 readable BGRA bytes for PET_VIEW
+                // until return. The extent and byte count were bounded before this copy.
+                bytes.copy_from_slice(unsafe {
+                    std::slice::from_raw_parts(buffer.cast::<u8>(), length)
+                });
+                if let Some(measured) = measured {
+                    pool.metrics.record(area, length, measured.elapsed());
+                }
+                Some((Pixels::Cpu(bytes), damage))
+            },
+        );
+    });
+}
+
+/// # Safety
+/// CEF supplies a live render handler on its UI thread and transfers the browser
+/// reference. The optional paint info and its open plane descriptor are valid
+/// for the duration of this callback.
+unsafe extern "C" fn on_accelerated_paint(
+    this: *mut cef_render_handler_t,
+    browser: *mut cef_browser_t,
+    kind: cef_paint_element_type_t,
+    _: usize,
+    _: *const cef_rect_t,
+    info: *const cef_accelerated_paint_info_t,
+) {
+    callback(|| {
+        // SAFETY: this CEF callback transfers a browser reference for this call.
+        let _browser_owner = unsafe { Ref::owned(browser) };
+        // SAFETY: CEF holds this handler and its shared state for the entire callback.
+        let shared = &unsafe { &*this.cast::<Object<cef_render_handler_t>>() }.shared;
+        let Some(capture) = &shared.gpu_capture else {
+            return;
+        };
+        let reject = |reason| {
+            shared.force_full();
+            capture.reject(reason);
+        };
+        if kind != cef_paint_element_type_t_PET_VIEW || info.is_null() {
+            reject(RejectReason::View);
+            return;
+        }
+        // SAFETY: verified CEF135 supplies a readable size field on a non-null paint
+        // info pointer for this callback. Check the struct size before borrowing it.
+        if unsafe { (*info).size } != mem::size_of::<cef_accelerated_paint_info_t>() {
+            reject(RejectReason::Abi);
+            return;
+        }
+        // SAFETY: the outer ABI size covers these initialized CEF fields. Use
+        // field reads since CEF need not initialize planes outside plane_count.
+        let (plane_count, format, modifier, extra) = unsafe {
+            (
+                (&raw const (*info).plane_count).read(),
+                (&raw const (*info).format).read(),
+                (&raw const (*info).modifier).read(),
+                &raw const (*info).extra,
+            )
+        };
+        // SAFETY: the verified outer layout covers the nested size field.
+        let extra_size = unsafe { (&raw const (*extra).size).read() };
+        if extra_size < mem::size_of::<cef_accelerated_paint_info_common_t>() {
+            reject(RejectReason::Abi);
+            return;
+        }
+        if plane_count != 1 {
+            reject(RejectReason::Planes);
+            return;
+        }
+        if format != cef_color_type_t_CEF_COLOR_TYPE_BGRA_8888 {
+            reject(RejectReason::Format);
+            return;
+        }
+        if modifier != 0 {
+            reject(RejectReason::Modifier);
+            return;
+        }
+        // SAFETY: both checked sizes cover coded_size and plane_count guarantees
+        // the first plane is populated. CEF lends them until callback return.
+        let (size, plane) = unsafe {
+            (
+                (&raw const (*extra).coded_size).read(),
+                (&raw const (*info).planes)
+                    .cast::<cef_accelerated_paint_native_pixmap_plane_t>()
+                    .read(),
+            )
+        };
+        let [Ok(width), Ok(height)] = [size.width, size.height].map(u32::try_from) else {
+            reject(RejectReason::Layout);
+            return;
+        };
+        let Ok(offset) = u32::try_from(plane.offset) else {
+            reject(RejectReason::Layout);
+            return;
+        };
+        let request = Request {
+            slot: 0,
+            extent: [width, height],
+            stride: plane.stride,
+            offset,
+            plane_count: plane_count as u32,
+            format,
+            modifier,
+            generation: 1,
+            sequence: 1,
+        };
+        if plane.fd < 0 || request.validate().is_err() {
+            reject(RejectReason::Layout);
+            return;
+        }
+        if shared
+            .paint_viewport()
+            .is_none_or(|view| view.physical_size() != request.extent)
+        {
+            reject(RejectReason::Extent);
+            return;
+        }
+        accept_paint(shared, request.extent, |pool, held, header| {
+            copy_gpu_paint(
+                shared,
+                pool,
+                held,
+                request.extent,
+                header.sequence,
+                |slot| {
+                    let request = Request {
+                        slot,
+                        generation: header.generation,
+                        sequence: header.sequence,
+                        ..request
+                    };
+                    // SAFETY: CEF keeps the single plane fd open through this callback.
+                    // sendmsg duplicates it and only a completed copy or skip permits return.
+                    let fd = unsafe { BorrowedFd::borrow_raw(plane.fd) };
+                    let outcome = cef_gpu_frames::copy(&capture.socket, request, fd)
+                        .unwrap_or_else(|fault| capture.fail(fault));
+                    // Before Ready, the startup deadline bounds retries for a skipped Draw.
+                    match outcome {
+                        CopyOutcome::Copied => capture.accept(),
+                        CopyOutcome::Skipped if shared.document_ready.load(Ordering::Acquire) => {
+                            capture.reject(RejectReason::SinkStarting);
+                        }
+                        CopyOutcome::Skipped | CopyOutcome::SkippedViewport => {}
+                    }
+                    outcome
+                },
+            )
+        });
+    });
+}
+
+fn copy_gpu_paint(
+    shared: &Shared,
+    pool: &mut Pool,
+    held: bool,
+    extent: [u32; 2],
+    sequence: u64,
+    copy: impl FnOnce(u32) -> CopyOutcome,
+) -> Option<(Pixels, Damage)> {
+    // accept_paint keeps the pool locked until replacement, so this frame
+    // cannot be taken for publication while its texture is being overwritten.
+    let reusable = if pool.gpu_extent == Some(extent) {
+        pool.paint_target(held).as_ref().and_then(Paint::gpu_slot)
+    } else {
+        None
+    };
+    let slot = reusable.or_else(|| take_gpu_slot(shared, pool, extent))?;
+    match copy(slot) {
+        CopyOutcome::Copied => Some((
+            Pixels::Gpu(GpuPaint {
+                slot,
+                copy_sequence: sequence,
+            }),
+            Damage::Full,
+        )),
+        CopyOutcome::Skipped | CopyOutcome::SkippedViewport => {
+            if reusable.is_none() {
+                pool.gpu_free.push(slot);
+            }
+            shared.force_full();
+            None
+        }
+    }
+}
+
+fn take_gpu_slot(shared: &Shared, pool: &mut Pool, extent: [u32; 2]) -> Option<u32> {
+    if let Some(slot) = pool.take_gpu_slot(extent) {
+        Some(slot)
+    } else {
+        no_paint_buffer(shared);
+        None
+    }
+}
+
+fn no_paint_buffer(shared: &Shared) {
+    shared.force_full();
+    if shared.transfer_trace {
+        shared.paint_no_buffer.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+fn accept_paint(
+    shared: &Shared,
+    [width, height]: [u32; 2],
+    fill: impl FnOnce(&mut Pool, bool, Header) -> Option<(Pixels, Damage)>,
+) {
+    // Already-dispatched capture transactions may finish during Pausing.
+    // Host gating prevents presentation; native freeze stops authored work.
+    // Both callbacks and epoch/floor publication are serialized on the CEF UI thread.
+    if shared.transfer_trace {
+        shared.paint_callbacks.fetch_add(1, Ordering::Relaxed);
+    }
+    shared.paint_extent.store(
+        (u64::from(width) << 32) | u64::from(height),
+        Ordering::Release,
+    );
+    let Some(viewport) = shared.paint_viewport() else {
+        return;
+    };
+    if shared.stopping.load(Ordering::Acquire) {
+        return;
+    }
+    if shared.property_fence.load(Ordering::Acquire) {
+        // Renderer DOM changes can precede its ACK. Reject pixels under the old tag.
+        shared.force_full();
+        return;
+    }
+    let (revision, held, waiting_for_draw) = {
+        let readiness = shared
+            .readiness
+            .lock()
+            .unwrap_or_else(|_| std::process::abort());
+        if !readiness.ready() && readiness.held_draw().is_none() {
+            return;
+        }
+        (
+            readiness.revision(),
+            !readiness.ready(),
+            readiness.waiting_for_draw(),
+        )
+    };
+    let held = held
+        || shared
+            .activation
+            .lock()
+            .unwrap_or_else(|_| std::process::abort())
+            .holding();
+    if [width, height] != viewport.physical_size() {
+        // A future dirty rectangle may depend on this skipped paint.
+        shared.force_full();
+        return;
+    }
+    let Ok(mut pool) = shared.pool.try_lock() else {
+        shared.force_full();
+        if shared.transfer_trace {
+            shared.paint_lock_drop.fetch_add(1, Ordering::Relaxed);
+        }
+        return;
+    };
+    let force_cutoff = shared.force_full.load(Ordering::Acquire);
+    let sequence = shared.sequence.load(Ordering::Relaxed) + 1;
+    let mut header = Header {
+        kind: 1,
+        generation: shared.generation.load(Ordering::Acquire),
+        sequence,
+        nanos: 0,
+        width,
+        height,
+        payload: 0,
+    };
+    let Some((pixels, damage)) = fill(&mut pool, held, header) else {
+        return;
+    };
+    // No CEF calls in fill, so it cannot re-enter another UI sequence producer.
+    shared.sequence.store(sequence, Ordering::Relaxed);
+    header.nanos = shared.started.elapsed().as_nanos().min(u64::MAX as u128) as u64;
+    if let Pixels::Cpu(bytes) = &pixels {
+        header.payload = bytes.len() as u32;
+    }
+    pool.damage.add(damage);
+    let paint = Paint {
+        header,
+        pixels,
+        force_cutoff,
+        revision,
+        document: shared.document_revision.load(Ordering::Acquire),
+        properties: shared.property_revision.load(Ordering::Acquire),
+        ready_barrier: false,
+        activation: 0,
+    };
+    if waiting_for_draw {
+        let mut readiness = shared
+            .readiness
+            .lock()
+            .unwrap_or_else(|_| std::process::abort());
+        readiness.check_deadline(super::readiness::now());
+        if readiness.catchup_queued(revision, sequence) {
+            queue_startup_catchup(shared, &mut pool, paint);
+        } else {
+            pool.recycle(paint.pixels);
+        }
+        return;
+    }
+    let slot = paint.gpu_slot();
+    if let Some(previous) = pool.paint_target(held).replace(paint) {
+        if shared.transfer_trace {
+            pool.metrics.pending_replacements = pool.metrics.pending_replacements.saturating_add(1);
+        }
+        // An in-place GPU copy transferred the slot to the new paint.
+        if slot.is_none() || previous.gpu_slot() != slot {
+            pool.recycle(previous.pixels);
+        }
+    }
+}
+unsafe extern "C" fn after_created(
+    this: *mut cef_life_span_handler_t,
+    browser: *mut cef_browser_t,
+) {
+    callback(|| {
+        // SAFETY: generated callback CefRefPtr arguments transfer one reference;
+        // adopt them for this call, preserving separately retained long-lived roots.
+        let _browser_owner = unsafe { Ref::owned(browser) };
+        if browser.is_null() {
+            return;
+        }
+        // SAFETY: live handler/browser supplied by CEF on the browser UI thread.
+        let shared = &unsafe { &*this.cast::<Object<cef_life_span_handler_t>>() }.shared;
+        // SAFETY: retain the callback-borrowed browser for our subsequent UI-thread
+        // resize/close operations. Its matching release occurs in before_close.
+        unsafe {
+            if let Some(retain) = (*browser).base.add_ref {
+                retain(ptr::addr_of_mut!((*browser).base));
+            }
+        }
+        if !shared.browser.swap(browser, Ordering::AcqRel).is_null() {
+            std::process::abort();
+        }
+    });
+}
+unsafe extern "C" fn before_close(this: *mut cef_life_span_handler_t, browser: *mut cef_browser_t) {
+    callback(|| {
+        // SAFETY: generated callback CefRefPtr arguments transfer one reference;
+        // adopt them for this call, preserving separately retained long-lived roots.
+        let _browser_owner = unsafe { Ref::owned(browser) };
+        // SAFETY: live handler supplied by CEF; shared state roots survive shutdown.
+        let shared = &unsafe { &*this.cast::<Object<cef_life_span_handler_t>>() }.shared;
+        let browser = shared.browser.swap(ptr::null_mut(), Ordering::AcqRel);
+        if !browser.is_null() {
+            // SAFETY: release exactly the retained browser reference from after_created.
+            // No browser CEF calls are made after this callback or after shutdown.
+            unsafe {
+                if let Some(release) = (*browser).base.release {
+                    release(ptr::addr_of_mut!((*browser).base));
+                }
+            }
+        }
+        diagnostic(format_args!("CEF135: OnBeforeClose"));
+        shared.closed.store(true, Ordering::Release);
+    });
+}
+
+unsafe extern "C" fn get_audio(this: *mut cef_client_t) -> *mut cef_audio_handler_t {
+    callback(|| {
+        // SAFETY: immutable live client/handler roots; getter transfers one extra ref.
+        unsafe {
+            let shared = &(*this.cast::<Object<cef_client_t>>()).shared;
+            let handler = shared.audio_handler.load(Ordering::Acquire);
+            add_ref::<cef_audio_handler_t>(handler.cast());
+            handler
+        }
+    })
+}
+unsafe extern "C" fn audio_parameters(
+    _: *mut cef_audio_handler_t,
+    browser: *mut cef_browser_t,
+    parameters: *mut cef_audio_parameters_t,
+) -> i32 {
+    callback(|| {
+        // SAFETY: browser argument transfers a reference; params is writable CEF POD
+        // for this UI callback, not retained. Request the explicit supported profile.
+        unsafe {
+            let _browser = Ref::owned(browser);
+            if parameters.is_null() {
+                return 0;
+            }
+            (*parameters).sample_rate = 48000;
+            (*parameters).frames_per_buffer = 1024;
+            (*parameters).channel_layout = cef_channel_layout_t_CEF_CHANNEL_LAYOUT_STEREO;
+        }
+        1
+    })
+}
+unsafe extern "C" fn audio_started(
+    this: *mut cef_audio_handler_t,
+    browser: *mut cef_browser_t,
+    parameters: *const cef_audio_parameters_t,
+    channels: i32,
+) {
+    callback(|| {
+        // SAFETY: transferred browser reference and borrowed params are valid for this
+        // capture-thread callback. Metadata is copied before return, no V8/host calls.
+        unsafe {
+            let _browser = Ref::owned(browser);
+            let shared = &(*this.cast::<Object<cef_audio_handler_t>>()).shared;
+            if parameters.is_null()
+                || channels != 2
+                || (*parameters).sample_rate != 48000
+                || (*parameters).channel_layout != cef_channel_layout_t_CEF_CHANNEL_LAYOUT_STEREO
+            {
+                shared.fail_audio(PcmFault::UnsupportedStream);
+                return;
+            }
+            if shared.reset_audio_epoch().is_err() {
+                shared.fail_audio(PcmFault::StreamStart);
+                return;
+            }
+            shared.audio_active.store(true, Ordering::Release);
+        }
+    });
+}
+unsafe extern "C" fn audio_packet(
+    this: *mut cef_audio_handler_t,
+    browser: *mut cef_browser_t,
+    data: *mut *const f32,
+    frames: i32,
+    _: i64,
+) {
+    callback(|| {
+        // SAFETY: CEF135 audio callback owns browser +1 and borrows exactly two
+        // readable planar float channels until return, as validated by Started.
+        // The checked copy ends here; no pointer enters IPC or another thread.
+        unsafe {
+            let _browser = Ref::owned(browser);
+            let shared = &(*this.cast::<Object<cef_audio_handler_t>>()).shared;
+            let Ok(_edge) = shared.audio_edge.lock() else {
+                shared.fail_audio(PcmFault::Transfer);
+                return;
+            };
+            if shared.stopping.load(Ordering::Acquire)
+                || !shared.activity_gate.load(Ordering::Acquire)
+            {
+                return;
+            }
+            if !shared.audio_active.load(Ordering::Acquire)
+                || frames <= 0
+                || frames > 4096
+                || data.is_null()
+                || (*data).is_null()
+                || (*data.add(1)).is_null()
+            {
+                shared.fail_audio(PcmFault::InvalidPlanes);
+                return;
+            }
+            shared.audio_packet_frames.store(frames, Ordering::Release);
+            let position = shared.audio_frames.load(Ordering::Acquire);
+            let timestamp = crate::audio::pcm_timestamp(position);
+            let generation = shared.audio_generation.load(Ordering::Acquire);
+            match shared.audio.push_planar(
+                std::slice::from_raw_parts(*data, frames as usize),
+                std::slice::from_raw_parts(*data.add(1), frames as usize),
+                timestamp,
+                generation,
+            ) {
+                Ok(clamped) => {
+                    shared
+                        .audio_clamped
+                        .fetch_add(clamped as u64, Ordering::Relaxed);
+                }
+                Err(fault) => {
+                    shared.fail_audio(fault);
+                    return;
+                }
+            }
+            if shared
+                .audio_frames
+                .try_update(Ordering::AcqRel, Ordering::Acquire, |value| {
+                    value.checked_add(frames as u64)
+                })
+                .is_err()
+            {
+                shared.fail_audio(PcmFault::PositionExhausted);
+            }
+        }
+    });
+}
+unsafe extern "C" fn audio_stopped(this: *mut cef_audio_handler_t, browser: *mut cef_browser_t) {
+    callback(|| {
+        // SAFETY: callback transfers browser reference; handler root is live.
+        unsafe {
+            let _browser = Ref::owned(browser);
+            let shared = &(*this.cast::<Object<cef_audio_handler_t>>()).shared;
+            let Ok(_edge) = shared.audio_edge.lock() else {
+                shared.fail_audio(PcmFault::Transfer);
+                return;
+            };
+            shared.audio_active.store(false, Ordering::Release);
+        }
+    });
+}
+unsafe extern "C" fn audio_error(
+    this: *mut cef_audio_handler_t,
+    browser: *mut cef_browser_t,
+    _: *const cef_string_t,
+) {
+    callback(|| {
+        // SAFETY: callback transfers browser reference; borrowed error string is not
+        // retained. Report a bounded fault flag without allocation/waits on this thread.
+        unsafe {
+            let _browser = Ref::owned(browser);
+            let shared = &(*this.cast::<Object<cef_audio_handler_t>>()).shared;
+            shared.fail_audio(PcmFault::NativeError);
+        }
+    });
+}
+
+fn object<T>(api: T, shared: Arc<Shared>) -> *mut Object<T> {
+    Box::into_raw(Box::new(Object {
+        api,
+        refs: AtomicUsize::new(1),
+        shared,
+    }))
+}
+
+fn verify(api: &CefApi, expected_hash: &str, expected_major: i32) -> Result<(), WebError> {
+    // SAFETY: dynamically loaded functions use exact generated signatures. This is
+    // deliberately the first CEF API call and selects explicit version 13500.
+    let hash = unsafe { (api.cef_api_hash)(13500, 0) };
+    if hash.is_null() {
+        return Err(WebError::Browser("CEF API13500 hash unavailable".into()));
+    }
+    // SAFETY: cef_api_hash returns process-lifetime NUL-terminated static C strings.
+    let hash = unsafe { CStr::from_ptr(hash) }
+        .to_str()
+        .map_err(|e| WebError::Browser(e.to_string()))?;
+    if hash != expected_hash {
+        return Err(WebError::Browser(format!(
+            "CEF API13500 platform hash mismatch: {hash}"
+        )));
+    }
+    // SAFETY: API hash entry2 is the static build commit hash; ABI version is selected.
+    let commit = unsafe { (api.cef_api_hash)(13500, 2) };
+    // SAFETY: check nonnull before reading the static NUL-terminated commit string.
+    if commit.is_null() || unsafe { CStr::from_ptr(commit) }.to_bytes() != COMMIT.as_bytes() {
+        return Err(WebError::Browser("CEF build commit mismatch".into()));
+    }
+    for (index, expected) in [expected_major, 0, 17, 3166, 135, 0, 7049, 52]
+        .into_iter()
+        .enumerate()
+    {
+        // SAFETY: verified ABI declares int cef_version_info(int), valid entries0..7.
+        if unsafe { (api.cef_version_info)(index as i32) } != expected {
+            return Err(WebError::Browser("CEF runtime version mismatch".into()));
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn text(value: &str) -> (Vec<u16>, cef_string_t) {
+    let mut backing: Vec<u16> = value.encode_utf16().collect();
+    let string = cef_string_t {
+        str_: backing.as_mut_ptr(),
+        length: backing.len(),
+        dtor: None,
+    };
+    (backing, string)
+}
+fn nonblocking(file: &impl AsFd) -> Result<(), WebError> {
+    let flags = rustix::fs::fcntl_getfl(file).map_err(std::io::Error::from)?;
+    rustix::fs::fcntl_setfl(file, flags | OFlags::NONBLOCK).map_err(std::io::Error::from)?;
+    let fdflags = rustix::io::fcntl_getfd(file).map_err(std::io::Error::from)?;
+    rustix::io::fcntl_setfd(file, fdflags | FdFlags::CLOEXEC).map_err(std::io::Error::from)?;
+    Ok(())
+}
+
+fn frame_socket(
+    args: &[String],
+    prefix: &str,
+    other: Option<i32>,
+) -> Result<Option<File>, WebError> {
+    use std::os::unix::fs::FileTypeExt;
+    let mut matches = args.iter().filter_map(|arg| arg.strip_prefix(prefix));
+    let Some(value) = matches.next() else {
+        return Ok(None);
+    };
+    let fd = value
+        .parse::<i32>()
+        .map_err(|_| WebError::Limit("invalid frame descriptor"))?;
+    if fd < 5
+        || Some(fd) == other
+        || matches.next().is_some()
+        || !std::fs::metadata(format!("/proc/self/fd/{fd}"))
+            .is_ok_and(|m| m.file_type().is_socket())
+    {
+        return Err(WebError::Limit("owned frame socket unavailable"));
+    }
+    // SAFETY: the browser entry receives exclusive launcher sockets. Distinct
+    // fd numbers and socket type exclude other adopted pipe/file descriptors.
+    let file = unsafe { File::from_raw_fd(fd) };
+    if rustix::net::sockopt::socket_type(&file).map_err(std::io::Error::from)?
+        != rustix::net::SocketType::SEQPACKET
+    {
+        return Err(WebError::Limit("paint descriptor is not SEQPACKET"));
+    }
+    nonblocking(&file)?;
+    Ok(Some(file))
+}
+
+struct WindowlessFrameRate {
+    configured: u32,
+    effective: u32,
+}
+
+fn parse_windowless_frame_rate(arguments: &[String]) -> Result<WindowlessFrameRate, WebError> {
+    let configured = arguments
+        .iter()
+        .find_map(|arg| arg.strip_prefix("--wlr-fps="))
+        .map_or(Ok(30), |value| {
+            value
+                .parse()
+                .map_err(|_| WebError::Browser("invalid helper argument --wlr-fps=".into()))
+        })?;
+    let configured = crate::cef_session::validate_frame_rate(configured)?;
+    Ok(WindowlessFrameRate {
+        configured,
+        effective: configured.min(wlr_control::protocol::WEB_MAX_FPS),
+    })
+}
+
+pub(crate) fn run() -> Result<(), WebError> {
+    let arguments: Vec<_> = std::env::args().collect();
+    #[cfg(not(debug_assertions))]
+    if arguments
+        .iter()
+        .any(|arg| arg.starts_with("--wlr-readiness-test="))
+    {
+        return Err(WebError::Limit(
+            "readiness fault injection requires a debug helper",
+        ));
+    }
+    let abi_only = arguments.get(1).is_some_and(|arg| arg == "--abi-check");
+    // Before libcef constructors or execute_process: bwrap dev-bind must have
+    // mounted exactly the retained host render inode. ABI-only loads no browser.
+    let identity = if abi_only {
+        None
+    } else {
+        crate::cef_gpu::verify_entry(&arguments)?
+    };
+    let browser_process = !arguments.iter().any(|arg| arg.starts_with("--type="));
+    // Chromium subprocesses can enter a sandbox or fork inside cef_execute_process.
+    // Start the writer only in the browser process or the ABI-only entry point.
+    let diagnostics = if browser_process || abi_only {
+        super::diagnostic::start()
+    } else {
+        None
+    };
+    let accelerated =
+        browser_process && arguments.iter().any(|arg| arg == cef_gpu_frames::PATH_ARG);
+    if let Some(identity) = identity.filter(|_| browser_process) {
+        let compositing = if accelerated { "gpu" } else { "software" };
+        diagnostic(format_args!(
+            "CEF hardware policy verified backend=angle-vulkan software_rasterizer=disabled compositing={compositing} {}",
+            identity.label()
+        ));
+    }
+    let library = if abi_only {
+        arguments
+            .get(2)
+            .ok_or_else(|| WebError::Browser("--abi-check requires explicit library".into()))?
+            .as_str()
+    } else {
+        "/runtime/libcef.so"
+    };
+    // SAFETY: path identifies an explicitly trusted native runtime; loading invokes
+    // native ELF initialization. Generated symbols remain owned by this Library until
+    // every CEF object is closed and cef_shutdown returned. No runtime ABI is guessed.
+    let api = unsafe { CefApi::new(library) }
+        .map_err(|e| WebError::Browser(format!("load matching CEF runtime: {e}")))?;
+    let expected_hash = if abi_only {
+        arguments
+            .iter()
+            .find_map(|arg| arg.strip_prefix("--expected-hash="))
+            .unwrap_or(HASH)
+    } else {
+        HASH
+    };
+    let expected_major = if abi_only {
+        arguments
+            .iter()
+            .find_map(|arg| arg.strip_prefix("--expected-major="))
+            .map_or(Ok(135), |value| {
+                value
+                    .parse::<i32>()
+                    .map_err(|_| WebError::Browser("invalid expected-major".into()))
+            })?
+    } else {
+        135
+    };
+    verify(&api, expected_hash, expected_major)?;
+    diagnostic(format_args!(
+        "CEF135: API13500/hash/commit/version guard passed"
+    ));
+    if abi_only {
+        println!("PASS CEF13500 platform hash/build/version guard");
+        return Ok(());
+    }
+    // CEF/Chromium registers process-exit work outside Rust ownership. Keep the
+    // verified library mapped for this dedicated helper process, including after
+    // cef_shutdown; dlclose is not a process-exit barrier for native TLS/atexit.
+    // Exactly one allocation/library mapping is reclaimed by the OS at helper exit.
+    let api: &'static CefApi = Box::leak(Box::new(api));
+    // rustix initializes its vDSO clock lookup using PR_GET_AUXV on recent Linux.
+    // CEF correctly forbids that discovery syscall after renderer sandbox entry.
+    // Resolve it before execute_process/zygote fork; descendants inherit the cached
+    // read-only lookup and keep the same CLOCK_MONOTONIC without relaxing seccomp.
+    let _ = crate::audio::monotonic_nanos();
+    let _unload_sentinel = UnloadSentinel {
+        enabled: arguments
+            .iter()
+            .any(|argument| argument == "--wlr-panic-after-initialize"),
+    };
+
+    let c_arguments: Vec<_> = arguments
+        .iter()
+        .map(|arg| CString::new(arg.as_bytes()).map_err(|e| WebError::Browser(e.to_string())))
+        .collect::<Result<_, _>>()?;
+    let mut pointers: Vec<_> = c_arguments
+        .iter()
+        .map(|arg| arg.as_ptr().cast_mut())
+        .collect();
+    let args = cef_main_args_t {
+        argc: pointers.len() as i32,
+        argv: pointers.as_mut_ptr(),
+    };
+    // SAFETY: argument strings/pointers live across execute_process; null app/sandbox
+    // pointers are documented Linux defaults. API/build guard ran first in each process.
+    let renderer = super::renderer::Renderer::new(api);
+    // SAFETY: stable app/renderer/native-function roots outlive execute and shutdown.
+    let subprocess = unsafe { (api.cef_execute_process)(&args, renderer.app(), ptr::null_mut()) };
+    if subprocess >= 0 {
+        if subprocess == 0 {
+            return Ok(());
+        } else {
+            return Err(WebError::Browser(format!(
+                "CEF subprocess exited {subprocess}"
+            )));
+        }
+    }
+    use std::os::unix::fs::FileTypeExt;
+    for fd in [3, 4] {
+        if !std::fs::metadata(format!("/proc/self/fd/{fd}"))
+            .is_ok_and(|metadata| metadata.file_type().is_fifo())
+        {
+            return Err(WebError::IsolationUnavailable(
+                "CEF helper command/frame pipes missing".into(),
+            ));
+        }
+    }
+    // SAFETY: the owned host launcher supplies fd3 command/fd4 frame pipes only to
+    // the browser main process. Subprocesses have already returned above, and these
+    // unique File owners set CLOEXEC before CEF creates renderer/zygote children.
+    let (mut input, mut output) = unsafe { (File::from_raw_fd(3), File::from_raw_fd(4)) };
+    nonblocking(&input)?;
+    nonblocking(&output)?;
+    let mut pcm_output = arguments
+        .iter()
+        .find_map(|argument| argument.strip_prefix("--wlr-pcm-fd="))
+        .map(|value| -> Result<File, WebError> {
+            let fd = value.parse::<i32>().map_err(|_| {
+                WebError::IsolationUnavailable("invalid owned PCM descriptor".into())
+            })?;
+            if fd < 5
+                || !std::fs::metadata(format!("/proc/self/fd/{fd}"))
+                    .is_ok_and(|metadata| metadata.file_type().is_fifo())
+            {
+                return Err(WebError::IsolationUnavailable(
+                    "owned PCM pipe is unavailable after sandbox handoff".into(),
+                ));
+            }
+            // SAFETY: the dedicated host supplies this uniquely owned inherited pipe,
+            // validated above and in the binary entry; no other Rust owner exists.
+            let file = unsafe { File::from_raw_fd(fd) };
+            nonblocking(&file)?;
+            Ok(file)
+        })
+        .transpose()?;
+    if arguments
+        .iter()
+        .any(|argument| argument == "--wlr-local-audio")
+        != pcm_output.is_some()
+    {
+        return Err(WebError::IsolationUnavailable(
+            "local audio requires its dedicated owned pipe".into(),
+        ));
+    }
+    let frame_output = frame_socket(&arguments, "--wlr-frame-fd=", None)?
+        .ok_or(WebError::Limit("owned frame socket missing"))?;
+    let gpu_socket = frame_socket(
+        &arguments,
+        cef_gpu_frames::FD_ARG,
+        Some(frame_output.as_raw_fd()),
+    )?;
+    if accelerated != gpu_socket.is_some() {
+        return Err(WebError::Limit(
+            "accelerated frame descriptor/profile mismatch",
+        ));
+    }
+    let parse = |name: &str, default: u32| -> Result<u32, WebError> {
+        arguments
+            .iter()
+            .find_map(|arg| arg.strip_prefix(name))
+            .map_or(Ok(default), |v| {
+                v.parse()
+                    .map_err(|_| WebError::Browser(format!("invalid helper argument {name}")))
+            })
+    };
+    let epoch = arguments
+        .iter()
+        .find_map(|arg| arg.strip_prefix("--wlr-epoch="))
+        .map_or(Ok(0u64), |value| {
+            value
+                .parse()
+                .map_err(|_| WebError::Limit("invalid CEF epoch"))
+        })?;
+    if epoch > u64::from(u32::MAX) {
+        return Err(WebError::Limit("CEF epoch exhausted"));
+    }
+    let initial_properties = arguments
+        .iter()
+        .find_map(|arg| arg.strip_prefix("--wlr-properties="))
+        .map_or(Ok(0u64), |value| {
+            value
+                .parse()
+                .map_err(|_| WebError::Limit("invalid initial property revision"))
+        })?;
+    let seed = epoch << 32;
+    let startup_deadline = arguments
+        .iter()
+        .find_map(|arg| arg.strip_prefix(crate::CEF_STARTUP_DEADLINE_ARG))
+        .and_then(|value| value.parse().ok())
+        .map(Duration::from_nanos)
+        .ok_or(WebError::Limit("invalid CEF startup deadline"))?;
+    let width = parse("--wlr-width=", 128)?;
+    let height = parse("--wlr-height=", 96)?;
+    let scale120 = parse("--wlr-scale120=", 120)?;
+    let frame_rate = parse_windowless_frame_rate(&arguments)?;
+    let viewport = crate::CefViewport::new([width, height], scale120)?;
+    let (wayland, gpu_capture) = if let Some(socket) = gpu_socket {
+        let render_node = identity
+            .ok_or(WebError::Limit(
+                "accelerated frame path requires a render node",
+            ))?
+            .path();
+        let stub = WaylandStub::start(
+            std::path::Path::new(cef_gpu_frames::WAYLAND_SOCKET),
+            &render_node,
+            viewport.physical_size(),
+        )
+        .unwrap_or_else(|_| fail_gpu_path(&output, CopyFault::Startup));
+        (
+            Some(stub),
+            Some(GpuCapture {
+                socket,
+                fault_output: output.try_clone()?,
+                rejected: AtomicU64::new(0),
+                reject_streak: Mutex::new(RejectStreak::default()),
+            }),
+        )
+    } else {
+        (None, None)
+    };
+    let lifetime_ms = parse("--wlr-session-ms=", 20000)?;
+    let lifetime = if lifetime_ms == 0 {
+        None
+    } else {
+        Some(Duration::from_millis(u64::from(lifetime_ms)))
+    };
+    let local_audio = arguments
+        .iter()
+        .any(|argument| argument == "--wlr-local-audio");
+    let mut asset_server = arguments
+        .iter()
+        .find_map(|argument| argument.strip_prefix("--wlr-entry="))
+        .map(|entry| AssetServer::open(entry, local_audio))
+        .ok_or(WebError::Limit("rooted project entry missing"))??;
+    if let Some(imports) = crate::cef_imports::MountedImports::from_arguments(&arguments)? {
+        asset_server.install_imports(imports)?;
+    }
+    if lifetime.is_none() {
+        asset_server.continuous();
+    }
+    let target_url = asset_server.url().to_owned();
+    let shared = Arc::new(Shared {
+        gpu_capture,
+        wayland,
+        width: AtomicU32::new(width),
+        height: AtomicU32::new(height),
+        scale120: AtomicU32::new(scale120),
+        generation: AtomicU64::new(seed | 1),
+        sequence: AtomicU64::new(0),
+        paint_extent: AtomicU64::new(0),
+        transfer_trace: arguments.iter().any(|arg| arg == "--wlr-transfer-trace"),
+        paint_callbacks: AtomicU64::new(0),
+        paint_lock_drop: AtomicU64::new(0),
+        paint_no_buffer: AtomicU64::new(0),
+        force_full: AtomicU64::new(1),
+        browser: AtomicPtr::new(ptr::null_mut()),
+        render: AtomicPtr::new(ptr::null_mut()),
+        life: AtomicPtr::new(ptr::null_mut()),
+        load: AtomicPtr::new(ptr::null_mut()),
+        request: AtomicPtr::new(ptr::null_mut()),
+        observer: AtomicPtr::new(ptr::null_mut()),
+        startup_diagnostic: Mutex::new(super::startup_diagnostic::FirstError::new()),
+        readiness: Mutex::new(Readiness::new(seed | 1, startup_deadline, accelerated)),
+        startup_cutoff: AtomicU64::new(0),
+        document_ready: AtomicBool::new(false),
+        document_revision: AtomicU64::new(0),
+        property_revision: AtomicU64::new(0),
+        property_fence: AtomicBool::new(false),
+        properties: Mutex::new(crate::cef_property_state::Properties::new(
+            initial_properties,
+        )),
+        general: Mutex::new(crate::cef_general::General::new(frame_rate.effective)?),
+        media: Mutex::default(),
+        activation: Mutex::new(super::activation::ActivationCapture::new()),
+        activity: Mutex::new(crate::cef::activity::Activity::default()),
+        activity_gate: AtomicBool::new(true),
+        navigation: Mutex::new(Navigation::new(&target_url, true)),
+        target_url,
+        document_response: Mutex::new(None),
+        free_string: api.cef_string_userfree_utf16_free,
+        closed: AtomicBool::new(false),
+        stopping: AtomicBool::new(false),
+        pool: Mutex::new(Pool {
+            free: (0..3)
+                .map(|_| Vec::with_capacity(MAX_FRAME_BYTES))
+                .collect(),
+            gpu_free: if accelerated {
+                (0..cef_gpu_frames::SLOTS).rev().collect()
+            } else {
+                Vec::new()
+            },
+            gpu_extent: None,
+            pending: None,
+            held: None,
+            metrics: crate::cef_metrics::PaintMetrics::default(),
+            damage: crate::cef_damage::Damage::Full,
+            force_transferred: 0,
+        }),
+        started: Instant::now(),
+        spectrum: Mutex::new(SpectrumBridge::new()),
+        audio: crate::cef_pcm::PcmMailbox::new(),
+        audio_handler: AtomicPtr::new(ptr::null_mut()),
+        audio_edge: Mutex::new(()),
+        audio_generation: AtomicU64::new(seed),
+        audio_frames: AtomicU64::new(0),
+        audio_packet_frames: AtomicI32::new(0),
+        audio_active: AtomicBool::new(false),
+        audio_fault: AtomicU32::new(0),
+        audio_clamped: AtomicU64::new(0),
+        audio_test_delay: AtomicI32::new(0),
+        audio_test_sequence: AtomicU64::new(0),
+        audio_test_reload: arguments.iter().any(|arg| arg == "--wlr-audio-test-reload"),
+        #[cfg(debug_assertions)]
+        readiness_fault: ReadinessFault::parse(&arguments)?,
+    });
+    if let Some(delay) = arguments
+        .iter()
+        .find_map(|argument| argument.strip_prefix("--wlr-audio-test-delay="))
+    {
+        let delay = delay
+            .parse::<i32>()
+            .map_err(|_| WebError::Limit("invalid trusted audio scheduling test"))?;
+        if i64::from(delay).abs() > 500 {
+            return Err(WebError::Limit("audio scheduling test delay exceeds500ms"));
+        }
+        shared.audio_test_delay.store(delay, Ordering::Release);
+    }
+    if arguments.iter().any(|arg| arg == "--wlr-audio-test-no-ack") {
+        shared.audio_test_delay.store(501, Ordering::Release);
+    }
+    // SAFETY: CEF C structs consist solely of integers, raw pointers and nullable C
+    // function pointers; all-zero is the documented default, size is then initialized.
+    let mut render: cef_render_handler_t = unsafe { mem::zeroed() };
+    render.base = base::<cef_render_handler_t>();
+    render.get_view_rect = Some(view_rect);
+    render.get_screen_info = Some(screen_info);
+    render.on_paint = Some(on_paint);
+    if accelerated {
+        render.on_accelerated_paint = Some(on_accelerated_paint);
+    }
+    // SAFETY: same generated C POD/default-null validity as render above.
+    let mut life: cef_life_span_handler_t = unsafe { mem::zeroed() };
+    life.base = base::<cef_life_span_handler_t>();
+    life.on_after_created = Some(after_created);
+    life.on_before_close = Some(before_close);
+    life.on_before_popup = Some(before_popup);
+    // SAFETY: generated C POD load handler has valid null-function defaults.
+    let mut load: cef_load_handler_t = unsafe { mem::zeroed() };
+    load.base = base::<cef_load_handler_t>();
+    load.on_load_start = Some(load_start);
+    load.on_load_end = Some(load_end);
+    load.on_loading_state_change = Some(loading_changed);
+    load.on_load_error = Some(load_error);
+    // SAFETY: generated request handler is C POD with nullable callbacks.
+    let mut request: cef_request_handler_t = unsafe { mem::zeroed() };
+    request.base = base::<cef_request_handler_t>();
+    request.on_before_browse = Some(before_browse);
+    request.on_open_urlfrom_tab = Some(open_url_from_tab);
+    // SAFETY: exact generated C POD callback table, nullable functions default null.
+    let mut observer: cef_dev_tools_message_observer_t = unsafe { mem::zeroed() };
+    observer.base = base::<cef_dev_tools_message_observer_t>();
+    observer.on_dev_tools_method_result = Some(capture_result);
+    observer.on_dev_tools_event = Some(startup_event);
+    // SAFETY: same generated C POD/default-null validity; omitted getters return nohandler.
+    let mut client: cef_client_t = unsafe { mem::zeroed() };
+    client.base = base::<cef_client_t>();
+    client.get_render_handler = Some(get_render);
+    client.get_life_span_handler = Some(get_life);
+    client.get_load_handler = Some(get_load);
+    client.get_request_handler = Some(get_request);
+    if local_audio {
+        client.get_audio_handler = Some(get_audio);
+    }
+    client.on_process_message_received = Some(renderer_message);
+    // SAFETY: generated all-null audio callback table is valid before publication.
+    let mut audio: cef_audio_handler_t = unsafe { mem::zeroed() };
+    audio.base = base::<cef_audio_handler_t>();
+    audio.get_audio_parameters = Some(audio_parameters);
+    audio.on_audio_stream_started = Some(audio_started);
+    audio.on_audio_stream_packet = Some(audio_packet);
+    audio.on_audio_stream_stopped = Some(audio_stopped);
+    audio.on_audio_stream_error = Some(audio_error);
+    let audio = object(audio, Arc::clone(&shared));
+    shared.audio_handler.store(audio.cast(), Ordering::Release);
+    let render = object(render, Arc::clone(&shared));
+    let life = object(life, Arc::clone(&shared));
+    let load = object(load, Arc::clone(&shared));
+    let request = object(request, Arc::clone(&shared));
+    let observer = object(observer, Arc::clone(&shared));
+    let client = object(client, Arc::clone(&shared));
+    shared.render.store(render.cast(), Ordering::Release);
+    shared.life.store(life.cast(), Ordering::Release);
+    shared.load.store(load.cast(), Ordering::Release);
+    shared.request.store(request.cast(), Ordering::Release);
+    shared.observer.store(observer.cast(), Ordering::Release);
+    if arguments
+        .iter()
+        .any(|arg| arg == "--wlr-startup-test-delay")
+    {
+        std::thread::sleep(Duration::from_millis(5500));
+    }
+    // SAFETY: generated zero-default settings are valid after required size set.
+    let mut settings: cef_settings_t = unsafe { mem::zeroed() };
+    settings.size = mem::size_of::<cef_settings_t>();
+    settings.no_sandbox = 0;
+    settings.windowless_rendering_enabled = 1;
+    settings.log_severity = 3;
+    settings.background_color = 0xff000000;
+    let (_subprocess_backing, subprocess_path) = text("/app/wlr-cef-helper");
+    settings.browser_subprocess_path = subprocess_path;
+    let (_root_backing, root_path) = text("/tmp/cef-profile");
+    settings.root_cache_path = root_path;
+    let (_cache_backing, cache_path) = text("/tmp/cef-profile/cache");
+    settings.cache_path = cache_path;
+    let (_resources_backing, resources_path) = text("/runtime");
+    settings.resources_dir_path = resources_path;
+    let (_locales_backing, locales_path) = text("/runtime/locales");
+    settings.locales_dir_path = locales_path;
+    // SAFETY: args/settings backing strings live through initialization; callback
+    // roots have stable addresses. Linux sandbox is enabled and null app is supported.
+    let mut lifetime_guard = InitializedLifetime { armed: true };
+    // SAFETY: guarded main-thread initialization uses live args/settings backing
+    // strings and verified ABI; stable callback roots remain alive through shutdown.
+    let initialized =
+        unsafe { (api.cef_initialize)(&args, &settings, renderer.app(), ptr::null_mut()) };
+
+    if initialized == 0 {
+        diagnostic(format_args!(
+            "CEF initialize returned false; exiting without shutdown or library unload"
+        ));
+        if let Some(capture) = &shared.gpu_capture {
+            capture.fail(CopyFault::Startup);
+        }
+        // process::exit skips destructors; give queued diagnostics their bounded drain.
+        drop(diagnostics);
+        std::process::exit(1);
+    }
+    if arguments
+        .iter()
+        .any(|arg| arg == "--wlr-panic-after-initialize")
+    {
+        panic!("injected CEF main-thread panic after initialize");
+    }
+    if arguments
+        .iter()
+        .any(|arg| arg == "--wlr-close-stderr-after-initialize")
+    {
+        // SAFETY: the dedicated helper exclusively owns inherited stderr at fd2;
+        // no Rust File owns it. This diagnostic fault affects only this subprocess.
+        unsafe {
+            rustix::io::close(2);
+        }
+    }
+    diagnostic(format_args!("CEF135: initialize returned {initialized}"));
+    let outcome = run_browser(
+        api,
+        &shared,
+        client.cast(),
+        BrowserPipes {
+            input: &mut input,
+            paint: &mut output,
+            audio: pcm_output.as_mut(),
+            frames: {
+                let mut sender = crate::cef_frames::FrameSender::new(frame_output, epoch);
+                sender.trace(shared.transfer_trace);
+                sender
+            },
+        },
+        lifetime,
+        frame_rate,
+        &mut asset_server,
+    );
+    // SAFETY: browser close is completed by run_browser before successful return;
+    // all callback roots/Shared/Library stay alive throughout shutdown. This executes
+    // on the original initialization thread, and no later CEF function is called.
+    unsafe {
+        (api.cef_shutdown)();
+    }
+    // SAFETY: inspect our immutable stable Rust roots after CEF shutdown, without
+    // foreign calls. Foreign references must be gone; otherwise fail closed/abort
+    // instead of freeing potentially referenced memory or unloading native code.
+    let counts = unsafe {
+        [
+            (*client).refs.load(Ordering::Acquire),
+            (*life).refs.load(Ordering::Acquire),
+            (*render).refs.load(Ordering::Acquire),
+            (*load).refs.load(Ordering::Acquire),
+            (*audio).refs.load(Ordering::Acquire),
+            (*observer).refs.load(Ordering::Acquire),
+            (*request).refs.load(Ordering::Acquire),
+        ]
+    };
+    if counts != [1, 1, 1, 1, 1, 1, 1] {
+        diagnostic(format_args!(
+            "CEF retained handler references after shutdown: {counts:?}"
+        ));
+        std::process::abort();
+    }
+    lifetime_guard.armed = false;
+    diagnostic(format_args!(
+        "CEF135: stopped after {} accepted paints",
+        shared.sequence.load(Ordering::Acquire)
+    ));
+    // SAFETY: remove the last seven Rust-owned references. These are our Rust-only
+    // release callbacks/destructors, not CEF calls; no foreign references remain.
+    unsafe {
+        release::<cef_client_t>(client.cast());
+        release::<cef_life_span_handler_t>(life.cast());
+        release::<cef_render_handler_t>(render.cast());
+        release::<cef_load_handler_t>(load.cast());
+        release::<cef_audio_handler_t>(audio.cast());
+        release::<cef_dev_tools_message_observer_t>(observer.cast());
+        release::<cef_request_handler_t>(request.cast());
+    }
+    outcome
+}
+
+unsafe extern "C" fn renderer_message(
+    this: *mut cef_client_t,
+    browser: *mut cef_browser_t,
+    frame: *mut cef_frame_t,
+    source: cef_process_id_t,
+    message: *mut cef_process_message_t,
+) -> i32 {
+    callback(|| {
+        // SAFETY: CEF transfers +1 browser/frame/message references to this UI callback;
+        // self is borrowed and method tables match
+        // API13500. Userfree names/URLs are released once before the callback ends.
+        unsafe {
+            let _browser_owner = Ref::owned(browser);
+            let _frame_owner = Ref::owned(frame);
+            let _message_owner = Ref::owned(message);
+            if source != 1 || frame.is_null() || message.is_null() {
+                return 0;
+            }
+            let shared = &(*this.cast::<Object<cef_client_t>>()).shared;
+            if let Some(super::media_ipc::Message::Received(ticket)) =
+                super::media_ipc::decode(shared.free_string, message, false)
+            {
+                if (*frame).is_main.is_some_and(|call| call(frame) != 0) {
+                    shared
+                        .media
+                        .lock()
+                        .unwrap_or_else(|_| std::process::abort())
+                        .acknowledge(ticket);
+                }
+                return 1;
+            }
+            match super::activity_ipc::decode(shared.free_string, message) {
+                Ok(Some(super::activity_ipc::Message::Reply(ticket, applied, witness))) => {
+                    if (*frame).is_main.is_some_and(|call| call(frame) != 0) {
+                        let mut activity = shared
+                            .activity
+                            .lock()
+                            .unwrap_or_else(|_| std::process::abort());
+                        if activity.proof_observed(ticket, applied, witness).is_err() {
+                            activity.fail("browser activity renderer fence rejected");
+                        }
+                    }
+                    return 1;
+                }
+                Ok(Some(_)) | Err(_) => {
+                    shared.stopping.store(true, Ordering::Release);
+                    return 1;
+                }
+                Ok(None) => {}
+            }
+            match super::general_ipc::decode(shared.free_string, message) {
+                Ok(Some(general)) => {
+                    use crate::cef_general::Acknowledgement;
+
+                    if !(*frame).is_main.is_some_and(|call| call(frame) != 0) {
+                        return 1;
+                    }
+                    let mut state = shared
+                        .general
+                        .lock()
+                        .unwrap_or_else(|_| std::process::abort());
+                    let mut acknowledged = None;
+                    let mut released = None;
+                    let result = match general {
+                        super::general_ipc::Message::Reply(ticket, outcome) => {
+                            let result = state.acknowledge_with_discovery(
+                                ticket,
+                                outcome,
+                                shared.started.elapsed(),
+                            );
+                            if let Ok(Some(ack)) = result {
+                                acknowledged = Some((ticket, outcome, ack));
+                            }
+                            result
+                        }
+                        super::general_ipc::Message::Released { context, process } => {
+                            state.released(context, process);
+                            released = Some((context, process));
+                            shared
+                                .activation
+                                .lock()
+                                .unwrap_or_else(|_| std::process::abort())
+                                .released(context, process);
+                            Ok(None)
+                        }
+                        super::general_ipc::Message::Request(_) => {
+                            Err(WebError::Limit("unexpected general request direction"))
+                        }
+                    };
+                    drop(state);
+                    if let Some(page) = released {
+                        let mut bridge = shared
+                            .spectrum
+                            .lock()
+                            .unwrap_or_else(|_| std::process::abort());
+                        let serial = bridge.inflight.map(|(serial, _)| serial);
+                        if bridge.release_page(page)
+                            && shared.transfer_trace
+                            && !bridge.release_reported
+                        {
+                            bridge.release_reported = true;
+                            diagnostic(format_args!(
+                                "CEF audio-context released page={}:{} pending_serial={serial:?} target_retired=true",
+                                page.0, page.1
+                            ));
+                        }
+                    }
+                    if let Some((ticket, outcome, ack)) = acknowledged {
+                        shared
+                            .activation
+                            .lock()
+                            .unwrap_or_else(|_| std::process::abort())
+                            .outcome(ticket, outcome, shared.started.elapsed());
+                        match ack {
+                            Acknowledgement::Applied | Acknowledgement::FirstNoListener => {
+                                diagnostic(format_args!(
+                                    "CEF general FPS ACK document={} fps={} attempt={} outcome={outcome:?}",
+                                    ticket.document, ticket.fps, ticket.attempt
+                                ));
+                            }
+                            Acknowledgement::NoListener => {}
+                            Acknowledgement::RetryDelayCapped => {
+                                diagnostic(format_args!(
+                                    "CEF general FPS listener still absent document={}; retrying every {} s",
+                                    ticket.document,
+                                    crate::cef_general::MAX_RETRY_DELAY.as_secs()
+                                ));
+                            }
+                        }
+                    }
+                    if let Err(error) = result {
+                        let reason = match error {
+                            WebError::Limit(reason) => reason,
+                            _ => "CEF general property listener exception",
+                        };
+                        shared
+                            .readiness
+                            .lock()
+                            .unwrap_or_else(|_| std::process::abort())
+                            .fail(reason);
+                    }
+                    return 1;
+                }
+                Err(_) => {
+                    shared
+                        .readiness
+                        .lock()
+                        .unwrap_or_else(|_| std::process::abort())
+                        .fail("malformed general renderer acknowledgement");
+                    return 1;
+                }
+                Ok(None) => {}
+            }
+            match super::property_ipc::decode(shared.free_string, message) {
+                Ok(Some(property)) => {
+                    if !(*frame).is_main.is_some_and(|call| call(frame) != 0) {
+                        return 1;
+                    }
+                    let Some(outcome) = property.outcome else {
+                        return 1;
+                    };
+                    acknowledge_properties(shared, property.ticket, outcome, || {
+                        shared.started.elapsed()
+                    });
+                    return 1;
+                }
+                Err(_) => {
+                    shared
+                        .readiness
+                        .lock()
+                        .unwrap_or_else(|_| std::process::abort())
+                        .fail("malformed property renderer acknowledgement");
+                    return 1;
+                }
+                Ok(None) => {}
+            }
+            let Some(list) = super::renderer::message_list(shared.free_string, message) else {
+                return 0;
+            };
+            if !list.get_size.is_some_and(|call| call(list.ptr()) == 9) {
+                return 1;
+            }
+            let Some(get) = list.get_int else {
+                return 1;
+            };
+            let kind = get(list.ptr(), 0);
+            let page = (get(list.ptr(), 1), get(list.ptr(), 2));
+            let mut bridge = shared
+                .spectrum
+                .lock()
+                .unwrap_or_else(|_| std::process::abort());
+            let observed_old_ticket =
+                if kind == 2 && shared.audio_test_reload && bridge.test_old_page == Some(page) {
+                    bridge.inflight
+                } else {
+                    None
+                };
+            if shared.transfer_trace && (3..=9).contains(&kind) {
+                let sequence = u64::from(get(list.ptr(), 5) as u32)
+                    | (u64::from(get(list.ptr(), 6) as u32) << 32);
+                let valid_detail = if kind <= 7 {
+                    (0..=6).contains(&get(list.ptr(), 8))
+                } else if kind == 8 {
+                    get(list.ptr(), 8) > 0
+                } else {
+                    (1..=5).contains(&get(list.ptr(), 8))
+                };
+                let valid = valid_detail
+                    && list.get_type.is_some_and(|kind| {
+                        (0..7).all(|index| kind(list.ptr(), index) == cef_value_type_t_VTYPE_INT)
+                            && kind(list.ptr(), 8) == cef_value_type_t_VTYPE_INT
+                            && kind(list.ptr(), 7) == cef_value_type_t_VTYPE_BOOL
+                    });
+                let active = bridge
+                    .inflight
+                    .is_some_and(|(serial, _)| serial == sequence);
+                if valid
+                    && (*frame).is_main.is_some_and(|call| call(frame) != 0)
+                    && let Some(trace) = bridge.trace.as_mut()
+                {
+                    if kind <= 7 {
+                        trace.stage(
+                            page,
+                            sequence,
+                            kind,
+                            get(list.ptr(), 8),
+                            Instant::now(),
+                            active,
+                        );
+                    } else {
+                        trace.entry_observation(
+                            super::renderer::AudioTraceHeader {
+                                page,
+                                serial: sequence,
+                                generation: u64::from(get(list.ptr(), 3) as u32)
+                                    | (u64::from(get(list.ptr(), 4) as u32) << 32),
+                            },
+                            kind,
+                            get(list.ptr(), 8),
+                            list.get_bool.is_some_and(|call| call(list.ptr(), 7) != 0),
+                            Instant::now(),
+                            active,
+                        );
+                    }
+                }
+                return 1;
+            }
+            if kind == 0 && (*frame).is_main.is_some_and(|call| call(frame) != 0) {
+                // SAFETY: outer callback owners retain frame throughout this
+                // UI-thread URL copy. New local documents use the current intent,
+                // rather than being permanently tied to the initial entry URL.
+                let matches = frame_url(shared, frame).is_some_and(|url| {
+                    shared
+                        .navigation
+                        .lock()
+                        .unwrap_or_else(|_| std::process::abort())
+                        .current(&url)
+                });
+                if matches {
+                    if bridge.page.is_some() && bridge.page != Some(page) {
+                        if !advance_document(shared) {
+                            return 1;
+                        }
+                        shared.document_ready.store(false, Ordering::Release);
+                        shared.property_revision.store(0, Ordering::Release);
+                        shared.property_fence.store(false, Ordering::Release);
+                        shared
+                            .readiness
+                            .lock()
+                            .unwrap_or_else(|_| std::process::abort())
+                            .context_replaced(super::readiness::now());
+                        clear_pending_paints(shared);
+                    }
+                    if shared.audio_test_reload
+                        && bridge.page.is_some()
+                        && bridge.page != Some(page)
+                    {
+                        bridge.test_old_page = bridge.page;
+                    }
+                    shared
+                        .properties
+                        .lock()
+                        .unwrap_or_else(|_| std::process::abort())
+                        .context(Some((
+                            page.0,
+                            page.1,
+                            shared.document_revision.load(Ordering::Acquire),
+                        )));
+                    shared
+                        .general
+                        .lock()
+                        .unwrap_or_else(|_| std::process::abort())
+                        .context(Some((
+                            page.0,
+                            page.1,
+                            shared.document_revision.load(Ordering::Acquire),
+                        )));
+                    shared
+                        .activation
+                        .lock()
+                        .unwrap_or_else(|_| std::process::abort())
+                        .context(Some((
+                            page.0,
+                            page.1,
+                            shared.document_revision.load(Ordering::Acquire),
+                        )));
+                    bridge.page = Some(page);
+                    bridge.reset_inflight();
+                    bridge.available = false;
+                    bridge.deadline = 0;
+                    bridge.dirty = true;
+                }
+            } else if kind == 2 && bridge.page == Some(page) {
+                let sequence = u64::from(get(list.ptr(), 5) as u32)
+                    | (u64::from(get(list.ptr(), 6) as u32) << 32);
+                if bridge.acknowledge(page, sequence, shared.transfer_trace.then(Instant::now))
+                    && sequence == shared.audio_test_sequence.load(Ordering::Acquire)
+                    && sequence != 0
+                {
+                    diagnostic(format_args!(
+                        "CEF TEST audio-ack after-paint={}",
+                        shared.sequence.load(Ordering::Acquire)
+                    ));
+                    with_host(shared, |host| {
+                        if let Some(invalidate) = (*host).invalidate {
+                            invalidate(host, 0);
+                        }
+                    });
+                }
+            }
+            if let Some((active, sent)) = observed_old_ticket {
+                if bridge.inflight != Some((active, sent)) {
+                    std::process::abort();
+                }
+                diagnostic(format_args!(
+                    "CEF TEST old-context ACK ignored active={active}"
+                ));
+            }
+            1
+        }
+    })
+}
+
+fn acknowledge_properties(
+    shared: &Shared,
+    ticket: crate::cef_property_state::Ticket,
+    outcome: crate::cef_property_state::Outcome,
+    now: impl FnOnce() -> Duration,
+) {
+    use crate::cef_general::Acknowledgement;
+
+    let log_ack = |applied| {
+        diagnostic(format_args!(
+            "CEF property ACK document={} desired={} outcome={outcome:?} applied={applied}",
+            ticket.document, ticket.revision
+        ));
+    };
+    let mut properties = shared
+        .properties
+        .lock()
+        .unwrap_or_else(|_| std::process::abort());
+    let old = properties.revision();
+    match properties.acknowledge_with_discovery(ticket, outcome, now()) {
+        Ok(Some(ack)) => {
+            let applied = properties.revision();
+            drop(properties);
+            match ack {
+                Acknowledgement::Applied | Acknowledgement::FirstNoListener => log_ack(applied),
+                Acknowledgement::NoListener => {}
+                Acknowledgement::RetryDelayCapped => {
+                    diagnostic(format_args!(
+                        "CEF property listener still absent document={} desired={}; retrying every {} s",
+                        ticket.document,
+                        ticket.revision,
+                        crate::cef_general::MAX_RETRY_DELAY.as_secs()
+                    ));
+                }
+            }
+            if applied != old {
+                shared.property_revision.store(applied, Ordering::Release);
+                shared.document_ready.store(false, Ordering::Release);
+                shared
+                    .readiness
+                    .lock()
+                    .unwrap_or_else(|_| std::process::abort())
+                    .context_replaced(super::readiness::now());
+                clear_pending_paints(shared);
+            }
+            // Actual OnPaint dropped behind the fence already requests full coverage.
+            // An unchanged NoListener ACK alone is not a new paint/damage request.
+            shared.property_fence.store(false, Ordering::Release);
+        }
+        Ok(None) => {}
+        Err(error) => {
+            drop(properties);
+            if matches!(error, WebError::Browser(_)) {
+                log_ack(old);
+            }
+            let reason = match error {
+                WebError::Limit(reason) => reason,
+                _ => "CEF user property listener exception",
+            };
+            shared
+                .readiness
+                .lock()
+                .unwrap_or_else(|_| std::process::abort())
+                .fail(reason);
+        }
+    }
+}
+
+fn send_activity_command(shared: &Shared, message: &str) -> bool {
+    let mut sent = false;
+    with_host(shared, |host| {
+        // SAFETY: live UI-thread host borrows the bounded trusted JSON until return.
+        unsafe {
+            sent = (*host)
+                .send_dev_tools_message
+                .is_some_and(|send| send(host, message.as_ptr().cast(), message.len()) != 0);
+        }
+    });
+    sent
+}
+fn tick_activity(
+    api: &CefApi,
+    shared: &Shared,
+    pending: &mut Option<(u64, bool, Instant)>,
+) -> Result<(), WebError> {
+    let page = shared
+        .spectrum
+        .lock()
+        .unwrap_or_else(|_| std::process::abort())
+        .page;
+    let document = shared.document_revision.load(Ordering::Acquire);
+    shared
+        .activity
+        .lock()
+        .unwrap_or_else(|_| std::process::abort())
+        .check(document, page, Instant::now())?;
+    if let Some((serial, paused, since)) = *pending {
+        if since.elapsed() >= Duration::from_secs(3) {
+            return Err(WebError::Limit(
+                "browser activity quiescence deadline exceeded",
+            ));
+        }
+        let quiescent = !paused
+            || (shared
+                .readiness
+                .lock()
+                .unwrap_or_else(|_| std::process::abort())
+                .ready()
+                && shared
+                    .properties
+                    .lock()
+                    .unwrap_or_else(|_| std::process::abort())
+                    .quiescent()
+                && shared
+                    .general
+                    .lock()
+                    .unwrap_or_else(|_| std::process::abort())
+                    .quiescent()
+                && shared
+                    .activation
+                    .lock()
+                    .unwrap_or_else(|_| std::process::abort())
+                    .quiescent()
+                && shared
+                    .spectrum
+                    .lock()
+                    .unwrap_or_else(|_| std::process::abort())
+                    .inflight
+                    .is_none());
+        if quiescent
+            && document != 0
+            && let Some((context, process)) = page
+        {
+            shared
+                .activity
+                .lock()
+                .unwrap_or_else(|_| std::process::abort())
+                .request(
+                    super::activity_ipc::Ticket {
+                        context,
+                        process,
+                        document,
+                        serial,
+                        paused,
+                    },
+                    Instant::now(),
+                )?;
+            *pending = None;
+        }
+    }
+    let visible = shared
+        .activity
+        .lock()
+        .unwrap_or_else(|_| std::process::abort())
+        .take_visibility();
+    if let Some(visible) = visible {
+        let mut result = Err(WebError::Limit("activity OSR visibility API unavailable"));
+        with_host(shared, |host| {
+            // SAFETY: exact generated pinned OSR host, UI-thread synchronous call.
+            unsafe {
+                if let Some(hide) = (*host).was_hidden {
+                    hide(host, i32::from(!visible));
+                    result = Ok(());
+                }
+            }
+        });
+        result?;
+    }
+    let needs = shared
+        .activity
+        .lock()
+        .unwrap_or_else(|_| std::process::abort())
+        .needs_command();
+    if needs {
+        let id = shared
+            .readiness
+            .lock()
+            .unwrap_or_else(|_| std::process::abort())
+            .reserve_id()
+            .ok_or(WebError::Limit("activity DevTools ID exhausted"))?;
+        let message = shared
+            .activity
+            .lock()
+            .unwrap_or_else(|_| std::process::abort())
+            .command(id)
+            .ok_or(WebError::Limit("activity command state changed"))?;
+        if !send_activity_command(shared, &message) {
+            return Err(WebError::Limit("browser activity DevTools command refused"));
+        }
+    }
+    let barrier = shared
+        .activity
+        .lock()
+        .unwrap_or_else(|_| std::process::abort())
+        .barrier();
+    if let Some(ticket) = barrier {
+        let browser = shared.browser.load(Ordering::Acquire);
+        if browser.is_null() {
+            return Err(WebError::Limit("activity browser unavailable"));
+        }
+        // SAFETY: retained UI-thread browser; getter returns+1 frame; typed fixed
+        // message has no authored payload and transfers its message reference.
+        unsafe {
+            let frame = (*browser)
+                .get_main_frame
+                .and_then(|get| Ref::owned(get(browser)))
+                .ok_or(WebError::Limit("activity main frame unavailable"))?;
+            super::activity_ipc::send(
+                api,
+                frame.ptr(),
+                super::activity_ipc::Message::Request(ticket),
+            )?;
+        }
+    }
+    Ok(())
+}
+
+fn tick_properties(api: &CefApi, shared: &Shared) -> Result<(), WebError> {
+    let (loaded, capture_cycle_ready) = {
+        let ready = shared
+            .readiness
+            .lock()
+            .unwrap_or_else(|_| std::process::abort());
+        (ready.loaded(), ready.ready())
+    };
+    let property_dispatch_allowed = shared
+        .activation
+        .lock()
+        .unwrap_or_else(|_| std::process::abort())
+        .property_dispatch_allowed();
+    // Native/output gates are distinct: initial properties must settle before
+    // readiness can complete, even if App requested pause before its first poll.
+    // Once Activity leaves Idle, no new authored property callback is allowed.
+    let bootstrap_allowed = shared
+        .activity
+        .lock()
+        .unwrap_or_else(|_| std::process::abort())
+        .bootstrap_properties_allowed();
+    let delivery = shared
+        .properties
+        .lock()
+        .unwrap_or_else(|_| std::process::abort())
+        .request(
+            shared.started.elapsed(),
+            loaded
+                && property_dispatch_allowed
+                && (shared.activity_gate.load(Ordering::Acquire) || bootstrap_allowed),
+            capture_cycle_ready,
+        )?;
+    let Some(delivery) = delivery else {
+        return Ok(());
+    };
+    // Set before native send: no property invocation can race an old-tag OnPaint.
+    shared.property_fence.store(true, Ordering::Release);
+    let browser = shared.browser.load(Ordering::Acquire);
+    if browser.is_null() {
+        return Err(WebError::Limit("property delivery has no live browser"));
+    }
+    // SAFETY: UI-thread retained browser until BeforeClose. Getter owns+1 frame;
+    // property message copies bounded data and transfers its message reference.
+    unsafe {
+        let frame = (*browser)
+            .get_main_frame
+            .and_then(|get| Ref::owned(get(browser)))
+            .ok_or(WebError::Limit("property delivery has no main frame"))?;
+        super::property_ipc::send(api, frame.ptr(), delivery.ticket, None, &delivery.bytes)?;
+    }
+    Ok(())
+}
+
+fn activation_view(shared: &Shared) -> super::activation::View {
+    super::activation::View {
+        generation: shared.generation.load(Ordering::Acquire),
+        document: shared.document_revision.load(Ordering::Acquire),
+        properties: shared.property_revision.load(Ordering::Acquire),
+    }
+}
+fn next_transport_sequence(shared: &Shared) -> Result<u64, WebError> {
+    shared
+        .sequence
+        .try_update(Ordering::Relaxed, Ordering::Relaxed, |old| {
+            old.checked_add(1)
+        })
+        .map(|old| old + 1)
+        .map_err(|_| WebError::Limit("CEF transport sequence exhausted"))
+}
+fn activation_published(shared: &Shared, sequence: u64) -> Result<(), WebError> {
+    let published = {
+        let mut activation = shared
+            .activation
+            .lock()
+            .unwrap_or_else(|_| std::process::abort());
+        activation.check(shared.started.elapsed())?;
+        activation.published(sequence)
+    };
+    if !published {
+        return Ok(());
+    }
+    let mut pool = shared.pool.lock().unwrap_or_else(|_| std::process::abort());
+    if let Some(mut ordinary) = pool.held.take() {
+        let next = match next_transport_sequence(shared) {
+            Ok(next) => next,
+            Err(error) => {
+                pool.recycle(ordinary.pixels);
+                return Err(error);
+            }
+        };
+        // New transport ordinal only: old bytes/timestamp remain ordinary data,
+        // without post-General content/commit provenance or activation receipt.
+        ordinary.header.sequence = next;
+        ordinary.activation = 0;
+        if let Some(old) = pool.pending.replace(ordinary) {
+            pool.recycle(old.pixels);
+        }
+    }
+    pool.damage = crate::cef_damage::Damage::Full;
+    Ok(())
+}
+fn tick_activation(
+    _api: &CefApi,
+    shared: &Shared,
+    sender: &mut crate::cef_frames::FrameSender,
+) -> Result<(), WebError> {
+    let view = activation_view(shared);
+    let ready = shared.activity_gate.load(Ordering::Acquire)
+        && shared.document_ready.load(Ordering::Acquire)
+        && shared
+            .readiness
+            .lock()
+            .unwrap_or_else(|_| std::process::abort())
+            .ready()
+        && !shared.property_fence.load(Ordering::Acquire);
+    let free = shared
+        .pool
+        .lock()
+        .unwrap_or_else(|_| std::process::abort())
+        .free
+        .len();
+    let activation = shared
+        .activation
+        .lock()
+        .unwrap_or_else(|_| std::process::abort());
+    activation.check(shared.started.elapsed())?;
+    if !activation.needs_capture(view, ready, free) {
+        return Ok(());
+    }
+    drop(activation);
+    let id = shared
+        .readiness
+        .lock()
+        .unwrap_or_else(|_| std::process::abort())
+        .reserve_id()
+        .ok_or(WebError::Limit("CEF activation request ID exhausted"))?;
+    let floor = shared.sequence.load(Ordering::Acquire);
+    let request = shared
+        .activation
+        .lock()
+        .unwrap_or_else(|_| std::process::abort())
+        .begin(id, view, floor)
+        .ok_or(WebError::Limit("CEF activation operation missing"))?;
+    // Old pending ordinary pixels may not replace the exact qualifier; latest
+    // callbacks use the existing single held slot until its FULL publication.
+    {
+        let mut pool = shared.pool.lock().unwrap_or_else(|_| std::process::abort());
+        if let Some(old) = pool.pending.take() {
+            pool.recycle(old.pixels);
+        }
+        if let Some(old) = pool.held.take() {
+            pool.recycle(old.pixels);
+        }
+        pool.damage = crate::cef_damage::Damage::Full;
+    }
+    sender.activation_pending(view.generation, view.document, view.properties, floor)?;
+    diagnostic(format_args!(
+        "CEF activation capture id={id} kind={} document={} request_after_dispatch=true commit_feedback=unavailable",
+        request.kind, view.document
+    ));
+    let json = format!(
+        "{{\"id\":{id},\"method\":\"Page.captureScreenshot\",\"params\":{{\"format\":\"png\",\"fromSurface\":true}}}}"
+    );
+    let mut sent = false;
+    with_host(shared, |host| {
+        // SAFETY: live UI-thread host, borrowed bounded message for this call.
+        unsafe {
+            if let Some(send) = (*host).send_dev_tools_message {
+                sent = send(host, json.as_ptr().cast(), json.len()) != 0;
+            }
+        }
+    });
+    if !sent {
+        return Err(WebError::Limit("CEF activation capture request failed"));
+    }
+    Ok(())
+}
+/// # Safety
+/// Result bytes are readable only for this live CEF UI observer callback.
+unsafe fn activation_result(
+    shared: &Shared,
+    request: super::activation::Request,
+    success: i32,
+    result: *const std::ffi::c_void,
+    size: usize,
+) {
+    let fail = |reason| {
+        shared
+            .readiness
+            .lock()
+            .unwrap_or_else(|_| std::process::abort())
+            .fail(reason)
+    };
+    let valid = || {
+        let expected = shared
+            .activation
+            .lock()
+            .unwrap_or_else(|_| std::process::abort())
+            .expected(request.id);
+        let ready = shared
+            .readiness
+            .lock()
+            .unwrap_or_else(|_| std::process::abort())
+            .ready();
+        expected == Some(request)
+            && activation_view(shared) == request.view
+            && shared.document_ready.load(Ordering::Acquire)
+            && ready
+            && !shared.property_fence.load(Ordering::Acquire)
+            && !shared.stopping.load(Ordering::Acquire)
+    };
+    if let Err(error) = shared
+        .activation
+        .lock()
+        .unwrap_or_else(|_| std::process::abort())
+        .check(shared.started.elapsed())
+    {
+        fail(match error {
+            WebError::Limit(reason) => reason,
+            _ => "CEF activation capture timeout",
+        });
+        return;
+    }
+    if !valid() {
+        return;
+    }
+    if success == 0 || result.is_null() || size > super::readiness::MAX_RESULT_BYTES {
+        fail("CEF activation capture failed or exceeded result budget");
+        return;
+    }
+    let extent = match crate::CefViewport::new(
+        [
+            shared.width.load(Ordering::Acquire),
+            shared.height.load(Ordering::Acquire),
+        ],
+        shared.scale120.load(Ordering::Acquire),
+    ) {
+        Ok(view) => view.physical_size(),
+        Err(_) => {
+            fail("CEF activation viewport invalid");
+            return;
+        }
+    };
+    let buffer = shared
+        .pool
+        .lock()
+        .unwrap_or_else(|_| std::process::abort())
+        .free
+        .pop();
+    let Some(mut bytes) = buffer else {
+        fail("CEF activation capture has no bounded pixel buffer");
+        return;
+    };
+    // SAFETY: null/length checked, CEF observer retains readable bytes until return.
+    let json = unsafe { std::slice::from_raw_parts(result.cast::<u8>(), size) };
+    let decoded = super::readiness::decode_result(json, extent, &mut bytes);
+    let deadline = shared
+        .activation
+        .lock()
+        .unwrap_or_else(|_| std::process::abort())
+        .check(shared.started.elapsed());
+    if !valid() || decoded.is_err() || deadline.is_err() {
+        shared
+            .pool
+            .lock()
+            .unwrap_or_else(|_| std::process::abort())
+            .free
+            .push(bytes);
+        if let Err(error) = decoded.and(deadline) {
+            fail(match error {
+                WebError::Limit(reason) => reason,
+                _ => "CEF activation PNG decode failed",
+            });
+        }
+        return;
+    }
+    let sequence = match next_transport_sequence(shared) {
+        Ok(sequence) => sequence,
+        Err(_) => {
+            shared
+                .pool
+                .lock()
+                .unwrap_or_else(|_| std::process::abort())
+                .free
+                .push(bytes);
+            fail("CEF transport sequence exhausted");
+            return;
+        }
+    };
+    if !shared
+        .activation
+        .lock()
+        .unwrap_or_else(|_| std::process::abort())
+        .queued(request, sequence)
+    {
+        shared
+            .pool
+            .lock()
+            .unwrap_or_else(|_| std::process::abort())
+            .free
+            .push(bytes);
+        return;
+    }
+    let paint = Paint {
+        header: Header {
+            kind: 1,
+            generation: request.view.generation,
+            sequence,
+            nanos: shared.started.elapsed().as_nanos().min(u64::MAX as u128) as u64,
+            width: extent[0],
+            height: extent[1],
+            payload: bytes.len() as u32,
+        },
+        pixels: Pixels::Cpu(bytes),
+        force_cutoff: shared.force_full.load(Ordering::Acquire),
+        revision: shared
+            .readiness
+            .lock()
+            .unwrap_or_else(|_| std::process::abort())
+            .revision(),
+        document: request.view.document,
+        properties: request.view.properties,
+        ready_barrier: false,
+        activation: request.kind,
+    };
+    let mut pool = shared.pool.lock().unwrap_or_else(|_| std::process::abort());
+    if let Some(old) = pool.pending.replace(paint) {
+        pool.recycle(old.pixels);
+    }
+    pool.damage = crate::cef_damage::Damage::Full;
+}
+
+fn general_request(
+    shared: &Shared,
+    ready: bool,
+    now: Duration,
+) -> Result<Option<crate::cef_general::Ticket>, WebError> {
+    // Always service the existing inflight deadline; only new direct authored
+    // IPC dispatch is gated from the moment pause intent is admitted.
+    shared
+        .general
+        .lock()
+        .unwrap_or_else(|_| std::process::abort())
+        .request(now, ready && shared.activity_gate.load(Ordering::Acquire))
+}
+
+fn tick_general(api: &CefApi, shared: &Shared) -> Result<(), WebError> {
+    let ready = shared.document_ready.load(Ordering::Acquire)
+        && shared
+            .readiness
+            .lock()
+            .unwrap_or_else(|_| std::process::abort())
+            .ready()
+        && !shared.property_fence.load(Ordering::Acquire);
+    let ticket = general_request(shared, ready, shared.started.elapsed())?;
+    let Some(ticket) = ticket else {
+        return Ok(());
+    };
+    let browser = shared.browser.load(Ordering::Acquire);
+    if browser.is_null() {
+        return Err(WebError::Limit("general delivery has no live browser"));
+    }
+    // SAFETY: UI-thread browser retained until BeforeClose; getter returns +1,
+    // integer-only send transfers a fresh message, no V8/lock crosses this call.
+    unsafe {
+        let frame = (*browser)
+            .get_main_frame
+            .and_then(|get| Ref::owned(get(browser)))
+            .ok_or(WebError::Limit("general delivery has no main frame"))?;
+        super::general_ipc::send(
+            api,
+            frame.ptr(),
+            super::general_ipc::Message::Request(ticket),
+        )?;
+    }
+    Ok(())
+}
+
+fn tick_media(api: &CefApi, shared: &Shared) {
+    if shared.stopping.load(Ordering::Acquire) || !shared.activity_gate.load(Ordering::Acquire) {
+        return;
+    }
+    let page = shared
+        .spectrum
+        .lock()
+        .unwrap_or_else(|_| std::process::abort())
+        .page;
+    let Some((context, process)) = page else {
+        return;
+    };
+    let document = shared.document_revision.load(Ordering::Acquire);
+    let next = shared
+        .media
+        .lock()
+        .unwrap_or_else(|_| std::process::abort())
+        .next((context, process, document));
+    let Some((ticket, update)) = next else { return };
+    let browser = shared.browser.load(Ordering::Acquire);
+    let sent = !browser.is_null() && {
+        // SAFETY: the UI thread owns the live browser through BeforeClose.
+        // The getter supplies an owned current main frame; send transfers a
+        // bounded message, with no Rust lock or V8 handle crossing this call.
+        unsafe {
+            (*browser)
+                .get_main_frame
+                .and_then(|get| Ref::owned(get(browser)))
+                .filter(|frame| {
+                    frame_url(shared, frame.ptr()).is_some_and(|url| {
+                        shared
+                            .navigation
+                            .lock()
+                            .unwrap_or_else(|_| std::process::abort())
+                            .current(&url)
+                    })
+                })
+                .and_then(|frame| {
+                    super::media_ipc::send(api, frame.ptr(), ticket, Some(&update.bytes))
+                })
+                .is_some()
+        }
+    };
+    if !sent {
+        shared
+            .media
+            .lock()
+            .unwrap_or_else(|_| std::process::abort())
+            .send_failed(ticket);
+    }
+}
+
+fn tick_spectrum(api: &CefApi, shared: &Shared) -> Result<(), WebError> {
+    let outgoing = {
+        let mut bridge = shared
+            .spectrum
+            .lock()
+            .unwrap_or_else(|_| std::process::abort());
+        if bridge.ack_expired(Instant::now()) {
+            if shared.transfer_trace
+                && let Some(trace) = bridge.trace.as_mut()
+                && let Some(line) = trace.fault(Instant::now())
+            {
+                diagnostic(format_args!("{line}"));
+            }
+            return Err(WebError::Limit("renderer audio ACK timeout"));
+        }
+        if bridge.available && crate::audio::monotonic_nanos() > bridge.deadline {
+            bridge.available = false;
+            bridge.dirty = true;
+        }
+        if !shared.activity_gate.load(Ordering::Acquire)
+            || !shared.document_ready.load(Ordering::Acquire)
+            || bridge.inflight.is_some()
+            || !bridge.dirty
+            || bridge.last_sent.elapsed() < Duration::from_millis(34)
+        {
+            return Ok(());
+        }
+        let Some(page) = bridge.page else {
+            return Ok(());
+        };
+        bridge.serial = bridge
+            .serial
+            .checked_add(1)
+            .ok_or(WebError::Limit("spectrum serial exhausted"))?;
+        let delay = if bridge.available {
+            shared.audio_test_delay.swap(0, Ordering::AcqRel)
+        } else {
+            0
+        };
+        if delay != 0 {
+            shared
+                .audio_test_sequence
+                .store(bridge.serial, Ordering::Release);
+        }
+        let outgoing = (
+            page,
+            bridge.generation,
+            bridge.serial,
+            bridge.available,
+            bridge.levels,
+            bridge.deadline,
+            delay,
+            if shared.audio_test_reload && !bridge.test_replayed {
+                let old = bridge.test_old_page;
+                bridge.test_replayed = old.is_some();
+                old
+            } else {
+                None
+            },
+        );
+        let now = Instant::now();
+        bridge.trace = shared
+            .transfer_trace
+            .then(|| SpectrumTrace::new(page, bridge.serial, bridge.generation, now));
+        bridge.inflight = Some((bridge.serial, now));
+        bridge.last_sent = Instant::now();
+        bridge.dirty = false;
+        outgoing
+    };
+    let browser = shared.browser.load(Ordering::Acquire);
+    if browser.is_null() {
+        if shared.transfer_trace
+            && let Some(trace) = shared
+                .spectrum
+                .lock()
+                .unwrap_or_else(|_| std::process::abort())
+                .trace
+                .as_mut()
+        {
+            trace.dispatch = "no_browser";
+        }
+        return Ok(());
+    }
+    if shared.transfer_trace
+        && let Some(trace) = shared
+            .spectrum
+            .lock()
+            .unwrap_or_else(|_| std::process::abort())
+            .trace
+            .as_mut()
+    {
+        trace.dispatch = "no_main_frame";
+    }
+    // SAFETY: browser's retained UI-thread reference remains live until BeforeClose.
+    // get_main_frame returns one owned reference; send copies bounded scalar data.
+    unsafe {
+        if let Some(frame) = (*browser)
+            .get_main_frame
+            .and_then(|call| super::refs::Ref::owned(call(browser)))
+        {
+            if let Some(old) = outgoing.7 {
+                // Test-only bounded replay: no old V8 pointer survives navigation.
+                // The fresh positive payload targets the disposed context identity.
+                super::renderer::send(
+                    api,
+                    frame.ptr(),
+                    super::renderer::Envelope {
+                        kind: 1,
+                        context: old.0,
+                        renderer_pid: old.1,
+                        generation: outgoing.1,
+                        sequence: outgoing.2,
+                        available: true,
+                        delay_ms: 0,
+                    },
+                    Some((&[1.0; 128], crate::audio::monotonic_nanos() + 250_000_000)),
+                );
+            }
+            let envelope = super::renderer::Envelope {
+                kind: 1,
+                context: outgoing.0.0,
+                renderer_pid: outgoing.0.1,
+                generation: outgoing.1,
+                sequence: outgoing.2,
+                available: outgoing.3,
+                delay_ms: outgoing.6,
+            };
+            if shared.transfer_trace {
+                let outcome = super::renderer::send_traced(
+                    api,
+                    frame.ptr(),
+                    envelope,
+                    Some((&outgoing.4, outgoing.5)),
+                );
+                if let Some(trace) = shared
+                    .spectrum
+                    .lock()
+                    .unwrap_or_else(|_| std::process::abort())
+                    .trace
+                    .as_mut()
+                {
+                    trace.dispatch = "main_frame";
+                    trace.send = Some(outcome);
+                }
+            } else {
+                super::renderer::send(api, frame.ptr(), envelope, Some((&outgoing.4, outgoing.5)));
+            }
+        }
+    }
+    Ok(())
+}
+
+struct BrowserPipes<'a> {
+    input: &'a mut File,
+    paint: &'a mut File,
+    audio: Option<&'a mut File>,
+    frames: crate::cef_frames::FrameSender,
+}
+
+fn run_browser(
+    api: &CefApi,
+    shared: &Shared,
+    client: *mut cef_client_t,
+    pipes: BrowserPipes<'_>,
+    lifetime: Option<Duration>,
+    frame_rate: WindowlessFrameRate,
+    asset_server: &mut AssetServer,
+) -> Result<(), WebError> {
+    let BrowserPipes {
+        input,
+        paint: output,
+        audio: mut pcm_output,
+        mut frames,
+    } = pipes;
+    // SAFETY: generated C POD window/browser settings have documented zero defaults.
+    let mut window: cef_window_info_t = unsafe { mem::zeroed() };
+    window.size = mem::size_of::<cef_window_info_t>();
+    window.windowless_rendering_enabled = 1;
+    window.shared_texture_enabled = i32::from(shared.gpu_capture.is_some());
+    window.runtime_style = 2;
+    // SAFETY: generated C POD with size initialized immediately.
+    let mut browser_settings: cef_browser_settings_t = unsafe { mem::zeroed() };
+    browser_settings.size = mem::size_of::<cef_browser_settings_t>();
+    let WindowlessFrameRate {
+        configured,
+        effective,
+    } = frame_rate;
+    browser_settings.windowless_frame_rate = effective as i32;
+    if effective == configured {
+        diagnostic(format_args!("CEF135 windowless_frame_rate={effective}"));
+    } else {
+        diagnostic(format_args!(
+            "CEF135 windowless_frame_rate={effective} configured={configured}"
+        ));
+    }
+    browser_settings.background_color = 0xff000000;
+    let url = &shared.target_url;
+    let (_url_backing, url) = text(url);
+    // SAFETY: verified generated API, initialized main thread, live stable retained
+    // client root. CEF copies window/settings/url during this async creation call.
+    // SAFETY: preserve the Rust client root while transferring an additional CAPI argument reference.
+    unsafe {
+        add_ref::<cef_client_t>(client.cast());
+    }
+    // SAFETY: initialized UI thread, verified ABI/PODs and the retained transferred client reference above.
+    if unsafe {
+        (api.cef_browser_host_create_browser)(
+            &window,
+            client,
+            &url,
+            &browser_settings,
+            ptr::null_mut(),
+            ptr::null_mut(),
+        )
+    } == 0
+    {
+        if let Some(capture) = &shared.gpu_capture {
+            capture.fail(CopyFault::Startup);
+        }
+        return Err(WebError::Browser("CEF browser creation refused".into()));
+    }
+    diagnostic(format_args!(
+        "CEF135: browser creation accepted, pumping UI loop"
+    ));
+    let mut property_chunks = crate::cef_property_wire::Assembly::default();
+    let mut media_chunks = crate::cef_media_wire::Assembly::default();
+    let mut pointer = crate::cef_pointer::Native::default();
+    let mut control_bytes = Vec::with_capacity(crate::audio::SPECTRUM_CONTROL_BYTES * 16);
+    let mut sending_audio = crate::cef_pcm_wire::PcmSender::new();
+    let started = Instant::now();
+    let deadline = lifetime.map(|duration| started + duration);
+    let mut last_control = started;
+    let mut last_heartbeat = started;
+    let mut property_status_sent = None;
+    let mut activity_input: Option<(u64, bool, Instant)> = None;
+    let mut activity_serial = 0u64;
+    let mut activity_reply: Option<Header> = None;
+    let mut activity_release_sent = false;
+    let mut last_transfer_report = started;
+    let mut phases = UiPhases::new(shared.transfer_trace, shared.started);
+    let mut last_damage_request = shared.force_full.load(Ordering::Acquire);
+    let mut close_started = None;
+    let mut last_geometry = None;
+    let mut geometry_reports = 0;
+    // Clamped PCM is reported at most every 10 s, never as a fault.
+    let mut clamp_report: (u64, Option<Instant>) = (0, None);
+    let mut close_requested = false;
+    let mut fault = None;
+    let mut observer_registration: Option<Ref<cef_registration_t>> = None;
+    let mut readiness_revision = shared
+        .readiness
+        .lock()
+        .unwrap_or_else(|_| std::process::abort())
+        .revision();
+    loop {
+        let mut phase = phases.start();
+        let turn_started = phase;
+        if shared.transfer_trace && last_transfer_report.elapsed() >= Duration::from_secs(5) {
+            if let Some(capture) = &shared.gpu_capture {
+                diagnostic(format_args!(
+                    "CEF accelerated paint rejected={}",
+                    capture.rejected.load(Ordering::Relaxed)
+                ));
+            }
+            let m = {
+                let pool = shared.pool.lock().unwrap_or_else(|_| std::process::abort());
+                pool.metrics
+            };
+            diagnostic(format_args!(
+                "CEF-transfer side=OnPaint elapsed_ns={} callbacks={} lock_drop={} no_buffer={} snapshots={} rect_area_sum={} bbox_area={} canvas_area={} invalid_damage={} full_copy_bytes={} full_copy_ns={} pending_replacements={} forced_full={}",
+                shared.started.elapsed().as_nanos(),
+                shared.paint_callbacks.load(Ordering::Relaxed),
+                shared.paint_lock_drop.load(Ordering::Relaxed),
+                shared.paint_no_buffer.load(Ordering::Relaxed),
+                m.snapshots,
+                m.rect_area_sum,
+                m.bbox_area,
+                m.canvas_area,
+                m.invalid_damage,
+                m.copy_bytes,
+                m.copy_ns,
+                m.pending_replacements,
+                m.forced_full
+            ));
+            if let Some(now) = phase {
+                phases.report(now, diagnostic);
+            }
+            last_transfer_report = Instant::now();
+        }
+        phases.finish(UiPhase::Report, &mut phase);
+        {
+            let server = &mut *asset_server;
+            let navigation = shared
+                .navigation
+                .lock()
+                .unwrap_or_else(|_| std::process::abort());
+            server.watch_document(navigation.revision(), Some(navigation.url()));
+            drop(navigation);
+            if let Err(error) = server.tick() {
+                fault = Some(error);
+                shared.stopping.store(true, Ordering::Release);
+            }
+            if let Some(response) = server.take_document_response() {
+                *shared
+                    .document_response
+                    .lock()
+                    .unwrap_or_else(|_| std::process::abort()) = Some(response);
+            }
+        }
+        phases.finish(UiPhase::Asset, &mut phase);
+        // SAFETY: called on CEF initialization/main UI thread while runtime is live.
+        unsafe {
+            (api.cef_do_message_loop_work)();
+        }
+        phases.finish(UiPhase::Pump, &mut phase);
+        let revision = shared
+            .readiness
+            .lock()
+            .unwrap_or_else(|_| std::process::abort())
+            .revision();
+        if revision != readiness_revision {
+            readiness_revision = revision;
+            shared
+                .activation
+                .lock()
+                .unwrap_or_else(|_| std::process::abort())
+                .cancel_view(shared.started.elapsed());
+            frames.discard_unpublished();
+            let document = shared.document_revision.load(Ordering::Acquire);
+            if document != 0
+                && let Err(error) = frames.document_pending(
+                    shared.generation.load(Ordering::Acquire),
+                    document,
+                    shared.property_revision.load(Ordering::Acquire),
+                )
+            {
+                fault = Some(error);
+                shared.stopping.store(true, Ordering::Release);
+            }
+        }
+        if !shared.stopping.load(Ordering::Acquire) {
+            if observer_registration.is_none() && !shared.browser.load(Ordering::Acquire).is_null()
+            {
+                with_host(shared, |host| {
+                    // SAFETY: exact generated API13500 method, UI-thread live host.
+                    // Observer argument transfers an additional ref; the root stays
+                    // alive through shutdown. Returned registration is owned +1.
+                    unsafe {
+                        if let Some(add) = (*host).add_dev_tools_message_observer {
+                            let observer = shared.observer.load(Ordering::Acquire);
+                            add_ref::<cef_dev_tools_message_observer_t>(observer.cast());
+                            observer_registration = Ref::owned(add(host, observer));
+                        }
+                    }
+                });
+                if shared.transfer_trace && observer_registration.is_some() {
+                    // Log.enable includes stored entries, covering early startup
+                    // errors before registration. Runtime enables subsequent errors.
+                    // Share the capture allocator: CEF may remap reused/negative IDs.
+                    for (domain, method) in ["Log.enable", "Runtime.enable"].into_iter().enumerate()
+                    {
+                        let id = shared
+                            .readiness
+                            .lock()
+                            .unwrap_or_else(|_| std::process::abort())
+                            .reserve_id();
+                        let Some(id) = id else {
+                            break;
+                        };
+                        shared
+                            .startup_diagnostic
+                            .lock()
+                            .unwrap_or_else(|_| std::process::abort())
+                            .enabling(domain, id);
+                        let message = format!("{{\"id\":{id},\"method\":\"{method}\"}}");
+                        let mut sent = false;
+                        with_host(shared, |host| {
+                            // SAFETY: live UI-thread host and borrowed message bytes.
+                            unsafe {
+                                sent = (*host).send_dev_tools_message.is_some_and(|send| {
+                                    send(host, message.as_ptr().cast(), message.len()) != 0
+                                });
+                            }
+                        });
+                        diagnostic(format_args!(
+                            "CEF startup diagnostic enable method={method} id={id} sent={sent}"
+                        ));
+                    }
+                }
+                if observer_registration.is_none() {
+                    shared
+                        .readiness
+                        .lock()
+                        .unwrap_or_else(|_| std::process::abort())
+                        .fail("CEF DevTools observer registration failed");
+                }
+            }
+            if shared.transfer_trace {
+                let startup_report = shared
+                    .startup_diagnostic
+                    .lock()
+                    .unwrap_or_else(|_| std::process::abort())
+                    .report();
+                if let Some(report) = startup_report {
+                    diagnostic(format_args!("{report}"));
+                }
+            }
+            let request = {
+                let free_buffers = shared
+                    .pool
+                    .lock()
+                    .unwrap_or_else(|_| std::process::abort())
+                    .free
+                    .len();
+                let (activity_engaged, paused) = {
+                    let activity = shared
+                        .activity
+                        .lock()
+                        .unwrap_or_else(|_| std::process::abort());
+                    (activity.engaged(), activity.paused())
+                };
+                let mut ready = shared
+                    .readiness
+                    .lock()
+                    .unwrap_or_else(|_| std::process::abort());
+                let now = super::readiness::now();
+                let properties_ready = shared
+                    .properties
+                    .lock()
+                    .unwrap_or_else(|_| std::process::abort())
+                    .capture_ready();
+                ready.tick(Tick {
+                    paused,
+                    activity_engaged,
+                    properties_ready,
+                    now,
+                    paint_floor: shared.sequence.load(Ordering::Acquire),
+                    free_buffers,
+                })
+            };
+            if let Some(request) = request {
+                #[cfg(debug_assertions)]
+                if request.capture == Capture::Seed {
+                    let _ = shared.readiness_fault.old_id.compare_exchange(
+                        0,
+                        request.id,
+                        Ordering::AcqRel,
+                        Ordering::Acquire,
+                    );
+                }
+                diagnostic(format_args!(
+                    "CEF startup capture={:?} id={} revision={} generation={} presentation_feedback=unavailable",
+                    request.capture, request.id, request.revision, request.generation
+                ));
+                let message = format!(
+                    "{{\"id\":{},\"method\":\"Page.captureScreenshot\",\"params\":{{\"format\":\"png\",\"fromSurface\":true}}}}",
+                    request.id
+                );
+                let mut sent = false;
+                with_host(shared, |host| {
+                    // SAFETY: generated UI-thread host copies this bounded UTF8
+                    // message during the call; no pointer/reference escapes it.
+                    unsafe {
+                        if let Some(send) = (*host).send_dev_tools_message {
+                            sent = send(host, message.as_ptr().cast(), message.len()) != 0;
+                        }
+                    }
+                });
+                if !sent {
+                    shared
+                        .readiness
+                        .lock()
+                        .unwrap_or_else(|_| std::process::abort())
+                        .fail("CEF startup capture request refused");
+                }
+            }
+            let readiness_fault = shared
+                .readiness
+                .lock()
+                .unwrap_or_else(|_| std::process::abort())
+                .terminal_fault();
+            if let Some(readiness_fault) = readiness_fault {
+                fault = Some(WebError::Limit(readiness_fault.reason()));
+                shared.stopping.store(true, Ordering::Release);
+            }
+        }
+        let requested = shared.force_full.load(Ordering::Acquire);
+        if requested != last_damage_request
+            && !shared.property_fence.load(Ordering::Acquire)
+            && !shared.stopping.load(Ordering::Acquire)
+            && (shared.document_ready.load(Ordering::Acquire)
+                || shared
+                    .readiness
+                    .lock()
+                    .unwrap_or_else(|_| std::process::abort())
+                    .waiting_for_draw())
+        {
+            last_damage_request = requested;
+            with_host(shared, |host| {
+                // SAFETY: UI thread live host; request a fresh full snapshot after a
+                // skipped callback even if the authored page is now static.
+                unsafe {
+                    if let Some(invalidate) = (*host).invalidate {
+                        invalidate(host, 0);
+                    }
+                }
+            });
+        }
+        let geometry = (
+            shared.paint_extent.load(Ordering::Acquire),
+            shared.document_ready.load(Ordering::Acquire),
+            shared.generation.load(Ordering::Acquire),
+        );
+        if geometry.0 != 0 && last_geometry != Some(geometry) {
+            last_geometry = Some(geometry);
+            if geometry_reports < 16 {
+                geometry_reports += 1;
+                let css = [
+                    shared.width.load(Ordering::Acquire),
+                    shared.height.load(Ordering::Acquire),
+                ];
+                let scale = shared.scale120.load(Ordering::Acquire);
+                let actual = [(geometry.0 >> 32) as u32, geometry.0 as u32];
+                let expected = crate::CefViewport::new(css, scale).map(|view| view.physical_size());
+                diagnostic(format_args!(
+                    "CEF geometry elapsed={:?} CSS={css:?} scale120={scale} actualOnPaint={actual:?} expected={expected:?} document_ready={} generation={} copied_sequence={}",
+                    shared.started.elapsed(),
+                    geometry.1,
+                    geometry.2,
+                    shared.sequence.load(Ordering::Acquire)
+                ));
+            }
+        }
+        let clamped = shared.audio_clamped.load(Ordering::Relaxed);
+        if clamped > clamp_report.0
+            && clamp_report
+                .1
+                .is_none_or(|at| at.elapsed() >= Duration::from_secs(10))
+        {
+            diagnostic(format_args!(
+                "CEF PCM clamped finite samples into [-1,1] total={clamped} stream_generation={}",
+                shared.audio_generation.load(Ordering::Acquire)
+            ));
+            clamp_report = (clamped, Some(Instant::now()));
+        }
+        let audio_fault = shared.audio_fault.load(Ordering::Acquire);
+        if audio_fault != 0 {
+            let reason = PcmFault::from_code(audio_fault)
+                .map_or("CEF PCM invalid fault code", PcmFault::message);
+            diagnostic(format_args!(
+                "CEF PCM first fault code={audio_fault} stream_generation={} captured_frames={} callback_frames={}",
+                shared.audio_generation.load(Ordering::Acquire),
+                shared.audio_frames.load(Ordering::Acquire),
+                shared.audio_packet_frames.load(Ordering::Acquire)
+            ));
+            fault = Some(WebError::Limit(reason));
+            shared.stopping.store(true, Ordering::Release);
+        }
+        if let Err(error) = property_chunks.check_deadline(shared.started.elapsed()) {
+            fault.get_or_insert(error);
+            shared.stopping.store(true, Ordering::Release);
+        }
+        let mut media_poll = media_chunks.poll(Instant::now());
+        let mut complete_media = None;
+        let mut chunk = [0; crate::audio::SPECTRUM_CONTROL_BYTES * 16];
+        let remaining = chunk.len().saturating_sub(control_bytes.len());
+        match input.read(&mut chunk[..remaining]) {
+            Ok(0) if remaining != 0 => shared.stopping.store(true, Ordering::Release),
+            Ok(count) => {
+                last_control = Instant::now();
+                control_bytes.extend_from_slice(&chunk[..count]);
+            }
+            Err(error) if error.kind() == ErrorKind::WouldBlock => {}
+            Err(error) => {
+                fault = Some(WebError::Io(error));
+                shared.stopping.store(true, Ordering::Release);
+            }
+        }
+        if control_bytes.len() > crate::audio::SPECTRUM_CONTROL_BYTES * 16 {
+            fault = Some(WebError::Limit("CEF control buffer budget"));
+            shared.stopping.store(true, Ordering::Release);
+        }
+        let mut control_drained = control_bytes.len() < chunk.len();
+        let mut pointer_count = 0;
+        if !shared.stopping.load(Ordering::Acquire)
+            && let Err(error) = reconcile_pointer(shared, &mut pointer)
+        {
+            fault.get_or_insert(error);
+            shared.stopping.store(true, Ordering::Release);
+        }
+        while control_bytes.len() >= 4 {
+            if &control_bytes[..4] == b"WLBA" {
+                if control_bytes.len() < 24 {
+                    break;
+                }
+                let serial = u64::from_le_bytes(
+                    control_bytes[8..16]
+                        .try_into()
+                        .expect("fixed activity control"),
+                );
+                let paused = u64::from_le_bytes(
+                    control_bytes[16..24]
+                        .try_into()
+                        .expect("fixed activity control"),
+                );
+                if control_bytes[4..8] != 1u32.to_le_bytes()
+                    || !matches!(paused, 0 | 1)
+                    || serial != activity_serial.checked_add(1).unwrap_or(0)
+                    || serial == 0
+                    || activity_input.is_some()
+                {
+                    fault = Some(WebError::Limit("invalid browser activity control"));
+                    shared.stopping.store(true, Ordering::Release);
+                    break;
+                }
+                activity_serial = serial;
+                activity_input = Some((serial, paused == 1, Instant::now()));
+                begin_activity_quiescence(shared);
+                control_bytes.drain(..24);
+                continue;
+            }
+            if &control_bytes[..4] == b"WLPT" {
+                if control_bytes.len() < crate::cef_pointer::BYTES {
+                    break;
+                }
+                if pointer_count == crate::cef_pointer::TURN {
+                    control_drained = false;
+                    break;
+                }
+                let record =
+                    crate::cef_pointer::Record::decode(&control_bytes[..crate::cef_pointer::BYTES]);
+                control_bytes.drain(..crate::cef_pointer::BYTES);
+                pointer_count += 1;
+                if let Err(error) =
+                    record.and_then(|record| receive_pointer(shared, &mut pointer, record))
+                {
+                    fault.get_or_insert(error);
+                    shared.stopping.store(true, Ordering::Release);
+                    break;
+                }
+                continue;
+            }
+            if &control_bytes[..4] == b"WLPR" {
+                match property_chunks.push(&control_bytes, shared.started.elapsed()) {
+                    Ok(Some(chunk)) => {
+                        control_bytes.drain(..chunk.consumed);
+                        if let Some((revision, bytes)) = chunk.complete
+                            && let Err(error) = shared
+                                .properties
+                                .lock()
+                                .unwrap_or_else(|_| std::process::abort())
+                                .accept(revision, &bytes)
+                        {
+                            fault = Some(error);
+                            shared.stopping.store(true, Ordering::Release);
+                            break;
+                        }
+                        continue;
+                    }
+                    Ok(None) => break,
+                    Err(error) => {
+                        fault = Some(error);
+                        shared.stopping.store(true, Ordering::Release);
+                        control_bytes.clear();
+                        break;
+                    }
+                }
+            }
+            if &control_bytes[..4] == crate::cef_media_wire::MAGIC {
+                match media_poll.push(&control_bytes) {
+                    Ok(Some((consumed, complete))) => {
+                        control_bytes.drain(..consumed);
+                        if let Some(update) = complete {
+                            complete_media = Some(update);
+                        }
+                        continue;
+                    }
+                    Ok(None) => break,
+                    Err(error) => {
+                        fault = Some(error);
+                        shared.stopping.store(true, Ordering::Release);
+                        break;
+                    }
+                }
+            }
+            if &control_bytes[..4] == b"WLHB" {
+                if control_bytes.len() < 24 {
+                    break;
+                }
+                if control_bytes[4..20] != [0; 16] || control_bytes[20..24] != 1u32.to_le_bytes() {
+                    fault = Some(WebError::Limit("invalid host heartbeat"));
+                    shared.stopping.store(true, Ordering::Release);
+                    control_bytes.clear();
+                    break;
+                }
+                control_bytes.drain(..24);
+                continue;
+            }
+            if &control_bytes[..4] == b"WLVP" {
+                if control_bytes.len() < 32 {
+                    break;
+                }
+                let data = &control_bytes[..32];
+                let u32_at =
+                    |at| u32::from_le_bytes([data[at], data[at + 1], data[at + 2], data[at + 3]]);
+                let extent = [u32_at(4), u32_at(8)];
+                let scale = u32_at(24);
+                let Some(viewport) = crate::CefViewport::new(extent, scale)
+                    .ok()
+                    .filter(|_| u32_at(20) == 1 && u32_at(28) == 0)
+                else {
+                    fault = Some(WebError::Limit("invalid scaled CEF viewport control"));
+                    shared.stopping.store(true, Ordering::Release);
+                    control_bytes.clear();
+                    break;
+                };
+                let mut generation = [0; 8];
+                generation.copy_from_slice(&data[12..20]);
+                shared.resize_view(viewport, u64::from_le_bytes(generation));
+                frames.discard_unpublished();
+                with_host(shared, |host| {
+                    // SAFETY: live retained browser host on its CEF UI thread; screen
+                    // info/resize are notifications, no pointer ownership transfer.
+                    unsafe {
+                        if let Some(call) = (*host).notify_screen_info_changed {
+                            call(host);
+                        }
+                        if let Some(call) = (*host).was_resized {
+                            call(host);
+                        }
+                    }
+                });
+                control_bytes.drain(..32);
+                continue;
+            }
+
+            if &control_bytes[..4] == b"WLAS" {
+                if control_bytes.len() < crate::audio::SPECTRUM_CONTROL_BYTES {
+                    break;
+                }
+                let data = &control_bytes[..crate::audio::SPECTRUM_CONTROL_BYTES];
+                let generation = u64::from_le_bytes(
+                    data[8..16]
+                        .try_into()
+                        .unwrap_or_else(|_| std::process::abort()),
+                );
+                let deadline = u64::from_le_bytes(
+                    data[16..24]
+                        .try_into()
+                        .unwrap_or_else(|_| std::process::abort()),
+                );
+                let flags = u32::from_le_bytes(
+                    data[24..28]
+                        .try_into()
+                        .unwrap_or_else(|_| std::process::abort()),
+                );
+                let mut levels = [0.0; 128];
+                for (level, bytes) in levels.iter_mut().zip(data[28..].as_chunks::<4>().0.iter()) {
+                    *level = f32::from_le_bytes(*bytes);
+                }
+                if data[4..8] != 1u32.to_le_bytes()
+                    || flags > 3
+                    || flags == 2
+                    || levels
+                        .iter()
+                        .any(|value| !value.is_finite() || *value < 0.0)
+                    || deadline > crate::audio::monotonic_nanos().saturating_add(250_000_000)
+                {
+                    fault = Some(WebError::Limit("invalid spectrum control"));
+                    shared.stopping.store(true, Ordering::Release);
+                    control_bytes.clear();
+                    break;
+                }
+                let mut bridge = shared
+                    .spectrum
+                    .lock()
+                    .unwrap_or_else(|_| std::process::abort());
+                if generation >= bridge.generation {
+                    bridge.generation = generation;
+                    bridge.levels = levels;
+                    bridge.deadline = deadline;
+                    bridge.available = flags == 3 && deadline > crate::audio::monotonic_nanos();
+                    bridge.dirty = true;
+                }
+                control_bytes.drain(..crate::audio::SPECTRUM_CONTROL_BYTES);
+                continue;
+            }
+            if control_bytes.len() < CONTROL_BYTES {
+                break;
+            }
+            let data = &control_bytes[..CONTROL_BYTES];
+            if &data[..4] != b"WLCC" || data[20..24] != 1u32.to_le_bytes() {
+                fault = Some(WebError::Browser("invalid CEF control header".into()));
+                shared.stopping.store(true, Ordering::Release);
+                control_bytes.clear();
+                break;
+            }
+            let read_u32 = |offset| {
+                u32::from_le_bytes([
+                    data[offset],
+                    data[offset + 1],
+                    data[offset + 2],
+                    data[offset + 3],
+                ])
+            };
+            let width = read_u32(4);
+            let height = read_u32(8);
+            let mut generation = [0; 8];
+            generation.copy_from_slice(&data[12..20]);
+            if width == 0 && height == 0 {
+                shared.stopping.store(true, Ordering::Release);
+            } else if let Ok(viewport) = cef_ipc::frame_bytes(width, height).and_then(|_| {
+                crate::CefViewport::new([width, height], shared.scale120.load(Ordering::Acquire))
+            }) {
+                shared.resize_view(viewport, u64::from_le_bytes(generation));
+                frames.discard_unpublished();
+                with_host(shared, |host| {
+                    // SAFETY: UI thread, a retained host returned by the live browser.
+                    unsafe {
+                        if let Some(resize) = (*host).was_resized {
+                            resize(host);
+                        }
+                    }
+                });
+            } else {
+                fault = Some(WebError::Limit("invalid CEF resize extent"));
+                shared.stopping.store(true, Ordering::Release);
+            }
+            control_bytes.drain(..CONTROL_BYTES);
+        }
+        if control_drained {
+            media_poll.finish();
+        }
+        if !shared.stopping.load(Ordering::Acquire)
+            && let Err(error) = tick_activity(api, shared, &mut activity_input)
+        {
+            fault = Some(error);
+            shared.stopping.store(true, Ordering::Release);
+        }
+        if activity_reply.is_none() && !shared.stopping.load(Ordering::Acquire) {
+            let done = shared
+                .activity
+                .lock()
+                .unwrap_or_else(|_| std::process::abort())
+                .done();
+            if let Some(ticket) = done {
+                clear_pending_paints(shared);
+                frames.discard_unpublished();
+                // Cleanup must succeed before changing epochs or publishing an
+                // applied ACK. A FIFO/recycle fault leaves the gate closed.
+                // Capture copy+position commit and reset share audio_edge.
+                let prepared = sending_audio
+                    .clear(&shared.audio)
+                    .and_then(|()| shared.reset_audio_epoch());
+                match prepared {
+                    Ok(epoch) => {
+                        let floor = shared.sequence.load(Ordering::Acquire);
+                        activity_reply = Some(Header {
+                            kind: 8,
+                            generation: epoch,
+                            sequence: ticket.serial,
+                            nanos: floor,
+                            width: 0,
+                            height: u32::from(ticket.paused),
+                            payload: 0,
+                        });
+                        if !ticket.paused {
+                            let mut spectrum = shared
+                                .spectrum
+                                .lock()
+                                .unwrap_or_else(|_| std::process::abort());
+                            spectrum.available = false;
+                            spectrum.deadline = 0;
+                            spectrum.dirty = false;
+                            drop(spectrum);
+                            shared.activity_gate.store(true, Ordering::Release);
+                            with_host(shared, |host| {
+                                // SAFETY: live UI-thread host, fixed OSR invalidation.
+                                unsafe {
+                                    if let Some(invalidate) = (*host).invalidate {
+                                        invalidate(host, 0);
+                                    }
+                                }
+                            });
+                        }
+                    }
+                    Err(error) => {
+                        fault = Some(error);
+                        shared.stopping.store(true, Ordering::Release);
+                    }
+                }
+            }
+        }
+        if let Some(reply) = activity_reply {
+            match output.write(&reply.encode()) {
+                Ok(64) => {
+                    activity_reply = None;
+                    shared
+                        .activity
+                        .lock()
+                        .unwrap_or_else(|_| std::process::abort())
+                        .published();
+                }
+                Err(error)
+                    if matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted) => {}
+                _ => {
+                    fault = Some(WebError::Limit("browser activity status channel failed"));
+                    shared.stopping.store(true, Ordering::Release);
+                }
+            }
+        }
+        if !shared.stopping.load(Ordering::Acquire)
+            && let Err(error) = tick_properties(api, shared)
+        {
+            fault = Some(error);
+            shared.stopping.store(true, Ordering::Release);
+        }
+        if !shared.stopping.load(Ordering::Acquire)
+            && let Err(error) = tick_general(api, shared)
+        {
+            fault = Some(error);
+            shared.stopping.store(true, Ordering::Release);
+        }
+        if shared
+            .activity
+            .lock()
+            .unwrap_or_else(|_| std::process::abort())
+            .engaged()
+        {
+            shared
+                .activation
+                .lock()
+                .unwrap_or_else(|_| std::process::abort())
+                .defer_for_activity(shared.started.elapsed());
+        }
+        if !shared.stopping.load(Ordering::Acquire)
+            && !shared
+                .activity
+                .lock()
+                .unwrap_or_else(|_| std::process::abort())
+                .engaged()
+            && let Err(error) = tick_activation(api, shared, &mut frames)
+        {
+            fault = Some(error);
+            shared.stopping.store(true, Ordering::Release);
+        }
+        if let Err(error) = tick_spectrum(api, shared) {
+            fault = Some(error);
+            shared.stopping.store(true, Ordering::Release);
+        }
+        if deadline.is_some_and(|deadline| Instant::now() >= deadline)
+            || last_control.elapsed() > Duration::from_secs(5)
+        {
+            shared.stopping.store(true, Ordering::Release);
+        }
+        let observed = shared
+            .properties
+            .lock()
+            .unwrap_or_else(|_| std::process::abort())
+            .observed();
+        if !shared.stopping.load(Ordering::Acquire)
+            && let Some((ticket, outcome)) = observed
+            && property_status_sent != Some((ticket, outcome))
+        {
+            let header = Header {
+                kind: 6,
+                generation: ticket.document,
+                sequence: ticket.revision,
+                nanos: if outcome == crate::cef_property_state::Outcome::Applied {
+                    1
+                } else {
+                    2
+                },
+                width: 0,
+                height: 0,
+                payload: 0,
+            }
+            .encode();
+            match output.write(&header) {
+                Ok(64) => property_status_sent = Some((ticket, outcome)),
+                Err(error)
+                    if matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted) => {}
+                _ => {
+                    fault = Some(WebError::Limit("property status channel failed"));
+                    shared.stopping.store(true, Ordering::Release);
+                }
+            }
+        }
+        if last_heartbeat.elapsed() >= Duration::from_secs(1) {
+            let status = Header {
+                kind: 3,
+                generation: 1,
+                sequence: 0,
+                nanos: 0,
+                width: 0,
+                height: 0,
+                payload: 0,
+            }
+            .encode();
+            match output.write(&status) {
+                Ok(64) => last_heartbeat = Instant::now(),
+                Err(e) if e.kind() == ErrorKind::WouldBlock => {}
+                _ => shared.stopping.store(true, Ordering::Release),
+            }
+        }
+        if shared.stopping.load(Ordering::Acquire) {
+            if !activity_release_sent {
+                activity_release_sent = true;
+                if let Some(id) = shared
+                    .readiness
+                    .lock()
+                    .unwrap_or_else(|_| std::process::abort())
+                    .reserve_id()
+                    && let Some(message) = shared
+                        .activity
+                        .lock()
+                        .unwrap_or_else(|_| std::process::abort())
+                        .release_command(id)
+                {
+                    send_activity_command(shared, &message);
+                }
+            }
+            shared.document_ready.store(false, Ordering::Release);
+            shared
+                .properties
+                .lock()
+                .unwrap_or_else(|_| std::process::abort())
+                .stop();
+            shared
+                .general
+                .lock()
+                .unwrap_or_else(|_| std::process::abort())
+                .stop();
+            shared
+                .readiness
+                .lock()
+                .unwrap_or_else(|_| std::process::abort())
+                .stop();
+            shared
+                .activation
+                .lock()
+                .unwrap_or_else(|_| std::process::abort())
+                .stop();
+            close_started.get_or_insert_with(Instant::now);
+            if sending_audio.clear(&shared.audio).is_err() {
+                shared.fail_audio(PcmFault::Recycle);
+            }
+            if !close_requested && !shared.browser.load(Ordering::Acquire).is_null() {
+                if pointer.cancel()
+                    && let Err(error) = pointer_capture_lost(shared)
+                {
+                    fault.get_or_insert(error);
+                }
+                with_host(shared, |host| {
+                    // SAFETY: UI thread live host, close while the message pump runs.
+                    unsafe {
+                        if let Some(close) = (*host).close_browser {
+                            close(host, 1);
+                        }
+                    }
+                });
+                close_requested = true;
+            }
+            phases.finish(UiPhase::Control, &mut phase);
+            if shared.closed.load(Ordering::Acquire) {
+                break;
+            }
+            // A broken creation/close must never lead to shutdown with live browsers.
+            if close_started.is_some_and(|since| since.elapsed() > Duration::from_secs(2)) {
+                std::process::abort();
+            }
+        } else {
+            #[cfg(debug_assertions)]
+            readiness_fault_tick(shared);
+            phases.finish(UiPhase::Control, &mut phase);
+            if let Some(output) = pcm_output.as_mut()
+                && let Err(error) = sending_audio.tick(&shared.audio, output)
+            {
+                fault = Some(error);
+                shared.stopping.store(true, Ordering::Release);
+            }
+            phases.finish(UiPhase::Audio, &mut phase);
+            {
+                let sender = &mut frames;
+                if let Err(error) = sender.tick() {
+                    fault = Some(error);
+                    shared.stopping.store(true, Ordering::Release);
+                }
+                if let Some(sequence) = sender.published_sequence()
+                    && let Some(cutoff) = startup_published(shared, sequence)
+                {
+                    last_damage_request = cutoff;
+                }
+                if let Some(sequence) = sender.published_sequence()
+                    && let Err(error) = activation_published(shared, sequence)
+                {
+                    fault = Some(error);
+                    shared.stopping.store(true, Ordering::Release);
+                }
+                while let Some(pixels) = sender.take_recycled() {
+                    shared
+                        .pool
+                        .lock()
+                        .unwrap_or_else(|_| std::process::abort())
+                        .recycle(pixels);
+                }
+                // ACK service runs even without a new OnPaint, so a final static
+                // pending frame is published as soon as one of the two credits returns.
+                if sender.has_credit() {
+                    let prepared = {
+                        let mut pool = shared.pool.lock().unwrap_or_else(|_| std::process::abort());
+                        pool.take_publication()
+                    };
+                    if let Some((paint, damage)) = prepared {
+                        let result = if paint.activation == 0 {
+                            sender.begin_view_damage(
+                                paint.header,
+                                paint.pixels,
+                                damage,
+                                paint.document,
+                                paint.properties,
+                                paint.ready_barrier,
+                            )
+                        } else if let Pixels::Cpu(bytes) = paint.pixels {
+                            sender.begin_activation(
+                                paint.header,
+                                bytes,
+                                paint.document,
+                                paint.properties,
+                                paint.activation,
+                            )
+                        } else {
+                            Err(WebError::Limit("activation requires CPU capture pixels"))
+                        };
+                        if let Err(error) = result {
+                            fault = Some(error);
+                            shared.stopping.store(true, Ordering::Release);
+                        }
+                    }
+                }
+            }
+            phases.finish(UiPhase::Publication, &mut phase);
+        }
+        if !shared.stopping.load(Ordering::Acquire) {
+            if let Some(update) = complete_media {
+                shared
+                    .media
+                    .lock()
+                    .unwrap_or_else(|_| std::process::abort())
+                    .accept(update);
+            }
+            tick_media(api, shared);
+        }
+        std::thread::sleep(Duration::from_millis(1));
+        phases.finish(UiPhase::Sleep, &mut phase);
+        phases.turn(turn_started, phase);
+    }
+    if shared.transfer_trace {
+        let mut first = shared
+            .startup_diagnostic
+            .lock()
+            .unwrap_or_else(|_| std::process::abort());
+        if let Some(report) = first.report() {
+            diagnostic(format_args!("{report}"));
+        }
+        diagnostic(format_args!("{}", first.summary()));
+    }
+    if let Some(error) = fault {
+        Err(error)
+    } else {
+        Ok(())
+    }
+}
+
+#[cfg(debug_assertions)]
+fn readiness_fault_tick(shared: &Shared) {
+    let fault = &shared.readiness_fault;
+    if !matches!(
+        fault.kind,
+        ReadinessFaultKind::LateResult | ReadinessFaultKind::ResizeCancel
+    ) || fault.fired.load(Ordering::Acquire)
+    {
+        return;
+    }
+    let (ready, revision) = {
+        let readiness = shared
+            .readiness
+            .lock()
+            .unwrap_or_else(|_| std::process::abort());
+        (readiness.ready(), readiness.revision())
+    };
+    if !ready || revision < 2 {
+        return;
+    }
+    let browser = shared.browser.load(Ordering::Acquire);
+    if browser.is_null() {
+        return;
+    }
+    {
+        let id = fault.old_id.load(Ordering::Acquire);
+        if id <= 0 {
+            std::process::abort();
+        }
+        let before = shared.sequence.load(Ordering::Acquire);
+        // SAFETY: the root keeps this foreign CEF browser alive on its UI thread.
+        // Retain through its generated native base table, NOT our Object<T> callback:
+        // the foreign object has no Rust Object<T> layout. Transfer that exact +1 to
+        // capture_result, which adopts/releases callback arguments. Observer self is
+        // borrowed from the separate stable Rust-owned root throughout this call.
+        unsafe {
+            let browser = super::refs::browser_callback_argument(browser);
+            capture_result(
+                shared.observer.load(Ordering::Acquire),
+                browser,
+                id,
+                1,
+                b"{}".as_ptr().cast(),
+                2,
+            );
+        }
+        if before != shared.sequence.load(Ordering::Acquire) {
+            std::process::abort();
+        }
+        fault.fired.store(true, Ordering::Release);
+        diagnostic(format_args!(
+            "CEF TEST readiness late-result ignored id={id} revision={revision}"
+        ));
+    }
+}
+
+fn pointer_target(shared: &Shared) -> crate::cef_pointer::Target {
+    let generation = shared.generation.load(Ordering::Acquire);
+    crate::cef_pointer::Target {
+        epoch: generation >> 32,
+        generation,
+        document: shared.document_revision.load(Ordering::Acquire),
+    }
+}
+fn pointer_capture_lost(shared: &Shared) -> Result<(), WebError> {
+    let mut result = Err(WebError::Stopped);
+    with_host(shared, |host| {
+        // SAFETY: with_host owns the live generated host reference on the CEF UI
+        // thread; adapter borrows it and retains neither pointer nor input data.
+        result = unsafe { super::pointer::capture_lost(host) };
+    });
+    result
+}
+fn reconcile_pointer(
+    shared: &Shared,
+    native: &mut crate::cef_pointer::Native,
+) -> Result<(), WebError> {
+    if native.observe(pointer_target(shared)) {
+        pointer_capture_lost(shared)?;
+    }
+    Ok(())
+}
+fn receive_pointer(
+    shared: &Shared,
+    native: &mut crate::cef_pointer::Native,
+    record: crate::cef_pointer::Record,
+) -> Result<(), WebError> {
+    reconcile_pointer(shared, native)?;
+    if shared.stopping.load(Ordering::Acquire) || !shared.activity_gate.load(Ordering::Acquire) {
+        return Ok(());
+    }
+    // Pointer eligibility excludes property-only Pending/readiness/fence.
+    let Some(action) = native.accept(
+        record,
+        pointer_target(shared),
+        [
+            shared.width.load(Ordering::Acquire),
+            shared.height.load(Ordering::Acquire),
+        ],
+    )?
+    else {
+        return Ok(());
+    };
+    let mut result = Err(WebError::Stopped);
+    with_host(shared, |host| {
+        // SAFETY: borrowed UI-thread host retained for this closure; stack POD
+        // event arguments never escape the synchronous generated native adapter.
+        result = unsafe { super::pointer::dispatch(host, action) };
+    });
+    result
+}
+
+fn with_host(shared: &Shared, work: impl FnOnce(*mut cef_browser_host_t)) {
+    let browser = shared.browser.load(Ordering::Acquire);
+    if browser.is_null() {
+        return;
+    }
+    // SAFETY: main UI thread holds the browser reference retained in after_created;
+    // before_close clears it on the same UI thread. get_host returns a new CEF ref.
+    let host = unsafe {
+        (*browser)
+            .get_host
+            .map(|get| get(browser))
+            .unwrap_or(ptr::null_mut())
+    };
+    if host.is_null() {
+        return;
+    }
+    work(host);
+    // SAFETY: release exactly the get_host return reference while CEF is live.
+    unsafe {
+        if let Some(release) = (*host).base.release {
+            release(ptr::addr_of_mut!((*host).base));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn helper_caps_windowless_frame_rate() {
+        let cases = [(240, 60), (120, 60), (61, 60), (60, 60), (30, 30), (1, 1)];
+        for (configured, effective) in cases {
+            let arg = format!("--wlr-fps={configured}");
+            let rate = super::parse_windowless_frame_rate(&[arg]).unwrap();
+            assert_eq!(rate.configured, configured);
+            assert_eq!(rate.effective, effective, "--wlr-fps={configured}");
+        }
+    }
+
+    #[test]
+    fn audio_entry_boundary_requires_typed_opt_in_and_never_acknowledges_rejection() {
+        use super::super::renderer::{audio_early_reject, audio_trace_header};
+        let fields = [
+            Some(1),
+            Some(2),
+            Some(1),
+            Some(4),
+            Some(0),
+            Some(1),
+            Some(0),
+        ];
+        let header = audio_trace_header(139, true, fields).unwrap();
+        assert!(
+            audio_trace_header(138, true, fields).is_none(),
+            "ordinary wire has no entry marker"
+        );
+        assert!(audio_trace_header(140, true, fields).is_none());
+        assert!(audio_trace_header(139, false, fields).is_none());
+        for index in 0..7 {
+            let mut malformed = fields;
+            malformed[index] = None;
+            assert!(audio_trace_header(139, true, malformed).is_none());
+        }
+        let mut zero_serial = fields;
+        zero_serial[5] = Some(0);
+        assert!(audio_trace_header(139, true, zero_serial).is_none());
+        assert_eq!(
+            audio_early_reject(true, Some(0), 1, 1),
+            None,
+            "ordinary accepted gate unchanged"
+        );
+        for (payload, delay, requested, observed, reason) in [
+            (false, Some(0), 1, 1, 1),
+            (true, None, 1, 1, 2),
+            (true, Some(502), 1, 1, 3),
+            (true, Some(501), 1, 1, 4),
+            (true, Some(0), 1, 9, 5),
+        ] {
+            assert_eq!(
+                audio_early_reject(payload, delay, requested, observed),
+                Some(reason)
+            );
+        }
+        let now = Instant::now();
+        let mut bridge = SpectrumBridge::new();
+        bridge.page = Some(header.page);
+        bridge.inflight = Some((1, now));
+        bridge.trace = Some(SpectrumTrace::new(header.page, 1, 4, now));
+        let trace = bridge.trace.as_mut().unwrap();
+        trace.entry_observation(header, 8, 9, false, now, true);
+        trace.entry_observation(header, 9, 5, false, now + Duration::from_millis(1), true);
+        assert_eq!(
+            trace.entry,
+            Some((Duration::ZERO, 9, false)),
+            "reported actualPID not targetPID"
+        );
+        assert_eq!(trace.reject, Some((Duration::from_millis(1), 5, false)));
+        let first = trace.entry;
+        trace.entry_observation(header, 8, 1, true, now, true);
+        assert_eq!(trace.entry, first);
+        assert_eq!(bridge.inflight, Some((1, now)), "entry/reject do not ACK");
+        assert!(!bridge.acknowledge((2, 9), 1, None));
+        assert!(bridge.ack_expired(now + Duration::from_secs(2) + Duration::from_nanos(1)));
+        let mut fresh = SpectrumTrace::new(header.page, 2, 4, now);
+        fresh.entry_observation(header, 8, 9, false, now, true);
+        assert!(fresh.entry.is_none(), "old serial ignored");
+        let mut fresh = SpectrumTrace::new(header.page, 1, 5, now);
+        fresh.entry_observation(header, 8, 9, false, now, true);
+        assert!(fresh.entry.is_none(), "wrong generation ignored");
+        fresh.generation = 4;
+        fresh.entry_observation(header, 8, 9, false, now, false);
+        assert!(fresh.entry.is_none());
+        let line = bridge
+            .trace
+            .as_mut()
+            .unwrap()
+            .fault(now + Duration::from_secs(2))
+            .unwrap();
+        assert!(line.len() <= 512);
+        assert!(line.contains("entry_us_pid_matches=Some((0, 9, false))"));
+        assert!(line.contains("reject_us_code_matches=Some((1000, 5, false))"));
+    }
+
+    #[test]
+    fn audio_context_release_retires_only_the_exact_current_target() {
+        let now = Instant::now();
+        let page = (2, 1);
+        let mut bridge = SpectrumBridge::new();
+        bridge.page = Some(page);
+        bridge.serial = 11;
+        bridge.inflight = Some((11, now));
+        bridge.trace = Some(SpectrumTrace::new(page, 11, 0, now));
+        bridge.available = true;
+        bridge.deadline = 900;
+        bridge.dirty = false;
+        assert!(!bridge.release_page((3, 1)));
+        assert!(!bridge.release_page((2, 8)));
+        assert_eq!(bridge.inflight, Some((11, now)));
+        assert!(bridge.trace.is_some());
+        assert!(bridge.release_page(page));
+        assert!(bridge.page.is_none(), "tick_spectrum has no target to send");
+        assert!(bridge.inflight.is_none());
+        assert!(bridge.trace.is_none());
+        assert!(!bridge.available);
+        assert_eq!(bridge.deadline, 0);
+        assert!(bridge.dirty);
+        assert!(!bridge.ack_expired(now + Duration::from_secs(3)));
+        assert!(!bridge.acknowledge(page, 11, None));
+        let replacement = (3, 1);
+        bridge.page = Some(replacement);
+        bridge.inflight = Some((12, now));
+        bridge.trace = Some(SpectrumTrace::new(replacement, 12, 0, now));
+        assert!(!bridge.release_page(page));
+        assert_eq!(bridge.page, Some(replacement));
+        assert_eq!(bridge.inflight, Some((12, now)));
+        assert!(bridge.trace.is_some());
+        assert!(
+            bridge.ack_expired(now + Duration::from_secs(2) + Duration::from_nanos(1)),
+            "live context deadline unchanged"
+        );
+        assert!(bridge.acknowledge(replacement, 12, None));
+        assert_eq!(
+            bridge.serial, 11,
+            "release never resets global serial allocator"
+        );
+    }
+
+    #[test]
+    fn audio_ticket_trace_is_bounded_exact_and_never_settles_audio() {
+        let start = Instant::now();
+        let page = (7, 321);
+        let mut bridge = SpectrumBridge::new();
+        bridge.page = Some(page);
+        bridge.inflight = Some((99, start));
+        bridge.trace = Some(SpectrumTrace::new(page, 99, 0, start));
+        let trace = bridge.trace.as_mut().unwrap();
+        for (wrong_page, serial, kind, active) in [
+            ((8, 321), 99, 3, true),
+            (page, 98, 3, true),
+            (page, 99, 8, true),
+            (page, 99, 3, false),
+        ] {
+            trace.stage(wrong_page, serial, kind, 6, start, active);
+        }
+        assert_eq!(trace.stages, [None; 5]);
+        for kind in 3..=7 {
+            trace.stage(
+                page,
+                99,
+                kind,
+                6,
+                start + Duration::from_millis((kind - 2) as u64),
+                true,
+            );
+        }
+        trace.stage(page, 99, 3, 0, start + Duration::from_secs(1), true);
+        assert_eq!(
+            trace.stages[0],
+            Some(Duration::from_millis(1)),
+            "first stage arrival retained"
+        );
+        assert_eq!(trace.ack_send, Some(6));
+        assert_eq!(
+            bridge.inflight,
+            Some((99, start)),
+            "diagnostic stages never clear a ticket"
+        );
+        assert!(!bridge.ack_expired(start + Duration::from_secs(2)));
+        assert!(bridge.ack_expired(start + Duration::from_secs(2) + Duration::from_nanos(1)));
+        assert!(!bridge.acknowledge((8, 321), 99, Some(start)));
+        assert!(!bridge.acknowledge(page, 98, Some(start)));
+        assert_eq!(bridge.inflight, Some((99, start)));
+        let line = bridge
+            .trace
+            .as_mut()
+            .unwrap()
+            .fault(start + Duration::from_secs(2))
+            .unwrap();
+        assert!(line.len() <= 512);
+        assert!(line.contains("serial=99"));
+        assert!(
+            bridge
+                .trace
+                .as_mut()
+                .unwrap()
+                .fault(start + Duration::from_secs(3))
+                .is_none()
+        );
+        assert!(bridge.acknowledge(page, 99, Some(start + Duration::from_secs(3))));
+        assert!(bridge.inflight.is_none());
+        let trace = bridge.trace.as_mut().unwrap();
+        let stages = trace.stages;
+        trace.stage(page, 99, 7, 0, start + Duration::from_secs(4), false);
+        assert_eq!(trace.stages, stages, "post-ACK marker safely discarded");
+        assert_eq!(trace.ack_received, Some(Duration::from_secs(3)));
+        let fresh = SpectrumTrace::new(page, 100, 0, start);
+        assert_eq!(fresh.stages, [None; 5]);
+        assert!(!fresh.reported);
+        bridge.trace = Some(fresh);
+        bridge.inflight = Some((100, start));
+        bridge.reset_inflight();
+        assert!(bridge.trace.is_none());
+        assert!(bridge.inflight.is_none());
+        assert!(
+            !bridge.acknowledge(page, 99, Some(start)),
+            "old ACK after context reset cannot settle anything"
+        );
+    }
+
+    use super::*;
+
+    unsafe extern "C" fn unused_string_free(_: cef_string_userfree_utf16_t) {}
+    fn state() -> Arc<Shared> {
+        Arc::new(Shared {
+            gpu_capture: None,
+            wayland: None,
+            width: AtomicU32::new(1),
+            height: AtomicU32::new(1),
+            scale120: AtomicU32::new(120),
+            generation: AtomicU64::new(1),
+            sequence: AtomicU64::new(0),
+            paint_extent: AtomicU64::new(0),
+            transfer_trace: false,
+            paint_callbacks: AtomicU64::new(0),
+            paint_lock_drop: AtomicU64::new(0),
+            paint_no_buffer: AtomicU64::new(0),
+            force_full: AtomicU64::new(1),
+            browser: AtomicPtr::new(ptr::null_mut()),
+            render: AtomicPtr::new(ptr::null_mut()),
+            life: AtomicPtr::new(ptr::null_mut()),
+            load: AtomicPtr::new(ptr::null_mut()),
+            request: AtomicPtr::new(ptr::null_mut()),
+            observer: AtomicPtr::new(ptr::null_mut()),
+            startup_diagnostic: Mutex::new(crate::cef::startup_diagnostic::FirstError::new()),
+            readiness: Mutex::new(Readiness::new(
+                1,
+                super::super::readiness::now() + crate::CEF_FIRST_PAINT_BUDGET,
+                false,
+            )),
+            startup_cutoff: AtomicU64::new(0),
+            document_ready: AtomicBool::new(false),
+            document_revision: AtomicU64::new(0),
+            property_revision: AtomicU64::new(0),
+            property_fence: AtomicBool::new(false),
+            properties: Mutex::new(crate::cef_property_state::Properties::new(0)),
+            general: Mutex::new(crate::cef_general::General::new(30).unwrap()),
+            media: Mutex::default(),
+            activation: Mutex::new(crate::cef::activation::ActivationCapture::new()),
+            activity: Mutex::new(crate::cef::activity::Activity::default()),
+            activity_gate: AtomicBool::new(true),
+            document_response: Mutex::new(None),
+            target_url: String::new(),
+            navigation: Mutex::new(Navigation::new("", false)),
+            free_string: unused_string_free,
+            closed: AtomicBool::new(false),
+            stopping: AtomicBool::new(false),
+            pool: Mutex::new(Pool {
+                free: Vec::new(),
+                gpu_free: (0..cef_gpu_frames::SLOTS).rev().collect(),
+                gpu_extent: None,
+                pending: None,
+                held: None,
+                metrics: crate::cef_metrics::PaintMetrics::default(),
+                damage: crate::cef_damage::Damage::Full,
+                force_transferred: 0,
+            }),
+            started: Instant::now(),
+            spectrum: Mutex::new(SpectrumBridge::new()),
+            audio: crate::cef_pcm::PcmMailbox::new(),
+            audio_handler: AtomicPtr::new(ptr::null_mut()),
+            audio_edge: Mutex::new(()),
+            audio_generation: AtomicU64::new(0),
+            audio_frames: AtomicU64::new(0),
+            audio_packet_frames: AtomicI32::new(0),
+            audio_active: AtomicBool::new(false),
+            audio_fault: AtomicU32::new(0),
+            audio_clamped: AtomicU64::new(0),
+            audio_test_delay: AtomicI32::new(0),
+            audio_test_sequence: AtomicU64::new(0),
+            audio_test_reload: false,
+            #[cfg(debug_assertions)]
+            readiness_fault: ReadinessFault::parse(&[]).unwrap(),
+        })
+    }
+
+    fn ready_gpu_state() -> Arc<Shared> {
+        let shared = state();
+        {
+            let mut ready = shared.readiness.lock().unwrap();
+            ready.navigate(Duration::ZERO);
+            ready.main_loaded();
+            ready.loading(false);
+            let seed = ready.request(Duration::ZERO, 0, 3).unwrap();
+            ready.seed_queued(seed.id, 1);
+            ready.published(1, Duration::ZERO);
+            let drain = ready.request(Duration::ZERO, 1, 3).unwrap();
+            ready.drain_completed(drain.id);
+            assert!(ready.catchup_queued(drain.revision, 2));
+            assert!(ready.published(2, Duration::ZERO));
+        }
+        shared.sequence.store(2, Ordering::Relaxed);
+        shared
+    }
+
+    #[test]
+    fn gpu_paint_stream_uses_three_slots_plus_one_during_activation() {
+        use std::collections::{BTreeSet, VecDeque};
+
+        let shared = ready_gpu_state();
+        let extent = [1, 1];
+        let mut used = BTreeSet::new();
+        let mut published = VecDeque::<Paint>::new();
+        let render = |published: &VecDeque<Paint>, used: &mut BTreeSet<u32>| {
+            let previous = shared.sequence.load(Ordering::Relaxed);
+            accept_paint(&shared, extent, |pool, held, header| {
+                copy_gpu_paint(&shared, pool, held, extent, header.sequence, |slot| {
+                    assert!(published.iter().all(|paint| paint.gpu_slot() != Some(slot)));
+                    used.insert(slot);
+                    CopyOutcome::Copied
+                })
+            });
+            assert_eq!(shared.sequence.load(Ordering::Relaxed), previous + 1);
+        };
+        for _ in 0..8 {
+            for _ in 0..4 {
+                render(&published, &mut used);
+            }
+            let mut pool = shared.pool.lock().unwrap();
+            if published.len() == 2 {
+                pool.recycle(published.pop_front().unwrap().pixels);
+            }
+            published.push_back(pool.take_publication().unwrap().0);
+        }
+        assert_eq!(published.len(), 2);
+        render(&published, &mut used);
+        assert_eq!(used.len(), 3);
+        let pending_slot = shared
+            .pool
+            .lock()
+            .unwrap()
+            .pending
+            .as_ref()
+            .unwrap()
+            .gpu_slot();
+
+        {
+            let mut activation = shared.activation.lock().unwrap();
+            let view = activation_view(&shared);
+            activation.context(Some((1, 2, view.document)));
+            activation.outcome(
+                crate::cef_general::Ticket {
+                    context: 1,
+                    process: 2,
+                    document: view.document,
+                    fps: 30,
+                    attempt: 1,
+                },
+                crate::cef_general::Outcome::Applied,
+                Duration::ZERO,
+            );
+            let floor = shared.sequence.load(Ordering::Relaxed);
+            assert!(activation.begin(1, view, floor).is_some());
+        }
+        for _ in 0..8 {
+            render(&published, &mut used);
+            let pool = shared.pool.lock().unwrap();
+            assert_eq!(pool.pending.as_ref().unwrap().gpu_slot(), pending_slot);
+            assert_ne!(pool.held.as_ref().unwrap().gpu_slot(), pending_slot);
+            assert!(pool.gpu_free.is_empty());
+        }
+        assert_eq!(used.len(), 4);
+    }
+
+    #[test]
+    fn skipped_in_place_copy_keeps_the_pending_paint_token() {
+        let shared = ready_gpu_state();
+        let extent = [1, 1];
+        accept_paint(&shared, extent, |pool, held, header| {
+            copy_gpu_paint(&shared, pool, held, extent, header.sequence, |_| {
+                CopyOutcome::Copied
+            })
+        });
+        let sequence = shared.sequence.load(Ordering::Relaxed);
+        let slot = shared
+            .pool
+            .lock()
+            .unwrap()
+            .pending
+            .as_ref()
+            .unwrap()
+            .gpu_slot();
+        accept_paint(&shared, extent, |pool, held, header| {
+            copy_gpu_paint(&shared, pool, held, extent, header.sequence, |target| {
+                assert_eq!(Some(target), slot);
+                CopyOutcome::Skipped
+            })
+        });
+        assert_eq!(shared.sequence.load(Ordering::Relaxed), sequence);
+        let mut pool = shared.pool.lock().unwrap();
+        assert_eq!(pool.gpu_free.len(), cef_gpu_frames::SLOTS as usize - 1);
+        let (paint, damage) = pool.take_publication().unwrap();
+        assert_eq!(paint.header.sequence, sequence);
+        assert_eq!(damage, Damage::Full);
+        assert!(matches!(
+            paint.pixels,
+            Pixels::Gpu(gpu) if Some(gpu.slot) == slot && gpu.copy_sequence == sequence
+        ));
+    }
+
+    #[test]
+    fn gpu_pool_waits_for_publication_ack_and_drops_when_full() {
+        let shared = state();
+        let mut pool = shared.pool.lock().unwrap();
+        let (host, helper) = crate::cef_frames::pair().unwrap();
+        let mut sender = crate::cef_frames::FrameSender::new(helper, 0);
+        let mut receiver = crate::cef_frames::FrameReceiver::new(host, 0);
+        let extent = [1, 1];
+
+        let leased_slot = take_gpu_slot(&shared, &mut pool, extent).unwrap();
+        let mut slots = cef_gpu_frames::SlotTable::new(1, extent);
+        slots.record_fixture_copy(leased_slot, extent);
+        receiver.allow_gpu(Arc::new(Mutex::new(slots)));
+        sender
+            .begin_view_damage(
+                Header {
+                    kind: 1,
+                    generation: 1,
+                    sequence: 1,
+                    nanos: 0,
+                    width: 1,
+                    height: 1,
+                    payload: 0,
+                },
+                Pixels::Gpu(GpuPaint {
+                    slot: leased_slot,
+                    copy_sequence: 1,
+                }),
+                Damage::Full,
+                1,
+                0,
+                true,
+            )
+            .unwrap();
+        sender.tick().unwrap();
+        let paint = receiver.poll(1, extent).unwrap().unwrap();
+        sender.tick().unwrap();
+        assert!(sender.take_recycled().is_none());
+
+        let other_slots: Vec<_> = (1..cef_gpu_frames::SLOTS)
+            .map(|_| take_gpu_slot(&shared, &mut pool, extent).unwrap())
+            .collect();
+        assert!(!other_slots.contains(&leased_slot));
+        let cutoff = shared.force_full.load(Ordering::Acquire);
+        assert_eq!(take_gpu_slot(&shared, &mut pool, extent), None);
+        assert_eq!(shared.force_full.load(Ordering::Acquire), cutoff + 1);
+
+        receiver.recycle(paint).unwrap();
+        sender.tick().unwrap();
+        pool.recycle(sender.take_recycled().unwrap());
+        assert_eq!(take_gpu_slot(&shared, &mut pool, extent), Some(leased_slot));
+        assert!(sender.take_recycled().is_none());
+    }
+
+    #[test]
+    fn persistent_gpu_reject_uses_the_first_reason_and_accept_resets_the_streak() {
+        let mut streak = RejectStreak::default();
+        assert_eq!(streak.reject(RejectReason::Extent), None);
+        for _ in 1..29 {
+            assert_eq!(streak.reject(RejectReason::Modifier), None);
+        }
+        streak.accept();
+        assert_eq!(streak.reject(RejectReason::Format), None);
+        for _ in 1..29 {
+            assert_eq!(streak.reject(RejectReason::Modifier), None);
+        }
+        let fault = streak.reject(RejectReason::Modifier).unwrap();
+        assert_eq!(
+            fault.to_string(),
+            "persistent reject: unsupported DMA-BUF format"
+        );
+        assert_eq!(fault.encode().and_then(CopyFault::decode), Some(fault));
+    }
+
+    #[test]
+    fn non_linear_modifier_after_ready_counts_towards_the_gpu_fault() {
+        let mut shared = state();
+        shared.document_ready.store(true, Ordering::Release);
+        let (socket, _peer) = crate::cef_frames::pair().unwrap();
+        let (_read, fault_output) = std::io::pipe().unwrap();
+        Arc::get_mut(&mut shared).unwrap().gpu_capture = Some(GpuCapture {
+            socket,
+            fault_output: File::from(std::os::fd::OwnedFd::from(fault_output)),
+            rejected: AtomicU64::new(0),
+            reject_streak: Mutex::new(RejectStreak::default()),
+        });
+        let mut handler = Object {
+            // SAFETY: The C handler table contains only integers and nullable callbacks.
+            api: unsafe { mem::zeroed::<cef_render_handler_t>() },
+            refs: AtomicUsize::new(1),
+            shared,
+        };
+        // SAFETY: This CEF value type contains only integers and C geometry structs.
+        let mut info: cef_accelerated_paint_info_t = unsafe { mem::zeroed() };
+        info.size = mem::size_of_val(&info);
+        info.extra.size = mem::size_of_val(&info.extra);
+        info.plane_count = 1;
+        info.format = cef_color_type_t_CEF_COLOR_TYPE_BGRA_8888;
+        info.modifier = 1;
+        for _ in 0..PERSISTENT_REJECT_LIMIT - 1 {
+            // SAFETY: The live stack handler and initialized paint info remain
+            // valid throughout the call. The test transfers no browser reference.
+            unsafe {
+                on_accelerated_paint(
+                    &raw mut handler.api,
+                    ptr::null_mut(),
+                    cef_paint_element_type_t_PET_VIEW,
+                    0,
+                    ptr::null(),
+                    &info,
+                );
+            }
+        }
+        let capture = handler.shared.gpu_capture.as_ref().unwrap();
+        assert_eq!(capture.rejected.load(Ordering::Relaxed), 29);
+        // Probe the thirtieth decision without invoking the process exit.
+        assert_eq!(
+            capture
+                .reject_streak
+                .lock()
+                .unwrap()
+                .reject(RejectReason::Modifier),
+            Some(CopyFault::PersistentReject(RejectReason::Modifier)),
+        );
+    }
+
+    #[test]
+    fn skipped_gpu_copy_returns_the_slot_and_requests_full_damage() {
+        let shared = state();
+        let mut pool = shared.pool.lock().unwrap();
+        let extent = [1, 1];
+        let cutoff = shared.force_full.load(Ordering::Acquire);
+        for _ in 0..cef_gpu_frames::SLOTS {
+            assert!(
+                copy_gpu_paint(&shared, &mut pool, false, extent, 1, |_| {
+                    CopyOutcome::Skipped
+                })
+                .is_none()
+            );
+        }
+        assert_eq!(
+            shared.force_full.load(Ordering::Acquire),
+            cutoff + u64::from(cef_gpu_frames::SLOTS)
+        );
+        for expected in 0..cef_gpu_frames::SLOTS {
+            assert!(matches!(
+                copy_gpu_paint(&shared, &mut pool, false, extent, 1, |_| CopyOutcome::Copied),
+                Some((Pixels::Gpu(gpu), Damage::Full)) if gpu.slot == expected
+            ));
+        }
+    }
+
+    #[test]
+    fn skipped_startup_copy_waits_for_the_next_draw_then_publishes_ready() {
+        let shared = state();
+        let drain = {
+            let mut readiness = shared.readiness.lock().unwrap();
+            readiness.main_loaded();
+            readiness.loading(false);
+            let seed = readiness.request(Duration::ZERO, 0, 3).unwrap();
+            readiness.seed_queued(seed.id, 1);
+            readiness.published(1, Duration::ZERO);
+            readiness.request(Duration::ZERO, 1, 3).unwrap()
+        };
+        shared.sequence.store(1, Ordering::Relaxed);
+        let extent = [1, 1];
+        let cutoff = shared.force_full.load(Ordering::Acquire);
+        accept_paint(&shared, extent, |pool, held, header| {
+            assert!(held);
+            copy_gpu_paint(&shared, pool, held, extent, header.sequence, |_| {
+                CopyOutcome::Skipped
+            })
+        });
+        assert_eq!(shared.sequence.load(Ordering::Relaxed), 1);
+        assert_eq!(shared.force_full.load(Ordering::Acquire), cutoff + 1);
+        {
+            let mut pool = shared.pool.lock().unwrap();
+            assert!(pool.held.is_none() && pool.pending.is_none());
+            let mut readiness = shared.readiness.lock().unwrap();
+            complete_startup_drain(&shared, &mut pool, &mut readiness, drain.id);
+            assert!(readiness.waiting_for_draw());
+            assert!(readiness.fault().is_none());
+        }
+
+        accept_paint(&shared, extent, |pool, held, header| {
+            copy_gpu_paint(&shared, pool, held, extent, header.sequence, |_| {
+                CopyOutcome::Copied
+            })
+        });
+        assert!(!shared.document_ready.load(Ordering::Acquire));
+        let (paint, damage) = shared.pool.lock().unwrap().take_publication().unwrap();
+        assert!(paint.ready_barrier);
+        assert_eq!(damage, Damage::Full);
+        assert_eq!(
+            startup_published(&shared, paint.header.sequence),
+            Some(paint.force_cutoff)
+        );
+        assert!(shared.document_ready.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn activity_pcm_reset_serializes_old_copy_position_commit_and_new_epoch() {
+        let shared = state();
+        let old = shared.reset_audio_epoch().unwrap();
+        let (entered_tx, entered_rx) = std::sync::mpsc::sync_channel(1);
+        let (finish_tx, finish_rx) = std::sync::mpsc::sync_channel(1);
+        let producer = Arc::clone(&shared);
+        let copying = std::thread::spawn(move || {
+            let _edge = producer.audio_edge.lock().unwrap();
+            let epoch = producer.audio_generation.load(Ordering::Acquire);
+            let position = producer.audio_frames.load(Ordering::Acquire);
+            producer
+                .audio
+                .push_planar(
+                    &[0.25; 2],
+                    &[0.0; 2],
+                    crate::audio::pcm_timestamp(position),
+                    epoch,
+                )
+                .unwrap();
+            entered_tx.send(()).unwrap();
+            finish_rx.recv_timeout(Duration::from_secs(1)).unwrap();
+            producer.audio_frames.fetch_add(2, Ordering::AcqRel);
+        });
+        entered_rx.recv_timeout(Duration::from_secs(1)).unwrap();
+        assert!(shared.audio_edge.try_lock().is_err());
+        shared.activity_gate.store(false, Ordering::Release);
+        let reset = Arc::clone(&shared);
+        let resetting = std::thread::spawn(move || reset.reset_audio_epoch().unwrap());
+        finish_tx.send(()).unwrap();
+        copying.join().unwrap();
+        let new = resetting.join().unwrap();
+        assert_eq!(new, old + 1);
+        assert_eq!(shared.audio_frames.load(Ordering::Acquire), 0);
+        assert!(
+            shared.audio.pop().unwrap().is_none(),
+            "old epoch never donated"
+        );
+        // Actual callback under a closed gate cannot donate frames/fault a reset.
+        // SAFETY: CEF POD handler has nullable callbacks; only its live size/root
+        // and Shared are consulted by the directly invoked callback below.
+        let mut handler: cef_audio_handler_t = unsafe { mem::zeroed() };
+        handler.base.size = mem::size_of::<cef_audio_handler_t>();
+        let object = object(handler, Arc::clone(&shared));
+        let left = [0.5; 2];
+        let right = [0.0; 2];
+        let mut channels = [left.as_ptr(), right.as_ptr()];
+        // SAFETY: local handler root and two borrowed2-frame channels remain live;
+        // null browser transfers no reference, just as the Ref ownership wrapper allows.
+        unsafe {
+            audio_packet(object.cast(), ptr::null_mut(), channels.as_mut_ptr(), 2, 0);
+            drop(Box::from_raw(object));
+        }
+        assert_eq!(shared.audio_frames.load(Ordering::Acquire), 0);
+        assert_eq!(shared.audio_fault.load(Ordering::Acquire), 0);
+    }
+
+    /// Chromium float PCM is not clamped before CefAudioHandler (WebAudio gain
+    /// above one, inter-sample codec peaks): a finite sample outside [-1, 1]
+    /// is clamped once here and never ends the wallpaper.
+    #[test]
+    fn finite_pcm_sample_outside_unit_range_is_clamped_without_fault() {
+        let shared = state();
+        shared.reset_audio_epoch().unwrap();
+        shared.audio_active.store(true, Ordering::Release);
+        // SAFETY: CEF POD handler has nullable callbacks; only its live size/root
+        // and Shared are consulted by the directly invoked callback below.
+        let mut handler: cef_audio_handler_t = unsafe { mem::zeroed() };
+        handler.base.size = mem::size_of::<cef_audio_handler_t>();
+        let object = object(handler, Arc::clone(&shared));
+        let left = [1.5, 0.25];
+        let right = [-3.0, -1.0];
+        let mut channels = [left.as_ptr(), right.as_ptr()];
+        // SAFETY: local handler root and two borrowed 2-frame channels remain live;
+        // null browser transfers no reference, just as the Ref ownership wrapper allows.
+        unsafe {
+            audio_packet(object.cast(), ptr::null_mut(), channels.as_mut_ptr(), 2, 0);
+        }
+        assert_eq!(
+            shared.audio_fault.load(Ordering::Acquire),
+            0,
+            "a loud finite sample is not a terminal PCM fault"
+        );
+        assert_eq!(shared.audio_frames.load(Ordering::Acquire), 2);
+        assert_eq!(shared.audio_clamped.load(Ordering::Relaxed), 2);
+        let block = shared.audio.pop().unwrap().expect("clamped packet queued");
+        assert_eq!(block.samples, [1.0, -1.0, 0.25, -1.0]);
+        shared.audio.recycle(block).unwrap();
+        // NaN/Inf remain a fault: they carry no audio and poison the mixer.
+        let left = [f32::NAN, 0.0];
+        let mut channels = [left.as_ptr(), right.as_ptr()];
+        // SAFETY: same live handler root and borrowed 2-frame channels as above.
+        unsafe {
+            audio_packet(object.cast(), ptr::null_mut(), channels.as_mut_ptr(), 2, 0);
+            drop(Box::from_raw(object));
+        }
+        assert_eq!(
+            PcmFault::from_code(shared.audio_fault.load(Ordering::Acquire)),
+            Some(PcmFault::NonFiniteSample)
+        );
+    }
+
+    #[test]
+    fn actual_property_ack_no_listener_preserves_coverage_and_late_applied_reset() {
+        use crate::cef_property_state::{Outcome, Properties};
+
+        let shared = state();
+        shared.document_revision.store(1, Ordering::Release);
+        {
+            let mut properties = shared.properties.lock().unwrap();
+            *properties = Properties::new(1);
+            properties.accept(1, br#"{"x":{"value":1}}"#).unwrap();
+            properties.context(Some((1, 22, 1)));
+        }
+        shared.document_ready.store(true, Ordering::Release);
+        {
+            let mut ready = shared.readiness.lock().unwrap();
+            ready.navigate(Duration::ZERO);
+            ready.main_loaded();
+            ready.loading(false);
+            let p = ready.request(Duration::ZERO, 0, 3).unwrap();
+            ready.seed_queued(p.id, 1);
+            ready.published(1, Duration::ZERO);
+            let q = ready.request(Duration::ZERO, 1, 3).unwrap();
+            ready.drain_completed(q.id);
+            assert!(ready.catchup_queued(q.revision, 2));
+            assert!(ready.published(2, Duration::ZERO));
+            assert!(ready.ready());
+        }
+        let request = |millis| {
+            let ticket = shared
+                .properties
+                .lock()
+                .unwrap()
+                .request(Duration::from_millis(millis), true, true)
+                .unwrap()
+                .unwrap()
+                .ticket;
+            shared.property_fence.store(true, Ordering::Release);
+            ticket
+        };
+        // First NoListener settles initial properties without inventing damage,
+        // changing the applied revision or reopening the completed capture cycle.
+        let initial = request(0);
+        acknowledge_properties(&shared, initial, Outcome::NoListener, || Duration::ZERO);
+        assert_eq!(shared.force_full.load(Ordering::Acquire), 1);
+        assert!(!shared.property_fence.load(Ordering::Acquire));
+        assert!(shared.document_ready.load(Ordering::Acquire));
+        assert!(shared.readiness.lock().unwrap().ready());
+        assert!(shared.properties.lock().unwrap().capture_ready());
+        assert_eq!(shared.property_revision.load(Ordering::Acquire), 0);
+        let retry = request(250);
+        shared.pool.lock().unwrap().free.push(Vec::with_capacity(4));
+        // SAFETY: generated callback table is a zero-valid C POD; the exact base
+        // installed below owns this Rust Object and no CEF runtime is called.
+        let mut table: cef_render_handler_t = unsafe { mem::zeroed() };
+        table.base = base::<cef_render_handler_t>();
+        let handler = object(table, Arc::clone(&shared));
+        // SAFETY: one owned+1 Rust Object with the exact generated offset-zero
+        // base; this guard outlives every direct callback invocation below.
+        let _owner = unsafe { Ref::owned(handler.cast::<cef_render_handler_t>()) }.unwrap();
+        let buffer = [157u8, 79, 19, 255];
+        let rect = cef_rect_t {
+            x: 0,
+            y: 0,
+            width: 1,
+            height: 1,
+        };
+        // SAFETY: live exact handler, null browser transfers no ref, one readable
+        // rect and4 pixel bytes for the declared1x1 view; no native function runs.
+        unsafe {
+            on_paint(
+                handler.cast(),
+                ptr::null_mut(),
+                0,
+                1,
+                &rect,
+                buffer.as_ptr().cast(),
+                1,
+                1,
+            );
+        }
+        assert!(shared.pool.lock().unwrap().pending.is_none());
+        assert_eq!(shared.sequence.load(Ordering::Acquire), 0);
+        assert_eq!(shared.force_full.load(Ordering::Acquire), 2);
+        acknowledge_properties(&shared, retry, Outcome::NoListener, || {
+            Duration::from_millis(250)
+        });
+        assert_eq!(shared.force_full.load(Ordering::Acquire), 2);
+        assert!(!shared.property_fence.load(Ordering::Acquire));
+        assert!(shared.document_ready.load(Ordering::Acquire));
+        assert!(shared.readiness.lock().unwrap().ready());
+        // SAFETY: same retained table/borrowed byte buffers as above.
+        unsafe {
+            on_paint(
+                handler.cast(),
+                ptr::null_mut(),
+                0,
+                1,
+                &rect,
+                buffer.as_ptr().cast(),
+                1,
+                1,
+            );
+        }
+        let pool = shared.pool.lock().unwrap();
+        let accepted = pool.pending.as_ref().unwrap();
+        assert_eq!(accepted.properties, 0);
+        assert!(matches!(&accepted.pixels, Pixels::Cpu(bytes) if bytes.as_slice() == buffer));
+        assert_eq!(accepted.force_cutoff, 2);
+        drop(pool);
+        // A repeated probe with no Draw must leave the outstanding coverage
+        // request unchanged. A listener installed later still applies revision1.
+        let retry = request(750);
+        acknowledge_properties(&shared, retry, Outcome::NoListener, || {
+            Duration::from_millis(750)
+        });
+        assert_eq!(shared.force_full.load(Ordering::Acquire), 2);
+        assert!(shared.readiness.lock().unwrap().ready());
+        let late = request(1750);
+        acknowledge_properties(&shared, late, Outcome::Applied, || {
+            Duration::from_millis(1750)
+        });
+        assert!(!shared.property_fence.load(Ordering::Acquire));
+        assert_eq!(shared.property_revision.load(Ordering::Acquire), 1);
+        assert!(!shared.document_ready.load(Ordering::Acquire));
+        assert!(!shared.readiness.lock().unwrap().ready());
+        assert!(shared.pool.lock().unwrap().pending.is_none());
+        assert_eq!(shared.force_full.load(Ordering::Acquire), 3);
+        assert_eq!(shared.generation.load(Ordering::Acquire), 1);
+        assert_eq!(shared.document_revision.load(Ordering::Acquire), 1);
+    }
+
+    #[test]
+    fn old_snapshot_cannot_consume_force_request_created_after_capture() {
+        let shared = state();
+        let rect = crate::cef_damage::Rect {
+            x: 0,
+            y: 0,
+            width: 1,
+            height: 1,
+        };
+        let mut pool = shared.pool.lock().unwrap();
+        let paint = |sequence, force_cutoff| Paint {
+            header: Header {
+                kind: 1,
+                generation: 1,
+                sequence,
+                nanos: 0,
+                width: 1,
+                height: 1,
+                payload: 4,
+            },
+            pixels: Pixels::Cpu(vec![0; 4]),
+            force_cutoff,
+            revision: 0,
+            document: 1,
+            properties: 0,
+            ready_barrier: false,
+            activation: 0,
+        };
+        pool.pending = Some(paint(1, 1));
+        pool.damage = crate::cef_damage::Damage::Rect(rect);
+        shared.force_full(); // request2 after snapshot1 was captured, before it is taken.
+        let (_, damage) = pool.take_publication().unwrap();
+        assert_eq!(damage, crate::cef_damage::Damage::Full);
+        assert_eq!(pool.force_transferred, 1);
+        assert_eq!(shared.force_full.load(Ordering::Acquire), 2);
+        pool.pending = Some(paint(2, 2));
+        pool.damage = crate::cef_damage::Damage::Rect(rect);
+        let (_, damage) = pool.take_publication().unwrap();
+        assert_eq!(damage, crate::cef_damage::Damage::Full);
+        assert_eq!(pool.force_transferred, 2);
+        pool.pending = Some(paint(3, 2));
+        pool.damage = crate::cef_damage::Damage::Rect(rect);
+        assert_eq!(
+            pool.take_publication().unwrap().1,
+            crate::cef_damage::Damage::Rect(rect)
+        );
+    }
+    #[test]
+    fn callback_references_are_atomic_and_destroy_state_exactly_once() {
+        let shared = state();
+        let weak = Arc::downgrade(&shared);
+        let object = object(base::<cef_base_ref_counted_t>(), shared);
+        let address = object as usize;
+        std::thread::scope(|scope| {
+            for _ in 0..4 {
+                scope.spawn(move || {
+                    let base = address as *mut cef_base_ref_counted_t;
+                    for _ in 0..1000 {
+                        // SAFETY: the main test root keeps Object alive across all scoped
+                        // threads. Each add creates exactly the reference this thread releases.
+                        unsafe {
+                            add_ref::<cef_base_ref_counted_t>(base);
+                        }
+                        // SAFETY: matching retained reference; no thread removes the root.
+                        assert_eq!(unsafe { release::<cef_base_ref_counted_t>(base) }, 0);
+                    }
+                });
+            }
+        });
+        // SAFETY: all threads joined; the root is the sole remaining stable reference.
+        let sole = unsafe { has_one::<cef_base_ref_counted_t>(object.cast()) };
+        assert_eq!(sole, 1);
+        assert!(
+            weak.upgrade().is_some(),
+            "state remains alive while root is owned"
+        );
+        // SAFETY: this removes the one remaining root reference; pointer is never used again.
+        let destroyed = unsafe { release::<cef_base_ref_counted_t>(object.cast()) };
+        assert_eq!(destroyed, 1);
+        assert!(
+            weak.upgrade().is_none(),
+            "last release destroys shared state exactly once"
+        );
+    }
+    #[test]
+    fn pause_blocks_new_general_dispatch_but_preserves_inflight_ack_deadline() {
+        use crate::cef_general::Outcome;
+        let shared = state();
+        shared.general.lock().unwrap().context(Some((1, 2, 1)));
+        begin_activity_quiescence(&shared);
+        assert!(
+            general_request(&shared, true, Duration::ZERO)
+                .unwrap()
+                .is_none()
+        );
+        shared.activity_gate.store(true, Ordering::Release);
+        let first = general_request(&shared, true, Duration::ZERO)
+            .unwrap()
+            .unwrap();
+        begin_activity_quiescence(&shared);
+        assert!(!shared.general.lock().unwrap().quiescent());
+        assert!(
+            general_request(&shared, true, Duration::from_secs(1))
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            shared
+                .general
+                .lock()
+                .unwrap()
+                .acknowledge(first, Outcome::NoListener, Duration::from_secs(1))
+                .unwrap()
+        );
+        assert!(shared.general.lock().unwrap().quiescent());
+        assert!(
+            general_request(&shared, true, Duration::from_secs(2))
+                .unwrap()
+                .is_none(),
+            "no frozen NoListener retry"
+        );
+        shared.activity_gate.store(true, Ordering::Release);
+        let retry = general_request(&shared, true, Duration::from_secs(2))
+            .unwrap()
+            .unwrap();
+        assert!(retry.attempt > first.attempt);
+        begin_activity_quiescence(&shared);
+        assert!(
+            general_request(&shared, true, Duration::from_millis(4001)).is_err(),
+            "closed gate never waives existing ACK timeout"
+        );
+    }
+
+    #[test]
+    fn pause_keeps_admitted_activation_until_actual_publication_settles() {
+        let shared = state();
+        let request = {
+            let mut capture = shared.activation.lock().unwrap();
+            capture.context(Some((1, 2, 1)));
+            capture.outcome(
+                crate::cef_general::Ticket {
+                    context: 1,
+                    process: 2,
+                    document: 1,
+                    fps: 30,
+                    attempt: 1,
+                },
+                crate::cef_general::Outcome::NoListener,
+                Duration::ZERO,
+            );
+            let request = capture
+                .begin(
+                    3,
+                    super::super::activation::View {
+                        generation: 1,
+                        document: 1,
+                        properties: 1,
+                    },
+                    4,
+                )
+                .unwrap();
+            assert!(capture.queued(request, 6));
+            request
+        };
+        shared.pool.lock().unwrap().pending = Some(Paint {
+            header: Header {
+                kind: 1,
+                generation: 1,
+                sequence: 6,
+                nanos: 77,
+                width: 1,
+                height: 1,
+                payload: 4,
+            },
+            pixels: Pixels::Cpu(vec![1, 2, 3, 255]),
+            force_cutoff: 1,
+            revision: 1,
+            document: 1,
+            properties: 1,
+            ready_barrier: false,
+            activation: request.kind,
+        });
+        begin_activity_quiescence(&shared);
+        assert!(!shared.activity_gate.load(Ordering::Acquire));
+        assert!(
+            !shared.activation.lock().unwrap().quiescent(),
+            "pause request is not publication proof"
+        );
+        let (paint, _) = shared.pool.lock().unwrap().take_publication().unwrap();
+        assert_eq!((paint.header.sequence, paint.activation), (6, request.kind));
+        assert!(
+            !shared.activation.lock().unwrap().quiescent(),
+            "taking is not publication proof"
+        );
+        activation_published(&shared, 5).unwrap();
+        assert!(
+            !shared.activation.lock().unwrap().quiescent(),
+            "wrong sequence cannot settle"
+        );
+        activation_published(&shared, 6).unwrap();
+        assert!(shared.activation.lock().unwrap().quiescent());
+    }
+
+    #[test]
+    fn qualifying_publication_reissues_held_pixels_as_new_ordinary_full_ordinal() {
+        let shared = state();
+        shared.sequence.store(8, Ordering::Relaxed);
+        let ticket = crate::cef_general::Ticket {
+            context: 1,
+            process: 2,
+            document: 1,
+            fps: 30,
+            attempt: 1,
+        };
+        {
+            let mut c = shared.activation.lock().unwrap();
+            c.context(Some((1, 2, 1)));
+            c.outcome(ticket, crate::cef_general::Outcome::Applied, Duration::ZERO);
+            let r = c
+                .begin(
+                    1,
+                    super::super::activation::View {
+                        generation: 1,
+                        document: 1,
+                        properties: 0,
+                    },
+                    4,
+                )
+                .unwrap();
+            assert!(c.queued(r, 6));
+        }
+        let paint = Paint {
+            header: Header {
+                kind: 1,
+                generation: 1,
+                sequence: 4,
+                nanos: 77,
+                width: 1,
+                height: 1,
+                payload: 4,
+            },
+            pixels: Pixels::Cpu(vec![1, 2, 3, 255]),
+            force_cutoff: 1,
+            revision: 1,
+            document: 1,
+            properties: 0,
+            ready_barrier: false,
+            activation: 0,
+        };
+        shared.pool.lock().unwrap().held = Some(paint);
+        activation_published(&shared, 6).unwrap();
+        let pool = shared.pool.lock().unwrap();
+        let ordinary = pool.pending.as_ref().unwrap();
+        assert_eq!(ordinary.header.sequence, 9);
+        assert_eq!(ordinary.header.nanos, 77);
+        assert!(
+            matches!(&ordinary.pixels, Pixels::Cpu(bytes) if bytes.as_slice() == [1, 2, 3, 255])
+        );
+        assert_eq!(ordinary.activation, 0);
+        assert_eq!(pool.damage, crate::cef_damage::Damage::Full);
+    }
+}
