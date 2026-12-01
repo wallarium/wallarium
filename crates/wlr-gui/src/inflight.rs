@@ -1,66 +1,93 @@
 //! Tracks monitor actions until the manager replies.
 
-use std::collections::{BTreeMap, btree_map::Entry};
-
-/// One monitor control, including both directions of a Stop/Start button.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub enum Key {
-    Forget,
-    Remove,
-    RunChecked,
-    RunAll,
-}
+use wlr_control::protocol::{OutputSet, Request};
 
 /// What happened when an action tried to send a request.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Start {
+pub enum Start<T> {
     Ignored,
     NotSent,
-    Sent,
+    Sent(T),
 }
 
-/// Keeps at most one outstanding ticket per control.
+#[derive(Debug)]
+enum Outputs {
+    All,
+    Named(OutputSet),
+}
+
+/// Keeps at most one outstanding destructive command per monitor.
 #[derive(Debug)]
 pub struct Gate<T> {
-    tickets: BTreeMap<Key, T>,
+    tickets: Vec<(T, Outputs)>,
 }
 
 impl<T> Default for Gate<T> {
     fn default() -> Self {
         Self {
-            tickets: BTreeMap::new(),
+            tickets: Vec::new(),
         }
     }
 }
 
 impl<T> Gate<T> {
-    /// Calls `send` only for a free key. Each sent request must have its own ticket.
-    pub fn start(&mut self, key: Key, send: impl FnOnce() -> Option<T>) -> Start {
-        let Entry::Vacant(entry) = self.tickets.entry(key) else {
-            return Start::Ignored;
+    /// Sends a destructive command only if its outputs are free. Other
+    /// commands do not reserve any outputs.
+    pub fn start(&mut self, request: Request, send: impl FnOnce(Request) -> Option<T>) -> Start<T>
+    where
+        T: Copy,
+    {
+        let outputs = match &request {
+            Request::ForgetOutput { outputs } | Request::RemoveAssignment { outputs } => {
+                Some(Some(outputs))
+            }
+            Request::Start { outputs } | Request::Stop { outputs } => Some(outputs.as_ref()),
+            _ => None,
         };
-        let Some(ticket) = send() else {
+        let reservation = match outputs {
+            Some(outputs) => {
+                if self.busy(outputs.map(OutputSet::as_slice)) {
+                    return Start::Ignored;
+                }
+                Some(outputs.cloned().map_or(Outputs::All, Outputs::Named))
+            }
+            None => None,
+        };
+        let Some(ticket) = send(request) else {
             return Start::NotSent;
         };
-        entry.insert(ticket);
-        Start::Sent
+        if let Some(reservation) = reservation {
+            self.tickets.push((ticket, reservation));
+        }
+        Start::Sent(ticket)
     }
 
-    /// Frees the key when this ticket's command completes.
-    pub fn finish(&mut self, ticket: &T) -> Option<Key>
+    /// Releases only the reservation for this ticket.
+    pub fn finish(&mut self, ticket: &T) -> bool
     where
         T: PartialEq,
     {
-        let key = self
+        let Some(index) = self
             .tickets
             .iter()
-            .find_map(|(&key, tracked)| (tracked == ticket).then_some(key))?;
-        self.tickets.remove(&key);
-        Some(key)
+            .position(|(tracked, _)| tracked == ticket)
+        else {
+            return false;
+        };
+        self.tickets.swap_remove(index);
+        true
     }
 
-    pub fn busy(&self, key: Key) -> bool {
-        self.tickets.contains_key(&key)
+    /// Whether the named monitors conflict with a reservation. `None` means all.
+    pub fn busy(&self, outputs: Option<&[String]>) -> bool {
+        match outputs {
+            None => !self.tickets.is_empty(),
+            Some([]) => false,
+            Some(outputs) => self.tickets.iter().any(|(_, tracked)| match tracked {
+                Outputs::All => true,
+                Outputs::Named(tracked) => outputs.iter().any(|name| tracked.contains(name)),
+            }),
+        }
     }
 }
 
@@ -69,46 +96,63 @@ mod tests {
     use super::*;
 
     #[test]
-    fn each_destructive_control_sends_once_until_its_reply() {
-        for key in [Key::Remove, Key::RunChecked, Key::RunAll] {
-            let mut gate = Gate::default();
-            let mut sends = 0;
-            let mut send = || {
-                sends += 1;
-                Some(sends)
-            };
-            assert_eq!(gate.start(key, &mut send), Start::Sent);
-            assert!(gate.busy(key));
-            assert_eq!(gate.start(key, &mut send), Start::Ignored);
-            assert_eq!(gate.finish(&1), Some(key));
-            assert!(!gate.busy(key));
-            assert_eq!(gate.start(key, &mut send), Start::Sent);
-            assert_eq!(sends, 2);
-            assert_eq!(gate.finish(&2), Some(key));
-        }
+    fn destructive_commands_conflict_by_outputs_across_buttons() {
+        let mut gate = Gate::default();
+        let first = OutputSet::one("DP-1").unwrap();
+        let second = OutputSet::one("DP-2").unwrap();
+        let stop = |outputs| Request::Stop { outputs };
+        let remove = || Request::RemoveAssignment {
+            outputs: first.clone(),
+        };
+
+        assert_eq!(
+            gate.start(stop(Some(first.clone())), |_| Some(1)),
+            Start::Sent(1)
+        );
+        assert_eq!(
+            gate.start(stop(None), |_| panic!("all overlaps DP-1")),
+            Start::Ignored
+        );
+        assert_eq!(
+            gate.start(remove(), |_| panic!("remove overlaps Stop")),
+            Start::Ignored
+        );
+        assert_eq!(
+            gate.start(stop(Some(second.clone())), |_| Some(2)),
+            Start::Sent(2)
+        );
+
+        assert!(gate.finish(&1));
+        assert!(!gate.busy(Some(first.as_slice())));
+        assert!(gate.busy(Some(second.as_slice())));
+        assert_eq!(gate.start(remove(), |_| Some(3)), Start::Sent(3));
+        assert!(!gate.finish(&1));
+        assert!(gate.busy(Some(first.as_slice())));
+        assert!(gate.finish(&2));
+        assert!(gate.finish(&3));
+
+        assert_eq!(gate.start(stop(None), |_| Some(4)), Start::Sent(4));
+        assert_eq!(
+            gate.start(stop(Some(second)), |_| panic!("DP-2 overlaps all")),
+            Start::Ignored
+        );
+        assert!(!gate.busy(Some(&[])));
+        assert!(gate.finish(&4));
+        assert!(!gate.busy(None));
     }
 
     #[test]
-    fn keys_are_independent_and_old_tickets_cannot_free_a_restarted_key() {
+    fn unsent_and_nondestructive_commands_do_not_reserve_outputs() {
         let mut gate = Gate::default();
-        assert_eq!(gate.start(Key::Remove, || Some(1)), Start::Sent);
-        assert_eq!(gate.start(Key::RunAll, || Some(2)), Start::Sent);
-        assert_eq!(gate.start(Key::RunChecked, || None), Start::NotSent);
-        assert!(!gate.busy(Key::RunChecked));
-        assert_eq!(gate.finish(&99), None);
-        assert!(gate.busy(Key::Remove));
-        assert_eq!(gate.finish(&2), Some(Key::RunAll));
-        assert!(gate.busy(Key::Remove));
-        assert_eq!(gate.start(Key::RunAll, || Some(3)), Start::Sent);
-        assert_eq!(gate.start(Key::RunChecked, || Some(4)), Start::Sent);
-        assert_eq!(gate.start(Key::Forget, || Some(5)), Start::Sent);
-
-        assert_eq!(gate.finish(&1), Some(Key::Remove));
-        assert!(gate.busy(Key::RunAll));
-        assert!(gate.busy(Key::RunChecked));
-        assert!(gate.busy(Key::Forget));
-        assert_eq!(gate.start(Key::Remove, || Some(6)), Start::Sent);
-        assert_eq!(gate.finish(&1), None);
-        assert!(gate.busy(Key::Remove));
+        assert_eq!(
+            gate.start(Request::Stop { outputs: None }, |_| None),
+            Start::NotSent
+        );
+        assert_eq!(
+            gate.start(Request::Recover { outputs: None }, |_| Some(1)),
+            Start::Sent(1)
+        );
+        assert!(!gate.busy(None));
+        assert!(!gate.finish(&1));
     }
 }

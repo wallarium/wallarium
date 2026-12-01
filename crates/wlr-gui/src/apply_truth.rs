@@ -180,6 +180,8 @@ pub struct Feedback {
     early: VecDeque<Terminal>,
     // A failure shown from status may be followed by its `transaction` event.
     snapshot_failures: BTreeMap<String, u64>,
+    // A rollback record can outlive the watch that reported it.
+    reported_rejections: BTreeMap<String, u64>,
 }
 
 /// Terminal events waiting for a command reply on the other connection.
@@ -212,6 +214,30 @@ impl Terminal {
                         Path::new(project) == sent.project && *preset == sent.preset
                     })))
     }
+
+    fn is_failure_of(&self, sent: &Sent, revision: u64) -> bool {
+        self.phase == TransactionPhase::Failed
+            && sent
+                .assignments
+                .get(&self.output)
+                .is_some_and(|assignment| self.matches(assignment, revision))
+    }
+}
+
+/// Terminal failures from the subscription that ended while command replies were due.
+#[derive(Debug)]
+pub struct EarlyFailures(VecDeque<Terminal>);
+
+impl EarlyFailures {
+    /// Whether every monitor of this command already has a failure or was
+    /// superseded. One failed monitor says nothing about the others.
+    pub fn cover(&self, sent: &Sent, revision: u64) -> bool {
+        sent.outputs().all(|output| {
+            self.0
+                .iter()
+                .any(|event| &event.output == output && event.is_failure_of(sent, revision))
+        })
+    }
 }
 
 /// The `last_rejected` record of `output` in `status`.
@@ -225,6 +251,12 @@ fn output_status<'a>(status: Option<&'a StatusV1>, output: &str) -> Option<&'a O
 
 fn confirms(candidate: Option<&Assignment>, sent: &Assignment) -> bool {
     candidate.is_some_and(|candidate| candidate == sent || candidate.clone().canonical() == *sent)
+}
+
+fn rejection_matches(record: &RejectedAssignment, sent: &Assignment, revision: u64) -> bool {
+    record.revision >= revision
+        && Path::new(&record.project) == sent.project
+        && record.preset == sent.preset
 }
 
 impl Feedback {
@@ -347,13 +379,10 @@ impl Feedback {
     }
 
     fn take_early_failure(&mut self, sent: &Sent, revision: u64) -> bool {
-        let at = self.early.iter().position(|event| {
-            event.phase == TransactionPhase::Failed
-                && sent
-                    .assignments
-                    .get(&event.output)
-                    .is_some_and(|assignment| event.matches(assignment, revision))
-        });
+        let at = self
+            .early
+            .iter()
+            .position(|event| event.is_failure_of(sent, revision));
         at.and_then(|at| self.early.remove(at)).is_some()
     }
 
@@ -455,6 +484,27 @@ impl Feedback {
     /// For a disconnected-only pending save, every desired assignment must match
     /// at or after the accepted revision. Superseded watches end quietly.
     pub fn snapshot(&mut self, status: &StatusV1) -> Vec<Notice> {
+        // Rollback records can carry a new revision and only name the project
+        // and preset. Prefer the closest accepted revision, including an exact
+        // match, when two requests could both account for one record.
+        let rejection_owners: BTreeMap<_, _> = status
+            .outputs
+            .iter()
+            .filter_map(|output| {
+                let record = output.last_rejected.as_ref()?;
+                let (_, batch) = self
+                    .watches
+                    .iter()
+                    .filter_map(|watch| {
+                        let revision = watch.revision(&output.name)?;
+                        let sent = watch.sent.get(&output.name)?;
+                        (revision <= status.revision && rejection_matches(record, sent, revision))
+                            .then_some((revision, watch.batch))
+                    })
+                    .max_by_key(|(revision, _)| *revision)?;
+                Some((output.name.as_str(), batch))
+            })
+            .collect();
         let mut notices = Vec::new();
         self.watches.retain_mut(|watch| {
             let reconcile = watch.mode != WatchMode::Events;
@@ -501,11 +551,14 @@ impl Feedback {
                     }
                     continue;
                 };
-                if let Some(r) = o.last_rejected.as_ref().filter(|r| {
-                    r.revision >= revision
-                        && Path::new(&r.project) == sent.project
-                        && r.preset == sent.preset
-                }) {
+                if let Some(r) = o
+                    .last_rejected
+                    .as_ref()
+                    .filter(|r| rejection_matches(r, sent, revision))
+                {
+                    if self.reported_rejections.get(output) == Some(&r.revision) {
+                        return false;
+                    }
                     // An unmatched failure was already shown. The record
                     // identifies its request now, even for an ordinary `accepted`.
                     if let Some(at) = self.early.iter().position(|event| {
@@ -514,17 +567,20 @@ impl Feedback {
                             && event.could_be_rollback()
                     }) {
                         self.early.remove(at);
+                        self.reported_rejections.insert(output.clone(), r.revision);
                         return false;
                     }
                     if reconcile {
-                        self.snapshot_failures.insert(output.clone(), r.revision);
-                        notices.push(Notice::NotApplied {
-                            output: output.clone(),
-                            project: Some(sent.project.clone()),
-                            preset: sent.preset.clone(),
-                            message: r.message.clone(),
-                            code: Some(r.code),
-                        });
+                        if rejection_owners.get(output.as_str()) == Some(&watch.batch) {
+                            self.reported_rejections.insert(output.clone(), r.revision);
+                            notices.push(Notice::NotApplied {
+                                output: output.clone(),
+                                project: Some(sent.project.clone()),
+                                preset: sent.preset.clone(),
+                                message: r.message.clone(),
+                                code: Some(r.code),
+                            });
+                        }
                         return false;
                     }
                 }
@@ -636,6 +692,9 @@ impl Feedback {
                 notices
             }
             TransactionPhase::Failed => {
+                if self.reported_rejections.get(output) == Some(&event.revision) {
+                    return Vec::new();
+                }
                 if self.snapshot_failures.get(output) == Some(&event.revision) {
                     self.snapshot_failures.remove(output);
                     return Vec::new();
@@ -670,6 +729,10 @@ impl Feedback {
                         code: event.code,
                     }];
                 }
+                if rolled_back.is_some_and(|record| record.revision == event.revision) {
+                    self.reported_rejections
+                        .insert(output.to_owned(), event.revision);
+                }
                 let (project, preset) = sent.map_or((None, None), |a| (Some(a.project), a.preset));
                 vec![Notice::NotApplied {
                     output: output.to_owned(),
@@ -690,11 +753,19 @@ impl Feedback {
         self.early.push_back(terminal);
     }
 
+    /// Preserves unmatched failures for late replies to commands of this subscription.
+    pub fn take_early_failures(&mut self) -> EarlyFailures {
+        self.early
+            .retain(|event| event.phase == TransactionPhase::Failed);
+        EarlyFailures(std::mem::take(&mut self.early))
+    }
+
     /// Ends watches because the next subscription may be to a different manager.
     /// Returns an `Unknown` notice for each missing command result.
     pub fn disconnected(&mut self) -> Vec<Notice> {
         self.early.clear();
         self.snapshot_failures.clear();
+        self.reported_rejections.clear();
         self.watches
             .drain(..)
             .filter(|watch| matches!(watch.mode, WatchMode::AcceptedPending { .. }))
@@ -1884,6 +1955,76 @@ mod tests {
                 code: Some(RejectedCode::ActivationTimeout),
             }]
         );
+    }
+
+    #[test]
+    fn one_rollback_after_lagged_settles_apply_and_settings_once() {
+        for rollback_revision in [12, 13] {
+            let mut window = terminal();
+            let request = to("eDP-1", "/w/new");
+            let apply = window.begin(&["eDP-1"]);
+            window.accepted_pending(apply, &request, 11, Instant::now());
+            let settings = window
+                .feedback
+                .begin("eDP-1".into(), Kind::Settings, ["eDP-1".into()]);
+            window.accepted_in(settings, &request, 12);
+            window.feedback.lagged();
+
+            let mut st = rolled("eDP-1", rollback_revision);
+            st.revision = rollback_revision;
+            window.notices.extend(window.feedback.snapshot(&st));
+            assert!(matches!(
+                window.notices.as_slice(),
+                [Notice::NotApplied { .. }]
+            ));
+            assert!(!window.feedback.is_waiting(apply));
+            assert!(!window.feedback.is_waiting(settings));
+
+            window.transaction(
+                &st,
+                event(
+                    "eDP-1",
+                    TransactionPhase::Failed,
+                    rollback_revision,
+                    Some(CANDIDATE_EXITED),
+                ),
+            );
+            assert!(window.feedback.snapshot(&st).is_empty());
+            assert_eq!(window.notices.len(), 1);
+        }
+    }
+
+    #[test]
+    fn a_rollback_belongs_to_the_closest_accepted_revision() {
+        let mut window = terminal();
+        let request = to("eDP-1", "/w/new");
+        let apply = window.begin(&["eDP-1"]);
+        window.accepted_pending(apply, &request, 11, Instant::now());
+        window.feedback.lagged();
+        let settings = window
+            .feedback
+            .begin("eDP-1".into(), Kind::Settings, ["eDP-1".into()]);
+        window.accepted_in(settings, &request, 12);
+
+        let mut st = rolled("eDP-1", 13);
+        st.revision = 13;
+        assert!(window.feedback.snapshot(&st).is_empty());
+        assert!(!window.feedback.is_waiting(apply));
+        assert!(window.feedback.is_waiting(settings));
+        window.transaction(
+            &st,
+            event(
+                "eDP-1",
+                TransactionPhase::Failed,
+                13,
+                Some(CANDIDATE_EXITED),
+            ),
+        );
+        assert!(matches!(
+            window.notices.as_slice(),
+            [Notice::NotApplied { .. }]
+        ));
+        assert!(!window.feedback.is_waiting(settings));
     }
 
     #[test]

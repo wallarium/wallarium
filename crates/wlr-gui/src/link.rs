@@ -2,7 +2,7 @@
 //!
 //! The UI thread never touches a socket. [`ManagerLink`] owns three threads:
 //!
-//! * **watcher** — handshake, outputs, then the event subscription; on loss it
+//! * **watcher** — handshake, outputs and a verified event subscription; on loss it
 //!   reports [`LinkEvent::Offline`] and reconnects with a growing pause
 //!   (0.5 s … 5 s).
 //! * **commands** — mutating requests, strictly one after another in the order
@@ -16,7 +16,7 @@
 
 use std::{
     collections::VecDeque,
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{
         Arc, Condvar, Mutex,
         atomic::{AtomicBool, AtomicU64, Ordering},
@@ -67,12 +67,106 @@ pub struct Ticket(pub u64);
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Generation(pub u64);
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct SocketIdentity {
+    #[cfg(unix)]
+    dev: u64,
+    #[cfg(unix)]
+    ino: u64,
+    // Without a pinned inode, also check for reuse after a manager exits.
+    #[cfg(all(unix, not(target_os = "linux")))]
+    changed: (i64, i64),
+}
+
+impl SocketIdentity {
+    #[cfg(unix)]
+    fn of(metadata: &std::fs::Metadata) -> Option<Self> {
+        use std::os::unix::fs::{FileTypeExt, MetadataExt};
+
+        metadata.file_type().is_socket().then(|| Self {
+            dev: metadata.dev(),
+            ino: metadata.ino(),
+            #[cfg(not(target_os = "linux"))]
+            changed: (metadata.ctime(), metadata.ctime_nsec()),
+        })
+    }
+
+    #[cfg(unix)]
+    fn at(path: &Path) -> Option<Self> {
+        Self::of(&std::fs::metadata(path).ok()?)
+    }
+
+    #[cfg(not(unix))]
+    fn at(_path: &Path) -> Option<Self> {
+        None
+    }
+}
+
+struct Endpoint {
+    identity: SocketIdentity,
+    connect_to: PathBuf,
+    #[cfg(target_os = "linux")]
+    _pin: std::fs::File,
+}
+
+impl Endpoint {
+    /// Pins the manager instance behind `path`. The error says why it cannot.
+    #[cfg(target_os = "linux")]
+    fn open(path: &Path) -> Result<Self, String> {
+        use rustix::fs::{Mode, OFlags, open};
+        use std::os::fd::AsRawFd;
+
+        // Linux connects by inode after following the pathname. The procfs
+        // path keeps every retry on this inode even if discovery changes.
+        let pin = std::fs::File::from(
+            open(path, OFlags::PATH | OFlags::CLOEXEC, Mode::empty())
+                .map_err(|error| format!("open: {error}"))?,
+        );
+        let metadata = pin.metadata().map_err(|error| format!("stat: {error}"))?;
+        let identity = SocketIdentity::of(&metadata).ok_or("not a socket")?;
+        let connect_to = PathBuf::from(format!("/proc/self/fd/{}", pin.as_raw_fd()));
+        if SocketIdentity::at(&connect_to) != Some(identity) {
+            return Err(format!(
+                "{} does not lead to the socket (is /proc mounted?)",
+                connect_to.display()
+            ));
+        }
+        Ok(Self {
+            identity,
+            connect_to,
+            _pin: pin,
+        })
+    }
+
+    /// Pins the manager instance behind `path`. The error says why it cannot.
+    #[cfg(all(unix, not(target_os = "linux")))]
+    fn open(path: &Path) -> Result<Self, String> {
+        let connect_to =
+            std::fs::canonicalize(path).map_err(|error| format!("canonicalize: {error}"))?;
+        let identity = SocketIdentity::at(&connect_to).ok_or("not a socket")?;
+        Ok(Self {
+            identity,
+            connect_to,
+        })
+    }
+
+    #[cfg(not(unix))]
+    fn open(_path: &Path) -> Result<Self, String> {
+        Err("socket pinning needs Unix".to_owned())
+    }
+
+    fn is_at(&self, path: &Path) -> bool {
+        SocketIdentity::at(path) == Some(self.identity)
+            && SocketIdentity::at(&self.connect_to) == Some(self.identity)
+    }
+}
+
 /// What the link reports to the UI.
 #[derive(Debug, Clone)]
 pub enum LinkEvent {
     /// Trying to reach the manager.
     Connecting,
-    /// Handshake completed.
+    /// The event subscription is established.
     Online {
         /// The manager's handshake.
         hello: ServerHello,
@@ -340,7 +434,11 @@ impl InspectJob {
 
 #[derive(Debug)]
 enum ReadJob {
-    Status(Ticket, Generation),
+    Status {
+        ticket: Ticket,
+        generation: Generation,
+        in_subscription: bool,
+    },
     Outputs(Generation),
     Inspect(InspectJob, Option<Ticket>, Generation),
     ApplyInspect(InspectJob, Ticket, Generation),
@@ -368,6 +466,7 @@ struct Shared {
     stop: AtomicBool,
     online: AtomicBool,
     generation: AtomicU64,
+    endpoint: Mutex<Option<(Generation, Arc<Endpoint>)>>,
     queues: Mutex<Queues>,
     commands_ready: Condvar,
     reads_ready: Condvar,
@@ -411,6 +510,7 @@ impl ManagerLink {
             stop: AtomicBool::new(false),
             online: AtomicBool::new(false),
             generation: AtomicU64::new(0),
+            endpoint: Mutex::new(None),
             queues: Mutex::new(Queues::default()),
             commands_ready: Condvar::new(),
             reads_ready: Condvar::new(),
@@ -549,14 +649,26 @@ impl ManagerLink {
 
     /// Requests a fresh snapshot. [`LinkEvent::StatusRead`] carries the same ticket.
     pub fn refresh_status(&self) -> Ticket {
+        self.queue_status(self.shared.generation(), false)
+    }
+
+    /// Reads status from the manager of the specified subscription.
+    pub fn refresh_status_in_generation(&self, generation: Generation) -> Ticket {
+        self.queue_status(generation, true)
+    }
+
+    fn queue_status(&self, generation: Generation, in_subscription: bool) -> Ticket {
         let ticket = Ticket(self.shared.next_ticket.fetch_add(1, Ordering::Relaxed));
-        let generation = self.shared.generation();
         self.shared
             .queues
             .lock()
             .expect("link queue lock poisoned")
             .foreground
-            .push_front(ReadJob::Status(ticket, generation));
+            .push_front(ReadJob::Status {
+                ticket,
+                generation,
+                in_subscription,
+            });
         self.shared.reads_ready.notify_one();
         ticket
     }
@@ -615,12 +727,19 @@ impl Shared {
         }
     }
 
-    fn client(&self) -> Result<Client, ClientError> {
-        let options = ClientOptions::new(self.client_name.clone());
+    fn discover_socket(&self) -> Result<PathBuf, ClientError> {
         match &self.socket {
-            Some(socket) => Ok(Client::new(socket.clone(), options)),
-            None => Client::discover(None, options),
+            Some(socket) => Ok(socket.clone()),
+            None => Ok(wlr_control::discovery::discover(None)?.into_path()),
         }
+    }
+
+    fn client_at(&self, socket: PathBuf) -> Client {
+        Client::new(socket, ClientOptions::new(self.client_name.as_str()))
+    }
+
+    fn client(&self) -> Result<Client, ClientError> {
+        Ok(self.client_at(self.discover_socket()?))
     }
 
     fn nudge(&self) {
@@ -640,23 +759,48 @@ impl Shared {
     }
 }
 
+/// The manager answered, but its instance cannot be pinned for commands.
+fn pin_failure(socket: &Path, reason: &str) -> Failure {
+    eprintln!(
+        "wallarium-picker: cannot pin the manager socket {}: {reason}",
+        socket.display()
+    );
+    Failure {
+        kind: FailureKind::Unavailable,
+        code: None,
+        rejection: None,
+        message: crate::tr!("could not pin the wallpaper service socket: {}", reason),
+        current: None,
+        audio: None,
+    }
+}
+
+fn connection_closed() -> Failure {
+    Failure {
+        kind: FailureKind::Unavailable,
+        code: None,
+        rejection: None,
+        message: crate::tr!("the wallpaper service closed the connection").into(),
+        current: None,
+        audio: None,
+    }
+}
+
 fn watcher(shared: &Shared) {
     let mut pause = FIRST_RECONNECT_PAUSE;
     while !shared.stopped() {
         shared.emit(LinkEvent::Connecting);
-        let failure = match watch_once(shared, &mut pause) {
-            Ok(()) => Failure {
-                kind: FailureKind::Unavailable,
-                code: None,
-                rejection: None,
-                message: crate::tr!("the wallpaper service closed the connection").into(),
-                current: None,
-                audio: None,
-            },
-            Err(error) => Failure::from(error),
-        };
+        let failure = watch_once(shared, &mut pause)
+            .err()
+            .unwrap_or_else(connection_closed);
         shared.generation.fetch_add(1, Ordering::AcqRel);
         shared.online.store(false, Ordering::Release);
+        shared
+            .endpoint
+            .lock()
+            .expect("endpoint lock poisoned")
+            .take();
+        shared.closer.lock().expect("closer lock poisoned").take();
         shared
             .queues
             .lock()
@@ -673,20 +817,44 @@ fn watcher(shared: &Shared) {
 }
 
 /// One connected period: returns when the subscription ends.
-fn watch_once(shared: &Shared, pause: &mut Duration) -> Result<(), ClientError> {
-    let client = shared.client()?;
+fn watch_once(shared: &Shared, pause: &mut Duration) -> Result<(), Failure> {
+    let socket = shared.discover_socket()?;
+    let endpoint = Endpoint::open(&socket);
+    let client = shared.client_at(
+        endpoint
+            .as_ref()
+            .map_or_else(|_| socket.clone(), |endpoint| endpoint.connect_to.clone()),
+    );
     let hello = client.hello()?;
     if !REQUIRED_CAPABILITIES
         .iter()
         .all(|capability| hello.capabilities.contains(capability))
     {
-        return Err(ClientError::UnsupportedProtocol { supported: None });
+        return Err(ClientError::UnsupportedProtocol { supported: None }.into());
+    }
+    let endpoint = endpoint.map_err(|reason| pin_failure(&socket, &reason))?;
+    if !endpoint.is_at(&socket) {
+        return Err(connection_closed());
+    }
+    let outputs = client.request(Request::ListOutputs {});
+    let subscription = client.subscribe()?;
+    if !endpoint.is_at(&socket) {
+        return Err(connection_closed());
+    }
+    {
+        let mut closer = shared.closer.lock().expect("closer lock poisoned");
+        if shared.stopped() {
+            return Ok(());
+        }
+        *closer = subscription.closer().ok();
     }
     let generation = Generation(shared.generation.fetch_add(1, Ordering::AcqRel) + 1);
+    *shared.endpoint.lock().expect("endpoint lock poisoned") =
+        Some((generation, Arc::new(endpoint)));
     shared.online.store(true, Ordering::Release);
     *pause = FIRST_RECONNECT_PAUSE;
     shared.emit(LinkEvent::Online { hello, generation });
-    if let Ok(Reply::Outputs { outputs }) = client.request(Request::ListOutputs {}) {
+    if let Ok(Reply::Outputs { outputs }) = outputs {
         shared.emit(LinkEvent::Outputs {
             generation,
             outputs,
@@ -695,10 +863,6 @@ fn watch_once(shared: &Shared, pause: &mut Duration) -> Result<(), ClientError> 
     // Background inspections may have been queued while offline.
     shared.reads_ready.notify_one();
 
-    let subscription = client.subscribe()?;
-    if let Ok(closer) = subscription.closer() {
-        *shared.closer.lock().expect("closer lock poisoned") = Some(closer);
-    }
     for event in subscription {
         if shared.stopped() {
             break;
@@ -727,7 +891,6 @@ fn watch_once(shared: &Shared, pause: &mut Duration) -> Result<(), ClientError> 
             Event::OutputsChanged { .. } | Event::PropertyApplied { .. } => {}
         }
     }
-    shared.closer.lock().expect("closer lock poisoned").take();
     Ok(())
 }
 
@@ -782,28 +945,31 @@ fn execute_command(
             .and_then(|client| client.request(request))
             .map_err(Failure::from);
     };
-    let check_generation = || {
-        if shared.generation() == generation {
+    let endpoint = shared
+        .endpoint
+        .lock()
+        .expect("endpoint lock poisoned")
+        .as_ref()
+        .filter(|(current, _)| *current == generation)
+        .map(|(_, endpoint)| Arc::clone(endpoint))
+        .ok_or_else(connection_closed)?;
+    let socket = shared.discover_socket().map_err(Failure::from)?;
+    let check_endpoint = || {
+        if endpoint.is_at(&socket) && shared.generation() == generation {
             Ok(())
         } else {
-            Err(Failure {
-                kind: FailureKind::Unavailable,
-                code: None,
-                rejection: None,
-                message: crate::tr!("the wallpaper service closed the connection").into(),
-                current: None,
-                audio: None,
-            })
+            Err(connection_closed())
         }
     };
-    check_generation()?;
-    let client = shared.client().map_err(Failure::from)?;
-    match client.begin(request).map_err(Failure::from)? {
+    check_endpoint()?;
+    let exchange = shared.client_at(endpoint.connect_to.clone()).begin(request);
+    match exchange.map_err(Failure::from)? {
+        // A reply or refusal before any offer changed nothing; report it as is.
         Exchange::Done(reply) => Ok(reply),
+        // The handshake can outlast the subscription or the pathname binding.
+        // Accept only while both still stand; an unaccepted offer applies nothing.
         Exchange::Offered(offer) => {
-            // The handshake can outlast the subscription. Only accept the
-            // replacement if the snapshot's subscription still stands.
-            check_generation()?;
+            check_endpoint()?;
             offer.accept().map_err(Failure::from)
         }
     }
@@ -832,11 +998,17 @@ fn read_worker(shared: &Shared) {
             }
         };
         match job {
-            ReadJob::Status(ticket, generation) => {
-                let status = match shared
-                    .client()
-                    .and_then(|client| client.request(Request::Status {}))
-                {
+            ReadJob::Status {
+                ticket,
+                generation,
+                in_subscription,
+            } => {
+                let result = execute_command(
+                    shared,
+                    Request::Status {},
+                    in_subscription.then_some(generation),
+                );
+                let status = match result {
                     Ok(Reply::Status(status)) => Some(status),
                     _ => None,
                 };
@@ -926,48 +1098,94 @@ mod tests {
     }
 
     #[cfg(unix)]
+    use std::os::unix::net::{UnixListener, UnixStream};
+    #[cfg(unix)]
+    use wlr_control::{
+        framing::{FrameReader, write_frame},
+        protocol::{ClientFrame, Offer, PROTOCOL_VERSION, ServerFrame},
+    };
+
+    #[cfg(unix)]
+    const WAIT: Duration = Duration::from_secs(10);
+
+    #[cfg(unix)]
+    fn handshake(listener: &UnixListener) -> (UnixStream, FrameReader<UnixStream>) {
+        let deadline = Instant::now() + WAIT;
+        let mut writer = loop {
+            match listener.accept() {
+                Ok((stream, _)) => break stream,
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                    assert!(Instant::now() < deadline, "expected a connection");
+                    thread::sleep(Duration::from_millis(5));
+                }
+                Err(error) => panic!("accept: {error}"),
+            }
+        };
+        writer.set_nonblocking(false).unwrap();
+        writer.set_read_timeout(Some(WAIT)).unwrap();
+        writer.set_write_timeout(Some(WAIT)).unwrap();
+        let mut reader = FrameReader::new(writer.try_clone().unwrap());
+        assert!(matches!(
+            reader.read::<ClientFrame>().unwrap(),
+            Some(ClientFrame::Hello(_))
+        ));
+        write_frame(
+            &mut writer,
+            &ServerFrame::Hello(ServerHello {
+                protocol: PROTOCOL_VERSION,
+                server: "scripted/1".into(),
+                capabilities: REQUIRED_CAPABILITIES.to_vec(),
+            }),
+        )
+        .unwrap();
+        (writer, reader)
+    }
+
+    #[cfg(unix)]
+    fn subscribe(listener: &UnixListener) -> UnixStream {
+        drop(handshake(listener));
+        let (mut outputs, mut reader) = handshake(listener);
+        let Some(ClientFrame::Request {
+            id,
+            request: Request::ListOutputs {},
+        }) = reader.read().unwrap()
+        else {
+            panic!("expected list-outputs");
+        };
+        write_frame(
+            &mut outputs,
+            &ServerFrame::Result {
+                id,
+                reply: Reply::Outputs {
+                    outputs: Vec::new(),
+                },
+            },
+        )
+        .unwrap();
+
+        let (mut subscriber, mut reader) = handshake(listener);
+        assert!(matches!(
+            reader.read::<ClientFrame>().unwrap(),
+            Some(ClientFrame::Request {
+                request: Request::Subscribe {},
+                ..
+            })
+        ));
+        write_frame(
+            &mut subscriber,
+            &ServerFrame::Event(Event::Snapshot {
+                seq: 1,
+                status: crate::test_support::empty_status(),
+            }),
+        )
+        .unwrap();
+        subscriber
+    }
+
+    #[cfg(unix)]
     #[test]
     fn queued_command_gets_its_own_done_after_an_accepted_result_is_lost() {
-        use std::os::unix::net::{UnixListener, UnixStream};
-        use wlr_control::{
-            framing::{FrameReader, write_frame},
-            protocol::{ClientFrame, Offer, PROTOCOL_VERSION, ServerFrame},
-        };
-
-        const WAIT: Duration = Duration::from_secs(10);
         const REVISION: u64 = 7;
-
-        fn handshake(listener: &UnixListener) -> (UnixStream, FrameReader<UnixStream>) {
-            let deadline = Instant::now() + WAIT;
-            let mut writer = loop {
-                match listener.accept() {
-                    Ok((stream, _)) => break stream,
-                    Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
-                        assert!(Instant::now() < deadline, "expected a connection");
-                        thread::sleep(Duration::from_millis(5));
-                    }
-                    Err(error) => panic!("accept: {error}"),
-                }
-            };
-            writer.set_nonblocking(false).unwrap();
-            writer.set_read_timeout(Some(WAIT)).unwrap();
-            writer.set_write_timeout(Some(WAIT)).unwrap();
-            let mut reader = FrameReader::new(writer.try_clone().unwrap());
-            assert!(matches!(
-                reader.read::<ClientFrame>().unwrap(),
-                Some(ClientFrame::Hello(_))
-            ));
-            write_frame(
-                &mut writer,
-                &ServerFrame::Hello(ServerHello {
-                    protocol: PROTOCOL_VERSION,
-                    server: "scripted/1".into(),
-                    capabilities: REQUIRED_CAPABILITIES.to_vec(),
-                }),
-            )
-            .unwrap();
-            (writer, reader)
-        }
 
         let dir = TempDir::new();
         let socket = dir.path().join("manager.sock");
@@ -976,42 +1194,7 @@ mod tests {
         let (queued, may_close) = mpsc::channel();
         let (finished, keep_subscription) = mpsc::channel();
         let server = thread::spawn(move || {
-            drop(handshake(&listener));
-            let (mut outputs, mut reader) = handshake(&listener);
-            let Some(ClientFrame::Request {
-                id,
-                request: Request::ListOutputs {},
-            }) = reader.read().unwrap()
-            else {
-                panic!("expected list-outputs");
-            };
-            write_frame(
-                &mut outputs,
-                &ServerFrame::Result {
-                    id,
-                    reply: Reply::Outputs {
-                        outputs: Vec::new(),
-                    },
-                },
-            )
-            .unwrap();
-
-            let (mut subscriber, mut reader) = handshake(&listener);
-            assert!(matches!(
-                reader.read::<ClientFrame>().unwrap(),
-                Some(ClientFrame::Request {
-                    request: Request::Subscribe {},
-                    ..
-                })
-            ));
-            write_frame(
-                &mut subscriber,
-                &ServerFrame::Event(Event::Snapshot {
-                    seq: 1,
-                    status: crate::test_support::empty_status(),
-                }),
-            )
-            .unwrap();
+            let subscriber = subscribe(&listener);
 
             let (mut first, mut reader) = handshake(&listener);
             let Some(ClientFrame::Request {
@@ -1105,6 +1288,342 @@ mod tests {
         server.join().unwrap();
         drop(link);
         assert!(events.try_recv().is_err(), "unexpected extra completion");
+    }
+
+    #[cfg(unix)]
+    fn scripted_link(socket: PathBuf) -> (ManagerLink, mpsc::Receiver<LinkEvent>) {
+        let (tx, events) = mpsc::channel();
+        let link = ManagerLink::start(Some(socket), "test/1", move |event| {
+            if matches!(
+                event,
+                LinkEvent::Online { .. } | LinkEvent::Status(_) | LinkEvent::Done { .. }
+            ) {
+                let _ = tx.send(event);
+            }
+        })
+        .unwrap();
+        (link, events)
+    }
+
+    #[cfg(unix)]
+    fn next_subscription(events: &mpsc::Receiver<LinkEvent>) -> Generation {
+        let LinkEvent::Online { generation, .. } = events.recv_timeout(WAIT).unwrap() else {
+            panic!("expected Online for the scripted subscription");
+        };
+        assert!(matches!(
+            events.recv_timeout(WAIT).unwrap(),
+            LinkEvent::Status(_)
+        ));
+        generation
+    }
+
+    #[cfg(unix)]
+    fn command_result(
+        events: &mpsc::Receiver<LinkEvent>,
+        expected: Ticket,
+        expected_kind: &str,
+    ) -> Result<Reply, Failure> {
+        let LinkEvent::Done {
+            ticket,
+            kind,
+            result,
+        } = events.recv_timeout(WAIT).unwrap()
+        else {
+            panic!("expected Done for {expected:?}");
+        };
+        assert_eq!(ticket, expected);
+        assert_eq!(kind, expected_kind);
+        result
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn snapshot_command_stays_with_its_subscription_when_the_listener_is_replaced() {
+        let dir = TempDir::new();
+        let socket = dir.path().join("manager.sock");
+        let discovery = dir.path().join("discovery.sock");
+        std::os::unix::fs::symlink(&socket, &discovery).unwrap();
+        let listener = UnixListener::bind(&socket).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let server = thread::spawn(move || {
+            let subscriber = subscribe(&listener);
+            let (mut writer, mut reader) = handshake(&listener);
+            let Some(ClientFrame::Request {
+                id,
+                request: Request::SetSettings { .. },
+            }) = reader.read().unwrap()
+            else {
+                panic!("expected set-settings on the subscribed manager");
+            };
+            write_frame(
+                &mut writer,
+                &ServerFrame::Offer {
+                    id,
+                    offer: Offer {
+                        token: 7,
+                        meaning: "Replace machine settings".into(),
+                    },
+                },
+            )
+            .unwrap();
+            assert_eq!(
+                reader.read::<ClientFrame>().unwrap(),
+                Some(ClientFrame::Accept { id, token: 7 })
+            );
+            write_frame(
+                &mut writer,
+                &ServerFrame::Result {
+                    id,
+                    reply: Reply::Status(crate::test_support::empty_status()),
+                },
+            )
+            .unwrap();
+            (listener, subscriber)
+        });
+        let (link, events) = scripted_link(discovery);
+        let generation = next_subscription(&events);
+        let request = || Request::SetSettings {
+            manager: Default::default(),
+        };
+        let same = link.send_in_generation(request(), generation);
+        assert!(matches!(
+            command_result(&events, same, "set-settings"),
+            Ok(Reply::Status(_))
+        ));
+
+        let original = server.join().unwrap();
+        std::fs::remove_file(&socket).unwrap();
+        let replacement = UnixListener::bind(&socket).unwrap();
+        replacement.set_nonblocking(true).unwrap();
+        let stale = link.send_in_generation(request(), generation);
+        let failure = command_result(&events, stale, "set-settings").unwrap_err();
+        assert_eq!(failure.kind, FailureKind::Unavailable);
+        assert_eq!(failure.message, connection_closed().message);
+        assert!(
+            link.is_current_generation(generation),
+            "A's subscription is still open"
+        );
+        assert_eq!(
+            replacement.accept().unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+        drop(link);
+        drop(original);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn queued_assignment_is_refused_after_the_subscription_generation_changes() {
+        let dir = TempDir::new();
+        let socket = dir.path().join("manager.sock");
+        let listener = UnixListener::bind(&socket).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let (subscribed, subscription) = mpsc::channel();
+        let (running, blocked) = mpsc::channel();
+        let (unblock, finish) = mpsc::channel();
+        let first_manager = thread::spawn(move || {
+            subscribed.send(subscribe(&listener)).unwrap();
+            let (mut writer, mut reader) = handshake(&listener);
+            let Some(ClientFrame::Request {
+                id,
+                request: Request::Pause { .. },
+            }) = reader.read().unwrap()
+            else {
+                panic!("expected a blocking pause");
+            };
+            running.send(()).unwrap();
+            finish.recv_timeout(WAIT).unwrap();
+            write_frame(
+                &mut writer,
+                &ServerFrame::Result {
+                    id,
+                    reply: Reply::Status(crate::test_support::empty_status()),
+                },
+            )
+            .unwrap();
+        });
+        let (link, events) = scripted_link(socket.clone());
+        let generation = next_subscription(&events);
+        let pause = link.send(Request::Pause { outputs: None });
+        blocked.recv_timeout(WAIT).unwrap();
+        let apply = link.send_in_generation(
+            Request::set_assignment(wlr_control::protocol::Assignment::new("DP-1", "/w/new"))
+                .unwrap(),
+            generation,
+        );
+
+        std::fs::remove_file(&socket).unwrap();
+        let replacement = UnixListener::bind(&socket).unwrap();
+        replacement.set_nonblocking(true).unwrap();
+        let second_manager = thread::spawn(move || {
+            let subscriber = subscribe(&replacement);
+            (replacement, subscriber)
+        });
+        drop(subscription.recv_timeout(WAIT).unwrap());
+        assert_ne!(next_subscription(&events), generation);
+        unblock.send(()).unwrap();
+        assert!(matches!(
+            command_result(&events, pause, "pause"),
+            Ok(Reply::Status(_))
+        ));
+        let failure = command_result(&events, apply, "set-assignment").unwrap_err();
+        assert_eq!(failure.kind, FailureKind::Unavailable);
+        assert_eq!(failure.message, connection_closed().message);
+        let (replacement, subscriber) = second_manager.join().unwrap();
+        assert_eq!(
+            replacement.accept().unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+        drop(link);
+        drop(subscriber);
+        first_manager.join().unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn status_read_for_an_ended_subscription_reports_no_status() {
+        let dir = TempDir::new();
+        let socket = dir.path().join("manager.sock");
+        let listener = UnixListener::bind(&socket).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let server = thread::spawn(move || {
+            let subscriber = subscribe(&listener);
+            (listener, subscriber)
+        });
+        let (tx, events) = mpsc::channel();
+        let link = ManagerLink::start(Some(socket), "test/1", move |event| {
+            if matches!(
+                event,
+                LinkEvent::Online { .. } | LinkEvent::StatusRead { .. }
+            ) {
+                let _ = tx.send(event);
+            }
+        })
+        .unwrap();
+        let LinkEvent::Online { generation, .. } = events.recv_timeout(WAIT).unwrap() else {
+            panic!("expected Online for the scripted subscription");
+        };
+        let (listener, subscriber) = server.join().unwrap();
+        let ended = Generation(generation.0.wrapping_add(1));
+        let ticket = link.refresh_status_in_generation(ended);
+        let LinkEvent::StatusRead {
+            ticket: read,
+            status,
+            ..
+        } = events.recv_timeout(WAIT).unwrap()
+        else {
+            panic!("expected the status read result");
+        };
+        assert_eq!(read, ticket);
+        assert!(status.is_none());
+        assert_eq!(
+            listener.accept().unwrap_err().kind(),
+            io::ErrorKind::WouldBlock,
+            "a read bound to another subscription must not reach a manager"
+        );
+        drop(link);
+        drop(subscriber);
+    }
+
+    /// Sends set-settings in the current subscription. A new manager takes the
+    /// pathname after the request arrives and before `answer` replies.
+    #[cfg(unix)]
+    fn command_while_the_listener_is_replaced(
+        answer: impl FnOnce(&mut UnixStream, &mut FrameReader<UnixStream>, u64) + Send + 'static,
+    ) -> Result<Reply, Failure> {
+        let dir = TempDir::new();
+        let socket = dir.path().join("manager.sock");
+        let listener = UnixListener::bind(&socket).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let path = socket.clone();
+        let server = thread::spawn(move || {
+            let subscriber = subscribe(&listener);
+            let (mut writer, mut reader) = handshake(&listener);
+            let Some(ClientFrame::Request {
+                id,
+                request: Request::SetSettings { .. },
+            }) = reader.read().unwrap()
+            else {
+                panic!("expected set-settings on the subscribed manager");
+            };
+            std::fs::remove_file(&path).unwrap();
+            let replacement = UnixListener::bind(&path).unwrap();
+            answer(&mut writer, &mut reader, id);
+            (listener, replacement, subscriber)
+        });
+        let (link, events) = scripted_link(socket);
+        let generation = next_subscription(&events);
+        let ticket = link.send_in_generation(
+            Request::SetSettings {
+                manager: Default::default(),
+            },
+            generation,
+        );
+        let result = command_result(&events, ticket, "set-settings");
+        drop(link);
+        drop(server.join().unwrap());
+        result
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_refusal_is_reported_even_if_the_listener_is_replaced_meanwhile() {
+        let failure = command_while_the_listener_is_replaced(|writer, _, id| {
+            let refusal = serde_json::from_value::<ServerFrame>(serde_json::json!({
+                "id": id,
+                "error": {"code": "invalid-request", "message": "settings rejected"},
+            }))
+            .unwrap();
+            write_frame(writer, &refusal).unwrap();
+        })
+        .unwrap_err();
+        assert_eq!(failure.kind, FailureKind::Refused);
+        assert_eq!(failure.code, Some(ErrorCode::InvalidRequest));
+        assert_ne!(failure.message, connection_closed().message);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_offer_is_not_accepted_after_the_listener_is_replaced() {
+        let failure = command_while_the_listener_is_replaced(|writer, reader, id| {
+            write_frame(
+                writer,
+                &ServerFrame::Offer {
+                    id,
+                    offer: Offer {
+                        token: 7,
+                        meaning: "Replace machine settings".into(),
+                    },
+                },
+            )
+            .unwrap();
+            assert!(
+                !matches!(
+                    reader.read::<ClientFrame>(),
+                    Ok(Some(ClientFrame::Accept { .. }))
+                ),
+                "the offer belongs to a replaced pathname"
+            );
+        })
+        .unwrap_err();
+        assert_eq!(failure.kind, FailureKind::Unavailable);
+        assert_eq!(failure.message, connection_closed().message);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_socket_that_cannot_be_pinned_reports_why() {
+        let dir = TempDir::new();
+        let plain = dir.path().join("not-a-socket");
+        std::fs::write(&plain, b"").unwrap();
+        let Err(reason) = Endpoint::open(&plain) else {
+            panic!("a regular file cannot pin a manager");
+        };
+        assert!(reason.contains("not a socket"), "{reason}");
+        let failure = pin_failure(&plain, &reason);
+        assert_eq!(failure.kind, FailureKind::Unavailable);
+        assert!(failure.message.contains(&reason), "{}", failure.message);
+        assert_ne!(failure.message, connection_closed().message);
     }
 
     #[test]

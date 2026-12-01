@@ -86,8 +86,9 @@ mod wayland {
     };
 
     struct ActivationCache<K, V> {
-        // Winit can disconnect before thread-local teardown. Replacing or
-        // clearing an entry also leaves its guest Wayland objects alone.
+        // Winit may have disconnected by the time an entry is replaced or
+        // this thread-local cache is dropped. Guest destructors touch the
+        // display's proxies and queue, so keep the values in ManuallyDrop.
         entry: Option<(K, ManuallyDrop<V>)>,
     }
 
@@ -109,14 +110,13 @@ mod wayland {
                     &mut entry.insert((key, ManuallyDrop::new(bind()?))).1
                 }
             };
-            let result = use_value(value);
-            if result.is_err() {
-                self.entry = None;
-            }
-            result
+            // Keep the guest on use errors. Rebinding would use the same
+            // display and leave this guest's queue and proxies behind.
+            use_value(value)
         }
     }
 
+    // The picker uses one winit display for its event loop's entire run.
     thread_local! {
         static ACTIVATION: RefCell<ActivationCache<NonNull<c_void>, BoundActivation>> =
             const { RefCell::new(ActivationCache::new()) };
@@ -211,12 +211,12 @@ mod wayland {
                 key,
                 || {
                     #[allow(unsafe_code)]
-                    // SAFETY: winit owns this display for the lifetime of its event
-                    // loop, which covers the whole run of window.run(). The guest
-                    // backend is only used on that thread inside with_winit_window
-                    // for this display. Bind errors clean up here while it is live.
-                    // Cached guests are deliberately never dropped, including at
-                    // thread exit when winit may already have disconnected.
+                    // SAFETY: winit owns the live display for this window. Guest
+                    // access is confined to with_winit_window on the UI thread
+                    // for the matching display. Failed binds drop the guest
+                    // while the display is live. Successful binds stay cached
+                    // even on use errors, and ManuallyDrop skips guest cleanup
+                    // on replacement or thread exit, when winit may have disconnected.
                     let backend = unsafe { Backend::from_foreign_display(key.as_ptr().cast()) };
                     BoundActivation::bind(Connection::from_backend(backend))
                 },
@@ -266,7 +266,9 @@ mod wayland {
         }
 
         #[test]
-        fn rebinds_after_a_failed_send() {
+        fn reuses_the_binding_after_failed_sends() {
+            const FAILED_SENDS: usize = 8;
+
             let mut cache = ActivationCache::new();
             let mut calls = 0;
             let mut bind = || {
@@ -274,12 +276,17 @@ mod wayland {
                 Ok(calls)
             };
 
-            assert_eq!(
-                cache.with(1, &mut bind, |_| Err::<(), _>("send failed")),
-                Err("send failed")
-            );
-            assert_eq!(cache.with(1, &mut bind, |value| Ok(*value)), Ok(2));
-            assert_eq!(calls, 2);
+            for attempt in 1..=FAILED_SENDS {
+                assert_eq!(
+                    cache.with(1, &mut bind, |value| {
+                        assert_eq!(*value, 1, "binding on send attempt {attempt}");
+                        Err::<(), _>("send failed")
+                    }),
+                    Err("send failed")
+                );
+            }
+            assert_eq!(cache.with(1, &mut bind, |value| Ok(*value)), Ok(1));
+            assert_eq!(calls, 1);
         }
 
         #[test]

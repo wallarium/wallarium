@@ -92,7 +92,6 @@ component StatusChip inherits Rectangle {
 component ForgetButton inherits Button {
     property <bool> asking: Backend.forget-asking;
     property <bool> opened: false;
-    busy: Backend.forget-busy;
     callback ask();
     clicked => {
         root.ask();
@@ -1142,6 +1141,8 @@ export component MonitorsPage inherits Rectangle {
         property <bool> busy: Backend.forget-busy;
         property <string> question: Backend.forget-question;
         property <string> last-question;
+        property <string> detail: Backend.forget-detail;
+        property <bool> details: false;
         property <float> progress: self.shown ? 1 : 0;
         animate progress { duration: Theme.normal; easing: ease-out; }
         visible: self.progress > 0 || self.shown;
@@ -1156,11 +1157,13 @@ export component MonitorsPage inherits Rectangle {
             if self.shown { self.last-question = self.question; }
         }
         changed shown => {
+            self.details = false;
             if self.shown {
                 self.last-question = self.question;
                 dialog-keys.focus();
             }
         }
+        changed detail => { self.details = false; }
         changed busy => {
             if self.shown && self.busy { dialog-keys.focus(); }
         }
@@ -1238,13 +1241,28 @@ export component MonitorsPage inherits Rectangle {
                             }
                         }
                         Text {
-                            text: forget-status.last-error == 0 ? @tr("Forgetting…") : ErrorText.what(forget-status.last-error);
+                            text: forget-status.last-error == 0 ? @tr("Forgetting…") : ErrorText.forget-what(forget-status.last-error);
                             color: forget-status.last-error == 0 ? Theme.muted : Theme.danger;
                             font-size: Theme.font-s;
                             vertical-alignment: center;
                             wrap: word-wrap;
                             overflow: elide;
                         }
+                    }
+                }
+                if forget-dialog.detail != "": DetailsLink {
+                    expanded: forget-dialog.details;
+                    enabled: forget-dialog.shown;
+                    clicked => { forget-dialog.details = !forget-dialog.details; }
+                }
+                Reveal {
+                    shown: forget-dialog.details;
+                    Text {
+                        text: forget-dialog.detail;
+                        color: Theme.faint;
+                        font-size: Theme.font-xs;
+                        wrap: word-wrap;
+                        min-width: 0px;
                     }
                 }
                 HorizontalLayout {
@@ -1257,8 +1275,8 @@ export component MonitorsPage inherits Rectangle {
                     }
                     Button {
                         text: @tr("Forget");
-                        enabled: forget-dialog.shown;
-                        busy: Backend.forget-busy;
+                        enabled: forget-dialog.shown && (!Backend.forget-blocked || forget-dialog.busy);
+                        busy: forget-dialog.busy;
                         variant: 3;
                         has-icon: true;
                         icon: @image-url("icons/trash.svg");
