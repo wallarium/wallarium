@@ -4985,6 +4985,42 @@ mod activity_pcm_tests {
     }
 
     #[test]
+    fn first_activity_ack_starts_the_activity_clock() {
+        let mut owner = recovery_tests::inert_owner();
+        let started = owner.started;
+        owner.activity.request(crate::CefBrowserActivity::Paused);
+        owner.service_activity(started).unwrap();
+        assert_eq!(owner.activity_clock_from, None);
+
+        let before = Instant::now();
+        owner
+            .accept_activity(crate::cef_activity::Reply {
+                serial: 1,
+                paused: true,
+                paint_floor: 0,
+                pcm_epoch: 0,
+            })
+            .unwrap();
+        let anchor = owner
+            .activity_clock_from
+            .expect("an applied ACK proves Ready and starts the activity clock");
+        assert!(before <= anchor && anchor <= Instant::now());
+
+        // The next command measures its ACK budget from that anchor.
+        owner.activity.request(crate::CefBrowserActivity::Active);
+        owner.service_activity(anchor).unwrap();
+        owner
+            .service_activity(anchor + Duration::from_secs(5) - Duration::from_nanos(1))
+            .unwrap();
+        assert!(matches!(
+            owner.service_activity(anchor + Duration::from_secs(5)),
+            Err(WebError::Limit(
+                "browser activity applied acknowledgement timeout"
+            ))
+        ));
+    }
+
+    #[test]
     fn applied_ack_preserves_pcm_epoch_already_observed_on_other_pipe() {
         let mut owner = recovery_tests::inert_owner();
         owner.local_audio = true;

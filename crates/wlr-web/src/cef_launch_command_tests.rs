@@ -1490,26 +1490,27 @@ fn first_gpu_paint_while_pausing_prevents_startup_timeout_and_cpu_fallback() {
     }
 }
 
-#[test]
-fn startup_budget_end_starts_the_activity_ack_clock_without_ready() {
+/// A non-accelerated owner with a pause requested before the first Ready.
+fn pausing_cpu_owner(
+    first_paint: Option<Instant>,
+    startup_deadline_ns: u64,
+) -> (CefSession, File, File) {
     use crate::{CefBrowserActivity, CefBrowserActivityStatus};
 
     let mut owner = CefSession::inert();
     owner.terminal = None;
     owner.cleanup_failure = None;
-    let (host, _frame_peer) = crate::cef_frames::pair().unwrap();
+    let (host, frame_peer) = crate::cef_frames::pair().unwrap();
     owner.frames = Some(crate::cef_frames::FrameReceiver::with_identity(
         host,
         owner.epoch(),
         owner.instance,
         owner.generation,
     ));
-    // A paint was seen while the document is still Pending; Ready never arrives.
-    owner.first_paint = Some(Instant::now());
-    let deadline = 31_000_000_000;
-    owner.startup_deadline_ns = deadline;
+    owner.first_paint = first_paint;
+    owner.startup_deadline_ns = startup_deadline_ns;
     resource_counters(&mut owner, false);
-    let mut status = status_pipe(&mut owner);
+    let status = status_pipe(&mut owner);
     let (reader, writer) = std::io::pipe().unwrap();
     owner.input = Some(File::from(OwnedFd::from(writer)));
     owner.child = Some(
@@ -1528,7 +1529,73 @@ fn startup_budget_end_starts_the_activity_ack_clock_without_ready() {
         CefBrowserActivityStatus::Pausing
     );
     assert_eq!(owner.activity_clock_from, None);
+    (owner, status, frame_peer)
+}
 
+#[test]
+fn first_ready_frame_starts_the_activity_ack_clock() {
+    use crate::cef_frames::{FrameSender, Pixels};
+
+    // poll_frame uses the real clock; keep the startup budget far away.
+    let deadline = crate::audio::monotonic_nanos() + 30_000_000_000;
+    let (mut owner, mut status, frame_peer) = pausing_cpu_owner(None, deadline);
+    let mut sender = FrameSender::new(frame_peer, owner.epoch());
+    let ready = Header {
+        kind: 1,
+        generation: owner.generation,
+        sequence: 1,
+        nanos: 0,
+        width: 1,
+        height: 1,
+        payload: 4,
+    };
+    sender
+        .begin_view_damage(
+            ready,
+            Pixels::Cpu(vec![0, 0, 0, 255]),
+            crate::cef_damage::Damage::Full,
+            1,
+            0,
+            true,
+        )
+        .unwrap();
+    let until = Instant::now() + Duration::from_secs(1);
+    while sender.published_sequence() != Some(1) {
+        assert!(Instant::now() < until, "Ready frame was not sent");
+        sender.tick().unwrap();
+    }
+    while owner.activity_clock_from.is_none() {
+        assert!(Instant::now() < until, "Ready frame was not received");
+        status.write_all(&status_heartbeat().encode()).unwrap();
+        // While pausing, the paint proves progress but is not presented.
+        assert!(matches!(owner.poll_frame().unwrap(), CefPoll::Pending));
+        std::thread::yield_now();
+    }
+    assert!(matches!(
+        owner.frames.as_ref().unwrap().document_state(),
+        crate::CefDocumentState::Ready { .. }
+    ));
+    assert!(owner.first_paint.is_some());
+    let anchor = owner.activity_clock_from.unwrap();
+    owner
+        .service_activity(anchor + Duration::from_secs(5) - Duration::from_nanos(1))
+        .unwrap();
+    assert!(matches!(
+        owner.service_activity(anchor + Duration::from_secs(5)),
+        Err(WebError::Limit(
+            "browser activity applied acknowledgement timeout"
+        ))
+    ));
+    owner.stop().unwrap();
+}
+
+#[test]
+fn startup_budget_end_starts_the_activity_ack_clock_without_ready() {
+    use crate::CefBrowserActivityStatus;
+
+    let deadline = 31_000_000_000;
+    // A paint was seen while the document is still Pending; Ready never arrives.
+    let (mut owner, mut status, _frame_peer) = pausing_cpu_owner(Some(Instant::now()), deadline);
     health_with_heartbeat(&mut owner, &mut status, deadline - 1).unwrap();
     assert_eq!(
         owner.browser_activity().unwrap(),
