@@ -34,27 +34,62 @@ SET_ASIDE_NAME = re.compile(r"^.+\.old-v(?:-?[0-9]+|unknown)$")
 MAX_TEXT = 64 << 10
 MAX_JSON_FILE = 1 << 20
 DEFAULT_WATCH = 45
-# The control protocol the binaries of this checkout speak: wlr-control's PROTOCOL_VERSION. The
-# installer always runs from the checkout (tools/ next to crates/), so it is read from the source
-# instead of a literal that drifts with every protocol change; lazily, by engine-install only, so
-# --help and the GUI commands work without the source.
-PROTOCOL_SOURCE = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
-                               "crates/wlr-control/src/protocol/envelope.rs")
+# The control protocol the binaries of this checkout speak: wlr-control's PROTOCOL_VERSION, and the
+# desired-state format they accept: its DESIRED_VERSION. Tools run from the checkout (tools/ next to
+# crates/), so both are read from the source instead of literals that drift with every change;
+# lazily, by the commands that talk to a manager, so --help and the GUI commands work without it.
+PROTOCOL_DIR = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+                            "crates/wlr-control/src/protocol")
+PROTOCOL_SOURCE = os.path.join(PROTOCOL_DIR, "envelope.rs")
+U32_CONSTANT = re.compile(r"^pub const ([A-Z][A-Z0-9_]*): u32 = (.*);$", re.M)
+U32_EXPRESSION = re.compile(r"([0-9]{1,10})|([A-Z][A-Z0-9_]*)(?: \+ ([0-9]{1,10}))?")
+
+
+def wlr_control_constant(name, sources):
+    """Value of `pub const NAME: u32 = E;` defined exactly once in the wlr-control `sources`, where E
+    is a decimal literal, another such constant, or another such constant `+` a literal; every
+    value on the way is in 1..4294967295."""
+    definitions = {}
+    for source in sources:
+        try:
+            with open(source, encoding="utf-8") as stream:
+                text = stream.read()
+        except OSError as error:
+            raise PackageError(f"control protocol: cannot read {source}: {error}") from error
+        for constant, expression in U32_CONSTANT.findall(text):
+            definitions.setdefault(constant, []).append((source, expression))
+
+    def value(constant, chain):
+        where = " <- ".join(chain + (constant,))
+        require(constant not in chain, f"control protocol: {where}: constant refers to itself")
+        found = definitions.get(constant, [])
+        require(len(found) == 1, f"control protocol: {where}: expected one `pub const {constant}: u32 = ...;`"
+                                 f" in {', '.join(sources)}, found {len(found)}")
+        source, expression = found[0]
+        parsed = U32_EXPRESSION.fullmatch(expression)
+        require(parsed is not None,
+                f"control protocol: {source}: {constant} = {expression}: expected N, CONSTANT or CONSTANT + N")
+        literal, base, offset = parsed.groups()
+        result = int(literal) if literal else value(base, chain + (constant,)) + int(offset or 0)
+        require(1 <= result <= 0xFFFFFFFF, f"control protocol: {source}: {constant} must be in 1..4294967295: {result}")
+        return result
+
+    return value(name, ())
 
 
 def wlr_control_protocol(source=PROTOCOL_SOURCE):
-    """`pub const PROTOCOL_VERSION: u32 = N;` of wlr-control, exactly once, 1..4294967295."""
+    """wlr-control's `PROTOCOL_VERSION`, the control protocol version, from its `envelope.rs`."""
+    return wlr_control_constant("PROTOCOL_VERSION", [source])
+
+
+def wlr_control_desired(directory=PROTOCOL_DIR):
+    """wlr-control's `DESIRED_VERSION`, the desired-state format version `apply` accepts, from the
+    protocol module (it is a chain of feature versions across several of its files)."""
     try:
-        with open(source, encoding="utf-8") as stream:
-            text = stream.read()
+        names = sorted(name for name in os.listdir(directory) if name.endswith(".rs"))
     except OSError as error:
-        raise PackageError(f"control protocol: cannot read {source}: {error}") from error
-    found = re.findall(r"^pub const PROTOCOL_VERSION: u32 = ([0-9]{1,10});$", text, re.M)
-    require(len(found) == 1, f"control protocol: {source}: expected one `pub const PROTOCOL_VERSION: u32 = N;`")
-    protocol = int(found[0])
-    require(1 <= protocol <= 0xFFFFFFFF,
-            f"control protocol: {source}: PROTOCOL_VERSION must be in 1..4294967295: {protocol}")
-    return protocol
+        raise PackageError(f"control protocol: cannot list {directory}: {error}") from error
+    return wlr_control_constant("DESIRED_VERSION", [os.path.join(directory, name) for name in names])
 
 
 def release_protocol(release):

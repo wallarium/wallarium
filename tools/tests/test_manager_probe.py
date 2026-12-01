@@ -40,6 +40,11 @@ class ProtocolTests(unittest.TestCase):
         self.assertGreaterEqual(probe.PROTOCOL_VERSION, 1)
         self.assertEqual(probe.PROTOCOL_VERSION, package_engine.wlr_control_protocol())
 
+    def test_desired_version_is_read_from_wlr_control_source(self):
+        self.assertIs(type(probe.DESIRED_VERSION), int)
+        self.assertGreaterEqual(probe.DESIRED_VERSION, 1)
+        self.assertEqual(probe.DESIRED_VERSION, package_engine.wlr_control_desired())
+
     def test_hello_with_other_protocol_is_refused(self):
         with self.assertRaisesRegex(RuntimeError, "did not negotiate protocol"):
             probe.require_hello({"hello": {"protocol": probe.PROTOCOL_VERSION + 1}})
@@ -156,7 +161,7 @@ class OwnershipTests(unittest.TestCase):
         self.assertEqual([json.loads(call.args[0]) for call in connection.sendall.call_args_list], [
             {"hello": {"protocol": probe.PROTOCOL_VERSION, "client": "manager-probe"}},
             {"id": 1, "request": {"type": "apply", "outputs": ["OWNED-1"],
-                                  "config": {"version": 10, "assignments": [instance.assignment("OWNED-1", project)]}}},
+                                  "config": {"version": package_engine.wlr_control_desired(), "assignments": [instance.assignment("OWNED-1", project)]}}},
             {"id": 1, "accept": 7},
         ])
 

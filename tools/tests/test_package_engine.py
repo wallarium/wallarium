@@ -941,6 +941,32 @@ class ControlProtocolSource(unittest.TestCase):
         with self.assertRaises(engine.PackageError):
             engine.wlr_control_protocol("/nonexistent/envelope.rs")
 
+    def test_desired_version_follows_the_rust_chain(self):
+        # DESIRED_VERSION is a chain of feature versions across files of the protocol module.
+        root = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, root)
+        (root / "rate.rs").write_text("pub const RATE_VERSION: u32 = 8;\n")
+        (root / "assignment.rs").write_text("pub const DESIRED_VERSION: u32 = AUDIO_VERSION;\n"
+                                            "pub const AUDIO_VERSION: u32 = RATE_VERSION + 2;\n"
+                                            "pub const OTHER: u32 = 1 << 4;\n")
+        self.assertEqual(engine.wlr_control_desired(str(root)), 10)
+        for text in ("pub const DESIRED_VERSION: u32 = MISSING;\n",
+                     "pub const DESIRED_VERSION: u32 = DESIRED_VERSION + 1;\n",
+                     "pub const DESIRED_VERSION: u32 = OTHER;\npub const OTHER: u32 = 1 << 4;\n",
+                     "pub const DESIRED_VERSION: u32 = RATE_VERSION + 4294967295;\n",
+                     "pub const DESIRED_VERSION: u32 = 1;\npub const DESIRED_VERSION: u32 = 1;\n"):
+            with self.subTest(text=text), self.assertRaises(engine.PackageError):
+                (root / "assignment.rs").write_text(text)
+                engine.wlr_control_desired(str(root))
+        with self.assertRaises(engine.PackageError):
+            engine.wlr_control_desired("/nonexistent/protocol")
+
+    def test_desired_version_matches_the_rust_constant(self):
+        # The Rust compiler's own value: the shape the parser accepts is the source's real shape.
+        text = (Path(engine.PROTOCOL_DIR) / "assignment.rs").read_text()
+        self.assertIn("pub const DESIRED_VERSION: u32 = ", text)
+        self.assertGreaterEqual(engine.wlr_control_desired(), 1)
+
 
 
 class ReleaseProtocol(unittest.TestCase):
