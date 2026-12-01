@@ -69,7 +69,10 @@ mod unsupported {
         pub(crate) fn parent_identity(&self) -> Result<(u64, u64)> {
             match *self {}
         }
-        pub(crate) fn admit(&self, _pid: u32) -> Result<()> {
+        pub(crate) fn admit_on_exec(&self, _command: &mut std::process::Command) -> Result<()> {
+            match *self {}
+        }
+        pub(crate) fn confirm_member(&self, _pid: u32) -> Result<()> {
             match *self {}
         }
         pub(crate) fn processes(&self, _groups: usize, _processes: usize) -> Result<Vec<u32>> {

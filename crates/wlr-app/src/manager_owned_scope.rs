@@ -61,10 +61,15 @@ struct Scope {
     holds_root: bool,
 }
 impl Scope {
-    fn admit_unreaped(&self, root: &OwnedProcess) -> Result<()> {
-        // root was pinned without try_wait; its unreaped Child reserves the PID.
+    fn admit_root_on_exec(&self, command: &mut Command) -> Result<()> {
         self.group
-            .admit(root.id())
+            .admit_on_exec(command)
+            .context("exact child generation membership not confirmed")
+    }
+    fn confirm_root(&self, root: &OwnedProcess) -> Result<()> {
+        // Pinning did not wait for the child, so its unreaped Child still reserves the PID.
+        self.group
+            .confirm_member(root.id())
             .context("exact child generation membership not confirmed")
     }
     fn identity(&self) -> Value {
@@ -850,11 +855,21 @@ impl Recovery {
         }
         Ok(())
     }
-    pub(super) fn own_child(&mut self, ticket: Ticket, child: Child) -> Result<OwnedProcess> {
+    pub(super) fn spawn_root(
+        &mut self,
+        ticket: Ticket,
+        command: &mut Command,
+        spawn: impl FnOnce(&mut Command) -> std::io::Result<Child>,
+    ) -> Result<OwnedProcess> {
         let generation = self
             .generations
             .get_mut(&ticket.request)
             .expect("register generation before child spawn");
+        let root_scope = generation.scope.as_ref().filter(|scope| scope.holds_root);
+        if let Some(scope) = root_scope {
+            scope.admit_root_on_exec(command)?;
+        }
+        let child = spawn(command)?;
         generation.root_created = true;
         let root = match OwnedProcess::new_unreaped(child) {
             Ok(root) => root,
@@ -863,9 +878,8 @@ impl Recovery {
                 return Err(error);
             }
         };
-        if let Some(scope) = &generation.scope
-            && scope.holds_root
-            && let Err(error) = scope.admit_unreaped(&root)
+        if let Some(scope) = root_scope
+            && let Err(error) = scope.confirm_root(&root)
         {
             generation.partial = Some(PartialRoot::Pinned(root));
             return Err(error);

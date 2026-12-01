@@ -234,51 +234,93 @@ fn recovery_contract_visible_unsynced_history_cannot_authorize_retry() {
 
 #[cfg(target_os = "linux")]
 #[test]
-fn recovery_contract_early_migration_failure_retains_exact_unreaped_child() {
+fn launch_refused_before_spawn_when_scope_procs_cannot_open() {
     let mut fixture = Fixture::new();
     let mut registered = generation("A", 1);
-    // A deliberately missing interface exercises only the negative admission
-    // path. A regular temp directory can never provide positive kernel proof.
     registered.scope = Some(stand_in_scope(&fixture.root));
+    let ticket = registered.ticket;
     fixture.server.recovery.generations.insert(1, registered);
-    let child = Command::new("/bin/sleep").arg("60").spawn().unwrap();
-    let pid = child.id();
+    let mut command = Command::new("/bin/sleep");
+    command.arg("60");
+    let mut spawned = false;
+    let error = fixture
+        .server
+        .recovery
+        .spawn_root(ticket, &mut command, |command| {
+            spawned = true;
+            command.spawn()
+        })
+        .map(|root| fixture.server.recovery.retain_failed_root(ticket, root))
+        .expect_err("missing cgroup.procs must refuse launch");
     assert!(
-        fixture
-            .server
-            .recovery
-            .own_child(
-                Ticket {
-                    request: 1,
-                    connection: 0
-                },
-                child
-            )
-            .is_err()
+        error
+            .to_string()
+            .contains("exact child generation membership not confirmed"),
+        "{error:#}"
     );
+    assert!(!spawned, "missing cgroup.procs must fail before spawn");
+    let owned = &fixture.server.recovery.generations[&1];
+    assert!(!owned.root_created);
+    assert!(owned.partial.is_none());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn launch_with_scope_admits_on_exec_then_confirm_failure_retires_pinned_child() {
+    let mut fixture = Fixture::new();
+    let scopes = fixture.root.join("scopes");
+    fs::create_dir(&scopes).unwrap();
+    let mut registered = generation("A", 1);
+    registered.scope = Some(stand_in_child_scope(&scopes, "worker-1"));
+    let procs = scopes.join("worker-1/cgroup.procs");
+    fs::write(&procs, "").unwrap();
+    let ticket = registered.ticket;
+    fixture.server.recovery.generations.insert(1, registered);
+    let mut command = Command::new("/bin/sleep");
+    command.arg("60");
+    let mut spawned = None;
+    let launch = fixture
+        .server
+        .recovery
+        .spawn_root(ticket, &mut command, |command| {
+            let child = command.spawn()?;
+            spawned = Some((child.id(), fs::read_to_string(&procs)));
+            Ok(child)
+        })
+        .map(|root| fixture.server.recovery.retain_failed_root(ticket, root));
+    let (pid, procs_at_spawn) = spawned.expect("worker was spawned");
+    assert_eq!(
+        procs_at_spawn.unwrap(),
+        "0",
+        "pre-exec admission must write to the held group before spawn returns"
+    );
+    let error = launch.expect_err("the fixture lists 0 in place of the child PID");
+    assert!(
+        error
+            .to_string()
+            .contains("exact child generation membership not confirmed"),
+        "{error:#}"
+    );
+    assert!(matches!(
+        error.downcast_ref::<wlr_process::cgroup::CgroupError>(),
+        Some(wlr_process::cgroup::CgroupError::Membership)
+    ));
+    assert_eq!(fs::read_to_string(&procs).unwrap(), "0");
+
     let owned = fixture.server.recovery.generations.get_mut(&1).unwrap();
-    assert!(owned.partial.is_some());
+    assert!(owned.root_created);
     assert!(owned.launch_pending && !owned.authorized);
-    if let Some(PartialRoot::Pinned(root)) = &owned.partial {
-        assert_eq!(root.id(), pid);
-    } else {
+    let partial = owned.partial.as_mut().expect("failed launch retained");
+    let PartialRoot::Pinned(root) = partial else {
         panic!("exact child pidfd owner lost");
-    }
+    };
+    assert_eq!(root.id(), pid);
     let deadline = Instant::now() + Duration::from_secs(2);
-    while owned
-        .partial
-        .as_mut()
-        .unwrap()
-        .retire(true)
-        .unwrap()
-        .is_none()
-    {
+    while partial.retire(true).unwrap().is_none() {
         assert!(Instant::now() < deadline);
         thread::sleep(Duration::from_millis(5));
     }
     owned.partial = None;
-    owned.root_reaped = true;
-    assert!(owned.scope.as_ref().unwrap().empty().is_err());
 }
 
 #[cfg(target_os = "linux")]
@@ -303,22 +345,15 @@ fn linux_scope_tree_helper() {
         epoch: "appointed-linux-fixture".into(),
     };
     let nested = capability.create(303).unwrap();
-    let child = Command::new("/bin/sleep")
+    let mut command = Command::new("/bin/sleep");
+    command
         .arg("60")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .unwrap();
-    let mut child = match OwnedProcess::new_unreaped(child) {
-        Ok(child) => child,
-        Err((mut child, error)) => {
-            let _ = child.kill();
-            let _ = child.wait();
-            panic!("{error:#}")
-        }
-    };
-    nested.admit_unreaped(&child).unwrap();
+        .stderr(Stdio::null());
+    nested.admit_root_on_exec(&mut command).unwrap();
+    let mut child = pinned_test_child(command.spawn().unwrap());
+    nested.confirm_root(&child).unwrap();
     println!("TREE {}", nested.group.name());
     std::io::stdout().flush().unwrap();
     loop {
@@ -416,10 +451,14 @@ fn linux_scope_root_exit_nested_descendant_and_independent_candidate() {
     let held = service.join(fixture.scopes[1].group.name());
     let held_directory =
         File::open(Path::new("/sys/fs/cgroup").join(held.strip_prefix("/").unwrap())).unwrap();
-    let active = pinned_test_child(Command::new("/bin/sleep").arg("60").spawn().unwrap());
-    fixture.scopes[0].admit_unreaped(&active).unwrap();
+    let mut active = Command::new("/bin/sleep");
+    active.arg("60");
+    fixture.scopes[0].admit_root_on_exec(&mut active).unwrap();
+    let active = pinned_test_child(active.spawn().unwrap());
     fixture.roots.push(active);
-    let mut child = Command::new(std::env::current_exe().unwrap())
+    fixture.scopes[0].confirm_root(&fixture.roots[0]).unwrap();
+    let mut command = Command::new(std::env::current_exe().unwrap());
+    command
         .args([
             "--exact",
             "manager_runtime::owned_scope::tests::linux_scope_tree_helper",
@@ -437,14 +476,13 @@ fn linux_scope_root_exit_nested_descendant_and_independent_candidate() {
         )
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::inherit())
-        .spawn()
-        .unwrap();
+        .stderr(Stdio::inherit());
+    fixture.scopes[1].admit_root_on_exec(&mut command).unwrap();
+    let mut child = command.spawn().unwrap();
     let mut permission = child.stdin.take().unwrap();
     let stdout = child.stdout.take().unwrap();
-    let root = pinned_test_child(child);
-    fixture.scopes[1].admit_unreaped(&root).unwrap();
-    fixture.roots.push(root);
+    fixture.roots.push(pinned_test_child(child));
+    fixture.scopes[1].confirm_root(&fixture.roots[1]).unwrap();
     let (sender, receiver) = mpsc::channel();
     let reader = thread::spawn(move || {
         for line in BufReader::new(stdout).lines() {
@@ -2086,9 +2124,8 @@ fn scope_creation_refuses_a_full_service_before_making_a_directory() {
     assert!(fixture.server.recovery.capability.is_none());
 }
 
-/// Admitting the root confirms membership through the scope's name only
-/// while that name is still the held group: a substituted directory listing
-/// the pid is no confirmation.
+/// Root membership requires the scope name to still refer to the held
+/// group, even if a substituted directory lists the child's PID.
 #[cfg(target_os = "linux")]
 #[test]
 fn admission_refuses_a_scope_name_that_no_longer_names_the_held_group() {
@@ -2097,26 +2134,26 @@ fn admission_refuses_a_scope_name_that_no_longer_names_the_held_group() {
     fs::create_dir(&scopes).unwrap();
     let mut registered = generation("A", 1);
     registered.scope = Some(stand_in_child_scope(&scopes, "worker-1"));
-    fs::write(scopes.join("worker-1/cgroup.procs"), "").unwrap();
+    let procs = scopes.join("worker-1/cgroup.procs");
+    fs::write(&procs, "").unwrap();
+    let ticket = registered.ticket;
     fixture.server.recovery.generations.insert(1, registered);
     fs::rename(scopes.join("worker-1"), scopes.join("moved")).unwrap();
     fs::create_dir(scopes.join("worker-1")).unwrap();
-    let child = Command::new("/bin/sleep").arg("60").spawn().unwrap();
-    fs::write(
-        scopes.join("worker-1/cgroup.procs"),
-        format!("{}\n", child.id()),
-    )
-    .unwrap();
-    let ticket = Ticket {
-        request: 1,
-        connection: 0,
-    };
-    let error = fixture
+    let mut command = Command::new("/bin/sleep");
+    command.arg("60");
+    let mut substitute = None;
+    let launch = fixture
         .server
         .recovery
-        .own_child(ticket, child)
-        .err()
-        .expect("substituted scope name refused");
+        .spawn_root(ticket, &mut command, |command| {
+            let child = command.spawn()?;
+            substitute = Some(fs::write(&procs, format!("{}\n", child.id())));
+            Ok(child)
+        })
+        .map(|root| fixture.server.recovery.retain_failed_root(ticket, root));
+    substitute.expect("worker was spawned").unwrap();
+    let error = launch.expect_err("substituted scope name refused");
     assert!(
         format!("{error:#}").contains("identity changed"),
         "{error:#}"

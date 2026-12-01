@@ -5237,16 +5237,17 @@ impl Server {
             // Retain panic/runtime diagnostics in the manager's configured sink
             // (the service journal), including failures before a wire receipt.
             .stderr(Stdio::inherit());
-        let entered = self.latency.spawn_enter();
-        let child = command.spawn();
-        if let Some(entered) = entered {
-            let pid = child.as_ref().ok().map(std::process::Child::id);
-            self.latency
-                .spawn_return(entered, &assignment.output, ticket.request, pid);
-        }
-        let child = child?;
-        // Pin the unreaped child before polling or admitting it to a root scope.
-        let mut owned = self.recovery.own_child(ticket, child)?;
+        // A scoped root enters its generation group before exec. Membership is confirmed after pinning.
+        let mut owned = self.recovery.spawn_root(ticket, &mut command, |command| {
+            let entered = self.latency.spawn_enter();
+            let child = command.spawn();
+            if let Some(entered) = entered {
+                let pid = child.as_ref().ok().map(std::process::Child::id);
+                self.latency
+                    .spawn_return(entered, &assignment.output, ticket.request, pid);
+            }
+            child
+        })?;
         let deadline = manager_io_deadline(Instant::now() + WORKER_HANDSHAKE_LIMIT);
         let handshake = (|| -> Result<UnixStream> {
             let mut stream = loop {
