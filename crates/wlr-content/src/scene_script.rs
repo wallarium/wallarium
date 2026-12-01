@@ -239,13 +239,11 @@ impl SceneScriptPlan {
                     _ => return Err(invalid(name, "script on an array element")),
                 };
                 let binding = if path.len() == 1 {
-                    layer_binding(key).unwrap_or(
-                        if key == "volume" && layers[index].sound.is_some() {
-                            Binding::Volume
-                        } else {
-                            Binding::Detached
-                        },
-                    )
+                    layer_binding(key).unwrap_or_else(|| match key {
+                        "volume" if layers[index].sound.is_some() => Binding::Volume,
+                        "pointsize" if layers[index].kind == LayerKind::Text => Binding::Pointsize,
+                        _ => Binding::Detached,
+                    })
                 } else {
                     Binding::Detached
                 };
@@ -1413,6 +1411,7 @@ fn initial_value(
         Binding::Visible => ScriptValue::Bool(layer.visible),
         Binding::ParallaxDepth => ScriptValue::Vec2(layer.parallax_depth),
         Binding::Text => ScriptValue::Text(layer.text.clone()?),
+        Binding::Pointsize => ScriptValue::Number(layer.pointsize?),
         Binding::Volume => ScriptValue::Number(layer.sound?.volume),
         Binding::Detached => match initial? {
             Value::Bool(b) => ScriptValue::Bool(*b),

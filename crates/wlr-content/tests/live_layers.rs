@@ -487,6 +487,47 @@ fn text_pointsize_rebuilds_the_raster_and_is_restored_after_acknowledgement() {
 }
 
 #[test]
+fn pointsize_property_script_drives_the_raster() {
+    let fixture = Fixture::new(json!([
+        {"text":"12:00","font":"font.ttf","pointsize":{"value":16,"script":UPDATE}}
+    ]));
+    let mut live = fixture.load(|plan| {
+        let setup = plan.setup(0);
+        assert_eq!(setup.programs.len(), 1);
+        assert_eq!(
+            serde_json::to_value(setup.programs[0].binding).unwrap(),
+            json!("pointsize")
+        );
+        let mut outcome = plan.authored_outcome();
+        outcome.layers[0].changes.pointsize = Some(24.0);
+        outcome
+    });
+    let directly_loaded = |pointsize| {
+        let authored = Fixture::new(json!([
+            {"text":"12:00","font":"font.ttf","pointsize":pointsize}
+        ]));
+        wlr_content::load_scene(authored.path(), None).unwrap()
+    };
+    let at_init = directly_loaded(24);
+    let initial_texture = live.scene.images[0].source.as_texture().unwrap();
+    assert_eq!(Some(initial_texture), at_init.images[0].source.as_texture());
+
+    let changes = LayerChanges {
+        pointsize: Some(32.0),
+        ..LayerChanges::default()
+    };
+    let update = render(live.layers.update(0, &changes, &mut Vec::new()).unwrap());
+    let at_update = directly_loaded(32);
+    let pixels = update.texture.as_ref().expect("raster at 32 pt");
+    assert_eq!(Some(pixels), at_update.images[0].source.as_texture());
+    assert_eq!(
+        update.state.size,
+        [pixels.width as f32, pixels.height as f32]
+    );
+    assert!(update.state.visible);
+}
+
+#[test]
 fn failed_text_size_does_not_poison_same_string() {
     let fixture = Fixture::new(json!([
         {"text":{"value":"12:00","script":UPDATE},"font":"font.ttf","pointsize":15}
@@ -524,21 +565,23 @@ fn undrawable_init_pointsize_keeps_authored_text_and_other_layers() {
     let fixture = Fixture::new(json!([
         {"name":"Clock","text":{"value":"I","script":UPDATE},"font":"font.ttf","pointsize":16,
          "effects":[{"file":"unused.json","visible":false}]},
-        {"text":"I","font":"font.ttf","pointsize":16,"padding":225}
+        {"text":"I","font":"font.ttf","pointsize":16,"padding":225},
+        {"image":"models/sq.json","origin":{"value":"10 20 0","script":UPDATE}}
     ]));
     let resolved = wlr_content::resolve_project(fixture.path(), &Default::default()).unwrap();
     let plan = SceneScriptPlan::read(&resolved, None).unwrap().unwrap();
     let budget = SceneCpuBudget::from_mib(1).unwrap();
     let load = |outcome: &SceneOutcome| plan.load_live(&resolved, None, outcome, budget, None);
     let authored = load(&plan.authored_outcome()).unwrap();
-    let [authored_text, other] = authored.scene.images.as_slice() else {
-        panic!("both authored layers must draw");
+    let [authored_text, other, _] = authored.scene.images.as_slice() else {
+        panic!("all three authored layers must draw");
     };
     let authored_texture = authored_text.source.as_texture().unwrap();
     let other_texture = other.source.as_texture().unwrap();
     let expected_draws = [
         wlr_content::SceneDraw::Image(0),
         wlr_content::SceneDraw::Image(1),
+        wlr_content::SceneDraw::Image(2),
     ];
 
     // 300 pt fails rasterization. At 100 pt the raster fits, but its live canvas
@@ -579,6 +622,13 @@ fn undrawable_init_pointsize_keeps_authored_text_and_other_layers() {
                 .unwrap(),
             LayerChange::Unchanged
         ));
+        let next_frame = LayerChanges {
+            origin: Some([30.0, 20.0, 0.0]),
+            ..LayerChanges::default()
+        };
+        let moved = render(live.layers.update(2, &next_frame, &mut Vec::new()).unwrap());
+        assert_eq!(moved.image, 2);
+        assert_eq!(moved.state.origin, [30.0, 20.0, 0.0]);
         let smaller = LayerChanges {
             pointsize: Some(14.0),
             ..LayerChanges::default()

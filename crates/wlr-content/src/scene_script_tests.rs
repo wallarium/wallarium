@@ -223,6 +223,23 @@ fn apply_removes_scripts_and_writes_results_without_touching_unchanged_values() 
 }
 
 #[test]
+fn pointsize_scripts_bind_only_to_text_layers() {
+    let fixture = Fixture::new(json!([
+        {"text":"12:00","font":"font.ttf","pointsize":{"value":16,"script":IDENTITY}},
+        {"image":"models/plain.json","pointsize":{"value":20,"script":IDENTITY}}
+    ]));
+    let plan = fixture.plan().unwrap().unwrap();
+    let setup = plan.setup(0);
+    let [text, image] = setup.programs.as_slice() else {
+        panic!("expected one pointsize program per layer");
+    };
+    assert_eq!(text.binding, Binding::Pointsize);
+    assert_eq!(text.value, ScriptValue::Number(16.0));
+    assert_eq!(image.binding, Binding::Detached);
+    assert_eq!(image.value, ScriptValue::Number(20.0));
+}
+
+#[test]
 fn apply_writes_pointsize_over_the_authored_value_and_user_binding() {
     let fixture = Fixture::new(json!([
         {"text":"Title","pointsize":{"user":"speed","value":16,"script":IDENTITY,

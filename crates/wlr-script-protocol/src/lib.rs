@@ -57,6 +57,8 @@ pub enum Binding {
     Color,
     Visible,
     Text,
+    /// `pointsize` of a text layer, shared with `thisLayer.pointsize`.
+    Pointsize,
     ParallaxDepth,
     /// `volume` of a sound layer, shared with `thisLayer.volume`.
     Volume,

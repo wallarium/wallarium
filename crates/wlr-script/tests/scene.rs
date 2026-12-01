@@ -619,6 +619,62 @@ fn sandbox_has_no_eval_function_constructor_or_host_capabilities() {
 }
 
 #[test]
+fn pointsize_program_shares_its_value_with_this_layer() {
+    let mut text = layer("t", LayerKind::Text);
+    text.pointsize = Some(16.0);
+    let setup = setup(
+        vec![text],
+        vec![
+            program(
+                0,
+                Binding::Pointsize,
+                ScriptValue::Number(16.0),
+                "export function init() { return 24; }\n\
+                 export function update(v) { return v + 8; }",
+            ),
+            program(
+                0,
+                Binding::Detached,
+                ScriptValue::Number(0.0),
+                "export function init() { return thisLayer.pointsize; }",
+            ),
+        ],
+    );
+
+    let init = run(&setup, 0).unwrap();
+    assert_eq!(init.layers[0].changes.pointsize, Some(24.0));
+    assert_eq!(init.programs[0].value, None);
+    assert_eq!(init.programs[1].value, Some(ScriptValue::Number(24.0)));
+
+    let updated = run(&setup, 1).unwrap();
+    assert_eq!(updated.layers[0].changes.pointsize, Some(32.0));
+    assert_eq!(updated.programs[0].value, None);
+}
+
+#[test]
+fn pointsize_binding_requires_a_text_layer_with_a_size() {
+    let mut image = layer("i", LayerKind::Image);
+    image.pointsize = Some(16.0);
+    let mut text = layer("t", LayerKind::Text);
+    text.pointsize = None;
+    for owner in [image, text] {
+        let bad = setup(
+            vec![owner],
+            vec![program(
+                0,
+                Binding::Pointsize,
+                ScriptValue::Number(16.0),
+                "export function init() { return 24; }",
+            )],
+        );
+        assert!(matches!(
+            SceneVm::prepare(&bad, SceneLimits::default()),
+            Err(SceneError::Invalid(_))
+        ));
+    }
+}
+
+#[test]
 fn setup_bounds_are_checked_before_evaluation() {
     let mut bad = setup(
         vec![layer("a", LayerKind::Image)],

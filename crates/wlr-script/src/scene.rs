@@ -695,28 +695,34 @@ fn validate_setup(setup: &SceneSetup) -> Result<(), SceneError> {
                     Binding::Origin | Binding::Scale | Binding::Angles | Binding::Color,
                     ScriptValue::Vec3(_)
                 )
-                | (Binding::Alpha, ScriptValue::Number(_))
+                | (
+                    Binding::Alpha | Binding::Pointsize | Binding::Volume,
+                    ScriptValue::Number(_)
+                )
                 | (Binding::Visible, ScriptValue::Bool(_))
                 | (Binding::Text, ScriptValue::Text(_))
                 | (Binding::ParallaxDepth, ScriptValue::Vec2(_))
-                | (Binding::Volume, ScriptValue::Number(_))
         );
         if !kind_matches {
             return Err(SceneError::Invalid("binding kind"));
         }
-        if program.binding == Binding::Volume
-            && setup.layers[program.layer as usize].sound.is_none()
-        {
+        let owner = &setup.layers[program.layer as usize];
+        if program.binding == Binding::Volume && owner.sound.is_none() {
             return Err(SceneError::Invalid("volume binding without a sound layer"));
         }
-        if let Some(effect) = program.effect {
-            let owner = &setup.layers[program.layer as usize];
-            if program.binding != Binding::Detached
+        if program.binding == Binding::Pointsize
+            && (owner.kind != LayerKind::Text || owner.pointsize.is_none())
+        {
+            return Err(SceneError::Invalid(
+                "pointsize binding without a text layer",
+            ));
+        }
+        if let Some(effect) = program.effect
+            && (program.binding != Binding::Detached
                 || !matches!(program.value, ScriptValue::Bool(_))
-                || effect as usize >= owner.effects.len()
-            {
-                return Err(SceneError::Invalid("effect binding"));
-            }
+                || effect as usize >= owner.effects.len())
+        {
+            return Err(SceneError::Invalid("effect binding"));
         }
         source = source.saturating_add(program.source.len());
         let properties = serde_json::to_string(&program.properties)
