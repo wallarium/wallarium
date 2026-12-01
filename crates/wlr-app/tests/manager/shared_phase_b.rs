@@ -3,6 +3,7 @@
 //! to independent outputs. The CPU fixture runs synthetic group roots; a new
 //! generation's launch stops at the kernel admission, after the intent.
 use super::*;
+use crate::manager_runtime::control::ControlConn;
 use crate::manager_runtime::group_runtime::Launch;
 use crate::manager_runtime::group_runtime::transitions::seam;
 use wlr_control::protocol::{ErrorCode, Transition};
@@ -449,7 +450,10 @@ fn replacing_a_merge_candidate_owes_the_unchanged_member() {
     let server = &mut fixture.server;
     server.recovery.test_capability(&fixture.root);
     server
-        .commit_settings(&json!({"manager":{"shared_processes":true}}))
+        .commit_settings(
+            &mut ControlConn::internal(),
+            &json!({"manager":{"shared_processes":true}}),
+        )
         .unwrap();
     assert_eq!(planned_group(server, &["A", "B"]), "desk");
     assert!(server.groups.is_empty());

@@ -5078,6 +5078,8 @@ impl Server {
     }
 
     fn advance_group_retirement(&mut self, group: &mut GroupWorker) -> Result<()> {
+        use output_owners::{GroupSlot, IndependentSlot, Owner};
+
         let retiring_root = transitions::group_retiring(group);
         for index in 0..group.members.len() {
             if !group.members[index]

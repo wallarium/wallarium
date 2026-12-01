@@ -4683,13 +4683,12 @@ fn sigterm_keeps_first_batch_error_and_records_later_cleanup() {
     server.active.insert("A".into(), worker);
     server.persist(None, true).unwrap();
 
-    server
-        .terminate_until(
-            None,
-            &wlr_platform::StopToken::default(),
-            Instant::now() - Duration::from_secs(1),
-        )
-        .unwrap();
+    let cleanup = server.retire_until(
+        None,
+        &wlr_platform::StopToken::default(),
+        Instant::now() - Duration::from_secs(1),
+    );
+    server.finish_stop(cleanup).unwrap();
 
     let retired = &server.active["A"];
     assert_eq!(retired.ticket, ticket);

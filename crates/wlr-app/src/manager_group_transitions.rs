@@ -275,14 +275,14 @@ pub(crate) mod seam {
     use std::path::PathBuf;
 
     #[cfg(target_os = "linux")]
-    pub(in crate::manager_runtime::group_runtime) struct TestGroupRoot {
-        pub(in crate::manager_runtime::group_runtime) worker: super::Worker,
+    pub(in crate::manager_runtime) struct TestGroupRoot {
+        pub(in crate::manager_runtime) worker: super::Worker,
         pub(in crate::manager_runtime::group_runtime) scopes: PathBuf,
         pub(in crate::manager_runtime::group_runtime) hello_deadline: Option<std::time::Instant>,
     }
 
     #[cfg(target_os = "linux")]
-    pub(in crate::manager_runtime::group_runtime) const TEST_GROUP_TOKEN: &str = "synthetic";
+    pub(in crate::manager_runtime) const TEST_GROUP_TOKEN: &str = "synthetic";
 
     thread_local! {
         static FIT: RefCell<Option<CandidateFit>> = const { RefCell::new(None) };
@@ -320,7 +320,7 @@ pub(crate) mod seam {
     }
 
     #[cfg(target_os = "linux")]
-    pub(in crate::manager_runtime::group_runtime) fn hand_in_group_root_with_hello(
+    pub(in crate::manager_runtime) fn hand_in_group_root_with_hello(
         worker: super::Worker,
         scopes: PathBuf,
         hello_deadline: Option<std::time::Instant>,
@@ -335,9 +335,7 @@ pub(crate) mod seam {
     }
 
     #[cfg(target_os = "linux")]
-    pub(in crate::manager_runtime::group_runtime) fn take_group_root(
-        key: &str,
-    ) -> Option<TestGroupRoot> {
+    pub(in crate::manager_runtime) fn take_group_root(key: &str) -> Option<TestGroupRoot> {
         GROUP_ROOT.with(|cell| {
             let mut root = cell.borrow_mut();
             if root.as_ref().is_some_and(|root| root.worker.output == key) {
