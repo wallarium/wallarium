@@ -163,6 +163,7 @@ fn spatial_input(marker: bool) -> Image {
     let mut image = Image::solid([64, 48], [20, 12, 8, 255]);
     paint(&mut image, 12..36, 12..36, [230, 180, 90, 255]);
     if marker {
+        // The additive offscreen::marker() adds [180, 120, 40] to the [20, 12, 8] background.
         paint(&mut image, 40..56, 24..40, [200, 132, 48, 255]);
     }
     image
@@ -491,7 +492,9 @@ mod offscreen {
                     [1.0, 0.0, 0.0, 0.0],
                     [0.0, 1.0, 0.0, 0.0],
                     [0.0, 0.0, 1.0, 0.0],
-                    [16.0, -8.0, 0.0, 1.0],
+                    // Like the scene loader, use centered raster coordinates with +Y down.
+                    // (16, 8) places the marker at (48, 32), covering 40..56 by 24..40 in spatial_input.
+                    [16.0, 8.0, 0.0, 1.0],
                 ],
             },
             perspective_fov: 50.0f32.to_radians(),
