@@ -42,7 +42,8 @@ the mouse and the selected wallpaper, so the open window stays light.
 ### Details and applying
 
 Selecting a card opens the details panel: a large preview, title, type, tags, description and the
-compatibility verdict with reasons.
+compatibility verdict. The verdict is based on the project type; a scene that uses an
+unsupported feature is refused when you apply it, and **Details** in the message names the reason.
 
 1. Under the details, a map shows your monitors in their real arrangement, each with its current
    wallpaper. Click monitors to select them, or choose **All monitors**. A disconnected monitor can be
