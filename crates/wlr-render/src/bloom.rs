@@ -2,10 +2,9 @@
 //! output placement. All allocations are prepared once and reserved by the caller.
 
 use bytemuck::{Pod, Zeroable};
-use wgpu::util::DeviceExt;
 use wlr_content::BloomSettings;
 
-use super::{Gpu, RenderError, gpu_timing::Timing};
+use super::{Gpu, RenderError, gpu_timing::Timing, preparation::buffer_init};
 
 const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
 const MAX_TEXELS: u64 = 32_000_000;
@@ -140,7 +139,7 @@ impl Bloom {
         Self::reservation(scene, settings, snapshot.is_some())?;
         let sizes = extents(scene, settings)?;
         crate::preparation::checked(gpu, "global bloom", || {
-            Ok(Self::prepare(gpu, sizes, settings, output_format, snapshot))
+            Self::prepare(gpu, sizes, settings, output_format, snapshot)
         })
     }
 
@@ -150,7 +149,7 @@ impl Bloom {
         settings: BloomSettings,
         output_format: wgpu::TextureFormat,
         snapshot: Option<&wgpu::TextureView>,
-    ) -> Self {
+    ) -> Result<Self, RenderError> {
         let composition = snapshot
             .is_none()
             .then(|| Target::new(gpu, sizes.scene, "bloom-completed-scene"));
@@ -161,9 +160,9 @@ impl Bloom {
         let eighth = Target::new(gpu, sizes.eighth, "bloom-blur-x-eighth");
         let blurred = Target::new(gpu, sizes.eighth, "bloom-blur-y-eighth");
         let combined = Target::new(gpu, sizes.scene, "bloom-combined-scene");
-        let params = gpu
-            .device
-            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        let params = buffer_init(
+            &gpu.device,
+            &wgpu::util::BufferInitDescriptor {
                 label: Some("bloom-fixed-params"),
                 contents: bytemuck::bytes_of(&Params {
                     value: [
@@ -174,16 +173,18 @@ impl Bloom {
                     ],
                 }),
                 usage: wgpu::BufferUsages::UNIFORM,
-            });
-        let cover = gpu
-            .device
-            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            },
+        )?;
+        let cover = buffer_init(
+            &gpu.device,
+            &wgpu::util::BufferInitDescriptor {
                 label: Some("bloom-output-cover"),
                 contents: bytemuck::bytes_of(&Params {
                     value: [1.0, 1.0, 0.0, 0.0],
                 }),
                 usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            });
+            },
+        )?;
         let sampler = gpu.device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("bloom-linear-clamp-one-mip"),
             address_mode_u: wgpu::AddressMode::ClampToEdge,
@@ -296,7 +297,7 @@ impl Bloom {
             bind(&params, scene, &blurred.view),
             bind(&cover, &combined.view, &combined.view),
         ];
-        Self {
+        Ok(Self {
             #[cfg(all(test, target_os = "linux"))]
             scene: Target {
                 _texture: scene.texture().clone(),
@@ -312,7 +313,7 @@ impl Bloom {
             _params: params,
             cover,
             _sampler: sampler,
-        }
+        })
     }
 
     pub(super) fn composition_view(&self) -> Option<&wgpu::TextureView> {

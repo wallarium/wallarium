@@ -1168,7 +1168,7 @@ impl SourceCore {
         at: Instant,
     ) -> Result<bool, RenderError> {
         if let Some(producer) = self.producer.as_mut() {
-            producer.presented();
+            producer.presented(receipt.publication);
         }
         if let Err(error) = add_count(&mut self.totals.native_presented[index], 1) {
             return Err(self.fail(error));

@@ -10,10 +10,9 @@
 
 use std::time::Duration;
 
-use wgpu::util::DeviceExt;
 use wlr_content::{ImageMesh, ImagePuppet, PoseScratch, SceneImage};
 
-use crate::{Gpu, RenderError};
+use crate::{Gpu, RenderError, preparation::buffer_init};
 
 /// Local XY per vertex, two f32.
 const POSITION_BYTES: u64 = 8;
@@ -121,19 +120,19 @@ impl MeshDraw {
                 "mesh-positions",
                 bytemuck::cast_slice(&mesh.local),
                 wgpu::BufferUsages::VERTEX,
-            ),
+            )?,
             uvs: upload(
                 gpu,
                 "mesh-uvs",
                 bytemuck::cast_slice(&mesh.uv),
                 wgpu::BufferUsages::VERTEX,
-            ),
+            )?,
             indices: upload(
                 gpu,
                 "mesh-indices",
                 bytemuck::cast_slice(&mesh.indices),
                 wgpu::BufferUsages::INDEX,
-            ),
+            )?,
             index_count,
             pose: None,
         })
@@ -168,9 +167,9 @@ impl MeshDraw {
         pose.write(gpu, &positions, Duration::ZERO);
         Ok(Self {
             positions,
-            uvs: gpu
-                .device
-                .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            uvs: buffer_init(
+                &gpu.device,
+                &wgpu::util::BufferInitDescriptor {
                     label: Some("puppet-uvs"),
                     contents: bytemuck::cast_slice(
                         &model
@@ -180,14 +179,16 @@ impl MeshDraw {
                             .collect::<Vec<_>>(),
                     ),
                     usage: wgpu::BufferUsages::VERTEX,
-                }),
-            indices: gpu
-                .device
-                .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                },
+            )?,
+            indices: buffer_init(
+                &gpu.device,
+                &wgpu::util::BufferInitDescriptor {
                     label: Some("puppet-indices"),
                     contents: bytemuck::cast_slice(model.triangles()),
                     usage: wgpu::BufferUsages::INDEX,
-                }),
+                },
+            )?,
             index_count,
             pose: Some(pose),
         })
@@ -236,13 +237,20 @@ impl PuppetPose {
     }
 }
 
-fn upload(gpu: &Gpu, label: &str, contents: &[u8], usage: wgpu::BufferUsages) -> wgpu::Buffer {
-    gpu.device
-        .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+fn upload(
+    gpu: &Gpu,
+    label: &str,
+    contents: &[u8],
+    usage: wgpu::BufferUsages,
+) -> Result<wgpu::Buffer, RenderError> {
+    buffer_init(
+        &gpu.device,
+        &wgpu::util::BufferInitDescriptor {
             label: Some(label),
             contents,
             usage,
-        })
+        },
+    )
 }
 
 /// Opaque, translucent and additive composite pipelines for indexed meshes,

@@ -72,16 +72,9 @@ fn a_press_only_captures_hit_layers_and_releases_outside() {
     assert!(at(&mut pointer, -3.0, &[]).is_empty());
 }
 
-#[test]
-fn group_clip_limits_hover_but_preserves_capture_coordinates() {
-    use crate::scene_script_live::{
-        Clock, FrameInputs, Inputs,
-        tests::{Project, SIZE, gpu, load_live_with, shader_worker},
-    };
-    use std::time::Duration;
-    use wlr_render::SceneRenderer;
-
-    let project = Project::new(serde_json::json!([
+/// A cursor layer inside a passthrough composition group that clips it.
+fn clipped_cursor_project() -> crate::scene_script_live::tests::Project {
+    let project = crate::scene_script_live::tests::Project::new(serde_json::json!([
         {"id": 1, "image": "models/compose.json", "origin": "1 1 0", "size": "2 2"},
         {"id": 2, "image": "models/sq.json", "parent": 1, "size": "4 4",
          "origin": {"value": "1 1 0", "script": "export function cursorDown(event) {}"}}
@@ -114,6 +107,64 @@ fn group_clip_limits_hover_but_preserves_capture_coordinates() {
               gl_FragColor = texSample2D(g_Texture0, uv);
           }",
     );
+    project
+}
+
+#[test]
+fn refill_cursor_geometry_reuses_layer_and_clip_buffers() {
+    use crate::scene_script_live::{
+        CursorGeometry,
+        tests::{gpu, load_live_with, shader_worker},
+    };
+    use wlr_render::SceneRenderer;
+
+    let project = clipped_cursor_project();
+    let (mut scene, mut live) = load_live_with(&project, Some(&shader_worker()));
+    live.prepare_scene(&mut scene);
+    let gpu = gpu();
+    let mut renderer = SceneRenderer::new(&gpu, &scene, wgpu::TextureFormat::Rgba8Unorm).unwrap();
+    let mut geometry = CursorGeometry::default();
+    live.refill_cursor_geometry(&renderer, &mut geometry);
+    let capacities = geometry.capacities();
+    assert!(capacities[0] > 0, "the scene has a cursor layer");
+    assert!(
+        capacities[1] > 0,
+        "the cursor layer is clipped by its group"
+    );
+    let addresses = geometry.buffer_addresses();
+    let revision = geometry.revision;
+
+    // The passthrough group cannot be placed live; move the clipped cursor layer.
+    assert_eq!(scene.images.len(), 2, "the group and its cursor layer");
+    let layer = &scene.images[1];
+    let mut moved = wlr_content::ImageLayerState {
+        origin: layer.origin,
+        size: layer.size,
+        scale: layer.scale,
+        angles: layer.angles,
+        color: layer.color,
+        visible: true,
+    };
+    for step in [0.25_f32, 0.5, 0.75] {
+        moved.origin[0] = layer.origin[0] + step;
+        renderer.set_image_layer(&gpu, 1, &moved).unwrap();
+        live.refill_cursor_geometry(&renderer, &mut geometry);
+        assert_ne!(geometry.revision, revision, "step {step}");
+        assert_eq!(geometry.capacities(), capacities, "step {step}");
+        assert_eq!(geometry.buffer_addresses(), addresses, "step {step}");
+    }
+}
+
+#[test]
+fn group_clip_limits_hover_but_preserves_capture_coordinates() {
+    use crate::scene_script_live::{
+        Clock, FrameInputs, Inputs,
+        tests::{SIZE, gpu, load_live_with, shader_worker},
+    };
+    use std::time::Duration;
+    use wlr_render::SceneRenderer;
+
+    let project = clipped_cursor_project();
     let (mut scene, mut live) = load_live_with(&project, Some(&shader_worker()));
     live.prepare_scene(&mut scene);
     let gpu = gpu();

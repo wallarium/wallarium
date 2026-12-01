@@ -684,7 +684,10 @@ pub(super) fn report_prepared<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{ImageTarget, MAX_TEXTURE_SIDE, SceneRenderer};
+    use crate::{
+        ImageTarget, MAX_TEXTURE_SIDE, SceneRenderer, UPLOAD_STAGING_FLUSH_BYTES_OVERRIDE,
+        UPLOAD_STAGING_FLUSH_FAULT, UploadStagingFlushFault,
+    };
     use std::time::Duration;
     use wlr_content::shader::{compiler, model::CompilerRoute};
     use wlr_content::{BlendMode, DecodedImage, PassContext, SceneSnapshotRead};
@@ -859,6 +862,129 @@ mod tests {
             assert_eq!(capture(&mut renderer), control_frame);
             scene.images.pop();
         }
+    }
+
+    const RETRY_FAILED_IMAGE: usize = 2;
+
+    fn prepare_with_retry_upload_fault(
+        gpu: &Gpu,
+        fault: Option<UploadStagingFlushFault>,
+    ) -> Result<(SceneRenderer, RejectedPrefixes), RenderError> {
+        struct RestoreFaults {
+            image_oom: Option<usize>,
+            flush_fault: Option<UploadStagingFlushFault>,
+        }
+        impl Drop for RestoreFaults {
+            fn drop(&mut self) {
+                IMAGE_OOM.set(self.image_oom);
+                UPLOAD_STAGING_FLUSH_FAULT.set(self.flush_fault);
+            }
+        }
+
+        let scene = scene_with_images(vec![
+            texture_image(true, PIXEL),
+            texture_image(false, [255; 4]),
+            texture_image(false, [255; 4]),
+        ]);
+        let _restore = RestoreFaults {
+            image_oom: IMAGE_OOM.replace(Some(RETRY_FAILED_IMAGE)),
+            flush_fault: UPLOAD_STAGING_FLUSH_FAULT.replace(fault),
+        };
+        SceneRenderer::prepare_with_admission(gpu, &scene, FORMAT, 0, false, false)
+    }
+
+    #[test]
+    fn retry_upload_staging_flush_failure_is_fatal() {
+        let gpu = Gpu::new(Gpu::instance(), None).expect("GPU required for scene preparation");
+        let (renderer, rejected) = prepare_with_retry_upload_fault(&gpu, None)
+            .expect("prepare a shorter prefix after OOM");
+        assert_eq!(
+            renderer.discarded_images(),
+            RETRY_FAILED_IMAGE..RETRY_FAILED_IMAGE + 1
+        );
+        assert!(
+            rejected
+                .reason_for(RETRY_FAILED_IMAGE)
+                .contains("Out of Memory")
+        );
+        drop(renderer);
+
+        let Err(error) =
+            prepare_with_retry_upload_fault(&gpu, Some(UploadStagingFlushFault::PollFailure))
+        else {
+            panic!("a failed upload staging flush must abort scene preparation");
+        };
+        assert!(
+            matches!(&error, RenderError::UploadFlush(message) if message == "injected poll failure"),
+            "unexpected retry failure: {error:?}"
+        );
+    }
+
+    #[test]
+    fn retry_upload_staging_submit_failure_reports_its_cause() {
+        let gpu = Gpu::new(Gpu::instance(), None).expect("GPU required for scene preparation");
+        let Err(error) =
+            prepare_with_retry_upload_fault(&gpu, Some(UploadStagingFlushFault::SubmitValidation))
+        else {
+            panic!("a failed upload staging submit must abort scene preparation");
+        };
+        assert!(
+            matches!(&error, RenderError::UploadFlush(message) if message.starts_with("submit: ")),
+            "unexpected retry failure: {error:?}"
+        );
+    }
+
+    #[test]
+    fn candidate_upload_staging_flush_failure_is_fatal() {
+        struct RestoreFlush {
+            threshold: Option<u64>,
+            fault: Option<UploadStagingFlushFault>,
+        }
+        impl Drop for RestoreFlush {
+            fn drop(&mut self) {
+                UPLOAD_STAGING_FLUSH_BYTES_OVERRIDE.set(self.threshold);
+                UPLOAD_STAGING_FLUSH_FAULT.set(self.fault);
+            }
+        }
+
+        let gpu = Gpu::new(Gpu::instance(), None).expect("GPU required for scene preparation");
+        let scene = scene_with_images(vec![
+            texture_image(true, PIXEL),
+            texture_image(false, [255; 4]),
+            texture_image(false, [255; 4]),
+        ]);
+        // Every texture upload flushes; only the first flush fails, so the
+        // retry drain and a shorter candidate would otherwise succeed.
+        let _restore = RestoreFlush {
+            threshold: UPLOAD_STAGING_FLUSH_BYTES_OVERRIDE.replace(Some(1)),
+            fault: UPLOAD_STAGING_FLUSH_FAULT
+                .replace(Some(UploadStagingFlushFault::PollFailureOnce)),
+        };
+        let result = SceneRenderer::prepare_with_admission(&gpu, &scene, FORMAT, 0, false, false);
+        let Err(error) = result else {
+            panic!("a flush failure while building a candidate must abort scene preparation");
+        };
+        assert!(
+            matches!(&error, RenderError::UploadFlush(message) if message == "injected poll failure"),
+            "unexpected candidate failure: {error:?}"
+        );
+    }
+
+    #[test]
+    fn retry_upload_staging_scope_error_keeps_retrying() {
+        let gpu = Gpu::new(Gpu::instance(), None).expect("GPU required for scene preparation");
+        let (renderer, rejected) =
+            prepare_with_retry_upload_fault(&gpu, Some(UploadStagingFlushFault::Validation))
+                .expect("prepare a shorter prefix after the retry flush reports a scope error");
+        assert_eq!(
+            renderer.discarded_images(),
+            RETRY_FAILED_IMAGE..RETRY_FAILED_IMAGE + 1
+        );
+        assert!(
+            rejected
+                .reason_for(RETRY_FAILED_IMAGE)
+                .contains("Out of Memory")
+        );
     }
 
     #[test]

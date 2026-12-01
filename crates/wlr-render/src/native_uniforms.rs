@@ -14,7 +14,7 @@ pub(super) struct State {
     pub queue_writes: Option<u64>,
 }
 impl State {
-    // make_pass initializes through create_buffer_init; first use needs no
+    // make_pass initializes through buffer_init; first use needs no
     // redundant queue upload for prepared immutable/material parameters.
     pub fn initialized(dependency: Dependency) -> Self {
         Self {

@@ -3,6 +3,39 @@
 //! callers must not move preparation to another thread or await inside it.
 use crate::{Gpu, RenderError, SceneRenderer};
 
+/// Creates a buffer with initial contents. wgpu's `create_buffer_init` panics
+/// when the buffer is invalid, preventing preparation from reporting the scoped
+/// GPU error and retrying.
+///
+/// # Errors
+/// Returns an initialization error if the mapped range cannot be obtained.
+pub(crate) fn buffer_init(
+    device: &wgpu::Device,
+    desc: &wgpu::util::BufferInitDescriptor<'_>,
+) -> Result<wgpu::Buffer, RenderError> {
+    let mapped_at_creation = !desc.contents.is_empty();
+    let size =
+        (desc.contents.len() as wgpu::BufferAddress).next_multiple_of(wgpu::COPY_BUFFER_ALIGNMENT);
+    let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+        label: desc.label,
+        size,
+        usage: desc.usage,
+        mapped_at_creation,
+    });
+    if mapped_at_creation {
+        buffer
+            .get_mapped_range_mut(..)
+            .map_err(|error| {
+                let label = desc.label.unwrap_or("<unlabeled>");
+                RenderError::Initialization(format!("failed to map buffer {label:?}: {error}"))
+            })?
+            .slice(..desc.contents.len())
+            .copy_from_slice(desc.contents);
+        buffer.unmap();
+    }
+    Ok(buffer)
+}
+
 pub(super) fn checked<T>(
     gpu: &Gpu,
     stage: &'static str,
@@ -61,9 +94,10 @@ pub(super) fn finish<T>(
     captured: Option<RenderError>,
 ) -> Result<T, RenderError> {
     match candidate {
-        // A nested preparation already identified the originating stage. Outer
-        // validation fallout must not erase its category or source chain.
-        Err(error @ RenderError::Preparation { .. }) => Err(error),
+        // A nested preparation already identified the originating stage, and a
+        // failed upload flush is fatal for the device. Outer scope fallout must
+        // not erase either or turn it into a retryable failure.
+        Err(error @ (RenderError::Preparation { .. } | RenderError::UploadFlush(_))) => Err(error),
         candidate => match captured {
             Some(error) => Err(error), // Drops even a fully constructed candidate.
             None => candidate,
@@ -120,6 +154,24 @@ mod tests {
         );
         assert_eq!(dropped.get(), 3);
         assert_eq!(finish(Ok(17), None).unwrap(), 17);
+    }
+
+    #[test]
+    fn upload_flush_failure_survives_captured_scope_errors() {
+        let captured = RenderError::Preparation {
+            stage: "scene",
+            source: wgpu::Error::OutOfMemory {
+                source: Box::new(std::io::Error::other("submit fallout")),
+            },
+        };
+        let result: Result<(), _> = finish(
+            Err(RenderError::UploadFlush("wait: lost device".into())),
+            Some(captured),
+        );
+        assert!(
+            matches!(&result, Err(RenderError::UploadFlush(message)) if message == "wait: lost device"),
+            "{result:?}"
+        );
     }
 
     #[test]
@@ -191,6 +243,37 @@ mod tests {
                 source: wgpu::Error::OutOfMemory { .. }
             })
         ));
+    }
+
+    #[test]
+    fn buffer_init_returns_scoped_validation_error_and_recovers() {
+        let gpu = Gpu::new(Gpu::instance(), None).expect("offscreen Vulkan GPU");
+        let invalid = wgpu::util::BufferInitDescriptor {
+            label: Some("buffer control"),
+            contents: &[0; 16],
+            // Gpu does not enable MAPPABLE_PRIMARY_BUFFERS, so MAP_READ
+            // cannot be combined with VERTEX.
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::VERTEX,
+        };
+        let result = checked(&gpu, "buffer control", || {
+            let candidate = buffer_init(&gpu.device, &invalid);
+            assert!(candidate.is_err());
+            candidate
+        });
+        assert!(matches!(
+            result,
+            Err(RenderError::Preparation {
+                stage: "buffer control",
+                source: wgpu::Error::Validation { .. }
+            })
+        ));
+
+        let valid = wgpu::util::BufferInitDescriptor {
+            usage: wgpu::BufferUsages::VERTEX,
+            ..invalid
+        };
+        checked(&gpu, "buffer control", || buffer_init(&gpu.device, &valid))
+            .expect("valid vertex buffer after a scoped validation error");
     }
 
     #[test]

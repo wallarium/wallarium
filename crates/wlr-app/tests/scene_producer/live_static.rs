@@ -53,8 +53,17 @@ fn tick_in_flight(producer: &mut SceneProducer) -> bool {
 
 pub(crate) fn cursor_scene(
     gpu: &wlr_render::Gpu,
+    size: [u32; 2],
+    centers: &[[u32; 2]],
+) -> (SceneProducer, Vec<wlr_content::ImageLayerState>) {
+    cursor_scene_with_shake(gpu, size, centers, None)
+}
+
+fn cursor_scene_with_shake(
+    gpu: &wlr_render::Gpu,
     [width, height]: [u32; 2],
     centers: &[[u32; 2]],
+    shake: Option<wlr_content::CameraShake>,
 ) -> (SceneProducer, Vec<wlr_content::ImageLayerState>) {
     let objects: Vec<_> = centers
         .iter()
@@ -76,7 +85,7 @@ pub(crate) fn cursor_scene(
         }))
         .unwrap(),
     );
-    let (scene, live) = load(
+    let (mut scene, live) = load(
         &project.resolved(),
         None,
         Some(&worker()),
@@ -90,6 +99,7 @@ pub(crate) fn cursor_scene(
     .unwrap()
     .unwrap()
     .unwrap();
+    scene.shake = shake;
     let layers = scene
         .images
         .iter()
@@ -151,6 +161,104 @@ pub(crate) fn cursor_tick(producer: &mut SceneProducer) -> Vec<CursorEvent> {
 }
 
 #[test]
+fn changing_shake_reuses_cursor_geometry_after_presentation() {
+    let gpu = gpu();
+    let shake = wlr_content::CameraShake {
+        amplitude: 2.0,
+        roughness: 0.0,
+        speed: 1.0,
+    };
+    let (mut producer, _) = cursor_scene_with_shake(&gpu, SIZE, &[[8, 16]], Some(shake));
+    let mut previous_revision = None;
+    let mut initial_capacities = None;
+    let mut layer_buffers = std::collections::BTreeSet::new();
+    for index in 0..12 {
+        let frame = producer
+            .produce(&gpu, Duration::from_millis(index * 16), 0, Some(SIZE))
+            .unwrap();
+        producer.presented(frame.publication());
+        let revision = producer.renderer.hit_geometry_revision();
+        assert_ne!(previous_revision, Some(revision), "frame {index}");
+        previous_revision = Some(revision);
+
+        let geometry = producer.pointer.presented_geometry().unwrap();
+        assert_eq!(geometry.revision, revision);
+        let capacities = geometry.capacities();
+        assert!(capacities[0] > 0, "the scene has a cursor layer");
+        assert_eq!(*initial_capacities.get_or_insert(capacities), capacities);
+        layer_buffers.insert(geometry.buffer_addresses()[0]);
+    }
+    // Refilling a recycled snapshot keeps its layer buffer: no buffer per frame.
+    assert!(
+        layer_buffers.len() <= producer.cursor_geometry_allocations,
+        "{} layer buffers for {} snapshots",
+        layer_buffers.len(),
+        producer.cursor_geometry_allocations,
+    );
+    assert!(
+        producer.cursor_geometry_allocations <= 3,
+        "allocated {} cursor snapshots for 12 frames",
+        producer.cursor_geometry_allocations,
+    );
+}
+
+#[test]
+fn queued_down_pins_cursor_geometry_across_presentations() {
+    let gpu = gpu();
+    let (mut producer, mut layers) = cursor_scene(&gpu, SIZE, &[[8, 16]]);
+    let geometry = cursor_geometry(1, SIZE);
+    producer.surface_input(SurfaceInputEvent::Geometry(geometry));
+    let first = producer
+        .produce(&gpu, Duration::ZERO, 0, Some(SIZE))
+        .unwrap();
+    producer.presented(first.publication());
+    let down_revision = producer.pointer.presented_geometry().unwrap().revision;
+    cursor_button(
+        &mut producer,
+        geometry,
+        1,
+        SurfacePointerKind::LeftDown {
+            position: [9.0, 16.0],
+        },
+    );
+
+    // The second frame displaces the snapshot held by the queued Down. The
+    // third needs another allocation because the first two are still in use.
+    for (millis, x, allocations) in [(16, 40.0, 2), (32, 48.0, 3)] {
+        layers[0].origin[0] = x;
+        producer
+            .renderer
+            .set_image_layer(&gpu, 0, &layers[0])
+            .unwrap();
+        let frame = producer
+            .produce(&gpu, Duration::from_millis(millis), 0, Some(SIZE))
+            .unwrap();
+        assert_eq!(producer.cursor_geometry_allocations, allocations);
+        producer.presented(frame.publication());
+    }
+
+    let edge = producer.pointer.scene_edges().front().unwrap();
+    assert_eq!(edge.geometry.as_ref().unwrap().revision, down_revision);
+    assert_ne!(
+        producer.pointer.presented_geometry().unwrap().revision,
+        down_revision
+    );
+    let events = cursor_tick(&mut producer);
+    assert_eq!(
+        events
+            .iter()
+            .find(|event| event.kind == CursorEventKind::Down),
+        Some(&CursorEvent {
+            kind: CursorEventKind::Down,
+            layer: 0,
+            captured: false,
+            world: [9.0, 16.0, 0.0],
+            local: [5.0, 4.0, 0.0],
+        }),
+    );
+}
+
+#[test]
 fn deferred_down_uses_presented_geometry() {
     use CursorEventKind::{Click, Down, Up};
 
@@ -158,9 +266,10 @@ fn deferred_down_uses_presented_geometry() {
     let (mut producer, mut layers) = cursor_scene(&gpu, SIZE, &[[8, 16], [40, 16]]);
     let geometry = cursor_geometry(1, SIZE);
     producer.surface_input(SurfaceInputEvent::Geometry(geometry));
-    producer
+    let frame = producer
         .produce(&gpu, Duration::ZERO, 0, Some(SIZE))
         .unwrap();
+    producer.presented(frame.publication());
 
     // A write to the live renderer can precede the frame that shows it.
     layers[1].origin[0] = 8.0;
@@ -181,9 +290,10 @@ fn deferred_down_uses_presented_geometry() {
         .renderer
         .set_image_layer(&gpu, 0, &layers[0])
         .unwrap();
-    producer
+    let frame = producer
         .produce(&gpu, Duration::from_millis(16), 0, Some(SIZE))
         .unwrap();
+    producer.presented(frame.publication());
 
     let down = CursorEvent {
         kind: Down,
@@ -213,9 +323,10 @@ fn deferred_down_uses_presented_geometry() {
         .renderer
         .set_image_layer(&gpu, 0, &layers[0])
         .unwrap();
-    producer
+    let frame = producer
         .produce(&gpu, Duration::from_millis(32), 0, Some(SIZE))
         .unwrap();
+    producer.presented(frame.publication());
 
     let events = cursor_tick(&mut producer);
     assert_eq!(
@@ -248,9 +359,10 @@ fn captured_move_uses_presented_geometry() {
     let (mut producer, mut layers) = cursor_scene(&gpu, SIZE, &[[8, 16]]);
     let geometry = cursor_geometry(1, SIZE);
     producer.surface_input(SurfaceInputEvent::Geometry(geometry));
-    producer
+    let frame = producer
         .produce(&gpu, Duration::ZERO, 0, Some(SIZE))
         .unwrap();
+    producer.presented(frame.publication());
     cursor_button(
         &mut producer,
         geometry,
@@ -304,9 +416,10 @@ fn resize_cancel_keeps_last_world_position() {
     let (mut producer, _) = cursor_scene(&gpu, original, &[[50, 50]]);
     let geometry = cursor_geometry(1, original);
     producer.surface_input(SurfaceInputEvent::Geometry(geometry));
-    producer
+    let frame = producer
         .produce(&gpu, Duration::ZERO, 0, Some(original))
         .unwrap();
+    producer.presented(frame.publication());
     cursor_button(
         &mut producer,
         geometry,
@@ -326,9 +439,10 @@ fn resize_cancel_keeps_last_world_position() {
 
     let resized = [100, 100];
     producer.surface_input(SurfaceInputEvent::Geometry(cursor_geometry(2, resized)));
-    producer
+    let frame = producer
         .produce(&gpu, Duration::from_millis(16), 0, Some(resized))
         .unwrap();
+    producer.presented(frame.publication());
     assert_eq!(
         cursor_tick(&mut producer),
         [
@@ -343,6 +457,59 @@ fn resize_cancel_keeps_last_world_position() {
             },
         ]
     );
+}
+
+#[test]
+fn leave_after_a_presented_resize_cancels_at_the_presented_point() {
+    use crate::scene_pointer::{PointerEdge, SceneEdge};
+
+    let gpu = gpu();
+    let original = [200, 100];
+    let (mut producer, _) = cursor_scene(&gpu, original, &[[50, 50]]);
+    producer.surface_input(SurfaceInputEvent::Geometry(cursor_geometry(1, original)));
+    let frame = producer
+        .produce(&gpu, Duration::ZERO, 0, Some(original))
+        .unwrap();
+    producer.presented(frame.publication());
+
+    // The press for the resized surface arrives before the resized frame is shown.
+    let resized = [100, 100];
+    let geometry = cursor_geometry(2, resized);
+    producer.surface_input(SurfaceInputEvent::Geometry(geometry));
+    let frame = producer
+        .produce(&gpu, Duration::from_millis(16), 0, Some(resized))
+        .unwrap();
+    cursor_button(
+        &mut producer,
+        geometry,
+        1,
+        SurfacePointerKind::LeftDown {
+            position: [20.0, 50.0],
+        },
+    );
+    let before = producer.pointer.script_sample();
+    producer.presented(frame.publication());
+    let presented = producer.pointer.script_sample();
+    assert!(presented.is_some());
+    assert_ne!(
+        before, presented,
+        "the resized placement maps the sample elsewhere"
+    );
+
+    producer.surface_input(SurfaceInputEvent::Pointer(SurfacePointerEvent {
+        geometry,
+        ordinal: 2,
+        left_pressed: false,
+        kind: SurfacePointerKind::Leave,
+    }));
+    let Some(SceneEdge {
+        edge: PointerEdge::Cancel { point },
+        ..
+    }) = producer.pointer.scene_edges().back()
+    else {
+        panic!("Leave ends the held press with a Cancel edge");
+    };
+    assert_eq!(*point, presented);
 }
 
 fn update_tick(producer: &mut SceneProducer, time: Duration) -> Vec<Content> {

@@ -8,7 +8,6 @@ use std::{
 };
 
 use bytemuck::{Pod, Zeroable};
-use wgpu::util::DeviceExt;
 use wlr_content::{
     ParticleAlpha, ParticleAlphaComposition, ParticleAlphaOscillation, ParticleAngularMotion,
     ParticleBlend, ParticleColorChange, ParticleControlPointAttract, ParticleEmitterShape,
@@ -19,7 +18,7 @@ use wlr_cpu::{
     frame_pool::{self, PoolTiming},
 };
 
-use crate::{Gpu, ImageTarget, RenderError, gpu_timing::Timing};
+use crate::{Gpu, ImageTarget, RenderError, gpu_timing::Timing, preparation::buffer_init};
 
 #[path = "particle_atlas.rs"]
 mod atlas;
@@ -2735,13 +2734,14 @@ impl ParticleRenderer {
             .collect::<Result<Vec<_>, _>>()?;
         let mut systems = Vec::with_capacity(plan.templates.len());
         for (system, (simulation, params)) in plan.templates.iter().zip(prepared) {
-            let uniform = gpu
-                .device
-                .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            let uniform = buffer_init(
+                &gpu.device,
+                &wgpu::util::BufferInitDescriptor {
                     label: Some("particle-camera-model"),
                     contents: bytemuck::bytes_of(&params),
                     usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-                });
+                },
+            )?;
             let source = match &system.texture {
                 wlr_content::ParticleTexture::Static(image) => {
                     DrawSource::Static(ImageTarget::upload(gpu, image)?)

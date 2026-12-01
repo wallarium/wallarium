@@ -12,7 +12,7 @@
 use std::{collections::VecDeque, sync::Arc};
 
 use wlr_platform::{PointerCancelReason, SurfaceInputEvent, SurfacePointerKind};
-use wlr_render::Placement;
+use wlr_render::{Placement, shared_scene::Publication};
 
 use crate::{pointer_input::SurfaceAdmission, scene_script_live::CursorGeometry};
 
@@ -57,6 +57,13 @@ impl PointerPlacement {
     }
 }
 
+/// The placement and hit geometry of one scene publication.
+pub(crate) struct PointerFrame {
+    pub(crate) publication: Publication,
+    pub(crate) placement: PointerPlacement,
+    pub(crate) geometry: Option<Arc<CursorGeometry>>,
+}
+
 /// Pending button transition in scene UV with the frame used for hit testing.
 pub(crate) struct SceneEdge {
     pub(crate) edge: PointerEdge,
@@ -71,7 +78,7 @@ pub(crate) struct ScenePointer {
     admission: SurfaceAdmission,
     sample: Option<[f64; 2]>,
     sample_in_scene: Option<[f64; 2]>,
-    presented: Option<(PointerPlacement, Option<Arc<CursorGeometry>>)>,
+    presented: Option<PointerFrame>,
     inside: bool,
     left_down: bool,
     edges: VecDeque<SceneEdge>,
@@ -87,22 +94,31 @@ impl ScenePointer {
     pub(crate) fn script_sample(&self) -> Option<[f64; 2]> {
         if self.inside {
             self.sample
-                .and_then(|uv| self.presented.as_ref()?.0.map(uv))
+                .and_then(|uv| self.presented.as_ref()?.placement.map(uv))
         } else {
             self.sample_in_scene
         }
     }
 
-    pub(crate) fn present(
-        &mut self,
-        placement: PointerPlacement,
-        geometry: Option<Arc<CursorGeometry>>,
-    ) {
-        self.presented = Some((placement, geometry));
+    pub(crate) fn present(&mut self, frame: PointerFrame) -> Option<Arc<CursorGeometry>> {
+        if self.inside
+            && let Some(uv) = self.sample
+        {
+            // A sample taken before this frame was shown used the previous
+            // placement. Queued edges keep their points; a later Cancel must not.
+            self.sample_in_scene = frame.placement.map(uv);
+        }
+        self.presented
+            .replace(frame)
+            .and_then(|frame| frame.geometry)
+    }
+
+    pub(crate) fn presented_frame(&self) -> Option<&PointerFrame> {
+        self.presented.as_ref()
     }
 
     pub(crate) fn presented_geometry(&self) -> Option<&Arc<CursorGeometry>> {
-        self.presented.as_ref()?.1.as_ref()
+        self.presented.as_ref()?.geometry.as_ref()
     }
 
     /// Whether the last position still represents a hover over this surface.
@@ -144,7 +160,7 @@ impl ScenePointer {
         }
         let point = |uv| match edge {
             PointerEdge::Cancel { .. } => self.sample_in_scene,
-            _ => self.presented.as_ref()?.0.map(uv),
+            _ => self.presented.as_ref()?.placement.map(uv),
         };
         self.edges.push_back(SceneEdge {
             edge: edge.map_point(point),
@@ -235,7 +251,7 @@ impl ScenePointer {
             self.sample_in_scene = self
                 .presented
                 .as_ref()
-                .and_then(|(placement, _)| placement.map(uv));
+                .and_then(|frame| frame.placement.map(uv));
             self.inside = true;
         }
     }

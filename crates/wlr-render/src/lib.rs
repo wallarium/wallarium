@@ -172,7 +172,6 @@ use std::{
     time::Duration,
 };
 pub use visible_crop::{ENV as VISIBLE_CROP_ENV, VisibleCrop};
-use wgpu::util::DeviceExt;
 use wlr_content::load_trace::{self, Phase};
 use wlr_content::{
     BlendMode, DecodedImage, ImageEffect, MAX_SCENE_IMAGES, Scene, SceneImage, Vec3Slot, Vec3Target,
@@ -196,6 +195,10 @@ pub enum RenderError {
     },
     #[error("GPU readback failed: {0}")]
     Readback(String),
+    /// Submitting or waiting for pending preparation uploads failed. The device
+    /// cannot take further preparation work, so no shorter candidate is tried.
+    #[error("GPU upload staging flush failed: {0}")]
+    UploadFlush(String),
     /// A composition named a production that is no longer the renderer's current one.
     /// The caller should produce again (or skip the output); no state was changed.
     #[error("publication {requested:?} is not the current production {current:?}")]
@@ -224,33 +227,109 @@ pub struct Gpu {
 /// twice at the preparation peak.
 const UPLOAD_STAGING_FLUSH_BYTES: u64 = 64 << 20;
 
+#[cfg(test)]
+#[derive(Clone, Copy)]
+enum UploadStagingFlushFault {
+    /// Every flush fails before any work.
+    PollFailure,
+    /// The next flush fails before any work; later flushes succeed.
+    PollFailureOnce,
+    /// A validation error outside the submit scope; the flush itself succeeds.
+    Validation,
+    /// A validation error inside the submit scope, reported as a failed submit.
+    SubmitValidation,
+}
+
+#[cfg(test)]
+thread_local! {
+    static UPLOAD_STAGING_FLUSH_FAULT: std::cell::Cell<Option<UploadStagingFlushFault>> =
+        const { std::cell::Cell::new(None) };
+    static UPLOAD_STAGING_FLUSH_BYTES_OVERRIDE: std::cell::Cell<Option<u64>> =
+        const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+fn create_invalid_test_buffer(device: &wgpu::Device, label: &'static str) {
+    // Gpu does not enable MAPPABLE_PRIMARY_BUFFERS.
+    drop(device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some(label),
+        size: 16,
+        usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::VERTEX,
+        mapped_at_creation: false,
+    }));
+}
+
 impl Gpu {
     /// Accounts `bytes` of just-written preparation uploads; past
     /// [`UPLOAD_STAGING_FLUSH_BYTES`] submits the pending writes and waits for
     /// them so wgpu can release their staging memory before the next upload.
     ///
     /// # Errors
-    /// Reports a device poll failure (lost device or timeout).
+    /// Reports [`RenderError::UploadFlush`] when the submit or the wait fails.
     fn bound_upload_staging(&self, bytes: u64) -> Result<(), RenderError> {
         let pending = self
             .staged_upload_bytes
             .fetch_add(bytes, Ordering::Relaxed)
             .saturating_add(bytes);
-        if pending < UPLOAD_STAGING_FLUSH_BYTES {
+        #[cfg(test)]
+        let threshold = UPLOAD_STAGING_FLUSH_BYTES_OVERRIDE
+            .get()
+            .unwrap_or(UPLOAD_STAGING_FLUSH_BYTES);
+        #[cfg(not(test))]
+        let threshold = UPLOAD_STAGING_FLUSH_BYTES;
+        if pending < threshold {
             return Ok(());
         }
         self.flush_upload_staging()
     }
 
+    /// Submits pending queue writes and waits for them.
+    ///
+    /// # Errors
+    /// Reports [`RenderError::UploadFlush`] with the submit error captured by its
+    /// own scope, or with the wait failure (lost device or timeout).
     fn flush_upload_staging(&self) -> Result<(), RenderError> {
+        #[cfg(test)]
+        let fault = UPLOAD_STAGING_FLUSH_FAULT.get();
+        #[cfg(test)]
+        match fault {
+            Some(UploadStagingFlushFault::PollFailure) => {
+                return Err(RenderError::UploadFlush("injected poll failure".into()));
+            }
+            Some(UploadStagingFlushFault::PollFailureOnce) => {
+                UPLOAD_STAGING_FLUSH_FAULT.set(None);
+                return Err(RenderError::UploadFlush("injected poll failure".into()));
+            }
+            Some(UploadStagingFlushFault::Validation) => {
+                create_invalid_test_buffer(&self.device, "upload staging flush validation fault");
+            }
+            Some(UploadStagingFlushFault::SubmitValidation) | None => {}
+        }
+
         self.staged_upload_bytes.store(0, Ordering::Relaxed);
+        // A failed submit reports to the current error scope and still returns its
+        // index; waiting on that index then fails with an unrelated error. Scope the
+        // submit itself so its own cause is reported. Every scope is always popped.
+        let internal = self.device.push_error_scope(wgpu::ErrorFilter::Internal);
+        let memory = self.device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
+        let validation = self.device.push_error_scope(wgpu::ErrorFilter::Validation);
+        #[cfg(test)]
+        if matches!(fault, Some(UploadStagingFlushFault::SubmitValidation)) {
+            create_invalid_test_buffer(&self.device, "upload staging submit validation fault");
+        }
         let submission = self.queue.submit([]);
+        let validation_error = pollster::block_on(validation.pop());
+        let memory_error = pollster::block_on(memory.pop());
+        let internal_error = pollster::block_on(internal.pop());
+        if let Some(error) = memory_error.or(internal_error).or(validation_error) {
+            return Err(RenderError::UploadFlush(format!("submit: {error}")));
+        }
         self.device
             .poll(wgpu::PollType::Wait {
                 submission_index: Some(submission),
                 timeout: Some(Duration::from_secs(20)),
             })
-            .map_err(|error| RenderError::Input(format!("upload staging flush: {error}")))?;
+            .map_err(|error| RenderError::UploadFlush(format!("wait: {error}")))?;
         Ok(())
     }
     /// Graphics APIs the renderer uses on this OS.
@@ -1818,7 +1897,7 @@ impl ImagePreparation<'_> {
                         [snapshot, snapshot, snapshot],
                         target,
                         reflection_params(&frame, scene_size, [0.; 2]),
-                    )));
+                    )?));
                     Some(target)
                 } else {
                     None
@@ -2083,7 +2162,7 @@ impl ImagePreparation<'_> {
                                 [current, if mode == 1 { mask } else { base }, noise],
                                 out,
                                 p,
-                            )
+                            )?
                             .with_uniform_dependency(if mode == 1 {
                                 native_uniforms::Dependency::Time
                             } else {
@@ -2122,7 +2201,7 @@ impl ImagePreparation<'_> {
                         [current, mask, normal],
                         out,
                         p,
-                    )));
+                    )?));
                     current = out;
                 }
                 ImageEffect::AudioPulse(pulse) => {
@@ -2216,7 +2295,7 @@ impl ImagePreparation<'_> {
                             [current, mask, current],
                             out,
                             p,
-                        )
+                        )?
                         .with_uniform_dependency(native_uniforms::Dependency::Audio),
                     ));
                     current = out;
@@ -2241,7 +2320,7 @@ impl ImagePreparation<'_> {
                         p.v[5][..3].copy_from_slice(&binding.value);
                     }
                     let pass = authored::checked(gpu, || {
-                        Ok(make_pass(
+                        make_pass(
                             gpu,
                             layout,
                             [
@@ -2253,7 +2332,7 @@ impl ImagePreparation<'_> {
                             [current, mask, current],
                             out,
                             p,
-                        ))
+                        )
                     })?;
                     passes.push(PreparedPass::Native(
                         pass.with_uniform_dependency(native_uniforms::Dependency::Material),
@@ -2304,7 +2383,7 @@ impl ImagePreparation<'_> {
             [current, blend_prefix.unwrap_or(current), current],
             0,
             p,
-        );
+        )?;
         let frame_fixed = matches!(
             &image.source,
             wlr_content::ImageSource::AuthoredBase(pass)
@@ -2537,7 +2616,8 @@ impl SceneRenderer {
             })
             .collect();
         let mut retrying = false;
-        let (renderer, rejected) = gpu_budget::ScenePlan::admit(
+        let mut flush_error = None;
+        let admission = gpu_budget::ScenePlan::admit(
             gpu,
             scene,
             output_format,
@@ -2546,21 +2626,38 @@ impl SceneRenderer {
             #[cfg(test)]
             draw_empty_composition_groups,
             |plan| {
-                if retrying {
-                    // Pending queue writes can keep the dropped candidate's textures alive.
-                    // Drain them before allocating the next candidate. Its own transaction
-                    // will report any persistent device failure.
-                    let _ = preparation::checked(gpu, "scene retry uploads", || {
-                        gpu.flush_upload_staging()
-                    });
+                if retrying && flush_error.is_none() {
+                    // Drain the dropped candidate's writes before retrying. Discard
+                    // scope errors from those writes and keep any flush failure.
+                    drop(preparation::checked(gpu, "scene retry uploads", || {
+                        flush_error = gpu.flush_upload_staging().err();
+                        Ok(())
+                    }));
                 }
-                let candidate = preparation::checked_scene(gpu, || {
+                if let Some(error) = &flush_error {
+                    // Admission may call us again. Keep the original error for the caller.
+                    return Err(RenderError::Input(error.to_string()));
+                }
+                match preparation::checked_scene(gpu, || {
                     Self::build_scene(gpu, scene, output_format, &color_blend_paths, plan)
-                });
-                retrying = candidate.is_err();
-                candidate
+                }) {
+                    // A flush while building fails every shorter candidate as well.
+                    Err(error @ RenderError::UploadFlush(_)) => {
+                        let copy = RenderError::Input(error.to_string());
+                        flush_error = Some(error);
+                        Err(copy)
+                    }
+                    candidate => {
+                        retrying = candidate.is_err();
+                        candidate
+                    }
+                }
             },
-        )?;
+        );
+        if let Some(error) = flush_error {
+            return Err(error);
+        }
+        let (renderer, rejected) = admission?;
         if let Some(timing) = &renderer.timing {
             timing.write_layout(&renderer, scene);
         }
@@ -2865,7 +2962,7 @@ impl SceneRenderer {
                 [target; 3],
                 target,
                 params,
-            );
+            )?;
             let rgb = prefix_color_writes();
             let mut prefix_pipelines = vec![
                 scene_pipeline_with_mask(
@@ -4810,7 +4907,7 @@ fn make_pass(
     inputs: [usize; 3],
     output: usize,
     params: Params,
-) -> Pass {
+) -> Result<Pass, RenderError> {
     make_pass_with_views(
         gpu,
         layout,
@@ -4830,16 +4927,17 @@ fn make_pass_with_views(
     inputs: [usize; 3],
     output: usize,
     params: Params,
-) -> Pass {
-    let uniform = gpu
-        .device
-        .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+) -> Result<Pass, RenderError> {
+    let uniform = preparation::buffer_init(
+        &gpu.device,
+        &wgpu::util::BufferInitDescriptor {
             label: Some("pass-uniform"),
             contents: bytemuck::bytes_of(&params),
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-        });
+        },
+    )?;
     let bind = pass_bind_group(gpu, layout, samplers, views, &uniform);
-    Pass {
+    Ok(Pass {
         bind,
         uniform,
         params,
@@ -4847,7 +4945,7 @@ fn make_pass_with_views(
         output,
         uploads: native_uniforms::State::initialized(native_uniforms::Dependency::Time),
         scissor: None,
-    }
+    })
 }
 
 fn pass_bind_group(
