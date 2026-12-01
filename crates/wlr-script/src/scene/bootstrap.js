@@ -250,6 +250,7 @@
     center: 'center', centre: 'center', left: 'left', right: 'right', top: 'top', bottom: 'bottom',
     topleft: 'topleft', topright: 'topright', bottomleft: 'bottomleft', bottomright: 'bottomright',
   };
+  const SKIP_LAYER_VALUE = {};
   const handles = new WeakMapC();
   const layers = [];
   const order = [];
@@ -276,22 +277,28 @@
     if (!p.touched) { p.touched = true; touchedPrograms[touchedPrograms.length] = p; }
   }
   function isTextProperty(key) { return key === 'text' || key === 'pointsize'; }
-  function setLayer(rec, key, value) {
-    const kind = LAYER_KINDS[key];
-    if (isTextProperty(key) && rec.kind !== 'text') unsupported('layer.' + key + ' on a non-text layer');
+  function layerValue(kind, key, value, prefix = 'layer.') {
+    if (isTextProperty(key) && kind !== 'text') unsupported(prefix + key + ' on a non-text layer');
     let v;
     if (key === 'pointsize') {
-      if (value === undefined) return;
+      if (value === undefined) return SKIP_LAYER_VALUE;
       if (typeof value !== 'number') throw new TypeErrorC('layer.pointsize must be a number');
       if (!isFiniteNumber(value) || value <= 0) throw new RangeErrorC('layer.pointsize must be finite and positive');
       v = value;
     } else {
-      v = convert(kind, value, 'layer.' + key);
+      v = convert(LAYER_KINDS[key], value, 'layer.' + key);
     }
     if (key === 'alignment') {
       if (!hasOwn(ALIGNMENTS, v)) unsupported('layer.alignment ' + slice.call(v, 0, 32));
       v = ALIGNMENTS[v];
     }
+    return v;
+  }
+  function setLayer(rec, key, value) {
+    storeLayer(rec, key, layerValue(rec.kind, key, value));
+  }
+  function storeLayer(rec, key, v) {
+    if (v === SKIP_LAYER_VALUE) return;
     // Modules return the same value every frame: a write that leaves an
     // reported value as it is marks nothing. An unchanged authored point size
     // also needs no report; a clone still sends its config on its first write.
@@ -770,7 +777,8 @@
         image = readText(c.image, 'createLayer image');
         if (image.length === 0 || image.length > MAX_NAME) throw new TypeErrorC('createLayer image path');
       }
-      for (const key of keysOf(c)) {
+      const keys = keysOf(c);
+      for (const key of keys) {
         if (key !== 'image' && !hasOwn(LAYER_KINDS, key) && key !== 'name') unsupported('thisScene.createLayer option ' + slice.call(key, 0, 32));
       }
       const base = template === null ? {
@@ -778,8 +786,17 @@
         origin: [canvas[0] / 2, canvas[1] / 2, 0], scale: [1, 1, 1], angles: [0, 0, 0],
         alpha: 1, color: [1, 1, 1], visible: true, text: null, parallax_depth: [0, 0], alignment: 'center',
       } : template.init;
+      const name = c.name;
+      const layerName = typeof name === 'string' ? readText(name, 'layer name') : '';
+      // Read script-owned configuration and convert it before registering the layer.
+      const values = [];
+      for (const key of keys) {
+        if (hasOwn(LAYER_KINDS, key)) {
+          values[values.length] = [key, layerValue(base.kind, key, c[key], 'thisScene.createLayer option ')];
+        }
+      }
       const rec = newLayer({
-        name: typeof c.name === 'string' ? readText(c.name, 'layer name') : '',
+        name: layerName,
         kind: base.kind,
         origin: base.origin, scale: base.scale, angles: base.angles,
         alpha: base.alpha, color: base.color, visible: base.visible, text: base.text,
@@ -790,8 +807,8 @@
         workshop: current && typeof current.workshop === 'string' ? current.workshop : null,
         template: template === null ? null : template.id,
       });
-      for (const key of keysOf(c)) {
-        if (hasOwn(LAYER_KINDS, key) && (!isTextProperty(key) || rec.kind === 'text')) setLayer(rec, key, c[key]);
+      for (let i = 0; i < values.length; ++i) {
+        storeLayer(rec, values[i][0], values[i][1]);
       }
       return rec.handle;
     },

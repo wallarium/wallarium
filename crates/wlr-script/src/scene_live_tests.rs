@@ -2,7 +2,7 @@
 use std::{cell::Cell, sync::mpsc};
 
 use super::*;
-use crate::{CreatedLayer, LayerChanges};
+use crate::{Binding, CreatedLayer, LayerChanges, LayerInit, LayerKind, ProgramInit, ScriptValue};
 
 fn layer(origin: Option<[f64; 3]>) -> LayerOutcome {
     LayerOutcome {
@@ -13,6 +13,63 @@ fn layer(origin: Option<[f64; 3]>) -> LayerOutcome {
             ..LayerChanges::default()
         },
     }
+}
+
+fn authored_layer(i: usize, kind: LayerKind) -> LayerInit {
+    LayerInit {
+        name: format!("layer {i}"),
+        kind,
+        origin: [100.0, 50.0, 0.0],
+        scale: [1.0; 3],
+        angles: [0.0; 3],
+        alpha: 1.0,
+        color: [1.0; 3],
+        visible: true,
+        text: (kind == LayerKind::Text).then(|| "init".into()),
+        pointsize: (kind == LayerKind::Text).then_some(32.0),
+        parallax_depth: [1.0, 1.0],
+        alignment: "center".into(),
+        effects: Vec::new(),
+        parent: None,
+        texture_animation: None,
+        sound: None,
+        solid: None,
+    }
+}
+fn program(layer: usize, binding: Binding, value: ScriptValue, source: &str) -> ProgramInit {
+    ProgramInit {
+        layer: u32::try_from(layer).unwrap(),
+        property: format!("objects/{layer}/test"),
+        binding,
+        value,
+        source: source.into(),
+        properties: serde_json::Map::new(),
+        effect: None,
+    }
+}
+fn scene(layers: Vec<LayerInit>, programs: Vec<ProgramInit>) -> SceneSetup {
+    SceneSetup {
+        canvas: [1920.0, 1080.0],
+        epoch_millis: 0,
+        seed: 1,
+        layers,
+        programs,
+        user_properties: serde_json::Map::new(),
+    }
+}
+
+fn setup(layers: usize) -> SceneSetup {
+    scene(
+        (0..layers)
+            .map(|i| authored_layer(i, LayerKind::Image))
+            .collect(),
+        vec![program(
+            0,
+            Binding::Detached,
+            ScriptValue::Bool(true),
+            "export function init() {}",
+        )],
+    )
 }
 
 fn outcome(layers: Vec<LayerOutcome>) -> SceneOutcome {
@@ -34,7 +91,7 @@ fn first_delta_is_complete_and_later_deltas_carry_only_changes() {
     let full = SceneDelta::between(None, &first);
     assert_eq!(full.layers.len(), 2);
     assert!(full.order.is_some() && full.diagnostics.is_some());
-    let mut state = SceneState::initial(full, 2, 1).unwrap();
+    let mut state = SceneState::initial(full, &setup(2)).unwrap();
     assert_eq!(state.outcome(), &first);
 
     let unchanged = SceneDelta::between(Some(&first), &first);
@@ -53,7 +110,7 @@ fn first_delta_is_complete_and_later_deltas_carry_only_changes() {
 #[test]
 fn created_layers_and_order_changes_are_structural() {
     let first = outcome(vec![layer(None)]);
-    let mut state = SceneState::initial(SceneDelta::between(None, &first), 1, 1).unwrap();
+    let mut state = SceneState::initial(SceneDelta::between(None, &first), &setup(1)).unwrap();
     let mut grown = first.clone();
     grown.layers.push(LayerOutcome {
         created: Some(CreatedLayer {
@@ -75,7 +132,7 @@ fn created_layers_and_order_changes_are_structural() {
 #[test]
 fn invalid_deltas_leave_the_state_unchanged() {
     let first = outcome(vec![layer(None)]);
-    let mut state = SceneState::initial(SceneDelta::between(None, &first), 1, 1).unwrap();
+    let mut state = SceneState::initial(SceneDelta::between(None, &first), &setup(1)).unwrap();
     let gap = SceneDelta {
         layers: vec![(5, layer(None))],
         ..SceneDelta::default()
@@ -105,7 +162,9 @@ fn invalid_deltas_leave_the_state_unchanged() {
 #[test]
 fn invalid_pointsize_deltas_are_refused_without_updating_the_state() {
     let first = outcome(vec![layer(None)]);
-    let mut state = SceneState::initial(SceneDelta::between(None, &first), 1, 1).unwrap();
+    let mut setup = setup(1);
+    setup.layers[0] = authored_layer(0, LayerKind::Text);
+    let mut state = SceneState::initial(SceneDelta::between(None, &first), &setup).unwrap();
     for value in [0.0, -1.0, f64::NAN, f64::INFINITY] {
         let mut changed = layer(None);
         changed.changes.pointsize = Some(value);
@@ -126,13 +185,13 @@ fn incomplete_first_delta_is_refused() {
     let first = outcome(vec![layer(None)]);
     let mut partial = SceneDelta::between(None, &first);
     partial.order = None;
-    assert!(SceneState::initial(partial, 1, 1).is_err());
+    assert!(SceneState::initial(partial, &setup(1)).is_err());
 }
 
 #[test]
 fn appended_diagnostics_are_reported_once() {
     let first = outcome(vec![layer(None)]);
-    let mut state = SceneState::initial(SceneDelta::between(None, &first), 1, 1).unwrap();
+    let mut state = SceneState::initial(SceneDelta::between(None, &first), &setup(1)).unwrap();
     let mut noisy = first.clone();
     noisy.diagnostics = vec!["module 0 threw".into()];
     let effect = state
@@ -514,7 +573,14 @@ fn scene_tick_cost() {
     ] {
         for n in [10usize, 100, 190, 1000, 4096] {
             let first = outcome((0..n).map(make).collect());
-            let mut state = SceneState::initial(SceneDelta::between(None, &first), n, 1).unwrap();
+            let mut setup = setup(n);
+            for (i, outcome) in first.layers.iter().enumerate() {
+                if outcome.changes.text.is_some() {
+                    setup.layers[i] = authored_layer(i, LayerKind::Text);
+                }
+            }
+            let authored: Vec<_> = setup.layers.iter().map(AuthoredLayer::of).collect();
+            let mut state = SceneState::initial(SceneDelta::between(None, &first), &setup).unwrap();
             // A typical tick: one layer moved.
             let mut next = first.clone();
             next.layers[n / 2].changes.origin = Some([7.0, 7.0, 7.0]);
@@ -530,7 +596,8 @@ fn scene_tick_cost() {
                 black_box(black_box(&next).clone());
             });
             let validate = median_ns(|| {
-                crate::scene::validate_outcome(black_box(&next), n, 1, None).unwrap();
+                crate::scene::validate_outcome(black_box(&next), &authored, setup.programs.len())
+                    .unwrap();
             });
             let between = median_ns(|| {
                 black_box(SceneDelta::between(
@@ -577,63 +644,21 @@ fn median_ns(mut f: impl FnMut()) -> f64 {
 fn scene_child_tick_cost() {
     use std::hint::black_box;
 
-    use crate::{Binding, LayerInit, LayerKind, ProgramInit, SceneVm, ScriptValue};
-
     const MOVING: &str =
         "export function update(value) { return new Vec3(engine.runtime % 100, 0, 0); }";
     const STILL: &str = "export function update(value) { return value; }";
     const LABEL: &str = "export function update(value) { return 'static label'; }";
     const SHOWN: &str = "export function update(value) { return true; }";
 
-    fn layer(i: usize, kind: LayerKind) -> LayerInit {
-        LayerInit {
-            name: format!("layer {i}"),
-            kind,
-            origin: [100.0, 50.0, 0.0],
-            scale: [1.0; 3],
-            angles: [0.0; 3],
-            alpha: 1.0,
-            color: [1.0; 3],
-            visible: true,
-            text: (kind == LayerKind::Text).then(|| "init".into()),
-            pointsize: (kind == LayerKind::Text).then_some(32.0),
-            parallax_depth: [1.0, 1.0],
-            alignment: "center".into(),
-            effects: Vec::new(),
-            parent: None,
-            texture_animation: None,
-            sound: None,
-            solid: None,
-        }
-    }
-    fn program(layer: usize, binding: Binding, value: ScriptValue, source: &str) -> ProgramInit {
-        ProgramInit {
-            layer: u32::try_from(layer).unwrap(),
-            property: format!("objects/{layer}/test"),
-            binding,
-            value,
-            source: source.into(),
-            properties: serde_json::Map::new(),
-            effect: None,
-        }
-    }
-    fn scene(layers: Vec<LayerInit>, programs: Vec<ProgramInit>) -> SceneSetup {
-        SceneSetup {
-            canvas: [1920.0, 1080.0],
-            epoch_millis: 0,
-            seed: 1,
-            layers,
-            programs,
-            user_properties: serde_json::Map::new(),
-        }
-    }
     let origin = ScriptValue::Vec3([100.0, 50.0, 0.0]);
     // Uniform: image layers, one origin program on layer 0 (moving or still).
     // Corpus: like workshop 3122339805 (190 layers: 100 text, 90 image; text
     // programs on 35 layers, visibility on 10, origin on 3, one of which moves).
     let uniform = |n: usize, moves: bool| {
         scene(
-            (0..n).map(|i| layer(i, LayerKind::Image)).collect(),
+            (0..n)
+                .map(|i| authored_layer(i, LayerKind::Image))
+                .collect(),
             vec![program(
                 0,
                 Binding::Origin,
@@ -660,7 +685,10 @@ fn scene_child_tick_cost() {
             let source = if moves && i == 110 { MOVING } else { STILL };
             program(i, Binding::Origin, origin.clone(), source)
         }));
-        scene((0..190).map(|i| layer(i, kind(i))).collect(), programs)
+        scene(
+            (0..190).map(|i| authored_layer(i, kind(i))).collect(),
+            programs,
+        )
     };
     let mut cases: Vec<(String, SceneSetup, bool)> = Vec::new();
     for n in [10usize, 13, 100, 1000, 4096] {

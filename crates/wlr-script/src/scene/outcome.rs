@@ -1,8 +1,8 @@
 //! Typed scene runtime result. Produced by trusted bootstrap code that shares
 //! the heap with untrusted modules, therefore validated field by field.
 use wlr_script_protocol::{
-    LayerOutcome, MAX_DIAGNOSTIC_BYTES, MAX_DIAGNOSTICS, MAX_LAYER_EFFECTS, MAX_SCENE_LAYERS,
-    ProgramOutcome, SceneOutcome,
+    LayerInit, LayerKind, LayerOutcome, MAX_DIAGNOSTIC_BYTES, MAX_DIAGNOSTICS, MAX_LAYER_EFFECTS,
+    MAX_SCENE_LAYERS, ProgramOutcome, SceneOutcome,
 };
 
 use super::{SceneError, check_name, check_numbers, check_text, validate_sound, validate_value};
@@ -19,22 +19,37 @@ const ALIGNMENTS: [&str; 9] = [
     "bottomright",
 ];
 
+/// Which kind-specific properties an authored layer may report.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct AuthoredLayer {
+    sound: bool,
+    text: bool,
+}
+
+impl AuthoredLayer {
+    pub(crate) fn of(init: &LayerInit) -> Self {
+        Self {
+            sound: init.sound.is_some(),
+            text: init.kind == LayerKind::Text,
+        }
+    }
+}
+
 /// Checks the whole outcome. The incremental path (`SceneState::apply`)
 /// checks the same rules part by part.
 pub(crate) fn validate_outcome(
     outcome: &SceneOutcome,
-    authored: usize,
+    authored: &[AuthoredLayer],
     programs: usize,
-    sound_layers: Option<&[bool]>,
 ) -> Result<(), SceneError> {
     validate_counts(
         outcome.layers.len(),
-        authored,
+        authored.len(),
         outcome.programs.len(),
         programs,
     )?;
     for (index, layer) in outcome.layers.iter().enumerate() {
-        validate_layer_outcome(index, layer, authored, sound_layers)?;
+        validate_layer_outcome(index, layer, authored)?;
     }
     validate_order(&outcome.order, outcome.layers.len(), |id| {
         outcome.layers[id].destroyed
@@ -57,36 +72,40 @@ pub(crate) fn validate_counts(
     Ok(())
 }
 
-/// One layer at `index`; `sound_layers` is `None` on the host, whose merged
-/// copy does not know layer kinds.
+/// Checks a layer's identity and properties against the authored scene.
 pub(crate) fn validate_layer_outcome(
     index: usize,
     layer: &LayerOutcome,
-    authored: usize,
-    sound_layers: Option<&[bool]>,
+    authored: &[AuthoredLayer],
 ) -> Result<(), SceneError> {
     let invalid = SceneError::Invalid;
-    match (&layer.created, index < authored) {
-        (None, true) => {
+    let authored_layer = authored.get(index);
+    let is_text = match (&layer.created, authored_layer) {
+        (None, Some(init)) => {
             if layer.destroyed {
                 return Err(invalid("authored layer destroyed"));
             }
+            init.text
         }
-        (Some(created), false) => {
-            match created.template {
-                Some(template) if (template as usize) < authored => {
+        (Some(created), None) => {
+            let text = match created.template {
+                Some(template) => {
+                    let init = authored
+                        .get(template as usize)
+                        .ok_or(invalid("created layer template"))?;
                     if !created.asset.is_empty() {
                         return Err(invalid("created layer template with asset"));
                     }
+                    init.text
                 }
-                Some(_) => return Err(invalid("created layer template")),
                 None => {
                     if created.asset.is_empty() {
                         return Err(invalid("created layer asset"));
                     }
                     check_name(&created.asset)?;
+                    false
                 }
-            }
+            };
             if let Some(workshop) = &created.workshop
                 && (workshop.is_empty()
                     || workshop.len() > 32
@@ -94,9 +113,10 @@ pub(crate) fn validate_layer_outcome(
             {
                 return Err(invalid("created layer workshop id"));
             }
+            text
         }
         _ => return Err(invalid("created layer identity")),
-    }
+    };
     let changes = &layer.changes;
     for vector in [changes.origin, changes.scale, changes.angles, changes.color]
         .into_iter()
@@ -115,6 +135,9 @@ pub(crate) fn validate_layer_outcome(
     {
         return Err(invalid("layer texture animation position"));
     }
+    if !is_text && (changes.text.is_some() || changes.pointsize.is_some()) {
+        return Err(invalid("text property on a non-text layer"));
+    }
     if let Some(text) = &changes.text {
         check_text(text)?;
     }
@@ -124,10 +147,7 @@ pub(crate) fn validate_layer_outcome(
         return Err(invalid("layer pointsize"));
     }
     if let Some(sound) = &changes.sound {
-        // Only authored sound layers carry sound state. The host's
-        // merged copy does not know layer kinds; it ignores sound
-        // state of layers that are not its sound layers.
-        if sound_layers.is_some_and(|kinds| !kinds.get(index).copied().unwrap_or(false)) {
+        if !authored_layer.is_some_and(|init| init.sound) {
             return Err(invalid("sound state on a non-sound layer"));
         }
         validate_sound(sound)?;

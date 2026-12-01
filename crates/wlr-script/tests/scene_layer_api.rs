@@ -738,6 +738,110 @@ fn image_pointsize_is_undefined_and_refuses_writes() {
 }
 
 #[test]
+fn create_layer_with_an_invalid_pointsize_leaves_the_scene_unchanged() {
+    let source = r"
+        export function init() {
+            const count = thisScene.getLayerCount();
+            const names = () => thisScene.enumerateLayers().map(layer => layer.name).join(',');
+            const order = names();
+            let unchanged = true;
+            for (const pointsize of [0, -1, NaN, Infinity]) {
+                const config = thisScene.getInitialLayerConfig('log');
+                config.pointsize = pointsize;
+                let rejected = false;
+                try {
+                    thisScene.createLayer(config);
+                } catch (error) {
+                    rejected = error instanceof RangeError;
+                }
+                unchanged = rejected && thisScene.getLayerCount() === count &&
+                    names() === order && unchanged;
+            }
+            return unchanged;
+        }";
+    let outcome = run(
+        &setup(
+            vec![
+                layer("log", LayerKind::Text),
+                layer("image", LayerKind::Image),
+            ],
+            vec![program(
+                0,
+                Binding::Detached,
+                ScriptValue::Bool(false),
+                source,
+            )],
+        ),
+        0,
+    )
+    .unwrap();
+    assert!(outcome.programs[0].live, "{:?}", outcome.diagnostics);
+    assert_eq!(outcome.programs[0].value, Some(ScriptValue::Bool(true)));
+    assert_eq!(outcome.layers.len(), 2);
+    assert_eq!(outcome.order, [0, 1]);
+}
+
+#[test]
+fn create_layer_refuses_text_properties_on_an_image_config() {
+    for (key, value) in [("pointsize", "25"), ("text", "'x'")] {
+        let source = format!(
+            "export function init() {{ thisScene.createLayer({{image: 'models/bar.json', {key}: {value}}}); }}"
+        );
+        let setup = setup(
+            vec![layer("image", LayerKind::Image)],
+            vec![program(
+                0,
+                Binding::Detached,
+                ScriptValue::Bool(true),
+                &source,
+            )],
+        );
+        assert!(
+            matches!(
+                SceneVm::prepare(&setup, SceneLimits::default()),
+                Err(SceneError::Unsupported(api))
+                    if api == format!("thisScene.createLayer option {key} on a non-text layer")
+            ),
+            "{key}"
+        );
+    }
+}
+
+#[test]
+fn setup_refuses_pointsize_outside_text_layers() {
+    for (kind, pointsize, error) in [
+        (LayerKind::Text, None, "text layer pointsize"),
+        (LayerKind::Text, Some(0.0), "text layer pointsize"),
+        (LayerKind::Text, Some(f64::NAN), "text layer pointsize"),
+        (LayerKind::Text, Some(-1.0), "text layer pointsize"),
+        (
+            LayerKind::Image,
+            Some(16.0),
+            "pointsize on a non-text layer",
+        ),
+    ] {
+        let mut authored = layer("layer", kind);
+        authored.pointsize = pointsize;
+        let setup = setup(
+            vec![authored],
+            vec![program(
+                0,
+                Binding::Detached,
+                ScriptValue::Bool(true),
+                "export function init() {}",
+            )],
+        );
+        assert!(
+            matches!(
+                SceneVm::prepare(&setup, SceneLimits::default()),
+                Err(SceneError::Invalid(reason)) if reason == error
+            ),
+            "{kind:?} with {pointsize:?}"
+        );
+    }
+}
+
+#[test]
 fn invalid_text_pointsize_disables_the_module() {
     for (value, error) in [
         ("0", "RangeError"),

@@ -16,6 +16,7 @@ use std::{
 use serde::{Deserialize, Serialize};
 use wlr_process::supervisor::Supervised;
 
+use crate::scene::AuthoredLayer;
 use crate::{
     LayerOutcome, ProgramOutcome, SceneError, SceneLimits, SceneOutcome, SceneSetup, SceneTick,
     SceneVm, SceneWorkerError,
@@ -99,23 +100,16 @@ pub struct DeltaEffect {
 #[derive(Clone, Debug, PartialEq)]
 pub struct SceneState {
     outcome: SceneOutcome,
-    authored: usize,
+    authored: Vec<AuthoredLayer>,
     programs: usize,
-    /// Per authored layer: a sound layer. `None` on the host, which does not
-    /// know layer kinds (sound state of other layers is ignored there).
-    sound_layers: Option<Vec<bool>>,
 }
 
 impl SceneState {
-    /// Builds the state from the first reply, which must be complete.
+    /// Builds the state from the first complete reply and the setup sent to the VM.
     ///
     /// # Errors
     /// Incomplete or invalid first reply.
-    pub fn initial(
-        delta: SceneDelta,
-        authored: usize,
-        programs: usize,
-    ) -> Result<Self, SceneError> {
+    pub fn initial(delta: SceneDelta, setup: &SceneSetup) -> Result<Self, SceneError> {
         let mut state = Self {
             outcome: SceneOutcome {
                 layers: Vec::new(),
@@ -123,9 +117,8 @@ impl SceneState {
                 programs: Vec::new(),
                 diagnostics: Vec::new(),
             },
-            authored,
-            programs,
-            sound_layers: None,
+            authored: setup.layers.iter().map(AuthoredLayer::of).collect(),
+            programs: setup.programs.len(),
         };
         let complete = delta.order.is_some()
             && delta.diagnostics.is_some()
@@ -154,15 +147,13 @@ impl SceneState {
     /// State of a VM from its first, already validated outcome.
     pub(crate) fn from_outcome(
         outcome: SceneOutcome,
-        authored: usize,
+        authored: Vec<AuthoredLayer>,
         programs: usize,
-        sound_layers: Vec<bool>,
     ) -> Self {
         Self {
             outcome,
             authored,
             programs,
-            sound_layers: Some(sound_layers),
         }
     }
 
@@ -252,7 +243,6 @@ impl SceneState {
     /// Every rule of `SceneOutcome::validate` that `delta` can break.
     fn check(&self, delta: &SceneDelta) -> Result<(), SceneError> {
         let current = &self.outcome;
-        let sound_layers = self.sound_layers.as_deref();
         let mut layers = current.layers.len();
         let mut previous = None;
         let mut order_affected = delta.order.is_some();
@@ -270,7 +260,7 @@ impl SceneState {
                 }
                 None => return Err(SceneError::Invalid("scene delta layer index")),
             }
-            crate::scene::validate_layer_outcome(index, layer, self.authored, sound_layers)?;
+            crate::scene::validate_layer_outcome(index, layer, &self.authored)?;
         }
         let mut programs = current.programs.len();
         let mut previous = None;
@@ -287,7 +277,7 @@ impl SceneState {
             }
             crate::scene::validate_program(program)?;
         }
-        crate::scene::validate_counts(layers, self.authored, programs, self.programs)?;
+        crate::scene::validate_counts(layers, self.authored.len(), programs, self.programs)?;
         if order_affected {
             let order = delta.order.as_deref().unwrap_or(&current.order);
             crate::scene::validate_order(order, layers, |id| {

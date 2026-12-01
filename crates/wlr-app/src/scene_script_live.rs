@@ -386,7 +386,7 @@ pub(crate) fn load(
     let Some(first) = first else {
         return Ok(None);
     };
-    let state = SceneState::initial(first, setup.layers.len(), setup.programs.len())
+    let state = SceneState::initial(first, &setup)
         .map_err(|error| script_error(SceneWorkerError::Script(error)))?;
     let outcome = state.outcome();
     let mut layers = None;

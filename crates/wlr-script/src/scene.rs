@@ -25,6 +25,7 @@ use crate::runtime::{Budget, SystemClock};
 use crate::scene_live::{SceneDelta, SceneState};
 
 mod outcome;
+pub(crate) use outcome::AuthoredLayer;
 #[cfg(all(unix, test))]
 pub(crate) use outcome::validate_outcome;
 // Re-exported for the unix-only live worker's merge (`scene_live`).
@@ -268,10 +269,8 @@ impl std::fmt::Debug for SceneVm {
 /// Shape retained to validate the result against the setup.
 #[derive(Clone, Debug)]
 struct SceneSetupShape {
-    layers: usize,
+    layers: Vec<AuthoredLayer>,
     programs: usize,
-    /// Per authored layer: it is a sound layer with authored sound state.
-    sound_layers: Vec<bool>,
 }
 
 impl SceneVm {
@@ -368,9 +367,8 @@ impl SceneVm {
             unsupported,
             limits,
             setup: SceneSetupShape {
-                layers: setup.layers.len(),
+                layers: setup.layers.iter().map(AuthoredLayer::of).collect(),
                 programs: setup.programs.len(),
-                sound_layers: setup.layers.iter().map(|l| l.sound.is_some()).collect(),
             },
             #[cfg(unix)]
             reported: None,
@@ -403,12 +401,7 @@ impl SceneVm {
         let text = self.finish(text)?.ok_or(SceneError::Engine)?;
         let outcome: SceneOutcome =
             serde_json::from_str(&text).map_err(|_| SceneError::Invalid("scene result shape"))?;
-        outcome::validate_outcome(
-            &outcome,
-            self.setup.layers,
-            self.setup.programs,
-            Some(&self.setup.sound_layers),
-        )?;
+        outcome::validate_outcome(&outcome, &self.setup.layers, self.setup.programs)?;
         Ok(outcome)
     }
 
@@ -430,9 +423,8 @@ impl SceneVm {
             let delta = SceneDelta::between(None, &outcome);
             self.reported = Some(SceneState::from_outcome(
                 outcome,
-                self.setup.layers,
+                self.setup.layers.clone(),
                 self.setup.programs,
-                self.setup.sound_layers.clone(),
             ));
             return Ok(delta);
         }
@@ -631,7 +623,16 @@ fn validate_layer(layer: &LayerInit) -> Result<(), SceneError> {
     check_name(&layer.name)?;
     check_name(&layer.alignment)?;
     if let Some(text) = &layer.text {
+        if layer.kind != LayerKind::Text {
+            return Err(SceneError::Invalid("text on a non-text layer"));
+        }
         check_text(text)?;
+    }
+    match (layer.kind, layer.pointsize) {
+        (LayerKind::Text, Some(p)) if p.is_finite() && p > 0.0 && p <= MAX_SCENE_VALUE => {}
+        (LayerKind::Text, _) => return Err(SceneError::Invalid("text layer pointsize")),
+        (_, None) => {}
+        (_, Some(_)) => return Err(SceneError::Invalid("pointsize on a non-text layer")),
     }
     check_numbers(&layer.origin)?;
     check_numbers(&layer.scale)?;
@@ -710,9 +711,7 @@ fn validate_setup(setup: &SceneSetup) -> Result<(), SceneError> {
         if program.binding == Binding::Volume && owner.sound.is_none() {
             return Err(SceneError::Invalid("volume binding without a sound layer"));
         }
-        if program.binding == Binding::Pointsize
-            && (owner.kind != LayerKind::Text || owner.pointsize.is_none())
-        {
+        if program.binding == Binding::Pointsize && owner.kind != LayerKind::Text {
             return Err(SceneError::Invalid(
                 "pointsize binding without a text layer",
             ));

@@ -6,9 +6,9 @@
 //! outcomes, and the deltas merged on the host must equal the full outcome.
 use serde_json::Map;
 use wlr_script::{
-    Binding, EffectInit, LayerInit, LayerKind, ProgramInit, SceneDelta, SceneLimits, SceneOutcome,
-    SceneSetup, SceneState, SceneTick, SceneVm, ScriptValue, SoundEnded, SoundPlayState,
-    SoundState,
+    Binding, CreatedLayer, EffectInit, LayerChanges, LayerInit, LayerKind, LayerOutcome,
+    ProgramInit, SceneDelta, SceneError, SceneLimits, SceneOutcome, SceneSetup, SceneState,
+    SceneTick, SceneVm, ScriptValue, SoundEnded, SoundPlayState, SoundState,
 };
 
 const AUTHORED: usize = 12;
@@ -110,7 +110,7 @@ fn run_twins(
     let first = incremental.delta().unwrap();
     let mut previous = full.outcome().unwrap();
     assert_eq!(first, SceneDelta::between(None, &previous));
-    let mut host = SceneState::initial(first, setup.layers.len(), setup.programs.len()).unwrap();
+    let mut host = SceneState::initial(first, setup).unwrap();
     let mut deltas = Vec::new();
     for frame in 1..=frames {
         let input = tick(frame, ended(&previous));
@@ -129,6 +129,106 @@ fn run_twins(
         deltas.push(delta);
     }
     deltas
+}
+
+#[test]
+fn text_property_deltas_on_non_text_layers_are_refused_without_updating_the_state() {
+    let setup = setup(
+        1,
+        vec![program(
+            0,
+            Binding::Detached,
+            ScriptValue::Bool(true),
+            "export function init() {}",
+        )],
+    );
+    let first = SceneVm::prepare(&setup, SceneLimits::default())
+        .unwrap()
+        .delta()
+        .unwrap();
+    let mut host = SceneState::initial(first, &setup).unwrap();
+    let before = host.outcome().clone();
+    let fresh = u32::try_from(before.layers.len()).unwrap();
+    let mut order = before.order.clone();
+    order.push(fresh);
+    let pointsize = LayerChanges {
+        pointsize: Some(20.0),
+        ..LayerChanges::default()
+    };
+
+    for (id, created, changes, order) in [
+        (0, None, pointsize.clone(), None),
+        (
+            0,
+            None,
+            LayerChanges {
+                text: Some("x".into()),
+                ..LayerChanges::default()
+            },
+            None,
+        ),
+        (
+            fresh,
+            Some(CreatedLayer {
+                asset: "models/a.json".into(),
+                workshop: None,
+                template: None,
+            }),
+            pointsize.clone(),
+            Some(order.clone()),
+        ),
+    ] {
+        let delta = SceneDelta {
+            layers: vec![(
+                id,
+                LayerOutcome {
+                    created,
+                    destroyed: false,
+                    changes,
+                },
+            )],
+            order,
+            ..SceneDelta::default()
+        };
+        assert_eq!(
+            host.apply(delta),
+            Err(SceneError::Invalid("text property on a non-text layer"))
+        );
+        assert_eq!(host.outcome(), &before);
+    }
+
+    host.apply(SceneDelta {
+        layers: vec![
+            (
+                1,
+                LayerOutcome {
+                    created: None,
+                    destroyed: false,
+                    changes: pointsize.clone(),
+                },
+            ),
+            (
+                fresh,
+                LayerOutcome {
+                    created: Some(CreatedLayer {
+                        asset: String::new(),
+                        workshop: None,
+                        template: Some(1),
+                    }),
+                    destroyed: false,
+                    changes: pointsize,
+                },
+            ),
+        ],
+        order: Some(order),
+        ..SceneDelta::default()
+    })
+    .unwrap();
+    assert_eq!(host.outcome().layers[1].changes.pointsize, Some(20.0));
+    assert_eq!(
+        host.outcome().layers[fresh as usize].changes.pointsize,
+        Some(20.0)
+    );
 }
 
 /// Random writes in every form a script has. `Math.random` is seeded by the

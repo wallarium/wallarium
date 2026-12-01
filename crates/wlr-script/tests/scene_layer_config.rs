@@ -133,11 +133,18 @@ fn cloned_text_config_carries_the_authored_pointsize_and_accepts_an_override() {
             text.pointsize = 20;
             const config = thisScene.getInitialLayerConfig(text);
             if (config.pointsize !== 32) throw new Error('expected authored pointsize');
-            config.pointsize = 25;
+            const count = thisScene.getLayerCount();
+            let reads = 0;
+            Object.defineProperty(config, 'pointsize', {
+                get() {
+                    if (thisScene.getLayerCount() !== count) throw new Error('clone registered too early');
+                    reads += 1;
+                    return 24 + reads;
+                }
+            });
             const clone = thisScene.createLayer(config);
+            if (reads !== 1) throw new Error('expected one config read');
             if (clone.pointsize !== 25) throw new Error('expected configured pointsize');
-            const image = thisScene.createLayer({image: 'models/bar.json', pointsize: 25});
-            if (image.pointsize !== undefined) throw new Error('image pointsize is undefined');
         }";
     let outcome = run(&setup(source), 0).unwrap();
     assert!(outcome.programs[0].live, "{:?}", outcome.diagnostics);
@@ -147,7 +154,6 @@ fn cloned_text_config_carries_the_authored_pointsize_and_accepts_an_override() {
         Some(1)
     );
     assert_eq!(outcome.layers[2].changes.pointsize, Some(25.0));
-    assert_eq!(outcome.layers[3].changes.pointsize, None);
 }
 
 #[test]

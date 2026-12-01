@@ -95,7 +95,7 @@ fn origin_moves_every_tick_and_unchanged_ticks_send_nothing() {
     );
     let mut child = SceneLiveWorker::spawn(worker(), &s, ScriptZone::Utc).unwrap();
     assert!(!child.is_idle(), "preparation is in flight");
-    let mut state = SceneState::initial(wait(&mut child).unwrap(), 1, 1).unwrap();
+    let mut state = SceneState::initial(wait(&mut child).unwrap(), &s).unwrap();
     assert!(child.is_idle());
     assert_eq!(state.outcome().layers[0].changes.origin, None);
     for frame in 1..4 {
@@ -121,7 +121,7 @@ fn clock_text_follows_the_tick_wall_clock_in_utc() {
         clock,
     );
     let mut child = SceneLiveWorker::spawn(worker(), &s, ScriptZone::Utc).unwrap();
-    let mut state = SceneState::initial(wait(&mut child).unwrap(), 1, 1).unwrap();
+    let mut state = SceneState::initial(wait(&mut child).unwrap(), &s).unwrap();
     child.tick(&tick(0)).unwrap();
     state.apply(wait(&mut child).unwrap()).unwrap();
     assert_eq!(
@@ -146,7 +146,7 @@ fn slow_tick_faults_the_runtime_and_kills_the_child() {
         slow,
     );
     let mut child = SceneLiveWorker::spawn(worker(), &s, ScriptZone::Utc).unwrap();
-    SceneState::initial(wait(&mut child).unwrap(), 1, 1).unwrap();
+    SceneState::initial(wait(&mut child).unwrap(), &s).unwrap();
     child.tick(&tick(0)).unwrap();
     wait(&mut child).unwrap();
     child.tick(&tick(1)).unwrap();
