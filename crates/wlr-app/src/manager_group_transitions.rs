@@ -175,6 +175,35 @@ pub(crate) fn live_property_changes(
 }
 
 impl GroupWorker {
+    fn holds_output(&self, name: &str) -> bool {
+        self.members
+            .iter()
+            .any(|member| member.expected.address.output == name && !member_detached(member))
+    }
+
+    fn blocks_group_successor(&self, id: &str, members: &[Assignment]) -> bool {
+        group_retiring(self)
+            && (self.process_id() == id
+                || members
+                    .iter()
+                    .any(|member| self.holds_output(&member.output)))
+    }
+
+    fn bound_group_successor_wait(&mut self, now: Instant) {
+        self.successor_deadline.get_or_insert_with(|| {
+            let stop_by = now + WORKER_STOP_GRACE;
+            let kill_at = match self.worker.stop {
+                WorkerStop::Requested { kill_at } => kill_at.min(stop_by),
+                WorkerStop::Escalated => now,
+                WorkerStop::NotRequested if self.stopping => {
+                    self.worker.deadline.map_or(stop_by, |due| due.min(stop_by))
+                }
+                WorkerStop::NotRequested => stop_by,
+            };
+            kill_at + WORKER_KILL_RETRY_DELAY + ESCALATION_REAP
+        });
+    }
+
     /// A live property change reaches every output still served by the root,
     /// including a member waiting for another process to take over.
     pub(in crate::manager_runtime) fn takes_live_recipe(
@@ -577,11 +606,7 @@ impl Server {
             .values()
             .chain(self.group_candidates.values())
             .filter(|group| Some(group.worker.ticket.request) != showing_request)
-            .any(|group| {
-                group.members.iter().any(|member| {
-                    member.expected.address.output == name && !member_detached(member)
-                })
-            })
+            .any(|group| group.holds_output(name))
     }
 
     /// A departing member whose root still serves other members. A root
@@ -941,12 +966,7 @@ impl Server {
                 .groups
                 .iter()
                 .chain(self.group_candidates.iter())
-                .any(|(other, group)| {
-                    other != id
-                        && group.members.iter().any(|member| {
-                            member.expected.address.output == name && !member_detached(member)
-                        })
-                })
+                .any(|(other, group)| other != id && group.holds_output(name))
     }
 
     /// Takes `outputs` off every process other than Shared process `id`
@@ -1761,6 +1781,92 @@ impl Server {
         Ok(())
     }
 
+    fn bound_group_successor_wait(&mut self, id: &str, members: &[Assignment]) -> bool {
+        let now = Instant::now();
+        let mut waiting = false;
+        for group in self
+            .groups
+            .values_mut()
+            .chain(self.group_candidates.values_mut())
+        {
+            if group.blocks_group_successor(id, members) {
+                group.bound_group_successor_wait(now);
+                waiting = true;
+            }
+        }
+        waiting
+    }
+
+    pub(in crate::manager_runtime) fn expire_group_successor_waits(
+        &mut self,
+        now: Instant,
+    ) -> Result<()> {
+        let expired = |group: &GroupWorker| {
+            group
+                .successor_deadline
+                .is_some_and(|deadline| now >= deadline)
+        };
+        if self.launches.is_empty()
+            || !self
+                .groups
+                .values()
+                .chain(self.group_candidates.values())
+                .any(expired)
+        {
+            return Ok(());
+        }
+        let ids: Vec<_> = self
+            .launches
+            .iter()
+            .filter_map(|launch| match launch {
+                Launch::Group(id) => Some(id.clone()),
+                Launch::Output(_) => None,
+            })
+            .collect();
+        let mut outcome = Ok(());
+        for id in ids {
+            if self.live_group_candidate(&id).is_some() {
+                continue;
+            }
+            let Some(specification) = self.enabled_specification(&id)? else {
+                continue;
+            };
+            let mut first_reason = None;
+            for group in self
+                .groups
+                .values()
+                .chain(self.group_candidates.values())
+                .filter(|group| expired(group))
+                .filter(|group| group.blocks_group_successor(&id, &specification.members))
+            {
+                let reason = format!(
+                    "Shared process {} did not confirm cleanup before the replacement deadline",
+                    group.process_id()
+                );
+                for member in &group.members {
+                    let address = &member.expected.address;
+                    if self.state.outputs.contains_key(&address.output) {
+                        let recorded = self.state.group_member_cleanup_refused(
+                            &address.output,
+                            address.ticket,
+                            ProblemCode::CleanupUnconfirmed,
+                            &reason,
+                        );
+                        outcome = crate::web::finish(outcome, recorded);
+                    }
+                }
+                self.recovery.block_group(&group.owner.output, &reason);
+                first_reason.get_or_insert(reason);
+            }
+            if let Some(reason) = first_reason {
+                self.recovery.block_group(&format!("@shared:{id}"), &reason);
+                self.fail_recovery_blocked_launch_with_reason(&Launch::Group(id), &reason);
+                self.store_owed = true;
+            }
+        }
+        outcome
+    }
+
     /// `Ok(true)`: launched or no longer wanted; `Ok(false)`: still waiting.
     /// A make-before-break candidate keeps the launch owed until it becomes
     /// the group's generation (or is refused, and the rollback makes the
@@ -1786,9 +1892,14 @@ impl Server {
             }
             return Ok(false);
         }
-        if self.group_candidates.contains_key(id) {
-            // Preparing, or retiring after a newer command superseded it
-            // (`reconcile`): the next generation waits for it either way.
+        if self.live_group_candidate(id).is_some() {
+            // This generation is already preparing or taking over.
+            return Ok(false);
+        }
+        if (self.group_candidates.contains_key(id)
+            || self.groups.get(id).is_none_or(group_retiring))
+            && self.bound_group_successor_wait(id, &specification.members)
+        {
             return Ok(false);
         }
         // A failed handoff can leave a newer Shared launch queued. Only
@@ -1808,11 +1919,6 @@ impl Server {
         }
         let running = self.groups.get(id);
         if let Some(group) = running {
-            if group_retiring(group) {
-                // The queue belongs to the new generation. Wait for the
-                // old root, its scope and its sound to leave `poll_groups`.
-                return Ok(false);
-            }
             if generation_runs(self, group, &specification) {
                 // A healthy generation runs it already (an automatic
                 // restart won, or a refused candidate rolled back).
@@ -1907,6 +2013,7 @@ impl Server {
                     self.release_displaced(id, &names)?;
                 }
             }
+            self.bound_group_successor_wait(id, &specification.members);
             return Ok(false);
         }
         if names.iter().any(|name| self.shown_outside(id, name)) {
@@ -1925,6 +2032,7 @@ impl Server {
                 }
                 GroupSwitch::BreakBeforeMake => self.release_displaced(id, &names)?,
             }
+            self.bound_group_successor_wait(id, &specification.members);
             return Ok(false);
         }
         if let Err(error) = self.recovery.require_group_capability() {

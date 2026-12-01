@@ -698,7 +698,8 @@ fn the_one_output_left_keeps_its_process() {
     };
     // B gets another wallpaper.
     let changed = assignments(&[("A", "/w/a", 0), ("B", "/w/b", 0)]);
-    let next = plan_topology(&changed, &Facts, ON, &|_| false, Some(&desk));
+    let running = Running(BTreeMap::from([("desk".into(), changed["A"].clone())]));
+    let next = plan_topology(&changed, &running, ON, &|_| false, Some(&desk));
     assert_eq!(
         next.processes,
         [
@@ -730,6 +731,11 @@ fn the_one_output_left_keeps_its_process() {
             separate("A", SeparateReason::Alone),
             separate("B", SeparateReason::Alone)
         ]
+    );
+    // A previous plan whose root never launched has no process to keep.
+    assert_eq!(
+        plan_topology(&changed, &Facts, ON, &|_| false, Some(&desk)).processes,
+        plan_topology(&changed, &Facts, ON, &|_| false, None).processes,
     );
     // The setting off: every output separately, the one left included.
     let off = plan_topology(

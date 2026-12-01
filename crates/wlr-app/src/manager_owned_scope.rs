@@ -1597,7 +1597,8 @@ impl Server {
             self.complete_removal_worker(request, outcome.as_ref().err().map(String::as_str));
         }
         if !self.recovery.shutdown_started() {
-            self.expire_superseded_candidates(now)?;
+            let independent = self.expire_superseded_candidates(now);
+            crate::web::finish(independent, self.expire_group_successor_waits(now))?;
         }
         for group in self.groups.values().chain(self.group_candidates.values()) {
             self.recovery.note(&group.worker);

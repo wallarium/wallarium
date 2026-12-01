@@ -545,6 +545,184 @@ fn a_repeated_assignment_waiting_for_a_stuck_scope_has_its_own_cleanup_deadline(
 }
 
 #[test]
+fn shared_launch_expires_behind_the_retiring_root_of_the_same_id() {
+    assert_shared_launch_expires_behind_retiring_root("desk");
+}
+
+#[test]
+fn shared_launch_expires_behind_another_retiring_root_holding_its_outputs() {
+    assert_shared_launch_expires_behind_retiring_root("replacement");
+}
+
+fn assert_shared_launch_expires_behind_retiring_root(next_id: &str) {
+    use crate::manager_runtime::topology::{PlannedProcess, TopologyPlan};
+
+    let (mut release, gate) = UnixStream::pair().unwrap();
+    let mut runtime = restart_fixture_with(RuntimeFixture::build_with_worker(
+        false,
+        None,
+        |base, name| base.cpu_worker_with_exit_gate(name, gate),
+    ));
+    let mut root = runtime.group.take().unwrap();
+    let running = root.worker.ticket.request;
+    run_members(&mut root);
+    let scopes = runtime.base.root.join("scopes");
+    fs::create_dir(&scopes).unwrap();
+    let names = ["A", "B"];
+    let server = &mut runtime.base.server;
+    for name in names {
+        let output = server.state.outputs.get_mut(name).unwrap();
+        output.connection = crate::manager::Connection::Present;
+        output.running = true;
+    }
+    server.recovery.test_capability(&scopes);
+    server
+        .recovery
+        .test_hold_removable_generation(&root.owner.output, root.worker.ticket, &scopes);
+    server.groups.insert("desk".into(), root);
+    let running_peer = std::mem::replace(&mut runtime.peer, UnixStream::pair().unwrap().0);
+    let mut fixture = MbbFixture {
+        runtime,
+        running_peer,
+        running,
+        candidate: 0,
+    };
+    let scope_events = scopes.join(format!("worker-{running}/cgroup.events"));
+    fs::write(&scope_events, b"populated 1\n").unwrap();
+
+    let project = fixture.runtime.base.scene_assignment("next").project;
+    let next = names.map(|name| Assignment {
+        project: project.clone(),
+        ..fixture.server().desired[name].clone()
+    });
+    let id = next_id.to_owned();
+    crate::manager_runtime::topology_merge::seam::plan_with(move |assignments, _, _| {
+        TopologyPlan {
+            processes: vec![PlannedProcess::Shared {
+                id: id.clone(),
+                outputs: assignments.keys().cloned().collect(),
+            }],
+        }
+    });
+    seam::force_fit(CandidateFit::Exceeds {
+        reason: "two roots exceed the test budget".into(),
+    });
+
+    let launch = Launch::Group(next_id.to_owned());
+    let server = fixture.server();
+    let reply = v1(server, apply_request(&next, None, None)).unwrap();
+    let ServerFrame::Result {
+        reply: Reply::Accepted { revision, .. },
+        ..
+    } = reply
+    else {
+        panic!("expected accepted apply, got {reply:?}");
+    };
+    assert!(server.launches.contains(&launch));
+    assert_eq!(server.groups["desk"].worker.ticket.request, running);
+    assert!(server.group_candidates.is_empty());
+    assert!(
+        server.groups["desk"]
+            .members
+            .iter()
+            .all(|member| member.stop_requested)
+    );
+    assert!(server.output_held_by_group("A"));
+    assert!(transaction_outcomes(server, revision).is_empty());
+    let deadline = server.groups["desk"].successor_deadline.unwrap();
+    // The real stop still cannot make this fixture's root exit.
+    server.groups.get_mut("desk").unwrap().stop().unwrap();
+    server.poll().unwrap();
+    assert_eq!(server.groups["desk"].successor_deadline, Some(deadline));
+
+    // Keep the root and its populated scope held while crossing the deadline.
+    server.groups.get_mut("desk").unwrap().successor_deadline =
+        Some(Instant::now() - Duration::from_secs(1));
+    server.poll().unwrap();
+    let expected = names.map(|name| {
+        (
+            name,
+            TransactionPhase::Failed,
+            Some(RejectedCode::RecoveryRequired),
+        )
+    });
+    assert_eq!(transaction_outcomes(server, revision), expected);
+    assert!(!server.launches.contains(&launch));
+    assert_eq!(server.groups["desk"].worker.ticket.request, running);
+    assert!(server.groups["desk"].worker.exit.is_none());
+    assert!(server.recovery.has_generation(running));
+    let status = server.status_v1(&mut WireCache::default());
+    let failed = transaction_events(server);
+    for name in names {
+        assert_eq!(server.rejections.owed(name), None);
+        assert_eq!(
+            output_of(&status, name).stage,
+            wlr_control::protocol::Stage::RecoveryRequired
+        );
+        assert_eq!(
+            output_of(&status, name).recovery.as_ref().unwrap().code,
+            ProblemCode::CleanupUnconfirmed
+        );
+    }
+
+    fixture.withdraw_running();
+    release.write_all(b"x").unwrap();
+    fixture.poll_until("the old root was reaped", |server| {
+        server.groups["desk"].worker.exit.is_some()
+    });
+    assert!(fixture.server().recovery.has_generation(running));
+    let other_recovery = (next_id != "desk").then(|| {
+        let problem = Problem::new(ProblemCode::AudioFailed, "another cleanup requirement");
+        fixture
+            .server()
+            .state
+            .cleanup_refused(
+                "B",
+                problem.code.clone(),
+                problem.message.as_deref().unwrap(),
+            )
+            .unwrap();
+        problem
+    });
+    fs::write(&scope_events, b"populated 0\n").unwrap();
+    fixture.poll_until("the old scope was released", |server| {
+        !server.recovery.has_generation(running) && server.groups.is_empty()
+    });
+    let server = fixture.server();
+    assert!(server.group_candidates.is_empty());
+    assert!(!server.launches.contains(&launch));
+    assert_eq!(transaction_events(server), failed);
+    assert!(server.state.outputs["A"].recovery_required.is_none());
+    assert_eq!(server.state.outputs["B"].recovery_required, other_recovery);
+
+    let (root, _peer) = fixture
+        .runtime
+        .base
+        .cpu_worker(&format!("@shared:{next_id}"));
+    seam::hand_in_group_root(root, scopes);
+    let server = fixture.server();
+    let reply = v1(server, Request::Recover { outputs: None }).unwrap();
+    assert!(
+        matches!(
+            reply,
+            ServerFrame::Result {
+                reply: Reply::Accepted { .. },
+                ..
+            }
+        ),
+        "{reply:?}"
+    );
+    server.poll().unwrap();
+    let group = &server.groups[next_id];
+    assert_ne!(group.worker.ticket.request, running);
+    assert_eq!(group.specification.members.len(), names.len());
+    for member in &group.specification.members {
+        assert_eq!(member.project, project);
+    }
+    assert_eq!(transaction_outcomes(server, revision), expected);
+}
+
+#[test]
 fn shared_handoff_fails_once_while_the_reaped_root_scope_is_still_held() {
     let mut fixture = MbbFixture::new();
     let next = fixture.arm();
@@ -656,6 +834,8 @@ fn assert_first_frame_waits_for_displaced_scope(outcome: ScopeOutcome) {
         .join(format!("worker-{}/cgroup.events", old_ticket.request));
     fs::write(&scope_events, b"populated 1\n").unwrap();
     server.active.insert("A".into(), worker);
+    // The test starts with a running owner and a durable runtime marker.
+    server.persist(None, true).unwrap();
     seam::hand_in_output_candidate(replacement);
     let revision = set_assignment_a(server, next.clone());
     let ticket = server.candidates["A"].ticket;
@@ -1845,6 +2025,7 @@ fn assert_shared_root_hello_after_reply(timed_out: bool, settings_change: bool) 
         server.poll().unwrap();
         assert!(server.groups.is_empty() && server.group_candidates.is_empty());
         assert!(!server.launches.contains(&Launch::Group(id.clone())));
+        assert!(server.desired_group_of("B").is_none());
         assert_eq!(server.desired["A"], a);
         assert_eq!(server.active["A"].owned.id(), a_pid);
         assert_active_ticket(server, a_ticket);

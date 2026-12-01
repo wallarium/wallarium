@@ -132,6 +132,7 @@ fn forgetting_a_waiting_shared_member_keeps_its_state_until_release() {
             source_clean: None,
             stopping: false,
             stop_command_pending: false,
+            successor_deadline: None,
             error: None,
             crashed: false,
             dirty: false,

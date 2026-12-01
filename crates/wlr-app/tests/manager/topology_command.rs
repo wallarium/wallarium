@@ -453,6 +453,7 @@ fn merging(b: crate::manager::Connection, b_shows: bool) -> crate::manager_runti
         source_clean: None,
         stopping: false,
         stop_command_pending: false,
+        successor_deadline: None,
         error: None,
         crashed: false,
         dirty: false,

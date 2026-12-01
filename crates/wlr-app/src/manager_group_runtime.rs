@@ -1293,6 +1293,8 @@ pub(super) struct GroupWorker {
     stopping: bool,
     /// SIGTERM has been requested and the root still needs its IPC stop attempt.
     stop_command_pending: bool,
+    /// Cleanup deadline shared by launches waiting on this retiring root.
+    successor_deadline: Option<Instant>,
     error: Option<wlr_control::protocol::Problem>,
     /// The root failed by itself, not during a requested stop; the bounded
     /// automatic restart owns the outcome (decision `groups/shared-process-failure-group-error`).
@@ -1458,7 +1460,7 @@ impl GroupWorker {
         self.stop_command_pending = true;
         self.dirty = true;
         self.worker.stage = Stage::Retiring;
-        self.worker.deadline = Some(Instant::now() + Duration::from_secs(10));
+        self.worker.deadline = Some(Instant::now() + super::WORKER_STOP_GRACE);
         let signal = self.worker.owned.request_stop();
         self.worker.stop_error = signal.as_ref().err().map(bounded);
         signal
@@ -2407,14 +2409,12 @@ impl Server {
             }
             // Its own generation in the group's scope, not the shared key:
             // the running generation holds that too.
+            let request = candidate.worker.ticket.request;
             let retired = candidate.stopping
                 && candidate.worker.exit.is_some()
-                && !self
-                    .recovery
-                    .group_generations(&candidate.owner.output)
-                    .any(|request| request == candidate.worker.ticket.request);
+                && !self.recovery.has_generation(request)
+                && !self.generation_audio_held(&candidate.owner.output, request);
             if retired {
-                self.release_group_removals(&candidate);
                 if candidate.crashed && candidate.candidate_took_over() {
                     for member in &candidate.members {
                         let address = &member.expected.address;
@@ -2436,6 +2436,7 @@ impl Server {
                         }
                     }
                 }
+                self.release_group_removals(&candidate);
                 eprintln!(
                     "manager shared group {id}: candidate generation {} retired",
                     candidate.worker.ticket.request
@@ -3535,6 +3536,9 @@ impl Server {
             self.recovery
                 .abort_unsubmitted_audio(group.worker.ticket.request);
         }
+        let successor_wait_expired = group
+            .successor_deadline
+            .is_some_and(|deadline| Instant::now() >= deadline);
         for member in &mut group.members {
             let name = &member.expected.address.output;
             if separated {
@@ -3584,6 +3588,16 @@ impl Server {
                 } else {
                     self.state.failed(name, code.clone(), &reason)
                 }
+            } else if successor_wait_expired
+                && self.state.outputs.get(name).is_some_and(|output| {
+                    output.group_cleanup_ticket == Some(member.expected.address.ticket)
+                        && output
+                            .recovery_required
+                            .as_ref()
+                            .is_some_and(|problem| problem.code == ProblemCode::CleanupUnconfirmed)
+                })
+            {
+                self.state.failed(name, code.clone(), &reason)
             } else {
                 self.state.group_member_cleanup_refused(
                     name,
@@ -3805,6 +3819,7 @@ impl Server {
                     source_clean: None,
                     stopping: false,
                     stop_command_pending: false,
+                    successor_deadline: None,
                     error: None,
                     crashed: false,
                     dirty: false,
@@ -4598,7 +4613,13 @@ impl Server {
     /// Scope retirement releases any member tickets still held by this root.
     fn release_group_removals(&mut self, group: &GroupWorker) {
         for member in &group.members {
-            self.complete_removal_worker(member.expected.address.ticket.request, None);
+            let address = &member.expected.address;
+            self.complete_removal_worker(address.ticket.request, None);
+            if group.successor_deadline.is_some()
+                && let Some(output) = self.state.outputs.get_mut(&address.output)
+            {
+                output.clear_group_member_cleanup(address.ticket);
+            }
         }
     }
 
@@ -5213,6 +5234,7 @@ impl Server {
             _ => false,
         };
         let member = &mut group.members[index];
+        // A released member's late events cannot repopulate its frame metrics.
         if member_detached(member) {
             return Ok(());
         }

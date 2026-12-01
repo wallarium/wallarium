@@ -211,6 +211,13 @@ impl Output {
             || self.group_cleanup_ticket == Some(ticket)
             || self.stale_cleanup_ticket.is_some()
     }
+
+    pub(crate) fn clear_group_member_cleanup(&mut self, ticket: Ticket) {
+        if self.group_cleanup_ticket == Some(ticket) {
+            self.group_cleanup_ticket = None;
+            self.recovery_required = None;
+        }
+    }
 }
 
 impl Default for Output {
@@ -724,10 +731,7 @@ impl Manager {
     ) -> Result<()> {
         self.cancel_ticket(name, ticket);
         let output = self.outputs.get_mut(name).context("unknown group member")?;
-        if output.group_cleanup_ticket == Some(ticket) {
-            output.group_cleanup_ticket = None;
-            output.recovery_required = None;
-        }
+        output.clear_group_member_cleanup(ticket);
         if output.pending.is_some() || output.candidate.is_some() {
             return Ok(());
         }

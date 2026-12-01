@@ -210,6 +210,7 @@ impl RuntimeFixture {
             source_clean: None,
             stopping: false,
             stop_command_pending: false,
+            successor_deadline: None,
             error: None,
             crashed: false,
             dirty: false,
@@ -417,8 +418,9 @@ fn shared_runtime_first_frame_sends_committed_for_the_member() {
     let specification = &fixture.group.as_ref().unwrap().specification;
     let first = specification.members[0].output.clone();
     let sibling = &specification.members[1].output;
-    let outputs = [first.clone(), sibling.clone()].into();
+    let outputs: BTreeSet<_> = [first.clone(), sibling.clone()].into();
     let server = &mut fixture.base.server;
+    server.enabled.clone_from(&outputs);
     let accepted = server.revision;
     server.owe_transactions(&outputs);
     fixture.activate_first();
@@ -493,6 +495,7 @@ fn member_stop_during_media_discovery_keeps_peer_alive() {
     let mut input = receive(&mut fixture.peer, WORKER_BOOTSTRAP_BYTES).unwrap();
     let bootstrap = worker_media_bootstrap(&server.directory, &mut input).unwrap();
     assert!(bootstrap.pending_until.is_some());
+    server.enabled.insert("B".into());
     let revision = server.revision;
     server.owe_transactions(&[String::from("B")].into());
 
@@ -587,6 +590,29 @@ fn member_stop_during_media_discovery_keeps_peer_alive() {
     handle_event(group, "audio-permitted");
 
     assert_eq!(group.members[0].stage, MemberStage::CancelledUnbound);
+    let stopped = group.members[0].expected.address.clone();
+    for event in [
+        MemberEvent::FrameInterval {
+            interval_ns: 16_666_667,
+        },
+        MemberEvent::FrameStats(wlr_platform::FrameStats {
+            fps_tenths: 600,
+            discarded_tenths: None,
+            source: wlr_platform::FrameSource::Presentation,
+        }),
+    ] {
+        server
+            .group_member_event(
+                group,
+                Message::Member {
+                    address: stopped.clone(),
+                    event,
+                },
+            )
+            .unwrap();
+    }
+    assert!(group.members[0].applied_interval.is_none());
+    assert!(group.members[0].frame_stats.is_none());
     assert_eq!(group.members[1].stage, MemberStage::Active);
     assert!(!server.state.outputs["A"].running);
     assert!(server.state.outputs["B"].running);
@@ -3351,9 +3377,13 @@ const RESTART_KEY: &str = "@shared:desk";
 /// stand-in generation under the current intent.
 #[cfg(target_os = "linux")]
 fn restart_fixture() -> RuntimeFixture {
+    restart_fixture_with(RuntimeFixture::new())
+}
+
+#[cfg(target_os = "linux")]
+fn restart_fixture_with(mut fixture: RuntimeFixture) -> RuntimeFixture {
     use crate::manager_runtime::group_edit::GroupEntry;
 
-    let mut fixture = RuntimeFixture::new();
     let root = fixture.base.root.clone();
     let server = &mut fixture.base.server;
     let mut desired = server.desired_edit();
@@ -3446,6 +3476,7 @@ fn restarting_group(
         source_clean: None,
         stopping: false,
         stop_command_pending: false,
+        successor_deadline: None,
         error: None,
         crashed: false,
         dirty: false,

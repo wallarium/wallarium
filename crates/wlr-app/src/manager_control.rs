@@ -1590,6 +1590,9 @@ impl Server {
                 let seen = self.seen_outputs.get(name);
                 let process = (connected && self.desired.contains_key(name))
                     .then(|| self.process_status(name, group.as_deref(), &memberships, &reasons));
+                let recovery = state.and_then(|state| state.recovery_required.as_ref());
+                let pending_group_cleanup =
+                    state.is_some_and(|state| state.group_cleanup_ticket.is_some());
                 v1::OutputStatus {
                     last_rejected: self.rejections.wire(name),
                     name: name.clone(),
@@ -1622,11 +1625,15 @@ impl Server {
                         None => self.output_audio_warning(name),
                     }
                     .or_else(|| state.and_then(|state| state.last_failure.clone())),
-                    // The process's fault names the action (`manager
-                    // recover`) and the cause; it goes first.
-                    recovery: self
-                        .group_member_fault(name)
-                        .or_else(|| state.and_then(|state| state.recovery_required.clone())),
+                    // Pending cleanup names the current barrier. Once it
+                    // clears, the process's restart status describes recovery.
+                    recovery: recovery
+                        .filter(|problem| {
+                            pending_group_cleanup && problem.code == ProblemCode::CleanupUnconfirmed
+                        })
+                        .cloned()
+                        .or_else(|| self.group_member_fault(name))
+                        .or_else(|| recovery.cloned()),
                     generation: worker
                         .map(|worker| worker.ticket.request)
                         .or_else(|| group.as_deref().and_then(|id| self.group_generation(id))),

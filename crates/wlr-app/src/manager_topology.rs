@@ -323,8 +323,8 @@ pub(crate) fn plan_topology(
         processes.push(PlannedProcess::Shared { id, outputs });
     }
     // The one output left of a running Shared process keeps it (review K2b-1)
-    // when it fits the running recipe or is the whole process and can update
-    // its recipe live.
+    // when it fits its recipe. A plan for a group that never ran cannot
+    // shrink into a singleton, though an existing singleton keeps its id.
     for (assignment, reason) in lone {
         let output = assignment.output.clone();
         let kept = previous_shared
@@ -332,6 +332,7 @@ pub(crate) fn plan_topology(
             .filter(|(id, outputs)| {
                 outputs.contains(&output)
                     && !taken.contains(id.as_str())
+                    && (outputs.len() == 1 || facts.running_recipe(id).is_some())
                     && stays(id, outputs, &[assignment])
             })
             .min_by_key(|(id, _)| facts.running_recipe(id).is_none());

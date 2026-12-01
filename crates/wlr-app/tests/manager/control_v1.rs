@@ -89,6 +89,25 @@ impl Harness {
         Client::new(&self.socket, ClientOptions::new("control-v2-test"))
     }
 
+    fn wait_for_output_launch(&self, name: &str) -> Arc<StatusV1> {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let (_, status) = self.hub.latest();
+            if status
+                .outputs
+                .iter()
+                .any(|output| output.name == name && output.generation.is_some())
+            {
+                return status;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "worker for {name} did not launch"
+            );
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+
     fn finish(mut self) -> Server {
         self.shutdown().expect("dispatch thread returns the server")
     }
@@ -560,6 +579,8 @@ fn set_and_remove_assignment_replace_and_forget_one_output() {
     let new = &status.outputs[1];
     assert_eq!(new.desired.as_ref(), Some(&wire(&added)));
     assert!(new.enabled);
+    let launched = harness.wait_for_output_launch("NEW");
+    let new = launched.outputs.iter().find(|o| o.name == "NEW").unwrap();
     assert_eq!(new.stage, WireStage::WaitingForOutput);
     assert!(new.generation.is_some());
     // Unknown output.
@@ -1106,13 +1127,14 @@ fn set_settings_commits_on_accept_without_assignments_or_a_transaction() {
     let added = fixture.assignment("NEW");
     let harness = serve(&mut fixture, ControlQueue::MANAGER, no_outputs());
     let client = harness.client();
-    let Reply::Accepted { status, .. } = client
+    let Reply::Accepted { .. } = client
         .request(Request::set_assignment(wire(&added)).unwrap())
         .unwrap()
     else {
         panic!("accepted");
     };
-    let generation = status.outputs[0].generation;
+    let launched = harness.wait_for_output_launch("NEW");
+    let generation = launched.outputs[0].generation;
     assert!(generation.is_some());
     let Reply::Status(status) = client
         .request(Request::SetSettings {
@@ -1445,12 +1467,13 @@ fn forget_output_forgets_only_disconnected_monitors() {
     let gone = fixture.assignment("GONE");
     let harness = serve(&mut fixture, ControlQueue::MANAGER, no_outputs());
     let client = harness.client();
-    let Reply::Accepted { status, .. } = client
+    let Reply::Accepted { revision, .. } = client
         .request(Request::set_assignment(wire(&gone)).unwrap())
         .unwrap()
     else {
         panic!("accepted");
     };
+    let status = harness.wait_for_output_launch("GONE");
     let waiting = status.outputs.iter().find(|o| o.name == "GONE").unwrap();
     assert!(!waiting.connected, "it waits for its monitor");
     assert!(
@@ -1459,7 +1482,6 @@ fn forget_output_forgets_only_disconnected_monitors() {
     );
     let keep = status.outputs.iter().find(|o| o.name == "KEEP").unwrap();
     assert!(keep.connected);
-    let revision = status.revision;
     let mut events = Raw::hello(&harness.socket);
     events.send(&json!({"id":1,"request":{"type":"subscribe"}}));
     assert!(matches!(

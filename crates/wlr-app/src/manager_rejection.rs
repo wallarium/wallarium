@@ -1106,11 +1106,11 @@ impl Server {
                 self.fail_output(name, v1::RejectedCode::ActivationFailed, reason);
             } else {
                 self.fail_recovery_blocked_commit(name, reason);
-                if let Some(id) = self.desired_group_of(name) {
-                    let launch = Launch::Group(id);
-                    if self.launches.contains(&launch) {
-                        self.fail_recovery_blocked_launch(&launch);
-                    }
+                let launch = self
+                    .desired_group_of(name)
+                    .map_or_else(|| Launch::Output(name.to_owned()), Launch::Group);
+                if self.launches.contains(&launch) {
+                    self.fail_recovery_blocked_launch(&launch);
                 }
             }
         }
