@@ -37,6 +37,13 @@ pub(super) fn accept_offer(peer: &mut UnixStream) {
 
 /// Runs a mutating request on a negotiated connection and accepts its offer.
 pub(super) fn v1(server: &mut Server, request: Request) -> Result<ServerFrame> {
+    let reply = v1_reply(server, request);
+    server.run_accepted_work();
+    reply
+}
+
+/// Observes the command reply before the next manager poll.
+pub(super) fn v1_reply(server: &mut Server, request: Request) -> Result<ServerFrame> {
     let (controller, peer) = UnixStream::pair().unwrap();
     peer.set_read_timeout(Some(Duration::from_secs(10)))
         .unwrap();

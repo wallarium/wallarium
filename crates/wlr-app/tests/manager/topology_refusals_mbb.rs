@@ -11,7 +11,7 @@ use crate::manager_runtime::controller_audio::Slot;
 use crate::manager_runtime::group_runtime::output_owners::{GroupSlot, IndependentSlot, Owner};
 use crate::manager_runtime::group_runtime::transitions::seam;
 use crate::manager_runtime::tests::{
-    Fixture, apply_request, prepare_independent_ticket, v1, wait_for_cpu_worker_exit,
+    Fixture, apply_request, prepare_independent_ticket, v1, v1_reply, wait_for_cpu_worker_exit,
 };
 use std::io::Write as _;
 use std::net::Shutdown;
@@ -1632,6 +1632,276 @@ fn set_assignment_replaces_an_independent_candidate_before_its_first_frame() {
     assert_superseded_independent_candidate(|server, assignment| {
         accept_assignment(server, &assignment)
     });
+}
+
+#[test]
+fn accepted_assignment_does_not_wait_for_the_full_socket_of_a_superseded_worker() {
+    let mut fixture = Fixture::new();
+    let a = fixture.assignment("A");
+    let b = Assignment {
+        output: "A".into(),
+        ..fixture.assignment("B")
+    };
+    let c = Assignment {
+        output: "A".into(),
+        ..fixture.assignment("C")
+    };
+    fixture.install(vec![a]);
+    let (worker, mut peer) = fixture.hung_worker("A");
+    seam::hand_in_output_candidate(worker);
+    let server = &mut fixture.server;
+    let revision_b = accept_assignment(server, &b);
+    let worker = &server.candidates["A"];
+    let (ticket, pid) = (worker.ticket, worker.owned.id());
+    let mut socket = &worker.stream;
+    let mut filled = 0;
+    // End with single bytes so even a short stop frame has no room.
+    for data in [&[0; 4096][..], &[0][..]] {
+        loop {
+            match socket.write(data) {
+                Ok(count) => {
+                    assert!(count > 0);
+                    filled += count;
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => break,
+                Err(error) => panic!("filling the candidate socket: {error}"),
+            }
+        }
+    }
+    assert!(filled > 0);
+
+    let request =
+        Request::set_assignment(crate::manager_runtime::control::wire_assignment(&c).unwrap())
+            .unwrap();
+    let started = Instant::now();
+    let reply = v1_reply(server, request).unwrap();
+    assert!(started.elapsed() < Duration::from_secs(1));
+    let ServerFrame::Result {
+        reply: Reply::Accepted { revision, .. },
+        ..
+    } = reply
+    else {
+        panic!("expected accepted set-assignment, got {reply:?}");
+    };
+    assert!(revision > revision_b);
+    assert_superseded(server, &[("A", revision_b)]);
+    assert_eq!(server.rejections.owed("A"), Some(revision));
+    assert_eq!(server.desired["A"], c);
+    assert!(server.candidate_assignment("A", ticket).is_none());
+    assert!(!matches!(
+        server.owners("A").preparing,
+        Some(Owner::Independent { ticket: owner, .. }) if owner == ticket
+    ));
+    assert_eq!(server.candidates["A"].owned.id(), pid);
+    assert_eq!(server.candidates["A"].stop, WorkerStop::NotRequested);
+    server.output_owners_invariant().unwrap();
+
+    std::io::Read::read_exact(&mut peer, &mut vec![0; filled]).unwrap();
+    server.poll().unwrap();
+    let worker = &server.candidates["A"];
+    assert_eq!((worker.ticket, worker.owned.id()), (ticket, pid));
+    assert!(matches!(worker.stop, WorkerStop::Requested { .. }));
+    assert!(worker.stop_error.is_none());
+    let stop = receive(&mut peer, 4096).unwrap();
+    assert_eq!(stop["command"], "stop");
+    assert_superseded(server, &[("A", revision_b)]);
+    assert_eq!(server.rejections.owed("A"), Some(revision));
+    server.output_owners_invariant().unwrap();
+
+    // The hung child also ignores SIGTERM. Expire the original stop grace.
+    server.candidates.get_mut("A").unwrap().stop = WorkerStop::Requested {
+        kill_at: Instant::now() - Duration::from_secs(1),
+    };
+    server.poll().unwrap();
+    let worker = &server.candidates["A"];
+    assert_eq!((worker.ticket, worker.owned.id()), (ticket, pid));
+    assert_eq!(worker.stop, WorkerStop::Escalated);
+    assert_superseded(server, &[("A", revision_b)]);
+    assert_eq!(server.rejections.owed("A"), Some(revision));
+    server.output_owners_invariant().unwrap();
+}
+
+#[test]
+fn shared_merge_accepts_before_the_new_root_hellos() {
+    assert_shared_root_hello_after_reply(false, false);
+}
+
+#[test]
+fn shared_merge_hello_timeout_ends_each_owed_revision_once() {
+    assert_shared_root_hello_after_reply(true, false);
+}
+
+#[test]
+fn enabling_shared_processes_replies_before_starting_the_new_root() {
+    assert_shared_root_hello_after_reply(false, true);
+}
+
+fn assert_shared_root_hello_after_reply(timed_out: bool, settings_change: bool) {
+    let (runtime_peer, running_peer) = UnixStream::pair().unwrap();
+    let mut fixture = MbbFixture {
+        runtime: RuntimeFixture {
+            base: Fixture::new(),
+            group: None,
+            peer: runtime_peer,
+        },
+        running_peer,
+        running: 0,
+        candidate: 0,
+    };
+    let base = &mut fixture.runtime.base;
+    let a = base.scene_assignment("A");
+    let b = if settings_change {
+        Assignment {
+            output: "B".into(),
+            ..a.clone()
+        }
+    } else {
+        base.scene_assignment("B")
+    };
+    base.install(vec![a.clone(), b.clone()]);
+    let (mut a_worker, _a_peer) = base.cpu_worker("A");
+    let (mut b_worker, _b_peer) = base.cpu_worker("B");
+    let scopes = base.root.join("scopes");
+    fs::create_dir(&scopes).unwrap();
+    let server = &mut base.server;
+    let mut settings = server.desktop.manager();
+    settings.shared_processes = !settings_change;
+    server.desktop.set_manager(settings).unwrap();
+    server.recovery.test_capability(&scopes);
+    for (name, worker) in [("A", &mut a_worker), ("B", &mut b_worker)] {
+        worker.ticket = server.state.reserve_group_root().unwrap();
+        let output = server.state.outputs.get_mut(name).unwrap();
+        output.connection = crate::manager::Connection::Present;
+        output.running = true;
+        server.enabled.insert(name.into());
+    }
+    let a_ticket = a_worker.ticket;
+    let a_pid = a_worker.owned.id();
+    server.active.insert("A".into(), a_worker);
+    server.active.insert("B".into(), b_worker);
+
+    let next = Assignment {
+        output: "A".into(),
+        ..b.clone()
+    };
+    let desired = [("A".into(), next.clone()), ("B".into(), b)].into();
+    settings.shared_processes = true;
+    let plan = server.planned_with(&desired, &server.enabled, settings);
+    let id = plan
+        .group_of("A")
+        .expect("the two outputs can merge")
+        .id
+        .clone();
+    let key = format!("@shared:{id}");
+    seam::force_fit(CandidateFit::Fits);
+    let (root_worker, mut root_peer) = base.hung_worker(&key);
+    let root_pid = root_worker.owned.id();
+    // The test can expire the handshake budget before polling.
+    let deadline = if timed_out {
+        Instant::now() - Duration::from_secs(1)
+    } else {
+        Instant::now() + WORKER_HANDSHAKE_LIMIT
+    };
+    seam::hand_in_group_root_with_hello(root_worker, scopes, Some(deadline));
+
+    let request = if settings_change {
+        Request::SetSettings {
+            manager: wlr_control::protocol::ManagerSettings {
+                shared_processes: Some(true),
+                ..Default::default()
+            },
+        }
+    } else {
+        apply_request(&[next], None, None)
+    };
+    let server = &mut base.server;
+    let reply = v1_reply(server, request).unwrap();
+    let accepted = match reply {
+        ServerFrame::Result {
+            reply: Reply::Accepted { revision, .. },
+            ..
+        } if !settings_change => revision,
+        ServerFrame::Result {
+            reply: Reply::Status(status),
+            ..
+        } if settings_change => {
+            assert!(status.settings.shared_processes_or_default());
+            status.revision
+        }
+        other => panic!("expected successful command, got {other:?}"),
+    };
+    assert_eq!(server.revision, accepted);
+    assert_eq!(server.desired_group_of("A").as_deref(), Some(id.as_str()));
+    assert!(server.groups.is_empty() && server.group_candidates.is_empty());
+    assert!(!server.recovery.has_output(&key));
+    for name in ["A", "B"] {
+        assert_eq!(server.rejections.owed(name), Some(accepted));
+    }
+    assert!(transaction_outcomes(server, accepted).is_empty());
+    assert_active_ticket(server, a_ticket);
+    server.output_owners_invariant().unwrap();
+
+    if timed_out {
+        server.poll().unwrap();
+        assert!(server.groups.is_empty() && server.group_candidates.is_empty());
+        assert!(!server.launches.contains(&Launch::Group(id.clone())));
+        assert_eq!(server.desired["A"], a);
+        assert_eq!(server.active["A"].owned.id(), a_pid);
+        assert_active_ticket(server, a_ticket);
+        assert!(server.recovery.has_output(&key));
+        let rollback = server.revision;
+        assert!(rollback > accepted);
+        let failed = |name| {
+            [(
+                name,
+                TransactionPhase::Failed,
+                Some(RejectedCode::ActivationTimeout),
+            )]
+        };
+        assert_eq!(transaction_outcomes(server, rollback), failed("A"));
+        assert_eq!(transaction_outcomes(server, accepted), failed("B"));
+        for name in ["A", "B"] {
+            assert_eq!(server.rejections.owed(name), None);
+        }
+        server.poll().unwrap();
+        assert_eq!(transaction_outcomes(server, rollback), failed("A"));
+        assert_eq!(transaction_outcomes(server, accepted), failed("B"));
+    } else {
+        send(
+            &mut root_peer,
+            &json!({
+                "token": seam::TEST_GROUP_TOKEN,
+                "pid": std::process::id(),
+            }),
+        )
+        .unwrap();
+        server.poll().unwrap();
+        let group = &server.group_candidates[&id];
+        let root = group.worker.ticket;
+        assert_eq!(group.worker.owned.id(), root_pid);
+        assert!(server.recovery.has_generation(root.request));
+        assert_ne!(root, a_ticket);
+        assert_active_ticket(server, a_ticket);
+        assert_eq!(server.active["A"].owned.id(), a_pid);
+        let address = group.members[0].expected.address.clone();
+        send_member(
+            &mut root_peer,
+            root.request,
+            &address,
+            MemberEvent::VisualState {
+                binding: binding(11),
+                sequence: 1,
+            },
+        );
+        server.poll().unwrap();
+        assert_eq!(
+            server.group_candidates[&id].members[0].stage,
+            MemberStage::Preparing
+        );
+        assert_eq!(server.rejections.owed("A"), Some(accepted));
+        assert!(transaction_outcomes(server, accepted).is_empty());
+    }
+    server.output_owners_invariant().unwrap();
 }
 
 fn assert_superseded_independent_candidate(accept: impl FnOnce(&mut Server, Assignment) -> u64) {

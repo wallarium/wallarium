@@ -377,6 +377,32 @@ impl<'a> ControlConn<'a> {
         self.finish_with_property_revisions(server, BTreeMap::new())
     }
 
+    /// Intent and transaction debt are already durable. The loop runs the
+    /// continuation after attempting the reply, even if the client is gone.
+    pub(super) fn finish_before_worker_io(
+        &mut self,
+        server: &mut Server,
+        work: impl FnOnce(&mut Server) -> BTreeMap<String, u64> + Send + 'static,
+    ) -> Result<()> {
+        if self
+            .exchange
+            .is_none_or(|(_, exchange)| exchange.kind == ReplyKind::Property)
+        {
+            // Startup has no reply; a property reply carries actual live
+            // sends and needs their revisions before it can be written.
+            let revisions = work(server);
+            return self.finish_with_property_revisions(server, revisions);
+        }
+        assert!(
+            server.accepted_work.is_none(),
+            "the manager polls accepted work before dispatching the next command"
+        );
+        server.accepted_work = Some(Box::new(move |server| {
+            work(server);
+        }));
+        self.finish(server)
+    }
+
     /// Sends the final reply, including any live sends made by an accepted
     /// property change routed through the apply transaction.
     pub(super) fn finish_with_property_revisions(
@@ -681,7 +707,13 @@ impl Server {
                 if let Some(code) = code {
                     trace.request_failed(code);
                 }
-                self.latency.finish(trace);
+                if self.accepted_work.is_some() {
+                    // Spawn timing still belongs to the command that saved
+                    // the intent, even when its reply is already sent.
+                    self.latency.executing = Some(trace);
+                } else {
+                    self.latency.finish(trace);
+                }
             }
             Incoming::Preview { previews, ticket } if configured => {
                 if let Some(pending) = previews.take(ticket) {
@@ -925,8 +957,7 @@ impl Server {
         let document = json!({ "manager": manager });
         self.offer_next_revision(conn, stop)?;
         // Topology settings can replace workers; power policies apply live.
-        self.commit_settings(&document)?;
-        conn.finish(self)
+        self.commit_settings(conn, &document)
     }
 
     /// `forget-output` (decision `protocol/v2-without-groups`): forgets

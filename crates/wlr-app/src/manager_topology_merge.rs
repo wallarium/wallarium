@@ -540,21 +540,21 @@ impl Server {
     /// uses the same durable commit as an apply carrying manager settings.
     pub(in crate::manager_runtime) fn commit_settings(
         &mut self,
+        conn: &mut super::super::control::ControlConn<'_>,
         config: &serde_json::Value,
     ) -> Result<()> {
         let Some(next) = crate::config::power::ManagerPower::from_document(config)? else {
-            return Ok(());
+            return conn.finish(self);
         };
         let previous = self.desktop.manager();
         if next.shared_processes == previous.shared_processes && next.pointer == previous.pointer {
-            return if next == previous {
-                Ok(())
-            } else {
-                self.persist_with_manager(next, self.runtime_active())
-            };
+            if next != previous {
+                self.persist_with_manager(next, self.runtime_active())?;
+            }
+            return conn.finish(self);
         }
         let current = self.desired_edit();
-        self.commit_desired_with_settings(
+        let work = self.prepare_desired_with_settings(
             CommitTopology::Assignments(&current.assignments),
             self.enabled.clone(),
             &super::super::group_runtime::Intent {
@@ -564,8 +564,8 @@ impl Server {
             Some(next),
             None,
             &BTreeSet::new(),
-        )
-        .map(drop)
+        )?;
+        conn.finish_before_worker_io(self, work)
     }
 }
 

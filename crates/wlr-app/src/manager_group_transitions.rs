@@ -46,6 +46,22 @@ pub(crate) struct Intent {
     pub(crate) start: bool,
 }
 
+fn reconciliation_outputs(previous: &Desired, next: &Desired, intent: &Intent) -> BTreeSet<String> {
+    let mut touched = intent.touched.clone();
+    // A plan can change an output's owner when an edit names only its sibling.
+    for name in previous
+        .groups
+        .iter()
+        .chain(&next.groups)
+        .flat_map(|entry| &entry.members)
+    {
+        if changes_group(previous, next, name) {
+            touched.insert(name.clone());
+        }
+    }
+    touched
+}
+
 pub(in crate::manager_runtime) enum CommitTopology<'a> {
     Assignments(&'a BTreeMap<String, Assignment>),
     Planned(&'a Desired),
@@ -258,6 +274,16 @@ pub(crate) mod seam {
     #[cfg(target_os = "linux")]
     use std::path::PathBuf;
 
+    #[cfg(target_os = "linux")]
+    pub(in crate::manager_runtime::group_runtime) struct TestGroupRoot {
+        pub(in crate::manager_runtime::group_runtime) worker: super::Worker,
+        pub(in crate::manager_runtime::group_runtime) scopes: PathBuf,
+        pub(in crate::manager_runtime::group_runtime) hello_deadline: Option<std::time::Instant>,
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(in crate::manager_runtime::group_runtime) const TEST_GROUP_TOKEN: &str = "synthetic";
+
     thread_local! {
         static FIT: RefCell<Option<CandidateFit>> = const { RefCell::new(None) };
         static STARTED: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
@@ -265,7 +291,7 @@ pub(crate) mod seam {
         static ASSUMED: Cell<bool> = const { Cell::new(false) };
         static OUTPUT_CANDIDATES: RefCell<Vec<super::Worker>> = const { RefCell::new(Vec::new()) };
         #[cfg(target_os = "linux")]
-        static GROUP_ROOT: RefCell<Option<(super::Worker, PathBuf)>> = const { RefCell::new(None) };
+        static GROUP_ROOT: RefCell<Option<TestGroupRoot>> = const { RefCell::new(None) };
         static SEPARATE: RefCell<Option<Vec<(String, crate::manager::Ticket)>>> =
             const { RefCell::new(None) };
         #[cfg(target_os = "linux")]
@@ -290,19 +316,31 @@ pub(crate) mod seam {
     /// Supplies the next root of this Shared process and its stand-in scope parent.
     #[cfg(target_os = "linux")]
     pub(in crate::manager_runtime) fn hand_in_group_root(worker: super::Worker, scopes: PathBuf) {
-        GROUP_ROOT.with(|cell| *cell.borrow_mut() = Some((worker, scopes)));
+        hand_in_group_root_with_hello(worker, scopes, None);
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(in crate::manager_runtime::group_runtime) fn hand_in_group_root_with_hello(
+        worker: super::Worker,
+        scopes: PathBuf,
+        hello_deadline: Option<std::time::Instant>,
+    ) {
+        GROUP_ROOT.with(|cell| {
+            *cell.borrow_mut() = Some(TestGroupRoot {
+                worker,
+                scopes,
+                hello_deadline,
+            });
+        });
     }
 
     #[cfg(target_os = "linux")]
     pub(in crate::manager_runtime::group_runtime) fn take_group_root(
         key: &str,
-    ) -> Option<(super::Worker, PathBuf)> {
+    ) -> Option<TestGroupRoot> {
         GROUP_ROOT.with(|cell| {
             let mut root = cell.borrow_mut();
-            if root
-                .as_ref()
-                .is_some_and(|(worker, _)| worker.output == key)
-            {
+            if root.as_ref().is_some_and(|root| root.worker.output == key) {
                 root.take()
             } else {
                 None
@@ -1434,18 +1472,7 @@ impl Server {
         failures: &mut ExecutionFailures<'_>,
     ) {
         let next = self.desired_edit();
-        let mut touched = intent.touched.clone();
-        // A plan can change an output's owner when an edit names only its sibling.
-        for name in previous
-            .groups
-            .iter()
-            .chain(&next.groups)
-            .flat_map(|entry| &entry.members)
-        {
-            if changes_group(previous, &next, name) {
-                touched.insert(name.clone());
-            }
-        }
+        let touched = reconciliation_outputs(previous, &next, intent);
         for name in &touched {
             self.retire_stale_output_candidate(name);
         }
@@ -1687,11 +1714,31 @@ impl Server {
                     crate::manager_runtime::rejection::Subject::Output(name.clone())
                 }
             };
-            self.fail_transaction(
-                &subject,
-                super::super::rejection::launch_failure_code(&failure),
-                &bounded(&failure),
-            );
+            let reason = bounded(&failure);
+            let code = if matches!(launch, Launch::Group(_))
+                && let Some(handshake) = failure.downcast_ref::<WorkerHandshakeFailure>()
+            {
+                // This root was spawned but could not prepare. Refuse its
+                // change as for a candidate that failed before its first
+                // frame. Recovery still supervises the held generation.
+                let code = if handshake.timed_out {
+                    wlr_control::protocol::RejectedCode::ActivationTimeout
+                } else {
+                    wlr_control::protocol::RejectedCode::ActivationFailed
+                };
+                let outputs = self.subject_outputs(&subject);
+                match self.reject_outputs(&outputs, code, &reason) {
+                    Ok(true) => continue,
+                    Ok(false) => code,
+                    Err(error) => {
+                        eprintln!("manager: saving Shared handshake refusal: {error:#}");
+                        continue;
+                    }
+                }
+            } else {
+                super::super::rejection::launch_failure_code(&failure)
+            };
+            self.fail_transaction(&subject, code, &reason);
             let what = match &launch {
                 Launch::Group(id) => format!("Shared group {id}"),
                 Launch::Output(name) => format!("output {name}"),
@@ -2178,20 +2225,41 @@ impl Server {
     /// (decision `shared/output-owners`). Its process remains tracked until exit.
     /// The manager can retire both workers while the old visual withdrawal is pending.
     pub(in crate::manager_runtime) fn retire_stale_output_candidate(&mut self, name: &str) {
+        if let Some(ticket) = self.revoke_stale_output_candidate(name) {
+            self.stop_revoked_output_candidate(name, ticket);
+        }
+    }
+
+    pub(in crate::manager_runtime) fn revoke_stale_output_candidate(
+        &mut self,
+        name: &str,
+    ) -> Option<Ticket> {
         self.bound_retiring_candidate_wait(name);
-        let stale = self.candidates.get(name).is_some_and(|worker| {
+        let worker = self.candidates.get(name).filter(|worker| {
             live_independent_worker(worker)
                 && !self.recovery.closed(worker.ticket)
                 && (!worker.stage.irreversible_handoff()
                     || (worker.stage == Stage::AudioHandoff
                         && self.controller_withdrawal_pending(name)))
                 && !self.independent_candidate_wanted(name, worker)
-        });
-        if !stale {
-            return;
-        }
-        if let Some((name, mut worker)) = self.candidates.remove_entry(name) {
-            self.stop_superseded_candidate(&name, &mut worker);
+        })?;
+        let ticket = worker.ticket;
+        self.state.cancel_ticket(name, ticket);
+        Some(ticket)
+    }
+
+    pub(in crate::manager_runtime) fn stop_revoked_output_candidate(
+        &mut self,
+        name: &str,
+        ticket: Ticket,
+    ) {
+        if self
+            .candidates
+            .get(name)
+            .is_some_and(|worker| worker.ticket == ticket)
+            && let Some((name, mut worker)) = self.candidates.remove_entry(name)
+        {
+            self.retire_superseded_worker(&name, &mut worker);
             self.candidates.insert(name, worker);
         }
     }
@@ -2233,9 +2301,13 @@ impl Server {
         name: &str,
         worker: &mut Worker,
     ) {
+        self.state.cancel_ticket(name, worker.ticket);
+        self.retire_superseded_worker(name, worker);
+    }
+
+    fn retire_superseded_worker(&mut self, name: &str, worker: &mut Worker) {
         eprintln!("manager output {name}: a superseded candidate retires");
         worker.mark_superseded();
-        self.state.cancel_ticket(name, worker.ticket);
         let intent = self.recovery.change_intent(name);
         self.cancel_controller_candidate(name);
         if let Err(error) = crate::web::finish(intent, stop_worker(worker)) {
@@ -2682,23 +2754,27 @@ impl Server {
             touched,
             start: true,
         };
-        let revisions = if activation == Some(Activation::Recover) {
+        if activation == Some(Activation::Recover) {
             // Recovery changed the output state after planning.
-            self.commit_desired(&planned, enabled, &intent)?
+            let revisions = self.commit_desired(&planned, enabled, &intent)?;
+            conn.finish_with_property_revisions(self, revisions)?;
         } else {
-            // Apply and Start commit the same assignments, enabled outputs
-            // and settings as the plan. Restore uses its filtered launch set.
-            self.commit_desired_with_settings(
+            let work = self.prepare_desired_with_settings(
                 CommitTopology::Planned(&planned),
                 enabled,
                 &intent,
                 settings,
                 launchable.as_ref(),
                 blocked_sound_outputs,
-            )?
-        };
-        conn.finish_with_property_revisions(self, revisions)
-            .map(|()| true)
+            )?;
+            if activation == Some(Activation::Apply) {
+                conn.finish_before_worker_io(self, work)?;
+            } else {
+                let revisions = work(self);
+                conn.finish_with_property_revisions(self, revisions)?;
+            }
+        }
+        Ok(true)
     }
 
     /// Checks before the offer that the running state can be moved to `next`
@@ -2800,19 +2876,20 @@ impl Server {
         enabled: BTreeSet<String>,
         intent: &Intent,
     ) -> Result<BTreeMap<String, u64>> {
-        self.commit_desired_with_settings(
+        let work = self.prepare_desired_with_settings(
             CommitTopology::Assignments(&next.assignments),
             enabled,
             intent,
             None,
             None,
             &BTreeSet::new(),
-        )
+        )?;
+        Ok(work(self))
     }
 
     /// The settings and assignments go in the same Store write. Arm the
     /// setting's fallback after the write, before a new process can launch.
-    pub(in crate::manager_runtime) fn commit_desired_with_settings(
+    pub(in crate::manager_runtime) fn prepare_desired_with_settings(
         &mut self,
         topology: CommitTopology<'_>,
         enabled: BTreeSet<String>,
@@ -2820,7 +2897,7 @@ impl Server {
         settings: Option<crate::config::power::ManagerPower>,
         launchable: Option<&BTreeSet<String>>,
         blocked_sound_outputs: &BTreeSet<String>,
-    ) -> Result<BTreeMap<String, u64>> {
+    ) -> Result<impl FnOnce(&mut Server) -> BTreeMap<String, u64> + Send + use<>> {
         let previous = self.desired_edit();
         let before = (
             self.shared_desired.clone(),
@@ -2943,29 +3020,52 @@ impl Server {
             // Accepted fresh intent; per-member extinction history remains durable.
             self.last_error = None;
         }
+        let revoked: Vec<_> = reconciliation_outputs(&previous, next, &intent)
+            .into_iter()
+            .filter_map(|name| {
+                let ticket = self.revoke_stale_output_candidate(&name)?;
+                Some((name, ticket))
+            })
+            .collect();
+        let actions = if intent.start {
+            crate::manager_runtime::topology::diff_topology(&current, &target)
+        } else {
+            Vec::new()
+        };
+        let blocked_sound_outputs = blocked_sound_outputs.clone();
+        Ok(move |server: &mut Server| {
+            for (name, ticket) in revoked {
+                server.stop_revoked_output_candidate(&name, ticket);
+            }
+            server.activate_topology(actions, &previous, &intent, &blocked_sound_outputs)
+        })
+    }
+
+    fn activate_topology(
+        &mut self,
+        actions: Vec<crate::manager_runtime::topology::TopologyAction>,
+        previous: &Desired,
+        intent: &Intent,
+        blocked_sound_outputs: &BTreeSet<String>,
+    ) -> BTreeMap<String, u64> {
         // Outputs move between processes by the topology actions (merge,
         // detach); the processes that keep their outputs follow the next
         // state in `reconcile`, which also starts every owed launch.
-        let moved = if intent.start {
-            let actions = crate::manager_runtime::topology::diff_topology(&current, &target);
-            if blocked_sound_outputs.is_empty() {
-                self.apply_topology(actions)
-            } else {
-                // Releasing a blocked member can fail independently of its siblings' launches.
-                for (name, reason) in self.apply_topology_with_failures(actions).failures {
-                    if blocked_sound_outputs.contains(&name) {
-                        eprintln!("manager output {name}: releasing blocked member: {reason}");
-                    } else if intent.touched.contains(&name) {
-                        self.fail_stranded(
-                            &[name].into(),
-                            "moving output between processes",
-                            &anyhow::anyhow!(reason),
-                        );
-                    }
-                }
-                Ok(())
-            }
+        let moved = if blocked_sound_outputs.is_empty() {
+            self.apply_topology(actions)
         } else {
+            // Releasing a blocked member can fail independently of its siblings' launches.
+            for (name, reason) in self.apply_topology_with_failures(actions).failures {
+                if blocked_sound_outputs.contains(&name) {
+                    eprintln!("manager output {name}: releasing blocked member: {reason}");
+                } else if intent.touched.contains(&name) {
+                    self.fail_stranded(
+                        &[name].into(),
+                        "moving output between processes",
+                        &anyhow::anyhow!(reason),
+                    );
+                }
+            }
             Ok(())
         };
         // The intent is saved and accepted: a failure of the topology
@@ -2977,12 +3077,12 @@ impl Server {
             self.fail_stranded(&intent.touched, "moving outputs between processes", &error);
         }
         let mut revisions = BTreeMap::new();
-        if let Err(error) = self.reconcile(&previous, &intent, &mut revisions) {
+        if let Err(error) = self.reconcile(previous, intent, &mut revisions) {
             self.fail_stranded(&intent.touched, "moving the running state", &error);
         }
         // A change the running state took live, or no change, ends here.
         self.settle_transactions();
-        Ok(revisions)
+        revisions
     }
 
     /// A failure after an accepted intent was saved: each `touched` output

@@ -1737,8 +1737,9 @@ impl Server {
     /// Starts a candidate generation of desired group `id` next to its
     /// running one (decision `shared/group-make-before-break`). `Ok(true)`:
     /// the candidate prepares; `Ok(false)`: none started (no healthy running
-    /// generation, a candidate already lives, quiesce, or the launch was
-    /// refused), and the caller falls back to break-before-make.
+    /// generation, a candidate already lives, quiesce, or launch admission
+    /// failed), and the caller falls back to break-before-make. A root that
+    /// failed its handshake ends the transaction through the owed launch.
     pub(crate) fn start_group_candidate(&mut self, id: &str) -> Result<bool> {
         if self.quiesce.is_some() || self.group_candidates.contains_key(id) {
             return Ok(false);
@@ -1803,6 +1804,7 @@ impl Server {
                 self.group_candidates.insert(id.to_owned(), candidate);
                 Ok(true)
             }
+            Err(error) if error.is::<WorkerHandshakeFailure>() => Err(error),
             Err(error) => {
                 eprintln!(
                     "manager shared group {id}: no make-before-break candidate, falling back to break-before-make: {error:#}"
@@ -3697,12 +3699,13 @@ impl Server {
         let test_root = transitions::seam::take_group_root(&owner.output);
         #[cfg(all(test, target_os = "linux"))]
         let registered = match &test_root {
-            Some((_, scopes)) if replaces.is_some() => self
-                .recovery
-                .test_launch_group_candidate(&owner, ticket, scopes),
-            Some((_, scopes)) => {
+            Some(root) if replaces.is_some() => {
                 self.recovery
-                    .test_hold_removable_generation(&owner.output, ticket, scopes);
+                    .test_launch_group_candidate(&owner, ticket, &root.scopes)
+            }
+            Some(root) => {
+                self.recovery
+                    .test_hold_removable_generation(&owner.output, ticket, &root.scopes);
                 Ok(())
             }
             None => register(self),
@@ -3732,11 +3735,29 @@ impl Server {
             .collect();
         let result = (|| -> Result<_> {
             #[cfg(all(test, target_os = "linux"))]
-            if let Some((mut worker, _)) = test_root {
+            if let Some(transitions::seam::TestGroupRoot {
+                mut worker,
+                hello_deadline,
+                ..
+            }) = test_root
+            {
+                let token = transitions::seam::TEST_GROUP_TOKEN;
+                if let Some(deadline) = hello_deadline
+                    && let Err(error) = receive_worker_hello(
+                        &mut worker.stream,
+                        std::process::id(),
+                        token,
+                        deadline,
+                    )
+                    .and_then(|()| worker.stream.set_nonblocking(true).map_err(Into::into))
+                {
+                    self.recovery.retain_failed_root(ticket, worker.owned);
+                    return Err(WorkerHandshakeFailure::new(error, deadline).into());
+                }
                 worker.ticket = ticket;
                 worker.sequence = 0;
                 worker.stage = Stage::Waiting;
-                return Ok((worker, None, "synthetic".into(), None));
+                return Ok((worker, None, token.into(), None));
             }
             let mut entropy = [0; 16];
             File::open("/dev/urandom")?.read_exact(&mut entropy)?;

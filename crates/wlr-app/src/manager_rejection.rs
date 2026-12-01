@@ -778,7 +778,9 @@ impl Server {
     /// Cheap when nothing is owed; the publisher runs it after every loop
     /// iteration.
     pub(crate) fn settle_transactions(&mut self) {
-        if self.rejections.owed.is_empty() {
+        // The loop can publish the saved status and superseded revisions
+        // before applying the accepted change to the running processes.
+        if self.accepted_work.is_some() || self.rejections.owed.is_empty() {
             return;
         }
         // An output whose sound takes the change live settles below; one whose

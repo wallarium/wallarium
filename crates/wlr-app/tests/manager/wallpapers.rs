@@ -18,7 +18,7 @@ use super::super::{
     Server, Stage, arguments, control,
     group_runtime::transitions::seam,
     send,
-    tests::{Fixture, apply_request, v1},
+    tests::{Fixture, apply_request, v1, v1_reply},
 };
 use crate::config::{Assignment, WallpaperAudio};
 
@@ -870,7 +870,15 @@ fn set_wallpaper_audio_owes_a_transaction_on_every_enabled_output_of_the_wallpap
     let mut a_peer = hand_in_candidate(&mut fixture, "A");
     let mut b_peer = hand_in_candidate(&mut fixture, "B");
     let key = fixture.server.wallpaper_key_of("A").unwrap().to_owned();
-    let reply = set_audio(&mut fixture.server, &key, 26, None).unwrap();
+    let reply = v1_reply(
+        &mut fixture.server,
+        Request::SetWallpaperAudio {
+            wallpaper: key,
+            audio: wire_volume(26),
+            expected_audio: None,
+        },
+    )
+    .unwrap();
     let ServerFrame::Result {
         reply:
             Reply::WallpaperAudio {
@@ -891,7 +899,12 @@ fn set_wallpaper_audio_owes_a_transaction_on_every_enabled_output_of_the_wallpap
         "the stopped C and the other wallpaper's D are not listed"
     );
     let server = &mut fixture.server;
+    assert!(server.candidates.is_empty());
+    for name in ["A", "B"] {
+        assert_eq!(server.rejections.owed(name), Some(revision));
+    }
     assert!(transactions(server, revision).is_empty());
+    server.poll().unwrap();
     for (name, peer) in [("A", &mut a_peer), ("B", &mut b_peer)] {
         submit_candidate_frame(server, peer, name);
         confirm_candidate_frame(server, peer, name);

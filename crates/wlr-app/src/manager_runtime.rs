@@ -47,6 +47,7 @@ const MEDIA_WRITE_MIN_TURN: Duration = Duration::from_millis(10);
 /// Graceful stop window for an independent worker before SIGKILL.
 const WORKER_STOP_GRACE: Duration = Duration::from_secs(10);
 const WORKER_KILL_RETRY_DELAY: Duration = Duration::from_secs(1);
+const WORKER_HANDSHAKE_LIMIT: Duration = Duration::from_secs(5);
 
 const HELP: &str = "manager serve|status|start|stop|apply|recover|quiesce|pause|resume|desktop-policy|set-assignment|set-wallpaper-audio|forget-output|set-settings --state-dir ABSOLUTE_DIR [--config FILE] [--output OUTPUT]...\nserve additionally accepts --intent-dir ABSOLUTE_DIR (boot-independent saved assignments and enabled outputs; serve starts what was enabled).\nmanager hold-display holds a connection to $DISPLAY and exits 0 when the X server closes it (the X11 session hook of the service launcher).\nserve is explicit; no OS autostart is installed. apply accepts pending intent; status distinguishes waiting/prepared/active/recovery.\nThe CLI speaks control protocol 3. --output may be repeated to select outputs for start, stop, recover, pause, resume and apply (one command, one accepted revision). Apply can also rebuild other enabled outputs that share the changed wallpaper sound. Implicit recover skips healthy running outputs in the independent path. Which outputs share one display process is the manager's choice (setting shared_processes), never a command.\npause/resume change an output-local manual reason without changing wallpaper intent.\napply --config takes a desired.json {\"version\":11,\"assignments\":[...],\"wallpapers\":{...},\"manager\":{...}}; apply merges the selected assignments into the saved state. Sound belongs to the wallpaper, not to an output: \"wallpapers\" maps the canonical base project directory of an assigned wallpaper (status.wallpapers[].key) to {\"audio\":{\"volume\":0..100,\"mute\":bool,\"sink\":NAME,\"analysis\":bool,\"source\":MONITOR}} (absent fields use defaults, including volume 0). Apply resets the sound of applied wallpapers when their record is missing or empty. Without --output, apply also replaces records explicitly listed in the file. With --output, records for wallpapers outside the selected assignments are ignored. An applied key without an assignment is refused. Shader/script worker and browser helper/runtime paths come from install.json. Per assignment (output) the frame rate is \"fps_mode\": \"cap\" (default) with \"fps\": integer 1..240 (default 30), the upper bound of the average frame rate with about 1% tolerance for panel clock error (up to about 1.01% above the cap). For example, 100 on a 144 Hz output averages 100 frames per second across one- and two-refresh holds. The other mode is \"refresh-divisor\" with \"divisor\": integer 1..8 and no fps, every divisor-th refresh (144 Hz and 3 give an even 48; 1 is every refresh). Only refresh-divisor gives even frame spacing. Invalid values are refused before the request is sent, naming the assignment.\nset-assignment --config FILE replaces the named assignments in one revision: {\"assignments\":{\"OUTPUT\":ASSIGNMENT,...},\"expected_assignment\":{\"OUTPUT\":ASSIGNMENT|null,...},\"wallpapers\":{...}}; ASSIGNMENT is one desired.json version 11 assignment whose \"output\" is its key. expected_assignment is optional; when given, any mismatch with an output's current assignment (null: none) refuses the whole command as conflict and changes nothing. The optional wallpaper records are saved in the same revision and rebuild all enabled outputs whose wallpaper sound changes.\nset-wallpaper-audio --config FILE replaces the sound of one wallpaper on every output that shows it: {\"wallpaper\":KEY,\"audio\":{...},\"expected_audio\":{...}}; KEY is status.wallpapers[].key, audio is the complete record ({} = defaults), expected_audio is optional and a mismatch refuses the command as conflict.\nforget-output --output OUTPUT... forgets disconnected monitors: their assignment and their entry among the seen outputs, in one revision; a connected one refuses the whole command.\nset-settings replaces the machine-wide manager settings: --config FILE takes the complete section {\"power\":{...},\"shared_processes\":true|false,\"pointer\":true|false,\"audio\":{\"automute\":true|false}} (absent keys = defaults); --shared-processes true|false changes only that setting, keeping the others as status reports them just before (a concurrent settings change in between is overwritten). shared_processes (default true) lets outputs that show the same wallpaper with the same recipe share one process; false gives every output its own process.\nPower policies: a policy is {\"mode\":\"off\"|\"reduce\"|\"pause\",\"fps\":1..240}; fps only with reduce (default 15); reduce caps presented frames (clocks and sound keep going), pause is the ordinary pause. Per assignment \"power\":{\"occluded\":P (default reduce 15),\"fullscreen\":P (default pause)}. Top level \"manager\":{\"power\":{\"idle\":P plus \"after_s\" 30..86400 (default pause after 600),\"locked\":P (default pause),\"battery\":P (default off)},\"shared_processes\":true|false}; apply without \"manager\" keeps the current settings, a present section is complete (absent keys = defaults). The manager and each assignment accept \"pointer\":true|false (default true). Both must be true for independent Web and pointer-reading Scene input. Only non-default keys are written.\ndesktop-policy --config FILE accepts version 2, mode off or auto, e.g. {\"version\":2,\"mode\":\"off\"}; default auto (automatic reasons on; layout without niri, sway, Hyprland or KWin IPC and idle without Wayland are unknown = open, full rate). off removes every automatic power reason (occluded, fullscreen, idle, locked, battery); manual pause stays.\nStatus reports the verified generation fence (owned_recovery) and attested recovery of a bound extinct prior epoch (service_recovery). Independent Scene/Video can be covered without delegation. Covered Web/Shared require the delegated unit policy, and Shared also requires a held generation scope.";
 
@@ -635,6 +636,38 @@ fn check_peer(stream: &UnixStream, pid: Option<u32>) -> Result<()> {
             "manager worker peer PID mismatch"
         );
     }
+    Ok(())
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error("worker handshake failed: {source:#}")]
+struct WorkerHandshakeFailure {
+    timed_out: bool,
+    #[source]
+    source: anyhow::Error,
+}
+
+impl WorkerHandshakeFailure {
+    fn new(source: anyhow::Error, deadline: Instant) -> Self {
+        Self {
+            timed_out: Instant::now() >= deadline,
+            source,
+        }
+    }
+}
+
+fn receive_worker_hello(
+    stream: &mut UnixStream,
+    pid: u32,
+    token: &str,
+    deadline: Instant,
+) -> Result<()> {
+    let hello = receive_until(stream, 4096, deadline, None)?;
+    check_peer(stream, Some(pid))?;
+    ensure!(
+        hello["token"] == token && hello["pid"] == pid,
+        "worker identity handshake mismatch"
+    );
     Ok(())
 }
 
@@ -2129,7 +2162,12 @@ fn refresh_quiesce_events_with_retirement<T>(
     }
 }
 
+type AcceptedWork = Box<dyn FnOnce(&mut Server) + Send>;
+
 struct Server {
+    /// The durable command's continuation, consumed before polling workers
+    /// or dequeuing another request.
+    accepted_work: Option<AcceptedWork>,
     state: Manager,
     desired: BTreeMap<String, Assignment>,
     /// Saved wallpaper records, written with `desired` (decision
@@ -3254,6 +3292,7 @@ impl Server {
             desired,
             wallpapers: saved_wallpapers,
             wallpaper_keys,
+            accepted_work: None,
             pending_wallpapers: None,
             sound_only_outputs: BTreeSet::new(),
             enabled,
@@ -4061,184 +4100,223 @@ impl Server {
             // End any superseded change before owing the new revision for
             // each output (decision `protocol/superseded-change-failed`).
             self.owe_transactions(&touched);
-            let owed: Vec<String> = assignments
-                .iter()
-                .map(|assignment| assignment.output.clone())
-                .collect();
-            // After the debt: a failure below is not the command's answer
-            // (review H N1, main 2026-11-23 U4). Each output that owes its
-            // event and got no process ends `failed`; the failure is that
-            // output's (its status), not a manager-wide `last_error` that
-            // would refuse commands on healthy outputs.
-            let started = (|| -> Result<()> {
-                // Owner closure/state mutation starts only after intent publication.
-                for (output, defer, recovered) in accepted_transitions {
-                    if defer {
-                        self.recovery.defer_apply(&output);
-                        self.state.cancel(&output);
-                    }
-                    if recovered {
-                        self.state.recovered(&output)?;
-                        self.store_owed |= self.saved_output_recovery.contains(&output);
+            let mut revoked = Vec::new();
+            if activation == Some(Activation::Apply) {
+                for name in touched {
+                    if let Some(ticket) = self.revoke_stale_output_candidate(&name) {
+                        self.queue_output_launch(&name);
+                        revoked.push((name, ticket));
                     }
                 }
-                // A new intent replaces the one whose failure required
-                // recovery, as `recover` does (`check_assignment` let it in). A
-                // requirement next to a pending transaction is left to `recover`.
-                for name in &renewed {
-                    if self.state.outputs.get(name).is_some_and(|output| {
-                        output.recovery_required.is_some() && output.pending.is_none()
-                    }) {
-                        self.state.recovered(name)?;
-                        self.store_owed |= self.saved_output_recovery.contains(name);
-                    }
-                }
-                if activation == Some(Activation::Recover) || owns_nothing {
-                    // Accepted recover, or a fresh intent with nothing owned.
-                    self.last_error = None;
-                }
-                if activation == Some(Activation::Recover) {
-                    for assignment in &assignments {
-                        self.state.recovered(&assignment.output)?;
-                        self.store_owed |= self.saved_output_recovery.contains(&assignment.output);
-                    }
-                }
-                for assignment in assignments {
-                    if self.recovery.awaiting_retry(&assignment.output) {
-                        continue;
-                    }
-                    if self.recovery.can_defer(&assignment.output) {
-                        self.hand_over_or_stop_output_sound(&assignment.output);
-                        for worker in self
-                            .active
-                            .get_mut(&assignment.output)
-                            .into_iter()
-                            .chain(self.candidates.get_mut(&assignment.output))
-                            .chain(
-                                self.quarantine
-                                    .iter_mut()
-                                    .filter(|worker| worker.output == assignment.output),
-                            )
-                        {
-                            let _ = stop_worker(worker); // Exact held scope remains responsible for terminal proof.
-                        }
-                        continue;
-                    }
-                    if activation == Some(Activation::Start)
-                        && self
-                            .active
-                            .get(&assignment.output)
-                            .is_some_and(Worker::keeps_running)
-                    {
-                        continue;
-                    }
-                    // A previous owner whose retirement is not confirmed
-                    // still holds the output (quarantine, a partial launch,
-                    // a held generation without a live worker): the launch
-                    // is owed and waits for it like any owed launch
-                    // (`launch_output`), never a second owner next to it
-                    // (review K3 B1). Its failure ends the change there.
-                    let name = &assignment.output;
-                    if activation == Some(Activation::Apply) && self.takes_sound_live(&assignment) {
-                        // Its owed transaction settles `live` once the
-                        // worker took the sound (`settle_transactions`).
-                        continue;
-                    }
-                    self.retire_stale_output_candidate(name);
-                    if self.output_requires_recovery(name) {
-                        self.fail_recovery_blocked_launch(&group_runtime::Launch::Output(
-                            name.clone(),
-                        ));
-                        continue;
-                    }
-                    if self.candidates.contains_key(name)
-                        || self.active.get(name).is_some_and(|worker| {
-                            worker.stage == Stage::Retiring || activation == Some(Activation::Start)
-                        })
-                        || self.quarantine.iter().any(|worker| worker.output == *name)
-                        || self.recovery.partial_output(name)
-                        || (!self.active.contains_key(name) && self.recovery.has_output(name))
-                        || !self.output_audio_launch_ready(&assignment)
-                    {
-                        self.launches
-                            .insert(group_runtime::Launch::Output(name.clone()));
-                        continue;
-                    }
-                    let ticket = self.state.begin(assignment.clone(), Instant::now())?;
-                    if let Some(history) = self.recovery.history(&assignment.output) {
-                        self.state.failed(
-                            &assignment.output,
-                            wlr_control::protocol::ProblemCode::ProcessExited,
-                            &history,
-                        )?;
-                    }
-                    if let Err(error) = self.spawn_output_candidate(&assignment, ticket) {
-                        // Accepted: the launch failure ends the output's
-                        // change `failed` and is shown in its status; the
-                        // command is not answered with it on top (decision
-                        // `protocol/v2-without-groups`, review H N1).
-                        self.cancel_controller_candidate(name);
-                        self.state.cancel(name);
-                        let reason = bounded(&error);
-                        eprintln!("manager: launch of output {name} failed: {error:#}");
-                        self.fail_transaction(
-                            &rejection::Subject::Output(name.clone()),
-                            wlr_control::protocol::RejectedCode::ActivationFailed,
-                            &reason,
-                        );
-                        if self.quarantine.iter().any(|worker| worker.output == *name)
-                            || self.recovery.has_output(name)
-                        {
-                            self.state.cleanup_refused(
-                                name,
-                                wlr_control::protocol::ProblemCode::LaunchFailed,
-                                &reason,
-                            )?;
-                        } else {
-                            self.state.failed(
-                                name,
-                                wlr_control::protocol::ProblemCode::LaunchFailed,
-                                &reason,
-                            )?;
-                        }
-                    }
-                }
-                Ok(())
-            })();
-            if let Err(error) = started {
-                eprintln!(
-                    "manager: starting accepted revision {} failed: {error:#}",
-                    self.revision
-                );
-                let stranded: Vec<String> = owed
-                    .into_iter()
-                    // By fact (review K3 NB4): a candidate started, a
-                    // launch owed, a deferred apply queued, a restart in its
-                    // backoff, or the output already shows its assignment.
-                    .filter(|name| {
-                        !self.candidates.contains_key(name)
-                            && !self.launch_owed_for(name)
-                            && !self.recovery.apply_queued(name)
-                            && !self.recovery.awaiting_retry(name)
-                            && !(self.active.contains_key(name)
-                                && self
-                                    .state
-                                    .outputs
-                                    .get(name)
-                                    .and_then(|output| output.confirmed.as_ref())
-                                    == self.desired.get(name))
-                    })
-                    .collect();
-                self.fail_outputs(
-                    &stranded,
-                    wlr_control::protocol::RejectedCode::ActivationFailed,
-                    &bounded(&error),
-                );
             }
-            // A start of an output that already shows its assignment ends here.
-            self.settle_transactions();
+            let sound_only_outputs = std::mem::take(&mut self.sound_only_outputs);
+            let work = move |server: &mut Self| {
+                for (name, ticket) in revoked {
+                    server.stop_revoked_output_candidate(&name, ticket);
+                }
+                server.activate_independent(
+                    activation,
+                    assignments,
+                    accepted_transitions,
+                    renewed,
+                    owns_nothing,
+                    sound_only_outputs,
+                );
+                BTreeMap::new()
+            };
+            if activation == Some(Activation::Apply) {
+                return conn.finish_before_worker_io(self, work);
+            }
+            work(self);
         }
         conn.finish(self)
+    }
+
+    fn activate_independent(
+        &mut self,
+        activation: Option<Activation>,
+        assignments: Vec<Assignment>,
+        accepted_transitions: Vec<(String, bool, bool)>,
+        renewed: Vec<String>,
+        owns_nothing: bool,
+        sound_only_outputs: BTreeSet<String>,
+    ) {
+        let owed: Vec<String> = assignments
+            .iter()
+            .map(|assignment| assignment.output.clone())
+            .collect();
+        // After the debt: a failure below is not the command's answer
+        // (review H N1, main 2026-11-23 U4). Each output that owes its
+        // event and got no process ends `failed`; the failure is that
+        // output's (its status), not a manager-wide `last_error` that
+        // would refuse commands on healthy outputs.
+        let started = (|| -> Result<()> {
+            // Owner closure/state mutation starts only after intent publication.
+            for (output, defer, recovered) in accepted_transitions {
+                if defer {
+                    self.recovery.defer_apply(&output);
+                    self.state.cancel(&output);
+                }
+                if recovered {
+                    self.state.recovered(&output)?;
+                    self.store_owed |= self.saved_output_recovery.contains(&output);
+                }
+            }
+            // A new intent replaces the one whose failure required
+            // recovery, as `recover` does (`check_assignment` let it in). A
+            // requirement next to a pending transaction is left to `recover`.
+            for name in &renewed {
+                if self.state.outputs.get(name).is_some_and(|output| {
+                    output.recovery_required.is_some() && output.pending.is_none()
+                }) {
+                    self.state.recovered(name)?;
+                    self.store_owed |= self.saved_output_recovery.contains(name);
+                }
+            }
+            if activation == Some(Activation::Recover) || owns_nothing {
+                // Accepted recover, or a fresh intent with nothing owned.
+                self.last_error = None;
+            }
+            if activation == Some(Activation::Recover) {
+                for assignment in &assignments {
+                    self.state.recovered(&assignment.output)?;
+                    self.store_owed |= self.saved_output_recovery.contains(&assignment.output);
+                }
+            }
+            for assignment in assignments {
+                if self.recovery.awaiting_retry(&assignment.output) {
+                    continue;
+                }
+                if self.recovery.can_defer(&assignment.output) {
+                    self.hand_over_or_stop_output_sound(&assignment.output);
+                    for worker in self
+                        .active
+                        .get_mut(&assignment.output)
+                        .into_iter()
+                        .chain(self.candidates.get_mut(&assignment.output))
+                        .chain(
+                            self.quarantine
+                                .iter_mut()
+                                .filter(|worker| worker.output == assignment.output),
+                        )
+                    {
+                        let _ = stop_worker(worker); // Exact held scope remains responsible for terminal proof.
+                    }
+                    continue;
+                }
+                if activation == Some(Activation::Start)
+                    && self
+                        .active
+                        .get(&assignment.output)
+                        .is_some_and(Worker::keeps_running)
+                {
+                    continue;
+                }
+                // A previous owner whose retirement is not confirmed
+                // still holds the output (quarantine, a partial launch,
+                // a held generation without a live worker): the launch
+                // is owed and waits for it like any owed launch
+                // (`launch_output`), never a second owner next to it
+                // (review K3 B1). Its failure ends the change there.
+                let name = &assignment.output;
+                if activation == Some(Activation::Apply)
+                    && self.takes_sound_live(&assignment, &sound_only_outputs)
+                {
+                    // Its owed transaction settles `live` once the
+                    // worker took the sound (`settle_transactions`).
+                    continue;
+                }
+                self.retire_stale_output_candidate(name);
+                if self.output_requires_recovery(name) {
+                    self.fail_recovery_blocked_launch(&group_runtime::Launch::Output(name.clone()));
+                    continue;
+                }
+                if self.candidates.contains_key(name)
+                    || self.active.get(name).is_some_and(|worker| {
+                        worker.stage == Stage::Retiring || activation == Some(Activation::Start)
+                    })
+                    || self.quarantine.iter().any(|worker| worker.output == *name)
+                    || self.recovery.partial_output(name)
+                    || (!self.active.contains_key(name) && self.recovery.has_output(name))
+                    || !self.output_audio_launch_ready(&assignment)
+                {
+                    self.launches
+                        .insert(group_runtime::Launch::Output(name.clone()));
+                    continue;
+                }
+                let ticket = self.state.begin(assignment.clone(), Instant::now())?;
+                if let Some(history) = self.recovery.history(&assignment.output) {
+                    self.state.failed(
+                        &assignment.output,
+                        wlr_control::protocol::ProblemCode::ProcessExited,
+                        &history,
+                    )?;
+                }
+                if let Err(error) = self.spawn_output_candidate(&assignment, ticket) {
+                    // Accepted: the launch failure ends the output's
+                    // change `failed` and is shown in its status; the
+                    // command is not answered with it on top (decision
+                    // `protocol/v2-without-groups`, review H N1).
+                    self.cancel_controller_candidate(name);
+                    self.state.cancel(name);
+                    let reason = bounded(&error);
+                    eprintln!("manager: launch of output {name} failed: {error:#}");
+                    self.fail_transaction(
+                        &rejection::Subject::Output(name.clone()),
+                        wlr_control::protocol::RejectedCode::ActivationFailed,
+                        &reason,
+                    );
+                    if self.quarantine.iter().any(|worker| worker.output == *name)
+                        || self.recovery.has_output(name)
+                    {
+                        self.state.cleanup_refused(
+                            name,
+                            wlr_control::protocol::ProblemCode::LaunchFailed,
+                            &reason,
+                        )?;
+                    } else {
+                        self.state.failed(
+                            name,
+                            wlr_control::protocol::ProblemCode::LaunchFailed,
+                            &reason,
+                        )?;
+                    }
+                }
+            }
+            Ok(())
+        })();
+        if let Err(error) = started {
+            eprintln!(
+                "manager: starting accepted revision {} failed: {error:#}",
+                self.revision
+            );
+            let stranded: Vec<String> = owed
+                .into_iter()
+                // By fact (review K3 NB4): a candidate started, a
+                // launch owed, a deferred apply queued, a restart in its
+                // backoff, or the output already shows its assignment.
+                .filter(|name| {
+                    !self.candidates.contains_key(name)
+                        && !self.launch_owed_for(name)
+                        && !self.recovery.apply_queued(name)
+                        && !self.recovery.awaiting_retry(name)
+                        && !(self.active.contains_key(name)
+                            && self
+                                .state
+                                .outputs
+                                .get(name)
+                                .and_then(|output| output.confirmed.as_ref())
+                                == self.desired.get(name))
+                })
+                .collect();
+            self.fail_outputs(
+                &stranded,
+                wlr_control::protocol::RejectedCode::ActivationFailed,
+                &bounded(&error),
+            );
+        }
+        // A start of an output that already shows its assignment ends here.
+        self.settle_transactions();
     }
 
     /// Checks one independent assignment before an `apply`, `start` or
@@ -5154,8 +5232,8 @@ impl Server {
         let child = child?;
         // Pin the unreaped child before polling or admitting it to a root scope.
         let mut owned = self.recovery.own_child(ticket, child)?;
+        let deadline = manager_io_deadline(Instant::now() + WORKER_HANDSHAKE_LIMIT);
         let handshake = (|| -> Result<UnixStream> {
-            let deadline = manager_io_deadline(Instant::now() + Duration::from_secs(5));
             let mut stream = loop {
                 match socket.accept() {
                     Ok((stream, _)) => break stream,
@@ -5171,15 +5249,8 @@ impl Server {
                     Err(error) => return Err(error.into()),
                 }
             };
-            stream.set_read_timeout(Some(Duration::from_secs(5)))?;
             stream.set_write_timeout(Some(Duration::from_secs(5)))?;
-            let deadline = manager_io_deadline(Instant::now() + Duration::from_secs(5));
-            let hello = receive_until(&mut stream, 4096, deadline, None)?;
-            check_peer(&stream, Some(owned.id()))?;
-            ensure!(
-                hello["token"] == token && hello["pid"] == owned.id(),
-                "worker identity handshake mismatch"
-            );
+            receive_worker_hello(&mut stream, owned.id(), token, deadline)?;
             self.latency
                 .mark_process(ticket.request, owned.id(), latency::Mark::Hello);
             Ok(stream)
@@ -5189,7 +5260,7 @@ impl Server {
             Ok(stream) => stream,
             Err(error) => {
                 self.recovery.retain_failed_root(ticket, owned);
-                return Err(error);
+                return Err(WorkerHandshakeFailure::new(error, deadline).into());
             }
         };
         let mut worker = Worker {
@@ -5352,12 +5423,23 @@ impl Server {
     }
 
     fn poll(&mut self) -> Result<()> {
+        self.run_accepted_work();
         let result = self.poll_workers();
         if let Err(error) = self.settle_forgotten() {
             self.report_forget_error(&error.context("settling forgotten outputs"));
         }
         self.refresh_latency();
         result
+    }
+
+    fn run_accepted_work(&mut self) {
+        if let Some(work) = self.accepted_work.take() {
+            work(self);
+            self.refresh_latency();
+            if let Some(trace) = self.latency.executing.take() {
+                self.latency.finish(trace);
+            }
+        }
     }
 
     fn refresh_latency(&mut self) {
@@ -6572,6 +6654,12 @@ impl Server {
     }
 
     fn begin_shutdown(&mut self) {
+        // Shutdown retires all owners and settles the accepted debts itself.
+        if self.accepted_work.take().is_some()
+            && let Some(trace) = self.latency.executing.take()
+        {
+            self.latency.finish(trace);
+        }
         self.stopping_since.get_or_insert_with(Instant::now);
         if !self.recovery.shutdown_started() {
             self.journal_stop_phase(
