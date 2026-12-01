@@ -81,7 +81,7 @@ fn dispatch_offer(server: &mut Server, id: u64, request: Request, queued_for: Du
     write_frame(peer.get_mut(), &ClientFrame::Accept { id, token }).unwrap();
     server.dispatch(dispatch, &stop);
     assert_offer(&mut peer, id, token);
-    match peer.read::<ServerFrame>().unwrap() {
+    let revision = match peer.read::<ServerFrame>().unwrap() {
         Some(ServerFrame::Result {
             id: reply_id,
             reply: Reply::Accepted { revision, .. },
@@ -90,7 +90,9 @@ fn dispatch_offer(server: &mut Server, id: u64, request: Request, queued_for: Du
             revision
         }
         other => panic!("expected an accepted command, received {other:?}"),
-    }
+    };
+    server.run_accepted_work();
+    revision
 }
 
 fn assert_offer(peer: &mut FrameReader<UnixStream>, id: u64, token: u64) {
@@ -256,6 +258,7 @@ fn client_gone_after_accept_keeps_transaction_outcome() {
     assert_eq!(server.desired[OUTPUT], desired);
     assert!(server.latency.emitted.is_empty(), "waits for the child");
     server.test_delays.persist = Duration::ZERO;
+    server.run_accepted_work();
 
     // The fake engine only handshakes. Feed its receive buffer the worker
     // receipts that advance the ordinary poll path through confirmation.

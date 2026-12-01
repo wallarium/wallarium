@@ -10,7 +10,7 @@ use super::topology_command::desk_planner;
 use super::topology_detach::{bind, hand_in, member, process, root, running};
 use super::*;
 #[cfg(target_os = "linux")]
-use crate::manager_runtime::group_runtime::transitions::seam;
+use crate::manager_runtime::group_runtime::transitions::{group_retiring, seam};
 use crate::manager_runtime::{
     intent::IntentStore,
     tests::{Fixture, v1},
@@ -452,6 +452,43 @@ fn shown_desk() -> RuntimeFixture {
 
 #[cfg(target_os = "linux")]
 #[test]
+fn stopping_shared_outputs_with_a_closed_root_keeps_their_cleanup_barrier() {
+    desk_planner();
+    let mut fixture = shown_desk();
+    let server = &mut fixture.base.server;
+    let previous = owe_a_and_b(server);
+    let old_root = root(server);
+    server.groups.get_mut("desk").unwrap().worker.closed = true;
+
+    let reply = v1(
+        server,
+        Request::Stop {
+            outputs: Some(set(&["A", "B"])),
+        },
+    )
+    .unwrap();
+    assert!(matches!(reply, ServerFrame::Result {
+        reply: Reply::Accepted { revision, .. }, ..
+    } if revision == previous + 1));
+    assert_a_and_b_superseded(server, previous);
+    assert!(server.enabled.is_empty());
+    assert_eq!(root(server), old_root);
+    assert!(group_retiring(&server.groups["desk"]));
+    assert!(server.recovery.has_output(RESTART_KEY));
+    server.output_owners_invariant().unwrap();
+    for name in ["A", "B"] {
+        let member = member(server, name);
+        assert!(member.stop_requested);
+        assert_eq!(member.stage, MemberStage::Active);
+        assert!(member.stop_nonce.is_none() && member.deadline.is_none());
+        assert!(!server.owners(name).has_process());
+        assert!(server.output_held_by_group(name));
+    }
+    assert!(received_commands(&mut fixture.peer).is_empty());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
 fn stopping_shared_outputs_reports_only_the_failed_member() {
     desk_planner();
     let mut fixture = shown_desk();
@@ -467,6 +504,12 @@ fn stopping_shared_outputs_reports_only_the_failed_member() {
     );
     assert_a_and_b_superseded(server, previous);
     assert!(server.enabled.is_empty());
+    let a = member(server, "A");
+    assert!(a.stop_requested);
+    assert_eq!(a.stage, MemberStage::Active);
+    assert!(a.stop_nonce.is_none() && a.deadline.is_none());
+    assert!(server.output_held_by_group("A"));
+    assert!(!server.owners("A").has_process());
     assert_eq!(
         read_stop(&mut fixture.peer, "shared-stop-member")["output"],
         "B"
@@ -673,6 +716,68 @@ fn stopping_one_output_of_a_shared_process_does_not_restart_the_other() {
         transactions(server).is_empty(),
         "a successful stop ends at accepted"
     );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn shared_member_retirement_timeout_fails_the_accepted_removal_once() {
+    use wlr_control::protocol::ProblemCode;
+
+    for request in [
+        Request::Stop {
+            outputs: Some(set(&["B"])),
+        },
+        Request::RemoveAssignment {
+            outputs: set(&["B"]),
+        },
+    ] {
+        desk_planner();
+        let mut fixture = shown_desk();
+        let server = &mut fixture.base.server;
+        let ServerFrame::Result {
+            reply: Reply::Accepted { revision, .. },
+            ..
+        } = v1(server, request).unwrap()
+        else {
+            panic!("expected accepted removal");
+        };
+        assert_eq!(
+            read_stop(&mut fixture.peer, "shared-stop-member")["output"],
+            "B"
+        );
+        assert!(transactions(server).is_empty());
+        let group = server.groups.get_mut("desk").unwrap();
+        let detaching = group
+            .members
+            .iter_mut()
+            .find(|member| member.expected.address.output == "B")
+            .unwrap();
+        assert_eq!(detaching.stage, MemberStage::Detaching);
+        detaching.deadline = Some(Instant::now());
+
+        server.poll_groups().unwrap();
+        server.poll_groups().unwrap();
+
+        let events: Vec<_> = server.events.iter().filter(|event| matches!(event,
+            Event::Transaction { revision: event_revision, .. } if *event_revision == revision
+        )).collect();
+        assert!(
+            matches!(events.as_slice(), [Event::Transaction {
+            output, phase: TransactionPhase::Failed, code: Some(RejectedCode::ActivationFailed),
+            message: Some(message), applied: None, ..
+        }] if output == "B" && message.starts_with("owned worker retirement deadline elapsed")),
+            "expected one failed transaction at revision {revision}, got {events:?}"
+        );
+        assert_eq!(
+            server.state.outputs["B"]
+                .recovery_required
+                .as_ref()
+                .unwrap()
+                .code,
+            ProblemCode::CleanupUnconfirmed
+        );
+        assert_eq!(member(server, "A").stage, MemberStage::Active);
+    }
 }
 
 #[cfg(target_os = "linux")]

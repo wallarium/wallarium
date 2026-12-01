@@ -735,6 +735,8 @@ impl Control {
         }
         Ok(())
     }
+    /// Reports a terminal participant failure after its native loop returned
+    /// or when it could not start.
     pub(crate) fn member_failed(&self, index: usize, reason: &str) -> Result<()> {
         let mut notify = self.notification();
         {
@@ -1162,8 +1164,18 @@ enum MemberStage {
     Detaching,
     Detached,
     CancelledUnbound,
+    /// The participant returned after failure and released its native target.
+    ReleasedAfterFailure,
+    /// The detach deadline elapsed. The member still holds its output.
+    DetachUnconfirmed,
     Failed,
 }
+
+const MEMBER_DETACH_TIMEOUT: &str =
+    "Shared member visual retirement unconfirmed after the detach deadline";
+/// How long a member gets to confirm its detach. A root whose members all
+/// stop is stopped itself once they detached or this deadline passed.
+const MEMBER_DETACH_GRACE: Duration = Duration::from_secs(5);
 struct GroupMember {
     expected: ExpectedMember,
     stage: MemberStage,
@@ -1284,6 +1296,8 @@ pub(super) struct GroupWorker {
     stopping: bool,
     /// SIGTERM has been requested and the root still needs its IPC stop attempt.
     stop_command_pending: bool,
+    /// Cleanup deadline shared by launches waiting on this retiring root.
+    successor_deadline: Option<Instant>,
     error: Option<wlr_control::protocol::Problem>,
     /// The root failed by itself, not during a requested stop; the bounded
     /// automatic restart owns the outcome (decision `groups/shared-process-failure-group-error`).
@@ -1449,7 +1463,7 @@ impl GroupWorker {
         self.stop_command_pending = true;
         self.dirty = true;
         self.worker.stage = Stage::Retiring;
-        self.worker.deadline = Some(Instant::now() + Duration::from_secs(10));
+        self.worker.deadline = Some(Instant::now() + super::WORKER_STOP_GRACE);
         let signal = self.worker.owned.request_stop();
         self.worker.stop_error = signal.as_ref().err().map(bounded);
         signal
@@ -1486,17 +1500,19 @@ impl GroupWorker {
     }
     fn stop_member(&mut self, index: usize, nonce: u64) -> Result<()> {
         let member = &mut self.members[index];
-        if matches!(
-            member.stage,
-            MemberStage::Detached | MemberStage::CancelledUnbound | MemberStage::Detaching
-        ) {
+        if member_detached(member)
+            || matches!(
+                member.stage,
+                MemberStage::Detaching | MemberStage::DetachUnconfirmed
+            )
+        {
             return Ok(());
         }
         self.dirty = true;
         member.stop_requested = true;
         member.stop_nonce = Some(nonce);
         member.stage = MemberStage::Detaching;
-        member.deadline = Some(Instant::now() + Duration::from_secs(5));
+        member.deadline = Some(Instant::now() + MEMBER_DETACH_GRACE);
         let address = &member.expected.address;
         let message = json!({"command":"shared-stop-member","output":address.output,
             "member_request":address.ticket.request,"member_connection":address.ticket.connection,"nonce":nonce});
@@ -1507,7 +1523,7 @@ impl GroupWorker {
         self.worker.trace_handoff(&event);
         sent
     }
-    fn candidate_took_over(&self) -> bool {
+    pub(super) fn candidate_took_over(&self) -> bool {
         matches!(
             self.candidate_phase,
             Some(CandidatePhase::RetiringOld | CandidatePhase::Confirming)
@@ -1715,8 +1731,9 @@ impl Server {
     /// Starts a candidate generation of desired group `id` next to its
     /// running one (decision `shared/group-make-before-break`). `Ok(true)`:
     /// the candidate prepares; `Ok(false)`: none started (no healthy running
-    /// generation, a candidate already lives, quiesce, or the launch was
-    /// refused), and the caller falls back to break-before-make.
+    /// generation, a candidate already lives, quiesce, or launch admission
+    /// failed), and the caller falls back to break-before-make. A root that
+    /// failed its handshake ends the transaction through the owed launch.
     pub(crate) fn start_group_candidate(&mut self, id: &str) -> Result<bool> {
         if self.quiesce.is_some() || self.group_candidates.contains_key(id) {
             return Ok(false);
@@ -1781,6 +1798,7 @@ impl Server {
                 self.group_candidates.insert(id.to_owned(), candidate);
                 Ok(true)
             }
+            Err(error) if error.is::<WorkerHandshakeFailure>() => Err(error),
             Err(error) => {
                 eprintln!(
                     "manager shared group {id}: no make-before-break candidate, falling back to break-before-make: {error:#}"
@@ -1955,11 +1973,15 @@ impl Server {
                 self.retire_replaced(candidate)?;
             }
         }
-        if candidate.candidate_phase == Some(CandidatePhase::RetiringOld)
-            && !self.replaced_alive(candidate)
-        {
-            candidate.dirty = true;
-            candidate.candidate_phase = Some(CandidatePhase::Confirming);
+        if candidate.candidate_phase == Some(CandidatePhase::RetiringOld) {
+            if self.replaced_alive(candidate) {
+                for name in self.generation_outputs(candidate) {
+                    self.defer_transaction_cleanup(&name);
+                }
+            } else {
+                candidate.dirty = true;
+                candidate.candidate_phase = Some(CandidatePhase::Confirming);
+            }
         }
         if candidate.candidate_phase == Some(CandidatePhase::Confirming)
             && candidate.clock.is_some()
@@ -2099,13 +2121,18 @@ impl Server {
     /// `shared/auto-topology`) still holds one of them.
     fn replaced_alive(&self, candidate: &GroupWorker) -> bool {
         let id = &candidate.specification.id;
-        candidate.replaces.is_some_and(|replaces| {
-            self.groups
-                .get(id)
-                .is_some_and(|running| running.worker.ticket.request == replaces)
-        }) || candidate.members.iter().any(|member| {
-            !member.stop_requested && self.held_outside(id, &member.expected.address.output)
-        })
+        self.replaced_group_root(candidate).is_some()
+            || candidate.members.iter().any(|member| {
+                !member.stop_requested && self.held_outside(id, &member.expected.address.output)
+            })
+    }
+
+    pub(super) fn replaced_group_root(&self, candidate: &GroupWorker) -> Option<u64> {
+        let request = candidate.replaces?;
+        self.groups
+            .get(candidate.process_id())
+            .filter(|running| running.worker.ticket.request == request)
+            .map(|_| request)
     }
 
     /// The candidate of group `id` presented and the running generation is
@@ -2239,7 +2266,7 @@ impl Server {
         for member in &mut candidate.members {
             let address = &member.expected.address;
             self.state.cancel_candidate(&address.output, address.ticket);
-            if member.stage != MemberStage::Detached {
+            if !member_detached(member) && !member.stop_requested {
                 member.stage = MemberStage::Failed;
                 member.deadline = None;
                 member.expected.current = None;
@@ -2319,6 +2346,7 @@ impl Server {
                 result = crate::web::finish(result, polled);
                 if self.signal_group_retired(&candidate) {
                     result = crate::web::finish(result, self.record_group_shutdown(&mut candidate));
+                    self.release_group_removals(&candidate);
                     continue;
                 }
                 self.group_candidates.insert(id, candidate);
@@ -2378,12 +2406,11 @@ impl Server {
             }
             // Its own generation in the group's scope, not the shared key:
             // the running generation holds that too.
+            let request = candidate.worker.ticket.request;
             let retired = candidate.stopping
                 && candidate.worker.exit.is_some()
-                && !self
-                    .recovery
-                    .group_generations(&candidate.owner.output)
-                    .any(|request| request == candidate.worker.ticket.request);
+                && !self.recovery.has_generation(request)
+                && !self.generation_audio_held(&candidate.owner.output, request);
             if retired {
                 if candidate.crashed && candidate.candidate_took_over() {
                     for member in &candidate.members {
@@ -2406,6 +2433,7 @@ impl Server {
                         }
                     }
                 }
+                self.release_group_removals(&candidate);
                 eprintln!(
                     "manager shared group {id}: candidate generation {} retired",
                     candidate.worker.ticket.request
@@ -2577,7 +2605,7 @@ fn released_to_independent(
 fn member_detached(member: &GroupMember) -> bool {
     matches!(
         member.stage,
-        MemberStage::Detached | MemberStage::CancelledUnbound
+        MemberStage::Detached | MemberStage::CancelledUnbound | MemberStage::ReleasedAfterFailure
     )
 }
 
@@ -2662,10 +2690,8 @@ impl Server {
             let index = group.members.iter().position(|member| {
                 member.expected.address.output == name
                     && !member.stop_requested
-                    && !matches!(
-                        member.stage,
-                        MemberStage::Detached | MemberStage::CancelledUnbound | MemberStage::Failed
-                    )
+                    && !member_detached(member)
+                    && member.stage != MemberStage::Failed
             })?;
             Some((id.clone(), index))
         })
@@ -2766,7 +2792,7 @@ impl Server {
                 for member in &mut candidate.members {
                     let address = &member.expected.address;
                     self.state.cancel_candidate(&address.output, address.ticket);
-                    if member.stage != MemberStage::Detached {
+                    if !member_detached(member) && !member.stop_requested {
                         member.stage = MemberStage::Failed;
                         member.deadline = None;
                         member.expected.current = None;
@@ -3193,14 +3219,14 @@ impl Server {
             .values()
             .flat_map(|group| &group.members)
             .any(|member| {
-                !matches!(
-                    member.stage,
-                    MemberStage::Waiting
-                        | MemberStage::Active
-                        | MemberStage::Detached
-                        | MemberStage::CancelledUnbound
-                        | MemberStage::Failed
-                )
+                !member_detached(member)
+                    && !matches!(
+                        member.stage,
+                        MemberStage::Waiting
+                            | MemberStage::Active
+                            | MemberStage::DetachUnconfirmed
+                            | MemberStage::Failed
+                    )
             })
     }
     pub(super) fn audio_worker(&mut self, name: &str, request: u64) -> Option<&mut Worker> {
@@ -3507,6 +3533,9 @@ impl Server {
             self.recovery
                 .abort_unsubmitted_audio(group.worker.ticket.request);
         }
+        let successor_wait_expired = group
+            .successor_deadline
+            .is_some_and(|deadline| Instant::now() >= deadline);
         for member in &mut group.members {
             let name = &member.expected.address.output;
             if separated {
@@ -3515,10 +3544,12 @@ impl Server {
             if member_detached(member) {
                 continue;
             }
-            member.stage = MemberStage::Failed;
-            member.deadline = None;
-            member.expected.current = None;
-            member.expected.current_lane = None;
+            if !member.stop_requested {
+                member.stage = MemberStage::Failed;
+                member.deadline = None;
+                member.expected.current = None;
+                member.expected.current_lane = None;
+            }
             if self.other_process_shows(name) {
                 self.state
                     .cancel_ticket(name, member.expected.address.ticket);
@@ -3554,6 +3585,16 @@ impl Server {
                 } else {
                     self.state.failed(name, code.clone(), &reason)
                 }
+            } else if successor_wait_expired
+                && self.state.outputs.get(name).is_some_and(|output| {
+                    output.group_cleanup_ticket == Some(member.expected.address.ticket)
+                        && output
+                            .recovery_required
+                            .as_ref()
+                            .is_some_and(|problem| problem.code == ProblemCode::CleanupUnconfirmed)
+                })
+            {
+                self.state.failed(name, code.clone(), &reason)
             } else {
                 self.state.group_member_cleanup_refused(
                     name,
@@ -3669,12 +3710,13 @@ impl Server {
         let test_root = transitions::seam::take_group_root(&owner.output);
         #[cfg(all(test, target_os = "linux"))]
         let registered = match &test_root {
-            Some((_, scopes)) if replaces.is_some() => self
-                .recovery
-                .test_launch_group_candidate(&owner, ticket, scopes),
-            Some((_, scopes)) => {
+            Some(root) if replaces.is_some() => {
                 self.recovery
-                    .test_hold_removable_generation(&owner.output, ticket, scopes);
+                    .test_launch_group_candidate(&owner, ticket, &root.scopes)
+            }
+            Some(root) => {
+                self.recovery
+                    .test_hold_removable_generation(&owner.output, ticket, &root.scopes);
                 Ok(())
             }
             None => register(self),
@@ -3704,11 +3746,29 @@ impl Server {
             .collect();
         let result = (|| -> Result<_> {
             #[cfg(all(test, target_os = "linux"))]
-            if let Some((mut worker, _)) = test_root {
+            if let Some(transitions::seam::TestGroupRoot {
+                mut worker,
+                hello_deadline,
+                ..
+            }) = test_root
+            {
+                let token = transitions::seam::TEST_GROUP_TOKEN;
+                if let Some(deadline) = hello_deadline
+                    && let Err(error) = receive_worker_hello(
+                        &mut worker.stream,
+                        std::process::id(),
+                        token,
+                        deadline,
+                    )
+                    .and_then(|()| worker.stream.set_nonblocking(true).map_err(Into::into))
+                {
+                    self.recovery.retain_failed_root(ticket, worker.owned);
+                    return Err(WorkerHandshakeFailure::new(error, deadline).into());
+                }
                 worker.ticket = ticket;
                 worker.sequence = 0;
                 worker.stage = Stage::Waiting;
-                return Ok((worker, None, "synthetic".into(), None));
+                return Ok((worker, None, token.into(), None));
             }
             let mut entropy = [0; 16];
             File::open("/dev/urandom")?.read_exact(&mut entropy)?;
@@ -3756,6 +3816,7 @@ impl Server {
                     source_clean: None,
                     stopping: false,
                     stop_command_pending: false,
+                    successor_deadline: None,
                     error: None,
                     crashed: false,
                     dirty: false,
@@ -4094,6 +4155,7 @@ impl Server {
                 result = crate::web::finish(result, self.record_group_shutdown(&mut group));
             }
             if complete || extinct || signal_retired {
+                self.release_group_removals(&group);
                 let completion = if group
                     .terminal
                     .scope
@@ -4422,13 +4484,10 @@ impl Server {
         name: &str,
     ) -> Option<wlr_control::protocol::PlaybackRate> {
         if let Some((id, _)) = self.groups.iter().find(|(_, group)| {
-            group.members.iter().any(|member| {
-                member.expected.address.output == name
-                    && !matches!(
-                        member.stage,
-                        MemberStage::Detached | MemberStage::CancelledUnbound
-                    )
-            })
+            group
+                .members
+                .iter()
+                .any(|member| member.expected.address.output == name && !member_detached(member))
         }) {
             return self.group_playback_rate(id);
         }
@@ -4443,13 +4502,10 @@ impl Server {
     /// The running group that shows output `name`.
     fn running_group_of(&self, name: &str) -> Option<(&String, &GroupWorker)> {
         self.groups.iter().find(|(_, group)| {
-            group.members.iter().any(|member| {
-                member.expected.address.output == name
-                    && !matches!(
-                        member.stage,
-                        MemberStage::Detached | MemberStage::CancelledUnbound
-                    )
-            })
+            group
+                .members
+                .iter()
+                .any(|member| member.expected.address.output == name && !member_detached(member))
         })
     }
 
@@ -4523,6 +4579,47 @@ impl Server {
         );
         self.advance_running_group(group)
     }
+
+    pub(super) fn track_shared_removal(
+        &mut self,
+        revision: u64,
+        outputs: &BTreeSet<String>,
+        mut failures: OutputFailures,
+    ) {
+        // Topology changes can already have sent the member stop by this point.
+        for member in self
+            .groups
+            .values()
+            .chain(self.group_candidates.values())
+            .flat_map(|group| &group.members)
+            .filter(|member| member.stage == MemberStage::Detaching)
+        {
+            let address = &member.expected.address;
+            if outputs.contains(&address.output) {
+                // Member tickets use the same request allocator as worker generations.
+                failures
+                    .workers
+                    .entry(address.output.clone())
+                    .or_default()
+                    .insert(address.ticket.request);
+            }
+        }
+        self.track_removal(revision, failures);
+    }
+
+    /// Scope retirement releases any member tickets still held by this root.
+    fn release_group_removals(&mut self, group: &GroupWorker) {
+        for member in &group.members {
+            let address = &member.expected.address;
+            self.complete_removal_worker(address.ticket.request, None);
+            if group.successor_deadline.is_some()
+                && let Some(output) = self.state.outputs.get_mut(&address.output)
+            {
+                output.clear_group_member_cleanup(address.ticket);
+            }
+        }
+    }
+
     /// Drains the root's events of any generation, running or candidate
     /// (decision `shared/group-make-before-break`): a candidate's member
     /// tickets are its own (`State::begin_candidate`), its sound waits for
@@ -4534,7 +4631,12 @@ impl Server {
         let result = apply_worker_event_batch(
             events,
             |event| {
-                is_worker_retirement_observation(event) || event["event"] == "shared-source-retired"
+                is_worker_retirement_observation(event)
+                    || matches!(
+                        event["event"].as_str(),
+                        Some("shared-source-retired" | "shared-member-unbound-cancelled")
+                    )
+                    || (event["event"] == "shared-member" && event["message"]["kind"] == "detached")
             },
             |event, phase| self.group_event(group, event, phase),
         );
@@ -4559,8 +4661,12 @@ impl Server {
         preparing_candidate: bool,
         address: &MemberAddress,
     ) -> Result<()> {
+        self.complete_removal_worker(address.ticket.request, None);
         if preparing_candidate || self.other_process_shows(&address.output) {
             self.state.cancel_ticket(&address.output, address.ticket);
+            if let Some(output) = self.state.outputs.get_mut(&address.output) {
+                output.clear_group_member_cleanup(address.ticket);
+            }
             return Ok(());
         }
         self.state
@@ -4693,8 +4799,15 @@ impl Server {
                         && event["member_connection"] == member.expected.address.ticket.connection
                 })
                 .context("stale member stop target")?;
+            if member.stage == MemberStage::ReleasedAfterFailure {
+                return Ok(());
+            }
             ensure!(
-                member.stop_requested && member.stage == MemberStage::Detaching,
+                member.stop_requested
+                    && matches!(
+                        member.stage,
+                        MemberStage::Detaching | MemberStage::DetachUnconfirmed
+                    ),
                 "unsolicited member stop completion"
             );
             if event["event"] == "shared-member-stop-target" {
@@ -4752,18 +4865,17 @@ impl Server {
             member.expected.current_lane = None;
             member.applied_interval = None;
             member.frame_stats = None;
-            if !matches!(
-                member.stage,
-                MemberStage::Detached
-                    | MemberStage::CancelledUnbound
-                    | MemberStage::Detaching
-                    | MemberStage::Failed
-            ) {
+            if !member_detached(member)
+                && !matches!(
+                    member.stage,
+                    MemberStage::Detaching | MemberStage::DetachUnconfirmed | MemberStage::Failed
+                )
+            {
                 member.stage = MemberStage::Waiting;
                 // Waiting has no gate: a Preparing/Submitted/Confirming
                 // deadline would later stop this member as a presentation
-                // timeout and block ExecStop (decision `manager/shared-execstop-certificate`). Detaching and
-                // Failed keep theirs (visual retirement is still owed).
+                // timeout and block ExecStop (decision `manager/shared-execstop-certificate`).
+                // An unbound event cannot settle a pending visual retirement.
                 member.deadline = None;
             }
             let address = &member.expected.address;
@@ -4800,36 +4912,56 @@ impl Server {
                     .as_bool()
                     .context("source retirement result missing")?,
             );
-        } else if is_worker_terminal_receipt(&event)
-            && (matches!(phase, WorkerEventBatchPhase::AfterError) || group.worker.error.is_some())
-        {
-            // A failed generation can still prove cleanup. Its outcome was
-            // determined by the first error, including across polls.
-            if event["event"] == "retired" {
-                group.worker.clean = Some(
-                    event["clean"]
-                        .as_bool()
-                        .context("cleanup receipt missing")?,
-                );
-                group.worker.trace_handoff("retired-receipt");
-            } else {
-                let previous_error = group.worker.error.take();
-                let applied = record_retirement(&mut group.worker, &event);
-                group.worker.error = previous_error;
-                applied?;
-            }
         } else {
-            if event["event"] == "retired" && event["refusal"] == SHARED_CONTENT_REFUSAL {
-                let reason = event["error"]
-                    .as_str()
-                    .filter(|reason| !reason.is_empty())
-                    .context("shared content refusal diagnostic missing")?;
-                group.terminal.refused = Some(reason.chars().take(1024).collect());
-            }
-            record_retirement(&mut group.worker, &event)?;
+            Self::record_group_retirement(group, &event, phase)?;
         }
         Ok(())
     }
+
+    fn record_group_retirement(
+        group: &mut GroupWorker,
+        event: &Value,
+        phase: WorkerEventBatchPhase,
+    ) -> Result<()> {
+        let mut refusal = None;
+        if event["event"] == "retired" {
+            let ok = event["ok"].as_bool().context("retirement result missing")?;
+            if let Some(kind) = event.get("refusal") {
+                ensure!(
+                    kind.as_str() == Some(SHARED_CONTENT_REFUSAL),
+                    "invalid Shared retirement refusal"
+                );
+                ensure!(!ok, "successful retirement has a shared content refusal");
+                if event["clean"] == true {
+                    refusal = Some(
+                        event["error"]
+                            .as_str()
+                            .filter(|reason| !reason.is_empty())
+                            .context("shared content refusal diagnostic missing")?,
+                    );
+                }
+            }
+        }
+        // A later receipt can prove cleanup, while the first error still
+        // determines the outcome of the generation.
+        let preserve_error = is_worker_terminal_receipt(event)
+            && (matches!(phase, WorkerEventBatchPhase::AfterError) || group.worker.error.is_some());
+        let previous_error = if preserve_error {
+            group.worker.error.take()
+        } else {
+            None
+        };
+        let applied = record_retirement(&mut group.worker, event);
+        if preserve_error {
+            group.worker.error = previous_error;
+        }
+        applied?;
+        if !preserve_error && let Some(reason) = refusal {
+            group.terminal.refused = Some(reason.chars().take(1024).collect());
+        }
+        Ok(())
+    }
+
     /// The running generation after its events: activation, sound, commit,
     /// member gates and retirement.
     fn advance_running_group(&mut self, group: &mut GroupWorker) -> Result<()> {
@@ -4900,13 +5032,32 @@ impl Server {
                 let ticket = member.expected.address.ticket;
                 if !member.committed {
                     let shown = group.effective_assignment(member);
-                    let settles_change = self.owns_member_signal(group, &member.expected.address)
-                        && !self.group_replacement_pending(group, name)
+                    let target = self.owns_member_signal(group, &member.expected.address)
+                        && self.enabled.contains(name)
                         && self.desired.get(name) == Some(shown)
-                        && !self.pointer_needs_separate(shown)
-                        && self.worker_sound_matches(&group.worker, shown);
+                        && self.worker_sound_matches(&group.worker, shown)
+                        && match self.desired_group_of(name) {
+                            Some(id) => {
+                                id == group.process_id()
+                                    && !self.group_replacement_pending(group, name)
+                            }
+                            None => {
+                                // The running member can be retained after a rollback.
+                                !self.launch_owed_for(name)
+                                    && !self.pointer_needs_separate(shown)
+                                    && !self
+                                        .refused(shown, &super::topology::ProjectFacts::default())
+                                    && !self.candidates.get(name).is_some_and(|worker| {
+                                        self.independent_candidate_wanted(name, worker)
+                                    })
+                            }
+                        };
                     self.state.retired_old(name, ticket)?;
-                    if let Err(error) = self.persist_first_frame(name, ticket, settles_change) {
+                    if let Err(error) = self.commit_member_frame(
+                        name,
+                        ticket,
+                        target.then_some(group.worker.ticket.request),
+                    ) {
                         if !error.is::<OutputRecoveryRequired>() {
                             return Err(error);
                         }
@@ -4921,9 +5072,6 @@ impl Server {
                             );
                         }
                         continue;
-                    }
-                    if settles_change {
-                        self.shared_member_committed(name, shown);
                     }
                 } else {
                     self.state
@@ -4951,6 +5099,9 @@ impl Server {
     }
 
     fn advance_group_retirement(&mut self, group: &mut GroupWorker) -> Result<()> {
+        use output_owners::{IndependentSlot, Owner};
+
+        let retiring_root = transitions::group_retiring(group);
         for index in 0..group.members.len() {
             if !group.members[index]
                 .deadline
@@ -4971,10 +5122,34 @@ impl Server {
             if member.stage == MemberStage::Detaching {
                 group.dirty = true;
                 member.deadline = None;
-                member.stage = MemberStage::Failed;
-                let reason = "member visual retirement unconfirmed; sibling/source retained";
+                member.stage = MemberStage::DetachUnconfirmed;
+                let diagnostic = group
+                    .worker
+                    .retirement_diagnostic("owned worker retirement deadline elapsed");
+                self.complete_removal_worker(
+                    member.expected.address.ticket.request,
+                    Some(&diagnostic),
+                );
+                let reason = MEMBER_DETACH_TIMEOUT;
                 let code = wlr_control::protocol::ProblemCode::CleanupUnconfirmed;
-                if self.owners(&name).has_process() {
+                let owners = self.owners(&name);
+                let still_showing = owners.showing.is_some();
+                let showing_replacement = matches!(
+                    owners.showing,
+                    Some(Owner::Independent {
+                        slot: IndependentSlot::Candidate,
+                        ..
+                    })
+                );
+                // A showing independent replacement still needs this member's
+                // receipt before it can confirm its first frame.
+                if !retiring_root
+                    && (showing_replacement || !still_showing || self.launch_owed_for(&name))
+                {
+                    self.fail_shared_member_handoff(&member.expected.address)?;
+                    continue;
+                }
+                if owners.has_process() {
                     self.state
                         .cancel_ticket(&name, member.expected.address.ticket);
                     continue;
@@ -5016,7 +5191,7 @@ impl Server {
                 && group
                     .members
                     .iter()
-                    .any(|member| member.stage == MemberStage::Failed));
+                    .any(|member| member.stage == MemberStage::DetachUnconfirmed));
         if finished && !group.stopping {
             if group.candidate_phase.is_some() {
                 // There may still be sound from the old generation waiting
@@ -5059,6 +5234,7 @@ impl Server {
             _ => false,
         };
         let member = &mut group.members[index];
+        // A released member's late events cannot repopulate its frame metrics.
         if member_detached(member) {
             return Ok(());
         }
@@ -5230,7 +5406,10 @@ impl Server {
                 );
                 ensure!(
                     member.stop_requested
-                        && matches!(member.stage, MemberStage::Detaching | MemberStage::Failed),
+                        && matches!(
+                            member.stage,
+                            MemberStage::Detaching | MemberStage::DetachUnconfirmed
+                        ),
                     "unsolicited member detach"
                 );
                 member.stage = MemberStage::Detached;
@@ -5253,22 +5432,25 @@ impl Server {
                 }
             }
             MemberEvent::MemberFailed(reason) => {
-                member.stage = MemberStage::Failed;
                 member.deadline = None;
                 member.expected.current = None;
                 member.expected.current_lane = None;
                 member.applied_interval = None;
                 member.frame_stats = None;
                 if !owns_signal {
+                    // The root reports this only after the native lifetime
+                    // returned (or could not start). That member cannot
+                    // present again, even without a visual withdrawal receipt.
+                    member.stage = MemberStage::ReleasedAfterFailure;
                     member.stop_requested = true;
-                    if self.owners(&address.output).has_process() {
-                        self.state.cancel_ticket(&address.output, address.ticket);
-                        return Ok(());
+                    member.expected.withdrawal = None;
+                    self.release_member_binding(preparing_candidate, address)?;
+                    if !preparing_candidate && self.separating.contains(&group.specification.id) {
+                        self.owe_separated_output(&address.output);
                     }
-                    return self
-                        .state
-                        .release_group_member_ticket(&address.output, address.ticket);
+                    return Ok(());
                 }
+                member.stage = MemberStage::Failed;
                 if candidate {
                     // The running member keeps its output; the candidate is
                     // refused as a whole (`advance_group_candidate`).
@@ -5296,7 +5478,7 @@ impl Server {
                 // retired member keeps none, a stopping one keeps its last.
                 if !matches!(
                     member.stage,
-                    MemberStage::Detached | MemberStage::CancelledUnbound | MemberStage::Failed
+                    MemberStage::Failed | MemberStage::DetachUnconfirmed
                 ) {
                     member.applied_interval = Some(Duration::from_nanos(*interval_ns));
                 }
@@ -5305,7 +5487,7 @@ impl Server {
                 // Status only, as `frame-interval`: a retired member keeps none.
                 if !matches!(
                     member.stage,
-                    MemberStage::Detached | MemberStage::CancelledUnbound | MemberStage::Failed
+                    MemberStage::Failed | MemberStage::DetachUnconfirmed
                 ) {
                     member.frame_stats = Some(*stats);
                 }
@@ -5359,6 +5541,8 @@ mod stage_v1_tests {
             (MemberStage::Detaching, true, Stage::Retiring),
             (MemberStage::Detached, false, Stage::Stopped),
             (MemberStage::CancelledUnbound, false, Stage::Stopped),
+            (MemberStage::ReleasedAfterFailure, false, Stage::Stopped),
+            (MemberStage::DetachUnconfirmed, true, Stage::Failed),
             (MemberStage::Failed, true, Stage::Failed),
         ] {
             assert_eq!(

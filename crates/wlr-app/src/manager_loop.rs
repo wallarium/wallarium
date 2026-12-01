@@ -241,6 +241,7 @@ impl Server {
         // restart backoff or stable run ends without any event.
         let mut due = earliest(self.desktop.next_change(), self.restart_deadline(now));
         due = earliest(due, self.latency.next_poll(now));
+        due = earliest(due, self.rejections.cleanup_deadline());
         for worker in self.active.values() {
             if !matches!(worker.stage, Stage::Active | Stage::Waiting) {
                 return tick;

@@ -1315,7 +1315,7 @@ impl Server {
                 && !worker.compositor_lost
                 && worker.clean != Some(true);
             let exited = self.candidate_exited(&name, &worker, cleanup_unconfirmed);
-            self.quarantine.push(worker);
+            self.quarantine_candidate(worker);
             exited?;
         }
         Ok(())
@@ -1458,8 +1458,6 @@ impl Server {
                 .get_mut(&proof.request)
                 .expect("held proof")
                 .proof_committed = true;
-            self.quarantine
-                .retain(|worker| worker.ticket.request != proof.request);
             // Retain the actual extinction observation even if directory removal
             // needs a later retry; this snapshot is not retirement authority.
             self.observe_group_scope(&proof.output, proof.request, proof.value());
@@ -1471,6 +1469,7 @@ impl Server {
             let removed = generation.scope.as_mut().map_or(Ok(()), Scope::remove);
             self.complete_removal_scope(proof.request, removed)?;
             self.recovery.generations.remove(&proof.request);
+            self.release_quarantined_worker(proof.request);
         }
         Ok(())
     }
@@ -1490,6 +1489,7 @@ impl Server {
         let removed = generation.scope.as_mut().map_or(Ok(()), Scope::remove);
         self.complete_removal_scope(proof.request, removed)?;
         self.recovery.generations.remove(&proof.request);
+        self.release_quarantined_worker(proof.request);
         self.recovery.remember(proof.request, receipt);
         // An Apply accepted while this generation retired waited for it
         // (`defer_apply`); compositor loss brings it here instead of
@@ -1544,7 +1544,10 @@ impl Server {
     }
 
     pub(super) fn poll_owned_recovery(&mut self) -> Result<()> {
-        let now = Instant::now();
+        self.poll_owned_recovery_at(Instant::now())
+    }
+
+    pub(super) fn poll_owned_recovery_at(&mut self, now: Instant) -> Result<()> {
         let mut removals = Vec::new();
         for (worker, quarantined) in self
             .active
@@ -1553,7 +1556,7 @@ impl Server {
             .map(|worker| (worker, false))
             .chain(self.quarantine.iter_mut().map(|worker| (worker, true)))
         {
-            if self.recovery.closed(worker.ticket) {
+            if self.recovery.closed(worker.ticket) || worker.superseded() {
                 let previous_exhaustion = worker.exhausted;
                 // A broken control transport cannot prevent actual child reap
                 // or scope retirement. Invalid receipts never become clean ACKs.
@@ -1581,6 +1584,13 @@ impl Server {
                     self.store_owed |= worker.record_quarantined_exhaustion(&mut self.state);
                 }
             }
+            // This pass runs even when a group or audio poll returns early.
+            if worker.superseded()
+                && !self.recovery.shutdown_started()
+                && !self.recovery.fenced(worker.ticket)
+            {
+                worker.escalate_elapsed_stop(now);
+            }
             if let Some(outcome) = worker.removal_outcome(&self.recovery) {
                 removals.push((worker.ticket.request, outcome));
             }
@@ -1588,6 +1598,10 @@ impl Server {
         }
         for (request, outcome) in removals {
             self.complete_removal_worker(request, outcome.as_ref().err().map(String::as_str));
+        }
+        if !self.recovery.shutdown_started() {
+            let independent = self.expire_superseded_candidates(now);
+            crate::web::finish(independent, self.expire_group_successor_waits(now))?;
         }
         for group in self.groups.values().chain(self.group_candidates.values()) {
             self.recovery.note(&group.worker);
@@ -1735,8 +1749,7 @@ impl Server {
                     generation.output
                 ));
             }
-            self.quarantine
-                .retain(|worker| worker.ticket.request != request);
+            self.release_quarantined_worker(request);
             exited?;
         }
         // A browser scope is proven empty only by its removal (decision
@@ -1819,10 +1832,16 @@ impl Server {
             }
         }
         for (proof, compositor_lost) in detached {
-            if compositor_lost {
+            let superseded_worker = self
+                .candidates
+                .get(&proof.output)
+                .into_iter()
+                .chain(&self.quarantine)
+                .any(|worker| worker.superseded() && worker.ticket.request == proof.request);
+            if compositor_lost || superseded_worker {
+                // This pass can observe an exit or a late stop error first.
+                // Record the worker outcome before releasing its last handle.
                 self.release_independent_worker(proof.request)?;
-                self.quarantine
-                    .retain(|worker| worker.ticket.request != proof.request);
             }
             self.consume_detached_extinction(proof)?;
         }
@@ -2144,6 +2163,11 @@ impl Recovery {
             episode.auto_retry = false;
             episode.phase = RetryPhase::Blocked(reason.chars().take(512).collect());
         }
+    }
+    /// Ends a deferred launch along with its presentation debt.
+    pub(super) fn block_waiting_apply(&mut self, name: &str, reason: &str) {
+        self.queued_apply.remove(name);
+        self.block(name, reason);
     }
     /// [`Self::block`] for a Shared group root that failed before its first
     /// frame. A launch (`launch_group`) starts a fresh episode, so such a

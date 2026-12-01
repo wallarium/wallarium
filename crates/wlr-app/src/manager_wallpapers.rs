@@ -667,9 +667,13 @@ impl Server {
     /// An output added to the command only for its wallpaper's sound whose
     /// running independent worker shows `assignment` and can take the sound
     /// live. Sound disabled after failures requires a replacement.
-    pub(super) fn takes_sound_live(&self, assignment: &Assignment) -> bool {
+    pub(super) fn takes_sound_live(
+        &self,
+        assignment: &Assignment,
+        sound_only_outputs: &BTreeSet<String>,
+    ) -> bool {
         let name = assignment.output.as_str();
-        self.sound_only_outputs.contains(name)
+        sound_only_outputs.contains(name)
             && self.healthy_running_output(name)
             && !self.launch_owed_for(name)
             && self

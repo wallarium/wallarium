@@ -38,6 +38,13 @@ pub(super) fn accept_offer(peer: &mut UnixStream) {
 
 /// Runs a mutating request on a negotiated connection and accepts its offer.
 pub(super) fn v1(server: &mut Server, request: Request) -> Result<ServerFrame> {
+    let reply = v1_reply(server, request);
+    server.run_accepted_work();
+    reply
+}
+
+/// Observes the command reply before the next manager poll.
+pub(super) fn v1_reply(server: &mut Server, request: Request) -> Result<ServerFrame> {
     let (controller, peer) = UnixStream::pair().unwrap();
     peer.set_read_timeout(Some(Duration::from_secs(10)))
         .unwrap();
@@ -378,10 +385,12 @@ impl Fixture {
             exit: None,
             error: None,
             exhausted: None,
+            exhaustion_recorded: std::cell::Cell::new(false),
             handoff_exhaustion: None,
             compositor_lost: false,
             closed: false,
             stop: WorkerStop::NotRequested,
+            candidate_retirement: CandidateRetirement::None,
             stop_error: None,
             stop_failures: WorkerStopFailures::default(),
             failure_reported: std::cell::Cell::new(None),
@@ -1279,6 +1288,94 @@ fn unscoped_stop_retries_failed_sigkill_and_saves_failure_once() {
     assert_saved_stop_failure(server, revision, "injected force_kill failure");
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn failed_sigkill_then_clean_exit_fails_removal_once() {
+    use wlr_control::protocol::{RejectedCode, Reply, TransactionPhase};
+
+    const OUTPUT: &str = "A";
+    for request in [
+        Request::Stop {
+            outputs: outputs(Some(OUTPUT)),
+        },
+        Request::RemoveAssignment {
+            outputs: OutputSet::one(OUTPUT).unwrap(),
+        },
+    ] {
+        let mut fixture = Fixture::new();
+        fixture.install(vec![fixture.scene_assignment(OUTPUT)]);
+        let (mut release, gate) = UnixStream::pair().unwrap();
+        let (worker, mut peer) = fixture.cpu_worker_with_exit_gate(OUTPUT, gate);
+        let ticket = worker.ticket;
+        let server = &mut fixture.server;
+        server.enabled.insert(OUTPUT.into());
+        server.state.outputs.get_mut(OUTPUT).unwrap().running = true;
+        server
+            .recovery
+            .test_hold_unfenced_generation(OUTPUT, ticket);
+        server.active.insert(OUTPUT.into(), worker);
+
+        let reply = v1(server, request).unwrap();
+        let ServerFrame::Result {
+            reply: Reply::Accepted { revision, .. },
+            ..
+        } = reply
+        else {
+            panic!("expected accepted removal, got {reply:?}");
+        };
+        expect_stop_command(&mut peer);
+        assert!(transaction_events(server).is_empty());
+
+        let worker = server.active.get_mut(OUTPUT).unwrap();
+        worker.owned.fail_force_kill_for_test(1);
+        expire_kill_deadline(worker);
+        server.poll().unwrap();
+
+        let failed_removal = transaction_events(server);
+        let worker = server.active.get_mut(OUTPUT).unwrap();
+        assert!(worker.exit.is_none());
+        assert!(worker.stop_failures.kill.is_some());
+        release.write_all(&[1]).unwrap();
+        wait_for_cpu_worker_exit(worker);
+        assert!(worker.exit.unwrap().success());
+        send(
+            &mut peer,
+            &json!({"event":"retired","request":ticket.request,"clean":true,"ok":true}),
+        )
+        .unwrap();
+        for _ in 0..3 {
+            server.poll().unwrap();
+        }
+
+        assert!(!server.active.contains_key(OUTPUT));
+        assert!(!server.recovery.has_generation(ticket.request));
+        let events = transaction_events(server);
+        assert_eq!(events, failed_removal);
+        assert!(
+            server.state.outputs[OUTPUT]
+                .last_failure
+                .as_ref()
+                .and_then(|problem| problem.message.as_deref())
+                .is_some_and(|reason| reason.contains("injected force_kill failure"))
+        );
+        assert!(
+            matches!(
+                events.as_slice(),
+                [Event::Transaction {
+                    output,
+                    phase: TransactionPhase::Failed,
+                    revision: failed_revision,
+                    code: Some(RejectedCode::ActivationFailed),
+                    message: Some(message),
+                    applied: None,
+                }] if output == OUTPUT && *failed_revision == revision
+                    && message.contains("injected force_kill failure")
+            ),
+            "{events:?}"
+        );
+    }
+}
+
 #[test]
 fn unscoped_active_stop_reports_protocol_error_before_reap() {
     let (mut fixture, mut peer) = stopping_unscoped_active_worker();
@@ -1516,6 +1613,121 @@ fn superseded_oom_receipt_starts_successor_after_timely_reap() {
 }
 
 #[cfg(target_os = "linux")]
+#[test]
+fn superseded_oom_candidate_fails_successor_when_sigkill_keeps_failing() {
+    use group_runtime::transitions::seam;
+    use wlr_control::protocol::{RejectedCode, Reply, TransactionPhase};
+
+    const OUTPUT: &str = "A";
+    let (stream, mut peer) = UnixStream::pair().unwrap();
+    let (mut fixture, release) = {
+        let (release, gate) = UnixStream::pair().unwrap();
+        let fixture = waiting_candidate(
+            "wait-for-release-on-stop",
+            false,
+            Stdio::from(OwnedFd::from(gate)),
+            stream,
+        );
+        (fixture, release)
+    };
+    let project = &fixture.server.desired[OUTPUT].project;
+    fs::write(
+        project.join("project.json"),
+        br#"{"type":"web","file":"index.html"}"#,
+    )
+    .unwrap();
+    fs::write(project.join("index.html"), b"<html></html>").unwrap();
+    let mut replacement = fixture.scene_assignment("A-next");
+    replacement.output = OUTPUT.into();
+    fixture.server.set_test_volume(&replacement, 0, false);
+
+    seam::record_separate_starts();
+    let server = &mut fixture.server;
+    let ticket = server.candidates[OUTPUT].ticket;
+    let reply = v1(
+        server,
+        apply_request(std::slice::from_ref(&replacement), Some(OUTPUT), None),
+    )
+    .unwrap();
+    let ServerFrame::Result {
+        reply: Reply::Accepted { revision, .. },
+        ..
+    } = reply
+    else {
+        panic!("expected accepted replacement, got {reply:?}");
+    };
+    expect_stop_command(&mut peer);
+    let worker = server.candidates.get_mut(OUTPUT).unwrap();
+    worker.owned.fail_force_kill_for_test(usize::MAX);
+    send(
+        &mut peer,
+        &json!({"event":"retired","request":ticket.request,"clean":true,"ok":false,
+            "exhausted":"memory"}),
+    )
+    .unwrap();
+    server.poll().unwrap();
+    assert!(server.candidates[OUTPUT].reported_clean_exhaustion());
+    assert!(server.launch_owed_for(OUTPUT));
+    assert_eq!(server.rejections.owed(OUTPUT), Some(revision));
+    assert!(transaction_events(server).is_empty());
+
+    let worker = server.candidates.get_mut(OUTPUT).unwrap();
+    expire_kill_deadline(worker);
+    worker.deadline = Some(kill_deadline(worker));
+    server.poll().unwrap();
+    let events = transaction_events(server);
+    assert!(
+        matches!(
+            events.as_slice(),
+            [Event::Transaction {
+                output,
+                phase: TransactionPhase::Failed,
+                revision: failed_revision,
+                code: Some(RejectedCode::RecoveryRequired),
+                applied: None,
+                ..
+            }] if output == OUTPUT && *failed_revision == revision
+        ),
+        "{events:?}"
+    );
+    assert_eq!(server.rejections.owed(OUTPUT), None);
+    assert!(!server.launch_owed_for(OUTPUT));
+    for _ in 0..3 {
+        let [worker] = server.quarantine.as_mut_slice() else {
+            panic!("expected the unreaped OOM candidate in quarantine");
+        };
+        assert_eq!(worker.ticket, ticket);
+        assert!(worker.exit.is_none());
+        expire_kill_deadline(worker);
+        server.poll().unwrap();
+        assert_eq!(transaction_events(server), events);
+    }
+    let output = &server.state.outputs[OUTPUT];
+    let failure = output.recovery_required.as_ref().unwrap();
+    assert_eq!(output.last_failure.as_ref(), Some(failure));
+    assert_eq!(failure.code, ProblemCode::ResourceExhausted);
+    assert!(
+        failure
+            .message
+            .as_deref()
+            .unwrap()
+            .contains("injected force_kill failure")
+    );
+    assert!(server.recovery.has_generation(ticket.request));
+
+    drop(release);
+    wait_for_cpu_worker_exit(&mut server.quarantine[0]);
+    server.poll().unwrap();
+    assert!(server.quarantine.is_empty());
+    assert!(!server.recovery.has_generation(ticket.request));
+    let output = &server.state.outputs[OUTPUT];
+    assert!(output.recovery_required.is_some());
+    assert_eq!(output.last_failure, output.recovery_required);
+    assert_eq!(transaction_events(server), events);
+    assert!(seam::separate_starts().is_empty());
+}
+
+#[cfg(target_os = "linux")]
 fn superseded_oom_receipt(reap_before_deadline: bool) {
     use group_runtime::transitions::seam;
     use wlr_control::protocol::{Applied, Event, RejectedCode, Reply, TransactionPhase};
@@ -1645,7 +1857,9 @@ fn superseded_oom_receipt(reap_before_deadline: bool) {
     } else {
         let worker = server.candidates.get_mut(OUTPUT).unwrap();
         expire_kill_deadline(worker);
-        server.poll().unwrap();
+        worker.deadline = Some(kill_deadline(worker));
+        let pid = worker.owned.id();
+        OwnedProcess::with_deferred_reap_for_test(pid, || server.poll().unwrap());
 
         assert!(server.output_requires_recovery(OUTPUT));
         assert_eq!(server.rejections.wire(OUTPUT), last_rejected);
@@ -1653,18 +1867,22 @@ fn superseded_oom_receipt(reap_before_deadline: bool) {
         assert!(!server.active.contains_key(OUTPUT));
         assert!(!server.candidates.contains_key(OUTPUT));
         assert!(seam::separate_starts().is_empty());
-        // SIGKILL can be reaped in the same poll. Until reap releases its
-        // generation, the process must stay under quarantine supervision.
-        if server.recovery.has_generation(ticket.request) {
-            let [held] = server.quarantine.as_slice() else {
-                panic!("expected the unreaped worker in quarantine");
-            };
-            assert_eq!(held.ticket, ticket);
-            assert!(held.stop == WorkerStop::Escalated);
-            assert!(held.exit.is_none());
-        } else {
-            assert!(server.quarantine.is_empty());
-        }
+        assert!(server.recovery.has_generation(ticket.request));
+        let [held] = server.quarantine.as_mut_slice() else {
+            panic!("expected the unreaped worker in quarantine");
+        };
+        assert_eq!(held.ticket, ticket);
+        assert!(held.stop == WorkerStop::Escalated);
+        assert!(held.exit.is_none());
+        wait_for_cpu_worker_exit(held);
+        let reason = server.state.outputs[OUTPUT]
+            .recovery_required
+            .as_ref()
+            .and_then(|problem| problem.message.clone())
+            .unwrap();
+        // Status names the cause; the event of the refused launch carries
+        // the recovery message, like any launch blocked for recovery.
+        assert!(reason.contains("owned worker retirement deadline elapsed"));
         Event::Transaction {
             output: OUTPUT.into(),
             revision,
@@ -3740,7 +3958,7 @@ fn generation_retired_after_the_active_poll_write_is_saved_by_the_poll() {
     drop(peer);
 }
 
-fn wait_for_cpu_worker_exit(worker: &mut Worker) {
+pub(super) fn wait_for_cpu_worker_exit(worker: &mut Worker) {
     let deadline = Instant::now() + Duration::from_secs(2);
     while worker.exit.is_none() {
         assert!(worker.events().unwrap().is_empty());
@@ -4395,11 +4613,24 @@ pub(super) fn subscription_transactions_to_eof(mut reader: FrameReader<UnixStrea
 
 #[test]
 fn sigterm_delivers_pending_failure_before_eof() {
+    assert_sigterm_delivers_pending_failure_before_eof(false);
+}
+
+#[test]
+fn sigterm_drains_pending_failure_after_worker_grace_expires() {
+    assert_sigterm_delivers_pending_failure_before_eof(true);
+}
+
+fn assert_sigterm_delivers_pending_failure_before_eof(expired_grace: bool) {
     use wlr_control::protocol::{RejectedCode, Reply, TransactionPhase};
 
     let mut fixture = Fixture::new();
     let assignment = fixture.scene_assignment("A");
-    let (worker, mut peer) = fixture.cpu_worker("A");
+    let (worker, mut peer) = if expired_grace {
+        fixture.hung_worker("A")
+    } else {
+        fixture.cpu_worker("A")
+    };
     group_runtime::transitions::seam::hand_in_output_candidate(worker);
     let server = &mut fixture.server;
     let (mut publisher, accept_stop, subscriber) = shutdown_subscription(server);
@@ -4421,18 +4652,24 @@ fn sigterm_delivers_pending_failure_before_eof() {
     assert_eq!(server.rejections.owed("A"), Some(revision));
     let last_rejected = server.rejections.wire("A");
     publisher.publish(server);
-    send(
-        &mut peer,
-        &json!({"event":"retired","request":request,"clean":true,"ok":true,"error":null}),
-    )
-    .unwrap();
-
-    server
-        .terminate(None, &wlr_platform::StopToken::default())
+    let urgent = wlr_platform::StopToken::default();
+    if expired_grace {
+        let error = server
+            .retire_until(None, &urgent, Instant::now() - Duration::from_secs(1))
+            .unwrap_err();
+        assert!(format!("{error:#}").contains("owned worker shutdown deadline elapsed"));
+        assert_killed(&server.candidates["A"]);
+    } else {
+        send(
+            &mut peer,
+            &json!({"event":"retired","request":request,"clean":true,"ok":true,"error":null}),
+        )
         .unwrap();
-    for _ in 0..2 {
-        server.poll().unwrap();
-        publisher.publish(server);
+        server.terminate(None, &urgent).unwrap();
+        for _ in 0..2 {
+            server.poll().unwrap();
+            publisher.publish(server);
+        }
     }
     publisher.close(server);
     accept_stop.stop();
@@ -4456,6 +4693,58 @@ fn sigterm_delivers_pending_failure_before_eof() {
         json!([assignment.value().unwrap()])
     );
     assert_eq!(saved["enabled"], json!(["A"]));
+    if expired_grace {
+        assert_eq!(saved["runtime_active"], true);
+    }
+}
+
+#[test]
+fn sigterm_keeps_first_batch_error_and_records_later_cleanup() {
+    let mut fixture = Fixture::new();
+    fixture.install(vec![fixture.assignment("A")]);
+    let (mut worker, mut peer) = fixture.failing_worker("A");
+    let ticket = worker.ticket;
+    let pid = worker.owned.id();
+    worker.owned.request_stop().unwrap();
+    wait_for_cpu_worker_exit(&mut worker);
+    let exit = worker.exit.unwrap();
+    assert!(!exit.success());
+
+    send_wrong_worker_request(&mut peer, ticket);
+    send(
+        &mut peer,
+        &json!({"event":"retired","request":ticket.request,"clean":true,"ok":false,
+            "error":"later retirement error"}),
+    )
+    .unwrap();
+    peer.write_all(b"malformed JSON\n").unwrap();
+    let server = &mut fixture.server;
+    server.active.insert("A".into(), worker);
+    server.persist(None, true).unwrap();
+
+    let cleanup = server.retire_until(
+        None,
+        &wlr_platform::StopToken::default(),
+        Instant::now() - Duration::from_secs(1),
+    );
+    server.finish_stop(cleanup).unwrap();
+
+    let retired = &server.active["A"];
+    assert_eq!(retired.ticket, ticket);
+    assert_eq!(retired.owned.id(), pid);
+    assert_eq!(retired.exit, Some(exit));
+    assert_eq!(retired.clean, Some(true));
+    let first_error = "worker receipt request mismatch";
+    assert_eq!(retired.error.as_deref(), Some(first_error));
+    let output = &server.state.outputs["A"];
+    assert!(output.recovery_required.is_none());
+    let failure = output.last_failure.as_ref().unwrap();
+    assert_eq!(failure.code, ProblemCode::ProcessExited);
+    assert!(failure.message.as_deref().unwrap().ends_with(first_error));
+    let saved = recovery_state(&server.store.read().unwrap().unwrap()).unwrap();
+    assert_eq!(saved["runtime_active"], false);
+    assert_eq!(saved["failures"]["A"]["code"], "process-exited");
+    assert_eq!(saved["failures"]["A"]["message"], json!(failure.message));
 }
 
 #[cfg(target_os = "linux")]
@@ -4680,6 +4969,94 @@ fn web_stop_reports_clean_memory_exhaustion_to_manager() {
 }
 
 #[test]
+fn unfenced_active_cleanup_unconfirmed_after_reconnect_fails_start_once() {
+    use wlr_control::protocol::{RejectedCode, Reply, TransactionPhase};
+
+    const OUTPUT: &str = "A";
+    let mut fixture = Fixture::new();
+    fixture.install(vec![fixture.scene_assignment(OUTPUT)]);
+    let (worker, mut peer) = fixture.cpu_worker(OUTPUT);
+    let ticket = worker.ticket;
+    let request = ticket.request;
+    let sequence = worker.sequence + 1;
+    let server = &mut fixture.server;
+    server.enabled.insert(OUTPUT.into());
+    server.state.outputs.get_mut(OUTPUT).unwrap().running = true;
+    server
+        .recovery
+        .test_hold_unfenced_generation(OUTPUT, ticket);
+    server.active.insert(OUTPUT.into(), worker);
+
+    send(
+        &mut peer,
+        &json!({"event":"waiting-for-output","request":request,"preflight":"waiting for output"}),
+    )
+    .unwrap();
+    server.poll().unwrap();
+    assert_eq!(server.active[OUTPUT].stage, Stage::Waiting);
+    send(
+        &mut peer,
+        &json!({"event":"configuring","request":request,"sequence":sequence}),
+    )
+    .unwrap();
+    server.poll().unwrap();
+    assert_eq!(server.active[OUTPUT].stage, Stage::Preparing);
+
+    let reply = v1(
+        server,
+        Request::Start {
+            outputs: outputs(Some(OUTPUT)),
+        },
+    )
+    .unwrap();
+    let ServerFrame::Result {
+        reply: Reply::Accepted { revision, .. },
+        ..
+    } = reply
+    else {
+        panic!("expected accepted start, got {reply:?}");
+    };
+    assert!(!server.recovery.fenced(ticket));
+    assert!(!server.launch_owed_for(OUTPUT));
+    assert_eq!(server.rejections.owed(OUTPUT), Some(revision));
+    assert!(transaction_events(server).is_empty());
+
+    send(
+        &mut peer,
+        &json!({"event":"cleanup-unconfirmed","request":request,"error":"controlled cleanup refusal"}),
+    )
+    .unwrap();
+    for _ in 0..3 {
+        server.poll().unwrap();
+        server.settle_transactions();
+    }
+
+    assert!(!server.active.contains_key(OUTPUT));
+    let [worker] = server.quarantine.as_slice() else {
+        panic!("expected the unfenced active worker in quarantine");
+    };
+    assert_eq!(worker.ticket, ticket);
+    assert!(server.output_requires_recovery(OUTPUT));
+    assert_eq!(server.rejections.owed(OUTPUT), None);
+    let events = transaction_events(server);
+    assert!(
+        matches!(
+            events.as_slice(),
+            [Event::Transaction {
+                output,
+                revision: failed_revision,
+                phase: TransactionPhase::Failed,
+                code: Some(RejectedCode::RecoveryRequired),
+                message: Some(message),
+                applied: None,
+            }] if output == OUTPUT && *failed_revision == revision
+                && message == "controlled cleanup refusal"
+        ),
+        "{events:?}"
+    );
+}
+
+#[test]
 fn unclean_active_oom_after_reconnect_fails_start() {
     use wlr_control::protocol::{Event, ProblemCode, RejectedCode, Reply, TransactionPhase};
 
@@ -4859,11 +5236,12 @@ fn clean_old_and_candidate_oom_in_one_poll() {
     server.poll().unwrap();
 
     let output = &server.state.outputs[OUTPUT];
-    assert_eq!(
-        output.last_failure.as_ref().unwrap().code,
-        ProblemCode::ResourceExhausted
-    );
+    let failure = output.last_failure.as_ref().unwrap().clone();
+    assert_eq!(failure.code, ProblemCode::ResourceExhausted);
     assert!(output.recovery_required.is_none());
+    assert!(output.pending.is_none());
+    assert!(server.active.is_empty());
+    assert!(server.candidates.is_empty());
     let events = transaction_events(server);
     assert!(
         matches!(
@@ -4876,6 +5254,7 @@ fn clean_old_and_candidate_oom_in_one_poll() {
                 message: Some(message),
                 applied: None,
             }] if output == OUTPUT && *revision == accepted && message.contains("memory limit reached")
+                && failure.message.as_ref() == Some(message)
         ),
         "{events:?}"
     );
@@ -4884,6 +5263,13 @@ fn clean_old_and_candidate_oom_in_one_poll() {
         server.poll().unwrap();
         assert_eq!(transaction_events(server), events);
     }
+    assert_eq!(
+        server.state.outputs[OUTPUT].last_failure.as_ref(),
+        Some(&failure)
+    );
+    let saved = recovery_state(&server.store.read().unwrap().unwrap()).unwrap();
+    assert_eq!(saved["failures"][OUTPUT]["code"], "resource-exhausted");
+    assert_eq!(saved["failures"][OUTPUT]["message"], json!(failure.message));
 }
 
 #[cfg(target_os = "linux")]
@@ -5891,6 +6277,65 @@ mod audio_withdrawal {
     }
 
     #[test]
+    fn audio_cut_write_failure_fails_accepted_revision_once() {
+        use wlr_control::protocol::{Event, RejectedCode, TransactionPhase};
+
+        let mut handoff =
+            Handoff::withdrawing_with_workers(Fixture::cpu_worker, Fixture::cpu_worker);
+        let ticket = handoff.submit_first_present();
+        handoff.queue_cut(ticket.request);
+        handoff
+            .candidate_peer
+            .shutdown(std::net::Shutdown::Both)
+            .unwrap();
+
+        let server = &mut handoff.fixture.server;
+        let revision = server.revision;
+        server.owe_transactions(&["A".to_owned()].into());
+        server.candidates.get_mut("A").unwrap().transaction_revision = Some(revision);
+        server
+            .audio
+            .get_mut("A")
+            .unwrap()
+            .test_set_cut_deadline(Instant::now() + Duration::from_secs(60));
+        assert!(transaction_events(server).is_empty());
+
+        let fault = server.poll_controller_audio().unwrap_err();
+        assert_eq!(
+            fault
+                .downcast_ref::<std::io::Error>()
+                .map(std::io::Error::kind),
+            Some(ErrorKind::BrokenPipe),
+            "audio-cut must fail in the socket write: {fault:#}"
+        );
+        let reason = bounded(&fault);
+        let expected = [Event::Transaction {
+            output: "A".into(),
+            phase: TransactionPhase::Failed,
+            revision,
+            message: Some(reason.clone()),
+            code: Some(RejectedCode::ActivationFailed),
+            applied: None,
+        }];
+        assert_eq!(transaction_events(server), expected);
+        assert_eq!(server.rejections.owed("A"), None);
+        assert_eq!(server.audio["A"].status()["phase"], "Failed");
+        assert_eq!(server.active["A"].stage, Stage::Retiring);
+        assert_eq!(server.candidates["A"].stage, Stage::Retiring);
+        assert_eq!(
+            server.state.outputs["A"].recovery_required.as_ref(),
+            Some(&crate::manager::problem(ProblemCode::AudioFailed, &reason))
+        );
+
+        handoff.queue_cut(ticket.request);
+        let server = &mut handoff.fixture.server;
+        server.poll_controller_audio().unwrap();
+        server.settle_transactions();
+        assert_eq!(transaction_events(server), expected);
+        assert_eq!(server.rejections.owed("A"), None);
+    }
+
+    #[test]
     fn unmute_commits_hosted_scene_while_another_output_waits() {
         use crate::manager::Connection;
         use wlr_control::protocol::{Applied, Event, OutputAssignments, Reply, TransactionPhase};
@@ -6465,38 +6910,88 @@ mod audio_withdrawal {
     }
 
     #[test]
-    fn foreign_binding_during_live_handoff_is_rejected_before_activation() {
-        for matching_receipt in [false, true] {
-            let mut handoff = Handoff::withdrawing();
-            let mut foreign_binding = handoff.withdrawal.expected;
-            foreign_binding.surface_generation += 1;
-            let foreign = handoff.withdrawal_event(foreign_binding);
-            let old = &handoff.fixture.server.active["A"];
-            let retired = json!({"event":"retired", "request":old.ticket.request,
-                "sequence":old.sequence, "clean":true, "ok":false, "error":"later worker failure"});
-            let mut batch = format!("{foreign}\n");
-            if matching_receipt {
-                let withdrawn = handoff.withdrawal_event(handoff.withdrawal.expected);
-                batch.push_str(&format!("{withdrawn}\n"));
-            }
-            batch.push_str(&format!("{retired}\n"));
-            handoff.old_peer.write_all(batch.as_bytes()).unwrap();
+    fn foreign_binding_in_batch_preserves_handoff_until_requested_withdrawal() {
+        use group_runtime::output_owners::{IndependentSlot, Owner};
 
-            let server = &mut handoff.fixture.server;
-            server.poll().unwrap();
-            let cause = "stale/mismatched native withdrawal receipt";
-            let old = &server.active["A"];
-            assert_eq!(old.error.as_deref(), Some(cause));
-            assert_eq!(old.clean, Some(true));
-            assert_eq!(old.visual.withdrawn, matching_receipt);
-            let recovery = server.state.outputs["A"]
-                .recovery_required
-                .as_ref()
-                .unwrap();
-            assert_eq!(recovery.code, ProblemCode::ObservationFailed);
-            assert!(recovery.message.as_deref().unwrap().contains(cause));
-            handoff.assert_no_activation();
-        }
+        let mut handoff =
+            Handoff::withdrawing_with_workers(Fixture::cpu_worker, Fixture::cpu_worker);
+        let mut foreign_binding = handoff.withdrawal.expected;
+        foreign_binding.surface_generation += 1;
+        let foreign = handoff.withdrawal_event(foreign_binding);
+        let server = &mut handoff.fixture.server;
+        let old_ticket = server.active["A"].ticket;
+        let interval =
+            json!({"event":"frame-interval", "request":old_ticket.request, "interval_ns":42});
+        let audio_before = server.audio["A"].status();
+        drop(take_journal());
+        handoff
+            .old_peer
+            .write_all(format!("{interval}\n{foreign}\n").as_bytes())
+            .unwrap();
+
+        server.poll().unwrap();
+        let old = &server.active["A"];
+        assert_eq!(old.stage, Stage::Active);
+        assert_eq!(old.applied_interval, Some(Duration::from_nanos(42)));
+        assert!(old.error.is_none());
+        assert!(!old.visual.withdrawn);
+        assert_eq!(old.visual.withdrawal.unwrap().request, handoff.withdrawal);
+        assert!(matches!(server.owners("A").showing,
+            Some(Owner::Independent { slot: IndependentSlot::Active, ticket }) if ticket == old_ticket));
+        assert_eq!(server.audio["A"].status(), audio_before);
+        assert_eq!(server.candidates["A"].stage, Stage::AudioHandoff);
+        assert!(server.state.outputs["A"].recovery_required.is_none());
+        assert_eq!(
+            take_journal(),
+            [
+                "manager output \"A\": ignoring visual-withdrawn: stale/mismatched native withdrawal receipt"
+            ]
+        );
+        handoff.assert_no_activation();
+
+        handoff.submit_first_present();
+    }
+
+    #[test]
+    fn withdrawal_on_candidate_socket_preserves_active_workers_pending_receipt() {
+        let mut handoff =
+            Handoff::withdrawing_with_workers(Fixture::cpu_worker, Fixture::cpu_worker);
+        let withdrawn = handoff.withdrawal_event(handoff.withdrawal.expected);
+        send(&mut handoff.candidate_peer, &withdrawn).unwrap();
+
+        let server = &mut handoff.fixture.server;
+        server.poll().unwrap();
+        let old = &server.active["A"];
+        assert_eq!(old.stage, Stage::Active);
+        assert!(!old.visual.withdrawn);
+        assert_eq!(old.visual.withdrawal.unwrap().request, handoff.withdrawal);
+        assert!(server.controller_withdrawal_pending("A"));
+        let candidate = &server.candidates["A"];
+        assert_eq!(candidate.stage, Stage::AudioHandoff);
+        assert!(candidate.error.is_none());
+        assert!(server.state.outputs["A"].recovery_required.is_none());
+
+        handoff.submit_first_present();
+    }
+
+    #[test]
+    fn stop_drain_ignores_stale_sequence_and_records_requested_withdrawal() {
+        let mut handoff =
+            Handoff::withdrawing_with_workers(Fixture::cpu_worker, Fixture::cpu_worker);
+        let withdrawn = handoff.withdrawal_event(handoff.withdrawal.expected);
+        let mut stale = withdrawn.clone();
+        stale["sequence"] = json!(handoff.fixture.server.active["A"].sequence + 1);
+        handoff
+            .old_peer
+            .write_all(format!("{stale}\n{withdrawn}\n").as_bytes())
+            .unwrap();
+
+        let old = handoff.fixture.server.active.get_mut("A").unwrap();
+        stop_worker(old).unwrap();
+        assert_eq!(old.stage, Stage::Retiring);
+        assert!(old.visual.withdrawal.is_none());
+        assert!(old.visual.withdrawn);
+        handoff.assert_no_activation();
     }
 }
 

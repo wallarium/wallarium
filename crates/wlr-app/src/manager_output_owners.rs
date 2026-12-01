@@ -2,7 +2,7 @@
 
 use super::{
     CandidatePhase, GroupMember, GroupWorker, Launch, MemberAddress, MemberStage, Stage, Worker,
-    live_independent_worker,
+    live_independent_worker, member_detached,
 };
 use crate::config::Assignment;
 use crate::manager::{Pending, Phase, Ticket};
@@ -156,6 +156,21 @@ impl Server {
                 })
     }
 
+    pub(in crate::manager_runtime) fn independent_candidate_shows(
+        &self,
+        output: &str,
+        worker: &Worker,
+    ) -> bool {
+        // After withdrawal the candidate owns the handoff even before its
+        // first frame. The old process still holds resources until retirement.
+        matches!(worker.stage, Stage::RetiringOld | Stage::Confirming)
+            || (worker.stage == Stage::AudioHandoff
+                && (self
+                    .candidate_pending(output, worker.ticket)
+                    .is_some_and(|pending| pending.phase == Phase::Activated)
+                    || self.completing_audio_visual_handoff(output, worker.ticket)))
+    }
+
     fn member_wants_assignment(
         &self,
         group: &GroupWorker,
@@ -192,11 +207,7 @@ impl Server {
                 ticket: worker.ticket,
             };
             let pending = self.candidate_pending(output, worker.ticket);
-            // The first-present receipt activates this exact ticket. Starting
-            // the irreversible audio cut alone does not transfer the picture.
-            let first_frame = pending.is_some_and(|pending| pending.phase == Phase::Activated);
-            let shows = matches!(worker.stage, Stage::RetiringOld | Stage::Confirming)
-                || (worker.stage == Stage::AudioHandoff && first_frame);
+            let shows = self.independent_candidate_shows(output, worker);
             // An irreversible audio cut can finish on its ticket while a
             // newer sound waits for the output.
             let wanted = pending.is_some_and(|pending| {
@@ -247,11 +258,11 @@ impl Server {
                     let address = &member.expected.address;
                     if address.output != output
                         || member.stop_requested
+                        || member_detached(member)
                         || matches!(
                             member.stage,
                             MemberStage::Detaching
-                                | MemberStage::Detached
-                                | MemberStage::CancelledUnbound
+                                | MemberStage::DetachUnconfirmed
                                 | MemberStage::Failed
                         )
                     {

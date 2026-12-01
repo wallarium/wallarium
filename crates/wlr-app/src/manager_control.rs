@@ -111,6 +111,9 @@ pub(super) const DIAGNOSTICS_REFRESH: Duration = Duration::from_secs(1);
 const SNAPSHOT_BYTES: usize = 768 * 1024;
 /// How often an idle subscriber checks for a closed peer and shutdown.
 const SUBSCRIBER_IDLE: Duration = Duration::from_millis(250);
+/// Minimum time subscription writers get after the final events are queued,
+/// even when the worker shutdown used up `SHUTDOWN_GRACE`.
+pub(super) const SHUTDOWN_SUBSCRIPTION_DRAIN: Duration = Duration::from_millis(500);
 
 #[path = "manager_control_properties.rs"]
 pub(super) mod property_control;
@@ -372,6 +375,32 @@ impl<'a> ControlConn<'a> {
     /// Sends the final reply of a completed command.
     pub(super) fn finish(&mut self, server: &Server) -> Result<()> {
         self.finish_with_property_revisions(server, BTreeMap::new())
+    }
+
+    /// Intent and transaction debt are already durable. The loop runs the
+    /// continuation after attempting the reply, even if the client is gone.
+    pub(super) fn finish_before_worker_io(
+        &mut self,
+        server: &mut Server,
+        work: impl FnOnce(&mut Server) -> BTreeMap<String, u64> + Send + 'static,
+    ) -> Result<()> {
+        if self
+            .exchange
+            .is_none_or(|(_, exchange)| exchange.kind == ReplyKind::Property)
+        {
+            // Startup has no reply; a property reply carries actual live
+            // sends and needs their revisions before it can be written.
+            let revisions = work(server);
+            return self.finish_with_property_revisions(server, revisions);
+        }
+        assert!(
+            server.accepted_work.is_none(),
+            "the manager polls accepted work before dispatching the next command"
+        );
+        server.accepted_work = Some(Box::new(move |server| {
+            work(server);
+        }));
+        self.finish(server)
     }
 
     /// Sends the final reply, including any live sends made by an accepted
@@ -678,7 +707,13 @@ impl Server {
                 if let Some(code) = code {
                     trace.request_failed(code);
                 }
-                self.latency.finish(trace);
+                if self.accepted_work.is_some() {
+                    // Spawn timing still belongs to the command that saved
+                    // the intent, even when its reply is already sent.
+                    self.latency.executing = Some(trace);
+                } else {
+                    self.latency.finish(trace);
+                }
             }
             Incoming::Preview { previews, ticket } if configured => {
                 if let Some(pending) = previews.take(ticket) {
@@ -922,8 +957,7 @@ impl Server {
         let document = json!({ "manager": manager });
         self.offer_next_revision(conn, stop)?;
         // Topology settings can replace workers; power policies apply live.
-        self.commit_settings(&document)?;
-        conn.finish(self)
+        self.commit_settings(conn, &document)
     }
 
     /// `forget-output` (decision `protocol/v2-without-groups`): forgets
@@ -1237,7 +1271,7 @@ impl Server {
             },
         ));
         failures.failures.retain(|name, _| names.contains(name));
-        self.track_removal(removal_revision, failures);
+        self.track_shared_removal(removal_revision, names, failures);
         conn.finish(self)
     }
 }
@@ -1556,6 +1590,10 @@ impl Server {
                 let seen = self.seen_outputs.get(name);
                 let process = (connected && self.desired.contains_key(name))
                     .then(|| self.process_status(name, group.as_deref(), &memberships, &reasons));
+                let recovery = state.and_then(|state| state.recovery_required.as_ref());
+                let pending_cleanup = state.is_some_and(|state| {
+                    state.group_cleanup_ticket.is_some() || !state.presentation_cleanup.is_empty()
+                });
                 v1::OutputStatus {
                     last_rejected: self.rejections.wire(name),
                     name: name.clone(),
@@ -1588,11 +1626,15 @@ impl Server {
                         None => self.output_audio_warning(name),
                     }
                     .or_else(|| state.and_then(|state| state.last_failure.clone())),
-                    // The process's fault names the action (`manager
-                    // recover`) and the cause; it goes first.
-                    recovery: self
-                        .group_member_fault(name)
-                        .or_else(|| state.and_then(|state| state.recovery_required.clone())),
+                    // Pending cleanup names the current barrier. Once it
+                    // clears, the process's restart status describes recovery.
+                    recovery: recovery
+                        .filter(|problem| {
+                            pending_cleanup && problem.code == ProblemCode::CleanupUnconfirmed
+                        })
+                        .cloned()
+                        .or_else(|| self.group_member_fault(name))
+                        .or_else(|| recovery.cloned()),
                     generation: worker
                         .map(|worker| worker.ticket.request)
                         .or_else(|| group.as_deref().and_then(|id| self.group_generation(id))),
@@ -1986,7 +2028,7 @@ impl Subscription {
             .subscriber
             .ready
             .wait_timeout_while(pending, wait, |pending| {
-                if pending.closed || pending.lagged {
+                if pending.lagged {
                     return false;
                 }
                 // The lagged snapshot is taken after clearing the queue, so
@@ -1997,7 +2039,7 @@ impl Subscription {
                 ) {
                     let _ = pending.events.pop_front();
                 }
-                pending.events.is_empty()
+                !pending.closed && pending.events.is_empty()
             })
             .expect("subscriber queue holders never panic while holding the lock");
         if pending.lagged {

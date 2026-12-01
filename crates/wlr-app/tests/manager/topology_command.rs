@@ -7,6 +7,7 @@ use super::topology_detach::{
     bind, confirm, first_frame, hand_in, member, member_stopped, process, root, running,
 };
 use super::*;
+use crate::manager_runtime::control::ControlConn;
 use crate::manager_runtime::topology::{Environment, PlannedProcess, TopologyPlan};
 use crate::manager_runtime::topology_apply::merge::seam as plan;
 use wlr_control::protocol::{ProcessKind, SeparateReason, TransactionPhase};
@@ -210,7 +211,10 @@ fn shared_processes_off_gives_the_lone_output_its_own_process() {
     let server = &mut fixture.base.server;
     server.events = Default::default();
     server
-        .commit_settings(&json!({"manager":{"shared_processes":false}}))
+        .commit_settings(
+            &mut ControlConn::internal(),
+            &json!({"manager":{"shared_processes":false}}),
+        )
         .expect("accepted");
     assert!(server.desired_edit().groups.is_empty());
     assert!(server.candidates.contains_key("A"));
@@ -449,6 +453,7 @@ fn merging(b: crate::manager::Connection, b_shows: bool) -> crate::manager_runti
         source_clean: None,
         stopping: false,
         stop_command_pending: false,
+        successor_deadline: None,
         error: None,
         crashed: false,
         dirty: false,

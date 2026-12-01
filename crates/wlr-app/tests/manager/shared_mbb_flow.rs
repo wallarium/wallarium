@@ -182,8 +182,8 @@ fn received_messages(peer: &mut UnixStream) -> Vec<Value> {
 fn assert_desk_took_the_sound_live(server: &mut Server, running: u64, revision: u64) {
     let unused_root = seam::take_group_root(RESTART_KEY);
     let root_was_unused = unused_root.is_some();
-    if let Some((worker, _)) = unused_root {
-        server.quarantine.push(worker);
+    if let Some(root) = unused_root {
+        server.quarantine.push(root.worker);
     }
     assert!(
         server.group_candidates.is_empty(),
@@ -334,8 +334,8 @@ fn wallpaper_sound_change_relaunches_a_running_shared_process() {
     let server = &mut runtime.base.server;
     let revision = change_wallpaper_sound(server);
     // If no new root was launched, return the fixture's unused worker for cleanup.
-    if let Some((unused, _)) = seam::take_group_root(RESTART_KEY) {
-        server.quarantine.push(unused);
+    if let Some(unused) = seam::take_group_root(RESTART_KEY) {
+        server.quarantine.push(unused.worker);
     }
     let early = sound_transactions(server, revision);
     assert!(
@@ -471,8 +471,8 @@ fn wallpaper_sound_waits_for_recover_when_both_shared_members_require_it() {
     let (other_worker, _other_peer) = runtime.base.cpu_worker("C");
     seam::hand_in_output_candidate(other_worker);
     let server = &mut runtime.base.server;
-    let (unused, _) = seam::take_group_root(RESTART_KEY).unwrap();
-    server.quarantine.push(unused);
+    let unused = seam::take_group_root(RESTART_KEY).unwrap();
+    server.quarantine.push(unused.worker);
 
     let (audio, _audio_events, audio_commands) = Output::cpu_channel();
     let group = server.groups.get_mut("desk").unwrap();
@@ -1285,7 +1285,7 @@ fn an_old_member_cleanup_timeout_keeps_the_candidate_showing_both_outputs() {
     server.poll_groups().unwrap();
     let old = &server.groups["desk"];
     assert_eq!(old.worker.ticket.request, running);
-    assert_eq!(old.members[0].stage, MemberStage::Failed);
+    assert_eq!(old.members[0].stage, MemberStage::DetachUnconfirmed);
     assert_eq!(old.members[1].stage, MemberStage::CancelledUnbound);
     assert!(old.stopping);
     assert!(server.state.outputs["A"].recovery_required.is_none());

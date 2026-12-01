@@ -141,6 +141,7 @@ fn candidate_group(
         source_clean: None,
         stopping: false,
         stop_command_pending: false,
+        successor_deadline: None,
         error: None,
         crashed: false,
         dirty: false,

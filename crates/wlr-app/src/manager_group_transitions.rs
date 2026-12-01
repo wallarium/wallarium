@@ -27,6 +27,22 @@ use super::output_owners::{GroupSlot, IndependentSlot, OutputOwners, Owner};
 use super::*;
 use crate::manager_runtime::group_edit::Desired;
 
+/// Longest wait of a Shared launch behind a retiring root: the members'
+/// detach deadline, the root's stop grace, one SIGKILL retry and the reap.
+const GROUP_SUCCESSOR_WAIT: Duration = MEMBER_DETACH_GRACE
+    .saturating_add(WORKER_STOP_GRACE)
+    .saturating_add(WORKER_KILL_RETRY_DELAY)
+    .saturating_add(ESCALATION_REAP);
+// The root of a self-retiring generation is stopped at the detach deadline
+// and killed after its stop grace. The wait must end after that kill, its
+// retry and the reap, or a root that SIGKILL does take still fails the launch.
+const _: () = assert!(
+    GROUP_SUCCESSOR_WAIT.as_millis()
+        > MEMBER_DETACH_GRACE.as_millis()
+            + WORKER_STOP_GRACE.as_millis()
+            + WORKER_KILL_RETRY_DELAY.as_millis()
+);
+
 /// A launch the manager owes after an accepted change. It starts as soon as
 /// what it needs is free: the outputs, the previous generation's process,
 /// scope and audio (decision `groups/running-change-internal-action`).
@@ -44,6 +60,22 @@ pub(crate) struct Intent {
     pub(crate) touched: BTreeSet<String>,
     /// Whether the touched, enabled outputs must run afterwards.
     pub(crate) start: bool,
+}
+
+fn reconciliation_outputs(previous: &Desired, next: &Desired, intent: &Intent) -> BTreeSet<String> {
+    let mut touched = intent.touched.clone();
+    // A plan can change an output's owner when an edit names only its sibling.
+    for name in previous
+        .groups
+        .iter()
+        .chain(&next.groups)
+        .flat_map(|entry| &entry.members)
+    {
+        if changes_group(previous, next, name) {
+            touched.insert(name.clone());
+        }
+    }
+    touched
 }
 
 pub(in crate::manager_runtime) enum CommitTopology<'a> {
@@ -159,6 +191,48 @@ pub(crate) fn live_property_changes(
 }
 
 impl GroupWorker {
+    fn holds_output(&self, name: &str) -> bool {
+        self.members
+            .iter()
+            .any(|member| member.expected.address.output == name && !member_detached(member))
+    }
+
+    fn blocks_group_successor(&self, id: &str, members: &[Assignment]) -> bool {
+        group_retiring(self)
+            && (self.process_id() == id
+                || members
+                    .iter()
+                    .any(|member| self.holds_output(&member.output)))
+    }
+
+    /// Bounds the successor's wait by the root's whole retirement path: a
+    /// root retiring by itself is stopped only after its members' detach
+    /// deadlines, then gets the stop grace, one SIGKILL retry and the reap.
+    fn bound_group_successor_wait(&mut self, now: Instant) {
+        self.successor_deadline.get_or_insert_with(|| {
+            let kill_at = match self.worker.stop {
+                WorkerStop::Requested { kill_at } => kill_at.min(now + WORKER_STOP_GRACE),
+                WorkerStop::Escalated => now,
+                WorkerStop::NotRequested if self.stopping => {
+                    let stop_by = now + WORKER_STOP_GRACE;
+                    self.worker.deadline.map_or(stop_by, |due| due.min(stop_by))
+                }
+                WorkerStop::NotRequested => {
+                    let stop_at = self
+                        .members
+                        .iter()
+                        .filter(|member| member.stage == MemberStage::Detaching)
+                        .filter_map(|member| member.deadline)
+                        .fold(now, Instant::max);
+                    stop_at + WORKER_STOP_GRACE
+                }
+            };
+            // A detach deadline lies at most MEMBER_DETACH_GRACE ahead, so
+            // the cap only states the bound the constant documents.
+            (kill_at + WORKER_KILL_RETRY_DELAY + ESCALATION_REAP).min(now + GROUP_SUCCESSOR_WAIT)
+        });
+    }
+
     /// A live property change reaches every output still served by the root,
     /// including a member waiting for another process to take over.
     pub(in crate::manager_runtime) fn takes_live_recipe(
@@ -255,13 +329,23 @@ pub(crate) mod seam {
     #[cfg(target_os = "linux")]
     use std::path::PathBuf;
 
+    #[cfg(target_os = "linux")]
+    pub(in crate::manager_runtime) struct TestGroupRoot {
+        pub(in crate::manager_runtime) worker: super::Worker,
+        pub(in crate::manager_runtime::group_runtime) scopes: PathBuf,
+        pub(in crate::manager_runtime::group_runtime) hello_deadline: Option<std::time::Instant>,
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(in crate::manager_runtime) const TEST_GROUP_TOKEN: &str = "synthetic";
+
     thread_local! {
         static STARTED: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
         static RETIRED: RefCell<Vec<(String, String)>> = const { RefCell::new(Vec::new()) };
         static ASSUMED: Cell<bool> = const { Cell::new(false) };
         static OUTPUT_CANDIDATES: RefCell<Vec<super::Worker>> = const { RefCell::new(Vec::new()) };
         #[cfg(target_os = "linux")]
-        static GROUP_ROOT: RefCell<Option<(super::Worker, PathBuf)>> = const { RefCell::new(None) };
+        static GROUP_ROOT: RefCell<Option<TestGroupRoot>> = const { RefCell::new(None) };
         static SEPARATE: RefCell<Option<Vec<(String, crate::manager::Ticket)>>> =
             const { RefCell::new(None) };
         #[cfg(target_os = "linux")]
@@ -286,19 +370,29 @@ pub(crate) mod seam {
     /// Supplies the next root of this Shared process and its stand-in scope parent.
     #[cfg(target_os = "linux")]
     pub(in crate::manager_runtime) fn hand_in_group_root(worker: super::Worker, scopes: PathBuf) {
-        GROUP_ROOT.with(|cell| *cell.borrow_mut() = Some((worker, scopes)));
+        hand_in_group_root_with_hello(worker, scopes, None);
     }
 
     #[cfg(target_os = "linux")]
-    pub(in crate::manager_runtime::group_runtime) fn take_group_root(
-        key: &str,
-    ) -> Option<(super::Worker, PathBuf)> {
+    pub(in crate::manager_runtime) fn hand_in_group_root_with_hello(
+        worker: super::Worker,
+        scopes: PathBuf,
+        hello_deadline: Option<std::time::Instant>,
+    ) {
+        GROUP_ROOT.with(|cell| {
+            *cell.borrow_mut() = Some(TestGroupRoot {
+                worker,
+                scopes,
+                hello_deadline,
+            });
+        });
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(in crate::manager_runtime) fn take_group_root(key: &str) -> Option<TestGroupRoot> {
         GROUP_ROOT.with(|cell| {
             let mut root = cell.borrow_mut();
-            if root
-                .as_ref()
-                .is_some_and(|(worker, _)| worker.output == key)
-            {
+            if root.as_ref().is_some_and(|root| root.worker.output == key) {
                 root.take()
             } else {
                 None
@@ -505,25 +599,87 @@ impl Server {
     /// A running group (any generation, a candidate too) still holds
     /// `name`: a member that has not detached.
     pub(in crate::manager_runtime) fn output_held_by_group(&self, name: &str) -> bool {
+        self.output_held_by_other_group(name, None)
+    }
+
+    /// A member of another generation still holds the output.
+    pub(in crate::manager_runtime) fn output_held_by_other_group(
+        &self,
+        name: &str,
+        showing_request: Option<u64>,
+    ) -> bool {
+        self.groups_holding_output(name)
+            .any(|group| Some(group.worker.ticket.request) != showing_request)
+    }
+
+    pub(in crate::manager_runtime) fn groups_holding_output<'a>(
+        &'a self,
+        name: &'a str,
+    ) -> impl Iterator<Item = &'a GroupWorker> + 'a {
         self.groups
             .values()
             .chain(self.group_candidates.values())
-            .any(|group| {
-                group.members.iter().any(|member| {
-                    member.expected.address.output == name && !member_detached(member)
-                })
+            .filter(move |group| group.holds_output(name))
+    }
+
+    /// A departing member whose root still serves other members. A root
+    /// retiring as a whole has its own process and scope teardown.
+    fn member_retirement_on(&self, name: &str) -> Option<&GroupMember> {
+        self.groups
+            .values()
+            .chain(self.group_candidates.values())
+            .filter(|group| !group_retiring(group))
+            .flat_map(|group| &group.members)
+            .filter(|member| member.expected.address.output == name)
+            .filter(|member| {
+                matches!(
+                    member.stage,
+                    MemberStage::Detaching | MemberStage::DetachUnconfirmed
+                )
             })
+            .max_by_key(|member| member.stage == MemberStage::DetachUnconfirmed)
+    }
+
+    pub(in crate::manager_runtime) fn shared_member_retirement_timed_out(
+        &self,
+        name: &str,
+    ) -> bool {
+        self.member_retirement_on(name)
+            .is_some_and(|member| member.stage == MemberStage::DetachUnconfirmed)
+    }
+
+    pub(super) fn fail_shared_member_handoff(&mut self, address: &MemberAddress) -> Result<()> {
+        self.state.group_member_cleanup_refused(
+            &address.output,
+            address.ticket,
+            wlr_control::protocol::ProblemCode::CleanupUnconfirmed,
+            MEMBER_DETACH_TIMEOUT,
+        )?;
+        self.fail_recovery_blocked_commit(&address.output, MEMBER_DETACH_TIMEOUT);
+        let launch = self
+            .desired_group_of(&address.output)
+            .map_or_else(|| Launch::Output(address.output.clone()), Launch::Group);
+        if self.launches.contains(&launch) {
+            self.fail_recovery_blocked_launch(&launch);
+        }
+        Ok(())
     }
 
     /// The running generation (not a candidate) whose member on `output`
     /// has not been asked to detach: group id and member index.
     pub(crate) fn live_member(&self, output: &str) -> Option<(String, usize)> {
         self.groups.iter().find_map(|(id, group)| {
+            if group_retiring(group) || !live_independent_worker(&group.worker) {
+                return None;
+            }
             group
                 .members
                 .iter()
                 .position(|member| {
-                    member.expected.address.output == output && !member.stop_requested
+                    member.expected.address.output == output
+                        && !member.stop_requested
+                        && !member_detached(member)
+                        && member.stage != MemberStage::Failed
                 })
                 .map(|index| (id.clone(), index))
         })
@@ -579,7 +735,9 @@ impl Server {
             .then_some(wlr_control::protocol::Transition::Reconfiguring)
     }
 
-    /// Status overlay: the output waits for a launch the manager owes.
+    /// Status overlay: the output waits for a launch the manager owes. An
+    /// accepted change is answered before its launches are queued; until the
+    /// loop runs it, its owed outputs are in transition as well.
     pub(crate) fn output_transition(
         &self,
         name: &str,
@@ -587,7 +745,8 @@ impl Server {
         let pending = self.launches.contains(&Launch::Output(name.to_owned()))
             || self
                 .desired_group_of(name)
-                .is_some_and(|id| self.launches.contains(&Launch::Group(id)));
+                .is_some_and(|id| self.launches.contains(&Launch::Group(id)))
+            || (self.accepted_work.is_some() && self.rejections.owes(name));
         pending.then_some(wlr_control::protocol::Transition::Reconfiguring)
     }
 
@@ -820,19 +979,8 @@ impl Server {
     pub(crate) fn held_outside(&self, id: &str, name: &str) -> bool {
         self.output_held_independently(name)
             || self
-                .groups
-                .iter()
-                .chain(self.group_candidates.iter())
-                .any(|(other, group)| {
-                    other != id
-                        && group.members.iter().any(|member| {
-                            member.expected.address.output == name
-                                && !matches!(
-                                    member.stage,
-                                    MemberStage::Detached | MemberStage::CancelledUnbound
-                                )
-                        })
-                })
+                .groups_holding_output(name)
+                .any(|group| group.process_id() != id)
     }
 
     /// Takes `outputs` off every process other than Shared process `id`
@@ -1346,18 +1494,7 @@ impl Server {
         failures: &mut ExecutionFailures<'_>,
     ) {
         let next = self.desired_edit();
-        let mut touched = intent.touched.clone();
-        // A plan can change an output's owner when an edit names only its sibling.
-        for name in previous
-            .groups
-            .iter()
-            .chain(&next.groups)
-            .flat_map(|entry| &entry.members)
-        {
-            if changes_group(previous, &next, name) {
-                touched.insert(name.clone());
-            }
-        }
+        let touched = reconciliation_outputs(previous, &next, intent);
         for name in &touched {
             self.retire_stale_output_candidate(name);
         }
@@ -1548,10 +1685,11 @@ impl Server {
         let members = self.subject_outputs(&crate::manager_runtime::rejection::Subject::Group(
             id.to_owned(),
         ));
-        if members
-            .iter()
-            .any(|name| self.enabled.contains(name) && self.output_requires_recovery(name))
-        {
+        if members.iter().any(|name| {
+            self.enabled.contains(name)
+                && self.output_requires_recovery(name)
+                && !self.superseded_candidate_holds_output(name)
+        }) {
             self.fail_recovery_blocked_launch(&launch);
             return false;
         }
@@ -1598,11 +1736,31 @@ impl Server {
                     crate::manager_runtime::rejection::Subject::Output(name.clone())
                 }
             };
-            self.fail_transaction(
-                &subject,
-                super::super::rejection::launch_failure_code(&failure),
-                &bounded(&failure),
-            );
+            let reason = bounded(&failure);
+            let code = if matches!(launch, Launch::Group(_))
+                && let Some(handshake) = failure.downcast_ref::<WorkerHandshakeFailure>()
+            {
+                // This root was spawned but could not prepare. Refuse its
+                // change as for a candidate that failed before its first
+                // frame. Recovery still supervises the held generation.
+                let code = if handshake.timed_out {
+                    wlr_control::protocol::RejectedCode::ActivationTimeout
+                } else {
+                    wlr_control::protocol::RejectedCode::ActivationFailed
+                };
+                let outputs = self.subject_outputs(&subject);
+                match self.reject_outputs(&outputs, code, &reason) {
+                    Ok(true) => continue,
+                    Ok(false) => code,
+                    Err(error) => {
+                        eprintln!("manager: saving Shared handshake refusal: {error:#}");
+                        continue;
+                    }
+                }
+            } else {
+                super::super::rejection::launch_failure_code(&failure)
+            };
+            self.fail_transaction(&subject, code, &reason);
             let what = match &launch {
                 Launch::Group(id) => format!("Shared group {id}"),
                 Launch::Output(name) => format!("output {name}"),
@@ -1627,6 +1785,98 @@ impl Server {
         Ok(())
     }
 
+    fn bound_group_successor_wait(&mut self, id: &str, members: &[Assignment]) -> bool {
+        let now = Instant::now();
+        let mut waiting = false;
+        for group in self
+            .groups
+            .values_mut()
+            .chain(self.group_candidates.values_mut())
+        {
+            if group.blocks_group_successor(id, members) {
+                group.bound_group_successor_wait(now);
+                waiting = true;
+            }
+        }
+        waiting
+    }
+
+    pub(in crate::manager_runtime) fn expire_group_successor_waits(
+        &mut self,
+        now: Instant,
+    ) -> Result<()> {
+        let expired = |group: &GroupWorker| {
+            group
+                .successor_deadline
+                .is_some_and(|deadline| now >= deadline)
+        };
+        if self.launches.is_empty()
+            || !self
+                .groups
+                .values()
+                .chain(self.group_candidates.values())
+                .any(expired)
+        {
+            return Ok(());
+        }
+        let ids: Vec<_> = self
+            .launches
+            .iter()
+            .filter_map(|launch| match launch {
+                Launch::Group(id) => Some(id.clone()),
+                Launch::Output(_) => None,
+            })
+            .collect();
+        let mut outcome = Ok(());
+        for id in ids {
+            if self.live_group_candidate(&id).is_some() {
+                continue;
+            }
+            let Some(specification) = self.enabled_specification(&id)? else {
+                continue;
+            };
+            let mut first_reason = None;
+            for group in self
+                .groups
+                .values()
+                .chain(self.group_candidates.values())
+                .filter(|group| expired(group))
+                .filter(|group| group.blocks_group_successor(&id, &specification.members))
+            {
+                let reason = format!(
+                    "Shared process {} did not confirm cleanup before the replacement deadline",
+                    group.process_id()
+                );
+                // A member that already detached no longer holds its output:
+                // the retiring root cannot decide that output's fate.
+                for member in group
+                    .members
+                    .iter()
+                    .filter(|member| !member_detached(member))
+                {
+                    let address = &member.expected.address;
+                    if self.state.outputs.contains_key(&address.output) {
+                        let recorded = self.state.group_member_cleanup_refused(
+                            &address.output,
+                            address.ticket,
+                            ProblemCode::CleanupUnconfirmed,
+                            &reason,
+                        );
+                        outcome = crate::web::finish(outcome, recorded);
+                    }
+                }
+                self.recovery.block_group(&group.owner.output, &reason);
+                first_reason.get_or_insert(reason);
+            }
+            if let Some(reason) = first_reason {
+                self.recovery.block_group(&format!("@shared:{id}"), &reason);
+                self.fail_recovery_blocked_launch_with_reason(&Launch::Group(id), &reason);
+                self.store_owed = true;
+            }
+        }
+        outcome
+    }
+
     /// `Ok(true)`: launched or no longer wanted; `Ok(false)`: still waiting.
     /// A make-before-break candidate keeps the launch owed until it becomes
     /// the group's generation (or is refused, and the rollback makes the
@@ -1635,9 +1885,31 @@ impl Server {
         let Some(specification) = self.enabled_specification(id)? else {
             return Ok(true);
         };
-        if self.group_candidates.contains_key(id) {
-            // Preparing, or retiring after a newer command superseded it
-            // (`reconcile`): the next generation waits for it either way.
+        let waiting_for_superseded_candidate = specification
+            .members
+            .iter()
+            .any(|member| self.superseded_candidate_holds_output(&member.output));
+        let retiring_member = specification
+            .members
+            .iter()
+            .filter_map(|member| self.member_retirement_on(&member.output))
+            .max_by_key(|member| member.stage == MemberStage::DetachUnconfirmed);
+        if let Some(member) = retiring_member {
+            if member.stage == MemberStage::DetachUnconfirmed {
+                let address = member.expected.address.clone();
+                self.fail_shared_member_handoff(&address)?;
+                return Ok(true);
+            }
+            return Ok(false);
+        }
+        if self.live_group_candidate(id).is_some() {
+            // This generation is already preparing or taking over.
+            return Ok(false);
+        }
+        if (self.group_candidates.contains_key(id)
+            || self.groups.get(id).is_none_or(group_retiring))
+            && self.bound_group_successor_wait(id, &specification.members)
+        {
             return Ok(false);
         }
         // A failed handoff can leave a newer Shared launch queued. Only
@@ -1647,21 +1919,21 @@ impl Server {
             .iter()
             .any(|member| self.output_requires_recovery(&member.output))
         {
+            if waiting_for_superseded_candidate {
+                // The retiring candidate still has a deadline or a scope
+                // proof to deliver. Its cleanup will settle the queued launch.
+                return Ok(false);
+            }
             self.fail_recovery_blocked_launch(&Launch::Group(id.to_owned()));
             return Ok(true);
         }
         let running = self.groups.get(id);
-        if let Some(group) = running {
-            if group_retiring(group) {
-                // The queue belongs to the new generation. Wait for the
-                // old root, its scope and its sound to leave `poll_groups`.
-                return Ok(false);
-            }
-            if generation_runs(self, group, &specification) {
-                // A healthy generation runs it already (an automatic
-                // restart won, or a refused candidate rolled back).
-                return Ok(true);
-            }
+        if let Some(group) = running
+            && generation_runs(self, group, &specification)
+        {
+            // A healthy generation runs it already (an automatic
+            // restart won, or a refused candidate rolled back).
+            return Ok(true);
         }
         // Let the current preparation and handoff finish before launching
         // the merge (decision `shared/output-owners`). The launch stays owed
@@ -1701,12 +1973,13 @@ impl Server {
             return Ok(false);
         }
         let names = member_names(&specification);
-        // A superseded independent process may still be withdrawing next to
-        // a showing member. Wait for its resources before adding a candidate.
-        let waiting_for_separate_retirement = names.iter().any(|name| {
-            self.output_held_independently(name)
-                && matches!(self.owners(name).showing, Some(Owner::Member { .. }))
-        });
+        // A superseded independent process can still hold resources while
+        // either an independent process or a Shared member shows.
+        let waiting_for_separate_retirement = waiting_for_superseded_candidate
+            || names.iter().any(|name| {
+                self.output_held_independently(name)
+                    && matches!(self.owners(name).showing, Some(Owner::Member { .. }))
+            });
         if running.is_some() {
             // A candidate prepares on the connected member outputs; a member
             // without its output waits for it there as in the running
@@ -1750,6 +2023,7 @@ impl Server {
                     self.release_displaced(id, &names)?;
                 }
             }
+            self.bound_group_successor_wait(id, &specification.members);
             return Ok(false);
         }
         if names.iter().any(|name| self.shown_outside(id, name)) {
@@ -1768,6 +2042,7 @@ impl Server {
                 }
                 GroupSwitch::BreakBeforeMake => self.release_displaced(id, &names)?,
             }
+            self.bound_group_successor_wait(id, &specification.members);
             return Ok(false);
         }
         if let Err(error) = self.recovery.require_group_capability() {
@@ -1819,7 +2094,21 @@ impl Server {
         if !self.enabled.contains(name) || self.desired_group_of(name).is_some() {
             return Ok(true);
         }
+        if let Some(member) = self.member_retirement_on(name)
+            && member.stage == MemberStage::DetachUnconfirmed
+        {
+            let address = member.expected.address.clone();
+            self.fail_shared_member_handoff(&address)?;
+            return Ok(true);
+        }
         self.retire_stale_output_candidate(name);
+        if self.superseded_candidate_holds_output(name) {
+            // Drop a launch that needs no new process. The live transaction
+            // still waits for retirement in settle_transactions.
+            return Ok(
+                !self.output_requires_recovery(name) && self.output_shows_wanted_assignment(name)
+            );
+        }
         let owners = self.owners(name);
         let requires_recovery = self.output_requires_recovery(name);
         if owners.conflicting && !requires_recovery {
@@ -1850,11 +2139,10 @@ impl Server {
             if self.output_launch_in_progress(&assignment, &owners) {
                 return Ok(false);
             }
-            if member_shows || matching_owner.is_some_and(|worker| worker.stage == Stage::Active) {
-                self.commit_live_transaction(name);
-            } else if matching_owner.is_some() {
+            if matching_owner.is_some_and(|worker| worker.stage != Stage::Active) {
                 return Ok(false);
-            } else {
+            }
+            if !self.commit_shown_transaction(name) {
                 self.fail_recovery_blocked_launch(&Launch::Output(name.to_owned()));
             }
             return Ok(true);
@@ -2053,20 +2341,66 @@ impl Server {
     /// (decision `shared/output-owners`). Its process remains tracked until exit.
     /// The manager can retire both workers while the old visual withdrawal is pending.
     pub(in crate::manager_runtime) fn retire_stale_output_candidate(&mut self, name: &str) {
-        let stale = self.candidates.get(name).is_some_and(|worker| {
+        if let Some(ticket) = self.revoke_stale_output_candidate(name) {
+            self.stop_revoked_output_candidate(name, ticket);
+        }
+    }
+
+    pub(in crate::manager_runtime) fn revoke_stale_output_candidate(
+        &mut self,
+        name: &str,
+    ) -> Option<Ticket> {
+        self.bound_retiring_candidate_wait(name);
+        let worker = self.candidates.get(name).filter(|worker| {
             live_independent_worker(worker)
                 && !self.recovery.closed(worker.ticket)
                 && (!worker.stage.irreversible_handoff()
                     || (worker.stage == Stage::AudioHandoff
                         && self.controller_withdrawal_pending(name)))
                 && !self.independent_candidate_wanted(name, worker)
-        });
-        if !stale {
+        })?;
+        let ticket = worker.ticket;
+        self.state.cancel_ticket(name, ticket);
+        Some(ticket)
+    }
+
+    pub(in crate::manager_runtime) fn stop_revoked_output_candidate(
+        &mut self,
+        name: &str,
+        ticket: Ticket,
+    ) {
+        if self
+            .candidates
+            .get(name)
+            .is_some_and(|worker| worker.ticket == ticket)
+            && let Some((name, mut worker)) = self.candidates.remove_entry(name)
+        {
+            self.retire_superseded_worker(&name, &mut worker);
+            self.candidates.insert(name, worker);
+        }
+    }
+
+    /// An already-retiring candidate has lost its role but can hold an output
+    /// that a later accepted change needs. Reuse its original stop window.
+    pub(in crate::manager_runtime) fn bound_retiring_candidate_wait(&mut self, name: &str) {
+        if self.recovery.shutdown_started()
+            || !(self.rejections.owes(name)
+                || self.launch_owed_for(name)
+                || self.recovery.apply_queued(name))
+        {
             return;
         }
-        if let Some((name, mut worker)) = self.candidates.remove_entry(name) {
-            self.stop_superseded_candidate(&name, &mut worker);
-            self.candidates.insert(name, worker);
+        if let Some(worker) = self.candidates.get_mut(name)
+            && !worker.superseded()
+            && (!live_independent_worker(worker) || self.recovery.closed(worker.ticket))
+        {
+            worker.mark_superseded();
+            self.state.cancel_ticket(name, worker.ticket);
+        }
+        for worker in self.quarantine.iter_mut().filter(|worker| {
+            worker.output == name && worker.candidate_retirement == CandidateRetirement::Quarantined
+        }) {
+            worker.mark_superseded();
         }
     }
 
@@ -2078,13 +2412,34 @@ impl Server {
         self.desired_group_of(name).is_none() && self.independent_candidate_wanted(name, worker)
     }
 
+    fn recovering_member_handoff(&self, name: &str) -> bool {
+        !self.rejections.owes(name)
+            && !self.output_requires_recovery(name)
+            && !self.output_held_by_group(name)
+            && self.candidates.get(name).is_some_and(|worker| {
+                worker.replaces_member
+                    && worker.stage == Stage::Confirming
+                    && matches!(
+                        self.owners(name).showing,
+                        Some(Owner::Independent { slot: IndependentSlot::Candidate, ticket })
+                            if ticket == worker.ticket
+                    )
+                    && self.member_replacement_wanted(name, worker)
+            })
+    }
+
     pub(in crate::manager_runtime) fn stop_superseded_candidate(
         &mut self,
         name: &str,
         worker: &mut Worker,
     ) {
-        eprintln!("manager output {name}: a superseded candidate retires");
         self.state.cancel_ticket(name, worker.ticket);
+        self.retire_superseded_worker(name, worker);
+    }
+
+    fn retire_superseded_worker(&mut self, name: &str, worker: &mut Worker) {
+        eprintln!("manager output {name}: a superseded candidate retires");
+        worker.mark_superseded();
         let intent = self.recovery.change_intent(name);
         self.cancel_controller_candidate(name);
         if let Err(error) = crate::web::finish(intent, stop_worker(worker)) {
@@ -2332,11 +2687,16 @@ impl Server {
             let planned = self.planned_with(&assignments, plan_outputs, next_settings);
             (planned, enabled, launchable)
         };
+        let recovers_handoff = |name: &str| {
+            matches!(command, ManagerCommand::Recover { .. })
+                && self.recovering_member_handoff(name)
+        };
         let grouped = self.shared_desired.is_some()
             || !self.groups.is_empty()
             || !self.launches.is_empty()
             || !planned.groups.is_empty()
-            || setting_changes;
+            || setting_changes
+            || self.candidates.keys().any(|name| recovers_handoff(name));
         match &incoming {
             Some(RuntimeConfig::Independent(config)) => {
                 if !grouped {
@@ -2366,6 +2726,7 @@ impl Server {
                         current.group_of(name).is_none()
                             && planned.group_of(name).is_none()
                             && !self.output_held_by_group(name)
+                            && !recovers_handoff(name)
                     })
                 {
                     return Ok(false);
@@ -2502,7 +2863,7 @@ impl Server {
         );
         if activation.is_none() {
             let failures = self.stop_selection(&current, &touched, selected.is_none(), offer)?;
-            self.track_removal(offer, failures);
+            self.track_shared_removal(offer, &touched, failures);
             return conn.finish(self).map(|()| true);
         }
         if activation == Some(Activation::Recover) {
@@ -2531,23 +2892,27 @@ impl Server {
             touched,
             start: true,
         };
-        let revisions = if activation == Some(Activation::Recover) {
+        if activation == Some(Activation::Recover) {
             // Recovery changed the output state after planning.
-            self.commit_desired(&planned, enabled, &intent)?
+            let revisions = self.commit_desired(&planned, enabled, &intent)?;
+            conn.finish_with_property_revisions(self, revisions)?;
         } else {
-            // Apply and Start commit the same assignments, enabled outputs
-            // and settings as the plan. Restore uses its filtered launch set.
-            self.commit_desired_with_settings(
+            let work = self.prepare_desired_with_settings(
                 CommitTopology::Planned(&planned),
                 enabled,
                 &intent,
                 settings,
                 launchable.as_ref(),
                 blocked_sound_outputs,
-            )?
-        };
-        conn.finish_with_property_revisions(self, revisions)
-            .map(|()| true)
+            )?;
+            if activation == Some(Activation::Apply) {
+                conn.finish_before_worker_io(self, work)?;
+            } else {
+                let revisions = work(self);
+                conn.finish_with_property_revisions(self, revisions)?;
+            }
+        }
+        Ok(true)
     }
 
     /// Checks before the offer that the running state can be moved to `next`
@@ -2632,6 +2997,11 @@ impl Server {
                 // It starts once the member detached; nothing else holds it.
                 continue;
             }
+            if activation == Activation::Recover && self.recovering_member_handoff(name) {
+                // The old ticket has acknowledged detach. The new revision
+                // can finish on the worker already confirming its display.
+                continue;
+            }
             self.check_assignment(activation, assignment, current.renews(next, name))?;
             if activation == Activation::Recover {
                 self.validate_recovery(std::slice::from_ref(assignment))?;
@@ -2649,19 +3019,20 @@ impl Server {
         enabled: BTreeSet<String>,
         intent: &Intent,
     ) -> Result<BTreeMap<String, u64>> {
-        self.commit_desired_with_settings(
+        let work = self.prepare_desired_with_settings(
             CommitTopology::Assignments(&next.assignments),
             enabled,
             intent,
             None,
             None,
             &BTreeSet::new(),
-        )
+        )?;
+        Ok(work(self))
     }
 
     /// The settings and assignments go in the same Store write. Arm the
     /// setting's fallback after the write, before a new process can launch.
-    pub(in crate::manager_runtime) fn commit_desired_with_settings(
+    pub(in crate::manager_runtime) fn prepare_desired_with_settings(
         &mut self,
         topology: CommitTopology<'_>,
         enabled: BTreeSet<String>,
@@ -2669,7 +3040,7 @@ impl Server {
         settings: Option<crate::config::power::ManagerPower>,
         launchable: Option<&BTreeSet<String>>,
         blocked_sound_outputs: &BTreeSet<String>,
-    ) -> Result<BTreeMap<String, u64>> {
+    ) -> Result<impl FnOnce(&mut Server) -> BTreeMap<String, u64> + Send + use<>> {
         let previous = self.desired_edit();
         let before = (
             self.shared_desired.clone(),
@@ -2792,29 +3163,52 @@ impl Server {
             // Accepted fresh intent; per-member extinction history remains durable.
             self.last_error = None;
         }
+        let revoked: Vec<_> = reconciliation_outputs(&previous, next, &intent)
+            .into_iter()
+            .filter_map(|name| {
+                let ticket = self.revoke_stale_output_candidate(&name)?;
+                Some((name, ticket))
+            })
+            .collect();
+        let actions = if intent.start {
+            crate::manager_runtime::topology::diff_topology(&current, &target)
+        } else {
+            Vec::new()
+        };
+        let blocked_sound_outputs = blocked_sound_outputs.clone();
+        Ok(move |server: &mut Server| {
+            for (name, ticket) in revoked {
+                server.stop_revoked_output_candidate(&name, ticket);
+            }
+            server.activate_topology(actions, &previous, &intent, &blocked_sound_outputs)
+        })
+    }
+
+    fn activate_topology(
+        &mut self,
+        actions: Vec<crate::manager_runtime::topology::TopologyAction>,
+        previous: &Desired,
+        intent: &Intent,
+        blocked_sound_outputs: &BTreeSet<String>,
+    ) -> BTreeMap<String, u64> {
         // Outputs move between processes by the topology actions (merge,
         // detach); the processes that keep their outputs follow the next
         // state in `reconcile`, which also starts every owed launch.
-        let moved = if intent.start {
-            let actions = crate::manager_runtime::topology::diff_topology(&current, &target);
-            if blocked_sound_outputs.is_empty() {
-                self.apply_topology(actions)
-            } else {
-                // Releasing a blocked member can fail independently of its siblings' launches.
-                for (name, reason) in self.apply_topology_with_failures(actions).failures {
-                    if blocked_sound_outputs.contains(&name) {
-                        eprintln!("manager output {name}: releasing blocked member: {reason}");
-                    } else if intent.touched.contains(&name) {
-                        self.fail_stranded(
-                            &[name].into(),
-                            "moving output between processes",
-                            &anyhow::anyhow!(reason),
-                        );
-                    }
-                }
-                Ok(())
-            }
+        let moved = if blocked_sound_outputs.is_empty() {
+            self.apply_topology(actions)
         } else {
+            // Releasing a blocked member can fail independently of its siblings' launches.
+            for (name, reason) in self.apply_topology_with_failures(actions).failures {
+                if blocked_sound_outputs.contains(&name) {
+                    eprintln!("manager output {name}: releasing blocked member: {reason}");
+                } else if intent.touched.contains(&name) {
+                    self.fail_stranded(
+                        &[name].into(),
+                        "moving output between processes",
+                        &anyhow::anyhow!(reason),
+                    );
+                }
+            }
             Ok(())
         };
         // The intent is saved and accepted: a failure of the topology
@@ -2826,12 +3220,12 @@ impl Server {
             self.fail_stranded(&intent.touched, "moving outputs between processes", &error);
         }
         let mut revisions = BTreeMap::new();
-        if let Err(error) = self.reconcile(&previous, &intent, &mut revisions) {
+        if let Err(error) = self.reconcile(previous, intent, &mut revisions) {
             self.fail_stranded(&intent.touched, "moving the running state", &error);
         }
         // A change the running state took live, or no change, ends here.
         self.settle_transactions();
-        Ok(revisions)
+        revisions
     }
 
     /// A failure after an accepted intent was saved: each `touched` output

@@ -211,6 +211,7 @@ impl RuntimeFixture {
             source_clean: None,
             stopping: false,
             stop_command_pending: false,
+            successor_deadline: None,
             error: None,
             crashed: false,
             dirty: false,
@@ -418,8 +419,9 @@ fn shared_runtime_first_frame_sends_committed_for_the_member() {
     let specification = &fixture.group.as_ref().unwrap().specification;
     let first = specification.members[0].output.clone();
     let sibling = &specification.members[1].output;
-    let outputs = [first.clone(), sibling.clone()].into();
+    let outputs: BTreeSet<_> = [first.clone(), sibling.clone()].into();
     let server = &mut fixture.base.server;
+    server.enabled.clone_from(&outputs);
     let accepted = server.revision;
     server.owe_transactions(&outputs);
     fixture.activate_first();
@@ -494,6 +496,7 @@ fn member_stop_during_media_discovery_keeps_peer_alive() {
     let mut input = receive(&mut fixture.peer, WORKER_BOOTSTRAP_BYTES).unwrap();
     let bootstrap = worker_media_bootstrap(&server.directory, &mut input).unwrap();
     assert!(bootstrap.pending_until.is_some());
+    server.enabled.insert("B".into());
     let revision = server.revision;
     server.owe_transactions(&[String::from("B")].into());
 
@@ -588,6 +591,29 @@ fn member_stop_during_media_discovery_keeps_peer_alive() {
     handle_event(group, "audio-permitted");
 
     assert_eq!(group.members[0].stage, MemberStage::CancelledUnbound);
+    let stopped = group.members[0].expected.address.clone();
+    for event in [
+        MemberEvent::FrameInterval {
+            interval_ns: 16_666_667,
+        },
+        MemberEvent::FrameStats(wlr_platform::FrameStats {
+            fps_tenths: 600,
+            discarded_tenths: None,
+            source: wlr_platform::FrameSource::Presentation,
+        }),
+    ] {
+        server
+            .group_member_event(
+                group,
+                Message::Member {
+                    address: stopped.clone(),
+                    event,
+                },
+            )
+            .unwrap();
+    }
+    assert!(group.members[0].applied_interval.is_none());
+    assert!(group.members[0].frame_stats.is_none());
     assert_eq!(group.members[1].stage, MemberStage::Active);
     assert!(!server.state.outputs["A"].running);
     assert!(server.state.outputs["B"].running);
@@ -960,6 +986,164 @@ fn malformed_group_line_preserves_source_and_root_cleanup() {
         assert_eq!(group.source_clean, Some(true), "signal: {signal_shutdown}");
         assert_eq!(group.worker.clean, Some(true), "signal: {signal_shutdown}");
         server.group_events(group).unwrap();
+    }
+}
+
+#[test]
+fn shared_compositor_loss_receipt_is_validated_even_after_a_bad_line() {
+    use std::io::Write as _;
+
+    for ok in [true, false] {
+        for malformed_prefix in [false, true] {
+            let mut fixture = RuntimeFixture::new();
+            let request = fixture.group.as_ref().unwrap().worker.ticket.request;
+            let receipt = json!({"event":"retired","request":request,
+                "ok":ok,"clean":true,"cause":"compositor-lost","error":"Wayland connection lost"});
+            let prefix = if malformed_prefix {
+                "invalid JSON\n"
+            } else {
+                ""
+            };
+            fixture
+                .peer
+                .write_all(format!("{prefix}{receipt}\n").as_bytes())
+                .unwrap();
+
+            let (server, group) = fixture.parts();
+            let result = server.group_events(group);
+            if malformed_prefix {
+                assert!(result.unwrap_err().is::<serde_json::Error>());
+                assert!(group.worker.error.is_none());
+            } else if ok {
+                assert_eq!(
+                    result.unwrap_err().to_string(),
+                    "successful retirement has a failure cause"
+                );
+            } else {
+                result.unwrap();
+                assert_eq!(
+                    group.worker.error.as_deref(),
+                    Some("Wayland connection lost")
+                );
+            }
+            assert_eq!(group.worker.clean, (!ok).then_some(true), "{receipt}");
+            assert_eq!(group.worker.compositor_lost, !ok, "{receipt}");
+        }
+    }
+}
+
+#[test]
+fn shared_content_refusal_requires_a_valid_clean_retirement() {
+    use std::io::Write as _;
+
+    for (field, value, expected_clean) in [
+        ("clean", json!(false), Some(false)),
+        ("cause", json!("unknown-cause"), None),
+        ("ok", json!(true), None),
+        ("ok", Value::Null, None),
+        ("refusal", json!(42), None),
+    ] {
+        for malformed_prefix in [false, true] {
+            let mut fixture = RuntimeFixture::new();
+            let request = fixture.group.as_ref().unwrap().worker.ticket.request;
+            let mut receipt = json!({"event":"retired","request":request,"ok":false,
+                "clean":true,"refusal":SHARED_CONTENT_REFUSAL,"error":"content refused Shared"});
+            receipt[field] = value.clone();
+            let prefix = if malformed_prefix {
+                "invalid JSON\n"
+            } else {
+                ""
+            };
+            fixture
+                .peer
+                .write_all(format!("{prefix}{receipt}\n").as_bytes())
+                .unwrap();
+
+            let (server, group) = fixture.parts();
+            let result = server.group_events(group);
+            if malformed_prefix || expected_clean.is_none() {
+                assert!(result.is_err());
+            } else {
+                result.unwrap();
+            }
+            assert_eq!(group.worker.clean, expected_clean, "{receipt}");
+            assert!(group.terminal.refused.is_none(), "{receipt}");
+        }
+    }
+}
+
+#[test]
+fn shared_signal_shutdown_observes_member_detach_after_a_bad_line() {
+    use std::io::Write as _;
+
+    let mut fixture = RuntimeFixture::with_root(true);
+    fixture.bind_and_prepare(0);
+    let group = fixture.group.as_mut().unwrap();
+    let root = group.worker.ticket.request;
+    let nonce = 9;
+    group.stop_member(0, nonce).unwrap();
+    group.stop_member(1, nonce).unwrap();
+    let bound = &group.members[0].expected;
+    let withdrawal = wlr_platform::VisualWithdrawalRequest {
+        sequence: nonce,
+        expected: bound.current.unwrap().binding,
+    };
+    let receipt = wlr_platform::VisualWithdrawalReceipt {
+        request: withdrawal,
+        binding: withdrawal.expected,
+    };
+    let detached = Message::Member {
+        address: bound.address.clone(),
+        event: MemberEvent::Detached(receipt),
+    };
+    let unbound = &group.members[1].expected.address;
+    let failed = Message::Member {
+        address: unbound.clone(),
+        event: MemberEvent::MemberFailed("queued member error".into()),
+    };
+    let member_event = |message: Message| {
+        let message: Value = serde_json::from_slice(&message.encode().unwrap()).unwrap();
+        json!({"event":"shared-member","request":root,"message":message})
+    };
+    let stop_target = json!({"event":"shared-member-stop-target","request":root,
+        "output":bound.address.output,"member_request":bound.address.ticket.request,
+        "member_connection":bound.address.ticket.connection,
+        "withdrawal":crate::manager_visual::request_value(withdrawal)});
+    let cancelled = json!({"event":"shared-member-unbound-cancelled","request":root,
+        "output":unbound.output,"member_request":unbound.ticket.request,
+        "member_connection":unbound.ticket.connection});
+    let failed = member_event(failed);
+    let detached = member_event(detached);
+    let bad = "invalid JSON";
+    let primary = bounded(&serde_json::from_str::<Value>(bad).unwrap_err().into());
+    fixture
+        .peer
+        .write_all(format!("{stop_target}\n{bad}\n{failed}\n{detached}\n{cancelled}\n").as_bytes())
+        .unwrap();
+
+    let (server, group) = fixture.parts();
+    server.begin_shutdown();
+    assert!(server.recovery.signal_shutdown());
+    group.request_stop().unwrap();
+    for member in &mut group.members {
+        member.deadline = Some(Instant::now());
+    }
+    server.observe_group_shutdown(group).unwrap();
+    server.advance_group_retirement(group).unwrap();
+
+    assert_eq!(group.worker.error.as_deref(), Some(primary.as_str()));
+    assert_eq!(group.members[0].stage, MemberStage::Detached);
+    assert_eq!(group.members[0].visual_receipt, Some(receipt));
+    assert_eq!(group.members[1].stage, MemberStage::CancelledUnbound);
+    for output in ["A", "B"] {
+        assert!(
+            server.state.outputs[output].last_failure.is_none(),
+            "{output}"
+        );
+        assert!(
+            server.state.outputs[output].recovery_required.is_none(),
+            "{output}"
+        );
     }
 }
 
@@ -3195,9 +3379,13 @@ const RESTART_KEY: &str = "@shared:desk";
 /// stand-in generation under the current intent.
 #[cfg(target_os = "linux")]
 fn restart_fixture() -> RuntimeFixture {
+    restart_fixture_with(RuntimeFixture::new())
+}
+
+#[cfg(target_os = "linux")]
+fn restart_fixture_with(mut fixture: RuntimeFixture) -> RuntimeFixture {
     use crate::manager_runtime::group_edit::GroupEntry;
 
-    let mut fixture = RuntimeFixture::new();
     let root = fixture.base.root.clone();
     let server = &mut fixture.base.server;
     let mut desired = server.desired_edit();
@@ -3290,6 +3478,7 @@ fn restarting_group(
         source_clean: None,
         stopping: false,
         stop_command_pending: false,
+        successor_deadline: None,
         error: None,
         crashed: false,
         dirty: false,

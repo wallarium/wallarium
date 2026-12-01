@@ -163,6 +163,13 @@ impl Pending {
     }
 }
 
+#[derive(Debug, Clone)]
+pub(crate) enum PresentationCleanupBlocker {
+    Independent { output: String, request: u64 },
+    Member { output: String, root: u64 },
+    GroupRoot(u64),
+}
+
 #[derive(Debug)]
 pub(crate) struct Output {
     pub confirmed: Option<Assignment>,
@@ -179,6 +186,11 @@ pub(crate) struct Output {
     pub recovery_required: Option<Problem>,
     /// A Shared member's retirement can clear only the cleanup refusal it owns.
     pub(crate) group_cleanup_ticket: Option<Ticket>,
+    /// Identifies a recovery refusal owned solely by an independent non-owner.
+    /// Recording a member's refusal replaces this ticket along with the refusal.
+    pub(crate) stale_cleanup_ticket: Option<Ticket>,
+    /// Cleanup of these exact displaced generations can clear this refusal.
+    pub(crate) presentation_cleanup: Vec<PresentationCleanupBlocker>,
     pub last_failure: Option<Problem>,
 }
 
@@ -204,7 +216,38 @@ impl Output {
     }
 
     pub(crate) fn can_record_group_member_failure(&self, ticket: Ticket) -> bool {
-        self.recovery_required.is_none() || self.group_cleanup_ticket == Some(ticket)
+        self.recovery_required.is_none()
+            || self.group_cleanup_ticket == Some(ticket)
+            || self.stale_cleanup_ticket.is_some()
+    }
+
+    pub(crate) fn clear_group_member_cleanup(&mut self, ticket: Ticket) {
+        if self.group_cleanup_ticket == Some(ticket) {
+            self.group_cleanup_ticket = None;
+            self.recovery_required = None;
+        }
+    }
+
+    pub(crate) fn record_presentation_cleanup(
+        &mut self,
+        blockers: Vec<PresentationCleanupBlocker>,
+        reason: &str,
+    ) -> bool {
+        if self.recovery_required.is_some() {
+            return false;
+        }
+        let problem = problem(ProblemCode::CleanupUnconfirmed, reason);
+        self.recovery_required = Some(problem.clone());
+        self.last_failure = Some(problem);
+        self.presentation_cleanup = blockers;
+        true
+    }
+
+    pub(crate) fn clear_recovery(&mut self) {
+        self.recovery_required = None;
+        self.group_cleanup_ticket = None;
+        self.stale_cleanup_ticket = None;
+        self.presentation_cleanup.clear();
     }
 }
 
@@ -219,6 +262,8 @@ impl Default for Output {
             running: false,
             recovery_required: None,
             group_cleanup_ticket: None,
+            stale_cleanup_ticket: None,
+            presentation_cleanup: Vec::new(),
             last_failure: None,
         }
     }
@@ -308,8 +353,7 @@ impl Manager {
             output.pending.is_none(),
             "candidate still requires retirement"
         );
-        output.recovery_required = None;
-        output.group_cleanup_ticket = None;
+        output.clear_recovery();
         output.running = false;
         Ok(())
     }
@@ -708,21 +752,6 @@ impl Manager {
         }
     }
 
-    /// Releases a stopped member's binding only while its ticket still holds a slot.
-    pub(crate) fn release_group_member_ticket(&mut self, name: &str, ticket: Ticket) -> Result<()> {
-        if self
-            .outputs
-            .get(name)
-            .and_then(|output| output.pending.as_ref())
-            .is_some_and(|pending| pending.ticket == ticket)
-        {
-            self.group_member_released(name, ticket)
-        } else {
-            self.cancel_candidate(name, ticket);
-            Ok(())
-        }
-    }
-
     /// The root's retirement proves cleanup of its member, including a failed
     /// member whose slot was already taken. Other recovery requirements survive.
     pub(crate) fn finish_group_member_retirement(
@@ -732,10 +761,7 @@ impl Manager {
     ) -> Result<()> {
         self.cancel_ticket(name, ticket);
         let output = self.outputs.get_mut(name).context("unknown group member")?;
-        if output.group_cleanup_ticket == Some(ticket) {
-            output.group_cleanup_ticket = None;
-            output.recovery_required = None;
-        }
+        output.clear_group_member_cleanup(ticket);
         if output.pending.is_some() || output.candidate.is_some() {
             return Ok(());
         }
@@ -797,6 +823,8 @@ impl Manager {
         let problem = problem(code, reason);
         output.recovery_required = Some(problem.clone());
         output.group_cleanup_ticket = group_cleanup_ticket;
+        output.stale_cleanup_ticket = None;
+        output.presentation_cleanup.clear();
         output.last_failure = Some(problem);
         Ok(output)
     }
@@ -838,6 +866,11 @@ pub(crate) struct OwnedProcess {
     pub(super) launched_silent: bool,
     #[cfg(test)]
     force_kill_failures: usize,
+}
+
+#[cfg(all(test, target_os = "linux"))]
+thread_local! {
+    static DEFERRED_REAP_PID: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
 }
 
 pub(crate) enum ForceKillOutcome {
@@ -897,6 +930,10 @@ impl OwnedProcess {
     }
 
     pub fn try_wait(&mut self) -> Result<Option<ExitStatus>> {
+        #[cfg(all(test, target_os = "linux"))]
+        if DEFERRED_REAP_PID.get() == Some(self.id()) {
+            return Ok(None);
+        }
         self.child
             .try_wait()
             .context("reaping owned manager worker")
@@ -948,6 +985,19 @@ impl OwnedProcess {
     #[cfg(test)]
     pub(crate) fn fail_force_kill_for_test(&mut self, times: usize) {
         self.force_kill_failures = times;
+    }
+
+    #[cfg(all(test, target_os = "linux"))]
+    pub(crate) fn with_deferred_reap_for_test(pid: u32, poll: impl FnOnce()) {
+        struct RestoreReap(Option<u32>);
+        impl Drop for RestoreReap {
+            fn drop(&mut self) {
+                DEFERRED_REAP_PID.set(self.0);
+            }
+        }
+
+        let _restore = RestoreReap(DEFERRED_REAP_PID.replace(Some(pid)));
+        poll();
     }
 
     #[cfg(test)]

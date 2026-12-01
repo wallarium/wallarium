@@ -15,8 +15,10 @@ impl Server {
             }
             MemberStage::Active => "native-unbound",
             MemberStage::Detaching => "retiring-visual",
-            MemberStage::Detached | MemberStage::CancelledUnbound => "stopped",
-            MemberStage::Failed => "failed",
+            MemberStage::Detached
+            | MemberStage::CancelledUnbound
+            | MemberStage::ReleasedAfterFailure => "stopped",
+            MemberStage::Failed | MemberStage::DetachUnconfirmed => "failed",
         })
     }
     /// Typed stage of a running group member, for protocol v1 status. A
@@ -128,8 +130,10 @@ pub(super) fn member_stage_v1(stage: MemberStage, bound: bool) -> wlr_control::p
         MemberStage::Active if bound => WireStage::Active,
         MemberStage::Active => WireStage::WaitingForOutput,
         MemberStage::Detaching => WireStage::Retiring,
-        MemberStage::Detached | MemberStage::CancelledUnbound => WireStage::Stopped,
-        MemberStage::Failed => WireStage::Failed,
+        MemberStage::Detached
+        | MemberStage::CancelledUnbound
+        | MemberStage::ReleasedAfterFailure => WireStage::Stopped,
+        MemberStage::Failed | MemberStage::DetachUnconfirmed => WireStage::Failed,
     }
 }
 

@@ -295,7 +295,10 @@ fn turning_shared_processes_on_merges_with_an_event_per_output() {
     running(&mut fixture, &[a.clone(), on(&a, "B"), c]);
     let server = &mut fixture.server;
     server
-        .commit_settings(&json!({"manager":{"shared_processes":true}}))
+        .commit_settings(
+            &mut ControlConn::internal(),
+            &json!({"manager":{"shared_processes":true}}),
+        )
         .expect("accepted");
     let accepted = server.revision;
     assert!(server.desktop.manager().shared_processes);
@@ -333,7 +336,10 @@ fn a_failed_merge_from_the_setting_restores_it() {
     running(&mut fixture, &[a.clone(), on(&a, "B")]);
     let server = &mut fixture.server;
     server
-        .commit_settings(&json!({"manager":{"shared_processes":true}}))
+        .commit_settings(
+            &mut ControlConn::internal(),
+            &json!({"manager":{"shared_processes":true}}),
+        )
         .expect("accepted");
     let rolled = server
         .reject_assignment(
@@ -813,7 +819,10 @@ fn a_settings_commit_failing_after_the_write_keeps_the_setting() {
     server.enabled = ["A", "B"].map(String::from).into();
     let revision = server.revision;
     server
-        .commit_settings(&json!({"manager":{"shared_processes":true}}))
+        .commit_settings(
+            &mut ControlConn::internal(),
+            &json!({"manager":{"shared_processes":true}}),
+        )
         .expect("the command is accepted even though the launch fails");
     assert_eq!(server.revision, revision + 1, "the change was written");
     assert!(
@@ -968,7 +977,10 @@ fn pointer_toggle_settings_replace_only_active_pointer_consumers() {
 
     let server = &mut fixture.server;
     server
-        .commit_settings(&json!({"manager":{"pointer":false}}))
+        .commit_settings(
+            &mut ControlConn::internal(),
+            &json!({"manager":{"pointer":false}}),
+        )
         .expect("accepted");
     assert!(!server.desktop.manager().pointer);
     assert_eq!(
@@ -990,7 +1002,10 @@ fn pointer_toggle_settings_replace_only_active_pointer_consumers() {
     }
 
     server
-        .commit_settings(&json!({"manager":{"pointer":true}}))
+        .commit_settings(
+            &mut ControlConn::internal(),
+            &json!({"manager":{"pointer":true}}),
+        )
         .expect("accepted");
     for name in ["READING", "UNREADABLE", "WEB"] {
         assert!(
@@ -1020,7 +1035,10 @@ fn pointer_toggle_rollback_reconciles_a_consumer_that_already_committed() {
 
     let server = &mut fixture.server;
     server
-        .commit_settings(&json!({"manager":{"pointer":false}}))
+        .commit_settings(
+            &mut ControlConn::internal(),
+            &json!({"manager":{"pointer":false}}),
+        )
         .expect("accepted");
     assert!(!server.desktop.manager().pointer);
     assert_eq!(runtime::separate_starts().len(), 2);
