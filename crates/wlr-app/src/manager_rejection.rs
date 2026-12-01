@@ -1091,7 +1091,9 @@ impl Server {
                 None,
                 self.groups.get(id).map(|group| group.worker.ticket.request),
             ),
-            None => return Vec::new(),
+            // Nothing of ours shows (a queued launch is only ever a preparing
+            // owner): the showing process's own failure path ends the debt.
+            None | Some(Owner::Launch) => return Vec::new(),
         };
         self.independent_resource_generations(name)
             .filter(|&request| Some(request) != independent)
