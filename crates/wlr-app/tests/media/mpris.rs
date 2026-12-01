@@ -1,4 +1,4 @@
-use std::{io::Read as _, sync::mpsc};
+use std::sync::mpsc;
 
 use super::super::art::tests::TempDir;
 use super::*;
