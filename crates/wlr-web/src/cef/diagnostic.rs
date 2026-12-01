@@ -53,28 +53,50 @@ pub(super) fn drain_before_exit(timeout: Duration) {
 }
 
 /// Reports the final error within the same budget used to close the writer.
-pub(super) fn report_exit_error(mut drain: Option<Drain>, error: &crate::WebError) {
+pub(super) fn report_exit_error(drain: Option<Drain>, error: &crate::WebError) {
+    report_exit_error_with(drain, error, || Queue::spawn(1, write_stderr));
+}
+
+fn report_exit_error_with(
+    mut drain: Option<Drain>,
+    error: &crate::WebError,
+    spawn: impl FnOnce() -> io::Result<(Arc<Queue>, Receiver<()>)>,
+) {
     let started = Instant::now();
     let mut message = Message::Line(format!("CEF helper: {error}\n"));
     if let Some(drain) = &mut drain
         && let Some(queue) = &drain.queue
     {
         let sent = queue.send_before_timeout(message, started, DRAIN_TIMEOUT);
+        if let Err(TrySendError::Full(_)) = sent {
+            // Counted before close, so the writer still reports the loss.
+            queue.dropped.fetch_add(1, Ordering::SeqCst);
+        }
         drain.close(DRAIN_TIMEOUT.saturating_sub(started.elapsed()));
         match sent {
             Ok(()) | Err(TrySendError::Full(_)) => return,
             Err(TrySendError::Disconnected(unsent)) => message = unsent,
         }
     }
-
-    // Keep even the fallback write off the exiting thread. Subprocesses do
-    // not start a persistent writer before entering the Chromium sandbox.
-    if started.elapsed() < DRAIN_TIMEOUT
-        && let Ok((queue, finished)) = Queue::spawn(1, write_stderr)
-    {
-        let _ = queue.sender.try_send(message);
-        drop(queue);
-        let _ = finished.recv_timeout(DRAIN_TIMEOUT.saturating_sub(started.elapsed()));
+    if started.elapsed() >= DRAIN_TIMEOUT {
+        return;
+    }
+    // Keep the fallback write off the exiting thread when a thread can start.
+    // Subprocesses do not start a persistent writer before entering the
+    // Chromium sandbox.
+    match spawn() {
+        Ok((queue, finished)) => {
+            let _ = queue.sender.try_send(message);
+            drop(queue);
+            let _ = finished.recv_timeout(DRAIN_TIMEOUT.saturating_sub(started.elapsed()));
+        }
+        Err(_) => {
+            // Final exit: no heartbeat depends on this thread any more, and
+            // losing the reason for the exit is worse than a direct write.
+            if let Message::Line(line) = &message {
+                let _ = write_stderr(line);
+            }
+        }
     }
 }
 
@@ -138,10 +160,10 @@ impl Queue {
                 // Wake it in that case. If this send is also full, queued work wakes it.
                 let _ = self.sender.try_send(Message::ReportDrops);
             }
-            Err(TrySendError::Disconnected(Message::Line(line))) => {
-                let _ = write_stderr(&line);
-            }
-            _ => {}
+            // The writer exited on a stderr error. The caller may be the
+            // browser UI thread, which never writes stderr synchronously
+            // (web/no-sync-stderr-diagnostics): the line is dropped.
+            Err(TrySendError::Disconnected(_)) | Ok(()) => {}
         }
     }
 
@@ -214,6 +236,7 @@ mod tests {
     const STEP_TIMEOUT: Duration = Duration::from_secs(2);
     const FALLBACK_LINE: &str = "diagnostic after writer failure";
     const UNAVAILABLE_LINE: &str = "diagnostic without a writer thread";
+    const EXIT_LINE: &str = "CEF helper: web probe limit: exit without a writer thread";
 
     fn child_stderr(mode: &str) -> String {
         let stderr = File::from(
@@ -288,6 +311,13 @@ mod tests {
                 finished.recv_timeout(STEP_TIMEOUT).unwrap();
                 record(format_args!("{FALLBACK_LINE}"));
             }
+            "exit-spawn-failed" => {
+                report_exit_error_with(
+                    None,
+                    &crate::WebError::Limit("exit without a writer thread"),
+                    || Err(io::ErrorKind::WouldBlock.into()),
+                );
+            }
             "spawn-failed" => {
                 assert!(start_with(|| Err(io::ErrorKind::WouldBlock.into())).is_none());
                 record(format_args!("{UNAVAILABLE_LINE}"));
@@ -308,11 +338,20 @@ mod tests {
     }
 
     #[test]
-    fn diagnostic_after_writer_failure_reaches_stderr() {
+    fn diagnostic_after_writer_failure_is_dropped_not_written_synchronously() {
         let output = child_stderr("failed-writer");
         assert!(
-            output.lines().any(|line| line == FALLBACK_LINE),
-            "diagnostic was lost after the writer disconnected: {output}"
+            !output.lines().any(|line| line == FALLBACK_LINE),
+            "a diagnostic after the writer disconnected was written synchronously: {output}"
+        );
+    }
+
+    #[test]
+    fn final_error_is_written_directly_when_no_writer_thread_can_start() {
+        let output = child_stderr("exit-spawn-failed");
+        assert!(
+            output.lines().any(|line| line == EXIT_LINE),
+            "the final helper error was lost without a writer thread: {output}"
         );
     }
 
@@ -420,11 +459,13 @@ mod tests {
         let (writing, first_write) = mpsc::channel();
         let (release, unblock_writer) = mpsc::channel();
         let mut writing = Some(writing);
-        let (queue, finished) = Queue::spawn(1, move |_| {
+        let (line_written, written) = mpsc::channel();
+        let (queue, finished) = Queue::spawn(1, move |line| {
             if let Some(writing) = writing.take() {
                 writing.send(()).unwrap();
                 unblock_writer.recv().unwrap();
             }
+            line_written.send(line.to_owned()).unwrap();
             Ok(())
         })
         .unwrap();
@@ -443,6 +484,14 @@ mod tests {
         let result = returned.recv_timeout(STEP_TIMEOUT);
         release.send(()).unwrap();
         result.expect("final error reporting must finish while the writer is blocked");
+        let lines: Vec<_> =
+            std::iter::from_fn(|| written.recv_timeout(STEP_TIMEOUT).ok()).collect();
+        assert!(
+            lines
+                .iter()
+                .any(|line| line == "1 diagnostic lines dropped\n"),
+            "the final error lost to a full queue must be counted: {lines:?}"
+        );
     }
 
     #[test]
