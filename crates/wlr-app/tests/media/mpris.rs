@@ -258,6 +258,12 @@ fn cover_values(title: &str, path: &Path) -> PlayerValues {
     values
 }
 
+/// The observe loop's wake deadline with discovery settled, a position read
+/// in flight and no cover loads: only the core's own timers remain.
+fn loop_wake(core: &Core) -> Option<Instant> {
+    core.observer_wake_by(None, true, [None, None])
+}
+
 fn appear(core: &mut Core, now: Instant) -> Read {
     core.event(
         Event::Enumerated {
@@ -1534,8 +1540,10 @@ fn publication_burst_keeps_last_with_bounded_wakes() {
     core.publish(deadline - Duration::from_micros(1), &slot, &wake);
     assert_eq!(count.0.load(Ordering::Relaxed), 1, "wakes during the burst");
     assert!(source.snapshot_since(first.revision).is_none());
+    assert_eq!(loop_wake(&core), Some(deadline));
 
     core.publish(deadline, &slot, &wake);
+    assert_eq!(loop_wake(&core), None);
     let last = source.snapshot_since(first.revision).unwrap().update;
     assert_eq!(last.revision, first.revision + 1);
     assert_eq!(last.snapshot.properties.title, "Track 1000");
@@ -2001,9 +2009,10 @@ fn first_getall_timeout_retries_without_signal() {
     let due = timeout + CALL_LIMIT;
 
     core.read_timed_out(first, 0, timeout);
+    assert_eq!(core.read_retry_due(), Some(due));
+    assert_eq!(loop_wake(&core), Some(due));
     let before_retry = core.publication(timeout).unwrap().update.snapshot;
     assert_eq!(before_retry.playback, Playback::Stopped);
-    assert_eq!(core.read_retry_due(), Some(due));
     assert!(
         core.poll_read_retries(due - Duration::from_millis(1))
             .is_empty()
@@ -2014,6 +2023,7 @@ fn first_getall_timeout_retries_without_signal() {
         1,
         "the first timed-out GetAll must be retried"
     );
+    assert_eq!(loop_wake(&core), None);
     let mut retry = retries.pop().unwrap().ticket;
     assert_eq!(retry.owner, OLD);
     core.players.mark_read_sent(&mut retry);
@@ -2063,11 +2073,9 @@ fn getall_noreply_error_schedules_retry() {
 
         let snapshot = core.publication(now).unwrap().update.snapshot;
         assert_eq!(snapshot.playback, Playback::Stopped);
-        assert_eq!(
-            core.read_retry_due(),
-            should_retry.then_some(due),
-            "{error_name}"
-        );
+        let expected_due = should_retry.then_some(due);
+        assert_eq!(core.read_retry_due(), expected_due, "{error_name}");
+        assert_eq!(loop_wake(&core), expected_due, "{error_name}");
         assert!(
             core.poll_read_retries(due - Duration::from_millis(1))
                 .is_empty()
@@ -2095,6 +2103,60 @@ fn getall_noreply_error_schedules_retry() {
         handle_read_reply(&mut core, retry.ticket, retry.retries, &reply, due);
         let snapshot = core.publication(due).unwrap().update.snapshot;
         assert_eq!(snapshot.playback, Playback::Playing);
+    }
+}
+
+#[test]
+fn observer_wakes_at_the_earliest_of_retry_and_publication() {
+    let start = Instant::now();
+    let timeout = start + CALL_LIMIT;
+    let retry_due = timeout + READ_RETRY_DELAYS[0];
+    let half_window = PUBLICATION_INTERVAL / 2;
+    let wake = Waker::noop();
+
+    for first_publication in [
+        retry_due - half_window,
+        retry_due - PUBLICATION_INTERVAL - half_window,
+    ] {
+        let mut core = Core::default();
+        let (_, slot) = Source::fake();
+        let ticket = appear(&mut core, start);
+        core.read_timed_out(ticket, 0, timeout);
+        core.publish(first_publication, &slot, wake);
+
+        let changed_at = first_publication + half_window / 2;
+        core.event(
+            Event::Changed {
+                owner: OLD,
+                values: values("Coalesced"),
+                invalidated: &[],
+            },
+            changed_at,
+        );
+        core.publish(changed_at, &slot, wake);
+
+        let publication_due = first_publication + PUBLICATION_INTERVAL;
+        assert_eq!(core.publication_due, Some(publication_due));
+        assert_eq!(core.read_retry_due(), Some(retry_due));
+        assert_eq!(loop_wake(&core), Some(retry_due.min(publication_due)));
+        // Settle and cover deadlines still win when earlier.
+        let earlier = retry_due.min(publication_due) - Duration::from_millis(1);
+        assert_eq!(
+            core.observer_wake_by(Some(earlier), true, [None, None]),
+            Some(earlier)
+        );
+        assert_eq!(
+            core.observer_wake_by(None, true, [None, Some(earlier)]),
+            Some(earlier)
+        );
+
+        if retry_due < publication_due {
+            assert_eq!(core.poll_read_retries(retry_due).len(), 1);
+            assert_eq!(loop_wake(&core), Some(publication_due));
+        } else {
+            core.publish(publication_due, &slot, wake);
+            assert_eq!(loop_wake(&core), Some(retry_due));
+        }
     }
 }
 

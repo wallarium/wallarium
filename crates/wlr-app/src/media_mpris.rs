@@ -768,6 +768,36 @@ impl Core {
         self.read_retries.iter().map(|retry| retry.due).min()
     }
 
+    /// Earliest instant when the observer must wake without a bus message.
+    fn timer_due(&self) -> Option<Instant> {
+        self.read_retry_due()
+            .into_iter()
+            .chain(self.publication_due)
+            .min()
+    }
+
+    /// The deadline the observe loop waits for a bus message with: the
+    /// discovery settle limit, a due position read (unless one is in flight),
+    /// the cover loader deadlines and [`Self::timer_due`].
+    fn observer_wake_by(
+        &self,
+        settle_by: Option<Instant>,
+        position_pending: bool,
+        art: [Option<Instant>; 2],
+    ) -> Option<Instant> {
+        let position_due = if position_pending {
+            None
+        } else {
+            self.position_due()
+        };
+        settle_by
+            .into_iter()
+            .chain(position_due)
+            .chain(art.into_iter().flatten())
+            .chain(self.timer_due())
+            .min()
+    }
+
     fn poll_read_retries(&mut self, now: Instant) -> Vec<ReadRetry> {
         self.read_retries
             .extract_if(.., |retry| retry.due <= now)
@@ -1164,24 +1194,16 @@ async fn observe(
     // an unanswered call can hold up the first snapshot.
     let mut settle_by = Some(Instant::now() + CALL_LIMIT);
     loop {
-        let position_due = if bus.position_pending() {
-            None
-        } else {
-            core.position_due()
-        };
         let art_due = loader.as_ref().and_then(ArtLoader::deadline);
         let art_refresh_due = loader
             .as_ref()
             .filter(|_| settle_by.is_none())
             .and_then(|loader| loader.refresh_due(&core.art));
-        let wake_by = settle_by
-            .into_iter()
-            .chain(position_due)
-            .chain(art_due)
-            .chain(art_refresh_due)
-            .chain(core.read_retry_due())
-            .chain(core.publication_due)
-            .min();
+        let wake_by = core.observer_wake_by(
+            settle_by,
+            bus.position_pending(),
+            [art_due, art_refresh_due],
+        );
         let input = next_input(bus.next(wake_by), loader.as_ref()).await?;
         let now = Instant::now();
         match input {
