@@ -2,7 +2,7 @@
 
 use std::fmt;
 use std::io::{self, Write};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender, SyncSender, TrySendError};
 use std::sync::{Arc, OnceLock, Weak};
 use std::thread;
@@ -11,9 +11,19 @@ use std::time::{Duration, Instant};
 const QUEUE_CAPACITY: usize = 256;
 pub(super) const DRAIN_TIMEOUT: Duration = Duration::from_millis(250);
 static ACTIVE: OnceLock<Weak<Queue>> = OnceLock::new();
+static WRITER_UNAVAILABLE: AtomicBool = AtomicBool::new(false);
 
 pub(super) fn start() -> Option<Drain> {
-    let (queue, finished) = Queue::spawn(QUEUE_CAPACITY, write_stderr).ok()?;
+    start_with(|| Queue::spawn(QUEUE_CAPACITY, write_stderr))
+}
+
+fn start_with(spawn: impl FnOnce() -> io::Result<(Arc<Queue>, Receiver<()>)>) -> Option<Drain> {
+    let Ok((queue, finished)) = spawn() else {
+        // The browser UI thread sends the heartbeat and must never wait for
+        // stderr. Without a writer thread its diagnostics are dropped.
+        WRITER_UNAVAILABLE.store(true, Ordering::Release);
+        return None;
+    };
     ACTIVE.set(Arc::downgrade(&queue)).ok()?;
     Some(Drain {
         queue: Some(queue),
@@ -24,7 +34,9 @@ pub(super) fn start() -> Option<Drain> {
 pub(crate) fn record(arguments: fmt::Arguments<'_>) {
     if let Some(queue) = ACTIVE.get().and_then(Weak::upgrade) {
         queue.record(arguments);
-    } else {
+    } else if !WRITER_UNAVAILABLE.load(Ordering::Acquire) {
+        // No writer thread: a Chromium subprocess, early bootstrap or final exit.
+        // None of these runs on the browser UI thread that sends the heartbeat.
         let _ = writeln!(io::stderr().lock(), "{arguments}");
     }
 }
@@ -201,6 +213,7 @@ mod tests {
     const CHILD_FILTER: &str = "cef::diagnostic::tests::diagnostic_child";
     const STEP_TIMEOUT: Duration = Duration::from_secs(2);
     const FALLBACK_LINE: &str = "diagnostic after writer failure";
+    const UNAVAILABLE_LINE: &str = "diagnostic without a writer thread";
 
     fn child_stderr(mode: &str) -> String {
         let stderr = File::from(
@@ -275,6 +288,10 @@ mod tests {
                 finished.recv_timeout(STEP_TIMEOUT).unwrap();
                 record(format_args!("{FALLBACK_LINE}"));
             }
+            "spawn-failed" => {
+                assert!(start_with(|| Err(io::ErrorKind::WouldBlock.into())).is_none());
+                record(format_args!("{UNAVAILABLE_LINE}"));
+            }
             _ => panic!("unknown diagnostic child mode {mode}"),
         }
     }
@@ -296,6 +313,15 @@ mod tests {
         assert!(
             output.lines().any(|line| line == FALLBACK_LINE),
             "diagnostic was lost after the writer disconnected: {output}"
+        );
+    }
+
+    #[test]
+    fn writer_spawn_failure_never_writes_stderr_synchronously() {
+        let output = child_stderr("spawn-failed");
+        assert!(
+            !output.lines().any(|line| line == UNAVAILABLE_LINE),
+            "a diagnostic without a writer thread was written synchronously: {output}"
         );
     }
 
