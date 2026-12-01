@@ -229,11 +229,14 @@ impl Terminal {
 pub struct EarlyFailures(VecDeque<Terminal>);
 
 impl EarlyFailures {
-    /// Whether this command already has a failure or was superseded.
-    pub fn contains(&self, sent: &Sent, revision: u64) -> bool {
-        self.0
-            .iter()
-            .any(|event| event.is_failure_of(sent, revision))
+    /// Whether every monitor of this command already has a failure or was
+    /// superseded. One failed monitor says nothing about the others.
+    pub fn cover(&self, sent: &Sent, revision: u64) -> bool {
+        sent.outputs().all(|output| {
+            self.0
+                .iter()
+                .any(|event| &event.output == output && event.is_failure_of(sent, revision))
+        })
     }
 }
 

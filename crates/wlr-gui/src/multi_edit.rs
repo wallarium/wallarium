@@ -476,12 +476,10 @@ impl ForgetConfirm {
             if expired_dialog {
                 *error = Some(ForgetError::local(ErrorKey::ResultLost));
             }
-            let retry = error
-                .as_ref()
-                .is_some_and(|error| error.key == ErrorKey::ResultLost);
-            close_dialog = outputs.is_empty() || (completed_dialog && !retry);
+            // Monitors asked together with the forgotten ones stay in the question.
+            close_dialog = outputs.is_empty();
         }
-        if close_dialog && !self.result_unknown() {
+        if close_dialog {
             self.dialog = ForgetDialog::Closed;
         }
         gone
@@ -850,8 +848,15 @@ mod tests {
             dialog.observe_status(&status(2, &["DP-4"]), None),
             vec!["DP-2".to_owned(), "DP-3".to_owned()]
         );
-        assert_eq!(dialog.pending(), None);
         assert_eq!(dialog.next_deadline(), None);
+        // DP-4 was never sent: it stays in the question and can be forgotten now.
+        assert_eq!(dialog.pending(), Some(&["DP-4".to_owned()][..]));
+        assert!(!dialog.result_unknown());
+        assert_eq!(dialog.error(), None);
+        let Some(Request::ForgetOutput { outputs }) = dialog.confirm(|_| false).unwrap() else {
+            panic!("Forget should be allowed for the monitor that was not sent");
+        };
+        assert_eq!(outputs.single(), Some("DP-4"));
     }
 
     #[test]

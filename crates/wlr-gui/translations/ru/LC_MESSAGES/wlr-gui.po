@@ -1927,6 +1927,9 @@ msgstr "Сканирование…"
 msgid "the wallpaper service closed the connection"
 msgstr "служба обоев закрыла соединение"
 
+msgid "could not pin the wallpaper service socket: {}"
+msgstr "не удалось закрепить сокет службы обоев: {}"
+
 msgid "Plays on {}. Changes apply at once."
 msgstr "Звучит на {}. Меняется сразу."
 

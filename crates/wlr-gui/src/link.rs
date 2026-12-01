@@ -110,37 +110,49 @@ struct Endpoint {
 }
 
 impl Endpoint {
+    /// Pins the manager instance behind `path`. The error says why it cannot.
     #[cfg(target_os = "linux")]
-    fn open(path: &Path) -> Option<Self> {
+    fn open(path: &Path) -> Result<Self, String> {
         use rustix::fs::{Mode, OFlags, open};
         use std::os::fd::AsRawFd;
 
         // Linux connects by inode after following the pathname. The procfs
         // path keeps every retry on this inode even if discovery changes.
-        let pin =
-            std::fs::File::from(open(path, OFlags::PATH | OFlags::CLOEXEC, Mode::empty()).ok()?);
-        let identity = SocketIdentity::of(&pin.metadata().ok()?)?;
+        let pin = std::fs::File::from(
+            open(path, OFlags::PATH | OFlags::CLOEXEC, Mode::empty())
+                .map_err(|error| format!("open: {error}"))?,
+        );
+        let metadata = pin.metadata().map_err(|error| format!("stat: {error}"))?;
+        let identity = SocketIdentity::of(&metadata).ok_or("not a socket")?;
         let connect_to = PathBuf::from(format!("/proc/self/fd/{}", pin.as_raw_fd()));
-        (SocketIdentity::at(&connect_to) == Some(identity)).then_some(Self {
+        if SocketIdentity::at(&connect_to) != Some(identity) {
+            return Err(format!(
+                "{} does not lead to the socket (is /proc mounted?)",
+                connect_to.display()
+            ));
+        }
+        Ok(Self {
             identity,
             connect_to,
             _pin: pin,
         })
     }
 
+    /// Pins the manager instance behind `path`. The error says why it cannot.
     #[cfg(all(unix, not(target_os = "linux")))]
-    fn open(path: &Path) -> Option<Self> {
-        let connect_to = std::fs::canonicalize(path).ok()?;
-        let identity = SocketIdentity::at(&connect_to)?;
-        Some(Self {
+    fn open(path: &Path) -> Result<Self, String> {
+        let connect_to =
+            std::fs::canonicalize(path).map_err(|error| format!("canonicalize: {error}"))?;
+        let identity = SocketIdentity::at(&connect_to).ok_or("not a socket")?;
+        Ok(Self {
             identity,
             connect_to,
         })
     }
 
     #[cfg(not(unix))]
-    fn open(_path: &Path) -> Option<Self> {
-        None
+    fn open(_path: &Path) -> Result<Self, String> {
+        Err("socket pinning needs Unix".to_owned())
     }
 
     fn is_at(&self, path: &Path) -> bool {
@@ -747,6 +759,22 @@ impl Shared {
     }
 }
 
+/// The manager answered, but its instance cannot be pinned for commands.
+fn pin_failure(socket: &Path, reason: &str) -> Failure {
+    eprintln!(
+        "wallarium-picker: cannot pin the manager socket {}: {reason}",
+        socket.display()
+    );
+    Failure {
+        kind: FailureKind::Unavailable,
+        code: None,
+        rejection: None,
+        message: crate::tr!("could not pin the wallpaper service socket: {}", reason),
+        current: None,
+        audio: None,
+    }
+}
+
 fn connection_closed() -> Failure {
     Failure {
         kind: FailureKind::Unavailable,
@@ -795,7 +823,7 @@ fn watch_once(shared: &Shared, pause: &mut Duration) -> Result<(), Failure> {
     let client = shared.client_at(
         endpoint
             .as_ref()
-            .map_or_else(|| socket.clone(), |endpoint| endpoint.connect_to.clone()),
+            .map_or_else(|_| socket.clone(), |endpoint| endpoint.connect_to.clone()),
     );
     let hello = client.hello()?;
     if !REQUIRED_CAPABILITIES
@@ -804,7 +832,7 @@ fn watch_once(shared: &Shared, pause: &mut Duration) -> Result<(), Failure> {
     {
         return Err(ClientError::UnsupportedProtocol { supported: None }.into());
     }
-    let endpoint = endpoint.ok_or_else(connection_closed)?;
+    let endpoint = endpoint.map_err(|reason| pin_failure(&socket, &reason))?;
     if !endpoint.is_at(&socket) {
         return Err(connection_closed());
     }
@@ -925,7 +953,7 @@ fn execute_command(
         .filter(|(current, _)| *current == generation)
         .map(|(_, endpoint)| Arc::clone(endpoint))
         .ok_or_else(connection_closed)?;
-    let socket = shared.discover_socket().map_err(|_| connection_closed())?;
+    let socket = shared.discover_socket().map_err(Failure::from)?;
     let check_endpoint = || {
         if endpoint.is_at(&socket) && shared.generation() == generation {
             Ok(())
@@ -935,11 +963,15 @@ fn execute_command(
     };
     check_endpoint()?;
     let exchange = shared.client_at(endpoint.connect_to.clone()).begin(request);
-    // The handshake can outlast the subscription or the pathname binding.
-    check_endpoint()?;
     match exchange.map_err(Failure::from)? {
+        // A reply or refusal before any offer changed nothing; report it as is.
         Exchange::Done(reply) => Ok(reply),
-        Exchange::Offered(offer) => offer.accept().map_err(Failure::from),
+        // The handshake can outlast the subscription or the pathname binding.
+        // Accept only while both still stand; an unaccepted offer applies nothing.
+        Exchange::Offered(offer) => {
+            check_endpoint()?;
+            offer.accept().map_err(Failure::from)
+        }
     }
 }
 
@@ -1471,6 +1503,7 @@ mod tests {
         let LinkEvent::Online { generation, .. } = events.recv_timeout(WAIT).unwrap() else {
             panic!("expected Online for the scripted subscription");
         };
+        let (listener, subscriber) = server.join().unwrap();
         let ended = Generation(generation.0.wrapping_add(1));
         let ticket = link.refresh_status_in_generation(ended);
         let LinkEvent::StatusRead {
@@ -1482,12 +1515,115 @@ mod tests {
             panic!("expected the status read result");
         };
         assert_eq!(read, ticket);
-        assert!(
-            status.is_none(),
+        assert!(status.is_none());
+        assert_eq!(
+            listener.accept().unwrap_err().kind(),
+            io::ErrorKind::WouldBlock,
             "a read bound to another subscription must not reach a manager"
         );
         drop(link);
+        drop(subscriber);
+    }
+
+    /// Sends set-settings in the current subscription. A new manager takes the
+    /// pathname after the request arrives and before `answer` replies.
+    #[cfg(unix)]
+    fn command_while_the_listener_is_replaced(
+        answer: impl FnOnce(&mut UnixStream, &mut FrameReader<UnixStream>, u64) + Send + 'static,
+    ) -> Result<Reply, Failure> {
+        let dir = TempDir::new();
+        let socket = dir.path().join("manager.sock");
+        let listener = UnixListener::bind(&socket).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let path = socket.clone();
+        let server = thread::spawn(move || {
+            let subscriber = subscribe(&listener);
+            let (mut writer, mut reader) = handshake(&listener);
+            let Some(ClientFrame::Request {
+                id,
+                request: Request::SetSettings { .. },
+            }) = reader.read().unwrap()
+            else {
+                panic!("expected set-settings on the subscribed manager");
+            };
+            std::fs::remove_file(&path).unwrap();
+            let replacement = UnixListener::bind(&path).unwrap();
+            answer(&mut writer, &mut reader, id);
+            (listener, replacement, subscriber)
+        });
+        let (link, events) = scripted_link(socket);
+        let generation = next_subscription(&events);
+        let ticket = link.send_in_generation(
+            Request::SetSettings {
+                manager: Default::default(),
+            },
+            generation,
+        );
+        let result = command_result(&events, ticket, "set-settings");
+        drop(link);
         drop(server.join().unwrap());
+        result
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_refusal_is_reported_even_if_the_listener_is_replaced_meanwhile() {
+        let failure = command_while_the_listener_is_replaced(|writer, _, id| {
+            let refusal = serde_json::from_value::<ServerFrame>(serde_json::json!({
+                "id": id,
+                "error": {"code": "invalid-request", "message": "settings rejected"},
+            }))
+            .unwrap();
+            write_frame(writer, &refusal).unwrap();
+        })
+        .unwrap_err();
+        assert_eq!(failure.kind, FailureKind::Refused);
+        assert_eq!(failure.code, Some(ErrorCode::InvalidRequest));
+        assert_ne!(failure.message, connection_closed().message);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_offer_is_not_accepted_after_the_listener_is_replaced() {
+        let failure = command_while_the_listener_is_replaced(|writer, reader, id| {
+            write_frame(
+                writer,
+                &ServerFrame::Offer {
+                    id,
+                    offer: Offer {
+                        token: 7,
+                        meaning: "Replace machine settings".into(),
+                    },
+                },
+            )
+            .unwrap();
+            assert!(
+                !matches!(
+                    reader.read::<ClientFrame>(),
+                    Ok(Some(ClientFrame::Accept { .. }))
+                ),
+                "the offer belongs to a replaced pathname"
+            );
+        })
+        .unwrap_err();
+        assert_eq!(failure.kind, FailureKind::Unavailable);
+        assert_eq!(failure.message, connection_closed().message);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_socket_that_cannot_be_pinned_reports_why() {
+        let dir = TempDir::new();
+        let plain = dir.path().join("not-a-socket");
+        std::fs::write(&plain, b"").unwrap();
+        let Err(reason) = Endpoint::open(&plain) else {
+            panic!("a regular file cannot pin a manager");
+        };
+        assert!(reason.contains("not a socket"), "{reason}");
+        let failure = pin_failure(&plain, &reason);
+        assert_eq!(failure.kind, FailureKind::Unavailable);
+        assert!(failure.message.contains(&reason), "{}", failure.message);
+        assert_ne!(failure.message, connection_closed().message);
     }
 
     #[test]

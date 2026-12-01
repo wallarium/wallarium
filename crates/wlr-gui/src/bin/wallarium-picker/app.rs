@@ -277,9 +277,9 @@ enum CommandScope {
 impl CommandScope {
     fn for_request(request: &Request, generation: Option<Generation>) -> Option<Self> {
         match request {
-            Request::SetAssignment { .. } | Request::SetSettings { .. } => {
-                generation.map(Self::Subscription)
-            }
+            Request::SetAssignment { .. }
+            | Request::SetSettings { .. }
+            | Request::SetWallpaperAudio { .. } => generation.map(Self::Subscription),
             _ => Some(Self::Independent),
         }
     }
@@ -408,7 +408,7 @@ impl PendingRequest {
                 kind: FailureKind::Pending { revision },
                 ..
             }) = result
-                && !failures.contains(sent, *revision)
+                && !failures.cover(sent, *revision)
                 && let Some((label, _)) = self.action.watch_label()
             {
                 return vec![Notice::Unknown {
@@ -4813,6 +4813,90 @@ mod tests {
                 .is_empty()
         );
         assert!(!is_applying(&pending, &feedback));
+    }
+
+    #[test]
+    fn wallpaper_audio_needs_its_subscription() {
+        let request = Request::SetWallpaperAudio {
+            wallpaper: "/w/new".into(),
+            audio: wlr_control::protocol::WallpaperAudio::default(),
+            expected_audio: Some(wlr_control::protocol::WallpaperAudio::default()),
+        };
+        let generation = Generation(7);
+        assert_eq!(
+            CommandScope::for_request(&request, Some(generation)),
+            Some(CommandScope::Subscription(generation))
+        );
+        assert_eq!(CommandScope::for_request(&request, None), None);
+        assert_eq!(
+            CommandScope::for_request(&Request::Pause { outputs: None }, None),
+            Some(CommandScope::Independent)
+        );
+    }
+
+    #[test]
+    fn a_late_pending_reply_after_one_of_two_monitors_failed_still_reports_unknown() {
+        const REVISION: u64 = 7;
+        let mut feedback = Feedback::default();
+        let ticket = Ticket(1);
+        let view = |name: &str| OutputView {
+            name: name.into(),
+            info: None,
+            status: Some(OutputStatus {
+                name: name.into(),
+                connected: true,
+                ..OutputStatus::default()
+            }),
+        };
+        let views = [view("DP-1"), view("DP-2")];
+        let label = "New wallpaper → DP-1, DP-2";
+        let request = Request::SetAssignment {
+            assignments: wlr_control::protocol::OutputAssignments::new(vec![
+                Assignment::new("DP-1", "/w/new"),
+                Assignment::new("DP-2", "/w/new"),
+            ])
+            .unwrap(),
+            expected_assignment: None,
+            wallpapers: BTreeMap::new(),
+        };
+        let apply = PendingRequest::new(
+            Pending::Apply {
+                label: label.into(),
+            },
+            &request,
+            &views,
+            &mut feedback,
+        );
+        let mut pending = HashMap::from([(ticket, apply)]);
+        let mut notices = feedback.transaction(
+            None,
+            apply_truth::Transaction {
+                output: "DP-1",
+                phase: TransactionPhase::Failed,
+                revision: REVISION,
+                message: Some("failed to start"),
+                code: Some(RejectedCode::ActivationFailed),
+            },
+        );
+        notices.extend(disconnect_requests(&mut pending, &mut feedback));
+        let finished = pending.remove(&ticket).unwrap();
+        let failure = Failure::from(wlr_control::client::ClientError::AcceptedPending {
+            revision: REVISION,
+            cause: Box::new(wlr_control::client::ClientError::ClosedBeforeReply),
+        });
+        notices.extend(finished.finish_watch(&mut feedback, &Err(failure), Instant::now()));
+        let unknown = Notice::Unknown {
+            label: label.to_owned(),
+        };
+        assert_eq!(
+            notices.iter().filter(|notice| **notice == unknown).count(),
+            1,
+            "DP-2 has no outcome: {notices:?}"
+        );
+        assert!(notices.iter().any(|notice| matches!(
+            notice,
+            Notice::NotStarted { output, .. } if output == "DP-1"
+        )));
     }
 
     #[test]
