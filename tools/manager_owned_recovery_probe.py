@@ -74,7 +74,10 @@ def generation(status, output):
     require(len(matches) == 1, "exact worker generation missing")
     item = matches[0]
     scope = item["scope"]
-    require(isinstance(scope, dict) and set(scope) == {"epoch", "name", "device", "inode"}
+    # A worker root scope holds its root; a Web browser scope does not.
+    require(isinstance(scope, dict)
+            and set(scope) == {"epoch", "name", "device", "inode", "holds_root"}
+            and scope["holds_root"] is True
             and re.fullmatch(r"[0-9a-f]{32}", scope["epoch"])
             and re.fullmatch(r"worker-" + str(item["request"]) + r"-[0-9a-f]{16}", scope["name"])
             and item["root_created"] is True and item["root_reaped"] is False

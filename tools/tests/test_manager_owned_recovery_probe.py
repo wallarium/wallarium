@@ -16,7 +16,7 @@ import manager_owned_recovery_probe as probe
 
 def scope(request):
     return {"epoch": "a" * 32, "name": f"worker-{request}-" + "b" * 16,
-            "device": 1, "inode": request + 10}
+            "device": 1, "inode": request + 10, "holds_root": True}
 
 
 def generation(name, request):
@@ -196,6 +196,20 @@ class OwnedRecoveryControls(unittest.TestCase):
             live.return_value = False
             with self.assertRaisesRegex(RuntimeError, "lifetime"):
                 owner.require_scope_live(old)
+
+    def test_generation_requires_a_root_holding_worker_scope(self):
+        value = status()
+        owned = probe.row(value, "OWNED")
+        self.assertEqual(probe.generation(value, owned)["scope"]["holds_root"], True)
+        for fault in ("browser", "missing", "not_bool"):
+            with self.subTest(fault=fault):
+                broken = status()
+                item = broken["owned_recovery"]["generations"][0]["scope"]
+                if fault == "browser": item["holds_root"] = False
+                if fault == "missing": del item["holds_root"]
+                if fault == "not_bool": item["holds_root"] = 1
+                with self.assertRaises(RuntimeError):
+                    probe.generation(broken, probe.row(broken, "OWNED"))
 
     def test_observe_reads_one_recovery_receipt_from_store_problem(self):
         owner = self.owner()

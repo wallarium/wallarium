@@ -1166,6 +1166,12 @@ fn deferred_apply_after_compositor_loss_is_launched() {
     assert!(!server.recovery.apply_queued("A"));
     assert_eq!(server.recovery.episodes["A"].budget.failures, 0);
     assert!(server.recovery.retry_due("A", Instant::now(), true));
+    // The launch did not run in this pass; a Start or Apply that comes first
+    // retargets the episode instead of failing on a missing retirement time.
+    assert!(server.recovery.episodes["A"].retired_at.is_some());
+    assert!(server.recovery.restart_ready("A"));
+    server.recovery.retarget_closed("A").unwrap();
+    assert!(server.recovery.episodes["A"].auto_retry);
 }
 
 /// During quiesce an orphaned browser of a reaped worker root is killed at

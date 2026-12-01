@@ -1501,8 +1501,12 @@ impl Server {
             && self.recovery.queued_apply.remove(&output)
         {
             let intent = self.recovery.intents.get(&output).copied().unwrap_or(0);
+            let now = Instant::now();
             let mut episode = Episode::new(intent, true);
-            episode.phase = RetryPhase::Backoff(Instant::now());
+            episode.phase = RetryPhase::Backoff(now);
+            // A later Start or Apply retargets a closed episode from its
+            // retirement time (`retarget_closed`).
+            episode.retired_at = Some(now);
             episode.durable = true;
             self.recovery.episodes.insert(output, episode);
         }
