@@ -16,6 +16,8 @@ from unittest import mock
 
 TOOLS = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(TOOLS))
+import package_engine
+
 spec = importlib.util.spec_from_file_location("manager_probe", TOOLS / "manager_probe.py")
 probe = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(probe)
@@ -30,6 +32,18 @@ def row():
 def status():
     return {"ok": True, "durability_unknown": False, "unconfirmed_previous_owner": False,
             "last_error": None, "quarantine": [], "outputs": [row()]}
+
+
+class ProtocolTests(unittest.TestCase):
+    def test_protocol_version_is_read_from_wlr_control_source(self):
+        self.assertIs(type(probe.PROTOCOL_VERSION), int)
+        self.assertGreaterEqual(probe.PROTOCOL_VERSION, 1)
+        self.assertEqual(probe.PROTOCOL_VERSION, package_engine.wlr_control_protocol())
+
+    def test_hello_with_other_protocol_is_refused(self):
+        with self.assertRaisesRegex(RuntimeError, "did not negotiate protocol"):
+            probe.require_hello({"hello": {"protocol": probe.PROTOCOL_VERSION + 1}})
+        probe.require_hello({"hello": {"protocol": probe.PROTOCOL_VERSION}})
 
 
 class EvidenceTests(unittest.TestCase):
@@ -118,7 +132,7 @@ class OwnershipTests(unittest.TestCase):
                 instance.request("stop", "OWNED-1")
             connection.sendall.assert_not_called(); signal.assert_not_called()
 
-    def test_apply_uses_protocol_2_hello_and_echoes_offer_token(self):
+    def test_apply_uses_source_protocol_hello_and_echoes_offer_token(self):
         instance = object.__new__(probe.Probe)
         instance.tick = mock.Mock()
         instance.event = mock.Mock()
@@ -129,7 +143,8 @@ class OwnershipTests(unittest.TestCase):
         connection = mock.MagicMock()
         connection.getsockopt.return_value = struct.pack("3i", 123, probe.os.getuid(), 0)
         connection.recv.side_effect = [
-            b'{"hello":{"protocol":2,"server":"test","capabilities":[]}}\n',
+            json.dumps({"hello": {"protocol": probe.PROTOCOL_VERSION, "server": "test",
+                                  "capabilities": []}}).encode() + b"\n",
             b'{"id":1,"offer":{"token":7,"meaning":"test"}}\n',
             b'{"id":1,"result":{"type":"accepted","revision":7,"status":{"diagnostics":{"outputs":[]}}}}\n',
         ]
@@ -139,7 +154,7 @@ class OwnershipTests(unittest.TestCase):
             factory.return_value.__enter__.return_value = connection
             self.assertEqual(instance.apply("OWNED-1", project), {"outputs": []})
         self.assertEqual([json.loads(call.args[0]) for call in connection.sendall.call_args_list], [
-            {"hello": {"protocol": 2, "client": "manager-probe"}},
+            {"hello": {"protocol": probe.PROTOCOL_VERSION, "client": "manager-probe"}},
             {"id": 1, "request": {"type": "apply", "outputs": ["OWNED-1"],
                                   "config": {"version": 10, "assignments": [instance.assignment("OWNED-1", project)]}}},
             {"id": 1, "accept": 7},

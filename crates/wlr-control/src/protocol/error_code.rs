@@ -1,4 +1,4 @@
-//! Closed v1 error codes and the `error` body of a reply.
+//! Closed error codes and the `error` body of a reply.
 
 use std::fmt;
 
@@ -9,8 +9,8 @@ use super::{Assignment, RejectionCode, WallpaperAudio, envelope::ProtocolRange};
 /// Longest `message` the manager sends, in bytes.
 pub const MAX_ERROR_MESSAGE_BYTES: usize = 2048;
 
-/// Why the manager refused or failed a request. Closed for protocol version 1:
-/// new codes appear only in replies to commands of a new capability.
+/// Why the manager refused or failed a request.
+/// New codes appear only in replies to commands of a new capability.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum ErrorCode {

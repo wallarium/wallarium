@@ -1,4 +1,4 @@
-//! The manager CLI speaks control protocol v2 through `wlr_control::client`.
+//! The manager CLI speaks the control protocol through `wlr_control::client`.
 //! A successful hello is required before any command. `quiesce` pins the
 //! manager before hello and succeeds only after that process exits.
 
@@ -22,7 +22,7 @@ const CLIENT_NAME: &str = concat!("wallarium-cli/", env!("CARGO_PKG_VERSION"));
 const PROTOCOL_MISMATCH: &str = "manager is running a different control protocol version. Restart the service with the matching version";
 
 /// Sends the CLI request `cli` (`command`, `outputs`, `config`, validated by
-/// `manager_runtime::cli`) as a v2 command, printing the result as JSON on
+/// `manager_runtime::cli`) as a control command, printing the result as JSON on
 /// stdout. A refusal is printed as `{"ok":false,"code":…,"error":…}` and
 /// fails the command.
 pub(super) fn run(directory: &Path, cli: &Value) -> Result<()> {
@@ -161,7 +161,7 @@ fn refused(error: &ErrorBody, accepted: bool) -> Result<()> {
     bail!("manager request refused ({})", error.code)
 }
 
-/// The v2 form of a CLI request already validated by `manager_runtime::cli`;
+/// The control protocol form of a CLI request already validated by `manager_runtime::cli`;
 /// `None` for `set-settings --shared-processes`, which needs the current
 /// settings first.
 fn v2_request(cli: &Value) -> Result<Option<Request>> {
@@ -275,7 +275,7 @@ mod tests {
 
     use super::*;
 
-    /// A v2 manager executes `pause`, then answers with a frame the client
+    /// A manager executes `pause`, then answers with a frame the client
     /// cannot decode. The command may have run, so the CLI must report the
     /// failure without repeating the command.
     #[test]
@@ -353,7 +353,7 @@ mod tests {
         directory
     }
 
-    /// A v2 manager that serves `answers.len()` connections in turn: hello,
+    /// A manager that serves `answers.len()` connections in turn: hello,
     /// one request, then the frame `answers[i]` gives for that request's id.
     /// Returns the `request` members it read.
     fn fake_manager(
@@ -692,9 +692,9 @@ mod tests {
         }
     }
 
-    /// Forms protocol 2 refuses are refused before anything is sent: a
-    /// repeated output, `set-assignment` with an output keyed by another
-    /// name or an unknown field, a misspelt settings key.
+    /// Before sending, the client rejects forms that the control protocol
+    /// disallows, including a repeated output, `set-assignment` with an output
+    /// keyed by another name or an unknown field, and a misspelt settings key.
     #[test]
     fn malformed_forms_are_refused_before_sending() {
         let assignment = |output: &str| json!({"output":output,"project":"/p/a"});

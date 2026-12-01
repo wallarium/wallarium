@@ -1,10 +1,10 @@
-//! Manager control protocol v1: wire types, framing, socket discovery and a synchronous client.
+//! Manager control protocol types, framing, socket discovery and a synchronous client.
 //!
 //! The protocol is specified in `docs/behavior/control.md`. This crate is shared by
 //! the CLI and the wallpaper picker GUI; the manager server lives in `wlr-app` and
 //! uses the same [`protocol`] types and [`framing`].
 //!
-//! * [`protocol`] — every v1 frame, request, reply, event and status type with a
+//! * [`protocol`] — every frame, request, reply, event and status type with a
 //!   strict serde schema (unknown fields are refused).
 //! * [`framing`] — one JSON object per `\n`-terminated frame, bounded by
 //!   [`framing::MAX_FRAME_BYTES`]; an incomplete frame is never decoded.

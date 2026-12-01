@@ -1,4 +1,4 @@
-//! Synchronous v1 client: one connection per command, retries only before commit.
+//! Synchronous control client with one connection per command and retries only before commit.
 //!
 //! Every call opens a connection, checks that the peer runs as this user,
 //! performs the handshake and sends one request. Before the command is
@@ -314,7 +314,7 @@ impl PendingOffer {
     pub fn decline(self) {}
 }
 
-/// A v1 client bound to one socket path.
+/// A control protocol client bound to one socket path.
 #[derive(Debug)]
 pub struct Client {
     socket: PathBuf,

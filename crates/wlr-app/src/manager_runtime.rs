@@ -171,7 +171,7 @@ pub(crate) fn cli(mut args: impl Iterator<Item = String>) -> Result<()> {
         return Ok(());
     }
     let mut options = BTreeMap::new();
-    // `--output` may repeat: protocol 2 addresses a set of outputs.
+    // The control protocol addresses a set of outputs, so `--output` may repeat.
     let mut outputs = Vec::new();
     while let Some(key) = args.next() {
         let value = args
@@ -270,7 +270,7 @@ pub(crate) fn cli(mut args: impl Iterator<Item = String>) -> Result<()> {
         action == "set-settings" || !options.contains_key("--shared-processes"),
         "--shared-processes is only valid with set-settings"
     );
-    // Internal CLI request form, translated to a v2 command by manager_client.rs.
+    // Internal CLI request form, translated to a control command by manager_client.rs.
     let mut request = json!({"command":action,"outputs":(!outputs.is_empty()).then_some(&outputs)});
     if action == "set-settings" {
         match (options.get("--config"), options.get("--shared-processes")) {
@@ -2319,7 +2319,7 @@ impl ControlQueue {
         max_wait: Duration::from_secs(8),
     };
 
-    /// Starts the accept thread in front of the v2 intake. Intake threads
+    /// Starts the accept thread in front of the control intake. Intake threads
     /// serve read-only requests and queue mutations for the dispatch loop.
     /// `waker` is the loop's wake fd: every push and the accept thread's end
     /// raise it, as do the in-process sources that already hold it.

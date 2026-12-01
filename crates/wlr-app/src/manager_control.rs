@@ -1,4 +1,4 @@
-//! Server side of control protocol v2.
+//! Server side of the control protocol.
 //!
 //! * **Intake.** The accept thread hands every authenticated connection to a
 //!   bounded intake thread. It checks the `hello` version and announces the
@@ -242,7 +242,7 @@ struct V1Exchange {
     kind: ReplyKind,
 }
 
-/// A queued command's v2 exchange, or an in-process command with no peer.
+/// A queued command's exchange over the control protocol, or an in-process command with no peer.
 pub(super) struct ControlConn<'a> {
     exchange: Option<(&'a UnixStream, V1Exchange)>,
     accepted_offer: Option<u64>,

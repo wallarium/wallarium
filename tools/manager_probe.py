@@ -23,11 +23,12 @@ import time
 
 import audio_daily_probe as safe
 import desktop_trial as trial
+from package_engine import wlr_control_protocol
 
 MAX_JSON = 1 << 20
 RUN_SECONDS = 125
 ACTIVE = "active-submitted-not-scanout"
-PROTOCOL_VERSION = 2
+PROTOCOL_VERSION = wlr_control_protocol()
 DESIRED_VERSION = 10
 REQUEST_ID = 1
 

@@ -1,4 +1,4 @@
-# Управление manager: протокол 3
+# Управление manager
 
 Manager принимает команды через локальный сокет. Этим протоколом пользуются CLI
 (`wallarium manager …`) и приложение выбора обоев (GUI). Отдельного
@@ -87,26 +87,28 @@ manager он не заменяет (второй manager не уводит кл�
 
 ### Handshake
 
+Версия протокола — 3.
+
 Клиент:
 
 ```json
-{"hello":{"protocol":2,"client":"wallarium-picker/0.3.0"}}
+{"hello":{"protocol":3,"client":"wallarium-picker/0.3.0"}}
 ```
 
 Manager:
 
 ```json
-{"hello":{"protocol":2,"server":"wallarium/0.0.1",
+{"hello":{"protocol":3,"server":"wallarium/0.0.1",
   "capabilities":["status","subscribe","list-outputs","inspect","set-assignment","remove-assignment"]}}
 ```
 
 или отказ, если версия не поддерживается:
 
 ```json
-{"error":{"code":"unsupported-protocol","message":"protocol 1 is not supported","supported":{"min":2,"max":2}}}
+{"error":{"code":"unsupported-protocol","message":"protocol 1 is not supported","supported":{"min":3,"max":3}}}
 ```
 
-- При другой версии manager отвечает `unsupported-protocol` с `supported` 2…2.
+- При другой версии manager отвечает `unsupported-protocol` с `supported` 3…3.
   Клиент возвращает `UnsupportedProtocol` при отказе в версии, несовпадении версий
   или если ответ на `hello` не удаётся разобрать. Клиент завершает обмен
   без отправки команды и без повтора.
@@ -1426,8 +1428,9 @@ Outputs с одинаковыми обоями manager может показыв
 
 ## Версии
 
-- Клиент и manager поддерживают одну версию протокола, 3 (desired версии 11).
+- Клиент и manager поддерживают одну версию протокола ([handshake](#handshake)).
   Другая версия даёт `unsupported-protocol`. Клиент завершает попытку без повтора.
+  Версия desired — 11.
 - Файл состояния с другой или нечитаемой версией manager откладывает в
   `*.old-v<N>` или `*.old-vunknown` и стартует со значениями по умолчанию для
   этого файла. Схемы перечислены в [описании хранилища](configuration.md#свойства-хранилища).

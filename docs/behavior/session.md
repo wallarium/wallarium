@@ -82,7 +82,7 @@
   нет: нарушение видно только по `held` = `false` (порядок окон сейчас не
   соответствует правилу). Без
   EWMH-оконного менеджера порядок не читается и не меняется. Итог видно в status
-  (`outputs[].desktop`, контракт протокола 2, см.
+  (`outputs[].desktop` протокола управления, см.
   [control](control.md#status)) и в diagnostics сеанса (`desktop_stacking`, то же
   содержимое): `manager` (`nemo-desktop`, `xfdesktop`, `caja`, `unknown` или
   `null`), `rule` (`below-manager`, `above-manager`, `bottom`), `held` и
@@ -688,7 +688,7 @@ output, подготовка, активно, пауза и её причины,
   Если `shared_processes` включена и fence недоступен, выходы запускаются отдельно
   с причиной `no-delegation`. Подтверждённая остановка общего процесса требует и fence,
   и аттестации эпохи.
-- `stop` launcher'а — `manager quiesce`: команда `quiesce` протокола v2 с закреплённым
+- `stop` launcher'а — `manager quiesce`: команда `quiesce` протокола управления с закреплённым
   процессом manager ([control](control.md#quiesce)). При успехе (код 0) manager
   подтвердил очистку, записал её итог в Store и завершился. После принятия
   `quiesce` долговременное намерение не записывается. При ошибке launcher

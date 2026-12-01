@@ -39,6 +39,6 @@ compositor, X11, Windows и macOS добавляются позже за той 
 - [behavior/audio.md](behavior/audio.md) — звук обоев, аудиореактивность, владение звуком, automute.
 - [behavior/session.md](behavior/session.md) — запуск, мониторы, Shared, пауза, hotplug, сон, восстановление, автозапуск.
 - [behavior/configuration.md](behavior/configuration.md) — CLI, свойства обоев и presets, сохранённые настройки.
-- [behavior/control.md](behavior/control.md) — протокол управления manager v2: команды, события, ошибки, гарантии (для CLI и GUI).
+- [behavior/control.md](behavior/control.md) — команды, события, ошибки и гарантии протокола управления manager для CLI и GUI.
 - [behavior/app.md](behavior/app.md) — приложение выбора обоев и значок в трее: каталог, мониторы, свойства, настройки показа.
 - [../packaging/macos/README.md](../packaging/macos/README.md) — сборка и установка на macOS (Apple Silicon), что там работает и как проверить первый запуск.
