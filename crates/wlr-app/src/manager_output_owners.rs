@@ -192,11 +192,13 @@ impl Server {
                 ticket: worker.ticket,
             };
             let pending = self.candidate_pending(output, worker.ticket);
-            // The first-present receipt activates this exact ticket. Starting
-            // the irreversible audio cut alone does not transfer the picture.
+            // After withdrawal the candidate owns the handoff even before its
+            // first frame. The old process still holds resources until retirement.
             let first_frame = pending.is_some_and(|pending| pending.phase == Phase::Activated);
             let shows = matches!(worker.stage, Stage::RetiringOld | Stage::Confirming)
-                || (worker.stage == Stage::AudioHandoff && first_frame);
+                || (worker.stage == Stage::AudioHandoff
+                    && (first_frame
+                        || self.completing_audio_visual_handoff(output, worker.ticket)));
             // An irreversible audio cut can finish on its ticket while a
             // newer sound waits for the output.
             let wanted = pending.is_some_and(|pending| {

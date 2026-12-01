@@ -4,7 +4,10 @@
 //! separate process starts next to its running member and the member
 //! detaches only at that process's first frame.
 use super::*;
+use crate::managed_audio::{Command as AudioCommand, CutReceipt, Event as AudioEvent, Output};
+use crate::manager_runtime::WorkerStop;
 use crate::manager_runtime::control::WireCache;
+use crate::manager_runtime::controller_audio::Slot;
 use crate::manager_runtime::group_runtime::output_owners::{GroupSlot, IndependentSlot, Owner};
 use crate::manager_runtime::group_runtime::transitions::seam;
 use crate::manager_runtime::tests::{
@@ -12,6 +15,8 @@ use crate::manager_runtime::tests::{
 };
 use std::io::Write as _;
 use std::net::Shutdown;
+use std::num::NonZeroU64;
+use std::sync::mpsc::{Receiver, SyncSender};
 use wlr_control::protocol::{
     Applied, Event, OutputSet, ProblemCode, RejectedCode, Reply, Request, ServerFrame,
     TransactionPhase,
@@ -1429,15 +1434,7 @@ fn a_superseded_independent_candidate_cannot_reject_a_reconciled_assignment() {
 #[test]
 fn set_assignment_replaces_an_independent_candidate_before_its_first_frame() {
     assert_superseded_independent_candidate(|server, assignment| {
-        let assignment = crate::manager_runtime::control::wire_assignment(&assignment).unwrap();
-        let request = Request::set_assignment(assignment).unwrap();
-        match v1(server, request).unwrap() {
-            ServerFrame::Result {
-                reply: Reply::Accepted { revision, .. },
-                ..
-            } => revision,
-            frame => panic!("expected accepted set-assignment, got {frame:?}"),
-        }
+        accept_assignment(server, &assignment)
     });
 }
 
@@ -1577,116 +1574,706 @@ fn an_independent_handoff_transfers_showing_before_the_old_worker_stops() {
     }
 }
 
-// не запускался
-#[test]
-fn an_audio_handoff_transfers_showing_only_on_the_fresh_frame() {
-    use crate::managed_audio::{Command as AudioCommand, Event as AudioEvent, Output};
-    use crate::manager_runtime::controller_audio::Slot;
-    use std::num::NonZeroU64;
+struct AudioHandoffFixture {
+    mbb: MbbFixture,
+    old_peer: UnixStream,
+    candidate_peer: UnixStream,
+    events: SyncSender<AudioEvent>,
+    commands: Receiver<AudioCommand>,
+    old_ticket: Ticket,
+    ticket: Ticket,
+    pid: u32,
+    revision: u64,
+    replacement: Assignment,
+}
 
-    let mut fixture = Fixture::new();
-    let assignment = fixture.assignment("A");
-    fixture.install(vec![assignment.clone()]);
-    let (mut old, mut old_peer) = fixture.cpu_worker("A");
-    let (mut candidate, mut candidate_peer) = fixture.cpu_worker("A");
-    let server = &mut fixture.server;
-    server.enabled.insert("A".into());
-    let old_ticket = server.state.reserve_group_root().unwrap();
-    let binding = binding(7);
-    old.ticket = old_ticket;
-    old.visual = VisualRecord::reported(binding, true);
-    old.audio_hosted = true;
-    server.active.insert("A".into(), old);
+impl AudioHandoffFixture {
+    fn new() -> Self {
+        Self::with_candidate(false, Fixture::cpu_worker)
+    }
 
-    let ticket = prepare_independent_ticket(server, assignment.clone());
-    candidate.ticket = ticket;
-    candidate.stage = Stage::Prepared;
-    candidate.audio_hosted = true;
-    server.candidates.insert("A".into(), candidate);
+    fn with_candidate(
+        shared: bool,
+        spawn_candidate: impl FnOnce(&mut Fixture, &str) -> (Worker, UnixStream),
+    ) -> Self {
+        let (runtime_peer, running_peer) = UnixStream::pair().unwrap();
+        let mut fixture = Fixture::new();
+        let shown = fixture.scene_assignment("A");
+        let mut incoming = fixture.scene_assignment("incoming");
+        incoming.output = "A".into();
+        let provider = fixture.scene_assignment("B");
+        let mut replacement = provider.clone();
+        replacement.output = "A".into();
+        fixture.install(if shared {
+            vec![shown, provider]
+        } else {
+            vec![shown]
+        });
+        let (mut old, old_peer) = fixture.cpu_worker("A");
+        let (mut candidate, candidate_peer) = spawn_candidate(&mut fixture, "A");
+        let server = &mut fixture.server;
+        server.enabled.insert("A".into());
+        if shared {
+            server.enabled.insert("B".into());
+            server.state.outputs.get_mut("B").unwrap().connection =
+                crate::manager::Connection::Present;
+            let scopes = fixture.root.join("scopes");
+            std::fs::create_dir(&scopes).unwrap();
+            server.recovery.test_capability(&scopes);
+        }
+        let old_ticket = server.state.reserve_group_root().unwrap();
+        old.ticket = old_ticket;
+        old.visual = VisualRecord::reported(binding(7), true);
+        old.audio_hosted = true;
+        server.active.insert("A".into(), old);
 
-    let (output, events, commands) = Output::cpu_channel();
-    server.audio.insert(
-        "A".into(),
-        Slot::test_group_candidate(
-            output,
-            &assignment.project,
-            old_ticket.request,
-            ticket.request,
-        ),
-    );
-    let request = NonZeroU64::new(ticket.request).unwrap();
-    events.send(AudioEvent::CandidateReady(request)).unwrap();
-    events.send(AudioEvent::ReserveReady(request)).unwrap();
-    server.poll_controller_audio().unwrap();
-    assert!(
-        matches!(commands.try_recv().unwrap(), AudioCommand::RetireProducer(value) if value == request)
-    );
-    assert_eq!(server.candidates["A"].stage, Stage::AudioHandoff);
-    server.output_owners_invariant().unwrap();
+        let previous = server.desired_edit();
+        let enabled = server.enabled.clone();
+        let outputs = ["A".to_owned()].into();
+        server.desired.insert("A".into(), incoming.clone());
+        server.persist(None, true).unwrap();
+        server.arm_rejections(&previous, &enabled, &outputs);
+        server.owe_transactions(&outputs);
+        let revision = server.revision;
+        let ticket = prepare_independent_ticket(server, incoming.clone());
+        candidate.ticket = ticket;
+        candidate.transaction_revision = Some(revision);
+        candidate.stage = Stage::Prepared;
+        candidate.audio_hosted = true;
+        let pid = candidate.owned.id();
+        server.candidates.insert("A".into(), candidate);
+
+        let (output, events, commands) = Output::cpu_channel();
+        server.audio.insert(
+            "A".into(),
+            Slot::test_output_candidate(
+                output,
+                &incoming.project,
+                old_ticket.request,
+                ticket.request,
+            ),
+        );
+        let request = NonZeroU64::new(ticket.request).unwrap();
+        events.send(AudioEvent::CandidateReady(request)).unwrap();
+        events.send(AudioEvent::ReserveReady(request)).unwrap();
+        server.poll_controller_audio().unwrap();
+        assert!(
+            matches!(commands.try_recv().unwrap(), AudioCommand::RetireProducer(value) if value == request)
+        );
+        assert_eq!(server.candidates["A"].stage, Stage::AudioHandoff);
+        server.candidates.get_mut("A").unwrap().deadline =
+            Some(Instant::now() + Duration::from_secs(30));
+        server.output_owners_invariant().unwrap();
+        assert!(
+            matches!(server.owners("A").showing, Some(Owner::Independent {
+                slot: IndependentSlot::Active, ticket,
+            }) if ticket == old_ticket)
+        );
+        assert!(
+            matches!(server.owners("A").preparing, Some(Owner::Independent {
+                slot: IndependentSlot::Candidate, ticket: owner,
+            }) if owner == ticket)
+        );
+
+        Self {
+            mbb: MbbFixture {
+                runtime: RuntimeFixture {
+                    base: fixture,
+                    group: None,
+                    peer: runtime_peer,
+                },
+                running_peer,
+                running: 0,
+                candidate: 0,
+            },
+            old_peer,
+            candidate_peer,
+            events,
+            commands,
+            old_ticket,
+            ticket,
+            pid,
+            revision,
+            replacement,
+        }
+    }
+
+    fn withdraw_old(&mut self) {
+        let request = NonZeroU64::new(self.ticket.request).unwrap();
+        self.events
+            .send(AudioEvent::ProducerJoined {
+                request,
+                epoch: NonZeroU64::new(self.old_ticket.request).unwrap(),
+            })
+            .unwrap();
+        self.mbb.server().poll_controller_audio().unwrap();
+        let command = receive(&mut self.old_peer, 4096).unwrap();
+        let withdrawal = crate::manager_visual::request(&command["withdrawal"]).unwrap();
+        let receipt = crate::manager_visual::receipt_value(wlr_platform::VisualWithdrawalReceipt {
+            request: withdrawal,
+            binding: withdrawal.expected,
+        });
+        send(
+            &mut self.old_peer,
+            &json!({"event":"visual-withdrawn", "request":self.old_ticket.request,
+                "sequence":1, "receipt":receipt}),
+        )
+        .unwrap();
+        self.mbb.poll();
+        assert!(
+            matches!(self.commands.try_recv().unwrap(), AudioCommand::VisualWithdrawn(value) if value == request)
+        );
+        assert_eq!(
+            receive(&mut self.candidate_peer, 4096).unwrap()["command"],
+            "activate"
+        );
+        assert!(self.mbb.server().active["A"].visual.withdrawn);
+        self.mbb.server().output_owners_invariant().unwrap();
+    }
+
+    fn fresh_frame(&mut self) {
+        let request = self.ticket.request;
+        send(
+            &mut self.candidate_peer,
+            &json!({"event":"first-present-submitted", "request":request,
+                "sequence":1, "confirmation":0}),
+        )
+        .unwrap();
+        self.mbb.poll();
+        assert!(
+            matches!(self.commands.try_recv().unwrap(), AudioCommand::VisualWindow { request: value, .. } if value.get() == request)
+        );
+        assert!(
+            matches!(self.commands.try_recv().unwrap(), AudioCommand::FreshSubmit(value) if value.get() == request)
+        );
+        let server = self.mbb.server();
+        assert_eq!(server.active["A"].ticket, self.old_ticket);
+        assert_eq!(server.candidates["A"].stage, Stage::AudioHandoff);
+        server.output_owners_invariant().unwrap();
+        assert_independent_candidate_shows(server, self.ticket);
+    }
+
+    fn accept_replacement(&mut self) -> u64 {
+        let revision = accept_assignment(self.mbb.server(), &self.replacement);
+        self.assert_handoff_queued(revision);
+        revision
+    }
+
+    fn assert_handoff_queued(&mut self, revision: u64) {
+        let server = self.mbb.server();
+        server.output_owners_invariant().unwrap();
+        assert_independent_candidate_shows(server, self.ticket);
+        assert_eq!(server.candidates["A"].owned.id(), self.pid);
+        assert_eq!(server.candidates["A"].stop, WorkerStop::NotRequested);
+        assert_eq!(server.candidates["A"].stage, Stage::AudioHandoff);
+        assert!(matches!(server.owners("A").preparing, Some(Owner::Launch)));
+        assert!(server.group_candidates.is_empty());
+        assert_eq!(server.rejections.owed("A"), Some(revision));
+        assert!(transaction_outcomes(server, revision).is_empty());
+        assert_superseded(server, &[("A", self.revision)]);
+    }
+
+    fn accept_cut(&mut self) {
+        let request = self.ticket.request;
+        let cut = CutReceipt::parse(
+            &json!({"request":request, "generation":1, "output_frame":480,
+                "epoch":request, "origin":0, "ordinal":1}),
+            request,
+        )
+        .unwrap();
+        self.events.send(AudioEvent::Cut(cut)).unwrap();
+        self.mbb.server().poll_controller_audio().unwrap();
+        let server = self.mbb.server();
+        server.output_owners_invariant().unwrap();
+        assert_independent_candidate_shows(server, self.ticket);
+        retire_independent_worker_for_test(
+            &mut self.old_peer,
+            server.active.get_mut("A").unwrap(),
+            None,
+        );
+    }
+
+    fn confirm_handoff(&mut self) {
+        self.mbb.poll();
+        assert_eq!(self.mbb.server().candidates["A"].stage, Stage::Confirming);
+        self.mbb.server().output_owners_invariant().unwrap();
+        send(
+            &mut self.candidate_peer,
+            &json!({"event":"first-present-submitted", "request":self.ticket.request,
+                "sequence":1, "confirmation":1}),
+        )
+        .unwrap();
+        self.mbb.poll();
+        let server = self.mbb.server();
+        server.output_owners_invariant().unwrap();
+        assert_eq!(server.active["A"].owned.id(), self.pid);
+        assert_active_ticket(server, self.ticket);
+    }
+
+    fn join_audio(&mut self) {
+        self.mbb
+            .server()
+            .audio
+            .get_mut("A")
+            .unwrap()
+            .test_actor_retired();
+        self.mbb.poll_until("the audio actor retired", |server| {
+            !server.audio.contains_key("A")
+        });
+    }
+}
+
+fn accept_assignment(server: &mut Server, assignment: &Assignment) -> u64 {
+    let assignment = crate::manager_runtime::control::wire_assignment(assignment).unwrap();
+    let request = Request::set_assignment(assignment).unwrap();
+    match v1(server, request).unwrap() {
+        ServerFrame::Result {
+            reply: Reply::Accepted { revision, .. },
+            ..
+        } => revision,
+        frame => panic!("expected accepted set-assignment, got {frame:?}"),
+    }
+}
+
+fn retire_independent_worker_for_test(
+    peer: &mut UnixStream,
+    worker: &mut Worker,
+    release: Option<&mut UnixStream>,
+) {
+    assert_eq!(worker.stage, Stage::Retiring);
+    send(
+        peer,
+        &json!({"event":"retired", "request":worker.ticket.request,
+            "sequence":worker.sequence, "clean":true, "ok":true}),
+    )
+    .unwrap();
+    if let Some(release) = release {
+        release.write_all(b"x").unwrap();
+    }
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        if let Some(exit) = worker.owned.try_wait().unwrap() {
+            assert!(exit.success());
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "worker did not retire after stop"
+        );
+        std::thread::yield_now();
+    }
+}
+
+fn assert_active_ticket(server: &Server, ticket: Ticket) {
     assert!(
         matches!(server.owners("A").showing, Some(Owner::Independent {
-        slot: IndependentSlot::Active, ticket,
-    }) if ticket == old_ticket)
-    );
-    assert!(
-        matches!(server.owners("A").preparing, Some(Owner::Independent {
-        slot: IndependentSlot::Candidate, ticket: owner,
+        slot: IndependentSlot::Active, ticket: owner,
     }) if owner == ticket)
     );
+    assert_eq!(server.active["A"].ticket, ticket);
+}
 
-    events
-        .send(AudioEvent::ProducerJoined {
-            request,
-            epoch: NonZeroU64::new(old_ticket.request).unwrap(),
-        })
-        .unwrap();
-    server.poll_controller_audio().unwrap();
-    let command = receive(&mut old_peer, 4096).unwrap();
-    let withdrawal = crate::manager_visual::request(&command["withdrawal"]).unwrap();
-    let receipt = crate::manager_visual::receipt_value(wlr_platform::VisualWithdrawalReceipt {
-        request: withdrawal,
-        binding,
-    });
-    send(
-        &mut old_peer,
-        &json!({"event":"visual-withdrawn", "request":old_ticket.request,
-        "sequence":1, "receipt":receipt}),
-    )
-    .unwrap();
-    server.poll().unwrap();
-    assert!(
-        matches!(commands.try_recv().unwrap(), AudioCommand::VisualWithdrawn(value) if value == request)
-    );
-    assert_eq!(
-        receive(&mut candidate_peer, 4096).unwrap()["command"],
-        "activate"
-    );
-    server.output_owners_invariant().unwrap();
-    assert!(server.owners("A").showing.is_none());
-    assert!(
-        matches!(server.owners("A").preparing, Some(Owner::Independent {
-        slot: IndependentSlot::Candidate, ticket: owner,
-    }) if owner == ticket)
-    );
-
-    send(
-        &mut candidate_peer,
-        &json!({"event":"first-present-submitted", "request":ticket.request,
-        "sequence":1, "confirmation":0}),
-    )
-    .unwrap();
-    server.poll().unwrap();
-    assert!(
-        matches!(commands.try_recv().unwrap(), AudioCommand::VisualWindow { request: value, .. } if value == request)
-    );
-    assert!(
-        matches!(commands.try_recv().unwrap(), AudioCommand::FreshSubmit(value) if value == request)
-    );
-    assert_eq!(server.active["A"].ticket, old_ticket);
-    assert_eq!(server.candidates["A"].stage, Stage::AudioHandoff);
-    server.output_owners_invariant().unwrap();
-    assert_independent_candidate_shows(server, ticket);
+#[test]
+fn a_withdrawn_audio_handoff_owns_showing_before_it_commits() {
+    let mut handoff = AudioHandoffFixture::new();
+    let shown = handoff.mbb.server().state.outputs["A"].confirmed.clone();
+    handoff.withdraw_old();
+    let server = handoff.mbb.server();
+    assert_independent_candidate_shows(server, handoff.ticket);
     assert!(server.owners("A").preparing.is_none());
+    assert_eq!(server.state.outputs["A"].confirmed, shown);
+    assert!(transaction_outcomes(server, handoff.revision).is_empty());
+
+    handoff.fresh_frame();
+    let server = handoff.mbb.server();
+    assert!(server.owners("A").preparing.is_none());
+    assert!(transaction_outcomes(server, handoff.revision).is_empty());
+    handoff.accept_cut();
+    handoff.confirm_handoff();
+    assert_eq!(
+        transaction_outcomes(handoff.mbb.server(), handoff.revision),
+        [("A", TransactionPhase::Committed, None)]
+    );
+}
+
+#[test]
+fn a_new_independent_assignment_waits_for_the_withdrawn_audio_handoff() {
+    let mut handoff = AudioHandoffFixture::new();
+    let incoming = handoff.mbb.server().desired["A"].clone();
+    handoff.withdraw_old();
+    let revision = handoff.accept_replacement();
+    handoff.mbb.poll();
+    handoff.assert_handoff_queued(revision);
+    handoff.fresh_frame();
+    handoff.assert_handoff_queued(revision);
+
+    let (replacement, mut peer) = handoff.mbb.runtime.base.cpu_worker("A");
+    let pid = replacement.owned.id();
+    seam::hand_in_output_candidate(replacement);
+    let old_ticket = handoff.old_ticket;
+    let scopes = handoff.mbb.runtime.base.root.clone();
+    handoff
+        .mbb
+        .server()
+        .recovery
+        .test_hold_removable_generation("A", old_ticket, &scopes);
+    let scope_events = scopes.join(format!("worker-{}/cgroup.events", old_ticket.request));
+    std::fs::write(&scope_events, "populated 1\n").unwrap();
+    handoff.accept_cut();
+    handoff.mbb.poll();
+    handoff.assert_handoff_queued(revision);
+    assert!(
+        handoff
+            .mbb
+            .server()
+            .recovery
+            .has_generation(old_ticket.request)
+    );
+    std::fs::write(scope_events, "populated 0\n").unwrap();
+    handoff.mbb.poll();
+    assert!(
+        !handoff
+            .mbb
+            .server()
+            .recovery
+            .has_generation(old_ticket.request)
+    );
+    handoff.confirm_handoff();
+    assert_eq!(
+        handoff.mbb.server().state.outputs["A"].confirmed.as_ref(),
+        Some(&incoming)
+    );
+    handoff.join_audio();
+    let server = handoff.mbb.server();
+    server.output_owners_invariant().unwrap();
+    assert_active_ticket(server, handoff.ticket);
+    assert_eq!(server.candidates["A"].owned.id(), pid);
+    let request = server.candidates["A"].ticket.request;
+    assert_ne!(request, handoff.ticket.request);
+    assert!(transaction_outcomes(server, revision).is_empty());
+    for event in [
+        json!({"event":"configuring","request":request,"sequence":1}),
+        json!({"event":"prepared","request":request,"sequence":1,"width":1,"height":1,"rgba_bytes":4}),
+        json!({"event":"first-present-submitted","request":request,"sequence":1,"confirmation":0}),
+    ] {
+        send(&mut peer, &event).unwrap();
+        handoff.mbb.poll();
+        handoff.mbb.server().output_owners_invariant().unwrap();
+        assert!(transaction_outcomes(handoff.mbb.server(), revision).is_empty());
+    }
+    retire_independent_worker_for_test(
+        &mut handoff.candidate_peer,
+        handoff.mbb.server().active.get_mut("A").unwrap(),
+        None,
+    );
+    handoff.mbb.poll();
+    send(
+        &mut peer,
+        &json!({"event":"first-present-submitted","request":request,
+        "sequence":1,"confirmation":1}),
+    )
+    .unwrap();
+    handoff.mbb.poll();
+
+    let server = handoff.mbb.server();
+    server.settle_transactions();
+    server.output_owners_invariant().unwrap();
+    assert_eq!(server.active["A"].owned.id(), pid);
+    let active = server.active["A"].ticket;
+    assert_eq!(active.request, request);
+    assert_active_ticket(server, active);
+    assert_eq!(
+        server.state.outputs["A"].confirmed.as_ref(),
+        Some(&handoff.replacement)
+    );
+    assert_first_frame_commit(server, revision, &["A"]);
+    assert_superseded(server, &[("A", handoff.revision)]);
+}
+
+#[test]
+fn a_new_shared_assignment_waits_for_the_withdrawn_audio_handoff() {
+    let (mut candidate_release, candidate_gate) = UnixStream::pair().unwrap();
+    let (mut sibling_release, sibling_gate) = UnixStream::pair().unwrap();
+    let mut handoff = AudioHandoffFixture::with_candidate(true, |fixture, name| {
+        fixture.cpu_worker_with_exit_gate(name, candidate_gate)
+    });
+    let incoming = handoff.mbb.server().desired["A"].clone();
+    let (mut sibling, mut sibling_peer) = handoff
+        .mbb
+        .runtime
+        .base
+        .cpu_worker_with_exit_gate("B", sibling_gate);
+    let server = handoff.mbb.server();
+    sibling.ticket = server.state.reserve_group_root().unwrap();
+    server.state.outputs.get_mut("B").unwrap().running = true;
+    server.active.insert("B".into(), sibling);
+    handoff.withdraw_old();
+    seam::force_fit(CandidateFit::Fits);
+    let group_id = planned_audio_replacement_group();
+    let mut peer = supply_group_root(&mut handoff.mbb, &group_id);
+    let revision = handoff.accept_replacement();
+    assert_eq!(
+        handoff.mbb.server().desired_group_of("A").as_deref(),
+        Some(group_id.as_str())
+    );
+    assert!(
+        handoff
+            .mbb
+            .server()
+            .launches
+            .contains(&Launch::Group(group_id.clone()))
+    );
+    handoff.mbb.poll();
+    handoff.assert_handoff_queued(revision);
+    handoff.fresh_frame();
+    handoff.assert_handoff_queued(revision);
+    handoff.accept_cut();
+    handoff.confirm_handoff();
+
+    let server = handoff.mbb.server();
+    let root = server.group_candidates[&group_id].worker.ticket;
+    assert_eq!(
+        server.state.outputs["A"].confirmed.as_ref(),
+        Some(&incoming)
+    );
+    assert!(transaction_outcomes(server, revision).is_empty());
+    prepare_group_frames(&mut handoff.mbb, &group_id, root, &mut peer);
+    assert_active_ticket(handoff.mbb.server(), handoff.ticket);
+    assert!(transaction_outcomes(handoff.mbb.server(), revision).is_empty());
+    present_group_frames(&mut handoff.mbb, &group_id, root, 0, &mut peer);
+    present_group_frames(&mut handoff.mbb, &group_id, root, 1, &mut peer);
+    assert!(transaction_outcomes(handoff.mbb.server(), revision).is_empty());
+    retire_independent_worker_for_test(
+        &mut handoff.candidate_peer,
+        handoff.mbb.server().active.get_mut("A").unwrap(),
+        Some(&mut candidate_release),
+    );
+    retire_independent_worker_for_test(
+        &mut sibling_peer,
+        handoff.mbb.server().active.get_mut("B").unwrap(),
+        Some(&mut sibling_release),
+    );
+    handoff.join_audio();
+    handoff.mbb.poll();
+    let server = handoff.mbb.server();
+    server.settle_transactions();
+    server.output_owners_invariant().unwrap();
+    let group = &server.groups[&group_id];
+    assert_eq!(group.worker.ticket, root);
+    for member in &group.members {
+        let expected = &member.expected.address;
+        assert!(
+            matches!(server.owners(&expected.output).showing, Some(Owner::Member {
+            slot: GroupSlot::Running, address, ..
+        }) if address == expected)
+        );
+    }
+    assert_eq!(
+        server.state.outputs["A"].confirmed.as_ref(),
+        Some(&handoff.replacement)
+    );
+    assert_first_frame_commit(server, revision, &["A", "B"]);
+    assert_superseded(server, &[("A", handoff.revision)]);
+}
+
+fn planned_audio_replacement_group() -> String {
+    use crate::manager_runtime::topology::{PlannedProcess, TopologyPlan};
+    use crate::manager_runtime::topology_apply::merge::seam::plan_with;
+    use wlr_control::protocol::SeparateReason;
+
+    plan_with(|assignments, _, _| {
+        let processes = match (assignments.get("A"), assignments.get("B")) {
+            (Some(a), Some(b)) if a.project == b.project => vec![PlannedProcess::Shared {
+                id: "desk".into(),
+                outputs: vec!["A".into(), "B".into()],
+            }],
+            _ => assignments
+                .keys()
+                .map(|output| PlannedProcess::Separate {
+                    output: output.clone(),
+                    reason: SeparateReason::Disabled,
+                })
+                .collect(),
+        };
+        TopologyPlan { processes }
+    });
+    "desk".into()
+}
+
+fn assert_first_frame_commit(server: &Server, revision: u64, outputs: &[&str]) {
+    let mut events = transaction_outcomes(server, revision);
+    events.sort_unstable_by_key(|event| event.0);
+    let expected: Vec<_> = outputs
+        .iter()
+        .map(|&name| (name, TransactionPhase::Committed, None))
+        .collect();
+    assert_eq!(events, expected);
+    for &name in outputs {
+        assert!(
+            server
+                .events
+                .iter()
+                .any(|event| matches!(event, Event::Transaction {
+            output, revision: event_revision, phase: TransactionPhase::Committed,
+            applied: Some(Applied::FirstFrame), ..
+        } if output == name && *event_revision == revision))
+        );
+    }
+}
+
+#[test]
+fn a_withdrawn_audio_handoff_fault_fails_its_own_revision_once() {
+    let mut handoff = AudioHandoffFixture::with_candidate(false, Fixture::hung_worker);
+    handoff.withdraw_old();
+    let revision = handoff.revision;
+    let server = handoff.mbb.server();
+    assert_eq!(server.rejections.owed("A"), Some(revision));
+    assert!(transaction_outcomes(server, revision).is_empty());
+
+    handoff
+        .events
+        .send(AudioEvent::Fault("handoff audio failed".into()))
+        .unwrap();
+    assert!(server.poll_controller_audio().is_err());
+    server.poll_controller_audio().unwrap();
+
+    let worker = &server.candidates["A"];
+    assert_eq!(worker.ticket, handoff.ticket);
+    assert_eq!(worker.owned.id(), handoff.pid);
+    assert_ne!(worker.stop, WorkerStop::NotRequested);
+    assert_eq!(server.rejections.owed("A"), None);
+    assert_eq!(
+        transaction_outcomes(server, revision),
+        [(
+            "A",
+            TransactionPhase::Failed,
+            Some(RejectedCode::ActivationFailed)
+        )]
+    );
+}
+
+#[test]
+fn a_withdrawn_audio_handoff_timeout_fails_the_waiting_assignment_once() {
+    let mut handoff = AudioHandoffFixture::with_candidate(false, Fixture::hung_worker);
+    handoff.withdraw_old();
+    let revision = handoff.accept_replacement();
+    let ticket = handoff.ticket;
+    let server = handoff.mbb.server();
+    server.candidates.get_mut("A").unwrap().deadline =
+        Some(Instant::now() - Duration::from_secs(1));
+    // A real frame from B arriving at this point cannot reopen the handoff.
+    send(
+        &mut handoff.candidate_peer,
+        &json!({"event":"first-present-submitted",
+        "request":ticket.request, "sequence":1, "confirmation":0}),
+    )
+    .unwrap();
+    assert_audio_handoff_failure(&mut handoff, revision, ProblemCode::ActivationFailed);
+}
+
+#[test]
+fn a_withdrawn_audio_handoff_failure_blocks_a_shared_merge_that_cannot_fit() {
+    let mut handoff = AudioHandoffFixture::with_candidate(true, Fixture::hung_worker);
+    handoff.withdraw_old();
+    let id = planned_audio_replacement_group();
+    // Applying a merge can fall back to break-before-make before polling launches.
+    seam::force_fit(CandidateFit::Exceeds {
+        reason: "test budget".into(),
+    });
+    let revision = handoff.accept_replacement();
+    assert_eq!(
+        handoff.mbb.server().desired_group_of("A").as_deref(),
+        Some(id.as_str())
+    );
+    handoff.candidate_peer.shutdown(Shutdown::Write).unwrap();
+    assert_audio_handoff_failure(&mut handoff, revision, ProblemCode::ActivationFailed);
+    assert!(handoff.mbb.server().group_candidates.is_empty());
+}
+
+#[test]
+fn a_withdrawn_audio_handoff_cut_timeout_fails_the_waiting_assignment_once() {
+    let mut handoff = AudioHandoffFixture::with_candidate(false, Fixture::hung_worker);
+    handoff.withdraw_old();
+    let revision = handoff.accept_replacement();
+    handoff.fresh_frame();
+    handoff
+        .mbb
+        .server()
+        .audio
+        .get_mut("A")
+        .unwrap()
+        .test_set_cut_deadline(Instant::now() - Duration::from_secs(1));
+    assert_audio_handoff_failure(&mut handoff, revision, ProblemCode::AudioFailed);
+}
+
+#[test]
+fn a_withdrawn_audio_handoff_reports_recovery_before_candidate_cleanup() {
+    for event in [
+        json!({"event":"cleanup-unconfirmed", "error":"candidate cleanup failed"}),
+        json!({"event":"retired", "clean":true, "ok":false, "cause":"compositor-lost"}),
+    ] {
+        let mut handoff = AudioHandoffFixture::with_candidate(false, Fixture::hung_worker);
+        handoff.withdraw_old();
+        let revision = handoff.accept_replacement();
+        let mut event = event;
+        event["request"] = json!(handoff.ticket.request);
+        event["sequence"] = json!(1);
+        send(&mut handoff.candidate_peer, &event).unwrap();
+        assert_audio_handoff_failure(&mut handoff, revision, ProblemCode::ActivationFailed);
+    }
+}
+
+fn assert_audio_handoff_failure(
+    handoff: &mut AudioHandoffFixture,
+    revision: u64,
+    recovery_code: ProblemCode,
+) {
+    for _ in 0..2 {
+        handoff.mbb.poll();
+        let server = handoff.mbb.server();
+        server.settle_transactions();
+        server.output_owners_invariant().unwrap();
+        let worker = &server.candidates["A"];
+        assert_eq!(worker.ticket, handoff.ticket);
+        assert_eq!(worker.owned.id(), handoff.pid);
+        assert_ne!(worker.stop, WorkerStop::NotRequested);
+        assert!(server.owners("A").showing.is_none());
+        assert!(server.owners("A").preparing.is_none());
+        assert_eq!(server.desired["A"], handoff.replacement);
+        assert_eq!(server.rejections.owed("A"), None);
+        let recovery = server.state.outputs["A"]
+            .recovery_required
+            .as_ref()
+            .unwrap();
+        assert_eq!(recovery.code, recovery_code);
+        assert!(recovery.message.is_some());
+        assert_eq!(
+            transaction_outcomes(server, handoff.revision),
+            [(
+                "A",
+                TransactionPhase::Failed,
+                Some(RejectedCode::Superseded)
+            )]
+        );
+        let outputs = if server.desired_group_of("A").is_some() {
+            &["A", "B"][..]
+        } else {
+            &["A"][..]
+        };
+        let expected: Vec<_> = outputs
+            .iter()
+            .map(|&output| {
+                (
+                    output,
+                    TransactionPhase::Failed,
+                    Some(RejectedCode::RecoveryRequired),
+                )
+            })
+            .collect();
+        let mut outcomes = transaction_outcomes(server, revision);
+        outcomes.sort_unstable_by_key(|event| event.0);
+        assert_eq!(outcomes, expected);
+    }
 }
 
 #[test]

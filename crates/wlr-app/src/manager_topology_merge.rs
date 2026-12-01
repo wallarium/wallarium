@@ -521,6 +521,15 @@ impl Server {
         if !self.queue_group_launch(into) {
             return Ok(());
         }
+        // The owed launch will choose its switch once the withdrawn output
+        // has completed its handoff. Even a merge that cannot fit must wait.
+        if outputs.iter().any(|name| {
+            self.candidates
+                .get(name)
+                .is_some_and(|worker| self.completing_audio_visual_handoff(name, worker.ticket))
+        }) {
+            return Ok(());
+        }
         match self.merge_switch(into, outputs) {
             GroupSwitch::MakeBeforeBreak => Ok(()),
             GroupSwitch::BreakBeforeMake => self.release_displaced(into, outputs),

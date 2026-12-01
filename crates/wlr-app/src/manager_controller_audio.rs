@@ -154,6 +154,14 @@ fn degrade_reason(reason: audio::DegradeReason) -> &'static str {
 }
 
 impl Slot {
+    fn completing_visual_handoff(&self, ticket: Ticket) -> bool {
+        self.request == ticket.request
+            && matches!(
+                self.phase,
+                Phase::Fresh | Phase::AwaitCut | Phase::RetiringOld
+            )
+    }
+
     pub(super) fn holds_audible_playback(&self) -> bool {
         // Even a stopping actor can still own the output until retirement.
         !self.output.exiting()
@@ -443,6 +451,19 @@ impl Slot {
         slot.reserve_ready = false;
         slot
     }
+
+    #[cfg(all(test, target_os = "linux"))]
+    pub(super) fn test_output_candidate(
+        output: audio::Output,
+        project: &Path,
+        running: u64,
+        candidate: u64,
+    ) -> Self {
+        let mut slot = Self::test_group_candidate(output, project, running, candidate);
+        slot.confirmed_submit = false;
+        slot
+    }
+
     #[cfg(all(test, target_os = "linux"))]
     pub(super) fn test_hold_cut_rate(&mut self, rate: u16) {
         self.cut_rate = Some(rate);
@@ -1065,10 +1086,11 @@ impl Server {
         }
         let steady = slot.phase == Phase::Live;
         let withdrawing = slot.phase == Phase::Withdrawing;
-        let cut_expired = slot.phase == Phase::AwaitCut
-            && slot
-                .critical_deadline
-                .is_some_and(|deadline| Instant::now() >= deadline);
+        let visual_handoff = self
+            .candidates
+            .get(name)
+            .filter(|worker| slot.completing_visual_handoff(worker.ticket))
+            .map(|worker| worker.transaction_revision);
         slot.failure.get_or_insert_with(|| reason.clone());
         slot.phase = Phase::Failed;
         slot.output.stop();
@@ -1115,8 +1137,9 @@ impl Server {
             wlr_control::protocol::ProblemCode::AudioFailed,
             &reason,
         )?;
-        if cut_expired {
-            self.fail_cut_transaction(name, slot.request, &reason);
+        if let Some(revision) = visual_handoff {
+            self.recovery.block(name, &reason);
+            self.fail_audio_handoff_transaction(name, revision, &reason);
         }
         if let Some(worker) = self.candidates.get_mut(name) {
             worker.error.get_or_insert_with(|| reason.clone());
@@ -1798,6 +1821,11 @@ impl Server {
                     "old render child cleanup unconfirmed after audio cut"
                 );
                 self.recovery.note(old);
+                // The worker receipt and exit precede scope extinction. Keep
+                // the handoff slot until the old scope and audio are released.
+                if self.recovery.has_generation(old.ticket.request) {
+                    return Ok(());
+                }
                 self.active.remove(name);
                 self.state.retired_old(name, worker.ticket)?;
                 worker.command("confirm-active")?;
@@ -2056,6 +2084,13 @@ impl Server {
         self.audio
             .get(name)
             .is_some_and(|slot| slot.withdrawal.is_some())
+    }
+
+    /// The validated withdrawal binds the visual continuation to this candidate.
+    pub(super) fn completing_audio_visual_handoff(&self, name: &str, ticket: Ticket) -> bool {
+        self.audio
+            .get(name)
+            .is_some_and(|slot| slot.completing_visual_handoff(ticket))
     }
 
     /// The old visual's withdrawal request is still awaiting its receipt.

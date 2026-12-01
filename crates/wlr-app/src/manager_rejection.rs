@@ -435,7 +435,8 @@ impl Server {
     }
 
     /// The showing owner's assignment can precede its durable confirmation
-    /// during a handoff (decision `shared/output-owners`).
+    /// during a handoff (decision `shared/output-owners`). After audio
+    /// withdrawal the successor waits for this fallback to finish presenting.
     fn rollback_assignment(&self, name: &str, showing: Option<Owner<'_>>) -> Option<&Assignment> {
         let confirmed = self
             .state
@@ -1049,6 +1050,28 @@ impl Server {
             && self.rejections.owed(name) == Some(revision)
         {
             self.fail_output(name, v1::RejectedCode::ActivationFailed, reason);
+        }
+    }
+
+    /// A failed visual continuation also prevents any successor from launching.
+    pub(super) fn fail_audio_handoff_transaction(
+        &mut self,
+        name: &str,
+        handoff_revision: Option<u64>,
+        reason: &str,
+    ) {
+        if let Some(revision) = self.rejections.owed(name) {
+            if handoff_revision == Some(revision) {
+                self.fail_output(name, v1::RejectedCode::ActivationFailed, reason);
+            } else {
+                self.fail_recovery_blocked_commit(name, reason);
+                if let Some(id) = self.desired_group_of(name) {
+                    let launch = Launch::Group(id);
+                    if self.launches.contains(&launch) {
+                        self.fail_recovery_blocked_launch(&launch);
+                    }
+                }
+            }
         }
     }
 

@@ -4274,14 +4274,17 @@ impl Server {
                                             self.pending_wallpapers.as_ref(),
                                         )))
                             || (renewed
-                                && matches!(
+                                && (matches!(
                                     worker.stage,
                                     Stage::Waiting
                                         | Stage::Content
                                         | Stage::Preparing
                                         | Stage::Prepared
                                         | Stage::Retiring
-                                )))
+                                ) || self.completing_audio_visual_handoff(
+                                    &assignment.output,
+                                    worker.ticket,
+                                ))))
                 }),
             control::Refusal::new(
                 ErrorCode::PendingTransaction,
@@ -5678,6 +5681,7 @@ impl Server {
             let owners = self.owners(&name);
             let showing = is_candidate(owners.showing);
             let current = showing || is_candidate(owners.preparing);
+            let audio_handoff = current && self.completing_audio_visual_handoff(&name, ticket);
             let Some(mut worker) = self.candidates.remove(&name) else {
                 continue;
             };
@@ -5699,8 +5703,15 @@ impl Server {
             // compositor loss. The observation error owns that failure path.
             let compositor_failed =
                 result.is_ok() && worker.compositor_lost && current && !worker.stop_failures.any();
+            let result = if compositor_failed && audio_handoff {
+                Err(anyhow::anyhow!(
+                    "Wayland compositor lost during audio handoff"
+                ))
+            } else {
+                result
+            };
             let failure_reported = compositor_failed || result.is_err();
-            let refusal = if compositor_failed {
+            let refusal = if compositor_failed && !audio_handoff {
                 let reason = worker.error.as_deref().unwrap_or("Wayland compositor lost");
                 worker.report_failure(reason, "candidate cancelled after compositor loss");
                 self.cancel_controller_candidate(&name);
@@ -5720,12 +5731,13 @@ impl Server {
                 let report_refusal =
                     worker.stop != WorkerStop::Escalated || worker.failure_reported.get().is_none();
                 let outcome = if current {
-                    let withdrawal_requested = self.controller_withdrawal_requested(&name);
+                    let withdrawal_started =
+                        audio_handoff || self.controller_withdrawal_requested(&name);
                     self.cancel_controller_candidate(&name);
                     let diagnostic = bounded(&error);
                     let reason = worker.error.as_deref().unwrap_or(&diagnostic);
                     let irreversible =
-                        withdrawal_requested || showing || worker.stage.irreversible_handoff();
+                        withdrawal_started || showing || worker.stage.irreversible_handoff();
                     let destructive = irreversible
                         || worker.stage == Stage::CleanupUnconfirmed
                         || worker.clean == Some(false);
@@ -5734,7 +5746,7 @@ impl Server {
                     let (failure_code, failure_diagnostic) =
                         worker.failure(ProblemCode::ActivationFailed, reason);
                     let (outcome, disposition) = if irreversible
-                        && !withdrawal_requested
+                        && !withdrawal_started
                         && worker.stage != Stage::CleanupUnconfirmed
                         && worker.reported_clean_exhaustion()
                         && self.active.get(&name).is_none_or(|old| {
@@ -5770,7 +5782,7 @@ impl Server {
                         // with confirmed cleanup (decision
                         // `manager/retry-once-after-destructive-retirement`).
                         let retry = irreversible
-                            && !withdrawal_requested
+                            && !withdrawal_started
                             && worker.stage != Stage::CleanupUnconfirmed
                             && worker.clean != Some(false)
                             && self.recovery.proves_extinction(worker.ticket)
@@ -5780,11 +5792,18 @@ impl Server {
                         if !retry {
                             self.recovery.block(&name, reason);
                         }
-                        if carries_sound {
+                        if audio_handoff {
+                            self.fail_audio_handoff_transaction(
+                                &name,
+                                worker.transaction_revision,
+                                reason,
+                            );
+                        } else if carries_sound {
                             self.fail_transaction(&subject, code, reason);
                         }
-                        self.store_owed |= withdrawal_requested;
-                        let outcome = if worker.stage == Stage::CleanupUnconfirmed {
+                        self.store_owed |= withdrawal_started;
+                        let outcome = if worker.stage == Stage::CleanupUnconfirmed && !audio_handoff
+                        {
                             Ok(()) // Recorded with the quarantine below.
                         } else {
                             self.state.candidate_cleanup_refused(
