@@ -7,7 +7,29 @@
 pub(super) use wlr_process::cgroup::{Group, GroupLimits, ServiceDelegation, own_path};
 
 #[cfg(not(target_os = "linux"))]
-pub(super) use unsupported::{Group, GroupLimits, ServiceDelegation, own_path};
+pub(super) use unsupported::{Group, GroupLimits, ServiceDelegation, own_path, remove_if_empty};
+
+/// Removes `group` and its empty descendants. `Ok(false)` when the kernel
+/// refuses because the subtree is populated: a member joined after the last
+/// read, so the caller retries later instead of recording a failure.
+#[cfg(target_os = "linux")]
+pub(super) fn remove_if_empty(group: &mut Group) -> anyhow::Result<bool> {
+    use wlr_process::cgroup::CgroupError;
+    match group.remove_empty() {
+        Ok(()) => Ok(true),
+        Err(CgroupError::Populated) => Ok(false),
+        Err(CgroupError::Io(error))
+            if matches!(
+                error.raw_os_error(),
+                Some(code) if code == rustix::io::Errno::BUSY.raw_os_error()
+                    || code == rustix::io::Errno::NOTEMPTY.raw_os_error()
+            ) =>
+        {
+            Ok(false)
+        }
+        Err(error) => Err(error.into()),
+    }
+}
 
 #[cfg(not(target_os = "linux"))]
 mod unsupported {
@@ -62,6 +84,13 @@ mod unsupported {
         pub(crate) fn remove_empty(&mut self) -> Result<()> {
             match *self {}
         }
+        pub(crate) fn removed(&self) -> bool {
+            match *self {}
+        }
+    }
+
+    pub(crate) fn remove_if_empty(group: &mut Group) -> Result<bool> {
+        match *group {}
     }
 
     pub(crate) fn own_path() -> Result<PathBuf> {

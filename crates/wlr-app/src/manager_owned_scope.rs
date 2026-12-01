@@ -89,20 +89,7 @@ impl Scope {
         if self.group.populated()? {
             return Ok(false);
         }
-        match self.group.remove_empty() {
-            Ok(()) => Ok(true),
-            Err(cgroup::CgroupError::Populated) => Ok(false),
-            Err(cgroup::CgroupError::Io(error))
-                if matches!(
-                    error.raw_os_error(),
-                    Some(code) if code == rustix::io::Errno::BUSY.raw_os_error()
-                        || code == rustix::io::Errno::NOTEMPTY.raw_os_error()
-                ) =>
-            {
-                Ok(false)
-            }
-            Err(error) => Err(error.into()),
-        }
+        cgroup::remove_if_empty(&mut self.group)
     }
     /// The extinction fact of this scope: empty for a root scope, removed
     /// for a browser scope ([`Self::settle_empty`]).
