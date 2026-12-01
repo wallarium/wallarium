@@ -192,7 +192,7 @@ struct PresentationCleanup {
 
 impl OwedTransaction {
     fn wait_for_cleanup(&mut self, first_frame: Option<PresentationProcess>) {
-        let cleanup = self.cleanup.get_or_insert_with(|| PresentationCleanup {
+        let cleanup = self.cleanup.get_or_insert(PresentationCleanup {
             deadline: None,
             first_frame: None,
         });
