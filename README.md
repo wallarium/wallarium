@@ -1,7 +1,3 @@
-<p align="center">
-  <img src="crates/wlr-gui/data/wallarium.svg" alt="Wallarium logo" width="128">
-</p>
-
 # Wallarium
 
 English | [Русский](README.ru.md)
