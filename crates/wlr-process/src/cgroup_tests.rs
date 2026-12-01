@@ -205,6 +205,129 @@ fn limits_are_written_to_the_held_group() {
     }
 }
 
+/// A nested browser group receives the delegated controllers and its limits.
+#[test]
+fn create_child_enables_controllers_and_applies_limits() {
+    let scratch = Scratch::new("child-limits");
+    let delegation = ServiceDelegation {
+        service: scratch.open(),
+        manager: scratch.open(),
+    };
+    let parent = scratch.0.join("web-1");
+    std::fs::create_dir(&parent).unwrap();
+    std::fs::write(scratch.0.join("cgroup.controllers"), "memory pids\n").unwrap();
+    std::fs::write(scratch.0.join("cgroup.subtree_control"), "").unwrap();
+    std::fs::write(parent.join("cgroup.controllers"), "memory\n").unwrap();
+    std::fs::write(parent.join("cgroup.subtree_control"), "").unwrap();
+    let group = Group::open_delegated(&delegation, "web-1").unwrap();
+    let limits = GroupLimits {
+        memory_max: Some(1 << 30),
+        swap_max: Some(0),
+        pids_max: Some(128),
+        oom_group: true,
+    };
+    let child_path = parent.join("browser");
+    let child = group
+        .create_child_with("browser", &limits, |fd, name| {
+            let child = Group::make(fd, name)?;
+            // Supply the interfaces that mkdir generates on cgroup2.
+            events(&child_path, "populated 0\n");
+            for file in [
+                "memory.max",
+                "memory.swap.max",
+                "pids.max",
+                "memory.oom.group",
+            ] {
+                std::fs::write(child_path.join(file), "").unwrap();
+            }
+            Ok(child)
+        })
+        .unwrap();
+    assert_eq!(child.parent_identity().unwrap(), group.identity());
+    assert_eq!(
+        std::fs::read_to_string(scratch.0.join("cgroup.subtree_control")).unwrap(),
+        "+pids"
+    );
+    assert_eq!(
+        std::fs::read_to_string(parent.join("cgroup.subtree_control")).unwrap(),
+        "+memory +pids"
+    );
+    for (file, value) in [
+        ("memory.max", "1073741824"),
+        ("memory.swap.max", "0"),
+        ("pids.max", "128"),
+        ("memory.oom.group", "1"),
+    ] {
+        assert_eq!(
+            std::fs::read_to_string(child_path.join(file)).unwrap(),
+            value
+        );
+    }
+}
+
+/// A missing controller in the parent refuses creation before writing or making a child.
+#[test]
+fn create_child_refuses_controller_unavailable_in_parent() {
+    let scratch = Scratch::new("child-controller");
+    let group = Group::make(scratch.open(), "web-1").unwrap();
+    let parent = scratch.0.join("web-1");
+    std::fs::write(scratch.0.join("cgroup.controllers"), "memory\n").unwrap();
+    std::fs::write(scratch.0.join("cgroup.subtree_control"), "").unwrap();
+    std::fs::write(parent.join("cgroup.controllers"), "").unwrap();
+    std::fs::write(parent.join("cgroup.subtree_control"), "").unwrap();
+    let limits = GroupLimits {
+        pids_max: Some(128),
+        ..GroupLimits::default()
+    };
+    assert!(matches!(
+        group.create_child("browser", &limits),
+        Err(CgroupError::Topology(_))
+    ));
+    assert!(!parent.join("browser").exists());
+    assert_eq!(
+        std::fs::read_to_string(scratch.0.join("cgroup.subtree_control")).unwrap(),
+        ""
+    );
+    assert_eq!(
+        std::fs::read_to_string(parent.join("cgroup.subtree_control")).unwrap(),
+        ""
+    );
+}
+
+/// Invalid names fail before any controller reads, directory creation, or opens.
+#[test]
+fn child_create_and_delegated_open_reject_invalid_names() {
+    let scratch = Scratch::new("child-name");
+    let group = Group::make(scratch.open(), "web-1").unwrap();
+    let delegation = ServiceDelegation {
+        service: scratch.open(),
+        manager: scratch.open(),
+    };
+    let limits = GroupLimits {
+        pids_max: Some(128),
+        ..GroupLimits::default()
+    };
+    for name in [
+        "..",
+        "nested/browser",
+        "manager",
+        "cgroup.kill",
+        &"a".repeat(65),
+    ] {
+        assert!(
+            matches!(group.create_child(name, &limits), Err(CgroupError::Name)),
+            "{name}"
+        );
+        assert!(
+            matches!(
+                Group::open_delegated(&delegation, name),
+                Err(CgroupError::Name)
+            ),
+            "{name}"
+        );
+    }
+}
+
 #[test]
 fn interface_symlinks_are_never_followed() {
     let scratch = Scratch::new("symlink");

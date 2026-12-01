@@ -725,7 +725,12 @@ fn run_wallpaper_group(
         ))?
         .with_frame_rate(fps)?
         .with_timezone(&timezone)?;
-        let config = if management
+        let config = if let Some(parent) = management
+            .as_ref()
+            .and_then(|control| control.browser_scope())
+        {
+            config.with_contained_service_beneath(parent)?
+        } else if management
             .as_ref()
             .is_some_and(|control| control.web_service_launch())
         {

@@ -72,6 +72,7 @@ fn config(runtime: &Runtime, lifetime: CefLifetime, local_audio: bool) -> CefCon
         timezone: "UTC".into(),
         local_audio,
         contained_service: false,
+        contained_parent: None,
         frame_rate: 30,
         properties: None,
         hardware: None,

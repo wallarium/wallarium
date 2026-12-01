@@ -2,7 +2,7 @@
 //!
 //! Topology: the calling process lives in `…/<unit>.service/manager`
 //! (`DelegateSubgroup=manager`), and groups are created as siblings of
-//! `manager` directly under the service. Every access goes through `openat`
+//! `manager` under the service or as children of those groups. Every access goes through `openat`
 //! with `O_NOFOLLOW` relative to a held descriptor; a path name is resolved
 //! only once, in [`ServiceDelegation::probe`], from the kernel's own
 //! `/proc/self/cgroup`. A group remembers the device and inode it was created
@@ -328,30 +328,87 @@ impl Group {
         name: &str,
         limits: &GroupLimits,
     ) -> Result<Self, CgroupError> {
-        if !valid_name(name) {
-            return Err(CgroupError::Name);
-        }
+        Self::validate_name(name)?;
         let service = &delegation.service;
         let controllers = limits.controllers();
         if !controllers.is_empty() {
-            let available = read(service, "cgroup.controllers")?;
-            if !controllers
-                .iter()
-                .all(|wanted| available.split_whitespace().any(|have| have == *wanted))
-            {
+            if !missing_controllers(service, &controllers)?.is_empty() {
                 return Err(CgroupError::Topology(
                     "required controllers are not delegated",
                 ));
             }
-            let enable: Vec<String> = controllers.iter().map(|name| format!("+{name}")).collect();
-            write(
-                service,
-                "cgroup.subtree_control",
-                enable.join(" ").as_bytes(),
-            )?;
+            enable_controllers(service, &controllers)?;
         }
-        subdirectories(service, MAX_GROUPS - 1)?;
-        let mut group = Self::make(service.try_clone()?, name)?;
+        Self::create_beneath(service, name, limits, Self::make)
+    }
+
+    /// Validates a plain bounded group name without accessing the hierarchy.
+    ///
+    /// # Errors
+    /// [`CgroupError::Name`] for a name that cannot be used in a delegated group.
+    pub fn validate_name(name: &str) -> Result<(), CgroupError> {
+        if valid_name(name) {
+            Ok(())
+        } else {
+            Err(CgroupError::Name)
+        }
+    }
+
+    /// Opens an existing group directly beneath the held delegated service.
+    ///
+    /// # Errors
+    /// [`CgroupError::Name`] before kernel access; I/O, including a symlink
+    /// under that name.
+    pub fn open_delegated(delegation: &ServiceDelegation, name: &str) -> Result<Self, CgroupError> {
+        Self::validate_name(name)?;
+        Self::pin(delegation.service.try_clone()?, name)
+    }
+
+    /// Creates a limited child of this group. Passes required controllers down
+    /// from the held parent if needed, then from this group to the child.
+    /// The count bound and cleanup of an unready child match [`Self::create`].
+    ///
+    /// # Errors
+    /// [`CgroupError::Name`] before kernel access; [`CgroupError::Topology`] if
+    /// a required controller is unavailable; [`CgroupError::Bound`],
+    /// [`CgroupError::Populated`], malformed interfaces or I/O errors.
+    pub fn create_child(&self, name: &str, limits: &GroupLimits) -> Result<Self, CgroupError> {
+        self.create_child_with(name, limits, Self::make)
+    }
+
+    fn create_child_with(
+        &self,
+        name: &str,
+        limits: &GroupLimits,
+        make: impl FnOnce(File, &str) -> Result<Self, CgroupError>,
+    ) -> Result<Self, CgroupError> {
+        Self::validate_name(name)?;
+        let controllers = limits.controllers();
+        if !controllers.is_empty() {
+            let missing = missing_controllers(&self.directory, &controllers)?;
+            if !missing.is_empty() {
+                if !missing_controllers(&self.parent, &missing)?.is_empty() {
+                    return Err(CgroupError::Topology(
+                        "required controllers are not delegated to the parent",
+                    ));
+                }
+                // The kernel makes the controllers available to this group
+                // as part of the parent write.
+                enable_controllers(&self.parent, &missing)?;
+            }
+            enable_controllers(&self.directory, &controllers)?;
+        }
+        Self::create_beneath(&self.directory, name, limits, make)
+    }
+
+    fn create_beneath(
+        parent: &File,
+        name: &str,
+        limits: &GroupLimits,
+        make: impl FnOnce(File, &str) -> Result<Self, CgroupError>,
+    ) -> Result<Self, CgroupError> {
+        subdirectories(parent, MAX_GROUPS - 1)?;
+        let mut group = make(parent.try_clone()?, name)?;
         let ready = limits.apply(&group.directory).and_then(|()| {
             if group.populated()? {
                 Err(CgroupError::Populated)
@@ -438,6 +495,13 @@ impl Group {
             Err(CgroupError::Io(error)) if error.kind() == io::ErrorKind::NotFound => Ok(None),
             Err(error) => Err(error),
         }
+    }
+
+    /// Whether [`Self::remove_empty`] has removed this group. A removed
+    /// group accepts no new member: a later write to its `cgroup.procs` fails.
+    #[must_use]
+    pub fn removed(&self) -> bool {
+        self.removed
     }
 
     /// The group's directory name.
@@ -669,6 +733,23 @@ impl Group {
         }
         Ok(())
     }
+}
+
+fn missing_controllers<'a>(
+    group: &File,
+    controllers: &[&'a str],
+) -> Result<Vec<&'a str>, CgroupError> {
+    let available = read(group, "cgroup.controllers")?;
+    Ok(controllers
+        .iter()
+        .copied()
+        .filter(|wanted| !available.split_whitespace().any(|have| have == *wanted))
+        .collect())
+}
+
+fn enable_controllers(group: &File, controllers: &[&str]) -> Result<(), CgroupError> {
+    let enable: Vec<String> = controllers.iter().map(|name| format!("+{name}")).collect();
+    write(group, "cgroup.subtree_control", enable.join(" ").as_bytes())
 }
 
 /// No-follow descriptor of the directory `name` under `parent` and its

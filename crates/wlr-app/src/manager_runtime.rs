@@ -759,6 +759,13 @@ fn prepare_worker_launch(
     if input["service_contained_web"] == true {
         control.require_web_service_launch();
     }
+    if let Some(scope) = input.get("browser_scope") {
+        ensure!(
+            input["service_contained_web"] == true,
+            "browser scope requires contained Web launch"
+        );
+        control.set_browser_scope(scope.as_str().context("browser scope must be a name")?)?;
+    }
     match input["service_contained_kind"].as_str() {
         None => {}
         Some("scene") => control.require_service_kind(wlr_content::ProjectKind::Scene),
@@ -4809,7 +4816,13 @@ impl Server {
         let muted = self.desktop.muted();
         message["desktop_muted"] = json!(muted);
         let kind = self.add_installation(assignment, &mut message);
+        self.recovery.set_dispatch_kind(ticket, kind);
         self.admit_service_launch(assignment, &mut message)?;
+        if message["service_contained_web"] == true
+            && let Some(name) = self.recovery.attach_browser_scope(ticket)?
+        {
+            message["browser_scope"] = json!(name);
+        }
         let audio_hosted = audio_receiver.is_some();
         // The caller puts the wallpaper's sound (muted for a group launched
         // without sound) into the bootstrap.
@@ -4845,7 +4858,7 @@ impl Server {
                 .spawn_return(entered, &assignment.output, ticket.request, pid);
         }
         let child = child?;
-        // No try_wait/handshake poll precedes migration of this unreaped Child.
+        // Pin the unreaped child before polling or admitting it to a root scope.
         let mut owned = self.recovery.own_child(ticket, child)?;
         let handshake = (|| -> Result<UnixStream> {
             let deadline = Instant::now() + Duration::from_secs(5);
@@ -5429,7 +5442,7 @@ impl Server {
                             && !withdrawal_requested
                             && worker.stage != Stage::CleanupUnconfirmed
                             && worker.clean != Some(false)
-                            && self.recovery.fenced(worker.ticket)
+                            && self.recovery.proves_extinction(worker.ticket)
                             && !self.output_held_by_group(&name)
                             && self.desired_group_of(&name).is_none()
                             && self.recovery.arm_retry_after_retirement(&name);
@@ -6199,10 +6212,7 @@ impl Server {
             }
         }
         if self.recovery.shutdown_unclean() {
-            errors.push(
-                "owned scope became extinct without clean shutdown; durable history retained"
-                    .into(),
-            );
+            errors.push("owned cleanup was not confirmed during shutdown".into());
         }
         if !errors.is_empty() {
             bail!("manager shutdown: {}", errors.join("; "));

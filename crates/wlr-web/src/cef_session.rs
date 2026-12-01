@@ -186,6 +186,7 @@ pub struct CefConfig {
     timezone: String,
     local_audio: bool,
     contained_service: bool,
+    contained_parent: Option<String>,
     frame_rate: u32,
     properties: Option<RetainedProperties>,
     hardware: Option<std::sync::Arc<crate::cef_gpu::Hardware>>,
@@ -232,6 +233,7 @@ impl CefConfig {
             timezone: "UTC".into(),
             local_audio: false,
             contained_service: false,
+            contained_parent: None,
             frame_rate: 30,
             properties: None,
             hardware: None,
@@ -248,6 +250,20 @@ impl CefConfig {
     pub fn with_contained_service(mut self) -> Self {
         self.contained_service = true;
         self
+    }
+
+    /// Requires every browser scope to be a child of the named group in the
+    /// current delegated service, including when a browser is recreated.
+    ///
+    /// # Errors
+    /// [`WebError::IsolationUnavailable`] if the parent is not a valid cgroup name.
+    pub fn with_contained_service_beneath(mut self, parent: &str) -> Result<Self, WebError> {
+        wlr_process::cgroup::Group::validate_name(parent).map_err(|error| {
+            WebError::IsolationUnavailable(format!("browser scope parent: {error}"))
+        })?;
+        self.contained_service = true;
+        self.contained_parent = Some(parent.to_owned());
+        Ok(self)
     }
 
     /// Selects hardware WebGL by discovery: the explicit render node of `selection`,
@@ -1113,7 +1129,11 @@ impl CefSession {
             command,
             root,
             timeout,
-            config.contained_service,
+            if config.contained_service {
+                sandbox::ScopeLocation::Contained(config.contained_parent.as_deref())
+            } else {
+                sandbox::ScopeLocation::Systemd
+            },
             scope_profile,
         )?;
         let mut command = confined.command;
@@ -3086,6 +3106,42 @@ mod tests {
         assert_eq!(first_paint_stderr_tail(b""), "");
     }
 
+    fn unexecuted_config() -> CefConfig {
+        CefConfig {
+            helper: PathBuf::from("not-executed"),
+            runtime: PathBuf::from("not-loaded"),
+            lifetime: CefLifetime::Continuous,
+            timezone: "UTC".into(),
+            local_audio: false,
+            contained_service: false,
+            contained_parent: None,
+            frame_rate: 30,
+            properties: None,
+            hardware: None,
+            gpu_frames: GpuFrameConfig::default(),
+            tools: crate::cef_tools::CefTools::unexecuted(),
+            injected_fault: None,
+        }
+    }
+
+    /// A valid generation parent requires contained mode and survives cloning.
+    #[test]
+    fn contained_service_parent_is_validated_and_retained() {
+        for parent in ["../other", "manager", "cgroup.procs", &"a".repeat(65)] {
+            assert!(matches!(
+                unexecuted_config().with_contained_service_beneath(parent),
+                Err(WebError::IsolationUnavailable(_))
+            ));
+        }
+        let parent = "web-12-0011223344556677";
+        let config = unexecuted_config()
+            .with_contained_service_beneath(parent)
+            .unwrap();
+        let recreated = config.clone().with_contained_service();
+        assert!(config.contained_service && recreated.contained_service);
+        assert_eq!(recreated.contained_parent.as_deref(), Some(parent));
+    }
+
     #[test]
     fn frame_rate_bounds_and_recovery_recipe_preserve_helper_argument() {
         for bad in [0, 241, u32::MAX] {
@@ -3093,21 +3149,7 @@ mod tests {
         }
         for fps in [1, 15, 60, 180, 240] {
             assert_eq!(validate_frame_rate(fps).unwrap(), fps);
-            let config = CefConfig {
-                helper: PathBuf::from("not-executed"),
-                runtime: PathBuf::from("not-loaded"),
-                lifetime: CefLifetime::Continuous,
-                timezone: "UTC".into(),
-                local_audio: false,
-                contained_service: false,
-                frame_rate: 30,
-                properties: None,
-                hardware: None,
-                gpu_frames: GpuFrameConfig::default(),
-                tools: crate::cef_tools::CefTools::unexecuted(),
-                injected_fault: None,
-            };
-            let config = config.with_contained_service();
+            let config = unexecuted_config().with_contained_service();
             assert!(
                 config.clone().contained_service,
                 "recreation recipe retains the mandatory containment policy"
@@ -4273,6 +4315,7 @@ impl CefSession {
                     timezone: "UTC".into(),
                     local_audio: false,
                     contained_service: false,
+                    contained_parent: None,
                     frame_rate: 30,
                     properties: None,
                     hardware: None,

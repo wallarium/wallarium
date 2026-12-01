@@ -12,7 +12,8 @@ import manager_shared_probe as probe
 
 VISUAL = {"connection": 1, "surface": 2, "geometry": 3,
           "physical": [640, 480], "logical": [640, 480], "scale120": 120}
-SCOPE = {"epoch": "a" * 32, "name": "worker-7-" + "b" * 16, "device": 1, "inode": 2}
+SCOPE = {"epoch": "a" * 32, "name": "worker-7-" + "b" * 16, "device": 1, "inode": 2,
+         "holds_root": True}
 GROUP = "planner-generated-id"
 
 

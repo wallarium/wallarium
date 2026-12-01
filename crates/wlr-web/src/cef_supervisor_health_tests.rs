@@ -529,6 +529,7 @@ fn scope_stop_failure_preserves_typed_oom_cause() {
                 timezone: "UTC".into(),
                 local_audio: false,
                 contained_service: false,
+                contained_parent: None,
                 frame_rate: 30,
                 properties: None,
                 hardware: None,
