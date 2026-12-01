@@ -8,8 +8,10 @@ pull requests from a fork.
 
 Please read and accept the [Contributor License Agreement](CLA.md). You keep the copyright in
 your work; the agreement lets the project ship Wallarium under the GPL and, if needed, under other
-licenses (for example in the Mac App Store). The CLA check on your first pull request explains how
-to accept it; you only do this once.
+licenses (for example in the Mac App Store). To accept it, post this comment on your first pull
+request; you only do this once:
+
+> I have read the Contributor License Agreement and I agree to it.
 
 ## Pull requests
 

@@ -43,5 +43,6 @@ assets or other material), whether by pull request, patch, issue or otherwise.
 7. **Notification.** You agree to notify the Maintainer of any facts or circumstances of which
    you become aware that would make these representations inaccurate in any respect.
 
-You accept this agreement by stating so in your pull request (the CLA check asks you to post a
-comment) or by signing it in another way the Maintainer offers.
+You accept this agreement by posting the comment "I have read the Contributor License Agreement
+and I agree to it." on a pull request to a Wallarium repository, or by signing it in another way
+the Maintainer offers. The agreement then covers all your Contributions.
