@@ -4242,6 +4242,10 @@ fn run_browser(
             fault.get_or_insert(error);
             shared.stopping.store(true, Ordering::Release);
         }
+        // Sample before the pipe read so time spent reading cannot expire a partial:
+        // `Assembly` judges expiry by this instant (contract test
+        // `media_poll_finish_expires_by_the_sampled_instant`). Keep this order here;
+        // no test covers it.
         let mut media_poll = media_chunks.poll(Instant::now());
         let mut complete_media = None;
         let mut chunk = [0; crate::audio::SPECTRUM_CONTROL_BYTES * 16];

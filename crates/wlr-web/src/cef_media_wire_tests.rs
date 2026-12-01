@@ -192,6 +192,44 @@ fn queued_final_media_packet_survives_late_helper_poll() {
 }
 
 #[test]
+fn media_poll_finish_expires_by_the_sampled_instant() {
+    // Backdate the sample so a fresh clock read in finish would expire the prefix.
+    let late = Instant::now();
+    let deadline = late - Duration::from_secs(1);
+    let start = deadline - PARTIAL_TIMEOUT;
+    let mut sender = Sender::default();
+    sender.offer(snapshot(true)).unwrap();
+    let prefix = packet_at(&mut sender, start);
+
+    let mut media = Assembly::default();
+    assert!(push_packet(&mut media, &prefix, start).is_none());
+    let poll = media.poll(deadline);
+    poll.finish();
+    assert!(
+        media.partial.is_some(),
+        "the prefix is still valid at the deadline"
+    );
+
+    let mut expired = Assembly::default();
+    assert!(push_packet(&mut expired, &prefix, start).is_none());
+    expired.poll(deadline + Duration::from_millis(1)).finish();
+    assert!(expired.partial.is_none());
+
+    let mut poll = media.poll(deadline);
+    let mut complete = None;
+    while sender.pending() {
+        let packet = packet_at(&mut sender, start);
+        let (consumed, update) = poll.push(&packet).unwrap().unwrap();
+        assert_eq!(consumed, packet.len());
+        complete = update;
+        assert!(push_packet(&mut expired, &packet, late).is_none());
+    }
+    poll.finish();
+    let update = complete.expect("the queued continuation must complete the snapshot");
+    assert_eq!(update.revision, 1);
+}
+
+#[test]
 fn timeline_ticks_do_not_starve_cover() {
     const TICKS: u32 = 12;
     let second = Duration::from_secs(1);

@@ -25,6 +25,8 @@ const MAX_REQUEST: usize = 16 * 1024 * 1024;
 const MAX_RESPONSE: usize = 9 * 1024 * 1024;
 /// Maximum bytes per pipe I/O call.
 const POLL_CHUNK: usize = 256 * 1024;
+/// Maximum reason length in a retirement diagnostic, before escaping.
+const MAX_RETIRE_REASON_CHARS: usize = 512;
 
 /// Changes of the cumulative scene outcome since the previous reply. The first
 /// reply (after preparation) carries every layer and program.
@@ -456,8 +458,9 @@ impl SceneLiveWorker {
     }
 
     /// Saves the first fault and closes the pipes. Kills the child's process
-    /// group and hands off the child for reaping without waiting. Later
-    /// [`tick`](Self::tick) and [`poll`](Self::poll) calls return the saved fault.
+    /// group and hands off the child for reaping without waiting. Reports an
+    /// unconfirmed group shutdown to stderr. Later [`tick`](Self::tick) and
+    /// [`poll`](Self::poll) calls return the saved fault.
     pub fn retire(&mut self, error: SceneWorkerError) {
         if self.state == State::Faulted {
             return;
@@ -469,7 +472,23 @@ impl SceneLiveWorker {
         if let Some(mut child) = self.child.take() {
             drop(child.take_stdin());
             drop(child.take_stdout());
-            child.reap_in_background(|_| {});
+            let pid = child.id();
+            #[cfg(all(test, target_os = "linux"))]
+            let diagnostic_sender = tests::RETIRE_DIAGNOSTIC_SENDER.take();
+            child.reap_in_background(move |result| {
+                let message = result.err().map(|error| {
+                    let reason: String = error.reason().chars().take(MAX_RETIRE_REASON_CHARS).collect();
+                    format!("scene worker: process group shutdown unconfirmed (pid/pgid {pid}): {reason:?}")
+                });
+                #[cfg(all(test, target_os = "linux"))]
+                if let Some(sender) = diagnostic_sender {
+                    let _ = sender.send(message);
+                    return;
+                }
+                if let Some(message) = message {
+                    eprintln!("{message}");
+                }
+            });
         }
     }
 
