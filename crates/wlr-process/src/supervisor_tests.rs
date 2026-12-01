@@ -6,10 +6,9 @@ use std::{
     process::Stdio,
 };
 
-use rustix::{
-    event::{PollFd, PollFlags, Timespec, poll},
-    process::{WaitId, WaitIdOptions},
-};
+use rustix::process::{WaitId, WaitIdOptions};
+
+use crate::exit_watch::poll_readable;
 
 static UNCONFINED: Profile = Profile {
     limits: &[],
@@ -72,13 +71,6 @@ fn shell_with_grandchild() -> (Supervised, Pid) {
     (process, grandchild)
 }
 
-fn readable(fd: BorrowedFd<'_>, timeout: Duration) -> bool {
-    let mut fds = [PollFd::from_borrowed_fd(fd, PollFlags::IN)];
-    let timeout = Timespec::try_from(timeout).expect("test timeout fits in a timespec");
-    poll(&mut fds, Some(&timeout)).expect("poll exit fd");
-    fds[0].revents().contains(PollFlags::IN)
-}
-
 #[test]
 fn retirement_kills_and_reaps_the_child_and_its_whole_group() {
     let (mut process, grandchild) = shell_with_grandchild();
@@ -137,15 +129,15 @@ fn exit_fd_becomes_readable_when_the_child_exits() {
     let fd = process
         .exit_fd()
         .expect("own unreaped child has a descriptor");
-    assert!(!readable(fd, Duration::from_millis(50)));
+    assert!(!poll_readable(fd, Duration::from_millis(50)).expect("poll exit fd"));
 
     process.kill();
     let fd = process.exit_fd().expect("kill retains the descriptor");
-    assert!(readable(fd, Duration::from_secs(5)));
+    assert!(poll_readable(fd, Duration::from_secs(5)).expect("poll exit fd"));
     assert!(process.wait_exit(Duration::ZERO).expect("wait"));
     let fd = process.exit_fd().expect("wait retains the descriptor");
     assert!(
-        readable(fd, Duration::ZERO),
+        poll_readable(fd, Duration::ZERO).expect("poll exit fd"),
         "wait does not drain readiness"
     );
 
@@ -153,7 +145,10 @@ fn exit_fd_becomes_readable_when_the_child_exits() {
         .retire_until(Instant::now() + Duration::from_secs(5))
         .expect("reap");
     let fd = process.exit_fd().expect("reap retains the descriptor");
-    assert!(readable(fd, Duration::ZERO), "still readable after reap");
+    assert!(
+        poll_readable(fd, Duration::ZERO).expect("poll exit fd"),
+        "still readable after reap"
+    );
 }
 
 #[test]

@@ -34,8 +34,9 @@ use std::{
 
 use rustix::io::Errno;
 
+/// Polls `fd` for readability up to `timeout`; `EINTR` reads as "not yet".
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-fn poll_readable(fd: BorrowedFd<'_>, timeout: Duration) -> io::Result<bool> {
+pub(crate) fn poll_readable(fd: BorrowedFd<'_>, timeout: Duration) -> io::Result<bool> {
     use rustix::event::{PollFd, PollFlags, Timespec, poll};
 
     let timeout = Timespec::try_from(timeout).map_err(|_| Errno::INVAL)?;
@@ -321,16 +322,8 @@ mod tests {
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     fn exit_fd_turns_readable_on_exit_and_stays_readable_after_reap() {
-        use rustix::event::{PollFd, PollFlags, Timespec, poll};
-
-        let readable = |fd: &std::os::fd::OwnedFd, millis: i64| {
-            let mut fds = [PollFd::new(fd, PollFlags::IN)];
-            let timeout = Timespec {
-                tv_sec: millis / 1000,
-                tv_nsec: (millis % 1000) * 1_000_000,
-            };
-            poll(&mut fds, Some(&timeout)).expect("poll") == 1
-                && fds[0].revents().contains(PollFlags::IN)
+        let readable = |fd: &std::os::fd::OwnedFd, millis: u64| {
+            poll_readable(fd.as_fd(), Duration::from_millis(millis)).expect("poll exit fd")
         };
         let mut child = std::process::Command::new("/bin/sleep")
             .arg("30")
@@ -400,16 +393,8 @@ mod tests {
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     fn exit_fd_on_a_zombie_is_readable_at_once() {
-        use rustix::event::{PollFd, PollFlags, Timespec, poll};
-
         let readable = |fd: &std::os::fd::OwnedFd| {
-            let mut fds = [PollFd::new(fd, PollFlags::IN)];
-            let zero = Timespec {
-                tv_sec: 0,
-                tv_nsec: 0,
-            };
-            poll(&mut fds, Some(&zero)).expect("poll") == 1
-                && fds[0].revents().contains(PollFlags::IN)
+            poll_readable(fd.as_fd(), Duration::ZERO).expect("poll exit fd")
         };
         let mut child = zombie();
         let fd = exit_fd(rustix::process::Pid::from_child(&child)).expect("exit fd on a zombie");
