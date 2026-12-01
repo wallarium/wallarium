@@ -829,11 +829,11 @@ fn shared_launch_waits_out_the_detach_stop_and_kill_of_a_silent_retiring_root() 
     let (root, mut peer) = fixture.runtime.base.cpu_worker("@shared:replacement");
     seam::hand_in_group_root(root, scopes);
     release.write_all(b"x").unwrap();
-    fixture.poll_until("the old root was reaped", |server| {
+    poll_past_unclean_root(&mut fixture, "the old root was reaped", |server| {
         server.groups["desk"].worker.exit.is_some()
     });
     fs::write(&scope_events, b"populated 0\n").unwrap();
-    fixture.poll_until("the new generation started", |server| {
+    poll_past_unclean_root(&mut fixture, "the new generation started", |server| {
         !server.recovery.has_generation(running) && server.groups.contains_key("replacement")
     });
     let server = fixture.server();
@@ -862,6 +862,27 @@ fn shared_launch_waits_out_the_detach_stop_and_kill_of_a_silent_retiring_root() 
         outcomes,
         names.map(|name| (name, TransactionPhase::Committed, None))
     );
+}
+
+/// Polls until `done` holds while a killed root is still held. The root
+/// sent no receipts, so each poll reports its unclean retirement as the
+/// loop's error until the scope proof; any other poll error fails the test.
+fn poll_past_unclean_root(fixture: &mut MbbFixture, what: &str, done: impl Fn(&Server) -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        if let Err(error) = fixture.server().poll() {
+            let error = format!("{error:#}");
+            assert!(
+                error.contains("group process closed without actual source/cleanup receipts"),
+                "{what}: {error}"
+            );
+        }
+        if done(fixture.server()) {
+            return;
+        }
+        assert!(Instant::now() < deadline, "{what}");
+        std::thread::sleep(Duration::from_millis(5));
+    }
 }
 
 /// At the launch deadline the retiring root records `cleanup-unconfirmed`
@@ -911,8 +932,16 @@ fn shared_launch_expiry_spares_the_output_of_an_already_detached_member() {
             .map(|problem| &problem.code),
         Some(&ProblemCode::CleanupUnconfirmed)
     );
+    // A may still name the failed Shared launch it belongs to, but not the
+    // old root's stuck cleanup.
     let status = server.status_v1(&mut WireCache::default());
-    assert!(output_of(&status, "A").recovery.is_none());
+    assert_ne!(
+        output_of(&status, "A")
+            .recovery
+            .as_ref()
+            .map(|problem| &problem.code),
+        Some(&ProblemCode::CleanupUnconfirmed)
+    );
     assert_eq!(
         output_of(&status, "B").recovery.as_ref().unwrap().code,
         ProblemCode::CleanupUnconfirmed
