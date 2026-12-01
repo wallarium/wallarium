@@ -1591,8 +1591,9 @@ impl Server {
                 let process = (connected && self.desired.contains_key(name))
                     .then(|| self.process_status(name, group.as_deref(), &memberships, &reasons));
                 let recovery = state.and_then(|state| state.recovery_required.as_ref());
-                let pending_group_cleanup =
-                    state.is_some_and(|state| state.group_cleanup_ticket.is_some());
+                let pending_cleanup = state.is_some_and(|state| {
+                    state.group_cleanup_ticket.is_some() || !state.presentation_cleanup.is_empty()
+                });
                 v1::OutputStatus {
                     last_rejected: self.rejections.wire(name),
                     name: name.clone(),
@@ -1629,7 +1630,7 @@ impl Server {
                     // clears, the process's restart status describes recovery.
                     recovery: recovery
                         .filter(|problem| {
-                            pending_group_cleanup && problem.code == ProblemCode::CleanupUnconfirmed
+                            pending_cleanup && problem.code == ProblemCode::CleanupUnconfirmed
                         })
                         .cloned()
                         .or_else(|| self.group_member_fault(name))

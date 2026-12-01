@@ -30,6 +30,7 @@
 //! `failed`. A Shared process ([`Subject::Group`]) is only the
 //! internal key of the runtime: each member settles its own output's debt.
 use super::*;
+use crate::manager::PresentationCleanupBlocker;
 use crate::manager_runtime::group_edit::Desired;
 use crate::manager_runtime::group_runtime::Launch;
 use crate::manager_runtime::group_runtime::output_owners::{GroupSlot, IndependentSlot, Owner};
@@ -75,6 +76,7 @@ struct RecoveryFallback {
     required: Option<v1::Problem>,
     group_cleanup_ticket: Option<crate::manager::Ticket>,
     stale_cleanup_ticket: Option<crate::manager::Ticket>,
+    presentation_cleanup: Vec<PresentationCleanupBlocker>,
     last_failure: Option<v1::Problem>,
     episode: Option<Episode>,
 }
@@ -90,6 +92,10 @@ impl RecoveryFallback {
         std::mem::swap(
             &mut self.stale_cleanup_ticket,
             &mut output.stale_cleanup_ticket,
+        );
+        std::mem::swap(
+            &mut self.presentation_cleanup,
+            &mut output.presentation_cleanup,
         );
         std::mem::swap(&mut self.last_failure, &mut output.last_failure);
     }
@@ -179,7 +185,7 @@ struct OwedTransaction {
 
 #[derive(Debug, Clone, Copy)]
 struct PresentationCleanup {
-    deadline: Instant,
+    deadline: Option<Instant>,
     /// The process that supplied this revision's first frame.
     first_frame: Option<PresentationProcess>,
 }
@@ -187,8 +193,11 @@ struct PresentationCleanup {
 impl OwedTransaction {
     fn wait_for_cleanup(&mut self, first_frame: Option<PresentationProcess>) {
         let cleanup = self.cleanup.get_or_insert_with(|| PresentationCleanup {
-            deadline: Instant::now() + WORKER_STOP_GRACE,
+            deadline: None,
             first_frame: None,
+        });
+        cleanup.deadline.get_or_insert_with(|| {
+            Instant::now() + WORKER_STOP_GRACE + WORKER_KILL_RETRY_DELAY + ESCALATION_REAP
         });
         if first_frame.is_some() {
             cleanup.first_frame = first_frame;
@@ -275,7 +284,7 @@ impl Rejections {
     pub(super) fn cleanup_deadline(&self) -> Option<Instant> {
         self.owed
             .values()
-            .filter_map(|debt| debt.cleanup.map(|cleanup| cleanup.deadline))
+            .filter_map(|debt| debt.cleanup.and_then(|cleanup| cleanup.deadline))
             .min()
     }
 
@@ -285,7 +294,7 @@ impl Rejections {
             .get_mut(name)
             .and_then(|debt| debt.cleanup.as_mut())
             .expect("presented output waiting for cleanup")
-            .deadline = deadline;
+            .deadline = Some(deadline);
     }
 
     /// The armed `shared_processes` fallback, as (previous, outputs) (tests).
@@ -404,7 +413,9 @@ impl Server {
                         && output.confirmed.is_none()
                 })
                 .and_then(|output| {
-                    if output.stale_cleanup_ticket.is_some() {
+                    if output.stale_cleanup_ticket.is_some()
+                        || !output.presentation_cleanup.is_empty()
+                    {
                         return None;
                     }
                     let required = output.recovery_required.as_ref()?;
@@ -425,6 +436,7 @@ impl Server {
                         // The restored assignment waits for explicit recover.
                         group_cleanup_ticket: None,
                         stale_cleanup_ticket: None,
+                        presentation_cleanup: Vec::new(),
                         last_failure: output.last_failure.clone(),
                         episode: episode.filter(|episode| episode.awaits_recover()).cloned(),
                     })
@@ -778,6 +790,10 @@ impl Server {
     /// Cheap when nothing is owed; the publisher runs it after every loop
     /// iteration.
     pub(crate) fn settle_transactions(&mut self) {
+        self.settle_transactions_at(Instant::now());
+    }
+
+    pub(super) fn settle_transactions_at(&mut self, now: Instant) {
         // The loop can publish the saved status and superseded revisions
         // before applying the accepted change to the running processes.
         if self.accepted_work.is_some() || self.rejections.owed.is_empty() {
@@ -786,7 +802,6 @@ impl Server {
         // An output whose sound takes the change live settles below; one whose
         // live change failed waits for its rebuilt sound.
         self.sync_live_wallpaper_sound();
-        let now = Instant::now();
         let owed: Vec<String> = self.rejections.owed.keys().cloned().collect();
         for name in owed {
             let wanted = self.desired.contains_key(&name) && self.enabled.contains(&name);
@@ -794,18 +809,27 @@ impl Server {
                 self.supersede_transaction(&name);
                 continue;
             }
-            if self
+            if let Some(cleanup) = self
                 .rejections
                 .owed
-                .get(&name)
-                .and_then(|debt| debt.cleanup)
-                .is_some_and(|cleanup| now >= cleanup.deadline)
+                .get_mut(&name)
+                .and_then(|debt| debt.cleanup.as_mut())
+                && cleanup.deadline.is_some_and(|deadline| now >= deadline)
             {
-                self.fail_recovery_blocked_commit(
-                    &name,
-                    "displaced resources still held after the presentation cleanup deadline",
-                );
-                continue;
+                cleanup.deadline = None;
+                let blockers = self.presentation_cleanup_blockers(&name);
+                if !blockers.is_empty() {
+                    const REASON: &str =
+                        "displaced resources still held after the presentation cleanup deadline";
+                    if let Some(output) = self.state.outputs.get_mut(&name)
+                        && output.record_presentation_cleanup(blockers, REASON)
+                    {
+                        self.store_owed = true;
+                        self.waker.wake();
+                    }
+                    self.fail_recovery_blocked_commit(&name, REASON);
+                    continue;
+                }
             }
             if self.superseded_candidate_holds_output(&name) {
                 continue;
@@ -1001,17 +1025,120 @@ impl Server {
             PresentationProcess::Independent(request) => {
                 self.output_held_by_group(name)
                     || self
-                        .active
-                        .get(name)
-                        .into_iter()
-                        .chain(self.candidates.get(name))
-                        .any(|worker| worker.ticket.request != request)
-                    || self.quarantine.iter().any(|worker| worker.output == name)
-                    || self
-                        .recovery
-                        .group_generations(name)
+                        .independent_resource_generations(name)
                         .any(|held| held != request)
-                    || self.output_audio_held_by_other(name, request)
+            }
+        }
+    }
+
+    fn independent_resource_generations<'a>(
+        &'a self,
+        name: &'a str,
+    ) -> impl Iterator<Item = u64> + 'a {
+        self.active
+            .get(name)
+            .into_iter()
+            .chain(self.candidates.get(name))
+            .chain(
+                self.quarantine
+                    .iter()
+                    .filter(move |worker| worker.output == name),
+            )
+            .map(|worker| worker.ticket.request)
+            .chain(self.recovery.group_generations(name))
+            .chain(self.output_audio_generations(name))
+    }
+
+    fn presentation_cleanup_blockers(&self, name: &str) -> Vec<PresentationCleanupBlocker> {
+        use PresentationCleanupBlocker::{GroupRoot, Independent, Member};
+
+        let showing = self.owners(name).showing;
+        if let Some(candidate) = self
+            .desired_group_of(name)
+            .and_then(|id| self.group_candidates.get(&id))
+            .filter(|candidate| candidate.candidate_took_over())
+        {
+            // Until the group can confirm its first frames, it waits for the
+            // replaced root and for displaced resources on all joined outputs.
+            let mut blockers: Vec<_> = self
+                .replaced_group_root(candidate)
+                .map(GroupRoot)
+                .into_iter()
+                .collect();
+            for (output, _) in candidate.shown_members() {
+                blockers.extend(
+                    self.independent_resource_generations(output)
+                        .map(|request| Independent {
+                            output: output.to_owned(),
+                            request,
+                        }),
+                );
+                blockers.extend(
+                    self.groups_holding_output(output)
+                        .filter(|group| group.process_id() != candidate.process_id())
+                        .map(|group| Member {
+                            output: output.to_owned(),
+                            root: group.worker.ticket.request,
+                        }),
+                );
+            }
+            return blockers;
+        }
+
+        let (independent, group_root) = match showing {
+            Some(Owner::Independent { ticket, .. }) => (Some(ticket.request), None),
+            Some(Owner::Member { id, .. }) => (
+                None,
+                self.groups.get(id).map(|group| group.worker.ticket.request),
+            ),
+            None => return Vec::new(),
+        };
+        self.independent_resource_generations(name)
+            .filter(|&request| Some(request) != independent)
+            .map(|request| Independent {
+                output: name.to_owned(),
+                request,
+            })
+            .chain(
+                self.groups_holding_output(name)
+                    .map(|group| group.worker.ticket.request)
+                    .filter(|&root| Some(root) != group_root)
+                    .map(|root| Member {
+                        output: name.to_owned(),
+                        root,
+                    }),
+            )
+            .collect()
+    }
+
+    pub(super) fn release_presentation_cleanup(&mut self) {
+        let cleared: Vec<_> = self
+            .state
+            .outputs
+            .iter()
+            .filter(|(_, output)| {
+                !output.presentation_cleanup.is_empty()
+                    && !output
+                        .presentation_cleanup
+                        .iter()
+                        .any(|blocker| match blocker {
+                            PresentationCleanupBlocker::Independent { output, request } => self
+                                .independent_resource_generations(output)
+                                .any(|held| held == *request),
+                            PresentationCleanupBlocker::Member { output, root } => self
+                                .groups_holding_output(output)
+                                .any(|group| group.worker.ticket.request == *root),
+                            PresentationCleanupBlocker::GroupRoot(root) => self
+                                .groups
+                                .values()
+                                .any(|group| group.worker.ticket.request == *root),
+                        })
+            })
+            .map(|(name, _)| name.clone())
+            .collect();
+        for name in cleared {
+            if let Some(output) = self.state.outputs.get_mut(&name) {
+                output.clear_recovery();
             }
         }
     }

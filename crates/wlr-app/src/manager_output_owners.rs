@@ -156,6 +156,21 @@ impl Server {
                 })
     }
 
+    pub(in crate::manager_runtime) fn independent_candidate_shows(
+        &self,
+        output: &str,
+        worker: &Worker,
+    ) -> bool {
+        // After withdrawal the candidate owns the handoff even before its
+        // first frame. The old process still holds resources until retirement.
+        matches!(worker.stage, Stage::RetiringOld | Stage::Confirming)
+            || (worker.stage == Stage::AudioHandoff
+                && (self
+                    .candidate_pending(output, worker.ticket)
+                    .is_some_and(|pending| pending.phase == Phase::Activated)
+                    || self.completing_audio_visual_handoff(output, worker.ticket)))
+    }
+
     fn member_wants_assignment(
         &self,
         group: &GroupWorker,
@@ -192,13 +207,7 @@ impl Server {
                 ticket: worker.ticket,
             };
             let pending = self.candidate_pending(output, worker.ticket);
-            // After withdrawal the candidate owns the handoff even before its
-            // first frame. The old process still holds resources until retirement.
-            let first_frame = pending.is_some_and(|pending| pending.phase == Phase::Activated);
-            let shows = matches!(worker.stage, Stage::RetiringOld | Stage::Confirming)
-                || (worker.stage == Stage::AudioHandoff
-                    && (first_frame
-                        || self.completing_audio_visual_handoff(output, worker.ticket)));
+            let shows = self.independent_candidate_shows(output, worker);
             // An irreversible audio cut can finish on its ticket while a
             // newer sound waits for the output.
             let wanted = pending.is_some_and(|pending| {

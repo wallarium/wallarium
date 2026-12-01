@@ -1690,6 +1690,7 @@ impl Worker {
         // Preserve the recovery barrier without changing ticket ownership.
         if output.recovery_required.is_some()
             && output.group_cleanup_ticket.is_none()
+            && output.presentation_cleanup.is_empty()
             && (output.stale_cleanup_ticket == Some(self.ticket)
                 || (output.stale_cleanup_ticket.is_none() && !self.superseded()))
         {
@@ -3501,6 +3502,7 @@ impl Server {
         output.recovery_required.as_ref().filter(|problem| {
             output.group_cleanup_ticket.is_none()
                 && output.stale_cleanup_ticket.is_none()
+                && output.presentation_cleanup.is_empty()
                 && problem.code != wlr_control::protocol::ProblemCode::PreviousManagerUnconfirmed
         })
     }
@@ -6327,6 +6329,7 @@ impl Server {
     /// successful one.
     fn poll_owned_recovery_saved(&mut self) -> Result<()> {
         let recovered = self.poll_owned_recovery();
+        self.release_presentation_cleanup();
         if self.runtime_active() != self.saved_runtime_active {
             self.store_owed = true;
         }
@@ -6386,7 +6389,10 @@ impl Server {
         });
         let replaces_member = worker.replaces_member
             || (!self.active.contains_key(name) && (staged || self.output_held_by_group(name)));
-        if replaces_member && self.shared_member_retirement_timed_out(name) {
+        if replaces_member
+            && !self.independent_candidate_shows(name, worker)
+            && self.shared_member_retirement_timed_out(name)
+        {
             // The Shared deadline settled the change. Keep supervising the
             // replacement's teardown independently of the member's barrier.
             self.state.cancel_ticket(name, worker.ticket);
@@ -6549,7 +6555,9 @@ impl Server {
                             // frame. Its siblings keep showing in the same root.
                             worker.replaces_member = true;
                             worker.stage = Stage::RetiringOld;
-                            worker.deadline = Some(now + Duration::from_secs(10));
+                            // The member owns the detach deadline. A missed receipt
+                            // cannot interrupt the replacement's display.
+                            worker.deadline = None;
                             if let Err(error) = self.release_output_member(name) {
                                 if !staged {
                                     return Err(error);

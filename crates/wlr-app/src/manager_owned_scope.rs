@@ -1544,7 +1544,10 @@ impl Server {
     }
 
     pub(super) fn poll_owned_recovery(&mut self) -> Result<()> {
-        let now = Instant::now();
+        self.poll_owned_recovery_at(Instant::now())
+    }
+
+    pub(super) fn poll_owned_recovery_at(&mut self, now: Instant) -> Result<()> {
         let mut removals = Vec::new();
         for (worker, quarantined) in self
             .active

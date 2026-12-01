@@ -2007,14 +2007,18 @@ impl Server {
             .get(key)
             .is_some_and(|slot| slot.active_request == request || slot.request == request)
     }
-    /// An independent output still has sound attached to a different generation.
-    pub(super) fn output_audio_held_by_other(&self, name: &str, request: u64) -> bool {
-        self.audio.get(name).is_some_and(|slot| {
+    /// Generations whose sound is still attached to an independent output.
+    pub(super) fn output_audio_generations(&self, name: &str) -> impl Iterator<Item = u64> + '_ {
+        self.audio.get(name).into_iter().flat_map(|slot| {
             // The cut receipt releases the old source before the visual
             // handoff updates active_request.
-            slot.request != request
-                || (slot.active_request != request
-                    && !(slot.phase == Phase::RetiringOld && slot.cut.is_some()))
+            let old_source_held = !(slot.phase == Phase::RetiringOld && slot.cut.is_some());
+            [
+                Some(slot.request),
+                old_source_held.then_some(slot.active_request),
+            ]
+            .into_iter()
+            .flatten()
         })
     }
     /// The generation that plays the sound of `key` now, if any.

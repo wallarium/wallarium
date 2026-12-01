@@ -1520,7 +1520,7 @@ impl GroupWorker {
         self.worker.trace_handoff(&event);
         sent
     }
-    fn candidate_took_over(&self) -> bool {
+    pub(super) fn candidate_took_over(&self) -> bool {
         matches!(
             self.candidate_phase,
             Some(CandidatePhase::RetiringOld | CandidatePhase::Confirming)
@@ -2129,13 +2129,18 @@ impl Server {
     /// `shared/auto-topology`) still holds one of them.
     fn replaced_alive(&self, candidate: &GroupWorker) -> bool {
         let id = &candidate.specification.id;
-        candidate.replaces.is_some_and(|replaces| {
-            self.groups
-                .get(id)
-                .is_some_and(|running| running.worker.ticket.request == replaces)
-        }) || candidate.members.iter().any(|member| {
-            !member.stop_requested && self.held_outside(id, &member.expected.address.output)
-        })
+        self.replaced_group_root(candidate).is_some()
+            || candidate.members.iter().any(|member| {
+                !member.stop_requested && self.held_outside(id, &member.expected.address.output)
+            })
+    }
+
+    pub(super) fn replaced_group_root(&self, candidate: &GroupWorker) -> Option<u64> {
+        let request = candidate.replaces?;
+        self.groups
+            .get(candidate.process_id())
+            .filter(|running| running.worker.ticket.request == request)
+            .map(|_| request)
     }
 
     /// The candidate of group `id` presented and the running generation is
@@ -4667,6 +4672,9 @@ impl Server {
         self.complete_removal_worker(address.ticket.request, None);
         if preparing_candidate || self.other_process_shows(&address.output) {
             self.state.cancel_ticket(&address.output, address.ticket);
+            if let Some(output) = self.state.outputs.get_mut(&address.output) {
+                output.clear_group_member_cleanup(address.ticket);
+            }
             return Ok(());
         }
         self.state
@@ -5099,7 +5107,7 @@ impl Server {
     }
 
     fn advance_group_retirement(&mut self, group: &mut GroupWorker) -> Result<()> {
-        use output_owners::{GroupSlot, IndependentSlot, Owner};
+        use output_owners::{IndependentSlot, Owner};
 
         let retiring_root = transitions::group_retiring(group);
         for index in 0..group.members.len() {
@@ -5133,19 +5141,19 @@ impl Server {
                 let reason = MEMBER_DETACH_TIMEOUT;
                 let code = wlr_control::protocol::ProblemCode::CleanupUnconfirmed;
                 let owners = self.owners(&name);
-                let still_showing = matches!(
+                let still_showing = owners.showing.is_some();
+                let showing_replacement = matches!(
                     owners.showing,
-                    Some(
-                        Owner::Independent {
-                            slot: IndependentSlot::Active,
-                            ..
-                        } | Owner::Member {
-                            slot: GroupSlot::Running,
-                            ..
-                        }
-                    )
+                    Some(Owner::Independent {
+                        slot: IndependentSlot::Candidate,
+                        ..
+                    })
                 );
-                if !retiring_root && (!still_showing || self.launch_owed_for(&name)) {
+                // A showing independent replacement still needs this member's
+                // receipt before it can confirm its first frame.
+                if !retiring_root
+                    && (showing_replacement || !still_showing || self.launch_owed_for(&name))
+                {
                     self.fail_shared_member_handoff(&member.expected.address)?;
                     continue;
                 }

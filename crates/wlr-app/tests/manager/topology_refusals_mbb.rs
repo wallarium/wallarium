@@ -11,7 +11,8 @@ use crate::manager_runtime::controller_audio::Slot;
 use crate::manager_runtime::group_runtime::output_owners::{GroupSlot, IndependentSlot, Owner};
 use crate::manager_runtime::group_runtime::transitions::seam;
 use crate::manager_runtime::tests::{
-    Fixture, apply_request, prepare_independent_ticket, v1, v1_reply, wait_for_cpu_worker_exit,
+    Fixture, apply_request, outputs, prepare_independent_ticket, v1, v1_reply,
+    wait_for_cpu_worker_exit,
 };
 use std::io::Write as _;
 use std::net::Shutdown;
@@ -540,6 +541,16 @@ fn a_first_frame_waiting_for_a_stuck_scope_fails_once_at_its_cleanup_deadline() 
 }
 
 #[test]
+fn a_first_frame_commits_when_the_displaced_scope_empties_after_sigkill() {
+    assert_first_frame_waits_for_displaced_scope(ScopeOutcome::Escalated);
+}
+
+#[test]
+fn late_presentation_cleanup_preserves_a_newer_recovery_requirement() {
+    assert_first_frame_waits_for_displaced_scope(ScopeOutcome::TimedOutThenOtherFailure);
+}
+
+#[test]
 fn a_repeated_assignment_waiting_for_a_stuck_scope_has_its_own_cleanup_deadline() {
     assert_first_frame_waits_for_displaced_scope(ScopeOutcome::RepeatedThenTimedOut);
 }
@@ -777,6 +788,13 @@ fn shared_handoff_fails_once_while_the_reaped_root_scope_is_still_held() {
     server.settle_transactions();
     assert_eq!(transaction_outcomes(server, revision), expected);
     assert!(server.recovery.has_generation(old));
+    let status = server.status_v1(&mut WireCache::default());
+    for name in ["A", "B"] {
+        assert_eq!(
+            output_of(&status, name).recovery.as_ref().unwrap().code,
+            ProblemCode::CleanupUnconfirmed
+        );
+    }
     assert_eq!(
         server.group_candidates["desk"].candidate_phase,
         Some(CandidatePhase::RetiringOld)
@@ -795,6 +813,7 @@ fn shared_handoff_fails_once_while_the_reaped_root_scope_is_still_held() {
     assert!(!server.recovery.has_generation(old));
     for name in ["A", "B"] {
         assert_eq!(server.rejections.owed(name), None);
+        assert!(server.state.outputs[name].recovery_required.is_none());
         assert_eq!(
             server.state.outputs[name]
                 .confirmed
@@ -809,7 +828,9 @@ fn shared_handoff_fails_once_while_the_reaped_root_scope_is_still_held() {
 
 enum ScopeOutcome {
     Released,
+    Escalated,
     TimedOut,
+    TimedOutThenOtherFailure,
     RepeatedThenTimedOut,
 }
 
@@ -874,6 +895,7 @@ fn assert_first_frame_waits_for_displaced_scope(outcome: ScopeOutcome) {
     )
     .unwrap();
     server.poll().unwrap();
+    let cleanup_started = Instant::now();
     server.settle_transactions();
     assert_eq!(server.active["A"].ticket.request, request);
     assert_eq!(server.state.outputs["A"].confirmed.as_ref(), Some(&next));
@@ -893,7 +915,7 @@ fn assert_first_frame_waits_for_displaced_scope(outcome: ScopeOutcome) {
     } else {
         revision
     };
-    let expire = !matches!(outcome, ScopeOutcome::Released);
+    let expire = !matches!(outcome, ScopeOutcome::Released | ScopeOutcome::Escalated);
     if expire {
         server
             .rejections
@@ -908,15 +930,42 @@ fn assert_first_frame_waits_for_displaced_scope(outcome: ScopeOutcome) {
                 Some(RejectedCode::RecoveryRequired)
             )]
         );
+        let status = server.status_v1(&mut WireCache::default());
+        assert_eq!(
+            output_of(&status, "A").recovery.as_ref().unwrap().code,
+            ProblemCode::CleanupUnconfirmed
+        );
         assert!(server.recovery.has_generation(old_ticket.request));
         assert_eq!(server.active["A"].ticket.request, request);
     }
 
+    let other_failure = matches!(outcome, ScopeOutcome::TimedOutThenOtherFailure);
+    if other_failure {
+        server
+            .state
+            .cleanup_refused("A", ProblemCode::AudioFailed, "showing worker audio failed")
+            .unwrap();
+    }
+    let after_stop_window = cleanup_started + WORKER_STOP_GRACE + Duration::from_secs(1);
+    if matches!(outcome, ScopeOutcome::Escalated) {
+        server.poll_owned_recovery_at(after_stop_window).unwrap();
+        assert_eq!(
+            fs::read(scope_events.with_file_name("cgroup.kill")).unwrap(),
+            b"1"
+        );
+        assert!(server.recovery.has_generation(old_ticket.request));
+        server.settle_transactions_at(after_stop_window);
+        assert!(transaction_outcomes(server, revision).is_empty());
+    }
     fs::write(scope_events, b"populated 0\n").unwrap();
     server.poll().unwrap();
     assert!(!server.recovery.has_generation(old_ticket.request));
     assert!(server.recovery.has_generation(request));
-    server.settle_transactions();
+    if matches!(outcome, ScopeOutcome::Escalated) {
+        server.settle_transactions_at(after_stop_window + Duration::from_secs(1));
+    } else {
+        server.settle_transactions();
+    }
     server.settle_transactions();
     assert_eq!(server.rejections.owed("A"), None);
     assert!(!server.rejections.armed("A"));
@@ -932,6 +981,16 @@ fn assert_first_frame_waits_for_displaced_scope(outcome: ScopeOutcome) {
     } else {
         assert_first_frame_commit(server, revision, &["A"]);
     }
+    let status = server.status_v1(&mut WireCache::default());
+    assert_eq!(
+        output_of(&status, "A")
+            .recovery
+            .as_ref()
+            .map(|problem| &problem.code),
+        other_failure.then_some(&ProblemCode::AudioFailed)
+    );
+    assert_eq!(server.active["A"].ticket.request, request);
+    assert_eq!(server.state.outputs["A"].confirmed.as_ref(), Some(&next));
     server.output_owners_invariant().unwrap();
 }
 
@@ -3175,6 +3234,90 @@ fn submit_separate_first_frame(fixture: &mut MbbFixture, ticket: Ticket, peer: &
 }
 
 #[test]
+fn a_member_detach_timeout_keeps_the_showing_separate_replacement() {
+    let mut fixture = MbbFixture::new();
+    let (ticket, mut peer) = prepare_separate_a(&mut fixture);
+    submit_separate_first_frame(&mut fixture, ticket, &mut peer);
+    let server = fixture.server();
+    let wanted = server.desired["A"].clone();
+    let revision = server.rejections.owed("A").unwrap();
+    let pid = server.candidates["A"].owned.id();
+    server.groups.get_mut("desk").unwrap().members[0].deadline =
+        Some(Instant::now() - Duration::from_secs(1));
+
+    for _ in 0..3 {
+        fixture.poll();
+        let server = fixture.server();
+        server.settle_transactions();
+        server.output_owners_invariant().unwrap();
+        assert_independent_candidate_shows(server, ticket);
+        let candidate = &server.candidates["A"];
+        assert_eq!(candidate.stage, Stage::RetiringOld);
+        assert_eq!(candidate.owned.id(), pid);
+        assert_eq!(candidate.stop, WorkerStop::NotRequested);
+        assert!(server.output_held_by_group("A"));
+        let status = server.status_v1(&mut WireCache::default());
+        assert_eq!(
+            output_of(&status, "A").recovery.as_ref().unwrap().code,
+            ProblemCode::CleanupUnconfirmed
+        );
+        assert_eq!(
+            transaction_outcomes(server, revision),
+            [(
+                "A",
+                TransactionPhase::Failed,
+                Some(RejectedCode::RecoveryRequired)
+            )]
+        );
+    }
+
+    acknowledge_a_detach(&mut fixture);
+    fixture.poll();
+    let server = fixture.server();
+    assert!(!server.output_held_by_group("A"));
+    assert!(server.state.outputs["A"].recovery_required.is_none());
+    assert_eq!(server.candidates["A"].stage, Stage::Confirming);
+
+    let reply = v1(
+        server,
+        Request::Recover {
+            outputs: outputs(Some("A")),
+        },
+    )
+    .unwrap();
+    assert!(matches!(
+        reply,
+        ServerFrame::Result {
+            reply: Reply::Accepted { .. },
+            ..
+        }
+    ));
+    let retry = server.revision;
+    assert!(retry > revision);
+    send(
+        &mut peer,
+        &json!({"event":"first-present-submitted","request":ticket.request,"sequence":1,"confirmation":1}),
+    )
+    .unwrap();
+    fixture.poll();
+    let server = fixture.server();
+    server.settle_transactions();
+    server.output_owners_invariant().unwrap();
+    assert_eq!(server.active["A"].ticket, ticket);
+    assert_eq!(server.active["A"].owned.id(), pid);
+    assert_eq!(server.state.outputs["A"].confirmed.as_ref(), Some(&wanted));
+    assert_first_frame_commit(server, retry, &["A"]);
+    assert_eq!(
+        transaction_outcomes(server, revision),
+        [(
+            "A",
+            TransactionPhase::Failed,
+            Some(RejectedCode::RecoveryRequired)
+        )]
+    );
+}
+
+#[test]
 fn a_member_detach_timeout_fails_the_waiting_separate_change_and_keeps_the_barrier() {
     let mut fixture = MbbFixture::new();
     let shown = running_assignment(fixture.server(), "A");
@@ -3227,10 +3370,10 @@ fn a_member_detach_timeout_fails_the_waiting_separate_change_and_keeps_the_barri
         );
         assert!(server.output_held_by_group("A"));
         assert!(server.live_member("A").is_none());
-        assert!(!server.owners("A").has_process());
+        assert_independent_candidate_shows(server, ticket);
         assert_eq!(server.candidates["A"].ticket, ticket);
         assert_eq!(server.candidates["A"].owned.id(), candidate_pid);
-        assert_eq!(server.candidates["A"].stage, Stage::Retiring);
+        assert_eq!(server.candidates["A"].stage, Stage::RetiringOld);
         assert_eq!(server.groups["desk"].worker.ticket, root_ticket);
         assert_eq!(server.groups["desk"].worker.owned.id(), pid);
         assert!(matches!(server.owners("B").showing,

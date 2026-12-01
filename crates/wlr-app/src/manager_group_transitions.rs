@@ -602,11 +602,18 @@ impl Server {
         name: &str,
         showing_request: Option<u64>,
     ) -> bool {
+        self.groups_holding_output(name)
+            .any(|group| Some(group.worker.ticket.request) != showing_request)
+    }
+
+    pub(in crate::manager_runtime) fn groups_holding_output<'a>(
+        &'a self,
+        name: &'a str,
+    ) -> impl Iterator<Item = &'a GroupWorker> + 'a {
         self.groups
             .values()
             .chain(self.group_candidates.values())
-            .filter(|group| Some(group.worker.ticket.request) != showing_request)
-            .any(|group| group.holds_output(name))
+            .filter(move |group| group.holds_output(name))
     }
 
     /// A departing member whose root still serves other members. A root
@@ -963,10 +970,8 @@ impl Server {
     pub(crate) fn held_outside(&self, id: &str, name: &str) -> bool {
         self.output_held_independently(name)
             || self
-                .groups
-                .iter()
-                .chain(self.group_candidates.iter())
-                .any(|(other, group)| other != id && group.holds_output(name))
+                .groups_holding_output(name)
+                .any(|group| group.process_id() != id)
     }
 
     /// Takes `outputs` off every process other than Shared process `id`
@@ -2402,6 +2407,22 @@ impl Server {
         self.desired_group_of(name).is_none() && self.independent_candidate_wanted(name, worker)
     }
 
+    fn recovering_member_handoff(&self, name: &str) -> bool {
+        !self.rejections.owes(name)
+            && !self.output_requires_recovery(name)
+            && !self.output_held_by_group(name)
+            && self.candidates.get(name).is_some_and(|worker| {
+                worker.replaces_member
+                    && worker.stage == Stage::Confirming
+                    && matches!(
+                        self.owners(name).showing,
+                        Some(Owner::Independent { slot: IndependentSlot::Candidate, ticket })
+                            if ticket == worker.ticket
+                    )
+                    && self.member_replacement_wanted(name, worker)
+            })
+    }
+
     pub(in crate::manager_runtime) fn stop_superseded_candidate(
         &mut self,
         name: &str,
@@ -2661,11 +2682,16 @@ impl Server {
             let planned = self.planned_with(&assignments, plan_outputs, next_settings);
             (planned, enabled, launchable)
         };
+        let recovers_handoff = |name: &str| {
+            matches!(command, ManagerCommand::Recover { .. })
+                && self.recovering_member_handoff(name)
+        };
         let grouped = self.shared_desired.is_some()
             || !self.groups.is_empty()
             || !self.launches.is_empty()
             || !planned.groups.is_empty()
-            || setting_changes;
+            || setting_changes
+            || self.candidates.keys().any(|name| recovers_handoff(name));
         match &incoming {
             Some(RuntimeConfig::Independent(config)) => {
                 if !grouped {
@@ -2695,6 +2721,7 @@ impl Server {
                         current.group_of(name).is_none()
                             && planned.group_of(name).is_none()
                             && !self.output_held_by_group(name)
+                            && !recovers_handoff(name)
                     })
                 {
                     return Ok(false);
@@ -2963,6 +2990,11 @@ impl Server {
             };
             if self.output_held_by_group(name) {
                 // It starts once the member detached; nothing else holds it.
+                continue;
+            }
+            if activation == Activation::Recover && self.recovering_member_handoff(name) {
+                // The old ticket has acknowledged detach. The new revision
+                // can finish on the worker already confirming its display.
                 continue;
             }
             self.check_assignment(activation, assignment, current.renews(next, name))?;

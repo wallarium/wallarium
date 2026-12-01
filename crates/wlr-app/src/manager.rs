@@ -163,6 +163,13 @@ impl Pending {
     }
 }
 
+#[derive(Debug, Clone)]
+pub(crate) enum PresentationCleanupBlocker {
+    Independent { output: String, request: u64 },
+    Member { output: String, root: u64 },
+    GroupRoot(u64),
+}
+
 #[derive(Debug)]
 pub(crate) struct Output {
     pub confirmed: Option<Assignment>,
@@ -182,6 +189,8 @@ pub(crate) struct Output {
     /// Identifies a recovery refusal owned solely by an independent non-owner.
     /// Recording a member's refusal replaces this ticket along with the refusal.
     pub(crate) stale_cleanup_ticket: Option<Ticket>,
+    /// Cleanup of these exact displaced generations can clear this refusal.
+    pub(crate) presentation_cleanup: Vec<PresentationCleanupBlocker>,
     pub last_failure: Option<Problem>,
 }
 
@@ -218,6 +227,28 @@ impl Output {
             self.recovery_required = None;
         }
     }
+
+    pub(crate) fn record_presentation_cleanup(
+        &mut self,
+        blockers: Vec<PresentationCleanupBlocker>,
+        reason: &str,
+    ) -> bool {
+        if self.recovery_required.is_some() {
+            return false;
+        }
+        let problem = problem(ProblemCode::CleanupUnconfirmed, reason);
+        self.recovery_required = Some(problem.clone());
+        self.last_failure = Some(problem);
+        self.presentation_cleanup = blockers;
+        true
+    }
+
+    pub(crate) fn clear_recovery(&mut self) {
+        self.recovery_required = None;
+        self.group_cleanup_ticket = None;
+        self.stale_cleanup_ticket = None;
+        self.presentation_cleanup.clear();
+    }
 }
 
 impl Default for Output {
@@ -232,6 +263,7 @@ impl Default for Output {
             recovery_required: None,
             group_cleanup_ticket: None,
             stale_cleanup_ticket: None,
+            presentation_cleanup: Vec::new(),
             last_failure: None,
         }
     }
@@ -321,9 +353,7 @@ impl Manager {
             output.pending.is_none(),
             "candidate still requires retirement"
         );
-        output.recovery_required = None;
-        output.group_cleanup_ticket = None;
-        output.stale_cleanup_ticket = None;
+        output.clear_recovery();
         output.running = false;
         Ok(())
     }
@@ -794,6 +824,7 @@ impl Manager {
         output.recovery_required = Some(problem.clone());
         output.group_cleanup_ticket = group_cleanup_ticket;
         output.stale_cleanup_ticket = None;
+        output.presentation_cleanup.clear();
         output.last_failure = Some(problem);
         Ok(output)
     }
