@@ -29,6 +29,11 @@
 //! [`Supervised::spawn`] refuses with [`io::ErrorKind::Unsupported`] before
 //! starting anything.
 
+#[cfg(any(test, feature = "test-support"))]
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
 use std::{
     fmt, io,
     os::unix::process::CommandExt,
@@ -131,6 +136,8 @@ pub struct Supervised {
     /// A group-signal failure not yet tied to a reap.
     signal_error: Option<String>,
     terminal_uncertainty: Option<String>,
+    #[cfg(any(test, feature = "test-support"))]
+    reap_hold: Option<Arc<AtomicBool>>,
 }
 
 /// Keeps only the variables explicitly set on `command`; drops everything it
@@ -181,6 +188,8 @@ impl Supervised {
                     group_settled: false,
                     signal_error: None,
                     terminal_uncertainty: None,
+                    #[cfg(any(test, feature = "test-support"))]
+                    reap_hold: None,
                 }),
                 Err(error) => {
                     // Unreaped, so the group ID is still this child's.
@@ -273,6 +282,9 @@ impl Supervised {
         if let Some(status) = self.reaped {
             return Ok(Some(status));
         }
+        if self.reap_held() {
+            return Ok(None);
+        }
         let status = self.child_mut().try_wait()?;
         if let Some(status) = status {
             self.record_reap(status);
@@ -338,6 +350,9 @@ impl Supervised {
             return Ok(status);
         }
         self.kill();
+        while self.reap_held() {
+            std::thread::sleep(Duration::from_millis(1));
+        }
         let status = self.child_mut().wait()?;
         self.record_reap(status);
         Ok(status)
@@ -436,6 +451,26 @@ impl Supervised {
         self.group_settled = true;
     }
 
+    /// Test support: defers reaping by this supervisor until `release` is true.
+    #[cfg(any(test, feature = "test-support"))]
+    #[doc(hidden)]
+    pub fn hold_reap_for_test(&mut self, release: Arc<AtomicBool>) {
+        self.reap_hold = Some(release);
+    }
+
+    fn reap_held(&self) -> bool {
+        #[cfg(any(test, feature = "test-support"))]
+        {
+            self.reap_hold
+                .as_ref()
+                .is_some_and(|release| !release.load(Ordering::Acquire))
+        }
+        #[cfg(not(any(test, feature = "test-support")))]
+        {
+            false
+        }
+    }
+
     /// Test support: records a failed group signal before the leader's reap.
     #[cfg(all(target_os = "linux", any(test, feature = "test-support")))]
     #[doc(hidden)]
@@ -488,3 +523,35 @@ impl Drop for Supervised {
 #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
 #[path = "supervisor_tests.rs"]
 mod tests;
+
+#[cfg(all(test, target_os = "linux"))]
+mod reap_hold_tests {
+    use super::*;
+    use std::{os::unix::process::ExitStatusExt, path::Path};
+
+    #[test]
+    fn retire_until_preserves_the_unreaped_child_until_the_gate_opens() {
+        static PROFILE: Profile = Profile {
+            limits: &[],
+            no_new_privs: false,
+        };
+        let mut child = Supervised::spawn(Command::new("/bin/sleep").arg("30"), &PROFILE).unwrap();
+        let release = Arc::new(AtomicBool::new(false));
+        child.hold_reap_for_test(Arc::clone(&release));
+        let proc_dir = format!("/proc/{}", child.id());
+
+        let deadline = Instant::now() + Duration::from_millis(100);
+        let retired = child.retire_until(deadline);
+        assert!(retired.is_err());
+        assert!(Instant::now() >= deadline);
+        assert_eq!(child.reaped(), None);
+        assert!(child.wait_exit(Duration::from_secs(2)).unwrap());
+        assert!(Path::new(&proc_dir).exists());
+
+        release.store(true, Ordering::Release);
+        let status = child.try_reap().unwrap().unwrap();
+        assert_eq!(status.signal(), Some(Signal::KILL.as_raw()));
+        assert_eq!(child.reaped(), Some(status));
+        assert!(!Path::new(&proc_dir).exists());
+    }
+}

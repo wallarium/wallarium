@@ -1002,6 +1002,7 @@ fn wait_pipes<P>(
 
 #[cfg(test)]
 pub(crate) mod tests {
+    #[cfg(unix)]
     use std::{path::Path, thread};
 
     use super::*;
@@ -1151,6 +1152,7 @@ pub(crate) mod tests {
         }
     }
 
+    #[cfg(unix)]
     #[test]
     fn readiness_wait_idle_timeout_preserves_progress_origin() {
         let mut decoder = controlled("import time;time.sleep(30)");
@@ -1231,6 +1233,7 @@ pub(crate) mod tests {
         assert_eq!(hup.unwrap(), transport_trace::ReadinessOutcome::Ready);
     }
 
+    #[cfg(unix)]
     #[test]
     fn readiness_wait_expired_known_deadline_does_not_reset_progress() {
         let mut decoder = controlled("import time;time.sleep(30)");
@@ -1245,6 +1248,7 @@ pub(crate) mod tests {
         assert_eq!(decoder.transport.as_ref().unwrap().readiness_count, 1);
     }
 
+    #[cfg(unix)]
     pub(crate) fn controlled(script: &str) -> Decoder {
         let input = File::open("/dev/null").unwrap();
         let process = Process::spawn(
@@ -1913,6 +1917,7 @@ for frame_id in (7, 9):
         }
     }
 
+    #[cfg(unix)]
     fn assert_reaped(pid: u32) {
         assert!(
             !Path::new(&format!("/proc/{pid}")).exists(),
@@ -1920,6 +1925,7 @@ for frame_id in (7, 9):
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn transport_trace_partial_idle_cancel_counts_real_pipe_reads() {
         let mut decoder = controlled("import os,time;os.write(1,b'abcdefgh');time.sleep(30)");
@@ -1941,6 +1947,7 @@ for frame_id in (7, 9):
         assert_reaped(pid);
     }
 
+    #[cfg(unix)]
     #[test]
     fn transport_trace_eof_counts_real_frame_and_both_pipe_closures() {
         let metadata = "#tb 0: 1/1000\n#dimensions 0: 2x2\n#sar 0: 1/1\n0, 0, 10, 40, 16, 0x0\n";
@@ -1967,6 +1974,7 @@ for frame_id in (7, 9):
         assert_reaped(pid);
     }
 
+    #[cfg(unix)]
     #[test]
     fn stop_during_partial_frame_reaps_child() {
         let mut decoder = controlled("import os,time;os.write(1,b'abc');time.sleep(30)");
@@ -1985,6 +1993,7 @@ for frame_id in (7, 9):
         assert!(matches!(decoder.poll_frame().unwrap(), DecodePoll::Eof));
     }
 
+    #[cfg(unix)]
     #[test]
     fn stalled_decoder_timeout_stops_and_reaps() {
         let mut decoder = controlled("import time;time.sleep(30)");
@@ -2038,6 +2047,7 @@ for frame_id in (7, 9):
         assert!(matches!(result, Ok(DecodePoll::Eof)), "{result:?}");
     }
 
+    #[cfg(unix)]
     #[test]
     fn truncated_pixels_are_error_instead_of_clean_eof() {
         let mut decoder = controlled("import os;os.write(1,b'abc')");
@@ -2057,6 +2067,7 @@ for frame_id in (7, 9):
         assert_reaped(pid);
     }
 
+    #[cfg(unix)]
     #[test]
     fn duplicate_pts_fail_after_valid_frame_without_corrupting_owned_pixels() {
         let mut decoder = controlled(
@@ -2078,6 +2089,7 @@ for frame_id in (7, 9):
             "returned pixels outlive decoder failure"
         );
     }
+    #[cfg(unix)]
     fn drain(
         decoder: &mut Decoder,
         mut on_frame: impl FnMut(DecodePoll),
@@ -2097,6 +2109,7 @@ for frame_id in (7, 9):
 
     /// A controlled producer of 2x2 RGBA frames at the given millisecond PTS, each
     /// lasting 10 ms and filled with its index + 1.
+    #[cfg(unix)]
     fn timed_frames(pts: &[i64]) -> Decoder {
         let lines: String = pts
             .iter()
@@ -2109,6 +2122,7 @@ for frame_id in (7, 9):
         ))
     }
 
+    #[cfg(unix)]
     #[test]
     fn looping_process_maps_each_loop_back_and_marks_its_start() {
         let mut decoder = timed_frames(&[100, 110, 120, 130, 140, 150, 160]);
@@ -2144,6 +2158,7 @@ for frame_id in (7, 9):
         assert!(!decoder.loop_broken);
     }
 
+    #[cfg(unix)]
     #[test]
     fn looping_wrap_is_reported_once_with_the_first_frame_of_the_loop() {
         let mut decoder = timed_frames(&[0, 10, 20, 30, 40]);
@@ -2164,6 +2179,7 @@ for frame_id in (7, 9):
         assert_eq!(wraps, [false, false, false, true, false]);
     }
 
+    #[cfg(unix)]
     #[test]
     fn looping_process_that_disagrees_with_its_period_ends_at_the_boundary() {
         for pts in [[0, 10, 20, 35], [0, 10, 20, 15]] {
@@ -2187,6 +2203,7 @@ for frame_id in (7, 9):
         }
     }
 
+    #[cfg(unix)]
     #[test]
     fn looping_process_in_another_timebase_ends_before_its_first_frame() {
         let mut decoder = timed_frames(&[0, 10]);
@@ -2200,6 +2217,7 @@ for frame_id in (7, 9):
         assert!(decoder.loop_broken);
     }
 
+    #[cfg(unix)]
     #[test]
     fn only_a_clean_pass_from_the_first_frame_measures_the_loop() {
         let mut decoder = timed_frames(&[100, 110, 125]);
@@ -2232,6 +2250,7 @@ for frame_id in (7, 9):
         unfinished.stop().unwrap();
     }
 
+    #[cfg(unix)]
     #[test]
     fn pooled_frames_keep_held_bytes_and_reuse_only_dropped_storage() {
         // Four 2x2 RGBA frames, each filled with a distinct byte value.
@@ -2273,6 +2292,7 @@ for frame_id in (7, 9):
         assert!(held.iter().all(|h| h.rgba.as_ptr() != dropped[0]));
     }
 
+    #[cfg(unix)]
     #[test]
     fn nv12_payload_sampling_detects_persistent_desync_at_the_next_sample() {
         // 2x2 NV12 frames of 6 bytes; frame 1 carries a wrong checksum that is
@@ -2316,6 +2336,7 @@ os.write(1,b''.join(bytes([i % 251])*6 for i in range(n)))
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn nv12_owned_pipe_checks_payload_crc_pts_eof_and_rejects_corruption() {
         for corrupt in [false, true] {

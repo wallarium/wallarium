@@ -26,6 +26,9 @@ pkg-config.workspace = true
 [dev-dependencies]
 sha2.workspace = true
 
+[target.'cfg(unix)'.dev-dependencies]
+wlr-process = { workspace = true, features = ["test-support"] }
+
 [target.'cfg(target_os = "linux")'.dev-dependencies]
 rustix = { workspace = true, features = ["process"] }
 

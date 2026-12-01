@@ -290,9 +290,10 @@ FFI известны allocator, владелец и срок жизни.
   Профиль shader задан в `wlr-shader-worker` (`unix::PROFILE`), профили script —
   в `wlr-script` (`worker::LIVE_PROFILE` у свойства, текста и live scene,
   `worker::SNAPSHOT_PROFILE` с лимитом CPU у разового snapshot). Профиль video
-  задан в `wlr-video` (`process::VIDEO_PROFILE`). Общий лимит адресного
-  пространства video требует проверки с драйверами VA-API хоста. На Linux все
-  эти профили включают `no_new_privs`, профили shader и script также задают `RLIMIT_AS`.
+  задан в `wlr-video` (`process::VIDEO_PROFILE`). Он отключает core dumps и
+  ограничивает число открытых дескрипторов до 256, а размер записываемого файла до 64 МиБ.
+  На Linux все эти профили включают `no_new_privs` и лимит адресного пространства
+  (`RLIMIT_AS`): у video он 8 ГиБ (решение `process/video-profile`).
   Shader worker обновляет мягкий лимит CPU на каждый запрос в пределах лимита
   процесса. Если сорвался обмен с процессом, который уже обслуживал запросы,
   host один раз повторяет запрос в свежем процессе с исходным дедлайном.

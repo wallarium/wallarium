@@ -36,17 +36,28 @@ pub(crate) type StdoutPipe = std::process::ChildStdout;
 use crate::{PrepareCancel, VideoError};
 
 /// Maximum time spent reaping a child after kill; kernel stalls become an explicit error.
+#[cfg(unix)]
 const STOP_TIMEOUT: Duration = Duration::from_millis(500);
 
-/// Cap descriptors and regular-file writes, and disable core dumps and privilege gains.
-/// The helper loads the host's driver (`video/vaapi-decode`). An address-space
-/// cap needs validation on VA-API drivers to avoid a silent fallback to CPU.
+/// Address-space cap of every video child. Measured peaks: CPU decode of 4K H.264
+/// to RGBA in FFmpeg reaches 1.83 GiB with one thread and 2.69 GiB with 16 (the
+/// libavcodec auto-thread cap); the VA-API helper on Intel iHD decodes under
+/// 512 MiB and fails under 256 MiB. 8 GiB leaves threefold headroom over the
+/// largest peak and still stops a runaway decoder long before the desktop's memory.
+/// macOS has no usable `RLIMIT_AS` (decision `platform/macos-no-address-space-limit`).
+#[cfg(target_os = "linux")]
+const ADDRESS_BYTES: u64 = 8 << 30;
+
+/// Cap descriptors, regular-file writes and (on Linux) address space, and disable
+/// core dumps and privilege gains (decision `process/video-profile`).
 #[cfg(unix)]
 static VIDEO_PROFILE: Profile = Profile {
     limits: &[
         (Resource::CoreSize, 0),
         (Resource::OpenFiles, 256),
         (Resource::FileSize, 64 << 20),
+        #[cfg(target_os = "linux")]
+        (Resource::AddressSpace, ADDRESS_BYTES),
     ],
     #[cfg(target_os = "linux")]
     no_new_privs: true,
@@ -59,57 +70,24 @@ const FORWARDED_ENVIRONMENT: [&str; 2] = ["LIBVA_DRIVER_NAME", "LIBVA_DRIVERS_PA
 /// Off Unix, spawning fails before a child can be owned.
 #[cfg(not(unix))]
 #[derive(Debug)]
-pub(crate) enum Supervised {}
+pub(crate) enum UnavailableChild {}
 
 #[cfg(not(unix))]
-enum Unconfirmed {}
-
-#[cfg(not(unix))]
-impl Unconfirmed {
-    fn reason(&self) -> &str {
-        match *self {}
-    }
-}
-
-#[cfg(not(unix))]
-impl Supervised {
+impl UnavailableChild {
     pub(crate) fn id(&self) -> u32 {
-        match *self {}
-    }
-
-    fn kill(&mut self) {
-        match *self {}
-    }
-
-    fn try_reap(&mut self) -> io::Result<Option<ExitStatus>> {
-        match *self {}
-    }
-
-    fn reaped(&self) -> Option<ExitStatus> {
-        match *self {}
-    }
-
-    fn retire_until(&mut self, _deadline: Instant) -> Result<ExitStatus, Unconfirmed> {
-        match *self {}
-    }
-
-    fn kill_and_reap(&mut self) -> io::Result<ExitStatus> {
-        match *self {}
-    }
-
-    fn terminal_uncertainty(&self) -> Option<&str> {
         match *self {}
     }
 }
 
 #[derive(Debug)]
 pub(crate) struct Process {
+    #[cfg(unix)]
     pub(crate) child: Supervised,
+    #[cfg(not(unix))]
+    pub(crate) child: UnavailableChild,
     pub(crate) stdout: StdoutPipe,
     pub(crate) stderr: ChildStderr,
     retiring_since: Option<Instant>,
-    #[cfg(test)]
-    reap_gate: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
 }
 
 impl Process {
@@ -117,7 +95,25 @@ impl Process {
         Self::spawn_owned(command, input).map_err(OwnedProcessFailure::finish)
     }
 
-    #[cfg(unix)]
+    /// Block until the child is reaped, even if the bounded stop times out.
+    /// Call only on the dedicated decode thread. Its `JoinHandle` owner enforces the join deadline.
+    ///
+    /// # Errors
+    /// Returns the original kill or wait error after reaping the child.
+    pub(crate) fn stop_until_reaped(&mut self) -> Result<(), VideoError> {
+        let stopped = self.stop();
+        if stopped.is_err() {
+            self.quarantine();
+        }
+        match stopped {
+            Err(VideoError::Timeout(_)) => Ok(()),
+            other => other,
+        }
+    }
+}
+
+#[cfg(unix)]
+impl Process {
     fn spawn_owned(command: &mut Command, input: &File) -> Result<Self, OwnedProcessFailure> {
         Self::spawn_owned_with_setup(command, input, |process| {
             process.stdout.set_nonblocking(true)?;
@@ -127,13 +123,6 @@ impl Process {
         })
     }
 
-    /// No nonblocking pipes on this OS: refuses before spawning.
-    #[cfg(not(unix))]
-    fn spawn_owned(_command: &mut Command, _input: &File) -> Result<Self, OwnedProcessFailure> {
-        Err(VideoError::Unsupported("nonblocking subprocess pipes on this OS").into())
-    }
-
-    #[cfg(unix)]
     fn spawn_owned_with_setup(
         command: &mut Command,
         input: &File,
@@ -162,8 +151,6 @@ impl Process {
             stdout,
             stderr: ChildStderr::from(OwnedFd::from(stderr_reader)),
             retiring_since: None,
-            #[cfg(test)]
-            reap_gate: None,
         };
         if let Err(error) = setup(&mut process) {
             return Err(OwnedProcessFailure::retire(error, process));
@@ -171,11 +158,19 @@ impl Process {
         Ok(process)
     }
 
+    pub(crate) fn id(&self) -> u32 {
+        self.child.id()
+    }
+
+    fn is_reaped(&self) -> bool {
+        self.child.reaped().is_some()
+    }
+
     /// Signal the group before a nonblocking reap; ownership stays here.
     pub(crate) fn poll_stop(&mut self) -> Result<bool, VideoError> {
         self.retiring_since.get_or_insert_with(Instant::now);
         self.child.kill();
-        if self.reap_held() || self.child.try_reap()?.is_none() {
+        if self.child.try_reap()?.is_none() {
             return Ok(false);
         }
         match self.child.terminal_uncertainty() {
@@ -186,81 +181,85 @@ impl Process {
 
     pub(crate) fn stop(&mut self) -> Result<(), VideoError> {
         let deadline = *self.retiring_since.get_or_insert_with(Instant::now) + STOP_TIMEOUT;
-        if self.reap_held() {
-            self.child.kill();
-            thread::sleep(deadline.saturating_duration_since(Instant::now()));
-            return Err(VideoError::Timeout("reaping decoder"));
-        }
         match self.child.retire_until(deadline) {
             Ok(_) => Ok(()),
-            Err(_) if self.child.reaped().is_none() && Instant::now() >= deadline => {
+            Err(_)
+                if !self.is_reaped()
+                    && self.child.terminal_uncertainty().is_none()
+                    && Instant::now() >= deadline =>
+            {
                 Err(VideoError::Timeout("reaping decoder"))
             }
             Err(error) => Err(VideoError::Cleanup(error.reason().into())),
         }
     }
 
-    /// Block until the child is reaped, even if the bounded stop times out.
-    /// Call only on the dedicated decode thread. Its `JoinHandle` owner enforces the join deadline.
-    ///
-    /// # Errors
-    /// Returns the original kill or wait error after reaping the child.
-    pub(crate) fn stop_until_reaped(&mut self) -> Result<(), VideoError> {
-        let stopped = self.stop();
-        if stopped.is_err() {
-            self.quarantine();
-        }
-        match stopped {
-            Err(VideoError::Timeout(_)) => Ok(()),
-            other => other,
-        }
-    }
-
     /// Dedicated decoder-worker quarantine, used only after a failed bounded stop.
     /// Never return while an actual child is still owned and unreaped.
     pub(crate) fn quarantine(&mut self) {
-        while self.reap_held() {
-            thread::sleep(Duration::from_millis(2));
-        }
-        while self.child.reaped().is_none() {
+        while !self.is_reaped() {
             if self.child.kill_and_reap().is_err() {
                 thread::sleep(Duration::from_millis(2));
             }
         }
     }
 
-    fn reap_held(&self) -> bool {
-        #[cfg(test)]
-        {
-            self.reap_gate
-                .as_ref()
-                .is_some_and(|gate| !gate.load(std::sync::atomic::Ordering::Acquire))
-        }
-        #[cfg(not(test))]
-        {
-            false
-        }
-    }
-
-    /// Share only the existing test-only reap gate with a controlled decoder owner.
+    /// Delay reap of the real child in tests of decoder ownership.
     #[cfg(test)]
     pub(crate) fn set_reap_gate_for_test(
         &mut self,
         gate: std::sync::Arc<std::sync::atomic::AtomicBool>,
     ) {
-        self.reap_gate = Some(gate);
+        self.child.hold_reap_for_test(gate);
     }
 
     pub(crate) fn status(&mut self) -> Result<Option<ExitStatus>, VideoError> {
-        #[cfg(unix)]
-        {
-            if !self.child.wait_exit(Duration::ZERO)? {
-                return Ok(None);
-            }
-            // The exited leader still reserves the group ID until reap.
-            self.child.kill();
+        if !self.child.wait_exit(Duration::ZERO)? {
+            return Ok(None);
         }
+        // The exited leader still reserves the group ID until reap.
+        self.child.kill();
         self.child.try_reap().map_err(VideoError::from)
+    }
+}
+
+#[cfg(not(unix))]
+impl Process {
+    /// No nonblocking pipes on this OS: refuses before spawning.
+    fn spawn_owned(_command: &mut Command, _input: &File) -> Result<Self, OwnedProcessFailure> {
+        Err(VideoError::Unsupported("nonblocking subprocess pipes on this OS").into())
+    }
+
+    pub(crate) fn id(&self) -> u32 {
+        match self.child {}
+    }
+
+    fn is_reaped(&self) -> bool {
+        match self.child {}
+    }
+
+    pub(crate) fn poll_stop(&mut self) -> Result<bool, VideoError> {
+        match self.child {}
+    }
+
+    pub(crate) fn stop(&mut self) -> Result<(), VideoError> {
+        match self.child {}
+    }
+
+    pub(crate) fn quarantine(&mut self) {
+        match self.child {}
+    }
+
+    pub(crate) fn status(&mut self) -> Result<Option<ExitStatus>, VideoError> {
+        match self.child {}
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_reap_gate_for_test(
+        &mut self,
+        _gate: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    ) {
+        match self.child {}
     }
 }
 
@@ -275,7 +274,7 @@ impl RetainedChild {
     }
 
     pub(crate) fn retirement_pending(&self) -> bool {
-        self.0.child.reaped().is_none()
+        !self.0.is_reaped()
     }
 }
 
@@ -393,7 +392,7 @@ fn capture_owned_process(
         loop {
             control.check_stage("ffprobe-capture", started, format_args!(
                 "owner=probe pid={} reaped={} stdout_eof={} stderr_eof={} stdout_bytes={} stderr_bytes={}",
-                process.child.id(), process.child.reaped().is_some(), stdout_eof, stderr_eof, output.len(), error_bytes,
+                process.id(), process.is_reaped(), stdout_eof, stderr_eof, output.len(), error_bytes,
             ))?;
             if let Some(count) = read_available(&mut process.stdout, &mut buffer)? {
                 stdout_eof |= count == 0;
@@ -763,7 +762,7 @@ mod tests {
 }
 
 /// Hold the actual child's reap behind a test gate, without fake process ownership.
-#[cfg(test)]
+#[cfg(all(test, unix))]
 pub(crate) fn delayed_probe_failure() -> (
     OwnedProcessFailure,
     std::sync::Arc<std::sync::atomic::AtomicBool>,
@@ -775,8 +774,8 @@ pub(crate) fn delayed_probe_failure() -> (
         &File::open("/dev/null").unwrap(),
     )
     .unwrap();
-    let pid = process.child.id();
-    process.reap_gate = Some(std::sync::Arc::clone(&gate));
+    let pid = process.id();
+    process.set_reap_gate_for_test(std::sync::Arc::clone(&gate));
     let control = PrepareCancel::new();
     control.cancel();
     let failure = capture_owned_process(process, &control).unwrap_err();
@@ -801,7 +800,7 @@ mod owned_retirement_tests {
             &File::open("/dev/null").unwrap(),
             |process| {
                 pid = process.child.id();
-                process.reap_gate = Some(Arc::clone(&gate));
+                process.set_reap_gate_for_test(Arc::clone(&gate));
                 Err(VideoError::Io(io::Error::other("stderr nonblocking setup")))
             },
         )
@@ -845,7 +844,7 @@ mod owned_retirement_tests {
         )
         .unwrap();
         let pid = process.child.id();
-        process.reap_gate = Some(Arc::clone(&gate));
+        process.set_reap_gate_for_test(Arc::clone(&gate));
         let (entered, wait) = mpsc::sync_channel(1);
         let worker = thread::spawn(move || {
             let error = process.stop().unwrap_err();

@@ -2014,6 +2014,7 @@ mod tests {
         assert_eq!(queue_limits(3840, 2160, false, None), (2, None));
     }
 
+    #[cfg(unix)]
     #[test]
     fn readiness_wait_cancelled_owner_never_waits_or_publishes() {
         let queue = Queue::default();
@@ -2369,6 +2370,7 @@ mod retirement_tests {
 #[cfg(test)]
 mod backend_tests {
     use super::*;
+    #[cfg(unix)]
     use std::path::Path;
 
     fn info() -> VideoInfo {
@@ -2404,9 +2406,11 @@ mod backend_tests {
             fallback: None,
         }
     }
+    #[cfg(unix)]
     fn frame_script(exit: i32) -> String {
         timed_frame_script(&[10], exit)
     }
+    #[cfg(unix)]
     pub(super) fn timed_frame_script(pts: &[i64], exit: i32) -> String {
         let mut metadata = String::from("#tb 0: 1/1000\n#dimensions 0: 2x2\n#sar 0: 1/1\n");
         for pts in pts {
@@ -2418,6 +2422,7 @@ mod backend_tests {
             "import os;os.write(2,{metadata:?}.encode());os.write(1,bytes([255])*{bytes});raise SystemExit({exit})"
         )
     }
+    #[cfg(unix)]
     fn gone(pid: u32) -> bool {
         !Path::new(&format!("/proc/{pid}")).exists()
     }
@@ -2448,6 +2453,7 @@ mod backend_tests {
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn backend_startup_retires_actual_failed_hw_before_single_cpu_and_preserves_pts() {
         let queue = Arc::new(Queue::default());
@@ -2497,6 +2503,7 @@ mod backend_tests {
         assert!(queue.pop().is_none());
     }
 
+    #[cfg(unix)]
     #[test]
     fn backend_first_published_frame_prohibits_midstream_retry() {
         let queue = Arc::new(Queue::default());
@@ -2802,6 +2809,7 @@ mod backend_tests {
         assert!(matches!(owner.restart(), Err(VideoError::Cleanup(_))));
     }
 
+    #[cfg(unix)]
     #[test]
     fn backend_empty_hw_eof_retires_before_cpu_and_no_infinite_retry() {
         let queue = Arc::new(Queue::default());
@@ -2829,6 +2837,7 @@ mod backend_tests {
         assert!(matches!(queue.pop(), Some(Err(VideoError::Backend(_, _)))));
         assert!(queue.pop().is_none());
     }
+    #[cfg(unix)]
     #[test]
     fn backend_actual_first_frame_timeout_reaps_idle_hw_then_commits_cpu_reason() {
         let queue = Arc::new(Queue::default());
@@ -2874,7 +2883,7 @@ mod backend_tests {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod quarantine_tests {
     use super::*;
     use std::{

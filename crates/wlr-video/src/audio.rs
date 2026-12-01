@@ -1249,6 +1249,7 @@ mod tests {
         }
         assert!(timestamp("NaN").is_err());
     }
+    #[cfg(unix)]
     #[test]
     fn truncated_pcm_and_nonfinite_samples_fail_closed_and_reap() {
         for script in [
@@ -1271,6 +1272,7 @@ mod tests {
             assert!(!std::path::Path::new(&format!("/proc/{pid}")).exists());
         }
     }
+    #[cfg(unix)]
     #[test]
     fn late_audio_block_within_watchdog_is_not_fatal() {
         // A live decoder under load: the second block is later than five seconds
@@ -1302,6 +1304,7 @@ os.write(2,b'0,480,480,480,3840,0x00\\n');os.write(1,pcm)";
             .collect();
         assert_eq!(pts, [Some(0), Some(10_000_000), None]);
     }
+    #[cfg(unix)]
     #[test]
     fn audio_decoder_without_progress_past_watchdog_times_out() {
         let input = File::open("/dev/null").unwrap();

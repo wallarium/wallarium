@@ -625,6 +625,7 @@ fn owned_preparation_timeout_visits_all_sources_and_late_join_stays_fatal() {
     assert!(matches!(failure.error(), SceneSoundError::Input("primary")));
 }
 
+#[cfg(unix)]
 #[test]
 fn owned_preparation_probe_transfers_child_deadline_and_late_reap_uncertainty() {
     let (probe_failure, gate, pid) = crate::process::delayed_probe_failure();
@@ -693,6 +694,7 @@ fn owned_preparation_guard_drop_waits_for_actual_worker_join() {
     );
 }
 
+#[cfg(unix)]
 #[test]
 fn owned_preparation_guard_drop_waits_for_actual_probe_reap() {
     let (probe_failure, gate, pid) = crate::process::delayed_probe_failure();
