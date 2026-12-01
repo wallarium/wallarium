@@ -1135,6 +1135,11 @@ impl FrameReceiver {
                         "stale immutable frame epoch/publication/sequence",
                     ));
                 }
+                if notice.generation > generation {
+                    return Err(WebError::Limit(
+                        "immutable frame has a future viewport generation",
+                    ));
+                }
                 self.last_serial = notice.serial;
                 self.last_sequence = notice.sequence;
                 if let Some(file) = &file {
@@ -1155,7 +1160,7 @@ impl FrameReceiver {
                             },
                         )?;
                 }
-                if notice.generation != generation {
+                if notice.generation < generation {
                     self.ack = Some(notice);
                     drop(file);
                     if !self.flush_ack()? {
@@ -1243,7 +1248,12 @@ impl FrameReceiver {
                 .copying
                 .as_mut()
                 .ok_or(WebError::Limit("missing immutable frame cursor"))?;
-            if copy.notice.generation != generation {
+            if copy.notice.generation > generation {
+                return Err(WebError::Limit(
+                    "immutable frame has a future viewport generation",
+                ));
+            }
+            if copy.notice.generation < generation {
                 let old = self
                     .copying
                     .take()
@@ -1692,6 +1702,46 @@ mod tests {
     }
 
     #[test]
+    fn future_generation_gpu_notice_does_not_consume_a_copy_token_or_ack() {
+        let (host, helper) = pair().unwrap();
+        let instance = CefSessionInstance::fresh().unwrap();
+        let mut receiver = FrameReceiver::with_identity(host, 0, instance, 0);
+        let mut slots = SlotTable::new(1, [1, 1]);
+        slots.record_fixture_copy(0, [1, 1]);
+        let slots = Arc::new(Mutex::new(slots));
+        receiver.allow_gpu(Arc::clone(&slots));
+        let future = Notice {
+            bytes: 0,
+            gpu: Some(GpuPaint {
+                slot: 0,
+                copy_sequence: 1,
+            }),
+            ..notice()
+        };
+        raw_packet(&helper, &future.encode(false), &[]);
+
+        assert!(matches!(
+            receiver.poll(0, [1, 1]),
+            Err(WebError::Limit(
+                "immutable frame has a future viewport generation"
+            ))
+        ));
+        assert!(receive(&helper, false).unwrap().is_none());
+        slots
+            .lock()
+            .unwrap()
+            .accept_notice(
+                0,
+                SlotFrame {
+                    generation: 1,
+                    extent: [1, 1],
+                    sequence: 1,
+                },
+            )
+            .unwrap();
+    }
+
+    #[test]
     fn resize_acks_old_gpu_notice_after_the_sink_replaces_its_textures() {
         use crate::cef_gpu_frames::{
             self, CopyOutcome, CopyWorker, GpuFrame, GpuFrameError, GpuFrameSink, Request,
@@ -2104,6 +2154,24 @@ mod tests {
         sender.tick().unwrap();
         assert!(sender.has_credit());
     }
+    #[test]
+    fn future_generation_cpu_frame_is_a_protocol_error_without_ack() {
+        let (host, helper) = pair().unwrap();
+        let mut sender = FrameSender::new(helper.try_clone().unwrap(), 0);
+        let mut receiver = FrameReceiver::new(host, 0);
+        publish(&mut sender, header(1, 1, 1, 2), 79);
+
+        let result = receiver.poll(1, [1, 1]);
+        assert!(
+            receive(&helper, false).unwrap().is_none(),
+            "a future-generation CPU frame must not release its sender credit as stale"
+        );
+        assert!(
+            matches!(result, Err(WebError::Limit(_))),
+            "a future-generation CPU frame must report a protocol error: {result:?}"
+        );
+    }
+
     #[test]
     fn chunked_copy_resize_discards_and_acks_old_frame_before_current_frame() {
         let (host, helper) = pair().unwrap();

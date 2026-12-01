@@ -548,6 +548,10 @@ pub struct CefSession {
     media: crate::cef_media_wire::Sender,
     priority: crate::cef_control::Priority,
     activity: crate::cef_activity::Host,
+    /// Instant from which activity deadlines (the applied-ACK budget) run:
+    /// the first observed Ready, the first activity ACK, or the end of the
+    /// startup budget, whichever comes first.
+    activity_clock_from: Option<Instant>,
     pointer: crate::cef_pointer::Queue,
 }
 /// A launch command and the owned resource scope it will run in.
@@ -929,6 +933,7 @@ impl CefSession {
             media,
             priority: crate::cef_control::Priority::default(),
             activity: crate::cef_activity::Host::default(),
+            activity_clock_from: None,
             pointer: crate::cef_pointer::Queue::default(),
             property_transfer: config.properties.as_ref().map(|properties| {
                 crate::cef_property_wire::Transfer::new(
@@ -1266,7 +1271,7 @@ impl CefSession {
             self.pcm_frames = 0;
         }
         let result = self
-            .service_activity()
+            .service_activity(Instant::now())
             .and_then(|()| self.flush_priority().map(|_| ()));
         if result.is_err() {
             self.mark_terminal();
@@ -1283,8 +1288,14 @@ impl CefSession {
         }
         Ok(self.activity.status())
     }
-    fn service_activity(&mut self) -> Result<(), WebError> {
-        if let Some(control) = self.activity.control(Instant::now())? {
+    fn service_activity(&mut self, now: Instant) -> Result<(), WebError> {
+        // Startup readiness owns the wait before the first Ready, but only
+        // while the startup budget runs. The ACK budget measures elapsed time
+        // from Ready, the first ACK or the end of that budget.
+        let elapsed = self
+            .activity_clock_from
+            .map_or(Duration::ZERO, |ready| now.saturating_duration_since(ready));
+        if let Some(control) = self.activity.control(self.started + elapsed)? {
             self.priority.activity(control);
         }
         Ok(())
@@ -2355,6 +2366,11 @@ impl CefSession {
         }
         let startup_expired =
             self.startup_paused_since_ns.is_none() && kernel_now >= self.startup_deadline_ns;
+        if startup_expired {
+            // Readiness no longer bounds a pause sent before Ready: a paint
+            // can precede Ready, which the host may then never observe.
+            self.activity_clock_from.get_or_insert(now);
+        }
         let accelerated_startup_expired = startup_expired
             && self.gpu_worker.is_some()
             && !self.gpu_ready
@@ -2519,7 +2535,7 @@ impl CefSession {
         }
         // Classify buffered supervisor facts before any outgoing command can
         // encounter a closed reader. A valid Closing above sends nothing further.
-        self.service_activity()?;
+        self.service_activity(Instant::now())?;
         self.service_properties()?;
         if self.disconnected_since.is_some() {
             return Ok(());
@@ -2550,44 +2566,54 @@ impl CefSession {
         if self.disconnected_since.is_some() {
             return Ok(());
         }
-        if accelerated_startup_expired && self.first_paint.is_some() {
-            self.select_cpu_for_next_launch("no GPU frame delivered within the startup budget");
-        }
-        if first_paint_expired {
-            let mut clean_accelerated_ipc = false;
-            if accelerated_startup_expired && self.caps_verified {
-                let pcm_drained = self.drain_pcm()?;
+        let mut clean_accelerated_ipc = false;
+        if accelerated_startup_expired && self.caps_verified {
+            let pcm_drained = if first_paint_expired {
+                let drained = self.drain_pcm()?;
                 if self.disconnected_since.is_some() {
                     // A clean EOF starts supervisor reconciliation, even when
                     // the PCM parser has no partial record left to check.
                     return Ok(());
                 }
-                let grace_deadline_ns = self
-                    .startup_deadline_ns
-                    .saturating_add(ACCELERATED_FIRST_PAINT_GRACE_NS);
-                if self.frames.is_some() && clock().1 < grace_deadline_ns {
-                    // A queued publication may resolve the deadline or prove a
-                    // protocol failure. Preserve an accepted lease for poll_frame.
-                    if let Some(frame) = self.receive_frame()? {
-                        self.record_paint_progress(&frame);
-                        if self.accepts_paint(&frame) {
-                            self.pending_paint = Some(frame);
-                        } else {
-                            self.recycle_paint(frame)?;
-                        }
-                        return Ok(());
+                drained
+            } else {
+                false
+            };
+            let grace_deadline_ns = self
+                .startup_deadline_ns
+                .saturating_add(ACCELERATED_FIRST_PAINT_GRACE_NS);
+            if self.frames.is_some() && clock().1 < grace_deadline_ns {
+                // A queued publication may resolve the deadline or prove a
+                // protocol failure, including after a CPU seed was delivered.
+                // A staged paint holds the receiver's only canvas lease.
+                if self.pending_paint.is_none()
+                    && let Some(frame) = self.receive_frame()?
+                {
+                    self.record_paint_progress(&frame);
+                    if self.accepts_paint(&frame) {
+                        self.pending_paint = Some(frame);
+                    } else {
+                        self.recycle_paint(frame)?;
                     }
-                    if self.frame_transport_closed || self.paint_update_waiting() {
-                        // The bounded receiver may need another poll to finish.
+                    if first_paint_expired || self.gpu_ready {
                         return Ok(());
                     }
                 }
-                clean_accelerated_ipc = status_drained
-                    && self.header_bytes.is_empty()
-                    && pcm_drained
-                    && self.pcm_header.is_none()
-                    && self.pcm_header_bytes.is_empty();
+                if self.frame_transport_closed || self.paint_update_waiting() {
+                    // The bounded receiver may need another poll to finish.
+                    return Ok(());
+                }
             }
+            clean_accelerated_ipc = status_drained
+                && self.header_bytes.is_empty()
+                && pcm_drained
+                && self.pcm_header.is_none()
+                && self.pcm_header_bytes.is_empty();
+        }
+        if accelerated_startup_expired && !self.gpu_ready && self.first_paint.is_some() {
+            self.select_cpu_for_next_launch("no GPU frame delivered within the startup budget");
+        }
+        if first_paint_expired {
             let accelerated = clean_accelerated_ipc && self.host_within_limits();
             return Err(self.first_paint_timeout_error(accelerated, clock));
         }
@@ -2652,6 +2678,15 @@ impl CefSession {
     fn receive_frame(&mut self) -> Result<Option<OwnedPaint>, WebError> {
         let frames = self.frames.as_mut().ok_or(WebError::Stopped)?;
         match frames.poll(self.generation, self.viewport.physical_size()) {
+            Ok(Some(frame)) => {
+                if matches!(
+                    frames.document_state(),
+                    crate::CefDocumentState::Ready { .. }
+                ) {
+                    self.activity_clock_from.get_or_insert_with(Instant::now);
+                }
+                Ok(Some(frame))
+            }
             Err(WebError::Io(error)) if frame_transport_disconnected(&error) => {
                 self.observe_frame_disconnect(Instant::now());
                 Ok(None)
@@ -2752,13 +2787,17 @@ impl CefSession {
     }
     fn accept_activity(&mut self, reply: crate::cef_activity::Reply) -> Result<(), WebError> {
         self.activity.acknowledge(reply)?;
+        // A pause ACK proves the helper published Ready even if the ordered
+        // frame channel has not delivered the barrier to the host yet.
+        let now = Instant::now();
+        self.activity_clock_from.get_or_insert(now);
         self.pcm.clear();
         self.pcm_frames = 0;
         // Status and PCM use independent pipes. Never rewind a new epoch already
         // consumed/discarded while pending before this applied ACK arrived.
         self.observe_pcm_epoch(reply.pcm_epoch);
         self.spectrum_sent = None;
-        self.service_activity()
+        self.service_activity(now)
     }
     fn accept_pcm(&mut self, header: Header) -> Result<(), WebError> {
         if !self.local_audio {
@@ -4179,6 +4218,7 @@ impl CefSession {
             media: crate::cef_media_wire::Sender::default(),
             priority: crate::cef_control::Priority::default(),
             activity: crate::cef_activity::Host::default(),
+            activity_clock_from: None,
             pointer: crate::cef_pointer::Queue::default(),
         }
     }
@@ -4921,6 +4961,65 @@ mod supervisor_health_tests;
 #[cfg(test)]
 mod activity_pcm_tests {
     use super::*;
+
+    #[test]
+    fn startup_pause_ack_budget_starts_at_first_ready() {
+        let mut owner = recovery_tests::inert_owner();
+        let before_ready = owner.started;
+        let ready = before_ready + Duration::from_secs(6);
+        owner.activity.request(crate::CefBrowserActivity::Paused);
+        owner.service_activity(before_ready).unwrap();
+        assert!(owner.priority.pending(), "send the pause before Ready");
+        owner.service_activity(ready).unwrap();
+
+        owner.activity_clock_from = Some(ready);
+        owner
+            .service_activity(ready + Duration::from_secs(5) - Duration::from_nanos(1))
+            .unwrap();
+        assert!(matches!(
+            owner.service_activity(ready + Duration::from_secs(5)),
+            Err(WebError::Limit(
+                "browser activity applied acknowledgement timeout"
+            ))
+        ));
+    }
+
+    #[test]
+    fn first_activity_ack_starts_the_activity_clock() {
+        let mut owner = recovery_tests::inert_owner();
+        let started = owner.started;
+        owner.activity.request(crate::CefBrowserActivity::Paused);
+        owner.service_activity(started).unwrap();
+        assert_eq!(owner.activity_clock_from, None);
+
+        let before = Instant::now();
+        owner
+            .accept_activity(crate::cef_activity::Reply {
+                serial: 1,
+                paused: true,
+                paint_floor: 0,
+                pcm_epoch: 0,
+            })
+            .unwrap();
+        let anchor = owner
+            .activity_clock_from
+            .expect("an applied ACK proves Ready and starts the activity clock");
+        assert!(before <= anchor && anchor <= Instant::now());
+
+        // The next command measures its ACK budget from that anchor.
+        owner.activity.request(crate::CefBrowserActivity::Active);
+        owner.service_activity(anchor).unwrap();
+        owner
+            .service_activity(anchor + Duration::from_secs(5) - Duration::from_nanos(1))
+            .unwrap();
+        assert!(matches!(
+            owner.service_activity(anchor + Duration::from_secs(5)),
+            Err(WebError::Limit(
+                "browser activity applied acknowledgement timeout"
+            ))
+        ));
+    }
+
     #[test]
     fn applied_ack_preserves_pcm_epoch_already_observed_on_other_pipe() {
         let mut owner = recovery_tests::inert_owner();

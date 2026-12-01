@@ -1033,6 +1033,89 @@ fn assert_accelerated_first_paint_timeout(
 }
 
 #[test]
+fn queued_gpu_frame_at_the_startup_deadline_keeps_acceleration_after_cpu_seed() {
+    use crate::cef_frames::{FrameSender, GpuPaint, Pixels};
+
+    let runtime = Runtime::new();
+    let (mut owner, config, copy_peer, frame_peer) = gpu_owner(&runtime, Arc::new(CopySink));
+    let (_status, _pcm_peer) = expire_first_paint_with_clean_status_and_pcm(&mut owner);
+    owner.startup_deadline_ns = u64::MAX;
+
+    let mut sender = FrameSender::new(frame_peer, owner.epoch());
+    let seed_header = Header {
+        kind: 1,
+        generation: owner.generation(),
+        sequence: 1,
+        nanos: 0,
+        width: 1,
+        height: 1,
+        payload: 4,
+    };
+    sender.begin(seed_header, vec![0x7f; 4]).unwrap();
+    send_paint(&mut sender, seed_header.sequence);
+    let until = Instant::now() + Duration::from_secs(1);
+    let seed = loop {
+        match owner.poll_frame().unwrap() {
+            CefPoll::Frame(seed) => break seed,
+            CefPoll::Pending => assert!(Instant::now() < until, "CPU seed was not delivered"),
+            CefPoll::Stopped => panic!("session stopped before the CPU seed was delivered"),
+        }
+    };
+    assert_eq!(seed.sequence, seed_header.sequence);
+    assert!(seed.gpu_slot().is_none());
+    assert!(owner.first_paint.is_some());
+    assert!(!owner.gpu_ready);
+    owner.activity.paint_floor = seed.sequence;
+    owner.recycle_paint(seed).unwrap();
+
+    let request = cef_gpu_frames::Request {
+        generation: owner.generation(),
+        sequence: seed_header.sequence + 1,
+        ..gpu_copy_request()
+    };
+    let source = File::open("/dev/null").unwrap();
+    assert_eq!(
+        cef_gpu_frames::copy(&copy_peer, request, source.as_fd()),
+        Ok(cef_gpu_frames::CopyOutcome::Copied)
+    );
+    sender
+        .begin_view_damage(
+            Header {
+                sequence: request.sequence,
+                payload: 0,
+                ..seed_header
+            },
+            Pixels::Gpu(GpuPaint {
+                slot: request.slot,
+                copy_sequence: request.sequence,
+            }),
+            crate::cef_damage::Damage::Full,
+            1,
+            0,
+            true,
+        )
+        .unwrap();
+    send_paint(&mut sender, request.sequence);
+    assert!(owner.paint_update_waiting());
+    owner.startup_deadline_ns = crate::audio::monotonic_nanos().saturating_sub(1);
+
+    let CefPoll::Frame(frame) = owner.poll_frame().unwrap() else {
+        panic!("expected the queued GPU frame at the startup deadline");
+    };
+    assert_eq!(frame.generation, owner.generation());
+    assert_eq!(frame.sequence, request.sequence);
+    assert_eq!(frame.gpu_slot().map(|slot| slot.index), Some(0));
+    assert!(owner.gpu_ready);
+    owner.recycle_paint(frame).unwrap();
+    assert!(
+        config
+            .launch_frame_path(true, |sink| Ok(sink.is_some()))
+            .unwrap(),
+        "a queued GPU frame above the paint floor must prevent the next launch from falling back"
+    );
+}
+
+#[test]
 fn first_frame_queued_at_the_accelerated_deadline_survives_audio_polling() {
     let runtime = Runtime::new();
     let (mut owner, _config, _copy_peer, frame_peer) = gpu_owner(&runtime, Arc::new(Sink));
@@ -1405,6 +1488,138 @@ fn first_gpu_paint_while_pausing_prevents_startup_timeout_and_cpu_fallback() {
         );
         owner.stop().unwrap();
     }
+}
+
+/// A non-accelerated owner with a pause requested before the first Ready.
+fn pausing_cpu_owner(
+    first_paint: Option<Instant>,
+    startup_deadline_ns: u64,
+) -> (CefSession, File, File) {
+    use crate::{CefBrowserActivity, CefBrowserActivityStatus};
+
+    let mut owner = CefSession::inert();
+    owner.terminal = None;
+    owner.cleanup_failure = None;
+    let (host, frame_peer) = crate::cef_frames::pair().unwrap();
+    owner.frames = Some(crate::cef_frames::FrameReceiver::with_identity(
+        host,
+        owner.epoch(),
+        owner.instance,
+        owner.generation,
+    ));
+    owner.first_paint = first_paint;
+    owner.startup_deadline_ns = startup_deadline_ns;
+    resource_counters(&mut owner, false);
+    let status = status_pipe(&mut owner);
+    let (reader, writer) = std::io::pipe().unwrap();
+    owner.input = Some(File::from(OwnedFd::from(writer)));
+    owner.child = Some(
+        Command::new("/usr/bin/cat")
+            .stdin(Stdio::from(reader))
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+
+    owner
+        .request_browser_activity(CefBrowserActivity::Paused)
+        .unwrap();
+    assert_eq!(
+        owner.browser_activity().unwrap(),
+        CefBrowserActivityStatus::Pausing
+    );
+    assert_eq!(owner.activity_clock_from, None);
+    (owner, status, frame_peer)
+}
+
+#[test]
+fn first_ready_frame_starts_the_activity_ack_clock() {
+    use crate::cef_frames::{FrameSender, Pixels};
+
+    // poll_frame uses the real clock; keep the startup budget far away.
+    let deadline = crate::audio::monotonic_nanos() + 30_000_000_000;
+    let (mut owner, mut status, frame_peer) = pausing_cpu_owner(None, deadline);
+    let mut sender = FrameSender::new(frame_peer, owner.epoch());
+    let ready = Header {
+        kind: 1,
+        generation: owner.generation,
+        sequence: 1,
+        nanos: 0,
+        width: 1,
+        height: 1,
+        payload: 4,
+    };
+    sender
+        .begin_view_damage(
+            ready,
+            Pixels::Cpu(vec![0, 0, 0, 255]),
+            crate::cef_damage::Damage::Full,
+            1,
+            0,
+            true,
+        )
+        .unwrap();
+    let until = Instant::now() + Duration::from_secs(1);
+    while sender.published_sequence() != Some(1) {
+        assert!(Instant::now() < until, "Ready frame was not sent");
+        sender.tick().unwrap();
+    }
+    while owner.activity_clock_from.is_none() {
+        assert!(Instant::now() < until, "Ready frame was not received");
+        status.write_all(&status_heartbeat().encode()).unwrap();
+        // While pausing, the paint proves progress but is not presented.
+        assert!(matches!(owner.poll_frame().unwrap(), CefPoll::Pending));
+        std::thread::yield_now();
+    }
+    assert!(matches!(
+        owner.frames.as_ref().unwrap().document_state(),
+        crate::CefDocumentState::Ready { .. }
+    ));
+    assert!(owner.first_paint.is_some());
+    let anchor = owner.activity_clock_from.unwrap();
+    owner
+        .service_activity(anchor + Duration::from_secs(5) - Duration::from_nanos(1))
+        .unwrap();
+    assert!(matches!(
+        owner.service_activity(anchor + Duration::from_secs(5)),
+        Err(WebError::Limit(
+            "browser activity applied acknowledgement timeout"
+        ))
+    ));
+    owner.stop().unwrap();
+}
+
+#[test]
+fn startup_budget_end_starts_the_activity_ack_clock_without_ready() {
+    use crate::CefBrowserActivityStatus;
+
+    let deadline = 31_000_000_000;
+    // A paint was seen while the document is still Pending; Ready never arrives.
+    let (mut owner, mut status, _frame_peer) = pausing_cpu_owner(Some(Instant::now()), deadline);
+    health_with_heartbeat(&mut owner, &mut status, deadline - 1).unwrap();
+    assert_eq!(
+        owner.browser_activity().unwrap(),
+        CefBrowserActivityStatus::Pausing
+    );
+    assert_eq!(owner.activity_clock_from, None);
+    owner
+        .service_activity(Instant::now() + Duration::from_secs(60))
+        .expect("startup readiness bounds the pause before its budget ends");
+
+    health_with_heartbeat(&mut owner, &mut status, deadline).unwrap();
+    let anchor = owner
+        .activity_clock_from
+        .expect("the end of the startup budget starts the activity clock");
+    owner
+        .service_activity(anchor + Duration::from_secs(5) - Duration::from_nanos(1))
+        .unwrap();
+    assert!(matches!(
+        owner.service_activity(anchor + Duration::from_secs(5)),
+        Err(WebError::Limit(
+            "browser activity applied acknowledgement timeout"
+        ))
+    ));
+    owner.stop().unwrap();
 }
 
 fn health_with_heartbeat(
