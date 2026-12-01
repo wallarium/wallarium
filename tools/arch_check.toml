@@ -1,0 +1,103 @@
+# Rules checked by tools/arch_check.py.
+#
+# [deps] lists direct dependencies between workspace crates wlr-* from
+# [dependencies] and [target.*.dependencies]. The source is the section
+# "Правила зависимостей" in docs/architecture.md. Update both tables together.
+[deps]
+wlr-app = [
+    "wlr-audio", "wlr-content", "wlr-control", "wlr-host-env", "wlr-platform",
+    "wlr-process", "wlr-render", "wlr-script", "wlr-shader-worker", "wlr-video",
+    "wlr-web",
+]
+wlr-audio = []
+wlr-content = ["wlr-cpu", "wlr-script-protocol"]
+wlr-control = ["wlr-process"]
+wlr-cpu = []
+wlr-gui = ["wlr-control", "wlr-host-env"]
+wlr-host-env = []
+wlr-platform = ["wlr-control"]
+wlr-process = []
+wlr-render = ["wlr-content", "wlr-cpu"]
+wlr-script = ["wlr-process", "wlr-script-protocol"]
+wlr-script-protocol = []
+wlr-shader-worker = ["wlr-content", "wlr-cpu", "wlr-process"]
+wlr-video = ["wlr-audio", "wlr-host-env", "wlr-process"]
+wlr-web = ["wlr-content", "wlr-control", "wlr-host-env", "wlr-process"]
+
+[[exception]]
+check = "spawn"
+path = "crates/wlr-app/src/bench/matrix.rs"
+reason = "The developer benchmark runs the product binary directly for each measurement."
+debt = "none"
+
+[[exception]]
+check = "spawn"
+path = "crates/wlr-app/src/manager_runtime.rs"
+reason = "The manager launches the display worker directly while it owns the worker lifecycle."
+debt = "manager-display-worker-supervised"
+
+[[exception]]
+check = "spawn"
+path = "crates/wlr-app/src/service_supervisor.rs"
+reason = "The manager queries its own user service with systemctl under a deadline."
+debt = "none"
+
+[[exception]]
+check = "spawn"
+path = "crates/wlr-gui/src/bin/wallarium-picker/main.rs"
+reason = "The picker hands off the wallpaper folder to the desktop file manager."
+debt = "none"
+
+[[exception]]
+check = "spawn"
+path = "crates/wlr-gui/src/bin/wallarium-tray/linux.rs"
+reason = "The Linux tray starts the picker as a separate desktop app."
+debt = "none"
+
+[[exception]]
+check = "spawn"
+path = "crates/wlr-gui/src/bin/wallarium-tray/macos.rs"
+reason = "The macOS tray starts the picker as a separate desktop app."
+debt = "none"
+
+[[exception]]
+check = "spawn"
+path = "crates/wlr-gui/src/service/common.rs"
+reason = "The GUI runs systemctl or launchctl for service control and uses install to stage executable scripts."
+debt = "none"
+
+[[exception]]
+check = "spawn"
+path = "crates/wlr-gui/src/system_scheme.rs"
+reason = "The GUI reads the macOS interface style with the defaults command."
+debt = "none"
+
+[[exception]]
+check = "spawn"
+path = "crates/wlr-process/src/supervisor.rs"
+reason = "The supervisor starts the child it owns and monitors."
+debt = "none"
+
+[[exception]]
+check = "spawn"
+path = "crates/wlr-web/src/browser.rs"
+reason = "The browser probe launches its browser through bubblewrap and owns the resulting child."
+debt = "web-cef-launch-supervised"
+
+[[exception]]
+check = "spawn"
+path = "crates/wlr-web/src/cef_caps.rs"
+reason = "The trusted bootstrap invokes the sandbox executable directly after checking its own kernel limits."
+debt = "web-cef-launch-supervised"
+
+[[exception]]
+check = "spawn"
+path = "crates/wlr-web/src/cef_session.rs"
+reason = "The session launches the prepared CEF helper command directly and tracks its scope."
+debt = "web-cef-launch-supervised"
+
+[[exception]]
+check = "spawn"
+path = "crates/wlr-web/src/sandbox.rs"
+reason = "The sandbox runs systemctl directly to stop the owned scope and clear failed state."
+debt = "web-cef-launch-supervised"
