@@ -823,10 +823,6 @@ def run_project(project, by_id, opts):
             record['animation'] = animation_check(project, by_id, opts, log_path, record)
     record['degraded'] = degradations(log_path.read_text(errors='replace'))
     record['class'], record['reason'] = auto_class(record)
-    # Keep the RGB spread internal to classification and out of results.jsonl.
-    for cap in record['captures']:
-        if cap.get('stats') is not None:
-            del cap['stats']['channel_std']
     return record
 
 
