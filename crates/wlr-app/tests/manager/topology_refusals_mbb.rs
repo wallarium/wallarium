@@ -596,7 +596,7 @@ fn assert_shared_launch_expires_behind_retiring_root(next_id: &str) {
         ..fixture.server().desired[name].clone()
     });
     let id = next_id.to_owned();
-    crate::manager_runtime::topology_merge::seam::plan_with(move |assignments, _, _| {
+    crate::manager_runtime::topology_apply::merge::seam::plan_with(move |assignments, _, _| {
         TopologyPlan {
             processes: vec![PlannedProcess::Shared {
                 id: id.clone(),
@@ -672,7 +672,10 @@ fn assert_shared_launch_expires_behind_retiring_root(next_id: &str) {
     });
     assert!(fixture.server().recovery.has_generation(running));
     let other_recovery = (next_id != "desk").then(|| {
-        let problem = Problem::new(ProblemCode::AudioFailed, "another cleanup requirement");
+        let problem = wlr_control::protocol::Problem::new(
+            ProblemCode::AudioFailed,
+            "another cleanup requirement",
+        );
         fixture
             .server()
             .state

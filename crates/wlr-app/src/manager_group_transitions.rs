@@ -1918,12 +1918,12 @@ impl Server {
             return Ok(true);
         }
         let running = self.groups.get(id);
-        if let Some(group) = running {
-            if generation_runs(self, group, &specification) {
-                // A healthy generation runs it already (an automatic
-                // restart won, or a refused candidate rolled back).
-                return Ok(true);
-            }
+        if let Some(group) = running
+            && generation_runs(self, group, &specification)
+        {
+            // A healthy generation runs it already (an automatic
+            // restart won, or a refused candidate rolled back).
+            return Ok(true);
         }
         // Let the current preparation and handoff finish before launching
         // the merge (decision `shared/output-owners`). The launch stays owed
