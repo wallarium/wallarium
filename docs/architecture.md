@@ -70,8 +70,8 @@ wlr-video.
   и platform (типизация режима частоты кадров). Сервер проверяет wire-назначения
   тем же строгим валидатором хранилища.
 - wlr-process зависит только от системных вызовов (rustix) и не знает о
-  потребителях. От него зависят лаунчеры worker’ов (shader-worker, script, web,
-  host) и wlr-control на macOS. Потребитель объявляет зависимость под тем `cfg`,
+  потребителях. От него зависят лаунчеры worker’ов (shader-worker, script, video,
+  web, host) и wlr-control на macOS. Потребитель объявляет зависимость под тем `cfg`,
   где механизм есть, и сам отказывает `Unsupported` на остальных ОС.
 - Только host (wlr-app) знает обо всех компонентах показа и собирает их; wlr-gui
   с host связывает только протокол управления. Логика
@@ -278,19 +278,24 @@ FFI известны allocator, владелец и срок жизни.
   поставляемые в бандле `.app`, доверяются по месту (`Contents/MacOS`,
   `Contents/Helpers`, бандл и всё внутри — root или пользователь, без записи для
   группы и остальных).
-- Дочерние worker’ы (shader и все четыре входа script) запускает и гасит один
-  супервизор `wlr_process::supervisor::Supervised`: у каждого своя группа
-  процессов, kill — всей группе, выход наблюдается событием, а не опросом.
+- Дочерние worker’ы (shader, все четыре входа script, FFmpeg, ffprobe и VA-API
+  helper из wlr-video) запускает и гасит `wlr_process::supervisor::Supervised`.
+  Супервизор создаёт для каждого worker’а группу процессов, посылает сигнал
+  всей группе и наблюдает выход по событию.
   Окружение хоста не наследуется: worker видит только переменные, заданные
-  лаунчером явно (shader — никаких, script — `TZ`).
-  Лимиты вида worker’а — `wlr_process::limits::Profile`: супервизор ставит их
-  между fork и exec, worker повторяет их сам до чтения недоверенного ввода.
-  Профили: shader — `wlr-shader-worker` (`unix::PROFILE`), script —
-  `wlr-script` (`worker::LIVE_PROFILE` у свойства, текста и live scene,
-  `worker::SNAPSHOT_PROFILE` у разового snapshot: ещё и CPU).
+  лаунчером явно (shader — никаких, script — `TZ`, video — `LC_ALL=C` и заданные
+  у хоста `LIBVA_DRIVER_NAME` и `LIBVA_DRIVERS_PATH`).
+  Лимиты из `wlr_process::limits::Profile` супервизор ставит между fork и exec.
+  Worker’ы shader и script повторяют лимиты до чтения недоверенного ввода.
+  Профиль shader задан в `wlr-shader-worker` (`unix::PROFILE`), профили script —
+  в `wlr-script` (`worker::LIVE_PROFILE` у свойства, текста и live scene,
+  `worker::SNAPSHOT_PROFILE` с лимитом CPU у разового snapshot). Профиль video
+  задан в `wlr-video` (`process::VIDEO_PROFILE`, без лимита адресного
+  пространства из-за резервов драйверов VA-API). На Linux все эти профили
+  включают `no_new_privs`, профили shader и script также задают `RLIMIT_AS`.
   Shader worker обновляет мягкий лимит CPU на каждый запрос в пределах лимита
   процесса. Если сорвался обмен с процессом, который уже обслуживал запросы,
-  host один раз повторяет запрос в свежем процессе с исходным дедлайном. На Linux сохраняются RLIMIT_AS и no_new_privs.
+  host один раз повторяет запрос в свежем процессе с исходным дедлайном.
 - Пока адаптера нет, на прочих ОС адаптерные крейты собираются, но не работают:
   wlr-platform сохраняет контракт (`Presenter`, опции, ошибки), а `run`,
   перечисление outputs, проба compositor, idle и wake отвечают `Unsupported`;

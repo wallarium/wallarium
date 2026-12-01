@@ -1869,7 +1869,7 @@ for frame_id in (7, 9):
             assert!(matches!(pending, Ok(DecodePoll::Pending)), "{pending:?}");
             let child = &mut decoder.process.as_mut().unwrap().child;
             let pid = child.id();
-            child.kill().expect("send SIGKILL to the owned helper");
+            child.kill();
 
             let deadline = Instant::now() + Duration::from_secs(2);
             loop {

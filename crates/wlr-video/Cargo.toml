@@ -16,12 +16,18 @@ rustix.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
 
+[target.'cfg(unix)'.dependencies]
+wlr-process.workspace = true
+
 [build-dependencies]
 cc.workspace = true
 pkg-config.workspace = true
 
 [dev-dependencies]
 sha2.workspace = true
+
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+rustix = { workspace = true, features = ["process"] }
 
 [lints]
 workspace = true

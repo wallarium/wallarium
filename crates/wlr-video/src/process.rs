@@ -1,13 +1,14 @@
 //! Nonblocking, bounded subprocess pipes shared by probing and frame decoding.
 //!
 //! The pipes are Unix descriptors (a socket pair for stdout, `O_NONBLOCK`
-//! stderr, `poll` readiness). Without them, spawning refuses with
+//! stderr, `poll` readiness). The shared supervisor sets the worker limits and
+//! starts it with only the environment set on its command. Without Unix pipes, spawning refuses with
 //! `VideoError::Unsupported` before any child exists (decision `platform/cfg-module-boundary`).
 
 use std::{
     fs::File,
     io::{self, Read},
-    process::{Child, ChildStderr, Command},
+    process::{ChildStderr, Command, ExitStatus},
     thread,
     time::{Duration, Instant},
 };
@@ -19,6 +20,11 @@ use std::{
 
 #[cfg(unix)]
 use rustix::fs::{self, OFlags};
+#[cfg(unix)]
+use wlr_process::{
+    limits::{Profile, Resource},
+    supervisor::Supervised,
+};
 
 /// Read end of the child's stdout.
 #[cfg(unix)]
@@ -32,13 +38,75 @@ use crate::{PrepareCancel, VideoError};
 /// Maximum time spent reaping a child after kill; kernel stalls become an explicit error.
 const STOP_TIMEOUT: Duration = Duration::from_millis(500);
 
+/// Cap descriptors and regular-file writes, and disable core dumps and privilege gains.
+/// A fixed address-space cap can break VA-API drivers that reserve tens of GiB
+/// of virtual addresses (e.g. NVIDIA's CUDA backend), silently falling back to CPU.
+#[cfg(unix)]
+static VIDEO_PROFILE: Profile = Profile {
+    limits: &[
+        (Resource::CoreSize, 0),
+        (Resource::OpenFiles, 256),
+        (Resource::FileSize, 64 << 20),
+    ],
+    #[cfg(target_os = "linux")]
+    no_new_privs: true,
+};
+
+/// Keep explicit libva driver selection so a configured host can still decode in hardware.
+#[cfg(unix)]
+const FORWARDED_ENVIRONMENT: [&str; 2] = ["LIBVA_DRIVER_NAME", "LIBVA_DRIVERS_PATH"];
+
+/// Off Unix, spawning fails before a child can be owned.
+#[cfg(not(unix))]
+#[derive(Debug)]
+pub(crate) enum Supervised {}
+
+#[cfg(not(unix))]
+enum Unconfirmed {}
+
+#[cfg(not(unix))]
+impl Unconfirmed {
+    fn reason(&self) -> &str {
+        match *self {}
+    }
+}
+
+#[cfg(not(unix))]
+impl Supervised {
+    pub(crate) fn id(&self) -> u32 {
+        match *self {}
+    }
+
+    fn kill(&mut self) {
+        match *self {}
+    }
+
+    fn try_reap(&mut self) -> io::Result<Option<ExitStatus>> {
+        match *self {}
+    }
+
+    fn reaped(&self) -> Option<ExitStatus> {
+        match *self {}
+    }
+
+    fn retire_until(&mut self, _deadline: Instant) -> Result<ExitStatus, Unconfirmed> {
+        match *self {}
+    }
+
+    fn kill_and_reap(&mut self) -> io::Result<ExitStatus> {
+        match *self {}
+    }
+
+    fn terminal_uncertainty(&self) -> Option<&str> {
+        match *self {}
+    }
+}
+
 #[derive(Debug)]
 pub(crate) struct Process {
-    pub(crate) child: Child,
+    pub(crate) child: Supervised,
     pub(crate) stdout: StdoutPipe,
     pub(crate) stderr: ChildStderr,
-    reaped: bool,
-    kill_sent: bool,
     retiring_since: Option<Instant>,
     #[cfg(test)]
     reap_gate: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
@@ -52,6 +120,7 @@ impl Process {
     #[cfg(unix)]
     fn spawn_owned(command: &mut Command, input: &File) -> Result<Self, OwnedProcessFailure> {
         Self::spawn_owned_with_setup(command, input, |process| {
+            process.stdout.set_nonblocking(true)?;
             let flags = fs::fcntl_getfl(&process.stderr).map_err(io::Error::from)?;
             fs::fcntl_setfl(&process.stderr, flags | OFlags::NONBLOCK).map_err(io::Error::from)?;
             Ok(())
@@ -71,41 +140,33 @@ impl Process {
         setup: impl FnOnce(&mut Self) -> Result<(), VideoError>,
     ) -> Result<Self, OwnedProcessFailure> {
         let (stdout, writer) = UnixStream::pair().map_err(VideoError::from)?;
-        stdout.set_nonblocking(true).map_err(VideoError::from)?;
-        let child = command
+        let (stderr_reader, stderr_writer) = io::pipe()?;
+        command
             .stdin(Stdio::from(crate::ffmpeg_input::independent(input)?))
             .stdout(Stdio::from(OwnedFd::from(writer)))
-            .stderr(Stdio::piped())
-            .env("LC_ALL", "C")
-            .spawn();
+            .stderr(Stdio::from(OwnedFd::from(stderr_writer)))
+            .env("LC_ALL", "C");
+        for name in FORWARDED_ENVIRONMENT {
+            if let Some(value) = std::env::var_os(name) {
+                command.env(name, value);
+            }
+        }
+        let child = Supervised::spawn(command, &VIDEO_PROFILE);
         // Release retained parent writers even when spawning failed.
-        command.stdout(Stdio::null()).stdin(Stdio::null());
-        let mut child = child.map_err(VideoError::from)?;
-        let Some(stderr) = child.stderr.take() else {
-            return Err(OwnedProcessFailure::retire(
-                VideoError::Protocol("missing stderr pipe"),
-                RetainedChild::Bare {
-                    child,
-                    reaped: false,
-                    kill_sent: false,
-                },
-            ));
-        };
+        command
+            .stdout(Stdio::null())
+            .stdin(Stdio::null())
+            .stderr(Stdio::null());
         let mut process = Self {
-            child,
+            child: child.map_err(VideoError::from)?,
             stdout,
-            stderr,
-            reaped: false,
-            kill_sent: false,
+            stderr: ChildStderr::from(OwnedFd::from(stderr_reader)),
             retiring_since: None,
             #[cfg(test)]
             reap_gate: None,
         };
         if let Err(error) = setup(&mut process) {
-            return Err(OwnedProcessFailure::retire(
-                error,
-                RetainedChild::Process(process),
-            ));
+            return Err(OwnedProcessFailure::retire(error, process));
         }
         Ok(process)
     }
@@ -113,31 +174,35 @@ impl Process {
     /// One kill request followed by nonblocking reap attempts; ownership stays here.
     pub(crate) fn poll_stop(&mut self) -> Result<bool, VideoError> {
         self.retiring_since.get_or_insert_with(Instant::now);
-        #[cfg(test)]
-        if self
-            .reap_gate
-            .as_ref()
-            .is_some_and(|gate| !gate.load(std::sync::atomic::Ordering::Acquire))
-        {
-            if !self.kill_sent {
-                self.child.kill()?;
-                self.kill_sent = true;
-            }
+        if self.reap_held() {
+            self.child.kill();
             return Ok(false);
         }
-        poll_child(&mut self.child, &mut self.reaped, &mut self.kill_sent)
+        if self.child.try_reap()?.is_none() {
+            self.child.kill();
+            if self.child.try_reap()?.is_none() {
+                return Ok(false);
+            }
+        }
+        match self.child.terminal_uncertainty() {
+            Some(reason) => Err(VideoError::Cleanup(reason.into())),
+            None => Ok(true),
+        }
     }
 
     pub(crate) fn stop(&mut self) -> Result<(), VideoError> {
         let deadline = *self.retiring_since.get_or_insert_with(Instant::now) + STOP_TIMEOUT;
-        loop {
-            if self.poll_stop()? {
-                return Ok(());
+        if self.reap_held() {
+            self.child.kill();
+            thread::sleep(deadline.saturating_duration_since(Instant::now()));
+            return Err(VideoError::Timeout("reaping decoder"));
+        }
+        match self.child.retire_until(deadline) {
+            Ok(_) => Ok(()),
+            Err(_) if self.child.reaped().is_none() && Instant::now() >= deadline => {
+                Err(VideoError::Timeout("reaping decoder"))
             }
-            if Instant::now() >= deadline {
-                return Err(VideoError::Timeout("reaping decoder"));
-            }
-            thread::sleep(Duration::from_millis(2));
+            Err(error) => Err(VideoError::Cleanup(error.reason().into())),
         }
     }
 
@@ -160,11 +225,26 @@ impl Process {
     /// Dedicated decoder-worker quarantine, used only after a failed bounded stop.
     /// Never return while an actual child is still owned and unreaped.
     pub(crate) fn quarantine(&mut self) {
-        while !self.reaped {
-            let _ = self.poll_stop();
-            if !self.reaped {
+        while self.reap_held() {
+            thread::sleep(Duration::from_millis(2));
+        }
+        while self.child.reaped().is_none() {
+            if self.child.kill_and_reap().is_err() {
                 thread::sleep(Duration::from_millis(2));
             }
+        }
+    }
+
+    fn reap_held(&self) -> bool {
+        #[cfg(test)]
+        {
+            self.reap_gate
+                .as_ref()
+                .is_some_and(|gate| !gate.load(std::sync::atomic::Ordering::Acquire))
+        }
+        #[cfg(not(test))]
+        {
+            false
         }
     }
 
@@ -177,73 +257,30 @@ impl Process {
         self.reap_gate = Some(gate);
     }
 
-    pub(crate) fn status(&mut self) -> Result<Option<std::process::ExitStatus>, VideoError> {
-        let status = self.child.try_wait()?;
-        self.reaped |= status.is_some();
-        Ok(status)
+    pub(crate) fn status(&mut self) -> Result<Option<ExitStatus>, VideoError> {
+        self.child.try_reap().map_err(VideoError::from)
     }
 }
 
 /// Only failed preparation paths own this guard. Its emergency Drop may block;
 /// callers must keep it on a dedicated preparation/producer worker, never a UI actor.
 #[derive(Debug)]
-pub(crate) enum RetainedChild {
-    Process(Process),
-    Bare {
-        child: Child,
-        reaped: bool,
-        kill_sent: bool,
-    },
-}
+pub(crate) struct RetainedChild(Process);
+
 impl RetainedChild {
     pub(crate) fn poll_stop(&mut self) -> Result<bool, VideoError> {
-        match self {
-            Self::Process(process) => process.poll_stop(),
-            Self::Bare {
-                child,
-                reaped,
-                kill_sent,
-            } => poll_child(child, reaped, kill_sent),
-        }
+        self.0.poll_stop()
     }
+
     pub(crate) fn retirement_pending(&self) -> bool {
-        match self {
-            Self::Process(process) => !process.reaped,
-            Self::Bare { reaped, .. } => !reaped,
-        }
+        self.0.child.reaped().is_none()
     }
 }
+
 impl Drop for RetainedChild {
     fn drop(&mut self) {
-        while self.retirement_pending() {
-            let _ = self.poll_stop();
-            if self.retirement_pending() {
-                thread::sleep(Duration::from_millis(2));
-            }
-        }
+        self.0.quarantine();
     }
-}
-fn poll_child(
-    child: &mut Child,
-    reaped: &mut bool,
-    kill_sent: &mut bool,
-) -> Result<bool, VideoError> {
-    if *reaped {
-        return Ok(true);
-    }
-    if child.try_wait()?.is_some() {
-        *reaped = true;
-        return Ok(true);
-    }
-    if !*kill_sent {
-        // Mark only an accepted kill; transient errors can be retried explicitly.
-        child.kill()?;
-        *kill_sent = true;
-    }
-    if child.try_wait()?.is_some() {
-        *reaped = true;
-    }
-    Ok(*reaped)
 }
 
 #[derive(Debug)]
@@ -269,39 +306,23 @@ impl From<io::Error> for OwnedProcessFailure {
     }
 }
 impl OwnedProcessFailure {
-    fn retire(error: VideoError, mut owner: RetainedChild) -> Self {
-        let since = Instant::now();
-        let deadline = since + STOP_TIMEOUT;
-        loop {
-            match owner.poll_stop() {
-                Ok(true) => {
-                    return Self {
-                        error,
-                        cleanup: None,
-                        pending: None,
-                        retiring_since: Some(since),
-                    };
-                }
-                Err(cleanup) => {
-                    return Self {
-                        error,
-                        cleanup: Some(cleanup.to_string().into()),
-                        pending: Some(Box::new(owner)),
-                        retiring_since: Some(since),
-                    };
-                }
-                Ok(false) if Instant::now() >= deadline => {
-                    return Self {
-                        error,
-                        cleanup: Some("probe retirement deadline".into()),
-                        pending: Some(Box::new(owner)),
-                        retiring_since: Some(since),
-                    };
-                }
-                Ok(false) => thread::sleep(Duration::from_millis(2)),
-            }
+    #[cfg(unix)]
+    fn retire(error: VideoError, mut process: Process) -> Self {
+        let since = *process.retiring_since.get_or_insert_with(Instant::now);
+        let cleanup = match process.stop() {
+            Ok(()) => None,
+            Err(VideoError::Timeout(_)) => Some("probe retirement deadline".into()),
+            Err(cleanup) => Some(cleanup.to_string().into()),
+        };
+        let pending = cleanup.as_ref().map(|_| Box::new(RetainedChild(process)));
+        Self {
+            error,
+            cleanup,
+            pending,
+            retiring_since: Some(since),
         }
     }
+
     /// Compatibility failure path: quarantine locally, preserving the original API.
     /// This emergency cleanup can outlive the normal preparation deadline.
     pub(crate) fn finish(mut self) -> VideoError {
@@ -311,16 +332,6 @@ impl OwnedProcessFailure {
                 VideoError::Cleanup(format!("{}; retirement failed: {fault}", self.error).into())
             }
             None => self.error,
-        }
-    }
-}
-
-impl Drop for Process {
-    fn drop(&mut self) {
-        if !self.reaped {
-            // Explicit stop owns bounded reaping. Drop never waits on the child.
-            let _ = self.child.kill();
-            let _ = self.child.try_wait();
         }
     }
 }
@@ -380,7 +391,7 @@ fn capture_owned_process(
         loop {
             control.check_stage("ffprobe-capture", started, format_args!(
                 "owner=probe pid={} reaped={} stdout_eof={} stderr_eof={} stdout_bytes={} stderr_bytes={}",
-                process.child.id(), process.reaped, stdout_eof, stderr_eof, output.len(), error_bytes,
+                process.child.id(), process.child.reaped().is_some(), stdout_eof, stderr_eof, output.len(), error_bytes,
             ))?;
             if let Some(count) = read_available(&mut process.stdout, &mut buffer)? {
                 stdout_eof |= count == 0;
@@ -422,7 +433,7 @@ fn capture_owned_process(
                 VideoError::Cleanup("probe retirement failed after capture".into())
             }),
             cleanup: Some(cleanup.to_string().into()),
-            pending: Some(Box::new(RetainedChild::Process(process))),
+            pending: Some(Box::new(RetainedChild(process))),
             retiring_since: Some(since),
         }),
     }
@@ -501,6 +512,151 @@ mod tests {
         fn drop(&mut self) {
             let _ = std::fs::remove_file(&self.pid_file);
             let _ = std::fs::remove_dir(self.pid_file.parent().expect("private test directory"));
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    mod confinement {
+        use super::*;
+        use rustix::{
+            io::Errno,
+            process::{self, Pid, PidfdFlags, Signal, WaitOptions},
+        };
+        use std::{fs, os::unix::ffi::OsStrExt, path::Path};
+
+        #[test]
+        fn video_child_runs_confined_with_explicit_environment() {
+            let input = File::open("/dev/null").unwrap();
+            let control = PrepareCancel::new();
+            let limits = capture_controlled(
+                Command::new("/bin/sh").args([
+                    "-c",
+                    "/usr/bin/grep '^NoNewPrivs:' /proc/self/status; \
+                     /usr/bin/grep '^Max core file size ' /proc/self/limits",
+                ]),
+                &input,
+                &control,
+            )
+            .expect("capture child limits");
+            let limits = std::str::from_utf8(&limits).unwrap();
+            assert!(
+                limits.lines().any(|line| line == "NoNewPrivs:\t1"),
+                "{limits}"
+            );
+            let core = limits
+                .lines()
+                .find_map(|line| line.strip_prefix("Max core file size"))
+                .expect("child core limit");
+            assert_eq!(
+                core.split_whitespace().collect::<Vec<_>>(),
+                ["0", "0", "bytes"]
+            );
+
+            let environment =
+                capture_controlled(Command::new("/usr/bin/env").arg("-0"), &input, &control)
+                    .expect("capture child environment");
+            let entries: Vec<_> = environment
+                .strip_suffix(&[0])
+                .expect("NUL-terminated environment")
+                .split(|&byte| byte == 0)
+                .map(|entry| {
+                    let separator = entry
+                        .iter()
+                        .position(|&byte| byte == b'=')
+                        .expect("environment assignment");
+                    (&entry[..separator], &entry[separator + 1..])
+                })
+                .collect();
+            let unexpected: Vec<_> = entries
+                .iter()
+                .map(|&(name, _)| name)
+                .filter(|&name| {
+                    ![
+                        b"LC_ALL".as_slice(),
+                        b"LIBVA_DRIVER_NAME",
+                        b"LIBVA_DRIVERS_PATH",
+                    ]
+                    .contains(&name)
+                })
+                .map(String::from_utf8_lossy)
+                .collect();
+            assert!(
+                unexpected.is_empty(),
+                "unexpected environment names: {unexpected:?}"
+            );
+            assert!(entries.contains(&(b"LC_ALL", b"C")), "expected LC_ALL=C");
+            for name in ["LIBVA_DRIVER_NAME", "LIBVA_DRIVERS_PATH"] {
+                let expected = std::env::var_os(name);
+                let actual = entries
+                    .iter()
+                    .find_map(|&(key, value)| (key == name.as_bytes()).then_some(value));
+                assert!(
+                    actual == expected.as_deref().map(OsStrExt::as_bytes),
+                    "unexpected value or presence of {name}"
+                );
+            }
+        }
+
+        #[test]
+        fn video_child_is_killed_with_its_process_group() {
+            // Adopt and reap this fixture's orphan even when PID 1 does not reap.
+            struct RestoreSubreaper(Option<Pid>);
+            impl Drop for RestoreSubreaper {
+                fn drop(&mut self) {
+                    process::set_child_subreaper(self.0).expect("restore test subreaper");
+                }
+            }
+            let _restore = RestoreSubreaper(process::child_subreaper().unwrap());
+            process::set_child_subreaper(Some(Pid::INIT)).expect("adopt the test grandchild");
+            let probe = HangingProbe::new();
+            let mut decoder = Process::spawn(
+                Command::new("/bin/sh")
+                    .args(["-c", "/bin/sleep 30 & echo $! > \"$1\"; wait", "group-test"])
+                    .arg(&probe.pid_file),
+                &File::open("/dev/null").unwrap(),
+            )
+            .expect("spawn decoder fixture");
+            let started = Instant::now() + Duration::from_secs(2);
+            let grandchild = loop {
+                if let Ok(contents) = fs::read_to_string(&probe.pid_file)
+                    && let Some(line) = contents.strip_suffix('\n')
+                {
+                    break Pid::from_raw(line.parse().unwrap()).expect("grandchild PID");
+                }
+                assert!(Instant::now() < started, "grandchild did not start");
+                thread::sleep(Duration::from_millis(2));
+            };
+            let grandchild_fd =
+                process::pidfd_open(grandchild, PidfdFlags::empty()).expect("pin test grandchild");
+            let proc_path = format!("/proc/{}", grandchild.as_raw_pid());
+            let proc_path = Path::new(&proc_path);
+            decoder.stop().expect("stop decoder fixture");
+            let deadline = Instant::now() + Duration::from_secs(2);
+            loop {
+                match process::waitpid(Some(grandchild), WaitOptions::NOHANG) {
+                    Ok(Some((_, status))) => {
+                        assert_eq!(status.terminating_signal(), Some(Signal::KILL.as_raw()));
+                        break;
+                    }
+                    // The shell can reap its child before the group kill finishes.
+                    Err(Errno::CHILD) if !proc_path.exists() => break,
+                    Ok(None) | Err(Errno::CHILD | Errno::INTR) => (),
+                    Err(error) => panic!("wait for the adopted grandchild: {error}"),
+                }
+                if Instant::now() >= deadline {
+                    match process::pidfd_send_signal(&grandchild_fd, Signal::KILL) {
+                        Ok(()) | Err(Errno::SRCH) => (),
+                        Err(error) => panic!("clean up test grandchild: {error}"),
+                    }
+                    match process::waitpid(Some(grandchild), WaitOptions::empty()) {
+                        Ok(_) | Err(Errno::CHILD) => (),
+                        Err(error) => panic!("reap test grandchild after cleanup: {error}"),
+                    }
+                    panic!("grandchild survived the decoder's group kill");
+                }
+                thread::sleep(Duration::from_millis(2));
+            }
+            assert!(!proc_path.exists(), "grandchild still exists after reap");
         }
     }
 
@@ -656,19 +812,6 @@ mod owned_retirement_tests {
             "late reap must not clear prior uncertainty"
         );
         assert_eq!(failure.retiring_since, Some(clock));
-        assert!(!std::path::Path::new(&format!("/proc/{pid}")).exists());
-    }
-
-    #[test]
-    fn missing_pipe_fallback_guard_reaps_actual_bare_child() {
-        let child = Command::new("/bin/sleep").arg("30").spawn().unwrap();
-        let pid = child.id();
-        let owner = RetainedChild::Bare {
-            child,
-            reaped: false,
-            kill_sent: false,
-        };
-        drop(owner);
         assert!(!std::path::Path::new(&format!("/proc/{pid}")).exists());
     }
 
