@@ -296,6 +296,38 @@ fn lagged_resync_skips_status_changes_covered_by_the_snapshot() {
 }
 
 #[test]
+fn closing_hub_skips_status_changes_covered_by_lagged_resync() {
+    let hub = Arc::new(Hub::new(status(0)));
+    let mut subscription = hub.subscribe().unwrap();
+    let overflow_revision = SUBSCRIBER_BUFFER as u64 + 1;
+    for revision in 1..=overflow_revision {
+        assert!(hub.publish(status(revision)));
+    }
+    assert!(matches!(subscription.next(Duration::ZERO), Next::Lagged));
+
+    let revision = overflow_revision + 1;
+    assert!(hub.publish(status(revision)));
+    let terminal = Event::Transaction {
+        output: "A".into(),
+        phase: v1::TransactionPhase::Failed,
+        revision,
+        message: None,
+        code: Some(v1::RejectedCode::Superseded),
+        applied: None,
+    };
+    hub.close_all(vec![terminal.clone()]);
+    let (snapshot_seq, snapshot) = subscription.resync();
+    assert_eq!(snapshot_seq, subscription.initial.0 + revision);
+    assert_eq!(snapshot.revision, revision);
+
+    assert!(matches!(
+        subscription.next(Duration::ZERO),
+        Next::Event(HubItem::Other(event)) if *event == terminal
+    ));
+    assert!(matches!(subscription.next(Duration::ZERO), Next::Closed));
+}
+
+#[test]
 fn output_names_follow_the_protocol_alphabet() {
     assert!(wlr_control::protocol::valid_output_name("HDMI-A-1"));
     assert!(wlr_control::protocol::valid_output_name("eDP-1.2:x_y"));

@@ -363,7 +363,7 @@ pub(crate) fn cli(mut args: impl Iterator<Item = String>) -> Result<()> {
 /// Total time the CLI keeps retrying a request the controller has not taken yet.
 const CLIENT_RETRY_BUDGET: Duration = Duration::from_secs(2);
 /// Whole `quiesce` (unit ExecStop) budget: handshake, bounded manager
-/// steps, the durable quiescent save and actual process exit. The save is
+/// steps, the subscription drain, the durable quiescent save and actual process exit. The save is
 /// fsyncs that a loaded disk stalls for seconds (live 2026-11-23 13:34: a
 /// clean Shared stop answered after a 12 s budget had run out and the unit
 /// failed), so the budget is the release unit's stop window less the
@@ -386,7 +386,8 @@ const UNIT_QUERY_REAP_WAIT: Duration = Duration::ZERO;
 /// shares a deadline between two unit queries and may reap one failed query.
 /// The first attestation precedes the commit and readiness window and the
 /// offer/accept exchange. The second precedes grace (including the final
-/// readiness check, Shared root stop delivery and subscriber drain),
+/// readiness check and Shared root stop delivery), the minimum subscriber
+/// drain after grace,
 /// escalation reap, the shared audio and observer waits, and the final reply.
 /// Durable Store I/O uses the remaining client budget.
 const QUIESCE_MANAGER_BOUNDED: Duration = Duration::from_millis(
@@ -395,6 +396,7 @@ const QUIESCE_MANAGER_BOUNDED: Duration = Duration::from_millis(
         + QUIESCE_COMMIT_WAIT.as_millis()
         + control::QUIESCE_ACCEPT_WAIT.as_millis()
         + SHUTDOWN_GRACE.as_millis()
+        + control::SHUTDOWN_SUBSCRIPTION_DRAIN.as_millis()
         + ESCALATION_REAP.as_millis()
         + AudioOutput::DROP_JOIN_BOUND.as_millis()
         + crate::thread_stop::OBSERVER_CLOSE_BOUND.as_millis()
@@ -1347,6 +1349,8 @@ struct Worker {
     exit: Option<std::process::ExitStatus>,
     error: Option<String>,
     exhausted: Option<ResourceLimit>,
+    /// The candidate's exhaustion is already in the output failure record.
+    exhaustion_recorded: std::cell::Cell<bool>,
     // Failure of the previous worker that this handoff was waiting on.
     handoff_exhaustion: Option<String>,
     compositor_lost: bool,
@@ -1617,6 +1621,20 @@ impl Worker {
             (None, Some(diagnostic)) => (ProblemCode::ResourceExhausted, Cow::Borrowed(diagnostic)),
             (None, None) => (code, Cow::Borrowed(reason)),
         }
+    }
+
+    fn record_candidate_failure(
+        &self,
+        state: &mut Manager,
+        code: ProblemCode,
+        reason: &str,
+    ) -> Result<()> {
+        let exhausted = code == ProblemCode::ResourceExhausted;
+        state.failed(&self.output, code, reason)?;
+        if exhausted {
+            self.exhaustion_recorded.set(true);
+        }
+        Ok(())
     }
 
     fn record_quarantined_exhaustion(&self, state: &mut Manager) -> bool {
@@ -2556,7 +2574,12 @@ fn serve(directory: &Path, intent: Option<&Path>) -> Result<()> {
             Err(error)
         }
     };
-    let drained = hub.wait_for_subscribers(deadline, &urgent);
+    // Superseded transactions are queued only after the workers retired; give
+    // their writers a minimum window even when that used up the grace.
+    let drained = hub.wait_for_subscribers(
+        deadline.max(Instant::now() + control::SHUTDOWN_SUBSCRIPTION_DRAIN),
+        &urgent,
+    );
     let cleanup = server.finish_stop(crate::web::finish(
         crate::web::finish(cleanup, accepted),
         drained,
@@ -5185,6 +5208,7 @@ impl Server {
             exit: None,
             error: None,
             exhausted: None,
+            exhaustion_recorded: std::cell::Cell::new(false),
             handoff_exhaustion: None,
             compositor_lost: false,
             closed: false,
@@ -5689,7 +5713,7 @@ impl Server {
                     );
                 }
                 let (code, diagnostic) = worker.failure(ProblemCode::ActivationFailed, reason);
-                self.state.failed(&name, code, &diagnostic)
+                worker.record_candidate_failure(&mut self.state, code, &diagnostic)
             } else if let Err(error) = result {
                 // A refusal already reported before escalation still owns
                 // the journal entry for this candidate.
@@ -5731,7 +5755,11 @@ impl Server {
                             self.fail_transaction(&subject, code, &failure_diagnostic);
                         }
                         let outcome = self.state.stopped(&name).and_then(|()| {
-                            self.state.failed(&name, failure_code, &failure_diagnostic)
+                            worker.record_candidate_failure(
+                                &mut self.state,
+                                failure_code,
+                                &failure_diagnostic,
+                            )
                         });
                         (outcome, "candidate stopped with confirmed cleanup")
                     } else if destructive {
@@ -5780,7 +5808,11 @@ impl Server {
                         // A separate process next to a Shared member holds the
                         // candidate slot; the member keeps the running one.
                         self.state.cancel_ticket(&name, worker.ticket);
-                        let failed = self.state.failed(&name, failure_code, &failure_diagnostic);
+                        let failed = worker.record_candidate_failure(
+                            &mut self.state,
+                            failure_code,
+                            &failure_diagnostic,
+                        );
                         // Before the old wallpaper retired: the saved intent goes
                         // back to it (decision `manager/rollback-before-first-frame`),
                         // whether its process still shows or already died; the
@@ -6019,9 +6051,9 @@ impl Server {
             self.state
                 .candidate_cleanup_refused(name, worker.ticket, code, &diagnostic)
         } else if worker.stop_failures.unrecorded()
-            || (code == ProblemCode::ResourceExhausted && !worker.stop_failures.any())
+            || (code == ProblemCode::ResourceExhausted && !worker.exhaustion_recorded.get())
         {
-            self.state.failed(name, code, &diagnostic)
+            worker.record_candidate_failure(&mut self.state, code, &diagnostic)
         } else {
             Ok(())
         };
@@ -6611,9 +6643,8 @@ impl Server {
                 .chain(self.candidates.values_mut())
                 .chain(self.quarantine.iter_mut())
             {
-                if let Err(error) = observe_worker_retirement(worker) {
-                    worker.error.get_or_insert_with(|| bounded(&error));
-                }
+                // Observation failures are retained on the worker for the final save.
+                let _ = observe_worker_retirement(worker);
                 all_exited &= worker.exit.is_some();
             }
             if let Err(error) = self.poll_owned_recovery() {
@@ -6696,22 +6727,16 @@ impl Server {
 }
 
 fn observe_worker_retirement(worker: &mut Worker) -> Result<()> {
-    let mut result = Ok(());
-    let mut read_failed = false;
-    for event in worker.event_batch() {
-        match event {
-            Ok(event) => result = crate::web::finish(result, record_retirement(worker, &event)),
-            Err(error) => {
-                worker.error.get_or_insert_with(|| bounded(&error));
-                read_failed = true;
-            }
+    let observed = apply_worker_events(worker, record_retirement);
+    if let Err(error) = &observed {
+        worker.error.get_or_insert_with(|| bounded(error));
+        // A broken stream cannot prevent reaping the exact child.
+        if worker.exit.is_none() {
+            let reaped = worker.owned.try_wait().map(|exit| worker.exit = exit);
+            return crate::web::finish(observed, reaped);
         }
     }
-    if read_failed {
-        // A broken stream cannot prevent reaping the exact child.
-        worker.exit = worker.owned.try_wait()?;
-    }
-    result
+    observed
 }
 
 fn record_visual(worker: &mut Worker, event: &Value) -> Result<()> {

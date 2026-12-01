@@ -342,6 +342,7 @@ impl Fixture {
             exit: None,
             error: None,
             exhausted: None,
+            exhaustion_recorded: std::cell::Cell::new(false),
             handoff_exhaustion: None,
             compositor_lost: false,
             closed: false,
@@ -4566,11 +4567,24 @@ pub(super) fn subscription_transactions_to_eof(mut reader: FrameReader<UnixStrea
 
 #[test]
 fn sigterm_delivers_pending_failure_before_eof() {
+    assert_sigterm_delivers_pending_failure_before_eof(false);
+}
+
+#[test]
+fn sigterm_drains_pending_failure_after_worker_grace_expires() {
+    assert_sigterm_delivers_pending_failure_before_eof(true);
+}
+
+fn assert_sigterm_delivers_pending_failure_before_eof(expired_grace: bool) {
     use wlr_control::protocol::{RejectedCode, Reply, TransactionPhase};
 
     let mut fixture = Fixture::new();
     let assignment = fixture.scene_assignment("A");
-    let (worker, mut peer) = fixture.cpu_worker("A");
+    let (worker, mut peer) = if expired_grace {
+        fixture.hung_worker("A")
+    } else {
+        fixture.cpu_worker("A")
+    };
     group_runtime::transitions::seam::hand_in_output_candidate(worker);
     let server = &mut fixture.server;
     let (mut publisher, accept_stop, subscriber) = shutdown_subscription(server);
@@ -4592,18 +4606,24 @@ fn sigterm_delivers_pending_failure_before_eof() {
     assert_eq!(server.rejections.owed("A"), Some(revision));
     let last_rejected = server.rejections.wire("A");
     publisher.publish(server);
-    send(
-        &mut peer,
-        &json!({"event":"retired","request":request,"clean":true,"ok":true,"error":null}),
-    )
-    .unwrap();
-
-    server
-        .terminate(None, &wlr_platform::StopToken::default())
+    let urgent = wlr_platform::StopToken::default();
+    if expired_grace {
+        let error = server
+            .retire_until(None, &urgent, Instant::now() - Duration::from_secs(1))
+            .unwrap_err();
+        assert!(format!("{error:#}").contains("owned worker shutdown deadline elapsed"));
+        assert_killed(&server.candidates["A"]);
+    } else {
+        send(
+            &mut peer,
+            &json!({"event":"retired","request":request,"clean":true,"ok":true,"error":null}),
+        )
         .unwrap();
-    for _ in 0..2 {
-        server.poll().unwrap();
-        publisher.publish(server);
+        server.terminate(None, &urgent).unwrap();
+        for _ in 0..2 {
+            server.poll().unwrap();
+            publisher.publish(server);
+        }
     }
     publisher.close(server);
     accept_stop.stop();
@@ -4627,6 +4647,59 @@ fn sigterm_delivers_pending_failure_before_eof() {
         json!([assignment.value().unwrap()])
     );
     assert_eq!(saved["enabled"], json!(["A"]));
+    if expired_grace {
+        assert_eq!(saved["runtime_active"], true);
+    }
+}
+
+#[test]
+fn sigterm_keeps_first_batch_error_and_records_later_cleanup() {
+    let mut fixture = Fixture::new();
+    fixture.install(vec![fixture.assignment("A")]);
+    let (mut worker, mut peer) = fixture.failing_worker("A");
+    let ticket = worker.ticket;
+    let pid = worker.owned.id();
+    worker.owned.request_stop().unwrap();
+    wait_for_cpu_worker_exit(&mut worker);
+    let exit = worker.exit.unwrap();
+    assert!(!exit.success());
+
+    send_wrong_worker_request(&mut peer, ticket);
+    send(
+        &mut peer,
+        &json!({"event":"retired","request":ticket.request,"clean":true,"ok":false,
+            "error":"later retirement error"}),
+    )
+    .unwrap();
+    peer.write_all(b"malformed JSON\n").unwrap();
+    let server = &mut fixture.server;
+    server.active.insert("A".into(), worker);
+    server.persist(None, true).unwrap();
+
+    server
+        .terminate_until(
+            None,
+            &wlr_platform::StopToken::default(),
+            Instant::now() - Duration::from_secs(1),
+        )
+        .unwrap();
+
+    let retired = &server.active["A"];
+    assert_eq!(retired.ticket, ticket);
+    assert_eq!(retired.owned.id(), pid);
+    assert_eq!(retired.exit, Some(exit));
+    assert_eq!(retired.clean, Some(true));
+    let first_error = "worker receipt request mismatch";
+    assert_eq!(retired.error.as_deref(), Some(first_error));
+    let output = &server.state.outputs["A"];
+    assert!(output.recovery_required.is_none());
+    let failure = output.last_failure.as_ref().unwrap();
+    assert_eq!(failure.code, ProblemCode::ProcessExited);
+    assert!(failure.message.as_deref().unwrap().ends_with(first_error));
+    let saved = recovery_state(&server.store.read().unwrap().unwrap()).unwrap();
+    assert_eq!(saved["runtime_active"], false);
+    assert_eq!(saved["failures"]["A"]["code"], "process-exited");
+    assert_eq!(saved["failures"]["A"]["message"], json!(failure.message));
 }
 
 #[cfg(target_os = "linux")]
@@ -5118,11 +5191,12 @@ fn clean_old_and_candidate_oom_in_one_poll() {
     server.poll().unwrap();
 
     let output = &server.state.outputs[OUTPUT];
-    assert_eq!(
-        output.last_failure.as_ref().unwrap().code,
-        ProblemCode::ResourceExhausted
-    );
+    let failure = output.last_failure.as_ref().unwrap().clone();
+    assert_eq!(failure.code, ProblemCode::ResourceExhausted);
     assert!(output.recovery_required.is_none());
+    assert!(output.pending.is_none());
+    assert!(server.active.is_empty());
+    assert!(server.candidates.is_empty());
     let events = transaction_events(server);
     assert!(
         matches!(
@@ -5135,6 +5209,7 @@ fn clean_old_and_candidate_oom_in_one_poll() {
                 message: Some(message),
                 applied: None,
             }] if output == OUTPUT && *revision == accepted && message.contains("memory limit reached")
+                && failure.message.as_ref() == Some(message)
         ),
         "{events:?}"
     );
@@ -5143,6 +5218,13 @@ fn clean_old_and_candidate_oom_in_one_poll() {
         server.poll().unwrap();
         assert_eq!(transaction_events(server), events);
     }
+    assert_eq!(
+        server.state.outputs[OUTPUT].last_failure.as_ref(),
+        Some(&failure)
+    );
+    let saved = recovery_state(&server.store.read().unwrap().unwrap()).unwrap();
+    assert_eq!(saved["failures"][OUTPUT]["code"], "resource-exhausted");
+    assert_eq!(saved["failures"][OUTPUT]["message"], json!(failure.message));
 }
 
 #[cfg(target_os = "linux")]

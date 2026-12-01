@@ -111,6 +111,9 @@ pub(super) const DIAGNOSTICS_REFRESH: Duration = Duration::from_secs(1);
 const SNAPSHOT_BYTES: usize = 768 * 1024;
 /// How often an idle subscriber checks for a closed peer and shutdown.
 const SUBSCRIBER_IDLE: Duration = Duration::from_millis(250);
+/// Minimum time subscription writers get after the final events are queued,
+/// even when the worker shutdown used up `SHUTDOWN_GRACE`.
+pub(super) const SHUTDOWN_SUBSCRIPTION_DRAIN: Duration = Duration::from_millis(500);
 
 #[path = "manager_control_properties.rs"]
 pub(super) mod property_control;
@@ -1986,7 +1989,7 @@ impl Subscription {
             .subscriber
             .ready
             .wait_timeout_while(pending, wait, |pending| {
-                if pending.closed || pending.lagged {
+                if pending.lagged {
                     return false;
                 }
                 // The lagged snapshot is taken after clearing the queue, so
@@ -1997,7 +2000,7 @@ impl Subscription {
                 ) {
                     let _ = pending.events.pop_front();
                 }
-                pending.events.is_empty()
+                !pending.closed && pending.events.is_empty()
             })
             .expect("subscriber queue holders never panic while holding the lock");
         if pending.lagged {
