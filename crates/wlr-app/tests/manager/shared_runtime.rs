@@ -1,9 +1,9 @@
 //! Owned CPU process + synthetic wire controls. No frame below proves a native present.
 use super::*;
 use crate::manager::WorkerEvents;
-use crate::manager_runtime::tests::{apply_request, outputs, v1};
 #[cfg(target_os = "linux")]
 use crate::manager_runtime::tests::memory_roots;
+use crate::manager_runtime::tests::{apply_request, outputs, v1};
 use wlr_control::protocol::Request;
 
 #[cfg(target_os = "linux")]
