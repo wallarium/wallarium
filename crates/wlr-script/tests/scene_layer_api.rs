@@ -745,7 +745,7 @@ fn create_layer_with_an_invalid_pointsize_leaves_the_scene_unchanged() {
             const names = () => thisScene.enumerateLayers().map(layer => layer.name).join(',');
             const order = names();
             let unchanged = true;
-            for (const pointsize of [0, -1, NaN, Infinity]) {
+            for (const pointsize of [0, -1, NaN, Infinity, 1e9]) {
                 const config = thisScene.getInitialLayerConfig('log');
                 config.pointsize = pointsize;
                 let rejected = false;
@@ -814,6 +814,7 @@ fn setup_refuses_pointsize_outside_text_layers() {
         (LayerKind::Text, Some(0.0), "text layer pointsize"),
         (LayerKind::Text, Some(f64::NAN), "text layer pointsize"),
         (LayerKind::Text, Some(-1.0), "text layer pointsize"),
+        (LayerKind::Text, Some(1e9), "text layer pointsize"),
         (
             LayerKind::Image,
             Some(16.0),
@@ -848,6 +849,7 @@ fn invalid_text_pointsize_disables_the_module() {
         ("-1", "RangeError"),
         ("NaN", "RangeError"),
         ("Infinity", "RangeError"),
+        ("1e9", "RangeError"),
         ("'20'", "TypeError"),
     ] {
         let source = format!("export function update() {{ thisLayer.pointsize = {value}; }}");

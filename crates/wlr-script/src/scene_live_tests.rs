@@ -1,6 +1,8 @@
 #[cfg(target_os = "linux")]
 use std::{cell::Cell, sync::mpsc};
 
+use wlr_script_protocol::MAX_SCENE_VALUE;
+
 use super::*;
 use crate::{Binding, CreatedLayer, LayerChanges, LayerInit, LayerKind, ProgramInit, ScriptValue};
 
@@ -161,21 +163,23 @@ fn invalid_deltas_leave_the_state_unchanged() {
 
 #[test]
 fn invalid_pointsize_deltas_are_refused_without_updating_the_state() {
-    let first = outcome(vec![layer(None)]);
+    let mut first = outcome(vec![layer(None)]);
+    first.layers[0].changes.pointsize = Some(MAX_SCENE_VALUE);
     let mut setup = setup(1);
     setup.layers[0] = authored_layer(0, LayerKind::Text);
     let mut state = SceneState::initial(SceneDelta::between(None, &first), &setup).unwrap();
-    for value in [0.0, -1.0, f64::NAN, f64::INFINITY] {
+    for value in [0.0, -1.0, f64::NAN, f64::INFINITY, MAX_SCENE_VALUE + 1.0] {
         let mut changed = layer(None);
         changed.changes.pointsize = Some(value);
         let delta = SceneDelta {
             layers: vec![(0, changed)],
             ..SceneDelta::default()
         };
-        assert!(matches!(
+        assert_eq!(
             state.apply(delta),
-            Err(SceneError::Invalid("layer pointsize"))
-        ));
+            Err(SceneError::Invalid("layer pointsize")),
+            "pointsize {value}"
+        );
         assert_eq!(state.outcome(), &first);
     }
 }

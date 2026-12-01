@@ -604,6 +604,9 @@ fn check_numbers(numbers: &[f64]) -> Result<(), SceneError> {
         Err(SceneError::Invalid("non-finite or out-of-range number"))
     }
 }
+fn is_valid_pointsize(pointsize: f64) -> bool {
+    pointsize > 0.0 && pointsize <= MAX_SCENE_VALUE
+}
 fn check_text(text: &str) -> Result<(), SceneError> {
     if text.len() > MAX_SCENE_TEXT_BYTES || text.contains('\0') {
         Err(SceneError::Invalid("text value bounds"))
@@ -629,7 +632,7 @@ fn validate_layer(layer: &LayerInit) -> Result<(), SceneError> {
         check_text(text)?;
     }
     match (layer.kind, layer.pointsize) {
-        (LayerKind::Text, Some(p)) if p.is_finite() && p > 0.0 && p <= MAX_SCENE_VALUE => {}
+        (LayerKind::Text, Some(pointsize)) if is_valid_pointsize(pointsize) => {}
         (LayerKind::Text, _) => return Err(SceneError::Invalid("text layer pointsize")),
         (_, None) => {}
         (_, Some(_)) => return Err(SceneError::Invalid("pointsize on a non-text layer")),

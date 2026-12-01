@@ -283,7 +283,9 @@
     if (key === 'pointsize') {
       if (value === undefined) return SKIP_LAYER_VALUE;
       if (typeof value !== 'number') throw new TypeErrorC('layer.pointsize must be a number');
-      if (!isFiniteNumber(value) || value <= 0) throw new RangeErrorC('layer.pointsize must be finite and positive');
+      if (!isFiniteNumber(value) || value <= 0 || value > MAX_VALUE) {
+        throw new RangeErrorC('layer.pointsize must be finite, positive and at most ' + MAX_VALUE);
+      }
       v = value;
     } else {
       v = convert(LAYER_KINDS[key], value, 'layer.' + key);

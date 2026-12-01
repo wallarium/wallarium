@@ -5,7 +5,10 @@ use wlr_script_protocol::{
     MAX_SCENE_LAYERS, ProgramOutcome, SceneOutcome,
 };
 
-use super::{SceneError, check_name, check_numbers, check_text, validate_sound, validate_value};
+use super::{
+    SceneError, check_name, check_numbers, check_text, is_valid_pointsize, validate_sound,
+    validate_value,
+};
 
 const ALIGNMENTS: [&str; 9] = [
     "center",
@@ -142,7 +145,7 @@ pub(crate) fn validate_layer_outcome(
         check_text(text)?;
     }
     if let Some(pointsize) = changes.pointsize
-        && (!pointsize.is_finite() || pointsize <= 0.0)
+        && !is_valid_pointsize(pointsize)
     {
         return Err(invalid("layer pointsize"));
     }
