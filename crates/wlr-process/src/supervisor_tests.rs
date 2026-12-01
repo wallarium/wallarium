@@ -2,10 +2,14 @@
 use super::*;
 use std::{
     io::{BufRead, BufReader},
+    os::unix::process::ExitStatusExt,
     process::Stdio,
 };
 
-use rustix::process::{WaitId, WaitIdOptions};
+use rustix::{
+    event::{PollFd, PollFlags, Timespec, poll},
+    process::{WaitId, WaitIdOptions},
+};
 
 static UNCONFINED: Profile = Profile {
     limits: &[],
@@ -50,8 +54,7 @@ fn assert_gone_soon(pid: Pid) {
     }
 }
 
-#[test]
-fn retirement_kills_and_reaps_the_child_and_its_whole_group() {
+fn shell_with_grandchild() -> (Supervised, Pid) {
     let mut process = Supervised::spawn(
         Command::new("/bin/sh")
             .args(["-c", "sleep 30 & echo $!; wait"])
@@ -66,6 +69,19 @@ fn retirement_kills_and_reaps_the_child_and_its_whole_group() {
         .read_line(&mut line)
         .expect("grandchild pid");
     let grandchild = Pid::from_raw(line.trim().parse().expect("numeric pid")).expect("nonzero");
+    (process, grandchild)
+}
+
+fn readable(fd: BorrowedFd<'_>, timeout: Duration) -> bool {
+    let mut fds = [PollFd::from_borrowed_fd(fd, PollFlags::IN)];
+    let timeout = Timespec::try_from(timeout).expect("test timeout fits in a timespec");
+    poll(&mut fds, Some(&timeout)).expect("poll exit fd");
+    fds[0].revents().contains(PollFlags::IN)
+}
+
+#[test]
+fn retirement_kills_and_reaps_the_child_and_its_whole_group() {
+    let (mut process, grandchild) = shell_with_grandchild();
     let leader = process.pid;
     assert!(!process.wait_exit(Duration::ZERO).expect("watch"));
 
@@ -80,6 +96,64 @@ fn retirement_kills_and_reaps_the_child_and_its_whole_group() {
     assert_eq!(process.reaped(), Some(status));
     assert_no_zombie(leader);
     assert_gone_soon(grandchild);
+}
+
+#[test]
+fn request_stop_terminates_only_the_leader() {
+    let (mut process, grandchild) = shell_with_grandchild();
+    let leader = process.pid;
+
+    process.request_stop().expect("send SIGTERM to leader");
+    assert!(process.wait_exit(Duration::from_secs(5)).expect("watch"));
+    assert!(!process.group_signal_sent(), "group kill is still pending");
+    rustix::process::test_kill_process(grandchild).expect("grandchild survives SIGTERM");
+
+    let status = process
+        .retire_until(Instant::now() + Duration::from_secs(5))
+        .expect("retirement kills the group and reaps the leader");
+    assert_eq!(status.signal(), Some(Signal::TERM.as_raw()));
+    assert_gone_soon(grandchild);
+    assert_no_zombie(leader);
+}
+
+#[test]
+fn request_stop_after_reap_is_a_no_op() {
+    let mut process = sleeper();
+    let status = process
+        .retire_until(Instant::now() + Duration::from_secs(5))
+        .expect("reap");
+    let group_signal_sent = process.group_signal_sent();
+    assert_eq!(process.terminal_uncertainty(), None);
+
+    process.request_stop().expect("stop after reap is a no-op");
+    assert_eq!(process.group_signal_sent(), group_signal_sent);
+    assert_eq!(process.terminal_uncertainty(), None);
+    assert_eq!(process.reaped(), Some(status));
+}
+
+#[test]
+fn exit_fd_becomes_readable_when_the_child_exits() {
+    let mut process = sleeper();
+    let fd = process
+        .exit_fd()
+        .expect("own unreaped child has a descriptor");
+    assert!(!readable(fd, Duration::from_millis(50)));
+
+    process.kill();
+    let fd = process.exit_fd().expect("kill retains the descriptor");
+    assert!(readable(fd, Duration::from_secs(5)));
+    assert!(process.wait_exit(Duration::ZERO).expect("wait"));
+    let fd = process.exit_fd().expect("wait retains the descriptor");
+    assert!(
+        readable(fd, Duration::ZERO),
+        "wait does not drain readiness"
+    );
+
+    process
+        .retire_until(Instant::now() + Duration::from_secs(5))
+        .expect("reap");
+    let fd = process.exit_fd().expect("reap retains the descriptor");
+    assert!(readable(fd, Duration::ZERO), "still readable after reap");
 }
 
 #[test]

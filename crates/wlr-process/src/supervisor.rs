@@ -7,6 +7,9 @@
 //!   `NOTE_EXIT` on macOS, see [`crate::exit_watch`]): while the leader stays
 //!   unreaped its PID, and with it the group ID, cannot be reused, so a group
 //!   kill can never hit a stranger.
+//! - [`Supervised::request_stop`] sends `SIGTERM` to the leader alone.
+//!   [`Supervised::exit_fd`] borrows the exit watch descriptor for a caller's
+//!   poll loop.
 //! - After the leader is reaped the group is never signalled again. A group
 //!   signal that failed before the reap is terminal uncertainty: descendants
 //!   may survive and nothing can safely be retried.
@@ -36,7 +39,7 @@ use std::sync::{
 };
 use std::{
     fmt, io,
-    os::unix::process::CommandExt,
+    os::{fd::BorrowedFd, unix::process::CommandExt},
     process::{Child, ChildStderr, ChildStdin, ChildStdout, Command, ExitStatus, Stdio},
     time::{Duration, Instant},
 };
@@ -88,6 +91,10 @@ enum ExitWatch {}
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
 impl ExitWatch {
     fn wait(&mut self, _timeout: Duration) -> io::Result<bool> {
+        match *self {}
+    }
+
+    fn fd(&self) -> Option<BorrowedFd<'_>> {
         match *self {}
     }
 }
@@ -239,6 +246,18 @@ impl Supervised {
         Ok(())
     }
 
+    /// Borrows the descriptor used by [`Self::wait_exit`] for a poll loop.
+    /// It becomes readable on exit and stays readable after reap. Only poll
+    /// the descriptor, since reading events with `kevent` drains the queue
+    /// on macOS.
+    ///
+    /// `None` means the exit is already known without a descriptor and
+    /// [`Self::wait_exit`] returns `true` immediately.
+    #[must_use]
+    pub fn exit_fd(&self) -> Option<BorrowedFd<'_>> {
+        self.watch.fd()
+    }
+
     /// Waits up to `timeout` for the child to exit, without reaping it.
     /// True once it has exited (sticky). May return false early (`EINTR`).
     ///
@@ -250,6 +269,24 @@ impl Supervised {
             return Ok(true);
         }
         self.watch.wait(timeout)
+    }
+
+    /// Requests a graceful stop by sending `SIGTERM` to the leader alone.
+    /// Succeeds if the leader was already reaped or its PID is absent.
+    ///
+    /// # Errors
+    /// The signal failed with an error other than `ESRCH`, such as `EPERM`.
+    pub fn request_stop(&mut self) -> io::Result<()> {
+        if self.reaped.is_some() {
+            return Ok(());
+        }
+        // We still own the unreaped child. Only Drop or the consuming
+        // reap_in_background can hand it to the reaper, so its PID stays
+        // reserved even if the child has already exited.
+        match rustix::process::kill_process(self.pid, Signal::TERM) {
+            Ok(()) | Err(rustix::io::Errno::SRCH) => Ok(()),
+            Err(error) => Err(error.into()),
+        }
     }
 
     /// Kills the child's process group, at most once and never after the

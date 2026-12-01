@@ -1,12 +1,14 @@
 //! Event-driven exit of an owned, unreaped child: a pidfd on Linux, `kqueue`
 //! `EVFILT_PROC`/`NOTE_EXIT` on macOS. Both expose the same [`ExitWatch`]
-//! (`new`, `wait`); other systems have none.
+//! (`new`, `wait`, `fd`); other systems have none.
 //!
 //! The watch never reaps: the caller keeps the child unreaped while it waits,
 //! so the PID cannot be reused, then kills the group and reaps it itself.
 //!
-//! `exit_fd` is the poll-loop form for an owned child: a descriptor that
-//! turns readable on exit and stays readable.
+//! `ExitWatch::fd` borrows the descriptor used by `wait` for an external
+//! poll loop. The standalone `exit_fd` opens an owned descriptor for callers
+//! without a watch. On macOS both use the same queue registration. After
+//! registration, callers only poll the queue so its exit event stays pending.
 //!
 //! [`ExitWatch::of_pid`] watches a process that is not the caller's child (the
 //! manager at the other end of a control socket). Nothing pins its PID there:
@@ -23,7 +25,27 @@
 //! `NOTE_EXIT` and receives it, or fails with `ESRCH`; for our own unreaped
 //! child `ESRCH` can only mean it is already exiting. **[not verified on a Mac]**
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+use std::{
+    io,
+    os::fd::{AsFd, BorrowedFd},
+    time::Duration,
+};
+
 use rustix::io::Errno;
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn poll_readable(fd: BorrowedFd<'_>, timeout: Duration) -> io::Result<bool> {
+    use rustix::event::{PollFd, PollFlags, Timespec, poll};
+
+    let timeout = Timespec::try_from(timeout).map_err(|_| Errno::INVAL)?;
+    let mut fds = [PollFd::from_borrowed_fd(fd, PollFlags::IN)];
+    match poll(&mut fds, Some(&timeout)) {
+        Ok(_) => Ok(fds[0].revents().contains(PollFlags::IN)),
+        Err(Errno::INTR) => Ok(false),
+        Err(errno) => Err(errno.into()),
+    }
+}
 
 /// What registering for a child's exit established.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -96,39 +118,38 @@ impl ExitWatch {
         self.pidfd.take()
     }
 
+    /// Borrows the descriptor for polling. It stays readable once the child
+    /// exits, including after reap. Only poll the descriptor.
+    ///
+    /// Returns `None` when the exit is known without a pidfd or the pidfd was
+    /// transferred to the reaper.
+    #[must_use]
+    pub fn fd(&self) -> Option<BorrowedFd<'_>> {
+        self.pidfd.as_ref().map(AsFd::as_fd)
+    }
+
     /// Waits up to `timeout`; true once the child has exited (sticky).
     ///
     /// # Errors
     /// `poll` failure other than `EINTR` (which reports "not yet").
-    pub fn wait(&mut self, timeout: std::time::Duration) -> std::io::Result<bool> {
-        use rustix::event::{PollFd, PollFlags, Timespec, poll};
-
+    pub fn wait(&mut self, timeout: Duration) -> io::Result<bool> {
         let (false, Some(pidfd)) = (self.exited, &self.pidfd) else {
             return Ok(true);
         };
-        let timeout = Timespec::try_from(timeout).map_err(|_| Errno::INVAL)?;
-        let mut fds = [PollFd::new(pidfd, PollFlags::IN)];
-        match poll(&mut fds, Some(&timeout)) {
-            Ok(_) => {
-                self.exited = fds[0].revents().contains(PollFlags::IN);
-                Ok(self.exited)
-            }
-            Err(Errno::INTR) => Ok(false),
-            Err(errno) => Err(errno.into()),
-        }
+        self.exited = poll_readable(pidfd.as_fd(), timeout)?;
+        Ok(self.exited)
     }
 }
 
-/// A one-child exit watch.
+/// A one-child exit watch: a `kqueue` whose exit event stays pending even
+/// after `wait` or reap. The queue is only polled after registration.
 #[cfg(target_os = "macos")]
 #[derive(Debug)]
 pub struct ExitWatch {
     queue: std::os::fd::OwnedFd,
-    exited: bool,
 }
 
 #[cfg(target_os = "macos")]
-#[allow(unsafe_code)]
 impl ExitWatch {
     /// Registers for the exit of `child`, which must be the caller's own child
     /// that nobody has reaped yet (so its PID cannot belong to another
@@ -150,61 +171,24 @@ impl ExitWatch {
     /// # Errors
     /// `kqueue` creation or a registration error other than `ESRCH`.
     pub fn of_pid(pid: rustix::process::Pid) -> std::io::Result<Self> {
-        use rustix::event::kqueue::{
-            Event, EventFilter, EventFlags, ProcessEvents, kevent, kqueue,
-        };
+        Ok(Self {
+            queue: exit_queue(pid)?,
+        })
+    }
 
-        let queue = kqueue()?;
-        let change = Event::new(
-            EventFilter::Proc {
-                pid,
-                flags: ProcessEvents::EXIT,
-            },
-            EventFlags::ADD | EventFlags::ONESHOT,
-            std::ptr::null_mut(),
-        );
-        let mut none: [Event; 0] = [];
-        // SAFETY: the change list names a process filter only, no file
-        // descriptor whose lifetime the kqueue could outlive; the event list
-        // is empty, so a registration error comes back as the return value
-        // (kevent(2)), and the zero timeout keeps the call from blocking.
-        let result = unsafe {
-            kevent(
-                &queue,
-                &[change],
-                &mut none[..],
-                Some(std::time::Duration::ZERO),
-            )
-        }
-        .map(|_| ());
-        let exited = classify_registration(result)? == Registration::AlreadyExited;
-        Ok(Self { queue, exited })
+    /// Borrows the queue, which stays readable once the child exits, including
+    /// after reap. Only poll the descriptor. Calling `kevent` can drain it.
+    #[must_use]
+    pub fn fd(&self) -> Option<BorrowedFd<'_>> {
+        Some(self.queue.as_fd())
     }
 
     /// Waits up to `timeout`; true once the child has exited (sticky).
     ///
     /// # Errors
-    /// `kevent` failure other than `EINTR` (which reports "not yet").
-    pub fn wait(&mut self, timeout: std::time::Duration) -> std::io::Result<bool> {
-        use rustix::event::kqueue::{Event, EventFilter, kevent};
-
-        if self.exited {
-            return Ok(true);
-        }
-        let mut events = [std::mem::MaybeUninit::<Event>::uninit()];
-        // SAFETY: no changes are submitted; the only registered filter is the
-        // process filter from `new`, which references no descriptor.
-        match unsafe { kevent(&self.queue, &[], &mut events[..], Some(timeout)) } {
-            Ok((ready, _)) => {
-                self.exited = ready.iter().any(|event| {
-                    matches!(event.filter(), EventFilter::Proc { flags, .. }
-                        if flags.contains(rustix::event::kqueue::ProcessEvents::EXIT))
-                });
-                Ok(self.exited)
-            }
-            Err(Errno::INTR) => Ok(false),
-            Err(errno) => Err(errno.into()),
-        }
+    /// `poll` failure other than `EINTR` (which reports "not yet").
+    pub fn wait(&mut self, timeout: Duration) -> io::Result<bool> {
+        poll_readable(self.queue.as_fd(), timeout)
     }
 }
 
@@ -216,9 +200,6 @@ impl ExitWatch {
 /// instead, so the descriptor is readable at once. A pending event stays
 /// queued until `kevent` retrieves it, and nobody does.
 /// **[not verified on a Mac]**
-///
-/// Unlike [`ExitWatch`] the descriptor is the whole contract: do not call
-/// `kevent` on it (that would drain the readiness).
 ///
 /// # Errors
 /// Linux: `pidfd_open` failed (an unreaped child is never `ESRCH`). macOS:
@@ -236,8 +217,13 @@ pub fn exit_fd(child: rustix::process::Pid) -> std::io::Result<std::os::fd::Owne
 /// # Errors
 /// `kqueue` creation or a registration error other than `ESRCH`.
 #[cfg(target_os = "macos")]
-#[allow(unsafe_code)]
 pub fn exit_fd(child: rustix::process::Pid) -> std::io::Result<std::os::fd::OwnedFd> {
+    exit_queue(child)
+}
+
+#[cfg(target_os = "macos")]
+#[allow(unsafe_code)]
+fn exit_queue(pid: rustix::process::Pid) -> io::Result<std::os::fd::OwnedFd> {
     use rustix::event::kqueue::{
         Event, EventFilter, EventFlags, ProcessEvents, UserDefinedFlags, UserFlags, kevent, kqueue,
     };
@@ -249,19 +235,11 @@ pub fn exit_fd(child: rustix::process::Pid) -> std::io::Result<std::os::fd::Owne
         // descriptor the kqueue could outlive; the event list is empty, so a
         // registration error is the return value (kevent(2)); the zero
         // timeout keeps the call from blocking.
-        unsafe {
-            kevent(
-                &queue,
-                &[change],
-                &mut none[..],
-                Some(std::time::Duration::ZERO),
-            )
-        }
-        .map(|_| ())
+        unsafe { kevent(&queue, &[change], &mut none[..], Some(Duration::ZERO)) }.map(|_| ())
     };
     let exit = Event::new(
         EventFilter::Proc {
-            pid: child,
+            pid,
             flags: ProcessEvents::EXIT,
         },
         EventFlags::ADD | EventFlags::ONESHOT,
@@ -286,6 +264,31 @@ pub fn exit_fd(child: rustix::process::Pid) -> std::io::Result<std::os::fd::Owne
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn a_watch_fd_stays_readable_after_wait() {
+        let mut child = std::process::Command::new("/bin/sleep")
+            .arg("30")
+            .stdin(std::process::Stdio::null())
+            .spawn()
+            .expect("spawn sleep");
+        let mut watch = ExitWatch::new(&child).expect("watch");
+        let fd = watch.fd().expect("own unreaped child has a descriptor");
+        let ready_before_exit = poll_readable(fd, Duration::from_millis(50)).expect("poll");
+        child.kill().expect("kill our own child by its handle");
+        let saw_exit = watch.wait(Duration::from_secs(5)).expect("wait");
+        let fd = watch.fd().expect("watch retains its descriptor");
+        let ready_after_wait = poll_readable(fd, Duration::ZERO).expect("poll after wait");
+        let ready_again = poll_readable(fd, Duration::ZERO).expect("poll again");
+        child.wait().expect("reap");
+
+        assert!(!ready_before_exit, "a live child is not readable");
+        assert!(saw_exit, "wait observes the exit");
+        assert!(ready_after_wait, "wait does not drain readiness");
+        assert!(ready_again, "polling does not drain readiness");
+        assert!(poll_readable(fd, Duration::ZERO).expect("poll after reap"));
+    }
 
     /// A watch by PID (the non-child constructor) sees a live process as alive
     /// and its exit once it happens; run on Linux and macOS.
