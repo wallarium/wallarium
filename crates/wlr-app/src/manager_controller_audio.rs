@@ -1703,17 +1703,25 @@ impl Server {
             candidate.ticket.request == slot.request && candidate.stage == Stage::AudioHandoff,
             "candidate changed after native withdrawal"
         );
-        let deadline = candidate
-            .deadline
-            .context("audio handover deadline missing")?;
-        ensure!(
-            Instant::now() < deadline,
-            "native withdrawal arrived after audio handover deadline"
-        );
-        slot.send(AudioCommand::VisualWithdrawn(nonzero(slot.request)?))?;
-        candidate.command_value("activate", "confirmation", json!(0), deadline)?;
+        // The withdrawal is already proven when delivery of either next
+        // command fails. Attribute that fault to the visual continuation.
         slot.phase = Phase::Fresh;
-        Ok(())
+        let continued = (|| {
+            let deadline = candidate
+                .deadline
+                .context("audio handover deadline missing")?;
+            ensure!(
+                Instant::now() < deadline,
+                "native withdrawal arrived after audio handover deadline"
+            );
+            slot.send(AudioCommand::VisualWithdrawn(nonzero(slot.request)?))?;
+            candidate.command_value("activate", "confirmation", json!(0), deadline)
+        })();
+        if let Err(fault) = &continued {
+            let recorded = self.record_audio_command_failure(name, fault);
+            return crate::web::finish(continued, recorded);
+        }
+        continued
     }
 
     pub(super) fn controller_candidate_prepared(

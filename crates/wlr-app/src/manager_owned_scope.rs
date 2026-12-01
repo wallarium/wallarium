@@ -1828,12 +1828,15 @@ impl Server {
             }
         }
         for (proof, compositor_lost) in detached {
-            let superseded_candidate = self.candidates.get(&proof.output).is_some_and(|worker| {
-                worker.superseded() && worker.ticket.request == proof.request
-            });
-            if compositor_lost || superseded_candidate {
-                // This pass may have observed the candidate's exit first.
-                // Record its cleanup outcome while its scope is still held.
+            let superseded_worker = self
+                .candidates
+                .get(&proof.output)
+                .into_iter()
+                .chain(&self.quarantine)
+                .any(|worker| worker.superseded() && worker.ticket.request == proof.request);
+            if compositor_lost || superseded_worker {
+                // This pass can observe an exit or a late stop error first.
+                // Record the worker outcome before releasing its last handle.
                 self.release_independent_worker(proof.request)?;
             }
             self.consume_detached_extinction(proof)?;

@@ -1264,7 +1264,7 @@ impl WorkerExit {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum WorkerStop {
     NotRequested,
     Requested { kill_at: Instant },

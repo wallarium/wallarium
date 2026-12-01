@@ -1977,11 +1977,15 @@ impl Server {
                 self.retire_replaced(candidate)?;
             }
         }
-        if candidate.candidate_phase == Some(CandidatePhase::RetiringOld)
-            && !self.replaced_alive(candidate)
-        {
-            candidate.dirty = true;
-            candidate.candidate_phase = Some(CandidatePhase::Confirming);
+        if candidate.candidate_phase == Some(CandidatePhase::RetiringOld) {
+            if self.replaced_alive(candidate) {
+                for name in self.generation_outputs(candidate) {
+                    self.defer_transaction_cleanup(&name);
+                }
+            } else {
+                candidate.dirty = true;
+                candidate.candidate_phase = Some(CandidatePhase::Confirming);
+            }
         }
         if candidate.candidate_phase == Some(CandidatePhase::Confirming)
             && candidate.clock.is_some()

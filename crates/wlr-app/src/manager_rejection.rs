@@ -174,9 +174,26 @@ pub(crate) struct Rejections {
 #[derive(Debug, Clone, Copy)]
 struct OwedTransaction {
     revision: u64,
-    /// The process that showed the first frame for this revision, if cleanup
-    /// still held the terminal event.
+    cleanup: Option<PresentationCleanup>,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct PresentationCleanup {
+    deadline: Instant,
+    /// The process that supplied this revision's first frame.
     first_frame: Option<PresentationProcess>,
+}
+
+impl OwedTransaction {
+    fn wait_for_cleanup(&mut self, first_frame: Option<PresentationProcess>) {
+        let cleanup = self.cleanup.get_or_insert_with(|| PresentationCleanup {
+            deadline: Instant::now() + WORKER_STOP_GRACE,
+            first_frame: None,
+        });
+        if first_frame.is_some() {
+            cleanup.first_frame = first_frame;
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -253,6 +270,22 @@ impl Rejections {
     /// Accepted revision `output` owes a terminal event for.
     pub(crate) fn owed(&self, output: &str) -> Option<u64> {
         self.owed.get(output).map(|debt| debt.revision)
+    }
+
+    pub(super) fn cleanup_deadline(&self) -> Option<Instant> {
+        self.owed
+            .values()
+            .filter_map(|debt| debt.cleanup.map(|cleanup| cleanup.deadline))
+            .min()
+    }
+
+    #[cfg(all(test, target_os = "linux"))]
+    pub(super) fn test_set_cleanup_deadline(&mut self, name: &str, deadline: Instant) {
+        self.owed
+            .get_mut(name)
+            .and_then(|debt| debt.cleanup.as_mut())
+            .expect("presented output waiting for cleanup")
+            .deadline = deadline;
     }
 
     /// The armed `shared_processes` fallback, as (previous, outputs) (tests).
@@ -612,7 +645,7 @@ impl Server {
                 name.clone(),
                 OwedTransaction {
                     revision: self.revision,
-                    first_frame: None,
+                    cleanup: None,
                 },
             );
         }
@@ -751,11 +784,25 @@ impl Server {
         // An output whose sound takes the change live settles below; one whose
         // live change failed waits for its rebuilt sound.
         self.sync_live_wallpaper_sound();
+        let now = Instant::now();
         let owed: Vec<String> = self.rejections.owed.keys().cloned().collect();
         for name in owed {
             let wanted = self.desired.contains_key(&name) && self.enabled.contains(&name);
             if !wanted {
                 self.supersede_transaction(&name);
+                continue;
+            }
+            if self
+                .rejections
+                .owed
+                .get(&name)
+                .and_then(|debt| debt.cleanup)
+                .is_some_and(|cleanup| now >= cleanup.deadline)
+            {
+                self.fail_recovery_blocked_commit(
+                    &name,
+                    "displaced resources still held after the presentation cleanup deadline",
+                );
                 continue;
             }
             if self.superseded_candidate_holds_output(&name) {
@@ -767,6 +814,13 @@ impl Server {
         }
     }
 
+    /// Bounds the debt while the presentation waits for displaced resources.
+    pub(super) fn defer_transaction_cleanup(&mut self, name: &str) {
+        if let Some(debt) = self.rejections.owed.get_mut(name) {
+            debt.wait_for_cleanup(None);
+        }
+    }
+
     /// Settles a running owner's change after cleanup, preserving first-frame
     /// attribution only for the process and revision that supplied that frame.
     pub(super) fn commit_shown_transaction(&mut self, name: &str) -> bool {
@@ -774,13 +828,15 @@ impl Server {
             return false;
         };
         if self.displaced_resources_held(name, process) {
+            self.defer_transaction_cleanup(name);
             return false;
         }
         let applied = if self
             .rejections
             .owed
             .get(name)
-            .is_some_and(|debt| debt.first_frame == Some(process))
+            .and_then(|debt| debt.cleanup)
+            .is_some_and(|cleanup| cleanup.first_frame == Some(process))
         {
             v1::Applied::FirstFrame
         } else {
@@ -891,25 +947,8 @@ impl Server {
 
     /// Whether the showing process can satisfy the accepted assignment live.
     pub(super) fn output_shows_wanted_assignment(&self, name: &str) -> bool {
-        if self.desired_group_of(name).is_some() {
-            return !self.launch_owed_for(name) && self.output_shown(name);
-        }
-        let Some(output) = self.state.outputs.get(name) else {
-            return false;
-        };
-        self.desired
-            .get(name)
-            .is_some_and(|assignment| self.group_member_shows(name, assignment))
-            || (!self.output_held_by_group(name)
-                && output.pending.is_none()
-                && output.running
-                && output.confirmed.as_ref() == self.desired.get(name)
-                && self.active.get(name).is_some_and(|worker| {
-                    worker.stage == Stage::Active
-                        && output.confirmed.as_ref().is_some_and(|assignment| {
-                            self.output_worker_matches(worker, assignment)
-                        })
-                }))
+        (self.desired_group_of(name).is_none() || !self.launch_owed_for(name))
+            && self.showing_transaction_process(name).is_some()
     }
 
     fn showing_transaction_process(&self, name: &str) -> Option<PresentationProcess> {
@@ -1173,7 +1212,7 @@ impl Server {
         } else if let Some(process) = process
             && let Some(debt) = self.rejections.owed.get_mut(name)
         {
-            debt.first_frame = Some(process);
+            debt.wait_for_cleanup(Some(process));
         }
         Ok(())
     }
