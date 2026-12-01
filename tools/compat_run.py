@@ -72,6 +72,7 @@ MAX_TIMELINE_SECONDS = 600
 LUMA_DRIFT_ABS = 16.0       # mean luma change against the first frame ...
 LUMA_DRIFT_REL = 0.35       # ... that is also this share of the brighter frame
 STATIC_DIFF = 0.3           # mean abs RGB difference below this between every pair
+BLANK_STD = 1.5             # stddev (8-bit) below which luma and RGB channels are uniform
 CLASSES = ('OK', 'ANIM-MISMATCH', 'PARTIAL', 'BLANK', 'REFUSED', 'ERROR', 'CRASH', 'TIMEOUT')
 BASELINE_GRID_CHANGE = 6.0  # mean coarse-grid diff change that marks a moved animation
 BASELINE_CENTROID_SHIFT = 0.08
@@ -546,6 +547,7 @@ def frame_stats(path):
         return {
             'mean': [round(v, 1) for v in stat.mean],
             'luma_std': round(lstat.stddev[0], 2),
+            'channel_std': [round(v, 2) for v in stat.stddev],
             'dark_fraction': round(sum(hist[:8]) / total, 3),
             'colors': len(small.getcolors(160 * 90) or []),
             'alpha_mean': alpha_mean,
@@ -565,7 +567,15 @@ def frame_diff(a, b):
 
 
 def is_blank(stats):
-    return stats is not None and (stats['luma_std'] < 1.5 or stats['colors'] <= 2)
+    """Uniform frame: at most two colors, or low spread in luma and every RGB channel.
+
+    Luma alone misses thin saturated lines (pure blue weighs 0.114 in luma).
+    """
+    if stats is None:
+        return False
+    if stats['colors'] <= 2:
+        return True
+    return stats['luma_std'] < BLANK_STD and max(stats['channel_std']) < BLANK_STD
 
 
 def parse_timeline(text):
@@ -813,6 +823,10 @@ def run_project(project, by_id, opts):
             record['animation'] = animation_check(project, by_id, opts, log_path, record)
     record['degraded'] = degradations(log_path.read_text(errors='replace'))
     record['class'], record['reason'] = auto_class(record)
+    # Keep the RGB spread internal to classification and out of results.jsonl.
+    for cap in record['captures']:
+        if cap.get('stats') is not None:
+            del cap['stats']['channel_std']
     return record
 
 

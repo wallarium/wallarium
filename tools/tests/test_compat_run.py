@@ -16,6 +16,11 @@ from unittest import mock
 sys.path.insert(0, str(Path(__file__).parents[1]))
 import compat_run as runner
 
+try:
+    from PIL import Image, ImageDraw
+except ImportError:  # pragma: no cover - the host python ships Pillow
+    Image = None
+
 
 def make_pkg(files):
     names = list(files)
@@ -130,6 +135,19 @@ class ClassificationTests(unittest.TestCase):
         self.assertEqual(runner.auto_class({'inspect': ok, 'captures': [
             {'class': None, 'stats': busy}, {'class': 'TIMEOUT', 'reason': ''}]})[0], 'TIMEOUT')
 
+    def test_luma_threshold_is_unchanged(self):
+        cases = [
+            (1.49, [1.4, 1.4, 1.4], 50, True),
+            (1.5, [1.4, 1.4, 1.4], 50, False),
+            (0.9, [0.1, 0.2, 11.0], 50, False),
+            (40.0, [40.0, 40.0, 40.0], 2, True),
+        ]
+        for luma_std, channel_std, colors, blank in cases:
+            stats = {'luma_std': luma_std, 'channel_std': channel_std, 'colors': colors}
+            with self.subTest(stats=stats):
+                self.assertEqual(runner.is_blank(stats), blank)
+        self.assertEqual(runner.BLANK_STD, 1.5)
+
     def test_build_args_scene_capture_with_dependency(self):
         opts = runner.parse_args(['run', '--out', '/tmp/x', '--release', '/r', '--assets', '/a'])
         project = {'id': '2', 'path': '/w/2', 'dependency': '1'}
@@ -150,6 +168,36 @@ class ClassificationTests(unittest.TestCase):
             self.assertEqual(by_id['1']['type'], 'web')
             self.assertEqual(by_id['2']['type'], 'preset')
             self.assertEqual(runner.effective_type(by_id['2'], by_id), 'web')
+
+
+@unittest.skipIf(Image is None, 'Pillow unavailable')
+class BlankFrameTests(unittest.TestCase):
+    def frame_stats(self, image):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / 'frame.png'
+            image.save(path)
+            return runner.frame_stats(path)
+
+    def test_thin_saturated_lines_on_black_are_not_blank(self):
+        image = Image.new('RGB', (1920, 1080), (0, 0, 0))
+        draw = ImageDraw.Draw(image)
+        draw.line((0, 0, 1919, 1079), fill=(0, 0, 255), width=1)
+        draw.line((0, 1079, 1919, 0), fill=(0, 0, 255), width=1)
+        stats = self.frame_stats(image)
+
+        self.assertLess(stats['luma_std'], runner.BLANK_STD)
+        self.assertGreater(stats['colors'], 2)
+        self.assertFalse(runner.is_blank(stats))
+        record = {'inspect': {'class': None}, 'captures': [{'class': None, 'stats': stats}]}
+        self.assertEqual(runner.auto_class(record)[0], 'RENDERED')
+
+    def test_uniform_frame_is_blank(self):
+        for color in ((40, 40, 40), (0, 0, 255)):
+            with self.subTest(color=color):
+                stats = self.frame_stats(Image.new('RGB', (160, 90), color))
+                self.assertTrue(runner.is_blank(stats))
+                record = {'inspect': {'class': None}, 'captures': [{'class': None, 'stats': stats}]}
+                self.assertEqual(runner.auto_class(record)[0], 'BLANK')
 
 
 class TimelineTests(unittest.TestCase):
