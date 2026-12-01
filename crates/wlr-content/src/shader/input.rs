@@ -583,7 +583,7 @@ impl TextureBindings {
     }
 
     /// Resolve cleared property imports before overlaying the instance textures.
-    fn restore_cleared_textures(&mut self, overrides: &Self) {
+    pub(super) fn restore_cleared_textures(&mut self, overrides: &Self) {
         for slot in &overrides.cleared_property_slots {
             if let Some(name) = self.replaced_literals.remove(slot) {
                 self.textures.insert(*slot, TextureBinding::Asset(name));
@@ -1955,6 +1955,67 @@ mod tests {
         .unwrap();
         assert!(verify_closure(&assets, &graph.draws[0].source.program.closure, &options).is_err());
     }
+
+    #[test]
+    fn local_graph_restores_material_texture_for_empty_property_override() {
+        let root = Fixture::new();
+        std::fs::write(
+            root.0.join("material.json"),
+            serde_json::to_vec(&json!({
+                "passes": [{
+                    "shader": "original",
+                    "textures": [null, "util/white"],
+                    "usertextures": [null, "cover"]
+                }]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        std::fs::write(
+            root.0.join("shaders/original.frag"),
+            b"uniform sampler2D g_Texture1;\n\
+              void main() { gl_FragColor = texSample2D(g_Texture1, vec2(0.5)); }\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.0.join("effect.json"),
+            serde_json::to_vec(&json!({
+                "fbos": [{"name": "A"}],
+                "passes": [
+                    {"material": "material.json", "target": "A"},
+                    {"material": "material.json", "bind": [{"name": "A", "index": 0}]}
+                ]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let props = json!({
+            "cover": {"type": "scenetexture", "value": "files/cover.png"},
+            "picture": {"type": "scenetexture", "value": ""}
+        });
+        let assets = root.assets();
+        let options = options();
+        let instance = json!({
+            "file": "effect.json",
+            "passes": [{"usertextures": [null, "picture"]}]
+        });
+        let graph = load_local_effect(&assets, &instance, &props, &options).unwrap();
+        let cleared = &graph.draws[0].source.program;
+        assert_eq!(cleared.material_textures[&1], "util/white");
+        assert!(!cleared.override_textures.contains_key(&1));
+        let inherited = &graph.draws[1].source.program;
+        assert_eq!(inherited.material_textures[&1], "files/cover.png");
+
+        let instance = json!({
+            "file": "effect.json",
+            "passes": [{"textures": [null, "instance"], "usertextures": [null, "picture"]}]
+        });
+        let graph = load_local_effect(&assets, &instance, &props, &options).unwrap();
+        let overridden = &graph.draws[0].source.program;
+        assert_eq!(overridden.material_textures[&1], "util/white");
+        assert_eq!(overridden.override_textures[&1], "instance");
+    }
+
     #[test]
     fn local_graph_defaults_omitted_target_scale_and_format() {
         // Built-in blurprecise declares `_rt_FullCompoBuffer1` without `scale`.
