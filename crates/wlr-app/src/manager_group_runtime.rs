@@ -1995,7 +1995,7 @@ impl Server {
             let clock = candidate.clock.take();
             self.prepare_controller_audio_clock(
                 &candidate.owner,
-                &candidate.worker.owned.wallpaper_audio,
+                &candidate.worker.wallpaper_audio,
                 candidate.worker.ticket,
                 &candidate.endpoint,
                 clock,
@@ -3801,8 +3801,8 @@ impl Server {
         })();
         match result {
             Ok((mut worker, clock, token, fit)) => {
-                worker.owned.wallpaper_audio = saved_sound;
-                worker.owned.launched_silent = silent.is_some();
+                worker.wallpaper_audio = saved_sound;
+                worker.launched_silent = silent.is_some();
                 Ok(GroupWorker {
                     specification,
                     owner,
@@ -4732,15 +4732,12 @@ impl Server {
                 // starts as a fresh one once the old generation is gone
                 // (`advance_group_candidate`, `Confirming`).
                 if group.clock.is_some()
-                    && self.group_audio_accepts(
-                        &group.owner.output,
-                        &group.worker.owned.wallpaper_audio,
-                    )
+                    && self.group_audio_accepts(&group.owner.output, &group.worker.wallpaper_audio)
                 {
                     let clock = group.clock.take();
                     self.prepare_controller_audio_clock(
                         &group.owner,
-                        &group.worker.owned.wallpaper_audio,
+                        &group.worker.wallpaper_audio,
                         group.worker.ticket,
                         &group.endpoint,
                         clock,
@@ -4750,7 +4747,7 @@ impl Server {
             } else if let Some(clock) = group.clock.take() {
                 self.prepare_controller_audio_clock(
                     &group.owner,
-                    &group.worker.owned.wallpaper_audio,
+                    &group.worker.wallpaper_audio,
                     group.worker.ticket,
                     &group.endpoint,
                     Some(clock),

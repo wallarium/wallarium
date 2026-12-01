@@ -2278,7 +2278,7 @@ impl Server {
                 // The CPU fixture cannot launch a worker: it hands one in.
                 worker.ticket = ticket;
                 worker.transaction_revision = self.rejections.owed(name);
-                worker.owned.wallpaper_audio = self.wallpaper_audio_for(assignment);
+                worker.wallpaper_audio = self.wallpaper_audio_for(assignment);
                 worker.sequence = 0;
                 worker.stage = Stage::Waiting;
                 worker.takes_pointer = self.assignment_takes_pointer(assignment);

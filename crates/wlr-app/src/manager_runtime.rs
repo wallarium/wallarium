@@ -1410,6 +1410,14 @@ struct Worker {
     degraded: Option<String>,
     script_generation: u64,
     script_restarting: bool,
+    /// The wallpaper record captured at this generation's launch.
+    wallpaper_audio: crate::config::WallpaperAudio,
+    /// A live volume or mute change could not reach this generation: its
+    /// sound is rebuilt, and it never counts as playing the wallpaper sound.
+    sound_rebuild: bool,
+    /// The generation runs without the sound it records (a Shared group
+    /// launched silent after sound failures): any sound change rebuilds it.
+    launched_silent: bool,
     audio_hosted: bool,
     /// In-process Video or Web playback opened at launch (volume above 0,
     /// muted or not) and still possible.
@@ -1619,7 +1627,7 @@ impl Worker {
     /// A muted wallpaper keeps its playback open to unmute live, silent.
     fn holds_audible_playback(&self) -> bool {
         self.audio_audible
-            && !self.owned.wallpaper_audio.mute
+            && !self.wallpaper_audio.mute
             && self.exit.is_none()
             && self.clean != Some(true)
     }
@@ -4360,8 +4368,8 @@ impl Server {
                     activation == Activation::Apply
                         && (self.recovery.can_defer(&assignment.output)
                             || (!renewed
-                                && (worker.owned.sound_rebuild
-                                    || worker.owned.wallpaper_audio
+                                && (worker.sound_rebuild
+                                    || worker.wallpaper_audio
                                         != self.wallpaper_audio_with_edits(
                                             assignment,
                                             self.pending_wallpapers.as_ref(),
@@ -5082,7 +5090,7 @@ impl Server {
             "scoped_scene_video":self.recovery.fenced(ticket),
             "audio_endpoint":audio_hosted.then_some(&token)});
         let mut worker = self.launch_worker(assignment, ticket, &token, message, audio_receiver)?;
-        worker.owned.wallpaper_audio = sound;
+        worker.wallpaper_audio = sound;
         worker.transaction_revision = self.rejections.owed(&assignment.output);
         Ok(worker)
     }
@@ -5311,6 +5319,9 @@ impl Server {
             degraded: None,
             script_generation: 0,
             script_restarting: false,
+            wallpaper_audio: Default::default(),
+            sound_rebuild: false,
+            launched_silent: false,
             audio_hosted,
             audio_audible,
             audio_detached: None,

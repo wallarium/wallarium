@@ -856,14 +856,6 @@ impl Manager {
 pub(crate) struct OwnedProcess {
     child: Child,
     handle: OwnedFd,
-    /// The wallpaper record captured at this generation's launch.
-    pub(super) wallpaper_audio: crate::config::WallpaperAudio,
-    /// A live volume or mute change could not reach this generation: its
-    /// sound is rebuilt, and it never counts as playing the wallpaper sound.
-    pub(super) sound_rebuild: bool,
-    /// The generation runs without the sound it records (a Shared group
-    /// launched silent after sound failures): any sound change rebuilds it.
-    pub(super) launched_silent: bool,
     #[cfg(test)]
     force_kill_failures: usize,
 }
@@ -887,9 +879,6 @@ impl OwnedProcess {
             Ok(handle) => Ok(Self {
                 child,
                 handle,
-                wallpaper_audio: Default::default(),
-                sound_rebuild: false,
-                launched_silent: false,
                 #[cfg(test)]
                 force_kill_failures: 0,
             }),
@@ -910,9 +899,6 @@ impl OwnedProcess {
             Ok(handle) => Ok(Self {
                 child,
                 handle,
-                wallpaper_audio: Default::default(),
-                sound_rebuild: false,
-                launched_silent: false,
                 force_kill_failures: 0,
             }),
             Err(error) => Err((child, error)), // Failed setup must not lose a live child.

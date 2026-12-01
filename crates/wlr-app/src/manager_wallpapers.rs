@@ -34,7 +34,7 @@ enum Generation {
 
 impl Worker {
     pub(super) fn wallpaper_sound_disabled(&self) -> bool {
-        self.owned.launched_silent || self.audio_detached.is_some()
+        self.launched_silent || self.audio_detached.is_some()
     }
 }
 
@@ -484,8 +484,8 @@ impl Server {
     /// for any change (decision `audio/sound-belongs-to-wallpaper`).
     pub(super) fn worker_sound_matches(&self, worker: &Worker, assignment: &Assignment) -> bool {
         let wanted = self.wallpaper_audio_with_edits(assignment, self.pending_wallpapers.as_ref());
-        let launched = &worker.owned.wallpaper_audio;
-        if worker.owned.sound_rebuild {
+        let launched = &worker.wallpaper_audio;
+        if worker.sound_rebuild {
             return false;
         }
         if worker.wallpaper_sound_disabled() {
@@ -520,10 +520,10 @@ impl Server {
                     return;
                 };
                 let wanted = self.wallpaper_audio_for(assignment);
-                let launched = &worker.owned.wallpaper_audio;
+                let launched = &worker.wallpaper_audio;
                 if *launched != wanted
                     && launched.same_route(&wanted)
-                    && !worker.owned.sound_rebuild
+                    && !worker.sound_rebuild
                     && !worker.wallpaper_sound_disabled()
                 {
                     lagging.push((generation, wanted));
@@ -620,13 +620,13 @@ impl Server {
                 .live_sound_worker_mut(&generation)
                 .expect("the lagging generation is still owned");
             match result {
-                Ok(()) => worker.owned.wallpaper_audio = wanted,
+                Ok(()) => worker.wallpaper_audio = wanted,
                 Err(error) => {
                     eprintln!(
                         "manager output {}: live wallpaper sound change failed, rebuilding the sound: {error:#}",
                         worker.output
                     );
-                    worker.owned.sound_rebuild = true;
+                    worker.sound_rebuild = true;
                     // A replacement with the new sound (make-before-break).
                     match generation {
                         Generation::Active(name) | Generation::Candidate(name) => {

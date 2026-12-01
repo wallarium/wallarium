@@ -140,7 +140,7 @@ fn running_sound_desk(
     let server = &mut runtime.base.server;
     server.spawn_group(specification).unwrap();
     let group = server.groups.get_mut("desk").unwrap();
-    assert_eq!(group.worker.owned.wallpaper_audio, initial);
+    assert_eq!(group.worker.wallpaper_audio, initial);
     group.worker.stage = Stage::Active;
     group.worker.audio_audible = in_process;
     group.profile = true;
@@ -244,7 +244,7 @@ fn live_wallpaper_sound_reaches_a_shared_process_playing_its_own_sound() {
         .collect();
     assert_eq!(sent.len(), 1, "{sent:?}");
     assert_eq!(sent[0]["sound"], json!({"volume":70,"mute":true}));
-    assert_eq!(server.groups["desk"].worker.owned.wallpaper_audio, wanted);
+    assert_eq!(server.groups["desk"].worker.wallpaper_audio, wanted);
     assert_desk_took_the_sound_live(server, running, revision);
 }
 
@@ -270,8 +270,8 @@ fn failed_live_wallpaper_sound_rebuilds_the_sound_and_keeps_the_picture() {
     );
     // The running generation keeps showing A and B until its replacement shows.
     assert_eq!(server.groups["desk"].worker.ticket.request, running);
-    assert!(server.groups["desk"].worker.owned.sound_rebuild);
-    assert_eq!(server.groups["desk"].worker.owned.wallpaper_audio, initial);
+    assert!(server.groups["desk"].worker.sound_rebuild);
+    assert_eq!(server.groups["desk"].worker.wallpaper_audio, initial);
     assert!(server.group_running(RESTART_KEY));
     assert_eq!(server.groups["desk"].worker.stage, Stage::Active);
     server.launch_owed(false).unwrap();
@@ -281,7 +281,7 @@ fn failed_live_wallpaper_sound_rebuilds_the_sound_and_keeps_the_picture() {
         .expect("a new Shared generation rebuilds the sound");
     assert_ne!(candidate.worker.ticket.request, running);
     assert_eq!(
-        candidate.worker.owned.wallpaper_audio,
+        candidate.worker.wallpaper_audio,
         WallpaperAudio {
             volume: 60,
             ..Default::default()
@@ -540,7 +540,7 @@ fn wallpaper_sound_waits_for_recover_when_both_shared_members_require_it() {
     assert_eq!(group.worker.ticket.request, running);
     assert!(server.group_running(RESTART_KEY));
     assert!(group.members.iter().all(|member| !member.stop_requested));
-    assert!(!group.worker.owned.sound_rebuild);
+    assert!(!group.worker.sound_rebuild);
     assert!(
         !received_commands(&mut running_peer)
             .iter()
@@ -556,7 +556,7 @@ fn wallpaper_sound_waits_for_recover_when_both_shared_members_require_it() {
         )),
         "the running sound must keep volume 26 until recover"
     );
-    assert_eq!(group.worker.owned.wallpaper_audio, initial);
+    assert_eq!(group.worker.wallpaper_audio, initial);
 
     let reply = v1(
         server,
@@ -576,7 +576,7 @@ fn wallpaper_sound_waits_for_recover_when_both_shared_members_require_it() {
         assert!(server.state.outputs[name].recovery_required.is_none());
     }
     assert!(server.group_running(RESTART_KEY));
-    assert_eq!(server.groups["desk"].worker.owned.wallpaper_audio, wanted);
+    assert_eq!(server.groups["desk"].worker.wallpaper_audio, wanted);
     assert!(
         audio_commands
             .try_iter()
