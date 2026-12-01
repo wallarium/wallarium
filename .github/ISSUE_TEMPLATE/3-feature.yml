@@ -1,0 +1,16 @@
+name: Feature request
+description: An idea for Wallarium or a Wallpaper Engine feature you would like supported.
+labels: [enhancement]
+body:
+  - type: textarea
+    id: idea
+    attributes:
+      label: What you would like
+      description: Describe the feature and why it matters to you. English or Russian are both fine.
+    validations:
+      required: true
+  - type: input
+    id: example
+    attributes:
+      label: Example wallpaper (if any)
+      description: A Workshop link to a wallpaper that needs this feature.

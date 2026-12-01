@@ -1,0 +1,95 @@
+name: A wallpaper does not work or looks wrong
+description: A Workshop wallpaper is refused, crashes, or does not look like in Wallpaper Engine.
+labels: [wallpaper]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for the report! English or Russian are both fine.
+        First check [supported features](https://github.com/wallarium/wallarium/blob/main/docs/user/features.md): if the picker names a feature from the "not supported" part, the issue is already known.
+  - type: input
+    id: workshop
+    attributes:
+      label: Workshop link or ID
+      placeholder: https://steamcommunity.com/sharedfiles/filedetails/?id=946001349
+    validations:
+      required: true
+  - type: dropdown
+    id: type
+    attributes:
+      label: Wallpaper type
+      options: [Scene, Video, Web]
+    validations:
+      required: true
+  - type: dropdown
+    id: symptom
+    attributes:
+      label: What happens
+      options:
+        - Refused with a reason
+        - Black or empty screen
+        - Looks different from Wallpaper Engine
+        - Mouse or sound reaction does not work
+        - Slow or high CPU/GPU use
+        - The service crashes or restarts
+        - Other
+    validations:
+      required: true
+  - type: textarea
+    id: details
+    attributes:
+      label: Details
+      description: What you expected and what you see. A screenshot or a frame from `wallarium capture` next to a picture from Wallpaper Engine helps a lot.
+    validations:
+      required: true
+  - type: textarea
+    id: inspect
+    attributes:
+      label: Output of wallarium inspect
+      description: "`wallarium inspect <project folder> --assets <steamapps/common/wallpaper_engine/assets>`"
+      render: text
+  - type: textarea
+    id: log
+    attributes:
+      label: Service log
+      description: The relevant part of `journalctl --user -u wallarium.service -b`.
+      render: text
+  - type: input
+    id: version
+    attributes:
+      label: Wallarium version
+      description: "Picker: Settings, About. Or the release folder in `readlink -f \"$(command -v wallarium)\"`."
+      placeholder: 0.0.1
+    validations:
+      required: true
+  - type: input
+    id: distro
+    attributes:
+      label: Distribution
+      placeholder: Arch Linux, CachyOS, Fedora 41…
+    validations:
+      required: true
+  - type: dropdown
+    id: desktop
+    attributes:
+      label: Desktop / compositor
+      options:
+        - niri
+        - Hyprland
+        - Sway
+        - KDE Plasma
+        - Other (write it below)
+    validations:
+      required: true
+  - type: input
+    id: gpu
+    attributes:
+      label: GPU and driver
+      placeholder: AMD RX 7800 XT (Mesa 25.3), NVIDIA RTX 4070 (580.xx)…
+    validations:
+      required: true
+  - type: input
+    id: install
+    attributes:
+      label: How you installed Wallarium
+      placeholder: release archive (install.sh), wallarium-bin (makepkg), from source…

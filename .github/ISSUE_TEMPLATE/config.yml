@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Troubleshooting guide
+    url: https://github.com/wallarium/wallarium/blob/main/docs/user/troubleshooting.md
+    about: Common problems and how to fix them, before you open an issue.
+  - name: Supported features
+    url: https://github.com/wallarium/wallarium/blob/main/docs/user/features.md
+    about: Check whether the feature your wallpaper uses is supported yet.
