@@ -54,8 +54,11 @@ class ArchCheckTests(unittest.TestCase):
         destination.parent.mkdir(parents=True, exist_ok=True)
         destination.write_text(textwrap.dedent(source), encoding="utf-8")
 
-    def exception(self, *, check="spawn", path=RUN, reason='reason = "Test launch"\n'):
-        return f'\n[[exception]]\ncheck = "{check}"\npath = "{path}"\n{reason}debt = "none"\n'
+    def exception(self, *, check="spawn", path=RUN, reason='reason = "Test fixture"\n', count=None):
+        entry = f'\n[[exception]]\ncheck = "{check}"\npath = "{path}"\n{reason}debt = "none"\n'
+        if count is not None:
+            entry += f"count = {count}\n"
+        return entry
 
     def run_check(self, *extra):
         with patch.object(arch_check.subprocess, "run", side_effect=AssertionError("--root called git")):
@@ -156,6 +159,17 @@ class ArchCheckTests(unittest.TestCase):
         self.write(CONFIG, DEPS + self.exception() * 2)
         self.assert_config_error(f"duplicates the spawn exception for {RUN}")
 
+    def test_count_validation(self):
+        for check in ("spawn", "constants"):
+            with self.subTest(check=check):
+                self.write(CONFIG, DEPS + self.exception(check=check, count=1))
+                self.assert_config_error("count is only for sleep and cfg-test")
+        for check in ("sleep", "cfg-test"):
+            for count in (None, 0, -1, '"2"', "true"):
+                with self.subTest(check=check, count=count):
+                    self.write(CONFIG, DEPS + self.exception(check=check, count=count))
+                    self.assert_config_error("requires a positive integer count")
+
     def test_unused_exception(self):
         self.write(RUN, 'fn build() { let cmd = std::process::Command::new("x"); }\n')
         self.write(CONFIG, DEPS + self.exception())
@@ -247,8 +261,108 @@ class ArchCheckTests(unittest.TestCase):
             "foo_tests.rs", "tests.rs", "nested/tests/run.rs", "examples/run.rs",
             "benches/run.rs", "corpus.rs", "fixtures/probe.rs", "wrapper/corpus/mod.rs",
         ):
-            self.write(f"crates/wlr-video/src/{path}", LAUNCH)
+            self.write(f"crates/wlr-video/src/{path}", LAUNCH + """
+                struct S { #[cfg(test)] hook: u8 }
+                fn wait() { thread::sleep(d); }
+            """)
         self.assert_clean()
+
+    def test_sleep_without_exception(self):
+        for source, line in (
+            ("fn run() { std::thread::sleep(d); }", 1),
+            ("use std::thread;\nfn run() { thread::sleep (d); }", 2),
+        ):
+            with self.subTest(source=source):
+                self.write(RUN, source)
+                self.assert_violation(f"{RUN}:{line}: sleep:")
+
+    def test_sleep_in_comment_string_or_test_module_is_ignored(self):
+        self.write(RUN, """
+            // thread::sleep(d)
+            const EXAMPLE: &str = "thread::sleep(";
+            #[cfg(test)]
+            mod tests { fn t() { std::thread::sleep(d); } }
+        """)
+        self.assert_clean()
+
+    def test_sleep_in_bench_and_examples_is_ignored(self):
+        for directory in ("bench", "examples"):
+            self.write(f"crates/wlr-video/src/{directory}/x.rs", "fn run() { thread::sleep(d); }")
+        self.assert_clean()
+
+    def test_sleep_with_exception_count(self):
+        self.write(CONFIG, DEPS + self.exception(check="sleep", count=2))
+        call = "    thread::sleep(d);\n"
+        self.write(RUN, "fn run() {\n" + call * 2 + "}\n")
+        self.assert_clean()
+
+        self.write(RUN, "fn run() {\n" + call * 3 + "}\n")
+        status, stdout, stderr = self.run_check()
+        self.assertEqual((status, stderr), (1, ""))
+        lines = stdout.splitlines()
+        self.assertEqual(len(lines), 3)
+        for number, line in enumerate(lines, 2):
+            self.assertTrue(line.startswith(f"{RUN}:{number}: sleep:"), line)
+            self.assertTrue(line.endswith("(3 in file, exception allows 2)"), line)
+
+        self.write(RUN, "fn run() {\n" + call + "}\n")
+        self.assert_violation(
+            f"{CONFIG}:6: sleep: exception for {RUN} allows 2 sleep sites, found 1: lower count",
+        )
+
+        self.write(RUN, "fn run() {}\n")
+        self.assert_violation(f"{CONFIG}:6: sleep: unused exception for {RUN}")
+
+    def test_cfg_test_field_fails(self):
+        for source, line in (
+            ("struct S {\n    #[cfg(test)]\n    hook: u8,\n}", 2),
+            ("fn f(a: u8, #[cfg(test)] b: u8) {}", 1),
+            ("fn f() {\n    #[cfg(test)]\n    let x = 1;\n}", 2),
+            ("fn f() {\n    #[cfg(not(test))]\n    let x = 2;\n}", 2),
+            ("fn f() { S { #[cfg(test)]\n    hook: 0 } }", 1),
+            ("fn f() { S { #[cfg(test)] hook, value: 0 } }", 1),
+            ("fn f() { S { #[cfg(test)] hook } }", 1),
+            ("struct S {\n    #[cfg(test)]\n    #[allow(dead_code)]\n    pub(crate) hook: u8,\n}", 2),
+        ):
+            with self.subTest(source=source):
+                self.write(RUN, source)
+                self.assert_violation(f"{RUN}:{line}: cfg-test:")
+
+    def test_cfg_test_items_pass(self):
+        self.write(RUN, """
+            // #[cfg(test)] let x = 1;
+            const EXAMPLE: &str = "#[cfg(test)] let x = 1;";
+            #[cfg(test)]
+            mod seam;
+            #[cfg(test)]
+            fn helper() {}
+            #[cfg(test)]
+            impl S {}
+            #[cfg(test)]
+            use super::*;
+            fn run() {
+                #[cfg(test)]
+                seam::started(id);
+                #[cfg(test)]
+                if seam::x() {}
+            }
+            #[cfg(test)] mod tests { struct S { #[cfg(test)] hook: u8 } }
+        """)
+        self.assert_clean()
+
+    def test_cfg_test_with_exception_count(self):
+        self.write(CONFIG, DEPS + self.exception(check="cfg-test", count=1))
+        self.write(RUN, "struct S { #[cfg(test)] hook: u8 }\n")
+        self.assert_clean()
+
+        self.write(RUN, "struct S { #[cfg(test)] hook: u8,\n    #[cfg(test)] clock: u8 }\n")
+        status, stdout, stderr = self.run_check()
+        self.assertEqual((status, stderr), (1, ""))
+        lines = stdout.splitlines()
+        self.assertEqual(len(lines), 2)
+        for number, line in enumerate(lines, 1):
+            self.assertTrue(line.startswith(f"{RUN}:{number}: cfg-test:"), line)
+            self.assertTrue(line.endswith("(2 in file, exception allows 1)"), line)
 
     def test_tests_file_without_cfg_test_is_checked(self):
         self.write("crates/wlr-video/src/lib.rs", "mod tests;\n")

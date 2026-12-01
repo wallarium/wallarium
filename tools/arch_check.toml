@@ -3,6 +3,9 @@
 # [deps] lists direct dependencies between workspace crates wlr-* from
 # [dependencies] and [target.*.dependencies]. The source is the section
 # "Правила зависимостей" in docs/architecture.md. Update both tables together.
+# The sleep check counts thread::sleep calls in production code outside benchmarks.
+# The cfg-test check counts test-gated fields, parameters, initializers and let bindings.
+# Exceptions for sleep and cfg-test require an exact positive count per file.
 # The constants check compares version references against wlr-control's source.
 # Size warnings have no exceptions.
 [deps]
@@ -103,6 +106,566 @@ check = "spawn"
 path = "crates/wlr-web/src/sandbox.rs"
 reason = "The sandbox runs systemctl directly to stop the owned scope and clear failed state."
 debt = "web-cef-launch-supervised"
+
+[[exception]]
+check = "sleep"
+path = "crates/wlr-app/src/audio.rs"
+reason = "Audio group acquisition retries while the owner identity is being initialized."
+debt = "audio-poll-sleep"
+count = 1
+
+[[exception]]
+check = "sleep"
+path = "crates/wlr-app/src/capture_text.rs"
+reason = "Text capture polls for worker messages and child retirement."
+debt = "manager-wait-poll-sleep"
+count = 3
+
+[[exception]]
+check = "sleep"
+path = "crates/wlr-app/src/display_hold.rs"
+reason = "Unix hold tests delay the fake X server disconnect in a combined cfg module."
+debt = "manager-wait-poll-sleep"
+count = 2
+
+[[exception]]
+check = "sleep"
+path = "crates/wlr-app/src/managed_audio/producer.rs"
+reason = "PCM producers poll channel capacity, decoder progress, cancellation and retirement."
+debt = "audio-poll-sleep"
+count = 7
+
+[[exception]]
+check = "sleep"
+path = "crates/wlr-app/src/manager_loop.rs"
+reason = "The manager loop enforces a minimum interval between wakeups."
+debt = "manager-wait-poll-sleep"
+count = 1
+
+[[exception]]
+check = "sleep"
+path = "crates/wlr-app/src/manager_owned_scope.rs"
+reason = "The test-only cleanup helper polls for retirement of partial worker roots."
+debt = "manager-wait-poll-sleep"
+count = 1
+
+[[exception]]
+check = "sleep"
+path = "crates/wlr-app/src/manager_runtime.rs"
+reason = "The manager polls worker handshakes, group commits and retirement during shutdown."
+debt = "manager-wait-poll-sleep"
+count = 4
+
+[[exception]]
+check = "sleep"
+path = "crates/wlr-app/src/scene_audio.rs"
+reason = "Failed scene audio preparation polls for decoder retirement."
+debt = "audio-poll-sleep"
+count = 1
+
+[[exception]]
+check = "sleep"
+path = "crates/wlr-app/src/scene_script_host.rs"
+reason = "The script host polls capture readiness and worker retirement."
+debt = "manager-wait-poll-sleep"
+count = 2
+
+[[exception]]
+check = "sleep"
+path = "crates/wlr-app/src/scene_script_live.rs"
+reason = "Live script capture and preparation poll for worker replies."
+debt = "manager-wait-poll-sleep"
+count = 2
+
+[[exception]]
+check = "sleep"
+path = "crates/wlr-app/src/service_supervisor.rs"
+reason = "Service supervision polls for systemctl query completion and reap."
+debt = "manager-wait-poll-sleep"
+count = 2
+
+[[exception]]
+check = "sleep"
+path = "crates/wlr-app/src/shader_host.rs"
+reason = "Shader preparation polls for worker retirement."
+debt = "manager-wait-poll-sleep"
+count = 1
+
+[[exception]]
+check = "sleep"
+path = "crates/wlr-app/src/signal_origin.rs"
+reason = "Signal origin lookup polls until the record arrives or the deadline expires."
+debt = "manager-wait-poll-sleep"
+count = 1
+
+[[exception]]
+check = "sleep"
+path = "crates/wlr-app/src/thread_stop.rs"
+reason = "Deadline-bound thread shutdown polls JoinHandle::is_finished for completion."
+debt = "none"
+count = 1
+
+[[exception]]
+check = "sleep"
+path = "crates/wlr-app/src/video.rs"
+reason = "Offline video capture polls for the next decoded frame."
+debt = "video-decode-poll-sleep"
+count = 1
+
+[[exception]]
+check = "sleep"
+path = "crates/wlr-app/src/web.rs"
+reason = "Web capture polls for paints, browser recreation and browser shutdown."
+debt = "web-poll-sleep"
+count = 4
+
+[[exception]]
+check = "sleep"
+path = "crates/wlr-app/src/worker_audio_clock.rs"
+reason = "The worker audio clock periodically reads the shared snapshot."
+debt = "audio-poll-sleep"
+count = 1
+
+[[exception]]
+check = "sleep"
+path = "crates/wlr-audio/src/monitor.rs"
+reason = "Monitor shutdown polls for the monitor thread to finish."
+debt = "audio-poll-sleep"
+count = 1
+
+[[exception]]
+check = "sleep"
+path = "crates/wlr-audio/src/playback.rs"
+reason = "Playback retirement polls for the playback thread to finish."
+debt = "audio-poll-sleep"
+count = 1
+
+[[exception]]
+check = "sleep"
+path = "crates/wlr-control/src/client.rs"
+reason = "The control client waits for exponential backoff between retry attempts."
+debt = "manager-wait-poll-sleep"
+count = 1
+
+[[exception]]
+check = "sleep"
+path = "crates/wlr-control/src/client/quiesce/polled.rs"
+reason = "The fallback exit watch polls for the process to disappear."
+debt = "manager-wait-poll-sleep"
+count = 1
+
+[[exception]]
+check = "sleep"
+path = "crates/wlr-gui/src/bin/wallarium-picker/main.rs"
+reason = "The picker watchdog gives shutdown a fixed grace period after the window closes."
+debt = "none"
+count = 1
+
+[[exception]]
+check = "sleep"
+path = "crates/wlr-gui/src/instance.rs"
+reason = "The Unix single-instance client retries socket connection until its deadline."
+debt = "none"
+count = 1
+
+[[exception]]
+check = "sleep"
+path = "crates/wlr-gui/src/service/common.rs"
+reason = "The GUI polls for a service-control command to exit before its deadline."
+debt = "none"
+count = 1
+
+[[exception]]
+check = "sleep"
+path = "crates/wlr-gui/src/system_scheme.rs"
+reason = "The macOS appearance watcher periodically queries the system style."
+debt = "none"
+count = 1
+
+[[exception]]
+check = "sleep"
+path = "crates/wlr-platform/src/cadence_probe.rs"
+reason = "The cadence probe injects a configured stall for timing measurements."
+debt = "none"
+count = 1
+
+[[exception]]
+check = "sleep"
+path = "crates/wlr-platform/src/sim.rs"
+reason = "The simulated display injects acquire delays and waits for simulated vblank."
+debt = "none"
+count = 2
+
+[[exception]]
+check = "sleep"
+path = "crates/wlr-process/src/supervisor.rs"
+reason = "Bounded child retirement polls for exit, and blocking reap waits out an injected test hold."
+debt = "none"
+count = 2
+
+[[exception]]
+check = "sleep"
+path = "crates/wlr-process/src/supervisor/reaper/linux.rs"
+reason = "The reaper backs off before retrying a failed readiness poll."
+debt = "none"
+count = 1
+
+[[exception]]
+check = "sleep"
+path = "crates/wlr-video/src/audio.rs"
+reason = "The audio decoder polls for fault-test setup, worker exit, channel space and decode progress."
+debt = "video-decode-poll-sleep"
+count = 4
+
+[[exception]]
+check = "sleep"
+path = "crates/wlr-video/src/prepare.rs"
+reason = "Media preparation polls for the first decoded audio block and video frame."
+debt = "video-decode-poll-sleep"
+count = 2
+
+[[exception]]
+check = "sleep"
+path = "crates/wlr-video/src/process.rs"
+reason = "FFmpeg quarantine and ffprobe capture poll for progress, with additional delays in Unix process tests."
+debt = "video-decode-poll-sleep"
+count = 6
+
+[[exception]]
+check = "sleep"
+path = "crates/wlr-video/src/session.rs"
+reason = "Prepared media shutdown polls for retirement."
+debt = "video-decode-poll-sleep"
+count = 1
+
+[[exception]]
+check = "sleep"
+path = "crates/wlr-video/src/sound.rs"
+reason = "Scene sound polls for decoded blocks and decoder retirement."
+debt = "video-decode-poll-sleep"
+count = 5
+
+[[exception]]
+check = "sleep"
+path = "crates/wlr-video/src/worker.rs"
+reason = "Decoder workers poll for output and shutdown, with additional delays in Unix retirement tests."
+debt = "video-decode-poll-sleep"
+count = 8
+
+[[exception]]
+check = "sleep"
+path = "crates/wlr-web/src/browser.rs"
+reason = "The browser probe polls command pipe writability and browser messages."
+debt = "web-poll-sleep"
+count = 3
+
+[[exception]]
+check = "sleep"
+path = "crates/wlr-web/src/cef/diagnostic.rs"
+reason = "Diagnostic sending retries while its channel is full."
+debt = "web-poll-sleep"
+count = 1
+
+[[exception]]
+check = "sleep"
+path = "crates/wlr-web/src/cef/helper.rs"
+reason = "The helper injects a startup test delay and sleeps between browser loop turns."
+debt = "web-poll-sleep"
+count = 2
+
+[[exception]]
+check = "sleep"
+path = "crates/wlr-web/src/cef/renderer.rs"
+reason = "The renderer honors injected message delays on either side of PID validation."
+debt = "web-poll-sleep"
+count = 2
+
+[[exception]]
+check = "sleep"
+path = "crates/wlr-web/src/cef_caps.rs"
+reason = "CEF bootstrap polls for the child process to exit."
+debt = "web-poll-sleep"
+count = 1
+
+[[exception]]
+check = "sleep"
+path = "crates/wlr-web/src/cef_contained.rs"
+reason = "Contained CEF shutdown polls until the browser scope is empty."
+debt = "web-poll-sleep"
+count = 1
+
+[[exception]]
+check = "sleep"
+path = "crates/wlr-web/src/cef_session.rs"
+reason = "CEF shutdown polls for retirement, and the startup test helper polls for scope attestation."
+debt = "web-poll-sleep"
+count = 2
+
+[[exception]]
+check = "sleep"
+path = "crates/wlr-web/src/sandbox.rs"
+reason = "Browser scope shutdown polls both the stop command and the cleanup command."
+debt = "web-poll-sleep"
+count = 2
+
+[[exception]]
+check = "cfg-test"
+path = "crates/wlr-app/src/config.rs"
+reason = "Config writes have a test-only directory sync failure flag."
+debt = "architecture-test-seams-in-production-types"
+count = 2
+
+[[exception]]
+check = "cfg-test"
+path = "crates/wlr-app/src/managed_audio/clock.rs"
+reason = "Audio clock snapshots carry test-only advancing and queued-duration fields."
+debt = "architecture-test-seams-in-production-types"
+count = 6
+
+[[exception]]
+check = "cfg-test"
+path = "crates/wlr-app/src/managed_audio/feeder.rs"
+reason = "The feeder records block start frames in a test-only field."
+debt = "architecture-test-seams-in-production-types"
+count = 2
+
+[[exception]]
+check = "cfg-test"
+path = "crates/wlr-app/src/managed_audio/output.rs"
+reason = "Managed audio injects a replacement worker and simulated time in tests."
+debt = "architecture-test-seams-in-production-types"
+count = 6
+
+[[exception]]
+check = "cfg-test"
+path = "crates/wlr-app/src/manager.rs"
+reason = "OwnedProcess has a force_kill_failures counter and Server has a wire_wait_probe."
+debt = "architecture-test-seams-in-production-types"
+count = 4
+
+[[exception]]
+check = "cfg-test"
+path = "crates/wlr-app/src/manager_group_runtime.rs"
+reason = "Shared group runtime has a test-only pause before visual publication."
+debt = "architecture-test-seams-in-production-types"
+count = 2
+
+[[exception]]
+check = "cfg-test"
+path = "crates/wlr-app/src/manager_latency.rs"
+reason = "Latency tracking has a test clock and captures emitted records."
+debt = "architecture-test-seams-in-production-types"
+count = 2
+
+[[exception]]
+check = "cfg-test"
+path = "crates/wlr-app/src/manager_output_registry.rs"
+reason = "Output watching can substitute a test snapshot."
+debt = "architecture-test-seams-in-production-types"
+count = 2
+
+[[exception]]
+check = "cfg-test"
+path = "crates/wlr-app/src/manager_runtime.rs"
+reason = "Worker launch stores test delays, counts and a Shared planning flag."
+debt = "architecture-test-seams-in-production-types"
+count = 6
+
+[[exception]]
+check = "cfg-test"
+path = "crates/wlr-app/src/media_source_unsupported.rs"
+reason = "The unsupported media source has a test-only slot."
+debt = "architecture-test-seams-in-production-types"
+count = 1
+
+[[exception]]
+check = "cfg-test"
+path = "crates/wlr-app/src/scene_pointer.rs"
+reason = "Pointer updates retain a native edge for test assertions."
+debt = "architecture-test-seams-in-production-types"
+count = 3
+
+[[exception]]
+check = "cfg-test"
+path = "crates/wlr-app/src/scene_producer.rs"
+reason = "The producer records cursor geometry allocations for tests."
+debt = "architecture-test-seams-in-production-types"
+count = 2
+
+[[exception]]
+check = "cfg-test"
+path = "crates/wlr-app/src/scene_script.rs"
+reason = "Script startup and teardown have test observation fields and injected spawn failures."
+debt = "architecture-test-seams-in-production-types"
+count = 10
+
+[[exception]]
+check = "cfg-test"
+path = "crates/wlr-app/src/shared_host/group.rs"
+reason = "The Shared group has a test-only reservation refusal hook."
+debt = "architecture-test-seams-in-production-types"
+count = 1
+
+[[exception]]
+check = "cfg-test"
+path = "crates/wlr-app/src/shared_host/source.rs"
+reason = "The Shared source has a time override and a time-read counter."
+debt = "architecture-test-seams-in-production-types"
+count = 4
+
+[[exception]]
+check = "cfg-test"
+path = "crates/wlr-app/src/shared_host/video.rs"
+reason = "Shared video tracks the displayed timestamp in tests."
+debt = "architecture-test-seams-in-production-types"
+count = 3
+
+[[exception]]
+check = "cfg-test"
+path = "crates/wlr-app/src/web_pcm.rs"
+reason = "The web PCM queue counts discarded frames for tests."
+debt = "architecture-test-seams-in-production-types"
+count = 2
+
+[[exception]]
+check = "cfg-test"
+path = "crates/wlr-content/src/texture_prefetch.rs"
+reason = "Texture prefetch has a test callback before decoding."
+debt = "architecture-test-seams-in-production-types"
+count = 2
+
+[[exception]]
+check = "cfg-test"
+path = "crates/wlr-platform/src/desktop/niri.rs"
+reason = "Niri monitor startup accepts a test-only stream-state observer."
+debt = "architecture-test-seams-in-production-types"
+count = 1
+
+[[exception]]
+check = "cfg-test"
+path = "crates/wlr-platform/src/desktop/snapshot.rs"
+reason = "Desktop snapshot monitoring accepts a test-only stream-state observer."
+debt = "architecture-test-seams-in-production-types"
+count = 1
+
+[[exception]]
+check = "cfg-test"
+path = "crates/wlr-render/src/authored.rs"
+reason = "Authored rendering records sampler creation, texture binding and sampler binding in tests."
+debt = "architecture-test-seams-in-production-types"
+count = 11
+
+[[exception]]
+check = "cfg-test"
+path = "crates/wlr-render/src/effect_cache.rs"
+reason = "The effect cache has a test-only disable flag."
+debt = "architecture-test-seams-in-production-types"
+count = 2
+
+[[exception]]
+check = "cfg-test"
+path = "crates/wlr-render/src/gpu_budget.rs"
+reason = "GPU admission accepts a test-only composition group drawing override."
+debt = "architecture-test-seams-in-production-types"
+count = 2
+
+[[exception]]
+check = "cfg-test"
+path = "crates/wlr-render/src/layer_work.rs"
+reason = "Layer work forwards the test-only identity composite override."
+debt = "architecture-test-seams-in-production-types"
+count = 2
+
+[[exception]]
+check = "cfg-test"
+path = "crates/wlr-render/src/lib.rs"
+reason = "Rendering gates staging controls, prefix copy and composition overrides, including their test-only arguments."
+debt = "architecture-test-seams-in-production-types"
+count = 11
+
+[[exception]]
+check = "cfg-test"
+path = "crates/wlr-render/src/local_targets.rs"
+reason = "Local targets can override anisotropy flags in tests."
+debt = "architecture-test-seams-in-production-types"
+count = 1
+
+[[exception]]
+check = "cfg-test"
+path = "crates/wlr-render/src/native_uniforms.rs"
+reason = "Native uniform state counts queue writes in tests."
+debt = "architecture-test-seams-in-production-types"
+count = 2
+
+[[exception]]
+check = "cfg-test"
+path = "crates/wlr-render/src/particles.rs"
+reason = "Particles expose test counters and switches for reference births, batching and caching."
+debt = "architecture-test-seams-in-production-types"
+count = 8
+
+[[exception]]
+check = "cfg-test"
+path = "crates/wlr-render/src/particles/continuous.rs"
+reason = "Continuous particle emission counts parallel requests for tests."
+debt = "architecture-test-seams-in-production-types"
+count = 2
+
+[[exception]]
+check = "cfg-test"
+path = "crates/wlr-render/src/particles/worldspace.rs"
+reason = "World-space particles count basis calculations for tests."
+debt = "architecture-test-seams-in-production-types"
+count = 2
+
+[[exception]]
+check = "cfg-test"
+path = "crates/wlr-render/src/preparation.rs"
+reason = "GPU preparation accepts a test hook to inject an out-of-memory error."
+debt = "architecture-test-seams-in-production-types"
+count = 2
+
+[[exception]]
+check = "cfg-test"
+path = "crates/wlr-video/src/audio.rs"
+reason = "Audio decoding has test probes and observer parameters, timing hooks and a test startup path."
+debt = "architecture-test-seams-in-production-types"
+count = 23
+
+[[exception]]
+check = "cfg-test"
+path = "crates/wlr-video/src/lib.rs"
+reason = "Decoded video frames expose raw ticks in tests."
+debt = "architecture-test-seams-in-production-types"
+count = 2
+
+[[exception]]
+check = "cfg-test"
+path = "crates/wlr-video/src/recovery.rs"
+reason = "Recovery wraps playback differently in the test build."
+debt = "architecture-test-seams-in-production-types"
+count = 1
+
+[[exception]]
+check = "cfg-test"
+path = "crates/wlr-video/src/sound.rs"
+reason = "Scene sound has a restart gate and synthetic test clock."
+debt = "architecture-test-seams-in-production-types"
+count = 4
+
+[[exception]]
+check = "cfg-test"
+path = "crates/wlr-video/src/worker.rs"
+reason = "Video decoding has test gates, a wait observer and producer startup hooks."
+debt = "architecture-test-seams-in-production-types"
+count = 8
+
+[[exception]]
+check = "cfg-test"
+path = "crates/wlr-web/src/cef_session.rs"
+reason = "CEF session constructors initialize a test-only injected fault field."
+debt = "architecture-test-seams-in-production-types"
+count = 3
 
 [[exception]]
 check = "constants"

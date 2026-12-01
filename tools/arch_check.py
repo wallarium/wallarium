@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
-"""Check workspace dependencies, process launches and version references. Warn about Rust code size."""
+"""Check dependencies, process launches, thread sleeps, test-only fields and branches,
+and version references. Warn about Rust code size.
+"""
 
 import argparse
 from bisect import bisect_left
 from collections.abc import Iterable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 import re
 import subprocess
@@ -17,7 +19,8 @@ from package_engine import wlr_control_desired, wlr_control_protocol
 
 
 CONFIG_PATH = "tools/arch_check.toml"
-EXCEPTION_CHECKS = {"spawn", "constants"}
+COUNTED_CHECKS = {"sleep", "cfg-test"}
+EXCEPTION_CHECKS = {"spawn", "constants"} | COUNTED_CHECKS
 EXCEPTION_FIELDS = {"check", "path", "reason", "debt"}
 MAX_FILE_LINES = 1500
 MAX_FUNCTION_LINES = 150
@@ -50,7 +53,7 @@ RUST_NON_CODE = re.compile(
 )
 BLOCK_COMMENT_MARKER = re.compile(r"/\*|\*/")
 TEST_MODULE = re.compile(
-    r"^#\[cfg\(test\)\][ \t]*\n"
+    r"^#\[cfg\(test\)\][ \t]*\n?"
     r"(?P<attributes>(?:^#\[[^\n]*\][ \t]*\n|^[ \t]*\n)*)"
     r"(?:pub(?:\([^\n)]*\))?[ \t]+)?mod[ \t]+(?P<name>\w+)[ \t]*(?P<end>[{;])",
     re.MULTILINE,
@@ -72,6 +75,11 @@ RUN_METHOD = re.compile(r"\.\s*(?:spawn|output|status)\s*\(\s*\)")
 RUST_TOKEN = re.compile(r"::|\w+|[^\s]")
 BRACKETS = {")": "(", "]": "[", "}": "{"}
 RUST_VISIBILITY = r"(?:pub(?:\([^\n)]*\))?\s+)?"
+SLEEP_CALL = re.compile(r"\b(?:std\s*::\s*)?thread\s*::\s*sleep\s*\(")
+CFG_TEST = re.compile(r"#\[cfg\((?:test|not\(test\))\)\]")
+TEST_SEAM = re.compile(
+    rf"\s*(?:#\[[^\]\n]*\]\s*)*(?:let\b|{RUST_VISIBILITY}(?:r#)?\w+\s*:(?!:)|[a-z_]\w*\s*[,}}])"
+)
 RUST_FUNCTION = re.compile(
     rf"^(?P<indent>[ \t]*){RUST_VISIBILITY}(?:(?:const|async|unsafe|extern)\s+)*"
     r"(?P<fn>fn)\s+(?P<name>(?:r#)?\w+)", re.MULTILINE,
@@ -93,10 +101,16 @@ class Violation:
 
 
 @dataclass(frozen=True)
+class Exemption:
+    line: int
+    count: int | None
+
+
+@dataclass(frozen=True)
 class Config:
     deps: dict[str, list[str]]
     dep_lines: dict[tuple[str | int, ...], int]
-    exceptions: dict[tuple[str, str], int]
+    exceptions: dict[tuple[str, str], Exemption]
 
 
 class ConfigError(Exception):
@@ -197,7 +211,7 @@ def load_config(root: Path) -> Config:
         line = locations.get(("exception", index))
         if not isinstance(entry, dict) or line is None:
             raise ConfigError(f"{label} must be written as an [[exception]] table")
-        unknown = entry.keys() - EXCEPTION_FIELDS
+        unknown = entry.keys() - EXCEPTION_FIELDS - {"count"}
         if unknown:
             raise ConfigError(f"{label} has unknown keys: {', '.join(sorted(unknown))}")
         for field in sorted(EXCEPTION_FIELDS):
@@ -211,10 +225,16 @@ def load_config(root: Path) -> Config:
             )
         if check not in EXCEPTION_CHECKS:
             raise ConfigError(f"{label} has unknown check {check!r}")
+        count = entry.get("count")
+        if check in COUNTED_CHECKS:
+            if not isinstance(count, int) or isinstance(count, bool) or count <= 0:
+                raise ConfigError(f"{label} requires a positive integer count")
+        elif "count" in entry:
+            raise ConfigError(f"{label}: count is only for sleep and cfg-test")
         key = check, path
         if key in exceptions:
             raise ConfigError(f"{label} duplicates the {check} exception for {path}")
-        exceptions[key] = line
+        exceptions[key] = Exemption(line, count)
     return Config(deps, locations, exceptions)
 
 
@@ -316,8 +336,8 @@ def braced_end(code: str, opening: int) -> int | None:
 def production_source(text: str, path: Path) -> tuple[str, set[Path]]:
     """Hide top-level #[cfg(test)] modules and collect their external files.
 
-    As in rustfmt output, top-level attributes and module declarations start
-    in column zero. Indented test modules are outside this check's scope.
+    The attribute starts in column zero. The module declaration may follow
+    on the same line or start in column zero on a later line, as in rustfmt output.
     """
     code = rust_code(text)
     parts = []
@@ -487,7 +507,8 @@ def first_launch(code: str, factories: set[str]) -> int | None:
     return None
 
 
-def check_spawn(root: Path, _config: Config) -> list[Violation]:
+def production_sources(root: Path) -> dict[Path, str]:
+    """Collect production Rust files with test modules and non-code text masked."""
     sources = {}
     test_modules = set()
     for src in sorted((root / "crates").glob("*/src")):
@@ -500,7 +521,11 @@ def check_spawn(root: Path, _config: Config) -> list[Violation]:
             test_modules.update(external)
             sources[path] = code
 
-    sources = {path: code for path, code in sources.items() if path.resolve() not in test_modules}
+    return {path: code for path, code in sources.items() if path.resolve() not in test_modules}
+
+
+def check_spawn(root: Path, _config: Config) -> list[Violation]:
+    sources = production_sources(root)
     factories = set().union(*map(command_factories, sources.values()))
     violations = []
     for path, code in sources.items():
@@ -512,6 +537,37 @@ def check_spawn(root: Path, _config: Config) -> list[Violation]:
             "std::process::Command is run outside wlr_process::supervisor::Supervised; "
             "launch it through Supervised or list the file in tools/arch_check.toml with a reason",
         ))
+    return violations
+
+
+def check_sleep(root: Path, _config: Config) -> list[Violation]:
+    violations = []
+    for path, code in production_sources(root).items():
+        relative = path.relative_to(root)
+        if "bench" in relative.parts[3:-1]:
+            continue
+        for call in SLEEP_CALL.finditer(code):
+            violations.append(Violation(
+                relative.as_posix(), code.count("\n", 0, call.start()) + 1, "sleep",
+                "thread::sleep in production code: wait on an event or deadline "
+                "(docs/architecture.md, threads) or list the file in tools/arch_check.toml "
+                "with a count and a reason",
+            ))
+    return violations
+
+
+def check_cfg_test(root: Path, _config: Config) -> list[Violation]:
+    violations = []
+    for path, code in production_sources(root).items():
+        for attribute in CFG_TEST.finditer(code):
+            if not TEST_SEAM.match(code, attribute.end()):
+                continue
+            violations.append(Violation(
+                path.relative_to(root).as_posix(), code.count("\n", 0, attribute.start()) + 1,
+                "cfg-test", "#[cfg(test)] gates a field, parameter, initializer or let in "
+                "production code (RULES.md §4): substitute an adapter or list the file in "
+                "tools/arch_check.toml with a count and a reason",
+            ))
     return violations
 
 
@@ -705,13 +761,40 @@ def check_sizes(root: Path, args: argparse.Namespace) -> list[Violation]:
 
 def unused_exceptions(config: Config, found: set[tuple[str, str]]) -> list[Violation]:
     return [
-        Violation(CONFIG_PATH, line, check, f"unused exception for {path}: remove it")
-        for (check, path), line in config.exceptions.items()
+        Violation(CONFIG_PATH, exemption.line, check, f"unused exception for {path}: remove it")
+        for (check, path), exemption in config.exceptions.items()
         if (check, path) not in found
     ]
 
 
-CHECKS = (check_deps, check_spawn, check_constants)
+def apply_exceptions(config: Config, found: list[Violation]) -> list[Violation]:
+    by_file = {}
+    for item in found:
+        by_file.setdefault((item.check, item.path), []).append(item)
+
+    violations = []
+    for (check, path), items in by_file.items():
+        exemption = config.exceptions.get((check, path))
+        if exemption is None:
+            violations.extend(items)
+            continue
+        count = exemption.count
+        if count is None:
+            continue
+        actual = len(items)
+        if actual > count:
+            suffix = f" ({actual} in file, exception allows {count})"
+            violations.extend(replace(item, message=item.message + suffix) for item in items)
+        elif actual < count:
+            violations.append(Violation(
+                CONFIG_PATH, exemption.line, check,
+                f"exception for {path} allows {count} {check} sites, found {actual}: lower count",
+            ))
+    violations.extend(unused_exceptions(config, set(by_file)))
+    return violations
+
+
+CHECKS = (check_deps, check_spawn, check_sleep, check_cfg_test, check_constants)
 
 
 def main(argv=None) -> int:
@@ -729,11 +812,7 @@ def main(argv=None) -> int:
         print(f"arch_check: {error}", file=sys.stderr)
         return 2
 
-    violations = [
-        violation for violation in found
-        if (violation.check, violation.path) not in config.exceptions
-    ]
-    violations.extend(unused_exceptions(config, {(item.check, item.path) for item in found}))
+    violations = apply_exceptions(config, found)
     for violation in sorted(violations, key=lambda item: (item.path, item.line)):
         print(violation)
     for warning in sorted(check_sizes(root, args), key=lambda item: (item.path, item.line)):
