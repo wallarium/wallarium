@@ -39,8 +39,8 @@ use crate::{PrepareCancel, VideoError};
 const STOP_TIMEOUT: Duration = Duration::from_millis(500);
 
 /// Cap descriptors and regular-file writes, and disable core dumps and privilege gains.
-/// A fixed address-space cap can break VA-API drivers that reserve tens of GiB
-/// of virtual addresses (e.g. NVIDIA's CUDA backend), silently falling back to CPU.
+/// The helper loads the host's driver (`video/vaapi-decode`). An address-space
+/// cap needs validation on VA-API drivers to avoid a silent fallback to CPU.
 #[cfg(unix)]
 static VIDEO_PROFILE: Profile = Profile {
     limits: &[
@@ -171,18 +171,12 @@ impl Process {
         Ok(process)
     }
 
-    /// One kill request followed by nonblocking reap attempts; ownership stays here.
+    /// Signal the group before a nonblocking reap; ownership stays here.
     pub(crate) fn poll_stop(&mut self) -> Result<bool, VideoError> {
         self.retiring_since.get_or_insert_with(Instant::now);
-        if self.reap_held() {
-            self.child.kill();
+        self.child.kill();
+        if self.reap_held() || self.child.try_reap()?.is_none() {
             return Ok(false);
-        }
-        if self.child.try_reap()?.is_none() {
-            self.child.kill();
-            if self.child.try_reap()?.is_none() {
-                return Ok(false);
-            }
         }
         match self.child.terminal_uncertainty() {
             Some(reason) => Err(VideoError::Cleanup(reason.into())),
@@ -258,6 +252,14 @@ impl Process {
     }
 
     pub(crate) fn status(&mut self) -> Result<Option<ExitStatus>, VideoError> {
+        #[cfg(unix)]
+        {
+            if !self.child.wait_exit(Duration::ZERO)? {
+                return Ok(None);
+            }
+            // The exited leader still reserves the group ID until reap.
+            self.child.kill();
+        }
         self.child.try_reap().map_err(VideoError::from)
     }
 }
@@ -599,6 +601,25 @@ mod tests {
 
         #[test]
         fn video_child_is_killed_with_its_process_group() {
+            check_group_retirement("/bin/sleep 30 & echo $! > \"$1\"; wait", |decoder| {
+                decoder.stop().expect("stop decoder fixture")
+            });
+        }
+
+        #[test]
+        fn video_group_is_killed_before_reaping_an_exited_leader() {
+            let script = "/bin/sleep 30 & echo $! > \"$1\"; exit 0";
+            check_group_retirement(script, |decoder| {
+                assert!(decoder.child.wait_exit(Duration::from_secs(2)).unwrap());
+                assert!(decoder.poll_stop().expect("stop decoder fixture"));
+            });
+            check_group_retirement(script, |decoder| {
+                assert!(decoder.child.wait_exit(Duration::from_secs(2)).unwrap());
+                assert!(decoder.status().unwrap().unwrap().success());
+            });
+        }
+
+        fn check_group_retirement(script: &str, retire: impl FnOnce(&mut Process)) {
             // Adopt and reap this fixture's orphan even when PID 1 does not reap.
             struct RestoreSubreaper(Option<Pid>);
             impl Drop for RestoreSubreaper {
@@ -611,7 +632,7 @@ mod tests {
             let probe = HangingProbe::new();
             let mut decoder = Process::spawn(
                 Command::new("/bin/sh")
-                    .args(["-c", "/bin/sleep 30 & echo $! > \"$1\"; wait", "group-test"])
+                    .args(["-c", script, "group-test"])
                     .arg(&probe.pid_file),
                 &File::open("/dev/null").unwrap(),
             )
@@ -630,7 +651,7 @@ mod tests {
                 process::pidfd_open(grandchild, PidfdFlags::empty()).expect("pin test grandchild");
             let proc_path = format!("/proc/{}", grandchild.as_raw_pid());
             let proc_path = Path::new(&proc_path);
-            decoder.stop().expect("stop decoder fixture");
+            retire(&mut decoder);
             let deadline = Instant::now() + Duration::from_secs(2);
             loop {
                 match process::waitpid(Some(grandchild), WaitOptions::NOHANG) {
