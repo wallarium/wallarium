@@ -24,7 +24,6 @@ fn defaults_are_not_written() {
         Assignment::new("A", "/p"),
         "explicit defaults are the defaults"
     );
-    assert!(!explicit.needs_v7());
 }
 
 #[test]
@@ -46,7 +45,6 @@ fn fit_and_position_round_trip_in_the_current_version() {
         assignments[0].position,
         Position::from_units(2500, 10_000).unwrap()
     );
-    assert!(assignments.iter().all(Assignment::needs_v7));
     assert_eq!(
         serde_json::to_value(&config).unwrap(),
         json!({"version":DESIRED_VERSION,"assignments":[

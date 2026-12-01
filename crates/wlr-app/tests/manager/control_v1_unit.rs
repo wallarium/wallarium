@@ -120,7 +120,6 @@ fn stored_assignment_converts_to_wire() {
     assert_eq!(wire.fps, None);
     assert_eq!(wire.fps_mode, v1::FpsMode::RefreshDivisor);
     assert_eq!(wire.divisor, Some(3));
-    assert!(wire.needs_v4());
     assert_eq!(wire.pointer, Some(false));
     assert_eq!(wire.video_color, v1::VideoColor::Cpu);
     // And back through the manager validator unchanged.

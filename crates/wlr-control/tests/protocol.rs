@@ -360,7 +360,6 @@ fn version_8_carries_the_playback_rate_and_normal_speed_is_not_written() {
         assignment.playback_rate.map(PlaybackRate::hundredths),
         Some(150)
     );
-    assert!(assignment.needs_v8() && !assignment.needs_v7());
     assert_eq!(serde_json::to_value(&config).unwrap(), wire);
     // The key, with any value, is a shape error in every older version.
     for old in 0..8 {
@@ -418,7 +417,6 @@ fn version_4_carries_the_refresh_divisor() {
         ),
         (FpsMode::RefreshDivisor, Some(3), None)
     );
-    assert!(assignment.needs_v4() && !assignment.needs_v3());
     let mut current = v4.clone();
     current["version"] = json!(DESIRED_VERSION);
     assert_eq!(
@@ -1674,7 +1672,6 @@ fn power_policies_in_assignments_and_the_manager_section() {
         json!({"output":"A","project":"/p",
             "power":{"occluded":{"mode":"off"},"fullscreen":{"mode":"reduce","fps":5}}}),
     );
-    assert!(!assignment.needs_v3(), "power needs no version 3");
     let manager = ManagerSettings {
         power: Some(ManagerPower {
             idle: Some(IdlePolicy {

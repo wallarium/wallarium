@@ -187,31 +187,10 @@ impl Assignment {
         self
     }
 
-    /// Whether the assignment uses a version 3 field (`preset`, `properties`).
-    pub fn needs_v3(&self) -> bool {
-        self.preset.is_some() || !self.properties.is_empty()
-    }
-
-    /// Whether the assignment uses a version 4 field (`divisor`).
-    pub fn needs_v4(&self) -> bool {
-        self.divisor.is_some()
-    }
-
     /// Whether `position` goes with `fit` ([`Fit::accepts_position`]); the
     /// manager refuses the assignment with `invalid-request` otherwise.
     pub fn placement_is_valid(&self) -> bool {
         self.fit.accepts_position(self.position)
-    }
-
-    /// Whether the assignment uses a version 7 field (`fit`, `position`).
-    pub fn needs_v7(&self) -> bool {
-        !self.fit.is_cover() || !self.position.is_center()
-    }
-
-    /// Whether the assignment carries a version 8 field (`playback_rate`,
-    /// any value: `1` is still a key older versions do not have).
-    pub fn needs_v8(&self) -> bool {
-        self.playback_rate.is_some()
     }
 }
 
