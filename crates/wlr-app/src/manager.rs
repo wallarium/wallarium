@@ -179,6 +179,9 @@ pub(crate) struct Output {
     pub recovery_required: Option<Problem>,
     /// A Shared member's retirement can clear only the cleanup refusal it owns.
     pub(crate) group_cleanup_ticket: Option<Ticket>,
+    /// Identifies a recovery refusal owned solely by an independent non-owner.
+    /// Recording a member's refusal replaces this ticket along with the refusal.
+    pub(crate) stale_cleanup_ticket: Option<Ticket>,
     pub last_failure: Option<Problem>,
 }
 
@@ -204,7 +207,9 @@ impl Output {
     }
 
     pub(crate) fn can_record_group_member_failure(&self, ticket: Ticket) -> bool {
-        self.recovery_required.is_none() || self.group_cleanup_ticket == Some(ticket)
+        self.recovery_required.is_none()
+            || self.group_cleanup_ticket == Some(ticket)
+            || self.stale_cleanup_ticket.is_some()
     }
 }
 
@@ -219,6 +224,7 @@ impl Default for Output {
             running: false,
             recovery_required: None,
             group_cleanup_ticket: None,
+            stale_cleanup_ticket: None,
             last_failure: None,
         }
     }
@@ -310,6 +316,7 @@ impl Manager {
         );
         output.recovery_required = None;
         output.group_cleanup_ticket = None;
+        output.stale_cleanup_ticket = None;
         output.running = false;
         Ok(())
     }
@@ -782,6 +789,7 @@ impl Manager {
         let problem = problem(code, reason);
         output.recovery_required = Some(problem.clone());
         output.group_cleanup_ticket = group_cleanup_ticket;
+        output.stale_cleanup_ticket = None;
         output.last_failure = Some(problem);
         Ok(output)
     }
@@ -823,6 +831,11 @@ pub(crate) struct OwnedProcess {
     pub(super) launched_silent: bool,
     #[cfg(test)]
     force_kill_failures: usize,
+}
+
+#[cfg(all(test, target_os = "linux"))]
+thread_local! {
+    static DEFERRED_REAP_PID: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
 }
 
 pub(crate) enum ForceKillOutcome {
@@ -882,6 +895,10 @@ impl OwnedProcess {
     }
 
     pub fn try_wait(&mut self) -> Result<Option<ExitStatus>> {
+        #[cfg(all(test, target_os = "linux"))]
+        if DEFERRED_REAP_PID.get() == Some(self.id()) {
+            return Ok(None);
+        }
         self.child
             .try_wait()
             .context("reaping owned manager worker")
@@ -933,6 +950,19 @@ impl OwnedProcess {
     #[cfg(test)]
     pub(crate) fn fail_force_kill_for_test(&mut self, times: usize) {
         self.force_kill_failures = times;
+    }
+
+    #[cfg(all(test, target_os = "linux"))]
+    pub(crate) fn with_deferred_reap_for_test(pid: u32, poll: impl FnOnce()) {
+        struct RestoreReap(Option<u32>);
+        impl Drop for RestoreReap {
+            fn drop(&mut self) {
+                DEFERRED_REAP_PID.set(self.0);
+            }
+        }
+
+        let _restore = RestoreReap(DEFERRED_REAP_PID.replace(Some(pid)));
+        poll();
     }
 
     #[cfg(test)]

@@ -1269,6 +1269,15 @@ enum WorkerStop {
     Escalated,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CandidateRetirement {
+    None,
+    /// The candidate's own outcome was handled. A successor can still need its scope.
+    Quarantined,
+    /// A successor's deadline stays in force across stop escalation and quarantine.
+    Superseded,
+}
+
 /// Where a worker observation error was read; names its journal entry.
 #[derive(Clone, Copy)]
 enum ObservationContext {
@@ -1343,6 +1352,8 @@ struct Worker {
     compositor_lost: bool,
     closed: bool,
     stop: WorkerStop,
+    /// A candidate can retain a cleanup barrier after its process stop was handled.
+    candidate_retirement: CandidateRetirement,
     stop_error: Option<String>,
     stop_failures: WorkerStopFailures,
     /// The (stage, outcome) of the last failure reported by the poll loop.
@@ -1455,6 +1466,38 @@ impl VisualRecord {
 impl Worker {
     const MAX_EVENT_BACKLOG: usize = 65_536;
 
+    fn superseded(&self) -> bool {
+        self.candidate_retirement == CandidateRetirement::Superseded
+    }
+
+    /// Bounds the successor's wait using the stop window already in progress.
+    fn mark_superseded(&mut self) {
+        if self.superseded() {
+            return;
+        }
+        self.candidate_retirement = CandidateRetirement::Superseded;
+        self.deadline = match self.stop {
+            WorkerStop::Escalated => None,
+            WorkerStop::Requested { kill_at } => Some(
+                self.deadline
+                    .map_or(kill_at, |deadline| deadline.min(kill_at)),
+            ),
+            WorkerStop::NotRequested => {
+                let stop_by = Instant::now() + WORKER_STOP_GRACE;
+                let retiring = matches!(
+                    self.stage,
+                    Stage::Retiring | Stage::Failed | Stage::CleanupUnconfirmed
+                );
+                Some(if retiring {
+                    self.deadline
+                        .map_or(stop_by, |deadline| deadline.min(stop_by))
+                } else {
+                    stop_by
+                })
+            }
+        };
+    }
+
     /// Sends SIGKILL for an overdue unfenced stop and reports whether it was sent.
     fn escalate_elapsed_stop(&mut self, now: Instant) -> bool {
         let WorkerStop::Requested { kill_at } = self.stop else {
@@ -1466,7 +1509,9 @@ impl Worker {
         match self.owned.force_kill_with_outcome() {
             Ok(ForceKillOutcome::Signalled) => {
                 self.stop = WorkerStop::Escalated;
-                self.deadline = None;
+                if !self.superseded() {
+                    self.deadline = None;
+                }
                 true
             }
             Ok(ForceKillOutcome::Exited(exit)) => {
@@ -1486,6 +1531,10 @@ impl Worker {
                     let reason = bounded(&error.context("worker stop escalation failed"));
                     self.journal_failure(&reason, "retrying SIGKILL");
                     self.stop_failures.kill = Some(reason);
+                    if self.removal_requested && self.removal_refusal.is_none() {
+                        self.removal_refusal =
+                            Some(self.retirement_diagnostic("owned worker stop escalation failed"));
+                    }
                 }
                 false
             }
@@ -1578,7 +1627,11 @@ impl Worker {
         let (code, diagnostic) = self.failure(ProblemCode::CleanupUnconfirmed, &diagnostic);
         let problem = crate::manager::problem(code, &diagnostic);
         // Preserve the recovery barrier without changing ticket ownership.
-        if output.recovery_required.is_some() && output.group_cleanup_ticket.is_none() {
+        if output.recovery_required.is_some()
+            && output.group_cleanup_ticket.is_none()
+            && (output.stale_cleanup_ticket == Some(self.ticket)
+                || (output.stale_cleanup_ticket.is_none() && !self.superseded()))
+        {
             output.recovery_required = Some(problem.clone());
         }
         output.last_failure = Some(problem);
@@ -3375,6 +3428,7 @@ impl Server {
     ) -> Option<&wlr_control::protocol::Problem> {
         output.recovery_required.as_ref().filter(|problem| {
             output.group_cleanup_ticket.is_none()
+                && output.stale_cleanup_ticket.is_none()
                 && problem.code != wlr_control::protocol::ProblemCode::PreviousManagerUnconfirmed
         })
     }
@@ -5135,6 +5189,7 @@ impl Server {
             compositor_lost: false,
             closed: false,
             stop: WorkerStop::NotRequested,
+            candidate_retirement: CandidateRetirement::None,
             stop_error: None,
             stop_failures: WorkerStopFailures::default(),
             failure_reported: std::cell::Cell::new(None),
@@ -5369,6 +5424,20 @@ impl Server {
     fn poll_workers(&mut self) -> Result<()> {
         use group_runtime::output_owners::{IndependentSlot, Owner};
 
+        // A successor launch can be queued after the previous candidate
+        // started retiring. Track that wait even if a group or audio poll fails.
+        let names: BTreeSet<_> = self
+            .candidates
+            .keys()
+            .chain(self.quarantine.iter().filter_map(|worker| {
+                (worker.candidate_retirement == CandidateRetirement::Quarantined)
+                    .then_some(&worker.output)
+            }))
+            .cloned()
+            .collect();
+        for name in names {
+            self.bound_retiring_candidate_wait(&name);
+        }
         if let Err(error) = self.poll_groups() {
             // A failed group cannot starve actual audio terminal observations or
             // held-scope extinction. Those barriers remain live despite EOF.
@@ -5493,6 +5562,24 @@ impl Server {
             self.observe_removal_worker(&mut worker);
             self.recovery.note(&worker);
             if unconfirmed && !worker.compositor_lost {
+                // An unfenced worker can leave active before reap. If no
+                // successor can finish the change, this is its terminal outcome.
+                if !fenced
+                    && !worker.removal_requested
+                    && !self.candidates.contains_key(&name)
+                    && !self.output_held_by_group(&name)
+                    && !self.launch_owed_for(&name)
+                    && !self.recovery.apply_queued(&name)
+                    && !self.recovery.retry_pending(&name)
+                {
+                    self.fail_recovery_blocked_commit(
+                        &name,
+                        worker
+                            .error
+                            .as_deref()
+                            .unwrap_or(crate::manager::OutputRecoveryRequired::MESSAGE),
+                    );
+                }
                 self.quarantine.push(worker);
                 let saved = self.persist(None, self.runtime_active());
                 deferred = crate::web::finish(deferred, saved);
@@ -5738,46 +5825,29 @@ impl Server {
             };
             self.observe_removal_worker(&mut worker);
             self.recovery.note(&worker);
-            let stopping =
-                !self.recovery.fenced(worker.ticket) && worker.stop != WorkerStop::NotRequested;
-            // A clean receipt accounts for native cleanup. A successor still
-            // needs the retiring process to be reaped within the stop window.
-            let blocked_successor = (!current
-                && worker.stop == WorkerStop::Escalated
-                && worker.exit.is_none()
-                && worker.reported_clean_exhaustion())
-            .then(|| {
-                self.desired_group_of(&name).map_or_else(
-                    || group_runtime::Launch::Output(name.clone()),
-                    group_runtime::Launch::Group,
-                )
-            })
-            .filter(|launch| self.launches.contains(launch));
-            let handled = if blocked_successor.is_some()
-                || (worker.stage == Stage::CleanupUnconfirmed
-                    && !worker.compositor_lost
-                    && !stopping)
+            let fenced = self.recovery.fenced(worker.ticket);
+            let stopping = !fenced && worker.stop != WorkerStop::NotRequested;
+            let handled = if worker.stage == Stage::CleanupUnconfirmed
+                && !worker.compositor_lost
+                && !stopping
             {
-                let timeout = blocked_successor.is_some().then(|| {
-                    worker.retirement_diagnostic("owned worker retirement deadline elapsed")
-                });
-                let reason = timeout
+                let reason = worker
+                    .error
                     .as_deref()
-                    .or(worker.error.as_deref())
                     .unwrap_or("candidate cleanup was not acknowledged");
                 let (code, diagnostic) = worker.failure(ProblemCode::CleanupUnconfirmed, reason);
-                let cleanup =
+                let cleanup = if worker.superseded() {
+                    self.record_superseded_candidate_cleanup(&worker, code, &diagnostic)
+                } else {
+                    self.recovery.block_retry_after_retirement(&name);
                     self.state
-                        .candidate_cleanup_refused(&name, worker.ticket, code, &diagnostic);
-                if let Some(launch) = blocked_successor {
-                    self.fail_recovery_blocked_launch(&launch);
-                }
-                self.recovery.block_retry_after_retirement(&name);
+                        .candidate_cleanup_refused(&name, worker.ticket, code, &diagnostic)
+                };
                 if !failure_reported {
                     worker
                         .report_failure(reason, "recovery-required: candidate cleanup unconfirmed");
                 }
-                self.quarantine.push(worker);
+                self.quarantine_candidate(worker);
                 crate::web::finish(cleanup, self.persist(None, self.runtime_active()))
             } else if worker.stage == Stage::Active {
                 if self.recovery.retry_after_retirement_succeeded(&name) {
@@ -5804,8 +5874,8 @@ impl Server {
                         "recovery-required: candidate cleanup unconfirmed",
                     );
                 }
-                if cleanup_unconfirmed {
-                    self.quarantine.push(worker);
+                if cleanup_unconfirmed || (worker.superseded() && fenced) {
+                    self.quarantine_candidate(worker);
                 }
                 crate::web::finish(exited, self.persist(None, self.runtime_active()))
             } else {
@@ -5820,7 +5890,8 @@ impl Server {
             let previous_exhaustion = worker.exhausted;
             let observed = apply_worker_events(&mut worker, record_retirement);
             worker.finish_retirement_observation(observed, ObservationContext::Retirement);
-            if !self.recovery.fenced(worker.ticket) && worker.stop != WorkerStop::NotRequested {
+            let fenced = self.recovery.fenced(worker.ticket);
+            if !fenced && worker.stop != WorkerStop::NotRequested {
                 // Quarantine already owns the failure. A live worker placed
                 // here after a failed launch still has to finish its stop.
                 worker.escalate_elapsed_stop(Instant::now());
@@ -5830,7 +5901,10 @@ impl Server {
             }
             self.observe_removal_worker(&mut worker);
             self.recovery.note(&worker);
-            if worker.clean != Some(true) || worker.exit.is_none() {
+            if worker.clean != Some(true)
+                || worker.exit.is_none()
+                || (worker.superseded() && fenced)
+            {
                 retained.push(worker);
             } else {
                 let recorded = worker.record_clean_quarantine_failure(&mut self.state);
@@ -5938,10 +6012,10 @@ impl Server {
             Cow::Borrowed(reason)
         };
         let (code, diagnostic) = worker.failure(code, &diagnostic);
-        if cleanup_unconfirmed {
+        let outcome = if cleanup_unconfirmed && worker.superseded() {
+            self.record_superseded_candidate_cleanup(worker, code, &diagnostic)
+        } else if cleanup_unconfirmed {
             self.recovery.block_retry_after_retirement(name);
-        }
-        let outcome = if cleanup_unconfirmed {
             self.state
                 .candidate_cleanup_refused(name, worker.ticket, code, &diagnostic)
         } else if worker.stop_failures.unrecorded()
@@ -5957,6 +6031,150 @@ impl Server {
         self.state.cancel_ticket(name, worker.ticket);
         self.store_owed = true;
         outcome
+    }
+
+    fn quarantine_candidate(&mut self, mut worker: Worker) {
+        if !worker.superseded() {
+            worker.candidate_retirement = CandidateRetirement::Quarantined;
+        }
+        self.quarantine.push(worker);
+    }
+
+    fn superseded_candidate_holds_output(&self, name: &str) -> bool {
+        self.candidates.get(name).is_some_and(Worker::superseded)
+            || self
+                .quarantine
+                .iter()
+                .any(|worker| worker.superseded() && worker.output == name)
+    }
+
+    /// Bounds the successor's presentation debt. Each expired worker stays
+    /// under quarantine supervision until its own cleanup is proven.
+    fn expire_superseded_candidates(&mut self, now: Instant) -> Result<()> {
+        let expired: Vec<_> = self
+            .candidates
+            .values()
+            .chain(&self.quarantine)
+            .filter(|worker| {
+                worker.superseded()
+                    && !(worker.exit.is_some()
+                        && worker.clean == Some(true)
+                        && !self.recovery.fenced(worker.ticket))
+                    // A later accepted change meets the same expired barrier.
+                    && worker.deadline.map_or_else(
+                        || {
+                            self.rejections.owes(&worker.output)
+                                || self.launch_owed_for(&worker.output)
+                                || self.recovery.apply_queued(&worker.output)
+                        },
+                        |deadline| now >= deadline,
+                    )
+            })
+            .map(|worker| (worker.output.clone(), worker.ticket))
+            .collect();
+        let mut outcome = Ok(());
+        for (name, ticket) in expired {
+            let quarantined = self
+                .quarantine
+                .extract_if(.., |worker| worker.ticket == ticket)
+                .next();
+            let mut worker = quarantined
+                .or_else(|| self.candidates.remove(&name))
+                .expect("expired candidate remains supervised until its outcome is recorded");
+            worker.deadline = None;
+            let reason = worker.retirement_diagnostic("owned worker retirement deadline elapsed");
+            let (code, diagnostic) = worker.failure(ProblemCode::CleanupUnconfirmed, &reason);
+            let recorded = self.record_superseded_candidate_cleanup(&worker, code, &diagnostic);
+            if recorded.is_ok() {
+                worker.stop_failures.mark_recorded();
+            }
+            if worker.failure_reported.get().is_none() {
+                worker.report_failure(
+                    &diagnostic,
+                    "recovery-required: superseded candidate still held",
+                );
+            }
+            self.quarantine.push(worker);
+            outcome = crate::web::finish(outcome, recorded);
+        }
+        outcome
+    }
+
+    fn record_superseded_candidate_cleanup(
+        &mut self,
+        worker: &Worker,
+        code: ProblemCode,
+        reason: &str,
+    ) -> Result<()> {
+        let name = &worker.output;
+        let waiting_for_scope = worker.deadline.is_some() && self.recovery.fenced(worker.ticket);
+        let output = self.state.outputs.get(name).context("unknown output")?;
+        // A non-owner can contribute diagnostics while the owner's refusal
+        // continues to determine recovery.
+        if output.recovery_required.is_none() || output.stale_cleanup_ticket == Some(worker.ticket)
+        {
+            self.state
+                .candidate_cleanup_refused(name, worker.ticket, code, reason)?;
+            if waiting_for_scope && let Some(output) = self.state.outputs.get_mut(name) {
+                output.stale_cleanup_ticket = Some(worker.ticket);
+            }
+        } else {
+            self.state.failed(name, code, reason)?;
+        }
+        self.store_owed = true;
+        if !waiting_for_scope {
+            self.recovery.block_retry_after_retirement(name);
+            self.fail_superseded_candidate_wait(name, reason);
+        }
+        Ok(())
+    }
+
+    fn fail_superseded_candidate_wait(&mut self, name: &str, reason: &str) {
+        let launch = self.desired_group_of(name).map_or_else(
+            || group_runtime::Launch::Output(name.to_owned()),
+            group_runtime::Launch::Group,
+        );
+        self.recovery.block_waiting_apply(name, reason);
+        if self.launches.contains(&launch) {
+            if let group_runtime::Launch::Group(id) = &launch {
+                self.recovery.block(&format!("@shared:{id}"), reason);
+            }
+            self.fail_recovery_blocked_launch_with_reason(&launch, reason);
+        } else if self.rejections.owes(name) {
+            self.fail_recovery_blocked_commit(name, reason);
+        }
+    }
+
+    /// The scope proof only clears transient recovery owned by this ticket.
+    fn release_quarantined_worker(&mut self, request: u64) {
+        let worker = self
+            .quarantine
+            .extract_if(.., |worker| worker.ticket.request == request)
+            .next();
+        let Some(worker) = worker.filter(|worker| {
+            worker.superseded() && worker.deadline.is_some() && !self.recovery.shutdown_started()
+        }) else {
+            return;
+        };
+        let name = &worker.output;
+        let showing = self.output_shows_wanted_assignment(name);
+        let Some(output) = self.state.outputs.get_mut(name) else {
+            return;
+        };
+        if output.stale_cleanup_ticket == Some(worker.ticket) {
+            output.stale_cleanup_ticket = None;
+            if showing {
+                output.recovery_required = None;
+            }
+            self.store_owed = true;
+        }
+        if let Some(problem) = &output.recovery_required {
+            let reason = problem
+                .message
+                .clone()
+                .unwrap_or_else(|| crate::manager::OutputRecoveryRequired::MESSAGE.to_owned());
+            self.fail_superseded_candidate_wait(name, &reason);
+        }
     }
 
     /// `poll_owned_recovery`, then the Store write owed for a worker it
@@ -6776,7 +6994,9 @@ fn record_retirement(worker: &mut Worker, event: &Value) -> Result<()> {
         worker.clean = Some(false);
         worker.error.get_or_insert_with(|| error.to_owned());
         worker.stage = Stage::CleanupUnconfirmed;
-        worker.deadline = None;
+        if !worker.superseded() {
+            worker.deadline = None;
+        }
     } else if event["event"] == "retired" {
         // The whole frame is checked before any state changes: a refused
         // receipt leaves the worker as it was.
@@ -6924,7 +7144,17 @@ fn request_worker_stop(worker: &mut Worker, drained: Result<()>) -> Result<()> {
     if worker.stop == WorkerStop::Escalated {
         return drained;
     }
-    let stop_by = Instant::now() + WORKER_STOP_GRACE;
+    if worker.superseded() && worker.exit.is_some() {
+        // The successor still needs a cleanup outcome, even after reap.
+        if worker.stage != Stage::CleanupUnconfirmed {
+            worker.stage = Stage::Retiring;
+        }
+        return drained;
+    }
+    let stop_by = worker
+        .deadline
+        .filter(|_| worker.superseded())
+        .unwrap_or_else(|| Instant::now() + WORKER_STOP_GRACE);
     if worker.stop == WorkerStop::NotRequested && worker.exit.is_none() {
         worker.stop = WorkerStop::Requested { kill_at: stop_by };
     }
@@ -6938,11 +7168,15 @@ fn request_worker_stop(worker: &mut Worker, drained: Result<()>) -> Result<()> {
     }
     if worker.retirement_confirmed() {
         worker.stage = Stage::Retiring;
-        worker.deadline = None;
+        if !worker.superseded() {
+            worker.deadline = None;
+        }
         return drained;
     }
     worker.stage = Stage::Retiring;
-    worker.deadline = Some(stop_by);
+    if !worker.superseded() {
+        worker.deadline = Some(stop_by);
+    }
     let signal = worker.owned.request_stop();
     let command = worker.command("stop");
     let result = crate::web::finish(crate::web::finish(drained, signal), command);

@@ -7,7 +7,9 @@ use super::*;
 use crate::manager_runtime::control::WireCache;
 use crate::manager_runtime::group_runtime::output_owners::{GroupSlot, IndependentSlot, Owner};
 use crate::manager_runtime::group_runtime::transitions::seam;
-use crate::manager_runtime::tests::{Fixture, apply_request, prepare_independent_ticket, v1};
+use crate::manager_runtime::tests::{
+    Fixture, apply_request, prepare_independent_ticket, v1, wait_for_cpu_worker_exit,
+};
 use std::io::Write as _;
 use std::net::Shutdown;
 use wlr_control::protocol::{
@@ -471,7 +473,12 @@ fn stop_and_poll_errors_from_a_stale_separate_process_do_not_fail_the_new_assign
     let mut fixture = MbbFixture::new();
     let shown = running_assignment(fixture.server(), "A");
     let member_ticket = running_member_ticket(fixture.server());
-    let (ticket, mut peer) = prepare_separate_a(&mut fixture);
+    let (mut release, gate) = UnixStream::pair().unwrap();
+    let (ticket, mut peer) = prepare_separate_a_with(&mut fixture, |fixture, ticket| {
+        let (worker, peer) = fixture.runtime.base.cpu_worker_with_exit_gate("A", gate);
+        install_separate(fixture, "A", ticket, worker);
+        peer
+    });
     let superseded = fixture.server().rejections.owed("A").unwrap();
 
     // Reject the Stop write while leaving the worker's receipt side usable.
@@ -481,11 +488,24 @@ fn stop_and_poll_errors_from_a_stale_separate_process_do_not_fail_the_new_assign
     assert_eq!(worker.stage, Stage::Retiring);
     assert!(worker.stop_error.is_some(), "Stop could not be written");
     // A later observation fails too, before reading the clean receipt.
-    worker.deadline = Some(Instant::now());
+    send(
+        &mut peer,
+        &json!({"event":"retired","request":ticket.request + 1,"clean":true}),
+    )
+    .unwrap();
+    fixture.poll();
+    assert!(
+        fixture.server().candidates["A"]
+            .stop_failures
+            .retirement_observation
+            .is_some()
+    );
     fixture.server().settle_transactions();
     assert!(committed_a(fixture.server()).is_empty());
 
-    finish_stale_retirement(&mut fixture, ticket, &mut peer);
+    finish_stale_retirement_with(&mut fixture, ticket, &mut peer, || {
+        release.write_all(&[1]).unwrap();
+    });
     fixture.server().settle_transactions();
     fixture.server().settle_transactions();
     let server = fixture.server();
@@ -497,18 +517,47 @@ fn stop_and_poll_errors_from_a_stale_separate_process_do_not_fail_the_new_assign
     assert_superseded(server, &[("A", superseded)]);
 }
 
-// не запускался
 #[test]
-fn an_unclean_stale_separate_exit_defers_commit_until_recover() {
+fn an_unclean_stale_separate_exit_commits_the_showing_assignment_after_scope_extinction() {
+    assert_unclean_stale_cleanup_outcome(StaleScopeObservation::AfterQuarantine);
+}
+
+#[test]
+fn stale_scope_extinction_preserves_the_showing_members_recovery_requirement() {
+    assert_unclean_stale_cleanup_outcome(StaleScopeObservation::OwnerNeedsRecovery);
+    assert_unclean_stale_cleanup_outcome(StaleScopeObservation::OwnerFailedFirst);
+}
+
+#[test]
+fn scope_poll_releases_a_superseded_candidate_when_it_observes_extinction_first() {
+    assert_unclean_stale_cleanup_outcome(StaleScopeObservation::BeforeWorkerPoll);
+}
+
+#[test]
+fn a_candidate_reaped_during_stop_keeps_its_scope_deadline_without_a_stop_request() {
+    assert_unclean_stale_cleanup_outcome(StaleScopeObservation::ReapedDuringStop);
+}
+
+enum StaleScopeObservation {
+    AfterQuarantine,
+    BeforeWorkerPoll,
+    OwnerNeedsRecovery,
+    OwnerFailedFirst,
+    ReapedDuringStop,
+}
+
+fn assert_unclean_stale_cleanup_outcome(observation: StaleScopeObservation) {
     let mut fixture = MbbFixture::new();
     let shown = running_assignment(fixture.server(), "A");
+    let member_ticket = running_member_ticket(fixture.server());
+    let root_pid = fixture.server().groups["desk"].worker.owned.id();
     // Model the showing member after its first-frame commit consumed the pending slot.
     let output = fixture.server().state.outputs.get_mut("A").unwrap();
     output.pending = None;
     output.running = true;
     output.connection = crate::manager::Connection::Present;
 
-    let (ticket, _peer) = prepare_separate_a(&mut fixture);
+    let (ticket, peer) = prepare_separate_a(&mut fixture);
     let (name, other_ticket) = seam::separate_starts()[1].clone();
     let _other_peer = place_separate(&mut fixture, &name, other_ticket);
     let scopes = fixture.runtime.base.root.join("scopes");
@@ -521,63 +570,146 @@ fn an_unclean_stale_separate_exit_defers_commit_until_recover() {
         .join("cgroup.events");
     fs::write(&scope_events, b"populated 1\n").unwrap();
 
+    let scope_first = matches!(observation, StaleScopeObservation::BeforeWorkerPoll);
+    if scope_first {
+        // Model a generation detached from the restart episode by rollback.
+        fixture.server().recovery.restore_blocked_episode("A", None);
+    }
+    let reaped_during_stop = matches!(observation, StaleScopeObservation::ReapedDuringStop);
+    if reaped_during_stop {
+        peer.shutdown(Shutdown::Read).unwrap();
+        let worker = fixture.server().candidates.get_mut("A").unwrap();
+        worker.owned.force_kill().unwrap();
+        wait_for_cpu_worker_exit(worker);
+        // Let the stop drain observe the child's cached exit status.
+        worker.exit = None;
+    }
     let superseded = fixture.server().rejections.owed("A").unwrap();
     let revision = set_assignment_a(fixture.server(), shown.clone());
-    assert_eq!(fixture.server().candidates["A"].stage, Stage::Retiring);
-    fixture.poll_until("the stale process exited without a receipt", |server| {
-        !server.candidates.contains_key("A")
-    });
+    let worker = fixture.server().candidates.get_mut("A").unwrap();
+    assert_eq!(worker.stage, Stage::Retiring);
+    if reaped_during_stop {
+        assert!(worker.exit.is_some());
+        assert!(worker.stop == crate::manager_runtime::WorkerStop::NotRequested);
+        assert!(worker.deadline.is_some());
+        assert!(worker.stop_error.is_none() && !worker.stop_failures.any());
+    } else {
+        wait_for_cpu_worker_exit(worker);
+    }
+    let owner_failure = matches!(observation, StaleScopeObservation::OwnerFailedFirst)
+        .then(|| record_showing_member_cleanup_refusal(fixture.server(), member_ticket));
+    if !scope_first {
+        fixture.poll();
+        let server = fixture.server();
+        assert!(
+            server
+                .quarantine
+                .iter()
+                .any(|worker| worker.ticket == ticket)
+        );
+        assert!(server.recovery.has_generation(ticket.request));
+        let output = &server.state.outputs["A"];
+        assert!(output.recovery_required.is_some());
+        assert_eq!(
+            output.stale_cleanup_ticket,
+            owner_failure.is_none().then_some(ticket)
+        );
+        if let Some(failure) = &owner_failure {
+            assert_eq!(output.recovery_required.as_ref(), Some(failure));
+        }
+        assert_eq!(running_member(server, "A"), (MemberStage::Active, false));
+        server.settle_transactions();
+        assert!(transaction_outcomes(server, revision).is_empty());
+        assert_superseded(server, &[("A", superseded)]);
+    }
+
     let server = fixture.server();
+    let owner_failure = if matches!(observation, StaleScopeObservation::OwnerNeedsRecovery) {
+        Some(record_showing_member_cleanup_refusal(server, member_ticket))
+    } else {
+        owner_failure
+    };
+    let owner_requires_recovery = owner_failure.is_some();
+
+    fs::write(&scope_events, b"populated 0\n").unwrap();
+    if scope_first {
+        server.poll_owned_recovery_saved().unwrap();
+    } else {
+        fixture.poll();
+    }
+    let server = fixture.server();
+    server.settle_transactions();
+    server.settle_transactions();
+    server.output_owners_invariant().unwrap();
+    assert!(!server.candidates.contains_key("A"));
     assert!(
         server
             .quarantine
             .iter()
-            .any(|worker| worker.ticket == ticket),
-        "the unclean worker {ticket:?} is quarantined"
+            .all(|worker| worker.ticket != ticket)
     );
-    assert!(server.state.outputs["A"].recovery_required.is_some());
-    assert_eq!(running_member(server, "A"), (MemberStage::Active, false));
-    server.settle_transactions();
-    assert!(committed_a(server).is_empty());
-    assert_superseded(server, &[("A", superseded)]);
-
-    // An empty scope supplies extinction proof, but recovery still requires
-    // an accepted command. It ends the outstanding change as superseded.
-    fs::write(&scope_events, b"populated 0\n").unwrap();
-    fixture.poll_until("the stale process scope retired", |server| {
-        !server
-            .quarantine
-            .iter()
-            .any(|worker| worker.ticket == ticket)
-    });
-    let server = fixture.server();
-    assert!(server.state.outputs["A"].recovery_required.is_some());
-    server.settle_transactions();
-    assert!(committed_a(server).is_empty());
-
-    let sibling = server.rejections.owed("B").unwrap();
-    let reply =
-        v1(server, Request::Recover { outputs: None }).expect("recover after scope extinction");
-    let ServerFrame::Result {
-        reply: Reply::Accepted {
-            revision: accepted_revision,
-            ..
-        },
-        ..
-    } = reply
-    else {
-        panic!("expected accepted recover, got {reply:?}");
-    };
-    assert_eq!(accepted_revision, server.revision);
-    assert!(accepted_revision > revision);
-    assert!(server.state.outputs["A"].recovery_required.is_none());
+    let output = &server.state.outputs["A"];
+    assert_eq!(output.recovery_required, owner_failure);
+    assert!(output.stale_cleanup_ticket.is_none());
+    assert_eq!(
+        output.group_cleanup_ticket,
+        owner_requires_recovery.then_some(member_ticket)
+    );
+    assert_eq!(
+        output.last_failure.as_ref().map(|problem| &problem.code),
+        Some(&ProblemCode::CleanupUnconfirmed)
+    );
     assert_eq!(server.desired.get("A"), Some(&shown));
-    server.settle_transactions();
-    assert_eq!(committed_a(server), [accepted_revision]);
-    assert_superseded(
-        server,
-        &[("A", superseded), ("A", revision), ("B", sibling)],
+    assert!(!server.recovery.has_generation(ticket.request));
+    assert_eq!(server.groups["desk"].worker.owned.id(), root_pid);
+    assert_eq!(running_member_ticket(server), member_ticket);
+    assert_eq!(seam::separate_starts().len(), 2);
+    assert_eq!(server.rejections.owed("A"), None);
+    let expected = if owner_requires_recovery {
+        (
+            TransactionPhase::Failed,
+            Some(RejectedCode::RecoveryRequired),
+        )
+    } else {
+        (TransactionPhase::Committed, None)
+    };
+    assert_eq!(
+        transaction_outcomes(server, revision),
+        [("A", expected.0, expected.1)]
     );
+    if !owner_requires_recovery {
+        assert!(server.events.iter().any(|event| matches!(event,
+            Event::Transaction { output, revision: committed, applied: Some(Applied::Live), .. }
+                if output == "A" && *committed == revision
+        )));
+    }
+    assert_eq!(
+        transaction_outcomes(server, superseded),
+        [(
+            "A",
+            TransactionPhase::Failed,
+            Some(RejectedCode::Superseded)
+        )]
+    );
+}
+
+fn record_showing_member_cleanup_refusal(
+    server: &mut Server,
+    ticket: Ticket,
+) -> wlr_control::protocol::Problem {
+    server
+        .state
+        .group_member_cleanup_refused(
+            "A",
+            ticket,
+            ProblemCode::CleanupUnconfirmed,
+            "showing member cleanup failed",
+        )
+        .unwrap();
+    let output = &server.state.outputs["A"];
+    assert_eq!(output.group_cleanup_ticket, Some(ticket));
+    assert!(output.stale_cleanup_ticket.is_none());
+    output.recovery_required.clone().unwrap()
 }
 
 fn committed_a(server: &Server) -> Vec<u64> {
@@ -2324,10 +2456,13 @@ fn a_stale_first_frame_retires_before_a_third_assignment_starts() {
     assert_superseded(server, &[("A", superseded)]);
 }
 
-// не запускался
 #[test]
-fn an_expired_stale_cleanup_keeps_the_worker_until_receipt_and_exit() {
+fn a_clean_receipt_without_timely_reap_fails_the_waiting_revision() {
+    use crate::manager::OwnedProcess;
+    use crate::manager_runtime::WorkerStop;
+
     let mut fixture = MbbFixture::new();
+    let member = running_member_ticket(fixture.server());
     let (ticket, mut peer) = prepare_separate_a_with(&mut fixture, |fixture, ticket| {
         let (worker, peer) = fixture.runtime.base.hung_worker("A");
         install_separate(fixture, "A", ticket, worker);
@@ -2339,43 +2474,342 @@ fn an_expired_stale_cleanup_keeps_the_worker_until_receipt_and_exit() {
     let revision = set_assignment_a(fixture.server(), third.clone());
     let worker = fixture.server().candidates.get_mut("A").unwrap();
     assert_eq!(worker.stage, Stage::Retiring);
-    // The stale process has no scope: its stop expires at the SIGKILL deadline.
-    // Its clean receipt is already in flight; once SIGKILL is sent, the exit
-    // can be observed at any later poll, so the receipt must not race it.
-    worker.stop = crate::manager_runtime::WorkerStop::Requested {
-        kill_at: Instant::now(),
-    };
+    let pid = worker.owned.id();
+    let past = Instant::now() - Duration::from_secs(1);
+    worker.stop = WorkerStop::Requested { kill_at: past };
+    worker.deadline = Some(past);
+    assert_superseded(fixture.server(), &[("A", superseded)]);
     send(
         &mut peer,
         &json!({"event":"retired", "request":ticket.request, "clean":true, "ok":true}),
     )
     .unwrap();
+    OwnedProcess::with_deferred_reap_for_test(pid, || fixture.poll());
+
+    let server = fixture.server();
+    server.output_owners_invariant().unwrap();
+    let failed = [(
+        "A",
+        TransactionPhase::Failed,
+        Some(RejectedCode::RecoveryRequired),
+    )];
+    assert_eq!(transaction_outcomes(server, revision), failed);
+    assert_eq!(server.desired["A"], third);
+    assert_eq!(server.rejections.owed("A"), None);
+    assert!(!server.launch_owed_for("A"));
+    assert!(!server.candidates.contains_key("A"));
+    assert_member_ticket(server, member);
+    let [held] = server.quarantine.as_mut_slice() else {
+        panic!("expected the unreaped worker in quarantine");
+    };
+    assert_eq!(held.ticket, ticket);
+    assert_eq!(held.owned.id(), pid);
+    assert_eq!(held.clean, Some(true));
+    assert!(held.exit.is_none());
+    wait_for_cpu_worker_exit(held);
     fixture.poll();
 
     let server = fixture.server();
     server.output_owners_invariant().unwrap();
+    server.settle_transactions();
+    assert_eq!(transaction_outcomes(server, revision), failed);
+    assert!(server.quarantine.is_empty());
+    assert!(server.output_requires_recovery("A"));
     assert_eq!(server.desired["A"], third);
-    assert_eq!(server.rejections.owed("A"), Some(revision));
-    if let Some(worker) = server.candidates.get_mut("A") {
-        assert_eq!(worker.ticket, ticket);
-        assert_eq!(worker.stage, Stage::Failed);
-        assert_eq!(worker.clean, Some(true));
-        if worker.exit.is_none() {
-            assert_eq!(seam::separate_starts().len(), 2, "the exit still holds A");
-        }
-        worker.owned.force_stop_for_test();
-    }
-    fixture.poll_until(
-        "cleaned up the old worker and started the third assignment",
-        |server| {
-            server.output_owners_invariant().unwrap();
-            !server.candidates.contains_key("A") && seam::separate_starts().len() == 3
-        },
+    assert_member_ticket(server, member);
+    assert_eq!(seam::separate_starts().len(), 2);
+    assert_eq!(
+        transaction_outcomes(server, superseded),
+        [(
+            "A",
+            TransactionPhase::Failed,
+            Some(RejectedCode::Superseded)
+        )]
     );
+}
+
+#[test]
+fn unreaped_unscoped_candidate_fails_the_waiting_revision_without_a_receipt() {
+    use crate::manager::OwnedProcess;
+    use crate::manager_runtime::WorkerStop;
+
+    for desired_already_showing in [false, true] {
+        let mut fixture = MbbFixture::new();
+        let shown = running_assignment(fixture.server(), "A");
+        let member_ticket = running_member_ticket(fixture.server());
+        let (ticket, _peer) = prepare_separate_a_with(&mut fixture, |fixture, ticket| {
+            let (worker, peer) = fixture.runtime.base.hung_worker("A");
+            install_separate(fixture, "A", ticket, worker);
+            peer
+        });
+        let wanted = if desired_already_showing {
+            shown
+        } else {
+            let mut third = fixture.runtime.base.assignment("D");
+            third.output = "A".into();
+            third
+        };
+        let server = fixture.server();
+        server.recovery.test_hold_unfenced_generation("A", ticket);
+        let superseded = server.rejections.owed("A").unwrap();
+        let revision = set_assignment_a(server, wanted.clone());
+        assert_eq!(
+            server.launches.contains(&Launch::Output("A".into())),
+            !desired_already_showing
+        );
+        server.settle_transactions();
+        assert!(transaction_outcomes(server, revision).is_empty());
+        assert!(!server.recovery.fenced(ticket));
+        let worker = server.candidates.get_mut("A").unwrap();
+        assert_eq!(worker.stage, Stage::Retiring);
+        let pid = worker.owned.id();
+        let past = Instant::now() - Duration::from_secs(1);
+        worker.deadline = Some(past);
+        worker.stop = WorkerStop::Requested { kill_at: past };
+        assert_superseded(server, &[("A", superseded)]);
+
+        // Send the real SIGKILL while withholding its exit observation.
+        for _ in 0..3 {
+            OwnedProcess::with_deferred_reap_for_test(pid, || fixture.poll());
+            let server = fixture.server();
+            server.settle_transactions();
+            server.output_owners_invariant().unwrap();
+            assert_eq!(
+                transaction_outcomes(server, revision),
+                [(
+                    "A",
+                    TransactionPhase::Failed,
+                    Some(RejectedCode::RecoveryRequired)
+                )]
+            );
+            assert_eq!(
+                transaction_outcomes(server, superseded),
+                [(
+                    "A",
+                    TransactionPhase::Failed,
+                    Some(RejectedCode::Superseded)
+                )]
+            );
+            assert_eq!(server.rejections.owed("A"), None);
+            assert!(!server.launch_owed_for("A"));
+            assert!(server.output_requires_recovery("A"));
+            assert_eq!(server.desired["A"], wanted);
+            assert_member_ticket(server, member_ticket);
+            assert_eq!(running_member(server, "A"), (MemberStage::Active, false));
+            assert_eq!(seam::separate_starts().len(), 2);
+            assert!(!server.candidates.contains_key("A"));
+            let [held] = server.quarantine.as_slice() else {
+                panic!("expected the superseded worker to remain supervised");
+            };
+            assert_eq!(held.ticket, ticket);
+            assert_eq!(held.owned.id(), pid);
+            assert!(held.stop == WorkerStop::Escalated);
+            assert!(held.exit.is_none() && held.clean.is_none());
+            assert!(server.recovery.has_generation(ticket.request));
+        }
+
+        let status = fixture.server().status_v1(&mut WireCache::default());
+        let output = status
+            .outputs
+            .iter()
+            .find(|output| output.name == "A")
+            .unwrap();
+        assert_eq!(output.stage, wlr_control::protocol::Stage::RecoveryRequired);
+        assert_eq!(
+            output.recovery.as_ref().map(|problem| &problem.code),
+            Some(&ProblemCode::CleanupUnconfirmed)
+        );
+
+        let worker = &mut fixture.server().quarantine[0];
+        wait_for_cpu_worker_exit(worker);
+        assert!(!worker.exit.unwrap().success());
+        for _ in 0..2 {
+            fixture.poll();
+            let server = fixture.server();
+            server.settle_transactions();
+            server.output_owners_invariant().unwrap();
+            assert!(server.output_requires_recovery("A"));
+            assert_eq!(server.quarantine[0].ticket, ticket);
+            assert!(server.quarantine[0].exit.is_some());
+            assert!(server.quarantine[0].clean.is_none());
+            assert_eq!(seam::separate_starts().len(), 2);
+            assert_eq!(
+                transaction_outcomes(server, revision),
+                [(
+                    "A",
+                    TransactionPhase::Failed,
+                    Some(RejectedCode::RecoveryRequired)
+                )]
+            );
+            assert_eq!(
+                transaction_outcomes(server, superseded),
+                [(
+                    "A",
+                    TransactionPhase::Failed,
+                    Some(RejectedCode::Superseded)
+                )]
+            );
+        }
+    }
+}
+
+#[test]
+fn a_candidate_stopped_before_replacement_fails_the_successor_at_the_original_deadline() {
+    use crate::manager::OwnedProcess;
+    use crate::manager_runtime::{WorkerStop, stop_worker};
+
+    for already_escalated in [false, true] {
+        let mut fixture = MbbFixture::new();
+        let member = running_member_ticket(fixture.server());
+        let (ticket, mut peer) = prepare_separate_a_with(&mut fixture, |fixture, ticket| {
+            let (worker, peer) = fixture.runtime.base.hung_worker("A");
+            install_separate(fixture, "A", ticket, worker);
+            peer
+        });
+        let mut wanted = fixture.runtime.base.assignment("D");
+        wanted.output = "A".into();
+        let server = fixture.server();
+        server.recovery.test_hold_unfenced_generation("A", ticket);
+        let previous = server.rejections.owed("A").unwrap();
+        let worker = server.candidates.get_mut("A").unwrap();
+        stop_worker(worker).unwrap();
+        assert_eq!(worker.stage, Stage::Retiring);
+        let pid = worker.owned.id();
+        let past = Instant::now() - Duration::from_secs(1);
+        worker.stop = WorkerStop::Requested { kill_at: past };
+        worker.deadline = Some(past);
+        if already_escalated {
+            assert!(worker.escalate_elapsed_stop(Instant::now()));
+            assert!(worker.deadline.is_none());
+        } else {
+            send(
+                &mut peer,
+                &json!({"event":"retired","request":ticket.request,"clean":true,"ok":false,
+                    "exhausted":"memory"}),
+            )
+            .unwrap();
+            worker.observe_worker_stop();
+            assert!(worker.reported_clean_exhaustion());
+        }
+        assert!(!worker.superseded());
+        server.recovery.note(worker);
+
+        let revision = set_assignment_a(server, wanted.clone());
+        assert!(server.launch_owed_for("A"));
+        assert_eq!(
+            server.candidates["A"].deadline,
+            (!already_escalated).then_some(past)
+        );
+        assert!(transaction_outcomes(server, revision).is_empty());
+        assert_superseded(server, &[("A", previous)]);
+        for _ in 0..3 {
+            OwnedProcess::with_deferred_reap_for_test(pid, || fixture.poll());
+            let server = fixture.server();
+            server.settle_transactions();
+            server.output_owners_invariant().unwrap();
+            assert_eq!(
+                transaction_outcomes(server, revision),
+                [(
+                    "A",
+                    TransactionPhase::Failed,
+                    Some(RejectedCode::RecoveryRequired)
+                )]
+            );
+            assert_eq!(server.rejections.owed("A"), None);
+            assert!(!server.launch_owed_for("A"));
+            assert!(server.output_requires_recovery("A"));
+            assert_eq!(server.desired["A"], wanted);
+            assert_member_ticket(server, member);
+            assert_eq!(running_member(server, "A"), (MemberStage::Active, false));
+            assert!(!server.candidates.contains_key("A"));
+            let [held] = server.quarantine.as_slice() else {
+                panic!("expected the predecessor in quarantine");
+            };
+            assert_eq!(held.ticket, ticket);
+            assert_eq!(held.owned.id(), pid);
+            assert!(held.exit.is_none());
+            assert_eq!(held.reported_clean_exhaustion(), !already_escalated);
+            assert!(server.recovery.has_generation(ticket.request));
+            assert_eq!(seam::separate_starts().len(), 2);
+        }
+    }
+}
+
+#[test]
+fn a_quarantined_candidate_fails_a_later_replacement_while_its_scope_is_held() {
+    let mut fixture = MbbFixture::new();
+    let member = running_member_ticket(fixture.server());
+    fixture.server().state.outputs.get_mut("A").unwrap().pending = None;
+    let (ticket, mut peer) = prepare_separate_a_with(&mut fixture, |fixture, ticket| {
+        let (worker, peer) = fixture.runtime.base.hung_worker("A");
+        install_separate(fixture, "A", ticket, worker);
+        peer
+    });
+    let scopes = fixture.runtime.base.root.join("stale-scopes");
+    fs::create_dir(&scopes).unwrap();
+    let mut wanted = fixture.runtime.base.assignment("D");
+    wanted.output = "A".into();
     let server = fixture.server();
-    assert_eq!(server.desired["A"], third);
-    assert_eq!(server.rejections.owed("A"), Some(revision));
-    assert_superseded(server, &[("A", superseded)]);
+    server
+        .recovery
+        .test_hold_removable_generation("A", ticket, &scopes);
+    fs::write(
+        scopes.join(format!("worker-{}/cgroup.events", ticket.request)),
+        b"populated 1\n",
+    )
+    .unwrap();
+    let previous = server.rejections.owed("A").unwrap();
+    send(
+        &mut peer,
+        &json!({"event":"cleanup-unconfirmed","request":ticket.request,"error":"worker cleanup failed"}),
+    )
+    .unwrap();
+    fixture.poll();
+    let server = fixture.server();
+    assert_eq!(
+        transaction_outcomes(server, previous),
+        [(
+            "A",
+            TransactionPhase::Failed,
+            Some(RejectedCode::ActivationFailed)
+        )]
+    );
+    assert!(!server.candidates.contains_key("A"));
+    assert!(server.output_requires_recovery("A"));
+    let [held] = server.quarantine.as_mut_slice() else {
+        panic!("expected the failed candidate in quarantine");
+    };
+    let pid = held.owned.id();
+    held.deadline = Some(Instant::now() - Duration::from_secs(1));
+
+    // A changed assignment clears its predecessor's recovery requirement
+    // upon acceptance. The old scope remains under supervision.
+    server.state.recovered("A").unwrap();
+    let revision = set_assignment_a(server, wanted.clone());
+    assert!(server.launch_owed_for("A"));
+    assert!(transaction_outcomes(server, revision).is_empty());
+    for _ in 0..3 {
+        fixture.poll();
+        let server = fixture.server();
+        server.settle_transactions();
+        server.output_owners_invariant().unwrap();
+        assert_eq!(
+            transaction_outcomes(server, revision),
+            [(
+                "A",
+                TransactionPhase::Failed,
+                Some(RejectedCode::RecoveryRequired)
+            )]
+        );
+        assert!(!server.launch_owed_for("A"));
+        assert_eq!(server.desired["A"], wanted);
+        assert_eq!(running_member_ticket(server), member);
+        assert_eq!(running_member(server, "A"), (MemberStage::Active, false));
+        assert_eq!(server.quarantine[0].ticket, ticket);
+        assert_eq!(server.quarantine[0].owned.id(), pid);
+        assert!(server.recovery.has_generation(ticket.request));
+        assert_eq!(seam::separate_starts().len(), 2);
+    }
 }
 
 // не запускался
@@ -2762,6 +3196,8 @@ fn regrouping_fails_each_waiting_change_when_a_departing_member_times_out() {
     let group = &server.groups["desk"];
     let (pid, root) = (group.worker.owned.id(), group.worker.ticket);
     let sibling = group.members[1].expected.address.clone();
+    let previous = server.desired_edit();
+    let previously_enabled = server.enabled.clone();
     server.revision += 1;
     let revision = server.revision;
     server.owe_transactions(&["A", "C"].map(String::from).into());
@@ -2770,6 +3206,8 @@ fn regrouping_fails_each_waiting_change_when_a_departing_member_times_out() {
     seam::assume_group_launches(true);
     regroup_with_c(&mut fixture, id);
     let server = fixture.server();
+    server.arm_rejections(&previous, &previously_enabled, &["C".into()].into());
+    assert!(server.rejections.armed("C"));
     let launch = Launch::Group(id.into());
     assert!(server.launches.contains(&launch));
     assert!(transaction_outcomes(server, revision).is_empty());
@@ -2788,6 +3226,7 @@ fn regrouping_fails_each_waiting_change_when_a_departing_member_times_out() {
         assert!(seam::launches().iter().all(|launched| launched != id));
         assert_eq!(server.rejections.owed("A"), None);
         assert_eq!(server.rejections.owed("C"), None);
+        assert!(server.rejections.armed("C"));
         // A's cleanup blocks the shared launch, so C's change fails too.
         assert!(server.state.outputs["A"].recovery_required.is_some());
         assert!(server.state.outputs["C"].recovery_required.is_none());
@@ -2819,6 +3258,118 @@ fn regrouping_fails_each_waiting_change_when_a_departing_member_times_out() {
         assert!(matches!(server.owners("B").showing,
             Some(Owner::Member { id: "desk", address, .. }) if address == &sibling
         ));
+    }
+}
+
+#[test]
+fn an_unclean_separate_scope_fails_a_waiting_group_at_proof_or_deadline() {
+    for expire_before_scope_proof in [false, true] {
+        let mut fixture = MbbFixture::new();
+        let (ticket, _peer) = prepare_regrouping(&mut fixture);
+        let reselected = fixture.server().rejections.owed("A").unwrap();
+        let scopes = fixture.runtime.base.root.join("stale-scopes");
+        fs::create_dir(&scopes).unwrap();
+        let server = fixture.server();
+        server
+            .recovery
+            .test_hold_removable_generation("A", ticket, &scopes);
+        let scope_events = scopes
+            .join(format!("worker-{}", ticket.request))
+            .join("cgroup.events");
+        fs::write(&scope_events, b"populated 1\n").unwrap();
+        let previous = server.desired_edit();
+        let previously_enabled = server.enabled.clone();
+        server.revision += 1;
+        let revision = server.revision;
+        server.owe_transactions(&["A", "C"].map(String::from).into());
+
+        let id = "new-desk";
+        let launch = Launch::Group(id.into());
+        seam::assume_group_launches(true);
+        regroup_with_c(&mut fixture, id);
+        let worker = fixture.server().candidates.get_mut("A").unwrap();
+        wait_for_cpu_worker_exit(worker);
+        fixture.poll();
+        let server = fixture.server();
+        server.arm_rejections(&previous, &previously_enabled, &["C".into()].into());
+        assert!(server.rejections.armed("A"));
+        assert!(server.rejections.armed("C"));
+        server.settle_transactions();
+        server.output_owners_invariant().unwrap();
+        assert!(server.launches.contains(&launch));
+        assert!(transaction_outcomes(server, revision).is_empty());
+        assert_eq!(server.quarantine[0].ticket, ticket);
+        assert!(server.recovery.has_generation(ticket.request));
+        assert!(matches!(
+            server.owners("A").showing,
+            Some(Owner::Member { id: "desk", .. })
+        ));
+        if expire_before_scope_proof {
+            server.quarantine[0].deadline = Some(Instant::now() - Duration::from_secs(1));
+        } else {
+            fs::write(&scope_events, b"populated 0\n").unwrap();
+        }
+
+        let expected = [
+            (
+                "A",
+                TransactionPhase::Failed,
+                Some(RejectedCode::RecoveryRequired),
+            ),
+            (
+                "C",
+                TransactionPhase::Failed,
+                Some(RejectedCode::RecoveryRequired),
+            ),
+        ];
+        if expire_before_scope_proof {
+            // Scope supervision runs even when another poll path stops early.
+            fixture.server().poll_owned_recovery_saved().unwrap();
+        } else {
+            fixture.poll();
+        }
+        let server = fixture.server();
+        server.output_owners_invariant().unwrap();
+        assert!(!server.launches.contains(&launch));
+        assert_eq!(transaction_outcomes(server, revision), expected);
+        assert!(server.rejections.armed("A"));
+        assert!(server.rejections.armed("C"));
+        assert!(server.output_requires_recovery("A"));
+        assert_eq!(
+            server.recovery.has_generation(ticket.request),
+            expire_before_scope_proof
+        );
+        if expire_before_scope_proof {
+            assert_eq!(server.quarantine[0].ticket, ticket);
+            fs::write(&scope_events, b"populated 0\n").unwrap();
+        }
+
+        fixture.poll();
+        let server = fixture.server();
+        server.settle_transactions();
+        server.output_owners_invariant().unwrap();
+        assert!(!server.recovery.has_generation(ticket.request));
+        assert!(
+            server
+                .quarantine
+                .iter()
+                .all(|worker| worker.ticket != ticket)
+        );
+        assert!(server.output_requires_recovery("A"));
+        assert!(server.rejections.armed("A"));
+        assert!(server.rejections.armed("C"));
+        assert_eq!(transaction_outcomes(server, revision), expected);
+        assert_eq!(
+            transaction_outcomes(server, reselected),
+            [(
+                "A",
+                TransactionPhase::Failed,
+                Some(RejectedCode::Superseded)
+            )]
+        );
+        assert!(!server.group_candidates.contains_key(id) && !server.groups.contains_key(id));
+        assert!(seam::launches().iter().all(|launched| launched != id));
+        assert_eq!(seam::separate_starts().len(), 2);
     }
 }
 

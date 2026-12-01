@@ -1626,10 +1626,11 @@ impl Server {
         let members = self.subject_outputs(&crate::manager_runtime::rejection::Subject::Group(
             id.to_owned(),
         ));
-        if members
-            .iter()
-            .any(|name| self.enabled.contains(name) && self.output_requires_recovery(name))
-        {
+        if members.iter().any(|name| {
+            self.enabled.contains(name)
+                && self.output_requires_recovery(name)
+                && !self.superseded_candidate_holds_output(name)
+        }) {
             self.fail_recovery_blocked_launch(&launch);
             return false;
         }
@@ -1713,6 +1714,10 @@ impl Server {
         let Some(specification) = self.enabled_specification(id)? else {
             return Ok(true);
         };
+        let waiting_for_superseded_candidate = specification
+            .members
+            .iter()
+            .any(|member| self.superseded_candidate_holds_output(&member.output));
         let retiring_member = specification
             .members
             .iter()
@@ -1738,6 +1743,11 @@ impl Server {
             .iter()
             .any(|member| self.output_requires_recovery(&member.output))
         {
+            if waiting_for_superseded_candidate {
+                // The retiring candidate still has a deadline or a scope
+                // proof to deliver. Its cleanup will settle the queued launch.
+                return Ok(false);
+            }
             self.fail_recovery_blocked_launch(&Launch::Group(id.to_owned()));
             return Ok(true);
         }
@@ -1792,12 +1802,13 @@ impl Server {
             return Ok(false);
         }
         let names = member_names(&specification);
-        // A superseded independent process may still be withdrawing next to
-        // a showing member. Wait for its resources before adding a candidate.
-        let waiting_for_separate_retirement = names.iter().any(|name| {
-            self.output_held_independently(name)
-                && matches!(self.owners(name).showing, Some(Owner::Member { .. }))
-        });
+        // A superseded independent process can still hold resources while
+        // either an independent process or a Shared member shows.
+        let waiting_for_separate_retirement = waiting_for_superseded_candidate
+            || names.iter().any(|name| {
+                self.output_held_independently(name)
+                    && matches!(self.owners(name).showing, Some(Owner::Member { .. }))
+            });
         if running.is_some() {
             // A candidate prepares on the connected member outputs; a member
             // without its output waits for it there as in the running
@@ -1918,6 +1929,13 @@ impl Server {
             return Ok(true);
         }
         self.retire_stale_output_candidate(name);
+        if self.superseded_candidate_holds_output(name) {
+            // Drop a launch that needs no new process. The live transaction
+            // still waits for retirement in settle_transactions.
+            return Ok(
+                !self.output_requires_recovery(name) && self.output_shows_wanted_assignment(name)
+            );
+        }
         let owners = self.owners(name);
         let requires_recovery = self.output_requires_recovery(name);
         if owners.conflicting && !requires_recovery {
@@ -2151,6 +2169,7 @@ impl Server {
     /// (decision `shared/output-owners`). Its process remains tracked until exit.
     /// The manager can retire both workers while the old visual withdrawal is pending.
     pub(in crate::manager_runtime) fn retire_stale_output_candidate(&mut self, name: &str) {
+        self.bound_retiring_candidate_wait(name);
         let stale = self.candidates.get(name).is_some_and(|worker| {
             live_independent_worker(worker)
                 && !self.recovery.closed(worker.ticket)
@@ -2168,6 +2187,30 @@ impl Server {
         }
     }
 
+    /// An already-retiring candidate has lost its role but can hold an output
+    /// that a later accepted change needs. Reuse its original stop window.
+    pub(in crate::manager_runtime) fn bound_retiring_candidate_wait(&mut self, name: &str) {
+        if self.recovery.shutdown_started()
+            || !(self.rejections.owes(name)
+                || self.launch_owed_for(name)
+                || self.recovery.apply_queued(name))
+        {
+            return;
+        }
+        if let Some(worker) = self.candidates.get_mut(name)
+            && !worker.superseded()
+            && (!live_independent_worker(worker) || self.recovery.closed(worker.ticket))
+        {
+            worker.mark_superseded();
+            self.state.cancel_ticket(name, worker.ticket);
+        }
+        for worker in self.quarantine.iter_mut().filter(|worker| {
+            worker.output == name && worker.candidate_retirement == CandidateRetirement::Quarantined
+        }) {
+            worker.mark_superseded();
+        }
+    }
+
     pub(in crate::manager_runtime) fn member_replacement_wanted(
         &self,
         name: &str,
@@ -2182,6 +2225,7 @@ impl Server {
         worker: &mut Worker,
     ) {
         eprintln!("manager output {name}: a superseded candidate retires");
+        worker.mark_superseded();
         self.state.cancel_ticket(name, worker.ticket);
         let intent = self.recovery.change_intent(name);
         self.cancel_controller_candidate(name);

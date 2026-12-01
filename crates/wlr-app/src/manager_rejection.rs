@@ -75,6 +75,7 @@ struct Fallback {
 struct RecoveryFallback {
     required: Option<v1::Problem>,
     group_cleanup_ticket: Option<crate::manager::Ticket>,
+    stale_cleanup_ticket: Option<crate::manager::Ticket>,
     last_failure: Option<v1::Problem>,
     episode: Option<Episode>,
 }
@@ -86,6 +87,10 @@ impl RecoveryFallback {
         std::mem::swap(
             &mut self.group_cleanup_ticket,
             &mut output.group_cleanup_ticket,
+        );
+        std::mem::swap(
+            &mut self.stale_cleanup_ticket,
+            &mut output.stale_cleanup_ticket,
         );
         std::mem::swap(&mut self.last_failure, &mut output.last_failure);
     }
@@ -353,6 +358,9 @@ impl Server {
                         && output.confirmed.is_none()
                 })
                 .and_then(|output| {
+                    if output.stale_cleanup_ticket.is_some() {
+                        return None;
+                    }
                     let required = output.recovery_required.as_ref()?;
                     let episode = match recovery_before {
                         Some(snapshot) => snapshot.episode(name),
@@ -370,6 +378,7 @@ impl Server {
                         required: Some(required.clone()),
                         // The restored assignment waits for explicit recover.
                         group_cleanup_ticket: None,
+                        stale_cleanup_ticket: None,
                         last_failure: output.last_failure.clone(),
                         episode: episode.filter(|episode| episode.awaits_recover()).cloned(),
                     })
@@ -646,8 +655,20 @@ impl Server {
             .is_some_and(|output| output.recovery_required.is_some())
     }
 
-    /// Ends the debt of a launch that needs explicit recovery to start.
+    /// Ends the debt of a launch that needs explicit recovery to start,
+    /// preserving the fallback of each affected output.
     pub(super) fn fail_recovery_blocked_launch(&mut self, launch: &Launch) {
+        self.fail_recovery_blocked_launch_with_reason(
+            launch,
+            crate::manager::OutputRecoveryRequired::MESSAGE,
+        );
+    }
+
+    pub(super) fn fail_recovery_blocked_launch_with_reason(
+        &mut self,
+        launch: &Launch,
+        reason: &str,
+    ) {
         self.launches.remove(launch);
         let outputs = match launch {
             Launch::Output(name) => vec![name.clone()],
@@ -657,11 +678,7 @@ impl Server {
                 names
             }
         };
-        self.fail_outputs(
-            &outputs,
-            v1::RejectedCode::RecoveryRequired,
-            crate::manager::OutputRecoveryRequired::MESSAGE,
-        );
+        self.fail_outputs(&outputs, v1::RejectedCode::RecoveryRequired, reason);
     }
 
     pub(super) fn fail_blocked_wallpaper_outputs(&mut self, blocked: &BTreeSet<String>) {
@@ -722,6 +739,9 @@ impl Server {
             let wanted = self.desired.contains_key(&name) && self.enabled.contains(&name);
             if !wanted {
                 self.supersede_transaction(&name);
+                continue;
+            }
+            if self.superseded_candidate_holds_output(&name) {
                 continue;
             }
             let settled = match self.desired_group_of(&name) {
@@ -838,20 +858,30 @@ impl Server {
             && !self.candidates.contains_key(name)
             && !self.launches.contains(&Launch::Output(name.to_owned()))
             && !self.quarantine.iter().any(|worker| worker.output == name)
-            && (self
-                .desired
-                .get(name)
-                .is_some_and(|assignment| self.group_member_shows(name, assignment))
-                || (!self.output_held_by_group(name)
-                    && output.pending.is_none()
-                    && output.running
-                    && output.confirmed.as_ref() == self.desired.get(name)
-                    && self.active.get(name).is_some_and(|worker| {
-                        worker.stage == Stage::Active
-                            && output.confirmed.as_ref().is_some_and(|assignment| {
-                                self.output_worker_matches(worker, assignment)
-                            })
-                    })))
+            && self.output_shows_wanted_assignment(name)
+    }
+
+    /// Whether the showing process can satisfy the accepted assignment live.
+    pub(super) fn output_shows_wanted_assignment(&self, name: &str) -> bool {
+        if self.desired_group_of(name).is_some() {
+            return !self.launch_owed_for(name) && self.output_shown(name);
+        }
+        let Some(output) = self.state.outputs.get(name) else {
+            return false;
+        };
+        self.desired
+            .get(name)
+            .is_some_and(|assignment| self.group_member_shows(name, assignment))
+            || (!self.output_held_by_group(name)
+                && output.pending.is_none()
+                && output.running
+                && output.confirmed.as_ref() == self.desired.get(name)
+                && self.active.get(name).is_some_and(|worker| {
+                    worker.stage == Stage::Active
+                        && output.confirmed.as_ref().is_some_and(|assignment| {
+                            self.output_worker_matches(worker, assignment)
+                        })
+                }))
     }
 
     /// Only outputs whose removal fails emit a transaction at the accepted

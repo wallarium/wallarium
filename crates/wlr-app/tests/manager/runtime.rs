@@ -346,6 +346,7 @@ impl Fixture {
             compositor_lost: false,
             closed: false,
             stop: WorkerStop::NotRequested,
+            candidate_retirement: CandidateRetirement::None,
             stop_error: None,
             stop_failures: WorkerStopFailures::default(),
             failure_reported: std::cell::Cell::new(None),
@@ -1243,6 +1244,94 @@ fn unscoped_stop_retries_failed_sigkill_and_saves_failure_once() {
     assert_saved_stop_failure(server, revision, "injected force_kill failure");
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn failed_sigkill_then_clean_exit_fails_removal_once() {
+    use wlr_control::protocol::{RejectedCode, Reply, TransactionPhase};
+
+    const OUTPUT: &str = "A";
+    for request in [
+        Request::Stop {
+            outputs: outputs(Some(OUTPUT)),
+        },
+        Request::RemoveAssignment {
+            outputs: OutputSet::one(OUTPUT).unwrap(),
+        },
+    ] {
+        let mut fixture = Fixture::new();
+        fixture.install(vec![fixture.scene_assignment(OUTPUT)]);
+        let (mut release, gate) = UnixStream::pair().unwrap();
+        let (worker, mut peer) = fixture.cpu_worker_with_exit_gate(OUTPUT, gate);
+        let ticket = worker.ticket;
+        let server = &mut fixture.server;
+        server.enabled.insert(OUTPUT.into());
+        server.state.outputs.get_mut(OUTPUT).unwrap().running = true;
+        server
+            .recovery
+            .test_hold_unfenced_generation(OUTPUT, ticket);
+        server.active.insert(OUTPUT.into(), worker);
+
+        let reply = v1(server, request).unwrap();
+        let ServerFrame::Result {
+            reply: Reply::Accepted { revision, .. },
+            ..
+        } = reply
+        else {
+            panic!("expected accepted removal, got {reply:?}");
+        };
+        expect_stop_command(&mut peer);
+        assert!(transaction_events(server).is_empty());
+
+        let worker = server.active.get_mut(OUTPUT).unwrap();
+        worker.owned.fail_force_kill_for_test(1);
+        expire_kill_deadline(worker);
+        server.poll().unwrap();
+
+        let worker = server.active.get_mut(OUTPUT).unwrap();
+        assert!(worker.exit.is_none());
+        assert!(worker.stop_failures.kill.is_some());
+        let failed_removal = transaction_events(server);
+        release.write_all(&[1]).unwrap();
+        wait_for_cpu_worker_exit(worker);
+        assert!(worker.exit.unwrap().success());
+        send(
+            &mut peer,
+            &json!({"event":"retired","request":ticket.request,"clean":true,"ok":true}),
+        )
+        .unwrap();
+        for _ in 0..3 {
+            server.poll().unwrap();
+        }
+
+        assert!(!server.active.contains_key(OUTPUT));
+        assert!(!server.recovery.has_generation(ticket.request));
+        let events = transaction_events(server);
+        assert_eq!(events, failed_removal);
+        assert!(
+            server.state.outputs[OUTPUT]
+                .last_failure
+                .as_ref()
+                .and_then(|problem| problem.message.as_deref())
+                .is_some_and(|reason| reason.contains("injected force_kill failure"))
+        );
+        assert!(
+            matches!(
+                events.as_slice(),
+                [Event::Transaction {
+                    output,
+                    phase: TransactionPhase::Failed,
+                    revision: failed_revision,
+                    code: Some(RejectedCode::ActivationFailed),
+                    message: Some(message),
+                    applied: None,
+                }] if output == OUTPUT && *failed_revision == revision
+                    && message.contains("injected force_kill failure")
+            ),
+            "{events:?}"
+        );
+    }
+}
+
 #[test]
 fn unscoped_active_stop_reports_protocol_error_before_reap() {
     let (mut fixture, mut peer) = stopping_unscoped_active_worker();
@@ -1480,6 +1569,121 @@ fn superseded_oom_receipt_starts_successor_after_timely_reap() {
 }
 
 #[cfg(target_os = "linux")]
+#[test]
+fn superseded_oom_candidate_fails_successor_when_sigkill_keeps_failing() {
+    use group_runtime::transitions::seam;
+    use wlr_control::protocol::{RejectedCode, Reply, TransactionPhase};
+
+    const OUTPUT: &str = "A";
+    let (stream, mut peer) = UnixStream::pair().unwrap();
+    let (mut fixture, release) = {
+        let (release, gate) = UnixStream::pair().unwrap();
+        let fixture = waiting_candidate(
+            "wait-for-release-on-stop",
+            false,
+            Stdio::from(OwnedFd::from(gate)),
+            stream,
+        );
+        (fixture, release)
+    };
+    let project = &fixture.server.desired[OUTPUT].project;
+    fs::write(
+        project.join("project.json"),
+        br#"{"type":"web","file":"index.html"}"#,
+    )
+    .unwrap();
+    fs::write(project.join("index.html"), b"<html></html>").unwrap();
+    let mut replacement = fixture.scene_assignment("A-next");
+    replacement.output = OUTPUT.into();
+    replacement.audio.volume = 0;
+
+    seam::record_separate_starts();
+    let server = &mut fixture.server;
+    let ticket = server.candidates[OUTPUT].ticket;
+    let reply = v1(
+        server,
+        apply_request(std::slice::from_ref(&replacement), Some(OUTPUT), None),
+    )
+    .unwrap();
+    let ServerFrame::Result {
+        reply: Reply::Accepted { revision, .. },
+        ..
+    } = reply
+    else {
+        panic!("expected accepted replacement, got {reply:?}");
+    };
+    expect_stop_command(&mut peer);
+    let worker = server.candidates.get_mut(OUTPUT).unwrap();
+    worker.owned.fail_force_kill_for_test(usize::MAX);
+    send(
+        &mut peer,
+        &json!({"event":"retired","request":ticket.request,"clean":true,"ok":false,
+            "exhausted":"memory"}),
+    )
+    .unwrap();
+    server.poll().unwrap();
+    assert!(server.candidates[OUTPUT].reported_clean_exhaustion());
+    assert!(server.launch_owed_for(OUTPUT));
+    assert_eq!(server.rejections.owed(OUTPUT), Some(revision));
+    assert!(transaction_events(server).is_empty());
+
+    let worker = server.candidates.get_mut(OUTPUT).unwrap();
+    expire_kill_deadline(worker);
+    worker.deadline = Some(kill_deadline(worker));
+    server.poll().unwrap();
+    let events = transaction_events(server);
+    assert!(
+        matches!(
+            events.as_slice(),
+            [Event::Transaction {
+                output,
+                phase: TransactionPhase::Failed,
+                revision: failed_revision,
+                code: Some(RejectedCode::RecoveryRequired),
+                applied: None,
+                ..
+            }] if output == OUTPUT && *failed_revision == revision
+        ),
+        "{events:?}"
+    );
+    assert_eq!(server.rejections.owed(OUTPUT), None);
+    assert!(!server.launch_owed_for(OUTPUT));
+    for _ in 0..3 {
+        let [worker] = server.quarantine.as_mut_slice() else {
+            panic!("expected the unreaped OOM candidate in quarantine");
+        };
+        assert_eq!(worker.ticket, ticket);
+        assert!(worker.exit.is_none());
+        expire_kill_deadline(worker);
+        server.poll().unwrap();
+        assert_eq!(transaction_events(server), events);
+    }
+    let output = &server.state.outputs[OUTPUT];
+    let failure = output.recovery_required.as_ref().unwrap();
+    assert_eq!(output.last_failure.as_ref(), Some(failure));
+    assert_eq!(failure.code, ProblemCode::ResourceExhausted);
+    assert!(
+        failure
+            .message
+            .as_deref()
+            .unwrap()
+            .contains("injected force_kill failure")
+    );
+    assert!(server.recovery.has_generation(ticket.request));
+
+    drop(release);
+    wait_for_cpu_worker_exit(&mut server.quarantine[0]);
+    server.poll().unwrap();
+    assert!(server.quarantine.is_empty());
+    assert!(!server.recovery.has_generation(ticket.request));
+    let output = &server.state.outputs[OUTPUT];
+    assert!(output.recovery_required.is_some());
+    assert_eq!(output.last_failure, output.recovery_required);
+    assert_eq!(transaction_events(server), events);
+    assert!(seam::separate_starts().is_empty());
+}
+
+#[cfg(target_os = "linux")]
 fn superseded_oom_receipt(reap_before_deadline: bool) {
     use group_runtime::transitions::seam;
     use wlr_control::protocol::{Applied, Event, RejectedCode, Reply, TransactionPhase};
@@ -1609,7 +1813,9 @@ fn superseded_oom_receipt(reap_before_deadline: bool) {
     } else {
         let worker = server.candidates.get_mut(OUTPUT).unwrap();
         expire_kill_deadline(worker);
-        server.poll().unwrap();
+        worker.deadline = Some(kill_deadline(worker));
+        let pid = worker.owned.id();
+        OwnedProcess::with_deferred_reap_for_test(pid, || server.poll().unwrap());
 
         assert!(server.output_requires_recovery(OUTPUT));
         assert_eq!(server.rejections.wire(OUTPUT), last_rejected);
@@ -1617,24 +1823,26 @@ fn superseded_oom_receipt(reap_before_deadline: bool) {
         assert!(!server.active.contains_key(OUTPUT));
         assert!(!server.candidates.contains_key(OUTPUT));
         assert!(seam::separate_starts().is_empty());
-        // SIGKILL can be reaped in the same poll. Until reap releases its
-        // generation, the process must stay under quarantine supervision.
-        if server.recovery.has_generation(ticket.request) {
-            let [held] = server.quarantine.as_slice() else {
-                panic!("expected the unreaped worker in quarantine");
-            };
-            assert_eq!(held.ticket, ticket);
-            assert!(held.stop == WorkerStop::Escalated);
-            assert!(held.exit.is_none());
-        } else {
-            assert!(server.quarantine.is_empty());
-        }
+        assert!(server.recovery.has_generation(ticket.request));
+        let [held] = server.quarantine.as_mut_slice() else {
+            panic!("expected the unreaped worker in quarantine");
+        };
+        assert_eq!(held.ticket, ticket);
+        assert!(held.stop == WorkerStop::Escalated);
+        assert!(held.exit.is_none());
+        wait_for_cpu_worker_exit(held);
+        let reason = server.state.outputs[OUTPUT]
+            .recovery_required
+            .as_ref()
+            .and_then(|problem| problem.message.clone())
+            .unwrap();
+        assert!(reason.contains("owned worker retirement deadline elapsed"));
         Event::Transaction {
             output: OUTPUT.into(),
             revision,
             phase: TransactionPhase::Failed,
             code: Some(RejectedCode::RecoveryRequired),
-            message: Some(crate::manager::OutputRecoveryRequired::MESSAGE.into()),
+            message: Some(reason),
             applied: None,
         }
     };
@@ -3704,7 +3912,7 @@ fn generation_retired_after_the_active_poll_write_is_saved_by_the_poll() {
     drop(peer);
 }
 
-fn wait_for_cpu_worker_exit(worker: &mut Worker) {
+pub(super) fn wait_for_cpu_worker_exit(worker: &mut Worker) {
     let deadline = Instant::now() + Duration::from_secs(2);
     while worker.exit.is_none() {
         assert!(worker.events().unwrap().is_empty());
@@ -4640,6 +4848,94 @@ fn web_stop_reports_clean_memory_exhaustion_to_manager() {
         assert_eq!(saved["failures"]["A"]["code"], "resource-exhausted");
         assert!(saved["failures"]["A"].get("recovery_required").is_none());
     }
+}
+
+#[test]
+fn unfenced_active_cleanup_unconfirmed_after_reconnect_fails_start_once() {
+    use wlr_control::protocol::{RejectedCode, Reply, TransactionPhase};
+
+    const OUTPUT: &str = "A";
+    let mut fixture = Fixture::new();
+    fixture.install(vec![fixture.scene_assignment(OUTPUT)]);
+    let (worker, mut peer) = fixture.cpu_worker(OUTPUT);
+    let ticket = worker.ticket;
+    let request = ticket.request;
+    let sequence = worker.sequence + 1;
+    let server = &mut fixture.server;
+    server.enabled.insert(OUTPUT.into());
+    server.state.outputs.get_mut(OUTPUT).unwrap().running = true;
+    server
+        .recovery
+        .test_hold_unfenced_generation(OUTPUT, ticket);
+    server.active.insert(OUTPUT.into(), worker);
+
+    send(
+        &mut peer,
+        &json!({"event":"waiting-for-output","request":request,"preflight":"waiting for output"}),
+    )
+    .unwrap();
+    server.poll().unwrap();
+    assert_eq!(server.active[OUTPUT].stage, Stage::Waiting);
+    send(
+        &mut peer,
+        &json!({"event":"configuring","request":request,"sequence":sequence}),
+    )
+    .unwrap();
+    server.poll().unwrap();
+    assert_eq!(server.active[OUTPUT].stage, Stage::Preparing);
+
+    let reply = v1(
+        server,
+        Request::Start {
+            outputs: outputs(Some(OUTPUT)),
+        },
+    )
+    .unwrap();
+    let ServerFrame::Result {
+        reply: Reply::Accepted { revision, .. },
+        ..
+    } = reply
+    else {
+        panic!("expected accepted start, got {reply:?}");
+    };
+    assert!(!server.recovery.fenced(ticket));
+    assert!(!server.launch_owed_for(OUTPUT));
+    assert_eq!(server.rejections.owed(OUTPUT), Some(revision));
+    assert!(transaction_events(server).is_empty());
+
+    send(
+        &mut peer,
+        &json!({"event":"cleanup-unconfirmed","request":request,"error":"controlled cleanup refusal"}),
+    )
+    .unwrap();
+    for _ in 0..3 {
+        server.poll().unwrap();
+        server.settle_transactions();
+    }
+
+    assert!(!server.active.contains_key(OUTPUT));
+    let [worker] = server.quarantine.as_slice() else {
+        panic!("expected the unfenced active worker in quarantine");
+    };
+    assert_eq!(worker.ticket, ticket);
+    assert!(server.output_requires_recovery(OUTPUT));
+    assert_eq!(server.rejections.owed(OUTPUT), None);
+    let events = transaction_events(server);
+    assert!(
+        matches!(
+            events.as_slice(),
+            [Event::Transaction {
+                output,
+                revision: failed_revision,
+                phase: TransactionPhase::Failed,
+                code: Some(RejectedCode::RecoveryRequired),
+                message: Some(message),
+                applied: None,
+            }] if output == OUTPUT && *failed_revision == revision
+                && message == "controlled cleanup refusal"
+        ),
+        "{events:?}"
+    );
 }
 
 #[test]
