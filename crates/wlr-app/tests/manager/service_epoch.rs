@@ -1,6 +1,7 @@
 //! Filesystem crash-boundary controls with synthetic kernel/service observations.
 //! These observations are deliberately injected, never native service proof.
 use super::*;
+#[cfg(target_os = "linux")]
 use crate::manager_runtime::tests::{memory_roots, write_ample_memory};
 use std::{
     os::unix::fs::DirBuilderExt,

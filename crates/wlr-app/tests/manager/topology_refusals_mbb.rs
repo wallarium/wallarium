@@ -628,9 +628,7 @@ fn accept_launch_behind_retiring_root(next_id: &str) -> RetiringRootLaunch {
             }],
         }
     });
-    seam::force_fit(CandidateFit::Exceeds {
-        reason: "two roots exceed the test budget".into(),
-    });
+    fixture.runtime.base.low_memory();
 
     let launch = Launch::Group(next_id.to_owned());
     let server = fixture.server();
@@ -2247,7 +2245,6 @@ fn assert_shared_root_hello_after_reply(timed_out: bool, settings_change: bool) 
         .id
         .clone();
     let key = format!("@shared:{id}");
-    seam::force_fit(CandidateFit::Fits);
     let (root_worker, mut root_peer) = base.hung_worker(&key);
     let root_pid = root_worker.owned.id();
     // The test can expire the handshake budget before polling.
@@ -2935,7 +2932,6 @@ fn a_new_shared_assignment_waits_for_the_withdrawn_audio_handoff() {
     server.state.outputs.get_mut("B").unwrap().running = true;
     server.active.insert("B".into(), sibling);
     handoff.withdraw_old();
-    seam::force_fit(CandidateFit::Fits);
     let group_id = planned_audio_replacement_group();
     let mut peer = supply_group_root(&mut handoff.mbb, &group_id);
     let revision = handoff.accept_replacement();
@@ -3131,9 +3127,7 @@ fn a_withdrawn_audio_handoff_failure_blocks_a_shared_merge_that_cannot_fit() {
     handoff.withdraw_old();
     let id = planned_audio_replacement_group();
     // Applying a merge can fall back to break-before-make before polling launches.
-    seam::force_fit(CandidateFit::Exceeds {
-        reason: "test budget".into(),
-    });
+    handoff.mbb.runtime.base.low_memory();
     let revision = handoff.accept_replacement();
     assert_eq!(
         handoff.mbb.server().desired_group_of("A").as_deref(),
