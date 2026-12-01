@@ -81,13 +81,15 @@ fn scene(translated: bool, shake: bool) -> Scene {
         }],
     };
     if translated {
-        // Independent reference: change the three source geometries themselves.
-        // No camera evaluator, RasterPose or production projection helper is used.
-        for (axis, shift) in SHIFT.into_iter().enumerate() {
-            scene.images[0].origin[axis] += shift as f32;
-            for system in &mut scene.particles {
-                system.placement.model[3][axis] += shift as f32;
-            }
+        // Move the source geometry directly to keep the reference independent of camera projection.
+        // Image origins use Y up. Particle models are scene-centered with Y down
+        // (see compose in wlr-content/src/scene/particles/placement.rs).
+        let [shift_x, shift_y] = SHIFT.map(|shift| shift as f32);
+        scene.images[0].origin[0] += shift_x;
+        scene.images[0].origin[1] += shift_y;
+        for system in &mut scene.particles {
+            system.placement.model[3][0] += shift_x;
+            system.placement.model[3][1] -= shift_y;
         }
     }
     scene
@@ -119,12 +121,19 @@ fn frame(
     crate::readback(gpu, &target, size).unwrap()
 }
 #[test]
-#[ignore = "central bounded Vulkan mixed image/particle shake differential"]
+#[ignore = "Vulkan GPU"]
 fn local_sprite_and_image_shake_share_one_held_raster_pose_gpu() {
-    let folder = std::path::PathBuf::from(
-        std::env::var_os("WLR_CAM03_PARTICLE_OUTPUT").expect("private evidence folder"),
-    );
-    std::fs::create_dir_all(&folder).unwrap();
+    fn lit(bytes: &[u8], channel: usize) -> Vec<usize> {
+        bytes
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .enumerate()
+            .filter(|(_, p)| p[channel] > 16)
+            .map(|(i, _)| i)
+            .collect()
+    }
+
     let gpu = Gpu::new(Gpu::instance(), None).unwrap();
     for size in [[64, 64], [96, 64]] {
         let mut actual =
@@ -143,17 +152,6 @@ fn local_sprite_and_image_shake_share_one_held_raster_pose_gpu() {
             let pixels = frame(&gpu, &mut actual, time, size, held);
             let expected = frame(&gpu, &mut reference, time, size, false);
             let unshaken = frame(&gpu, &mut neutral, time, size, false);
-            for (suffix, bytes) in [
-                ("actual", &pixels),
-                ("literal-reference", &expected),
-                ("unshaken", &unshaken),
-            ] {
-                std::fs::write(
-                    folder.join(format!("{}x{}-{label}-{suffix}.rgba", size[0], size[1])),
-                    bytes,
-                )
-                .unwrap();
-            }
             assert!(
                 pixels
                     .iter()
@@ -162,21 +160,11 @@ fn local_sprite_and_image_shake_share_one_held_raster_pose_gpu() {
                 "literal geometry translation at {label}, {size:?}"
             );
             for channel in [0, 1, 2] {
-                let selected = |bytes: &[u8]| {
-                    bytes
-                        .as_chunks::<4>()
-                        .0
-                        .iter()
-                        .enumerate()
-                        .filter(|(_, p)| p[channel] > 16)
-                        .map(|(i, _)| i)
-                        .collect::<Vec<_>>()
-                };
-                let shifted = selected(&pixels);
+                let shifted = lit(&pixels, channel);
                 assert!(!shifted.is_empty(), "missing geometry channel{channel}");
                 assert_ne!(
                     shifted,
-                    selected(&unshaken),
+                    lit(&unshaken, channel),
                     "unshifted geometry channel{channel}"
                 );
             }
@@ -187,19 +175,9 @@ fn local_sprite_and_image_shake_share_one_held_raster_pose_gpu() {
             );
             if let Some(prior) = previous {
                 for channel in [1, 2] {
-                    let selected = |bytes: &[u8]| {
-                        bytes
-                            .as_chunks::<4>()
-                            .0
-                            .iter()
-                            .enumerate()
-                            .filter(|(_, p)| p[channel] > 16)
-                            .map(|(i, _)| i)
-                            .collect::<Vec<_>>()
-                    };
                     assert_ne!(
-                        selected(&pixels),
-                        selected(&prior),
+                        lit(&pixels, channel),
+                        lit(&prior, channel),
                         "particle authored motion channel{channel} while camera pose is held"
                     );
                 }
