@@ -101,25 +101,6 @@ impl ScriptWorker {
         input: TickInput,
         limits: Limits,
     ) -> Result<Self, WorkerError> {
-        Self::spawn_kind(executable, source, input, limits, false)
-    }
-
-    pub(crate) fn spawn_number(
-        executable: &Path,
-        source: &str,
-        input: TickInput,
-        limits: Limits,
-    ) -> Result<Self, WorkerError> {
-        Self::spawn_kind(executable, source, input, limits, true)
-    }
-
-    fn spawn_kind(
-        executable: &Path,
-        source: &str,
-        input: TickInput,
-        limits: Limits,
-        number: bool,
-    ) -> Result<Self, WorkerError> {
         let limits = limits.validate().map_err(WorkerError::Script)?;
         if !executable.is_absolute() {
             return Err(WorkerError::InvalidExecutable);
@@ -130,11 +111,7 @@ impl ScriptWorker {
         let deadline = Instant::now()
             .checked_add(limits.init_budget + IPC_ALLOWANCE)
             .ok_or(WorkerError::InvalidInput)?;
-        let request = if number {
-            protocol::prepare_number(source, input, limits)
-        } else {
-            protocol::prepare(source, input, limits)
-        };
+        let request = protocol::prepare(source, input, limits);
         let child = Supervised::spawn_piped(&mut Command::new(executable), &LIVE_PROFILE)
             .map_err(|_| WorkerError::Spawn)?;
         // Once spawn succeeds, even setup failure returns a retained owner, with
@@ -497,14 +474,8 @@ pub fn run_worker_stdio() -> io::Result<()> {
                 source,
                 input,
                 limits,
-                number,
             } if vm.is_none() => {
-                let prepared = if number {
-                    PropertyVm::prepare_number(&source, input, limits)
-                } else {
-                    PropertyVm::prepare(&source, input, limits)
-                };
-                prepared.map(|(prepared, batch)| {
+                PropertyVm::prepare(&source, input, limits).map(|(prepared, batch)| {
                     vm = Some(prepared);
                     Response::Assignment(batch)
                 })

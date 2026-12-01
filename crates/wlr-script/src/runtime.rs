@@ -90,16 +90,9 @@ enum State {
     Faulted,
 }
 
-#[derive(Clone, Copy, Debug)]
-enum ValueKind {
-    Vec3,
-    Number,
-}
-
 /// Owner-local runtime. Persistent roots precede context/runtime in drop order.
 /// A rejected transaction faults the entire instance: the JS heap is not rolled back.
 pub struct PropertyVm {
-    kind: ValueKind,
     update: Option<Persistent<Function<'static>>>,
     context: Context,
     runtime: Runtime,
@@ -134,30 +127,6 @@ impl PropertyVm {
         input: TickInput,
         limits: Limits,
         budget_clock: Rc<dyn BudgetClock>,
-    ) -> Result<(Self, Assignment), ScriptError> {
-        Self::prepare_with_kind(source, input, limits, budget_clock, ValueKind::Vec3)
-    }
-
-    pub(crate) fn prepare_number(
-        source: &str,
-        input: TickInput,
-        limits: Limits,
-    ) -> Result<(Self, Assignment), ScriptError> {
-        Self::prepare_with_kind(
-            source,
-            input,
-            limits,
-            Rc::new(SystemClock),
-            ValueKind::Number,
-        )
-    }
-
-    fn prepare_with_kind(
-        source: &str,
-        input: TickInput,
-        limits: Limits,
-        budget_clock: Rc<dyn BudgetClock>,
-        kind: ValueKind,
     ) -> Result<(Self, Assignment), ScriptError> {
         let limits = limits.validate()?;
         if source.len() > limits.source_bytes {
@@ -202,7 +171,6 @@ impl PropertyVm {
             Ok(Persistent::save(&ctx, update))
         });
         let mut vm = Self {
-            kind,
             update: None,
             context,
             runtime,
@@ -308,32 +276,9 @@ impl PropertyVm {
                 .clone()
                 .restore(&ctx)
                 .map_err(engine_error)?;
-            let result: Value = match self.kind {
-                ValueKind::Vec3 => {
-                    let value = write_vec3(&ctx, input).map_err(engine_error)?;
-                    update.call((value,)).map_err(engine_error)?
-                }
-                ValueKind::Number => {
-                    let [value, y, z] = input.components();
-                    if y != 0.0 || z != 0.0 {
-                        return Err(ScriptError::InvalidResult);
-                    }
-                    update.call((value,)).map_err(engine_error)?
-                }
-            };
-            let value = match self.kind {
-                ValueKind::Vec3 => read_vec3(result)?,
-                ValueKind::Number => {
-                    if result.is_promise() {
-                        return Err(ScriptError::UnsupportedAsync);
-                    }
-                    Vec3::new(
-                        result.as_number().ok_or(ScriptError::InvalidResult)?,
-                        0.0,
-                        0.0,
-                    )?
-                }
-            };
+            let value = write_vec3(&ctx, input).map_err(engine_error)?;
+            let result: Value = update.call((value,)).map_err(engine_error)?;
+            let value = read_vec3(result)?;
             value.to_f32()?;
             Ok(value)
         });

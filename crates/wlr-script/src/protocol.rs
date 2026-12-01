@@ -11,7 +11,6 @@ pub(crate) enum Request {
         source: String,
         input: TickInput,
         limits: Limits,
-        number: bool,
     },
     Tick(TickInput),
     Accept {
@@ -26,17 +25,8 @@ pub(crate) enum Response {
 }
 
 pub(crate) fn prepare(source: &str, input: TickInput, limits: Limits) -> Vec<u8> {
-    prepare_kind(source, input, limits, false)
-}
-pub(crate) fn prepare_number(source: &str, input: TickInput, limits: Limits) -> Vec<u8> {
-    prepare_kind(source, input, limits, true)
-}
-fn prepare_kind(source: &str, input: TickInput, limits: Limits, number: bool) -> Vec<u8> {
     let mut bytes = Vec::with_capacity(source.len() + 128);
     bytes.extend_from_slice(&[0, 0, 0, 0, 1]);
-    if number {
-        bytes[4] = 4;
-    }
     put_input(&mut bytes, input);
     for value in [
         limits.source_bytes as u64,
@@ -67,9 +57,8 @@ pub(crate) fn decode_request(mut bytes: Vec<u8>) -> Result<Request, ()> {
         return Err(());
     }
     let mut cursor = Cursor::new(&bytes);
-    let tag = cursor.byte()?;
-    match tag {
-        1 | 4 => {
+    match cursor.byte()? {
+        1 => {
             let input = cursor.input()?;
             let limits = Limits {
                 source_bytes: usize::try_from(cursor.u64()?).map_err(|_| ())?,
@@ -88,7 +77,6 @@ pub(crate) fn decode_request(mut bytes: Vec<u8>) -> Result<Request, ()> {
                 source,
                 input,
                 limits,
-                number: tag == 4,
             })
         }
         2 => {
@@ -347,22 +335,14 @@ mod tests {
         }
     }
     #[test]
-    fn number_prepare_has_distinct_mode_without_changing_legacy_frames() {
-        let source = "export function update(v){return v}";
-        let vector = prepare(source, input(), Limits::default());
-        let number = prepare_number(source, input(), Limits::default());
-        assert_eq!(vector.len(), number.len());
-        assert_eq!(vector[4], 1);
-        assert_eq!(number[4], 4);
-        assert_eq!(vector[5..], number[5..]);
-        assert!(matches!(
-            decode_request(vector[4..].to_vec()),
-            Ok(Request::Prepare { number: false, .. })
-        ));
-        assert!(matches!(
-            decode_request(number[4..].to_vec()),
-            Ok(Request::Prepare { number: true, .. })
-        ));
+    fn prepare_tag_four_is_rejected() {
+        let mut bytes = prepare(
+            "export function update(v){return v}",
+            input(),
+            Limits::default(),
+        );
+        bytes[4] = 4;
+        assert!(decode_request(bytes[4..].to_vec()).is_err());
     }
     #[test]
     fn prepare_consumes_bounded_utf8_source_and_validates_numeric_input() {

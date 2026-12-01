@@ -1,4 +1,4 @@
-//! Bounded, owner-local CPU runtimes for SceneScript: one Vec3/Number property
+//! Bounded, owner-local CPU runtimes for SceneScript: one Vec3 property
 //! (live tint), atomic text batches and one whole-scene runtime (snapshot).
 //!
 //! Untrusted compilation must run in a supervised child process: QuickJS's
@@ -8,7 +8,6 @@ mod color;
 #[cfg(unix)]
 mod protocol;
 mod runtime;
-mod scalar;
 mod scene;
 #[cfg(unix)]
 mod scene_live;
@@ -20,9 +19,6 @@ mod worker;
 
 pub use color::hsv_to_rgb;
 pub use runtime::{Limits, PropertyVm, StopHandle};
-pub use scalar::{Scalar, ScalarAssignment, ScalarTickInput, ScalarVm};
-#[cfg(unix)]
-pub use scalar::{ScalarWorker, ScalarWorkerEvent};
 pub use scene::{
     AudioBands, CursorEvent, CursorEventKind, MAX_CURSOR_EVENTS, MAX_MEDIA_EVENTS, MediaEvent,
     SceneAudio, SceneError, SceneLimits, SceneTick, SceneVm, SoundEnded,
