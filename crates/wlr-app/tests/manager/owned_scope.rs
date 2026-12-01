@@ -806,7 +806,10 @@ fn web_retry_due(server: &Server, assignment: &Assignment, ticket: Ticket) -> In
             .recovery_assignments(*due - Duration::from_millis(1))
             .is_empty()
     );
-    assert_eq!(server.recovery_assignments(*due), [assignment.clone()]);
+    assert_eq!(
+        server.recovery_assignments(*due),
+        std::slice::from_ref(assignment)
+    );
     *due
 }
 
