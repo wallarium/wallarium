@@ -1,7 +1,7 @@
 use serde_json::json;
 use wlr_script_protocol::{SoundPlayState, SoundState};
 
-use super::{SoundCommand, script_controlled_sounds, sound_commands};
+use super::{SoundCommand, gated_off_by_condition, script_controlled_sounds, sound_commands};
 
 fn state(state: SoundPlayState, volume: f64, starts: u32) -> SoundState {
     SoundState {
@@ -18,6 +18,36 @@ use SoundPlayState::{Paused, Playing, Stopped};
 fn authored_state_follows_start_silent() {
     assert_eq!(SoundState::authored(0.5, false), state(Playing, 0.5, 0));
     assert_eq!(SoundState::authored(1.0, true), state(Stopped, 1.0, 0));
+}
+
+#[test]
+fn array_form_false_condition_gates_sound() {
+    let mut sound = json!({
+        "sound": ["a.mp3"],
+        "volume": {
+            "script": "export function update(value) { return value; }",
+            "value": 1.0,
+            "scriptproperties": [{
+                "key": "play", "user": {"name": "bgm", "condition": "2"}, "value": true
+            }]
+        }
+    });
+    let mut props = json!({
+        "bgm": {
+            "type": "combo", "value": "1",
+            "options": [{"label": "A", "value": "1"}, {"label": "B", "value": "2"}]
+        }
+    });
+    assert!(gated_off_by_condition(&sound, &props));
+    props["bgm"]["value"] = json!("2");
+    assert!(!gated_off_by_condition(&sound, &props));
+
+    props["bgm"]["value"] = json!("1");
+    let entries = sound["volume"]["scriptproperties"].as_array_mut().unwrap();
+    let mut invalid = entries[0].clone();
+    invalid["key"] = json!(0);
+    entries.splice(..0, std::iter::repeat_n(invalid, 64));
+    assert!(!gated_off_by_condition(&sound, &props));
 }
 
 #[test]

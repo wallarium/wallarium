@@ -10,7 +10,7 @@ use pp_rs::token::{Punct, TokenValue};
 use regex::Regex;
 use serde_json::Value;
 
-use super::input::{STAGE_BYTES, digest, lexical_line, validate_path};
+use super::input::{STAGE_BYTES, digest, has_nested_constant_script, lexical_line, validate_path};
 use super::model::*;
 
 fn err(feature: &str, detail: impl Into<String>) -> SpikeError {
@@ -1532,6 +1532,13 @@ fn metadata_for<'a>(
     Ok(matches.into_iter().next())
 }
 
+fn authored_constant<'a>(source: &'a SourceProgram, key: &str) -> Option<&'a Value> {
+    source
+        .override_constants
+        .get(key)
+        .or_else(|| source.material_constants.get(key))
+}
+
 fn uniform_block(
     stage: Stage,
     parsed: &ParsedStage,
@@ -1553,18 +1560,18 @@ fn uniform_block(
             .and_then(|m| m.data.get("material"))
             .and_then(Value::as_str)
             .map(str::to_owned);
-        let authored = material.as_ref().and_then(|key| {
-            source
-                .override_constants
-                .get(key)
-                .or_else(|| source.material_constants.get(key))
-        });
-        let raw = authored.or_else(|| meta.and_then(|m| m.data.get("default")));
-        if authored.is_some()
-            && let Some(key) = &material
+        let authored = if let Some(key) = &material
+            && let Some(value) = authored_constant(source, key)
         {
+            if has_nested_constant_script(value) {
+                return Err(err("constant_nested_script", key));
+            }
             bound.insert(key.clone());
-        }
+            Some(value)
+        } else {
+            None
+        };
+        let raw = authored.or_else(|| meta.and_then(|m| m.data.get("default")));
         let value = raw.map(|v| constant(v, ty, d.len)).transpose()?;
         fields.push(UniformField {
             name: d.name.clone(),
@@ -2335,6 +2342,8 @@ pub fn prepare(source: &SourceProgram) -> Result<PipelineInput, SpikeError> {
         } else if declared.contains(key) {
             // Owned by a uniform the selected combos compiled out: the value
             // (and any script) is unobservable, exactly as in the editor.
+        } else if authored_constant(source, key).is_some_and(has_nested_constant_script) {
+            return Err(err("constant_nested_script", key));
         } else if source.scripted_constants.contains(key) {
             return Err(err("constant_script", key));
         } else {

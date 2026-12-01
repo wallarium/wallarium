@@ -1435,32 +1435,36 @@ fn initial_value(
     })
 }
 
-/// `scriptproperties` overrides with user bindings resolved; bounded copy.
 /// Scene objects store a `{name: value}` map; material files store a list of
 /// editor records `{key, value, user, …}`.
+pub(crate) fn script_property_entries(
+    value: Option<&Value>,
+) -> impl Iterator<Item = (&str, &Value)> {
+    let map_entries = value
+        .and_then(Value::as_object)
+        .into_iter()
+        .flatten()
+        .map(|(key, value)| (Some(key.as_str()), value));
+    let list_entries = value
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .map(|item| (item.get("key").and_then(Value::as_str), item));
+    map_entries
+        .chain(list_entries)
+        .take(64)
+        .filter_map(|(key, value)| Some((key.filter(|key| key.len() <= 128)?, value)))
+}
+
+/// `scriptproperties` overrides with user bindings resolved; bounded copy.
 fn script_properties(value: Option<&Value>, props: &Value) -> Map<String, Value> {
     let mut out = Map::new();
-    let entries: Vec<(&String, &Value)> = match value {
-        Some(Value::Object(map)) => map.iter().take(64).collect(),
-        Some(Value::Array(items)) => items
-            .iter()
-            .take(64)
-            .filter_map(|item| match item.get("key")? {
-                Value::String(key) => Some((key, item)),
-                _ => None,
-            })
-            .collect(),
-        _ => return out,
-    };
-    for (key, value) in entries {
-        if key.len() > 128 {
-            continue;
-        }
+    for (key, value) in script_property_entries(value) {
         let Some(resolved) = authored(Some(value), props) else {
             continue;
         };
         if serde_json::to_string(resolved).is_ok_and(|s| s.len() <= MAX_SCENE_TEXT_BYTES) {
-            out.insert(key.clone(), resolved.clone());
+            out.insert(key.to_owned(), resolved.clone());
         }
     }
     out

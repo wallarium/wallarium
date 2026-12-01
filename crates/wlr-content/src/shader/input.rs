@@ -373,6 +373,14 @@ pub(crate) fn layered_combos<'a>(
     effective_combos(entries(material).chain(entries(instance)))
 }
 
+// Resolved constants carry this marker through the shader worker request. Authored
+// numeric and string values cannot produce it.
+const NESTED_SCRIPT_MARKER: &str = "nested_script";
+
+pub(super) fn has_nested_constant_script(value: &Value) -> bool {
+    value.get(NESTED_SCRIPT_MARKER).and_then(Value::as_bool) == Some(true)
+}
+
 fn constants(value: Option<&Value>, props: &Value) -> Result<BTreeMap<String, Value>, SpikeError> {
     let Some(value) = value else {
         return Ok(BTreeMap::new());
@@ -385,12 +393,16 @@ fn constants(value: Option<&Value>, props: &Value) -> Result<BTreeMap<String, Va
     }
     obj.iter()
         .map(|(k, v)| {
-            // A scripted constant keeps its static value here; the frontend refuses it
-            // only when the winning key binds an active uniform (`scripted_constants`).
             let mut warned = false;
+            let mut has_nested_script = false;
             let binding = walk_bindings(
                 v,
-                |_| Ok(()),
+                |level| {
+                    if !std::ptr::eq(level, v) && level.get("script").is_some() {
+                        has_nested_script |= constant_has_script(level);
+                    }
+                    Ok(())
+                },
                 |user| -> Result<_, SpikeError> {
                     // `"user": null` is an unbound property slot, like an absent key.
                     if user.is_null() {
@@ -414,15 +426,18 @@ fn constants(value: Option<&Value>, props: &Value) -> Result<BTreeMap<String, Va
                     Ok(bound)
                 },
             )?;
-            let v = match binding {
+            let resolved = match binding {
                 BindingResolution::Value(value) => value,
                 BindingResolution::MissingValue => return Err(err("constant_default", k)),
                 BindingResolution::DepthExceeded => return Err(err("constant_value_type", k)),
             };
-            if !v.is_number() && !v.is_string() {
+            if has_nested_script {
+                return Ok((k.clone(), serde_json::json!({(NESTED_SCRIPT_MARKER): true})));
+            }
+            if !resolved.is_number() && !resolved.is_string() {
                 return Err(err("constant_value_type", k));
             }
-            Ok((k.clone(), v.clone()))
+            Ok((k.clone(), resolved.clone()))
         })
         .collect()
 }
@@ -550,6 +565,10 @@ pub(crate) struct TextureBindings {
     pub textures: BTreeMap<u32, TextureBinding>,
     /// A slot mapped to `None` explicitly selects the ordinary texture.
     pub media_thumbnails: BTreeMap<u32, Option<MediaThumbnailKind>>,
+    /// Authored names hidden by a property import in this pass.
+    replaced_literals: BTreeMap<u32, String>,
+    /// Empty declared properties also clear inherited imports.
+    cleared_property_slots: BTreeSet<u32>,
 }
 
 impl TextureBindings {
@@ -558,8 +577,20 @@ impl TextureBindings {
     }
 
     pub(crate) fn apply_overrides(&mut self, overrides: Self) {
+        self.restore_cleared_textures(&overrides);
         override_media_thumbnail_slots(&mut self.media_thumbnails, &overrides);
         self.textures.extend(overrides.textures);
+    }
+
+    /// Resolve cleared property imports before overlaying the instance textures.
+    pub(super) fn restore_cleared_textures(&mut self, overrides: &Self) {
+        for slot in &overrides.cleared_property_slots {
+            if let Some(name) = self.replaced_literals.remove(slot) {
+                self.textures.insert(*slot, TextureBinding::Asset(name));
+            } else if matches!(self.textures.get(slot), Some(TextureBinding::Import { .. })) {
+                self.textures.remove(slot);
+            }
+        }
     }
 }
 
@@ -572,16 +603,15 @@ fn texture_bindings_with_fallback(
     props: &Value,
     fallback: Option<&BTreeMap<u32, TextureBinding>>,
 ) -> Result<TextureBindings, SpikeError> {
-    let mut ordinary = textures(pass.get("textures"))?
-        .into_iter()
-        .map(|(slot, name)| (slot, TextureBinding::Asset(name)))
-        .collect::<BTreeMap<_, _>>();
-    let mut media_thumbnails = BTreeMap::new();
+    let mut result = TextureBindings {
+        textures: textures(pass.get("textures"))?
+            .into_iter()
+            .map(|(slot, name)| (slot, TextureBinding::Asset(name)))
+            .collect(),
+        ..TextureBindings::default()
+    };
     let Some(bindings) = pass.get("usertextures") else {
-        return Ok(TextureBindings {
-            textures: ordinary,
-            media_thumbnails,
-        });
+        return Ok(result);
     };
     let bindings = bindings.as_array().ok_or_else(|| {
         err(
@@ -596,17 +626,18 @@ fn texture_bindings_with_fallback(
         if binding.is_null() {
             continue;
         }
+        let slot = slot as u32;
         if binding.is_object() {
             let name = system_texture(binding)?;
-            let slot = slot as u32;
             let kind = media_thumbnail_kind(name);
             if kind.is_none() {
-                let authored = ordinary
+                let authored = result
+                    .textures
                     .get(&slot)
                     .or_else(|| fallback.and_then(|slots| slots.get(&slot)));
                 report_media_stand_in(name, slot, authored.map(TextureBinding::name));
             }
-            media_thumbnails.insert(slot, kind);
+            result.media_thumbnails.insert(slot, kind);
             continue;
         }
         let key = binding
@@ -627,20 +658,24 @@ fn texture_bindings_with_fallback(
         }
         match definition.get("value") {
             Some(Value::String(value)) if value.is_empty() => {
-                media_thumbnails.insert(slot as u32, None);
+                result.media_thumbnails.insert(slot, None);
+                result.cleared_property_slots.insert(slot);
             }
             Some(Value::String(value)) => {
                 validate_path(value)?;
                 if !value.starts_with("files/") {
                     return Err(err("scene_texture_import", "import must be beneath files/"));
                 }
-                ordinary.insert(
-                    slot as u32,
+                let replaced = result.textures.insert(
+                    slot,
                     TextureBinding::Import {
                         property: key.to_owned(),
                         relative: value.to_owned(),
                     },
                 );
+                if let Some(TextureBinding::Asset(name)) = replaced {
+                    result.replaced_literals.insert(slot, name);
+                }
             }
             Some(Value::Null) => {
                 return Err(err(
@@ -657,10 +692,7 @@ fn texture_bindings_with_fallback(
             Some(_) => return Err(err("scene_texture_value", "replacement must be a string")),
         }
     }
-    Ok(TextureBindings {
-        textures: ordinary,
-        media_thumbnails,
-    })
+    Ok(result)
 }
 
 pub(crate) fn has_media_thumbnail_binding(pass: &Value) -> bool {
@@ -894,8 +926,9 @@ fn load_effect_inner(
     validate_path(shader)?;
     let vertex = sources.stage(&format!("shaders/{shader}.vert"))?;
     let fragment = sources.stage(&format!("shaders/{shader}.frag"))?;
-    let material = texture_bindings(pass, props)?;
+    let mut material = texture_bindings(pass, props)?;
     let overrides = texture_bindings(over, props)?;
+    material.restore_cleared_textures(&overrides);
     let media_thumbnails = media_thumbnail_slots(material.media_thumbnails, &overrides);
     let material_textures = textures.names(material.textures)?;
     let override_textures = textures.names(overrides.textures)?;
@@ -1351,6 +1384,42 @@ mod tests {
                 .names(texture_bindings(&pass, &empty).unwrap().textures)
                 .unwrap()[&0],
             "original"
+        );
+    }
+
+    #[test]
+    fn override_empty_property_restores_literal_slot() {
+        let props = json!({
+            "cover": {"type": "scenetexture", "value": "files/cover.png"},
+            "picture": {"type": "scenetexture", "value": ""}
+        });
+        let parse = |pass: &Value| texture_bindings(pass, &props).unwrap();
+        let material = json!({"textures": ["material"], "usertextures": ["cover"]});
+        let empty = json!({"textures": [null], "usertextures": ["picture"]});
+
+        let mut bindings = parse(&material);
+        bindings.apply_overrides(parse(&empty));
+        assert!(
+            matches!(bindings.textures.get(&0), Some(TextureBinding::Asset(name)) if name == "material")
+        );
+
+        let mut bindings = parse(&material);
+        bindings.apply_overrides(parse(
+            &json!({"textures": ["instance"], "usertextures": ["picture"]}),
+        ));
+        assert!(
+            matches!(bindings.textures.get(&0), Some(TextureBinding::Asset(name)) if name == "instance")
+        );
+
+        let mut bindings = parse(&json!({"usertextures": ["cover"]}));
+        bindings.apply_overrides(parse(&empty));
+        assert!(!bindings.textures.contains_key(&0));
+
+        let mut bindings = parse(&material);
+        bindings.apply_overrides(parse(&json!({"usertextures": [null]})));
+        assert!(
+            matches!(bindings.textures.get(&0), Some(TextureBinding::Import { property, relative })
+            if property == "cover" && relative == "files/cover.png")
         );
     }
 
@@ -1886,6 +1955,67 @@ mod tests {
         .unwrap();
         assert!(verify_closure(&assets, &graph.draws[0].source.program.closure, &options).is_err());
     }
+
+    #[test]
+    fn local_graph_restores_material_texture_for_empty_property_override() {
+        let root = Fixture::new();
+        std::fs::write(
+            root.0.join("material.json"),
+            serde_json::to_vec(&json!({
+                "passes": [{
+                    "shader": "original",
+                    "textures": [null, "util/white"],
+                    "usertextures": [null, "cover"]
+                }]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        std::fs::write(
+            root.0.join("shaders/original.frag"),
+            b"uniform sampler2D g_Texture1;\n\
+              void main() { gl_FragColor = texSample2D(g_Texture1, vec2(0.5)); }\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.0.join("effect.json"),
+            serde_json::to_vec(&json!({
+                "fbos": [{"name": "A"}],
+                "passes": [
+                    {"material": "material.json", "target": "A"},
+                    {"material": "material.json", "bind": [{"name": "A", "index": 0}]}
+                ]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let props = json!({
+            "cover": {"type": "scenetexture", "value": "files/cover.png"},
+            "picture": {"type": "scenetexture", "value": ""}
+        });
+        let assets = root.assets();
+        let options = options();
+        let instance = json!({
+            "file": "effect.json",
+            "passes": [{"usertextures": [null, "picture"]}]
+        });
+        let graph = load_local_effect(&assets, &instance, &props, &options).unwrap();
+        let cleared = &graph.draws[0].source.program;
+        assert_eq!(cleared.material_textures[&1], "util/white");
+        assert!(!cleared.override_textures.contains_key(&1));
+        let inherited = &graph.draws[1].source.program;
+        assert_eq!(inherited.material_textures[&1], "files/cover.png");
+
+        let instance = json!({
+            "file": "effect.json",
+            "passes": [{"textures": [null, "instance"], "usertextures": [null, "picture"]}]
+        });
+        let graph = load_local_effect(&assets, &instance, &props, &options).unwrap();
+        let overridden = &graph.draws[0].source.program;
+        assert_eq!(overridden.material_textures[&1], "util/white");
+        assert_eq!(overridden.override_textures[&1], "instance");
+    }
+
     #[test]
     fn local_graph_defaults_omitted_target_scale_and_format() {
         // Built-in blurprecise declares `_rt_FullCompoBuffer1` without `scale`.
@@ -1979,5 +2109,58 @@ mod tests {
         let no_default = serde_json::json!({"orphan":{"user":"newproperty4"}});
         let (result, _) = crate::collect_warnings(|| super::constants(Some(&no_default), &props));
         assert_eq!(result.unwrap_err().feature, "constant_default");
+    }
+
+    #[test]
+    fn nested_constant_script_is_inert_for_a_combo_disabled_uniform() {
+        use crate::shader::{frontend, model::ConstantValue};
+
+        let authored =
+            json!({"gain": {"value": {"user": "speed", "script": "return 2;", "value": 1}}});
+        let props = json!({"speed": {"value": 3}});
+        let mut source = SourceProgram {
+            label: "nested-script".into(),
+            vertex: "void main() { gl_Position = vec4(0.0); }".into(),
+            fragment: r#"
+#if USE_GAIN
+uniform float u_Gain; // {"material":"gain"}
+void main() { gl_FragColor = vec4(u_Gain); }
+#else
+void main() { gl_FragColor = vec4(1.0); }
+#endif
+"#
+            .into(),
+            material_constants: constants(Some(&authored), &props).unwrap(),
+            override_constants: BTreeMap::new(),
+            material_combos: BTreeMap::from([("USE_GAIN".into(), 0)]),
+            override_combos: BTreeMap::new(),
+            material_textures: BTreeMap::new(),
+            override_textures: BTreeMap::new(),
+            closure: Vec::new(),
+            scripted_constants: scripted_constants(Some(&authored), None),
+        };
+        assert!(source.scripted_constants.is_empty());
+        let pipeline = frontend::prepare(&source).unwrap();
+        assert!(pipeline.uniform_blocks.is_empty());
+
+        source.material_combos.insert("USE_GAIN".into(), 1);
+        let error = frontend::prepare(&source).unwrap_err();
+        assert_eq!(error.feature, "constant_nested_script");
+        assert_eq!(error.detail, "gain");
+
+        source.override_constants.insert("gain".into(), json!(0.5));
+        let pipeline = frontend::prepare(&source).unwrap();
+        assert_eq!(
+            pipeline.uniform_blocks[0].fields[0].value,
+            Some(ConstantValue::Float(0.5))
+        );
+
+        let nested_script = source.material_constants.remove("gain").unwrap();
+        source
+            .material_constants
+            .insert("undeclared".into(), nested_script);
+        let error = frontend::prepare(&source).unwrap_err();
+        assert_eq!(error.feature, "constant_nested_script");
+        assert_eq!(error.detail, "undeclared");
     }
 }

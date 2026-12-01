@@ -124,11 +124,13 @@ fn runs(text: &str) -> Result<Vec<(&str, Script)>, ContentError> {
 }
 
 fn is_space_glyph(face: &Face<'_>, source: Option<char>, id: GlyphId) -> bool {
-    source.is_some_and(|character| {
-        matches!(
-            character,
-            ' ' | '\u{00a0}' | '\u{2000}'..='\u{200b}' | '\u{202f}' | '\u{205f}' | '\u{3000}'
-        ) && face.glyph_index(character) == Some(id)
+    source.is_some_and(|character| match character {
+        ' ' | '\u{200b}' => face.glyph_index(character) == Some(id),
+        '\u{00a0}' | '\u{2000}'..='\u{200a}' | '\u{202f}' | '\u{205f}' | '\u{3000}' => {
+            // HarfBuzz-style shaping can use the regular space glyph for these spaces.
+            face.glyph_index(character) == Some(id) || face.glyph_index(' ') == Some(id)
+        }
+        _ => false,
     })
 }
 

@@ -193,13 +193,9 @@ pub(crate) fn gated_off_by_condition(object: &Value, props: &Value) -> bool {
         match value {
             Value::Object(map) => {
                 let gated = map.get("script").is_some_and(Value::is_string)
-                    && map
-                        .get("scriptproperties")
-                        .and_then(Value::as_object)
-                        .is_some_and(|properties| {
-                            properties.values().any(|property| {
-                                crate::scene::conditional_binding_is_false(property, props)
-                            })
+                    && crate::scene_script::script_property_entries(map.get("scriptproperties"))
+                        .any(|(_, property)| {
+                            crate::scene::conditional_binding_is_false(property, props)
                         });
                 gated || map.values().any(|v| scan(v, props, depth + 1))
             }

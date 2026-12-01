@@ -290,8 +290,9 @@ pub(crate) fn load(
         validate_path(shader)?;
         let vertex = sources.stage(&format!("shaders/{shader}.vert"))?;
         let fragment = sources.stage(&format!("shaders/{shader}.frag"))?;
-        let material = texture_bindings(pass, props)?;
+        let mut material = texture_bindings(pass, props)?;
         let overrides = texture_bindings(over, props)?;
+        material.restore_cleared_textures(&overrides);
         let mut media_thumbnails = media_thumbnail_slots(material.media_thumbnails, &overrides);
         let mut override_textures = TextureInput::HostResolvedImports.names(overrides.textures)?;
         // Definition binds are authoritative even over an authored scene alias or

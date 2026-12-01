@@ -584,6 +584,49 @@ fn bad_hidden_origin_does_not_abort_live_hierarchy() {
 }
 
 #[test]
+fn parent_placement_warning_reported_once_for_many_children() {
+    let mut objects: Vec<_> = (1..=5)
+        .map(|id| json!({"id": id, "parent": 6, "image": "models/image.json", "origin": "3 4 0"}))
+        .collect();
+    objects.extend([
+        json!({"id": 6, "image": "models/image.json", "scale": "2 2 1",
+               "origin": {"user": "missing", "value": "0 0 0"},
+               "alpha": {"value": 1.0, "script": SCRIPT}}),
+        json!({"id": 7, "parent": 9, "name": "Broken", "image": "models/image.json",
+               "angles": "1 0 0"}),
+        json!({"id": 8, "parent": 9, "image": "models/image.json"}),
+        json!({"id": 9, "image": "models/image.json", "visible": false,
+               "origin": {"user": "other_missing", "value": "10 20 0"}}),
+    ]);
+    let fixture = Fixture::new(json!(objects));
+    let (live, warnings) = collect_warnings(|| fixture.live(SceneCpuBudget::default(), None));
+    for child in 0..5 {
+        let image = &live.scene.images[live.layers.image(child).unwrap()];
+        assert!(image.initially_visible);
+        assert_eq!(image.origin, [6.0, 8.0, 0.0]);
+    }
+    assert_eq!(live.layers.image(6), None);
+    let hidden = &live.scene.images[live.layers.image(7).unwrap()];
+    assert!(!hidden.initially_visible);
+    assert_eq!(hidden.origin, [10.0, 20.0, 0.0]);
+
+    let broken = warnings
+        .iter()
+        .position(|warning| warning.message.contains("layer Broken hidden at load"))
+        .unwrap();
+    for (key, deferred) in [("missing", false), ("other_missing", true)] {
+        let message = format!("user property {key:?} is not defined");
+        let matches: Vec<_> = warnings
+            .iter()
+            .enumerate()
+            .filter(|(_, warning)| warning.message.contains(&message))
+            .collect();
+        assert_eq!(matches.len(), 1, "{warnings:?}");
+        assert_eq!(matches[0].0 > broken, deferred, "{warnings:?}");
+    }
+}
+
+#[test]
 fn bad_visible_under_hidden_parent_does_not_abort_live_hierarchy() {
     for group in [false, true] {
         let model = if group {

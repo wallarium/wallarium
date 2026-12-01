@@ -119,6 +119,38 @@ void main() {
         };
         wlr_content::load_scene_with_options(&self.0, None, &metadata, &options)
     }
+
+    fn load_with_cover_import(&self, pixel: [u8; 4]) -> Scene {
+        use image::ImageEncoder;
+
+        self.write(
+            "project.json",
+            br#"{"type":"scene","file":"scene.json","general":{"properties":{
+                "cover":{"type":"scenetexture","value":""},
+                "picture":{"type":"scenetexture","value":""}
+            }}}"#,
+        );
+        let preset = self.0.join("preset");
+        std::fs::create_dir_all(preset.join("files")).unwrap();
+        self.write(
+            "preset/project.json",
+            br#"{"dependency":"base","preset":{"cover":"files/cover.png"}}"#,
+        );
+        let mut png = Vec::new();
+        image::codecs::png::PngEncoder::new(&mut png)
+            .write_image(&pixel, 1, 1, image::ExtendedColorType::Rgba8)
+            .unwrap();
+        self.write("preset/files/cover.png", &png);
+        let resolved =
+            wlr_content::resolve_project_with_preset(&self.0, &preset, &Default::default())
+                .unwrap();
+        let options = SceneLoadOptions {
+            shader_host: &shader_host::InProcess,
+            deadline: Instant::now() + Duration::from_secs(30),
+            cancel: &|| false,
+        };
+        wlr_content::load_scene_from_resolved_with_options(&resolved, None, &options).unwrap()
+    }
 }
 
 impl Drop for Fixture {
@@ -346,6 +378,44 @@ fn nested_shader_constant_matches_with_and_without_prefetch() {
 }
 
 #[test]
+fn nested_constant_script_is_refused_not_frozen() {
+    let fixture = Fixture::new();
+    fixture.gain_material("cover");
+    fixture.write(
+        "project.json",
+        br#"{"type":"scene","file":"scene.json","general":{"properties":{
+        "speed":{"type":"slider","value":3,"min":0,"max":10}
+    }}}"#,
+    );
+    let script = "export function update(v){return v+1;}";
+    for nested in [
+        json!({"user": "also_missing", "script": script, "value": 1}),
+        json!({"script": script, "value": 1}),
+    ] {
+        fixture.scene(Some(json!({"constantshadervalues": {"gain": {
+            "user": "missing", "value": nested
+        }}})));
+        let error = fixture.load().unwrap_err();
+        assert!(
+            matches!(&error, ContentError::Unsupported { feature, .. }
+                if feature == "frontend: constant_nested_script: gain"),
+            "{nested}: {error}"
+        );
+
+        fixture.scene(Some(json!({"constantshadervalues": {"gain": {
+            "user": "speed", "value": nested
+        }}})));
+        assert_eq!(uniform_gain(authored_base(&fixture.load().unwrap())), 3.0);
+    }
+
+    // A nested wrapper exempt from the script check is still not a plain value.
+    fixture.scene(Some(json!({"constantshadervalues": {"gain": {
+        "user": "missing", "value": {"script": "", "animation": {}, "value": 1}
+    }}})));
+    assert!(fixture.load().is_err());
+}
+
+#[test]
 fn image_instance_constant_animation_reaches_the_base_uniform() {
     let fixture = Fixture::new();
     fixture.gain_material("cover");
@@ -486,6 +556,73 @@ fn empty_instance_texture_property_clears_media_binding() {
     assert!(!cleared.uses_media_thumbnail(MediaThumbnailKind::Current));
     let fallback = cleared.images[0].source.as_texture().unwrap();
     assert_eq!(fallback.rgba.as_slice(), [255, 255, 255, 255]);
+}
+
+#[test]
+fn empty_instance_property_clears_material_property_texture() {
+    let fixture = Fixture::new();
+    fixture.write(
+        "materials/util/solidlayer_instance.json",
+        br#"{"passes":[{"shader":"genericimage2","textures":["util/white"],
+            "usertextures":["cover"]}]}"#,
+    );
+    fixture.scene_objects(&[
+        json!({"image": "models/solid.json", "size": [100, 100], "instance": {"usertextures": [null]}}),
+        json!({"image": "models/solid.json", "size": [100, 100], "instance": {"usertextures": ["picture"]}}),
+    ]);
+
+    let pixel = [41, 53, 67, 255];
+    let scene = fixture.load_with_cover_import(pixel);
+    let [inherited, cleared] = scene.images.as_slice() else {
+        panic!("expected the inherited and cleared layers");
+    };
+    let ImageSource::Raw(import) = &inherited.source else {
+        panic!("null override must keep the material import");
+    };
+    assert_eq!(import.frame_at(Duration::ZERO).rgba.as_slice(), pixel);
+    let fallback = cleared
+        .source
+        .as_texture()
+        .expect("expected the authored TEX");
+    assert_eq!(fallback.rgba.as_slice(), [255, 255, 255, 255]);
+}
+
+#[test]
+fn empty_effect_pass_property_clears_material_property_texture() {
+    let fixture = Fixture::new();
+    fixture.write(
+        "effect.json",
+        br#"{"passes":[{"material":"materials/effect.json"}]}"#,
+    );
+    fixture.write(
+        "materials/effect.json",
+        br#"{"passes":[{"shader":"cover_effect","textures":[null,"util/white"],
+            "usertextures":[null,"cover"]}]}"#,
+    );
+    fixture.write(
+        "shaders/cover_effect.vert",
+        b"attribute vec3 a_Position; attribute vec2 a_TexCoord; varying vec2 uv;
+          void main(){uv=a_TexCoord;gl_Position=vec4(a_Position,1.0);}",
+    );
+    fixture.write(
+        "shaders/cover_effect.frag",
+        b"uniform sampler2D g_Texture0; uniform sampler2D g_Texture1; varying vec2 uv;
+          void main(){gl_FragColor=texSample2D(g_Texture0,uv)*texSample2D(g_Texture1,uv);}",
+    );
+    fixture.scene_objects(&[json!({
+        "image": "models/solid.json", "size": [1, 1],
+        "effects": [{"file": "effect.json", "passes": [{"usertextures": [null, "picture"]}]}]
+    })]);
+
+    let scene = fixture.load_with_cover_import([41, 53, 67, 255]);
+    let [wlr_content::ImageEffect::AuthoredPass(effect)] = scene.images[0].effects.as_slice()
+    else {
+        panic!("expected one authored effect pass");
+    };
+    let fallback = effect.textures[&1]
+        .asset_texture()
+        .expect("expected the authored TEX");
+    assert_eq!(fallback.mips[0].bytes.as_slice(), [255, 255, 255, 255]);
 }
 
 #[test]
