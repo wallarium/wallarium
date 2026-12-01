@@ -9,15 +9,82 @@ with a reason instead of drawing it wrong; a hidden layer that uses such a featu
 warning instead. A few features are ignored rather than refused; the list says so where that is the
 case. How a refusal reaches you is described in [compatibility](compatibility.md).
 
+## Feature list
+
+A short overview. Items marked *(partial)* or with a note work with limits;
+the exact limits are in [Details](#details).
+
+- [x] Layers
+  - [x] Image
+  - [x] Composition / Fullscreen
+  - [x] Text *(partial)*
+  - [x] Solid colour
+  - [x] Groups and hierarchy
+  - [x] Perspective *(flat only)*
+  - [x] Shape *(quad only)*
+  - [ ] Video textures inside a scene
+- [x] Effects
+  - [x] Built-in and authored shaders
+  - [x] Mouse position with delay
+  - [x] Parallax
+  - [x] Depth parallax
+  - [x] ColorBlendMode
+  - [x] Lighting *(no volumetric lights)*
+  - [x] Global bloom *(no HDR settings)*
+  - [x] Property animations
+- [x] Camera
+  - [x] Parallax
+  - [x] Shake
+  - [ ] Zoom
+  - [ ] Path
+- [x] Audio
+  - [x] Loop
+  - [x] Random
+  - [x] Several files in order
+  - [x] Visualization
+  - [x] Sound control from SceneScript
+- [x] Particle system
+  - [x] Renderers (sprite, trail, rope)
+  - [x] Emitters *(one per system)*
+  - [x] Initializers *(the common ones)*
+  - [x] Operators *(the common ones, no vortex)*
+  - [x] Control points
+    - [x] Mouse follow (attract and repel)
+  - [x] Children
+  - [x] Audio response
+- [x] Puppet
+  - [x] Mesh
+  - [x] Skeleton
+  - [x] Animation
+  - [ ] Attachments
+  - [ ] Bone simulation
+  - [ ] Shape animations
+  - [ ] Interactive
+- [ ] 3D model
+- [x] SceneScript (with cursor and media events)
+- [x] User properties
+- [x] Presets
+- [x] Video
+  - [x] Hardware decoding (VA-API)
+  - [x] Transparent video
+  - [ ] HDR
+- [x] Web *(experimental)*
+  - [x] Wallpaper Engine web API
+  - [x] Mouse input
+  - [ ] Network access
+- [ ] Application wallpapers
+
+## Details
+
 How to read the list:
 
 - [x] supported
 - [x] supported with limits (partial: the limits)
 - [ ] not supported
 
-## Scene
+### Scene
 
-### Layers
+#### Layers
 
 - [x] Image layers: `.tex` textures (including compressed formats), imported PNG, JPEG, GIF and WebP
   images, animated sprite sheets and animated GIF
@@ -43,7 +110,7 @@ How to read the list:
   skipped)
 - [ ] Layers tilted in 3D (rotation about the X or Y axis)
 
-### Effects
+#### Effects
 
 - [x] Built-in effects and the wallpaper's own shaders, translated and compiled in a sandboxed worker
   (partial: modified copies of a few built-in effects, such as tint, pulse, god rays and water ripple,
@@ -61,14 +128,14 @@ How to read the list:
   (partial: a few properties, such as an animated particle instance alpha, use their static value
   with a warning)
 
-### Camera
+#### Camera
 
 - [x] Parallax (see Effects)
 - [x] Camera shake
 - [ ] Camera zoom (ignored: the scene is drawn without it)
 - [ ] Camera paths
 
-### Audio
+#### Audio
 
 - [x] Sound objects in `loop`, `single` and `random` mode, with volume, start-silent and random
   delays
@@ -79,7 +146,7 @@ How to read the list:
   audio-reactive effects, audio data in SceneScript, audio-driven particle emitters
 - [x] Analysis of what your computer is playing (the output monitor), never the microphone
 
-### Particles
+#### Particles
 
 Systems:
 
@@ -146,7 +213,7 @@ Children:
   (partial: children that inherit control points, and static children with a custom probability or
   count, are refused)
 
-### Puppets
+#### Puppets
 
 - [x] Puppet mesh and skeleton
 - [x] Skeletal animation: several animation layers with rate and blend, loop, mirror and
@@ -157,11 +224,11 @@ Children:
 - [ ] Interactive puppets
 - [ ] Puppets on composition layers and on perspective layers
 
-### 3D models
+#### 3D models
 
 - [ ] 3D model objects (refused)
 
-### Scripting and properties
+#### Scripting and properties
 
 - [x] SceneScript in a sandboxed worker: `init`, `update`, property scripts, user property
   changes, layer API (visibility, transforms, effects, text, `getParent`, creating layers from an
@@ -174,12 +241,12 @@ Children:
 - [x] User properties: checkbox, slider, colour, combo, text input, file and directory; conditions
 - [x] Presets (wallpapers that reuse another wallpaper with different settings)
 
-### Input
+#### Input
 
 - [x] Mouse position: parallax, pointer-reading effects, particle control points, SceneScript
   cursor events and clicks on the wallpaper
 
-## Video
+### Video
 
 - [x] MP4, MKV, WebM, MOV, AVI; H.264, HEVC, VP8, VP9, AV1 and others; looping; sound
 - [x] Correct colour (BT.709 and SDR 10-bit sources) and aspect ratio, rotated video, interlaced video
@@ -187,7 +254,7 @@ Children:
 - [x] Hardware decoding through VA-API with a software fallback
 - [ ] HDR (PQ, HLG), wide-gamut (BT.2020) and 12-bit or higher sources (refused with the reason)
 
-## Web
+### Web
 
 - [x] HTML, CSS, JavaScript, Canvas, WebAssembly and part of WebGL in a sandboxed browser
   (experimental)
@@ -196,6 +263,6 @@ Children:
 - [x] Mouse input
 - [ ] Network access (pages load only their own files)
 
-## Application
+### Application
 
 - [ ] Application wallpapers (executables)
