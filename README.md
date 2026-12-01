@@ -129,6 +129,7 @@ Desktop support:
 | Other wlroots compositors | Should work; only fullscreen detection, no covered-window detection. |
 | Cinnamon, MATE, XFCE (X11) | Experimental. |
 | GNOME | Not supported: Mutter has no layer-shell. |
+| macOS | **Coming soon.** The first build runs on a real Mac with a working tray; the wallpaper picker and process handling are still being finished. |
 
 Wallarium is developed on niri. If you run it elsewhere, reports (good or bad) are very welcome.
 
@@ -213,7 +214,7 @@ Pick the one that suits your desktop; the numbers above should help.
   its format changed: the old file is kept aside as `*.old-v<N>` and you pick your wallpapers again.
 - **Rare service crashes on shutdown or resume** are known and under investigation; the service
   restarts itself after a crash.
-- **x86-64 Linux only** for now. A macOS port exists but is untested; Windows is not supported.
+- **x86-64 Linux only** for now. macOS support is coming soon (see [desktop support](#what-works)); Windows is not supported.
 
 More symptoms and fixes: [docs/user/troubleshooting.md](docs/user/troubleshooting.md).
 
