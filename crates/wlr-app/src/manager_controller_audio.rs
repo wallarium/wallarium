@@ -2071,6 +2071,22 @@ impl Server {
             slot.stop();
         }
     }
+
+    /// Releases the slots still owned after the final shutdown Store write.
+    pub(super) fn release_controller_audio(&mut self, bound: Duration) -> usize {
+        let mut outputs: Vec<_> = std::mem::take(&mut self.audio)
+            .into_values()
+            .map(|slot| slot.output)
+            .collect();
+        let detached = audio::Output::release_all(&mut outputs, bound);
+        if detached != 0 {
+            journal(&format!(
+                "managed audio: detached {detached} output actors after a shared wait of {bound:?}"
+            ));
+        }
+        detached
+    }
+
     pub(super) fn set_desktop_controller_audio(&mut self, name: &str, paused: bool) -> Result<()> {
         let Some(slot) = self.audio.get_mut(name) else {
             return Ok(());

@@ -30,6 +30,7 @@ use crate::{
         Assignment, BootState, Config, Durability, MAX_BYTES, RuntimeConfig, Store,
         parse_boot_state, recovery_state,
     },
+    managed_audio::Output as AudioOutput,
     manager::{
         ForceKillOutcome, Manager, MediaBootstrap, OwnedProcess, RenderReceipt, ResourceLimit,
         Ticket, WORKER_COMMAND_BYTES, WorkerConnection, WorkerControl, WorkerFailureCause,
@@ -362,7 +363,7 @@ pub(crate) fn cli(mut args: impl Iterator<Item = String>) -> Result<()> {
 /// Total time the CLI keeps retrying a request the controller has not taken yet.
 const CLIENT_RETRY_BUDGET: Duration = Duration::from_secs(2);
 /// Whole `quiesce` (unit ExecStop) budget: handshake, the manager's bounded
-/// termination (`SHUTDOWN_GRACE + ESCALATION_REAP`, forced exit included),
+/// termination (`SHUTDOWN_GRACE + ESCALATION_REAP + AudioOutput::DROP_JOIN_BOUND`),
 /// the durable quiescent save and its actual process exit. The save is
 /// fsyncs that a loaded disk stalls for seconds (live 2026-11-23 13:34: a
 /// clean Shared stop answered after a 12 s budget had run out and the unit
@@ -380,14 +381,16 @@ const QUIESCE_BUDGET_SPARE: Duration = Duration::from_secs(5);
 /// Bounded manager steps during quiesce. The Shared attestation before the
 /// offer has one window for both `systemctl show` queries, followed by the
 /// commit wait. The attestation after `accept` has its own shared query
-/// window, followed by bounded termination. Shared root stop delivery is
-/// part of `SHUTDOWN_GRACE`.
+/// window, followed by the graceful shutdown window (including Shared root
+/// stop delivery), the escalation reap window, and one shared wait for any
+/// remaining controller audio actors.
 const QUIESCE_MANAGER_BOUNDED: Duration = Duration::from_secs(
     crate::service_supervisor::UNIT_QUERY_WAIT.as_secs()
         + QUIESCE_COMMIT_WAIT.as_secs()
         + crate::service_supervisor::UNIT_QUERY_WAIT.as_secs()
         + SHUTDOWN_GRACE.as_secs()
-        + ESCALATION_REAP.as_secs(),
+        + ESCALATION_REAP.as_secs()
+        + AudioOutput::DROP_JOIN_BOUND.as_secs(),
 );
 /// How long a Shared quiesce waits for a group candidate past `RetiringOld`
 /// to commit before it is offered; inside the client's handshake budget and
@@ -398,7 +401,11 @@ const _: () = assert!(
     "every bounded manager step fits the ExecStop budget, with time left for the durable save"
 );
 const _: () = assert!(
-    QUIESCE_CLIENT_BUDGET.as_secs() > SHUTDOWN_GRACE.as_secs() + ESCALATION_REAP.as_secs() + 1,
+    QUIESCE_CLIENT_BUDGET.as_secs()
+        > SHUTDOWN_GRACE.as_secs()
+            + ESCALATION_REAP.as_secs()
+            + AudioOutput::DROP_JOIN_BOUND.as_secs()
+            + 1,
     "the ExecStop client must outlive the manager's bounded termination"
 );
 
@@ -2080,6 +2087,8 @@ struct Server {
     saved_output_recovery: BTreeSet<String>,
     /// The recovery requirements eligible for the final stop write.
     stop_output_recovery: Option<BTreeMap<String, wlr_control::protocol::Problem>>,
+    /// Event-loop exit in serve, or the start of shutdown for direct callers.
+    stopping_since: Option<Instant>,
     /// The last manager-wide error (decision `protocol/status-error-codes`).
     last_error: Option<wlr_control::protocol::Problem>,
     quiesce: Option<Quiesce>,
@@ -2416,6 +2425,13 @@ fn serve(directory: &Path, intent: Option<&Path>) -> Result<()> {
             &std::sync::atomic::AtomicU64::new(0),
         )
     };
+    server.stopping_since = Some(Instant::now());
+    let cause = if server.quiesce.is_some() {
+        "quiesce"
+    } else {
+        "signal"
+    };
+    server.journal_stop_phase("loop-exit", format_args!(r#","cause":"{cause}""#));
     // Only a signal sets the stop flag inside the loop; quiesce breaks it with
     // `server.quiesce` and leaves the flag clear.
     let signal_stop = stop.is_stopped() && server.quiesce.is_none();
@@ -2492,12 +2508,14 @@ fn serve(directory: &Path, intent: Option<&Path>) -> Result<()> {
         crate::web::finish(crate::web::finish(result, accepted), cleanup),
         endpoint_cleanup,
     );
-    match signal_failure {
+    let finished = match signal_failure {
         // Cleanup already ran; the failure only changes the exit status so the
         // supervisor sees an unrequested stop (decision `manager/sigterm-sender-check`).
         Some(error) => crate::web::finish(finished, Err(error)),
         None => finished,
-    }
+    };
+    server.journal_stop_phase("exit", format_args!(r#","ok":{}"#, finished.is_ok()));
+    finished
 }
 
 /// Logs every signal stop with its sender and returns an error for a stop that
@@ -2741,7 +2759,8 @@ thread_local! {
 }
 
 fn journal(line: &str) {
-    eprintln!("{line}");
+    use std::io::Write as _;
+    let _ = writeln!(std::io::stderr(), "{line}");
     #[cfg(test)]
     JOURNAL.with(|lines| lines.borrow_mut().push(line.to_owned()));
 }
@@ -2751,15 +2770,30 @@ fn take_journal() -> Vec<String> {
     JOURNAL.with(|lines| std::mem::take(&mut *lines.borrow_mut()))
 }
 
-/// Graceful window for owned workers after a manager stop: their own native
-/// cleanup, clean receipt and exit, including delivery of the IPC stop to
-/// Shared roots. Normal retirement takes well under a second.
+fn stop_millis(duration: Duration) -> u64 {
+    u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
+}
+
+/// Graceful window for owned workers and controller audio to retire. Includes
+/// delivery of the IPC stop to Shared roots. The final Store write and audio
+/// release have their own phases after this wait.
 const SHUTDOWN_GRACE: Duration = Duration::from_secs(6);
-/// After escalation (SIGKILL of every owned root and generation scope): bounded
-/// wait to reap them. Only an uninterruptible kernel wait outlives it.
+/// Bounded wait to reap owned roots and generation scopes after SIGKILL.
+/// Any remaining controller audio shares one separate release deadline.
 const ESCALATION_REAP: Duration = Duration::from_secs(3);
 
 impl Server {
+    /// Phase names and field keys are fixed. Any extra JSON fields include
+    /// their leading comma and use booleans, integers, or fixed strings.
+    fn journal_stop_phase(&self, phase: &str, fields: std::fmt::Arguments<'_>) {
+        let elapsed_ms = self
+            .stopping_since
+            .map_or(0, |since| stop_millis(since.elapsed()));
+        journal(&format!(
+            r#"manager-stop {{"event":"phase","phase":"{phase}","elapsed_ms":{elapsed_ms}{fields}}}"#
+        ));
+    }
+
     #[cfg(test)]
     fn terminate(
         &mut self,
@@ -2769,25 +2803,40 @@ impl Server {
         self.terminate_until(receiver, urgent, Instant::now() + SHUTDOWN_GRACE)
     }
 
-    /// Gives workers `SHUTDOWN_GRACE` to retire, including IPC stop delivery
-    /// to Shared roots, and `ESCALATION_REAP` to reap after SIGKILL through
-    /// their pidfds and generation scopes. A repeated signal (`urgent`) ends
-    /// the graceful wait early. Clean retirement is followed by a durable
-    /// save. Unconfirmed cleanup keeps the runtime marker for startup recovery.
+    /// Gives workers and controller audio `SHUTDOWN_GRACE` to retire. A
+    /// repeated signal (`urgent`) ends that wait early. If needed, SIGKILL
+    /// is followed by `ESCALATION_REAP` to reap owned processes. Unconfirmed
+    /// cleanup keeps the runtime marker for startup recovery. After any final
+    /// Store write, leftover audio actors share one `AudioOutput::DROP_JOIN_BOUND`.
     fn terminate_until(
         &mut self,
         receiver: Option<&ControlReceiver>,
         urgent: &wlr_platform::StopToken,
         deadline: Instant,
     ) -> Result<()> {
+        let cleanup = self.terminate_owned_until(receiver, urgent, deadline);
+        let detached = self.release_controller_audio(AudioOutput::DROP_JOIN_BOUND);
+        self.journal_stop_phase("audio-released", format_args!(r#","detached":{detached}"#));
+        cleanup
+    }
+
+    fn terminate_owned_until(
+        &mut self,
+        receiver: Option<&ControlReceiver>,
+        urgent: &wlr_platform::StopToken,
+        deadline: Instant,
+    ) -> Result<()> {
         let mut cleanup = self.shutdown_until(deadline, Some(urgent));
+        self.journal_stop_phase("grace-end", format_args!(r#","clean":{}"#, cleanup.is_ok()));
         if cleanup.is_ok() {
             return cleanup;
         }
         if !self.needs_recovery_hold() {
             return self.keep_unclean_store(cleanup);
         }
-        if let Err(error) = self.escalate_owned_exit() {
+        let kill = self.escalate_owned_exit();
+        self.journal_stop_phase("escalated", format_args!(r#","kill_ok":{}"#, kill.is_ok()));
+        if let Err(error) = kill {
             cleanup = crate::web::finish(cleanup, Err(error));
         }
         let deadline = Instant::now() + ESCALATION_REAP;
@@ -2836,6 +2885,7 @@ impl Server {
             }
         }
         let reaped = self.owned_processes_reaped().unwrap_or(false);
+        self.journal_stop_phase("reap-end", format_args!(r#","reaped":{reaped}"#));
         let cleanup = crate::web::finish(
             cleanup,
             Err(anyhow::anyhow!(
@@ -2851,7 +2901,22 @@ impl Server {
         }
         // A failed generation without a scope may have gone away without an
         // intermediate history write. Save its output failure with the marker.
-        crate::web::finish(error, self.persist(None, true))
+        crate::web::finish(
+            error,
+            self.durable_stop_save(|server| server.persist(None, true)),
+        )
+    }
+
+    fn durable_stop_save(&mut self, save: impl FnOnce(&mut Self) -> Result<()>) -> Result<()> {
+        self.journal_stop_phase("durable-save-begin", format_args!(""));
+        let started = Instant::now();
+        let saved = save(self);
+        let save_ms = stop_millis(started.elapsed());
+        self.journal_stop_phase(
+            "durable-save-end",
+            format_args!(r#","save_ms":{save_ms},"ok":{}"#, saved.is_ok()),
+        );
+        saved
     }
 
     /// SIGKILL every owned worker root through its pidfd and make every held
@@ -3021,6 +3086,7 @@ impl Server {
             saved_runtime_active: unclean,
             saved_output_recovery,
             stop_output_recovery: None,
+            stopping_since: None,
             last_error: None,
             quiesce: None,
             quiesce_groups: Vec::new(),
@@ -6073,6 +6139,13 @@ impl Server {
     }
 
     fn begin_shutdown(&mut self) {
+        self.stopping_since.get_or_insert_with(Instant::now);
+        if !self.recovery.shutdown_started() {
+            self.journal_stop_phase(
+                "shutdown-begin",
+                format_args!(r#","quiesce":{}"#, self.quiesce.is_some()),
+            );
+        }
         if self.stop_output_recovery.is_none() {
             self.snapshot_stop_output_recovery();
         }
@@ -6221,11 +6294,13 @@ impl Server {
             cleanup_complete,
             "manager shutdown: owned cleanup is unconfirmed"
         );
-        if self.quiesce.is_some() {
-            self.save_quiescent()
-        } else {
-            self.persist(None, false)
-        }
+        self.durable_stop_save(|server| {
+            if server.quiesce.is_some() {
+                server.save_quiescent()
+            } else {
+                server.persist(None, false)
+            }
+        })
     }
 }
 
