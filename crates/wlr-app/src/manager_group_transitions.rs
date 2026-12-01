@@ -27,6 +27,22 @@ use super::output_owners::{GroupSlot, IndependentSlot, OutputOwners, Owner};
 use super::*;
 use crate::manager_runtime::group_edit::Desired;
 
+/// Longest wait of a Shared launch behind a retiring root: the members'
+/// detach deadline, the root's stop grace, one SIGKILL retry and the reap.
+const GROUP_SUCCESSOR_WAIT: Duration = MEMBER_DETACH_GRACE
+    .saturating_add(WORKER_STOP_GRACE)
+    .saturating_add(WORKER_KILL_RETRY_DELAY)
+    .saturating_add(ESCALATION_REAP);
+// The root of a self-retiring generation is stopped at the detach deadline
+// and killed after its stop grace. The wait must end after that kill, its
+// retry and the reap, or a root that SIGKILL does take still fails the launch.
+const _: () = assert!(
+    GROUP_SUCCESSOR_WAIT.as_millis()
+        > MEMBER_DETACH_GRACE.as_millis()
+            + WORKER_STOP_GRACE.as_millis()
+            + WORKER_KILL_RETRY_DELAY.as_millis()
+);
+
 /// A launch the manager owes after an accepted change. It starts as soon as
 /// what it needs is free: the outputs, the previous generation's process,
 /// scope and audio (decision `groups/running-change-internal-action`).
@@ -189,18 +205,31 @@ impl GroupWorker {
                     .any(|member| self.holds_output(&member.output)))
     }
 
+    /// Bounds the successor's wait by the root's whole retirement path: a
+    /// root retiring by itself is stopped only after its members' detach
+    /// deadlines, then gets the stop grace, one SIGKILL retry and the reap.
     fn bound_group_successor_wait(&mut self, now: Instant) {
         self.successor_deadline.get_or_insert_with(|| {
-            let stop_by = now + WORKER_STOP_GRACE;
             let kill_at = match self.worker.stop {
-                WorkerStop::Requested { kill_at } => kill_at.min(stop_by),
+                WorkerStop::Requested { kill_at } => kill_at.min(now + WORKER_STOP_GRACE),
                 WorkerStop::Escalated => now,
                 WorkerStop::NotRequested if self.stopping => {
+                    let stop_by = now + WORKER_STOP_GRACE;
                     self.worker.deadline.map_or(stop_by, |due| due.min(stop_by))
                 }
-                WorkerStop::NotRequested => stop_by,
+                WorkerStop::NotRequested => {
+                    let stop_at = self
+                        .members
+                        .iter()
+                        .filter(|member| member.stage == MemberStage::Detaching)
+                        .filter_map(|member| member.deadline)
+                        .fold(now, Instant::max);
+                    stop_at + WORKER_STOP_GRACE
+                }
             };
-            kill_at + WORKER_KILL_RETRY_DELAY + ESCALATION_REAP
+            // A detach deadline lies at most MEMBER_DETACH_GRACE ahead, so
+            // the cap only states the bound the constant documents.
+            (kill_at + WORKER_KILL_RETRY_DELAY + ESCALATION_REAP).min(now + GROUP_SUCCESSOR_WAIT)
         });
     }
 
@@ -1851,7 +1880,13 @@ impl Server {
                     "Shared process {} did not confirm cleanup before the replacement deadline",
                     group.process_id()
                 );
-                for member in &group.members {
+                // A member that already detached no longer holds its output:
+                // the retiring root cannot decide that output's fate.
+                for member in group
+                    .members
+                    .iter()
+                    .filter(|member| !member_detached(member))
+                {
                     let address = &member.expected.address;
                     if self.state.outputs.contains_key(&address.output) {
                         let recorded = self.state.group_member_cleanup_refused(

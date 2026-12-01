@@ -587,7 +587,10 @@ fn explicit_apply_of_an_edited_desired_json_enables_everything() {
     for name in ["CPU-1", "CPU-2"] {
         let output = accepted(name);
         assert_eq!(output["enabled"], true, "{name}: {answer}");
-        assert_eq!(output["transition"], "reconfiguring", "{name} owed a launch: {answer}");
+        assert_eq!(
+            output["transition"], "reconfiguring",
+            "{name} owed a launch: {answer}"
+        );
     }
     assert_eq!(accepted("CPU-1")["desired"]["fps"], 24, "{answer}");
     assert_eq!(

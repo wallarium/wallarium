@@ -565,10 +565,23 @@ fn shared_launch_expires_behind_another_retiring_root_holding_its_outputs() {
     assert_shared_launch_expires_behind_retiring_root("replacement");
 }
 
-fn assert_shared_launch_expires_behind_retiring_root(next_id: &str) {
+/// A Shared launch accepted while the root holding its outputs retires by
+/// itself: every member of `desk` was asked to detach, the launch is owed
+/// and the root's scope stays populated until the test empties it.
+struct RetiringRootLaunch {
+    fixture: MbbFixture,
+    release: UnixStream,
+    scopes: std::path::PathBuf,
+    scope_events: std::path::PathBuf,
+    running: u64,
+    project: std::path::PathBuf,
+    revision: u64,
+}
+
+fn accept_launch_behind_retiring_root(next_id: &str) -> RetiringRootLaunch {
     use crate::manager_runtime::topology::{PlannedProcess, TopologyPlan};
 
-    let (mut release, gate) = UnixStream::pair().unwrap();
+    let (release, gate) = UnixStream::pair().unwrap();
     let mut runtime = restart_fixture_with(RuntimeFixture::build_with_worker(
         false,
         None,
@@ -640,6 +653,30 @@ fn assert_shared_launch_expires_behind_retiring_root(next_id: &str) {
     );
     assert!(server.output_held_by_group("A"));
     assert!(transaction_outcomes(server, revision).is_empty());
+    RetiringRootLaunch {
+        fixture,
+        release,
+        scopes,
+        scope_events,
+        running,
+        project,
+        revision,
+    }
+}
+
+fn assert_shared_launch_expires_behind_retiring_root(next_id: &str) {
+    let RetiringRootLaunch {
+        mut fixture,
+        mut release,
+        scopes,
+        scope_events,
+        running,
+        project,
+        revision,
+    } = accept_launch_behind_retiring_root(next_id);
+    let names = ["A", "B"];
+    let launch = Launch::Group(next_id.to_owned());
+    let server = fixture.server();
     let deadline = server.groups["desk"].successor_deadline.unwrap();
     // The real stop still cannot make this fixture's root exit.
     server.groups.get_mut("desk").unwrap().stop().unwrap();
@@ -734,6 +771,152 @@ fn assert_shared_launch_expires_behind_retiring_root(next_id: &str) {
         assert_eq!(member.project, project);
     }
     assert_eq!(transaction_outcomes(server, revision), expected);
+}
+
+/// A root retiring by itself and silent to its member detach is stopped at
+/// the detach deadline and killed after its stop grace. The launch waiting
+/// for it must outlast that path: once the scope empties in time, the new
+/// generation starts and commits without `recover`.
+#[test]
+fn shared_launch_waits_out_the_detach_stop_and_kill_of_a_silent_retiring_root() {
+    let RetiringRootLaunch {
+        mut fixture,
+        mut release,
+        scopes,
+        scope_events,
+        running,
+        project,
+        revision,
+    } = accept_launch_behind_retiring_root("replacement");
+    let names = ["A", "B"];
+    let launch = Launch::Group("replacement".into());
+    let server = fixture.server();
+    let root = &server.groups["desk"];
+    assert!(!root.stopping, "the root retires by itself");
+    let detach_by = root
+        .members
+        .iter()
+        .map(|member| {
+            assert_eq!(member.stage, MemberStage::Detaching);
+            member.deadline.unwrap()
+        })
+        .max()
+        .unwrap();
+    let deadline = root.successor_deadline.unwrap();
+    assert!(
+        deadline >= detach_by + WORKER_STOP_GRACE + WORKER_KILL_RETRY_DELAY + ESCALATION_REAP,
+        "the launch deadline ends before the root's SIGKILL path"
+    );
+
+    // The root never confirms the detach: its members' deadlines pass and
+    // the manager stops the root itself.
+    for member in &mut server.groups.get_mut("desk").unwrap().members {
+        member.deadline = Some(Instant::now() - Duration::from_millis(1));
+    }
+    server.poll().unwrap();
+    let root = &server.groups["desk"];
+    assert!(root.stopping, "the manager stopped the silent root");
+    assert!(
+        root.members
+            .iter()
+            .any(|member| member.stage == MemberStage::DetachUnconfirmed)
+    );
+    assert_eq!(root.successor_deadline, Some(deadline));
+    assert!(server.launches.contains(&launch));
+    assert!(transaction_outcomes(server, revision).is_empty());
+
+    // SIGKILL takes the root and its scope empties before the deadline.
+    let (root, mut peer) = fixture.runtime.base.cpu_worker("@shared:replacement");
+    seam::hand_in_group_root(root, scopes);
+    release.write_all(b"x").unwrap();
+    fixture.poll_until("the old root was reaped", |server| {
+        server.groups["desk"].worker.exit.is_some()
+    });
+    fs::write(&scope_events, b"populated 0\n").unwrap();
+    fixture.poll_until("the new generation started", |server| {
+        !server.recovery.has_generation(running) && server.groups.contains_key("replacement")
+    });
+    let server = fixture.server();
+    assert!(Instant::now() < deadline);
+    assert!(!server.launches.contains(&launch));
+    assert!(transaction_outcomes(server, revision).is_empty());
+    for name in names {
+        assert!(
+            server.state.outputs[name].recovery_required.is_none(),
+            "{name}"
+        );
+    }
+    let root = server.groups["replacement"].worker.ticket;
+    assert_ne!(root.request, running);
+    for member in &server.groups["replacement"].specification.members {
+        assert_eq!(member.project, project);
+    }
+    prepare_group_frames(&mut fixture, "replacement", root, &mut peer);
+    present_group_frames(&mut fixture, "replacement", root, 0, &mut peer);
+    present_group_frames(&mut fixture, "replacement", root, 1, &mut peer);
+    let server = fixture.server();
+    server.settle_transactions();
+    let mut outcomes = transaction_outcomes(server, revision);
+    outcomes.sort_unstable_by_key(|event| event.0);
+    assert_eq!(
+        outcomes,
+        names.map(|name| (name, TransactionPhase::Committed, None))
+    );
+}
+
+/// At the launch deadline the retiring root records `cleanup-unconfirmed`
+/// only on the outputs it still holds. A member that already detached gave
+/// its output back; the root's stuck cleanup does not decide its fate.
+#[test]
+fn shared_launch_expiry_spares_the_output_of_an_already_detached_member() {
+    let RetiringRootLaunch {
+        mut fixture,
+        release: _release,
+        running,
+        revision,
+        ..
+    } = accept_launch_behind_retiring_root("replacement");
+    acknowledge_a_detach(&mut fixture);
+    fixture.poll();
+    let server = fixture.server();
+    assert_eq!(
+        running_member(server, "A"),
+        (MemberStage::CancelledUnbound, true)
+    );
+    assert!(!server.output_held_by_group("A"));
+    assert!(server.output_held_by_group("B"));
+    assert!(server.state.outputs["A"].recovery_required.is_none());
+    assert!(
+        server
+            .launches
+            .contains(&Launch::Group("replacement".into()))
+    );
+
+    // Keep the root and its populated scope held while crossing the deadline.
+    server.groups.get_mut("desk").unwrap().successor_deadline =
+        Some(Instant::now() - Duration::from_secs(1));
+    server.poll().unwrap();
+    assert!(transaction_outcomes(server, revision).contains(&(
+        "B",
+        TransactionPhase::Failed,
+        Some(RejectedCode::RecoveryRequired)
+    )));
+    assert_eq!(server.groups["desk"].worker.ticket.request, running);
+    assert!(server.recovery.has_generation(running));
+    assert!(server.state.outputs["A"].recovery_required.is_none());
+    assert_eq!(
+        server.state.outputs["B"]
+            .recovery_required
+            .as_ref()
+            .map(|problem| &problem.code),
+        Some(&ProblemCode::CleanupUnconfirmed)
+    );
+    let status = server.status_v1(&mut WireCache::default());
+    assert!(output_of(&status, "A").recovery.is_none());
+    assert_eq!(
+        output_of(&status, "B").recovery.as_ref().unwrap().code,
+        ProblemCode::CleanupUnconfirmed
+    );
 }
 
 #[test]
@@ -3318,7 +3501,7 @@ fn a_member_detach_timeout_keeps_the_showing_separate_replacement() {
 }
 
 #[test]
-fn a_member_detach_timeout_fails_the_waiting_separate_change_and_keeps_the_barrier() {
+fn a_member_detach_timeout_fails_the_next_change_behind_a_showing_replacement() {
     let mut fixture = MbbFixture::new();
     let shown = running_assignment(fixture.server(), "A");
     let (ticket, mut peer) = prepare_separate_a_with(&mut fixture, |fixture, ticket| {
@@ -3417,6 +3600,72 @@ fn a_member_detach_timeout_fails_the_waiting_separate_change_and_keeps_the_barri
             Some(RejectedCode::RecoveryRequired)
         )]
     );
+}
+
+/// A member's detach deadline passes while its separate replacement has not
+/// shown a frame yet. The replacement is stopped, its change ends once with
+/// `recovery-required` and the member keeps its output until its receipt.
+#[test]
+fn a_member_detach_timeout_stops_a_replacement_that_does_not_show_yet() {
+    let mut fixture = MbbFixture::new();
+    let (ticket, _peer) = prepare_separate_a(&mut fixture);
+    let server = fixture.server();
+    let revision = server.rejections.owed("A").unwrap();
+    assert_eq!(server.candidates["A"].stage, Stage::Prepared);
+    let root = server.groups.get_mut("desk").unwrap();
+    let root_ticket = root.worker.ticket;
+    let sibling = root.members[1].expected.address.clone();
+    // The detach of A went out before the replacement's first frame and the
+    // root never confirms it.
+    let member = &mut root.members[0];
+    assert_eq!(member.expected.address.output, "A");
+    member.stop_requested = true;
+    member.stage = MemberStage::Detaching;
+    member.deadline = Some(Instant::now() - Duration::from_secs(1));
+
+    fixture.poll_until("the blocked replacement's change ended", |server| {
+        !transaction_outcomes(server, revision).is_empty()
+    });
+    for _ in 0..3 {
+        fixture.poll();
+        let server = fixture.server();
+        server.settle_transactions();
+        server.output_owners_invariant().unwrap();
+        assert_eq!(
+            transaction_outcomes(server, revision),
+            [(
+                "A",
+                TransactionPhase::Failed,
+                Some(RejectedCode::RecoveryRequired)
+            )]
+        );
+        assert_eq!(server.rejections.owed("A"), None);
+        assert!(!matches!(
+            server.owners("A").showing,
+            Some(Owner::Independent { .. })
+        ));
+        if let Some(candidate) = server.candidates.get("A") {
+            assert_eq!(candidate.ticket, ticket);
+            assert_ne!(candidate.stop, WorkerStop::NotRequested);
+        }
+        assert!(server.output_held_by_group("A"));
+        assert_eq!(
+            running_member(server, "A"),
+            (MemberStage::DetachUnconfirmed, true)
+        );
+        assert_eq!(
+            server.state.outputs["A"]
+                .recovery_required
+                .as_ref()
+                .map(|problem| &problem.code),
+            Some(&ProblemCode::CleanupUnconfirmed)
+        );
+        assert_eq!(server.groups["desk"].worker.ticket, root_ticket);
+        assert!(matches!(server.owners("B").showing,
+            Some(Owner::Member { id: "desk", address, .. }) if address == &sibling
+        ));
+        assert!(server.state.outputs["B"].recovery_required.is_none());
+    }
 }
 
 fn assert_independent_candidate_shows(server: &Server, ticket: Ticket) {

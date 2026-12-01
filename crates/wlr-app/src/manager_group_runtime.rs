@@ -1173,6 +1173,9 @@ enum MemberStage {
 
 const MEMBER_DETACH_TIMEOUT: &str =
     "Shared member visual retirement unconfirmed after the detach deadline";
+/// How long a member gets to confirm its detach. A root whose members all
+/// stop is stopped itself once they detached or this deadline passed.
+const MEMBER_DETACH_GRACE: Duration = Duration::from_secs(5);
 struct GroupMember {
     expected: ExpectedMember,
     stage: MemberStage,
@@ -1509,7 +1512,7 @@ impl GroupWorker {
         member.stop_requested = true;
         member.stop_nonce = Some(nonce);
         member.stage = MemberStage::Detaching;
-        member.deadline = Some(Instant::now() + Duration::from_secs(5));
+        member.deadline = Some(Instant::now() + MEMBER_DETACH_GRACE);
         let address = &member.expected.address;
         let message = json!({"command":"shared-stop-member","output":address.output,
             "member_request":address.ticket.request,"member_connection":address.ticket.connection,"nonce":nonce});
