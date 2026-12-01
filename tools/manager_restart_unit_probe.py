@@ -29,7 +29,7 @@ import time
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from manager_execstop_probe import (  # noqa: E402
-    LAUNCHER, member_stages, require, run, service_recovery, status, wait)
+    member_stages, render_probe_launcher, require, run, service_recovery, status, wait)
 
 ROOT = Path(__file__).resolve().parent.parent
 UNIT_FILE = ROOT / "dist/systemd/wallarium.service"
@@ -89,17 +89,15 @@ def main():
         require((bins / name).is_file(), f"missing {bins / name}")
     tag = f"wlr-restart-probe-{os.getpid()}"
     unit = f"{tag}.service"
-    # Leave room for the worker socket under HOME/.local/state/wallarium-store.
+    # Leave room for the worker socket under the isolated runtime Store.
     temp = Path(tempfile.mkdtemp(prefix="wlr-restart-"))
     out = Path(options.out).resolve() if options.out else temp
     out.mkdir(parents=True, exist_ok=True)
     home = temp / "home"
     (home / ".config/wallarium").mkdir(parents=True, mode=0o700)
     (home / "bin").mkdir(mode=0o700)
-    boot = Path("/proc/sys/kernel/random/boot_id").read_text().strip()[:8]
-    state = home / ".local/state/wallarium-store" / boot
     launcher = home / "bin/wallarium-session"
-    launcher.write_text(LAUNCHER.format(engine=engine, unit=unit))
+    launcher.write_text(render_probe_launcher(engine, unit))
     launcher.chmod(0o700)
     outputs = ["Virtual-0", "Virtual-1"]
     assignment = {"project": options.project, "fps": 30,
@@ -111,11 +109,12 @@ def main():
     (home / ".config/wallarium/desired.json").write_text(json.dumps(desired))
     socket = f"{tag}-kwin"
     xdg = {name: str(temp / "xdg" / name.lower()) for name in (
-        "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME", "XDG_STATE_HOME",
-        "XDG_RUNTIME_DIR")}
+        "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME", "XDG_STATE_HOME")}
+    xdg["XDG_RUNTIME_DIR"] = str(temp / "run")
     for path in xdg.values():
         Path(path).mkdir(parents=True, mode=0o700)
     runtime = xdg["XDG_RUNTIME_DIR"]
+    state = Path(runtime) / "wallarium/store"
     require(runtime != os.environ.get("XDG_RUNTIME_DIR"), "runtime directory not isolated")
     # Only the user manager's own directory is shared, for `systemctl --user`.
     Path(runtime, "systemd").symlink_to(Path(os.environ["XDG_RUNTIME_DIR"], "systemd"))

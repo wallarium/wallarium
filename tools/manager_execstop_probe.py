@@ -31,32 +31,24 @@ import sys
 import tempfile
 import time
 
+from package_engine import render_launcher
+
 ROOT = Path(__file__).resolve().parent.parent
-LAUNCHER = r"""#!/bin/sh
-set -eu
-engine='{engine}'
-state="$HOME/.local/state/wallarium-store/$(cut -c1-8 /proc/sys/kernel/random/boot_id)"
-intent="$HOME/.local/state/wallarium"
-unset WLR_PRESENT_TRACE WLR_SCENE_AUDIO_TRACE
-case "${{1:-start}}" in
-  serve) mkdir -p "$HOME/.local/state/wallarium-store"; exec "$engine" manager serve --state-dir "$state" --intent-dir "$intent" ;;
-  stop) exec "$engine" manager quiesce --state-dir "$state" ;;
-  start)
-    systemctl --user import-environment WAYLAND_DISPLAY XDG_CURRENT_DESKTOP XDG_SESSION_TYPE NIRI_SOCKET
-    exec systemctl --user start {unit} ;;
-  *) echo 'usage: wallarium-session [start|serve|stop]' >&2; exit 2 ;;
-esac
-"""
+LAUNCHER = ROOT / "dist/systemd/wallarium-session.in"
 # Another text and layout with the same command contract (decisions `groups/service-attestation-by-contract`,
 # 708): the attestation checks the unit commands, the file's protection and
 # the actual processes, never the launcher's wording.
 ALT_LAUNCHER = r"""#!/bin/sh
 # Alternative launcher: same serve/stop contract, different text.
+set -eu
 bin='{engine}'
-dir="$HOME/.local/state/wallarium-store"
-state="$dir/$(cut -c1-8 /proc/sys/kernel/random/boot_id)"
+case "${{XDG_RUNTIME_DIR:-}}" in
+  /*) dir="${{XDG_RUNTIME_DIR%/}}/wallarium" ;;
+  *) echo 'wallarium-session: XDG_RUNTIME_DIR must be an absolute path' >&2; exit 1 ;;
+esac
+state="$dir/store"
 if [ "$1" = serve ]; then
-  mkdir -p "$dir"
+  mkdir -p -m 0700 -- "$dir" "$state"
   exec "$bin" manager serve --state-dir "$state" \
     --intent-dir "$HOME/.local/state/wallarium"
 elif [ "$1" = stop ]; then
@@ -64,6 +56,11 @@ elif [ "$1" = stop ]; then
 fi
 exit 2
 """
+
+
+def render_probe_launcher(engine, unit):
+    template = LAUNCHER.read_bytes().replace(b"wallarium.service", unit.encode())
+    return render_launcher(template, str(engine)).decode()
 
 
 def require(condition, message):
@@ -97,8 +94,8 @@ def headless_kwin(temp, tag):
     """
     socket = f"{tag}-kwin"
     xdg = {name: str(temp / "xdg" / name.lower()) for name in (
-        "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME", "XDG_STATE_HOME",
-        "XDG_RUNTIME_DIR")}
+        "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME", "XDG_STATE_HOME")}
+    xdg["XDG_RUNTIME_DIR"] = str(temp / "run")
     for path in xdg.values():
         Path(path).mkdir(parents=True, mode=0o700)
     runtime = xdg["XDG_RUNTIME_DIR"]
@@ -178,17 +175,15 @@ def main():
         require((bins / name).is_file(), f"missing {bins / name}")
     tag = f"wlr-execstop-probe-{os.getpid()}"
     unit = f"{tag}.service"
-    # Leave room for the worker socket under HOME/.local/state/wallarium-store.
+    # Leave room for the worker socket under the isolated runtime Store.
     temp = Path(tempfile.mkdtemp(prefix="wlr-stop-"))
     home = temp / "home"
     install = home / ".local/share/wallarium/install.json"
     install.parent.mkdir(parents=True, mode=0o700)
     (home / "bin").mkdir(mode=0o700)
-    boot = Path("/proc/sys/kernel/random/boot_id").read_text().strip()[:8]
-    state = home / ".local/state/wallarium-store" / boot
     launcher = home / "bin/wallarium-session"
-    template = ALT_LAUNCHER if options.alt_launcher else LAUNCHER
-    launcher.write_text(template.format(engine=engine, unit=unit))
+    launcher.write_text(ALT_LAUNCHER.format(engine=engine) if options.alt_launcher
+                        else render_probe_launcher(engine, unit))
     launcher.chmod(0o700)
     install.write_text(json.dumps({
         "version": 1, "service_unit": unit, "engine": str(engine), "launcher": str(launcher),
@@ -205,6 +200,7 @@ def main():
     write_desired(assignment["fps"])
     socket, xdg, kwin = headless_kwin(temp, tag)
     runtime = xdg["XDG_RUNTIME_DIR"]
+    state = Path(runtime) / "wallarium/store"
     report = {"unit": unit, "stops": []}
     both_active = {outputs[0]: "Active", outputs[1]: "Active"}
     second_waiting = {outputs[0]: "Active", outputs[1]: "Waiting"}

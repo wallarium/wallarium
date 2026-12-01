@@ -3310,11 +3310,12 @@ impl Server {
                 if runtime_active == self.runtime_active() {
                     self.store_owed = false;
                 }
-                // The boot Store is committed; the boot-independent copy of
-                // the intent follows (decision `manager/intent-stored-outside-boot-store`). Before the start-up
-                // restore ran, the Server's enabled set is not yet the user's
-                // (a Shared group restores it), so nothing is recorded.
+                // Once startup has restored the enabled set, a committed
+                // Store update can also update the disk-backed intent. Shared
+                // retirement can save failure facts during an accepted quiesce;
+                // keep those saves in the runtime Store before the reply.
                 if self.intent_restored
+                    && self.quiesce.is_none()
                     && let Some(intent) = &mut self.intent
                 {
                     // Not a failure of this transaction: the boot Store already

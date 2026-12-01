@@ -166,10 +166,13 @@ service, until you stop it. It is meant for testing; for everyday use let the se
 
 ### Controlling the service
 
-The service keeps its runtime state in a folder named after the current boot:
+The Linux service keeps its runtime state in your runtime directory. A service restart uses the
+same Store. When the runtime directory is removed at logout or reboot, the next start loads your
+saved wallpaper choices, settings, and enabled monitors. Previous failures and the temporary
+`desktop-policy` switch reset.
 
 ```sh
-S=~/.local/state/wallarium-store/$(cut -c1-8 /proc/sys/kernel/random/boot_id)
+S="$XDG_RUNTIME_DIR/wallarium/store"
 
 wallarium manager status --state-dir "$S"                    # monitors, wallpapers, state, problems
 wallarium manager pause  --state-dir "$S" --output eDP-1     # pause one monitor (repeat --output)

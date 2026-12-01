@@ -71,8 +71,8 @@ cd wallarium-0.0.1-x86_64-linux
 ./install.sh
 ```
 
-The installer works in your home directory and does not need root. It first checks the system
-dependencies and lists everything that is missing at once, then:
+The installer works in your home directory without root and requires an absolute
+`XDG_RUNTIME_DIR`. It checks the system dependencies and lists anything missing, then:
 
 - downloads the CEF 135.0.17 browser runtime for web wallpapers (about 370 MB), verifies its
   SHA-256 and unpacks it into `~/.local/share/wallarium/runtime/` (skip with `--no-cef`);
@@ -225,10 +225,11 @@ Steam library is never touched.
    added.
 2. **AUR:** `sudo pacman -R wallarium-bin` (or `wallarium-git`).
    **Release archive:** run `./uninstall.sh` from the archive. It stops the service and removes the
-   releases, launcher, unit, menu entries, icons and the CEF runtime. Your settings and saved
-   wallpapers stay; `./uninstall.sh --purge` removes them too.
+   releases, launcher, unit, runtime Store, menu entries, icons and the CEF runtime. Your settings
+   and saved wallpapers stay. `./uninstall.sh --purge` removes them too.
 3. AUR only: optionally remove your settings and saved state: `~/.config/wallarium`, `~/.cache/wallarium`,
-   `~/.local/share/wallarium`, `~/.local/state/wallarium` and `~/.local/state/wallarium-store`.
+   `~/.local/share/wallarium` and `~/.local/state/wallarium`. After stopping the service you can
+   also remove its runtime Store at `$XDG_RUNTIME_DIR/wallarium/store`.
 
 ## Installing a source build
 

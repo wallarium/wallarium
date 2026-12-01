@@ -4155,6 +4155,27 @@ fn accept_independent_quiesce(server: &mut Server) {
 }
 
 #[test]
+fn accepted_quiesce_does_not_retry_pending_intent_write() {
+    let mut fixture = Fixture::new();
+    let assignment = fixture.assignment("A");
+    let server = &mut fixture.server;
+    server.desired.insert(assignment.output.clone(), assignment);
+    server.intent = Some(intent::IntentStore::open(&fixture.root.join("intent")).unwrap());
+    // Model an intent update that reached the runtime Store but not intent.json.
+    server.persist(None, false).unwrap();
+    server.intent_restored = true;
+    accept_independent_quiesce(server);
+
+    // Shared retirement can call the generic persist path to record a failure.
+    let revision = server.revision;
+    server.persist(None, true).unwrap();
+
+    assert_eq!(server.revision, revision + 1);
+    let intent = server.intent.as_ref().unwrap();
+    assert!(intent.store().read_intent().unwrap().is_none());
+}
+
+#[test]
 fn quiesce_certifies_independent_output_in_recovery_required_without_worker() {
     use wlr_control::protocol::ProblemCode;
 

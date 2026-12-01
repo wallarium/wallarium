@@ -96,7 +96,7 @@ cat > settings.json <<'EOF'
 {"power": {"idle": {"mode": "pause", "after_s": 900},
            "battery": {"mode": "reduce", "fps": 20}}}
 EOF
-S=~/.local/state/wallarium-store/$(cut -c1-8 /proc/sys/kernel/random/boot_id)
+S="$XDG_RUNTIME_DIR/wallarium/store"
 wallarium manager set-settings --state-dir "$S" --config settings.json
 ```
 
@@ -182,8 +182,8 @@ changes, with a message naming the field. `wallarium manager --help` describes e
 |---|---|
 | `~/.config/wallarium/gui.json` | Picker settings: language, theme, library folders, assets folder |
 | `~/.cache/wallarium/` | Catalog index, thumbnails, compatibility results |
-| `~/.local/state/wallarium/` | Saved assignments and which monitors run (survive a reboot) |
-| `~/.local/state/wallarium-store/<boot>/` | Runtime state of the current boot |
+| `~/.local/state/wallarium/` | Saved assignments, wallpaper and manager settings, enabled monitors, and the monitor registry (survive logout and reboot) |
+| `$XDG_RUNTIME_DIR/wallarium/store/` | Linux runtime state, cleared when the runtime directory is removed after the last logout or at reboot |
 | `~/.local/share/wallarium/install.json` | Where the engine, its helpers and the CEF runtime are installed (`/usr/share/wallarium/install.json` for packages) |
 
 The state folders are private to you. When a file was written by a version with a different format,

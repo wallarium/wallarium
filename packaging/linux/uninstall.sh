@@ -65,7 +65,16 @@ if [ -f "$launcher" ]; then
 fi
 
 if command -v "$sysctl" >/dev/null 2>&1; then
-	"$sysctl" --user stop "$UNIT" 2>/dev/null || warn "systemctl --user stop $UNIT failed"
+	if "$sysctl" --user stop "$UNIT" 2>/dev/null; then
+		case ${XDG_RUNTIME_DIR:-} in
+		/*)
+			runtime=${XDG_RUNTIME_DIR%/}/wallarium
+			if [ ! -L "$runtime" ]; then remove "$runtime/store"; fi
+			;;
+		esac
+	else
+		warn "systemctl --user stop $UNIT failed"
+	fi
 else
 	warn "systemctl not found; the service was not stopped"
 fi
@@ -116,7 +125,7 @@ if [ "$purge" = 1 ]; then
 	remove "$cache_home/wallarium"
 else
 	rmdir "$data_home/wallarium" 2>/dev/null || true
-	say "kept settings and saved state (~/.config/wallarium, ~/.local/state/wallarium*); --purge removes them"
+	say "kept settings and saved state (~/.config/wallarium, ~/.local/state/wallarium); --purge removes them"
 fi
 say "a running picker or tray is not stopped; quit it from its menu"
 say "Wallarium removed."

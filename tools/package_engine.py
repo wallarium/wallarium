@@ -16,6 +16,7 @@ import stat
 import subprocess
 import sys
 import time
+from contextlib import ExitStack
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import package as pkg  # noqa: E402  (shared file helpers; package.py dispatches here)
@@ -84,7 +85,7 @@ def log(out, text):
 # ---------------------------------------------------------------- locations
 
 
-def locations(environ, boot_id=None, releases_dir=None):
+def locations(environ, releases_dir=None):
     home = environ.get("HOME")
     require(home and home.startswith("/"), "HOME must be an absolute path")
     home = home.rstrip("/")
@@ -95,12 +96,10 @@ def locations(environ, boot_id=None, releases_dir=None):
 
     config, data = xdg("XDG_CONFIG_HOME", "/.config"), xdg("XDG_DATA_HOME", "/.local/share")
     install = data + "/" + pkg.INSTALL_FILE
-    if boot_id is None:
-        with open("/proc/sys/kernel/random/boot_id", encoding="ascii") as stream:
-            boot_id = stream.read().strip()
-    boot = boot_id[:8]
-    require(re.fullmatch(r"[0-9a-f]{8}", boot) is not None, f"unexpected boot id {boot_id!r}")
+    runtime = environ.get("XDG_RUNTIME_DIR")
+    require(runtime and runtime.startswith("/"), "XDG_RUNTIME_DIR must be an absolute path")
     return {
+        "home": home or "/",
         "launcher": home + "/.local/bin/" + LAUNCHER,
         "unit": config + "/systemd/user/" + UNIT,
         "dropins": config + "/systemd/user/" + UNIT + ".d",
@@ -108,7 +107,7 @@ def locations(environ, boot_id=None, releases_dir=None):
         "desired": home + "/.config/wallarium/desired.json",
         "install": install,
         "pending": os.path.join(os.path.dirname(install), "engine-install-pending.json"),
-        "store": home + "/.local/state/wallarium-store/" + boot,
+        "store": runtime.rstrip("/") + "/wallarium/store",
         "intent": home + "/.local/state/wallarium/intent.json",
         "releases": pkg.absolute(releases_dir or home + "/.local/opt/wallarium/releases"),
     }
@@ -426,11 +425,31 @@ def set_aside_files(loc):
     return files
 
 
+def remove_old_store(home, out):
+    """Discard the old on-disk Store without traversing symlinks under HOME."""
+    name = "wallarium-store"
+    with ExitStack() as opened:
+        try:
+            directory = os.open(home, pkg.DIR_FLAGS)
+            opened.callback(os.close, directory)
+            for component in (".local", "state"):
+                directory = os.open(component, pkg.DIR_FLAGS, dir_fd=directory)
+                opened.callback(os.close, directory)
+            info = os.stat(name, dir_fd=directory, follow_symlinks=False)
+        except (FileNotFoundError, NotADirectoryError):
+            return
+        if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid():
+            return
+        # Anchor the symlink-safe recursive removal to the open parent directory.
+        shutil.rmtree(f"/proc/self/fd/{directory}/{name}")
+    log(out, f"removed old on-disk store {os.path.join(home, '.local/state', name)}")
+
+
 def install(release, environ=None, systemctl=None, watch=DEFAULT_WATCH, dry_run=False,
-            target_dir=None, boot_id=None, releases_dir=None, status=None,
+            target_dir=None, releases_dir=None, status=None,
             out=sys.stdout, sleep=time.sleep, cef_runtime=None, proc="/proc", hello=None, *, start=False):
     environ = os.environ if environ is None else environ
-    loc = locations(environ, boot_id, releases_dir)
+    loc = locations(environ, releases_dir)
     release = pkg.absolute(release if "/" in release else loc["releases"] + "/" + release)
     require(RELEASE_ID.fullmatch(os.path.basename(release)) is not None, f"bad release name: {release}")
     require(os.path.dirname(release) == loc["releases"],
@@ -507,6 +526,7 @@ def switch_release(loc, release, engine, files, systemd, out, watch, sleep, proc
         reason = f"service started by someone else during the switch (state {state}); nothing switched"
         log(out, f"aborted: {reason}")
         return {"status": "aborted", "release": release, "reason": reason}
+    remove_old_store(loc["home"], out)
     for path, before_data, data, mode in files:
         if not first_install and before_data == data:
             continue
