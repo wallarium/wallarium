@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
-"""Check workspace dependency edges and direct process launches."""
+"""Check workspace dependencies, process launches and version references. Warn about Rust code size."""
 
 import argparse
 from bisect import bisect_left
+from collections.abc import Iterable
 from dataclasses import dataclass
 from pathlib import Path
 import re
@@ -10,10 +11,33 @@ import subprocess
 import sys
 import tomllib
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from package import PackageError
+from package_engine import wlr_control_desired, wlr_control_protocol
+
 
 CONFIG_PATH = "tools/arch_check.toml"
-EXCEPTION_CHECKS = {"spawn"}
+EXCEPTION_CHECKS = {"spawn", "constants"}
 EXCEPTION_FIELDS = {"check", "path", "reason", "debt"}
+MAX_FILE_LINES = 1500
+MAX_FUNCTION_LINES = 150
+MAX_STRUCT_FIELDS = 25
+
+PROTOCOL_DIR = "crates/wlr-control/src/protocol"
+MANAGER_RUNTIME = "crates/wlr-app/src/manager_runtime.rs"
+DOC_PROTOCOL = re.compile(
+    r'\bпротокол[а-яё]*(?:\s+управления)?(?:\s+manager)?\s*(?:—|,|:)?\s*v?(\d+)\b'
+    r'|"protocol"\s*:\s*(\d+)'
+    r'|"supported"\s*:\s*\{\s*"min"\s*:\s*(\d+)\s*,\s*"max"\s*:\s*(\d+)',
+    re.IGNORECASE,
+)
+DOC_DESIRED = re.compile(r'\{\s*"version"\s*:\s*(\d+)\s*,\s*"(?:assignments|wallpapers|manager)"')
+INNER_DOC = re.compile(r"^[ \t]*//![^\n]*", re.MULTILINE)
+COMMENT_PROTOCOL = re.compile(r"\b(?:protocol|version)\s+v?(\d+)\b|(?<![/\w-])v(\d+)\b", re.IGNORECASE)
+TEST_PROTOCOL = re.compile(r"^control_v(\d+)")
+HELP_DECLARATION = re.compile(r"^[ \t]*const[ \t]+HELP\s*:\s*&str\s*=\s*", re.MULTILINE)
+HELP_PROTOCOL = re.compile(r"\bcontrol protocol (\d+)\b")
+HELP_DESIRED = re.compile(r'desired\.json\s+(?:\{\s*\\?"version\\?"\s*:\s*|version\s+)(\d+)\b')
 
 TOML_KEY = r'''(?:[\w-]+|"(?:\\.|[^"\\])*"|'[^']*')'''
 TOML_ASSIGNMENT = re.compile(rf"\s*({TOML_KEY}(?:\s*\.\s*{TOML_KEY})*)\s*=")
@@ -47,6 +71,14 @@ COMMAND_WORD = re.compile(r"\bCommand\b")
 RUN_METHOD = re.compile(r"\.\s*(?:spawn|output|status)\s*\(\s*\)")
 RUST_TOKEN = re.compile(r"::|\w+|[^\s]")
 BRACKETS = {")": "(", "]": "[", "}": "{"}
+RUST_VISIBILITY = r"(?:pub(?:\([^\n)]*\))?\s+)?"
+RUST_FUNCTION = re.compile(
+    rf"^(?P<indent>[ \t]*){RUST_VISIBILITY}(?:(?:const|async|unsafe|extern)\s+)*"
+    r"(?P<fn>fn)\s+(?P<name>(?:r#)?\w+)", re.MULTILINE,
+)
+RUST_STRUCT = re.compile(rf"^[ \t]*{RUST_VISIBILITY}struct\s+(\w+)[^;{{(]*\{{", re.MULTILINE)
+RUST_FIELD = re.compile(rf"^[ \t]*{RUST_VISIBILITY}(?:r#)?\w+\s*:(?!:)")
+RUST_DELIMITER = re.compile(r"[()\[\]{};]")
 
 
 @dataclass(frozen=True)
@@ -85,11 +117,18 @@ def _root() -> Path:
     return Path(__file__).resolve().parent.parent
 
 
-def read_toml(root: Path, path: str) -> tuple[str, dict]:
+def read_source(root: Path, path: str) -> str:
     try:
-        source = (root / path).read_text(encoding="utf-8")
+        return (root / path).read_text(encoding="utf-8")
+    except (OSError, UnicodeError) as error:
+        raise ConfigError(f"{path}: {error}") from error
+
+
+def read_toml(root: Path, path: str) -> tuple[str, dict]:
+    source = read_source(root, path)
+    try:
         return source, tomllib.loads(source)
-    except (OSError, UnicodeError, tomllib.TOMLDecodeError) as error:
+    except tomllib.TOMLDecodeError as error:
         raise ConfigError(f"{path}: {error}") from error
 
 
@@ -264,6 +303,16 @@ def rust_code(text: str) -> str:
     return "".join(parts)
 
 
+def braced_end(code: str, opening: int) -> int | None:
+    """Return the offset just after the closing brace of a Rust code block."""
+    depth = 1
+    for brace in RUST_BRACE.finditer(code, opening + 1):
+        depth += 1 if brace[0] == "{" else -1
+        if depth == 0:
+            return brace.end()
+    return None
+
+
 def production_source(text: str, path: Path) -> tuple[str, set[Path]]:
     """Hide top-level #[cfg(test)] modules and collect their external files.
 
@@ -289,14 +338,7 @@ def production_source(text: str, path: Path) -> tuple[str, set[Path]]:
                 external.update((directory / f"{name}.rs", directory / name / "mod.rs"))
             continue
         parts.append(code[end:module.start()])
-        depth = 1
-        for brace in RUST_BRACE.finditer(code, module.end()):
-            depth += 1 if brace[0] == "{" else -1
-            if depth == 0:
-                end = brace.end()
-                break
-        else:
-            end = len(code)
+        end = braced_end(code, module.end() - 1) or len(code)
         parts.append(blank(code[module.start():end]))
     parts.append(code[end:])
     return "".join(parts), external
@@ -473,6 +515,194 @@ def check_spawn(root: Path, _config: Config) -> list[Violation]:
     return violations
 
 
+def version_violations(
+    path: str, source: str, label: str, constant: str, expected: int, matches: Iterable[re.Match[str]],
+) -> list[Violation]:
+    violations = []
+    for match in matches:
+        for group, value in enumerate(match.groups(), 1):
+            if value is not None and int(value) != expected:
+                line = source.count("\n", 0, match.start(group)) + 1
+                violations.append(Violation(
+                    path, line, "constants", f"{label} says {value}, {constant} is {expected}",
+                ))
+    return violations
+
+
+def check_constants(root: Path, _config: Config) -> list[Violation]:
+    protocol_dir = root / PROTOCOL_DIR
+    try:
+        protocol = wlr_control_protocol(str(protocol_dir / "envelope.rs"))
+        desired = wlr_control_desired(str(protocol_dir))
+    except PackageError as error:
+        raise ConfigError(str(error)) from error
+
+    violations = []
+    behavior_docs = sorted(root.glob("docs/behavior/*.md"))
+    docs = [root / "docs/README.md", root / "docs/architecture.md", *behavior_docs]
+    for path in docs:
+        relative = path.relative_to(root).as_posix()
+        source = read_source(root, relative)
+        violations.extend(version_violations(
+            relative, source, "documentation", "PROTOCOL_VERSION", protocol, DOC_PROTOCOL.finditer(source),
+        ))
+        if path.parent == root / "docs/behavior":
+            violations.extend(version_violations(
+                relative, source, "documentation", "DESIRED_VERSION", desired, DOC_DESIRED.finditer(source),
+            ))
+
+    comments = sorted(root.glob("crates/wlr-control/src/**/*.rs"))
+    comments.extend(sorted(root.glob("crates/wlr-app/src/manager_c*.rs")))
+    for path in comments:
+        relative = path.relative_to(root).as_posix()
+        source = path.read_text(encoding="utf-8")
+        for comment in INNER_DOC.finditer(source):
+            violations.extend(version_violations(
+                relative, source, "module comment", "PROTOCOL_VERSION", protocol,
+                COMMENT_PROTOCOL.finditer(source, *comment.span()),
+            ))
+
+    for path in sorted(root.glob("tools/*.py")):
+        relative = path.relative_to(root).as_posix()
+        source = path.read_text(encoding="utf-8")
+        for constant, expected in (("PROTOCOL_VERSION", protocol), ("DESIRED_VERSION", desired)):
+            pattern = rf"^{constant}[ \t]*=[ \t]*(\d+)[ \t]*(?:#.*)?$"
+            violations.extend(version_violations(
+                relative, source, "tool literal", constant, expected, re.finditer(pattern, source, re.MULTILINE),
+            ))
+
+    for path in sorted(root.glob("crates/*/tests/**/control_v*.rs")):
+        relative = path.relative_to(root).as_posix()
+        violations.extend(version_violations(
+            relative, path.name, "test filename", "PROTOCOL_VERSION", protocol, TEST_PROTOCOL.finditer(path.name),
+        ))
+
+    violations.extend(check_help(root, protocol, desired))
+    return violations
+
+
+def check_help(root: Path, protocol: int, desired: int) -> list[Violation]:
+    source = read_source(root, MANAGER_RUNTIME)
+    declaration = HELP_DECLARATION.search(source)
+    violations = []
+    desired_mentions = []
+    if declaration:
+        literal = RUST_NON_CODE.match(source, declaration.end())
+        if literal and literal[0].startswith(('"', 'r')):
+            desired_mentions = list(HELP_DESIRED.finditer(source, *literal.span()))
+            violations.extend(version_violations(
+                MANAGER_RUNTIME, source, "HELP", "DESIRED_VERSION", desired, desired_mentions,
+            ))
+            violations.extend(version_violations(
+                MANAGER_RUNTIME, source, "HELP", "PROTOCOL_VERSION", protocol,
+                HELP_PROTOCOL.finditer(source, *literal.span()),
+            ))
+    if not desired_mentions:
+        line = source.count("\n", 0, declaration.start()) + 1 if declaration else 1
+        violations.append(Violation(
+            MANAGER_RUNTIME, line, "constants", "HELP no longer names the desired.json version",
+        ))
+    return violations
+
+
+def size_paths(root: Path, args: argparse.Namespace) -> list[Path]:
+    if args.sizes_all:
+        paths = root.glob("crates/**/*.rs")
+    elif args.paths:
+        paths = (root / name for name in args.paths)
+    elif args.root is not None:
+        return []
+    else:
+        base = subprocess.run(["git", "merge-base", "HEAD", "main"], cwd=root, check=True,
+                              capture_output=True, text=True).stdout.strip()
+        changed = subprocess.run(["git", "diff", "--name-only", "-z", base], cwd=root, check=True,
+                                 capture_output=True, text=True).stdout
+        paths = (root / name for name in changed.split("\0") if name)
+
+    files = set()
+    for path in paths:
+        if path.suffix == ".rs" and path.is_file():
+            path = path.resolve()
+            if path.is_relative_to(root):
+                files.add(path)
+    return sorted(files)
+
+
+def function_body(code: str, start: int) -> int | None:
+    """Find the opening brace outside parameter and type expressions."""
+    depth = 0
+    for match in RUST_DELIMITER.finditer(code, start):
+        token = match[0]
+        if depth == 0 and token in "{;":
+            return match.start() if token == "{" else None
+        if token in "([{":
+            depth += 1
+        elif token in BRACKETS:
+            depth -= 1
+    return None
+
+
+def struct_fields(body: str) -> int:
+    depth = fields = 0
+    for line in body.splitlines():
+        if depth == 0 and RUST_FIELD.match(line):
+            fields += 1
+        for token in RUST_DELIMITER.findall(line):
+            if token in "([{":
+                depth += 1
+            elif token in BRACKETS:
+                depth -= 1
+    return fields
+
+
+def check_sizes(root: Path, args: argparse.Namespace) -> list[Violation]:
+    try:
+        paths = size_paths(root, args)
+    except (OSError, UnicodeError, subprocess.CalledProcessError) as error:
+        detail = getattr(error, "stderr", None) or str(error)
+        print(f"arch_check: sizes skipped: {' '.join(detail.splitlines()).strip()}", file=sys.stderr)
+        return []
+
+    warnings = []
+    for path in paths:
+        relative = path.relative_to(root).as_posix()
+        try:
+            source = path.read_text(encoding="utf-8")
+        except (OSError, UnicodeError) as error:
+            print(f"arch_check: sizes skipped: {relative}: {error}", file=sys.stderr)
+            continue
+        lines = len(source.splitlines())
+        if lines > MAX_FILE_LINES:
+            warnings.append(Violation(relative, 1, "sizes", f"file lines ({lines} > {MAX_FILE_LINES})"))
+
+        code = rust_code(source)
+        for function in RUST_FUNCTION.finditer(code):
+            opening = function_body(code, function.end())
+            end = braced_end(code, opening) if opening is not None else None
+            if end is None:
+                continue
+            start = function.start("fn")
+            length = code.count("\n", start, end) + 1
+            closing_line = code.rfind("\n", 0, end) + 1
+            if length > MAX_FUNCTION_LINES and code[closing_line:end] == function["indent"] + "}":
+                line = code.count("\n", 0, start) + 1
+                warnings.append(Violation(
+                    relative, line, "sizes", f"function {function['name']} lines ({length} > {MAX_FUNCTION_LINES})",
+                ))
+
+        for struct in RUST_STRUCT.finditer(code):
+            end = braced_end(code, struct.end() - 1)
+            if end is None:
+                continue
+            fields = struct_fields(code[struct.end():end - 1])
+            if fields > MAX_STRUCT_FIELDS:
+                line = code.count("\n", 0, struct.start()) + 1
+                warnings.append(Violation(
+                    relative, line, "sizes", f"struct {struct[1]} fields ({fields} > {MAX_STRUCT_FIELDS})",
+                ))
+    return warnings
+
+
 def unused_exceptions(config: Config, found: set[tuple[str, str]]) -> list[Violation]:
     return [
         Violation(CONFIG_PATH, line, check, f"unused exception for {path}: remove it")
@@ -481,13 +711,16 @@ def unused_exceptions(config: Config, found: set[tuple[str, str]]) -> list[Viola
     ]
 
 
-CHECKS = (check_deps, check_spawn)
+CHECKS = (check_deps, check_spawn, check_constants)
 
 
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--root", type=Path, help="tree to check (default: current Git worktree)")
-    args = parser.parse_args(argv)
+    parser.add_argument("--sizes-all", action="store_true", help="warn about sizes across all crates")
+    parser.add_argument("paths", nargs="*", metavar="PATH",
+                        help="Rust files relative to the root (default without --root: changes since main)")
+    args = parser.parse_intermixed_args(argv)
     root = args.root.resolve() if args.root is not None else _root()
     try:
         config = load_config(root)
@@ -503,6 +736,8 @@ def main(argv=None) -> int:
     violations.extend(unused_exceptions(config, {(item.check, item.path) for item in found}))
     for violation in sorted(violations, key=lambda item: (item.path, item.line)):
         print(violation)
+    for warning in sorted(check_sizes(root, args), key=lambda item: (item.path, item.line)):
+        print(f"WARN {warning}")
     return int(bool(violations))
 
 

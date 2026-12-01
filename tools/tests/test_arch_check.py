@@ -4,6 +4,7 @@ from contextlib import redirect_stderr, redirect_stdout
 import importlib.util
 import io
 from pathlib import Path
+from subprocess import CalledProcessError, CompletedProcess
 import sys
 import tempfile
 import textwrap
@@ -23,6 +24,13 @@ CONFIG = "tools/arch_check.toml"
 VIDEO = '[package]\nname = "wlr-video"\n\n[dependencies]\nwlr-audio = "0.1"\n'
 DEPS = '[deps]\nwlr-audio = []\nwlr-video = ["wlr-audio"]\nwlr-web = []\n'
 LAUNCH = 'fn run() { std::process::Command::new("x").spawn(); }\n'
+PROTOCOL = "crates/wlr-control/src/protocol/envelope.rs"
+ASSIGNMENT = "crates/wlr-control/src/protocol/assignment.rs"
+RUNTIME = "crates/wlr-app/src/manager_runtime.rs"
+ARCHITECTURE = "docs/architecture.md"
+CONTROL = "docs/behavior/control.md"
+CONFIGURATION = "docs/behavior/configuration.md"
+HELP = r'const HELP: &str = "apply --config takes a desired.json {\"version\":11}";'
 
 
 class ArchCheckTests(unittest.TestCase):
@@ -34,6 +42,12 @@ class ArchCheckTests(unittest.TestCase):
         self.write(MANIFEST, VIDEO)
         for crate in ("wlr-audio", "wlr-web"):
             self.write(f"crates/{crate}/Cargo.toml", f'[package]\nname = "{crate}"\n')
+        self.write(PROTOCOL, "pub const PROTOCOL_VERSION: u32 = 3;\n")
+        self.write(ASSIGNMENT, "pub const DESIRED_VERSION: u32 = WALLPAPER_AUDIO_VERSION;\n"
+                   "pub const WALLPAPER_AUDIO_VERSION: u32 = 11;\n")
+        self.write("docs/README.md", "")
+        self.write(ARCHITECTURE, "")
+        self.write(RUNTIME, HELP + "\n")
 
     def write(self, path, source):
         destination = self.root / path
@@ -43,14 +57,14 @@ class ArchCheckTests(unittest.TestCase):
     def exception(self, *, check="spawn", path=RUN, reason='reason = "Test launch"\n'):
         return f'\n[[exception]]\ncheck = "{check}"\npath = "{path}"\n{reason}debt = "none"\n'
 
-    def run_check(self):
+    def run_check(self, *extra):
+        with patch.object(arch_check.subprocess, "run", side_effect=AssertionError("--root called git")):
+            return self.invoke_check("--root", str(self.root), *extra)
+
+    def invoke_check(self, *argv):
         stdout, stderr = io.StringIO(), io.StringIO()
-        with (
-            redirect_stdout(stdout),
-            redirect_stderr(stderr),
-            patch.object(arch_check.subprocess, "run", side_effect=AssertionError("--root called git")),
-        ):
-            status = arch_check.main(["--root", str(self.root)])
+        with redirect_stdout(stdout), redirect_stderr(stderr):
+            status = arch_check.main(argv)
         return status, stdout.getvalue(), stderr.getvalue()
 
     def assert_clean(self):
@@ -309,6 +323,157 @@ class ArchCheckTests(unittest.TestCase):
             with self.subTest(source=source):
                 self.write(RUN, source)
                 self.assert_violation(f"{RUN}:{line}: spawn:")
+
+    def test_protocol_version_in_handshake(self):
+        self.write(CONTROL, '\n{"protocol":2}\n')
+        self.assertIn("says 2, PROTOCOL_VERSION is 3", self.assert_violation(f"{CONTROL}:2: constants:"))
+
+    def test_protocol_version_in_prose(self):
+        for phrase in ("протокол управления v2", "версия протокола — 2", "протокола 2"):
+            with self.subTest(phrase=phrase):
+                self.write(ARCHITECTURE, phrase)
+                self.assert_violation(f"{ARCHITECTURE}:1: constants:")
+
+    def test_decision_name_is_not_a_protocol_version(self):
+        self.write(ARCHITECTURE, "Решение `protocol/v2-without-groups`.\n")
+        self.write("crates/wlr-control/src/lib.rs", "//! See `protocol/v2-without-groups` and `zwlr_output_v1`.\n")
+        self.assert_clean()
+
+    def test_handshake_range_checks_both_bounds(self):
+        for supported in ('"min":2,"max":3', '"min":3,"max":2'):
+            with self.subTest(supported=supported):
+                self.write(CONTROL, '{"supported":{' + supported + '}}\n')
+                self.assert_violation(f"{CONTROL}:1: constants:")
+        self.write(CONTROL, '{"playback_rate":{"min":0.25,"max":4.0}}\n'
+                   '{"message":"protocol 1 is not supported"}\n')
+        self.assert_clean()
+
+    def test_protocol_version_in_inner_doc_comments(self):
+        for path, phrase in (("crates/wlr-control/src/lib.rs", "v2 commands"),
+                             ("crates/wlr-app/src/manager_client.rs", "control protocol v2")):
+            with self.subTest(path=path):
+                self.write(path, f"mod inline {{\n    //! {phrase}\n}}\n")
+                self.assert_violation(f"{path}:2: constants:")
+                self.write(path, f"/// {phrase}\n// {phrase}\nfn run() {{}}\n")
+                self.assert_clean()
+
+    def test_version_literals_in_python_tools(self):
+        path = "tools/probe.py"
+        for constant, version in (("PROTOCOL_VERSION", 2), ("DESIRED_VERSION", 10)):
+            with self.subTest(constant=constant):
+                self.write(path, f"{constant} = {version}  # Probe version\n")
+                self.assert_violation(f"{path}:1: constants:")
+        self.write(path, "PROTOCOL_VERSION = wlr_control_protocol()\n")
+        self.assert_clean()
+
+    def test_protocol_version_in_test_filename_can_be_exempted(self):
+        path = "crates/wlr-app/tests/manager/control_v1.rs"
+        self.write(path, "")
+        self.assert_violation(f"{path}:1: constants:")
+        self.write(CONFIG, DEPS + self.exception(check="constants", path=path))
+        self.assert_clean()
+
+    def test_desired_version_in_multiline_documented_example(self):
+        self.write(CONFIGURATION, '\n{\n"version":7,\n"assignments":[]}\n')
+        self.assertIn("says 7, DESIRED_VERSION is 11", self.assert_violation(f"{CONFIGURATION}:3: constants:"))
+        self.write(CONFIGURATION, '{"version":1,"service_unit":"x"}\n{"version":2,"mode":"off"}\n')
+        self.assert_clean()
+
+    def test_versions_in_manager_help(self):
+        for phrase, constant in ((r'desired.json {\"version\":10}', "DESIRED_VERSION"),
+                                 ("desired.json version 10", "DESIRED_VERSION"),
+                                 ("desired.json version 11, control protocol 2", "PROTOCOL_VERSION")):
+            with self.subTest(phrase=phrase):
+                self.write(RUNTIME, f'const HELP: &str = "{phrase}";\n')
+                self.assertIn(constant, self.assert_violation(f"{RUNTIME}:1: constants:"))
+        self.write(RUNTIME, 'const HELP: &str = "apply --config FILE";\n' + HELP.replace("HELP", "EXAMPLE"))
+        self.assert_violation(f"{RUNTIME}:1: constants: HELP no longer names the desired.json version")
+
+    def test_missing_or_unresolved_protocol_constant(self):
+        (self.root / PROTOCOL).unlink()
+        self.assert_config_error("control protocol: cannot read")
+        self.write(PROTOCOL, "pub const PROTOCOL_VERSION: u32 = foo();\n")
+        self.assert_config_error("control protocol:")
+
+    def test_required_version_references_must_exist(self):
+        for path in ("docs/README.md", ARCHITECTURE, RUNTIME):
+            with self.subTest(path=path):
+                source = (self.root / path).read_text(encoding="utf-8")
+                (self.root / path).unlink()
+                self.assert_config_error(path)
+                self.write(path, source)
+
+    def test_size_warning_is_opt_in_for_explicit_root(self):
+        path = "crates/wlr-video/tests/large.rs"
+        self.write(path, "// filler\n" * 1600)
+        self.assert_clean()
+        for args in ((path,), ("--sizes-all",)):
+            with self.subTest(args=args):
+                status, stdout, stderr = self.run_check(*args)
+                self.assertEqual((status, stderr), (0, ""))
+                self.assertEqual(stdout, f"WARN {path}:1: sizes: file lines (1600 > 1500)\n")
+
+    def test_size_warning_for_function_body_over_limit(self):
+        self.write(RUN, 'trait Job {\n    fn declared(items: [u8; 2]);\n}\n'
+                   'pub(crate) unsafe extern "C" fn long(items: [u8; 2]) {\n'
+                   + '    // }\n' * 149 + '}\n'
+                   + 'fn at_limit() {\n' + '    // filler\n' * 148 + '}\n')
+        status, stdout, stderr = self.run_check(RUN)
+        self.assertEqual((status, stderr), (0, ""))
+        self.assertEqual(stdout, f"WARN {RUN}:4: sizes: function long lines (151 > 150)\n")
+
+    def test_size_warning_counts_only_struct_fields(self):
+        fields = '    #[serde(\n        rename = "map",\n    )]\n    pub(crate) r#map: HashMap<K, V>,\n'
+        fields += ''.join(f'    field_{index}: u32,\n' for index in range(24))
+        self.write(RUN, 'pub struct Wide<K, V> {\n' + fields + '    last: [u32; { 1 }],\n}\n'
+                   'struct AtLimit<K, V> {\n' + fields + '}\n'
+                   'struct Tuple(' + 'u32, ' * 26 + ');\nstruct Unit;\n')
+        status, stdout, stderr = self.run_check(RUN)
+        self.assertEqual((status, stderr), (0, ""))
+        self.assertEqual(stdout, f"WARN {RUN}:1: sizes: struct Wide fields (26 > 25)\n")
+
+    def test_sizes_default_uses_git_diff_from_merge_base(self):
+        changed = "crates/wlr-video/tests/changed name.rs"
+        self.write(changed, "// filler\n" * 1600)
+        self.write(RUN, "// filler\n" * 1600)
+        self.write("tools/changed.py", "# filler\n" * 1600)
+        responses = [
+            CompletedProcess([], 0, stdout="ancestor\n"),
+            CompletedProcess([], 0, stdout=f"{changed}\0tools/changed.py\0deleted.rs\0"),
+        ]
+        with (
+            patch.object(arch_check, "_root", return_value=self.root),
+            patch.object(arch_check.subprocess, "run", side_effect=responses) as git,
+        ):
+            status, stdout, stderr = self.invoke_check()
+        self.assertEqual((status, stderr), (0, ""))
+        self.assertEqual(stdout, f"WARN {changed}:1: sizes: file lines (1600 > 1500)\n")
+        self.assertEqual([call.args[0] for call in git.call_args_list], [
+            ["git", "merge-base", "HEAD", "main"], ["git", "diff", "--name-only", "-z", "ancestor"],
+        ])
+
+    def test_sizes_git_failure_is_nonblocking(self):
+        with (
+            patch.object(arch_check, "_root", return_value=self.root),
+            patch.object(arch_check.subprocess, "run", side_effect=CalledProcessError(
+                128, ["git", "merge-base"], stderr="fatal: no main\nmore detail\n",
+            )),
+        ):
+            self.assertEqual(self.invoke_check(), (0, "", "arch_check: sizes skipped: fatal: no main more detail\n"))
+
+    def test_size_paths_only_limit_warnings(self):
+        self.write(RUN, "// filler\n" * 1600)
+        self.write(CONTROL, '{"protocol":2}\n')
+        status, stdout, stderr = self.run_check(RUN)
+        self.assertEqual((status, stderr), (1, ""))
+        self.assertEqual(stdout.splitlines(), [
+            f"{CONTROL}:1: constants: documentation says 2, PROTOCOL_VERSION is 3",
+            f"WARN {RUN}:1: sizes: file lines (1600 > 1500)",
+        ])
+
+    def test_sizes_cannot_be_exempted(self):
+        self.write(CONFIG, DEPS + self.exception(check="sizes"))
+        self.assert_config_error("has unknown check 'sizes'")
 
 
 if __name__ == "__main__":
