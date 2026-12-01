@@ -1,7 +1,7 @@
 //! Owned CPU process + synthetic wire controls. No frame below proves a native present.
 use super::*;
 use crate::manager::WorkerEvents;
-use crate::manager_runtime::tests::{apply_request, outputs, v1};
+use crate::manager_runtime::tests::{apply_request, memory_roots, outputs, v1};
 use wlr_control::protocol::Request;
 
 #[cfg(target_os = "linux")]
@@ -38,6 +38,7 @@ fn restore_plans_shared_without_the_blocked_output() {
     drop(std::mem::replace(&mut fixture.server, placeholder));
     fixture.server =
         Server::restore(Store::reopen(&directory).unwrap(), &directory, false).unwrap();
+    fixture.server.memory_roots = memory_roots(&fixture.root);
     fixture.server.installation = super::super::install::Installation::fixture(&fixture.root);
     assert!(fixture.server.saved_output_recovery.contains("A"));
     fixture.server.recovery.test_capability(&fixture.root);
@@ -3111,7 +3112,8 @@ fn shared_execstop_quiesce_with_changed_absent_member_saves_new_desired_without_
     let spare = fixture.base.root.join("spare");
     let placeholder = Server::restore(Store::open(&spare).unwrap(), &spare, false).unwrap();
     drop(std::mem::replace(&mut fixture.base.server, placeholder));
-    let next = Server::restore(Store::reopen(&directory).unwrap(), &directory, false).unwrap();
+    let mut next = Server::restore(Store::reopen(&directory).unwrap(), &directory, false).unwrap();
+    next.memory_roots = memory_roots(&fixture.base.root);
     assert!(!next.unclean_owner);
     assert!(
         next.state

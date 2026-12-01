@@ -279,6 +279,7 @@ fn restore_of_current_intent_starts_with_the_installation_workers() {
     drop(std::mem::replace(&mut fixture.server, placeholder));
     let mut server =
         Server::restore(Store::reopen(&directory).unwrap(), &directory, false).unwrap();
+    server.memory_roots = memory_roots(&fixture.root);
     server.installation = install::Installation::fixture(&fixture.root);
     server.engine = recording_engine(&fixture.root);
     server

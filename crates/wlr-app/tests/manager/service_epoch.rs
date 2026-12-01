@@ -1,6 +1,7 @@
 //! Filesystem crash-boundary controls with synthetic kernel/service observations.
 //! These observations are deliberately injected, never native service proof.
 use super::*;
+use crate::manager_runtime::tests::{memory_roots, write_ample_memory};
 use std::{
     os::unix::fs::DirBuilderExt,
     sync::atomic::{AtomicU64, Ordering},
@@ -1418,7 +1419,9 @@ fn start_after_logout_seeds_intent_and_creates_clean_service_epoch() {
     assert_eq!(document["desired"], saved_intent.intent().desired);
     assert_eq!(seed.revision, 0);
     assert!(!seed.runtime_active);
-    let server = Server::restore(store, &directory, false).unwrap();
+    write_ample_memory(&fixture.directory);
+    let mut server = Server::restore(store, &directory, false).unwrap();
+    server.memory_roots = memory_roots(&fixture.directory);
     assert_eq!(server.revision, seed.revision);
     assert_eq!(server.enabled, enabled);
     for assignment in seed.desired.assignments {

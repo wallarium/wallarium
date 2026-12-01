@@ -759,7 +759,8 @@ fn status_code_unconfirmed_previous_manager_is_named_on_each_output() {
     let spare = fixture.root.join("spare");
     let placeholder = Server::restore(Store::open(&spare).unwrap(), &spare, false).unwrap();
     drop(std::mem::replace(&mut fixture.server, placeholder));
-    let restarted = Server::restore(Store::reopen(&state).unwrap(), &state, false).unwrap();
+    let mut restarted = Server::restore(Store::reopen(&state).unwrap(), &state, false).unwrap();
+    restarted.memory_roots = memory_roots(&fixture.root);
     let status = wire_status(&restarted);
     assert!(status.previous_owner_unconfirmed);
     let a = output(&status, "A");
@@ -794,7 +795,8 @@ fn status_code_survives_a_manager_restart_and_a_saved_text_is_refused() {
         json!({"code":"launch-failed","message":"spawn refused"})
     );
     drop(old);
-    let restarted = Server::restore(Store::reopen(&state).unwrap(), &state, false).unwrap();
+    let mut restarted = Server::restore(Store::reopen(&state).unwrap(), &state, false).unwrap();
+    restarted.memory_roots = memory_roots(&fixture.root);
     assert_eq!(
         output(&wire_status(&restarted), "A").last_failure,
         Some(Problem::new(ProblemCode::LaunchFailed, "spawn refused"))

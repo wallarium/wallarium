@@ -2367,7 +2367,6 @@ fn enabling_shared_waits_for_the_independent_preparation_of_the_same_assignment(
         };
         TopologyPlan { processes }
     });
-    seam::force_fit(CandidateFit::Fits);
     // Start without any Shared roots, using the MBB fixture to reap the merge root.
     let (runtime_peer, running_peer) = UnixStream::pair().unwrap();
     let mut fixture = MbbFixture {
@@ -2772,14 +2771,11 @@ fn regrouping_with_a_reused_id_waits_for_the_retiring_root() {
     assert_regrouped_active(&mut fixture, "desk", root);
 }
 
-// не запускался
 #[test]
 fn regrouping_when_generations_do_not_fit_detaches_before_preparation() {
     let mut fixture = MbbFixture::new();
     let (ticket, mut stale_peer) = prepare_regrouping(&mut fixture);
-    seam::force_fit(CandidateFit::Exceeds {
-        reason: "test: no room for another generation".into(),
-    });
+    fixture.runtime.base.low_memory();
     let old_root = fixture.running;
     let mut peer = supply_group_root(&mut fixture, "desk");
     regroup_with_c(&mut fixture, "desk");
@@ -2813,7 +2809,6 @@ fn regrouping_when_generations_do_not_fit_detaches_before_preparation() {
 
 fn prepare_regrouping(fixture: &mut MbbFixture) -> (Ticket, UnixStream) {
     fixture.server().output_owners_invariant().unwrap();
-    seam::force_fit(CandidateFit::Fits);
     let shown = running_assignment(fixture.server(), "A");
     let stale = prepare_separate_a(fixture);
     fixture.server().output_owners_invariant().unwrap();

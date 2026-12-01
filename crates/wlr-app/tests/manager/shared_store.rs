@@ -1,5 +1,6 @@
 //! Filesystem-only desired-state controls; no Scene/backend/process owner is created.
 use super::*;
+use crate::manager_runtime::tests::{memory_roots, write_ample_memory};
 use std::{
     fs,
     os::unix::fs::DirBuilderExt,
@@ -17,7 +18,14 @@ impl SharedStoreFixture {
             NEXT_SHARED_STORE.fetch_add(1, Ordering::Relaxed)
         ));
         fs::DirBuilder::new().mode(0o700).create(&root).unwrap();
-        Self(root)
+        let fixture = Self(root);
+        let directory = fixture.directory();
+        fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&directory)
+            .unwrap();
+        write_ample_memory(&directory);
+        fixture
     }
     fn directory(&self) -> PathBuf {
         self.0.join("state")
@@ -27,9 +35,10 @@ impl SharedStoreFixture {
         Store::reopen(&self.directory()).unwrap()
     }
     fn restore(&self) -> Server {
-        let mut server = Server::restore(self.open(), &self.directory(), false).unwrap();
-        server.installation =
-            crate::manager_runtime::install::Installation::fixture(&self.directory());
+        let directory = self.directory();
+        let mut server = Server::restore(self.open(), &directory, false).unwrap();
+        server.memory_roots = memory_roots(&directory);
+        server.installation = crate::manager_runtime::install::Installation::fixture(&directory);
         server
     }
 }
@@ -183,7 +192,8 @@ fn older_boot_store_is_set_aside_before_restore() {
     fs::write(&backup, b"previous set-aside file").unwrap();
 
     store.prepare_boot_store().unwrap();
-    let server = Server::restore(store, &directory, false).unwrap();
+    let mut server = Server::restore(store, &directory, false).unwrap();
+    server.memory_roots = memory_roots(&directory);
     assert!(server.store.read().unwrap().is_none());
     assert_eq!(server.revision, 0);
     assert!(server.desired.is_empty() && server.enabled.is_empty());

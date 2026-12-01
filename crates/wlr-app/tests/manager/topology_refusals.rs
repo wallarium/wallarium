@@ -2,6 +2,7 @@
 //! transition 7). The planner that merges outputs is K1/K2; the group is
 //! placed in the topology here the way the plan builds it.
 use super::*;
+use crate::manager_runtime::tests::memory_roots;
 use crate::manager_runtime::topology::{ProjectFacts, TopologyFacts};
 use crate::manager_runtime::topology_refusals::{EngineVersion, Refusals, refusal_key};
 #[cfg(target_os = "linux")]
@@ -205,12 +206,14 @@ fn a_restarted_manager_reads_the_refusal_cache_before_planning() {
     let state = fixture.root.join("refusal-state");
     {
         let mut server = Server::restore(Store::open(&state).unwrap(), &state, false).unwrap();
+        server.memory_roots = memory_roots(&fixture.root);
         server
             .refusals
             .record(&server.store, key.clone())
             .expect("the cache is written");
     }
-    let server = Server::restore(Store::reopen(&state).unwrap(), &state, false).unwrap();
+    let mut server = Server::restore(Store::reopen(&state).unwrap(), &state, false).unwrap();
+    server.memory_roots = memory_roots(&fixture.root);
     assert_eq!(
         server.refusals.cache().refused(&key),
         Some(SeparateReason::RefusedAfterPrepare)

@@ -13,10 +13,10 @@ use crate::config::Assignment;
 use crate::manager::{Connection, Phase};
 use crate::manager_runtime::control::{ControlConn, wire_assignment};
 use crate::manager_runtime::group_edit::GroupEntry;
-use crate::manager_runtime::group_runtime::Launch;
 use crate::manager_runtime::group_runtime::transitions::seam as runtime;
+use crate::manager_runtime::group_runtime::{CandidateFit, GroupSwitch, Launch};
 use crate::manager_runtime::rejection::Subject;
-use crate::manager_runtime::tests::{Fixture, apply_request};
+use crate::manager_runtime::tests::{Fixture, apply_request, memory_roots, write_memory};
 use crate::manager_runtime::topology::{Environment, PlannedProcess, TopologyPlan};
 use crate::manager_runtime::{Server, Stage};
 
@@ -169,6 +169,7 @@ fn b_on_the_wallpaper_of_running_a_merges_make_before_break() {
     let server = &mut fixture.server;
     apply(server, Some("B"), &[on(&a, "B")]).expect("the merge is accepted");
     assert_eq!(groups(server), [group("a", &["A", "B"])]);
+    assert_eq!(server.candidate_fits("a"), CandidateFit::Fits);
     assert_eq!(runtime::starts(), ["a"], "a candidate next to A and B");
     assert!(server.launches.contains(&Launch::Group("a".into())));
     assert!(!server.launches.contains(&Launch::Output("B".into())));
@@ -196,9 +197,9 @@ fn b_on_the_wallpaper_of_running_a_merges_make_before_break() {
 /// blinks) and the Shared process starts once they are free.
 #[test]
 fn a_merge_that_does_not_fit_is_break_before_make() {
-    runtime::break_before_make();
     runtime::assume_candidate_starts(true);
     let mut fixture = fixture();
+    fixture.low_memory();
     let a = fixture.assignment("A");
     running(&mut fixture, std::slice::from_ref(&a));
     let server = &mut fixture.server;
@@ -207,6 +208,40 @@ fn a_merge_that_does_not_fit_is_break_before_make() {
     assert!(runtime::starts().is_empty(), "no candidate");
     assert_eq!(server.active["A"].stage, Stage::Retiring, "A goes first");
     assert!(server.launches.contains(&Launch::Group("a".into())));
+}
+
+#[test]
+fn a_merge_with_memory_below_the_estimate_is_break_before_make_with_the_reason() {
+    let mut fixture = fixture();
+    let a = fixture.assignment("A");
+    running(&mut fixture, std::slice::from_ref(&a));
+    let server = &mut fixture.server;
+    let pid = server.active["A"].owned.id();
+    let worker_proc = fixture.root.join("proc").join(pid.to_string());
+    std::fs::create_dir_all(worker_proc.join("fdinfo")).unwrap();
+    std::fs::write(worker_proc.join("smaps_rollup"), "Pss: 3145728 kB\n").unwrap();
+    let outputs = ["A", "B"].map(String::from);
+    let assignments = [("B".into(), on(&a, "B")), ("A".into(), a)].into();
+    server.enabled.insert("B".into());
+    let next = server.planned(&assignments, &server.enabled);
+    server.set_desired(&next).unwrap();
+    assert_eq!(groups(server), [group("a", &["A", "B"])]);
+    assert_eq!(
+        server.merge_switch("a", &outputs),
+        GroupSwitch::MakeBeforeBreak
+    );
+
+    // This would fit the 1 GiB fallback, but A's measured 3 GiB would not fit.
+    write_memory(&fixture.root, 16 * 1024, 2560);
+    let fit = server.candidate_fits("a");
+    assert!(
+        matches!(&fit, CandidateFit::Exceeds { reason } if reason.contains("MemAvailable 2560 MiB")),
+        "unexpected merge fit: {fit:?}"
+    );
+    assert_eq!(
+        server.merge_switch("a", &outputs),
+        GroupSwitch::BreakBeforeMake
+    );
 }
 
 /// One `apply` of the same wallpaper on two free outputs: one Shared
@@ -477,6 +512,7 @@ fn no_second_merge_after_a_restart() {
     {
         let store = crate::config::Store::open(&state).unwrap();
         let mut server = Server::restore(store, &state, false).unwrap();
+        server.memory_roots = memory_roots(&root);
         server.recovery.test_capability(&root);
         server.desired = assignments
             .into_iter()
@@ -498,6 +534,7 @@ fn no_second_merge_after_a_restart() {
     // The manager restarts: the cache is read before anything is planned.
     let store = crate::config::Store::reopen(&state).unwrap();
     fixture.server = Server::restore(store, &state, false).unwrap();
+    fixture.server.memory_roots = memory_roots(&root);
     fixture.server.installation = crate::manager_runtime::install::Installation::fixture(&root);
     fixture.server.recovery.test_capability(&root);
     let server = &mut fixture.server;

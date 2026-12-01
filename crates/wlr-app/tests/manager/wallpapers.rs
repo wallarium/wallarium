@@ -18,7 +18,7 @@ use super::super::{
     Server, Stage, arguments, control,
     group_runtime::transitions::seam,
     send,
-    tests::{Fixture, apply_request, v1},
+    tests::{Fixture, apply_request, memory_roots, v1},
 };
 use crate::config::{Assignment, WallpaperAudio};
 
@@ -342,6 +342,7 @@ fn restart_from_saved_store(fixture: &mut Fixture) {
     drop(store);
     fixture.server =
         Server::restore(crate::config::Store::reopen(&state).unwrap(), &state, false).unwrap();
+    fixture.server.memory_roots = memory_roots(&fixture.root);
     fixture.server.installation = super::super::install::Installation::fixture(&fixture.root);
 }
 

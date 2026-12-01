@@ -6,7 +6,7 @@
 use super::super::{
     Server,
     intent::IntentStore,
-    tests::{Fixture, v1},
+    tests::{Fixture, memory_roots, v1},
 };
 use super::{MAX_FILE_BYTES, OutputRegistry, SCHEMA};
 use crate::config::Store;
@@ -42,6 +42,7 @@ fn restart(fixture: &mut Fixture) {
     let intent = fixture.server.intent.take();
     drop(std::mem::replace(&mut fixture.server, placeholder));
     fixture.server = Server::restore(Store::reopen(&state).unwrap(), &state, false).unwrap();
+    fixture.server.memory_roots = memory_roots(&fixture.root);
     fixture.server.intent = intent;
     fixture.server.load_output_registry().unwrap();
 }

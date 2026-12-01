@@ -5,7 +5,7 @@
 //! (set-assignment) runs a fake engine that only performs the handshake.
 
 use super::control::{Front, Hub, Lister, Publisher, WireCache};
-use super::tests::Fixture;
+use super::tests::{Fixture, memory_roots};
 use super::*;
 use std::{
     io::{BufRead, BufReader, Write as _},
@@ -1200,6 +1200,7 @@ fn automute_survives_status_edits_and_store_reopen() {
     fixture.server = Server::restore(Store::open(&spare).unwrap(), &spare, false).unwrap();
     fixture.server =
         Server::restore(Store::reopen(&directory).unwrap(), &directory, false).unwrap();
+    fixture.server.memory_roots = memory_roots(&fixture.root);
     assert!(!fixture.server.desktop.manager().automute);
     assert_eq!(
         fixture.server.status_v1(&mut WireCache::default()).settings,

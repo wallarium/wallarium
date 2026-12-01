@@ -16,6 +16,7 @@ use wlr_control::{
     framing::{FrameReader, write_frame},
     protocol::{ClientFrame, ClientHello, Event, OutputSet, Request, ServerFrame},
 };
+use wlr_host_env::memory::Roots;
 
 /// Reads a quiesce offer from a paired client socket.
 pub(super) fn read_offer(peer: &mut UnixStream) -> ClientFrame {
@@ -173,6 +174,35 @@ fn pointer_toggle_video_worker_argv_omits_the_switch() {
     }
 }
 
+const AMPLE_TOTAL_MIB: u64 = 64 * 1024;
+const AMPLE_AVAILABLE_MIB: u64 = 48 * 1024;
+
+pub(super) fn memory_roots(root: &Path) -> Roots {
+    Roots::at(root.join("proc"), root.join("sys"))
+}
+
+pub(super) fn write_ample_memory(root: &Path) {
+    write_memory(root, AMPLE_TOTAL_MIB, AMPLE_AVAILABLE_MIB);
+}
+
+pub(super) fn write_memory(root: &Path, total_mib: u64, available_mib: u64) {
+    let proc = root.join("proc");
+    fs::create_dir_all(proc.join("pressure")).unwrap();
+    fs::create_dir_all(root.join("sys")).unwrap();
+    let total_kib = total_mib * 1024;
+    let available_kib = available_mib * 1024;
+    fs::write(
+        proc.join("meminfo"),
+        format!("MemTotal: {total_kib} kB\nMemFree: {available_kib} kB\nMemAvailable: {available_kib} kB\n"),
+    )
+    .unwrap();
+    fs::write(
+        proc.join("pressure/memory"),
+        "some avg10=0.00 avg60=0.00 avg300=0.00 total=0\nfull avg10=0.00 avg60=0.00 avg300=0.00 total=0\n",
+    )
+    .unwrap();
+}
+
 pub(super) struct Fixture {
     pub(super) root: PathBuf,
     pub(super) server: Server,
@@ -190,11 +220,17 @@ impl Fixture {
         let mut server = Server::restore(Store::open(&state).unwrap(), &state, false).unwrap();
         // CPU fixtures: the installation's helpers at fixed paths (decision `packaging/worker-paths-install-property`).
         server.installation = super::install::Installation::fixture(&root);
+        write_ample_memory(&root);
+        server.memory_roots = memory_roots(&root);
         Self {
             root,
             server,
             stdout: Vec::new(),
         }
+    }
+    #[cfg(target_os = "linux")]
+    pub(super) fn low_memory(&self) {
+        write_memory(&self.root, 16 * 1024, 512);
     }
     pub(super) fn assignment(&self, output: &str) -> Assignment {
         let project = self.root.join(format!("project-{output}"));
@@ -4242,6 +4278,7 @@ fn quiesce_certifies_independent_output_in_recovery_required_without_worker() {
     let placeholder = Server::restore(Store::open(&spare).unwrap(), &spare, false).unwrap();
     drop(std::mem::replace(&mut fixture.server, placeholder));
     let mut next = Server::restore(Store::reopen(&directory).unwrap(), &directory, false).unwrap();
+    next.memory_roots = memory_roots(&fixture.root);
     next.restore_intent(&wlr_platform::StopToken::default())
         .unwrap();
     assert!(next.enabled.contains("A") && next.owns_nothing());
@@ -6287,6 +6324,7 @@ mod audio_withdrawal {
         drop(std::mem::replace(&mut fixture.server, placeholder));
         fixture.server =
             Server::restore(Store::reopen(&directory).unwrap(), &directory, false).unwrap();
+        fixture.server.memory_roots = memory_roots(&fixture.root);
         fixture.server.installation = install::Installation::fixture(&fixture.root);
         let server = &mut fixture.server;
         let output = &server.state.outputs["A"];

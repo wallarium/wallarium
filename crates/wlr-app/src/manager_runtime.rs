@@ -2078,6 +2078,8 @@ struct Server {
     /// Make-before-break candidate generations by group id, prepared next to
     /// the running generation in `groups` (decision `shared/group-make-before-break`).
     group_candidates: BTreeMap<String, group_runtime::GroupWorker>,
+    /// Kernel memory readings for the Shared fit estimate (decision `shared/group-candidate-fit`).
+    memory_roots: wlr_host_env::memory::Roots,
     group_terminal: std::collections::VecDeque<group_runtime::TerminalRecord>,
     /// Sound health of each Shared group in its restart episode (decision `groups/exhausted-sound-failures-start-silent`).
     group_audio: BTreeMap<String, group_runtime::GroupAudioHealth>,
@@ -3184,6 +3186,7 @@ impl Server {
             shared_desired: None,
             groups: BTreeMap::new(),
             group_candidates: BTreeMap::new(),
+            memory_roots: wlr_host_env::memory::Roots::system(),
             group_terminal: std::collections::VecDeque::new(),
             group_audio: BTreeMap::new(),
             launches: BTreeSet::new(),

@@ -248,18 +248,14 @@ pub(super) const STOPPED: &str = "stopped";
 const RESOURCE_FALLBACK: &str = "retried break-before-make after a resource failure";
 const OUTPUT_LOST: &str = "no member output is left";
 
-/// Test seams for the candidate lifecycle and the fit estimate, whose bodies
-/// are other chunks of decision `shared/group-make-before-break`: a forced
-/// [`CandidateFit`] and a record of the candidates started and retired.
+/// Test seams for supplying CPU workers and observing candidate starts and retirements.
 #[cfg(test)]
 pub(crate) mod seam {
-    use super::CandidateFit;
     use std::cell::{Cell, RefCell};
     #[cfg(target_os = "linux")]
     use std::path::PathBuf;
 
     thread_local! {
-        static FIT: RefCell<Option<CandidateFit>> = const { RefCell::new(None) };
         static STARTED: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
         static RETIRED: RefCell<Vec<(String, String)>> = const { RefCell::new(Vec::new()) };
         static ASSUMED: Cell<bool> = const { Cell::new(false) };
@@ -348,25 +344,6 @@ pub(crate) mod seam {
 
     pub(super) fn candidate_assumed() -> bool {
         ASSUMED.with(Cell::get)
-    }
-
-    /// `group_switch` sees `fit` instead of `candidate_fits` on this thread.
-    #[cfg(target_os = "linux")]
-    pub(crate) fn force_fit(fit: CandidateFit) {
-        FIT.with(|cell| *cell.borrow_mut() = Some(fit));
-    }
-
-    /// Two generations never fit on this thread: every switch is
-    /// break-before-make (tests of the fallback path).
-    #[cfg(target_os = "linux")]
-    pub(crate) fn break_before_make() {
-        force_fit(CandidateFit::Exceeds {
-            reason: "test: break-before-make".into(),
-        });
-    }
-
-    pub(super) fn fit() -> Option<CandidateFit> {
-        FIT.with(|cell| cell.borrow().clone())
     }
 
     pub(super) fn started(id: &str) {
@@ -908,11 +885,7 @@ impl Server {
         if !outputs.iter().any(|name| self.shown_outside(id, name)) {
             return GroupSwitch::BreakBeforeMake;
         }
-        #[cfg(test)]
-        let fits = seam::fit().unwrap_or(CandidateFit::Fits);
-        #[cfg(not(test))]
-        let fits = self.candidate_fits(id);
-        match fits {
+        match self.candidate_fits(id) {
             CandidateFit::Fits => GroupSwitch::MakeBeforeBreak,
             CandidateFit::Exceeds { reason } => {
                 eprintln!(
@@ -974,13 +947,7 @@ impl Server {
         if !shown {
             return GroupSwitch::BreakBeforeMake;
         }
-        // Tests do not read the host's memory: two generations fit unless
-        // a test forces otherwise (`candidate_fits` is tested on fixtures).
-        #[cfg(test)]
-        let fits = seam::fit().unwrap_or(CandidateFit::Fits);
-        #[cfg(not(test))]
-        let fits = self.candidate_fits(id);
-        match fits {
+        match self.candidate_fits(id) {
             CandidateFit::Fits => GroupSwitch::MakeBeforeBreak,
             CandidateFit::Exceeds { reason } => {
                 eprintln!(

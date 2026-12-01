@@ -1599,13 +1599,6 @@ impl Server {
     /// generation: the weight of a generation against `MemAvailable` (and free
     /// VRAM on a discrete card) with a reserve, and memory pressure (`manager_group_fit.rs`,
     /// decision `shared/group-candidate-fit`).
-    #[cfg_attr(
-        test,
-        allow(
-            dead_code,
-            reason = "tests force the fit (`transitions::seam`); the estimate is tested on fixtures in group_fit"
-        )
-    )]
     pub(crate) fn candidate_fits(&self, id: &str) -> CandidateFit {
         use super::group_fit::{Candidate, ProjectShape, assess, loose_textures};
         let Some(running) = self.groups.get(id) else {
@@ -1658,7 +1651,7 @@ impl Server {
             None => Candidate::Other(None),
         };
         assess(
-            &wlr_host_env::memory::Roots::system(),
+            &self.memory_roots,
             Some(running.worker.owned.id()),
             &candidate,
         )
@@ -1669,10 +1662,6 @@ impl Server {
     /// outputs show its own recipe, so the weight of one of them (an
     /// independent worker, or another group's root) is the estimate; with
     /// nothing readable it is the safe floor of `assess`.
-    #[cfg_attr(
-        test,
-        allow(dead_code, reason = "tests force the fit (`transitions::seam`)")
-    )]
     fn merge_fits(&self, id: &str) -> CandidateFit {
         use super::group_fit::{Candidate, assess};
         let members: Vec<Assignment> = self
@@ -1720,7 +1709,7 @@ impl Server {
             Some((root, _)) => (Some(root), Candidate::Other(None)),
             None => (None, Candidate::Other(None)),
         };
-        assess(&wlr_host_env::memory::Roots::system(), root, &candidate)
+        assess(&self.memory_roots, root, &candidate)
     }
 
     /// Starts a candidate generation of desired group `id` next to its
@@ -3746,8 +3735,8 @@ impl Server {
             let member_tickets:Vec<_>=members.iter().map(|member|json!({"output":member.expected.address.output,"request":member.expected.address.ticket.request,"connection":member.expected.address.ticket.connection})).collect();
             let message = json!({"config":serde_json::from_slice::<Value>(&config)?,"audio":sound.value(),"shared_group":specification.id,"members":member_tickets,"request":ticket.request,"connection":ticket.connection,"controller_audio":clock.is_some(),"analysis_held":candidate,"scoped_scene_video":true,"recovered_subset":specification.members.len() < configured,"audio_endpoint":clock.is_some().then_some(&token)});
             let worker = self.launch_worker(&owner, ticket, &token, message, receiver)?;
-            let fit = candidate
-                .then(|| super::group_fit::FitMonitor::new(wlr_host_env::memory::Roots::system()));
+            let fit =
+                candidate.then(|| super::group_fit::FitMonitor::new(self.memory_roots.clone()));
             Ok((worker, clock, token, fit))
         })();
         match result {

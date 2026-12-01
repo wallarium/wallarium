@@ -298,9 +298,9 @@ fn raising_one_members_cap_owes_both_outputs_a_new_generation() {
     use wlr_control::protocol::{ProblemCode, RejectedCode};
 
     super::transaction_per_output::desk_planner();
-    seam::break_before_make();
     for with_prior_debt in [false, true] {
         let mut fixture = running_with_fps(Some(30));
+        fixture.base.low_memory();
         let server = &mut fixture.base.server;
         server.events = Default::default();
         let prior = with_prior_debt.then(|| {
@@ -552,8 +552,8 @@ fn lowering_one_members_cap_commits_only_that_output_live() {
 #[test]
 fn another_wallpaper_rebuilds_the_running_group_inside_the_manager() {
     // The break-before-make path (decision `shared/group-make-before-break`).
-    seam::break_before_make();
     let mut fixture = running();
+    fixture.base.low_memory();
     let other = fixture.base.scene_assignment("C").project;
     let server = &mut fixture.base.server;
     let before = generation(server);
@@ -735,8 +735,8 @@ fn running_three() -> RuntimeFixture {
 #[test]
 fn a_removed_member_detaches_alone_and_an_added_one_rebuilds() {
     // The break-before-make path (decision `shared/group-make-before-break`).
-    seam::break_before_make();
     let mut fixture = running_three();
+    fixture.base.low_memory();
     let other = fixture.base.scene_assignment("B").project;
     let server = &mut fixture.base.server;
     let before = generation(server);
@@ -775,6 +775,7 @@ fn a_removed_member_detaches_alone_and_an_added_one_rebuilds() {
 
     // Adding a member cannot extend a running process: a rebuild.
     let mut fixture = running();
+    fixture.base.low_memory();
     let server = &mut fixture.base.server;
     let mut c = server.desired["A"].clone();
     c.output = "C".into();
@@ -935,8 +936,8 @@ fn tick(server: &mut Server) {
 #[test]
 fn a_rebuild_with_a_waiting_member_launches_after_the_root_retired_itself() {
     // The break-before-make path (decision `shared/group-make-before-break`).
-    seam::break_before_make();
     let mut fixture = running();
+    fixture.base.low_memory();
     let server = &mut fixture.base.server;
     let before = generation(server);
     wait_for_output(server, "B");
@@ -1025,8 +1026,8 @@ fn a_rebuild_with_a_waiting_member_launches_after_the_root_retired_itself() {
 /// launch a user command owes once the previous generation is gone.
 #[test]
 fn an_owed_launch_runs_despite_an_unrelated_manager_error() {
-    seam::break_before_make();
     let mut fixture = running();
+    fixture.base.low_memory();
     let other = fixture.base.scene_assignment("C").project;
     let server = &mut fixture.base.server;
     let before = generation(server);
@@ -1113,8 +1114,8 @@ fn recover_of_a_healthy_group_with_a_waiting_member_changes_nothing() {
 #[test]
 fn a_retiring_root_gets_no_desktop_policy_and_the_next_generation_does() {
     // The break-before-make path (decision `shared/group-make-before-break`).
-    seam::break_before_make();
     let mut fixture = running();
+    fixture.base.low_memory();
     let other = fixture.base.assignment("C").project;
     let specification = fixture.base.server.groups["desk"].specification.clone();
     let owner = fixture.base.server.groups["desk"].owner.clone();
@@ -1202,7 +1203,7 @@ fn a_policy_write_to_a_root_that_hung_up_is_no_manager_error() {
 fn group_failing_before_its_first_frame(
     fixture: &mut RuntimeFixture,
 ) -> (GroupWorker, std::path::PathBuf, std::path::PathBuf) {
-    seam::break_before_make();
+    fixture.base.low_memory();
     let other = fixture.base.scene_assignment("C").project;
     let server = &mut fixture.base.server;
     let before = generation(server);

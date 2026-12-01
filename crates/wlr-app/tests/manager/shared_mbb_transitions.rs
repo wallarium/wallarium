@@ -3,16 +3,14 @@
 //! fallback. Commands stop selected members by ticket and can retire the
 //! entire candidate before handoff (decision `shared/output-owners`).
 //!
-//! The candidate lifecycle (`start_group_candidate`, `abort_group_candidate`)
-//! and the fit estimate (`candidate_fits`) are other chunks; these tests see
-//! them through `transitions::seam`: a forced fit, and the record of the
-//! candidates asked to start and retired.
+//! The fit estimate reads the fixture's memory files. The candidate lifecycle
+//! is observed through `transitions::seam`, which records starts and retirements.
 use super::mbb::{MbbFixture, prepare_candidate_member};
 use super::phase_b::wait_for_output;
 use super::*;
 use crate::manager_runtime::group_runtime::output_owners::{GroupSlot, Owner};
 use crate::manager_runtime::group_runtime::transitions::seam;
-use crate::manager_runtime::group_runtime::{GroupSwitch, Launch};
+use crate::manager_runtime::group_runtime::{CandidateFit, GroupSwitch, Launch};
 use crate::manager_runtime::rejection::Subject;
 use crate::manager_runtime::tests::v1;
 use wlr_control::protocol::RejectedCode::{ActivationFailed, Superseded};
@@ -82,10 +80,15 @@ fn another_wallpaper_prepares_a_candidate_next_to_the_running_generation() {
 
 #[test]
 fn two_generations_that_do_not_fit_take_the_old_path() {
-    seam::break_before_make();
     let mut fixture = running();
+    fixture.base.low_memory();
     let other = fixture.base.scene_assignment("C").project;
     let server = &mut fixture.base.server;
+    let fit = server.candidate_fits("desk");
+    assert!(
+        matches!(&fit, CandidateFit::Exceeds { reason } if reason.contains("MemAvailable")),
+        "unexpected group fit: {fit:?}"
+    );
     assert_eq!(server.group_switch("desk"), GroupSwitch::BreakBeforeMake);
     apply_project(server, &other).expect("the new generation waits for the old one");
     let id = planned_group(server, &["A", "B"]);
@@ -1094,8 +1097,8 @@ fn a_resource_failure_retries_once_break_before_make() {
 /// `protocol/v2-without-groups`).
 #[test]
 fn a_shared_process_planned_out_of_name_order_rolls_back() {
-    seam::break_before_make();
     let mut fixture = running();
+    fixture.base.low_memory();
     let other = fixture.base.scene_assignment("C").project;
     let server = &mut fixture.base.server;
     let mut reordered = server.desired_edit();
