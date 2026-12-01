@@ -735,6 +735,8 @@ impl Control {
         }
         Ok(())
     }
+    /// Reports a terminal participant failure after its native loop returned
+    /// or when it could not start.
     pub(crate) fn member_failed(&self, index: usize, reason: &str) -> Result<()> {
         let mut notify = self.notification();
         {
@@ -1162,8 +1164,15 @@ enum MemberStage {
     Detaching,
     Detached,
     CancelledUnbound,
+    /// The participant returned after failure and released its native target.
+    ReleasedAfterFailure,
+    /// The detach deadline elapsed. The member still holds its output.
+    DetachUnconfirmed,
     Failed,
 }
+
+const MEMBER_DETACH_TIMEOUT: &str =
+    "Shared member visual retirement unconfirmed after the detach deadline";
 struct GroupMember {
     expected: ExpectedMember,
     stage: MemberStage,
@@ -1486,10 +1495,12 @@ impl GroupWorker {
     }
     fn stop_member(&mut self, index: usize, nonce: u64) -> Result<()> {
         let member = &mut self.members[index];
-        if matches!(
-            member.stage,
-            MemberStage::Detached | MemberStage::CancelledUnbound | MemberStage::Detaching
-        ) {
+        if member_detached(member)
+            || matches!(
+                member.stage,
+                MemberStage::Detaching | MemberStage::DetachUnconfirmed
+            )
+        {
             return Ok(());
         }
         self.dirty = true;
@@ -2250,7 +2261,7 @@ impl Server {
         for member in &mut candidate.members {
             let address = &member.expected.address;
             self.state.cancel_candidate(&address.output, address.ticket);
-            if member.stage != MemberStage::Detached {
+            if !member_detached(member) && !member.stop_requested {
                 member.stage = MemberStage::Failed;
                 member.deadline = None;
                 member.expected.current = None;
@@ -2588,7 +2599,7 @@ fn released_to_independent(
 fn member_detached(member: &GroupMember) -> bool {
     matches!(
         member.stage,
-        MemberStage::Detached | MemberStage::CancelledUnbound
+        MemberStage::Detached | MemberStage::CancelledUnbound | MemberStage::ReleasedAfterFailure
     )
 }
 
@@ -2673,10 +2684,8 @@ impl Server {
             let index = group.members.iter().position(|member| {
                 member.expected.address.output == name
                     && !member.stop_requested
-                    && !matches!(
-                        member.stage,
-                        MemberStage::Detached | MemberStage::CancelledUnbound | MemberStage::Failed
-                    )
+                    && !member_detached(member)
+                    && member.stage != MemberStage::Failed
             })?;
             Some((id.clone(), index))
         })
@@ -2777,7 +2786,7 @@ impl Server {
                 for member in &mut candidate.members {
                     let address = &member.expected.address;
                     self.state.cancel_candidate(&address.output, address.ticket);
-                    if member.stage != MemberStage::Detached {
+                    if !member_detached(member) && !member.stop_requested {
                         member.stage = MemberStage::Failed;
                         member.deadline = None;
                         member.expected.current = None;
@@ -3204,14 +3213,14 @@ impl Server {
             .values()
             .flat_map(|group| &group.members)
             .any(|member| {
-                !matches!(
-                    member.stage,
-                    MemberStage::Waiting
-                        | MemberStage::Active
-                        | MemberStage::Detached
-                        | MemberStage::CancelledUnbound
-                        | MemberStage::Failed
-                )
+                !member_detached(member)
+                    && !matches!(
+                        member.stage,
+                        MemberStage::Waiting
+                            | MemberStage::Active
+                            | MemberStage::DetachUnconfirmed
+                            | MemberStage::Failed
+                    )
             })
     }
     pub(super) fn audio_worker(&mut self, name: &str, request: u64) -> Option<&mut Worker> {
@@ -3526,10 +3535,12 @@ impl Server {
             if member_detached(member) {
                 continue;
             }
-            member.stage = MemberStage::Failed;
-            member.deadline = None;
-            member.expected.current = None;
-            member.expected.current_lane = None;
+            if !member.stop_requested {
+                member.stage = MemberStage::Failed;
+                member.deadline = None;
+                member.expected.current = None;
+                member.expected.current_lane = None;
+            }
             if self.other_process_shows(name) {
                 self.state
                     .cancel_ticket(name, member.expected.address.ticket);
@@ -4433,13 +4444,10 @@ impl Server {
         name: &str,
     ) -> Option<wlr_control::protocol::PlaybackRate> {
         if let Some((id, _)) = self.groups.iter().find(|(_, group)| {
-            group.members.iter().any(|member| {
-                member.expected.address.output == name
-                    && !matches!(
-                        member.stage,
-                        MemberStage::Detached | MemberStage::CancelledUnbound
-                    )
-            })
+            group
+                .members
+                .iter()
+                .any(|member| member.expected.address.output == name && !member_detached(member))
         }) {
             return self.group_playback_rate(id);
         }
@@ -4454,13 +4462,10 @@ impl Server {
     /// The running group that shows output `name`.
     fn running_group_of(&self, name: &str) -> Option<(&String, &GroupWorker)> {
         self.groups.iter().find(|(_, group)| {
-            group.members.iter().any(|member| {
-                member.expected.address.output == name
-                    && !matches!(
-                        member.stage,
-                        MemberStage::Detached | MemberStage::CancelledUnbound
-                    )
-            })
+            group
+                .members
+                .iter()
+                .any(|member| member.expected.address.output == name && !member_detached(member))
         })
     }
 
@@ -4704,8 +4709,15 @@ impl Server {
                         && event["member_connection"] == member.expected.address.ticket.connection
                 })
                 .context("stale member stop target")?;
+            if member.stage == MemberStage::ReleasedAfterFailure {
+                return Ok(());
+            }
             ensure!(
-                member.stop_requested && member.stage == MemberStage::Detaching,
+                member.stop_requested
+                    && matches!(
+                        member.stage,
+                        MemberStage::Detaching | MemberStage::DetachUnconfirmed
+                    ),
                 "unsolicited member stop completion"
             );
             if event["event"] == "shared-member-stop-target" {
@@ -4763,18 +4775,17 @@ impl Server {
             member.expected.current_lane = None;
             member.applied_interval = None;
             member.frame_stats = None;
-            if !matches!(
-                member.stage,
-                MemberStage::Detached
-                    | MemberStage::CancelledUnbound
-                    | MemberStage::Detaching
-                    | MemberStage::Failed
-            ) {
+            if !member_detached(member)
+                && !matches!(
+                    member.stage,
+                    MemberStage::Detaching | MemberStage::DetachUnconfirmed | MemberStage::Failed
+                )
+            {
                 member.stage = MemberStage::Waiting;
                 // Waiting has no gate: a Preparing/Submitted/Confirming
                 // deadline would later stop this member as a presentation
-                // timeout and block ExecStop (decision `manager/shared-execstop-certificate`). Detaching and
-                // Failed keep theirs (visual retirement is still owed).
+                // timeout and block ExecStop (decision `manager/shared-execstop-certificate`).
+                // An unbound event cannot settle a pending visual retirement.
                 member.deadline = None;
             }
             let address = &member.expected.address;
@@ -4962,6 +4973,7 @@ impl Server {
     }
 
     fn advance_group_retirement(&mut self, group: &mut GroupWorker) -> Result<()> {
+        let retiring_root = transitions::group_retiring(group);
         for index in 0..group.members.len() {
             if !group.members[index]
                 .deadline
@@ -4982,10 +4994,27 @@ impl Server {
             if member.stage == MemberStage::Detaching {
                 group.dirty = true;
                 member.deadline = None;
-                member.stage = MemberStage::Failed;
-                let reason = "member visual retirement unconfirmed; sibling/source retained";
+                member.stage = MemberStage::DetachUnconfirmed;
+                let reason = MEMBER_DETACH_TIMEOUT;
                 let code = wlr_control::protocol::ProblemCode::CleanupUnconfirmed;
-                if self.owners(&name).has_process() {
+                let owners = self.owners(&name);
+                let still_showing = matches!(
+                    owners.showing,
+                    Some(
+                        Owner::Independent {
+                            slot: IndependentSlot::Active,
+                            ..
+                        } | Owner::Member {
+                            slot: GroupSlot::Running,
+                            ..
+                        }
+                    )
+                );
+                if !retiring_root && (!still_showing || self.launch_owed_for(&name)) {
+                    self.fail_shared_member_handoff(&member.expected.address)?;
+                    continue;
+                }
+                if owners.has_process() {
                     self.state
                         .cancel_ticket(&name, member.expected.address.ticket);
                     continue;
@@ -5027,7 +5056,7 @@ impl Server {
                 && group
                     .members
                     .iter()
-                    .any(|member| member.stage == MemberStage::Failed));
+                    .any(|member| member.stage == MemberStage::DetachUnconfirmed));
         if finished && !group.stopping {
             if group.candidate_phase.is_some() {
                 // There may still be sound from the old generation waiting
@@ -5241,7 +5270,10 @@ impl Server {
                 );
                 ensure!(
                     member.stop_requested
-                        && matches!(member.stage, MemberStage::Detaching | MemberStage::Failed),
+                        && matches!(
+                            member.stage,
+                            MemberStage::Detaching | MemberStage::DetachUnconfirmed
+                        ),
                     "unsolicited member detach"
                 );
                 member.stage = MemberStage::Detached;
@@ -5264,22 +5296,25 @@ impl Server {
                 }
             }
             MemberEvent::MemberFailed(reason) => {
-                member.stage = MemberStage::Failed;
                 member.deadline = None;
                 member.expected.current = None;
                 member.expected.current_lane = None;
                 member.applied_interval = None;
                 member.frame_stats = None;
                 if !owns_signal {
+                    // The root reports this only after the native lifetime
+                    // returned (or could not start). That member cannot
+                    // present again, even without a visual withdrawal receipt.
+                    member.stage = MemberStage::ReleasedAfterFailure;
                     member.stop_requested = true;
-                    if self.owners(&address.output).has_process() {
-                        self.state.cancel_ticket(&address.output, address.ticket);
-                        return Ok(());
+                    member.expected.withdrawal = None;
+                    self.release_member_binding(preparing_candidate, address)?;
+                    if !preparing_candidate && self.separating.contains(&group.specification.id) {
+                        self.owe_separated_output(&address.output);
                     }
-                    return self
-                        .state
-                        .release_group_member_ticket(&address.output, address.ticket);
+                    return Ok(());
                 }
+                member.stage = MemberStage::Failed;
                 if candidate {
                     // The running member keeps its output; the candidate is
                     // refused as a whole (`advance_group_candidate`).
@@ -5307,7 +5342,7 @@ impl Server {
                 // retired member keeps none, a stopping one keeps its last.
                 if !matches!(
                     member.stage,
-                    MemberStage::Detached | MemberStage::CancelledUnbound | MemberStage::Failed
+                    MemberStage::Failed | MemberStage::DetachUnconfirmed
                 ) {
                     member.applied_interval = Some(Duration::from_nanos(*interval_ns));
                 }
@@ -5316,7 +5351,7 @@ impl Server {
                 // Status only, as `frame-interval`: a retired member keeps none.
                 if !matches!(
                     member.stage,
-                    MemberStage::Detached | MemberStage::CancelledUnbound | MemberStage::Failed
+                    MemberStage::Failed | MemberStage::DetachUnconfirmed
                 ) {
                     member.frame_stats = Some(*stats);
                 }
@@ -5370,6 +5405,8 @@ mod stage_v1_tests {
             (MemberStage::Detaching, true, Stage::Retiring),
             (MemberStage::Detached, false, Stage::Stopped),
             (MemberStage::CancelledUnbound, false, Stage::Stopped),
+            (MemberStage::ReleasedAfterFailure, false, Stage::Stopped),
+            (MemberStage::DetachUnconfirmed, true, Stage::Failed),
             (MemberStage::Failed, true, Stage::Failed),
         ] {
             assert_eq!(

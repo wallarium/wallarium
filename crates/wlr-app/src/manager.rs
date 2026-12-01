@@ -708,21 +708,6 @@ impl Manager {
         }
     }
 
-    /// Releases a stopped member's binding only while its ticket still holds a slot.
-    pub(crate) fn release_group_member_ticket(&mut self, name: &str, ticket: Ticket) -> Result<()> {
-        if self
-            .outputs
-            .get(name)
-            .and_then(|output| output.pending.as_ref())
-            .is_some_and(|pending| pending.ticket == ticket)
-        {
-            self.group_member_released(name, ticket)
-        } else {
-            self.cancel_candidate(name, ticket);
-            Ok(())
-        }
-    }
-
     /// The root's retirement proves cleanup of its member, including a failed
     /// member whose slot was already taken. Other recovery requirements survive.
     pub(crate) fn finish_group_member_retirement(

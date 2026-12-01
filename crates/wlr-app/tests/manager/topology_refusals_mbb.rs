@@ -4,13 +4,15 @@
 //! separate process starts next to its running member and the member
 //! detaches only at that process's first frame.
 use super::*;
+use crate::manager_runtime::control::WireCache;
 use crate::manager_runtime::group_runtime::output_owners::{GroupSlot, IndependentSlot, Owner};
 use crate::manager_runtime::group_runtime::transitions::seam;
 use crate::manager_runtime::tests::{Fixture, apply_request, prepare_independent_ticket, v1};
 use std::io::Write as _;
 use std::net::Shutdown;
 use wlr_control::protocol::{
-    Event, OutputSet, RejectedCode, Reply, Request, ServerFrame, TransactionPhase,
+    Applied, Event, OutputSet, ProblemCode, RejectedCode, Reply, Request, ServerFrame,
+    TransactionPhase,
 };
 
 /// The candidate root's `retired` receipt with the content refusal, then
@@ -589,6 +591,26 @@ fn committed_a(server: &Server) -> Vec<u64> {
                 revision,
                 ..
             } if output == "A" => Some(*revision),
+            _ => None,
+        })
+        .collect()
+}
+
+fn transaction_outcomes(
+    server: &Server,
+    revision: u64,
+) -> Vec<(&str, TransactionPhase, Option<RejectedCode>)> {
+    server
+        .events
+        .iter()
+        .filter_map(|event| match event {
+            Event::Transaction {
+                output,
+                phase,
+                revision: event_revision,
+                code,
+                ..
+            } if *event_revision == revision => Some((output.as_str(), *phase, *code)),
             _ => None,
         })
         .collect()
@@ -1607,6 +1629,108 @@ fn submit_separate_first_frame(fixture: &mut MbbFixture, ticket: Ticket, peer: &
     assert_eq!(fixture.server().candidates["A"].stage, Stage::RetiringOld);
 }
 
+#[test]
+fn a_member_detach_timeout_fails_the_waiting_separate_change_and_keeps_the_barrier() {
+    let mut fixture = MbbFixture::new();
+    let shown = running_assignment(fixture.server(), "A");
+    let (ticket, mut peer) = prepare_separate_a_with(&mut fixture, |fixture, ticket| {
+        let (worker, peer) = fixture.runtime.base.hung_worker("A");
+        install_separate(fixture, "A", ticket, worker);
+        peer
+    });
+    submit_separate_first_frame(&mut fixture, ticket, &mut peer);
+    let server = fixture.server();
+    let replacement = server.desired["A"].clone();
+    let superseded = server.rejections.owed("A").unwrap();
+    let revision = set_assignment_a(fixture.server(), shown.clone());
+    let server = fixture.server();
+    let root = server.groups.get_mut("desk").unwrap();
+    let (pid, root_ticket) = (root.worker.owned.id(), root.worker.ticket);
+    let sibling = root.members[1].expected.address.clone();
+    assert_eq!(root.members[0].stage, MemberStage::Detaching);
+    root.members[0].deadline = Some(Instant::now() - Duration::from_secs(1));
+    let candidate_pid = server.candidates["A"].owned.id();
+    assert!(server.launches.contains(&Launch::Output("A".into())));
+    assert_eq!(server.rejections.owed("A"), Some(revision));
+
+    for _ in 0..3 {
+        fixture.poll();
+        let server = fixture.server();
+        server.output_owners_invariant().unwrap();
+        assert_eq!(server.desired["A"], shown);
+        assert_eq!(server.rejections.owed("A"), None);
+        assert_eq!(
+            transaction_outcomes(server, revision),
+            [(
+                "A",
+                TransactionPhase::Failed,
+                Some(RejectedCode::RecoveryRequired)
+            )]
+        );
+        assert!(transaction_outcomes(server, superseded).contains(&(
+            "A",
+            TransactionPhase::Failed,
+            Some(RejectedCode::Superseded)
+        )));
+        assert!(!server.launches.contains(&Launch::Output("A".into())));
+        assert_eq!(
+            server.state.outputs["A"]
+                .recovery_required
+                .as_ref()
+                .map(|problem| &problem.code),
+            Some(&ProblemCode::CleanupUnconfirmed)
+        );
+        assert!(server.output_held_by_group("A"));
+        assert!(server.live_member("A").is_none());
+        assert!(!server.owners("A").has_process());
+        assert_eq!(server.candidates["A"].ticket, ticket);
+        assert_eq!(server.candidates["A"].owned.id(), candidate_pid);
+        assert_eq!(server.candidates["A"].stage, Stage::Retiring);
+        assert_eq!(server.groups["desk"].worker.ticket, root_ticket);
+        assert_eq!(server.groups["desk"].worker.owned.id(), pid);
+        assert!(matches!(server.owners("B").showing,
+            Some(Owner::Member { id: "desk", address, .. }) if address == &sibling
+        ));
+        assert!(server.state.outputs["B"].recovery_required.is_none());
+    }
+
+    let server = fixture.server();
+    // A changed intent clears the recovery flag before reconciling. The
+    // released ticket and the deadline outcome cannot substitute for proof.
+    server.state.recovered("A").unwrap();
+    let retry = set_assignment_a(server, replacement);
+    let server = fixture.server();
+    assert!(server.output_held_by_group("A"));
+    assert!(server.state.outputs["A"].recovery_required.is_some());
+    assert_eq!(
+        transaction_outcomes(server, retry),
+        [(
+            "A",
+            TransactionPhase::Failed,
+            Some(RejectedCode::RecoveryRequired)
+        )]
+    );
+
+    acknowledge_a_detach(&mut fixture);
+    fixture.poll();
+    let server = fixture.server();
+    assert!(!server.output_held_by_group("A"));
+    assert_eq!(
+        running_member(server, "A"),
+        (MemberStage::CancelledUnbound, true)
+    );
+    assert_eq!(running_member(server, "B"), (MemberStage::Active, false));
+    assert_eq!(server.groups["desk"].worker.ticket, root_ticket);
+    assert_eq!(
+        transaction_outcomes(server, revision),
+        [(
+            "A",
+            TransactionPhase::Failed,
+            Some(RejectedCode::RecoveryRequired)
+        )]
+    );
+}
+
 fn assert_independent_candidate_shows(server: &Server, ticket: Ticket) {
     assert!(
         matches!(server.owners("A").showing, Some(Owner::Independent {
@@ -1807,8 +1931,13 @@ fn a_live_property_change_keeps_a_reconfiguring_member_on_its_ticket() {
 #[test]
 fn a_member_failure_without_output_authority_keeps_the_shared_sibling_showing() {
     let mut fixture = MbbFixture::new();
-    let (ticket, _peer) = prepare_separate_a(&mut fixture);
-    let pid = fixture.server().groups["desk"].worker.owned.id();
+    let (ticket, mut peer) = prepare_separate_a(&mut fixture);
+    let server = fixture.server();
+    let root = &server.groups["desk"];
+    let (pid, root_ticket) = (root.worker.owned.id(), root.worker.ticket);
+    let sibling = root.members[1].expected.address.clone();
+    let worker_pid = server.candidates["A"].owned.id();
+    let revision = server.rejections.owed("A").unwrap();
     let (address, _) = reconfigure_running_a(&mut fixture);
     assert_eq!(
         running_member(fixture.server(), "A"),
@@ -1842,6 +1971,49 @@ fn a_member_failure_without_output_authority_keeps_the_shared_sibling_showing() 
     assert!(server.state.outputs["A"].last_failure.is_none());
     assert!(server.state.outputs["B"].last_failure.is_none());
     assert!(transactions(server, TransactionPhase::Failed).is_empty());
+    assert!(!server.output_held_by_group("A"));
+    assert!(server.live_member("A").is_none());
+    assert!(transaction_outcomes(server, revision).is_empty());
+
+    for confirmation in [0, 1] {
+        send(
+            &mut peer,
+            &json!({"event":"first-present-submitted","request":ticket.request,
+                "sequence":1,"confirmation":confirmation}),
+        )
+        .unwrap();
+        fixture.poll();
+        if confirmation == 0 {
+            assert_eq!(fixture.server().candidates["A"].stage, Stage::Confirming);
+        }
+    }
+    fixture.poll();
+    let server = fixture.server();
+    server.output_owners_invariant().unwrap();
+    assert!(!server.candidates.contains_key("A"));
+    assert_eq!(server.active["A"].ticket, ticket);
+    assert_eq!(server.active["A"].owned.id(), worker_pid);
+    assert!(matches!(server.owners("A").showing,
+        Some(Owner::Independent { slot: IndependentSlot::Active, ticket: owner }) if owner == ticket
+    ));
+    assert_eq!(
+        server.state.outputs["A"].confirmed.as_ref(),
+        server.desired.get("A")
+    );
+    assert_eq!(server.rejections.owed("A"), None);
+    assert_eq!(
+        transaction_outcomes(server, revision),
+        [("A", TransactionPhase::Committed, None)]
+    );
+    assert!(server.events.iter().any(|event| matches!(event,
+        Event::Transaction { output, revision: committed, applied: Some(Applied::FirstFrame), .. }
+        if output == "A" && *committed == revision
+    )));
+    assert_eq!(server.groups["desk"].worker.ticket, root_ticket);
+    assert_eq!(server.groups["desk"].worker.owned.id(), pid);
+    assert!(matches!(server.owners("B").showing,
+        Some(Owner::Member { id: "desk", address, .. }) if address == &sibling
+    ));
 }
 
 // не запускался
@@ -2578,6 +2750,76 @@ fn regrouping_the_reselected_assignment_releases_its_old_member() {
     fixture.poll();
     assert!(!fixture.server().groups.contains_key("desk"));
     assert_regrouped_active(&mut fixture, id, root);
+}
+
+#[test]
+fn regrouping_fails_each_waiting_change_when_a_departing_member_times_out() {
+    let mut fixture = MbbFixture::new();
+    let (ticket, mut stale_peer) = prepare_regrouping(&mut fixture);
+    finish_stale_retirement(&mut fixture, ticket, &mut stale_peer);
+    let server = fixture.server();
+    assert!(server.release_group_member("desk", "A").unwrap());
+    let group = &server.groups["desk"];
+    let (pid, root) = (group.worker.owned.id(), group.worker.ticket);
+    let sibling = group.members[1].expected.address.clone();
+    server.revision += 1;
+    let revision = server.revision;
+    server.owe_transactions(&["A", "C"].map(String::from).into());
+
+    let id = "new-desk";
+    seam::assume_group_launches(true);
+    regroup_with_c(&mut fixture, id);
+    let server = fixture.server();
+    let launch = Launch::Group(id.into());
+    assert!(server.launches.contains(&launch));
+    assert!(transaction_outcomes(server, revision).is_empty());
+    let member = &mut server.groups.get_mut("desk").unwrap().members[0];
+    assert_eq!(member.stage, MemberStage::Detaching);
+    member.deadline = Some(Instant::now() - Duration::from_secs(1));
+
+    for _ in 0..3 {
+        fixture.poll();
+        let server = fixture.server();
+        server.output_owners_invariant().unwrap();
+        assert!(server.output_held_by_group("A"));
+        assert!(!server.launches.contains(&launch));
+        assert!(!server.groups.contains_key(id));
+        assert!(!server.group_candidates.contains_key(id));
+        assert!(seam::launches().iter().all(|launched| launched != id));
+        assert_eq!(server.rejections.owed("A"), None);
+        assert_eq!(server.rejections.owed("C"), None);
+        // A's cleanup blocks the shared launch, so C's change fails too.
+        assert!(server.state.outputs["A"].recovery_required.is_some());
+        assert!(server.state.outputs["C"].recovery_required.is_none());
+        let status = server.status_v1(&mut WireCache::default());
+        let c = status
+            .outputs
+            .iter()
+            .find(|output| output.name == "C")
+            .unwrap();
+        assert_eq!(c.stage, wlr_control::protocol::Stage::Stopped);
+        assert!(c.recovery.is_none());
+        assert_eq!(
+            transaction_outcomes(server, revision),
+            [
+                (
+                    "A",
+                    TransactionPhase::Failed,
+                    Some(RejectedCode::RecoveryRequired)
+                ),
+                (
+                    "C",
+                    TransactionPhase::Failed,
+                    Some(RejectedCode::RecoveryRequired)
+                ),
+            ]
+        );
+        assert_eq!(server.groups["desk"].worker.ticket, root);
+        assert_eq!(server.groups["desk"].worker.owned.id(), pid);
+        assert!(matches!(server.owners("B").showing,
+            Some(Owner::Member { id: "desk", address, .. }) if address == &sibling
+        ));
+    }
 }
 
 // не запускался

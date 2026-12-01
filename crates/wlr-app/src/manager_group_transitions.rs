@@ -538,15 +538,64 @@ impl Server {
             })
     }
 
+    /// A departing member whose root still serves other members. A root
+    /// retiring as a whole has its own process and scope teardown.
+    fn member_retirement_on(&self, name: &str) -> Option<&GroupMember> {
+        self.groups
+            .values()
+            .chain(self.group_candidates.values())
+            .filter(|group| !group_retiring(group))
+            .flat_map(|group| &group.members)
+            .filter(|member| member.expected.address.output == name)
+            .filter(|member| {
+                matches!(
+                    member.stage,
+                    MemberStage::Detaching | MemberStage::DetachUnconfirmed
+                )
+            })
+            .max_by_key(|member| member.stage == MemberStage::DetachUnconfirmed)
+    }
+
+    pub(in crate::manager_runtime) fn shared_member_retirement_timed_out(
+        &self,
+        name: &str,
+    ) -> bool {
+        self.member_retirement_on(name)
+            .is_some_and(|member| member.stage == MemberStage::DetachUnconfirmed)
+    }
+
+    pub(super) fn fail_shared_member_handoff(&mut self, address: &MemberAddress) -> Result<()> {
+        self.state.group_member_cleanup_refused(
+            &address.output,
+            address.ticket,
+            wlr_control::protocol::ProblemCode::CleanupUnconfirmed,
+            MEMBER_DETACH_TIMEOUT,
+        )?;
+        self.fail_recovery_blocked_commit(&address.output, MEMBER_DETACH_TIMEOUT);
+        let launch = self
+            .desired_group_of(&address.output)
+            .map_or_else(|| Launch::Output(address.output.clone()), Launch::Group);
+        if self.launches.contains(&launch) {
+            self.fail_recovery_blocked_launch(&launch);
+        }
+        Ok(())
+    }
+
     /// The running generation (not a candidate) whose member on `output`
     /// has not been asked to detach: group id and member index.
     pub(crate) fn live_member(&self, output: &str) -> Option<(String, usize)> {
         self.groups.iter().find_map(|(id, group)| {
+            if group_retiring(group) || !live_independent_worker(&group.worker) {
+                return None;
+            }
             group
                 .members
                 .iter()
                 .position(|member| {
-                    member.expected.address.output == output && !member.stop_requested
+                    member.expected.address.output == output
+                        && !member.stop_requested
+                        && !member_detached(member)
+                        && member.stage != MemberStage::Failed
                 })
                 .map(|index| (id.clone(), index))
         })
@@ -849,11 +898,7 @@ impl Server {
                 .any(|(other, group)| {
                     other != id
                         && group.members.iter().any(|member| {
-                            member.expected.address.output == name
-                                && !matches!(
-                                    member.stage,
-                                    MemberStage::Detached | MemberStage::CancelledUnbound
-                                )
+                            member.expected.address.output == name && !member_detached(member)
                         })
                 })
     }
@@ -1668,6 +1713,19 @@ impl Server {
         let Some(specification) = self.enabled_specification(id)? else {
             return Ok(true);
         };
+        let retiring_member = specification
+            .members
+            .iter()
+            .filter_map(|member| self.member_retirement_on(&member.output))
+            .max_by_key(|member| member.stage == MemberStage::DetachUnconfirmed);
+        if let Some(member) = retiring_member {
+            if member.stage == MemberStage::DetachUnconfirmed {
+                let address = member.expected.address.clone();
+                self.fail_shared_member_handoff(&address)?;
+                return Ok(true);
+            }
+            return Ok(false);
+        }
         if self.group_candidates.contains_key(id) {
             // Preparing, or retiring after a newer command superseded it
             // (`reconcile`): the next generation waits for it either way.
@@ -1850,6 +1908,13 @@ impl Server {
             return Ok(true);
         };
         if !self.enabled.contains(name) || self.desired_group_of(name).is_some() {
+            return Ok(true);
+        }
+        if let Some(member) = self.member_retirement_on(name)
+            && member.stage == MemberStage::DetachUnconfirmed
+        {
+            let address = member.expected.address.clone();
+            self.fail_shared_member_handoff(&address)?;
             return Ok(true);
         }
         self.retire_stale_output_candidate(name);

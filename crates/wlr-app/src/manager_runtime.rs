@@ -6025,6 +6025,16 @@ impl Server {
         });
         let replaces_member = worker.replaces_member
             || (!self.active.contains_key(name) && (staged || self.output_held_by_group(name)));
+        if replaces_member && self.shared_member_retirement_timed_out(name) {
+            // The Shared deadline settled the change. Keep supervising the
+            // replacement's teardown independently of the member's barrier.
+            self.state.cancel_ticket(name, worker.ticket);
+            self.cancel_controller_candidate(name);
+            if let Err(error) = stop_worker(worker) {
+                eprintln!("manager output {name}: stopping blocked replacement: {error:#}");
+            }
+            return Ok(());
+        }
         // A superseded handoff cannot act on the newer assignment, even
         // if its deadline elapsed or its first frame is already queued.
         if replaces_member

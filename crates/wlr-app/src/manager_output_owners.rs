@@ -2,7 +2,7 @@
 
 use super::{
     CandidatePhase, GroupMember, GroupWorker, Launch, MemberAddress, MemberStage, Stage, Worker,
-    live_independent_worker,
+    live_independent_worker, member_detached,
 };
 use crate::config::Assignment;
 use crate::manager::{Pending, Phase, Ticket};
@@ -247,11 +247,11 @@ impl Server {
                     let address = &member.expected.address;
                     if address.output != output
                         || member.stop_requested
+                        || member_detached(member)
                         || matches!(
                             member.stage,
                             MemberStage::Detaching
-                                | MemberStage::Detached
-                                | MemberStage::CancelledUnbound
+                                | MemberStage::DetachUnconfirmed
                                 | MemberStage::Failed
                         )
                     {

@@ -1285,7 +1285,7 @@ fn an_old_member_cleanup_timeout_keeps_the_candidate_showing_both_outputs() {
     server.poll_groups().unwrap();
     let old = &server.groups["desk"];
     assert_eq!(old.worker.ticket.request, running);
-    assert_eq!(old.members[0].stage, MemberStage::Failed);
+    assert_eq!(old.members[0].stage, MemberStage::DetachUnconfirmed);
     assert_eq!(old.members[1].stage, MemberStage::CancelledUnbound);
     assert!(old.stopping);
     assert!(server.state.outputs["A"].recovery_required.is_none());
