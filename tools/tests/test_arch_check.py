@@ -145,7 +145,21 @@ class ArchCheckTests(unittest.TestCase):
     def test_unused_exception(self):
         self.write(RUN, 'fn build() { let cmd = std::process::Command::new("x"); }\n')
         self.write(CONFIG, DEPS + self.exception())
-        self.assert_violation(f"{CONFIG}:8: spawn: unused exception for {RUN}")
+        self.assert_violation(f"{CONFIG}:6: spawn: unused exception for {RUN}")
+
+    def test_unused_exception_is_located_at_its_own_entry(self):
+        other = "crates/wlr-video/src/other.rs"
+        self.write(RUN, LAUNCH)
+        self.write(CONFIG, DEPS + self.exception() + self.exception(path=other))
+        self.assert_violation(f"{CONFIG}:12: spawn: unused exception for {other}")
+
+    def test_exception_must_be_an_array_table(self):
+        self.write(RUN, LAUNCH)
+        self.write(CONFIG, DEPS.replace(
+            "[deps]",
+            f'exception = [{{ check = "spawn", path = "{RUN}", reason = "x", debt = "none" }}]\n[deps]',
+        ))
+        self.assert_config_error("exception 1 must be written as an [[exception]] table")
 
     def test_missing_or_malformed_config(self):
         (self.root / CONFIG).unlink()
@@ -187,6 +201,8 @@ class ArchCheckTests(unittest.TestCase):
             #[cfg(test)]
             #[path = "fixtures/probe.rs"]
             mod probe;
+            #[cfg(test)]
+            mod tests;
             mod wrapper;
         """)
         self.write("crates/wlr-video/src/wrapper.rs", "#[cfg(test)]\nmod corpus;\n")
@@ -196,6 +212,11 @@ class ArchCheckTests(unittest.TestCase):
         ):
             self.write(f"crates/wlr-video/src/{path}", LAUNCH)
         self.assert_clean()
+
+    def test_tests_file_without_cfg_test_is_checked(self):
+        self.write("crates/wlr-video/src/lib.rs", "mod tests;\n")
+        self.write("crates/wlr-video/src/tests.rs", LAUNCH)
+        self.assert_violation("crates/wlr-video/src/tests.rs:1: spawn:")
 
     def test_ignores_inline_test_modules(self):
         self.write(RUN, """

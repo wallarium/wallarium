@@ -58,7 +58,7 @@ class Violation:
 @dataclass(frozen=True)
 class Config:
     deps: dict[str, list[str]]
-    dep_lines: dict[tuple[str, ...], int]
+    dep_lines: dict[tuple[str | int, ...], int]
     exceptions: dict[tuple[str, str], int]
 
 
@@ -97,20 +97,26 @@ def toml_key_path(data: dict) -> tuple[str, ...]:
     return tuple(keys)
 
 
-def toml_key_lines(source: str) -> dict[tuple[str, ...], int]:
-    """Locate keys in the usual TOML table and assignment forms."""
+def toml_key_lines(source: str) -> dict[tuple[str | int, ...], int]:
+    """Locate keys in the usual TOML table and assignment forms.
+
+    An element of an array of tables is keyed by its array path and its
+    zero-based index, and located at its [[header]] line.
+    """
     section = ()
     locations = {}
+    array_lengths = {}
     for number, line in enumerate(source.splitlines(), 1):
         line = line.lstrip()
-        if line.startswith("[["):
-            section = ()
-            continue
         if line.startswith("["):
             try:
                 section = toml_key_path(tomllib.loads(line))
             except tomllib.TOMLDecodeError:
                 continue
+            if line.startswith("[["):
+                index = array_lengths.get(section, 0)
+                array_lengths[section] = index + 1
+                section += (index,)
             keys = section
         else:
             assignment = TOML_ASSIGNMENT.match(line)
@@ -140,21 +146,13 @@ def load_config(root: Path) -> Config:
     entries = data.get("exception", [])
     if not isinstance(entries, list):
         raise ConfigError(f"{CONFIG_PATH}: exceptions must be an array of tables")
-    path_lines = {}
-    for number, line in enumerate(source.splitlines(), 1):
-        if re.match(r"\s*path\s*=", line):
-            try:
-                path = tomllib.loads(line)["path"]
-            except tomllib.TOMLDecodeError:
-                continue
-            if isinstance(path, str):
-                path_lines.setdefault(path, []).append(number)
-
+    locations = toml_key_lines(source)
     exceptions = {}
-    for index, entry in enumerate(entries, 1):
-        label = f"{CONFIG_PATH}: exception {index}"
-        if not isinstance(entry, dict):
-            raise ConfigError(f"{label} must be a table")
+    for index, entry in enumerate(entries):
+        label = f"{CONFIG_PATH}: exception {index + 1}"
+        line = locations.get(("exception", index))
+        if not isinstance(entry, dict) or line is None:
+            raise ConfigError(f"{label} must be written as an [[exception]] table")
         unknown = entry.keys() - EXCEPTION_FIELDS
         if unknown:
             raise ConfigError(f"{label} has unknown keys: {', '.join(sorted(unknown))}")
@@ -172,9 +170,8 @@ def load_config(root: Path) -> Config:
         key = check, path
         if key in exceptions:
             raise ConfigError(f"{label} duplicates the {check} exception for {path}")
-        lines = path_lines.get(path, [])
-        exceptions[key] = lines.pop(0) if lines else 1
-    return Config(deps, toml_key_lines(source), exceptions)
+        exceptions[key] = line
+    return Config(deps, locations, exceptions)
 
 
 def manifest_table(data: dict, key: str, path: str) -> dict:
@@ -364,7 +361,7 @@ def check_spawn(root: Path, _config: Config) -> list[Violation]:
     test_modules = set()
     for src in sorted((root / "crates").glob("*/src")):
         for path in sorted(src.rglob("*.rs")):
-            if path.name == "tests.rs" or path.name.endswith("_tests.rs"):
+            if path.name.endswith("_tests.rs"):
                 continue
             if {"tests", "examples", "benches"}.intersection(path.relative_to(src).parts[:-1]):
                 continue
