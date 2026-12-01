@@ -729,7 +729,9 @@ impl Server {
             .then_some(wlr_control::protocol::Transition::Reconfiguring)
     }
 
-    /// Status overlay: the output waits for a launch the manager owes.
+    /// Status overlay: the output waits for a launch the manager owes. An
+    /// accepted change is answered before its launches are queued; until the
+    /// loop runs it, its owed outputs are in transition as well.
     pub(crate) fn output_transition(
         &self,
         name: &str,
@@ -737,7 +739,8 @@ impl Server {
         let pending = self.launches.contains(&Launch::Output(name.to_owned()))
             || self
                 .desired_group_of(name)
-                .is_some_and(|id| self.launches.contains(&Launch::Group(id)));
+                .is_some_and(|id| self.launches.contains(&Launch::Group(id)))
+            || (self.accepted_work.is_some() && self.rejections.owes(name));
         pending.then_some(wlr_control::protocol::Transition::Reconfiguring)
     }
 

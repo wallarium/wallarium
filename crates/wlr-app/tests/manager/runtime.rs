@@ -1844,13 +1844,15 @@ fn superseded_oom_receipt(reap_before_deadline: bool) {
             .as_ref()
             .and_then(|problem| problem.message.clone())
             .unwrap();
+        // Status names the cause; the event of the refused launch carries
+        // the recovery message, like any launch blocked for recovery.
         assert!(reason.contains("owned worker retirement deadline elapsed"));
         Event::Transaction {
             output: OUTPUT.into(),
             revision,
             phase: TransactionPhase::Failed,
             code: Some(RejectedCode::RecoveryRequired),
-            message: Some(reason),
+            message: Some(crate::manager::OutputRecoveryRequired::MESSAGE.into()),
             applied: None,
         }
     };

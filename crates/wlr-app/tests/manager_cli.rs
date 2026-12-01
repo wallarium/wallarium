@@ -582,10 +582,12 @@ fn explicit_apply_of_an_edited_desired_json_enables_everything() {
             .unwrap_or_else(|| panic!("{name} missing in {answer}"))
             .clone()
     };
+    // The answer precedes the launches (docs/behavior/control.md, admission):
+    // each output reports the launch it is owed, not a generation yet.
     for name in ["CPU-1", "CPU-2"] {
         let output = accepted(name);
         assert_eq!(output["enabled"], true, "{name}: {answer}");
-        assert!(output["generation"].is_u64(), "{name} launched: {answer}");
+        assert_eq!(output["transition"], "reconfiguring", "{name} owed a launch: {answer}");
     }
     assert_eq!(accepted("CPU-1")["desired"]["fps"], 24, "{answer}");
     assert_eq!(
