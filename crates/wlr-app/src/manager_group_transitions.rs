@@ -528,9 +528,19 @@ impl Server {
     /// A running group (any generation, a candidate too) still holds
     /// `name`: a member that has not detached.
     pub(in crate::manager_runtime) fn output_held_by_group(&self, name: &str) -> bool {
+        self.output_held_by_other_group(name, None)
+    }
+
+    /// A member of another generation still holds the output.
+    pub(in crate::manager_runtime) fn output_held_by_other_group(
+        &self,
+        name: &str,
+        showing_request: Option<u64>,
+    ) -> bool {
         self.groups
             .values()
             .chain(self.group_candidates.values())
+            .filter(|group| Some(group.worker.ticket.request) != showing_request)
             .any(|group| {
                 group.members.iter().any(|member| {
                     member.expected.address.output == name && !member_detached(member)
@@ -1966,11 +1976,10 @@ impl Server {
             if self.output_launch_in_progress(&assignment, &owners) {
                 return Ok(false);
             }
-            if member_shows || matching_owner.is_some_and(|worker| worker.stage == Stage::Active) {
-                self.commit_live_transaction(name);
-            } else if matching_owner.is_some() {
+            if matching_owner.is_some_and(|worker| worker.stage != Stage::Active) {
                 return Ok(false);
-            } else {
+            }
+            if !self.commit_shown_transaction(name) {
                 self.fail_recovery_blocked_launch(&Launch::Output(name.to_owned()));
             }
             return Ok(true);

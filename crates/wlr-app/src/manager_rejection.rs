@@ -20,16 +20,15 @@
 //!
 //! An accepted change that sets up presentation owes each touched output
 //! a terminal `transaction` event (decision `protocol/transaction-terminal-event`):
-//! `committed` at the first frame of the new assignment in whatever process
-//! shows it, or at once when the running process took the change (`applied:
-//! live`, [`Server::settle_transactions`]); `failed` with its code when it did
-//! not reach its first frame, rolled back or not. A newer accepted change
-//! ends the old debt with `failed` and code `superseded` at its own revision
-//! (decision `protocol/superseded-change-failed`). A change of topology
+//! `committed` once the intended process shows the assignment and displaced
+//! resources have retired (`applied: first-frame` or `applied: live`,
+//! [`Server::settle_transactions`]); otherwise `failed` with its code.
+//! A newer accepted change ends the old debt with `failed` and code
+//! `superseded` at its own revision (decision `protocol/superseded-change-failed`).
+//! A change of topology
 //! moves a debt to the output's next process without an intermediate
 //! `failed`. A Shared process ([`Subject::Group`]) is only the
-//! internal key of the runtime: its first frame settles each of its outputs
-//! with that output's own event and revision.
+//! internal key of the runtime: each member settles its own output's debt.
 use super::*;
 use crate::manager_runtime::group_edit::Desired;
 use crate::manager_runtime::group_runtime::Launch;
@@ -166,10 +165,24 @@ pub(crate) struct Rejections {
     rejected: BTreeMap<String, Rejected>,
     /// Per output: the revision of the latest accepted change that still
     /// owes its terminal `transaction` event.
-    owed: BTreeMap<String, u64>,
+    owed: BTreeMap<String, OwedTransaction>,
     /// Per (accepted revision, output): the worker generations still retiring.
     removals: BTreeMap<(u64, String), BTreeSet<u64>>,
     property_restore: Option<PropertyRestore>,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct OwedTransaction {
+    revision: u64,
+    /// The process that showed the first frame for this revision, if cleanup
+    /// still held the terminal event.
+    first_frame: Option<PresentationProcess>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PresentationProcess {
+    Independent(u64),
+    Shared(u64),
 }
 
 impl Rejections {
@@ -194,7 +207,7 @@ impl Rejections {
 struct PropertyRestore {
     accepted: u64,
     outputs: BTreeSet<String>,
-    debts: BTreeMap<String, u64>,
+    debts: BTreeMap<String, OwedTransaction>,
 }
 
 /// Longest diagnostic kept in a rejection (the wire `message` bound is 2048).
@@ -239,7 +252,7 @@ impl Rejections {
 
     /// Accepted revision `output` owes a terminal event for.
     pub(crate) fn owed(&self, output: &str) -> Option<u64> {
-        self.owed.get(output).copied()
+        self.owed.get(output).map(|debt| debt.revision)
     }
 
     /// The armed `shared_processes` fallback, as (previous, outputs) (tests).
@@ -579,8 +592,8 @@ impl Server {
             if held_fallback && let Some(fallback) = self.rejections.held_fallbacks.remove(&name) {
                 self.rejections.fallbacks.insert(name.clone(), fallback);
             }
-            if let Some(revision) = owed {
-                self.rejections.owed.insert(name, revision);
+            if let Some(debt) = owed {
+                self.rejections.owed.insert(name, debt);
             }
         }
         self.rejections.settings = settings;
@@ -594,13 +607,19 @@ impl Server {
     pub(super) fn owe_transactions(&mut self, touched: &BTreeSet<String>) {
         for name in touched {
             self.supersede_transaction(name);
-            self.rejections.owed.insert(name.clone(), self.revision);
+            self.rejections.owed.insert(
+                name.clone(),
+                OwedTransaction {
+                    revision: self.revision,
+                    first_frame: None,
+                },
+            );
         }
     }
 
     /// Ends an older debt when a newer accepted revision takes effect.
     pub(super) fn supersede_transaction(&mut self, name: &str) {
-        if let Some(revision) = self.rejections.owed.get(name).copied()
+        if let Some(revision) = self.rejections.owed(name)
             && revision < self.revision
         {
             self.rejections.owed.remove(name);
@@ -623,7 +642,7 @@ impl Server {
 
     /// A stopped attempt leaves its desired assignment and last rejection intact.
     pub(super) fn interrupt_transactions(&mut self, reason: &str) {
-        for (output, revision) in std::mem::take(&mut self.rejections.owed) {
+        for (output, debt) in std::mem::take(&mut self.rejections.owed) {
             self.rejections.fallbacks.remove(&output);
             self.settle_settings_output(&output);
             self.events
@@ -631,7 +650,7 @@ impl Server {
                 .push(v1::Event::Transaction {
                     output,
                     phase: v1::TransactionPhase::Failed,
-                    revision,
+                    revision: debt.revision,
                     message: Some(reason.to_owned()),
                     code: Some(v1::RejectedCode::Superseded),
                     applied: None,
@@ -719,12 +738,9 @@ impl Server {
         }
     }
 
-    /// Settles every owed output that the running state already shows with
-    /// nothing launching for it: its process took the change, or nothing
-    /// had to change. Sends `committed` with `applied: live` and the accepted
-    /// revision. A newer command that stops or removes an output ends its
-    /// debt with `failed` and code `superseded`. An output that moves to
-    /// another process keeps its debt until that process shows it.
+    /// Settles owed outputs whose intended process shows the assignment and
+    /// whose displaced resources are gone. A newer command that stops or
+    /// removes an output ends its debt with `failed/superseded`.
     /// Cheap when nothing is owed; the publisher runs it after every loop
     /// iteration.
     pub(crate) fn settle_transactions(&mut self) {
@@ -744,30 +760,57 @@ impl Server {
             if self.superseded_candidate_holds_output(&name) {
                 continue;
             }
-            let settled = match self.desired_group_of(&name) {
-                Some(_) => !self.launch_owed_for(&name) && self.output_shown(&name),
-                None => self.output_settled(&name),
-            };
-            if settled {
-                self.commit_live_transaction(&name);
+            if !self.launch_owed_for(&name) && !self.output_requires_recovery(&name) {
+                self.commit_shown_transaction(&name);
             }
         }
     }
 
-    /// Settles the accepted change once a running owner shows its assignment.
-    pub(super) fn commit_live_transaction(&mut self, name: &str) {
-        let Some((name, revision)) = self.rejections.owed.remove_entry(name) else {
+    /// Settles a running owner's change after cleanup, preserving first-frame
+    /// attribution only for the process and revision that supplied that frame.
+    pub(super) fn commit_shown_transaction(&mut self, name: &str) -> bool {
+        let Some(process) = self.showing_transaction_process(name) else {
+            return false;
+        };
+        if self.displaced_resources_held(name, process) {
+            return false;
+        }
+        let applied = if self
+            .rejections
+            .owed
+            .get(name)
+            .is_some_and(|debt| debt.first_frame == Some(process))
+        {
+            v1::Applied::FirstFrame
+        } else {
+            v1::Applied::Live
+        };
+        self.commit_transaction(name, applied);
+        true
+    }
+
+    fn commit_transaction(&mut self, name: &str, applied: v1::Applied) {
+        let Some((name, debt)) = self.rejections.owed.remove_entry(name) else {
             return;
         };
-        self.rejections.fallbacks.remove(&name);
+        let fallback = self.rejections.fallbacks.remove(&name);
+        if applied == v1::Applied::FirstFrame {
+            self.rejections.rejected.remove(&name);
+            if fallback.is_some() {
+                // Cleanup delayed settlement past the frame's Store write.
+                // The next write can prune sound kept only for this fallback.
+                self.store_owed = true;
+                self.waker.wake();
+            }
+        }
         self.settle_settings_output(&name);
         self.emit_one(
             name,
             v1::TransactionPhase::Committed,
-            revision,
+            debt.revision,
             None,
             None,
-            Some(v1::Applied::Live),
+            Some(applied),
         );
     }
 
@@ -798,14 +841,14 @@ impl Server {
             .property_restore
             .take()
             .expect("apply runs without nesting property commands");
-        restore.retain(|output| self.rejections.owed.get(output) != Some(&accepted));
-        for (output, revision) in debts {
-            if let Some(&superseding_revision) = self.rejections.owed.get(&output)
-                && superseding_revision > revision
+        restore.retain(|output| self.rejections.owed(output) != Some(accepted));
+        for (output, debt) in debts {
+            if let Some(superseding_revision) = self.rejections.owed(&output)
+                && superseding_revision > debt.revision
             {
-                self.emit_superseded(&output, revision, superseding_revision);
+                self.emit_superseded(&output, debt.revision, superseding_revision);
             } else {
-                self.rejections.owed.insert(output, revision);
+                self.rejections.owed.insert(output, debt);
             }
         }
         result.map(|()| restore)
@@ -818,7 +861,7 @@ impl Server {
         revision: u64,
         result: std::result::Result<(), &str>,
     ) {
-        if let Some(owed_revision) = self.rejections.owed.get(&output).copied()
+        if let Some(owed_revision) = self.rejections.owed(&output)
             && owed_revision <= revision
         {
             self.rejections.owed.remove(&output);
@@ -845,22 +888,6 @@ impl Server {
         self.emit_one(output, phase, revision, message, code, applied);
     }
 
-    /// The independent output `name` shows its desired assignment from an
-    /// active process, or from a running Shared member of a group being
-    /// separated (decision `shared/refusal-cache`, review K6-5), and nothing
-    /// is launching or retiring for it.
-    fn output_settled(&self, name: &str) -> bool {
-        let Some(output) = self.state.outputs.get(name) else {
-            return false;
-        };
-        output.recovery_required.is_none()
-            && output.candidate.is_none()
-            && !self.candidates.contains_key(name)
-            && !self.launches.contains(&Launch::Output(name.to_owned()))
-            && !self.quarantine.iter().any(|worker| worker.output == name)
-            && self.output_shows_wanted_assignment(name)
-    }
-
     /// Whether the showing process can satisfy the accepted assignment live.
     pub(super) fn output_shows_wanted_assignment(&self, name: &str) -> bool {
         if self.desired_group_of(name).is_some() {
@@ -882,6 +909,69 @@ impl Server {
                             self.output_worker_matches(worker, assignment)
                         })
                 }))
+    }
+
+    fn showing_transaction_process(&self, name: &str) -> Option<PresentationProcess> {
+        let output = self.state.outputs.get(name)?;
+        let assignment = self.desired.get(name)?;
+        let desired_group = self.desired_group_of(name);
+        match self.owners(name).showing? {
+            Owner::Member {
+                id,
+                slot: GroupSlot::Running,
+                ..
+            } => {
+                let group = self.groups.get(id)?;
+                let shows = if let Some(wanted) = desired_group {
+                    wanted == id && self.output_shown(name)
+                } else {
+                    // A rollback can keep a compatible running member as
+                    // this output's process (review K6-5).
+                    output.candidate.is_none() && self.group_member_shows(name, assignment)
+                };
+                shows.then_some(PresentationProcess::Shared(group.worker.ticket.request))
+            }
+            Owner::Independent {
+                slot: IndependentSlot::Active,
+                ticket,
+            } if desired_group.is_none()
+                && output.candidate.is_none()
+                && output.pending.is_none()
+                && output.running
+                && self
+                    .active
+                    .get(name)
+                    .is_some_and(|worker| worker.stage == Stage::Active)
+                && self.output_shown(name) =>
+            {
+                Some(PresentationProcess::Independent(ticket.request))
+            }
+            _ => None,
+        }
+    }
+
+    fn displaced_resources_held(&self, name: &str, process: PresentationProcess) -> bool {
+        match process {
+            PresentationProcess::Shared(request) => {
+                self.output_held_independently(name)
+                    || self.output_held_by_other_group(name, Some(request))
+            }
+            PresentationProcess::Independent(request) => {
+                self.output_held_by_group(name)
+                    || self
+                        .active
+                        .get(name)
+                        .into_iter()
+                        .chain(self.candidates.get(name))
+                        .any(|worker| worker.ticket.request != request)
+                    || self.quarantine.iter().any(|worker| worker.output == name)
+                    || self
+                        .recovery
+                        .group_generations(name)
+                        .any(|held| held != request)
+                    || self.output_audio_held_by_other(name, request)
+            }
+        }
     }
 
     /// Only outputs whose removal fails emit a transaction at the accepted
@@ -964,14 +1054,14 @@ impl Server {
 
     fn fail_output(&mut self, name: &str, code: v1::RejectedCode, reason: &str) {
         // The event carries the revision of the change it ends.
-        let Some(revision) = self.rejections.owed.remove(name) else {
+        let Some(debt) = self.rejections.owed.remove(name) else {
             return;
         };
         self.settle_settings_output(name);
         self.emit_one(
             name.to_owned(),
             v1::TransactionPhase::Failed,
-            revision,
+            debt.revision,
             Some(bounded_message(reason)),
             Some(code),
             None,
@@ -989,34 +1079,11 @@ impl Server {
         self.fail_outputs(&outputs, code, reason);
     }
 
-    /// The first frame of `shown` settles an owed change on output `name` (decisions
-    /// `manager/transaction-committed-and-rejected-preset`,
-    /// `protocol/v2-without-groups`): if `shown` is the output's
-    /// current assignment and the output owes a terminal event, clear its
-    /// assignment fallback, its part of the settings fallback and its rejection,
-    /// then send `committed` with `applied: first-frame` and the owed revision.
-    /// A first frame without a debt leaves both fallbacks and `last_rejected`
-    /// intact (review K3 B5).
+    #[cfg(test)]
     pub(super) fn assignment_committed(&mut self, name: &str, shown: &Assignment) {
-        if self.desired.get(name) != Some(shown) {
-            return;
+        if self.desired.get(name) == Some(shown) {
+            self.commit_transaction(name, v1::Applied::FirstFrame);
         }
-        let Some(revision) = self.rejections.owed.remove(name) else {
-            return;
-        };
-        self.rejections.fallbacks.remove(name);
-        self.rejections.rejected.remove(name);
-        // The output's new process shows: the setting that gave it this
-        // process is settled for it (review K3 B3).
-        self.settle_settings_output(name);
-        self.emit_one(
-            name.to_owned(),
-            v1::TransactionPhase::Committed,
-            revision,
-            None,
-            None,
-            Some(v1::Applied::FirstFrame),
-        );
     }
 
     fn settle_settings_output(&mut self, name: &str) {
@@ -1024,7 +1091,7 @@ impl Server {
     }
 
     /// Saves the frame and drops a settled rollback target in the same Store write.
-    pub(super) fn persist_first_frame(
+    fn persist_first_frame(
         &mut self,
         name: &str,
         ticket: Ticket,
@@ -1049,21 +1116,47 @@ impl Server {
 
     /// A superseded handoff can finish without settling the newer revision.
     pub(super) fn commit_output_frame(&mut self, name: &str, worker: &Worker) -> Result<()> {
-        let shown = self
-            .candidate_assignment(name, worker.ticket)
-            .filter(|assignment| {
-                self.desired.get(name) == Some(*assignment)
-                    && self.output_worker_matches(worker, assignment)
-            })
-            .cloned();
-        self.persist_first_frame(name, worker.ticket, shown.is_some())?;
-        if let Some(shown) = shown {
-            self.assignment_committed(name, &shown);
+        let target = self.member_replacement_wanted(name, worker);
+        self.finish_output_frame(
+            name,
+            worker.ticket,
+            target.then_some(PresentationProcess::Independent(worker.ticket.request)),
+        )
+    }
+
+    pub(super) fn commit_member_frame(
+        &mut self,
+        name: &str,
+        ticket: Ticket,
+        target_generation: Option<u64>,
+    ) -> Result<()> {
+        self.finish_output_frame(
+            name,
+            ticket,
+            target_generation.map(PresentationProcess::Shared),
+        )
+    }
+
+    fn finish_output_frame(
+        &mut self,
+        name: &str,
+        ticket: Ticket,
+        process: Option<PresentationProcess>,
+    ) -> Result<()> {
+        let settled = process.is_some_and(|process| !self.displaced_resources_held(name, process));
+        self.persist_first_frame(name, ticket, settled)?;
+        if settled {
+            self.commit_transaction(name, v1::Applied::FirstFrame);
+        } else if let Some(process) = process
+            && let Some(debt) = self.rejections.owed.get_mut(name)
+        {
+            debt.first_frame = Some(process);
         }
         Ok(())
     }
 
-    /// A Shared member's first frame settles only that output's owed change.
+    /// Simulates an already validated Shared first frame in CPU fixtures.
+    #[cfg(all(test, target_os = "linux"))]
     pub(super) fn shared_member_committed(&mut self, name: &str, shown: &Assignment) {
         if !self.pointer_needs_separate(shown) {
             self.assignment_committed(name, shown);
@@ -1333,7 +1426,7 @@ impl Server {
             && let Some(previous) = restore.debts.remove(&output)
         {
             let accepted = restore.accepted;
-            self.emit_superseded(&output, previous, accepted);
+            self.emit_superseded(&output, previous.revision, accepted);
         }
         self.emit(v1::Event::Transaction {
             output,

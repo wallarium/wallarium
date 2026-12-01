@@ -4986,13 +4986,32 @@ impl Server {
                 let ticket = member.expected.address.ticket;
                 if !member.committed {
                     let shown = group.effective_assignment(member);
-                    let settles_change = self.owns_member_signal(group, &member.expected.address)
-                        && !self.group_replacement_pending(group, name)
+                    let target = self.owns_member_signal(group, &member.expected.address)
+                        && self.enabled.contains(name)
                         && self.desired.get(name) == Some(shown)
-                        && !self.pointer_needs_separate(shown)
-                        && self.worker_sound_matches(&group.worker, shown);
+                        && self.worker_sound_matches(&group.worker, shown)
+                        && match self.desired_group_of(name) {
+                            Some(id) => {
+                                id == group.process_id()
+                                    && !self.group_replacement_pending(group, name)
+                            }
+                            None => {
+                                // The running member can be retained after a rollback.
+                                !self.launch_owed_for(name)
+                                    && !self.pointer_needs_separate(shown)
+                                    && !self
+                                        .refused(shown, &super::topology::ProjectFacts::default())
+                                    && !self.candidates.get(name).is_some_and(|worker| {
+                                        self.independent_candidate_wanted(name, worker)
+                                    })
+                            }
+                        };
                     self.state.retired_old(name, ticket)?;
-                    if let Err(error) = self.persist_first_frame(name, ticket, settles_change) {
+                    if let Err(error) = self.commit_member_frame(
+                        name,
+                        ticket,
+                        target.then_some(group.worker.ticket.request),
+                    ) {
                         if !error.is::<OutputRecoveryRequired>() {
                             return Err(error);
                         }
@@ -5007,9 +5026,6 @@ impl Server {
                             );
                         }
                         continue;
-                    }
-                    if settles_change {
-                        self.shared_member_committed(name, shown);
                     }
                 } else {
                     self.state

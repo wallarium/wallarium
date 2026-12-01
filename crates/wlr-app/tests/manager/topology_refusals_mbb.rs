@@ -416,16 +416,31 @@ fn a_failed_separate_process_leaves_the_old_picture_without_a_new_process() {
 /// Review K6-5: the separate process of A still prepares wallpaper B when
 /// `set-assignment` puts A back on the wallpaper its running member shows.
 /// The stale process retires before it could detach the member; the same
-/// root (same pid) keeps showing A; the change ends with one `committed`
-/// for A and B is never committed there.
+/// root (same pid) keeps showing A. The clean exit leaves scope and sound
+/// to retire before the reselected assignment can commit.
 #[test]
 fn a_stale_separate_process_retires_when_the_output_goes_back_to_the_shown_assignment() {
+    use crate::managed_audio::Output;
+    use crate::manager_runtime::controller_audio::Slot;
+
     let mut fixture = MbbFixture::new();
     let running = fixture.running;
     let pid = fixture.server().groups["desk"].worker.owned.id();
     let shown = running_assignment(fixture.server(), "A");
     let member_ticket = running_member_ticket(fixture.server());
-    let (ticket, mut peer) = prepare_separate_a(&mut fixture);
+    let (mut release, gate) = UnixStream::pair().unwrap();
+    let (ticket, mut peer) = prepare_separate_a_with(&mut fixture, |fixture, ticket| {
+        let (worker, peer) = fixture.runtime.base.cpu_worker_with_exit_gate("A", gate);
+        install_separate(fixture, "A", ticket, worker);
+        peer
+    });
+    let scopes = fixture.runtime.base.root.join("scopes");
+    fixture
+        .server()
+        .recovery
+        .test_hold_removable_generation("A", ticket, &scopes);
+    let scope_events = scopes.join(format!("worker-{}/cgroup.events", ticket.request));
+    fs::write(&scope_events, b"populated 1\n").unwrap();
     let superseded = fixture.server().rejections.owed("A").unwrap();
     let revision = set_assignment_a(fixture.server(), shown.clone());
 
@@ -435,18 +450,51 @@ fn a_stale_separate_process_retires_when_the_output_goes_back_to_the_shown_assig
     assert_eq!(server.candidates["A"].stage, Stage::Retiring);
     assert!(server.state.outputs["A"].candidate.is_none());
     assert_eq!(running_member(server, "A"), (MemberStage::Active, false));
-    // Its clean retirement, then its exit.
-    send(
-        &mut peer,
-        &json!({"event":"retired","request":ticket.request,"clean":true,"ok":true}),
-    )
-    .unwrap();
-    fixture.poll_until("the stale separate process exited", |server| {
-        !server.candidates.contains_key("A")
+    finish_stale_retirement_with(&mut fixture, ticket, &mut peer, || {
+        release.write_all(b"x").unwrap();
     });
-    fixture.server().settle_transactions();
+    let server = fixture.server();
+    assert!(server.recovery.has_generation(ticket.request));
+    assert!(
+        server
+            .quarantine
+            .iter()
+            .all(|worker| worker.ticket != ticket)
+    );
+    assert_member_ticket(server, member_ticket);
+    assert!(server.group_member_shows("A", &shown));
+    assert!(!server.launch_owed_for("A"));
+    for _ in 0..2 {
+        server.settle_transactions();
+        assert_eq!(server.rejections.owed("A"), Some(revision));
+        assert!(transaction_outcomes(server, revision).is_empty());
+    }
+
+    // Keep an actor for the exited request while its scope disappears.
+    let (mut actor, _actor_events, _actor_commands) = Output::cpu_channel();
+    actor.cpu_retirement(None);
+    server.audio.insert(
+        "A".into(),
+        Slot::test_live(actor, &shown.project, None, ticket.request),
+    );
+    fs::write(scope_events, b"populated 0\n").unwrap();
+    fixture.poll_until("the stale scope is gone", |server| {
+        !server.recovery.has_generation(ticket.request)
+    });
 
     let server = fixture.server();
+    assert!(server.generation_audio_held("A", ticket.request));
+    server.settle_transactions();
+    assert_eq!(server.rejections.owed("A"), Some(revision));
+    assert!(transaction_outcomes(server, revision).is_empty());
+    server.stop_controller_audio("A");
+    fixture.poll_until("the stale audio actor was released", |server| {
+        !server.audio.contains_key("A")
+    });
+
+    let server = fixture.server();
+    server.settle_transactions();
+    server.settle_transactions();
     assert!(
         !server.active.contains_key("A"),
         "no separate process for A"
@@ -459,13 +507,108 @@ fn a_stale_separate_process_retires_when_the_output_goes_back_to_the_shown_assig
     assert_member_ticket(server, member_ticket);
     assert_eq!(server.state.outputs["A"].confirmed.as_ref(), Some(&shown));
     assert!(server.state.outputs["A"].recovery_required.is_none());
+    assert_eq!(server.rejections.owed("A"), None);
+    assert_eq!(
+        transaction_outcomes(server, revision),
+        [("A", TransactionPhase::Committed, None)]
+    );
     assert_eq!(
         committed_a(server),
         [revision],
         "one committed for A, of set-assignment A"
     );
+    assert!(server.events.iter().any(|event| matches!(event, Event::Transaction {
+        output, revision: settled, phase: TransactionPhase::Committed, applied: Some(Applied::Live), ..
+    } if output == "A" && *settled == revision)));
     assert_superseded(server, &[("A", superseded)]);
     std::mem::forget(peer);
+}
+
+#[test]
+fn a_first_frame_waits_for_the_displaced_scope_and_keeps_first_frame_attribution() {
+    let mut fixture = Fixture::new();
+    let old = fixture.assignment("A");
+    let next = Assignment {
+        output: "A".into(),
+        ..fixture.assignment("next")
+    };
+    fixture.install(vec![old]);
+    let (mut release, gate) = UnixStream::pair().unwrap();
+    let (mut worker, mut old_peer) = fixture.cpu_worker_with_exit_gate("A", gate);
+    let (replacement, mut peer) = fixture.cpu_worker("A");
+    let server = &mut fixture.server;
+    server.enabled.insert("A".into());
+    server.state.outputs.get_mut("A").unwrap().running = true;
+    worker.ticket = server.state.reserve_group_root().unwrap();
+    let old_ticket = worker.ticket;
+    server
+        .recovery
+        .test_hold_removable_generation("A", old_ticket, &fixture.root);
+    let scope_events = fixture
+        .root
+        .join(format!("worker-{}/cgroup.events", old_ticket.request));
+    fs::write(&scope_events, b"populated 1\n").unwrap();
+    server.active.insert("A".into(), worker);
+    seam::hand_in_output_candidate(replacement);
+    let revision = set_assignment_a(server, next.clone());
+    let ticket = server.candidates["A"].ticket;
+    // The target has its own scope, which must stay held across commit.
+    server
+        .recovery
+        .test_hold_removable_generation("A", ticket, &fixture.root);
+    let request = ticket.request;
+    for event in [
+        json!({"event":"configuring","request":request,"sequence":1}),
+        json!({"event":"prepared","request":request,"sequence":1,"width":1,"height":1,"rgba_bytes":4}),
+        json!({"event":"first-present-submitted","request":request,"sequence":1,"confirmation":0}),
+    ] {
+        send(&mut peer, &event).unwrap();
+    }
+    server.poll().unwrap();
+    assert_eq!(server.candidates["A"].stage, Stage::RetiringOld);
+    send(
+        &mut old_peer,
+        &json!({"event":"retired","request":old_ticket.request,"clean":true,"ok":true}),
+    )
+    .unwrap();
+    release.write_all(b"x").unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while server.candidates["A"].stage != Stage::Confirming {
+        assert!(Instant::now() < deadline, "the old worker did not retire");
+        server.poll().unwrap();
+        std::thread::yield_now();
+    }
+    send(
+        &mut peer,
+        &json!({"event":"first-present-submitted","request":request,"sequence":1,"confirmation":1}),
+    )
+    .unwrap();
+    server.poll().unwrap();
+    server.settle_transactions();
+    assert_eq!(server.active["A"].ticket.request, request);
+    assert_eq!(server.state.outputs["A"].confirmed.as_ref(), Some(&next));
+    assert!(server.recovery.has_generation(old_ticket.request));
+    assert!(server.quarantine.is_empty());
+    assert_eq!(server.rejections.owed("A"), Some(revision));
+    assert!(server.rejections.armed("A"));
+    assert!(transaction_outcomes(server, revision).is_empty());
+
+    fs::write(scope_events, b"populated 0\n").unwrap();
+    server.poll().unwrap();
+    assert!(!server.recovery.has_generation(old_ticket.request));
+    assert!(server.recovery.has_generation(request));
+    server.settle_transactions();
+    server.settle_transactions();
+    assert_eq!(server.rejections.owed("A"), None);
+    assert!(!server.rejections.armed("A"));
+    assert_eq!(
+        transaction_outcomes(server, revision),
+        [("A", TransactionPhase::Committed, None)]
+    );
+    assert!(server.events.iter().any(|event| matches!(event, Event::Transaction {
+        output, revision: settled, phase: TransactionPhase::Committed, applied: Some(Applied::FirstFrame), ..
+    } if output == "A" && *settled == revision)));
+    server.output_owners_invariant().unwrap();
 }
 
 #[test]
@@ -2951,6 +3094,15 @@ fn removing_the_reselected_assignment_detaches_the_separating_member() {
 // не запускался
 #[test]
 fn enabling_shared_waits_for_the_independent_preparation_of_the_same_assignment() {
+    finish_enabling_shared(false);
+}
+
+#[test]
+fn enabling_shared_rolls_back_if_its_candidate_fails_after_the_independent_frame() {
+    finish_enabling_shared(true);
+}
+
+fn finish_enabling_shared(reject_group: bool) {
     use crate::manager_runtime::topology::{PlannedProcess, TopologyPlan};
     use crate::manager_runtime::topology_apply::merge::seam::plan_with;
     use wlr_control::protocol::{ManagerSettings, SeparateReason};
@@ -2991,8 +3143,10 @@ fn enabling_shared_waits_for_the_independent_preparation_of_the_same_assignment(
     let mut b = a.clone();
     b.output = "B".into();
     base.install(vec![a.clone(), b]);
-    let (candidate, mut a_peer) = base.cpu_worker("A");
-    let (mut b_worker, _b_peer) = base.cpu_worker("B");
+    let (mut a_release, a_gate) = UnixStream::pair().unwrap();
+    let (mut b_release, b_gate) = UnixStream::pair().unwrap();
+    let (candidate, mut a_peer) = base.cpu_worker_with_exit_gate("A", a_gate);
+    let (mut b_worker, mut b_peer) = base.cpu_worker_with_exit_gate("B", b_gate);
     let scopes = base.root.join("scopes");
     std::fs::create_dir(&scopes).unwrap();
     let server = &mut base.server;
@@ -3050,6 +3204,7 @@ fn enabling_shared_waits_for_the_independent_preparation_of_the_same_assignment(
     assert_eq!(status.revision, server.revision);
     assert!(status.revision > before);
     assert!(status.settings.shared_processes_or_default());
+    let accepted = status.revision;
     server.output_owners_invariant().unwrap();
     assert_eq!(server.desired_group_of("A").as_deref(), Some("desk"));
     assert!(server.launches.contains(&Launch::Group("desk".into())));
@@ -3083,7 +3238,53 @@ fn enabling_shared_waits_for_the_independent_preparation_of_the_same_assignment(
     )
     .unwrap();
     fixture.poll();
-    let root = fixture.server().group_candidates["desk"].worker.ticket;
+    let server = fixture.server();
+    let root = server.group_candidates["desk"].worker.ticket;
+    assert_eq!(server.active["A"].ticket, a_ticket);
+    assert_eq!(server.state.outputs["A"].confirmed.as_ref(), Some(&a));
+    server.settle_transactions();
+    assert_eq!(server.rejections.owed("A"), Some(accepted));
+    assert!(transaction_outcomes(server, accepted).is_empty());
+    assert_eq!(
+        server.rejections.settings_armed(),
+        Some((false, ["A", "B"].map(String::from).into()))
+    );
+
+    if reject_group {
+        server
+            .abort_group_candidate("desk", "candidate failed before its first frame")
+            .unwrap();
+        server.settle_transactions();
+        let rolled_back = server.revision;
+        assert!(rolled_back > accepted);
+        assert!(!server.desktop.manager().shared_processes);
+        assert_eq!(server.desired_group_of("A"), None);
+        assert!(
+            matches!(server.owners("A").showing, Some(Owner::Independent {
+            slot: IndependentSlot::Active, ticket,
+        }) if ticket == a_ticket)
+        );
+        assert!(transaction_outcomes(server, accepted).is_empty());
+        assert_eq!(
+            transaction_outcomes(server, rolled_back),
+            [
+                (
+                    "A",
+                    TransactionPhase::Failed,
+                    Some(RejectedCode::ActivationFailed)
+                ),
+                (
+                    "B",
+                    TransactionPhase::Failed,
+                    Some(RejectedCode::ActivationFailed)
+                ),
+            ]
+        );
+        assert_eq!(server.rejections.owed("A"), None);
+        assert_eq!(server.rejections.settings_armed(), None);
+        return;
+    }
+
     prepare_group_frames(&mut fixture, "desk", root, &mut group_peer);
     let server = fixture.server();
     server.output_owners_invariant().unwrap();
@@ -3102,6 +3303,57 @@ fn enabling_shared_waits_for_the_independent_preparation_of_the_same_assignment(
             })
         ));
     }
+
+    present_group_frames(&mut fixture, "desk", root, 0, &mut group_peer);
+    assert!(transaction_outcomes(fixture.server(), accepted).is_empty());
+    present_group_frames(&mut fixture, "desk", root, 1, &mut group_peer);
+    assert!(transaction_outcomes(fixture.server(), accepted).is_empty());
+    for (peer, ticket, release) in [
+        (&mut a_peer, a_ticket, &mut a_release),
+        (&mut b_peer, b_ticket, &mut b_release),
+    ] {
+        send(
+            peer,
+            &json!({"event":"retired","request":ticket.request,"clean":true,"ok":true}),
+        )
+        .unwrap();
+        release.write_all(b"x").unwrap();
+    }
+    fixture.poll_until("the Shared generation owns both outputs", |server| {
+        server.groups.get("desk").is_some_and(|group| {
+            group.worker.ticket == root
+                && group
+                    .members
+                    .iter()
+                    .all(|member| member.stage == MemberStage::Active)
+        })
+    });
+    let server = fixture.server();
+    server.output_owners_invariant().unwrap();
+    assert!(server.recovery.has_generation(root.request));
+    server.settle_transactions();
+    server.settle_transactions();
+    let address = &server.groups["desk"].members[0].expected.address;
+    assert!(matches!(server.owners("A").showing, Some(Owner::Member {
+        id: "desk", slot: GroupSlot::Running, address: owner, ..
+    }) if owner == address));
+    assert_eq!(
+        transaction_outcomes(server, accepted),
+        [
+            ("A", TransactionPhase::Committed, None),
+            ("B", TransactionPhase::Committed, None),
+        ]
+    );
+    assert!(
+        server
+            .events
+            .iter()
+            .any(|event| matches!(event, Event::Transaction {
+        output, revision, phase: TransactionPhase::Committed, applied: Some(Applied::FirstFrame), ..
+    } if output == "A" && *revision == accepted))
+    );
+    assert_eq!(server.rejections.owed("A"), None);
+    assert_eq!(server.rejections.settings_armed(), None);
 }
 
 // не запускался

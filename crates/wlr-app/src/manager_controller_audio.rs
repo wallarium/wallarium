@@ -1971,6 +1971,16 @@ impl Server {
             .get(key)
             .is_some_and(|slot| slot.active_request == request || slot.request == request)
     }
+    /// An independent output still has sound attached to a different generation.
+    pub(super) fn output_audio_held_by_other(&self, name: &str, request: u64) -> bool {
+        self.audio.get(name).is_some_and(|slot| {
+            // The cut receipt releases the old source before the visual
+            // handoff updates active_request.
+            slot.request != request
+                || (slot.active_request != request
+                    && !(slot.phase == Phase::RetiringOld && slot.cut.is_some()))
+        })
+    }
     /// The generation that plays the sound of `key` now, if any.
     pub(super) fn group_audio_owner(&self, key: &str) -> Option<u64> {
         self.audio
