@@ -5,6 +5,7 @@ import io
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
@@ -962,10 +963,29 @@ class ControlProtocolSource(unittest.TestCase):
             engine.wlr_control_desired("/nonexistent/protocol")
 
     def test_desired_version_matches_the_rust_constant(self):
-        # The Rust compiler's own value: the shape the parser accepts is the source's real shape.
-        text = (Path(engine.PROTOCOL_DIR) / "assignment.rs").read_text()
-        self.assertIn("pub const DESIRED_VERSION: u32 = ", text)
-        self.assertGreaterEqual(engine.wlr_control_desired(), 1)
+        # An oracle independent of the parser under test: every `const NAME: u32 = EXPR;` of the real
+        # protocol module is handed to Python's own evaluator, which resolves names across files and
+        # does the arithmetic. A misread chain (10 instead of 11) or a lost link fails here.
+        definitions = {}
+        for path in sorted(Path(engine.PROTOCOL_DIR).glob("*.rs")):
+            for name, expression in re.findall(r"^\s*(?:pub(?:\([^)]*\))? )?const ([A-Z][A-Z0-9_]*): u32 = ([^;]+);",
+                                               path.read_text(), re.M):
+                definitions.setdefault(name, []).append(expression)
+        self.assertEqual(len(definitions.get("DESIRED_VERSION", [])), 1)
+        values = {}
+        progress = True
+        while progress:
+            progress = False
+            for name, expressions in definitions.items():
+                if name in values or len(expressions) != 1:
+                    continue
+                try:
+                    values[name] = eval(expressions[0], {"__builtins__": {}}, dict(values))
+                except (NameError, SyntaxError, TypeError):
+                    continue
+                progress = True
+        self.assertIn("DESIRED_VERSION", values)
+        self.assertEqual(engine.wlr_control_desired(), values["DESIRED_VERSION"])
 
 
 
