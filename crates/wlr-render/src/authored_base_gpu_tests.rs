@@ -287,19 +287,7 @@ fn base_reference_literals_and_wrong_domain_masks_are_frozen_and_nonvacuous() {
     assert_eq!(&output[center..center + 4], &[67, 93, 118, 179]);
     for profile in PROFILES {
         for &time in profile.times() {
-            let pixels = raw(profile, time, None);
-            let output = final_pixels(profile, &pixels, None);
-            for wrong in profile.wrong(time) {
-                let changed = raw(profile, time, Some(wrong));
-                let changed = final_pixels(profile, &changed, Some(wrong));
-                let max = maximum(&changed, &output).unwrap();
-                assert!(
-                    negative_separation(max, wrong),
-                    "{} {time} {wrong:?}: {max:?}",
-                    profile.name
-                );
-                assert!(!accepted(max));
-            }
+            reference_frame(profile, time).unwrap_or_else(|error| panic!("{error}"));
         }
     }
 }
@@ -423,70 +411,59 @@ fn files(profile: Profile) -> Vec<(String, Vec<u8>)> {
     result
 }
 
-fn expected_files(profile: Profile) -> Result<Vec<(String, Vec<u8>)>, String> {
-    let mut result = Vec::new();
-    for &time in profile.times() {
-        let pixels = raw(profile, time, None);
-        let output = final_pixels(profile, &pixels, None);
-        for wrong in profile.wrong(time) {
-            let changed = raw(profile, time, Some(wrong));
-            let changed = final_pixels(profile, &changed, Some(wrong));
-            let max = maximum(&changed, &output)?;
-            result.push((format!("t{time}-negative-{wrong:?}.rgba"), changed));
-            if accepted(max) || !negative_separation(max, wrong) {
-                return Err(format!(
-                    "{} {time} {wrong:?}: frozen negative lacks separation {max:?}",
-                    profile.name
-                ));
-            }
-        }
-        result.push((format!("t{time}-expected-raw.rgba"), pixels));
-        result.push((format!("t{time}-expected-final.rgba"), output));
-    }
-    Ok(result)
+struct ReferenceFrame {
+    time: u64,
+    raw: Vec<u8>,
+    output: Vec<u8>,
+    negatives: Vec<(Wrong, Vec<u8>)>,
 }
 
-fn freeze(root: &Path) -> Result<(), String> {
-    for profile in PROFILES {
-        let path = root.join(profile.name);
-        for name in ["project/materials", "project/models", "project/shaders"] {
-            std::fs::create_dir_all(path.join(name)).map_err(|error| error.to_string())?;
+fn reference_frame(profile: Profile, time: u64) -> Result<ReferenceFrame, String> {
+    let pixels = raw(profile, time, None);
+    let output = final_pixels(profile, &pixels, None);
+    let mut negatives = Vec::new();
+    for wrong in profile.wrong(time) {
+        let changed = final_pixels(profile, &raw(profile, time, Some(wrong)), Some(wrong));
+        let max = maximum(&changed, &output)?;
+        if accepted(max) || !negative_separation(max, wrong) {
+            return Err(format!(
+                "{} t{time} {wrong:?}: negative lacks separation {max:?}",
+                profile.name
+            ));
         }
-        for (name, bytes) in files(profile) {
-            put(&path.join("project").join(name), &bytes)?;
-        }
-        for (name, bytes) in expected_files(profile)? {
-            put(&path.join(name), &bytes)?;
-        }
+        negatives.push((wrong, changed));
     }
-    Ok(())
+    Ok(ReferenceFrame {
+        time,
+        raw: pixels,
+        output,
+        negatives,
+    })
 }
 
-fn verify_file(path: &Path, expected: &[u8]) -> Result<(), String> {
-    let metadata =
-        std::fs::metadata(path).map_err(|error| format!("stat {}: {error}", path.display()))?;
-    if !metadata.is_file() || metadata.len() != expected.len() as u64 || metadata.len() > 1 << 20 {
-        return Err(format!("frozen file extent mismatch: {}", path.display()));
-    }
-    let actual =
-        std::fs::read(path).map_err(|error| format!("read {}: {error}", path.display()))?;
-    if actual != expected {
-        return Err(format!("frozen file bytes changed: {}", path.display()));
-    }
-    Ok(())
+struct Fixture {
+    profile: Profile,
+    scene: Scene,
+    frames: Vec<ReferenceFrame>,
 }
 
-fn load_all(root: &Path, worker: &Path, deadline: Instant) -> Result<Vec<Scene>, String> {
+fn load_fixtures(root: &Path, worker: &Path, deadline: Instant) -> Result<Vec<Fixture>, String> {
     let mut result = Vec::new();
     for profile in PROFILES {
-        let path = root.join(profile.name);
+        let frames = profile
+            .times()
+            .iter()
+            .map(|&time| reference_frame(profile, time))
+            .collect::<Result<Vec<_>, _>>()?;
+        let project = root.join(profile.name).join("project");
+        for name in ["materials", "models", "shaders"] {
+            let path = project.join(name);
+            std::fs::create_dir_all(&path)
+                .map_err(|error| format!("create {}: {error}", path.display()))?;
+        }
         for (name, bytes) in files(profile) {
-            verify_file(&path.join("project").join(name), &bytes)?;
+            put(&project.join(name), &bytes)?;
         }
-        for (name, bytes) in expected_files(profile)? {
-            verify_file(&path.join(name), &bytes)?;
-        }
-        let project = path.join("project");
         let metadata = wlr_content::load_project(&project).map_err(|error| error.to_string())?;
         let mut scene = wlr_content::load_scene_with_options(
             &project,
@@ -554,7 +531,11 @@ fn load_all(root: &Path, worker: &Path, deadline: Instant) -> Result<Vec<Scene>,
                 }),
             );
         }
-        result.push(scene);
+        result.push(Fixture {
+            profile,
+            scene,
+            frames,
+        });
     }
     Ok(result)
 }
@@ -575,19 +556,22 @@ fn scoped<T>(gpu: &Gpu, action: impl FnOnce() -> Result<T, String>) -> Result<T,
     result
 }
 
-fn run_gpu(fixtures: &Path, worker: &Path) -> Result<(), String> {
-    // All public loader worker requests finish before GPU creation.
-    let scenes = load_all(fixtures, worker, Instant::now() + Duration::from_secs(90))?;
-    if scenes.len() != 4 {
-        return Err("CPU preparation count mismatch".into());
-    }
+fn run_gpu(root: &Path, worker: &Path) -> Result<(), String> {
+    // Validate the references and finish all loader worker requests before GPU creation.
+    let fixtures = load_fixtures(root, worker, Instant::now() + Duration::from_secs(90))?;
     let gpu = Gpu::new(Gpu::instance(), None).map_err(|error| error.to_string())?;
-    for (profile, scene) in PROFILES.into_iter().zip(scenes) {
+    for Fixture {
+        profile,
+        scene,
+        frames,
+    } in fixtures
+    {
         let mut renderer = scoped(&gpu, || {
             SceneRenderer::new(&gpu, &scene, wgpu::TextureFormat::Rgba8Unorm)
                 .map_err(|error| error.to_string())
         })?;
-        for &time in profile.times() {
+        for frame in frames {
+            let time = frame.time;
             let (actual_raw, actual_final, repeated) = scoped(&gpu, || {
                 let actual_final = renderer
                     .capture(&gpu, profile.scene, Duration::from_secs(time), 0)
@@ -602,16 +586,14 @@ fn run_gpu(fixtures: &Path, worker: &Path) -> Result<(), String> {
                     .map_err(|error| error.to_string())?;
                 Ok((actual_raw, actual_final, repeated))
             })?;
-            let expected_raw = raw(profile, time, None);
-            let expected_final = final_pixels(profile, &expected_raw, None);
-            let raw_max = maximum(&actual_raw, &expected_raw)?;
-            let final_max = maximum(&actual_final, &expected_final)?;
-            let exact_raw_alpha = actual_raw.len() == expected_raw.len()
+            let raw_max = maximum(&actual_raw, &frame.raw)?;
+            let final_max = maximum(&actual_final, &frame.output)?;
+            let exact_raw_alpha = actual_raw.len() == frame.raw.len()
                 && actual_raw
                     .iter()
                     .skip(3)
                     .step_by(4)
-                    .eq(expected_raw.iter().skip(3).step_by(4));
+                    .eq(frame.raw.iter().skip(3).step_by(4));
             let exact_repeat = actual_final == repeated;
             if !accepted(raw_max) || !accepted(final_max) || !exact_raw_alpha || !exact_repeat {
                 return Err(format!(
@@ -619,8 +601,7 @@ fn run_gpu(fixtures: &Path, worker: &Path) -> Result<(), String> {
                     profile.name
                 ));
             }
-            for wrong in profile.wrong(time) {
-                let changed = final_pixels(profile, &raw(profile, time, Some(wrong)), Some(wrong));
+            for (wrong, changed) in frame.negatives {
                 let max = maximum(&actual_final, &changed)?;
                 if accepted(max) {
                     return Err(format!(
@@ -639,7 +620,6 @@ fn run_gpu(fixtures: &Path, worker: &Path) -> Result<(), String> {
 fn public_loader_authored_base_raw_final_routing_crop_rotation_and_vertex_time()
 -> Result<(), String> {
     let dir = tempfile::TempDir::new().map_err(|error| error.to_string())?;
-    freeze(dir.path())?;
     run_gpu(
         dir.path(),
         &crate::scene_snapshot_tests::controls::worker()?,

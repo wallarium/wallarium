@@ -467,105 +467,48 @@ fn independent_bloom_reference_has_a_fixed_strength_five_literal() {
 mod offscreen {
     use super::*;
     use crate::{Gpu, SceneRenderer};
-    use std::fs::{self, File};
-    use std::io::Read;
-    use std::path::Path;
     use std::time::Duration;
 
-    fn data_file(path: &Path, expected: &[u8]) -> Result<Vec<u8>, String> {
-        let mut bytes = Vec::new();
-        File::open(path)
-            .map_err(|e| format!("{}: {e}", path.display()))?
-            .take(expected.len() as u64 + 1)
-            .read_to_end(&mut bytes)
-            .map_err(|e| e.to_string())?;
-        if bytes != expected {
-            return Err(format!(
-                "frozen bytes changed or disagree with source oracle: {}",
-                path.display()
-            ));
-        }
-        Ok(bytes)
-    }
-    fn frame_name(seconds: u32) -> String {
-        format!("expected-{seconds}s.rgba")
-    }
-    fn freeze(root: &Path) -> Result<(), String> {
-        for p in PROFILES {
-            let folder = root.join(p.name);
-            fs::create_dir_all(&folder).map_err(|e| e.to_string())?;
-            for second in 0..=2 {
-                let image = expected(p, f64::from(second), Wrong::None);
-                fs::write(folder.join(frame_name(second)), &image.rgba)
-                    .map_err(|e| e.to_string())?;
-            }
-            let correct = expected(p, 1.0, Wrong::None);
-            let variants = if p.name == PROFILES[0].name {
-                WRONG_GEOMETRY.to_vec()
-            } else if p.bloom {
-                vec![("bloom-before-camera", Wrong::BloomOrder)]
-            } else {
-                vec![
-                    ("no-delay", Wrong::NoDelay),
-                    ("no-advance", Wrong::NoAdvance),
-                ]
-            };
-            // No-advance2s is separately observable from the correctly held1s.
-            sensitivity(&correct, &expected(p, 2.0, Wrong::None))?;
-            for (name, wrong) in variants {
-                let image = expected(p, 1.0, wrong);
-                let wrong_passes =
-                    pixel_predicate(&image.rgba, &correct.rgba, if p.bloom { 2 } else { 0 })?;
-                fs::write(folder.join(format!("wrong-{name}.rgba")), &image.rgba)
-                    .map_err(|e| e.to_string())?;
-                sensitivity(&correct, &image).map_err(|e| format!("{} / {name}: {e}", p.name))?;
-                if wrong_passes {
-                    return Err(format!(
-                        "wrong variant passed the positive pixel predicate: {name}"
-                    ));
-                }
-            }
-        }
-        Ok(())
-    }
-    struct Frozen {
+    struct Reference {
         profile: Profile,
         frames: [Vec<u8>; 3],
     }
-    fn load_frozen(root: &Path) -> Result<Vec<Frozen>, String> {
-        let mut frozen = Vec::new();
+
+    fn prepare_references() -> Result<Vec<Reference>, String> {
+        let mut references = Vec::new();
         for p in PROFILES {
-            let path = root.join(p.name);
-            let frames = [0u32, 1, 2].map(|s| {
-                data_file(
-                    &path.join(frame_name(s)),
-                    &expected(p, f64::from(s), Wrong::None).rgba,
-                )
-            });
-            let [zero, one, two] = frames;
-            let frames = [zero?, one?, two?];
-            // Recheck the same source-independent predicates before device use.
-            let variants = if p.name == PROFILES[0].name {
-                WRONG_GEOMETRY.to_vec()
+            let frames = [0.0, 1.0, 2.0].map(|seconds| expected(p, seconds, Wrong::None));
+            let correct = &frames[1];
+            let variants: &[(&str, Wrong)] = if p.name == PROFILES[0].name {
+                &WRONG_GEOMETRY
             } else if p.bloom {
-                vec![("bloom-before-camera", Wrong::BloomOrder)]
+                &[("bloom-before-camera", Wrong::BloomOrder)]
             } else {
-                vec![
+                &[
                     ("no-delay", Wrong::NoDelay),
                     ("no-advance", Wrong::NoAdvance),
                 ]
             };
-            for (name, wrong) in variants {
+            sensitivity(correct, &frames[2])
+                .map_err(|e| format!("{} / advance to 2s: {e}", p.name))?;
+            for &(name, wrong) in variants {
                 let image = expected(p, 1.0, wrong);
-                let diff = maximum(&frames[1], &image.rgba)?;
-                if diff[..3].iter().all(|&v| v < 8) {
-                    return Err(format!("CPU nonvacuity failed: {} / {name}", p.name));
+                sensitivity(correct, &image).map_err(|e| format!("{} / {name}: {e}", p.name))?;
+                let wrong_passes =
+                    pixel_predicate(&image.rgba, &correct.rgba, if p.bloom { 2 } else { 0 })?;
+                if wrong_passes {
+                    return Err(format!(
+                        "{} / {name}: wrong variant passed the positive pixel predicate",
+                        p.name
+                    ));
                 }
-                data_file(&path.join(format!("wrong-{name}.rgba")), &image.rgba)?;
             }
-            frozen.push(Frozen { profile: p, frames });
+            references.push(Reference {
+                profile: p,
+                frames: frames.map(|frame| frame.rgba),
+            });
         }
-        Ok(frozen)
+        Ok(references)
     }
     struct Step<'a> {
         label: &'a str,
@@ -602,19 +545,20 @@ mod offscreen {
         if !pixel_predicate(&actual, expected, if p.bloom { 2 } else { 0 })? || same == Some(false)
         {
             return Err(format!(
-                "{} / {label}: frozen image admission failed: max diff={:?}, repeat exact={same:?}",
+                "{} / {label}: capture differs from reference: max diff={:?}, repeat exact={same:?}",
                 p.name,
                 maximum(&actual, expected)?
             ));
         }
         Ok(actual)
     }
-    fn run(fixture_root: &Path) -> Result<(), String> {
+    #[test]
+    #[ignore = "Vulkan GPU"]
+    fn public_camera_history_masks_actual_rate_and_bloom_order() -> Result<(), String> {
         // Check the expected frames and negative controls before creating the GPU.
-        let frozen = load_frozen(fixture_root)?;
+        let references = prepare_references()?;
         let gpu = Gpu::new(Gpu::instance(), None).map_err(|e| e.to_string())?;
-        for fixture in frozen {
-            let p = fixture.profile;
+        for Reference { profile: p, frames } in references {
             let internal = gpu.device.push_error_scope(wgpu::ErrorFilter::Internal);
             let memory = gpu.device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
             let validation = gpu.device.push_error_scope(wgpu::ErrorFilter::Validation);
@@ -637,7 +581,7 @@ mod offscreen {
                 Step {
                     label: "anchor0",
                     capture_time: Duration::ZERO,
-                    expected: &fixture.frames[0],
+                    expected: &frames[0],
                     repeat: None,
                 },
             )?;
@@ -654,7 +598,7 @@ mod offscreen {
                 Step {
                     label: "held1",
                     capture_time: Duration::from_secs(1),
-                    expected: &fixture.frames[1],
+                    expected: &frames[1],
                     repeat: None,
                 },
             )?;
@@ -666,7 +610,7 @@ mod offscreen {
                 Step {
                     label: "repeat1-capturetime2",
                     capture_time: Duration::from_secs(2),
-                    expected: &fixture.frames[1],
+                    expected: &frames[1],
                     repeat: Some(&held),
                 },
             )?;
@@ -680,7 +624,7 @@ mod offscreen {
                 Step {
                     label: "held2",
                     capture_time: Duration::from_secs(2),
-                    expected: &fixture.frames[2],
+                    expected: &frames[2],
                     repeat: None,
                 },
             )?;
@@ -699,7 +643,7 @@ mod offscreen {
                     Step {
                         label: "reanchor50",
                         capture_time: Duration::from_secs(50),
-                        expected: &fixture.frames[2],
+                        expected: &frames[2],
                         repeat: Some(&two),
                     },
                 )?;
@@ -711,19 +655,12 @@ mod offscreen {
                     Step {
                         label: "reset51",
                         capture_time: Duration::from_secs(51),
-                        expected: &fixture.frames[0],
+                        expected: &frames[0],
                         repeat: None,
                     },
                 )?;
             }
         }
         Ok(())
-    }
-    #[test]
-    #[ignore = "Vulkan GPU"]
-    fn public_camera_history_masks_actual_rate_and_bloom_order() -> Result<(), String> {
-        let dir = tempfile::TempDir::new().map_err(|e| e.to_string())?;
-        freeze(dir.path())?;
-        run(dir.path())
     }
 }
