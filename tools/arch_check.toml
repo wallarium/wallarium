@@ -202,7 +202,7 @@ count = 1
 check = "sleep"
 path = "crates/wlr-app/src/thread_stop.rs"
 reason = "Deadline-bound thread shutdown polls JoinHandle::is_finished for completion."
-debt = "none"
+debt = "manager-wait-poll-sleep"
 count = 1
 
 [[exception]]
@@ -265,21 +265,21 @@ count = 1
 check = "sleep"
 path = "crates/wlr-gui/src/instance.rs"
 reason = "The Unix single-instance client retries socket connection until its deadline."
-debt = "none"
+debt = "gui-poll-sleep"
 count = 1
 
 [[exception]]
 check = "sleep"
 path = "crates/wlr-gui/src/service/common.rs"
 reason = "The GUI polls for a service-control command to exit before its deadline."
-debt = "none"
+debt = "gui-poll-sleep"
 count = 1
 
 [[exception]]
 check = "sleep"
 path = "crates/wlr-gui/src/system_scheme.rs"
 reason = "The macOS appearance watcher periodically queries the system style."
-debt = "none"
+debt = "gui-poll-sleep"
 count = 1
 
 [[exception]]
@@ -299,8 +299,8 @@ count = 2
 [[exception]]
 check = "sleep"
 path = "crates/wlr-process/src/supervisor.rs"
-reason = "Bounded child retirement polls for exit, and blocking reap waits out an injected test hold."
-debt = "none"
+reason = "Bounded child retirement polls for exit, and kill_and_reap polls in 1 ms steps."
+debt = "manager-wait-poll-sleep"
 count = 2
 
 [[exception]]
