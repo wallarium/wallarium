@@ -43,8 +43,10 @@ impl Assets {
         // setupAssetLocator); GIF-scene projects ship only `gifscene.pkg`.
         let mut packages = Vec::with_capacity(PACKAGE_NAMES.len());
         for name in PACKAGE_NAMES {
-            if let Some((file, _)) = open_regular(&root, name)? {
-                packages.push(Package::parse(file, name)?);
+            match open_regular(&root, name)? {
+                Opened::Missing => {}
+                Opened::NotRegular => return Err(invalid(name, "not a regular file")),
+                Opened::Regular(file, _) => packages.push(Package::parse(file, name)?),
             }
         }
         Ok(Self {
@@ -388,23 +390,29 @@ pub(crate) fn open_root(path: &Path, asset: &str) -> Result<File, ContentError> 
     })
 }
 
-/// Opens a regular file beneath the root and leaves any size limit to the caller,
-/// returning the metadata it already read so the caller does not stat again.
-pub(crate) fn open_regular(
-    root: &File,
-    name: &str,
-) -> Result<Option<(File, Metadata)>, ContentError> {
+/// What a name beneath the content root turned out to be.
+pub(crate) enum Opened {
+    Missing,
+    /// A directory, device, FIFO or socket; the caller words the refusal.
+    NotRegular,
+    /// A regular file with the metadata already read for it.
+    Regular(File, Metadata),
+}
+
+/// Opens a name beneath the root without any size limit; the caller decides
+/// how a non-regular file is refused and how large a regular one may be.
+pub(crate) fn open_regular(root: &File, name: &str) -> Result<Opened, ContentError> {
     validate_name(name)?;
     let file = match fs_beneath::open_file(root, name) {
         Ok(file) => file,
-        Err(OpenError::NotFound) => return Ok(None),
+        Err(OpenError::NotFound) => return Ok(Opened::Missing),
         Err(OpenError::Escapes) => {
             return Err(invalid(
                 name,
                 "symlink or traversal leaves permitted asset namespace",
             ));
         }
-        Err(OpenError::NotRegular) => return Err(invalid(name, "not a regular file")),
+        Err(OpenError::NotRegular) => return Ok(Opened::NotRegular),
         Err(OpenError::Unsupported(feature)) => return Err(crate::unsupported(name, feature)),
         Err(OpenError::Io(source)) => {
             return Err(ContentError::Io {
@@ -418,9 +426,9 @@ pub(crate) fn open_regular(
         source,
     })?;
     if !metadata.is_file() {
-        return Err(invalid(name, "not a regular file"));
+        return Ok(Opened::NotRegular);
     }
-    Ok(Some((file, metadata)))
+    Ok(Opened::Regular(file, metadata))
 }
 
 pub(crate) fn open_file(
@@ -428,13 +436,13 @@ pub(crate) fn open_file(
     name: &str,
     limit: usize,
 ) -> Result<Option<File>, ContentError> {
-    let Some((file, metadata)) = open_regular(root, name)? else {
-        return Ok(None);
-    };
-    if metadata.len() > limit as u64 {
-        return Err(invalid(name, "not a regular file or exceeds byte limit"));
+    match open_regular(root, name)? {
+        Opened::Missing => Ok(None),
+        Opened::Regular(file, metadata) if metadata.len() <= limit as u64 => Ok(Some(file)),
+        Opened::NotRegular | Opened::Regular(..) => {
+            Err(invalid(name, "not a regular file or exceeds byte limit"))
+        }
     }
-    Ok(Some(file))
 }
 
 pub(crate) fn read_file(

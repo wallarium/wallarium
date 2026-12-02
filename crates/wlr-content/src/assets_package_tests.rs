@@ -550,3 +550,20 @@ fn malformed_gifscene_package_is_refused_with_its_name() {
         Err(ContentError::Invalid { asset, .. }) if asset == "gifscene.pkg"
     ));
 }
+
+#[test]
+fn non_regular_package_and_asset_keep_their_own_refusals() {
+    let project = Temp::new();
+    std::fs::create_dir(project.0.join("scene.pkg")).unwrap();
+    assert!(matches!(
+        Assets::open(&project.0, None, Limits::default()),
+        Err(ContentError::Invalid { asset, reason }) if asset == "scene.pkg" && reason == "not a regular file"
+    ));
+    std::fs::remove_dir(project.0.join("scene.pkg")).unwrap();
+    std::fs::create_dir(project.0.join("value.json")).unwrap();
+    let assets = Assets::open(&project.0, None, Limits::default()).unwrap();
+    assert!(matches!(
+        assets.json("value.json"),
+        Err(ContentError::Invalid { asset, reason }) if asset == "value.json" && reason == "not a regular file or exceeds byte limit"
+    ));
+}
