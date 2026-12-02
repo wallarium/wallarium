@@ -20,22 +20,27 @@ fn application_refusal_precedes_file_package_shared_and_scene_loading() {
         "command-text",
         "poison-package",
     ] {
-        for result in [
-            load_project(&root.join(name)).map(|_| ()),
-            load_scene(
-                &root.join(name),
-                Some(Path::new("/nonexistent-shared-assets")),
-            )
-            .map(|_| ()),
+        for (entry, result) in [
+            ("load_project", load_project(&root.join(name)).map(|_| ())),
+            (
+                "load_scene",
+                load_scene(
+                    &root.join(name),
+                    Some(Path::new("/nonexistent-shared-assets")),
+                )
+                .map(|_| ()),
+            ),
         ] {
             let Err(ContentError::Unsupported { asset, feature }) = result else {
-                panic!("application {name} must refuse before other assets")
+                panic!(
+                    "application {name} must refuse before other assets via {entry}, got {result:?}"
+                )
             };
-            assert_eq!(asset, "project.json");
+            assert_eq!(asset, "project.json", "fixture {name} via {entry}");
             assert_eq!(
                 feature,
                 "application wallpapers execute external programs; execution and embedding are not supported",
-                "fixture {name}"
+                "fixture {name} via {entry}"
             );
         }
     }
