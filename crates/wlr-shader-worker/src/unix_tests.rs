@@ -1,7 +1,10 @@
 use super::*;
+#[path = "../tests/support/shader_fixture.rs"]
+mod shader_fixture;
 use rustix::process::{Pid, test_kill_process};
 #[cfg(target_os = "linux")]
 use rustix::thread::{CpuSet, sched_getaffinity, sched_setaffinity};
+use shader_fixture::fixture_source;
 
 #[test]
 fn executable_capability_path_is_preserved_verbatim() {
@@ -457,21 +460,5 @@ fn launcher_refuses_cancelled_expired_and_relative_requests_before_spawn() {
         };
         assert!(reason.contains(needle), "{reason}");
         assert_eq!(pool.capacity.occupied.load(Ordering::Relaxed), 0);
-    }
-}
-
-pub(super) fn fixture_source() -> wlr_content::shader::model::SourceProgram {
-    wlr_content::shader::model::SourceProgram {
-        label: "first-party CPU control".into(),
-        vertex: "attribute vec3 a_Position; attribute vec2 a_TexCoord; varying vec2 uv;void main(){gl_Position=vec4(a_Position,1.0);uv=a_TexCoord;}".into(),
-        fragment: "varying vec2 uv;void main(){gl_FragColor=vec4(uv,0.5,1.0);}".into(),
-        material_constants: Default::default(),
-        override_constants: Default::default(),
-        material_combos: Default::default(),
-        override_combos: Default::default(),
-        material_textures: Default::default(),
-        override_textures: Default::default(),
-        closure: Vec::new(),
-        scripted_constants: Default::default(),
     }
 }

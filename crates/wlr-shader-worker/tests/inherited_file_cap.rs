@@ -1,14 +1,18 @@
 //! This binary runs one test so its 1 MiB soft and hard `RLIMIT_FSIZE` is inherited only by the worker.
 #![cfg(target_os = "linux")]
 
+#[path = "support/shader_fixture.rs"]
+mod shader_fixture;
+
 use std::{
     path::PathBuf,
     time::{Duration, Instant},
 };
 
 use rustix::process::{self, Resource, Rlimit};
+use shader_fixture::fixture_source;
 use wlr_content::shader::{
-    model::{CompileRequest, CompileResponse, CompilerRoute, SourceProgram},
+    model::{CompileRequest, CompileResponse, CompilerRoute},
     worker::ShaderCompileHost,
 };
 use wlr_shader_worker::ShaderWorkerLauncher;
@@ -33,7 +37,11 @@ fn real_worker_prepares_and_compiles_under_inherited_one_mib_file_cap() {
     let launcher = ShaderWorkerLauncher::new(&path);
     let deadline = Instant::now() + Duration::from_secs(30);
     let response = launcher
-        .transact(&CompileRequest::Prepare(source()), deadline, &|| false)
+        .transact(
+            &CompileRequest::Prepare(fixture_source()),
+            deadline,
+            &|| false,
+        )
         .expect("worker handles prepare under the inherited file size cap");
     let CompileResponse::Prepared(Ok(pipeline)) = response else {
         panic!("prepare must succeed: {response:?}");
@@ -55,20 +63,4 @@ fn real_worker_prepares_and_compiles_under_inherited_one_mib_file_cap() {
     assert!(!program.vertex.wgsl.is_empty());
     assert!(!program.fragment.wgsl.is_empty());
     assert!(launcher.retire(deadline).is_ok(), "worker must retire");
-}
-
-fn source() -> SourceProgram {
-    SourceProgram {
-        label: "first-party CPU control".into(),
-        vertex: "attribute vec3 a_Position; attribute vec2 a_TexCoord; varying vec2 uv;void main(){gl_Position=vec4(a_Position,1.0);uv=a_TexCoord;}".into(),
-        fragment: "varying vec2 uv;void main(){gl_FragColor=vec4(uv,0.5,1.0);}".into(),
-        material_constants: Default::default(),
-        override_constants: Default::default(),
-        material_combos: Default::default(),
-        override_combos: Default::default(),
-        material_textures: Default::default(),
-        override_textures: Default::default(),
-        closure: Vec::new(),
-        scripted_constants: Default::default(),
-    }
 }
