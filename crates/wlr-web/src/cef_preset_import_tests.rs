@@ -181,10 +181,14 @@ fn imports_charge_the_existing_shared_request_and_byte_budgets() {
         .install_imports(properties.imports().unwrap().mounted().unwrap())
         .unwrap();
     for _ in 0..512 {
-        assert!(assets.request(&url, "GET").unwrap().is_some());
+        assert!(
+            crate::assets::tests::buffered_get(&mut assets, &url)
+                .unwrap()
+                .is_some()
+        );
     }
     assert!(matches!(
-        assets.request(&url, "GET"),
+        crate::assets::tests::buffered_get(&mut assets, &url),
         Err(WebError::Limit(_))
     ));
     let large = std::fs::OpenOptions::new()
@@ -203,10 +207,14 @@ fn imports_charge_the_existing_shared_request_and_byte_budgets() {
         .install_imports(large_properties.imports().unwrap().mounted().unwrap())
         .unwrap();
     for _ in 0..7 {
-        assert!(assets.request(&url, "GET").unwrap().is_some());
+        assert!(
+            crate::assets::tests::buffered_get(&mut assets, &url)
+                .unwrap()
+                .is_some()
+        );
     }
     assert!(matches!(
-        assets.request(&url, "GET"),
+        crate::assets::tests::buffered_get(&mut assets, &url),
         Err(WebError::Limit(_))
     ));
 }
@@ -401,11 +409,11 @@ fn jpeg_malformed_magic_truncation_dimension_working_budget_and_mutation_refuse(
     changed[middle] ^= 1;
     std::fs::write(&path, &changed).unwrap();
     assert!(
-        assets.request(&url, "GET").is_err(),
+        crate::assets::tests::buffered_get(&mut assets, &url).is_err(),
         "same-size magic-preserving content mutation is refused without codec work"
     );
     std::fs::write(&path, b"not a JPEG anymore").unwrap();
-    assert!(assets.request(&url, "GET").is_err());
+    assert!(crate::assets::tests::buffered_get(&mut assets, &url).is_err());
     std::fs::write(&path, &valid).unwrap();
     let file = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
     file.set_len(4 * 1024 * 1024 + 1).unwrap();
@@ -554,7 +562,7 @@ fn static_webp_bad_container_animation_budget_and_content_mutation_refuse() {
     changed[last] ^= 1;
     std::fs::write(&path, &changed).unwrap();
     assert!(
-        assets.request(&url, "GET").is_err(),
+        crate::assets::tests::buffered_get(&mut assets, &url).is_err(),
         "same-size magic-preserving mutation cannot replace prepared bytes"
     );
 }
@@ -665,7 +673,7 @@ fn gif_bad_container_working_budget_and_content_mutation_refuse() {
     let mut changed = valid.clone();
     changed[11] ^= 1; // Background index: same size and GIF magic, not a new authority.
     std::fs::write(&path, changed).unwrap();
-    assert!(assets.request(&url, "GET").is_err());
+    assert!(crate::assets::tests::buffered_get(&mut assets, &url).is_err());
 }
 
 #[test]

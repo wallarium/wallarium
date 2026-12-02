@@ -105,16 +105,18 @@ fn missing_only_does_not_hide_symlink_directory_or_size_faults() {
     symlink(scratch.0.join("outside.js"), root.join("link.js")).unwrap();
     symlink(scratch.0.join("absent.js"), root.join("dangling.js")).unwrap();
     std::fs::create_dir(root.join("directory.js")).unwrap();
-    std::fs::File::create(root.join("oversized.js"))
+    std::fs::File::create(root.join("oversized.css"))
         .unwrap()
         .set_len(4 * 1024 * 1024 + 1)
         .unwrap();
     let mut assets = WebAssets::open(&root, "index.html").unwrap();
-    for target in ["link.js", "dangling.js", "directory.js", "oversized.js"] {
+    for target in ["link.js", "dangling.js", "directory.js", "oversized.css"] {
         assert!(
-            assets
-                .request(&format!("https://wallpaper.invalid/{target}"), "GET")
-                .is_err(),
+            crate::assets::tests::buffered_get(
+                &mut assets,
+                &format!("https://wallpaper.invalid/{target}")
+            )
+            .is_err(),
             "must remain an explicit asset fault: {target}"
         );
     }

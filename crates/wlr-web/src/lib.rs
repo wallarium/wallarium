@@ -115,7 +115,7 @@ impl Viewport {
     }
 }
 
-/// Failures of isolated probe validation, browser execution, and bounded frame transport.
+/// Failures of web project validation, isolated browser execution, and bounded frame transport.
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum WebError {

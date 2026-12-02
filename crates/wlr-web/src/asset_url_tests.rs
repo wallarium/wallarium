@@ -29,12 +29,12 @@ fn one_decode_preserves_spaces_unicode_percent_and_encoded_looking_names() {
         validate_name(expected).expect("filesystem validation never URL-decodes");
     }
     let mut assets = WebAssets::open(&fixture(), "入口 % start.html").unwrap();
-    let url = assets.entry_url();
+    let url = format!("{ORIGIN}{}", encode_path("入口 % start.html"));
     assert_eq!(
         url,
         "https://wallpaper.invalid/%E5%85%A5%E5%8F%A3%20%25%20start.html"
     );
-    let (bytes, mime) = assets.request(&url, "GET").unwrap().unwrap();
+    let (bytes, mime) = tests::buffered_get(&mut assets, &url).unwrap().unwrap();
     assert_eq!(
         bytes,
         std::fs::read(fixture().join("入口 % start.html")).unwrap()
@@ -132,8 +132,7 @@ fn rooted_reads_distinguish_literal_percent_namespace_and_refuse_symlink_escape(
         ("a%252eb.js", b"LITERAL_PERCENT".as_slice()),
         ("%252e%252e/secret.js", b"LITERAL_DIRECTORY".as_slice()),
     ] {
-        let response = assets
-            .request(&format!("{ORIGIN}{path}"), "GET")
+        let response = tests::buffered_get(&mut assets, &format!("{ORIGIN}{path}"))
             .unwrap()
             .unwrap();
         assert_eq!(
@@ -142,16 +141,11 @@ fn rooted_reads_distinguish_literal_percent_namespace_and_refuse_symlink_escape(
         );
     }
     assert!(
-        assets
-            .request(&format!("{ORIGIN}%2e%2e/secret.js"), "GET")
+        tests::buffered_get(&mut assets, &format!("{ORIGIN}%2e%2e/secret.js"))
             .unwrap()
             .is_none()
     );
-    assert!(
-        assets
-            .request(&format!("{ORIGIN}linked.js"), "GET")
-            .is_err()
-    );
+    assert!(tests::buffered_get(&mut assets, &format!("{ORIGIN}linked.js")).is_err());
     assert!(WebAssets::open(&scratch.0.join("root-link"), "index.html").is_err());
 }
 
@@ -193,8 +187,7 @@ fn every_encoded_first_party_script_reads_the_exact_file_with_existing_mime() {
         ("nested/script%2014.js", "nested/script 14.js"),
         ("finish.js", "finish.js"),
     ] {
-        let (bytes, mime) = assets
-            .request(&format!("{ORIGIN}{encoded}"), "GET")
+        let (bytes, mime) = tests::buffered_get(&mut assets, &format!("{ORIGIN}{encoded}"))
             .unwrap()
             .unwrap();
         assert_eq!(

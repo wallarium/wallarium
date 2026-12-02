@@ -1,3 +1,5 @@
+#![cfg(target_os = "linux")]
+
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -99,11 +101,8 @@ fn network_host_files_and_popup_access_are_denied() {
     let directory = Directory::new();
     let project = directory.0.join("project");
     fs::create_dir(&project).expect("create project root");
-    fs::write(
-        directory.0.join("outside.txt"),
-        "CEF_OUTSIDE_PROJECT_CANARY",
-    )
-    .expect("write canary outside the project root");
+    fs::write(directory.0.join("outside.js"), "CEF_OUTSIDE_PROJECT_CANARY")
+        .expect("write canary outside the project root");
     let canary = Directory::new();
     let canary_file = canary.0.join("host-canary.txt");
     fs::write(&canary_file, "CEF_HOST_CANARY_MUST_NOT_BE_READ").expect("host canary");
@@ -123,11 +122,13 @@ fn network_host_files_and_popup_access_are_denied() {
       fetch('http://127.0.0.1:{port}/'),
       fetch('https://wallpaper.invalid/%2e%2e/outside.txt')
     ]).then(results => {{
-      if (results.every(r => r.status === 'rejected') && window.open('https://example.com') === null)
-        return fetch('/%2e%2e/outside.txt').then(response => {{
+      if (results.every(r => r.status === 'rejected') && window.open('https://example.com') === null) {{
+        // The relative URL also checks traversal on CEF's private HTTP origin.
+        return fetch('/%2e%2e/outside.js').then(response => {{
           if (response.status === 404)
             document.body.style.background = 'rgb(20,210,60)';
         }});
+      }}
     }});
     </script></body></html>"#
     );

@@ -156,25 +156,6 @@ impl WebAssets {
         (self.root, self.entry)
     }
 
-    #[cfg(test)]
-    pub(crate) fn entry_url(&self) -> String {
-        format!("{ORIGIN}{}", encode_path(&self.entry))
-    }
-
-    #[cfg(test)]
-    pub(crate) fn request(
-        &mut self,
-        url: &str,
-        method: &str,
-    ) -> Result<Option<(Vec<u8>, &'static str)>, WebError> {
-        self.request_inner(url, method, None, Instant::now())?
-            .map(|(body, mime, encoding)| match (body, encoding) {
-                (AssetBody::Buffered(bytes), None) => Ok((bytes, mime)),
-                _ => Err(WebError::Limit("asset requires HTTP admission")),
-            })
-            .transpose()
-    }
-
     pub(crate) fn request_http(
         &mut self,
         url: &str,
@@ -186,10 +167,10 @@ impl WebAssets {
         self.request_inner(
             url,
             method,
-            Some(HttpAdmission {
+            HttpAdmission {
                 stream_available,
                 range_requested,
-            }),
+            },
             now,
         )
     }
@@ -198,7 +179,7 @@ impl WebAssets {
         &mut self,
         url: &str,
         method: &str,
-        http: Option<HttpAdmission>,
+        http: HttpAdmission,
         now: Instant,
     ) -> Result<Option<AssetResponse>, WebError> {
         if let Some(rate) = self.request_rate.as_mut() {
@@ -212,7 +193,7 @@ impl WebAssets {
                 return Err(WebError::Limit("more than512asset requests"));
             }
         }
-        let head = http.is_some() && method == "HEAD";
+        let head = method == "HEAD";
         let Some(name) = request_name(url, if head { "GET" } else { method }) else {
             return Ok(None);
         };
@@ -247,9 +228,6 @@ impl WebAssets {
         let Some((file, length)) = self.open_regular(name.as_str())? else {
             return Ok(None);
         };
-        if http.is_none() && encoding.is_some() {
-            return Err(WebError::Limit("encoded asset requires HTTP admission"));
-        }
         if head {
             if length > maximum {
                 return Err(WebError::Limit(
@@ -258,10 +236,7 @@ impl WebAssets {
             }
             return Ok(Some((AssetBody::Metadata(length), mime, encoding)));
         }
-        if length > MAX_ASSET_BYTES
-            && maximum > MAX_ASSET_BYTES
-            && let Some(http) = http
-        {
+        if length > MAX_ASSET_BYTES && maximum > MAX_ASSET_BYTES {
             if length > maximum {
                 return Err(WebError::Limit(
                     "asset stream exceeds representation byte limit",
@@ -517,8 +492,22 @@ fn request_name(url: &str, method: &str) -> Option<DecodedName> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+
+    /// One production `request_http` GET whose body must be buffered and unencoded.
+    pub(crate) fn buffered_get(
+        assets: &mut WebAssets,
+        url: &str,
+    ) -> Result<Option<(Vec<u8>, &'static str)>, WebError> {
+        Ok(
+            match assets.request_http(url, "GET", true, false, Instant::now())? {
+                None => None,
+                Some((AssetBody::Buffered(bytes), mime, None)) => Some((bytes, mime)),
+                Some(other) => panic!("expected a buffered unencoded asset, got {other:?}"),
+            },
+        )
+    }
 
     #[test]
     fn requests_cannot_escape_origin_or_namespace() {
@@ -544,8 +533,7 @@ mod tests {
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/web/timed");
         let mut assets = WebAssets::open(&root, "index.html").expect("first-party assets");
         for _ in 0..512 {
-            let response = assets
-                .request("https://wallpaper.invalid/style.css", "GET")
+            let response = buffered_get(&mut assets, "https://wallpaper.invalid/style.css")
                 .expect("request within count budget");
             assert!(
                 response.is_some(),
@@ -553,7 +541,7 @@ mod tests {
             );
         }
         assert!(matches!(
-            assets.request("https://wallpaper.invalid/style.css", "GET"),
+            buffered_get(&mut assets, "https://wallpaper.invalid/style.css"),
             Err(WebError::Limit(_))
         ));
     }

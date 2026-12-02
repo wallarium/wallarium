@@ -92,14 +92,16 @@ fn unity_representations_have_inner_mime_and_declared_encoding() {
             .unwrap()
             .is_none()
     );
-    for name in [
-        "Build/g.wasm.br",
-        "Build/g.data.gz",
-        "Build/g.framework.js.br",
-    ] {
+    for (name, mime, encoding) in cases {
         assert!(
-            assets.request(&format!("{ORIGIN}{name}"), "GET").is_err(),
-            "{name} must not reach the buffered CDP consumer"
+            matches!(
+                assets
+                    .request_http(&format!("{ORIGIN}{name}"), "GET", true, false, now)
+                    .unwrap(),
+                Some((AssetBody::Buffered(bytes), actual_mime, actual_encoding))
+                    if bytes.len() == 11 && actual_mime == mime && actual_encoding == encoding
+            ),
+            "small {name} is served buffered with its declared encoding"
         );
     }
 }
@@ -156,6 +158,15 @@ fn unity_loader_and_binary_limits_apply_to_on_disk_length() {
     let mut assets = fixture.assets();
     let start = Instant::now();
 
+    for name in ["max.js", "max.data"] {
+        assert!(
+            matches!(
+                assets.request_http(&format!("{ORIGIN}{name}"), "GET", false, false, start),
+                Ok(Some((AssetBody::Busy, "text/plain", None)))
+            ),
+            "large {name} is never buffered"
+        );
+    }
     for (name, length) in [
         ("Release/UnityLoader.js", UNITY_LOADER_LENGTH),
         ("max.js", 64 * MIB),
@@ -182,12 +193,6 @@ fn unity_loader_and_binary_limits_apply_to_on_disk_length() {
         stream(&mut assets, "ordinary.css", start),
         Err(WebError::Asset(_))
     ));
-    for name in ["max.js", "max.data"] {
-        assert!(
-            assets.request(&format!("{ORIGIN}{name}"), "GET").is_err(),
-            "large {name} must not reach the buffered CDP consumer"
-        );
-    }
     assert!(matches!(
         assets
             .request_http(
@@ -222,8 +227,7 @@ fn cancelled_streams_keep_their_full_session_reservations() {
     ));
     assert_eq!(assets.stream_reserved, 512 * MIB);
     assert!(
-        assets
-            .request(&format!("{ORIGIN}small.css"), "GET")
+        tests::buffered_get(&mut assets, &format!("{ORIGIN}small.css"))
             .unwrap()
             .is_some()
     );
@@ -255,8 +259,7 @@ fn continuous_stream_reservation_renews_at_sixty_seconds() {
     let mut ordinary = fixture.assets();
     for _ in 0..7 {
         assert_eq!(
-            ordinary
-                .request(&format!("{ORIGIN}small.js"), "GET")
+            tests::buffered_get(&mut ordinary, &format!("{ORIGIN}small.js"))
                 .unwrap()
                 .unwrap()
                 .0
@@ -265,9 +268,7 @@ fn continuous_stream_reservation_renews_at_sixty_seconds() {
         );
     }
     assert!(
-        ordinary
-            .request(&format!("{ORIGIN}small.js"), "GET")
-            .is_err(),
+        tests::buffered_get(&mut ordinary, &format!("{ORIGIN}small.js")).is_err(),
         "entry plus eight 4 MiB reads exceeds the ordinary session budget"
     );
 }
