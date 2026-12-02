@@ -1,5 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet, btree_map::Entry};
-use std::fs::File;
+use std::fs::{File, Metadata};
 use std::io::Read;
 use std::ops::Range;
 use std::path::{Component, Path};
@@ -43,7 +43,7 @@ impl Assets {
         // setupAssetLocator); GIF-scene projects ship only `gifscene.pkg`.
         let mut packages = Vec::with_capacity(PACKAGE_NAMES.len());
         for name in PACKAGE_NAMES {
-            if let Some(file) = open_regular(&root, name)? {
+            if let Some((file, _)) = open_regular(&root, name)? {
                 packages.push(Package::parse(file, name)?);
             }
         }
@@ -388,8 +388,12 @@ pub(crate) fn open_root(path: &Path, asset: &str) -> Result<File, ContentError> 
     })
 }
 
-/// Opens a regular file beneath the root and leaves any size limit to the caller.
-pub(crate) fn open_regular(root: &File, name: &str) -> Result<Option<File>, ContentError> {
+/// Opens a regular file beneath the root and leaves any size limit to the caller,
+/// returning the metadata it already read so the caller does not stat again.
+pub(crate) fn open_regular(
+    root: &File,
+    name: &str,
+) -> Result<Option<(File, Metadata)>, ContentError> {
     validate_name(name)?;
     let file = match fs_beneath::open_file(root, name) {
         Ok(file) => file,
@@ -400,9 +404,7 @@ pub(crate) fn open_regular(root: &File, name: &str) -> Result<Option<File>, Cont
                 "symlink or traversal leaves permitted asset namespace",
             ));
         }
-        Err(OpenError::NotRegular) => {
-            return Err(invalid(name, "not a regular file or exceeds byte limit"));
-        }
+        Err(OpenError::NotRegular) => return Err(invalid(name, "not a regular file")),
         Err(OpenError::Unsupported(feature)) => return Err(crate::unsupported(name, feature)),
         Err(OpenError::Io(source)) => {
             return Err(ContentError::Io {
@@ -416,9 +418,9 @@ pub(crate) fn open_regular(root: &File, name: &str) -> Result<Option<File>, Cont
         source,
     })?;
     if !metadata.is_file() {
-        return Err(invalid(name, "not a regular file or exceeds byte limit"));
+        return Err(invalid(name, "not a regular file"));
     }
-    Ok(Some(file))
+    Ok(Some((file, metadata)))
 }
 
 pub(crate) fn open_file(
@@ -426,13 +428,9 @@ pub(crate) fn open_file(
     name: &str,
     limit: usize,
 ) -> Result<Option<File>, ContentError> {
-    let Some(file) = open_regular(root, name)? else {
+    let Some((file, metadata)) = open_regular(root, name)? else {
         return Ok(None);
     };
-    let metadata = file.metadata().map_err(|source| ContentError::Io {
-        asset: name.into(),
-        source,
-    })?;
     if metadata.len() > limit as u64 {
         return Err(invalid(name, "not a regular file or exceeds byte limit"));
     }
