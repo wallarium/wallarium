@@ -309,7 +309,7 @@ Worker'ы Scene (компиляция шейдеров, SceneScript), helper б�
 `top` нет.
 
 ```json
-{"version":7,"assignments":[
+{"version":11,"assignments":[
   {"output":"DP-1","project":"/abs/scene","fit":"contain"},
   {"output":"HDMI-A-1","project":"/abs/video","position":[0.5,0]}
 ]}
@@ -373,7 +373,7 @@ Worker'ы Scene (компиляция шейдеров, SceneScript), helper б�
 | `manager.power` | `battery` | `off` | Питание от батареи: системная батарея есть, и ни один внешний источник (сеть, USB, USB-C PD) не подключён. При `off` состояние питания не отслеживается |
 
 ```json
-{"version":5,
+{"version":11,
  "manager":{"power":{"idle":{"mode":"pause","after_s":900},"battery":{"mode":"reduce","fps":20}}},
  "assignments":[
   {"output":"DP-1","project":"/abs/project","fps":60,

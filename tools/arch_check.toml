@@ -708,9 +708,3 @@ check = "constants"
 path = "crates/wlr-app/tests/manager/control_v1_unit.rs"
 reason = "The manager unit tests still have v1 in their filename."
 debt = "protocol-version-names"
-
-[[exception]]
-check = "constants"
-path = "docs/behavior/configuration.md"
-reason = "Two desired.json examples still name older format versions."
-debt = "desired-version-docs"
