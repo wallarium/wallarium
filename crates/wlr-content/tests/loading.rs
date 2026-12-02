@@ -484,7 +484,7 @@ fn retained_project_snapshot_prevents_dispatch_properties_and_entry_rereads() {
 }
 
 #[test]
-fn authored_sound_objects_resolve_package_bytes_gain_modes_and_start_policy() {
+fn authored_sound_objects_resolve_packaged_sources_gain_modes_and_start_policy() {
     let fixture = Fixture::new();
     fixture.write(
         "scene.pkg",

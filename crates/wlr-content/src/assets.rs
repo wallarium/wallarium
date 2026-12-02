@@ -43,8 +43,8 @@ impl Assets {
         // setupAssetLocator); GIF-scene projects ship only `gifscene.pkg`.
         let mut packages = Vec::with_capacity(PACKAGE_NAMES.len());
         for name in PACKAGE_NAMES {
-            if let Some(file) = open_file(&root, name, limits.package_bytes)? {
-                packages.push(Package::parse(file, name, limits)?);
+            if let Some(file) = open_regular(&root, name)? {
+                packages.push(Package::parse(file, name)?);
             }
         }
         Ok(Self {
@@ -264,7 +264,7 @@ impl std::fmt::Debug for OwnedAudioRange {
 
 impl OwnedAudioRange {
     fn whole_file(file: File, name: &str) -> Result<Self, ContentError> {
-        let stamp = PackageStamp::read_named(&file, AUDIO_SOURCE_BYTES, name)?;
+        let stamp = PackageStamp::read_named(&file, name)?;
         Self::new(file, 0, stamp.len, stamp, name)
     }
 
@@ -346,7 +346,7 @@ impl OwnedAudioRange {
     /// # Errors
     /// Invalid for an observed source change; Io for a metadata syscall failure.
     pub fn verify_unchanged(&self) -> Result<(), ContentError> {
-        if PackageStamp::read_named(&self.file, self.stamp.len, &self.name)? != self.stamp {
+        if PackageStamp::read_named(&self.file, &self.name)? != self.stamp {
             return Err(invalid(&self.name, "audio source changed after resolution"));
         }
         Ok(())
@@ -388,11 +388,8 @@ pub(crate) fn open_root(path: &Path, asset: &str) -> Result<File, ContentError> 
     })
 }
 
-pub(crate) fn open_file(
-    root: &File,
-    name: &str,
-    limit: usize,
-) -> Result<Option<File>, ContentError> {
+/// Opens a regular file beneath the root and leaves any size limit to the caller.
+pub(crate) fn open_regular(root: &File, name: &str) -> Result<Option<File>, ContentError> {
     validate_name(name)?;
     let file = match fs_beneath::open_file(root, name) {
         Ok(file) => file,
@@ -418,7 +415,25 @@ pub(crate) fn open_file(
         asset: name.into(),
         source,
     })?;
-    if !metadata.is_file() || metadata.len() > limit as u64 {
+    if !metadata.is_file() {
+        return Err(invalid(name, "not a regular file or exceeds byte limit"));
+    }
+    Ok(Some(file))
+}
+
+pub(crate) fn open_file(
+    root: &File,
+    name: &str,
+    limit: usize,
+) -> Result<Option<File>, ContentError> {
+    let Some(file) = open_regular(root, name)? else {
+        return Ok(None);
+    };
+    let metadata = file.metadata().map_err(|source| ContentError::Io {
+        asset: name.into(),
+        source,
+    })?;
+    if metadata.len() > limit as u64 {
         return Err(invalid(name, "not a regular file or exceeds byte limit"));
     }
     Ok(Some(file))
@@ -522,13 +537,13 @@ struct PackageStamp {
 }
 
 impl PackageStamp {
-    fn read_named(file: &File, limit: u64, asset: &str) -> Result<Self, ContentError> {
+    fn read_named(file: &File, asset: &str) -> Result<Self, ContentError> {
         let metadata = file.metadata().map_err(|source| ContentError::Io {
             asset: asset.into(),
             source,
         })?;
-        if !metadata.is_file() || metadata.len() > limit {
-            return Err(invalid(asset, "not a regular file or exceeds byte limit"));
+        if !metadata.is_file() {
+            return Err(invalid(asset, "not a regular file"));
         }
         Ok(Self {
             len: metadata.len(),
@@ -541,9 +556,9 @@ impl PackageStamp {
 }
 
 impl Package {
-    fn parse(file: File, name: &'static str, limits: Limits) -> Result<Self, ContentError> {
+    fn parse(file: File, name: &'static str) -> Result<Self, ContentError> {
         let _trace = crate::load_trace::span(crate::load_trace::Phase::PackageRead);
-        let stamp = PackageStamp::read_named(&file, limits.package_bytes as u64, name)?;
+        let stamp = PackageStamp::read_named(&file, name)?;
         let mut reader = PackageReader {
             name,
             file: &file,
@@ -597,7 +612,7 @@ impl Package {
                 return Err(invalid(entry_name, "package entry extends beyond file"));
             }
         }
-        if PackageStamp::read_named(&file, limits.package_bytes as u64, name)? != stamp {
+        if PackageStamp::read_named(&file, name)? != stamp {
             return Err(invalid(name, "package changed while reading index"));
         }
         Ok(Self {
@@ -630,8 +645,8 @@ impl Package {
     }
 
     fn check_unchanged(&self) -> Result<(), ContentError> {
-        // Reuse the admitted file length as the cap, also refusing growth.
-        if PackageStamp::read_named(&self.file, self.stamp.len, self.name)? != self.stamp {
+        // A change in length or modification time invalidates the admitted index.
+        if PackageStamp::read_named(&self.file, self.name)? != self.stamp {
             return Err(invalid(self.name, "package changed after indexing"));
         }
         Ok(())

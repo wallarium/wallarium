@@ -176,8 +176,6 @@ pub(crate) fn unsupported(asset: &str, feature: impl Into<String>) -> ContentErr
 /// Maximum dimensions and byte budgets used before allocation or decoding.
 #[derive(Debug, Clone, Copy)]
 pub struct Limits {
-    /// Largest stored archive file; payload entries are read on demand.
-    pub package_bytes: usize,
     /// Largest individual asset.
     pub asset_bytes: usize,
     /// Largest JSON document.
@@ -192,7 +190,6 @@ pub struct Limits {
 impl Default for Limits {
     fn default() -> Self {
         Self {
-            package_bytes: 512 << 20,
             asset_bytes: 64 << 20,
             json_bytes: 4 << 20,
             texture_side: 16_384,
@@ -1403,7 +1400,6 @@ mod limits_tests {
     #[test]
     fn stored_package_default_does_not_expand_payload_or_decoded_budgets() {
         let limits = Limits::default();
-        assert_eq!(limits.package_bytes, 512 << 20);
         assert_eq!(limits.asset_bytes, 64 << 20);
         assert_eq!(limits.json_bytes, 4 << 20);
         assert_eq!(limits.texture_side, 16_384);

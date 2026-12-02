@@ -31,9 +31,9 @@ impl Drop for Temp {
     }
 }
 
-fn parse(bytes: &[u8], limits: Limits) -> Result<Package, ContentError> {
+fn parse(bytes: &[u8]) -> Result<Package, ContentError> {
     let temp = Temp::new();
-    Package::parse(temp.file(bytes), "scene.pkg", limits)
+    Package::parse(temp.file(bytes), "scene.pkg")
 }
 
 fn package(entries: &[(&str, u32, u32)], payload: &[u8]) -> Vec<u8> {
@@ -53,20 +53,17 @@ fn package(entries: &[(&str, u32, u32)], payload: &[u8]) -> Vec<u8> {
 #[test]
 fn pkg_rejects_truncation_duplicate_and_escaping_names() {
     let valid = package(&[("x", 0, 1)], &[42]);
-    let p = parse(&valid, Limits::default()).unwrap();
+    let p = parse(&valid).unwrap();
     assert_eq!(p.read("x", 1).unwrap().unwrap(), [42]);
     for n in 0..valid.len() {
-        assert!(
-            parse(&valid[..n], Limits::default()).is_err(),
-            "truncation {n}"
-        );
+        assert!(parse(&valid[..n]).is_err(), "truncation {n}");
     }
     for bad in [
         package(&[("x", 0, 1), ("x", 0, 1)], &[42]),
         package(&[("../x", 0, 1)], &[42]),
         package(&[("x", u32::MAX, 1)], &[42]),
     ] {
-        assert!(parse(&bad, Limits::default()).is_err());
+        assert!(parse(&bad).is_err());
     }
 }
 #[test]
@@ -97,14 +94,11 @@ fn decimal_package_family_uses_bounded_relative_entry_layout() {
     ] {
         let mut bytes = package(&[("a", 1, 2), ("b", 0, 1)], &[9, 8, 7]);
         bytes[4..12].copy_from_slice(version);
-        let parsed = parse(&bytes, Limits::default()).expect("decimal package");
+        let parsed = parse(&bytes).expect("decimal package");
         assert_eq!(parsed.read("a", 2).unwrap().unwrap(), [8, 7]);
         assert_eq!(parsed.read("b", 1).unwrap().unwrap(), [9]);
         bytes.pop();
-        assert!(
-            parse(&bytes, Limits::default()).is_err(),
-            "truncated {version:?}"
-        );
+        assert!(parse(&bytes).is_err(), "truncated {version:?}");
     }
 }
 #[test]
@@ -127,10 +121,7 @@ fn package_header_requires_exact_ascii_decimal_family() {
         bytes.extend_from_slice(header.as_bytes());
         bytes.extend_from_slice(&0u32.to_le_bytes());
         assert!(
-            matches!(
-                parse(&bytes, Limits::default()),
-                Err(ContentError::Unsupported { .. })
-            ),
+            matches!(parse(&bytes), Err(ContentError::Unsupported { .. })),
             "header {header:?}"
         );
     }
@@ -141,10 +132,7 @@ fn package_family_preserves_limits_and_table_validation() {
         let mut valid = package(&[("a", 1, 2), ("b", 0, 1)], &[9, 8, 7]);
         valid[4..12].copy_from_slice(header);
         for n in 0..valid.len() {
-            assert!(
-                parse(&valid[..n], Limits::default()).is_err(),
-                "truncation {header:?} at {n}"
-            );
+            assert!(parse(&valid[..n]).is_err(), "truncation {header:?} at {n}");
         }
         for entries in [
             vec![("a", 0, 1), ("a", 0, 1)],
@@ -157,37 +145,9 @@ fn package_family_preserves_limits_and_table_validation() {
         ] {
             let mut bytes = package(&entries, &[9]);
             bytes[4..12].copy_from_slice(header);
-            assert!(parse(&bytes, Limits::default()).is_err());
+            assert!(parse(&bytes).is_err());
         }
-        assert!(
-            parse(
-                &valid,
-                Limits {
-                    package_bytes: valid.len(),
-                    asset_bytes: 2,
-                    ..Limits::default()
-                }
-            )
-            .is_ok()
-        );
-        assert!(
-            parse(
-                &valid,
-                Limits {
-                    package_bytes: valid.len() - 1,
-                    ..Limits::default()
-                }
-            )
-            .is_err()
-        );
-        let indexed = parse(
-            &valid,
-            Limits {
-                asset_bytes: 1,
-                ..Limits::default()
-            },
-        )
-        .unwrap();
+        let indexed = parse(&valid).unwrap();
         assert!(
             indexed.read("a", 1).is_err(),
             "oversize is a requested-read refusal"
@@ -195,7 +155,7 @@ fn package_family_preserves_limits_and_table_validation() {
         assert_eq!(indexed.read("b", 1).unwrap().unwrap(), [9]);
         valid[12..16].copy_from_slice(&16_385u32.to_le_bytes());
         assert!(
-            matches!(parse(&valid, Limits::default()), Err(ContentError::Invalid { reason, .. }) if reason == "more than 16384 entries")
+            matches!(parse(&valid), Err(ContentError::Invalid { reason, .. }) if reason == "more than 16384 entries")
         );
     }
 }
@@ -208,26 +168,19 @@ fn namespace_rejects_absolute_parent_and_windows_separators() {
 }
 
 #[test]
-fn sparse_large_archive_reads_only_requested_range_and_defers_entry_cap() {
+fn sparse_package_beyond_512_mib_opens_and_reads_requested_range() {
     let temp = Temp::new();
-    let offset = 300u32 << 20;
+    let offset = 640u32 << 20;
     let index = package(&[("large.bin", 0, offset), ("tiny.bin", offset, 1)], &[]);
     let mut writer = File::create(temp.0.join("scene.pkg")).unwrap();
     writer.write_all(&index).unwrap();
     let total = index.len() as u64 + u64::from(offset) + 1;
+    assert!(total > 600 << 20);
     writer.set_len(total).unwrap();
     writer.write_all_at(&[73], total - 1).unwrap();
     // This fixture is sparse: it neither commits nor writes a large payload.
     assert!(writer.metadata().unwrap().blocks() * 512 < 1 << 20);
-    let assets = Assets::open(
-        &temp.0,
-        None,
-        Limits {
-            package_bytes: 320 << 20,
-            ..Limits::default()
-        },
-    )
-    .unwrap();
+    let assets = Assets::open(&temp.0, None, Limits::default()).unwrap();
     assert_eq!(
         assets.read_with_origin("tiny.bin").unwrap(),
         (vec![73], "package")
@@ -240,17 +193,6 @@ fn sparse_large_archive_reads_only_requested_range_and_defers_entry_cap() {
         cursor.stream_position().unwrap(),
         0,
         "index and payload use positional I/O"
-    );
-    assert!(
-        Assets::open(
-            &temp.0,
-            None,
-            Limits {
-                package_bytes: 256 << 20,
-                ..Limits::default()
-            }
-        )
-        .is_err()
     );
 }
 
@@ -287,16 +229,16 @@ fn index_rejects_oversized_strings_invalid_utf8_and_nonwrapping_ranges() {
     oversized[12..16].copy_from_slice(&1u32.to_le_bytes());
     oversized.extend_from_slice(&1025u32.to_le_bytes());
     assert!(
-        matches!(parse(&oversized, Limits::default()), Err(ContentError::Invalid { reason, .. }) if reason == "string exceeds 1024 bytes")
+        matches!(parse(&oversized), Err(ContentError::Invalid { reason, .. }) if reason == "string exceeds 1024 bytes")
     );
     let mut invalid_utf8 = package(&[("x", 0, 1)], &[4]);
     invalid_utf8[20] = 0xff;
     assert!(
-        matches!(parse(&invalid_utf8, Limits::default()), Err(ContentError::Invalid { reason, .. }) if reason.starts_with("invalid UTF-8"))
+        matches!(parse(&invalid_utf8), Err(ContentError::Invalid { reason, .. }) if reason.starts_with("invalid UTF-8"))
     );
     let wrapped = package(&[("x", u32::MAX, u32::MAX)], &[4]);
     assert!(
-        matches!(parse(&wrapped, Limits::default()), Err(ContentError::Invalid { reason, .. }) if reason == "package entry extends beyond file")
+        matches!(parse(&wrapped), Err(ContentError::Invalid { reason, .. }) if reason == "package entry extends beyond file")
     );
 }
 

@@ -171,7 +171,7 @@ fn relative_range_construction_rejects_overflow_and_beyond_file() {
         (3, 2, "audio range extends beyond file"),
     ] {
         let file = File::open(project.0.join("sound")).unwrap();
-        let stamp = PackageStamp::read_named(&file, AUDIO_SOURCE_BYTES, "sound").unwrap();
+        let stamp = PackageStamp::read_named(&file, "sound").unwrap();
         assert!(
             matches!(OwnedAudioRange::new(file, start, len, stamp, "sound"), Err(ContentError::Invalid { reason, .. }) if reason == expected)
         );
