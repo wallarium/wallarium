@@ -31,11 +31,15 @@ impl Drop for Project {
     }
 }
 
+fn inspect_project(project: &Path) -> Result<Inspect> {
+    inspect(project, &BTreeMap::new(), None, None, &StopToken::default())
+}
+
 #[test]
 fn web_project_reports_title_typed_properties_and_pointer_support() {
     let project = Project::new(json!({"type":"web","file":"index.html","title":"Clock",
         "general":{"properties":{"showclock":{"type":"bool","value":true,"text":"Show clock"}}}}));
-    let result = inspect(&project.0, &BTreeMap::new(), None).unwrap();
+    let result = inspect_project(&project.0).unwrap();
     assert_eq!(result.kind, ProjectKind::Web);
     assert_eq!(result.title.as_deref(), Some("Clock"));
     assert_eq!(result.verdict, Verdict::Supported {});
@@ -73,7 +77,7 @@ fn unity_webgl_project_has_a_supported_web_verdict() {
     )
     .unwrap();
 
-    let result = inspect(&project.0, &BTreeMap::new(), None).unwrap();
+    let result = inspect_project(&project.0).unwrap();
     assert_eq!(result.kind, ProjectKind::Web);
     assert_eq!(result.verdict, Verdict::Supported {});
 }
@@ -81,7 +85,7 @@ fn unity_webgl_project_has_a_supported_web_verdict() {
 #[test]
 fn video_project_has_no_pointer_input() {
     let project = Project::new(json!({"type":"video","file":"clip.mp4"}));
-    let result = inspect(&project.0, &BTreeMap::new(), None).unwrap();
+    let result = inspect_project(&project.0).unwrap();
     assert_eq!(result.kind, ProjectKind::Video);
     assert_eq!(result.title, None);
     assert!(matches!(
@@ -96,11 +100,7 @@ fn scene_pointer_capability_distinguishes_parallax_plain_and_unreadable_content(
 
     let scene = Project::new(json!({"type":"scene","file":"scene.json"}));
     let scene_file = scene.0.join("scene.json");
-    let inspect_scene = || {
-        inspect(&scene.0, &BTreeMap::new(), None)
-            .unwrap()
-            .capabilities
-    };
+    let inspect_scene = || inspect_project(&scene.0).unwrap().capabilities;
 
     std::fs::write(
         &scene_file,
@@ -133,10 +133,67 @@ fn scene_pointer_capability_distinguishes_parallax_plain_and_unreadable_content(
 }
 
 #[test]
+fn scene_with_parented_particle_is_unsupported_content() {
+    let scene = Project::new(json!({"type":"scene","file":"scene.json"}));
+    std::fs::write(
+        scene.0.join("scene.json"),
+        br#"{"general":{"orthogonalprojection":{"width":64,"height":64}},
+            "objects":[{"id":1,"name":"layer","image":"models/a.json"},
+            {"id":2,"name":"sparks","particle":"particles/p.json","parent":1}]}"#,
+    )
+    .unwrap();
+
+    let result = inspect_project(&scene.0).unwrap();
+    let Verdict::Unsupported { code, reason } = result.verdict else {
+        panic!("expected unsupported, got {:?}", result.verdict);
+    };
+    assert_eq!(code, "unsupported-content");
+    assert!(reason.contains("parented particle object"), "{reason}");
+    assert!(reason.contains("scene.json"), "{reason}");
+}
+
+#[test]
+fn scene_with_malformed_scene_json_is_invalid_content() {
+    let scene = Project::new(json!({"type":"scene","file":"scene.json"}));
+    std::fs::write(scene.0.join("scene.json"), br#"{"objects":["#).unwrap();
+
+    let result = inspect_project(&scene.0).unwrap();
+    let Verdict::Unsupported { code, reason } = result.verdict else {
+        panic!("expected unsupported, got {:?}", result.verdict);
+    };
+    assert_eq!(code, "invalid-content");
+    assert!(reason.contains("scene.json"), "{reason}");
+}
+
+#[test]
+fn loadable_scene_is_supported() {
+    let scene = Project::new(json!({"type":"scene","file":"scene.json"}));
+    let assets =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/scenes/layered-anchors");
+    std::fs::write(
+        scene.0.join("scene.json"),
+        br#"{"general":{"orthogonalprojection":{"width":8,"height":8}},
+            "objects":[{"image":"models/blue.json","origin":"4 4 0","size":"8 8"}]}"#,
+    )
+    .unwrap();
+
+    let dependencies = BTreeMap::new();
+    let stop = StopToken::default();
+    let result = inspect(&scene.0, &dependencies, Some(&assets), None, &stop).unwrap();
+    assert_eq!(result.verdict, Verdict::Supported {});
+    let verdict = verdict(&scene.0, &dependencies, Some(&assets), None, &stop).unwrap();
+    assert_eq!(verdict, result.verdict);
+    assert_eq!(
+        serde_json::to_string(&verdict).unwrap(),
+        r#"{"type":"supported"}"#
+    );
+}
+
+#[test]
 fn application_project_is_an_unsupported_verdict_not_an_error() {
     let root =
         Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/application/poison-package");
-    let result = inspect(&root, &BTreeMap::new(), None).unwrap();
+    let result = inspect_project(&root).unwrap();
     assert_eq!(result.kind, ProjectKind::Application);
     match result.verdict {
         Verdict::Unsupported { code, reason } => {
@@ -148,16 +205,59 @@ fn application_project_is_an_unsupported_verdict_not_an_error() {
 }
 
 #[test]
-fn unreadable_project_is_an_error() {
-    let error = inspect(
-        Path::new("/nonexistent-wlr-inspect-json"),
+fn verdict_of_application_project_matches_json_inspect() {
+    let root =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/application/poison-package");
+    let verdict = verdict(&root, &BTreeMap::new(), None, None, &StopToken::default()).unwrap();
+    assert_eq!(verdict, inspect_project(&root).unwrap().verdict);
+    assert!(matches!(verdict, Verdict::Unsupported { code, .. } if code == "application"));
+}
+
+#[test]
+fn video_verdict_ignores_shader_worker_path() {
+    let project = Project::new(json!({"type":"video","file":"clip.mp4"}));
+    let verdict = verdict(
+        &project.0,
         &BTreeMap::new(),
         None,
+        Some(Path::new("relative-worker")),
+        &StopToken::default(),
     )
-    .unwrap_err();
+    .unwrap();
+    assert_eq!(verdict, Verdict::Supported {});
+}
+
+#[test]
+fn cli_rejects_multiple_modes_or_shader_workers() {
+    for (args, reason) in [
+        (
+            &["--json", "project", "--verdict"][..],
+            "exactly one of --json or --verdict",
+        ),
+        (
+            &[
+                "--verdict",
+                "project",
+                "--shader-worker",
+                "/worker",
+                "--shader-worker",
+                "/worker",
+            ],
+            "--shader-worker supplied more than once",
+        ),
+    ] {
+        let args: Vec<_> = args.iter().map(|arg| (*arg).to_owned()).collect();
+        let error = cli(&args).unwrap_err();
+        assert!(error.to_string().contains(reason), "{error}");
+    }
+}
+
+#[test]
+fn unreadable_project_is_an_error() {
+    let error = inspect_project(Path::new("/nonexistent-wlr-inspect-json")).unwrap_err();
     assert!(format!("{error:#}").contains("resolving selected local wallpaper"));
     let project = Project::new(json!({"type":"scene"}));
-    assert!(inspect(&project.0, &BTreeMap::new(), None).is_err());
+    assert!(inspect_project(&project.0).is_err());
 }
 
 #[test]
@@ -175,7 +275,7 @@ fn every_schema_kind_converts_to_the_wire_schema() {
             "fancy":{"type":"Fancy","value":[1,2],"order":7}
         }}}),
     );
-    let result = inspect(&project.0, &BTreeMap::new(), None).unwrap();
+    let result = inspect_project(&project.0).unwrap();
     let kinds: Vec<_> = result.properties.iter().map(|p| p.kind.clone()).collect();
     assert_eq!(
         kinds,
@@ -212,7 +312,7 @@ fn property_schema_carries_file_type_directory_mode_editable_and_unknown_definit
             "open":fancy
         }}}),
     );
-    let result = inspect(&project.0, &BTreeMap::new(), None).unwrap();
+    let result = inspect_project(&project.0).unwrap();
     let by_name = |name: &str| {
         result
             .properties
@@ -242,7 +342,7 @@ fn shared_capability_comes_from_the_group_content_check() {
     use wlr_control::protocol::SharedSupport;
     for (kind, file) in [("scene", "scene.json"), ("video", "clip.mp4")] {
         let project = Project::new(json!({"type":kind,"file":file}));
-        let result = inspect(&project.0, &BTreeMap::new(), None).unwrap();
+        let result = inspect_project(&project.0).unwrap();
         assert_eq!(
             result.capabilities.shared,
             SharedSupport::Supported {},
@@ -251,7 +351,7 @@ fn shared_capability_comes_from_the_group_content_check() {
     }
 
     let web = Project::new(json!({"type":"web","file":"index.html"}));
-    let result = inspect(&web.0, &BTreeMap::new(), None).unwrap();
+    let result = inspect_project(&web.0).unwrap();
     let resolved = crate::project_selection::resolve(&web.0, &BTreeMap::new()).unwrap();
     let refusal = crate::config::shared::shared_compatibility(&resolved).unwrap_err();
     assert_eq!(
@@ -269,7 +369,7 @@ fn shared_capability_comes_from_the_group_content_check() {
 
     let root =
         Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/application/poison-package");
-    let result = inspect(&root, &BTreeMap::new(), None).unwrap();
+    let result = inspect_project(&root).unwrap();
     assert!(matches!(
         result.capabilities.shared,
         SharedSupport::Unsupported { ref code, .. } if code == "unsupported-wallpaper"
@@ -283,7 +383,7 @@ fn shared_capability_comes_from_the_group_content_check() {
 fn audio_reactive_capability_follows_the_static_analysis() {
     let reactive = |project: &Project| {
         serde_json::to_value(
-            inspect(&project.0, &BTreeMap::new(), None)
+            inspect_project(&project.0)
                 .unwrap()
                 .capabilities
                 .audio_reactive,
@@ -326,7 +426,7 @@ fn fit_capability_by_kind() {
     use wlr_control::protocol::{Fit, FitSupport};
     for (kind, file) in [("scene", "scene.json"), ("video", "clip.mp4")] {
         let project = Project::new(json!({"type":kind,"file":file}));
-        let result = inspect(&project.0, &BTreeMap::new(), None).unwrap();
+        let result = inspect_project(&project.0).unwrap();
         assert_eq!(
             result.capabilities.fit,
             FitSupport::Supported {
@@ -336,7 +436,7 @@ fn fit_capability_by_kind() {
         );
     }
     let web = Project::new(json!({"type":"web","file":"index.html"}));
-    let result = inspect(&web.0, &BTreeMap::new(), None).unwrap();
+    let result = inspect_project(&web.0).unwrap();
     assert!(matches!(
         &result.capabilities.fit,
         FitSupport::Unsupported { code, .. } if code == "web-unsupported"
@@ -346,7 +446,7 @@ fn fit_capability_by_kind() {
     assert_eq!(printed["capabilities"]["fit"]["code"], "web-unsupported");
     let root =
         Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/application/poison-package");
-    let result = inspect(&root, &BTreeMap::new(), None).unwrap();
+    let result = inspect_project(&root).unwrap();
     assert!(matches!(
         result.capabilities.fit,
         FitSupport::Unsupported { ref code, .. } if code == "unsupported-wallpaper"
@@ -367,7 +467,7 @@ fn playback_rate_capability_carries_the_range_or_the_refusal_code() {
     ];
     for (metadata, expected) in cases {
         let project = Project::new(metadata.clone());
-        let result = inspect(&project.0, &BTreeMap::new(), None).unwrap();
+        let result = inspect_project(&project.0).unwrap();
         let printed = serde_json::to_value(&result).unwrap();
         assert_eq!(
             printed["capabilities"]["playback_rate"], expected,
@@ -375,7 +475,7 @@ fn playback_rate_capability_carries_the_range_or_the_refusal_code() {
         );
     }
     let web = Project::new(json!({"type":"web","file":"index.html"}));
-    let printed = serde_json::to_value(inspect(&web.0, &BTreeMap::new(), None).unwrap()).unwrap();
+    let printed = serde_json::to_value(inspect_project(&web.0).unwrap()).unwrap();
     let rate = &printed["capabilities"]["playback_rate"];
     assert_eq!(rate["type"], "unsupported");
     assert_eq!(rate["code"], "web-unsupported");
@@ -387,7 +487,7 @@ fn playback_rate_capability_carries_the_range_or_the_refusal_code() {
 
     let root =
         Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/application/poison-package");
-    let printed = serde_json::to_value(inspect(&root, &BTreeMap::new(), None).unwrap()).unwrap();
+    let printed = serde_json::to_value(inspect_project(&root).unwrap()).unwrap();
     assert_eq!(
         printed["capabilities"]["playback_rate"]["code"],
         "kind-unsupported"

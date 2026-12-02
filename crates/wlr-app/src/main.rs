@@ -53,6 +53,7 @@ mod presentation;
 mod process_supervisor;
 mod project_selection;
 mod restart_policy;
+mod scene_admission;
 mod scene_audio;
 mod scene_pointer;
 mod scene_producer;
@@ -104,7 +105,8 @@ const HELP: &str = "wallarium — Rust/wgpu Wallpaper Engine scene player
 
 Usage:
   wallarium inspect PROJECT [--assets DIR]
-  wallarium inspect --json PROJECT [--assets DIR] [--dependency ID=ABS_ROOT]
+  wallarium inspect --json PROJECT [--assets DIR] [--dependency ID=ABS_ROOT] [--shader-worker PATH]
+  wallarium inspect --verdict PROJECT [--assets DIR] [--dependency ID=ABS_ROOT] [--shader-worker PATH]
   wallarium capture PROJECT [--assets DIR] [--output PNG]
       [--time SECONDS] [--epoch-millis MS] [--size WIDTHxHEIGHT] [--video-color gpu|cpu]
       [--scene-decoded-mib 1..1024] [--cursor X,Y]
@@ -125,6 +127,10 @@ Usage:
   wallarium manager serve|status|start|stop|apply|recover|quiesce
       --state-dir ABSOLUTE_DIR [--config FILE] [--output OUTPUT]
       (serve: [--intent-dir ABSOLUTE_DIR])
+
+Inspect --verdict prints only the verdict JSON. Any verdict exits 0.
+Parse or preparation errors exit nonzero. Inspect --shader-worker prepares
+scene shaders in a trusted worker.
 
 Manager serve is explicit and installs no OS autostart. Apply accepts pending
 intent; status distinguishes waiting/prepared/active and recovery-required.
@@ -251,7 +257,10 @@ fn main() -> Result<()> {
     }
     if args.peek().is_some_and(|command| command == "inspect") {
         let inspect: Vec<String> = args.collect();
-        if inspect.iter().any(|arg| arg == "--json") {
+        if inspect
+            .iter()
+            .any(|arg| matches!(arg.as_str(), "--json" | "--verdict"))
+        {
             return inspect_json::cli(&inspect[1..]);
         }
         return run_wallpaper(inspect.into_iter(), None);
@@ -920,15 +929,23 @@ fn run_wallpaper_group(
                 shader_worker.as_deref(),
                 &worker_stop,
             )?
-        } else if let Some(scene) = if command == "inspect" {
-            capture_script::load(
+        } else if command == "inspect" {
+            let Some(admitted) = scene_admission::load(
                 &resolved,
                 assets.as_deref(),
-                scene_cpu_budget,
                 shader_worker.as_deref(),
                 &worker_stop,
             )?
-        } else {
+            else {
+                return Ok(());
+            };
+            if let Some(programs) = admitted.scene_script_programs {
+                println!(
+                    "{programs} SceneScript programs for the whole-scene runtime; inspection does not execute JS"
+                );
+            }
+            admitted.scene
+        } else if let Some(scene) = {
             // Capture and live playback share one SceneScript path: a
             // persistent worker whose per-tick state drives renderer layers.
             let clock = if command == "capture" {

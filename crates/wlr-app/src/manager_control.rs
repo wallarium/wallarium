@@ -2580,7 +2580,15 @@ fn inspect_within(
                     |error| ErrorBody::new(ErrorCode::InvalidRequest, format!("{error:#}")),
                 )?;
             }
-            Box::new(move || crate::inspect_json::inspect(&project, &allowed, assets.as_deref()))
+            Box::new(move || {
+                crate::inspect_json::inspect(
+                    &project,
+                    &allowed,
+                    assets.as_deref(),
+                    None,
+                    &wlr_platform::StopToken::default(),
+                )
+            })
         }
         Subject::Assignment(assignment) => {
             Box::new(move || crate::inspect_json::inspect_assignment(&assignment))

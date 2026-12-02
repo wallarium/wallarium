@@ -7,21 +7,19 @@ use std::path::Path;
 use anyhow::{Context, Result};
 use wlr_content::{ResolvedProject, Scene, SceneCpuBudget, SceneScriptPlan};
 
-/// Returns `None` when the scene needs no scene runtime.
+/// Returns the scene and program count, or `None` when no scene runtime is needed.
+/// The caller can report the count in text inspection output.
 pub(crate) fn load(
     resolved: &ResolvedProject,
     assets: Option<&Path>,
     budget: SceneCpuBudget,
     shader_worker: Option<&Path>,
     stop: &wlr_platform::StopToken,
-) -> Result<Option<Scene>> {
+) -> Result<Option<(Scene, usize)>> {
     let Some(plan) = SceneScriptPlan::read(resolved, assets)? else {
         return Ok(None);
     };
-    println!(
-        "{} SceneScript programs for the whole-scene runtime; inspection does not execute JS",
-        plan.properties().count()
-    );
+    let programs = plan.properties().count();
     let outcome = plan.authored_outcome();
     let load = |options: Option<&wlr_content::SceneLoadOptions<'_>>| {
         plan.load_with_options(resolved, assets, &outcome, budget, options)
@@ -32,5 +30,5 @@ pub(crate) fn load(
     } else {
         load(None)?
     };
-    Ok(Some(scene))
+    Ok(Some((scene, programs)))
 }

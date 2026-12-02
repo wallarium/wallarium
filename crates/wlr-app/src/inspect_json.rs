@@ -1,11 +1,9 @@
-//! Typed project analysis: the manager's `inspect` request and
-//! `wallarium inspect --json PROJECT` print the same [`Inspect`].
+//! Typed project analysis for the manager's `inspect` request and
+//! `wallarium inspect --json PROJECT`.
 //!
-//! Like the text `inspect`, it opens no GPU, window or audio device and runs
-//! nothing from the project: it resolves the project (and its preset chain)
-//! and reports kind, title, a support verdict and typed property schemas.
-//! The verdict reuses the existing resolve preflight; it does not prepare the
-//! scene, so effect-level gaps are not yet reported as `partial`.
+//! Scene verdicts come from [`crate::scene_admission::verdict`], which loads
+//! scenes on the CPU without GPU access. Property schemas and capabilities
+//! come from static analysis. Inspection currently issues no `partial` verdicts.
 
 use std::{
     collections::BTreeMap,
@@ -17,6 +15,7 @@ use wlr_control::protocol::{
     Inspect, PlaybackRateSupport, ProjectKind, PropertySchema, SharedSupport, Support, ValueSource,
     Verdict, WallpaperCapabilities,
 };
+use wlr_platform::StopToken;
 
 /// Analyses `project` with explicit preset `dependencies`.
 ///
@@ -28,24 +27,65 @@ use wlr_control::protocol::{
 ///
 /// # Errors
 ///
-/// The project cannot be read or resolved (missing or malformed metadata,
-/// unsafe paths, a broken preset chain, invalid dependencies).
+/// The project cannot be resolved, or scene preparation fails without a content verdict.
 pub(crate) fn inspect(
     project: &Path,
     dependencies: &BTreeMap<String, PathBuf>,
     assets: Option<&Path>,
+    shader_worker: Option<&Path>,
+    stop: &StopToken,
 ) -> Result<Inspect> {
+    match resolve(project, dependencies, assets)? {
+        Resolution::Resolved(resolved) => {
+            let verdict = crate::scene_admission::verdict(&resolved, assets, shader_worker, stop)?;
+            analyse(&resolved, Values::Schema, assets, verdict)
+        }
+        Resolution::Unsupported(inspect) => Ok(inspect),
+    }
+}
+
+/// Returns only the support verdict of the selected project.
+///
+/// # Errors
+///
+/// The project cannot be resolved, or scene preparation fails without a content verdict.
+pub(crate) fn verdict(
+    project: &Path,
+    dependencies: &BTreeMap<String, PathBuf>,
+    assets: Option<&Path>,
+    shader_worker: Option<&Path>,
+    stop: &StopToken,
+) -> Result<Verdict> {
+    match resolve(project, dependencies, assets)? {
+        Resolution::Resolved(resolved) => {
+            crate::scene_admission::verdict(&resolved, assets, shader_worker, stop)
+        }
+        Resolution::Unsupported(inspect) => Ok(inspect.verdict),
+    }
+}
+
+enum Resolution {
+    Resolved(wlr_content::ResolvedProject),
+    Unsupported(Inspect),
+}
+
+fn resolve(
+    project: &Path,
+    dependencies: &BTreeMap<String, PathBuf>,
+    assets: Option<&Path>,
+) -> Result<Resolution> {
     if let Some(assets) = assets {
         ensure!(
             assets.is_absolute(),
             "assets directory must be an absolute path"
         );
     }
-    let resolved = match crate::project_selection::resolve(project, dependencies) {
-        Ok(resolved) => resolved,
-        Err(error) => return unsupported(&error).ok_or(error),
-    };
-    analyse(&resolved, Values::Schema, assets)
+    match crate::project_selection::resolve(project, dependencies) {
+        Ok(resolved) => Ok(Resolution::Resolved(resolved)),
+        Err(error) => unsupported(&error)
+            .map(Resolution::Unsupported)
+            .ok_or(error),
+    }
 }
 
 /// Analyses the saved `assignment` of an output: its project, preset and user
@@ -59,12 +99,15 @@ pub(crate) fn inspect_assignment(assignment: &crate::config::Assignment) -> Resu
         Ok(resolved) => resolved,
         Err(error) => return unsupported(&error).ok_or(error),
     };
+    let assets = assignment.assets.as_deref();
+    let verdict = crate::scene_admission::verdict(&resolved, assets, None, &StopToken::default())?;
     analyse(
         &resolved,
         Values::Effective {
             preset: assignment.preset.clone(),
         },
-        assignment.assets.as_deref(),
+        assets,
+        verdict,
     )
 }
 
@@ -80,6 +123,7 @@ fn analyse(
     resolved: &wlr_content::ResolvedProject,
     values: Values,
     assets: Option<&Path>,
+    verdict: Verdict,
 ) -> Result<Inspect> {
     let metadata = resolved.project();
     let kind = metadata.kind();
@@ -113,7 +157,7 @@ fn analyse(
             _ => ProjectKind::Unsupported,
         },
         title: metadata.title().map(str::to_owned),
-        verdict: Verdict::Supported {},
+        verdict,
         properties,
         preset: match values {
             Values::Schema => None,
@@ -244,41 +288,93 @@ fn unsupported(error: &anyhow::Error) -> Option<Inspect> {
     })
 }
 
-/// `wallarium inspect --json PROJECT [--assets DIR] [--dependency ID=ROOT]…`:
-/// prints the [`Inspect`] object (without `type`) to stdout.
+/// Prints the [`Inspect`] object for `--json` or just the [`Verdict`] for `--verdict`.
+///
+/// # Errors
+///
+/// Invalid arguments, project analysis failures, or errors serializing the result.
 pub(crate) fn cli(args: &[String]) -> Result<()> {
+    enum Mode {
+        Json,
+        Verdict,
+    }
+
+    let mut mode = None;
     let mut project = None;
     let mut assets = None;
     let mut dependencies = BTreeMap::new();
+    let mut shader_worker = None;
     let mut args = args.iter();
     while let Some(arg) = args.next() {
         match arg.as_str() {
-            "--json" => {}
+            "--json" | "--verdict" => {
+                ensure!(
+                    mode.is_none(),
+                    "inspect requires exactly one of --json or --verdict"
+                );
+                mode = Some(if arg == "--json" {
+                    Mode::Json
+                } else {
+                    Mode::Verdict
+                });
+            }
             "--assets" => {
                 assets = Some(PathBuf::from(
-                    args.next().context("missing value after --assets")?,
+                    args.next()
+                        .filter(|value| !value.starts_with("--"))
+                        .context("missing value after --assets")?,
                 ));
             }
             "--dependency" => crate::project_selection::argument(
                 &mut dependencies,
                 args.next().context("missing value after --dependency")?,
             )?,
+            "--shader-worker" => {
+                ensure!(
+                    shader_worker.is_none(),
+                    "--shader-worker supplied more than once"
+                );
+                shader_worker = Some(PathBuf::from(
+                    args.next()
+                        .filter(|value| !value.starts_with("--"))
+                        .context("missing value after --shader-worker")?,
+                ));
+            }
             other if other.starts_with("--") => {
-                bail!("inspect --json accepts only PROJECT, --assets and --dependency, not {other}")
+                bail!(
+                    "inspect --json/--verdict accepts only PROJECT, --assets, --dependency and --shader-worker, not {other}"
+                )
             }
             other => {
-                ensure!(project.is_none(), "inspect --json takes one PROJECT");
+                ensure!(project.is_none(), "inspect takes one PROJECT");
                 project = Some(PathBuf::from(other));
             }
         }
     }
+    let mode = mode.context("inspect requires exactly one of --json or --verdict")?;
     let project = project.context("project directory is required; use --help for usage")?;
     let assets = assets
         .map(|assets| std::path::absolute(&assets))
         .transpose()
         .context("resolving --assets")?;
-    let result = inspect(&project, &dependencies, assets.as_deref())?;
-    println!("{}", serde_json::to_string_pretty(&result)?);
+    let mut stop = StopToken::default();
+    let _signals = if shader_worker.is_some() {
+        Some(crate::termination::install(&mut stop)?)
+    } else {
+        None
+    };
+    let assets = assets.as_deref();
+    let shader_worker = shader_worker.as_deref();
+    match mode {
+        Mode::Json => {
+            let result = inspect(&project, &dependencies, assets, shader_worker, &stop)?;
+            println!("{}", serde_json::to_string_pretty(&result)?);
+        }
+        Mode::Verdict => {
+            let result = verdict(&project, &dependencies, assets, shader_worker, &stop)?;
+            println!("{}", serde_json::to_string(&result)?);
+        }
+    }
     Ok(())
 }
 
