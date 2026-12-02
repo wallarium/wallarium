@@ -332,13 +332,8 @@ fn deterministic_cold_warm_work_and_capacity_microbenchmark() {
 }
 
 #[test]
-#[ignore = "one central GPU sequence for both birth cache and caller scratch; fresh WLR_PARTICLE_BIRTH_EVIDENCE"]
+#[ignore = "Vulkan GPU"]
 fn visible_cached_births_and_scratch_match_reference_across_time_repeat_and_seek() {
-    use crate::scene_snapshot_tests::controls;
-    let root = std::path::PathBuf::from(
-        std::env::var_os("WLR_PARTICLE_BIRTH_EVIDENCE").expect("fresh evidence path"),
-    );
-    controls::directory(&root).unwrap();
     let mut s = rich();
     s.perspective = false;
     s.rate = 4.;
@@ -394,7 +389,6 @@ fn visible_cached_births_and_scratch_match_reference_across_time_repeat_and_seek
     let large = ImageTarget::new(&gpu, 64, 32, wgpu::TextureFormat::Rgba8Unorm).unwrap();
     let uploads = cached.source_upload_count();
     let mut last_visible = None;
-    let mut metrics = String::new();
     let mut replay = None;
     for (step, millis) in [0, 500, 500, 1500, 0, 1000, 100_000, 500]
         .into_iter()
@@ -411,16 +405,8 @@ fn visible_cached_births_and_scratch_match_reference_across_time_repeat_and_seek
             assert_eq!(stats.outputs, 2);
             assert_eq!(stats.compositions, 2);
             assert_eq!(stats.effect_passes, 0);
-            metrics.push_str(&format!(
-                "step={step} optimized={optimized} stats={stats:?}\n"
-            ));
-            for (name, target, size) in [("small", &small, [32, 16]), ("large", &large, [64, 32])] {
+            for (target, size) in [(&small, [32, 16]), (&large, [64, 32])] {
                 let pixels = crate::readback(&gpu, target, size).unwrap();
-                controls::write_new(
-                    &root.join(format!("{step}-{optimized}-{name}.rgba")),
-                    &pixels,
-                )
-                .unwrap();
                 if optimized {
                     comparison.push(pixels);
                 } else {
@@ -458,5 +444,4 @@ fn visible_cached_births_and_scratch_match_reference_across_time_repeat_and_seek
         assert!(spare.capacity() <= MAX_RETAINED_BIRTHS);
         assert!(!spare.is_empty() || millis == 0);
     }
-    controls::write_new(&root.join("sequence.txt"), metrics.as_bytes()).unwrap();
 }

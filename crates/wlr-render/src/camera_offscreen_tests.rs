@@ -467,38 +467,11 @@ fn independent_bloom_reference_has_a_fixed_strength_five_literal() {
 mod offscreen {
     use super::*;
     use crate::{Gpu, SceneRenderer};
-    use std::fs::{DirBuilder, File, OpenOptions};
-    use std::io::{Read, Write};
-    use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
-    use std::path::{Path, PathBuf};
-    use std::time::{Duration, Instant};
+    use std::fs::{self, File};
+    use std::io::Read;
+    use std::path::Path;
+    use std::time::Duration;
 
-    fn directory(path: &Path) -> Result<(), String> {
-        DirBuilder::new()
-            .mode(0o700)
-            .create(path)
-            .map_err(|e| format!("{}: {e}", path.display()))
-    }
-    fn write(path: &Path, bytes: &[u8]) -> Result<(), String> {
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(path)
-            .map_err(|e| format!("{}: {e}", path.display()))?;
-        file.write_all(bytes)
-            .and_then(|()| file.sync_all())
-            .map_err(|e| e.to_string())
-    }
-    fn path_from_env(name: &str) -> Result<PathBuf, String> {
-        let path = std::env::var_os(name)
-            .map(PathBuf::from)
-            .ok_or_else(|| format!("{name} required; no skip-success"))?;
-        if !path.is_absolute() {
-            return Err(format!("{name} must be absolute"));
-        }
-        Ok(path)
-    }
     fn data_file(path: &Path, expected: &[u8]) -> Result<Vec<u8>, String> {
         let mut bytes = Vec::new();
         File::open(path)
@@ -517,21 +490,14 @@ mod offscreen {
     fn frame_name(seconds: u32) -> String {
         format!("expected-{seconds}s.rgba")
     }
-    fn contract() -> &'static [u8] {
-        b"CAMGPU first-party public SceneRenderer proof.\nGeometry exact0LSB allRGBA; Bloom<=2LSB allRGBA; exactalpha255.\nExpected/wrong bytes frozen by CPU-only selector BEFORE GPU, no overwrite.\nIndependent f64 pixel-center inverse quads; analytic heldtarget1-exp(-kt); surface(.75,.25).\nBloom is independent four-fetch extraction/literal13taps/per-passRGBA8, after shifted completedscene and before one cover.\nNo production camera/map/transform/sampling helper used by oracle.\nRoot native appointment +external freshELF/wall/RSS guard required;90s betweenops is not driver interruption.\nNo OS input/App/compositor/currentwallpaper/Windows or actualproject pixel claim.\n"
-    }
     fn freeze(root: &Path) -> Result<(), String> {
-        write(&root.join("contract.txt"), contract())?;
         for p in PROFILES {
             let folder = root.join(p.name);
-            directory(&folder)?;
-            let dto = scene(p).parallax;
-            write(&folder.join("profile.txt"),format!(
-                "scene={:?}\noutput={:?}\nideal_amount={}\nideal_influence={}\nideal_rate={}\nactual_f32_DTO={dto:?}\nBloom={}\nreference_moving_origin={:?}\nreference_moving_size={:?}\nreference_angle={}\nreference_depth={:?}\nsource=flatRGBA/opaque/noAA\nhistory=advance0/capture0; setheld; advance1/capture1; capturetime2/repeat1; advance2/capture2\nfirstprofile_lifecycle=reanchor50,setNone,capture2; reset51,capture0\n",
-                p.extent,p.output,p.amount,p.influence,p.rate,p.bloom,p.moving.origin,p.moving.size,p.moving.angle,p.moving.depth).as_bytes())?;
+            fs::create_dir_all(&folder).map_err(|e| e.to_string())?;
             for second in 0..=2 {
                 let image = expected(p, f64::from(second), Wrong::None);
-                write(&folder.join(frame_name(second)), &image.rgba)?;
+                fs::write(folder.join(frame_name(second)), &image.rgba)
+                    .map_err(|e| e.to_string())?;
             }
             let correct = expected(p, 1.0, Wrong::None);
             let variants = if p.name == PROFILES[0].name {
@@ -545,23 +511,14 @@ mod offscreen {
                 ]
             };
             // No-advance2s is separately observable from the correctly held1s.
-            let time_difference = sensitivity(&correct, &expected(p, 2.0, Wrong::None));
-            write(
-                &folder.join("distinct-1s-2s.txt"),
-                format!("{time_difference:?}\n").as_bytes(),
-            )?;
-            time_difference?;
+            sensitivity(&correct, &expected(p, 2.0, Wrong::None))?;
             for (name, wrong) in variants {
                 let image = expected(p, 1.0, wrong);
-                let diff = sensitivity(&correct, &image);
                 let wrong_passes =
                     pixel_predicate(&image.rgba, &correct.rgba, if p.bloom { 2 } else { 0 })?;
-                write(&folder.join(format!("wrong-{name}.rgba")), &image.rgba)?;
-                write(
-                    &folder.join(format!("negative-{name}.txt")),
-                    format!("max={diff:?}\nrequiredRGB>=8\nsame_positive_predicate_pass={wrong_passes}\n").as_bytes(),
-                )?;
-                diff.map_err(|e| format!("{} / {name}: {e}", p.name))?;
+                fs::write(folder.join(format!("wrong-{name}.rgba")), &image.rgba)
+                    .map_err(|e| e.to_string())?;
+                sensitivity(&correct, &image).map_err(|e| format!("{} / {name}: {e}", p.name))?;
                 if wrong_passes {
                     return Err(format!(
                         "wrong variant passed the positive pixel predicate: {name}"
@@ -576,7 +533,6 @@ mod offscreen {
         frames: [Vec<u8>; 3],
     }
     fn load_frozen(root: &Path) -> Result<Vec<Frozen>, String> {
-        data_file(&root.join("contract.txt"), contract())?;
         let mut frozen = Vec::new();
         for p in PROFILES {
             let path = root.join(p.name);
@@ -616,13 +572,11 @@ mod offscreen {
         capture_time: Duration,
         expected: &'a [u8],
         repeat: Option<&'a [u8]>,
-        deadline: Instant,
     }
     fn capture(
         gpu: &Gpu,
         renderer: &mut SceneRenderer,
         p: Profile,
-        folder: &Path,
         step: Step<'_>,
     ) -> Result<Vec<u8>, String> {
         let Step {
@@ -630,15 +584,7 @@ mod offscreen {
             capture_time,
             expected,
             repeat,
-            deadline,
         } = step;
-        if Instant::now() >= deadline {
-            write(
-                &folder.join(format!("{label}.txt")),
-                b"between-operation90s guard expired before driver call\n",
-            )?;
-            return Err("between-operation90s guard expired (not driver interruption)".into());
-        }
         let internal = gpu.device.push_error_scope(wgpu::ErrorFilter::Internal);
         let memory = gpu.device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
         let validation = gpu.device.push_error_scope(wgpu::ErrorFilter::Validation);
@@ -648,46 +594,27 @@ mod offscreen {
         let validation = pollster::block_on(validation.pop());
         let memory = pollster::block_on(memory.pop());
         let internal = pollster::block_on(internal.pop());
-        let driver_error = validation.or(memory).or(internal).map(|e| e.to_string());
-        let (actual, error) = match result {
-            Ok(bytes) => (bytes, driver_error),
-            Err(e) => (Vec::new(), Some(e)),
-        };
-        write(&folder.join(format!("{label}.rgba")), &actual)?;
-        let diff = maximum(&actual, expected);
-        let same = repeat.map(|prior| prior == actual.as_slice());
-        let alpha = actual.as_chunks::<4>().0.iter().all(|p| p[3] == 255);
-        let admitted = pixel_predicate(&actual, expected, if p.bloom { 2 } else { 0 });
-        write(&folder.join(format!("{label}.txt")),format!(
-            "driver_error={error:?}\nmax_rgba={diff:?}\nexact_alpha255={alpha}\nrepeat_exact={same:?}\ngeometry0LSB_or_Bloom2LSB={}\npositive_pixel_predicate={admitted:?}\ncapture_time={capture_time:?}\n",
-            if p.bloom{2}else{0}).as_bytes())?;
-        if let Some(error) = error {
+        let actual = result.map_err(|error| format!("{label}: driver error: {error}"))?;
+        if let Some(error) = validation.or(memory).or(internal) {
             return Err(format!("{label}: driver error: {error}"));
         }
-        if !admitted? || same == Some(false) {
+        let same = repeat.map(|prior| prior == actual.as_slice());
+        if !pixel_predicate(&actual, expected, if p.bloom { 2 } else { 0 })? || same == Some(false)
+        {
             return Err(format!(
-                "{} / {label}: frozen image admission failed",
-                p.name
+                "{} / {label}: frozen image admission failed: max diff={:?}, repeat exact={same:?}",
+                p.name,
+                maximum(&actual, expected)?
             ));
         }
         Ok(actual)
     }
-    fn run(fixture_root: &Path, root: &Path) -> Result<(), String> {
-        let frozen = load_frozen(fixture_root)?; // allgoldens/negatives checked BEFORE Gpu::new
-        write(&root.join("contract.txt"), contract())?;
+    fn run(fixture_root: &Path) -> Result<(), String> {
+        // Check the expected frames and negative controls before creating the GPU.
+        let frozen = load_frozen(fixture_root)?;
         let gpu = Gpu::new(Gpu::instance(), None).map_err(|e| e.to_string())?;
-        write(
-            &root.join("adapter.txt"),
-            format!("{:?}\n", gpu.adapter.get_info()).as_bytes(),
-        )?;
-        let deadline = Instant::now() + Duration::from_secs(90);
         for fixture in frozen {
-            if Instant::now() >= deadline {
-                return Err("90s betweenfixture guard expired (not driverinterrupt)".into());
-            }
             let p = fixture.profile;
-            let folder = root.join(p.name);
-            directory(&folder)?;
             let internal = gpu.device.push_error_scope(wgpu::ErrorFilter::Internal);
             let memory = gpu.device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
             let validation = gpu.device.push_error_scope(wgpu::ErrorFilter::Validation);
@@ -699,139 +626,104 @@ mod offscreen {
             if let Some(error) = v.or(m).or(i) {
                 renderer = Err(error.to_string());
             }
-            if let Err(error) = &renderer {
-                write(&folder.join("initialization-error.txt"), error.as_bytes())?;
-            }
             let mut renderer = renderer?;
-            let history = (|| {
+            renderer
+                .advance_camera(Duration::ZERO)
+                .map_err(|e| e.to_string())?;
+            capture(
+                &gpu,
+                &mut renderer,
+                p,
+                Step {
+                    label: "anchor0",
+                    capture_time: Duration::ZERO,
+                    expected: &fixture.frames[0],
+                    repeat: None,
+                },
+            )?;
+            renderer
+                .set_camera_sample(Some([0.75, 0.25]), p.output)
+                .map_err(|e| e.to_string())?;
+            renderer
+                .advance_camera(Duration::from_secs(1))
+                .map_err(|e| e.to_string())?;
+            let held = capture(
+                &gpu,
+                &mut renderer,
+                p,
+                Step {
+                    label: "held1",
+                    capture_time: Duration::from_secs(1),
+                    expected: &fixture.frames[1],
+                    repeat: None,
+                },
+            )?;
+            // Changing render time without advance must not move camera state.
+            capture(
+                &gpu,
+                &mut renderer,
+                p,
+                Step {
+                    label: "repeat1-capturetime2",
+                    capture_time: Duration::from_secs(2),
+                    expected: &fixture.frames[1],
+                    repeat: Some(&held),
+                },
+            )?;
+            renderer
+                .advance_camera(Duration::from_secs(2))
+                .map_err(|e| e.to_string())?;
+            let two = capture(
+                &gpu,
+                &mut renderer,
+                p,
+                Step {
+                    label: "held2",
+                    capture_time: Duration::from_secs(2),
+                    expected: &fixture.frames[2],
+                    repeat: None,
+                },
+            )?;
+            if two == held {
+                return Err("explicit2s advance did not produce distinct image".into());
+            }
+            if p.name == PROFILES[0].name {
+                renderer.reanchor_camera(Duration::from_secs(50));
                 renderer
-                    .advance_camera(Duration::ZERO)
+                    .set_camera_sample(None, p.output)
                     .map_err(|e| e.to_string())?;
                 capture(
                     &gpu,
                     &mut renderer,
                     p,
-                    &folder,
                     Step {
-                        label: "anchor0",
-                        capture_time: Duration::ZERO,
+                        label: "reanchor50",
+                        capture_time: Duration::from_secs(50),
+                        expected: &fixture.frames[2],
+                        repeat: Some(&two),
+                    },
+                )?;
+                renderer.reset_camera(Duration::from_secs(51));
+                capture(
+                    &gpu,
+                    &mut renderer,
+                    p,
+                    Step {
+                        label: "reset51",
+                        capture_time: Duration::from_secs(51),
                         expected: &fixture.frames[0],
                         repeat: None,
-                        deadline,
                     },
                 )?;
-                renderer
-                    .set_camera_sample(Some([0.75, 0.25]), p.output)
-                    .map_err(|e| e.to_string())?;
-                renderer
-                    .advance_camera(Duration::from_secs(1))
-                    .map_err(|e| e.to_string())?;
-                let held = capture(
-                    &gpu,
-                    &mut renderer,
-                    p,
-                    &folder,
-                    Step {
-                        label: "held1",
-                        capture_time: Duration::from_secs(1),
-                        expected: &fixture.frames[1],
-                        repeat: None,
-                        deadline,
-                    },
-                )?;
-                // Changing render time without advance must not move camera state.
-                capture(
-                    &gpu,
-                    &mut renderer,
-                    p,
-                    &folder,
-                    Step {
-                        label: "repeat1-capturetime2",
-                        capture_time: Duration::from_secs(2),
-                        expected: &fixture.frames[1],
-                        repeat: Some(&held),
-                        deadline,
-                    },
-                )?;
-                renderer
-                    .advance_camera(Duration::from_secs(2))
-                    .map_err(|e| e.to_string())?;
-                let two = capture(
-                    &gpu,
-                    &mut renderer,
-                    p,
-                    &folder,
-                    Step {
-                        label: "held2",
-                        capture_time: Duration::from_secs(2),
-                        expected: &fixture.frames[2],
-                        repeat: None,
-                        deadline,
-                    },
-                )?;
-                if two == held {
-                    return Err("explicit2s advance did not produce distinct image".into());
-                }
-                if p.name == PROFILES[0].name {
-                    renderer.reanchor_camera(Duration::from_secs(50));
-                    renderer
-                        .set_camera_sample(None, p.output)
-                        .map_err(|e| e.to_string())?;
-                    capture(
-                        &gpu,
-                        &mut renderer,
-                        p,
-                        &folder,
-                        Step {
-                            label: "reanchor50",
-                            capture_time: Duration::from_secs(50),
-                            expected: &fixture.frames[2],
-                            repeat: Some(&two),
-                            deadline,
-                        },
-                    )?;
-                    renderer.reset_camera(Duration::from_secs(51));
-                    capture(
-                        &gpu,
-                        &mut renderer,
-                        p,
-                        &folder,
-                        Step {
-                            label: "reset51",
-                            capture_time: Duration::from_secs(51),
-                            expected: &fixture.frames[0],
-                            repeat: None,
-                            deadline,
-                        },
-                    )?;
-                }
-                Ok::<_, String>(())
-            })();
-            write(
-                &folder.join("history-result.txt"),
-                format!("{history:?}\n").as_bytes(),
-            )?;
-            history?;
+            }
         }
         Ok(())
     }
     #[test]
-    #[ignore = "CPU-only expected/wrong-byte freeze; explicit fresh private path required"]
-    fn freeze_independent_camera_masks_cpu_only() -> Result<(), String> {
-        let root = path_from_env("WLR_CAMERA_FIXTURES")?;
-        directory(&root)?;
-        let result = freeze(&root);
-        write(&root.join("result.txt"), format!("{result:?}\n").as_bytes())?;
-        result
-    }
-    #[test]
-    #[ignore = "requires Root GPU appointment, fresh ELF and external wall/RSS guard"]
+    #[ignore = "Vulkan GPU"]
     fn public_camera_history_masks_actual_rate_and_bloom_order() -> Result<(), String> {
-        let fixtures = path_from_env("WLR_CAMERA_FIXTURES")?;
-        let root = path_from_env("WLR_CAMERA_EVIDENCE")?;
-        directory(&root)?;
-        let result = run(&fixtures, &root);
-        write(&root.join("result.txt"), format!("{result:?}\n").as_bytes())?;
-        result
+        let dir = tempfile::TempDir::new().map_err(|e| e.to_string())?;
+        freeze(dir.path())?;
+        run(dir.path())
     }
 }

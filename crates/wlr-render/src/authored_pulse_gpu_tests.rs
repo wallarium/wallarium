@@ -1,10 +1,10 @@
 //! Ignored production-path pulse proof; no native parity or saturation-specific claim.
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::time::{Duration, Instant};
 
 use wlr_content::{ImageEffect, PassTexture, Scene, SceneLoadOptions};
 
-use super::{directory, max_diff, rgba_tex, write_new};
+use super::{max_diff, put, rgba_tex};
 use crate::{Gpu, PreparedPass, SceneRenderer, readback};
 
 const EXTENT: [u32; 2] = [2, 2];
@@ -101,11 +101,10 @@ const CONTROLS: [Control; 4] = [
 
 struct Loaded {
     scene: Scene,
-    directory: PathBuf,
     expected: [[u8; 16]; 2],
 }
 
-// Independent scalar reference, evaluated and persisted before Gpu exists.
+// Independent scalar reference, evaluated before Gpu exists.
 // Nearest-clamp2x2 and literal fixed times avoid sampling-filter ambiguity.
 fn expected(control: &Control, seconds: u64) -> [u8; 16] {
     let time = seconds as f64;
@@ -143,10 +142,9 @@ fn expected(control: &Control, seconds: u64) -> [u8; 16] {
 }
 
 fn make_fixture(root: &Path, control: &Control) -> Result<(), String> {
-    for name in ["shaders", "materials", "models", "effects"] {
-        directory(&root.join(name))?;
+    for name in ["shaders", "materials", "models", "effects/pulse"] {
+        std::fs::create_dir_all(root.join(name)).map_err(|error| error.to_string())?;
     }
-    directory(&root.join("effects/pulse"))?;
     let scene = format!(
         r#"{{"general":{{"orthogonalprojection":{{"width":2,"height":2}}}},"objects":[{{"image":"models/source.json","size":"2 2","effects":[{{"file":"effects/pulse/effect.json","passes":[{{"combos":{{"AUDIOPROCESSING":0,"MASK":{}}}}}]}}]}}]}}"#,
         u8::from(control.mask),
@@ -162,7 +160,7 @@ fn make_fixture(root: &Path, control: &Control) -> Result<(), String> {
         ("shaders/genericimage2.frag", include_bytes!("../../wlr-content/tests/fixtures/genericimage2.frag")),
         ("shaders/renamed-pulse-probe.vert", VERTEX.as_bytes()),
     ] {
-        write_new(&root.join(name), bytes)?;
+        put(&root.join(name), bytes)?;
     }
     let fragment = if control.old_motion {
         FRAGMENT.replace(
@@ -172,7 +170,7 @@ fn make_fixture(root: &Path, control: &Control) -> Result<(), String> {
     } else {
         FRAGMENT.to_owned()
     };
-    write_new(
+    put(
         &root.join("shaders/renamed-pulse-probe.frag"),
         fragment.as_bytes(),
     )?;
@@ -190,13 +188,13 @@ fn make_fixture(root: &Path, control: &Control) -> Result<(), String> {
         source.extend_from_slice(&SOURCE.repeat(2));
         source.extend_from_slice(&[255, 0, 255, 255].repeat(2));
     }
-    write_new(&root.join("materials/source.tex"), &source)?;
+    put(&root.join("materials/source.tex"), &source)?;
     for (name, red) in [("pulse-noise", &NOISE), ("pulse-mask", &MASK)] {
         if name == "pulse-mask" && !control.mask {
             continue;
         }
         let pixels = red.iter().flat_map(|&r| [r, 0, 0, 255]).collect();
-        write_new(
+        put(
             &root.join(format!("materials/{name}.tex")),
             &rgba_tex(3, &[(EXTENT, pixels)])?,
         )?;
@@ -207,21 +205,8 @@ fn make_fixture(root: &Path, control: &Control) -> Result<(), String> {
 fn prepare(root: &Path, worker: &Path, deadline: Instant) -> Result<Vec<Loaded>, String> {
     let mut loaded = Vec::with_capacity(CONTROLS.len());
     for control in &CONTROLS {
-        if Instant::now() >= deadline {
-            return Err("internal100s guard expired before Scene preparation".into());
-        }
-        let path = root.join(control.name);
-        directory(&path)?;
+        let project = root.join(control.name);
         let expected = TIMES.map(|time| expected(control, time));
-        for (time, rgba) in TIMES.into_iter().zip(&expected) {
-            write_new(&path.join(format!("expected-{time}.rgba")), rgba)?;
-        }
-        write_new(&path.join("admission.txt"), format!(
-            "name={}\nmask={}\nold_motion_negative={}\nformat=Rgba8Unorm\nextent={EXTENT:?}\ntimes={TIMES:?}\nsource_storage=[4,2]\nsource_logical=[2,2]\nmax_lsb_all_rgba={MAX_LSB}\nnegative_min_rgb_lsb={MIN_NEGATIVE_RGB_LSB}\n",
-            control.name, control.mask, control.old_motion,
-        ).as_bytes())?;
-        let project = path.join("project");
-        directory(&project)?;
         make_fixture(&project, control)?;
         let metadata = wlr_content::load_project(&project).map_err(|error| error.to_string())?;
         let scene = wlr_content::load_scene_with_options(
@@ -271,49 +256,27 @@ fn prepare(root: &Path, worker: &Path, deadline: Instant) -> Result<Vec<Loaded>,
                 return Err(format!("slot{slot}: fixture sampler contract changed"));
             }
         }
-        write_new(
-            &path.join("vertex.wgsl"),
-            pass.program.vertex.wgsl.as_bytes(),
-        )?;
-        write_new(
-            &path.join("fragment.wgsl"),
-            pass.program.fragment.wgsl.as_bytes(),
-        )?;
-        write_new(
-            &path.join("prepared.txt"),
-            format!(
-                "source_copy={:?}\nsamplers={:?}\nfragment_bindings={:?}\n",
-                copy.info, pass.pipeline.samplers, pass.program.fragment.bindings
-            )
-            .as_bytes(),
-        )?;
-        loaded.push(Loaded {
-            scene,
-            directory: path,
-            expected,
-        });
+        loaded.push(Loaded { scene, expected });
     }
     Ok(loaded)
 }
 
 // Uses the existing production renderer/readback boundary, with the same device
 // for all eight finite captures. Error scopes also cover renderer preparation.
-fn capture(gpu: &Gpu, scene: &Scene, time: u64) -> Result<(Vec<u8>, Vec<u8>), String> {
+fn capture(gpu: &Gpu, scene: &Scene, time: u64) -> Result<Vec<u8>, String> {
     let internal = gpu.device.push_error_scope(wgpu::ErrorFilter::Internal);
     let memory = gpu.device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
     let validation = gpu.device.push_error_scope(wgpu::ErrorFilter::Validation);
     let result = (|| {
         let mut renderer = SceneRenderer::new(gpu, scene, wgpu::TextureFormat::Rgba8Unorm)
             .map_err(|error| error.to_string())?;
-        let composite = renderer
+        renderer
             .capture(gpu, EXTENT, Duration::from_secs(time), 0)
             .map_err(|error| error.to_string())?;
         let Some(PreparedPass::Authored(pass)) = renderer.images[0].passes.last() else {
             return Err("production pass was not authored".into());
         };
-        let raw = readback(gpu, &renderer.targets[pass.output], EXTENT)
-            .map_err(|error| error.to_string())?;
-        Ok((raw, composite))
+        readback(gpu, &renderer.targets[pass.output], EXTENT).map_err(|error| error.to_string())
     })();
     let validation_error = pollster::block_on(validation.pop());
     let memory_error = pollster::block_on(memory.pop());
@@ -328,58 +291,28 @@ fn capture(gpu: &Gpu, scene: &Scene, time: u64) -> Result<(Vec<u8>, Vec<u8>), St
 }
 
 fn run(root: &Path, worker: &Path) -> Result<(), String> {
-    let deadline = Instant::now() + Duration::from_secs(100);
-    write_new(&root.join("contract.txt"), format!(
-        "worker_verbatim={}\nouter_guard=ENV120s_and_RSS2GiB\ninternal100s_between_steps_is_not_driver_interrupt\nscenes=4\ncaptures=8\nall_raw_extent={EXTENT:?}\ntimes={TIMES:?}\nexpected_before_Gpu=true\nsame_Gpu=true\nmax_lsb_all_rgba={MAX_LSB}\nnegative_min_rgb_lsb={MIN_NEGATIVE_RGB_LSB}\nsaturation_specific_pixel_claim=false\nunchanged_real_case_replayed=false\n",
-        worker.display(),
-    ).as_bytes())?;
-    let loaded = prepare(root, worker, deadline)?;
+    let loaded = prepare(root, worker, Instant::now() + Duration::from_secs(90))?;
     for (reference, mutation) in [(0, 2), (1, 3)] {
         let difference = max_diff(
             &loaded[reference].expected[1],
             &loaded[mutation].expected[1],
         )?;
-        write_new(
-            &root.join(format!("preflight-negative-{reference}-{mutation}.txt")),
-            format!("time=7\nmax_rgba={difference:?}\n").as_bytes(),
-        )?;
         if difference[..3].iter().copied().max().unwrap_or(0) < MIN_NEGATIVE_RGB_LSB {
             return Err("independent old-motion oracle lacks pre-GPU separation".into());
         }
     }
-    if Instant::now() >= deadline {
-        return Err("deadline before Gpu creation".into());
-    }
     let gpu = Gpu::new(Gpu::instance(), None).map_err(|error| error.to_string())?;
-    write_new(
-        &root.join("adapter.txt"),
-        format!("{:?}\n", gpu.adapter.get_info()).as_bytes(),
-    )?;
     let mut time7 = Vec::with_capacity(CONTROLS.len());
     for (index, control) in loaded.iter().enumerate() {
         for (time_index, &time) in TIMES.iter().enumerate() {
-            if Instant::now() >= deadline {
-                return Err("internal100s guard expired between captures".into());
-            }
-            let (raw, composite) = capture(&gpu, &control.scene, time)?;
-            write_new(&control.directory.join(format!("raw-{time}.rgba")), &raw)?;
-            write_new(
-                &control.directory.join(format!("composite-{time}.rgba")),
-                &composite,
-            )?;
+            let raw = capture(&gpu, &control.scene, time)?;
             let difference = max_diff(&raw, &control.expected[time_index])?;
-            write_new(
-                &control.directory.join(format!("metrics-{time}.txt")),
-                format!(
-                    "max_rgba={difference:?}\nexpected_alpha=255\nraw_bytes={}\n",
-                    raw.len()
-                )
-                .as_bytes(),
-            )?;
             if difference.into_iter().any(|delta| delta > MAX_LSB)
                 || raw.as_chunks::<4>().0.iter().any(|pixel| pixel[3] != 255)
             {
-                return Err(format!("case{index}/time{time}: raw RGBA oracle failed"));
+                return Err(format!(
+                    "case{index}/time{time}: raw RGBA oracle failed: max diff={difference:?}"
+                ));
             }
             if time == 7 {
                 time7.push(raw);
@@ -388,7 +321,6 @@ fn run(root: &Path, worker: &Path) -> Result<(), String> {
         if index >= 2 {
             let reference = index - 2;
             let difference = max_diff(&time7[index], &time7[reference])?;
-            write_new(&root.join(format!("negative-old-motion-{index}.txt")), format!("reference={reference}\nmutation={index}\ntime=7\nmax_rgba={difference:?}\nintentional_negative_is_not_positive_failure=true\n").as_bytes())?;
             if difference[..3].iter().copied().max().unwrap_or(0) < MIN_NEGATIVE_RGB_LSB {
                 return Err("actual old-motion GPU mismatch is not observable".into());
             }
@@ -398,19 +330,9 @@ fn run(root: &Path, worker: &Path) -> Result<(), String> {
 }
 
 #[test]
-#[ignore = "requires Root GPU appointment, exact fresh worker/test ELF binding and ENV120s/RSS2GiB guard"]
+#[ignore = "Vulkan GPU and WLR_SHADER_WORKER"]
 fn production_worker_scene_pulse_motion_mask_and_padded_source_copy() -> Result<(), String> {
-    let root = std::env::var_os("WLR_AUTHORED_PULSE_GPU_EVIDENCE")
-        .map(PathBuf::from)
-        .ok_or("WLR_AUTHORED_PULSE_GPU_EVIDENCE must name a fresh absolute directory")?;
-    let worker = std::env::var_os("WLR_SCENE_SHADER_WORKER")
-        .map(PathBuf::from)
-        .ok_or("WLR_SCENE_SHADER_WORKER must bind the trusted executable")?;
-    if !root.is_absolute() || !worker.is_absolute() {
-        return Err("evidence and worker paths must be absolute".into());
-    }
-    directory(&root)?;
-    let result = run(&root, &worker);
-    write_new(&root.join("result.txt"), format!("{result:?}\n").as_bytes())?;
-    result
+    let dir = tempfile::TempDir::new().map_err(|error| error.to_string())?;
+    let worker = crate::scene_snapshot_tests::controls::worker()?;
+    run(dir.path(), &worker)
 }

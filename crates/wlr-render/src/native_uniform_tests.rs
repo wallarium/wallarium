@@ -5,14 +5,9 @@ use std::time::{Duration, Instant};
 use wlr_content::{Godrays, ImageSource, SceneImage, Tint};
 
 #[test]
-#[ignore = "central GPU appointment; matched WLR_SHADER_WORKER and fresh WLR_NATIVE_UNIFORM_EVIDENCE"]
+#[ignore = "Vulkan GPU and WLR_SHADER_WORKER"]
 fn native_uniform_reuse_preserves_dynamic_chain_history_and_particles() {
-    let root = std::path::PathBuf::from(
-        std::env::var_os("WLR_NATIVE_UNIFORM_EVIDENCE").expect("fresh evidence path"),
-    );
-    controls::directory(&root).unwrap();
-    let worker =
-        std::path::PathBuf::from(std::env::var_os("WLR_SHADER_WORKER").expect("matched worker"));
+    let worker = controls::worker().unwrap();
     let (_fixture, mut scene) = controls::history_fixture(
         &wlr_shader_worker::ShaderWorkerLauncher::new(&worker),
         Instant::now() + Duration::from_secs(40),
@@ -141,7 +136,6 @@ fn native_uniform_reuse_preserves_dynamic_chain_history_and_particles() {
     let large = ImageTarget::new(&gpu, 8, 4, wgpu::TextureFormat::Rgba8Unorm).unwrap();
     let uploads = cached.source_upload_count();
     let mut first = None;
-    let mut metrics = String::new();
     for (step, seconds) in [0, 1, 1, 2].into_iter().enumerate() {
         if step == 2 {
             let before = counts(&cached);
@@ -170,17 +164,8 @@ fn native_uniform_reuse_preserves_dynamic_chain_history_and_particles() {
             assert_eq!(stats.particle_snapshots, 1);
             assert_eq!(stats.outputs, 2);
             assert_eq!(stats.productions, 1);
-            metrics.push_str(&format!(
-                "step={step} optimized={optimized} stats={stats:?} queue_writes={:?}\n",
-                counts(renderer)
-            ));
-            for (label, target, size) in [("small", &small, [4, 2]), ("large", &large, [8, 4])] {
+            for (target, size) in [(&small, [4, 2]), (&large, [8, 4])] {
                 let pixels = readback(&gpu, target, size).unwrap();
-                controls::write_new(
-                    &root.join(format!("{step}-{optimized}-{label}.rgba")),
-                    &pixels,
-                )
-                .unwrap();
                 if optimized {
                     comparison.push(pixels);
                 } else {
@@ -234,5 +219,4 @@ fn native_uniform_reuse_preserves_dynamic_chain_history_and_particles() {
             );
         }
     }
-    controls::write_new(&root.join("uniform-writes.txt"), metrics.as_bytes()).unwrap();
 }

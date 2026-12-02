@@ -205,39 +205,9 @@ fn native_source_copy_reserves_logical_target_and_rejects_invalid_metadata_befor
 
 #[test]
 #[cfg(target_os = "linux")]
-#[ignore = "requires explicit Root GPU appointment and external timeout/RSS guard"]
+#[ignore = "Vulkan GPU"]
 fn native_padded_source_is_normalized_before_zero_or_one_native_effect() -> Result<(), String> {
-    use std::fs::{DirBuilder, OpenOptions};
-    use std::io::Write;
-    use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
-    use std::path::PathBuf;
-    let root = PathBuf::from(
-        std::env::var_os("WLR_NATIVE_CROP_EVIDENCE")
-            .ok_or("WLR_NATIVE_CROP_EVIDENCE required; no skip-success")?,
-    );
-    DirBuilder::new()
-        .mode(0o700)
-        .create(&root)
-        .map_err(|e| e.to_string())?;
-    let write = |name: &str, bytes: &[u8]| -> Result<(), String> {
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(root.join(name))
-            .map_err(|e| e.to_string())?;
-        file.write_all(bytes)
-            .and_then(|()| file.sync_all())
-            .map_err(|e| e.to_string())
-    };
-    // Freeze independent expectations before creating a GPU or observing a pixel.
-    write("plain.expected.rgba", &expected(false))?;
-    write("tint.expected.rgba", &expected(true))?;
     let gpu = Gpu::new(Gpu::instance(), None).map_err(|e| e.to_string())?;
-    write(
-        "adapter.txt",
-        format!("{:#?}\n", gpu.adapter.get_info()).as_bytes(),
-    )?;
     for (name, storage, tint) in [
         ("padded", STORAGE, false),
         ("padded-tint", STORAGE, true),
@@ -252,11 +222,6 @@ fn native_padded_source_is_normalized_before_zero_or_one_native_effect() -> Resu
             .map_err(|e| e.to_string())?;
         let reference = expected(tint);
         let max = difference(&actual, &reference);
-        write(&format!("{name}.actual.rgba"), &actual)?;
-        let mut metrics = format!(
-            "extent=7x5 storage={}x{} tint={tint} max_all_rgba_lsb={max} admission=1 exact_alpha=255\n",
-            storage[0], storage[1]
-        );
         // Immutable initial normalization completes during construction, not each frame.
         let expected_passes = usize::from(tint);
         let pass_count = renderer.images[0].passes.len();
@@ -269,15 +234,13 @@ fn native_padded_source_is_normalized_before_zero_or_one_native_effect() -> Resu
             let target = &renderer.targets[output].texture;
             [target.width(), target.height()] == LOGICAL
         });
-        metrics.push_str(&format!("all_pass_targets_logical={logical_targets} pass_count={pass_count} expected_pass_count={expected_passes}\n"));
-        write(&format!("{name}.metrics.txt"), metrics.as_bytes())?;
         if !logical_targets
             || pass_count != expected_passes
             || max > 1
             || actual.as_chunks::<4>().0.iter().any(|p| p[3] != 255)
         {
             return Err(format!(
-                "{name}: logical target/pixel admission failed; evidence retained"
+                "{name}: logical target/pixel admission failed: logical_targets={logical_targets}, pass_count={pass_count}, expected_passes={expected_passes}, max_diff={max}"
             ));
         }
     }

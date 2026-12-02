@@ -142,7 +142,7 @@ fn static_scene() -> wlr_content::Scene {
 }
 
 #[test]
-#[ignore = "explicit Vulkan offscreen gate; run through central runner"]
+#[ignore = "Vulkan GPU"]
 fn camera_shake_independent_geometry_gpu() {
     let gpu = crate::Gpu::new(crate::Gpu::instance(), None).unwrap();
     let mut renderer =
@@ -151,11 +151,6 @@ fn camera_shake_independent_geometry_gpu() {
     let actual = renderer.capture(&gpu, [64, 64], time, 0).unwrap();
     let repeat = renderer.capture(&gpu, [64, 64], time, 0).unwrap();
     assert_eq!(actual, repeat);
-    let folder = std::path::PathBuf::from(
-        std::env::var_os("WLR_CAM03_OUTPUT").expect("private evidence folder"),
-    );
-    std::fs::create_dir_all(&folder).unwrap();
-    std::fs::write(folder.join("geometry-quarter.rgba"), &actual).unwrap();
     // Independent analytic literal: 16*sin(3*pi/8), not the production evaluator.
     let center = [40.0, 38.78207252018059];
     let mut red = 0;
@@ -206,25 +201,14 @@ pub(crate) fn assert_actual_fixture(root: &std::path::Path) {
 }
 
 #[test]
-#[ignore = "requires exact private Workshop1614542166 fixture and Vulkan; central runner only"]
+#[ignore = "private Workshop 1614542166 original (WLR_CAM03_PROJECT) and Vulkan"]
 fn camera_shake_actual_1614542166_gpu() {
     let root = std::path::PathBuf::from(
         std::env::var_os("WLR_CAM03_PROJECT").expect("exact private fixture path"),
     );
     let assets = std::env::var_os("WLR_CAM03_ASSETS").map(std::path::PathBuf::from);
-    let output = std::path::PathBuf::from(
-        std::env::var_os("WLR_CAM03_OUTPUT").expect("private output folder"),
-    );
-    std::fs::create_dir_all(&output).unwrap();
     assert_actual_fixture(&root);
-    let worker = std::path::PathBuf::from(
-        std::env::var_os("WLR_CAM03_SHADER_WORKER")
-            .expect("trusted shader worker built from the matched source"),
-    );
-    assert!(
-        worker.is_absolute() && worker.is_file(),
-        "absolute matched trusted worker required"
-    );
+    let worker = crate::scene_snapshot_tests::controls::worker().unwrap();
     let metadata = wlr_content::load_project(&root).unwrap();
     let options = wlr_content::SceneLoadOptions {
         shader_host: &wlr_shader_worker::ShaderWorkerLauncher::new(&worker),
@@ -271,9 +255,7 @@ fn camera_shake_actual_1614542166_gpu() {
             .any(|p| p[0] != p[1] || p[1] != p[2]),
         "nonempty actual image"
     );
-    // Real evidence and a same-time no-shake control preserve every authored
-    // system/lifecycle. The independent literal-placement oracle lives in the
-    // focused mixed-geometry test; no image-only reference is claimed here.
+    // The same-time no-shake control preserves every authored system and lifecycle.
     let later = renderer
         .capture(&gpu, size, Duration::from_secs_f64(0.75), 0)
         .unwrap();
@@ -286,13 +268,5 @@ fn camera_shake_actual_1614542166_gpu() {
         actual, unshaken,
         "same authored time, shake independently disabled"
     );
-    for (name, bytes) in [
-        ("shake-quarter.rgba", actual),
-        ("shake-three-quarter.rgba", later),
-        ("shake-zero.rgba", zero),
-        ("same-time-unshaken.rgba", unshaken),
-    ] {
-        std::fs::write(output.join(name), bytes).unwrap();
-    }
     assert_actual_fixture(&root);
 }

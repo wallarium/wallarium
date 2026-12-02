@@ -1,14 +1,12 @@
 //! Separate first-party Base proof. All sources, expected bytes and wrong variants
 //! are fixed before device creation; this does not replay actual flat/flag assets.
 
-use std::fs::{DirBuilder, OpenOptions};
-use std::io::Write;
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::time::{Duration, Instant};
 
 use wlr_content::{ImageEffect, ImageSource, PassContext, PassTexture, Scene, SceneLoadOptions};
 
+use super::authored_gpu_tests::put;
 use super::{Gpu, PreparedPass, SceneRenderer, readback};
 
 const MAX_LSB: u8 = 1;
@@ -328,41 +326,6 @@ fn vertex_time_nearest_indices_have_predeclared_f32_boundary_gaps() {
     }
 }
 
-fn directory(path: &Path) -> Result<(), String> {
-    DirBuilder::new()
-        .mode(0o700)
-        .create(path)
-        .map_err(|error| format!("create fresh private directory {}: {error}", path.display()))
-}
-fn write_new(path: &Path, bytes: &[u8]) -> Result<(), String> {
-    let mut file = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(path)
-        .map_err(|error| format!("create {}: {error}", path.display()))?;
-    file.write_all(bytes)
-        .and_then(|()| file.sync_all())
-        .map_err(|error| format!("write {}: {error}", path.display()))
-}
-fn environment(name: &str) -> Result<PathBuf, String> {
-    let path = PathBuf::from(
-        std::env::var_os(name)
-            .ok_or_else(|| format!("{name} is required; missing inputs are not success"))?,
-    );
-    if !path.is_absolute() {
-        return Err(format!("{name} must be absolute"));
-    }
-    Ok(path)
-}
-fn check_deadline(deadline: Instant) -> Result<(), String> {
-    if Instant::now() >= deadline {
-        Err("internal90s guard expired between operations; no driver-interrupt claim".into())
-    } else {
-        Ok(())
-    }
-}
-
 const VERTEX: &str = "uniform mat4 g_ModelViewProjectionMatrix;attribute vec3 a_Position;attribute vec2 a_TexCoord;varying vec2 uv;void main(){gl_Position=mul(vec4(a_Position,1.0),g_ModelViewProjectionMatrix);uv=a_TexCoord;}";
 
 fn tex(profile: Profile) -> Vec<u8> {
@@ -470,7 +433,6 @@ fn expected_files(profile: Profile) -> Result<Vec<(String, Vec<u8>)>, String> {
             let changed = final_pixels(profile, &changed, Some(wrong));
             let max = maximum(&changed, &output)?;
             result.push((format!("t{time}-negative-{wrong:?}.rgba"), changed));
-            result.push((format!("t{time}-negative-{wrong:?}.txt"),format!("pre_gpu_max_rgba={max:?}\nminimum_lsb={NEGATIVE_LSB};metric=RGB_except_SrcAlphaFinal_uses_alpha\npositive_predicate_rejected={}\n",!accepted(max)).into_bytes()));
             if accepted(max) || !negative_separation(max, wrong) {
                 return Err(format!(
                     "{} {time} {wrong:?}: frozen negative lacks separation {max:?}",
@@ -485,50 +447,16 @@ fn expected_files(profile: Profile) -> Result<Vec<(String, Vec<u8>)>, String> {
 }
 
 fn freeze(root: &Path) -> Result<(), String> {
-    directory(root)?;
-    write_new(&root.join("contract.txt"),format!("max_lsb_all_rgba={MAX_LSB}\nnegative_min_rgb_lsb={NEGATIVE_LSB};SrcAlphaFinal_only_min_alpha_lsb={NEGATIVE_LSB}\nclear_target_rgba8={CLEAR:?}\nScene_clear_color_alpha=.6_via_public_owned_Scene_field_beforeGpu\nBase_raw_straight_RGBA8_replace_then_final_mode_once\nprocedural_raw=[115,140,166,64];inside_final=[67,93,118,179]\nRouted_native_is_typed_fixture_insertion_after_public_loader_not_native_JSON_parser_proof\nvertex_Time_fixture=first_party_flag_style_UV_equation_not_actual_flag_fragment_golden\nCPU_oracles_never_call_production_transform_sampling_or_shader_helpers\nlimits=no_actual_project_or_desktop_count_or_performance_claim\n").as_bytes())?;
     for profile in PROFILES {
         let path = root.join(profile.name);
-        directory(&path)?;
-        for name in [
-            "project",
-            "project/materials",
-            "project/models",
-            "project/shaders",
-        ] {
-            directory(&path.join(name))?;
+        for name in ["project/materials", "project/models", "project/shaders"] {
+            std::fs::create_dir_all(path.join(name)).map_err(|error| error.to_string())?;
         }
         for (name, bytes) in files(profile) {
-            write_new(&path.join("project").join(name), &bytes)?;
-        }
-        // Save each wrong image/metrics before a later check reports failure.
-        for &time in profile.times() {
-            let expected = final_pixels(profile, &raw(profile, time, None), None);
-            write_new(
-                &path.join(format!("t{time}-sensitivity-reference.rgba")),
-                &expected,
-            )?;
-            for wrong in profile.wrong(time) {
-                let changed = final_pixels(profile, &raw(profile, time, Some(wrong)), Some(wrong));
-                let max = maximum(&changed, &expected)?;
-                write_new(
-                    &path.join(format!("t{time}-sensitivity-{wrong:?}.rgba")),
-                    &changed,
-                )?;
-                write_new(
-                    &path.join(format!("t{time}-sensitivity-{wrong:?}.txt")),
-                    format!("max_rgba={max:?}\nminimum_lsb={NEGATIVE_LSB};metric=RGB_except_SrcAlphaFinal_uses_alpha\n").as_bytes(),
-                )?;
-                if accepted(max) || !negative_separation(max, wrong) {
-                    return Err(format!(
-                        "frozen CPU negative failed: {} {wrong:?}",
-                        profile.name
-                    ));
-                }
-            }
+            put(&path.join("project").join(name), &bytes)?;
         }
         for (name, bytes) in expected_files(profile)? {
-            write_new(&path.join(name), &bytes)?;
+            put(&path.join(name), &bytes)?;
         }
     }
     Ok(())
@@ -551,7 +479,6 @@ fn verify_file(path: &Path, expected: &[u8]) -> Result<(), String> {
 fn load_all(root: &Path, worker: &Path, deadline: Instant) -> Result<Vec<Scene>, String> {
     let mut result = Vec::new();
     for profile in PROFILES {
-        check_deadline(deadline)?;
         let path = root.join(profile.name);
         for (name, bytes) in files(profile) {
             verify_file(&path.join("project").join(name), &bytes)?;
@@ -648,74 +575,37 @@ fn scoped<T>(gpu: &Gpu, action: impl FnOnce() -> Result<T, String>) -> Result<T,
     result
 }
 
-fn run_gpu(fixtures: &Path, evidence: &Path, worker: &Path) -> Result<(), String> {
-    directory(evidence)?;
-    let deadline = Instant::now() + Duration::from_secs(90);
-    write_new(&evidence.join("execution-envelope.txt"),format!("fixtures={}\ntrusted_worker_verbatim={}\nexternal_fresh_ELF_source_fixture_bindings_wall_RSS_and_Root_appointment_required\ninternal90s_is_between_operations_not_driver_interrupt\n",fixtures.display(),worker.display()).as_bytes())?;
-    // All actual compiler children are retired by the public loader before Gpu.
-    let scenes = load_all(fixtures, worker, deadline)?;
-    write_new(
-        &evidence.join("prepared.txt"),
-        b"4 READY public Scene loads; exact generated fixture/expected bytes verified before Gpu\n",
-    )?;
-    let gpu = match Gpu::new(Gpu::instance(), None) {
-        Ok(gpu) => gpu,
-        Err(error) => {
-            write_new(
-                &evidence.join("gpu-init-error.txt"),
-                error.to_string().as_bytes(),
-            )?;
-            return Err(error.to_string());
-        }
-    };
-    write_new(
-        &evidence.join("adapter.txt"),
-        format!("{:?}\n", gpu.adapter.get_info()).as_bytes(),
-    )?;
+fn run_gpu(fixtures: &Path, worker: &Path) -> Result<(), String> {
+    // All public loader worker requests finish before GPU creation.
+    let scenes = load_all(fixtures, worker, Instant::now() + Duration::from_secs(90))?;
+    if scenes.len() != 4 {
+        return Err("CPU preparation count mismatch".into());
+    }
+    let gpu = Gpu::new(Gpu::instance(), None).map_err(|error| error.to_string())?;
     for (profile, scene) in PROFILES.into_iter().zip(scenes) {
-        check_deadline(deadline)?;
-        let path = evidence.join(profile.name);
-        directory(&path)?;
-        let mut renderer = match scoped(&gpu, || {
+        let mut renderer = scoped(&gpu, || {
             SceneRenderer::new(&gpu, &scene, wgpu::TextureFormat::Rgba8Unorm)
                 .map_err(|error| error.to_string())
-        }) {
-            Ok(renderer) => renderer,
-            Err(error) => {
-                write_new(&path.join("prepare-error.txt"), error.as_bytes())?;
-                return Err(error);
-            }
-        };
+        })?;
         for &time in profile.times() {
-            check_deadline(deadline)?;
-            let mut actual_raw = Vec::new();
-            let mut actual_final = Vec::new();
-            let mut repeated = Vec::new();
-            let result = scoped(&gpu, || {
-                actual_final = renderer
+            let (actual_raw, actual_final, repeated) = scoped(&gpu, || {
+                let actual_final = renderer
                     .capture(&gpu, profile.scene, Duration::from_secs(time), 0)
                     .map_err(|error| error.to_string())?;
                 let Some(PreparedPass::Authored(last)) = renderer.images[0].passes.last() else {
                     return Err("missing prepared authored final target".into());
                 };
-                actual_raw = readback(&gpu, &renderer.targets[last.output], profile.extent)
+                let actual_raw = readback(&gpu, &renderer.targets[last.output], profile.extent)
                     .map_err(|error| error.to_string())?;
-                check_deadline(deadline)?;
-                repeated = renderer
+                let repeated = renderer
                     .capture(&gpu, profile.scene, Duration::from_secs(time), 0)
                     .map_err(|error| error.to_string())?;
-                Ok(())
-            });
-            write_new(&path.join(format!("t{time}-actual-raw.rgba")), &actual_raw)?;
-            write_new(
-                &path.join(format!("t{time}-actual-final.rgba")),
-                &actual_final,
-            )?;
-            write_new(&path.join(format!("t{time}-repeat-final.rgba")), &repeated)?;
+                Ok((actual_raw, actual_final, repeated))
+            })?;
             let expected_raw = raw(profile, time, None);
             let expected_final = final_pixels(profile, &expected_raw, None);
-            let raw_max = maximum(&actual_raw, &expected_raw);
-            let final_max = maximum(&actual_final, &expected_final);
+            let raw_max = maximum(&actual_raw, &expected_raw)?;
+            let final_max = maximum(&actual_final, &expected_final)?;
             let exact_raw_alpha = actual_raw.len() == expected_raw.len()
                 && actual_raw
                     .iter()
@@ -723,57 +613,35 @@ fn run_gpu(fixtures: &Path, evidence: &Path, worker: &Path) -> Result<(), String
                     .step_by(4)
                     .eq(expected_raw.iter().skip(3).step_by(4));
             let exact_repeat = actual_final == repeated;
-            write_new(&path.join(format!("t{time}-metrics.txt")),format!("driver_error={:?}\nraw_max_rgba={raw_max:?}\nfinal_max_rgba={final_max:?}\nmax_lsb_all_rgba={MAX_LSB}\nraw_alpha_exact={exact_raw_alpha}\nrepeat_exact={exact_repeat}\n",result.as_ref().err()).as_bytes())?;
-            result?;
-            if !accepted(raw_max?) || !accepted(final_max?) || !exact_raw_alpha || !exact_repeat {
+            if !accepted(raw_max) || !accepted(final_max) || !exact_raw_alpha || !exact_repeat {
                 return Err(format!(
-                    "{} t{time}: positive comparison failed; evidence retained",
+                    "{} t{time}: positive comparison failed: raw max={raw_max:?}, final max={final_max:?}, raw alpha exact={exact_raw_alpha}, repeat exact={exact_repeat}",
                     profile.name
                 ));
             }
             for wrong in profile.wrong(time) {
                 let changed = final_pixels(profile, &raw(profile, time, Some(wrong)), Some(wrong));
                 let max = maximum(&actual_final, &changed)?;
-                write_new(
-                    &path.join(format!("t{time}-negative-{wrong:?}.txt")),
-                    format!(
-                        "actual_vs_frozen_wrong_max_rgba={max:?}\npositive_predicate_rejected={}\n",
-                        !accepted(max)
-                    )
-                    .as_bytes(),
-                )?;
                 if accepted(max) {
                     return Err(format!(
-                        "{} t{time}: wrong variant {wrong:?} was indistinguishable",
+                        "{} t{time}: wrong variant {wrong:?} was indistinguishable: max diff={max:?}",
                         profile.name
                     ));
                 }
             }
         }
     }
-    write_new(&evidence.join("success.txt"),b"4 public-loader READY scenes; 5 timestamp frames raw/final PASS; exact raw alpha/repeats; frozen wrong variants rejected\n")
+    Ok(())
 }
 
 #[test]
-#[ignore = "CPU-only explicit trusted worker and fresh private fixture directory required"]
-fn freeze_authored_base_oracles_and_prepare_public_scenes_cpu_only() -> Result<(), String> {
-    let fixtures = environment("WLR_BASE_FIXTURES")?;
-    let worker = environment("WLR_SHADER_WORKER")?;
-    freeze(&fixtures)?;
-    let loaded = load_all(&fixtures, &worker, Instant::now() + Duration::from_secs(90))?;
-    if loaded.len() != 4 {
-        return Err("CPU preparation count mismatch".into());
-    }
-    write_new(&fixtures.join("cpu-success.txt"),b"CPU-only: 4 public Scene preparations; source, expected masks and negative >=8 frozen; no driver created\n")
-}
-
-#[test]
-#[ignore = "Root-appointed bounded GPU proof; frozen CPU fixtures plus fresh evidence directory required"]
+#[ignore = "Vulkan GPU and WLR_SHADER_WORKER"]
 fn public_loader_authored_base_raw_final_routing_crop_rotation_and_vertex_time()
 -> Result<(), String> {
+    let dir = tempfile::TempDir::new().map_err(|error| error.to_string())?;
+    freeze(dir.path())?;
     run_gpu(
-        &environment("WLR_BASE_FIXTURES")?,
-        &environment("WLR_BASE_EVIDENCE")?,
-        &environment("WLR_SHADER_WORKER")?,
+        dir.path(),
+        &crate::scene_snapshot_tests::controls::worker()?,
     )
 }

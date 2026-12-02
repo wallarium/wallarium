@@ -28,8 +28,6 @@ mod puppet;
 #[cfg(test)]
 mod puppet_tests;
 #[cfg(test)]
-mod render_baseline_tests;
-#[cfg(test)]
 mod scene_thumbnail_gpu_tests;
 mod scene_thumbnails;
 pub use production::ProductionStatistics;

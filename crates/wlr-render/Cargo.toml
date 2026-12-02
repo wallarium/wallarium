@@ -33,6 +33,7 @@ wgpu = { workspace = true, features = ["metal"] }
 [dev-dependencies]
 naga = { workspace = true }
 serde_json.workspace = true
+tempfile.workspace = true
 wlr-content = { workspace = true, features = ["test-support"] }
 wlr-shader-worker.workspace = true
 

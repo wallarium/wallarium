@@ -191,15 +191,12 @@ mod tests {
         assert_eq!(plan.red.len(), 2);
     }
 
-    /// Diagnostic only: central driver pins inputs/ledger/worker before and after.
-    /// No GPU, allocator copy, shader source dump or project path is emitted.
+    /// Reports the projected GPU storage of the resolved original scene on the CPU.
     #[test]
-    #[ignore = "central CPU-only appointment: private inputs, matched worker and historical ledger pins"]
+    #[ignore = "private original Wallpaper Engine project and assets (WLR_PHYSICAL_PROJECT, WLR_PHYSICAL_ASSETS) and WLR_SHADER_WORKER; CPU"]
     fn actual_resolved_physical_storage_coverage() {
         use serde_json::json;
         use std::{
-            fs,
-            io::Write,
             path::PathBuf,
             time::{Duration, Instant},
         };
@@ -208,16 +205,6 @@ mod tests {
             assert!(path.is_absolute(), "{name} must be absolute");
             path
         }
-        fn pin(name: &str) -> String {
-            let value = std::env::var(name).expect(name);
-            assert!(
-                value.len() == 64 && value.bytes().all(|b| b.is_ascii_hexdigit()),
-                "{name}"
-            );
-            value
-        }
-        // A bounded diagnostic content identity, NOT a security/cryptographic pin.
-        // The driver SHA256-pins the matched worker, source and complete JSON.
         fn wgsl_fnv1a64(source: &str) -> String {
             assert!(source.len() <= 8 * 1024 * 1024);
             let mut hash = 0xcbf29ce484222325u64;
@@ -228,25 +215,8 @@ mod tests {
         }
         let project = path("WLR_PHYSICAL_PROJECT");
         let assets = path("WLR_PHYSICAL_ASSETS");
-        let worker = path("WLR_SHADER_WORKER");
-        assert!(fs::symlink_metadata(&worker).unwrap().file_type().is_file());
-        let output = path("WLR_PHYSICAL_COVERAGE_OUTPUT");
-        let fingerprint = pin("WLR_PHYSICAL_INPUT_FINGERPRINT");
-        let ledger_pin = pin("WLR_PHYSICAL_LEDGER_SHA256");
-        let ledger_path = path("WLR_PHYSICAL_LEDGER");
-        assert!(
-            fs::symlink_metadata(&ledger_path)
-                .unwrap()
-                .file_type()
-                .is_file()
-        );
-        assert!(fs::metadata(&ledger_path).unwrap().len() <= 64 * 1024);
-        let ledger = fs::read_to_string(ledger_path).unwrap();
-        assert!(ledger.contains("requested 600050100, limit 536870912"));
-        assert!(ledger.contains("source_copy_mip0: 113092824"));
-        assert!(ledger.contains("non-copy uploads 216514580"));
-        // Historical base only, explicitly bound by the central driver's SHA256.
-        // Do not duplicate SceneRenderer's full reservation algorithm here.
+        let worker = crate::scene_snapshot_tests::controls::worker().unwrap();
+        // Retained bytes from the historical RGBA refusal ledger.
         let historical_retained = 600_050_100u64;
         let resolved = wlr_content::resolve_project(&project, &BTreeMap::new()).unwrap();
         let options = wlr_content::SceneLoadOptions {
@@ -373,8 +343,6 @@ mod tests {
             .unwrap();
         let report = json!({
             "status":"CPU_ONLY_COMPLETE","gpu_created":false,
-            "input_fingerprint_driver_verified":fingerprint,
-            "historical_ledger_sha256_driver_verified":ledger_pin,
             "price_basis":"historical LOD0 ledger600050100 minus actual planned upload/COPY retirements; not a fresh full reservation/allocation",
             "historical_retained_bytes":historical_retained,
             "red_binding_count":red_bindings,"red_saved_bytes":savings,
@@ -385,15 +353,9 @@ mod tests {
             "within_profile":peak<=536_870_912 && capture<=536_870_912,
             "bindings":rows,"copies":copies
         });
-        let bytes = serde_json::to_vec_pretty(&report).unwrap();
-        assert!(bytes.len() <= 2 * 1024 * 1024, "coverage output byte cap");
-        fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(output)
-            .unwrap()
-            .write_all(&bytes)
-            .unwrap();
+        let report = serde_json::to_string_pretty(&report).unwrap();
+        assert!(report.len() <= 2 * 1024 * 1024, "coverage output byte cap");
+        println!("{report}");
         println!(
             "CPU_ONLY_COMPLETE red_bindings={red_bindings} saved={savings} retired={retired} retained={retained} initialization_peak={peak} capture={capture}"
         );

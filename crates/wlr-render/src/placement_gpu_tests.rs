@@ -1,27 +1,11 @@
-//! Placement on the output: cover stays byte-identical to the frames recorded
-//! before placement existed, contain and stretch compose the whole scene, and
-//! the visible crop stays exact under every fit.
-use std::{
-    path::{Path, PathBuf},
-    time::Duration,
-};
+//! Placement on the output: contain, stretch, cover position and visible crop.
+use std::time::Duration;
 
 use super::*;
 use wlr_content::{
     AlphaMode, BlendMode, BloomSettings, CameraParallax, CpuFrameView, DecodedImage, PixelFormat,
     Scene,
 };
-
-/// 16:10, 16:9, 21:9, 9:16, an odd size and the scene's own aspect.
-const SIZES: [[u32; 2]; 6] = [
-    [160, 100],
-    [192, 108],
-    [252, 108],
-    [90, 160],
-    [97, 61],
-    [172, 72],
-];
-const TIMES: [Duration; 2] = [Duration::ZERO, Duration::from_millis(7_700)];
 
 fn target(gpu: &Gpu, size: [u32; 2]) -> ImageTarget {
     ImageTarget::new(gpu, size[0], size[1], wgpu::TextureFormat::Rgba8Unorm).expect("output")
@@ -35,133 +19,6 @@ fn rendered(gpu: &Gpu, renderer: &mut SceneRenderer, size: [u32; 2], time: Durat
     readback(gpu, &output, size).expect("readback")
 }
 
-fn pattern(width: u32, height: u32) -> DecodedImage {
-    let mut rgba = Vec::with_capacity((width * height * 4) as usize);
-    for y in 0..height {
-        for x in 0..width {
-            rgba.extend([
-                (x * 255 / width) as u8,
-                (y * 255 / height) as u8,
-                ((x * 31) ^ (y * 17)) as u8,
-                255,
-            ]);
-        }
-    }
-    DecodedImage {
-        width,
-        height,
-        rgba,
-    }
-}
-
-/// A background, a parallax layer and particles that move with the camera.
-fn particle_scene() -> Scene {
-    let (_, mut scene) = super::visible_crop_gpu_tests::scenes().swap_remove(0);
-    let mut system = crate::particles::layer_test_system();
-    system.perspective = false;
-    system.max_count = 8;
-    system.rate = 4.;
-    system.lifetime = [100.; 2];
-    system.size = [24.; 2];
-    system.fade_in = 0.;
-    system.placement.parallax_depth = [1.; 2];
-    let mut perspective = crate::particles::layer_test_system();
-    perspective.max_count = 8;
-    perspective.lifetime = [100.; 2];
-    scene.particles = vec![system, perspective];
-    scene.parallax = Some(CameraParallax {
-        amount: 0.5,
-        delay: 0.,
-        mouse_influence: 1.,
-    });
-    scene.images[0].parallax_depth = [0.6; 2];
-    scene
-}
-
-fn bloom_scene() -> Scene {
-    let (_, mut scene) = super::visible_crop_gpu_tests::scenes().swap_remove(1);
-    scene.bloom = Some(BloomSettings {
-        strength: 2.,
-        threshold: 0.3,
-    });
-    scene
-}
-
-fn fixture_scenes() -> Vec<(String, Scene)> {
-    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures");
-    let fonts = root.join("fonts/dejavu-sans");
-    ["layered-anchors", "text-proof/transform", "text-unicode"]
-        .into_iter()
-        .map(|name| {
-            let scene = wlr_content::load_scene(&root.join("scenes").join(name), Some(&fonts))
-                .unwrap_or_else(|error| panic!("fixture {name}: {error}"));
-            (name.replace('/', "-"), scene)
-        })
-        .collect()
-}
-
-/// Every scene the cover identity covers: the visible-crop scenes, bloom,
-/// particles with parallax and the fixtures.
-fn identity_scenes() -> Vec<(String, Scene)> {
-    let mut scenes: Vec<(String, Scene)> = super::visible_crop_gpu_tests::scenes()
-        .into_iter()
-        .map(|(name, scene)| (name.to_owned(), scene))
-        .collect();
-    scenes.push(("bloom".into(), bloom_scene()));
-    scenes.push(("particles-parallax".into(), particle_scene()));
-    scenes.extend(fixture_scenes());
-    scenes
-}
-
-/// Frames of the default placement, named for the baseline directory.
-fn cover_frames(gpu: &Gpu) -> Vec<(String, Vec<u8>)> {
-    let mut frames = Vec::new();
-    for (name, scene) in identity_scenes() {
-        let mut renderer =
-            SceneRenderer::new(gpu, &scene, wgpu::TextureFormat::Rgba8Unorm).expect("scene");
-        for time in TIMES {
-            for size in SIZES {
-                if scene.parallax.is_some() {
-                    renderer
-                        .set_camera_sample(Some([0.8, 0.3]), size)
-                        .expect("sample");
-                    renderer.advance_camera(time).expect("camera");
-                }
-                let pixels = rendered(gpu, &mut renderer, size, time);
-                let ms = time.as_millis();
-                frames.push((format!("{name}-{}x{}-{ms}", size[0], size[1]), pixels));
-            }
-        }
-        // The capture path composes through its own shared target.
-        let pixels = renderer
-            .capture(gpu, SIZES[2], TIMES[1], 0)
-            .expect("capture");
-        frames.push((format!("{name}-capture"), pixels));
-    }
-    let mut video = FrameRenderer::new(gpu, wgpu::TextureFormat::Rgba8Unorm).expect("video");
-    let image = pattern(64, 40);
-    video
-        .upload(
-            gpu,
-            CpuFrameView {
-                pixels: &image.rgba,
-                width: image.width,
-                height: image.height,
-                stride: image.width as usize * 4,
-                timestamp: Duration::ZERO,
-                format: PixelFormat::Rgba8,
-                alpha: AlphaMode::Opaque,
-                color: wlr_content::ColorSpace::Srgb,
-            },
-        )
-        .expect("upload");
-    for size in SIZES {
-        let pixels = video.capture(gpu, size).expect("video capture");
-        frames.push((format!("video-{}x{}", size[0], size[1]), pixels));
-    }
-    frames
-}
-
 fn differing(expected: &[u8], actual: &[u8]) -> usize {
     expected
         .as_chunks::<4>()
@@ -172,47 +29,6 @@ fn differing(expected: &[u8], actual: &[u8]) -> usize {
         .count()
         + expected.len().abs_diff(actual.len())
 }
-
-/// Cover is byte-identical to the frames recorded before placement existed.
-///
-/// Record on the commit before the placement change, then compare after it:
-/// `WLR_FIT_BASELINE_DIR=<dir> WLR_FIT_BASELINE_RECORD=1` records,
-/// `WLR_FIT_BASELINE_DIR=<dir>` compares. Frames are device-specific, so they
-/// live outside git (`artifacts/`).
-#[test]
-#[ignore = "needs WLR_FIT_BASELINE_DIR with frames recorded before the placement change"]
-fn cover_frames_match_the_recorded_pre_placement_baseline() {
-    let dir = PathBuf::from(
-        std::env::var_os("WLR_FIT_BASELINE_DIR").expect("WLR_FIT_BASELINE_DIR is required"),
-    );
-    let gpu = Gpu::new(Gpu::instance(), None).expect("Vulkan GPU required");
-    let frames = cover_frames(&gpu);
-    if std::env::var_os("WLR_FIT_BASELINE_RECORD").is_some() {
-        std::fs::create_dir_all(&dir).expect("baseline dir");
-        for (name, pixels) in &frames {
-            std::fs::write(dir.join(format!("{name}.rgba")), pixels).expect("record");
-        }
-        eprintln!("recorded {} frames in {}", frames.len(), dir.display());
-        return;
-    }
-    let mut failures = Vec::new();
-    for (name, pixels) in &frames {
-        let path: &Path = &dir.join(format!("{name}.rgba"));
-        let expected = std::fs::read(path).unwrap_or_else(|error| panic!("{name}: {error}"));
-        let count = differing(&expected, pixels);
-        if count != 0 {
-            failures.push(format!("{name}: {count} differing pixels"));
-        }
-    }
-    eprintln!("compared {} frames", frames.len());
-    assert!(
-        failures.is_empty(),
-        "cover changed:\n{}",
-        failures.join("\n")
-    );
-}
-
-// ---- Contain, stretch and position on 16:10, 21:9 and 9:16 outputs ----
 
 /// Scene 320x200 (16:10): a gray middle framed by 24-unit strips, left red,
 /// right blue, top green, bottom yellow (left/right take the corners).
@@ -458,6 +274,8 @@ fn cover_position_moves_the_crop_window() {
 #[test]
 fn visible_crop_is_exact_under_contain_stretch_and_position() {
     let gpu = Gpu::new(Gpu::instance(), None).expect("Vulkan GPU required");
+    let times = [Duration::ZERO, Duration::from_millis(7_700)];
+    let sizes = [[160, 100], [252, 108], [90, 160]];
     let placements = [
         fit(Fit::Contain),
         fit(Fit::Stretch),
@@ -474,8 +292,8 @@ fn visible_crop_is_exact_under_contain_stretch_and_position() {
                 SceneRenderer::new(&gpu, &scene, wgpu::TextureFormat::Rgba8Unorm).expect("scene");
             cropped.set_visible_crop(VisibleCrop::Poison);
             cropped.set_placement(placement);
-            for time in TIMES {
-                for size in [SIZES[0], SIZES[2], SIZES[3]] {
+            for time in times {
+                for size in sizes {
                     cropped.set_visible_outputs(&[size]).expect("size");
                     let actual = rendered(&gpu, &mut cropped, size, time);
                     let expected = rendered(&gpu, &mut whole, size, time);

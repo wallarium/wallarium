@@ -2,6 +2,9 @@ use super::*;
 use std::time::Instant;
 #[path = "../../wlr-content/tests/support/local_multipass.rs"]
 pub mod controls;
+#[cfg(target_os = "linux")]
+#[path = "../../wlr-content/tests/support/local_multipass_sampling.rs"]
+pub mod sampling;
 
 #[test]
 #[ignore = "requires matched WLR_SHADER_WORKER and Vulkan GPU"]

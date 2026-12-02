@@ -140,12 +140,8 @@ fn scene() -> Scene {
     }
 }
 #[test]
-#[ignore = "explicit central Vulkan pulse differential gate"]
+#[ignore = "Vulkan GPU"]
 fn legacy_screen_pulse_mask_saturation_gpu() {
-    let folder = std::path::PathBuf::from(
-        std::env::var_os("WLR_CAM03_PULSE_OUTPUT").expect("private evidence folder"),
-    );
-    std::fs::create_dir_all(&folder).unwrap();
     let gpu = crate::Gpu::new(crate::Gpu::instance(), None).unwrap();
     let mut renderer =
         crate::SceneRenderer::new(&gpu, &scene(), wgpu::TextureFormat::Rgba8Unorm).unwrap();
@@ -160,8 +156,6 @@ fn legacy_screen_pulse_mask_saturation_gpu() {
             .unwrap();
         let actual = renderer.capture(&gpu, [2, 2], Duration::ZERO, 0).unwrap();
         let oracle = expected(response, Wrong::None);
-        std::fs::write(folder.join(format!("{label}-actual.rgba")), &actual).unwrap();
-        std::fs::write(folder.join(format!("{label}-oracle.rgba")), &oracle).unwrap();
         assert!(
             actual.iter().zip(&oracle).all(|(a, b)| a.abs_diff(*b) <= 1),
             "{label}: {actual:?} vs {oracle:?}"

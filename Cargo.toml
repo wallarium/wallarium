@@ -45,6 +45,7 @@ naga = { version = "=30.0.2", features = ["glsl-in", "wgsl-in", "wgsl-out"] }
 pp-rs = "=0.2.1"
 regex = "=1.13.1"
 sha2 = "=0.10.9"
+tempfile = "=3.27.0"
 rquickjs = { version = "=0.12.1", default-features = false, features = ["std", "loader"] }
 lz4_flex = "=0.11.6"
 harfrust = { version = "=0.16.0", default-features = false, features = ["std"] }

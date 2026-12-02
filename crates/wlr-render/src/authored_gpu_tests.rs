@@ -1,10 +1,7 @@
 //! Ignored, bounded production-path proof. Expected values are literal first-party
 //! controls, frozen before device creation; this is not the original A44 replay.
 
-use std::fs::{DirBuilder, OpenOptions};
-use std::io::Write;
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::time::{Duration, Instant};
 
 use wlr_content::{ImageEffect, PassTexture, Scene, SceneLoadOptions};
@@ -95,27 +92,11 @@ const CONTROLS: [Control; 8] = [
 
 struct LoadedControl {
     scene: Scene,
-    directory: PathBuf,
     expected: Vec<u8>,
 }
 
-fn directory(path: &Path) -> Result<(), String> {
-    DirBuilder::new()
-        .mode(0o700)
-        .create(path)
-        .map_err(|error| format!("create fresh private directory {}: {error}", path.display()))
-}
-
-fn write_new(path: &Path, bytes: &[u8]) -> Result<(), String> {
-    let mut file = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(path)
-        .map_err(|error| format!("create evidence {}: {error}", path.display()))?;
-    file.write_all(bytes)
-        .and_then(|()| file.sync_all())
-        .map_err(|error| format!("write evidence {}: {error}", path.display()))
+pub(super) fn put(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    std::fs::write(path, bytes).map_err(|error| format!("write {}: {error}", path.display()))
 }
 
 fn rgba_tex(flags: u32, mips: &[([u32; 2], Vec<u8>)]) -> Result<Vec<u8>, String> {
@@ -148,7 +129,7 @@ fn literal_pixels(color: [u8; 4], extent: [u32; 2]) -> Vec<u8> {
 
 fn make_fixture(root: &Path, control: &Control) -> Result<(), String> {
     for name in ["shaders", "materials", "models"] {
-        directory(&root.join(name))?;
+        std::fs::create_dir_all(root.join(name)).map_err(|error| error.to_string())?;
     }
     let files: [(&str, &[u8]); 8] = [
         ("project.json", br#"{"type":"scene","title":"First-party production sampling proof","file":"scene.json"}"#),
@@ -161,18 +142,18 @@ fn make_fixture(root: &Path, control: &Control) -> Result<(), String> {
         ("shaders/genericimage2.frag", include_bytes!("../../wlr-content/tests/fixtures/genericimage2.frag")),
     ];
     for (name, bytes) in files {
-        write_new(&root.join(name), bytes)?;
+        put(&root.join(name), bytes)?;
     }
-    write_new(&root.join("shaders/first-party-sampling.vert"), VERTEX)?;
+    put(&root.join("shaders/first-party-sampling.vert"), VERTEX)?;
     let fragment = format!(
         "uniform sampler2D g_Texture1; varying vec2 uv; void main(){{gl_FragColor={};}}\n",
         control.expression
     );
-    write_new(
+    put(
         &root.join("shaders/first-party-sampling.frag"),
         fragment.as_bytes(),
     )?;
-    write_new(
+    put(
         &root.join("materials/source.tex"),
         &rgba_tex(2, &[(EXTENT, literal_pixels([43, 85, 129, 255], EXTENT))])?,
     )?;
@@ -189,7 +170,7 @@ fn make_fixture(root: &Path, control: &Control) -> Result<(), String> {
             .collect();
         vec![([3, 2], pixels)]
     };
-    write_new(
+    put(
         &root.join("materials/control.tex"),
         &rgba_tex(control.flags, &mips)?,
     )
@@ -201,20 +182,9 @@ fn load_controls(
     deadline: Instant,
 ) -> Result<Vec<LoadedControl>, String> {
     let mut loaded = Vec::new();
-    for (index, control) in CONTROLS.iter().enumerate() {
-        if Instant::now() >= deadline {
-            return Err("internal90s guard expired before Scene preparation".into());
-        }
-        let path = root.join(format!("{index:02}-{}", control.name));
-        directory(&path)?;
+    for control in &CONTROLS {
+        let project = root.join(control.name);
         let expected = literal_pixels(control.expected, EXTENT);
-        write_new(&path.join("expected.rgba"), &expected)?;
-        write_new(&path.join("admission.txt"), format!(
-            "name={}\nextent={EXTENT:?}\nexpression={}\nflags={}\nactual_mip_count={}\nexpected_rgba={:?}\nmax_lsb_all_rgba={MAX_LSB}\nnegative_min_rgb_lsb={MIN_NEGATIVE_RGB_LSB}\nexpected_sampling=hardware\n",
-            control.name, control.expression, control.flags, if control.mip_chain { 4 } else { 1 }, control.expected,
-        ).as_bytes())?;
-        let project = path.join("project");
-        directory(&project)?;
         make_fixture(&project, control)?;
         let metadata = wlr_content::load_project(&project).map_err(|error| error.to_string())?;
         let scene = wlr_content::load_scene_with_options(
@@ -289,23 +259,7 @@ fn load_controls(
                 control.name
             ));
         }
-        write_new(
-            &path.join("vertex.wgsl"),
-            pass.program.vertex.wgsl.as_bytes(),
-        )?;
-        write_new(
-            &path.join("fragment.wgsl"),
-            pass.program.fragment.wgsl.as_bytes(),
-        )?;
-        write_new(&path.join("prepared.txt"), format!(
-            "actual_texture_info={:?}\nplanned_samplers={:?}\nfragment_bindings={:?}\ncompile_elapsed_micros={}\n",
-            texture.info, pass.pipeline.samplers, pass.program.fragment.bindings, pass.program.elapsed_micros,
-        ).as_bytes())?;
-        loaded.push(LoadedControl {
-            scene,
-            directory: path,
-            expected,
-        });
+        loaded.push(LoadedControl { scene, expected });
     }
     Ok(loaded)
 }
@@ -358,60 +312,43 @@ fn max_diff(actual: &[u8], expected: &[u8]) -> Result<[u8; 4], String> {
 }
 
 fn run(root: &Path, worker: &Path) -> Result<(), String> {
-    let started = Instant::now();
-    let deadline = started + Duration::from_secs(90);
-    write_new(&root.join("contract.txt"), format!(
-        "worker_path_verbatim={}\nformat=Rgba8Unorm\noutput_extent={EXTENT:?}\nmax_lsb_all_rgba={MAX_LSB}\nnegative_min_rgb_lsb={MIN_NEGATIVE_RGB_LSB}\nscene_preparation_before_gpu=true\nouter_wall_and_rss_guard=operator_owned; internal90s_between_cases_is_not_driver_interrupt\noriginalA44=not_replayed_here; unchanged_separate_production_worker_replay_required\nhardware_multiMip=lod_preservation_witness\nhardware_oneMip=wrap_witness\n",
-        worker.display(),
-    ).as_bytes())?;
     // Literal expectations and mutation separation are fixed and checked before
     // any device exists. Captures must later satisfy both positive and negative
     // checks; the intentional mismatch is never an ordinary oracle failure.
-    for (reference, mutation, name) in [(1, 4, "forced-lod0"), (5, 6, "wrong-wrap")] {
+    for (reference, mutation) in [(1, 4), (5, 6)] {
         let separation = max_diff(&CONTROLS[reference].expected, &CONTROLS[mutation].expected)?;
-        write_new(
-            &root.join(format!("preflight-negative-{name}.txt")),
-            format!("literal_max_rgba={separation:?}\nminimum_rgb={MIN_NEGATIVE_RGB_LSB}\n",)
-                .as_bytes(),
-        )?;
         if separation[..3].iter().copied().max().unwrap_or(0) < MIN_NEGATIVE_RGB_LSB {
             return Err("frozen literal negative lacks pre-GPU separation".into());
         }
     }
-    let loaded = load_controls(root, worker, deadline)?;
+    let loaded = load_controls(root, worker, Instant::now() + Duration::from_secs(90))?;
+    if loaded.len() != 8 {
+        return Err(format!(
+            "expected 8 READY scenes, received {}",
+            loaded.len()
+        ));
+    }
     // Every real public Scene loader and both owned worker phases finished before
     // this point. No compiler/worker process is created after the device exists.
     let gpu = Gpu::new(Gpu::instance(), None).map_err(|error| error.to_string())?;
-    write_new(
-        &root.join("adapter.txt"),
-        format!("{:?}\n", gpu.adapter.get_info()).as_bytes(),
-    )?;
     let mut raw_captures = Vec::new();
     for (index, control) in loaded.iter().enumerate() {
-        if Instant::now() >= deadline {
-            return Err("internal90s guard expired between captures".into());
-        }
         let captured = capture(&gpu, &control.scene);
-        write_new(&control.directory.join("raw.rgba"), &captured.raw)?;
-        write_new(
-            &control.directory.join("composite.rgba"),
-            &captured.composite,
-        )?;
         let raw_diff = max_diff(&captured.raw, &control.expected);
         let composite_diff = max_diff(&captured.composite, &control.expected);
-        write_new(&control.directory.join("metrics.txt"), format!(
-            "case={index}\ndriver_error={:?}\nraw_max={raw_diff:?}\ncomposite_max={composite_diff:?}\nmax_lsb_all_rgba={MAX_LSB}\nelapsed_ms={}\n",
-            captured.error, started.elapsed().as_millis(),
-        ).as_bytes())?;
         if let Some(error) = captured.error {
             return Err(format!("case{index}: driver error: {error}"));
         }
-        if raw_diff?
+        let raw_diff = raw_diff?;
+        let composite_diff = composite_diff?;
+        if raw_diff
             .into_iter()
-            .chain(composite_diff?)
+            .chain(composite_diff)
             .any(|difference| difference > MAX_LSB)
         {
-            return Err(format!("case{index}: literal oracle comparison failed"));
+            return Err(format!(
+                "case{index}: literal oracle comparison failed: raw max={raw_diff:?}, composite max={composite_diff:?}"
+            ));
         }
         raw_captures.push(captured.raw);
         let pair = match index {
@@ -421,11 +358,10 @@ fn run(root: &Path, worker: &Path) -> Result<(), String> {
         };
         if let Some((reference, name)) = pair {
             let difference = max_diff(&raw_captures[index], &raw_captures[reference])?;
-            write_new(&root.join(format!("negative-{name}.txt")), format!(
-                "reference={reference}\nmutation={index}\nmax_rgba={difference:?}\nmin_rgb_separation={MIN_NEGATIVE_RGB_LSB}\nintentional_mismatch_counted_as_positive_failure=false\n",
-            ).as_bytes())?;
             if difference[..3].iter().copied().max().unwrap_or(0) < MIN_NEGATIVE_RGB_LSB {
-                return Err(format!("negative {name}: mutation is not observable"));
+                return Err(format!(
+                    "negative {name}: mutation is not observable: max diff={difference:?}"
+                ));
             }
         }
     }
@@ -433,53 +369,11 @@ fn run(root: &Path, worker: &Path) -> Result<(), String> {
 }
 
 #[test]
-#[ignore = "requires explicit Root GPU appointment, fresh worker/test ELF binding and outer timeout"]
+#[ignore = "Vulkan GPU and WLR_SHADER_WORKER"]
 fn production_worker_scene_renderer_literal_lod_and_wrap() -> Result<(), String> {
-    let root = std::env::var_os("WLR_AUTHORED_GPU_EVIDENCE")
-        .map(PathBuf::from)
-        .ok_or("WLR_AUTHORED_GPU_EVIDENCE must name a fresh absolute private directory")?;
-    let worker = std::env::var_os("WLR_SCENE_SHADER_WORKER")
-        .map(PathBuf::from)
-        .ok_or("WLR_SCENE_SHADER_WORKER must bind the exact trusted worker executable")?;
-    if !root.is_absolute() || !worker.is_absolute() {
-        return Err("proof paths must be absolute; trusted worker is executed verbatim".into());
-    }
-    directory(&root)?;
-    let result = run(&root, &worker);
-    write_new(&root.join("result.txt"), format!("{result:?}\n").as_bytes())?;
-    result
-}
-
-#[test]
-#[ignore = "requires exact trusted worker binding and fresh private evidence; CPU only"]
-fn production_worker_scene_literal_preflight_cpu_only() -> Result<(), String> {
-    let root = std::env::var_os("WLR_AUTHORED_GPU_EVIDENCE")
-        .map(PathBuf::from)
-        .ok_or("WLR_AUTHORED_GPU_EVIDENCE must name a fresh absolute private directory")?;
-    let worker = std::env::var_os("WLR_SCENE_SHADER_WORKER")
-        .map(PathBuf::from)
-        .ok_or("WLR_SCENE_SHADER_WORKER must bind the exact trusted worker executable")?;
-    if !root.is_absolute() || !worker.is_absolute() {
-        return Err("preflight paths must be absolute; trusted worker is executed verbatim".into());
-    }
-    directory(&root)?;
-    write_new(&root.join("contract.txt"), format!(
-        "profile=CPU_ONLY\nworker_path_verbatim={}\nexpected_scene_count=8\nGPU_creation=false\ncapture=false\noriginal_literal_expectations=unchanged\n",
-        worker.display(),
-    ).as_bytes())?;
-    // Reuse the exact preparation path and literals of the GPU selector. No
-    // device, renderer, capture or driver-backed helper is reachable here.
-    let result = load_controls(&root, &worker, Instant::now() + Duration::from_secs(90)).and_then(
-        |loaded| {
-            if loaded.len() == 8 {
-                Ok(())
-            } else {
-                Err(format!("expected8 READY Scenes, received{}", loaded.len()))
-            }
-        },
-    );
-    write_new(&root.join("result.txt"), format!("{result:?}\n").as_bytes())?;
-    result
+    let dir = tempfile::TempDir::new().map_err(|error| error.to_string())?;
+    let worker = crate::scene_snapshot_tests::controls::worker()?;
+    run(dir.path(), &worker)
 }
 
 #[path = "authored_pulse_gpu_tests.rs"]

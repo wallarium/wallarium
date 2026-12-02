@@ -407,11 +407,7 @@ fn scoped_failure_returns_error_and_drops_earlier_resources_without_unwind() {
 #[cfg(target_os = "linux")]
 mod offscreen {
     use super::*;
-    use std::fs::{DirBuilder, OpenOptions};
-    use std::io::Write;
-    use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
-    use std::path::{Path, PathBuf};
-    use std::time::{Duration, Instant};
+    use std::time::Duration;
     use wlr_content::{
         BlendMode, DecodedImage, ParticleEmitterShape, ParticlePlacement, ParticleSystem, Scene,
         SceneImage,
@@ -616,23 +612,6 @@ mod offscreen {
         }
         result
     }
-    fn write(path: &Path, bytes: &[u8]) -> Result<(), String> {
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(path)
-            .map_err(|error| format!("{}: {error}", path.display()))?;
-        file.write_all(bytes)
-            .and_then(|()| file.sync_all())
-            .map_err(|error| error.to_string())
-    }
-    fn directory(path: &Path) -> Result<(), String> {
-        DirBuilder::new()
-            .mode(0o700)
-            .create(path)
-            .map_err(|error| format!("{}: {error}", path.display()))
-    }
     fn compare(actual: &[u8], expected: &Image) -> Result<[u8; 4], String> {
         if actual.len() != expected.rgba.len() {
             return Err("capture extent mismatch".into());
@@ -658,27 +637,7 @@ mod offscreen {
         )
         .map_err(|error| error.to_string())
     }
-    fn freeze(root: &Path, cases: &[Case]) -> Result<(), String> {
-        for case in cases {
-            let path = root.join(case.name);
-            directory(&path)?;
-            write(&path.join("source.rgba"), &case.source.rgba)?;
-            write(&path.join("expected-final.rgba"), &case.expected.rgba)?;
-            write(&path.join("admission.txt"),format!(
-                "scene={:?}\noutput={:?}\nsettings={:?}\nmax_lsb_all_rgba={}\nfinal_alpha={}\nCPU_reference=f64 independent bilinear + exact13literal weights + eachpassUNORM\n",
-                case.source.extent,case.expected.extent,case.scene.bloom,case.max_lsb,
-                if case.scene.bloom.is_some(){255}else{37}).as_bytes())?;
-            if let Some(stages) = &case.stages {
-                for (name, image) in [
-                    ("quarter", &stages.quarter),
-                    ("horizontal", &stages.horizontal),
-                    ("vertical", &stages.vertical),
-                    ("combined", &stages.combined),
-                ] {
-                    write(&path.join(format!("expected-{name}.rgba")), &image.rgba)?;
-                }
-            }
-        }
+    fn check_negative_separation() -> Result<(), String> {
         // Fix independent wrong-formula sensitivity BEFORE device creation.
         let source = spatial_input(true);
         let settings = spatial_settings();
@@ -714,19 +673,13 @@ mod offscreen {
             ),
         ] {
             let difference = max_difference(&original.combined, &wrong);
-            write(&root.join(format!("wrong-{name}.rgba")), &wrong.rgba)?;
-            write(
-                &root.join(format!("negative-{name}.txt")),
-                format!("max_rgba={difference:?}\nrequired_rgb_separation=8\n").as_bytes(),
-            )?;
             if difference[..3].iter().all(|&value| value < 8) {
                 return Err(format!("vacuous pre-GPU negative: {name}"));
             }
         }
         Ok(())
     }
-    fn capture_case(root: &Path, gpu: &Gpu, case: &Case) -> Result<(), String> {
-        let path = root.join(case.name);
+    fn capture_case(gpu: &Gpu, case: &Case) -> Result<(), String> {
         let internal = gpu.device.push_error_scope(wgpu::ErrorFilter::Internal);
         let memory = gpu.device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
         let validation = gpu.device.push_error_scope(wgpu::ErrorFilter::Validation);
@@ -783,15 +736,12 @@ mod offscreen {
         let error = result
             .err()
             .or_else(|| v.or(m).or(i).map(|error| error.to_string()));
-        write(&path.join("actual-final.rgba"), &final_pixels)?;
-        for (name, bytes) in &stages {
-            write(&path.join(format!("actual-{name}.rgba")), bytes)?;
+        if let Some(error) = error {
+            return Err(format!("{}: driver error: {error}", case.name));
         }
-        let final_diff = compare(&final_pixels, &case.expected);
-        let mut metrics = format!(
-            "driver_error={error:?}\nfinal_max={final_diff:?}\ndisabled_resources={disabled_resources}\n"
-        );
-        let mut failed = error.is_some() || disabled_resources != case.scene.bloom.is_none();
+        if disabled_resources != case.scene.bloom.is_none() {
+            return Err(format!("{}: unexpected bloom resource state", case.name));
+        }
         for (name, bytes) in &stages {
             let expected = match *name {
                 "scene" => &case.source,
@@ -800,61 +750,36 @@ mod offscreen {
                 "vertical" => &case.stages.as_ref().ok_or("missing stages")?.vertical,
                 _ => &case.stages.as_ref().ok_or("missing stages")?.combined,
             };
-            let difference = compare(bytes, expected);
-            metrics.push_str(&format!("{name}_max={difference:?}\n"));
-            failed |= !difference
-                .as_ref()
-                .is_ok_and(|d| d.iter().all(|&value| value <= case.max_lsb));
-        }
-        failed |= !final_diff
-            .as_ref()
-            .is_ok_and(|d| d.iter().all(|&value| value <= case.max_lsb));
-        let alpha = if case.scene.bloom.is_some() { 255 } else { 37 };
-        failed |= final_pixels
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .any(|pixel| pixel[3] != alpha);
-        write(&path.join("metrics.txt"), metrics.as_bytes())?;
-        if failed {
-            Err(format!(
-                "{}: driver or frozen pixel admission failure",
-                case.name
-            ))
-        } else {
-            Ok(())
-        }
-    }
-    fn run(root: &Path) -> Result<(), String> {
-        let cases = cases();
-        freeze(root, &cases)?;
-        write(&root.join("contract.txt"),b"All expected bytes and wrong-formula sensitivity freeze before GPU.\nLiteral0LSB; spatial/crop2LSB allRGBA; enabledfinalalpha255; disabledalpha37.\nOne final cover after scene-sizedRGBA8combine.\nRoot appointment and external fresh ELF/timeout/RSS guard required.\n")?;
-        let gpu = Gpu::new(Gpu::instance(), None).map_err(|error| error.to_string())?;
-        write(
-            &root.join("adapter.txt"),
-            format!("{:?}\n", gpu.adapter.get_info()).as_bytes(),
-        )?;
-        let deadline = Instant::now() + Duration::from_secs(90);
-        for case in &cases {
-            if Instant::now() >= deadline {
-                return Err("90s between-case guard (not driver interrupt)".into());
+            let difference = compare(bytes, expected)?;
+            if difference.iter().any(|&value| value > case.max_lsb) {
+                return Err(format!("{}: {name} max diff={difference:?}", case.name));
             }
-            capture_case(root, &gpu, case)?;
+        }
+        let final_diff = compare(&final_pixels, &case.expected)?;
+        let alpha = if case.scene.bloom.is_some() { 255 } else { 37 };
+        if final_diff.iter().any(|&value| value > case.max_lsb)
+            || final_pixels
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .any(|pixel| pixel[3] != alpha)
+        {
+            return Err(format!(
+                "{}: final pixel admission failed: max diff={final_diff:?}, expected alpha={alpha}",
+                case.name
+            ));
         }
         Ok(())
     }
     #[test]
-    #[ignore = "requires Root GPU appointment, fresh test ELF and external timeout/RSS guard"]
+    #[ignore = "Vulkan GPU"]
     fn global_bloom_literals_spatial_particle_and_single_cover() -> Result<(), String> {
-        let root = std::env::var_os("WLR_BLOOM_EVIDENCE")
-            .map(PathBuf::from)
-            .ok_or("WLR_BLOOM_EVIDENCE required; no skip-success")?;
-        if !root.is_absolute() {
-            return Err("absolute fresh evidence path required".into());
+        let cases = cases();
+        check_negative_separation()?;
+        let gpu = Gpu::new(Gpu::instance(), None).map_err(|error| error.to_string())?;
+        for case in &cases {
+            capture_case(&gpu, case)?;
         }
-        directory(&root)?;
-        let result = run(&root);
-        write(&root.join("result.txt"), format!("{result:?}\n").as_bytes())?;
-        result
+        Ok(())
     }
 }

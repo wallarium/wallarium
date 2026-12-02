@@ -839,7 +839,7 @@ fn direct_composite_uv_clamps_to_logical_texel_centers_in_storage() {
 }
 
 #[test]
-#[ignore = "requires explicit offscreen Vulkan GPU appointment"]
+#[ignore = "Vulkan GPU"]
 fn native_channels_match_rgba_when_authored_pass_samples_all_channels() {
     let gpu = Gpu::new(Gpu::instance(), None).expect("Vulkan GPU required");
     for (native, format) in [
@@ -907,15 +907,9 @@ fn native_channels_match_rgba_when_authored_pass_samples_all_channels() {
 }
 
 #[test]
-#[ignore = "Root GPU appointment only; fresh WLR_PHYSICAL_STORAGE_EVIDENCE, external timeout/RSS guard"]
+#[ignore = "Vulkan GPU"]
 fn lossless_red_mips_and_completed_static_normalization_match_rgba_and_literal_pixels() {
-    use crate::scene_snapshot_tests::controls;
-    let root = std::path::PathBuf::from(
-        std::env::var_os("WLR_PHYSICAL_STORAGE_EVIDENCE").expect("fresh evidence path required"),
-    );
-    controls::directory(&root).unwrap();
     let expected = [64u8, 128, 32, 255].repeat(21);
-    controls::write_new(&root.join("normalized.expected.rgba"), &expected).unwrap();
     let gpu = Gpu::new(Gpu::instance(), None).unwrap();
     let mut address_pixels = Vec::new();
     for repeat in [false, true] {
@@ -955,8 +949,6 @@ fn lossless_red_mips_and_completed_static_normalization_match_rgba_and_literal_p
         assert_eq!(rgba.prepared_gpu_bytes() - red.prepared_gpu_bytes(), 126);
         let actual = red.capture(&gpu, [8, 4], Duration::ZERO, 0).unwrap();
         let baseline = rgba.capture(&gpu, [8, 4], Duration::ZERO, 0).unwrap();
-        controls::write_new(&root.join(format!("red-repeat-{repeat}.rgba")), &actual).unwrap();
-        controls::write_new(&root.join(format!("rgba-repeat-{repeat}.rgba")), &baseline).unwrap();
         assert_eq!(
             actual, baseline,
             "bitexact red UNORM/filter/mip/load/query contract"
@@ -1007,12 +999,8 @@ fn lossless_red_mips_and_completed_static_normalization_match_rgba_and_literal_p
         "earlier indices survive the second retirement"
     );
     assert!(renderer.images.iter().all(|image| image.passes.len() == 1));
-    for (step, time) in [Duration::ZERO, Duration::from_secs(3)]
-        .into_iter()
-        .enumerate()
-    {
+    for time in [Duration::ZERO, Duration::from_secs(3)] {
         let actual = renderer.capture(&gpu, [7, 3], time, 0).unwrap();
-        controls::write_new(&root.join(format!("normalized-{step}.rgba")), &actual).unwrap();
         assert_eq!(actual, expected);
         assert_eq!(renderer.source_upload_count(), Some(2));
     }

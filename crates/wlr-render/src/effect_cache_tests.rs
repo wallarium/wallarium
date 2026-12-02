@@ -530,15 +530,12 @@ fn uniform_helpers_find_active_fields_and_compare_values() {
 }
 
 #[test]
-#[ignore = "Root GPU appointment only, held WLR_SHADER_WORKER and fresh WLR_EFFECT_CACHE_EVIDENCE; bounded worker/GPU lifetime externally"]
+#[ignore = "Vulkan GPU and WLR_SHADER_WORKER"]
 fn cached_tint_pixels_revisions_and_history_match_uncached_two_output_production() {
     use crate::scene_snapshot_tests::controls;
-    let root = evidence("tint-history");
     // Freeze independent two replacement-mix/UNORM-store results before GPU use.
     let initial = [96u8, 48, 88, 255];
     let changed = [128u8, 48, 72, 255];
-    controls::write_new(&root.join("initial.expected.rgba"), &initial.repeat(8)).unwrap();
-    controls::write_new(&root.join("changed.expected.rgba"), &changed.repeat(8)).unwrap();
     let worker = controls::worker().unwrap();
     let (_fixture, mut scene) = controls::history_fixture(
         &wlr_shader_worker::ShaderWorkerLauncher::new(&worker),
@@ -594,7 +591,6 @@ fn cached_tint_pixels_revisions_and_history_match_uncached_two_output_production
     uncached.effect_cache.disable();
     let small = ImageTarget::new(&gpu, 4, 2, wgpu::TextureFormat::Rgba8Unorm).unwrap();
     let large = ImageTarget::new(&gpu, 8, 4, wgpu::TextureFormat::Rgba8Unorm).unwrap();
-    let mut metrics = String::new();
     let uploads = cached.source_upload_count();
     for (step, seconds) in [0, 1, 1, 2].into_iter().enumerate() {
         if step == 2 {
@@ -638,14 +634,8 @@ fn cached_tint_pixels_revisions_and_history_match_uncached_two_output_production
                     8
                 }
             );
-            metrics.push_str(&format!("step={step} cached={is_cached} stats={stats:?}\n"));
-            for (label, output, size) in [("small", &small, [4, 2]), ("large", &large, [8, 4])] {
+            for (output, size) in [(&small, [4, 2]), (&large, [8, 4])] {
                 let pixels = readback(&gpu, output, size).unwrap();
-                controls::write_new(
-                    &root.join(format!("{step}-{is_cached}-{label}.rgba")),
-                    &pixels,
-                )
-                .unwrap();
                 assert_eq!(pixels, expected.repeat((size[0] * size[1]) as usize));
                 if is_cached {
                     cached_pixels.push(pixels);
@@ -676,7 +666,6 @@ fn cached_tint_pixels_revisions_and_history_match_uncached_two_output_production
             );
         }
     }
-    controls::write_new(&root.join("statistics.txt"), metrics.as_bytes()).unwrap();
 }
 
 fn synthetic_draw(pass: &mut AuthoredPass, body: &str, uniform: Option<(&str, ValueType)>) {
@@ -718,16 +707,6 @@ fn synthetic_draw(pass: &mut AuthoredPass, body: &str, uniform: Option<(&str, Va
         [1., -1., 0., 1., 1.],
     ];
     pass.geometry.bytes = bytemuck::cast_slice(&vertices).to_vec();
-}
-
-fn evidence(label: &str) -> std::path::PathBuf {
-    let root = std::path::PathBuf::from(
-        std::env::var_os("WLR_EFFECT_CACHE_EVIDENCE").expect("fresh evidence path required"),
-    )
-    .join(label);
-    std::fs::create_dir_all(root.parent().expect("evidence label has a parent")).unwrap();
-    crate::scene_snapshot_tests::controls::directory(&root).unwrap();
-    root
 }
 
 const TEXT_STORAGE: [u32; 2] = [8, 4];
@@ -1236,9 +1215,8 @@ fn prepared_final_pulse_reuses_the_first_draw_and_caches_its_input() {
 }
 
 #[test]
-#[ignore = "Root GPU appointment only, Vulkan GPU and fresh WLR_EFFECT_CACHE_EVIDENCE; bounded GPU lifetime externally"]
+#[ignore = "Vulkan GPU"]
 fn cached_text_blurs_match_uncached_across_pixel_and_uniform_updates() {
-    let root = evidence("text-blur");
     let scene = text_scene();
     let gpu = Gpu::new(Gpu::instance(), None).unwrap();
     let format = wgpu::TextureFormat::Rgba8Unorm;
@@ -1306,11 +1284,6 @@ fn cached_text_blurs_match_uncached_across_pixel_and_uniform_updates() {
             expected,
             "uncached frame {step}"
         );
-        crate::scene_snapshot_tests::controls::write_new(
-            &root.join(format!("{step}.rgba")),
-            &pixels,
-        )
-        .unwrap();
     }
 
     let mut recreated = SceneRenderer::new(&gpu, &scene, format).unwrap();
@@ -1321,9 +1294,8 @@ fn cached_text_blurs_match_uncached_across_pixel_and_uniform_updates() {
 }
 
 #[test]
-#[ignore = "Root GPU appointment only, Vulkan GPU and fresh WLR_EFFECT_CACHE_EVIDENCE; bounded GPU lifetime externally"]
+#[ignore = "Vulkan GPU"]
 fn grown_text_canvas_rebuilds_and_warms_its_cache_prefix() {
-    let root = evidence("grown-text");
     let gpu = Gpu::new(Gpu::instance(), None).unwrap();
     let format = wgpu::TextureFormat::Rgba8Unorm;
     let mut scene = text_scene();
@@ -1394,7 +1366,6 @@ fn grown_text_canvas_rebuilds_and_warms_its_cache_prefix() {
         capture_production(&mut renderer, &gpu, &output, time, 0),
         pixels
     );
-    crate::scene_snapshot_tests::controls::write_new(&root.join("grown.rgba"), &pixels).unwrap();
 }
 
 fn layer_state(image: &SceneImage) -> ImageLayerState {
@@ -1459,11 +1430,8 @@ fn authored_color_and_model_scene() -> Scene {
 }
 
 #[test]
-#[ignore = "Root GPU appointment only, Vulkan GPU and fresh WLR_EFFECT_CACHE_EVIDENCE; bounded GPU lifetime externally"]
+#[ignore = "Vulkan GPU"]
 fn scene_renderer_setters_invalidate_from_changed_active_passes() {
-    use crate::scene_snapshot_tests::controls;
-
-    let root = evidence("live-setters");
     let gpu = Gpu::new(Gpu::instance(), None).unwrap();
     let format = wgpu::TextureFormat::Rgba8Unorm;
     let time = Duration::ZERO;
@@ -1497,7 +1465,6 @@ fn scene_renderer_setters_invalidate_from_changed_active_passes() {
     assert_eq!(&middle_row[..4], &[0; 4]);
     assert_eq!(&middle_row[12..16], &[28, 16, 8, 255]);
     assert_eq!(&middle_row[24..28], &[0; 4]);
-    controls::write_new(&root.join("composite-moved.rgba"), &moved).unwrap();
 
     let scene = authored_color_and_model_scene();
     let output = ImageTarget::new(&gpu, scene.width, scene.height, format).unwrap();
@@ -1515,7 +1482,6 @@ fn scene_renderer_setters_invalidate_from_changed_active_passes() {
         capture_production(&mut renderer, &gpu, &output, time, 0),
         moved
     );
-    controls::write_new(&root.join("model-moved.rgba"), &moved).unwrap();
 
     state.color[0] = 0.;
     renderer.set_image_layer(&gpu, 0, &state).unwrap();
@@ -1526,13 +1492,11 @@ fn scene_renderer_setters_invalidate_from_changed_active_passes() {
         capture_production(&mut renderer, &gpu, &output, time, 0),
         recolored
     );
-    controls::write_new(&root.join("base-recolored.rgba"), &recolored).unwrap();
 }
 
 #[test]
-#[ignore = "Root GPU appointment only, Vulkan GPU and fresh WLR_EFFECT_CACHE_EVIDENCE; bounded GPU lifetime externally"]
+#[ignore = "Vulkan GPU"]
 fn authored_base_is_reused_before_time_dependent_effect_and_static_tail() {
-    let root = evidence("authored-base");
     let mut scene = scene();
     let layer = &mut scene.images[0];
     let mut base = authored::tests::ready();
@@ -1577,11 +1541,6 @@ fn authored_base_is_reused_before_time_dependent_effect_and_static_tail() {
         if let Some(previous) = previous {
             assert_ne!(pixels, previous, "the clock reaches the post-time Tint");
         }
-        crate::scene_snapshot_tests::controls::write_new(
-            &root.join(format!("{seconds}.rgba")),
-            &pixels,
-        )
-        .unwrap();
         previous = Some(pixels);
     }
 }
@@ -1803,9 +1762,8 @@ fn layer_output_producers_require_an_active_texture_or_resolution_read() {
 }
 
 #[test]
-#[ignore = "Root GPU appointment only, Vulkan GPU and fresh WLR_EFFECT_CACHE_EVIDENCE; bounded GPU lifetime externally"]
+#[ignore = "Vulkan GPU"]
 fn inactive_layer_output_allows_resizing_the_source() {
-    let root = evidence("inactive-layer-output");
     let gpu = Gpu::new(Gpu::instance(), None).unwrap();
     let format = wgpu::TextureFormat::Rgba8Unorm;
     let output = ImageTarget::new(&gpu, 2, 1, format).unwrap();
@@ -1832,13 +1790,11 @@ fn inactive_layer_output_allows_resizing_the_source() {
     renderer.replace_image_texture(&gpu, 0, &pixels).unwrap();
     let changed = capture_production(&mut renderer, &gpu, &output, Duration::ZERO, 0);
     assert_eq!(changed, pixels.rgba);
-    crate::scene_snapshot_tests::controls::write_new(&root.join("resized.rgba"), &changed).unwrap();
 }
 
 #[test]
-#[ignore = "Root GPU appointment only, Vulkan GPU and fresh WLR_EFFECT_CACHE_EVIDENCE; bounded GPU lifetime externally"]
+#[ignore = "Vulkan GPU"]
 fn layer_output_refreshes_after_in_place_source_replacement() {
-    let root = evidence("layer-output");
     let gpu = Gpu::new(Gpu::instance(), None).unwrap();
     let format = wgpu::TextureFormat::Rgba8Unorm;
     let output = ImageTarget::new(&gpu, 4, 2, format).unwrap();
@@ -1884,5 +1840,4 @@ fn layer_output_refreshes_after_in_place_source_replacement() {
         changed,
         capture_production(&mut renderer, &gpu, &output, Duration::ZERO, 0)
     );
-    crate::scene_snapshot_tests::controls::write_new(&root.join("direct.rgba"), &changed).unwrap();
 }
