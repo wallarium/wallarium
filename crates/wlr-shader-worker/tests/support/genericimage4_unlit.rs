@@ -1,16 +1,16 @@
-//! Independent fixed literals and first-party inputs around the ORIGINAL shared unlit shader.
+//! Fixture setup and metadata checks for original unlit shaders and first-party packing controls.
 use std::{
-    fs::{self, DirBuilder, Metadata, OpenOptions},
-    io::Write,
-    os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt},
-    path::{Path, PathBuf},
+    fs,
+    path::PathBuf,
     time::{Duration, Instant},
 };
+use tempfile::TempDir;
 use wlr_content::{
     AuthoredPass, ImageEffect, ImageSource, PassContext, PassTexture, Scene, SceneLoadOptions,
     TextureAddress, TextureFilter, load_project, load_scene_with_options,
 };
-pub const CARD: &str = "f59f26c85a5eb78c4e3af0a412c655a141cf3e4ec253ba33e98274a749f75979";
+use wlr_shader_worker::ShaderWorkerLauncher;
+
 pub const INPUT: [u8; 16] = [
     80, 120, 160, 128, 100, 140, 180, 160, 120, 160, 200, 192, 140, 180, 220, 224,
 ];
@@ -25,6 +25,11 @@ pub const WRONG_EXTRA_OPACITY: [u8; 16] = [
 ];
 pub const COLOR4: [f32; 4] = [0.5, 0.75, 0.25, 0.5];
 pub const TIMES: [Duration; 2] = [Duration::ZERO, Duration::from_secs(2)];
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Source {
+    Original,
+    FirstParty,
+}
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum View {
     Final,
@@ -85,6 +90,13 @@ pub fn cases() -> [Case; 8] {
 impl Case {
     pub fn original(self) -> bool {
         self.view != View::PackingAlpha
+    }
+    pub fn source(self) -> Source {
+        if self.original() {
+            Source::Original
+        } else {
+            Source::FirstParty
+        }
     }
     pub fn expected(self) -> [u8; 16] {
         if self.view == View::Final {
@@ -175,90 +187,12 @@ pub const PINS: [Pin; 7] = [
         sha: "acf56edaeca256e6d40b4fc29ababe1f9742197300c418589137911bc8f82ed1",
     },
 ];
-#[derive(Debug, PartialEq, Eq)]
-pub struct Stamp {
-    dev: u64,
-    ino: u64,
-    len: u64,
-    mtime: (i64, i64),
-    ctime: (i64, i64),
-}
-impl Stamp {
-    fn at(m: &Metadata) -> Self {
-        Self {
-            dev: m.dev(),
-            ino: m.ino(),
-            len: m.len(),
-            mtime: (m.mtime(), m.mtime_nsec()),
-            ctime: (m.ctime(), m.ctime_nsec()),
-        }
-    }
-}
-pub struct Environment {
-    pub worker: PathBuf,
-    pub shared: PathBuf,
-    stamps: Vec<(PathBuf, Stamp)>,
-}
-impl Environment {
-    fn read() -> Result<Self, String> {
-        let worker = absolute_env("WLR_SHADER_WORKER")?;
-        let shared = absolute_env("WLR_GENERIC4_SHARED_ASSETS")?;
-        let mut stamps = Vec::new();
-        // Stat only the seven selected text files here; the worker closure hashes actual bytes.
-        // Exact path/origin/SHA/size is asserted immediately after load, before any GPU.
-        for p in &PINS {
-            let path = shared.join(p.path);
-            let before = fs::symlink_metadata(&path).map_err(|e| e.to_string())?;
-            if !before.is_file() || before.len() != p.bytes as u64 || before.len() > 32768 {
-                return Err(format!("original source shape {}", p.path));
-            }
-            stamps.push((path, Stamp::at(&before)));
-        }
-        Ok(Self {
-            worker,
-            shared,
-            stamps,
-        })
-    }
-    pub fn verify(&self) -> Result<(), String> {
-        for (p, s) in &self.stamps {
-            if &Stamp::at(&fs::symlink_metadata(p).map_err(|e| e.to_string())?) != s {
-                return Err("original shared source stamp changed".into());
-            }
-        }
-        Ok(())
-    }
-}
-fn absolute_env(name: &str) -> Result<PathBuf, String> {
+fn path(name: &str) -> Result<PathBuf, String> {
     let p = PathBuf::from(std::env::var_os(name).ok_or_else(|| format!("{name} required"))?);
     if !p.is_absolute() {
         return Err(format!("{name} must be absolute"));
     }
     Ok(p)
-}
-pub fn check(deadline: Instant) -> Result<(), String> {
-    if Instant::now() >= deadline {
-        Err("Generic4 proof deadline".into())
-    } else {
-        Ok(())
-    }
-}
-pub fn write_new(path: &Path, bytes: &[u8]) -> Result<(), String> {
-    let mut f = OpenOptions::new()
-        .create_new(true)
-        .write(true)
-        .mode(0o600)
-        .open(path)
-        .map_err(|e| e.to_string())?;
-    f.write_all(bytes)
-        .and_then(|()| f.sync_all())
-        .map_err(|e| e.to_string())
-}
-fn directory(p: &Path) -> Result<(), String> {
-    DirBuilder::new()
-        .mode(0o700)
-        .create(p)
-        .map_err(|e| e.to_string())
 }
 fn tex() -> Vec<u8> {
     let mut b = b"TEXV0005\0TEXI0001\0".to_vec();
@@ -272,28 +206,20 @@ fn tex() -> Vec<u8> {
     b.extend_from_slice(&INPUT);
     b
 }
-pub struct Fixture {
-    pub root: PathBuf,
-    files: Vec<(PathBuf, Stamp, Vec<u8>)>,
+struct Fixture {
+    root: PathBuf,
 }
 impl Fixture {
-    fn write(&mut self, name: &str, bytes: &[u8]) -> Result<(), String> {
-        let p = self.root.join(name);
-        let parent = p.parent().unwrap();
-        if !parent.exists() {
-            fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-        }
-        write_new(&p, bytes)?;
-        let m = fs::symlink_metadata(&p).map_err(|e| e.to_string())?; // Small first-party expected bytes intentionally owned for exact mutation checks.
-        self.files.push((p, Stamp::at(&m), bytes.to_vec()));
-        Ok(())
+    fn write(&self, name: &str, bytes: &[u8]) -> Result<(), String> {
+        let path = self.root.join(name);
+        let parent = path.parent().expect("fixture file has a parent directory");
+        fs::create_dir_all(parent).map_err(|e| format!("create {}: {e}", parent.display()))?;
+        fs::write(&path, bytes).map_err(|e| format!("write {}: {e}", path.display()))
     }
+
     fn stage(root: PathBuf, case: Case) -> Result<Self, String> {
-        directory(&root)?;
-        let mut f = Self {
-            root,
-            files: Vec::new(),
-        };
+        fs::create_dir_all(&root).map_err(|e| format!("create {}: {e}", root.display()))?;
+        let f = Self { root };
         f.write(
             "project.json",
             br#"{"type":"scene","file":"unlit-scene.json"}"#,
@@ -331,32 +257,8 @@ impl Fixture {
         f.write("unlit-scene.json",format!(r#"{{"general":{{"clearcolor":[0.12549019607843137,0.25098039215686274,0.3764705882352941],"orthogonalprojection":{{"width":2,"height":2}}}},"objects":[{{"image":"models/unlit-proof.json","size":[2,2],"color":[0.5,0.75,0.25,0.5],"alpha":{}{effects}}}]}}"#,case.opacity).as_bytes())?;
         Ok(f)
     }
-    pub fn verify(&self) -> Result<(), String> {
-        for (p, s, expected) in &self.files {
-            if &Stamp::at(&fs::symlink_metadata(p).map_err(|e| e.to_string())?) != s {
-                return Err("firstparty fixture stamp changed".into());
-            }
-            if fs::read(p).map_err(|e| e.to_string())? != *expected {
-                return Err("firstparty bytes changed".into());
-            }
-        }
-        Ok(())
-    }
-    fn input_pins(&self) -> String {
-        self.files
-            .iter()
-            .map(|(p, _, bytes)| {
-                format!(
-                    "{} bytes={} hex={}\n",
-                    p.strip_prefix(&self.root).unwrap().display(),
-                    bytes.len(),
-                    bytes.iter().map(|b| format!("{b:02x}")).collect::<String>()
-                )
-            })
-            .collect()
-    }
 }
-pub fn base(scene: &Scene) -> Result<&AuthoredPass, String> {
+fn base(scene: &Scene) -> Result<&AuthoredPass, String> {
     if scene.images.len() != 1 {
         return Err("exactly one image".into());
     }
@@ -365,7 +267,7 @@ pub fn base(scene: &Scene) -> Result<&AuthoredPass, String> {
         _ => Err("expected real authored base, no placeholder".into()),
     }
 }
-pub fn field(pass: &AuthoredPass, name: &str) -> Result<Vec<f32>, String> {
+fn field(pass: &AuthoredPass, name: &str) -> Result<Vec<f32>, String> {
     for b in &pass.pipeline.uniform_blocks {
         if let Some(f) = b.fields.iter().find(|f| f.name == name) {
             let u = pass
@@ -409,7 +311,7 @@ pub fn verify_original_variant(
     }
     Ok(())
 }
-pub fn verify_scene(case: Case, scene: &Scene) -> Result<String, String> {
+fn verify_scene(case: Case, scene: &Scene) -> Result<(), String> {
     let p = base(scene)?;
     if scene.width != 2
         || scene.height != 2
@@ -546,83 +448,51 @@ pub fn verify_scene(case: Case, scene: &Scene) -> Result<String, String> {
     } else if observers != 0 {
         return Err("missing authored opaque observer".into());
     }
-    Ok(format!(
-        "case={} original_shader={} opacity={}\nbase={p:#?}\neffects={:#?}\n",
-        case.label,
-        case.original(),
-        case.opacity,
-        scene.images[0].effects
-    ))
+    Ok(())
 }
+
+#[derive(Debug)]
 pub struct Prepared {
     pub case: Case,
     pub scene: Scene,
-    pub fixture: Fixture,
 }
+
+#[derive(Debug)]
 pub struct Suite {
-    pub root: PathBuf,
-    pub env: Environment,
-    pub deadline: Instant,
     pub prepared: Vec<Prepared>,
+    _dir: TempDir,
 }
-pub fn prepare() -> Result<Suite, String> {
-    let root = absolute_env("WLR_GENERIC4_PROOF_OUT")?;
-    directory(&root)?;
-    let deadline = Instant::now() + Duration::from_secs(100);
-    // Every fixed expected, source pin and exact firstparty input-byte record precedes first load.
-    write_new(&root.join("oracle-card.txt"),format!("{CARD}\noriginal_raw={RAW:?}\noriginal_final={FINAL:?}\ncolor4={COLOR4:?}\nsource_pins={PINS:#?}\ncontrol=firstparty-packing-is-NOT-original-shader\n").as_bytes())?;
-    let mut staged = Vec::new();
-    for case in cases() {
-        check(deadline)?;
-        let f = Fixture::stage(root.join(case.label), case)?;
-        write_new(&f.root.join("expected.rgba"), &case.expected())?;
-        write_new(
-            &f.root.join("expected.sha256"),
-            format!("{}\n", case.expected_sha()).as_bytes(),
-        )?;
-        write_new(&f.root.join("input-pins.txt"), f.input_pins().as_bytes())?;
-        staged.push((case, f));
-    }
-    let env = Environment::read()?;
+
+pub fn prepare(source: Source) -> Result<Suite, String> {
+    let worker = path("WLR_SHADER_WORKER")?;
+    let shared = match source {
+        Source::Original => Some(path("WLR_SHARED_ASSETS")?),
+        Source::FirstParty => None,
+    };
+    let dir = TempDir::new().map_err(|e| format!("create unlit fixture directory: {e}"))?;
+    let shader_host = ShaderWorkerLauncher::new(&worker);
     let mut prepared = Vec::new();
-    for (case, fixture) in staged {
-        check(deadline)?;
-        env.verify()?;
-        fixture.verify()?;
-        let project = load_project(&fixture.root).map_err(|e| e.to_string())?;
-        let scene = match load_scene_with_options(
+    for case in cases().into_iter().filter(|case| case.source() == source) {
+        let fixture = Fixture::stage(dir.path().join(case.label), case)
+            .map_err(|e| format!("{} stage fixture: {e}", case.label))?;
+        let project =
+            load_project(&fixture.root).map_err(|e| format!("{} load project: {e}", case.label))?;
+        let scene = load_scene_with_options(
             &fixture.root,
-            Some(&env.shared),
+            shared.as_deref(),
             &project,
             &SceneLoadOptions {
-                shader_host: &wlr_shader_worker::ShaderWorkerLauncher::new(&env.worker),
-                deadline,
-                cancel: &(|| false),
+                shader_host: &shader_host,
+                deadline: Instant::now() + Duration::from_secs(60),
+                cancel: &|| false,
             },
-        ) {
-            Ok(s) => s,
-            Err(e) => {
-                write_new(
-                    &fixture.root.join("load-error.txt"),
-                    format!("{e:?}\n").as_bytes(),
-                )?;
-                return Err(format!("{} load failed: {e}", case.label));
-            }
-        };
-        env.verify()?;
-        fixture.verify()?;
-        let plan = verify_scene(case, &scene)?;
-        write_new(&fixture.root.join("prepared-plan.txt"), plan.as_bytes())?;
-        prepared.push(Prepared {
-            case,
-            scene,
-            fixture,
-        });
+        )
+        .map_err(|e| format!("{} load scene: {e}", case.label))?;
+        verify_scene(case, &scene).map_err(|e| format!("{}: {e}", case.label))?;
+        prepared.push(Prepared { case, scene });
     }
     Ok(Suite {
-        root,
-        env,
-        deadline,
         prepared,
+        _dir: dir,
     })
 }

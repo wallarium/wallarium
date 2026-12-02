@@ -1,8 +1,8 @@
-//! Fixed unlit shader equations, separate builtin control, and public-loader metadata.
+//! Pixel expectations and independent scene preparation for original unlit and first-party shaders.
 #![cfg(target_os = "linux")]
 #[path = "support/genericimage4_unlit.rs"]
 pub mod controls;
-use controls::{Case, View};
+use controls::{Case, Source, View};
 use sha2::{Digest, Sha256};
 fn quantize(x: f64) -> u8 {
     x.clamp(0.0, 255.0).round() as u8
@@ -29,10 +29,6 @@ fn original_raw_and_final_literals_are_pinned_independently_before_load() {
             case.expected_sha()
         );
     }
-    assert_eq!(
-        controls::CARD,
-        "f59f26c85a5eb78c4e3af0a412c655a141cf3e4ec253ba33e98274a749f75979"
-    );
 }
 #[test]
 fn opacity_is_unread_by_original_but_independently_packed_by_firstparty_control() {
@@ -97,14 +93,19 @@ fn source_pin_inventory_is_original_shared_stages_not_the_packing_control() {
     }
 }
 #[test]
-#[ignore = "CPU-only Root/ENV appointment: freshly matched trusted worker, exact original shared shaders, fresh absolute WLR_GENERIC4_PROOF_OUT"]
-fn public_loader_prepares_original_unlit_and_separate_packing_metadata_cpu_only()
--> Result<(), String> {
-    let suite = controls::prepare()?;
-    controls::check(suite.deadline)?;
-    suite.env.verify()?;
-    assert_eq!(suite.prepared.len(), 8);
-    controls::write_new(&suite.root.join("cpu-only-complete.txt"),b"8 public-loader Scenes prepared; original7-source closure/actualsamplers/per-fieldplan/Color4 and opacity checked. GPU NOT_RUN. No sixfullscene claim.\n")
+#[ignore = "WLR_SHADER_WORKER"]
+fn public_loader_prepares_firstparty_separate_packing_metadata_cpu_only() -> Result<(), String> {
+    let suite = controls::prepare(Source::FirstParty)?;
+    assert_eq!(suite.prepared.len(), 2);
+    Ok(())
+}
+
+#[test]
+#[ignore = "needs private originals: Wallpaper Engine shared assets (WLR_SHARED_ASSETS), plus WLR_SHADER_WORKER"]
+fn public_loader_prepares_original_unlit_metadata_cpu_only() -> Result<(), String> {
+    let suite = controls::prepare(Source::Original)?;
+    assert_eq!(suite.prepared.len(), 6);
+    Ok(())
 }
 
 #[test]
