@@ -8,6 +8,47 @@ fn pin(variable: &str) -> Executable {
     let path = std::env::var_os(variable).expect("ENV supplies explicit trusted helper path");
     Executable::open(std::path::Path::new(&path)).expect("trusted owned ELF pin")
 }
+#[cfg(target_os = "linux")]
+fn only_worker_child(executable: &std::path::Path) -> rustix::process::Pid {
+    let exe = std::fs::canonicalize(executable).expect("resolve pinned worker executable");
+    let parent_pid = std::process::id();
+    let mut children = Vec::new();
+    for entry in std::fs::read_dir("/proc").expect("list processes") {
+        let entry = entry.expect("read process entry");
+        let Ok(pid) = entry.file_name().to_string_lossy().parse::<u32>() else {
+            continue;
+        };
+        if matches!(crate::service_supervisor::process(pid), Ok(Some((parent, _))) if parent == parent_pid)
+            && std::fs::read_link(entry.path().join("exe")).is_ok_and(|path| path == exe)
+        {
+            children.push(pid);
+        }
+    }
+    assert_eq!(
+        children.len(),
+        1,
+        "expected one worker child, found {children:?}"
+    );
+    let pid = i32::try_from(children[0]).expect("worker PID fits in i32");
+    rustix::process::Pid::from_raw(pid).expect("worker PID is nonzero")
+}
+#[cfg(target_os = "linux")]
+fn stop_child(pid: rustix::process::Pid) {
+    rustix::process::kill_process(pid, rustix::process::Signal::STOP).expect("stop owned worker");
+    let stat = format!("/proc/{}/stat", pid.as_raw_pid());
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        let record = std::fs::read_to_string(&stat).expect("read owned worker stat");
+        let (_, fields) = record
+            .rsplit_once(") ")
+            .expect("worker stat has a state field");
+        if fields.starts_with("T ") {
+            return;
+        }
+        assert!(Instant::now() < deadline, "worker {pid:?} did not stop");
+        thread::sleep(Duration::from_micros(100));
+    }
+}
 fn spec(source: &str, generation: u64) -> InstanceSpec {
     InstanceSpec {
         module: PropertyModule::tint_color(
@@ -352,12 +393,18 @@ fn reject_terminal_and_reconnect_return_exact_original_source_and_pin() {
     assert_eq!(returned.executable.path(), pin_path);
 }
 
+// SIGSTOP models a worker whose input pipe receives Accept without a worker ACK.
+#[cfg(target_os = "linux")]
 #[test]
-#[ignore = "ENV supplies WLR_SCRIPT_DELAY_ACK_BIN; external timeout5s, serial"]
+#[ignore = "ENV supplies WLR_SCRIPT_WORKER_BIN; external timeout5s, serial"]
 fn receipt_admission_does_not_fake_vm_ack_or_open_publication() {
-    let mut client = SceneScripts::spawn(pin("WLR_SCRIPT_DELAY_ACK_BIN"), spec(COUNTER, 90))
-        .expect("protocol control owner");
+    let executable = pin("WLR_SCRIPT_WORKER_BIN");
+    let executable_path = executable.path().to_path_buf();
+    let mut client =
+        SceneScripts::spawn(executable, spec(COUNTER, 90)).expect("protocol control owner");
     let candidate = assignment(&mut client);
+    let worker = only_worker_child(&executable_path);
+    stop_child(worker);
     let committed_rgb = candidate.rgb();
     client
         .commit_receipt(candidate, 1)
@@ -365,13 +412,20 @@ fn receipt_admission_does_not_fake_vm_ack_or_open_publication() {
     assert_eq!(client.awaiting_ack, Some(1));
     let event = next(&mut client);
     retire(&mut client);
+    let proc_path = format!("/proc/{}", worker.as_raw_pid());
+    assert!(
+        !std::path::Path::new(&proc_path)
+            .try_exists()
+            .expect("check that the worker PID was reaped"),
+        "retirement must reap worker {worker:?}"
+    );
     assert!(
         matches!(event, Event::Fault(WorkerError::Timeout)),
         "must await real worker ACK: {event:?}"
     );
     assert_eq!(
         committed_rgb,
-        [0.25, 0.5, 0.75],
+        [1.0, 1234.0, 0.75],
         "host commit remains after ACK failure"
     );
 }

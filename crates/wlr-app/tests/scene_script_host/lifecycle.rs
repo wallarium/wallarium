@@ -672,16 +672,13 @@ fn common_stop_during_backoff_never_spawns_another_generation() {
 }
 
 #[test]
-#[ignore = "requires ENV-bound WLR_APP_SCRIPT_WORKER and fresh WLR_SCRIPT_SPAWN_FAILURE_OUT, CPU only"]
+#[ignore = "requires ENV-bound WLR_APP_SCRIPT_WORKER ELF, CPU only, bounded outer runner"]
 fn actual_command_spawn_failure_preserves_owned_recipe_and_retries_at_next_interval() {
     use std::os::unix::fs::PermissionsExt;
-    let out = std::path::PathBuf::from(
-        std::env::var_os("WLR_SCRIPT_SPAWN_FAILURE_OUT").expect("fresh absolute output directory"),
-    );
-    assert!(out.is_absolute());
-    std::fs::create_dir(&out).unwrap();
-    let path = out.join("worker.elf");
-    std::fs::copy(std::env::var_os("WLR_APP_SCRIPT_WORKER").unwrap(), &path).unwrap();
+    let out = tempfile::TempDir::new().expect("test output directory");
+    let path = out.path().join("worker.elf");
+    let worker = std::env::var_os("WLR_APP_SCRIPT_WORKER").expect("ENV supplies the script worker");
+    std::fs::copy(worker, &path).expect("copy the worker into the test output directory");
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o500)).unwrap();
     let mut factory = Factory::new(Some(&path), 30, Some(0)).unwrap();
     let mut scene = scene();
@@ -695,8 +692,7 @@ fn actual_command_spawn_failure_preserves_owned_recipe_and_retries_at_next_inter
     session.presented();
     session.transport_fault(WorkerError::Timeout).unwrap();
     retired_recipe(&mut session);
-    // Only this fresh first-party fixture inode changes. The production pin,
-    // source and executable validation are untouched; exec now returns EACCES.
+    // Revoking execute permission on the pinned fixture inode makes exec return EACCES.
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o400)).unwrap();
     let first_retry = session.retry_at.unwrap();
     session
@@ -742,6 +738,6 @@ fn actual_command_spawn_failure_preserves_owned_recipe_and_retries_at_next_inter
     session.stop_and_retire().unwrap();
     factory.restore(&mut scene).unwrap();
     drop(factory);
-    std::fs::remove_file(path).unwrap();
-    std::fs::remove_dir(out).unwrap();
+    std::fs::remove_file(path).expect("remove the test worker copy");
+    out.close().expect("test output directory removed");
 }

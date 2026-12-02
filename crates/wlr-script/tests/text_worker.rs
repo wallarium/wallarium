@@ -35,10 +35,11 @@ fn retire(worker: &mut TextWorker) {
     }
 }
 #[test]
-#[ignore = "requires matched WLR_SCRIPT_TEXT_WORKER and outer bounded process runner"]
+#[ignore = "requires ENV-bound WLR_SCRIPT_WORKER_BIN ELF, CPU only, bounded outer runner"]
 fn actual_text_child_batch_credit_clock_init_and_terminal_fault() {
-    let path =
-        PathBuf::from(std::env::var_os("WLR_SCRIPT_TEXT_WORKER").expect("matched text worker"));
+    let path = PathBuf::from(
+        std::env::var_os("WLR_SCRIPT_WORKER_BIN").expect("ENV supplies the wlr-script-worker ELF"),
+    );
     let programs = [TextProgram { properties: vec![("enabled".into(), wlr_script::TextProperty::Checkbox(true)), ("delimiter".into(), wlr_script::TextProperty::Text(":".into()))], source:"const p=createScriptProperties().addCheckbox({name:'enabled',value:false}).addText({name:'delimiter',value:'|'}).finish();export function update(v){if(!p.enabled)throw Error('override missing');return v+p.delimiter+Date.now()}".into(), initial:"A".into() }, TextProgram { properties: Vec::new(), source:"let n=0,p;export function init(v){p=v;return v}export function update(v){if(++n>2)throw Error('private');return p+':'+n+':'+new Date().getTime()}".into(), initial:"B".into() }];
     let mut worker =
         TextWorker::spawn(&path, &programs, id(1), ClockSnapshot::new(123).unwrap()).unwrap();
