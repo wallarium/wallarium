@@ -1,27 +1,21 @@
 //! Public Content range -> production snapshot callers; no native device/GPU.
 use super::*;
 use std::{
-    fs,
+    fs::{self, Permissions},
     io::{Read, Seek, SeekFrom, Write},
     num::NonZeroU64,
-    os::unix::fs::{DirBuilderExt, MetadataExt},
-    path::PathBuf,
-    sync::atomic::{AtomicU64, Ordering},
+    os::unix::fs::{MetadataExt, PermissionsExt},
 };
+use tempfile::{Builder, TempDir};
 
-static NEXT: AtomicU64 = AtomicU64::new(0);
-struct Fixture(PathBuf);
+struct Fixture(TempDir);
 impl Fixture {
     fn new(bytes: &[u8]) -> Self {
-        // Checkout filesystem; `artifacts/` is git-ignored and may not exist yet.
-        let parent = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../artifacts");
-        fs::create_dir_all(&parent).unwrap();
-        let root = parent.canonicalize().unwrap().join(format!(
-            "app-audio-range-caller-{}-{}",
-            std::process::id(),
-            NEXT.fetch_add(1, Ordering::Relaxed)
-        ));
-        fs::DirBuilder::new().mode(0o700).create(&root).unwrap();
+        let directory = Builder::new()
+            .permissions(Permissions::from_mode(0o700))
+            .tempdir()
+            .unwrap();
+        let root = directory.path();
         fs::write(
             root.join("project.json"),
             br#"{"type":"scene","file":"scene.json"}"#,
@@ -33,20 +27,15 @@ impl Fixture {
         )
         .unwrap();
         fs::write(root.join("source.bin"), bytes).unwrap();
-        Self(root)
+        Self(directory)
     }
     fn source(&self) -> wlr_content::OwnedAudioRange {
-        wlr_content::load_scene_sounds(&self.0, None)
+        wlr_content::load_scene_sounds(self.0.path(), None)
             .unwrap()
             .remove(0)
             .assets
             .remove(0)
             .source
-    }
-}
-impl Drop for Fixture {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
     }
 }
 
@@ -110,7 +99,11 @@ fn caller_refuses_cancelled_budget_invalid_gain_and_changed_source_before_decode
         .is_err()
     );
     let source = fixture.source();
-    fs::write(fixture.0.join("source.bin"), b"a changed and longer source").unwrap();
+    fs::write(
+        fixture.0.path().join("source.bin"),
+        b"a changed and longer source",
+    )
+    .unwrap();
     assert!(
         snapshot_inputs(
             vec![SnapshotSource {
@@ -144,7 +137,7 @@ fn ordinary_owned_failure_preserves_cancellation_after_actual_retirement() {
 }
 
 #[test]
-#[ignore = "ENV only: actual first-party WAV -> ordinary preparation worker -> FFmpeg CPU producer, no native device"]
+#[ignore = "test-written WAV through the ordinary preparation worker and FFmpeg CPU producer without an audio device"]
 fn ordinary_snapshot_worker_owns_ranges_and_emits_exact_real_pcm_then_joins() {
     const FRAMES: usize = 137;
     let mut wav = Vec::new();
@@ -182,7 +175,7 @@ fn ordinary_snapshot_worker_owns_ranges_and_emits_exact_real_pcm_then_joins() {
         particle_atlases: Vec::new(),
         property_animations: Vec::new(),
         property_modules: Vec::new(),
-        sounds: wlr_content::load_scene_sounds(&fixture.0, None).unwrap(),
+        sounds: wlr_content::load_scene_sounds(fixture.0.path(), None).unwrap(),
     };
     let mut sounds = SceneSounds::new(
         &scene,
@@ -236,14 +229,15 @@ fn ordinary_snapshot_worker_owns_ranges_and_emits_exact_real_pcm_then_joins() {
 #[test]
 fn random_playlist_identity_is_content_derived_and_only_for_random_mode() {
     let fixture = Fixture::new(b"track");
-    fs::write(fixture.0.join("other.bin"), b"other").unwrap();
+    let root = fixture.0.path();
+    fs::write(root.join("other.bin"), b"other").unwrap();
     let load = |objects: &str| {
         fs::write(
-            fixture.0.join("scene.json"),
+            root.join("scene.json"),
             format!(r#"{{"objects":{objects}}}"#),
         )
         .unwrap();
-        wlr_content::load_scene_sounds(&fixture.0, None).unwrap()
+        wlr_content::load_scene_sounds(root, None).unwrap()
     };
     let authored = r#"[{"sound":["source.bin"],"playbackmode":"loop"},
         {"sound":["source.bin","other.bin"],"playbackmode":"random","mintime":1,"maxtime":5}]"#;

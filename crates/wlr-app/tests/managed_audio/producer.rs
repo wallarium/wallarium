@@ -1,27 +1,25 @@
-//! Ignored real CPU Content -> Worker -> Video/FFmpeg -> Reserve/Handoff proof.
-//! No GPU, native playback, sink, lease or compositor is created. The visual
-//! withdrawal/submission notifications below are explicitly synthetic test inputs.
-//! The test runner must pin the test ELF and the fixed /usr/bin/ffprobe and
-//! /usr/bin/ffmpeg hashes, and enforce an outer process deadline. Conversion
-//! differences FAIL;
-//! there is no normalization, rounding, fitted tolerance or replacement reference.
+//! CPU Content -> Worker -> Video/FFmpeg -> Reserve/Handoff tests.
+//! The test writes counter WAVs to a temporary directory and sends synthetic
+//! visual withdrawal and submission notifications. The decoder resolves FFmpeg
+//! and ffprobe through `TrustedExecutable`. PCM comparisons are exact.
+//! Internal deadlines bound the handoff and join checks. Nextest's
+//! `slow-timeout` bounds the test process.
 
 use super::super::pcm::{Admission, Handoff, Pump, Reserve};
 use super::super::{BLOCK, Gain, PREFIX_FRAMES, RESERVE_CAP_FRAMES, RESERVE_FRAMES};
 use super::*;
 use std::{
-    fs::{self, File, OpenOptions},
+    fs::{self, File, OpenOptions, Permissions},
     io::{BufWriter, Write},
     num::NonZeroU64,
-    os::unix::fs::{DirBuilderExt, OpenOptionsExt},
+    os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt},
     path::Path,
-    sync::atomic::AtomicU64,
 };
+use tempfile::{Builder, TempDir};
 use wlr_audio::SubmitStatus;
 
 const TOTAL: usize = 192_000;
 const CUT: usize = 7 * BLOCK;
-static NEXT_FIXTURE: AtomicU64 = AtomicU64::new(0);
 
 #[test]
 fn first_clean_join_observation_must_precede_deadline_and_timely_ack_stays_idempotent() {
@@ -99,23 +97,20 @@ fn counter(frame: usize, b: bool) -> [i16; 2] {
     if b { [-value, value] } else { [value, -value] }
 }
 
-struct Fixture(PathBuf);
+struct Fixture(TempDir);
 
 impl Fixture {
-    fn directory() -> Result<Self> {
-        let directory = std::env::temp_dir().join(format!(
-            "wlr-real-managed-producer-{}-{}",
-            std::process::id(),
-            NEXT_FIXTURE.fetch_add(1, Ordering::Relaxed)
-        ));
-        fs::DirBuilder::new().mode(0o700).create(&directory)?;
+    fn empty() -> Result<Self> {
+        let directory = Builder::new()
+            .permissions(Permissions::from_mode(0o700))
+            .tempdir()?;
         Ok(Self(directory))
     }
 
     fn new() -> Result<Self> {
-        let fixture = Self::directory()?;
+        let fixture = Self::empty()?;
         for (name, b) in [("a", false), ("b", true)] {
-            let project = fixture.0.join(name);
+            let project = fixture.0.path().join(name);
             fs::DirBuilder::new().mode(0o700).create(&project)?;
             write_private(
                 &project.join("project.json"),
@@ -130,19 +125,13 @@ impl Fixture {
     }
 
     fn recipe(&self, name: &str) -> Result<Recipe> {
-        let project = self.0.join(name);
+        let project = self.0.path().join(name);
         let resolved =
             crate::project_selection::resolve(&project, &std::collections::BTreeMap::new())?;
         Ok(Recipe {
             assets: None,
             resolved,
         })
-    }
-}
-
-impl Drop for Fixture {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
     }
 }
 
@@ -208,8 +197,8 @@ impl Drop for OwnedRun {
         for worker in &mut self.workers {
             worker.cancel();
         }
-        // Worker::Drop joins any retained handle. The outer test deadline bounds
-        // pathological cleanup; fixture removal cannot race an unjoined worker.
+        // Worker::Drop joins retained handles before fixture removal.
+        // Nextest's slow-timeout bounds cleanup if a worker hangs.
     }
 }
 
@@ -313,8 +302,8 @@ fn invalid_metadata_reports_operational_fault_but_empty_and_silent_sources_join_
     // in Content; empty/silent input returns NoSources before creating a decoder.
     // The silent asset is deliberately invalid media so accidental decode fails.
     for case in ["invalid-kind", "empty", "silent"] {
-        let fixture = Fixture::directory()?;
-        let project = &fixture.0;
+        let fixture = Fixture::empty()?;
+        let project = fixture.0.path();
         let project_json: &[u8] = if case == "invalid-kind" {
             br#"{"type":"video","file":"nonexistent-media"}"#
         } else {
@@ -451,7 +440,7 @@ fn pump(handoff: &mut Handoff, output: &mut Output, full_first: bool, b: SourceK
 }
 
 #[test]
-#[ignore = "ENV-only real FFmpeg CPU producers; bind tool/test ELFs and use bounded outer runner; no audio device"]
+#[ignore = "real FFmpeg CPU producers on test-written counter WAVs without an audio device"]
 fn real_content_video_producers_emit_exact_a0_b0_handoff_and_full_tail_then_join() -> Result<()> {
     ensure!(
         CUT + RESERVE_FRAMES <= TOTAL,

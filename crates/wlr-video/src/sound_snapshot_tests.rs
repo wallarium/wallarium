@@ -1,42 +1,36 @@
 //! Snapshot-profile admission controls; sparse metadata inputs are not media proofs.
 use super::*;
 use std::{
-    fs::{self, OpenOptions},
+    fs::{OpenOptions, Permissions},
     io::Write,
-    os::unix::fs::{DirBuilderExt, OpenOptionsExt},
+    os::unix::fs::{OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
-    sync::atomic::AtomicU64,
 };
+use tempfile::{Builder, TempDir};
 
-static NEXT_DIRECTORY: AtomicU64 = AtomicU64::new(0);
 const MIB: u64 = 1 << 20;
 const ADMITTED: &str = "metadata admitted to controlled probe";
 
 struct Sources {
-    directory: PathBuf,
+    directory: Option<TempDir>,
     next_file: usize,
 }
 impl Sources {
     fn new() -> Self {
-        Self::in_directory(&std::env::temp_dir())
-    }
-    fn in_directory(parent: &Path) -> Self {
-        let directory = parent.join(format!(
-            "wlr-video-snapshot-{}-{}",
-            std::process::id(),
-            NEXT_DIRECTORY.fetch_add(1, Ordering::Relaxed)
-        ));
-        fs::DirBuilder::new()
-            .mode(0o700)
-            .create(&directory)
+        let directory = Builder::new()
+            .permissions(Permissions::from_mode(0o700))
+            .tempdir()
             .unwrap();
         Self {
-            directory,
+            directory: Some(directory),
             next_file: 0,
         }
     }
+    fn dir(&self) -> &Path {
+        self.directory.as_ref().unwrap().path()
+    }
     fn create(&mut self) -> (PathBuf, File) {
-        let path = self.directory.join(format!("source-{}", self.next_file));
+        let path = self.dir().join(format!("source-{}", self.next_file));
         self.next_file += 1;
         let file = OpenOptions::new()
             .read(true)
@@ -76,7 +70,7 @@ impl Sources {
 }
 impl Drop for Sources {
     fn drop(&mut self) {
-        fs::remove_dir_all(&self.directory).unwrap();
+        self.directory.take().unwrap().close().unwrap();
     }
 }
 
@@ -234,7 +228,7 @@ fn snapshot_profile_regular_nonempty_metadata_for_every_source_precedes_probe() 
     let inputs = vec![
         sources.input(1),
         SceneSoundInput {
-            input: File::open(&sources.directory).unwrap(),
+            input: File::open(sources.dir()).unwrap(),
             looping: false,
             volume: 1.,
             random: None,
@@ -334,11 +328,9 @@ fn drain(failure: &mut SceneSoundPrepareFailure) {
 }
 
 #[test]
-#[ignore = "ENV-only controlled media: real ffprobe/ffmpeg on a tiny synthetic readonly file"]
+#[ignore = "real ffprobe/ffmpeg on a tiny test-written WAV in a temporary directory"]
 fn snapshot_tiny_wav_exact_pcm_seek_restart_and_owned_cleanup() {
-    let parent = std::env::var_os("WLR_VIDEO_SNAPSHOT_TEST_DIR")
-        .expect("ENV must select a verified disk-backed private test directory");
-    let mut sources = Sources::in_directory(Path::new(&parent));
+    let mut sources = Sources::new();
     let mut pcm = Vec::with_capacity(4800);
     for frame in 0..2400 {
         pcm.push(((frame * 37 % 12000) as i16) - 6000);

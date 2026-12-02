@@ -576,7 +576,7 @@ fn calibration(output: &Emission, fixture: &Fixture, cut: usize) -> Calibration 
 }
 
 #[test]
-#[ignore = "ENV must bind exact original WAVs via WLR_MANAGED_AUDIO_FIXTURE_A/B; CPU output seam only"]
+#[ignore = "private original WAVs kept out of git, supplied via WLR_MANAGED_AUDIO_FIXTURE_A/B"]
 fn original_periodic_true_aliases_are_unidentifiable_never_false_green_controls() {
     let path_a = std::env::var_os("WLR_MANAGED_AUDIO_FIXTURE_A").expect("exact original A WAV");
     let path_b = std::env::var_os("WLR_MANAGED_AUDIO_FIXTURE_B").expect("exact original B WAV");
