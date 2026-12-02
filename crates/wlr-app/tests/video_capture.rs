@@ -1,22 +1,15 @@
 use std::{
     io::Write,
-    path::PathBuf,
     process::{Command, Stdio},
 };
-
-struct Fixture(PathBuf);
-impl Drop for Fixture {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
-}
 
 #[test]
 #[ignore = "requires installed FFmpeg and Vulkan; production CLI VFR pixel oracle"]
 fn production_capture_selects_exact_vfr_boundaries_and_preserves_pixels() {
-    let fixture =
-        Fixture(std::env::temp_dir().join(format!("wlr-video-gpu-{}", std::process::id())));
-    std::fs::create_dir(&fixture.0).unwrap();
+    let dir = tempfile::Builder::new()
+        .prefix("wlr-video-gpu-")
+        .tempdir_in(env!("CARGO_TARGET_TMPDIR"))
+        .expect("fixture directory");
     let palette = [
         [255, 0, 0, 255],
         [0, 255, 0, 255],
@@ -31,7 +24,7 @@ fn production_capture_selects_exact_vfr_boundaries_and_preserves_pixels() {
         ]);
         raw.extend_from_slice(&color.repeat(4));
     }
-    let mut child = Command::new("/usr/bin/ffmpeg")
+    let mut child = Command::new(wlr_video::trusted_ffmpeg().expect("trusted ffmpeg"))
         .args([
             "-nostdin",
             "-hide_banner",
@@ -59,7 +52,7 @@ fn production_capture_selects_exact_vfr_boundaries_and_preserves_pixels() {
             "1",
             "-y",
         ])
-        .arg(fixture.0.join("clip with spaces;.mkv"))
+        .arg(dir.path().join("clip with spaces;.mkv"))
         .stdin(Stdio::piped())
         .spawn()
         .unwrap();
@@ -69,7 +62,7 @@ fn production_capture_selects_exact_vfr_boundaries_and_preserves_pixels() {
         "original lossless clip generation"
     );
     std::fs::write(
-        fixture.0.join("project.json"),
+        dir.path().join("project.json"),
         r#"{"type":"Video","file":"clip with spaces;.mkv"}"#,
     )
     .unwrap();
@@ -83,10 +76,10 @@ fn production_capture_selects_exact_vfr_boundaries_and_preserves_pixels() {
         ("0.9", 3),
         ("1.5", 3),
     ] {
-        let path = fixture.0.join(format!("frame-{time}.png"));
+        let path = dir.path().join(format!("frame-{time}.png"));
         let result = Command::new(env!("CARGO_BIN_EXE_wallarium"))
             .arg("capture")
-            .arg(&fixture.0)
+            .arg(dir.path())
             .args(["--time", time])
             .arg("--output")
             .arg(&path)
@@ -108,14 +101,13 @@ fn production_capture_selects_exact_vfr_boundaries_and_preserves_pixels() {
 }
 
 #[test]
-#[ignore = "ENV-only bounded FFmpeg + Vulkan appointment; production CLI straight-alpha pixel oracle"]
+#[ignore = "requires FFmpeg and Vulkan; production CLI straight-alpha pixel oracle"]
 fn production_capture_preserves_straight_video_alpha_and_filters_transparent_neighbors_once() {
-    // The test runner sets a deadline for the process tree and pins the FFmpeg,
-    // test, and engine ELFs.
     // These are literal first-party pixels, not decoded output used as its oracle.
-    let fixture =
-        Fixture(std::env::temp_dir().join(format!("wlr-video-alpha-gpu-{}", std::process::id())));
-    std::fs::create_dir(&fixture.0).unwrap();
+    let dir = tempfile::Builder::new()
+        .prefix("wlr-video-alpha-gpu-")
+        .tempdir_in(env!("CARGO_TARGET_TMPDIR"))
+        .expect("fixture directory");
     let a: [u8; 32] = [
         255, 0, 0, 0, 255, 0, 0, 64, 0, 255, 0, 128, 0, 0, 255, 255, 255, 255, 255, 128, 0, 255,
         255, 64, 255, 0, 255, 0, 255, 255, 0, 255,
@@ -142,7 +134,7 @@ fn production_capture_preserves_straight_video_alpha_and_filters_transparent_nei
         255, 12, 44, 36, 255, 4, 36, 12, 255, 48, 72, 16, 255, 143, 151, 48, 255, 191, 191, 64,
         255,
     ];
-    let mut child = Command::new("/usr/bin/ffmpeg")
+    let mut child = Command::new(wlr_video::trusted_ffmpeg().expect("trusted ffmpeg"))
         .args([
             "-nostdin",
             "-hide_banner",
@@ -168,7 +160,7 @@ fn production_capture_preserves_straight_video_alpha_and_filters_transparent_nei
             "1",
             "-y",
         ])
-        .arg(fixture.0.join("alpha.mov"))
+        .arg(dir.path().join("alpha.mov"))
         .stdin(Stdio::piped())
         .spawn()
         .unwrap();
@@ -181,7 +173,7 @@ fn production_capture_preserves_straight_video_alpha_and_filters_transparent_nei
         "literal two-frame lossless alpha clip"
     );
     std::fs::write(
-        fixture.0.join("project.json"),
+        dir.path().join("project.json"),
         r#"{"type":"Video","file":"alpha.mov"}"#,
     )
     .unwrap();
@@ -190,10 +182,10 @@ fn production_capture_preserves_straight_video_alpha_and_filters_transparent_nei
         ("B", "0.5", "4x2", matte_b.as_slice()),
         ("scaled-A", "0", "8x2", scaled_a.as_slice()),
     ] {
-        let path = fixture.0.join(format!("{label}.png"));
+        let path = dir.path().join(format!("{label}.png"));
         let output = Command::new(env!("CARGO_BIN_EXE_wallarium"))
             .arg("capture")
-            .arg(&fixture.0)
+            .arg(dir.path())
             .args(["--time", time, "--size", size, "--output"])
             .arg(&path)
             .output()

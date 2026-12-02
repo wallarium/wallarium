@@ -3086,7 +3086,8 @@ mod video_gpu {
     /// and whose green/blue are a horizontal/vertical ramp (crop is visible).
     fn clip(dir: &std::path::Path) -> std::path::PathBuf {
         let path = dir.join("clip.mp4");
-        let status = std::process::Command::new("ffmpeg")
+        let ffmpeg = wlr_video::trusted_ffmpeg().expect("trusted ffmpeg");
+        let status = std::process::Command::new(ffmpeg)
             .args(["-v", "error", "-y", "-f", "lavfi", "-i"])
             .arg(format!(
                 "color=c=black:s=640x360:r={FPS}:d=4,format=yuv444p,geq=lum='16+N*5':cb='16+X*224/W':cr='16+Y*224/H'"
@@ -3145,7 +3146,7 @@ mod video_gpu {
 
     #[cfg(target_os = "linux")]
     #[test]
-    #[ignore = "needs offscreen Vulkan and ffmpeg"]
+    #[ignore = "requires FFmpeg with libx264 and Vulkan; retry the first Video import"]
     fn managed_video_retries_failed_first_import_at_zero_and_prepares_once() {
         use crate::manager::{Ticket, WorkerControl};
         use crate::shared_host::{
@@ -3154,9 +3155,8 @@ mod video_gpu {
         };
         use serde_json::json;
 
-        let dir = std::env::temp_dir().join(format!("wlr-app-video-import-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).expect("fixture directory");
-        let path = clip(&dir);
+        let dir = tempfile::tempdir().expect("fixture directory");
+        let path = clip(dir.path());
         let gpu = Gpu::new(Gpu::instance(), None).expect("offscreen Vulkan device");
         let (control, events) = WorkerControl::for_test(Ticket {
             request: 1,
@@ -3250,23 +3250,16 @@ mod video_gpu {
                 .count(),
             1
         );
-        drop(core);
-        std::fs::remove_dir_all(&dir).expect("remove video fixture");
     }
 
     /// Both outputs of a Video group show the same frame (same PTS, one
     /// upload) and each shows exactly what an independent Video session of
-    /// its size shows (same fit/crop). With `WLR_VIDEO_SHARED_PROOF=DIR` the
-    /// frames and a JSON record are kept there as evidence.
+    /// its size shows (same fit/crop).
     #[test]
-    #[ignore = "needs a Vulkan GPU and ffmpeg; run with -- --ignored"]
+    #[ignore = "requires FFmpeg with libx264 and Vulkan; one Video group upload matches independent sessions"]
     fn video_group_outputs_show_one_frame_by_pts_with_independent_fill() {
-        let keep = std::env::var_os("WLR_VIDEO_SHARED_PROOF").map(std::path::PathBuf::from);
-        let dir = keep.clone().unwrap_or_else(|| {
-            std::env::temp_dir().join(format!("video-group-proof-{}", std::process::id()))
-        });
-        std::fs::create_dir_all(&dir).expect("proof dir");
-        let path = clip(&dir);
+        let dir = tempfile::tempdir().expect("fixture directory");
+        let path = clip(dir.path());
         let gpu = Gpu::new(Gpu::instance(), None).expect("Vulkan GPU required");
         let mut core = core(vec![1, 1]);
         core.install(
@@ -3301,7 +3294,6 @@ mod video_gpu {
                 .poll_output(Duration::ZERO, None)
                 .expect("poll at 0");
         }
-        let mut records = Vec::new();
         for (step, millis) in [1_250u64, 2_050, 3_330].into_iter().enumerate() {
             let time = Duration::from_millis(millis);
             let due = Duration::from_millis(millis / 100 * 100);
@@ -3332,7 +3324,6 @@ mod video_gpu {
                 "one upload of each frame serves both outputs"
             );
             let group: Vec<_> = outputs.iter().map(|o| readback(&gpu, o)).collect();
-            let mut matches = Vec::new();
             for (index, (session, renderer)) in independent.iter_mut().enumerate() {
                 let frame = independent_frame(session, time, due, renderer.publication());
                 assert_eq!(frame.pts(), due);
@@ -3347,7 +3338,6 @@ mod video_gpu {
                     .compose(&gpu, &reference, publication)
                     .expect("independent render");
                 let reference = readback(&gpu, &reference);
-                matches.push(reference == group[index]);
                 assert!(
                     reference == group[index],
                     "output {index} at {millis} ms differs from an independent session"
@@ -3364,39 +3354,7 @@ mod video_gpu {
                 .map(|(rgba, size)| frame_number(rgba, size))
                 .collect();
             assert_eq!(reds[0], reds[1], "same frame on both outputs");
-            if keep.is_some() {
-                for (index, rgba) in group.iter().enumerate() {
-                    let [width, height] = SIZES[index];
-                    image::save_buffer_with_format(
-                        dir.join(format!("t{millis}ms-output{index}-{width}x{height}.png")),
-                        rgba,
-                        width,
-                        height,
-                        image::ColorType::Rgba8,
-                        image::ImageFormat::Png,
-                    )
-                    .expect("png");
-                }
-            }
-            records.push(serde_json::json!({
-                "media_time_ms": millis,
-                "pts_ms": u64::try_from(due.as_millis()).unwrap_or(u64::MAX),
-                "outputs": SIZES,
-                "center_red_per_output": reds,
-                "uploads_total": core.totals.productions,
-                "identical_to_independent_session": matches,
-            }));
         }
         assert_eq!(core.totals.output_submissions, [3, 3, 0, 0]);
-        if keep.is_some() {
-            std::fs::write(
-                dir.join("proof.json"),
-                serde_json::to_vec_pretty(&records).expect("json"),
-            )
-            .expect("proof json");
-        } else {
-            let _ = std::fs::remove_dir_all(&dir);
-        }
-        drop(core);
     }
 }

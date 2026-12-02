@@ -1097,20 +1097,13 @@ mod tests {
     }
     #[test]
     fn actual_playback_updates_between_sparse_callbacks_keep_vfr_loop_epochs() {
-        let root = std::env::temp_dir().join(format!("wlr-app-update-vfr-{}", std::process::id()));
-        struct Fixture(std::path::PathBuf);
-        impl Drop for Fixture {
-            fn drop(&mut self) {
-                let _ = std::fs::remove_dir_all(&self.0);
-            }
-        }
-        let fixture = Fixture(root);
+        let dir = tempfile::tempdir().expect("fixture directory");
         let generator = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../fixtures/video/generate.py");
         assert!(
             std::process::Command::new("python3")
                 .arg(generator)
-                .arg(&fixture.0)
+                .arg(dir.path())
                 .status()
                 .unwrap()
                 .success()
@@ -1118,7 +1111,7 @@ mod tests {
         // An explicit audio request on truly silent media must retain the verified
         // file and route back to the established silent scheduler without a device.
         let mut no_audio = LiveVideoPlayback::new(
-            wlr_content::open_project_file(&fixture.0, "clip.mkv").unwrap(),
+            wlr_content::open_project_file(dir.path(), "clip.mkv").unwrap(),
             Some(wlr_audio::PlaybackOptions {
                 sink: Some("must-not-open-a-sink-for-no-audio".to_owned()),
                 volume: 0.2,
@@ -1129,7 +1122,7 @@ mod tests {
         assert!(!no_audio.has_audio_master());
         no_audio.stop().unwrap();
         let mut playback =
-            VideoPlayback::new(wlr_content::open_project_file(&fixture.0, "clip.mkv").unwrap())
+            VideoPlayback::new(wlr_content::open_project_file(dir.path(), "clip.mkv").unwrap())
                 .unwrap();
         let mut staged = None;
         let mut callbacks = Vec::new();
@@ -1408,6 +1401,12 @@ pub fn upload_decoded_frame(
 #[cfg(test)]
 mod gpu_color_proof {
     use super::*;
+    use std::{
+        io::Write,
+        path::{Path, PathBuf},
+        process::{Command, Stdio},
+    };
+
     const EXPECTED: [[[u8; 3]; 4]; 2] = [
         [
             [230, 121, 50],
@@ -1502,11 +1501,102 @@ mod gpu_color_proof {
             }
         }
     }
+
+    fn h264_fixture(dir: &Path) -> Result<PathBuf> {
+        let ffmpeg = wlr_video::trusted_ffmpeg()?;
+        let path = dir.join("gpu-color.mp4");
+        let chroma = [[84, 184], [168, 72], [128, 128], [96, 160]];
+        let mut raw = Vec::with_capacity(2 * (64 * 64 + 2 * 32 * 32));
+        for luma in [126, 103] {
+            raw.extend(std::iter::repeat_n(luma, 64 * 64));
+            for component in [0, 1] {
+                for row in 0..32 {
+                    for x in 0..32 {
+                        let patch = if row < 16 { x / 8 } else { 3 - x / 8 };
+                        raw.push(chroma[patch][component]);
+                    }
+                }
+            }
+        }
+
+        let mut encoder = Command::new(ffmpeg)
+            .args([
+                "-nostdin",
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-f",
+                "rawvideo",
+                "-pixel_format",
+                "yuv420p",
+                "-video_size",
+                "64x64",
+                "-framerate",
+                "50",
+                "-i",
+                "pipe:0",
+                "-frames:v",
+                "2",
+                "-an",
+                // Tag the raw frames as well as the output for FFmpeg 9.
+                "-vf",
+                "setparams=range=tv:color_primaries=bt709:color_trc=bt709:colorspace=bt709",
+                "-c:v",
+                "libx264",
+                "-qp",
+                "0",
+                "-bf",
+                "0",
+                "-pix_fmt",
+                "yuv420p",
+                "-color_range",
+                "tv",
+                "-colorspace",
+                "bt709",
+                "-color_trc",
+                "bt709",
+                "-color_primaries",
+                "bt709",
+                "-threads",
+                "1",
+                "-y",
+            ])
+            .arg(&path)
+            .stdin(Stdio::piped())
+            .spawn()?;
+        let written = encoder
+            .stdin
+            .take()
+            .expect("piped FFmpeg stdin")
+            .write_all(&raw);
+        let status = encoder.wait()?;
+        if !status.success() {
+            bail!("FFmpeg H.264 fixture encoding failed: {status}");
+        }
+        written.context("write authored H.264 fixture frames")?;
+
+        let decoded = Command::new(ffmpeg)
+            .args(["-nostdin", "-hide_banner", "-loglevel", "error", "-i"])
+            .arg(&path)
+            .args(["-f", "rawvideo", "-pix_fmt", "yuv420p", "pipe:1"])
+            .output()?;
+        if !decoded.status.success() {
+            bail!(
+                "FFmpeg H.264 fixture roundtrip: {}",
+                String::from_utf8_lossy(&decoded.stderr)
+            );
+        }
+        if decoded.stdout != raw {
+            bail!("H.264 fixture roundtrip changed the authored YUV bytes");
+        }
+        Ok(path)
+    }
+
     #[test]
-    #[ignore = "requires controlled H264 fixture and Vulkan; explicit App presenter path"]
+    #[ignore = "requires FFmpeg with libx264 and Vulkan; App presenter PTS, EOF, restart, seek and default output"]
     fn gpu_color_actual_container_presenter_pts_eof_restart_seek_and_default() -> Result<()> {
-        let path = std::env::var_os("WLR_VIDEO_GPU_COLOR_FIXTURE")
-            .context("preflight fixture path required")?;
+        let dir = tempfile::tempdir()?;
+        let path = h264_fixture(dir.path())?;
         let gpu = wlr_render::Gpu::new(wlr_render::Gpu::instance(), None)?;
         let mut renderer = wlr_render::FrameRenderer::new(&gpu, wgpu::TextureFormat::Rgba8Unorm)?;
         for output in [

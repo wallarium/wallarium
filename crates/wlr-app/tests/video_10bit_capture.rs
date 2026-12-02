@@ -2,17 +2,8 @@
 //! used as the expected color reference. Border RGB is outside this oracle.
 use std::{
     io::Write,
-    path::PathBuf,
     process::{Command, Stdio},
-    time::{SystemTime, UNIX_EPOCH},
 };
-
-struct Fixture(PathBuf);
-impl Drop for Fixture {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
-}
 
 fn stored_header_matches(
     facts: &serde_json::Value,
@@ -76,20 +67,14 @@ fn native_storage_header_refuses_eight_bit_fallback_depth_and_tag_changes() {
 }
 
 #[test]
-#[ignore = "ENV-only finite FFmpeg/Vulkan production CLI SDR10 appointment; exact source/ELF bindings required"]
+#[ignore = "requires FFmpeg and Vulkan; production CLI capture of literal 10-bit SDR range, matrix and transfer"]
 fn production_capture_converts_literal_ten_bit_sdr_range_matrix_and_transfer() {
-    // Run once inside the existing owned process-tree supervisor with outer120s,
-    // kill2s, memory2GiB and log64KiB. Source generation has no candidate filter.
-    let path = std::env::temp_dir().join(format!(
-        "wlr-video-sdr10-gpu-{}-{}",
-        std::process::id(),
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
-    std::fs::create_dir(&path).unwrap();
-    let fixture = Fixture(path);
+    let dir = tempfile::Builder::new()
+        .prefix("wlr-video-sdr10-gpu-")
+        .tempdir_in(env!("CARGO_TARGET_TMPDIR"))
+        .expect("fixture directory");
+    let ffmpeg = wlr_video::trusted_ffmpeg().expect("trusted ffmpeg");
+    let ffprobe = wlr_video::trusted_ffprobe().expect("trusted ffprobe");
     // Independent literal oracle from unsigned10-bit code normalization:
     // tv Y=(Y-64)/876, C=(C-512)/896; pc Y=Y/1023,C=(C-512)/1023.
     // 601 includes inverse SMPTE170M OETF, SMPTE-C->709 primaries and sRGB OETF.
@@ -131,7 +116,7 @@ fn production_capture_converts_literal_ten_bit_sdr_range_matrix_and_transfer() {
             [[0, 0, 0], [255, 255, 255], [140, 140, 140], [218, 116, 55]],
         ),
     ] {
-        let root = fixture.0.join(id);
+        let root = dir.path().join(id);
         std::fs::create_dir(&root).unwrap();
         let patches = [
             [black, 512, 512],
@@ -160,7 +145,7 @@ fn production_capture_converts_literal_ten_bit_sdr_range_matrix_and_transfer() {
         let parameters = format!(
             "setparams=field_mode=prog:range={range}:colorspace={matrix}:color_trc={transfer}:color_primaries={primaries}"
         );
-        let mut encoder = Command::new("/usr/bin/ffmpeg")
+        let mut encoder = Command::new(ffmpeg)
             .args([
                 "-nostdin",
                 "-hide_banner",
@@ -222,7 +207,7 @@ fn production_capture_converts_literal_ten_bit_sdr_range_matrix_and_transfer() {
         // Requested encoder options are not proof of the stored source format.
         // Reject any codec auto-conversion that could turn this into an 8-bit
         // fixture and let the old admission path accidentally pass the test.
-        let probe = Command::new("/usr/bin/ffprobe")
+        let probe = Command::new(ffprobe)
             .args(["-v","error","-select_streams","v:0","-show_entries",
                 "stream=codec_name,width,height,pix_fmt,bits_per_raw_sample,field_order,color_range,color_space,color_transfer,color_primaries,r_frame_rate",
                 "-of","json"]).arg(root.join("literal.mkv")).output().unwrap();
@@ -235,7 +220,7 @@ fn production_capture_converts_literal_ten_bit_sdr_range_matrix_and_transfer() {
             "{id}: actual stored native10-bit header: {}",
             streams[0]
         );
-        let roundtrip = Command::new("/usr/bin/ffmpeg")
+        let roundtrip = Command::new(ffmpeg)
             .args([
                 "-nostdin",
                 "-hide_banner",

@@ -1,9 +1,8 @@
 //! Independent encoded-RGB alpha/SAR oracle and finite production CLI proof.
 use std::{
     io::Write,
-    path::{Path, PathBuf},
+    path::Path,
     process::{Command, Stdio},
-    time::{SystemTime, UNIX_EPOCH},
 };
 
 const PALETTE: [[u8; 4]; 8] = [
@@ -250,15 +249,10 @@ fn actual_header_requires_native_argb_exact_sar_and_complete_rotation_matrix() {
     assert!(!header_matches(&rotated, "2:1", true));
 }
 
-struct Fixture(PathBuf);
-impl Drop for Fixture {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
-}
-
 fn stored_source(path: &Path, sar: &str, rotated: bool, literal: &[u8]) {
-    let probe = Command::new("/usr/bin/ffprobe").args(["-v","error","-select_streams","v:0",
+    let ffprobe = wlr_video::trusted_ffprobe().expect("trusted ffprobe");
+    let ffmpeg = wlr_video::trusted_ffmpeg().expect("trusted ffmpeg");
+    let probe = Command::new(ffprobe).args(["-v","error","-select_streams","v:0",
         "-show_entries","stream=codec_name,width,height,pix_fmt,sample_aspect_ratio,r_frame_rate:stream_tags=rotate:stream_side_data=side_data_type,rotation,displaymatrix",
         "-of","json"]).arg(path).output().unwrap();
     assert!(probe.status.success() && probe.stdout.len() <= 65536);
@@ -270,7 +264,7 @@ fn stored_source(path: &Path, sar: &str, rotated: bool, literal: &[u8]) {
         "actual stored source: {}",
         streams[0]
     );
-    let raw = Command::new("/usr/bin/ffmpeg")
+    let raw = Command::new(ffmpeg)
         .args([
             "-nostdin",
             "-hide_banner",
@@ -310,20 +304,13 @@ fn stored_source(path: &Path, sar: &str, rotated: bool, literal: &[u8]) {
 }
 
 #[test]
-#[ignore = "ENV-only finite production CLI alpha/SAR Vulkan proof; fresh source/codec/test/engine bindings required"]
+#[ignore = "requires FFmpeg/ffprobe and Vulkan; production CLI alpha-aware SAR scaling and rotation pixel oracle"]
 fn production_capture_preserves_alpha_aware_sar_up_down_and_ccw_rotation() {
-    // Existing owned process-tree supervisor: outer120s/kill2/2GiB/log64KiB,
-    // zero retry. Header+native byte preflight is mandatory before CLI capture.
-    let path = std::env::temp_dir().join(format!(
-        "wlr-alpha-sar-gpu-{}-{}",
-        std::process::id(),
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
-    std::fs::create_dir(&path).unwrap();
-    let fixture = Fixture(path);
+    let dir = tempfile::Builder::new()
+        .prefix("wlr-video-alpha-sar-gpu-")
+        .tempdir_in(env!("CARGO_TARGET_TMPDIR"))
+        .expect("fixture directory");
+    let ffmpeg = wlr_video::trusted_ffmpeg().expect("trusted ffmpeg");
     let mut literal = Vec::with_capacity(256);
     for frame in 0..2 {
         for y in 0..4 {
@@ -339,14 +326,14 @@ fn production_capture_preserves_alpha_aware_sar_up_down_and_ccw_rotation() {
         ("down", "2:3", 5, false),
         ("rotate", "3:2", 12, true),
     ] {
-        let root = fixture.0.join(id);
+        let root = dir.path().join(id);
         std::fs::create_dir(&root).unwrap();
         let source = root.join("literal.mov");
         let params = format!(
             "setsar=sar={}:max=65535,setparams=range=pc:colorspace=gbr:color_trc=iec61966-2-1:color_primaries=bt709",
             sar.replace(':', "/")
         );
-        let mut encoder = Command::new("/usr/bin/ffmpeg")
+        let mut encoder = Command::new(ffmpeg)
             .args([
                 "-nostdin",
                 "-hide_banner",
@@ -395,7 +382,7 @@ fn production_capture_preserves_alpha_aware_sar_up_down_and_ccw_rotation() {
         assert!(std::fs::metadata(&source).unwrap().len() <= 1048576);
         let selected = if rotated {
             let output = root.join("rotated.mov");
-            let remux = Command::new("/usr/bin/ffmpeg")
+            let remux = Command::new(ffmpeg)
                 .args([
                     "-nostdin",
                     "-hide_banner",
