@@ -101,6 +101,47 @@ fn scalar_values(pass: &AuthoredPass, name: &str, components: usize) -> Vec<f32>
 }
 
 #[test]
+fn authored_shader_without_worker_names_shader() {
+    let fixture = Fixture::new();
+    fixture.write(
+        "materials/base.json",
+        br#"{"passes":[{"shader":"genericimage4","textures":[],"blending":"translucent"}]}"#,
+    );
+    let Err(wlr_content::ContentError::Unsupported { feature, .. }) =
+        wlr_content::load_scene(&fixture.0, None)
+    else {
+        panic!("genericimage4 should require authored material preparation");
+    };
+    assert!(feature.contains("genericimage4"), "{feature}");
+    assert!(
+        feature.contains("authored material preparation"),
+        "{feature}"
+    );
+}
+
+#[test]
+fn lit_genericimage2_without_worker_names_lighting() {
+    let fixture = Fixture::new();
+    fixture.write(
+        "materials/base.json",
+        br#"{"passes":[{"shader":"genericimage2","textures":[],"blending":"translucent","combos":{"LIGHTING":1}}]}"#,
+    );
+    let Err(wlr_content::ContentError::Unsupported { feature, .. }) =
+        wlr_content::load_scene(&fixture.0, None)
+    else {
+        panic!("lit genericimage2 should require authored material preparation");
+    };
+    assert!(feature.contains("lit image material"), "{feature}");
+    assert!(feature.contains("LIGHTING"), "{feature}");
+    assert!(
+        feature.contains("authored material preparation"),
+        "{feature}"
+    );
+    assert!(!feature.contains("other than"), "{feature}");
+    assert!(!feature.contains("image shader"), "{feature}");
+}
+
+#[test]
 fn procedural_base_is_owned_without_a_texture_and_packs_actual_host_builtins() {
     let fixture = Fixture::new();
     assert!(matches!(

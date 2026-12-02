@@ -214,12 +214,13 @@ fn image_base(
     let bindings = material_pass
         .texture_bindings(props)
         .map_err(|error| binding_error(material_name, error))?;
-    let authored = authored_base_material(
+    if authored_base_material(
         &material_pass,
         bindings.has_media_thumbnail_binding(),
         material_name,
-    )?;
-    if !authored {
+    )?
+    .is_none()
+    {
         return Ok((None, bindings.textures));
     }
     let reads_prefix = reads_scene_prefix(&model, &material_pass, props, model_name)?;

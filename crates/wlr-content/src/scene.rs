@@ -1558,9 +1558,9 @@ impl ImageObject<'_> {
             None
         };
         let fullscreen_snapshot = snapshot.is_some_and(|s| s.screen.is_none());
-        let media_base = bindings.has_media_thumbnail_binding();
-        let authored_base = authored_base_material(&pass, media_base, material_name)?;
-        let color4 = if authored_base {
+        let authored_base =
+            authored_base_material(&pass, bindings.has_media_thumbnail_binding(), material_name)?;
+        let color4 = if authored_base.is_some() {
             Some(authored_color4(object.get("color"), props, name)?)
         } else {
             None
@@ -1578,19 +1578,9 @@ impl ImageObject<'_> {
         let effect_plan = effect_preparations(assets, object, props, name, options)?;
         let mut authored_source = None;
         let (source, default_size, blend_mode, authored_extent, authored_sampling) =
-            if authored_base {
-                let options = options.ok_or_else(|| {
-                    unsupported(
-                        material_name,
-                        if media_base {
-                            "media texture requires authored material preparation"
-                        } else if pass.has_instance_constants() {
-                            "image instance constants require authored material preparation"
-                        } else {
-                            "image shader other than genericimage2"
-                        },
-                    )
-                })?;
+            if let Some(reason) = &authored_base {
+                let options =
+                    options.ok_or_else(|| unsupported(material_name, reason.refusal()))?;
                 let extent = match snapshot {
                     Some(s) if s.screen.is_none() => s.read.extent,
                     _ => base_extent(object, &model, props, name, texture_extent)?,
@@ -1894,7 +1884,7 @@ impl ImageObject<'_> {
                     color,
                     alpha,
                     perspective,
-                    authored_effect_color: authored_base
+                    authored_effect_color: authored_base.is_some()
                         && effects
                             .iter()
                             .any(|effect| matches!(effect, ImageEffect::AuthoredPass(_))),
@@ -2355,16 +2345,52 @@ fn reads_scene_prefix(
     Ok(reads_frame && boolean(model.get("passthrough"), false, props, model_name)?)
 }
 
-fn authored_base_material(
-    pass: &ImagePass<'_>,
+/// Why an image material needs authored preparation.
+enum AuthoredBase<'a> {
+    Shader(&'a str),
+    /// `genericimage2` with `LIGHTING` or `REFLECTION` enabled.
+    Lit,
+    /// The native image path has no shader uniform slots for instance constants.
+    InstanceConstants,
+    MediaTexture,
+}
+
+impl AuthoredBase<'_> {
+    fn refusal(&self) -> String {
+        match self {
+            Self::Shader(name) => {
+                format!("image shader \"{name}\" requires authored material preparation")
+            }
+            Self::Lit => {
+                "lit image material (LIGHTING or REFLECTION) requires authored material preparation"
+                    .to_owned()
+            }
+            Self::InstanceConstants => {
+                "image instance constants require authored material preparation".to_owned()
+            }
+            Self::MediaTexture => "media texture requires authored material preparation".to_owned(),
+        }
+    }
+}
+
+fn authored_base_material<'a>(
+    pass: &ImagePass<'a>,
     media_base: bool,
     material: &str,
-) -> Result<bool, ContentError> {
-    // The native image path has no shader uniform slots for instance constants.
-    Ok(text(pass.pass, "shader", material)? != "genericimage2"
-        || lit_material(pass, material)?
-        || pass.has_instance_constants()
-        || media_base)
+) -> Result<Option<AuthoredBase<'a>>, ContentError> {
+    let shader = text(pass.pass, "shader", material)?;
+    let reason = if shader != "genericimage2" {
+        AuthoredBase::Shader(shader)
+    } else if lit_material(pass, material)? {
+        AuthoredBase::Lit
+    } else if pass.has_instance_constants() {
+        AuthoredBase::InstanceConstants
+    } else if media_base {
+        AuthoredBase::MediaTexture
+    } else {
+        return Ok(None);
+    };
+    Ok(Some(reason))
 }
 
 /// True when the material pass enables `LIGHTING` or `REFLECTION`.
