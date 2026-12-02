@@ -1,4 +1,4 @@
-//! Independent source/formula controls, with original assets read only by appointed selectors.
+//! Independent formula checks and a CPU preflight for original shader assets.
 #![cfg(target_os = "linux")]
 #[path = "support/local_multipass_formula.rs"]
 pub mod controls;
@@ -140,12 +140,11 @@ fn every_original_material_stage_and_include_has_a_pinned_origin() {
     }
 }
 #[test]
-#[ignore = "CPU-only: exact appointed worker, three selected original package paths/shared root, and fresh WLR_MULTIPASS_FORMULA_OUT required"]
+#[ignore = "needs private originals: three Wallpaper Engine packages and shared assets (WLR_FORMULA_*), plus WLR_SHADER_WORKER"]
 fn prepare_original_closures_sampler1_and_production8_metadata_cpu_only() -> Result<(), String> {
     let suite = controls::prepare()?;
-    controls::check(suite.deadline)?;
     assert_eq!(suite.prepared.len(), 32);
-    controls::write_new(&suite.root.join("cpu-only-complete.txt"),b"32 firstparty Scenes prepared; exact original material/stage/include hashes and sampler metadata checked. GPU NOT_RUN. No whole-family/corpus claim.\n")
+    Ok(())
 }
 
 #[test]

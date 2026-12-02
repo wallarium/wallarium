@@ -6017,6 +6017,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
+ "tempfile",
  "wlr-content",
  "wlr-cpu",
  "wlr-process",

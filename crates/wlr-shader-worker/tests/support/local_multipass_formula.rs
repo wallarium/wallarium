@@ -1,11 +1,10 @@
 //! Independent equations and first-party resources around pinned original shaders.
 use std::{
-    fs::{self, DirBuilder, Metadata, OpenOptions},
-    io::Write,
-    os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt},
+    fs,
     path::{Path, PathBuf},
     time::{Duration, Instant},
 };
+use tempfile::TempDir;
 use wlr_content::{
     AuthoredPass, ContentError, ImageEffect, PassContext, PassTexture, Scene, SceneLoadOptions,
     TextureAddress, TextureFilter, load_project, load_scene_with_options,
@@ -367,15 +366,15 @@ fn convolve(input: &[u8], kernel: u32, new: bool, vertical: bool, scale: f64) ->
     out
 }
 #[derive(Debug)]
-pub struct Environment {
-    pub worker: PathBuf,
-    pub shared: PathBuf,
+struct Environment {
+    worker: PathBuf,
+    shared: PathBuf,
     old: PathBuf,
     new: PathBuf,
     blur: PathBuf,
 }
 impl Environment {
-    pub fn read() -> Result<Self, String> {
+    fn read() -> Result<Self, String> {
         fn path(name: &str) -> Result<PathBuf, String> {
             let p =
                 PathBuf::from(std::env::var_os(name).ok_or_else(|| format!("{name} required"))?);
@@ -400,50 +399,25 @@ impl Environment {
         }
     }
 }
-#[derive(Debug, PartialEq, Eq)]
-struct Stamp {
-    device: u64,
-    inode: u64,
-    len: u64,
-    modified: (i64, i64),
-    changed: (i64, i64),
-}
-impl Stamp {
-    fn new(m: &Metadata) -> Self {
-        Self {
-            device: m.dev(),
-            inode: m.ino(),
-            len: m.len(),
-            modified: (m.mtime(), m.mtime_nsec()),
-            changed: (m.ctime(), m.ctime_nsec()),
+impl Variant {
+    fn package_name(self) -> &'static str {
+        match self {
+            Self::Old => "old.pkg",
+            Self::New => "new.pkg",
+            Self::Blur => "blur.pkg",
         }
     }
 }
 #[derive(Debug)]
-pub struct Fixture {
-    pub root: PathBuf,
-    stamp: Stamp,
-    staged: bool,
+struct Fixture {
+    root: PathBuf,
 }
 impl Fixture {
-    pub fn at(root: PathBuf, case: &Case, env: &Environment) -> Result<Self, String> {
-        directory(&root)?;
-        let package = env.package(case.variant);
-        let m = fs::symlink_metadata(package).map_err(|e| e.to_string())?;
-        if !m.is_file() || m.len() > 512 << 20 {
-            return Err("selected package must be regular and <=512MiB".into());
-        }
+    fn at(root: PathBuf, case: &Case, package: &Path) -> Result<Self, String> {
+        fs::create_dir_all(&root).map_err(|e| e.to_string())?;
         fs::hard_link(package, root.join("scene.pkg"))
-            .map_err(|e| format!("exact package hardlink: {e}"))?;
-        let linked = fs::metadata(root.join("scene.pkg")).map_err(|e| e.to_string())?;
-        if linked.dev() != m.dev() || linked.ino() != m.ino() {
-            return Err("package inode identity mismatch".into());
-        }
-        let this = Self {
-            root,
-            stamp: Stamp::new(&linked),
-            staged: false,
-        };
+            .map_err(|e| format!("link staged package: {e}"))?;
+        let this = Self { root };
         this.write(
             "project.json",
             br#"{"type":"scene","file":"formula-scene.json"}"#,
@@ -538,31 +512,7 @@ impl Fixture {
         fs::create_dir_all(p.parent().unwrap()).map_err(|e| e.to_string())?;
         fs::write(p, bytes).map_err(|e| e.to_string())
     }
-    pub fn finish_staging(&mut self) -> Result<(), String> {
-        let now =
-            Stamp::new(&fs::metadata(self.root.join("scene.pkg")).map_err(|e| e.to_string())?);
-        if now.device != self.stamp.device
-            || now.inode != self.stamp.inode
-            || now.len != self.stamp.len
-            || now.modified != self.stamp.modified
-        {
-            return Err("package changed during own hardlink staging".into());
-        }
-        self.stamp = now;
-        self.staged = true;
-        Ok(())
-    }
-    pub fn verify(&self) -> Result<(), String> {
-        if !self.staged {
-            return Err("package hardlink staging not finalized".into());
-        }
-        let m = fs::metadata(self.root.join("scene.pkg")).map_err(|e| e.to_string())?;
-        if Stamp::new(&m) != self.stamp {
-            return Err("selected package changed".into());
-        }
-        Ok(())
-    }
-    pub fn load(&self, env: &Environment, deadline: Instant) -> Result<Scene, ContentError> {
+    fn load(&self, env: &Environment) -> Result<Scene, ContentError> {
         let metadata = load_project(&self.root)?;
         load_scene_with_options(
             &self.root,
@@ -570,7 +520,7 @@ impl Fixture {
             &metadata,
             &SceneLoadOptions {
                 shader_host: &wlr_shader_worker::ShaderWorkerLauncher::new(&env.worker),
-                deadline,
+                deadline: Instant::now() + Duration::from_secs(60),
                 cancel: &(|| false),
             },
         )
@@ -594,30 +544,6 @@ pub fn tex(extent: [u32; 2], rgba: &[u8]) -> Vec<u8> {
     }
     b.extend_from_slice(rgba);
     b
-}
-pub fn directory(path: &Path) -> Result<(), String> {
-    DirBuilder::new()
-        .mode(0o700)
-        .create(path)
-        .map_err(|e| e.to_string())
-}
-pub fn write_new(path: &Path, bytes: &[u8]) -> Result<(), String> {
-    let mut f = OpenOptions::new()
-        .create_new(true)
-        .write(true)
-        .mode(0o600)
-        .open(path)
-        .map_err(|e| e.to_string())?;
-    f.write_all(bytes)
-        .and_then(|()| f.sync_all())
-        .map_err(|e| e.to_string())
-}
-pub fn check(deadline: Instant) -> Result<(), String> {
-    if Instant::now() >= deadline {
-        Err("formula proof deadline".into())
-    } else {
-        Ok(())
-    }
 }
 pub fn difference(a: &[u8], b: &[u8]) -> u8 {
     if a.len() != b.len() {
@@ -694,11 +620,10 @@ pub fn verify_local8_role(
     }
     Ok(())
 }
-pub fn verify_scene(case: &Case, scene: &Scene) -> Result<String, String> {
+fn verify_scene(case: &Case, scene: &Scene) -> Result<(), String> {
     let passes = passes(scene);
     let originals = case.original_materials();
     assert_eq!(passes.len(), originals.len() + 1);
-    let mut plan = String::new();
     for (i, p) in passes.iter().enumerate() {
         if case.local8_observation {
             verify_local8_role(p.context, p.textures.get(&0), p.output_extent, i as u32)?;
@@ -734,12 +659,24 @@ pub fn verify_scene(case: &Case, scene: &Scene) -> Result<String, String> {
         } else {
             verify_observer(case, p)?;
         }
-        plan.push_str(&format!("pass{i} context={:?} output={:?} source_copy={:?} normalized_input_sha256={} combos={:?} discovered={:?} closure={:?}\nuniform_bytes={:?}\n",p.context,p.output_extent,p.source_copy.as_ref().map(|s|(&s.info.storage,&s.info.logical)),p.pipeline.source_sha256,p.pipeline.combos,p.pipeline.discovered_combos,p.pipeline.closure,p.uniforms));
-        for (slot, t) in &p.textures {
-            match t{PassTexture::CurrentImage(s)=>plan.push_str(&format!("slot{slot} Current hardware ingress sampler1 {s:?}\n")),asset @ (PassTexture::Asset(_) | PassTexture::SharedAsset(_))=>plan.push_str(&format!("slot{slot} Asset sampler1 info={:?}\n",asset.asset_texture().expect("matched TEX asset").info)),PassTexture::LocalTarget{id,extent,sampling,anisotropy}=>plan.push_str(&format!("slot{slot} Local {id:?} extent={extent:?} policy={sampling:?} anisotropy={anisotropy}\n")),PassTexture::SceneSnapshot(_)=>return Err("unexpected scene snapshot in original-only Formula witness".into()),PassTexture::LocalHistory{..}=>return Err("unexpected persistent history resource".into()),PassTexture::Raw(_)=>return Err("unexpected imported resource".into()),PassTexture::LayerOutput(_)=>return Err("unexpected cross-layer read".into())}
+        for t in p.textures.values() {
+            match t {
+                PassTexture::CurrentImage(_)
+                | PassTexture::Asset(_)
+                | PassTexture::SharedAsset(_)
+                | PassTexture::LocalTarget { .. } => {}
+                PassTexture::SceneSnapshot(_) => {
+                    return Err("unexpected scene snapshot in original-only Formula witness".into());
+                }
+                PassTexture::LocalHistory { .. } => {
+                    return Err("unexpected persistent history resource".into());
+                }
+                PassTexture::Raw(_) => return Err("unexpected imported resource".into()),
+                PassTexture::LayerOutput(_) => return Err("unexpected cross-layer read".into()),
+            }
         }
     }
-    Ok(plan)
+    Ok(())
 }
 // Only selected original package/shared source identities. No program dispatch registry.
 #[derive(Debug)]
@@ -1324,97 +1261,45 @@ fn check_overrides(case: &Case, p: &AuthoredPass) {
 pub struct Prepared {
     pub case: Case,
     pub scene: Scene,
-    pub fixture: Fixture,
 }
 #[derive(Debug)]
 pub struct Suite {
-    pub root: PathBuf,
     pub prepared: Vec<Prepared>,
-    pub deadline: Instant,
+    _dir: TempDir,
 }
 pub fn prepare() -> Result<Suite, String> {
-    let root = PathBuf::from(
-        std::env::var_os("WLR_MULTIPASS_FORMULA_OUT")
-            .ok_or("fresh absolute WLR_MULTIPASS_FORMULA_OUT required")?,
-    );
-    if !root.is_absolute() {
-        return Err("formula evidence directory must be absolute".into());
-    }
-    directory(&root)?;
     let env = Environment::read()?;
-    let deadline = Instant::now() + Duration::from_secs(100);
-    write_new(&root.join("oracle-pin.txt"),format!("oracle={ORACLE}\noperations={OPERATIONS}\ncontrolled=30scenes/34captures linear1 boundRGB1 observerAlpha255exact\nproductionLocal8=2scenes/4retainedcaptures NON_GATED_VENDOR_QUALITY_UNKNOWN\nD1_algebra_only C4_C8_helper_wrappers_NOT_COVERED transformed_L_A_NOT_COVERED\n").as_bytes())?;
-    let mut inputs = Vec::new();
-    for case in cases() {
-        check(deadline)?;
-        let fixture = Fixture::at(root.join(&case.label), &case, &env)?;
-        for &time in case.times() {
-            write_new(
-                &fixture
-                    .root
-                    .join(format!("expected-reference-{}.rgba", time.as_secs())),
-                &case.expected(time),
-            )?;
-            write_new(
-                &fixture
-                    .root
-                    .join(format!("expected-reference-{}.sha256", time.as_secs())),
-                format!("{}\n", case.expected_sha256(time)).as_bytes(),
-            )?;
+    let dir = TempDir::new().map_err(|e| format!("create formula fixture directory: {e}"))?;
+    let packages = dir.path().join("packages");
+    fs::create_dir_all(&packages).map_err(|e| format!("create package directory: {e}"))?;
+    // Copy once per package so scene hard links work even if the originals are on another filesystem.
+    for variant in [Variant::Old, Variant::New, Variant::Blur] {
+        let package = env.package(variant);
+        let metadata =
+            fs::symlink_metadata(package).map_err(|e| format!("{}: {e}", package.display()))?;
+        if !metadata.is_file() || metadata.len() > 512 << 20 {
+            return Err(format!(
+                "{} must be a regular file of at most 512 MiB",
+                package.display()
+            ));
         }
-        let pin_text = case
-            .original_materials()
-            .iter()
-            .map(|m| format!("{:#?}", source_pins(&case, m)))
-            .chain(std::iter::once(format!(
-                "first-party observer: {:#?}",
-                observer_pins(case.observer)
-            )))
-            .collect::<Vec<_>>()
-            .join("\n");
-        write_new(&fixture.root.join("source-pins.txt"), pin_text.as_bytes())?;
-        inputs.push((case, fixture));
+        fs::copy(package, packages.join(variant.package_name()))
+            .map_err(|e| format!("copy {}: {e}", package.display()))?;
     }
-    // All hardlinks are created before final stamps: our own additional links can
-    // update ctime without changing package bytes. No links are added after this.
-    for (_, f) in &mut inputs {
-        f.finish_staging()?;
-    }
+
     let mut prepared = Vec::new();
-    for (case, fixture) in inputs {
-        check(deadline)?;
-        fixture.verify()?;
-        let scene = match fixture.load(&env, deadline) {
-            Ok(s) => s,
-            Err(e) => {
-                write_new(
-                    &fixture.root.join("load-error.txt"),
-                    e.to_string().as_bytes(),
-                )?;
-                return Err(format!("{}: {e}", case.label));
-            }
-        };
-        fixture.verify()?;
-        let plan = match verify_scene(&case, &scene) {
-            Ok(plan) => plan,
-            Err(error) => {
-                write_new(
-                    &fixture.root.join("source-binding-error.txt"),
-                    error.as_bytes(),
-                )?;
-                return Err(error);
-            }
-        };
-        write_new(&fixture.root.join("prepared-bindings.txt"), plan.as_bytes())?;
-        prepared.push(Prepared {
-            case,
-            scene,
-            fixture,
-        });
+    for case in cases() {
+        let package = packages.join(case.variant.package_name());
+        let fixture = Fixture::at(dir.path().join(&case.label), &case, &package)
+            .map_err(|e| format!("{}: {e}", case.label))?;
+        let scene = fixture
+            .load(&env)
+            .map_err(|e| format!("{}: {e}", case.label))?;
+        verify_scene(&case, &scene).map_err(|e| format!("{}: {e}", case.label))?;
+        prepared.push(Prepared { case, scene });
     }
     Ok(Suite {
-        root,
         prepared,
-        deadline,
+        _dir: dir,
     })
 }

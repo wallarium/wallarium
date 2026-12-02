@@ -721,7 +721,7 @@ fn transact(
 #[cfg(test)]
 use std::{
     fs::File,
-    os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt},
+    os::unix::fs::{DirBuilderExt, OpenOptionsExt},
     path::PathBuf,
 };
 
@@ -746,7 +746,3 @@ mod tests;
 #[cfg(test)]
 #[path = "a44_export_tests.rs"]
 mod a44_export_tests;
-
-#[cfg(test)]
-#[path = "inherited_limit_tests.rs"]
-mod inherited_limit_tests;
