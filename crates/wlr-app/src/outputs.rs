@@ -1,4 +1,4 @@
-//! `list-outputs`: desktop outputs from the platform, in protocol v1 form.
+//! `list-outputs`: desktop outputs from the platform, in control protocol form.
 
 use std::time::Duration;
 

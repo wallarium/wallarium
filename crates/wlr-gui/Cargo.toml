@@ -5,7 +5,7 @@ license.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true
-description = "Wallpaper picker GUI (Slint) and tray agent (ksni): clients of the manager control protocol 2"
+description = "Wallpaper picker GUI (Slint) and tray agent (ksni): clients of the manager control protocol"
 
 [dependencies]
 anyhow.workspace = true

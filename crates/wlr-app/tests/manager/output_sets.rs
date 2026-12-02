@@ -1,4 +1,4 @@
-//! Protocol 2 commands check the entire output set before applying it in
+//! Commands check the entire output set before applying it in
 //! one accepted revision (decision `protocol/v2-without-groups`). Outputs
 //! that need to show or failed to stop each get a transaction. A newer
 //! command also ends superseded changes at their original revisions.

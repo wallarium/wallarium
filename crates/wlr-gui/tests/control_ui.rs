@@ -1,4 +1,4 @@
-//! Texts of the window under control protocol 2 (decision
+//! Texts of the window under the control protocol (decision
 //! `gui/protocol-2-monitors-page`).
 
 use std::path::Path;

@@ -1120,7 +1120,7 @@ fn cli_set_settings_changes_shared_processes_and_keeps_the_rest() {
     fixture.stop_controller();
 }
 
-/// Forms protocol 2 does not have, or that would be ambiguous, are refused
+/// Forms the protocol does not have, or that would be ambiguous, are refused
 /// by the CLI before anything is sent; nothing is saved. (That repeated
 /// `--output` reaches the manager as one set is checked against a fake
 /// manager in `manager_client`.)
