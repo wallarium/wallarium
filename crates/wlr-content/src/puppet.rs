@@ -28,6 +28,11 @@ const STD_VERTEX_BYTES: usize = 52;
 const ALT_VERTEX_BYTES: usize = 80;
 const STD_VERTEX_HERALD: u32 = 0x0180_0009;
 const ALT_VERTEX_HERALD: u32 = 0x0180_000F;
+/// MDLV versions with second positions and index ranges between indices and
+/// MDLS (decision `scene/mdl-v23-mesh-trailer`).
+const MESH_TRAILER_VERSION: u32 = 23;
+const POSITION_BYTES: usize = 12;
+const RANGE_RECORD_BYTES: usize = 16;
 /// Header flag of a puppet saved before skinning data exists.
 const INCOMPLETE_FLAG: i32 = 9;
 const NO_PARENT: u32 = u32::MAX;
@@ -684,6 +689,7 @@ impl Affine {
 /// # Errors
 /// Truncated data, inconsistent sizes, out-of-range indices, a parent after its
 /// child, non-finite numbers, a singular bind pose or limits exceeded.
+/// MDLV0023 and later also reject inconsistent mesh trailers.
 pub fn parse_puppet(asset: &str, bytes: &[u8]) -> Result<PuppetParse, ContentError> {
     parse_puppet_within(asset, bytes, usize::MAX)
 }
@@ -709,7 +715,7 @@ pub(crate) fn parse_puppet_within(
         asset,
     };
     charge.add(1, size_of::<PuppetModel>())?;
-    let (kind, _version) = r.tag()?;
+    let (kind, mdl_version) = r.tag()?;
     if kind != *b"MDLV" {
         return Err(r.invalid("expected MDLV header"));
     }
@@ -787,6 +793,9 @@ pub(crate) fn parse_puppet_within(
         .any(|&index| usize::from(index) >= vertices.len())
     {
         return Err(r.invalid("triangle index outside the vertex block"));
+    }
+    if mdl_version >= MESH_TRAILER_VERSION {
+        skip_mesh_trailer(&mut r, mdl_version, vertices.len(), index_bytes / 2)?;
     }
     if r.remaining() == 0 {
         return Ok(PuppetParse::NoSkeleton);
@@ -873,6 +882,85 @@ pub(crate) fn parse_puppet_within(
         animations,
         retained_bytes: charge.used,
     }))
+}
+
+fn skip_mesh_trailer(
+    r: &mut Reader<'_>,
+    mdl_version: u32,
+    vertex_count: usize,
+    index_count: usize,
+) -> Result<(), ContentError> {
+    match r.u8()? {
+        0 => {}
+        1 => {
+            let marker = r.u32()?;
+            if marker != 1 {
+                return Err(r.invalid(format!("MDLV{mdl_version:04} position marker: {marker}")));
+            }
+            let len = r.u32()? as usize;
+            let expected = vertex_count * POSITION_BYTES;
+            if len != expected {
+                return Err(r.invalid(format!(
+                    "MDLV{mdl_version:04} position block: {len} bytes, expected {expected}"
+                )));
+            }
+            r.take(len).map_err(|_| {
+                r.invalid(format!(
+                    "MDLV{mdl_version:04} position block: truncated, {len} bytes needed"
+                ))
+            })?;
+        }
+        flag => return Err(r.invalid(format!("MDLV{mdl_version:04} position flag: {flag}"))),
+    }
+
+    let flag = r.u8()?;
+    if flag != 1 {
+        return Err(r.invalid(format!("MDLV{mdl_version:04} range flag: {flag}")));
+    }
+    let len = r.u32()? as usize;
+    if !len.is_multiple_of(RANGE_RECORD_BYTES) {
+        return Err(r.invalid(format!(
+            "MDLV{mdl_version:04} range table: {len} bytes is not a multiple of {RANGE_RECORD_BYTES}"
+        )));
+    }
+    if len > r.remaining() {
+        return Err(r.invalid(format!(
+            "MDLV{mdl_version:04} range table: truncated, {len} bytes needed"
+        )));
+    }
+    let mut end = 0;
+    for range in 0..len / RANGE_RECORD_BYTES {
+        r.u32()?; // id
+        let reserved = r.u32()?;
+        if reserved != 0 {
+            return Err(r.invalid(format!(
+                "MDLV{mdl_version:04} range {range} reserved: {reserved}"
+            )));
+        }
+        let start = r.u32()?;
+        let count = r.u32()?;
+        if start != end {
+            return Err(r.invalid(format!(
+                "MDLV{mdl_version:04} range {range} start: {start}, expected {end}"
+            )));
+        }
+        end = start.checked_add(count).ok_or_else(|| {
+            r.invalid(format!(
+                "MDLV{mdl_version:04} range {range} count: index end overflow"
+            ))
+        })?;
+    }
+    if end as usize != index_count {
+        return Err(r.invalid(format!(
+            "MDLV{mdl_version:04} range coverage: {end} indices, expected {index_count}"
+        )));
+    }
+    // The final reserved word is outside the declared range table length.
+    let trailer = r.u32()?;
+    if trailer != 0 {
+        return Err(r.invalid(format!("MDLV{mdl_version:04} range trailer: {trailer}")));
+    }
+    Ok(())
 }
 
 fn parse_animations(
@@ -1069,6 +1157,9 @@ impl<'a> Reader<'a> {
     fn array<const N: usize>(&mut self) -> Result<[u8; N], ContentError> {
         let slice = self.take(N)?;
         Ok(std::array::from_fn(|i| slice[i]))
+    }
+    fn u8(&mut self) -> Result<u8, ContentError> {
+        self.array().map(u8::from_le_bytes)
     }
     fn u16(&mut self) -> Result<u16, ContentError> {
         self.array().map(u16::from_le_bytes)

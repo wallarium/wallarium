@@ -7,10 +7,14 @@ type RawKey = ([f32; 3], [f32; 3], [f32; 3]);
 
 /// Synthetic MDL writer covering the layouts observed in the wild.
 pub(crate) struct Mdl {
+    version: u32,
     flag: i32,
     alternative: bool,
     vertices: Vec<RawVertex>,
     triangles: Vec<[u16; 3]>,
+    second_positions: bool,
+    /// (id, start, count) in indices. Defaults to one range for the whole mesh.
+    ranges: Option<Vec<(u32, u32, u32)>>,
     /// (parent, column-major 4x4)
     bones: Vec<(u32, [f32; 16])>,
     skeleton_version: u32,
@@ -48,6 +52,7 @@ impl Mdl {
     /// root, vertex 1 the child, vertex 2 is split between both.
     pub(crate) fn two_bones() -> Self {
         Self {
+            version: 16,
             flag: 0x0180_0009,
             alternative: false,
             vertices: vec![
@@ -71,6 +76,8 @@ impl Mdl {
                 ),
             ],
             triangles: vec![[0, 1, 2]],
+            second_positions: true,
+            ranges: None,
             bones: vec![
                 (u32::MAX, translation(0.0, 0.0)),
                 (0, translation(10.0, 0.0)),
@@ -108,7 +115,7 @@ impl Mdl {
             b.extend_from_slice(s.as_bytes());
             b.push(0);
         };
-        string(&mut b, "MDLV0016");
+        string(&mut b, &format!("MDLV{:04}", self.version));
         b.extend_from_slice(&self.flag.to_le_bytes());
         b.extend_from_slice(&1i32.to_le_bytes());
         b.extend_from_slice(&1i32.to_le_bytes());
@@ -136,6 +143,9 @@ impl Mdl {
             .iter()
             .flatten()
             .for_each(|v| b.extend_from_slice(&v.to_le_bytes()));
+        if self.version >= 23 {
+            self.write_mesh_trailer(&mut b);
+        }
         string(&mut b, &format!("MDLS{:04}", self.skeleton_version));
         let end_at = b.len();
         b.extend_from_slice(&0u32.to_le_bytes());
@@ -204,6 +214,26 @@ impl Mdl {
             }
         }
         b
+    }
+
+    fn write_mesh_trailer(&self, b: &mut Vec<u8>) {
+        b.push(u8::from(self.second_positions));
+        if self.second_positions {
+            b.extend_from_slice(&1u32.to_le_bytes());
+            let len = self.vertices.len() * 12;
+            b.extend_from_slice(&(len as u32).to_le_bytes());
+            b.resize(b.len() + len, 0);
+        }
+        let all_indices = [(0, 0, (self.triangles.len() * 3) as u32)];
+        let ranges = self.ranges.as_deref().unwrap_or(&all_indices);
+        b.push(1);
+        b.extend_from_slice(&((ranges.len() * 16) as u32).to_le_bytes());
+        for &(id, start, count) in ranges {
+            for value in [id, 0, start, count] {
+                b.extend_from_slice(&value.to_le_bytes());
+            }
+        }
+        b.extend_from_slice(&0u32.to_le_bytes());
     }
 
     fn model(&self) -> Arc<PuppetModel> {
@@ -301,17 +331,89 @@ fn clips_are_optional() {
 }
 
 #[test]
+fn parses_version_23_mesh_trailer() {
+    for (second_positions, alternative) in [(true, true), (false, false)] {
+        let mut mdl = Mdl::two_bones().with_clip("loop");
+        mdl.alternative = alternative;
+        mdl.skeleton_version = 4;
+        mdl.triangles.push([2, 1, 0]);
+        mdl.ranges = Some(vec![(22, 0, 3), (2, 3, 3)]);
+        let v16 = mdl.model();
+
+        mdl.version = 23;
+        mdl.second_positions = second_positions;
+        let v23 = mdl.model();
+        assert_eq!(v23.vertices(), v16.vertices());
+        assert_eq!(v23.triangles(), v16.triangles());
+        assert_eq!(v23.bone_count(), 2);
+        assert_eq!(v23.bone_count(), v16.bone_count());
+        assert_eq!(v23.animations().len(), 1);
+        assert_eq!(v23.animations().len(), v16.animations().len());
+        assert_eq!(v23.animation_index(7), Some(0));
+        assert_eq!(v23.retained_bytes(), v16.retained_bytes());
+    }
+}
+
+#[test]
+fn version_23_trailer_mismatch_is_error() {
+    let assert_invalid = |bytes: &[u8], field: &str| {
+        let error = parse_puppet("v23.mdl", bytes).unwrap_err().to_string();
+        assert!(
+            error.contains("MDLV0023") && error.contains(field),
+            "{field}: {error}"
+        );
+    };
+
+    let mut mdl = Mdl::two_bones();
+    let mesh_end = mdl
+        .bytes()
+        .windows(4)
+        .position(|window| window == b"MDLS")
+        .unwrap();
+    mdl.version = 23;
+    let mut bad_length = mdl.bytes();
+    let len_at = mesh_end + 1 + 4; // Position flag and marker precede the length.
+    bad_length[len_at..len_at + 4].copy_from_slice(&24u32.to_le_bytes());
+    assert_invalid(&bad_length, "position block");
+
+    let mut bad_flag = mdl.bytes();
+    bad_flag[mesh_end] = 2;
+    assert_invalid(&bad_flag, "position flag");
+
+    mdl.ranges = Some(vec![(0, 0, 2)]);
+    assert_invalid(&mdl.bytes(), "range coverage");
+
+    mdl.ranges = Some(vec![(0, 0, 1), (1, 2, 1)]);
+    assert_invalid(&mdl.bytes(), "range 1 start");
+}
+
+#[test]
 fn every_truncation_is_an_error_not_a_panic() {
     let mut mdl = Mdl::two_bones().with_clip("loop");
     mdl.skeleton_version = 2;
     mdl.mdat = true;
-    let bytes = mdl.bytes();
-    for end in 0..bytes.len() {
-        // Cut inside the trailing animation block may still find no MDLA tag
-        // and parse as a model without clips; it must never panic.
-        let _ = parse_puppet("cut.mdl", &bytes[..end]);
+    let mesh_end = mdl
+        .bytes()
+        .windows(4)
+        .position(|window| window == b"MDLS")
+        .unwrap();
+    for version in [16, 23] {
+        mdl.version = version;
+        let bytes = mdl.bytes();
+        let skeleton_at = bytes
+            .windows(4)
+            .position(|window| window == b"MDLS")
+            .unwrap();
+        for end in 0..bytes.len() {
+            // Cut inside the trailing animation block may still find no MDLA tag
+            // and parse as a model without clips; it must never panic.
+            let result = parse_puppet("cut.mdl", &bytes[..end]);
+            if (mesh_end..skeleton_at).contains(&end) {
+                assert!(result.is_err(), "MDLV{version:04} cut at {end}: {result:?}");
+            }
+        }
+        assert!(parse_puppet("cut.mdl", &bytes[..bytes.len() - 3]).is_err());
     }
-    assert!(parse_puppet("cut.mdl", &bytes[..bytes.len() - 3]).is_err());
 }
 
 #[test]
