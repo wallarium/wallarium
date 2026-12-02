@@ -37,14 +37,14 @@ pub(super) fn accept_offer(peer: &mut UnixStream) {
 }
 
 /// Runs a mutating request on a negotiated connection and accepts its offer.
-pub(super) fn v1(server: &mut Server, request: Request) -> Result<ServerFrame> {
-    let reply = v1_reply(server, request);
+pub(super) fn run_accepted(server: &mut Server, request: Request) -> Result<ServerFrame> {
+    let reply = reply_before_poll(server, request);
     server.run_accepted_work();
     reply
 }
 
 /// Observes the command reply before the next manager poll.
-pub(super) fn v1_reply(server: &mut Server, request: Request) -> Result<ServerFrame> {
+pub(super) fn reply_before_poll(server: &mut Server, request: Request) -> Result<ServerFrame> {
     let (controller, peer) = UnixStream::pair().unwrap();
     peer.set_read_timeout(Some(Duration::from_secs(10)))
         .unwrap();
@@ -63,20 +63,20 @@ pub(super) fn v1_reply(server: &mut Server, request: Request) -> Result<ServerFr
         }
         None
     });
-    let result = dispatch_v1(server, &controller, request);
+    let result = dispatch_request(server, &controller, request);
     drop(controller);
     let frame = client.join().unwrap();
     result.map(|()| frame.expect("a final reply"))
 }
 
 /// Dispatches the already-negotiated request while a peer controls acceptance.
-pub(super) fn dispatch_v1(
+pub(super) fn dispatch_request(
     server: &mut Server,
     controller: &UnixStream,
     request: Request,
 ) -> Result<()> {
-    let mut conn = super::control::ControlConn::v1_for(controller, 7, &request);
-    server.request_v1(&mut conn, request, &wlr_platform::StopToken::default())
+    let mut conn = super::control::ControlConn::for_request(controller, 7, &request);
+    server.handle_request(&mut conn, request, &wlr_platform::StopToken::default())
 }
 
 pub(super) fn outputs(output: Option<&str>) -> Option<OutputSet> {
@@ -275,7 +275,7 @@ impl Fixture {
         self.server.persist(None, false).unwrap();
     }
     fn stop_request(&mut self, output: Option<&str>) -> Result<()> {
-        v1(
+        run_accepted(
             &mut self.server,
             Request::Stop {
                 outputs: outputs(output),
@@ -1315,7 +1315,7 @@ fn failed_sigkill_then_clean_exit_fails_removal_once() {
             .test_hold_unfenced_generation(OUTPUT, ticket);
         server.active.insert(OUTPUT.into(), worker);
 
-        let reply = v1(server, request).unwrap();
+        let reply = run_accepted(server, request).unwrap();
         let ServerFrame::Result {
             reply: Reply::Accepted { revision, .. },
             ..
@@ -1507,11 +1507,11 @@ fn unscoped_closed_candidate_stop_escalates_and_releases_candidate_slot() {
     let mut replacement = fixture.scene_assignment("A-next");
     replacement.output = "A".into();
     let server = &mut fixture.server;
-    server.engine = super::control_v1_tests::recording_engine(&fixture.root);
+    server.engine = super::control_tests::recording_engine(&fixture.root);
     let ticket = server.candidates["A"].ticket;
     let superseded_revision = server.revision;
     server.owe_transactions(&["A".to_owned()].into());
-    let reply = v1(
+    let reply = run_accepted(
         server,
         apply_request(std::slice::from_ref(&replacement), Some("A"), None),
     )
@@ -1644,7 +1644,7 @@ fn superseded_oom_candidate_fails_successor_when_sigkill_keeps_failing() {
     seam::record_separate_starts();
     let server = &mut fixture.server;
     let ticket = server.candidates[OUTPUT].ticket;
-    let reply = v1(
+    let reply = run_accepted(
         server,
         apply_request(std::slice::from_ref(&replacement), Some(OUTPUT), None),
     )
@@ -1756,7 +1756,7 @@ fn superseded_oom_receipt(reap_before_deadline: bool) {
     let ticket = server.candidates[OUTPUT].ticket;
     let old_revision = server.revision;
     server.owe_transactions(&[OUTPUT.to_owned()].into());
-    let reply = v1(
+    let reply = run_accepted(
         server,
         apply_request(std::slice::from_ref(&replacement), Some(OUTPUT), None),
     )
@@ -1922,12 +1922,12 @@ fn owed_launch_fails_when_old_single_enters_quarantine() {
     let mut replacement = fixture.scene_assignment("A-next");
     replacement.output = "A".into();
     let server = &mut fixture.server;
-    server.engine = super::control_v1_tests::recording_engine(&fixture.root);
+    server.engine = super::control_tests::recording_engine(&fixture.root);
     server.enabled.insert("A".into());
     server.recovery.test_hold_unfenced_generation("A", ticket);
     server.active.insert("A".into(), old);
 
-    let reply = v1(
+    let reply = run_accepted(
         server,
         apply_request(std::slice::from_ref(&replacement), Some("A"), None),
     )
@@ -2012,7 +2012,7 @@ fn owed_launch_fails_behind_old_active_when_candidate_is_quarantined() {
     let (candidate, mut candidate_peer) = fixture.cpu_worker(OUTPUT);
     group_runtime::transitions::seam::hand_in_output_candidate(candidate);
     let server = &mut fixture.server;
-    server.engine = super::control_v1_tests::recording_engine(&fixture.root);
+    server.engine = super::control_tests::recording_engine(&fixture.root);
     let active_ticket = server.state.reserve_group_root().unwrap();
     active.ticket = active_ticket;
     server.active.insert(OUTPUT.into(), active);
@@ -2020,7 +2020,7 @@ fn owed_launch_fails_behind_old_active_when_candidate_is_quarantined() {
     server.state.outputs.get_mut(OUTPUT).unwrap().running = true;
 
     let apply = |server: &mut Server, assignment: &Assignment| {
-        let reply = v1(
+        let reply = run_accepted(
             server,
             apply_request(std::slice::from_ref(assignment), Some(OUTPUT), None),
         )
@@ -2439,10 +2439,10 @@ fn owed_launch_does_not_start_during_terminate() {
     let mut next = fixture.scene_assignment("A-next");
     next.output = "A".into();
     let server = &mut fixture.server;
-    server.engine = super::control_v1_tests::recording_engine(&fixture.root);
+    server.engine = super::control_tests::recording_engine(&fixture.root);
     server.recovery.test_hold_unfenced_generation("A", ticket);
     server.quarantine.push(previous);
-    let reply = v1(
+    let reply = run_accepted(
         server,
         apply_request(std::slice::from_ref(&next), Some("A"), None),
     )
@@ -2528,7 +2528,7 @@ fn failed_second_recovery_target_preserves_first_guard() {
     let before = fixture.server.state.outputs["A"].recovery_required.clone();
     let selected = OutputSet::new(vec!["A".into(), "B".into()]).unwrap();
     assert!(
-        v1(
+        run_accepted(
             &mut fixture.server,
             Request::Recover {
                 outputs: Some(selected)
@@ -2555,7 +2555,7 @@ fn recovery_with_running_neighbor() -> (Fixture, Assignment, UnixStream) {
         .test_hold_unfenced_generation("B", worker.ticket);
     server.active.insert("B".into(), worker);
     server.enabled.extend(["A".into(), "B".into()]);
-    server.engine = super::control_v1_tests::fake_engine(&fixture.root);
+    server.engine = super::control_tests::fake_engine(&fixture.root);
     (fixture, a, peer)
 }
 
@@ -2678,7 +2678,7 @@ fn assert_audio_actor_join_releases_recovery(
     };
     let assert_recover_refused = |server: &mut Server| {
         let revision = server.revision;
-        let error = v1(server, recover_a()).unwrap_err();
+        let error = run_accepted(server, recover_a()).unwrap_err();
         assert!(
             format!("{error:#}").contains("registered generation still requires owned retirement")
         );
@@ -2722,7 +2722,7 @@ fn assert_audio_actor_join_releases_recovery(
     assert!(server.state.outputs["B"].recovery_required.is_none());
     assert!(server.last_error.is_none());
     assert!(matches!(
-        v1(server, recover_a()).unwrap(),
+        run_accepted(server, recover_a()).unwrap(),
         ServerFrame::Result {
             reply: Reply::Accepted { .. },
             ..
@@ -2788,7 +2788,7 @@ fn recover_all_skips_healthy_output() {
         .cleanup_refused("A", ProblemCode::AudioFailed, "previous A audio failure")
         .unwrap();
     assert!(matches!(
-        v1(server, Request::Recover { outputs: None }).unwrap(),
+        run_accepted(server, Request::Recover { outputs: None }).unwrap(),
         ServerFrame::Result {
             reply: Reply::Accepted { .. },
             ..
@@ -2801,7 +2801,7 @@ fn recover_all_skips_healthy_output() {
     assert_eq!(pending.assignment, confirmed);
     assert!(server.rejections.owed("B").is_none());
 
-    let error = v1(
+    let error = run_accepted(
         server,
         Request::Recover {
             outputs: outputs(Some("B")),
@@ -2822,9 +2822,9 @@ fn recover_all_skips_healthy_output() {
 
 #[test]
 fn recover_all_healthy_is_accepted_without_output_events() {
-    use wlr_control::protocol::{Problem, ProblemCode, RejectedCode, Reply, StatusV1};
+    use wlr_control::protocol::{Problem, ProblemCode, RejectedCode, Reply, Status};
 
-    let rejections = |status: StatusV1| {
+    let rejections = |status: Status| {
         status
             .outputs
             .into_iter()
@@ -2898,7 +2898,7 @@ fn recover_all_healthy_is_accepted_without_output_events() {
         server.last_error = with_last_error
             .then(|| Problem::new(ProblemCode::InternalError, "an earlier manager fault"));
         let last_error = server.last_error.clone();
-        let last_rejected = rejections(server.status_v1(&mut control::WireCache::default()));
+        let last_rejected = rejections(server.wire_status(&mut control::WireCache::default()));
         assert!(last_rejected.iter().any(|(_, rejected)| rejected.is_some()));
         let running = processes(server);
         let revision = server.revision;
@@ -2907,7 +2907,7 @@ fn recover_all_healthy_is_accepted_without_output_events() {
 
         let (controller, peer) = UnixStream::pair().unwrap();
         peer.shutdown(std::net::Shutdown::Write).unwrap();
-        dispatch_v1(server, &controller, Request::Recover { outputs: None })
+        dispatch_request(server, &controller, Request::Recover { outputs: None })
             .expect("recover of healthy outputs is accepted without an offer");
         drop(controller);
         let reply = FrameReader::new(peer).read::<ServerFrame>().unwrap();
@@ -2936,7 +2936,7 @@ fn recover_all_healthy_is_accepted_without_output_events() {
         assert_eq!(server.store.read().unwrap(), saved);
         assert_eq!(server.last_error, last_error);
         assert_eq!(
-            rejections(server.status_v1(&mut control::WireCache::default())),
+            rejections(server.wire_status(&mut control::WireCache::default())),
             last_rejected
         );
         assert_eq!(processes(server), running);
@@ -2965,7 +2965,7 @@ fn pre_rename_recovery_write_failure_preserves_guard_and_previous_settings() {
     fs::write(&outside, b"previous private bytes").unwrap();
     fs::remove_file(&state).unwrap();
     symlink(&outside, &state).unwrap();
-    let result = v1(
+    let result = run_accepted(
         &mut fixture.server,
         Request::Recover {
             outputs: outputs(Some("A")),
@@ -3273,7 +3273,7 @@ fn late_removal_failure_uses_removal_revision() {
                 (name, candidate, peer, release)
             });
             let server = &mut fixture.server;
-            let reply = v1(server, request.clone()).unwrap();
+            let reply = run_accepted(server, request.clone()).unwrap();
             let ServerFrame::Result {
                 reply: Reply::Accepted { revision, .. },
                 ..
@@ -4415,7 +4415,7 @@ fn accept_independent_quiesce(server: &mut Server) {
         .set_read_timeout(Some(Duration::from_secs(2)))
         .unwrap();
     let requester = thread::spawn(move || accept_offer(&mut client));
-    dispatch_v1(server, &controller, Request::Quiesce {}).unwrap();
+    dispatch_request(server, &controller, Request::Quiesce {}).unwrap();
     requester.join().unwrap();
     assert!(server.quiesce.is_some());
 }
@@ -4634,7 +4634,7 @@ fn assert_sigterm_delivers_pending_failure_before_eof(expired_grace: bool) {
     group_runtime::transitions::seam::hand_in_output_candidate(worker);
     let server = &mut fixture.server;
     let (mut publisher, accept_stop, subscriber) = shutdown_subscription(server);
-    let reply = v1(
+    let reply = run_accepted(
         server,
         apply_request(std::slice::from_ref(&assignment), None, None),
     )
@@ -5002,7 +5002,7 @@ fn unfenced_active_cleanup_unconfirmed_after_reconnect_fails_start_once() {
     server.poll().unwrap();
     assert_eq!(server.active[OUTPUT].stage, Stage::Preparing);
 
-    let reply = v1(
+    let reply = run_accepted(
         server,
         Request::Start {
             outputs: outputs(Some(OUTPUT)),
@@ -5087,7 +5087,7 @@ fn unclean_active_oom_after_reconnect_fails_start() {
     server.poll().unwrap();
     assert_eq!(server.active[OUTPUT].stage, Stage::Preparing);
 
-    let reply = v1(
+    let reply = run_accepted(
         server,
         Request::Start {
             outputs: outputs(Some(OUTPUT)),
@@ -5720,7 +5720,7 @@ mod audio_withdrawal {
         server.owe_transactions(&["A".to_owned()].into());
         let superseded_revision = server.revision;
 
-        let reply = v1(
+        let reply = run_accepted(
             server,
             Request::SetSettings {
                 manager: ManagerSettings {
@@ -5888,7 +5888,7 @@ mod audio_withdrawal {
             .unwrap()
             .test_set_cut_deadline(deadline);
 
-        let reply = v1(
+        let reply = run_accepted(
             server,
             Request::SetSettings {
                 manager: ManagerSettings {
@@ -6187,7 +6187,7 @@ mod audio_withdrawal {
         group_runtime::transitions::seam::hand_in_output_candidate(candidate);
         server.set_test_volume(&next, 65, false);
         let request = apply_request(std::slice::from_ref(&next), Some("A"), None);
-        let reply = v1(server, request).unwrap();
+        let reply = run_accepted(server, request).unwrap();
         let ServerFrame::Result {
             reply: Reply::Accepted { revision, .. },
             ..
@@ -6390,7 +6390,7 @@ mod audio_withdrawal {
         let unmuted = muted.clone();
         server.set_test_volume(&unmuted, 40, false);
         group_runtime::transitions::seam::hand_in_output_candidate(candidate);
-        let reply = v1(
+        let reply = run_accepted(
             server,
             Request::SetAssignment {
                 assignments: OutputAssignments::new(vec![unmuted.to_wire()]).unwrap(),
@@ -7187,7 +7187,8 @@ fn package_quiesce_settled_absent_preserves_intent_and_fences_late_readiness() {
             }
             absent_peer
         });
-        let error = dispatch_v1(&mut fixture.server, &controller, Request::Quiesce {}).unwrap_err();
+        let error =
+            dispatch_request(&mut fixture.server, &controller, Request::Quiesce {}).unwrap_err();
         let _absent_peer = peer.join().unwrap();
         assert!(error.to_string().contains("candidate worker changed"));
         assert!(fixture.server.quiesce.is_none());
@@ -7321,7 +7322,7 @@ fn package_quiesce_settled_absent_preserves_intent_and_fences_late_readiness() {
             // Dropping the requester AFTER acceptance must not undo retirement.
             (active_peer, absent_peer)
         });
-        dispatch_v1(&mut fixture.server, &controller, Request::Quiesce {}).unwrap();
+        dispatch_request(&mut fixture.server, &controller, Request::Quiesce {}).unwrap();
         accepted.send(()).unwrap();
         let (_active_peer, mut absent_peer) = peer.join().unwrap();
         assert!(fixture.server.quiesce.is_some());
@@ -7476,7 +7477,7 @@ fn status_reports_the_worker_applied_interval() {
     let applied = |fixture: &Fixture| {
         let status = fixture
             .server
-            .status_v1(&mut super::control::WireCache::default());
+            .wire_status(&mut super::control::WireCache::default());
         let output = &status.outputs[0];
         (output.applied_interval_ms, output.applied_hz)
     };
@@ -7494,7 +7495,7 @@ fn status_reports_the_worker_applied_interval() {
     let (ms, hz) = applied(&fixture);
     assert!((ms.unwrap() - 13.888_792).abs() < 1e-9, "{ms:?}");
     assert!((hz.unwrap() - 72.000_5).abs() < 1e-3, "{hz:?}");
-    let wire = serde_json::to_value(fixture.server.status_v1(&mut Default::default())).unwrap();
+    let wire = serde_json::to_value(fixture.server.wire_status(&mut Default::default())).unwrap();
     assert!(wire["outputs"][0]["applied_hz"].is_f64(), "{wire}");
     let mut worker = fixture.server.active.remove("CPU-1").unwrap();
     for bad in [json!(0), json!(-1), json!(60_000_000_001_u64), json!("x")] {
@@ -7528,7 +7529,7 @@ fn status_reports_the_worker_measured_frame_rate() {
     let frames = |fixture: &Fixture| {
         fixture
             .server
-            .status_v1(&mut super::control::WireCache::default())
+            .wire_status(&mut super::control::WireCache::default())
             .outputs[0]
             .frames
             .clone()
@@ -7557,7 +7558,7 @@ fn status_reports_the_worker_measured_frame_rate() {
             source: FrameSource::Presentation,
         })
     );
-    let wire = serde_json::to_value(fixture.server.status_v1(&mut Default::default())).unwrap();
+    let wire = serde_json::to_value(fixture.server.wire_status(&mut Default::default())).unwrap();
     assert_eq!(
         wire["outputs"][0]["frames"],
         json!({"fps":59.9,"discarded_fps":1.2,"source":"presentation"})
@@ -7593,7 +7594,7 @@ fn status_reports_the_worker_measured_frame_rate() {
     assert_eq!(frames(&fixture), None);
 }
 
-/// Diagnostics (the legacy status, not StatusV1) show requested surface-local
+/// Diagnostics (the legacy status, not Status) show requested surface-local
 /// input the display cannot deliver (X11 click-through, decision `platform/x11-pointer-click-through`).
 #[test]
 fn diagnostics_report_unavailable_pointer_input() {
@@ -7911,7 +7912,7 @@ fn status_reports_the_sound_analysis_state() {
     let analysis = |fixture: &Fixture| {
         let status = fixture
             .server
-            .status_v1(&mut super::control::WireCache::default());
+            .wire_status(&mut super::control::WireCache::default());
         status.outputs[0].audio.clone()
     };
     fixture.server.active.insert("CPU-1".into(), worker);
@@ -7957,7 +7958,7 @@ fn status_reports_the_sound_analysis_state() {
         analysis(&fixture),
         Some(AudioStatus::analysis(AnalysisState::Active))
     );
-    let wire = serde_json::to_value(fixture.server.status_v1(&mut Default::default())).unwrap();
+    let wire = serde_json::to_value(fixture.server.wire_status(&mut Default::default())).unwrap();
     assert_eq!(
         wire["outputs"][0]["audio"],
         json!({"analysis_state":{"type":"active"}})
@@ -8174,7 +8175,7 @@ fn a_wallpaper_failing_before_its_first_frame_rolls_the_output_back() {
         saved["desired"]["assignments"][0]["project"],
         json!(old.project)
     );
-    let status = server.status_v1(&mut super::control::WireCache::default());
+    let status = server.wire_status(&mut super::control::WireCache::default());
     let output = &status.outputs[0];
     assert_eq!(output.stage, WireStage::Active);
     assert!(output.recovery.is_none());
@@ -8216,7 +8217,7 @@ fn a_wallpaper_failing_before_its_first_frame_rolls_the_output_back() {
     server.state.outputs.get_mut("CPU-1").unwrap().confirmed = Some(next);
     let shown = server.state.outputs["CPU-1"].confirmed.clone().unwrap();
     server.assignment_committed("CPU-1", &shown);
-    let status = server.status_v1(&mut super::control::WireCache::default());
+    let status = server.wire_status(&mut super::control::WireCache::default());
     assert!(status.outputs[0].last_rejected.is_none());
 }
 
@@ -8371,7 +8372,7 @@ fn a_rejected_assignment_with_a_preset_names_the_preset() {
         .expect("a failed candidate is not a manager error");
     let status = fixture
         .server
-        .status_v1(&mut super::control::WireCache::default());
+        .wire_status(&mut super::control::WireCache::default());
     let rejected = status.outputs[0]
         .last_rejected
         .as_ref()
@@ -8417,7 +8418,7 @@ fn an_owed_change_failing_without_a_fallback_ends_failed() {
     }
     let server = &fixture.server;
     assert_eq!(server.desired["CPU-1"], next, "nothing rolled back");
-    let status = server.status_v1(&mut super::control::WireCache::default());
+    let status = server.wire_status(&mut super::control::WireCache::default());
     assert!(status.outputs[0].last_rejected.is_none());
     let events: Vec<_> = server
         .events
@@ -8793,7 +8794,7 @@ fn destructive_candidate_failure_with_confirmed_cleanup_retries_once_and_becomes
         server.recovery.retry_due(OUTPUT, due, true),
         "confirmed destructive failure should allow one automatic retry"
     );
-    let status = server.status_v1(&mut Default::default());
+    let status = server.wire_status(&mut Default::default());
     assert_eq!(
         status.outputs[0].stage,
         wlr_control::protocol::Stage::Failed
@@ -9076,11 +9077,11 @@ fn a_mutating_command_publishes_its_snapshot_before_it_answers() {
     let hub = std::sync::Arc::new(super::control::Hub::new(
         fixture
             .server
-            .status_v1(&mut super::control::WireCache::default()),
+            .wire_status(&mut super::control::WireCache::default()),
     ));
     fixture.server.hub = Some(std::sync::Arc::clone(&hub));
     assert_eq!(hub.latest().1.revision, revision);
-    let reply = v1(
+    let reply = run_accepted(
         &mut fixture.server,
         Request::Start {
             outputs: outputs(Some("CPU-1")),
@@ -9112,7 +9113,7 @@ fn a_start_of_a_shown_output_ends_in_one_live_committed() {
         .unwrap()
         .running = true;
     let revision = fixture.server.revision;
-    let _reply = v1(
+    let _reply = run_accepted(
         &mut fixture.server,
         Request::Start {
             outputs: outputs(Some("CPU-1")),
@@ -9176,7 +9177,7 @@ fn late_removal_scope_failure_preserves_new_start_transaction() {
     let moved_scope = fixture.root.join("moved-worker-scope");
 
     seam::record_separate_starts();
-    let accepted = |server: &mut Server, request| match v1(server, request).unwrap() {
+    let accepted = |server: &mut Server, request| match run_accepted(server, request).unwrap() {
         ServerFrame::Result {
             reply: Reply::Accepted { revision, .. },
             ..
@@ -9281,7 +9282,7 @@ fn start_while_old_single_retires_commits_after_reap() {
     server.active.insert(OUTPUT.into(), old);
 
     seam::record_separate_starts();
-    let stopped = v1(
+    let stopped = run_accepted(
         server,
         Request::Stop {
             outputs: outputs(Some(OUTPUT)),
@@ -9299,7 +9300,7 @@ fn start_while_old_single_retires_commits_after_reap() {
         panic!("expected stop to be accepted, got {stopped:?}");
     };
     expect_stop_command(&mut old_peer);
-    let started = v1(
+    let started = run_accepted(
         server,
         Request::Start {
             outputs: outputs(Some(OUTPUT)),
@@ -9417,7 +9418,7 @@ fn apply_while_old_single_retires_launches_after_reap() {
     server.active.insert(OUTPUT.into(), old);
 
     seam::record_separate_starts();
-    let stopped = v1(
+    let stopped = run_accepted(
         server,
         Request::Stop {
             outputs: outputs(Some(OUTPUT)),
@@ -9439,7 +9440,7 @@ fn apply_while_old_single_retires_launches_after_reap() {
     assert!(server.candidates.is_empty());
     assert!(server.audio.is_empty());
 
-    let applied = v1(
+    let applied = run_accepted(
         server,
         apply_request(std::slice::from_ref(&next), Some(OUTPUT), None),
     )
@@ -9556,7 +9557,7 @@ fn a_superseded_change_failing_rolls_nothing_back() {
     assert_eq!(server.desired["CPU-1"], later, "the later intent stands");
     assert_eq!(server.revision, revision, "nothing saved");
     assert!(server.active.contains_key("CPU-1"));
-    let status = server.status_v1(&mut super::control::WireCache::default());
+    let status = server.wire_status(&mut super::control::WireCache::default());
     assert!(status.outputs[0].last_rejected.is_none());
     assert!(
         !server
@@ -9709,7 +9710,7 @@ fn group_root_argv_carries_the_members_fit_and_position() {
     );
 }
 
-/// The X11 desktop profile a worker reports reaches StatusV1
+/// The X11 desktop profile a worker reports reaches Status
 /// (`outputs[].desktop`) and diagnostics alike; it is absent before the
 /// report (Wayland never reports one) and while the output is gone.
 #[test]
@@ -9718,11 +9719,15 @@ fn status_reports_the_worker_desktop_stacking() {
     let assignment = fixture.assignment("CPU-1");
     fixture.install(vec![assignment]);
     let (mut worker, _peer) = fixture.cpu_worker("CPU-1");
-    let v1 = |fixture: &Fixture| {
-        serde_json::to_value(fixture.server.status_v1(&mut Default::default())).unwrap()
+    let wire_snapshot = |fixture: &Fixture| {
+        serde_json::to_value(fixture.server.wire_status(&mut Default::default())).unwrap()
     };
     fixture.server.active.insert("CPU-1".into(), worker);
-    assert!(v1(&fixture)["outputs"][0].get("desktop").is_none());
+    assert!(
+        wire_snapshot(&fixture)["outputs"][0]
+            .get("desktop")
+            .is_none()
+    );
     assert!(fixture.server.status().unwrap()["outputs"][0]["desktop_stacking"].is_null());
     worker = fixture.server.active.remove("CPU-1").unwrap();
     let report = json!({"request":1,"event":"desktop-stacking","manager":"caja",
@@ -9731,7 +9736,7 @@ fn status_reports_the_worker_desktop_stacking() {
     fixture.server.active.insert("CPU-1".into(), worker);
     let expected = json!({"manager":"caja","rule":"above-manager","held":true,
         "warnings":["desktop-icons-hidden"]});
-    assert_eq!(v1(&fixture)["outputs"][0]["desktop"], expected);
+    assert_eq!(wire_snapshot(&fixture)["outputs"][0]["desktop"], expected);
     assert_eq!(
         fixture.server.status().unwrap()["outputs"][0]["desktop_stacking"],
         expected
@@ -9743,7 +9748,11 @@ fn status_reports_the_worker_desktop_stacking() {
     )
     .unwrap();
     fixture.server.active.insert("CPU-1".into(), worker);
-    assert!(v1(&fixture)["outputs"][0].get("desktop").is_none());
+    assert!(
+        wire_snapshot(&fixture)["outputs"][0]
+            .get("desktop")
+            .is_none()
+    );
 }
 
 /// A profile is about a process on screen: a failed process (its last report
@@ -9759,14 +9768,14 @@ fn status_has_no_desktop_stacking_when_failed_or_stopped() {
     record_desktop_stacking(&mut worker, &report).unwrap();
     worker.stage = Stage::Failed;
     fixture.server.active.insert("CPU-1".into(), worker);
-    let status = fixture.server.status_v1(&mut Default::default());
+    let status = fixture.server.wire_status(&mut Default::default());
     assert_eq!(
         status.outputs[0].stage,
         wlr_control::protocol::Stage::Failed
     );
     assert_eq!(status.outputs[0].desktop, None, "failed");
     let worker = fixture.server.active.remove("CPU-1").unwrap();
-    let status = fixture.server.status_v1(&mut Default::default());
+    let status = fixture.server.wire_status(&mut Default::default());
     assert_eq!(
         status.outputs[0].stage,
         wlr_control::protocol::Stage::Stopped

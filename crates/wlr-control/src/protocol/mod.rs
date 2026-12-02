@@ -81,7 +81,7 @@ pub use envelope::{
 pub use error_code::{ErrorBody, ErrorCode, MAX_ERROR_MESSAGE_BYTES};
 pub use event::{Applied, Event, TransactionPhase};
 pub use inspect::{
-    InspectV1, PlaybackRateSupport, ProjectKind, SharedSupport, Support, Verdict,
+    Inspect, PlaybackRateSupport, ProjectKind, SharedSupport, Support, Verdict,
     WallpaperCapabilities,
 };
 pub use outputs::{LogicalGeometry, OutputInfo, PhysicalSize, Transform};
@@ -101,7 +101,7 @@ pub use status::{
     DesktopManager, DesktopPolicyStatus, DesktopStacking, FrameSource, FrameStats,
     InstallationStatus, KindStatus, OutputStatus, PauseState, PowerEffect, PowerState, ProcessId,
     ProcessKind, ProcessRestart, ProcessStatus, RejectedAssignment, RejectedCode, RestartState,
-    SeparateReason, SoundStatus, StackingRule, StackingWarning, Stage, StatusV1, Transition,
+    SeparateReason, SoundStatus, StackingRule, StackingWarning, Stage, Status, Transition,
     UnavailableCode, WallpaperStatus,
 };
 pub use strict::{parse_assignment, parse_manager_settings};

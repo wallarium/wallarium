@@ -1,6 +1,6 @@
 use wlr_control::protocol::{
     Assignment, OutputPower, OutputStatus, PowerMode, PowerPolicy, PropertyValue, Request, Stage,
-    StatusV1,
+    Status,
 };
 
 use super::*;
@@ -18,8 +18,8 @@ fn assignment(output: &str, limit: u32, fps: u32) -> Assignment {
     a
 }
 
-fn status(outputs: &[Assignment]) -> StatusV1 {
-    StatusV1 {
+fn status(outputs: &[Assignment]) -> Status {
+    Status {
         outputs: outputs
             .iter()
             .map(|a| OutputStatus {
@@ -40,7 +40,7 @@ fn status(outputs: &[Assignment]) -> StatusV1 {
 /// The panel over `st`: the form filled for every output, a knob row of `kind`
 /// on a 100 px track ([`Panel::limit`]: one pixel per frame per second).
 struct Panel {
-    st: StatusV1,
+    st: Status,
     form: Form,
     sources: Vec<Source>,
     row: Row,

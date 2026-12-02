@@ -16,8 +16,7 @@ use std::{
 };
 
 use wlr_control::protocol::{
-    AnalysisState, AudioMuteReason, AudioState, InspectV1, StatusV1, WallpaperAudio,
-    WallpaperStatus,
+    AnalysisState, AudioMuteReason, AudioState, Inspect, Status, WallpaperAudio, WallpaperStatus,
 };
 
 use crate::{
@@ -296,7 +295,7 @@ pub fn card(
     mode: Mode<'_>,
     health: Option<&Health>,
     analysis: &[(&str, Option<&AnalysisState>)],
-    inspect: Option<&InspectV1>,
+    inspect: Option<&Inspect>,
     analysis_on: bool,
     note: Note,
 ) -> Card {
@@ -356,7 +355,7 @@ fn rank(tone: Tone) -> u8 {
 
 fn analysis_card(
     analysis: &[(&str, Option<&AnalysisState>)],
-    inspect: Option<&InspectV1>,
+    inspect: Option<&Inspect>,
     saved_off: bool,
 ) -> SoundCard {
     let known: Vec<(&str, &AnalysisState)> = analysis
@@ -404,13 +403,13 @@ pub fn key_of(dir: &Path) -> PathBuf {
 }
 
 /// The record of the wallpaper `key` in `status`.
-pub fn record<'a>(status: Option<&'a StatusV1>, key: &Path) -> Option<&'a WallpaperStatus> {
+pub fn record<'a>(status: Option<&'a Status>, key: &Path) -> Option<&'a WallpaperStatus> {
     status?.wallpapers.iter().find(|w| w.key == key)
 }
 
 /// The monitors whose desired assignment shows the wallpaper `key`, on or
 /// off, in name order (a preset's assignment names its base project).
-pub fn outputs_of(status: Option<&StatusV1>, key: &Path) -> Vec<String> {
+pub fn outputs_of(status: Option<&Status>, key: &Path) -> Vec<String> {
     let Some(status) = status else {
         return Vec::new();
     };
@@ -634,8 +633,8 @@ mod tests {
         );
     }
 
-    fn inspect(audio_reactive: Support) -> InspectV1 {
-        let mut inspect: InspectV1 = serde_json::from_value(json!({
+    fn inspect(audio_reactive: Support) -> Inspect {
+        let mut inspect: Inspect = serde_json::from_value(json!({
             "kind": "scene",
             "title": null,
             "verdict": {"type": "supported"},
@@ -871,7 +870,7 @@ mod tests {
             desired: project.map(|p| Assignment::new(name, p)),
             ..OutputStatus::default()
         };
-        let status = StatusV1 {
+        let status = Status {
             outputs: vec![
                 output("eDP-1", Some("/nowhere/doom")),
                 output("DP-1", Some("/nowhere/other")),

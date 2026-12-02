@@ -2,10 +2,10 @@
 //!
 //! The window reads pointer support for each wallpaper from `inspect`.
 
-use wlr_control::protocol::{InspectV1, Support};
+use wlr_control::protocol::{Inspect, Support};
 
 /// Whether the manager confirmed that the wallpaper takes pointer input.
-pub fn pointer_available(inspect: Option<&InspectV1>) -> bool {
+pub fn pointer_available(inspect: Option<&Inspect>) -> bool {
     inspect.is_some_and(|inspect| matches!(inspect.capabilities.pointer, Support::Supported {}))
 }
 
@@ -17,8 +17,8 @@ mod tests {
 
     use super::*;
 
-    fn inspect(kind: ProjectKind, pointer: Support) -> InspectV1 {
-        InspectV1 {
+    fn inspect(kind: ProjectKind, pointer: Support) -> Inspect {
+        Inspect {
             kind,
             title: None,
             verdict: Verdict::Supported {},

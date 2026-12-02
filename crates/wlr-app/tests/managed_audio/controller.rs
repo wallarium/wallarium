@@ -2,7 +2,7 @@
 //! synthetic; only the existing owned CPU child exit is an actual process barrier.
 use super::*;
 use crate::manager_runtime::group_runtime::{Launch, transitions::seam};
-use crate::manager_runtime::tests::{Fixture, dispatch_v1};
+use crate::manager_runtime::tests::{Fixture, dispatch_request};
 
 #[test]
 fn controller_audio_classifies_selected_preset_with_the_same_explicit_local_allowlist() {
@@ -94,7 +94,7 @@ fn five_second_stalled_api_client_cannot_starve_direct_renderer_clock() {
         let request = scope.spawn(|| {
             let before = Instant::now();
             entered.try_send(before).unwrap();
-            let result = dispatch_v1(
+            let result = dispatch_request(
                 &mut fixture.server,
                 &stalled_request,
                 Request::Stop { outputs: None },
@@ -2023,7 +2023,7 @@ fn sound_fault_of_a_running_independent_output_detaches_and_keeps_the_worker() {
 fn desktop_mute_send_failure_leaves_the_other_actor_and_manager_available() {
     use crate::manager_runtime::{
         desktop_policy::Mode,
-        tests::{apply_request, v1},
+        tests::{apply_request, run_accepted},
     };
     use wlr_audio::other_audio::Snapshot;
     use wlr_control::protocol::{Reply, ServerFrame};
@@ -2080,7 +2080,7 @@ fn desktop_mute_send_failure_leaves_the_other_actor_and_manager_available() {
     assert!(server.last_error.is_none());
 
     server.set_test_volume(&b, 0, false);
-    let reply = v1(
+    let reply = run_accepted(
         server,
         apply_request(std::slice::from_ref(&b), Some("B"), None),
     )
@@ -2141,7 +2141,7 @@ fn set_rate_reaches_the_actor_and_rate_applied_sets_the_status() {
     fixture.server.candidates.insert("A".into(), candidate);
     let status_rate = |server: &Server| {
         server
-            .status_v1(&mut super::control::WireCache::default())
+            .wire_status(&mut super::control::WireCache::default())
             .outputs
             .into_iter()
             .find(|output| output.name == "A")
@@ -2788,7 +2788,7 @@ fn status_code_independent_output_without_sound_warns_in_last_failure() {
     fixture.server.active.insert("A".into(), worker);
     let status = fixture
         .server
-        .status_v1(&mut crate::manager_runtime::control::WireCache::default());
+        .wire_status(&mut crate::manager_runtime::control::WireCache::default());
     let a = status.outputs.iter().find(|o| o.name == "A").unwrap();
     assert_ne!(a.stage, WireStage::RecoveryRequired);
     assert_eq!(a.recovery, None, "a warning, not a recovery");
@@ -2809,7 +2809,7 @@ fn status_code_independent_output_without_sound_warns_in_last_failure() {
     fixture.server.active.get_mut("A").unwrap().audio_detached = None;
     let status = fixture
         .server
-        .status_v1(&mut crate::manager_runtime::control::WireCache::default());
+        .wire_status(&mut crate::manager_runtime::control::WireCache::default());
     let a = status.outputs.iter().find(|o| o.name == "A").unwrap();
     assert_eq!(a.last_failure, None);
 }

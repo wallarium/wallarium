@@ -1,5 +1,5 @@
-//! Typed project analysis: the manager's protocol 2 `inspect` request and
-//! `wallarium inspect --json PROJECT` print the same [`InspectV1`].
+//! Typed project analysis: the manager's `inspect` request and
+//! `wallarium inspect --json PROJECT` print the same [`Inspect`].
 //!
 //! Like the text `inspect`, it opens no GPU, window or audio device and runs
 //! nothing from the project: it resolves the project (and its preset chain)
@@ -14,8 +14,8 @@ use std::{
 
 use anyhow::{Context, Result, bail, ensure};
 use wlr_control::protocol::{
-    InspectV1, PlaybackRateSupport, ProjectKind, PropertySchema, SharedSupport, Support,
-    ValueSource, Verdict, WallpaperCapabilities,
+    Inspect, PlaybackRateSupport, ProjectKind, PropertySchema, SharedSupport, Support, ValueSource,
+    Verdict, WallpaperCapabilities,
 };
 
 /// Analyses `project` with explicit preset `dependencies`.
@@ -34,7 +34,7 @@ pub(crate) fn inspect(
     project: &Path,
     dependencies: &BTreeMap<String, PathBuf>,
     assets: Option<&Path>,
-) -> Result<InspectV1> {
+) -> Result<Inspect> {
     if let Some(assets) = assets {
         ensure!(
             assets.is_absolute(),
@@ -54,7 +54,7 @@ pub(crate) fn inspect(
 /// # Errors
 ///
 /// As [`inspect`], plus saved user values that no longer validate.
-pub(crate) fn inspect_assignment(assignment: &crate::config::Assignment) -> Result<InspectV1> {
+pub(crate) fn inspect_assignment(assignment: &crate::config::Assignment) -> Result<Inspect> {
     let resolved = match crate::project_selection::resolve_assignment(assignment) {
         Ok(resolved) => resolved,
         Err(error) => return unsupported(&error).ok_or(error),
@@ -80,7 +80,7 @@ fn analyse(
     resolved: &wlr_content::ResolvedProject,
     values: Values,
     assets: Option<&Path>,
-) -> Result<InspectV1> {
+) -> Result<Inspect> {
     let metadata = resolved.project();
     let kind = metadata.kind();
     let effective = matches!(values, Values::Effective { .. });
@@ -105,7 +105,7 @@ fn analyse(
             reason: format!("pointer analysis failed: {error:#}"),
         },
     };
-    Ok(InspectV1 {
+    Ok(Inspect {
         kind: match kind {
             wlr_content::ProjectKind::Scene => ProjectKind::Scene,
             wlr_content::ProjectKind::Video => ProjectKind::Video,
@@ -198,7 +198,7 @@ fn property_schema(
 
 /// An `unsupported` result for a resolve error caused by an unsupported
 /// capability; `None` for any other error.
-fn unsupported(error: &anyhow::Error) -> Option<InspectV1> {
+fn unsupported(error: &anyhow::Error) -> Option<Inspect> {
     let (asset, feature) = error.chain().find_map(|cause| {
         match cause.downcast_ref::<wlr_content::ContentError>()? {
             wlr_content::ContentError::Unsupported { asset, feature } => {
@@ -215,7 +215,7 @@ fn unsupported(error: &anyhow::Error) -> Option<InspectV1> {
     let unsupported = |reason: &str| Support::Unsupported {
         reason: reason.to_owned(),
     };
-    Some(InspectV1 {
+    Some(Inspect {
         kind,
         title: None,
         verdict: Verdict::Unsupported {
@@ -245,7 +245,7 @@ fn unsupported(error: &anyhow::Error) -> Option<InspectV1> {
 }
 
 /// `wallarium inspect --json PROJECT [--assets DIR] [--dependency ID=ROOT]…`:
-/// prints the [`InspectV1`] object (without `type`) to stdout.
+/// prints the [`Inspect`] object (without `type`) to stdout.
 pub(crate) fn cli(args: &[String]) -> Result<()> {
     let mut project = None;
     let mut assets = None;

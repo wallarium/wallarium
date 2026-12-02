@@ -7,7 +7,7 @@
 //! «group» is never used. The texts of the reasons live in one table
 //! ([`reason_text`]).
 
-use wlr_control::protocol::{ProcessKind, SeparateReason, StatusV1};
+use wlr_control::protocol::{ProcessKind, SeparateReason, Status};
 
 use crate::tr;
 
@@ -36,7 +36,7 @@ pub fn reason_text(reason: &SeparateReason) -> String {
 /// - monitors sharing one process: «Drawn together: A, B»;
 /// - one or more separate monitors: «Drawn separately: <why>[, <why>]»;
 /// - a mix: the parts joined with « · ».
-pub fn line(status: Option<&StatusV1>, outputs: &[String]) -> String {
+pub fn line(status: Option<&Status>, outputs: &[String]) -> String {
     let Some(status) = status else {
         return String::new();
     };
@@ -104,7 +104,7 @@ pub fn line(status: Option<&StatusV1>, outputs: &[String]) -> String {
 
 /// Whether a property preview on `outputs` shows on other monitors too:
 /// one of them runs in a Shared process.
-pub fn preview_spreads(status: Option<&StatusV1>, outputs: &[String]) -> bool {
+pub fn preview_spreads(status: Option<&Status>, outputs: &[String]) -> bool {
     status.is_some_and(|status| {
         status.outputs.iter().any(|o| {
             outputs.contains(&o.name)
@@ -174,8 +174,8 @@ mod tests {
         }
     }
 
-    fn status(outputs: Vec<OutputStatus>) -> StatusV1 {
-        StatusV1 {
+    fn status(outputs: Vec<OutputStatus>) -> Status {
+        Status {
             outputs,
             ..crate::test_support::empty_status()
         }

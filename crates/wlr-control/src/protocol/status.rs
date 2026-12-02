@@ -12,7 +12,7 @@ use super::{Assignment, DesktopMode, ManagerSettings, PlaybackRate, Problem, Wal
 /// The out-of-queue `status` and subscriptions show snapshots published after
 /// complete control-loop iterations, never a half-applied command.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct StatusV1 {
+pub struct Status {
     /// Revision of the last saved intent.
     pub revision: u64,
     /// The last store write is not confirmed durable; mutations except `stop` are refused.
@@ -115,7 +115,7 @@ pub enum UnavailableCode {
     Untrusted,
 }
 
-/// Desktop policy mode. Source diagnostics are in [`StatusV1::diagnostics`].
+/// Desktop policy mode. Source diagnostics are in [`Status::diagnostics`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DesktopPolicyStatus {
     /// Saved policy mode.

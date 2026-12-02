@@ -3,7 +3,7 @@
 
 use serde_json::{Value, json};
 use wlr_control::protocol::{
-    Assignment, ClientFrame, DESIRED_VERSION, DesiredConfig, Fit, FitSupport, InspectV1, Position,
+    Assignment, ClientFrame, DESIRED_VERSION, DesiredConfig, Fit, FitSupport, Inspect, Position,
 };
 
 fn refused<T: serde::de::DeserializeOwned + std::fmt::Debug>(wire: Value) {
@@ -138,7 +138,7 @@ fn set_assignment_request_carries_the_fields() {
     );
 }
 
-fn inspect_with(fit: Value) -> InspectV1 {
+fn inspect_with(fit: Value) -> Inspect {
     let mut wire = json!({"kind":"scene","title":null,"verdict":{"type":"supported"},
         "properties":[],"capabilities":{
             "playback_rate":{"type":"unsupported","code":"kind-unsupported","reason":"r"},

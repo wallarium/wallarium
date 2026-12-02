@@ -2327,7 +2327,7 @@ impl ControlQueue {
     /// serve read-only requests and queue mutations for the dispatch loop.
     /// `waker` is the loop's wake fd: every push and the accept thread's end
     /// raise it, as do the in-process sources that already hold it.
-    fn spawn_v1(
+    fn spawn(
         self,
         socket: UnixListener,
         stop: wlr_platform::StopToken,
@@ -2435,7 +2435,7 @@ impl ControlReceiver {
 
     fn admit(&self, queued: Queued) -> Option<control::Dispatch> {
         let real_since = match &queued.incoming {
-            control::Incoming::V1 { real_since, .. } => *real_since,
+            control::Incoming::Request { real_since, .. } => *real_since,
             control::Incoming::Preview { .. } => queued.since,
         };
         if real_since.elapsed() > self.max_wait {
@@ -2557,7 +2557,7 @@ fn serve(directory: &Path, intent: Option<&Path>) -> Result<()> {
     // One wake fd for the queue and every in-process source (desktop
     // signals, audio): the sources started above already hold it
     // (decision `manager/control-queue-shared-wakeup`).
-    let (accept, receiver) = ControlQueue::MANAGER.spawn_v1(
+    let (accept, receiver) = ControlQueue::MANAGER.spawn(
         socket,
         accept_stop.clone(),
         std::sync::Arc::clone(&front),
@@ -3115,12 +3115,12 @@ impl Server {
                 Some(Ok(Some(control::Dispatch {
                     stream, incoming, ..
                 }))) => match incoming {
-                    control::Incoming::V1 { id, .. } => {
-                        control::refuse_terminating_v1(&stream, id);
+                    control::Incoming::Request { id, .. } => {
+                        control::refuse_terminating(&stream, id);
                     }
                     control::Incoming::Preview { previews, ticket } => {
                         if let Some((stream, id)) = previews.take_waiter(ticket) {
-                            control::refuse_terminating_v1(&stream, id);
+                            control::refuse_terminating(&stream, id);
                         }
                     }
                 },
@@ -3644,12 +3644,12 @@ impl Server {
                     "source":match worker.stage {Stage::Waiting=>"not-started",Stage::Content=>"cpu-preflight",_=>"see lifecycle stage"},
                     "renderer":if matches!(worker.stage,Stage::Waiting|Stage::Content) {"not-started"}else{"see lifecycle stage"}})),
                 "recovery":state.and_then(|state| state.recovery_required.as_ref().and_then(|problem| problem.message.as_deref())),
-                // Diagnostics only (not StatusV1): requested surface-local input
+                // Diagnostics outside the wire Status: requested surface-local input
                 // the display cannot deliver, e.g. X11 click-through
                 // (decision `platform/x11-pointer-click-through`).
                 "pointer":worker.and_then(|worker| worker.pointer_unavailable.as_deref())
                     .map(|reason| json!({"state":"unavailable","reason":reason})),
-                // Diagnostics only (not StatusV1): the X11 background's desktop
+                // Diagnostics outside the wire Status: the X11 background's desktop
                 // manager, docking rule and warnings (covered icons).
                 "desktop_stacking":worker.and_then(|worker| worker.desktop_stacking.as_ref())
                     .map(serde_json::to_value).transpose()?,
@@ -7397,8 +7397,8 @@ mod media_tests;
 mod control_queue_tests;
 
 #[cfg(test)]
-#[path = "../tests/manager/control_v1.rs"]
-mod control_v1_tests;
+#[path = "../tests/manager/control.rs"]
+mod control_tests;
 
 #[cfg(test)]
 #[path = "../tests/manager/latency.rs"]

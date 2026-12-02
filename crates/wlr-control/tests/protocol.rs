@@ -10,17 +10,16 @@ use wlr_control::protocol::{
     AnalysisState, AnalysisUnavailableCode, Applied, AppliedNote, ApplyMode, Assignment,
     AudioMuteReason, AudioState, AudioStatus, Capability, ClientFrame, ClientHello, ComboOption,
     ComboValue, DESIRED_VERSION, Dependency, DesiredConfig, DesktopMode, ErrorBody, ErrorCode,
-    Event, Execution, Fit, FitSupport, FpsMode, IdlePolicy, InspectV1, LiveOutcome,
-    LogicalGeometry, MAX_OUTPUTS, ManagerAudio, ManagerPower, ManagerSettings, Offer,
-    OutputAssignments, OutputInfo, OutputPower, OutputSet, OutputStatus, PROTOCOL_VERSION,
-    PauseState, PhysicalSize, PlaybackRate, PlaybackRateSupport, PowerEffect, PowerMode,
-    PowerPolicy, PowerState, PresentationMode, Problem, ProblemCode, ProcessId, ProcessKind,
-    ProcessRestart, ProcessStatus, ProjectKind, PropertyKind, PropertyOutcome, PropertySchema,
-    PropertyValue, ProtocolRange, RejectedCode, RejectionCode, Reply, Request, RestartState,
-    SeparateReason, ServerFrame, ServerHello, SharedSupport, SoundStatus, Stage, Support, Target,
-    TransactionPhase, Transform, ValueSource, Verdict, VideoColor, WallpaperAudio,
-    WallpaperAudioApplied, WallpaperCapabilities, WallpaperSettings, WallpaperStatus,
-    WebRendererPolicy, WebSettings, parse_assignment,
+    Event, Execution, Fit, FitSupport, FpsMode, IdlePolicy, Inspect, LiveOutcome, LogicalGeometry,
+    MAX_OUTPUTS, ManagerAudio, ManagerPower, ManagerSettings, Offer, OutputAssignments, OutputInfo,
+    OutputPower, OutputSet, OutputStatus, PROTOCOL_VERSION, PauseState, PhysicalSize, PlaybackRate,
+    PlaybackRateSupport, PowerEffect, PowerMode, PowerPolicy, PowerState, PresentationMode,
+    Problem, ProblemCode, ProcessId, ProcessKind, ProcessRestart, ProcessStatus, ProjectKind,
+    PropertyKind, PropertyOutcome, PropertySchema, PropertyValue, ProtocolRange, RejectedCode,
+    RejectionCode, Reply, Request, RestartState, SeparateReason, ServerFrame, ServerHello,
+    SharedSupport, SoundStatus, Stage, Support, Target, TransactionPhase, Transform, ValueSource,
+    Verdict, VideoColor, WallpaperAudio, WallpaperAudioApplied, WallpaperCapabilities,
+    WallpaperSettings, WallpaperStatus, WebRendererPolicy, WebSettings, parse_assignment,
 };
 
 /// Serializes, checks the exact JSON, and decodes back to an equal value.
@@ -60,7 +59,7 @@ fn full_assignment() -> Assignment {
     assignment
 }
 
-fn sample_status() -> wlr_control::protocol::StatusV1 {
+fn sample_status() -> wlr_control::protocol::Status {
     let mut status = common::status(12);
     status.desktop_policy.mode = DesktopMode::Auto;
     status.last_error = Some(Problem::new(ProblemCode::InternalError, "boom"));
@@ -223,8 +222,8 @@ fn sample_schema() -> PropertySchema {
     }
 }
 
-fn sample_inspect() -> InspectV1 {
-    InspectV1 {
+fn sample_inspect() -> Inspect {
+    Inspect {
         kind: ProjectKind::Scene,
         title: Some("Aurora".into()),
         verdict: Verdict::Partial {
@@ -845,7 +844,7 @@ fn output_status_frame_stats_shape() {
     // No key until the process reports a measurement.
     let wire = serde_json::to_value(&status).unwrap();
     assert!(wire["outputs"][0].get("frames").is_none(), "{wire}");
-    let decoded: wlr_control::protocol::StatusV1 = serde_json::from_value(wire).unwrap();
+    let decoded: wlr_control::protocol::Status = serde_json::from_value(wire).unwrap();
     assert_eq!(decoded.outputs[0].frames, None);
 
     status.outputs[0].frames = Some(shown.clone());
@@ -860,7 +859,7 @@ fn output_status_frame_stats_shape() {
     for unknown in ["future-source", "Bad Code!"] {
         let mut wire = serde_json::to_value(&status).unwrap();
         wire["outputs"][1]["frames"]["source"] = json!(unknown);
-        refused::<wlr_control::protocol::StatusV1>(wire);
+        refused::<wlr_control::protocol::Status>(wire);
     }
 }
 
@@ -1925,7 +1924,7 @@ fn last_rejected_wire_shape() {
 fn output_status_without_stage_is_a_parse_error() {
     let mut wire = serde_json::to_value(sample_status()).unwrap();
     wire["outputs"][0].as_object_mut().unwrap().remove("stage");
-    assert!(serde_json::from_value::<wlr_control::protocol::StatusV1>(wire).is_err());
+    assert!(serde_json::from_value::<wlr_control::protocol::Status>(wire).is_err());
 }
 
 #[test]
@@ -1978,7 +1977,7 @@ fn output_status_desktop_profile_is_optional() {
 #[test]
 fn playback_rate_support_and_applied_rate() {
     let base = serde_json::to_value(sample_inspect()).unwrap();
-    let with = |rate: Value| -> InspectV1 {
+    let with = |rate: Value| -> Inspect {
         let mut value = base.clone();
         value["capabilities"]["playback_rate"] = rate;
         serde_json::from_value(value).unwrap()

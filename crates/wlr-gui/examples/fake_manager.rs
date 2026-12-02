@@ -104,12 +104,12 @@ use wlr_control::{
     framing::{FrameReader, write_frame},
     protocol::{
         Assignment, ClientFrame, DesktopMode, DesktopPolicyStatus, DesktopStacking, ErrorBody,
-        ErrorCode, Event, Fit, FitSupport, IdlePolicy, InspectV1, LiveOutcome, LogicalGeometry,
+        ErrorCode, Event, Fit, FitSupport, IdlePolicy, Inspect, LiveOutcome, LogicalGeometry,
         ManagerPower, ManagerSettings, Offer, OutputInfo, OutputStatus, PauseState, PhysicalSize,
         PlaybackRateSupport, PowerEffect, PowerMode, PowerPolicy, PowerState, Problem, ProblemCode,
         ProcessId, ProcessKind, ProcessStatus, ProjectKind, PropertyOutcome, PropertySchema,
         RejectedAssignment, RejectedCode, Reply, Request, SeparateReason, ServerFrame, ServerHello,
-        SharedSupport, Stage, StatusV1, Support, Target, TransactionPhase, Transform, Transition,
+        SharedSupport, Stage, Status, Support, Target, TransactionPhase, Transform, Transition,
         Verdict, WallpaperCapabilities,
     },
 };
@@ -681,7 +681,7 @@ fn analysis_mode() -> Analysis {
 }
 
 /// `inspect` with `audio_reactive` as `--analysis not-needed` wants it.
-fn with_audio_reactive(mut inspect: InspectV1) -> InspectV1 {
+fn with_audio_reactive(mut inspect: Inspect) -> Inspect {
     if analysis_mode() == Analysis::NotNeeded {
         inspect.capabilities.audio_reactive = Support::Unsupported {
             reason:
@@ -725,7 +725,7 @@ fn analysis_of(state: &State, out: &OutputState) -> Option<AnalysisState> {
 
 /// The status with `audio.analysis_state` of the outputs and the sound of
 /// each assigned wallpaper.
-fn status(state: &State) -> StatusV1 {
+fn status(state: &State) -> Status {
     let mut status = rejected_status(state);
     for output in &mut status.outputs {
         output.audio = state
@@ -834,7 +834,7 @@ fn rejection(
 }
 
 /// The bare status with the `last_rejected` records of the outputs.
-fn rejected_status(state: &State) -> StatusV1 {
+fn rejected_status(state: &State) -> Status {
     let mut status = bare_status(state);
     for output in &mut status.outputs {
         output.last_rejected = state.rejected_outputs.get(&output.name).cloned();
@@ -842,7 +842,7 @@ fn rejected_status(state: &State) -> StatusV1 {
     status
 }
 
-fn bare_status(state: &State) -> StatusV1 {
+fn bare_status(state: &State) -> Status {
     // Every monitor seen, then assigned outputs never seen (by name).
     let mut names: Vec<String> = state.seen.iter().map(|o| o.name.clone()).collect();
     for name in state.assignments.keys() {
@@ -850,7 +850,7 @@ fn bare_status(state: &State) -> StatusV1 {
             names.push(name.clone());
         }
     }
-    StatusV1 {
+    Status {
         revision: state.revision,
         durability_unknown: false,
         previous_owner_unconfirmed: false,
@@ -1867,7 +1867,7 @@ fn mutate(state: &mut State, request: Request) -> Vec<String> {
 fn finish_change(
     state: &mut State,
     mut outputs: Vec<String>,
-    respond: impl FnOnce(u64, StatusV1) -> io::Result<()>,
+    respond: impl FnOnce(u64, Status) -> io::Result<()>,
 ) -> (Vec<String>, io::Result<()>) {
     let revision = state.revision;
     let assignments = &state.assignments;
@@ -2032,7 +2032,7 @@ fn check_fit(assignment: &Assignment) -> Result<(), ErrorBody> {
     }
 }
 
-fn inspect(project: &Path) -> Result<InspectV1, ErrorBody> {
+fn inspect(project: &Path) -> Result<Inspect, ErrorBody> {
     let meta = read_project(project).map_err(|cause| {
         error(
             ErrorCode::PreflightFailed,
@@ -2098,7 +2098,7 @@ fn inspect(project: &Path) -> Result<InspectV1, ErrorBody> {
             },
         ),
     };
-    Ok(InspectV1 {
+    Ok(Inspect {
         kind,
         title: Some(meta.title),
         verdict,
@@ -2265,7 +2265,7 @@ mod tests {
         }
     }
 
-    fn accept(state: &mut State, request: Request) -> (u64, StatusV1, Vec<String>) {
+    fn accept(state: &mut State, request: Request) -> (u64, Status, Vec<String>) {
         let mut reply = None;
         let (started, result) = accept_assignment_change(state, request, |response| {
             reply = Some(response);

@@ -17,7 +17,7 @@
 
 use std::{collections::BTreeMap, path::Path};
 
-use wlr_control::protocol::{Assignment, PlaybackRate, PlaybackRateSupport, Request, StatusV1};
+use wlr_control::protocol::{Assignment, PlaybackRate, PlaybackRateSupport, Request, Status};
 
 /// Normal speed in hundredths: the meaning of an absent field.
 pub const NORMAL: u16 = 100;
@@ -301,7 +301,7 @@ impl Choices {
     /// Learns the stored rates from the status: only where the wallpaper has
     /// speed control, so a wallpaper without it (no field) does not erase
     /// the choice.
-    pub fn learn(&mut self, status: &StatusV1, offer_of: impl Fn(&Path) -> Offer) {
+    pub fn learn(&mut self, status: &Status, offer_of: impl Fn(&Path) -> Offer) {
         for output in &status.outputs {
             if let Some(assignment) = &output.desired
                 && offer_of(&assignment.project).range().is_some()
@@ -352,7 +352,7 @@ pub fn fit_request(request: &mut Request, choices: &Choices, offer: &Offer) -> V
 /// The rate the process applies now for `output`: its
 /// `applied_playback_rate` in hundredths. `None` (no process report yet,
 /// Web, or a value off the 0.01 grid the shared types drop) hides «Applied».
-pub fn applied(status: Option<&StatusV1>, output: &str) -> Option<u16> {
+pub fn applied(status: Option<&Status>, output: &str) -> Option<u16> {
     let rate = status?
         .outputs
         .iter()
@@ -414,7 +414,7 @@ mod tests {
     }
 
     /// A status of outputs (`desired` as wire JSON).
-    fn status(outputs: &[(&str, serde_json::Value)]) -> StatusV1 {
+    fn status(outputs: &[(&str, serde_json::Value)]) -> Status {
         let outputs: Vec<serde_json::Value> = outputs
             .iter()
             .map(|(name, desired)| {
@@ -424,7 +424,7 @@ mod tests {
                     "recovery": null, "generation": 1})
             })
             .collect();
-        StatusV1 {
+        Status {
             outputs: serde_json::from_value(json!(outputs)).expect("valid outputs"),
             ..crate::test_support::empty_status()
         }
@@ -443,7 +443,7 @@ mod tests {
 
     /// The requests that put `project` on `outputs`, with the rate fitted.
     fn change(
-        status: &StatusV1,
+        status: &Status,
         choices: &Choices,
         project: &str,
         outputs: &[&str],

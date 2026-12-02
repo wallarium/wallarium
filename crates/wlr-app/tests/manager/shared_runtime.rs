@@ -3,7 +3,7 @@ use super::*;
 use crate::manager::WorkerEvents;
 #[cfg(target_os = "linux")]
 use crate::manager_runtime::tests::memory_roots;
-use crate::manager_runtime::tests::{apply_request, outputs, v1};
+use crate::manager_runtime::tests::{apply_request, outputs, run_accepted};
 use wlr_control::protocol::Request;
 
 #[cfg(target_os = "linux")]
@@ -1312,7 +1312,7 @@ fn shared_runtime_owned_stop_error_still_persists_member_intent_and_preserves_ot
     fs::remove_dir_all(&fixture.base.server.desired["A"].project).unwrap();
     fixture.peer.shutdown(std::net::Shutdown::Both).unwrap();
     let accepted = fixture.base.server.revision + 1;
-    let reply = v1(
+    let reply = run_accepted(
         &mut fixture.base.server,
         Request::Stop {
             outputs: outputs(Some("A")),
@@ -3555,7 +3555,7 @@ fn crash_and_retire(fixture: &mut RuntimeFixture, mut group: GroupWorker) -> Ins
     );
     assert!(server.last_error.is_none());
     assert!(server.recovery.auto_restarting(RESTART_KEY));
-    let status = server.status_v1(&mut super::super::control::WireCache::default());
+    let status = server.wire_status(&mut super::super::control::WireCache::default());
     assert_eq!(
         process_restart(&status, "A").unwrap().state,
         wlr_control::protocol::RestartState::Retiring
@@ -3599,7 +3599,7 @@ fn event_outputs(events: &[wlr_control::protocol::Event]) -> Vec<&str> {
 
 /// Status entry of output `name`.
 fn output_of<'a>(
-    status: &'a wlr_control::protocol::StatusV1,
+    status: &'a wlr_control::protocol::Status,
     name: &str,
 ) -> &'a wlr_control::protocol::OutputStatus {
     status
@@ -3613,7 +3613,7 @@ fn output_of<'a>(
 /// `groups[].restart`, decision `protocol/v2-without-groups`).
 #[cfg(target_os = "linux")]
 fn process_restart(
-    status: &wlr_control::protocol::StatusV1,
+    status: &wlr_control::protocol::Status,
     name: &str,
 ) -> Option<wlr_control::protocol::ProcessRestart> {
     output_of(status, name)
@@ -3638,9 +3638,7 @@ fn desk_restart(server: &Server) -> Option<wlr_control::protocol::ProcessRestart
 /// Status of the fixture's members A and B: every former group assertion
 /// covers them now that a Shared process has no status entry of its own.
 #[cfg(target_os = "linux")]
-fn members_of(
-    status: &wlr_control::protocol::StatusV1,
-) -> [&wlr_control::protocol::OutputStatus; 2] {
+fn members_of(status: &wlr_control::protocol::Status) -> [&wlr_control::protocol::OutputStatus; 2] {
     [output_of(status, "A"), output_of(status, "B")]
 }
 
@@ -3655,7 +3653,7 @@ fn shared_crash_restarts_after_backoff_and_backoff_grows_on_repeat() {
     let owner = group.owner.clone();
     let proved = crash_and_retire(&mut fixture, group);
     let server = &mut fixture.base.server;
-    let status = server.status_v1(&mut super::super::control::WireCache::default());
+    let status = server.wire_status(&mut super::super::control::WireCache::default());
     let restart = process_restart(&status, "A").unwrap();
     assert_eq!(restart.state, RestartState::Waiting);
     assert_eq!((restart.failures, restart.limit), (1, 5));
@@ -3700,7 +3698,7 @@ fn shared_crash_restarts_after_backoff_and_backoff_grows_on_repeat() {
     let proved = crash_and_retire(&mut fixture, second);
     let server = &mut fixture.base.server;
     let restart = process_restart(
-        &server.status_v1(&mut super::super::control::WireCache::default()),
+        &server.wire_status(&mut super::super::control::WireCache::default()),
         "A",
     )
     .unwrap();
@@ -3722,7 +3720,7 @@ fn shared_crash_restarts_after_backoff_and_backoff_grows_on_repeat() {
         .restart_groups(proved + Duration::from_secs(2))
         .unwrap();
     assert!(server.groups.is_empty());
-    let status = server.status_v1(&mut super::super::control::WireCache::default());
+    let status = server.wire_status(&mut super::super::control::WireCache::default());
     assert_eq!(
         process_restart(&status, "A").unwrap().state,
         RestartState::Blocked
@@ -3760,7 +3758,7 @@ fn shared_restart_limit_is_a_visible_fault_with_project_and_count() {
             .recovery
             .test_retired(RESTART_KEY, proved + Duration::from_secs(failure * 20));
     }
-    let status = server.status_v1(&mut super::super::control::WireCache::default());
+    let status = server.wire_status(&mut super::super::control::WireCache::default());
     let group = output_of(&status, "A");
     let restart = process_restart(&status, "A").unwrap();
     assert_eq!(restart.state, RestartState::Exhausted);
@@ -3943,7 +3941,7 @@ fn fail_member_and_retire(
     );
     assert!(server.last_error.is_none());
     assert!(server.recovery.auto_restarting(RESTART_KEY));
-    let status = server.status_v1(&mut super::super::control::WireCache::default());
+    let status = server.wire_status(&mut super::super::control::WireCache::default());
     assert_eq!(
         process_restart(&status, "A").unwrap().state,
         wlr_control::protocol::RestartState::Retiring
@@ -3974,7 +3972,7 @@ fn a_failed_member_restarts_its_group_and_its_output_shows_frames_again() {
     fail_member_and_retire(&mut fixture, group, 0, failed_at);
 
     let server = &mut fixture.base.server;
-    let status = server.status_v1(&mut super::super::control::WireCache::default());
+    let status = server.wire_status(&mut super::super::control::WireCache::default());
     let restart = process_restart(&status, "A").unwrap();
     assert_eq!(restart.state, RestartState::Waiting);
     assert_eq!((restart.failures, restart.limit), (1, 5));
@@ -4024,7 +4022,7 @@ fn member_failures_in_a_row_stop_the_group_restart_at_the_policy_limit() {
     for failure in 1..=5 {
         fail_member_and_retire(&mut fixture, group, failure % 2, at);
         let server = &mut fixture.base.server;
-        let status = server.status_v1(&mut super::super::control::WireCache::default());
+        let status = server.wire_status(&mut super::super::control::WireCache::default());
         let restart = process_restart(&status, "A").unwrap();
         assert_eq!(restart.failures as usize, failure);
         if failure == 5 {
@@ -4043,7 +4041,7 @@ fn member_failures_in_a_row_stop_the_group_restart_at_the_policy_limit() {
     }
 
     let server = &mut fixture.base.server;
-    let status = server.status_v1(&mut super::super::control::WireCache::default());
+    let status = server.wire_status(&mut super::super::control::WireCache::default());
     let group = output_of(&status, "A");
     let restart = process_restart(&status, "A").unwrap();
     assert_eq!(restart.state, RestartState::Exhausted);
@@ -4076,7 +4074,7 @@ fn shared_stop_cancels_restart_while_retiring_and_while_waiting() {
     server.groups.insert("desk".into(), group);
     server.poll_groups().unwrap();
     // Stop reaches a root without a control channel: no write, no EPIPE.
-    v1(server, Request::Stop { outputs: None })
+    run_accepted(server, Request::Stop { outputs: None })
         .expect("stop of a crashed group needs no worker reply");
     assert!(server.enabled.is_empty());
     assert!(!server.recovery.auto_restarting(RESTART_KEY));
@@ -4089,7 +4087,7 @@ fn shared_stop_cancels_restart_while_retiring_and_while_waiting() {
             .recovery
             .retry_due(RESTART_KEY, now + Duration::from_secs(60), true)
     );
-    let status = server.status_v1(&mut super::super::control::WireCache::default());
+    let status = server.wire_status(&mut super::super::control::WireCache::default());
     assert!(
         process_restart(&status, "A").is_none(),
         "a user stop is no fault"
@@ -4107,7 +4105,7 @@ fn shared_stop_cancels_restart_while_retiring_and_while_waiting() {
             .recovery
             .retry_due(RESTART_KEY, proved + Duration::from_secs(1), true)
     );
-    v1(server, Request::Stop { outputs: None }).unwrap();
+    run_accepted(server, Request::Stop { outputs: None }).unwrap();
     assert!(
         !server
             .recovery
@@ -4163,7 +4161,7 @@ fn shared_recover_of_one_output_recovers_its_whole_process() {
     let revision = server.revision;
     // The CPU capability refuses kernel admission at spawn, after the
     // accepted recover already took effect.
-    let reply = v1(
+    let reply = run_accepted(
         server,
         Request::Recover {
             outputs: Some(OutputSet::new(vec!["A".into()]).unwrap()),
@@ -4270,7 +4268,7 @@ fn mixed_recover_validates_independent_subset() {
     let revision = server.revision;
     let saved = server.store.read().unwrap();
 
-    let result = v1(
+    let result = run_accepted(
         server,
         Request::Recover {
             outputs: Some(OutputSet::new(vec!["A".into(), "B".into()]).unwrap()),
@@ -4305,7 +4303,7 @@ fn mixed_recover_validates_independent_subset() {
         peer,
     };
     let server = &mut fixture.base.server;
-    let reply = v1(server, Request::Recover { outputs: None }).unwrap();
+    let reply = run_accepted(server, Request::Recover { outputs: None }).unwrap();
     let ServerFrame::Result {
         reply: Reply::Accepted {
             revision: accepted, ..
@@ -4392,7 +4390,7 @@ fn apply_under_manager_error_is_allowed_only_when_nothing_is_owned() {
     ));
     let (worker, _peer) = fixture.cpu_worker("CPU-1");
     fixture.server.quarantine.push(worker);
-    let error = v1(&mut fixture.server, apply.clone()).unwrap_err();
+    let error = run_accepted(&mut fixture.server, apply.clone()).unwrap_err();
     assert_eq!(
         code(&fixture.server, &error),
         wlr_control::protocol::ErrorCode::RecoveryRequired
@@ -4401,7 +4399,7 @@ fn apply_under_manager_error_is_allowed_only_when_nothing_is_owned() {
     let mut worker = fixture.server.quarantine.pop().unwrap();
     worker.owned.force_stop_for_test();
     // Nothing owned: the guard passes and the request meets its own preflight.
-    let error = v1(&mut fixture.server, apply).unwrap_err();
+    let error = run_accepted(&mut fixture.server, apply).unwrap_err();
     assert_eq!(
         code(&fixture.server, &error),
         wlr_control::protocol::ErrorCode::PreflightFailed,
@@ -4509,7 +4507,7 @@ fn group_in_second_backoff(fixture: &mut RuntimeFixture) -> Instant {
     let failed = Instant::now();
     server.recovery.test_retired(RESTART_KEY, failed);
     let restart = process_restart(
-        &server.status_v1(&mut super::super::control::WireCache::default()),
+        &server.wire_status(&mut super::super::control::WireCache::default()),
         "A",
     )
     .unwrap();
@@ -4571,7 +4569,7 @@ fn shared_restart_fires_at_retry_delay_in_an_idle_loop() {
     running.finish(&mut fixture.base);
     let server = &mut fixture.base.server;
     let restart = process_restart(
-        &server.status_v1(&mut super::super::control::WireCache::default()),
+        &server.wire_status(&mut super::super::control::WireCache::default()),
         "A",
     )
     .unwrap();
@@ -4783,7 +4781,7 @@ fn shared_audio_fault_restarts_the_group_like_a_crashed_root() {
         );
         assert!(server.last_error.is_none(), "event={event}");
         assert!(server.recovery.auto_restarting(RESTART_KEY));
-        let status = server.status_v1(&mut super::super::control::WireCache::default());
+        let status = server.wire_status(&mut super::super::control::WireCache::default());
         assert_eq!(
             process_restart(&status, "A").unwrap().state,
             RestartState::Retiring
@@ -4791,7 +4789,7 @@ fn shared_audio_fault_restarts_the_group_like_a_crashed_root() {
 
         let proved = retire_failed_group(&mut fixture, request);
         let server = &mut fixture.base.server;
-        let status = server.status_v1(&mut super::super::control::WireCache::default());
+        let status = server.wire_status(&mut super::super::control::WireCache::default());
         let restart = process_restart(&status, "A").unwrap();
         assert_eq!(restart.state, RestartState::Waiting);
         assert_eq!((restart.failures, restart.limit), (1, 5));
@@ -4824,7 +4822,7 @@ fn shared_audio_fault_before_first_frame_blocks_restart() {
     assert!(fixture.base.server.last_error.is_none());
     retire_failed_group(&mut fixture, request);
     let server = &mut fixture.base.server;
-    let status = server.status_v1(&mut super::super::control::WireCache::default());
+    let status = server.wire_status(&mut super::super::control::WireCache::default());
     assert_eq!(
         process_restart(&status, "A").unwrap().state,
         RestartState::Blocked
@@ -5114,7 +5112,7 @@ fn shared_cut_failure_with_old_root_present_detaches_candidate_audio() {
         Some("audio-disabled-after-failures: visual-to-audio cut budget elapsed")
     );
 
-    let status = server.status_v1(&mut super::super::control::WireCache::default());
+    let status = server.wire_status(&mut super::super::control::WireCache::default());
     for output in members_of(&status) {
         assert_eq!(output.generation, Some(candidate));
         assert_eq!(output.stage, wlr_control::protocol::Stage::Active);
@@ -5322,7 +5320,7 @@ fn apply_after_shared_audio_fault_is_not_refused_as_recovery_required() {
         .unwrap()
         .assignments()
         .to_vec();
-    let result = v1(server, apply_request(&assignments, None, None));
+    let result = run_accepted(server, apply_request(&assignments, None, None));
     if let Err(error) = &result {
         assert_ne!(
             code(server, error),
@@ -5460,7 +5458,7 @@ fn mute(server: &mut Server) {
 }
 
 /// Applies the edited assignments of the process containing A through the
-/// negotiated v2 command. The manager plans their next processes.
+/// negotiated control command. The manager plans their next processes.
 #[cfg(target_os = "linux")]
 fn change_members(server: &mut Server, change: impl Fn(&mut Value)) -> Result<()> {
     let desired = server.desired_edit();
@@ -5476,7 +5474,7 @@ fn change_members(server: &mut Server, change: impl Fn(&mut Value)) -> Result<()
             json!({"version": crate::config::document_version(), "assignments": [value]});
         assignments.extend(Config::parse(&serde_json::to_vec(&document)?)?.assignments);
     }
-    v1(server, apply_request(&assignments, None, None)).map(drop)
+    run_accepted(server, apply_request(&assignments, None, None)).map(drop)
 }
 
 #[cfg(target_os = "linux")]
@@ -5519,7 +5517,7 @@ fn shared_sound_failures_exhaust_into_one_launch_without_sound() {
     );
     // The CPU capability refuses its kernel admission: an ordinary blocked
     // restart, never a second launch without sound.
-    let status = server.status_v1(&mut super::super::control::WireCache::default());
+    let status = server.wire_status(&mut super::super::control::WireCache::default());
     assert_eq!(
         process_restart(&status, "A").unwrap().state,
         RestartState::Blocked
@@ -5595,7 +5593,7 @@ fn shared_group_without_sound_is_active_with_a_coded_warning() {
     let mut fixture = restart_fixture();
     running_muted_group(&mut fixture);
     let server = &mut fixture.base.server;
-    let status = server.status_v1(&mut super::super::control::WireCache::default());
+    let status = server.wire_status(&mut super::super::control::WireCache::default());
     // The coded warning of the former group entry is the restart record of
     // the members' Shared process (decision `protocol/v2-without-groups`).
     let restart = desk_restart(server).unwrap();
@@ -5687,7 +5685,7 @@ fn sound_returns_on_a_volume_change() {
         .wallpaper_key_of("A")
         .expect("the group wallpaper has a key")
         .to_owned();
-    v1(
+    run_accepted(
         server,
         Request::SetWallpaperAudio {
             wallpaper: key,
@@ -5717,7 +5715,7 @@ fn sound_returns_on_start() {
     server.recovery.test_capability(&root);
     mute(server);
     let revision = server.revision;
-    let _ = v1(server, Request::Start { outputs: None });
+    let _ = run_accepted(server, Request::Start { outputs: None });
     assert!(server.revision > revision, "start was accepted");
     assert!(!server.group_muted("desk"));
 
@@ -5728,7 +5726,7 @@ fn sound_returns_on_start() {
     let request = running_muted_group(&mut fixture);
     let server = &mut fixture.base.server;
     server.recovery.test_capability(&root);
-    v1(server, Request::Start { outputs: None })
+    run_accepted(server, Request::Start { outputs: None })
         .expect("start of a running group needs no new generation offer");
     assert!(!server.group_muted("desk"), "sound requested again");
     // Phase B: the muted generation retires with the ordinary member stop
@@ -5738,7 +5736,7 @@ fn sound_returns_on_start() {
     assert!(group.members.iter().all(|member| member.stop_requested));
     let owed = crate::manager_runtime::group_runtime::Launch::Group("desk".into());
     assert!(server.launches.contains(&owed));
-    let status = server.status_v1(&mut super::super::control::WireCache::default());
+    let status = server.wire_status(&mut super::super::control::WireCache::default());
     assert!(
         output_of(&status, "A").recovery.is_none(),
         "a user restart is no fault"
@@ -5821,7 +5819,7 @@ fn shared_recover_is_accepted_while_a_failed_group_retires_and_then_launches() {
     server.recovery.test_capability(&root);
     let owner = server.groups["desk"].owner.output.clone();
     assert!(server.groups["desk"].crashed && server.groups["desk"].stopping);
-    let status = server.status_v1(&mut super::super::control::WireCache::default());
+    let status = server.wire_status(&mut super::super::control::WireCache::default());
     assert_eq!(
         process_restart(&status, "A").unwrap().state,
         wlr_control::protocol::RestartState::Retiring
@@ -5839,7 +5837,7 @@ fn shared_recover_is_accepted_while_a_failed_group_retires_and_then_launches() {
     );
 
     let revision = server.revision;
-    v1(server, Request::Recover { outputs: None })
+    run_accepted(server, Request::Recover { outputs: None })
         .expect("recover of a retiring group is accepted");
     assert!(server.revision > revision, "recover intent was saved");
     assert!(server.launches.contains(&Launch::Group("desk".into())));
@@ -5901,7 +5899,7 @@ fn shared_failure_before_the_first_frame_without_an_episode_is_visible() {
     server.recovery.change_intent(RESTART_KEY).unwrap();
     let reason = "assignment 0 (output \"A\"): unknown config field \"properties\"";
     server.fail_group(&mut group, reason.into(), None).unwrap();
-    let status = server.status_v1(&mut super::super::control::WireCache::default());
+    let status = server.wire_status(&mut super::super::control::WireCache::default());
     let restart = process_restart(&status, "A").expect("visible restart state");
     assert_eq!(restart.state, RestartState::Blocked);
     assert_eq!(
@@ -6002,7 +6000,7 @@ fn a_sound_failure_of_a_running_group_keeps_the_picture() {
         "the root drops the hosted clock and keeps presenting"
     );
     let server = &mut fixture.base.server;
-    let status = server.status_v1(&mut super::super::control::WireCache::default());
+    let status = server.wire_status(&mut super::super::control::WireCache::default());
     let desk = output_of(&status, "A");
     assert!(process_restart(&status, "A").is_none(), "nothing restarts");
     assert!(
@@ -6109,7 +6107,7 @@ fn shared_runtime_member_frame_interval_reaches_the_member_status() {
         Some(Duration::from_nanos(13_888_792))
     );
     assert_eq!(server.group_member_interval("B"), None);
-    let status = server.status_v1(&mut super::super::control::WireCache::default());
+    let status = server.wire_status(&mut super::super::control::WireCache::default());
     let output = |name: &str| {
         status
             .outputs
@@ -6184,7 +6182,7 @@ fn shared_runtime_member_frame_stats_reach_only_that_output() {
     let status = fixture
         .base
         .server
-        .status_v1(&mut super::super::control::WireCache::default());
+        .wire_status(&mut super::super::control::WireCache::default());
     let output = |name: &str| {
         status
             .outputs

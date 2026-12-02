@@ -71,7 +71,8 @@ fn b_leaves_by_command() -> RuntimeFixture {
     next.fps = 24;
     let server = &mut fixture.base.server;
     server.events = Default::default();
-    v1(server, apply_request(&[next], Some("B"), None)).expect("B's new wallpaper is accepted");
+    run_accepted(server, apply_request(&[next], Some("B"), None))
+        .expect("B's new wallpaper is accepted");
     assert_eq!(
         server.desired_edit().groups,
         [crate::manager_runtime::group_edit::GroupEntry {
@@ -176,7 +177,8 @@ fn a_changed_recipe_of_a_leaves_and_b_stays() {
     next.output = "A".into();
     let server = &mut fixture.base.server;
     server.events = Default::default();
-    v1(server, apply_request(&[next], Some("A"), None)).expect("A's new wallpaper is accepted");
+    run_accepted(server, apply_request(&[next], Some("A"), None))
+        .expect("A's new wallpaper is accepted");
     assert_eq!(
         server.desired_edit().groups,
         [crate::manager_runtime::group_edit::GroupEntry {
@@ -296,7 +298,7 @@ fn running_shows(server: &Server, outputs: &[&str]) {
 /// anew without changing anyone's intent.
 fn replan_by_command(server: &mut Server) {
     let request = apply_request(std::slice::from_ref(&server.desired["A"]), Some("A"), None);
-    v1(server, request).expect("accepted");
+    run_accepted(server, request).expect("accepted");
 }
 
 /// Review F5b: "desk" runs A and B; B's monitor goes away, a command plans

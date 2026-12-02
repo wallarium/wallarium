@@ -342,7 +342,9 @@ fn signal_child() {
     };
     fixture.server.waker = receiver.waker.clone();
     let hub = Arc::new(control::Hub::new(
-        fixture.server.status_v1(&mut control::WireCache::default()),
+        fixture
+            .server
+            .wire_status(&mut control::WireCache::default()),
     ));
     let mut publisher = control::Publisher::new(hub);
     let iterations = AtomicU64::new(0);

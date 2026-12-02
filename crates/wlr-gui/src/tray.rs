@@ -5,7 +5,7 @@
 
 pub mod menu;
 
-use wlr_control::protocol::{Stage, StatusV1};
+use wlr_control::protocol::{Stage, Status};
 
 use crate::{model::Activity, problem, tr};
 
@@ -131,7 +131,7 @@ impl Summary {
     }
 
     /// The summary of a status snapshot.
-    pub fn of(status: &StatusV1) -> Self {
+    pub fn of(status: &Status) -> Self {
         let activity = Activity::of(&status.outputs);
         let failures: Vec<(String, String)> = status
             .outputs
@@ -365,8 +365,8 @@ mod tests {
         }
     }
 
-    fn status(outputs: Vec<OutputStatus>) -> StatusV1 {
-        StatusV1 {
+    fn status(outputs: Vec<OutputStatus>) -> Status {
+        Status {
             outputs,
             ..crate::test_support::empty_status()
         }

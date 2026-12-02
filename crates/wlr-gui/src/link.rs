@@ -28,8 +28,8 @@ use std::{
 use wlr_control::{
     client::{Client, ClientError, ClientOptions, Exchange, SubscriptionCloser},
     protocol::{
-        Capability, Dependency, ErrorCode, Event, InspectV1, OutputInfo, RejectionCode, Reply,
-        Request, ServerHello, StatusV1, WallpaperAudio,
+        Capability, Dependency, ErrorCode, Event, Inspect, OutputInfo, RejectionCode, Reply,
+        Request, ServerHello, Status, WallpaperAudio,
     },
 };
 
@@ -176,7 +176,7 @@ pub enum LinkEvent {
     /// The manager cannot be reached; the link keeps retrying.
     Offline(Failure),
     /// A status snapshot from the subscription.
-    Status(StatusV1),
+    Status(Status),
     /// The result of a one-off status read.
     StatusRead {
         /// The request this snapshot answers.
@@ -184,7 +184,7 @@ pub enum LinkEvent {
         /// Generation at the time of the request.
         generation: Generation,
         /// Fresh status, if the manager answered.
-        status: Option<StatusV1>,
+        status: Option<Status>,
     },
     /// Desktop outputs.
     Outputs {
@@ -232,7 +232,7 @@ pub enum LinkEvent {
         /// values and their sources), `None` for the project alone.
         output: Option<String>,
         /// Analysis or failure.
-        result: Result<Box<InspectV1>, Failure>,
+        result: Result<Box<Inspect>, Failure>,
     },
 }
 
@@ -1239,7 +1239,7 @@ mod tests {
                     &mut writer,
                     &ServerFrame::Result {
                         id,
-                        reply: Reply::Status(StatusV1 {
+                        reply: Reply::Status(Status {
                             revision,
                             ..crate::test_support::empty_status()
                         }),

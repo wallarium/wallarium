@@ -115,7 +115,7 @@ fn apply_with_manager(
     manager: Option<Value>,
 ) -> anyhow::Result<()> {
     let manager = manager.map(|value| serde_json::from_value(value).unwrap());
-    server.request_v1(
+    server.handle_request(
         &mut ControlConn::internal(),
         apply_request(assignments, output, manager),
         &wlr_platform::StopToken::default(),
@@ -874,7 +874,7 @@ fn pointer_toggle_assignment_merge_owes_one_terminal_per_output() {
     let wire = a.to_wire();
     let revision = server.revision + 1;
     server
-        .request_v1(
+        .handle_request(
             &mut ControlConn::internal(),
             Request::set_assignment(wire).unwrap(),
             &wlr_platform::StopToken::default(),

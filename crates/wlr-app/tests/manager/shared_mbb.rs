@@ -570,7 +570,7 @@ fn a_candidate_next_to_the_running_generation_is_held_apart() {
         server.group_candidates["desk"].candidate_phase,
         Some(CandidatePhase::Preparing { .. })
     ));
-    let status = server.status_v1(&mut super::super::control::WireCache::default());
+    let status = server.wire_status(&mut super::super::control::WireCache::default());
     for member in members_of(&status) {
         assert_eq!(member.generation, Some(running), "{}", member.name);
     }
@@ -729,7 +729,7 @@ fn a_candidate_refused_before_activate_keeps_the_running_generation() {
             .all(|output| output.candidate.is_none() && output.last_failure.is_none())
     );
     assert!(server.desired.values().all(|a| a.project == previous));
-    let wire = server.status_v1(&mut super::super::control::WireCache::default());
+    let wire = server.wire_status(&mut super::super::control::WireCache::default());
     for member in members_of(&wire) {
         let rejected = member.last_rejected.as_ref().expect("last_rejected");
         assert_eq!(rejected.code, RejectedCode::ActivationFailed);
@@ -776,7 +776,7 @@ fn a_candidate_past_its_deadline_is_refused_as_activation_timeout() {
     fixture.assert_running_untouched();
     let server = fixture.server();
     assert!(server.desired.values().all(|a| a.project == previous));
-    let wire = server.status_v1(&mut super::super::control::WireCache::default());
+    let wire = server.wire_status(&mut super::super::control::WireCache::default());
     for member in members_of(&wire) {
         let rejected = member.last_rejected.as_ref().expect("last_rejected");
         assert_eq!(rejected.code, RejectedCode::ActivationTimeout);
@@ -802,7 +802,7 @@ fn outputs_of_one_shared_process_name_each_other_as_peers() {
     server
         .seen_outputs
         .observe(&[monitor("A"), monitor("B")], true);
-    let status = server.status_v1(&mut super::super::control::WireCache::default());
+    let status = server.wire_status(&mut super::super::control::WireCache::default());
     let process = |name: &str| {
         status
             .outputs
@@ -821,7 +821,7 @@ fn outputs_of_one_shared_process_name_each_other_as_peers() {
 
     // B's monitor goes away (the live watch reports only A).
     server.seen_outputs.observe(&[monitor("A")], true);
-    let status = server.status_v1(&mut super::super::control::WireCache::default());
+    let status = server.wire_status(&mut super::super::control::WireCache::default());
     let b = status.outputs.iter().find(|o| o.name == "B").unwrap();
     assert!(!b.connected);
     assert_eq!(b.process, None, "a disconnected output has no process");
@@ -842,7 +842,7 @@ fn an_active_member_without_a_bound_surface_stays_connected() {
     }
     let server = &mut fixture.base.server;
     server.groups.insert("desk".into(), group);
-    let status = server.status_v1(&mut super::super::control::WireCache::default());
+    let status = server.wire_status(&mut super::super::control::WireCache::default());
     for name in ["A", "B"] {
         let output = status.outputs.iter().find(|o| o.name == name).unwrap();
         assert_eq!(output.stage, WireStage::WaitingForOutput, "{name}");
@@ -854,7 +854,7 @@ fn an_active_member_without_a_bound_surface_stays_connected() {
         assert_eq!(process.kind, ProcessKind::Shared);
     }
     server.groups.get_mut("desk").unwrap().members[1].stage = MemberStage::Waiting;
-    let status = server.status_v1(&mut super::super::control::WireCache::default());
+    let status = server.wire_status(&mut super::super::control::WireCache::default());
     let b = status.outputs.iter().find(|o| o.name == "B").unwrap();
     assert!(!b.connected, "a waiting member's monitor is away");
 }
@@ -871,7 +871,7 @@ fn a_shared_failure_before_the_first_frame_names_the_action_on_each_output() {
     server.recovery.change_intent(RESTART_KEY).unwrap();
     let reason = "assignment 0 (output \"A\"): unknown config field \"properties\"";
     server.fail_group(&mut group, reason.into(), None).unwrap();
-    let status = server.status_v1(&mut super::super::control::WireCache::default());
+    let status = server.wire_status(&mut super::super::control::WireCache::default());
     for name in ["A", "B"] {
         let output = status.outputs.iter().find(|o| o.name == name).unwrap();
         let recovery = output.recovery.as_ref().expect("the fault shows");
@@ -904,7 +904,7 @@ fn a_silenced_shared_process_warns_on_each_output() {
     server
         .fail_group_audio(&owner, "audio timeout: opening playback stream")
         .unwrap();
-    let status = server.status_v1(&mut super::super::control::WireCache::default());
+    let status = server.wire_status(&mut super::super::control::WireCache::default());
     for name in ["A", "B"] {
         let output = status.outputs.iter().find(|o| o.name == name).unwrap();
         let warning = output.last_failure.as_ref().expect("the warning shows");

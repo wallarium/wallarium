@@ -1,4 +1,4 @@
-//! Unit checks of the v1 server pieces that need no socket: stage mapping,
+//! Unit checks of the control server pieces that need no socket: stage mapping,
 //! wire conversion of stored assignments, error classification, the hub.
 
 use super::*;
@@ -54,48 +54,51 @@ fn timed_out_inspects_hold_their_slots_until_the_workers_exit() {
         thread::sleep(Duration::from_millis(1));
     }
     let inspect = run_inspect(&counter, sync_wait, || {
-        Ok(v1::InspectV1 {
-            kind: v1::ProjectKind::Scene,
+        Ok(protocol::Inspect {
+            kind: protocol::ProjectKind::Scene,
             title: None,
-            verdict: v1::Verdict::Supported {},
+            verdict: protocol::Verdict::Supported {},
             properties: Vec::new(),
             preset: None,
-            capabilities: v1::WallpaperCapabilities {
-                playback_rate: v1::PlaybackRateSupport::Supported {
+            capabilities: protocol::WallpaperCapabilities {
+                playback_rate: protocol::PlaybackRateSupport::Supported {
                     min: 0.25,
                     max: 4.0,
                     step: 0.01,
                 },
-                audio: v1::Support::Supported {},
-                audio_reactive: v1::Support::Supported {},
-                pointer: v1::Support::Supported {},
-                shared: v1::SharedSupport::Supported {},
-                fit: v1::FitSupport::Supported {
-                    modes: vec![v1::Fit::Cover],
+                audio: protocol::Support::Supported {},
+                audio_reactive: protocol::Support::Supported {},
+                pointer: protocol::Support::Supported {},
+                shared: protocol::SharedSupport::Supported {},
+                fit: protocol::FitSupport::Supported {
+                    modes: vec![protocol::Fit::Cover],
                 },
             },
         })
     })
     .expect("inspect with a free slot returns its result");
-    assert_eq!(inspect.kind, v1::ProjectKind::Scene);
+    assert_eq!(inspect.kind, protocol::ProjectKind::Scene);
 }
 
 #[test]
-fn worker_stages_map_to_typed_v1_stages() {
+fn worker_stages_map_to_wire_stages() {
     for (stage, expected) in [
-        (None, v1::Stage::Stopped),
-        (Some(Stage::Waiting), v1::Stage::WaitingForOutput),
-        (Some(Stage::Content), v1::Stage::PreparingContent),
-        (Some(Stage::Preparing), v1::Stage::Preparing),
-        (Some(Stage::Prepared), v1::Stage::Prepared),
-        (Some(Stage::Submitted), v1::Stage::Activating),
-        (Some(Stage::RetiringOld), v1::Stage::Activating),
-        (Some(Stage::Confirming), v1::Stage::Activating),
-        (Some(Stage::AudioHandoff), v1::Stage::Activating),
-        (Some(Stage::Active), v1::Stage::Active),
-        (Some(Stage::Retiring), v1::Stage::Retiring),
-        (Some(Stage::Failed), v1::Stage::Failed),
-        (Some(Stage::CleanupUnconfirmed), v1::Stage::RecoveryRequired),
+        (None, protocol::Stage::Stopped),
+        (Some(Stage::Waiting), protocol::Stage::WaitingForOutput),
+        (Some(Stage::Content), protocol::Stage::PreparingContent),
+        (Some(Stage::Preparing), protocol::Stage::Preparing),
+        (Some(Stage::Prepared), protocol::Stage::Prepared),
+        (Some(Stage::Submitted), protocol::Stage::Activating),
+        (Some(Stage::RetiringOld), protocol::Stage::Activating),
+        (Some(Stage::Confirming), protocol::Stage::Activating),
+        (Some(Stage::AudioHandoff), protocol::Stage::Activating),
+        (Some(Stage::Active), protocol::Stage::Active),
+        (Some(Stage::Retiring), protocol::Stage::Retiring),
+        (Some(Stage::Failed), protocol::Stage::Failed),
+        (
+            Some(Stage::CleanupUnconfirmed),
+            protocol::Stage::RecoveryRequired,
+        ),
     ] {
         assert_eq!(worker_stage(stage), expected, "{stage:?}");
     }
@@ -127,18 +130,21 @@ fn assignment_round_trips_through_wire() {
     let wire = assignment.to_wire();
     assert_eq!(wire.output, "DP-1");
     assert_eq!(wire.fps, None);
-    assert_eq!(wire.fps_mode, v1::FpsMode::RefreshDivisor);
+    assert_eq!(wire.fps_mode, protocol::FpsMode::RefreshDivisor);
     assert_eq!(wire.divisor, Some(3));
     assert_eq!(wire.pointer, Some(false));
-    assert_eq!(wire.video_color, v1::VideoColor::Cpu);
+    assert_eq!(wire.video_color, protocol::VideoColor::Cpu);
     assert_eq!(wire.preset.as_deref(), Some(Path::new("/w/presets/night")));
-    assert_eq!(wire.properties["speed"], v1::PropertyValue::Number(2.5));
+    assert_eq!(
+        wire.properties["speed"],
+        protocol::PropertyValue::Number(2.5)
+    );
     let power = wire
         .power
         .as_ref()
         .expect("non-default power reaches the wire");
-    assert_eq!(power.occluded, Some(v1::PowerPolicy::OFF));
-    assert_eq!(power.fullscreen, Some(v1::PowerPolicy::reduce(5)));
+    assert_eq!(power.occluded, Some(protocol::PowerPolicy::OFF));
+    assert_eq!(power.fullscreen, Some(protocol::PowerPolicy::reduce(5)));
     assert_eq!(Assignment::from_wire(&wire).unwrap(), assignment);
     assert_eq!(assignment.value().unwrap(), value);
     assert_eq!(
@@ -149,9 +155,9 @@ fn assignment_round_trips_through_wire() {
     let cap_value = json!({"output":"A","project":"/w","fps":72,"fit":"contain"});
     let cap = Assignment::parse(&cap_value).unwrap();
     let wire = cap.to_wire();
-    assert_eq!(wire.fps_mode, v1::FpsMode::Cap);
+    assert_eq!(wire.fps_mode, protocol::FpsMode::Cap);
     assert_eq!((wire.fps, wire.divisor), (Some(72), None));
-    assert_eq!(wire.fit, v1::Fit::Contain);
+    assert_eq!(wire.fit, protocol::Fit::Contain);
     assert_eq!(Assignment::from_wire(&wire).unwrap(), cap);
     assert_eq!(cap.value().unwrap(), cap_value);
     assert_eq!(Assignment::parse(&cap.value().unwrap()).unwrap(), cap);
@@ -159,7 +165,7 @@ fn assignment_round_trips_through_wire() {
 
 #[test]
 fn set_assignment_refusal_names_output() {
-    let mut assignment = v1::Assignment::new("A", "/w");
+    let mut assignment = protocol::Assignment::new("A", "/w");
     assignment.fps = Some(0);
     let error = validate(&Request::set_assignment(assignment).unwrap()).unwrap_err();
     assert_eq!(error.code, ErrorCode::InvalidRequest);
@@ -193,18 +199,18 @@ fn refusal_keeps_error_context_and_carries_its_code() {
     assert_eq!(error_code(&plain, true), ErrorCode::DurabilityUncertain);
 }
 
-fn status(revision: u64) -> StatusV1 {
-    StatusV1 {
+fn status(revision: u64) -> Status {
+    Status {
         revision,
         durability_unknown: false,
         previous_owner_unconfirmed: false,
         last_error: None,
-        desktop_policy: v1::DesktopPolicyStatus {
-            mode: v1::DesktopMode::Off,
+        desktop_policy: protocol::DesktopPolicyStatus {
+            mode: protocol::DesktopMode::Off,
         },
         outputs: Vec::new(),
         wallpapers: Vec::new(),
-        settings: v1::ManagerSettings::default(),
+        settings: protocol::ManagerSettings::default(),
         installation: wlr_control::protocol::InstallationStatus::default(),
         diagnostics: None,
     }
@@ -315,10 +321,10 @@ fn closing_hub_skips_status_changes_covered_by_lagged_resync() {
     assert!(hub.publish(status(revision)));
     let terminal = Event::Transaction {
         output: "A".into(),
-        phase: v1::TransactionPhase::Failed,
+        phase: protocol::TransactionPhase::Failed,
         revision,
         message: None,
-        code: Some(v1::RejectedCode::Superseded),
+        code: Some(protocol::RejectedCode::Superseded),
         applied: None,
     };
     hub.close_all(vec![terminal.clone()]);
@@ -350,21 +356,21 @@ fn power_is_reported_only_while_a_display_process_presents() {
         reasons: Vec::new(),
     };
     for stage in [
-        v1::Stage::Prepared,
-        v1::Stage::Activating,
-        v1::Stage::Active,
+        protocol::Stage::Prepared,
+        protocol::Stage::Activating,
+        protocol::Stage::Active,
     ] {
         let power = output_power(stage, &decision).expect("presenting stage reports power");
-        assert_eq!(power.effect, v1::PowerEffect::Run, "{stage:?}");
+        assert_eq!(power.effect, protocol::PowerEffect::Run, "{stage:?}");
     }
     for stage in [
-        v1::Stage::Stopped,
-        v1::Stage::WaitingForOutput,
-        v1::Stage::PreparingContent,
-        v1::Stage::Preparing,
-        v1::Stage::Retiring,
-        v1::Stage::Failed,
-        v1::Stage::RecoveryRequired,
+        protocol::Stage::Stopped,
+        protocol::Stage::WaitingForOutput,
+        protocol::Stage::PreparingContent,
+        protocol::Stage::Preparing,
+        protocol::Stage::Retiring,
+        protocol::Stage::Failed,
+        protocol::Stage::RecoveryRequired,
     ] {
         assert_eq!(output_power(stage, &decision), None, "{stage:?}");
     }
@@ -373,15 +379,15 @@ fn power_is_reported_only_while_a_display_process_presents() {
 /// Each assignment command requires a divisor for `refresh-divisor` mode.
 #[test]
 fn refresh_divisor_without_divisor_is_refused_by_every_assignment_command() {
-    let mut legacy = v1::Assignment::new("DP-1", "/w/aurora");
-    legacy.fps_mode = v1::FpsMode::RefreshDivisor;
+    let mut legacy = protocol::Assignment::new("DP-1", "/w/aurora");
+    legacy.fps_mode = protocol::FpsMode::RefreshDivisor;
     legacy.fps = Some(60);
     let invalid = |request: Request| {
         let error = validate(&request).expect_err("refresh-divisor without a divisor is refused");
         assert_eq!(error.code, ErrorCode::InvalidRequest, "{error:?}");
     };
     invalid(Request::Apply {
-        config: v1::DesiredConfig {
+        config: protocol::DesiredConfig {
             assignments: vec![legacy.clone()],
             wallpapers: Default::default(),
             manager: None,

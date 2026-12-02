@@ -4,19 +4,19 @@
 use super::*;
 use wlr_control::protocol::{
     Applied, Event, ManagerSettings, Problem, ProblemCode, RejectedCode, Reply, Stage as WireStage,
-    StatusV1, TransactionPhase,
+    Status, TransactionPhase,
 };
 
-fn wire_status(server: &Server) -> StatusV1 {
-    server.status_v1(&mut crate::manager_runtime::control::WireCache::default())
+fn wire_status(server: &Server) -> Status {
+    server.wire_status(&mut crate::manager_runtime::control::WireCache::default())
 }
 
-fn output<'a>(status: &'a StatusV1, name: &str) -> &'a wlr_control::protocol::OutputStatus {
+fn output<'a>(status: &'a Status, name: &str) -> &'a wlr_control::protocol::OutputStatus {
     status.outputs.iter().find(|o| o.name == name).unwrap()
 }
 
 fn start_output(server: &mut Server, name: &str) -> u64 {
-    let frame = v1(
+    let frame = run_accepted(
         server,
         Request::Start {
             outputs: outputs(Some(name)),
@@ -249,7 +249,7 @@ fn clean_memory_exhaustion_of_retiring_web_worker_preserves_handoff_in_either_po
             .test_hold_unfenced_generation(OUTPUT, old_ticket);
         server.active.insert(OUTPUT.into(), worker);
 
-        let reply = v1(
+        let reply = run_accepted(
             server,
             apply_request(std::slice::from_ref(&replacement), Some(OUTPUT), None),
         )
@@ -317,7 +317,7 @@ fn clean_memory_exhaustion_of_superseded_confirmation_preserves_pointer_change_d
     let old_ticket = server.candidates[OUTPUT].ticket;
     assert!(server.candidates[OUTPUT].pointer_enabled);
 
-    let reply = v1(
+    let reply = run_accepted(
         server,
         Request::SetSettings {
             manager: ManagerSettings {

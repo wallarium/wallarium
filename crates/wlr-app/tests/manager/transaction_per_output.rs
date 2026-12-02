@@ -12,7 +12,7 @@
 #[cfg(target_os = "linux")]
 use super::mbb::MbbFixture;
 use super::*;
-use crate::manager_runtime::control_v1_tests::fake_engine;
+use crate::manager_runtime::control_tests::fake_engine;
 #[cfg(target_os = "linux")]
 use crate::manager_runtime::group_runtime::Intent;
 use crate::manager_runtime::group_runtime::Launch;
@@ -20,7 +20,7 @@ use crate::manager_runtime::group_runtime::Launch;
 use crate::manager_runtime::group_runtime::transitions::seam;
 #[cfg(target_os = "linux")]
 use crate::manager_runtime::rejection::Subject;
-use crate::manager_runtime::tests::{apply_request, v1};
+use crate::manager_runtime::tests::{apply_request, run_accepted};
 #[cfg(target_os = "linux")]
 use crate::manager_runtime::topology::{PlannedProcess, TopologyPlan};
 #[cfg(target_os = "linux")]
@@ -125,7 +125,7 @@ fn superseded(output: &str, before: u64, after: u64) -> Event {
 }
 
 fn accepted_revision(server: &mut Server, request: Request) -> u64 {
-    let frame = v1(server, request).expect("accepted command");
+    let frame = run_accepted(server, request).expect("accepted command");
     let ServerFrame::Result {
         reply: Reply::Accepted { revision, .. },
         ..
@@ -458,7 +458,7 @@ fn an_independent_launch_failing_after_accept_is_one_failed_not_an_error() {
     let second = fixture.assignment("CPU-2");
     let revision = fixture.server.revision;
     let server = &mut fixture.server;
-    let result = v1(server, apply_request(&[first, second], None, None));
+    let result = run_accepted(server, apply_request(&[first, second], None, None));
     assert!(server.revision > revision, "accepted");
     result.expect("the launch failure is an event, not the answer");
     let accepted = server.revision;
@@ -496,7 +496,7 @@ fn a_new_assignment_clears_recovery_of_an_independent_output() {
     fs::write(&path, b"not executable").unwrap();
     fixture.server.engine = File::open(&path).unwrap();
     let revision = fixture.server.revision;
-    let error = v1(
+    let error = run_accepted(
         &mut fixture.server,
         apply_request(&[old], Some("CPU-1"), None),
     )
@@ -505,7 +505,7 @@ fn a_new_assignment_clears_recovery_of_an_independent_output() {
     assert_eq!(fixture.server.revision, revision, "nothing saved");
     let mut next = fixture.assignment("CPU-1-next");
     next.output = "CPU-1".into();
-    let result = v1(
+    let result = run_accepted(
         &mut fixture.server,
         apply_request(std::slice::from_ref(&next), Some("CPU-1"), None),
     );
@@ -698,7 +698,7 @@ fn a_rollback_restores_the_intent_when_the_previous_process_died() {
         terminals(server),
         [("CPU-1".to_owned(), TransactionPhase::Failed, rollback)]
     );
-    let status = server.status_v1(&mut super::super::control::WireCache::default());
+    let status = server.wire_status(&mut super::super::control::WireCache::default());
     assert!(status.outputs[0].last_rejected.is_some());
     assert!(
         server.recovery.awaiting_retry("CPU-1"),
@@ -732,7 +732,7 @@ fn a_restart_after_a_rollback_keeps_the_single_failed() {
         terminals(server),
         [("CPU-1".to_owned(), TransactionPhase::Failed, rollback)]
     );
-    let status = server.status_v1(&mut super::super::control::WireCache::default());
+    let status = server.wire_status(&mut super::super::control::WireCache::default());
     assert!(status.outputs[0].last_rejected.is_some());
 }
 
@@ -843,7 +843,7 @@ fn a_failed_launch_of_one_output_does_not_block_another() {
     let mut next = fixture.assignment("B-next");
     next.output = "B".into();
     let revision = fixture.server.revision;
-    let result = v1(
+    let result = run_accepted(
         &mut fixture.server,
         apply_request(std::slice::from_ref(&next), Some("B"), None),
     );
@@ -968,7 +968,7 @@ fn a_new_assignment_waits_for_an_unconfirmed_previous_worker() {
     next.output = "A".into();
     let revision = fixture.server.revision;
     let server = &mut fixture.server;
-    let result = v1(
+    let result = run_accepted(
         server,
         apply_request(std::slice::from_ref(&next), Some("A"), None),
     );

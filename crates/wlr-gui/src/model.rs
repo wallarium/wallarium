@@ -1,7 +1,7 @@
 //! Manager status and desktop outputs merged into one view per monitor.
 
 use wlr_control::protocol::{
-    Assignment, FpsMode, OutputInfo, OutputStatus, PowerState, Problem, Stage, StatusV1,
+    Assignment, FpsMode, OutputInfo, OutputStatus, PowerState, Problem, Stage, Status,
 };
 
 use crate::{
@@ -339,7 +339,7 @@ fn monitor_description(description: &str, name: &str) -> String {
 
 /// One view per output: desktop outputs in compositor order, then outputs only
 /// the manager knows (assigned but disconnected).
-pub fn merge(outputs: &[OutputInfo], status: Option<&StatusV1>) -> Vec<OutputView> {
+pub fn merge(outputs: &[OutputInfo], status: Option<&Status>) -> Vec<OutputView> {
     let statuses: &[OutputStatus] = status.map_or(&[], |s| &s.outputs);
     let mut views: Vec<OutputView> = outputs
         .iter()
@@ -362,13 +362,12 @@ pub fn merge(outputs: &[OutputInfo], status: Option<&StatusV1>) -> Vec<OutputVie
 }
 
 /// Whether the connected set changed between status snapshots.
-pub fn connections_changed(previous: Option<&StatusV1>, current: &StatusV1) -> bool {
+pub fn connections_changed(previous: Option<&Status>, current: &Status) -> bool {
     let Some(previous) = previous else {
         return false;
     };
-    let connected = |status: &StatusV1, name: &str| {
-        status.outputs.iter().any(|o| o.name == name && o.connected)
-    };
+    let connected =
+        |status: &Status, name: &str| status.outputs.iter().any(|o| o.name == name && o.connected);
     [(previous, current), (current, previous)]
         .into_iter()
         .any(|(before, after)| {
@@ -516,8 +515,8 @@ mod tests {
         }
     }
 
-    fn status(outputs: Vec<OutputStatus>) -> StatusV1 {
-        StatusV1 {
+    fn status(outputs: Vec<OutputStatus>) -> Status {
+        Status {
             outputs,
             ..crate::test_support::empty_status()
         }
@@ -581,9 +580,9 @@ mod tests {
     fn status_rejects_an_unknown_fps_mode() {
         let st = status(vec![output_status("DP-1", Stage::Active)]);
         let mut wire = serde_json::to_value(st).unwrap();
-        assert!(serde_json::from_value::<StatusV1>(wire.clone()).is_ok());
+        assert!(serde_json::from_value::<Status>(wire.clone()).is_ok());
         wire["outputs"][0]["desired"]["fps_mode"] = serde_json::json!("future-mode");
-        assert!(serde_json::from_value::<StatusV1>(wire).is_err());
+        assert!(serde_json::from_value::<Status>(wire).is_err());
     }
 
     fn power(effect: PowerEffect, cap: Option<u32>, reason: &str) -> PowerState {

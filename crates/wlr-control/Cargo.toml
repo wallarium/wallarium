@@ -5,7 +5,7 @@ license.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true
-description = "Manager control protocol v1: wire types, framing, socket discovery and a synchronous client"
+description = "Manager control protocol: wire types, framing, socket discovery and a synchronous client"
 
 [dependencies]
 serde.workspace = true

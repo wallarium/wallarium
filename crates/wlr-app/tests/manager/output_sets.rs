@@ -13,7 +13,7 @@ use super::*;
 use crate::manager_runtime::group_runtime::transitions::{group_retiring, seam};
 use crate::manager_runtime::{
     intent::IntentStore,
-    tests::{Fixture, v1},
+    tests::{Fixture, run_accepted},
 };
 use wlr_control::protocol::{
     ApplyMode, Event, OutputInfo, OutputSet, PropertyOutcome, PropertyValue as WireValue,
@@ -59,7 +59,7 @@ fn with_separate_workers(mut fixture: Fixture) -> (Fixture, [UnixStream; 2]) {
 
 fn assert_only_a_failed(server: &mut Server, request: Request, reason: &str) {
     let before = server.revision;
-    let reply = v1(server, request).expect("saved command is accepted");
+    let reply = run_accepted(server, request).expect("saved command is accepted");
     let ServerFrame::Result {
         reply: Reply::Accepted { revision, .. },
         ..
@@ -217,7 +217,7 @@ fn forgetting_outputs_reports_the_failed_stop_even_if_the_registry_save_fails() 
         "stopping owned worker {} on A",
         server.active["A"].owned.id()
     );
-    let reply = v1(
+    let reply = run_accepted(
         server,
         Request::ForgetOutput {
             outputs: set(&["A", "B", "C"]),
@@ -255,7 +255,7 @@ fn forgetting_accepts_the_intent_even_if_settling_cannot_save() {
     // The intent consumes the last revision. Dropping A's state record then
     // fails before a write, so disk durability is still known.
     server.revision = u64::MAX - 1;
-    let reply = v1(
+    let reply = run_accepted(
         server,
         Request::ForgetOutput {
             outputs: set(&["A"]),
@@ -277,7 +277,7 @@ fn forgetting_accepts_the_intent_even_if_settling_cannot_save() {
     server
         .poll()
         .expect("cleanup failure is reported in status");
-    let status = server.status_v1(&mut super::super::control::WireCache::default());
+    let status = server.wire_status(&mut super::super::control::WireCache::default());
     assert_eq!(status.revision, revision);
     assert!(!status.durability_unknown);
     let error = status
@@ -305,7 +305,7 @@ fn a_set_of_two_outputs_starts_in_one_revision_with_an_event_each() {
     let (mut fixture, _peers) = two_separate();
     let server = &mut fixture.server;
     let revision = server.revision;
-    let error = v1(
+    let error = run_accepted(
         server,
         Request::Start {
             outputs: Some(set(&["A", "NOPE"])),
@@ -318,7 +318,7 @@ fn a_set_of_two_outputs_starts_in_one_revision_with_an_event_each() {
         "{error:#}"
     );
     assert_eq!(server.revision, revision, "nothing was accepted");
-    v1(
+    run_accepted(
         server,
         Request::Start {
             outputs: Some(set(&["A", "B"])),
@@ -341,7 +341,7 @@ fn a_set_of_two_outputs_stops_in_one_revision() {
     let (mut fixture, _peers) = two_separate();
     let server = &mut fixture.server;
     let revision = server.revision;
-    let error = v1(
+    let error = run_accepted(
         server,
         Request::Stop {
             outputs: Some(set(&["B", "NOPE"])),
@@ -355,7 +355,7 @@ fn a_set_of_two_outputs_stops_in_one_revision() {
     );
     assert_eq!(server.revision, revision);
     assert!(server.enabled.contains("B"), "nothing stopped");
-    v1(
+    run_accepted(
         server,
         Request::Stop {
             outputs: Some(set(&["A", "B"])),
@@ -372,7 +372,7 @@ fn a_set_of_two_outputs_stops_in_one_revision() {
 fn a_set_of_two_outputs_pauses_and_resumes_together() {
     let (mut fixture, _peers) = two_separate();
     let server = &mut fixture.server;
-    let error = v1(
+    let error = run_accepted(
         server,
         Request::Pause {
             outputs: Some(set(&["A", "NOPE"])),
@@ -385,7 +385,7 @@ fn a_set_of_two_outputs_pauses_and_resumes_together() {
         "{error:#}"
     );
     assert!(!server.desktop.manual_paused("A"), "nothing paused");
-    v1(
+    run_accepted(
         server,
         Request::Pause {
             outputs: Some(set(&["A", "B"])),
@@ -393,7 +393,7 @@ fn a_set_of_two_outputs_pauses_and_resumes_together() {
     )
     .unwrap();
     assert!(server.desktop.manual_paused("A") && server.desktop.manual_paused("B"));
-    v1(
+    run_accepted(
         server,
         Request::Resume {
             outputs: Some(set(&["A", "B"])),
@@ -419,7 +419,7 @@ fn apply_refuses_the_whole_set_if_any_assignment_is_missing() {
     let server = &mut fixture.server;
     let revision = server.revision;
     let before = server.desired["A"].fps;
-    let error = v1(
+    let error = run_accepted(
         server,
         Request::Apply {
             config,
@@ -460,7 +460,7 @@ fn stopping_shared_outputs_with_a_closed_root_keeps_their_cleanup_barrier() {
     let old_root = root(server);
     server.groups.get_mut("desk").unwrap().worker.closed = true;
 
-    let reply = v1(
+    let reply = run_accepted(
         server,
         Request::Stop {
             outputs: Some(set(&["A", "B"])),
@@ -630,7 +630,7 @@ fn pause_of_one_output_of_a_shared_process_keeps_the_other_showing() {
     let mut fixture = shown_desk();
     let server = &mut fixture.base.server;
     let before = root(server);
-    v1(
+    run_accepted(
         server,
         Request::Pause {
             outputs: Some(set(&["A"])),
@@ -644,7 +644,7 @@ fn pause_of_one_output_of_a_shared_process_keeps_the_other_showing() {
     );
     assert!(!source, "B still shows: the source runs");
     assert_eq!(root(server), before, "the process lives");
-    v1(
+    run_accepted(
         server,
         Request::Pause {
             outputs: Some(set(&["A", "B"])),
@@ -654,7 +654,7 @@ fn pause_of_one_output_of_a_shared_process_keeps_the_other_showing() {
     let (members, source) = desk_pause(server);
     assert!(members.values().all(|paused| *paused));
     assert!(source, "nobody shows: the source pauses");
-    v1(
+    run_accepted(
         server,
         Request::Resume {
             outputs: Some(set(&["A", "B"])),
@@ -677,7 +677,7 @@ fn removing_one_output_of_a_shared_process_does_not_restart_the_other() {
     let server = &mut fixture.base.server;
     let before = root(server);
     let revision = server.revision;
-    v1(
+    run_accepted(
         server,
         Request::RemoveAssignment {
             outputs: set(&["B"]),
@@ -700,7 +700,7 @@ fn stopping_one_output_of_a_shared_process_does_not_restart_the_other() {
     let mut fixture = shown_desk();
     let server = &mut fixture.base.server;
     let before = root(server);
-    v1(
+    run_accepted(
         server,
         Request::Stop {
             outputs: Some(set(&["B"])),
@@ -737,7 +737,7 @@ fn shared_member_retirement_timeout_fails_the_accepted_removal_once() {
         let ServerFrame::Result {
             reply: Reply::Accepted { revision, .. },
             ..
-        } = v1(server, request).unwrap()
+        } = run_accepted(server, request).unwrap()
         else {
             panic!("expected accepted removal");
         };
@@ -797,7 +797,7 @@ fn a_shared_output_and_an_unknown_output_are_refused_together() {
         },
         Request::Stop { outputs },
     ] {
-        let error = v1(server, request).unwrap_err();
+        let error = run_accepted(server, request).unwrap_err();
         assert_eq!(
             refused_code(server, &error),
             wlr_control::protocol::ErrorCode::UnknownOutput
@@ -872,7 +872,7 @@ fn a_mixed_reset_reports_the_result_of_restoring_the_unchanged_output() {
         );
         server.state.outputs.get_mut("A").unwrap().confirmed = Some(server.desired["A"].clone());
         b.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
-        v1(server, tint(&["B"], ApplyMode::Preview)).expect("B previews red");
+        run_accepted(server, tint(&["B"], ApplyMode::Preview)).expect("B previews red");
         let preview = receive(&mut b, 4096).expect("B receives the preview");
         assert_eq!(
             preview["property"]["value"],
@@ -882,7 +882,7 @@ fn a_mixed_reset_reports_the_result_of_restoring_the_unchanged_output() {
             let mut next = server.desired["B"].clone();
             next.fps -= 1;
             let wire = next.to_wire();
-            let reply = v1(server, Request::set_assignment(wire).unwrap())
+            let reply = run_accepted(server, Request::set_assignment(wire).unwrap())
                 .expect("B's replacement is accepted while cleanup is pending");
             let ServerFrame::Result {
                 reply: Reply::Accepted { revision, .. },
@@ -905,7 +905,7 @@ fn a_mixed_reset_reports_the_result_of_restoring_the_unchanged_output() {
         let ServerFrame::Result {
             reply: Reply::Property { outcome, revisions },
             ..
-        } = v1(
+        } = run_accepted(
             server,
             Request::ResetProperties {
                 outputs: set(&["A", "B"]),
@@ -1011,7 +1011,7 @@ fn a_mixed_reset_leaves_the_transaction_to_apply_when_the_plan_changes() {
             "tint".into(),
             wlr_content::PropertyValue::Color([1.0, 1.0, 1.0]),
         );
-        v1(server, tint(&["B"], ApplyMode::Preview)).expect("B previews on desk");
+        run_accepted(server, tint(&["B"], ApplyMode::Preview)).expect("B previews on desk");
         assert!(server.is_previewed("@shared:desk", "tint"));
 
         let calls = Cell::new(0);
@@ -1040,7 +1040,7 @@ fn a_mixed_reset_leaves_the_transaction_to_apply_when_the_plan_changes() {
             TopologyPlan { processes }
         });
         let accepted = server.revision + 1;
-        let reply = v1(
+        let reply = run_accepted(
             server,
             Request::ResetProperties {
                 outputs: set(&["A", "B"]),
@@ -1183,7 +1183,7 @@ fn a_repreparing_set_property_restores_an_unchanged_independent_output() {
     let ServerFrame::Result {
         reply: Reply::Property { outcome, revisions },
         ..
-    } = v1(server, tint(&["A", "B"], ApplyMode::Commit)).expect("property set accepted")
+    } = run_accepted(server, tint(&["A", "B"], ApplyMode::Commit)).expect("property set accepted")
     else {
         panic!("expected a property reply");
     };
@@ -1224,16 +1224,18 @@ fn a_mixed_reset_reuses_the_shared_property_revision_on_the_separate_worker() {
     for peer in [&fixture.peer, &separate] {
         peer.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
     }
-    v1(server, tint(&["A", "B"], ApplyMode::Commit)).expect("save red on the Shared root");
+    run_accepted(server, tint(&["A", "B"], ApplyMode::Commit))
+        .expect("save red on the Shared root");
     receive(&mut fixture.peer, 4096).expect("the Shared root receives red");
-    v1(server, tint(&["C"], ApplyMode::Preview)).expect("preview red on the separate worker");
+    run_accepted(server, tint(&["C"], ApplyMode::Preview))
+        .expect("preview red on the separate worker");
     receive(&mut separate, 4096).expect("the separate worker previews red");
     server.events = Default::default();
 
     let ServerFrame::Result {
         reply: Reply::Property { revisions, .. },
         ..
-    } = v1(
+    } = run_accepted(
         server,
         Request::ResetProperties {
             outputs: set(&["A", "B", "C"]),
@@ -1291,7 +1293,7 @@ fn a_set_preview_names_one_revision_per_property_for_every_process() {
         let ServerFrame::Result {
             reply: Reply::Property { outcome, revisions },
             ..
-        } = v1(server, request).expect("property command succeeded")
+        } = run_accepted(server, request).expect("property command succeeded")
         else {
             panic!("expected a property reply");
         };
@@ -1339,7 +1341,7 @@ fn a_set_revert_keeps_revisions_increasing_when_previewed_names_differ() {
     let ServerFrame::Result {
         reply: Reply::Property { revisions, .. },
         ..
-    } = v1(
+    } = run_accepted(
         server,
         Request::RevertPreview {
             outputs: set(&["A", "B"]),
@@ -1380,7 +1382,7 @@ fn an_invalid_value_on_one_output_refuses_the_whole_property_set() {
     let saved = server.store.read().unwrap().unwrap();
 
     // A takes tint live, but B's project has no tint property.
-    let error = v1(server, tint(&["A", "B"], ApplyMode::Commit)).unwrap_err();
+    let error = run_accepted(server, tint(&["A", "B"], ApplyMode::Commit)).unwrap_err();
     assert_eq!(
         refused_code(server, &error),
         wlr_control::protocol::ErrorCode::PropertyRejected,
@@ -1425,7 +1427,7 @@ fn a_property_on_every_output_of_a_shared_process_goes_live_in_one_revision() {
     let ServerFrame::Result {
         reply: Reply::Property { outcome, revisions },
         ..
-    } = v1(server, tint(&["A", "B"], ApplyMode::Commit)).expect("accepted")
+    } = run_accepted(server, tint(&["A", "B"], ApplyMode::Commit)).expect("accepted")
     else {
         panic!("expected a property reply");
     };
@@ -1525,7 +1527,7 @@ fn a_live_tint_and_cap_increase_keep_the_generation_launched_at_sixty() {
             }
         }
         let accepted = server.revision + 1;
-        v1(
+        run_accepted(
             server,
             super::super::tests::apply_request(&assignments, None, None),
         )
@@ -1607,7 +1609,7 @@ fn returning_a_shared_output_to_its_saved_tint_clears_the_preview() {
 
     for restore_mode in [ApplyMode::Preview, ApplyMode::Commit] {
         for (mode, color) in [(ApplyMode::Preview, red), (restore_mode, white)] {
-            let frame = v1(
+            let frame = run_accepted(
                 server,
                 Request::SetProperty {
                     outputs: set(&["A"]),
@@ -1649,7 +1651,7 @@ fn returning_a_shared_output_to_its_saved_tint_clears_the_preview() {
             "{restore_mode:?} keeps desk running"
         );
 
-        let frame = v1(
+        let frame = run_accepted(
             server,
             Request::RevertPreview {
                 outputs: set(&["A"]),
@@ -1674,7 +1676,7 @@ fn reset_properties_on_both_outputs_of_a_shared_process_is_one_revision() {
     let server = &mut fixture.base.server;
     let peer = &mut fixture.peer;
     with_properties(&server.desired["A"].project);
-    v1(server, tint(&["A", "B"], ApplyMode::Commit)).expect("tint commit accepted");
+    run_accepted(server, tint(&["A", "B"], ApplyMode::Commit)).expect("tint commit accepted");
     assert_eq!(
         receive(peer, 4096).unwrap()["property"]["value"],
         json!({"type":"color","value":[1.0,0.0,0.0]})
@@ -1693,7 +1695,7 @@ fn reset_properties_on_both_outputs_of_a_shared_process_is_one_revision() {
                 revisions: property_revisions,
             },
         ..
-    } = v1(
+    } = run_accepted(
         server,
         Request::ResetProperties {
             outputs: set(&["A", "B"]),
@@ -1748,7 +1750,7 @@ fn reset_of_a_set_keeps_unchanged_outputs_out_of_the_transaction() {
         names: None,
     };
 
-    let frame = v1(server, reset.clone()).expect("reset accepted");
+    let frame = run_accepted(server, reset.clone()).expect("reset accepted");
     assert!(matches!(
         frame,
         ServerFrame::Result {
@@ -1771,7 +1773,7 @@ fn reset_of_a_set_keeps_unchanged_outputs_out_of_the_transaction() {
     assert!(!member(server, "B").stop_requested);
     assert!(server.group_candidates.is_empty() && server.launches.is_empty());
 
-    let frame = v1(server, reset).expect("a no-op reset succeeded");
+    let frame = run_accepted(server, reset).expect("a no-op reset succeeded");
     assert!(matches!(frame, ServerFrame::Result {
         reply: Reply::Property { outcome: PropertyOutcome::Applied, revisions }, ..
     } if revisions.is_empty()));
@@ -1791,7 +1793,7 @@ fn a_property_on_one_output_of_a_shared_process_detaches_it() {
     let mut peer = hand_in(&mut fixture, "A");
     let server = &mut fixture.base.server;
     let before = root(server);
-    let frame = v1(server, tint(&["A", "B"], ApplyMode::Preview)).expect("preview");
+    let frame = run_accepted(server, tint(&["A", "B"], ApplyMode::Preview)).expect("preview");
     assert!(
         matches!(&frame, ServerFrame::Result { reply: Reply::Property { revisions, .. }, .. }
             if revisions.contains_key("tint")),
@@ -1800,7 +1802,7 @@ fn a_property_on_one_output_of_a_shared_process_detaches_it() {
     assert!(server.desired["A"].properties.is_empty(), "nothing saved");
     let revision = server.revision;
     server.events = Default::default();
-    v1(server, tint(&["A"], ApplyMode::Commit)).expect("accepted");
+    run_accepted(server, tint(&["A"], ApplyMode::Commit)).expect("accepted");
     assert!(server.desired["A"].properties.contains_key("tint"));
     assert!(server.desired["B"].properties.is_empty());
     assert_eq!(server.desired_edit().groups[0].members, ["B"]);

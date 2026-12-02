@@ -7,7 +7,7 @@
 
 use std::path::{Path, PathBuf};
 
-use wlr_control::protocol::{Request, StatusV1};
+use wlr_control::protocol::{Request, Status};
 
 use crate::{
     assign::{self, ApplyChoice, AssignError, Content},
@@ -351,7 +351,7 @@ pub fn first_wallpaper(
 ///
 /// As [`assign::apply_request`].
 pub fn first_wallpaper_request(
-    status: Option<&StatusV1>,
+    status: Option<&Status>,
     choice: &ApplyChoice,
 ) -> Result<Request, AssignError> {
     assign::apply_request(status, choice)

@@ -4,7 +4,7 @@
 //! module started without `--script-worker` and showed a black screen
 //! ("scene property modules require an explicit --script-worker").
 //!
-//! The path checked is the real one up to the process boundary: v1 request →
+//! The path checked is the real one up to the process boundary: control request →
 //! manager preflight → worker bootstrap message (recorded by a fake engine) →
 //! the `background` argv the worker builds from it (`arguments`).
 
@@ -295,8 +295,11 @@ fn restore_of_current_intent_starts_with_the_installation_workers() {
     assert_eq!(stored["version"], crate::config::STORE_VERSION);
     assert_eq!(stored["desired"]["version"], crate::config::CURRENT_VERSION);
     fixture.server = server;
-    crate::manager_runtime::tests::v1(&mut fixture.server, Request::Stop { outputs: None })
-        .unwrap();
+    crate::manager_runtime::tests::run_accepted(
+        &mut fixture.server,
+        Request::Stop { outputs: None },
+    )
+    .unwrap();
     let deadline = Instant::now() + Duration::from_secs(10);
     while Instant::now() < deadline
         && (!fixture.server.candidates.is_empty() || !fixture.server.active.is_empty())

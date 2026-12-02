@@ -6,11 +6,11 @@
 use super::super::{
     Server,
     intent::IntentStore,
-    tests::{Fixture, memory_roots, v1},
+    tests::{Fixture, memory_roots, run_accepted},
 };
 use super::{MAX_FILE_BYTES, OutputRegistry, SCHEMA};
 use crate::config::Store;
-use wlr_control::protocol::{OutputInfo, OutputSet, PhysicalSize, Request, StatusV1};
+use wlr_control::protocol::{OutputInfo, OutputSet, PhysicalSize, Request, Status};
 
 fn info(name: &str, model: &str, refresh_mhz: u32) -> OutputInfo {
     serde_json::from_value(serde_json::json!({
@@ -22,8 +22,8 @@ fn info(name: &str, model: &str, refresh_mhz: u32) -> OutputInfo {
     .unwrap()
 }
 
-fn status(server: &Server) -> StatusV1 {
-    server.status_v1(&mut super::super::control::WireCache::default())
+fn status(server: &Server) -> Status {
+    server.wire_status(&mut super::super::control::WireCache::default())
 }
 
 /// What the live watch reports, as `poll_outputs` takes it.
@@ -49,7 +49,7 @@ fn restart(fixture: &mut Fixture) {
 
 fn forget(server: &mut Server, name: &str) {
     live(server, &[]);
-    v1(
+    run_accepted(
         server,
         Request::ForgetOutput {
             outputs: OutputSet::one(name).unwrap(),

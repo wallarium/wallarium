@@ -1,4 +1,4 @@
-//! Status of Shared groups and their member outputs (legacy and protocol v1),
+//! Status of Shared groups and their member outputs (diagnostics and control protocol),
 //! split out of the group runtime so the status and the generation lifecycle
 //! change independently (decision `shared/group-make-before-break`). Read-only over the server state.
 use super::*;
@@ -21,11 +21,14 @@ impl Server {
             MemberStage::Failed | MemberStage::DetachUnconfirmed => "failed",
         })
     }
-    /// Typed stage of a running group member, for protocol v1 status. A
+    /// Typed stage of a running group member, for control protocol status. A
     /// member of a retired group whose restart gave up needs `recover`.
-    pub(crate) fn group_output_stage_v1(&self, name: &str) -> Option<wlr_control::protocol::Stage> {
+    pub(crate) fn group_output_wire_stage(
+        &self,
+        name: &str,
+    ) -> Option<wlr_control::protocol::Stage> {
         self.group_member_on(name)
-            .map(|member| member_stage_v1(member.stage, member.expected.current.is_some()))
+            .map(|member| member_wire_stage(member.stage, member.expected.current.is_some()))
             .or_else(|| {
                 self.group_member_fault(name)
                     .map(|_| wlr_control::protocol::Stage::RecoveryRequired)
@@ -120,7 +123,7 @@ impl Server {
 
 /// Typed stage of a group member. A member whose native session is active
 /// but bound to no output waits for its output; a detaching one retires.
-pub(super) fn member_stage_v1(stage: MemberStage, bound: bool) -> wlr_control::protocol::Stage {
+pub(super) fn member_wire_stage(stage: MemberStage, bound: bool) -> wlr_control::protocol::Stage {
     use wlr_control::protocol::Stage as WireStage;
     match stage {
         MemberStage::Waiting => WireStage::WaitingForOutput,

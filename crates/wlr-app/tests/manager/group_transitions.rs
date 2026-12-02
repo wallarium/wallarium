@@ -151,7 +151,7 @@ fn forgetting_a_waiting_shared_member_keeps_its_state_until_release() {
     server.owe_transactions(&[String::from("B")].into());
 
     server
-        .request_v1(
+        .handle_request(
             &mut control::ControlConn::internal(),
             Request::ForgetOutput {
                 outputs: OutputSet::one("B").unwrap(),
@@ -171,7 +171,7 @@ fn forgetting_a_waiting_shared_member_keeps_its_state_until_release() {
         server.launches.contains(&owed_group),
         "A still wants its process"
     );
-    let status = server.status_v1(&mut control::WireCache::default());
+    let status = server.wire_status(&mut control::WireCache::default());
     assert_eq!(status.outputs.len(), 1);
     assert_eq!(status.outputs[0].name, "A");
     assert!(status.outputs[0].process.as_ref().unwrap().peers.is_empty());

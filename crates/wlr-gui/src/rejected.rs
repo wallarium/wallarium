@@ -18,7 +18,7 @@
 use std::{collections::BTreeMap, path::PathBuf};
 
 use wlr_control::protocol::{
-    ProblemCode, RejectedAssignment, RejectedCode, StatusV1, TransactionPhase,
+    ProblemCode, RejectedAssignment, RejectedCode, Status, TransactionPhase,
 };
 
 /// Which "what happened / what to do" pair the banner shows.
@@ -116,11 +116,7 @@ impl Rejection {
 
 /// The rejection the card of `output` shows, if any: its `last_rejected`,
 /// unless [`Accepted`] says it is outdated.
-pub fn for_output(
-    status: Option<&StatusV1>,
-    output: &str,
-    accepted: &Accepted,
-) -> Option<Rejection> {
+pub fn for_output(status: Option<&Status>, output: &str, accepted: &Accepted) -> Option<Rejection> {
     let entry = status?.outputs.iter().find(|o| o.name == output)?;
     let wire = entry.last_rejected.as_ref()?;
     let cause = entry.last_failure.as_ref().map(|problem| &problem.code);
@@ -203,8 +199,8 @@ mod tests {
         }
     }
 
-    fn status(outputs: Vec<OutputStatus>) -> StatusV1 {
-        StatusV1 {
+    fn status(outputs: Vec<OutputStatus>) -> Status {
+        Status {
             outputs,
             ..crate::test_support::empty_status()
         }

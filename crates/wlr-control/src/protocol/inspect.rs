@@ -8,7 +8,7 @@ use super::{FitSupport, PropertySchema};
 
 /// Result of `inspect`; also printed by `wallarium inspect --json` (without `type`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct InspectV1 {
+pub struct Inspect {
     /// Wallpaper kind.
     pub kind: ProjectKind,
     /// Project title.

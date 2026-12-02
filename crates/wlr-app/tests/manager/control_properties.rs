@@ -1,4 +1,4 @@
-//! v1 property commands over the real socket: commit in place and through a
+//! Property commands over the real socket: commit in place and through a
 //! re-preparation, preview and revert, presets, typed inspect of an output,
 //! `property-applied` events and preview coalescing.
 
@@ -41,7 +41,7 @@ pub(super) fn scene(fixture: &Fixture, output: &str) -> Assignment {
 
 fn set(name: &str, value: WireValue, mode: ApplyMode) -> Request {
     Request::SetProperty {
-        outputs: super::v1_set("CPU-1"),
+        outputs: super::one_output("CPU-1"),
         values: BTreeMap::from([(name.to_owned(), value)]),
         mode,
     }
@@ -222,7 +222,7 @@ fn preview_sends_without_saving_and_revert_restores_the_saved_value() {
     assert_eq!(command["property"]["revision"], revisions["tint"]);
     let Reply::Property { revisions, .. } = client
         .request(Request::RevertPreview {
-            outputs: super::v1_set("CPU-1"),
+            outputs: super::one_output("CPU-1"),
         })
         .unwrap()
     else {
@@ -238,7 +238,7 @@ fn preview_sends_without_saving_and_revert_restores_the_saved_value() {
     // Nothing previewed any more: revert sends nothing.
     let Reply::Property { revisions, .. } = client
         .request(Request::RevertPreview {
-            outputs: super::v1_set("CPU-1"),
+            outputs: super::one_output("CPU-1"),
         })
         .unwrap()
     else {
@@ -279,7 +279,7 @@ fn returning_a_separate_output_to_its_saved_color_clears_the_preview() {
 
         let Reply::Property { revisions, .. } = client
             .request(Request::RevertPreview {
-                outputs: super::v1_set("CPU-1"),
+                outputs: super::one_output("CPU-1"),
             })
             .unwrap()
         else {
@@ -292,14 +292,14 @@ fn returning_a_separate_output_to_its_saved_color_clears_the_preview() {
 
 #[test]
 fn resetting_a_set_restores_previewed_defaults_in_one_property_revision() {
-    use crate::manager_runtime::tests::v1;
+    use crate::manager_runtime::tests::run_accepted;
     use wlr_control::protocol::OutputSet;
 
     let (mut fixture, mut peers) = two_separate_tint_workers();
     let server = &mut fixture.server;
     let revision = server.revision;
     let outputs = OutputSet::new(vec!["A".into(), "B".into()]).unwrap();
-    v1(
+    run_accepted(
         server,
         Request::SetProperty {
             outputs: outputs.clone(),
@@ -314,7 +314,7 @@ fn resetting_a_set_restores_previewed_defaults_in_one_property_revision() {
     let ServerFrame::Result {
         reply: Reply::Property { outcome, revisions },
         ..
-    } = v1(
+    } = run_accepted(
         server,
         Request::ResetProperties {
             outputs: outputs.clone(),
@@ -332,7 +332,7 @@ fn resetting_a_set_restores_previewed_defaults_in_one_property_revision() {
     }
     assert_eq!(server.revision, revision, "the reset saved no override");
     assert!(matches!(
-        v1(server, Request::RevertPreview { outputs }).unwrap(),
+        run_accepted(server, Request::RevertPreview { outputs }).unwrap(),
         ServerFrame::Result {
             reply: Reply::Property { revisions, .. }, ..
         } if revisions.is_empty()
@@ -350,19 +350,19 @@ fn preview_without_a_running_wallpaper_and_preset_preview_are_refused() {
     assert_eq!(error.code, ErrorCode::PropertyRejected);
     assert_eq!(error.rejection, Some(WireRejection::NotSupported));
     let error = refused(client.request(Request::SelectPreset {
-        outputs: super::v1_set("CPU-1"),
+        outputs: super::one_output("CPU-1"),
         preset: None,
         mode: ApplyMode::Preview,
     }));
     assert_eq!(error.code, ErrorCode::NotSupported);
     let error = refused(client.request(Request::SelectPreset {
-        outputs: super::v1_set("CPU-1"),
+        outputs: super::one_output("CPU-1"),
         preset: Some(fixture.root.join("project-CPU-1")),
         mode: ApplyMode::Commit,
     }));
     assert_eq!(error.rejection, Some(WireRejection::UnknownPreset));
     let error = refused(client.request(Request::SetProperty {
-        outputs: super::v1_set("GONE"),
+        outputs: super::one_output("GONE"),
         values: BTreeMap::from([("tint".to_owned(), red())]),
         mode: ApplyMode::Commit,
     }));
@@ -396,10 +396,10 @@ fn select_preset_resets_pointer_only_when_the_preset_changes() {
 
     for (output, preset) in [("CPU-1", &presets[1]), ("CPU-2", &presets[0])] {
         server
-            .request_v1(
+            .handle_request(
                 &mut ControlConn::internal(),
                 Request::SelectPreset {
-                    outputs: super::v1_set(output),
+                    outputs: super::one_output(output),
                     preset: Some(preset.clone()),
                     mode: ApplyMode::Commit,
                 },
@@ -455,7 +455,7 @@ fn reprepare_commit_and_preset_selection_go_through_the_apply_transaction() {
         revision
     };
     let select_preset = |output| Request::SelectPreset {
-        outputs: super::v1_set(output),
+        outputs: super::one_output(output),
         preset: Some(preset.clone()),
         mode: ApplyMode::Commit,
     };
@@ -531,7 +531,7 @@ fn reprepare_commit_and_preset_selection_go_through_the_apply_transaction() {
 
 fn reset(names: Option<&[&str]>) -> Request {
     Request::ResetProperties {
-        outputs: super::v1_set("CPU-1"),
+        outputs: super::one_output("CPU-1"),
         names: names.map(|names| names.iter().map(|&name| name.to_owned()).collect()),
     }
 }
@@ -625,7 +625,7 @@ fn reset_properties_removes_the_user_value_and_the_preset_applies_again() {
     );
     // Unknown targets and an empty name list are refused before any offer.
     let error = refused(client.request(Request::ResetProperties {
-        outputs: super::v1_set("GONE"),
+        outputs: super::one_output("GONE"),
         names: None,
     }));
     assert_eq!(error.code, ErrorCode::UnknownOutput);
@@ -741,14 +741,14 @@ fn previews_of_one_output_coalesce_until_another_command_seals_them() {
     previews.coalesce(
         first,
         1,
-        super::v1_set("A"),
+        super::one_output("A"),
         BTreeMap::from([("speed".to_owned(), WireValue::Number(1.0))]),
         &queue,
     );
     previews.coalesce(
         second,
         2,
-        super::v1_set("A"),
+        super::one_output("A"),
         BTreeMap::from([
             ("speed".to_owned(), WireValue::Number(2.0)),
             ("show".to_owned(), WireValue::Bool(false)),
@@ -781,7 +781,7 @@ fn previews_of_one_output_coalesce_until_another_command_seals_them() {
     let (third, _third_peer) = UnixStream::pair().unwrap();
     let (fourth, _fourth_peer) = UnixStream::pair().unwrap();
     let (ordinary, _ordinary_peer) = UnixStream::pair().unwrap();
-    previews.coalesce(third, 3, super::v1_set("A"), BTreeMap::new(), &queue);
+    previews.coalesce(third, 3, super::one_output("A"), BTreeMap::new(), &queue);
     assert!(
         previews
             .enqueue(
@@ -789,24 +789,24 @@ fn previews_of_one_output_coalesce_until_another_command_seals_them() {
                 Queued {
                     stream: ordinary,
                     since: Instant::now(),
-                    incoming: control::Incoming::V1 {
+                    incoming: control::Incoming::Request {
                         id: 5,
                         real_since: Instant::now(),
                         request: Request::RevertPreview {
-                            outputs: super::v1_set("A"),
+                            outputs: super::one_output("A"),
                         },
                     },
                 }
             )
             .is_none()
     );
-    previews.coalesce(fourth, 4, super::v1_set("A"), BTreeMap::new(), &queue);
+    previews.coalesce(fourth, 4, super::one_output("A"), BTreeMap::new(), &queue);
     let queued: Vec<_> = receiver.try_iter().map(|queued| queued.incoming).collect();
     assert!(matches!(
         queued.as_slice(),
         [
             control::Incoming::Preview { .. },
-            control::Incoming::V1 { .. },
+            control::Incoming::Request { .. },
             control::Incoming::Preview { .. },
         ]
     ));
@@ -869,7 +869,7 @@ fn overlapping_preview_sets_execute_in_queue_order() {
 fn previews_of_a_set_coalesce_like_one_output() {
     let fixture = Fixture::new();
     let hub = Arc::new(Hub::new(
-        fixture.server.status_v1(&mut WireCache::default()),
+        fixture.server.wire_status(&mut WireCache::default()),
     ));
     let front = Arc::new(Front::new(
         hub,

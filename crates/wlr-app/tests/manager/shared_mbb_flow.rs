@@ -17,7 +17,7 @@ use wlr_control::protocol::{
 };
 
 fn status_code(server: &mut Server) -> Option<RejectedCode> {
-    let wire = server.status_v1(&mut super::super::super::control::WireCache::default());
+    let wire = server.wire_status(&mut super::super::super::control::WireCache::default());
     // A rejection of the Shared process shows on each of its outputs.
     let code = output_of(&wire, "A")
         .last_rejected
@@ -55,7 +55,7 @@ fn set_wallpaper_sound(
 ) -> u64 {
     let key = server.wallpaper_key_of("A").unwrap().to_owned();
     let audio = audio.wire();
-    let reply = v1(
+    let reply = run_accepted(
         server,
         Request::SetWallpaperAudio {
             wallpaper: key.clone(),
@@ -499,14 +499,14 @@ fn wallpaper_sound_waits_for_recover_when_both_shared_members_require_it() {
             )
             .unwrap();
     }
-    let status = server.status_v1(&mut super::super::super::control::WireCache::default());
+    let status = server.wire_status(&mut super::super::super::control::WireCache::default());
     for name in ["A", "B"] {
         assert_eq!(output_of(&status, name).stage, WireStage::RecoveryRequired);
         assert!(server.group_member_shows(name, &server.desired[name]));
     }
 
     // An unrelated first frame is still owed when the sound request settles.
-    v1(server, apply_request(&[other], Some("C"), None)).unwrap();
+    run_accepted(server, apply_request(&[other], Some("C"), None)).unwrap();
     assert!(server.rejections.owed("C").is_some());
     received_commands(&mut running_peer);
     let wanted = WallpaperAudio {
@@ -558,7 +558,7 @@ fn wallpaper_sound_waits_for_recover_when_both_shared_members_require_it() {
     );
     assert_eq!(group.worker.wallpaper_audio, initial);
 
-    let reply = v1(
+    let reply = run_accepted(
         server,
         Request::Recover {
             outputs: Some(OutputSet::new(vec!["A".into(), "B".into()]).unwrap()),
@@ -1307,7 +1307,7 @@ fn an_old_member_cleanup_timeout_keeps_the_candidate_showing_both_outputs() {
     assert!(server.group_running(RESTART_KEY));
     assert!(server.recovery.generation_history(running).is_some());
     let saved: Value = serde_json::from_slice(&server.store.read().unwrap().unwrap()).unwrap();
-    let status = server.status_v1(&mut super::super::super::control::WireCache::default());
+    let status = server.wire_status(&mut super::super::super::control::WireCache::default());
     let events = sound_transactions(server, revision);
     assert_eq!(events.len(), 2, "{events:?}");
     for name in ["A", "B"] {

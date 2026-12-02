@@ -17,7 +17,7 @@
 
 use std::collections::BTreeMap;
 
-use wlr_control::protocol::{Assignment, Fit, FitSupport, InspectV1, Position, Request, StatusV1};
+use wlr_control::protocol::{Assignment, Fit, FitSupport, Inspect, Position, Request, Status};
 
 /// Placement of one assignment, canonical: `position` only with `cover` and
 /// never the centre.
@@ -181,7 +181,7 @@ pub struct Offer {
 /// What the card offers for a wallpaper with `inspect` (when known): nothing
 /// before `inspect` or without a choice (fewer than two modes, e.g. Web: only
 /// `cover`); otherwise the wallpaper’s modes. The current mode stays visible.
-pub fn offer(inspect: Option<&InspectV1>, current: &Fit) -> Offer {
+pub fn offer(inspect: Option<&Inspect>, current: &Fit) -> Offer {
     let modes = inspect.map_or_else(Vec::new, |i| Takes::of(&i.capabilities.fit).modes());
     if modes.is_empty() {
         return Offer::default();
@@ -236,7 +236,7 @@ impl Memory {
     /// change drops is remembered; a remembered one comes back into a
     /// default assignment when the new wallpaper takes it. `status` is the
     /// state before the change.
-    pub fn settle(&mut self, status: Option<&StatusV1>, takes: Takes, request: &mut Request) {
+    pub fn settle(&mut self, status: Option<&Status>, takes: Takes, request: &mut Request) {
         if takes == Takes::Uninspected {
             return;
         }
@@ -295,8 +295,8 @@ mod tests {
         }
     }
 
-    fn inspect(fit: FitSupport) -> InspectV1 {
-        InspectV1 {
+    fn inspect(fit: FitSupport) -> Inspect {
+        Inspect {
             kind: ProjectKind::Scene,
             title: None,
             verdict: Verdict::Supported {},
@@ -322,8 +322,8 @@ mod tests {
         a
     }
 
-    fn status(assignments: Vec<Assignment>) -> StatusV1 {
-        StatusV1 {
+    fn status(assignments: Vec<Assignment>) -> Status {
+        Status {
             outputs: assignments
                 .into_iter()
                 .map(|desired| OutputStatus {
@@ -365,7 +365,7 @@ mod tests {
 
     /// The one assignment of the requests of a wallpaper change, settled.
     fn change(
-        status: &StatusV1,
+        status: &Status,
         memory: &mut Memory,
         outputs: &[&str],
         project: &str,

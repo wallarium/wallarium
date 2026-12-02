@@ -22,7 +22,7 @@ pub(super) mod output_owners;
 #[path = "manager_group_status.rs"]
 mod status;
 #[cfg(test)]
-use status::member_stage_v1;
+use status::member_wire_stage;
 pub(crate) use transitions::{Intent, Launch};
 
 /// A Shared process cannot show its content, found only after preparing it:
@@ -5519,12 +5519,12 @@ mod control_tests;
 mod runtime_tests;
 
 #[cfg(test)]
-mod stage_v1_tests {
-    use super::{MemberStage, member_stage_v1};
+mod stage_tests {
+    use super::{MemberStage, member_wire_stage};
     use wlr_control::protocol::Stage;
 
     #[test]
-    fn member_stages_map_to_typed_v1_stages() {
+    fn member_stages_map_to_wire_stages() {
         for (stage, bound, expected) in [
             (MemberStage::Waiting, false, Stage::WaitingForOutput),
             (MemberStage::Preparing, true, Stage::Preparing),
@@ -5541,7 +5541,7 @@ mod stage_v1_tests {
             (MemberStage::Failed, true, Stage::Failed),
         ] {
             assert_eq!(
-                member_stage_v1(stage, bound),
+                member_wire_stage(stage, bound),
                 expected,
                 "{stage:?} bound={bound}"
             );

@@ -229,14 +229,14 @@ mod tests {
 
     #[test]
     fn unknown_frame_source_is_a_status_decode_error() {
-        let status = wlr_control::protocol::StatusV1 {
+        let status = wlr_control::protocol::Status {
             outputs: vec![view("DP-1", Some(60.0), shown(60.0)).status.unwrap()],
             ..crate::test_support::empty_status()
         };
         let mut wire = serde_json::to_value(status).unwrap();
-        assert!(serde_json::from_value::<wlr_control::protocol::StatusV1>(wire.clone()).is_ok());
+        assert!(serde_json::from_value::<wlr_control::protocol::Status>(wire.clone()).is_ok());
         wire["outputs"][0]["frames"]["source"] = serde_json::json!("vrr-scanout");
-        assert!(serde_json::from_value::<wlr_control::protocol::StatusV1>(wire).is_err());
+        assert!(serde_json::from_value::<wlr_control::protocol::Status>(wire).is_err());
     }
 
     #[test]

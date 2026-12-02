@@ -1,4 +1,4 @@
-//! Protocol v2 server over a real Unix socket: the production accept thread,
+//! Control server over a real Unix socket: the production accept thread,
 //! intake, out-of-queue pool, snapshot hub and dispatch (`Server::dispatch`)
 //! in front of a CPU-only `Server`. Clients are `wlr_control::client` or raw
 //! frames. No GPU, compositor or wallpaper process; the one worker launch
@@ -15,7 +15,7 @@ use wlr_control::{
     client::{Client, ClientError, ClientOptions, Exchange},
     protocol::{
         Assignment as WireAssignment, Capability, ClientFrame, ClientHello, Event, OutputInfo,
-        Reply, Request, ServerFrame, Stage as WireStage, StatusV1, Transform,
+        Reply, Request, ServerFrame, Stage as WireStage, Status, Transform,
     },
 };
 
@@ -37,7 +37,7 @@ impl Harness {
         let listener = listener(&socket).unwrap();
         let wake = listener.try_clone().unwrap();
         let accept_stop = wlr_platform::StopToken::default();
-        let hub = Arc::new(Hub::new(server.status_v1(&mut WireCache::default())));
+        let hub = Arc::new(Hub::new(server.wire_status(&mut WireCache::default())));
         // As `serve`: mutating commands publish before they answer.
         server.hub = Some(Arc::clone(&hub));
         let front = Arc::new(Front::new(
@@ -47,7 +47,7 @@ impl Harness {
             server.latency.clock.clone(),
         ));
         let (accept, receiver) = queue
-            .spawn_v1(listener, accept_stop.clone(), front, server.waker.clone())
+            .spawn(listener, accept_stop.clone(), front, server.waker.clone())
             .unwrap();
         let dispatch_stop = wlr_platform::StopToken::default();
         let stopped = dispatch_stop.clone();
@@ -89,7 +89,7 @@ impl Harness {
         Client::new(&self.socket, ClientOptions::new("control-v2-test"))
     }
 
-    fn wait_for_output_launch(&self, name: &str) -> Arc<StatusV1> {
+    fn wait_for_output_launch(&self, name: &str) -> Arc<Status> {
         let deadline = Instant::now() + Duration::from_secs(10);
         loop {
             let (_, status) = self.hub.latest();
@@ -153,7 +153,7 @@ fn no_outputs() -> Lister {
     Box::new(|_| Ok(Vec::new()))
 }
 
-/// Raw v2 connection: write frames, read server frames line by line.
+/// Raw control connection: write frames, read server frames line by line.
 struct Raw {
     stream: UnixStream,
     reader: BufReader<UnixStream>,
@@ -335,7 +335,7 @@ fn status_is_served_from_the_snapshot_while_the_loop_waits_for_accept() {
     let client = harness.client();
     let Exchange::Offered(offer) = client
         .begin(Request::Stop {
-            outputs: Some(v1_set("A")),
+            outputs: Some(one_output("A")),
         })
         .unwrap()
     else {
@@ -585,7 +585,7 @@ fn set_and_remove_assignment_replace_and_forget_one_output() {
     assert!(new.generation.is_some());
     // Unknown output.
     match client.request(Request::RemoveAssignment {
-        outputs: v1_set("GONE"),
+        outputs: one_output("GONE"),
     }) {
         Err(ClientError::FailedAfterAccept(error) | ClientError::Refused(error)) => {
             assert_eq!(error.code, ErrorCode::UnknownOutput)
@@ -594,7 +594,7 @@ fn set_and_remove_assignment_replace_and_forget_one_output() {
     }
     let Reply::Accepted { revision, status } = client
         .request(Request::RemoveAssignment {
-            outputs: v1_set("NEW"),
+            outputs: one_output("NEW"),
         })
         .unwrap()
     else {
@@ -831,7 +831,7 @@ fn subscription_streams_snapshot_changes_and_lagged() {
     assert!(!status.outputs[0].paused.manual);
     client
         .request(Request::Pause {
-            outputs: Some(v1_set("A")),
+            outputs: Some(one_output("A")),
         })
         .unwrap();
     // Unrelated refreshes (diagnostics) may come first; the pause arrives as
@@ -861,7 +861,7 @@ fn subscription_streams_snapshot_changes_and_lagged() {
     // hang on the subscriber that does not read (caught by the nextest
     // timeout), so no wall-clock bound is needed here.
     for index in 0..64 {
-        let mut status = StatusV1::clone(&harness.hub.latest().1);
+        let mut status = Status::clone(&harness.hub.latest().1);
         status.diagnostics = Some(json!({"filler":big,"index":index}));
         assert!(harness.hub.publish(status));
     }
@@ -1078,16 +1078,16 @@ fn apply_carries_power_policies_and_the_manager_section() {
     assert_eq!(stored, StoredManagerPower::default());
 }
 
-#[path = "control_v1_properties.rs"]
+#[path = "control_properties.rs"]
 mod properties;
 
-#[path = "control_v1_shared.rs"]
+#[path = "control_shared.rs"]
 mod shared;
 
-#[path = "control_v1_install.rs"]
+#[path = "control_install.rs"]
 mod install_flow;
 
-#[path = "control_v1_rate.rs"]
+#[path = "control_rate.rs"]
 mod playback_rate;
 
 #[test]
@@ -1189,7 +1189,7 @@ fn set_settings_commits_on_accept_without_assignments_or_a_transaction() {
 
 #[test]
 fn automute_survives_status_edits_and_store_reopen() {
-    use super::tests::v1;
+    use super::tests::run_accepted;
     use wlr_control::protocol::{ManagerAudio, ManagerSettings};
 
     let mut fixture = Fixture::new();
@@ -1201,7 +1201,7 @@ fn automute_survives_status_edits_and_store_reopen() {
         let ServerFrame::Result {
             reply: Reply::Status(status),
             ..
-        } = v1(server, Request::SetSettings { manager }).unwrap()
+        } = run_accepted(server, Request::SetSettings { manager }).unwrap()
         else {
             panic!("set-settings returns status");
         };
@@ -1245,7 +1245,10 @@ fn automute_survives_status_edits_and_store_reopen() {
     fixture.server.memory_roots = memory_roots(&fixture.root);
     assert!(!fixture.server.desktop.manager().automute);
     assert_eq!(
-        fixture.server.status_v1(&mut WireCache::default()).settings,
+        fixture
+            .server
+            .wire_status(&mut WireCache::default())
+            .settings,
         status
     );
 }
@@ -1255,7 +1258,7 @@ fn automute_survives_status_edits_and_store_reopen() {
 /// manager without any service epoch, so no peer can be attested) is
 /// `not-supported`; a manager-wide error is `recovery-required`.
 #[test]
-fn v1_quiesce_refusals_carry_codes_and_change_nothing() {
+fn quiesce_refusals_carry_codes_and_change_nothing() {
     // Shared: the requester cannot be the attested service ExecStop.
     let mut fixture = Fixture::new();
     let (a, b) = (fixture.assignment("A"), fixture.assignment("B"));
@@ -1444,7 +1447,7 @@ fn desktop_policy_request_saves_the_mode() {
     );
 }
 
-/// `apply` over v1 takes only the current desired version; every older one
+/// `apply` takes only the current desired version; every older one
 /// is `invalid-request` before anything is queued.
 #[test]
 fn apply_with_an_older_desired_version_is_invalid_request() {
@@ -1470,8 +1473,8 @@ fn apply_with_an_older_desired_version_is_invalid_request() {
     restore(&mut fixture, harness);
 }
 
-/// A set of one output for a v2 request.
-fn v1_set(output: &str) -> wlr_control::protocol::OutputSet {
+/// A set of one output.
+fn one_output(output: &str) -> wlr_control::protocol::OutputSet {
     wlr_control::protocol::OutputSet::one(output).expect("a valid output name")
 }
 
@@ -1626,7 +1629,7 @@ fn forget_output_replies_with_the_offered_revision_before_state_cleanup() {
     raw.send(&ClientFrame::Request {
         id: 2,
         request: Request::ForgetOutput {
-            outputs: v1_set(output),
+            outputs: one_output(output),
         },
     });
     let Some(ServerFrame::Offer { id: 2, offer }) = raw.frame() else {
@@ -1715,7 +1718,7 @@ fn forget_output_reaps_a_waiting_active_worker_without_a_poll_error() {
     .unwrap();
     let Reply::Accepted { status, .. } = client
         .request(Request::ForgetOutput {
-            outputs: v1_set("GONE"),
+            outputs: one_output("GONE"),
         })
         .unwrap()
     else {
@@ -1762,7 +1765,7 @@ fn forget_output_removes_the_registry_entry() {
     let harness = serve(&mut fixture, ControlQueue::MANAGER, no_outputs());
     let client = harness.client();
     let forget = |name: &str| Request::ForgetOutput {
-        outputs: v1_set(name),
+        outputs: one_output(name),
     };
     match client.request(forget("DP-1")) {
         Err(ClientError::Refused(error)) => {

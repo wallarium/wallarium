@@ -18,7 +18,7 @@ use wlr_control::{
     framing::{FrameReader, write_frame},
     protocol::{
         Capability, ClientFrame, DesktopMode, DesktopPolicyStatus, PROTOCOL_VERSION, ServerFrame,
-        ServerHello, StatusV1,
+        ServerHello, Status,
     },
 };
 
@@ -151,8 +151,8 @@ impl TestServer {
     }
 }
 
-pub fn status(revision: u64) -> StatusV1 {
-    StatusV1 {
+pub fn status(revision: u64) -> Status {
+    Status {
         revision,
         durability_unknown: false,
         previous_owner_unconfirmed: false,

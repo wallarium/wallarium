@@ -11,7 +11,7 @@ use crate::manager_runtime::controller_audio::Slot;
 use crate::manager_runtime::group_runtime::output_owners::{GroupSlot, IndependentSlot, Owner};
 use crate::manager_runtime::group_runtime::transitions::seam;
 use crate::manager_runtime::tests::{
-    Fixture, apply_request, outputs, prepare_independent_ticket, v1, v1_reply,
+    Fixture, apply_request, outputs, prepare_independent_ticket, reply_before_poll, run_accepted,
     wait_for_cpu_worker_exit,
 };
 use std::io::Write as _;
@@ -632,7 +632,7 @@ fn accept_launch_behind_retiring_root(next_id: &str) -> RetiringRootLaunch {
 
     let launch = Launch::Group(next_id.to_owned());
     let server = fixture.server();
-    let reply = v1(server, apply_request(&next, None, None)).unwrap();
+    let reply = run_accepted(server, apply_request(&next, None, None)).unwrap();
     let ServerFrame::Result {
         reply: Reply::Accepted { revision, .. },
         ..
@@ -697,7 +697,7 @@ fn assert_shared_launch_expires_behind_retiring_root(next_id: &str) {
     assert_eq!(server.groups["desk"].worker.ticket.request, running);
     assert!(server.groups["desk"].worker.exit.is_none());
     assert!(server.recovery.has_generation(running));
-    let status = server.status_v1(&mut WireCache::default());
+    let status = server.wire_status(&mut WireCache::default());
     let failed = transaction_events(server);
     for name in names {
         assert_eq!(server.rejections.owed(name), None);
@@ -750,7 +750,7 @@ fn assert_shared_launch_expires_behind_retiring_root(next_id: &str) {
         .cpu_worker(&format!("@shared:{next_id}"));
     seam::hand_in_group_root(root, scopes);
     let server = fixture.server();
-    let reply = v1(server, Request::Recover { outputs: None }).unwrap();
+    let reply = run_accepted(server, Request::Recover { outputs: None }).unwrap();
     assert!(
         matches!(
             reply,
@@ -932,7 +932,7 @@ fn shared_launch_expiry_spares_the_output_of_an_already_detached_member() {
     );
     // A may still name the failed Shared launch it belongs to, but not the
     // old root's stuck cleanup.
-    let status = server.status_v1(&mut WireCache::default());
+    let status = server.wire_status(&mut WireCache::default());
     assert_ne!(
         output_of(&status, "A")
             .recovery
@@ -998,7 +998,7 @@ fn shared_handoff_fails_once_while_the_reaped_root_scope_is_still_held() {
     server.settle_transactions();
     assert_eq!(transaction_outcomes(server, revision), expected);
     assert!(server.recovery.has_generation(old));
-    let status = server.status_v1(&mut WireCache::default());
+    let status = server.wire_status(&mut WireCache::default());
     for name in ["A", "B"] {
         assert_eq!(
             output_of(&status, name).recovery.as_ref().unwrap().code,
@@ -1140,7 +1140,7 @@ fn assert_first_frame_waits_for_displaced_scope(outcome: ScopeOutcome) {
                 Some(RejectedCode::RecoveryRequired)
             )]
         );
-        let status = server.status_v1(&mut WireCache::default());
+        let status = server.wire_status(&mut WireCache::default());
         assert_eq!(
             output_of(&status, "A").recovery.as_ref().unwrap().code,
             ProblemCode::CleanupUnconfirmed
@@ -1191,7 +1191,7 @@ fn assert_first_frame_waits_for_displaced_scope(outcome: ScopeOutcome) {
     } else {
         assert_first_frame_commit(server, revision, &["A"]);
     }
-    let status = server.status_v1(&mut WireCache::default());
+    let status = server.wire_status(&mut WireCache::default());
     assert_eq!(
         output_of(&status, "A")
             .recovery
@@ -1692,7 +1692,7 @@ fn a_failed_apply_restores_the_saved_assignment_of_a_stopped_output() {
 
     seam::hand_in_output_candidate(worker);
     let apply = apply_request(std::slice::from_ref(&replacement), None, None);
-    let reply = v1(server, apply).unwrap();
+    let reply = run_accepted(server, apply).unwrap();
     let ServerFrame::Result {
         reply: Reply::Accepted { revision, .. },
         ..
@@ -1805,7 +1805,7 @@ fn a_failed_apply_restores_the_enabled_assignment_waiting_for_recover() {
     assert_eq!(server.rejections.owed("A"), None);
 
     seam::hand_in_output_candidate(worker);
-    let reply = v1(
+    let reply = run_accepted(
         server,
         apply_request(std::slice::from_ref(&replacement), None, None),
     )
@@ -1858,7 +1858,7 @@ fn a_failed_apply_restores_the_enabled_assignment_waiting_for_recover() {
     );
     assert_eq!(saved["enabled"], json!(["A"]));
     assert_eq!(saved["failures"]["A"], json!(previous_problem));
-    let status = server.status_v1(&mut crate::manager_runtime::control::WireCache::default());
+    let status = server.wire_status(&mut crate::manager_runtime::control::WireCache::default());
     let output = status
         .outputs
         .iter()
@@ -1904,7 +1904,7 @@ fn a_failed_apply_restores_the_enabled_assignment_waiting_for_recover() {
         Request::Start { outputs: None },
         apply_request(std::slice::from_ref(&saved_assignment), None, None),
     ] {
-        let error = v1(server, request).unwrap_err();
+        let error = run_accepted(server, request).unwrap_err();
         assert_eq!(
             crate::manager_runtime::control::error_code(&error, server.uncertain),
             wlr_control::protocol::ErrorCode::RecoveryRequired
@@ -1913,7 +1913,7 @@ fn a_failed_apply_restores_the_enabled_assignment_waiting_for_recover() {
     let (worker, _peer) = fixture.cpu_worker("A");
     let server = &mut fixture.server;
     seam::hand_in_output_candidate(worker);
-    let reply = v1(server, Request::Recover { outputs: None }).unwrap();
+    let reply = run_accepted(server, Request::Recover { outputs: None }).unwrap();
     assert!(matches!(
         reply,
         ServerFrame::Result {
@@ -1985,7 +1985,7 @@ fn a_failed_shared_replacement_retires_without_unblocking_the_restored_assignmen
     let (worker, mut root_peer) = fixture.failing_worker(&format!("@shared:{id}"));
     seam::hand_in_group_root(worker, scopes);
     let server = &mut fixture.server;
-    let reply = v1(server, apply_request(&assignments, None, None)).unwrap();
+    let reply = run_accepted(server, apply_request(&assignments, None, None)).unwrap();
     assert!(matches!(
         reply,
         ServerFrame::Result {
@@ -2054,7 +2054,7 @@ fn a_failed_shared_replacement_retires_without_unblocking_the_restored_assignmen
         assert!(seam::separate_starts().iter().all(|(name, _)| name != "A"));
         assert_eq!(seam::launches().len(), launch_count);
     }
-    let status = server.status_v1(&mut crate::manager_runtime::control::WireCache::default());
+    let status = server.wire_status(&mut crate::manager_runtime::control::WireCache::default());
     let output = status
         .outputs
         .iter()
@@ -2124,7 +2124,7 @@ fn accepted_assignment_does_not_wait_for_the_full_socket_of_a_superseded_worker(
 
     let request = Request::set_assignment(c.to_wire()).unwrap();
     let started = Instant::now();
-    let reply = v1_reply(server, request).unwrap();
+    let reply = reply_before_poll(server, request).unwrap();
     assert!(started.elapsed() < Duration::from_secs(1));
     let ServerFrame::Result {
         reply: Reply::Accepted { revision, .. },
@@ -2264,7 +2264,7 @@ fn assert_shared_root_hello_after_reply(timed_out: bool, settings_change: bool) 
         apply_request(&[next], None, None)
     };
     let server = &mut base.server;
-    let reply = v1_reply(server, request).unwrap();
+    let reply = reply_before_poll(server, request).unwrap();
     let accepted = match reply {
         ServerFrame::Result {
             reply: Reply::Accepted { revision, .. },
@@ -2748,7 +2748,7 @@ impl AudioHandoffFixture {
 fn accept_assignment(server: &mut Server, assignment: &Assignment) -> u64 {
     let assignment = assignment.to_wire();
     let request = Request::set_assignment(assignment).unwrap();
-    match v1(server, request).unwrap() {
+    match run_accepted(server, request).unwrap() {
         ServerFrame::Result {
             reply: Reply::Accepted { revision, .. },
             ..
@@ -3460,7 +3460,7 @@ fn a_member_detach_timeout_keeps_the_showing_separate_replacement() {
         assert_eq!(candidate.owned.id(), pid);
         assert_eq!(candidate.stop, WorkerStop::NotRequested);
         assert!(server.output_held_by_group("A"));
-        let status = server.status_v1(&mut WireCache::default());
+        let status = server.wire_status(&mut WireCache::default());
         assert_eq!(
             output_of(&status, "A").recovery.as_ref().unwrap().code,
             ProblemCode::CleanupUnconfirmed
@@ -3482,7 +3482,7 @@ fn a_member_detach_timeout_keeps_the_showing_separate_replacement() {
     assert!(server.state.outputs["A"].recovery_required.is_none());
     assert_eq!(server.candidates["A"].stage, Stage::Confirming);
 
-    let reply = v1(
+    let reply = run_accepted(
         server,
         Request::Recover {
             outputs: outputs(Some("A")),
@@ -4127,7 +4127,7 @@ fn stopping_a_separating_member_discards_its_late_prepared_without_failing_its_s
     let request = Request::Stop {
         outputs: Some(OutputSet::new(vec!["A".into()]).unwrap()),
     };
-    let reply = v1(server, request).unwrap();
+    let reply = run_accepted(server, request).unwrap();
     assert!(matches!(
         reply,
         ServerFrame::Result {
@@ -4434,7 +4434,7 @@ fn unreaped_unscoped_candidate_fails_the_waiting_revision_without_a_receipt() {
             assert!(server.recovery.has_generation(ticket.request));
         }
 
-        let status = fixture.server().status_v1(&mut WireCache::default());
+        let status = fixture.server().wire_status(&mut WireCache::default());
         let output = status
             .outputs
             .iter()
@@ -4743,7 +4743,7 @@ fn removing_the_reselected_assignment_detaches_the_separating_member() {
         outputs: OutputSet::new(vec!["A".into()]).unwrap(),
     };
     let server = fixture.server();
-    let reply = v1(server, request).expect("remove assignment for A");
+    let reply = run_accepted(server, request).expect("remove assignment for A");
     let ServerFrame::Result {
         reply: Reply::Accepted {
             revision: accepted_revision,
@@ -4866,7 +4866,7 @@ fn finish_enabling_shared(reject_group: bool) {
     let mut group_peer = supply_group_root(&mut fixture, "desk");
     let server = fixture.server();
     let before = server.revision;
-    let reply = v1(
+    let reply = run_accepted(
         server,
         Request::SetSettings {
             manager: ManagerSettings {
@@ -5164,7 +5164,7 @@ fn regrouping_fails_each_waiting_change_when_a_departing_member_times_out() {
         // A's cleanup blocks the shared launch, so C's change fails too.
         assert!(server.state.outputs["A"].recovery_required.is_some());
         assert!(server.state.outputs["C"].recovery_required.is_none());
-        let status = server.status_v1(&mut WireCache::default());
+        let status = server.wire_status(&mut WireCache::default());
         let c = status
             .outputs
             .iter()
@@ -5394,7 +5394,7 @@ fn retirement_of_the_previous_group_preserves_the_committed_members_state() {
     assert_eq!(a.connection, crate::manager::Connection::Present);
     assert!(a.running);
 
-    let reply = v1(
+    let reply = run_accepted(
         server,
         Request::Stop {
             outputs: Some(OutputSet::new(vec!["B".into()]).unwrap()),

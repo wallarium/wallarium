@@ -14,7 +14,7 @@ use std::{
 
 use anyhow::{Context, Result};
 use serde_json::{Value, json};
-use wlr_control::protocol::{self as v1, ErrorCode};
+use wlr_control::protocol::{self, ErrorCode};
 
 use super::{
     ApplyOrigin, ManagerCommand, Server, Stage, Worker, control, group_runtime::GroupWorker,
@@ -391,8 +391,8 @@ impl Server {
         &mut self,
         conn: &mut control::ControlConn<'_>,
         key: PathBuf,
-        audio: &v1::WallpaperAudio,
-        expected: Option<v1::WallpaperAudio>,
+        audio: &protocol::WallpaperAudio,
+        expected: Option<protocol::WallpaperAudio>,
         stop: &wlr_platform::StopToken,
     ) -> Result<()> {
         let invalid = |message: String| {
@@ -441,7 +441,7 @@ impl Server {
             .context("wallpaper key is not UTF-8")
             .map_err(|error| invalid(format!("{error:#}")))?
             .to_owned();
-        let config = json!({"version":v1::DESIRED_VERSION,"assignments":[],
+        let config = json!({"version":protocol::DESIRED_VERSION,"assignments":[],
             "wallpapers":{text:{"audio":sound.value()}}});
         self.request_with(
             conn,

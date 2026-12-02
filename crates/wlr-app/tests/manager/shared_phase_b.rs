@@ -64,8 +64,8 @@ fn generation(server: &Server) -> u64 {
     server.groups["desk"].worker.ticket.request
 }
 
-fn status(server: &Server) -> wlr_control::protocol::StatusV1 {
-    server.status_v1(&mut super::super::control::WireCache::default())
+fn status(server: &Server) -> wlr_control::protocol::Status {
+    server.wire_status(&mut super::super::control::WireCache::default())
 }
 
 #[test]
@@ -261,7 +261,7 @@ fn set_fps(server: &mut Server, output: &str, fps: u32) -> u64 {
     assignment.fps = fps;
     let wire = assignment.to_wire();
     let request = Request::set_assignment(wire).unwrap();
-    let reply = v1(server, request).expect("accepted set-assignment");
+    let reply = run_accepted(server, request).expect("accepted set-assignment");
     let ServerFrame::Result {
         reply: Reply::Accepted { revision, .. },
         ..
@@ -629,7 +629,7 @@ fn independent_apply_next_to_a_running_group_is_not_refused() {
     let c = fixture.base.assignment("C");
     let server = &mut fixture.base.server;
     let before = generation(server);
-    let result = v1(server, apply_request(&[c], Some("C"), None));
+    let result = run_accepted(server, apply_request(&[c], Some("C"), None));
     // Accepted: the CPU fixture has no engine to spawn, which is the only
     // possible failure here — never a rule of the Shared process.
     if let Err(error) = &result {
@@ -655,7 +655,7 @@ fn an_unchanged_apply_of_one_member_keeps_the_shared_process() {
     let before = generation(server);
     let member = server.desired["A"].clone();
     let revision = server.revision;
-    v1(server, apply_request(&[member], Some("A"), None))
+    run_accepted(server, apply_request(&[member], Some("A"), None))
         .expect("an unchanged member needs no launch");
     assert!(server.revision > revision, "accepted");
     assert_eq!(
@@ -681,7 +681,7 @@ fn dissolving_a_running_group_keeps_its_members_as_independent_outputs() {
         assert!(server.group_member_shows(name, &server.desired[name]));
         assert!(server.state.outputs[name].pending.is_none());
     }
-    v1(
+    run_accepted(
         server,
         Request::SetSettings {
             manager: wlr_control::protocol::ManagerSettings {
@@ -746,7 +746,7 @@ fn a_removed_member_detaches_alone_and_an_added_one_rebuilds() {
     let before = generation(server);
     let mut b = server.desired["B"].clone();
     b.project = other;
-    v1(server, apply_request(&[b], Some("B"), None)).expect("B changes recipe");
+    run_accepted(server, apply_request(&[b], Some("B"), None)).expect("B changes recipe");
     assert_eq!(planned_group(server, &["A", "C"]), "desk");
     let group = &server.groups["desk"];
     assert_eq!(group.worker.ticket.request, before, "no new generation");
@@ -783,7 +783,7 @@ fn a_removed_member_detaches_alone_and_an_added_one_rebuilds() {
     let server = &mut fixture.base.server;
     let mut c = server.desired["A"].clone();
     c.output = "C".into();
-    v1(server, apply_request(&[c], Some("C"), None)).expect("C joins the recipe");
+    run_accepted(server, apply_request(&[c], Some("C"), None)).expect("C joins the recipe");
     assert_eq!(planned_group(server, &["A", "B", "C"]), "desk");
     assert!(server.launches.contains(&Launch::Group("desk".into())));
     assert!(
@@ -1095,7 +1095,8 @@ fn recover_of_a_healthy_group_with_a_waiting_member_changes_nothing() {
     server.state.outputs.get_mut("A").unwrap().running = true;
     wait_for_output(server, "B");
     let revision = server.revision;
-    v1(server, Request::Recover { outputs: None }).expect("recover of a healthy group is accepted");
+    run_accepted(server, Request::Recover { outputs: None })
+        .expect("recover of a healthy group is accepted");
     assert!(server.revision > revision, "accepted");
     assert_eq!(generation(server), before, "no new generation");
     let group = &server.groups["desk"];
@@ -1556,7 +1557,7 @@ fn shared_off_alone_keeps_recovery_of_separating_members() {
     });
     server.events = Default::default();
     seam::record_separate_starts();
-    let reply = v1(
+    let reply = run_accepted(
         server,
         Request::SetSettings {
             manager: wlr_control::protocol::ManagerSettings {
@@ -1635,7 +1636,7 @@ fn shared_off_alone_keeps_recovery_of_separating_members() {
         assert!(!server.launches.contains(&Launch::Output(name.into())));
     }
     let previous = server.revision;
-    let reply = v1(
+    let reply = run_accepted(
         server,
         Request::Recover {
             outputs: Some(OutputSet::new(members.map(String::from).into()).unwrap()),
@@ -1699,7 +1700,7 @@ fn shared_on_alone_keeps_recovery_of_merging_outputs() {
             shared_processes: Some(shared_processes),
             ..Default::default()
         };
-        v1(
+        run_accepted(
             server,
             Request::SetSettings {
                 manager: settings(false),
@@ -1747,7 +1748,7 @@ fn shared_on_alone_keeps_recovery_of_merging_outputs() {
         } else {
             Request::SetSettings { manager }
         };
-        let reply = v1(server, request).expect("the Shared setting change is accepted");
+        let reply = run_accepted(server, request).expect("the Shared setting change is accepted");
         let accepted = match reply {
             ServerFrame::Result {
                 reply: Reply::Status(status),
@@ -1796,7 +1797,7 @@ fn shared_on_alone_keeps_recovery_of_merging_outputs() {
             assert_eq!(server.rejections.owed(name), None);
         }
 
-        let reply = v1(
+        let reply = run_accepted(
             server,
             Request::Recover {
                 outputs: Some(OutputSet::one("A").unwrap()),

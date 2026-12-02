@@ -10,7 +10,7 @@
 
 use std::collections::BTreeMap;
 
-use wlr_control::protocol::{Assignment, FPS_RANGE, FpsMode, PowerPolicy, Request, StatusV1};
+use wlr_control::protocol::{Assignment, FPS_RANGE, FpsMode, PowerPolicy, Request, Status};
 
 use crate::{
     assign::{self, AssignError, Settings},
@@ -388,7 +388,7 @@ pub fn command(
     kind: Kind,
     changes: &[Change],
     sources: &[Source],
-    status: Option<&StatusV1>,
+    status: Option<&Status>,
     bases: Option<&Bases>,
 ) -> Result<Request, AssignError> {
     if kind != Kind::Rate {
@@ -416,7 +416,7 @@ pub fn command(
 ///
 /// Returns an error when there is no assignment to save or a target output is invalid.
 pub fn settings_command(
-    status: Option<&StatusV1>,
+    status: Option<&Status>,
     edits: &[(String, Settings)],
     bases: Option<&Bases>,
 ) -> Result<Request, AssignError> {
@@ -432,7 +432,7 @@ pub fn settings_command(
 }
 
 fn settings_base(
-    status: Option<&StatusV1>,
+    status: Option<&Status>,
     bases: Option<&Bases>,
     output: &str,
 ) -> Result<Assignment, AssignError> {

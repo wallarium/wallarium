@@ -71,7 +71,7 @@ fn starting_or_recovering_a_member_keeps_its_stopped_peer_disabled() {
         let mut conn = control::ControlConn::internal();
         let stop = wlr_platform::StopToken::default();
         server
-            .request_v1(
+            .handle_request(
                 &mut conn,
                 Request::Stop {
                     outputs: Some(OutputSet::one("B").unwrap()),
@@ -92,7 +92,7 @@ fn starting_or_recovering_a_member_keeps_its_stopped_peer_disabled() {
         seam::assume_group_launches(true);
         seam::record_separate_starts();
         let launches = seam::launches().len();
-        server.request_v1(&mut conn, request, &stop).unwrap();
+        server.handle_request(&mut conn, request, &stop).unwrap();
         assert_eq!(server.enabled, [String::from("A")].into());
         assert_eq!(server.desired.get("B"), Some(&b));
         assert_eq!(server.rejections.owed("A"), Some(server.revision));
@@ -105,7 +105,7 @@ fn starting_or_recovering_a_member_keeps_its_stopped_peer_disabled() {
     }
 }
 
-fn status(client: &Client) -> StatusV1 {
+fn status(client: &Client) -> Status {
     let Reply::Status(status) = client.request(Request::Status {}).unwrap() else {
         panic!("status");
     };

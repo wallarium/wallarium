@@ -9,11 +9,11 @@ use wlr_control::protocol::{Stage as WireStage, Transition};
 
 /// Status with the candidate taken out: what the running generation alone
 /// shows.
-fn without_candidate(fixture: &mut MbbFixture) -> wlr_control::protocol::StatusV1 {
+fn without_candidate(fixture: &mut MbbFixture) -> wlr_control::protocol::Status {
     let candidate = fixture.server().group_candidates.remove("desk").unwrap();
     let status = fixture
         .server()
-        .status_v1(&mut super::super::super::control::WireCache::default());
+        .wire_status(&mut super::super::super::control::WireCache::default());
     fixture
         .server()
         .group_candidates
@@ -28,7 +28,7 @@ fn status_shows_the_running_generation_reconfiguring_while_a_candidate_prepares(
     let alone = without_candidate(&mut fixture);
     let status = fixture
         .server()
-        .status_v1(&mut super::super::super::control::WireCache::default());
+        .wire_status(&mut super::super::super::control::WireCache::default());
 
     for name in ["A", "B"] {
         let output = output_of(&status, name);
@@ -78,7 +78,7 @@ fn status_after_commit_shows_the_new_generation() {
             && server.group_candidates.is_empty()
     });
     let server = fixture.server();
-    let status = server.status_v1(&mut super::super::super::control::WireCache::default());
+    let status = server.wire_status(&mut super::super::super::control::WireCache::default());
     for member in members_of(&status) {
         assert_eq!(member.generation, Some(candidate), "{}", member.name);
         assert_eq!(member.stage, WireStage::Active, "{}", member.name);
@@ -171,7 +171,7 @@ fn desktop_mute_reaches_both_group_roots_during_preparation() {
             )
             .unwrap();
         server.poll_desktop_policy().unwrap();
-        let status = server.status_v1(&mut Default::default());
+        let status = server.wire_status(&mut Default::default());
         for member in members_of(&status) {
             assert_eq!(
                 server
@@ -316,7 +316,7 @@ fn shared_video_without_an_audio_track_releases_other_audio_and_keeps_members_ac
     server.poll_desktop_policy().unwrap();
     assert!(!server.signals.running().4);
     assert!(!server.desktop.muted());
-    let status = server.status_v1(&mut Default::default());
+    let status = server.wire_status(&mut Default::default());
     for name in ["A", "B"] {
         let output = output_of(&status, name);
         assert_eq!(output.generation, Some(running), "{name}");

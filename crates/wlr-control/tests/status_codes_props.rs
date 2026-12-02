@@ -9,7 +9,7 @@ use serde_json::{Value, json};
 use wlr_control::protocol::{
     DesktopMode, DesktopPolicyStatus, ManagerSettings, OutputStatus, Problem, ProblemCode,
     ProcessId, ProcessKind, ProcessRestart, ProcessStatus, PropertyKind, PropertySchema,
-    PropertyValue, RestartState, Stage, StatusV1,
+    PropertyValue, RestartState, Stage, Status,
 };
 
 /// Serializes, checks the exact JSON, and decodes back to an equal value.
@@ -77,8 +77,8 @@ fn problem_codes_are_kebab_case_and_distinct() {
     }
 }
 
-fn status_with_problems() -> StatusV1 {
-    StatusV1 {
+fn status_with_problems() -> Status {
+    Status {
         revision: 3,
         durability_unknown: false,
         previous_owner_unconfirmed: false,
@@ -142,14 +142,14 @@ fn status_problem_fields_carry_codes() {
         output["process"]["restart"]["reason"],
         json!({"code":"process-exited"})
     );
-    let decoded: StatusV1 = serde_json::from_value(wire.clone()).unwrap();
+    let decoded: Status = serde_json::from_value(wire.clone()).unwrap();
     assert_eq!(decoded, status);
     // The warning of a process running without sound is a code, not a
     // prefix of a text.
     let mut warned = wire.clone();
     warned["outputs"][0]["last_failure"] = json!({"code":"audio-disabled-after-failures",
         "message":"the sound of project /w/rain failed 3 times in a row"});
-    let decoded: StatusV1 = serde_json::from_value(warned).unwrap();
+    let decoded: Status = serde_json::from_value(warned).unwrap();
     assert_eq!(
         decoded.outputs[0].last_failure.as_ref().unwrap().code,
         ProblemCode::AudioDisabledAfterFailures
@@ -157,7 +157,7 @@ fn status_problem_fields_carry_codes() {
     // A text where a problem belongs is a parse error, not a silent loss.
     let mut text = wire;
     text["outputs"][0]["recovery"] = json!("run `manager recover`");
-    assert!(serde_json::from_value::<StatusV1>(text).is_err());
+    assert!(serde_json::from_value::<Status>(text).is_err());
 }
 
 fn schema(name: &str, kind: PropertyKind) -> PropertySchema {

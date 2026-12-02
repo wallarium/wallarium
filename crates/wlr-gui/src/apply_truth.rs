@@ -35,7 +35,7 @@ use std::{
 };
 
 use wlr_control::protocol::{
-    Assignment, OutputStatus, RejectedAssignment, RejectedCode, Request, Stage, StatusV1,
+    Assignment, OutputStatus, RejectedAssignment, RejectedCode, Request, Stage, Status,
     TransactionPhase,
 };
 
@@ -241,11 +241,11 @@ impl EarlyFailures {
 }
 
 /// The `last_rejected` record of `output` in `status`.
-fn record<'a>(status: Option<&'a StatusV1>, output: &str) -> Option<&'a RejectedAssignment> {
+fn record<'a>(status: Option<&'a Status>, output: &str) -> Option<&'a RejectedAssignment> {
     output_status(status, output)?.last_rejected.as_ref()
 }
 
-fn output_status<'a>(status: Option<&'a StatusV1>, output: &str) -> Option<&'a OutputStatus> {
+fn output_status<'a>(status: Option<&'a Status>, output: &str) -> Option<&'a OutputStatus> {
     status?.outputs.iter().find(|o| o.name == output)
 }
 
@@ -406,7 +406,7 @@ impl Feedback {
     /// Whether to show progress after a missing command result. An already
     /// reported failure may belong to this watch at a rollback revision that
     /// the current status has yet to reach.
-    pub fn should_show_progress(&self, batch: Batch, status: Option<&StatusV1>) -> bool {
+    pub fn should_show_progress(&self, batch: Batch, status: Option<&Status>) -> bool {
         self.watches.iter().any(|watch| {
             watch.batch == batch
                 && !self.early.iter().any(|event| {
@@ -438,7 +438,7 @@ impl Feedback {
     /// Reconciles a due batch with the freshly requested status, if available.
     /// A visible revision can still be activating. It gets one more interval
     /// to report an outcome before the watch ends.
-    pub fn expire(&mut self, batch: Batch, now: Instant, status: Option<&StatusV1>) -> Vec<Notice> {
+    pub fn expire(&mut self, batch: Batch, now: Instant, status: Option<&Status>) -> Vec<Notice> {
         if self
             .pending_deadline(batch)
             .is_none_or(|deadline| now < deadline)
@@ -483,7 +483,7 @@ impl Feedback {
     /// Matching `last_rejected`, `Failed` or `RecoveryRequired` still report failure.
     /// For a disconnected-only pending save, every desired assignment must match
     /// at or after the accepted revision. Superseded watches end quietly.
-    pub fn snapshot(&mut self, status: &StatusV1) -> Vec<Notice> {
+    pub fn snapshot(&mut self, status: &Status) -> Vec<Notice> {
         // Rollback records can carry a new revision and only name the project
         // and preset. Prefer the closest accepted revision, including an exact
         // match, when two requests could both account for one record.
@@ -636,11 +636,7 @@ impl Feedback {
     }
 
     /// A `transaction` event.
-    pub fn transaction(
-        &mut self,
-        status: Option<&StatusV1>,
-        event: Transaction<'_>,
-    ) -> Vec<Notice> {
+    pub fn transaction(&mut self, status: Option<&Status>, event: Transaction<'_>) -> Vec<Notice> {
         let output = event.output;
         let rolled_back = record(status, output).filter(|r| {
             !matches!(
@@ -791,7 +787,7 @@ pub struct Transaction<'a> {
 /// the record's, else as `activation-failed` (what a `failed` event means).
 /// The output's last failure can supply a more specific activation failure.
 pub fn rejection(
-    status: Option<&StatusV1>,
+    status: Option<&Status>,
     output: &str,
     project: Option<&Path>,
     preset: Option<&Path>,
@@ -843,8 +839,8 @@ mod tests {
     }
 
     /// eDP-1, HDMI-A-1 and DP-2 showing /w/old.
-    fn desk() -> StatusV1 {
-        StatusV1 {
+    fn desk() -> Status {
+        Status {
             revision: 10,
             outputs: vec![output("eDP-1"), output("HDMI-A-1"), output("DP-2")],
             ..crate::test_support::empty_status()
@@ -934,7 +930,7 @@ mod tests {
                 .accepted_pending_in(batch, &sent, revision, now);
             self.notices.extend(notices);
         }
-        fn transaction(&mut self, status: &StatusV1, event: Transaction<'_>) {
+        fn transaction(&mut self, status: &Status, event: Transaction<'_>) {
             let notices = self.feedback.transaction(Some(status), event);
             self.notices.extend(notices);
         }
@@ -1022,7 +1018,7 @@ mod tests {
         assert!(window.feedback.has_accepted_pending(Kind::Wallpaper));
         assert!(window.feedback.is_waiting(batch));
 
-        let mut status = StatusV1 {
+        let mut status = Status {
             revision: 10,
             outputs: vec![OutputStatus {
                 connected: false,
@@ -1067,9 +1063,9 @@ mod tests {
         assert!(!window.feedback.has_accepted_pending(Kind::Wallpaper));
     }
 
-    fn active_dp1_status(revision: u64, project: &str) -> StatusV1 {
+    fn active_dp1_status(revision: u64, project: &str) -> Status {
         let assignment = Assignment::new("DP-1", project);
-        StatusV1 {
+        Status {
             revision,
             outputs: vec![OutputStatus {
                 name: "DP-1".into(),
@@ -1771,7 +1767,7 @@ mod tests {
 
     /// The desk with a rollback of `output` saved at `revision` (published
     /// before its `failed` event).
-    fn rolled(output: &str, revision: u64) -> StatusV1 {
+    fn rolled(output: &str, revision: u64) -> Status {
         let mut st = desk();
         if let Some(o) = st.outputs.iter_mut().find(|o| o.name == output) {
             o.last_rejected = Some(RejectedAssignment {

@@ -3,7 +3,9 @@
 use super::*;
 use crate::manager_runtime::tests::Fixture;
 #[cfg(target_os = "linux")]
-use crate::manager_runtime::tests::{accept_offer, apply_request, dispatch_v1, outputs, v1};
+use crate::manager_runtime::tests::{
+    accept_offer, apply_request, dispatch_request, outputs, run_accepted,
+};
 #[cfg(target_os = "linux")]
 use wlr_control::protocol::Request;
 
@@ -1326,7 +1328,7 @@ fn failed_fence_probe_allows_independent_workers_but_no_sharing_or_retry() {
         ]),
     );
 
-    fixture.server.engine = super::super::control_v1_tests::recording_engine(&fixture.root);
+    fixture.server.engine = super::super::control_tests::recording_engine(&fixture.root);
     let ticket = Ticket {
         request: 11,
         connection: 0,
@@ -1367,7 +1369,7 @@ fn scope_create_error_leaves_later_independent_launches_unfenced() {
     assert_eq!(status["policy"], "unsupported");
     assert_eq!(status["unsupported_reason"], bounded(&error));
 
-    fixture.server.engine = super::super::control_v1_tests::recording_engine(&fixture.root);
+    fixture.server.engine = super::super::control_tests::recording_engine(&fixture.root);
     let worker = fixture.server.spawn(&assignment, ticket).unwrap();
     fixture.server.candidates.insert("A".into(), worker);
     assert!(fixture.server.recovery.generations[&11].scope.is_none());
@@ -1490,7 +1492,7 @@ fn recovery_revision_r3_real_start_and_rejected_apply_keep_active_recovery_inten
             let mut replacement = assignment.clone();
             replacement.fps = 15;
             assert!(
-                v1(
+                run_accepted(
                     &mut fixture.server,
                     apply_request(&[replacement], Some("A"), None)
                 )
@@ -1501,14 +1503,14 @@ fn recovery_revision_r3_real_start_and_rejected_apply_keep_active_recovery_inten
             assert_eq!(fixture.server.revision, before_revision);
             assert_eq!(fixture.server.desired, before_desired);
         } else {
-            v1(
+            run_accepted(
                 &mut fixture.server,
                 Request::Start {
                     outputs: outputs(Some("A")),
                 },
             )
             .unwrap();
-            v1(
+            run_accepted(
                 &mut fixture.server,
                 Request::Start {
                     outputs: outputs(Some("A")),
@@ -1570,7 +1572,7 @@ fn recovery_revision_r4_quiesce_commits_both_scope_receipts_in_one_revision() {
     fixture.server.persist(None, true).unwrap();
     let (controller, mut peer) = UnixStream::pair().unwrap();
     let client = thread::spawn(move || accept_offer(&mut peer));
-    dispatch_v1(&mut fixture.server, &controller, Request::Quiesce {}).unwrap();
+    dispatch_request(&mut fixture.server, &controller, Request::Quiesce {}).unwrap();
     client.join().unwrap();
     let accepted_revision = fixture.server.quiesce.as_ref().unwrap().from_revision;
     for name in ["A", "B"] {

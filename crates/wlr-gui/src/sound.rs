@@ -8,10 +8,10 @@
 //! `audio.analysis` of the wallpaper's record (`status.wallpapers`), edited
 //! through [`crate::wallpaper_audio`].
 
-use wlr_control::protocol::{AnalysisState, AnalysisUnavailableCode, InspectV1, StatusV1, Support};
+use wlr_control::protocol::{AnalysisState, AnalysisUnavailableCode, Inspect, Status, Support};
 
 /// The analysis state of `output`; `None` while the manager has not reported it.
-pub fn analysis_state<'a>(status: Option<&'a StatusV1>, output: &str) -> Option<&'a AnalysisState> {
+pub fn analysis_state<'a>(status: Option<&'a Status>, output: &str) -> Option<&'a AnalysisState> {
     status?
         .outputs
         .iter()
@@ -93,7 +93,7 @@ fn not_reactive() -> String {
 /// Unsupported wallpapers report that limitation regardless of status.
 /// While inspection is pending, the state line follows the manager's status.
 pub fn card(
-    inspect: Option<&InspectV1>,
+    inspect: Option<&Inspect>,
     state: Option<&AnalysisState>,
     saved_off: bool,
 ) -> SoundCard {
@@ -121,9 +121,9 @@ mod tests {
     use super::*;
     use crate::i18n::{Language, translate_in};
 
-    fn inspect(audio_reactive: Support) -> InspectV1 {
+    fn inspect(audio_reactive: Support) -> Inspect {
         // Exercise the same wallpaper inspection shape the manager sends.
-        let mut inspect: InspectV1 = serde_json::from_value(json!({
+        let mut inspect: Inspect = serde_json::from_value(json!({
             "kind": "scene",
             "title": null,
             "verdict": {"type": "supported"},
@@ -283,7 +283,7 @@ mod tests {
                 "audio": audio,
             })
         };
-        let status: StatusV1 = serde_json::from_value(json!({
+        let status: Status = serde_json::from_value(json!({
             "revision": 3,
             "durability_unknown": false,
             "previous_owner_unconfirmed": false,

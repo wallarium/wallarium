@@ -671,7 +671,7 @@ fn blocked_media_fanout_yields_to_control() {
             .try_send(Queued {
                 stream,
                 since: started,
-                incoming: control::Incoming::V1 {
+                incoming: control::Incoming::Request {
                     id: 1,
                     request: Request::Stop {
                         outputs: tests::outputs(Some(READY)),

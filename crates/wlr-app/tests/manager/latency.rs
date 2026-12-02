@@ -1,7 +1,7 @@
 //! CPU-only request timing with the production intake and a fake worker.
 
 use super::{
-    control_v1_tests::fake_engine,
+    control_tests::fake_engine,
     latency::{Outcome, ReplyDelivery},
     tests::Fixture,
     *,
@@ -148,7 +148,7 @@ fn received_to_spawn_includes_queue_wait_and_durable_store() {
         fixture.server.latency.emitted.is_empty(),
         "waits for the child"
     );
-    super::tests::v1(&mut fixture.server, remove_assignment()).unwrap();
+    super::tests::run_accepted(&mut fixture.server, remove_assignment()).unwrap();
     // The fake engine exits without retirement receipts.
     let _ = fixture.server.poll();
     let [trace] = fixture.server.latency.emitted.as_slice() else {

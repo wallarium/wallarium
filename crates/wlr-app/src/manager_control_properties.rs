@@ -1,4 +1,4 @@
-//! v2 property commands: `set-property`, `select-preset`,
+//! Property commands: `set-property`, `select-preset`,
 //! `reset-properties`, `revert-preview` over the manager's property entry
 //! points (`manager_properties.rs`), and the coalescing of previews in front
 //! of the queue.
@@ -27,13 +27,14 @@ use std::{
 use anyhow::{Context, Result};
 use serde_json::json;
 use wlr_content::{AppliedNote, ApplyOutcome, PropertyRejection, RejectionCode};
+use wlr_control::protocol;
 
 use super::super::properties::PropertyPreview;
 use super::super::rejection::process_changes;
 use super::{
     ApplyOrigin, ControlConn, ControlSender, ErrorCode, Event, Incoming, ManagerCommand, Queued,
-    Refusal, Reply, ReplyKind, Request, Server, WIRE_VERSION, WRITE_WAIT, refuse_busy_v1, v1,
-    write_error, write_reply,
+    Refusal, Reply, ReplyKind, Request, Server, WIRE_VERSION, WRITE_WAIT, refuse_busy, write_error,
+    write_reply,
 };
 use crate::config::{self, Assignment};
 
@@ -49,7 +50,7 @@ impl ControlConn<'_> {
     /// Sends a property result to the requesting peer.
     fn property(
         &mut self,
-        outcome: v1::PropertyOutcome,
+        outcome: protocol::PropertyOutcome,
         revisions: BTreeMap<String, u64>,
     ) -> Result<()> {
         let (stream, id) = self.peer()?;
@@ -59,7 +60,7 @@ impl ControlConn<'_> {
 
 impl Server {
     /// Executes a queued property command.
-    pub(super) fn property_v1(
+    pub(super) fn property_command(
         &mut self,
         conn: &mut ControlConn<'_>,
         request: Request,
@@ -85,9 +86,9 @@ impl Server {
                 let values = store_values(values);
                 self.validate_property_values(&subject.output, &values)?
                     .map_err(rejected)?;
-                if mode == v1::ApplyMode::Preview {
+                if mode == protocol::ApplyMode::Preview {
                     let revisions = self.preview_set(&[subject], &values)?;
-                    return conn.property(v1::PropertyOutcome::Applied, revisions);
+                    return conn.property(protocol::PropertyOutcome::Applied, revisions);
                 }
                 if let Some(group) = &subject.group {
                     // A commit changes only this output's assignment; its
@@ -118,7 +119,7 @@ impl Server {
                 let subject = self.property_subject(one(&outputs))?;
                 let output = subject.output.clone();
                 anyhow::ensure!(
-                    mode == v1::ApplyMode::Commit,
+                    mode == protocol::ApplyMode::Commit,
                     Refusal::new(
                         ErrorCode::NotSupported,
                         "a preset always re-prepares the wallpaper; select it with mode commit",
@@ -142,7 +143,7 @@ impl Server {
                         conn,
                         &[subject],
                         |name| reset_includes(names.as_deref(), name),
-                        v1::ApplyMode::Commit,
+                        protocol::ApplyMode::Commit,
                     );
                 }
                 if let Some(group) = &subject.group {
@@ -154,7 +155,7 @@ impl Server {
             }
             Request::RevertPreview { outputs } => {
                 let subject = self.property_subject(one(&outputs))?;
-                self.restore_set_previews(conn, &[subject], |_| true, v1::ApplyMode::Preview)
+                self.restore_set_previews(conn, &[subject], |_| true, protocol::ApplyMode::Preview)
             }
             other => Err(Refusal::new(
                 ErrorCode::Internal,
@@ -203,9 +204,9 @@ impl Server {
                     self.validate_property_values(&subject.output, &values)?
                         .map_err(rejected)?;
                 }
-                if mode == v1::ApplyMode::Preview {
+                if mode == protocol::ApplyMode::Preview {
                     let revisions = self.preview_set(subjects, &values)?;
-                    return conn.property(v1::PropertyOutcome::Applied, revisions);
+                    return conn.property(protocol::PropertyOutcome::Applied, revisions);
                 }
                 if groups.is_empty() {
                     let mut in_place = true;
@@ -220,7 +221,7 @@ impl Server {
                     if in_place {
                         self.offer_next_revision(conn, stop)?;
                         let revisions = self.commit_in_place_set(&independent, &values)?;
-                        return conn.property(v1::PropertyOutcome::Applied, revisions);
+                        return conn.property(protocol::PropertyOutcome::Applied, revisions);
                     }
                 }
                 let next = subjects
@@ -246,7 +247,7 @@ impl Server {
             }
             Request::SelectPreset { preset, mode, .. } => {
                 anyhow::ensure!(
-                    mode == v1::ApplyMode::Commit,
+                    mode == protocol::ApplyMode::Commit,
                     Refusal::new(
                         ErrorCode::NotSupported,
                         "a preset always re-prepares the wallpaper; select it with mode commit",
@@ -279,13 +280,13 @@ impl Server {
                         conn,
                         subjects,
                         |name| reset_includes(names.as_deref(), name),
-                        v1::ApplyMode::Commit,
+                        protocol::ApplyMode::Commit,
                     );
                 }
                 self.reprepare_set(conn, &next, &groups, SetEdit::Reset(names.as_deref()), stop)
             }
             Request::RevertPreview { .. } => {
-                self.restore_set_previews(conn, subjects, |_| true, v1::ApplyMode::Preview)
+                self.restore_set_previews(conn, subjects, |_| true, protocol::ApplyMode::Preview)
             }
             other => Err(Refusal::new(
                 ErrorCode::Internal,
@@ -376,13 +377,13 @@ impl Server {
         conn: &mut ControlConn<'_>,
         subjects: &[PropertySubject],
         includes: impl Fn(&str) -> bool,
-        mode: v1::ApplyMode,
+        mode: protocol::ApplyMode,
     ) -> Result<()> {
         let mut revisions = BTreeMap::new();
         for (key, subject) in property_workers(subjects) {
             self.restore_previewed(&key, &subject.output, &includes, mode, &mut revisions)?;
         }
-        conn.property(v1::PropertyOutcome::Applied, revisions)
+        conn.property(protocol::PropertyOutcome::Applied, revisions)
     }
 
     /// Applies the `next` assignments of several outputs through one `apply`
@@ -480,7 +481,7 @@ impl Server {
                     output,
                     output,
                     |_| true,
-                    v1::ApplyMode::Preview,
+                    protocol::ApplyMode::Preview,
                     &mut revisions,
                 ) {
                     eprintln!("manager: reverting the preview of output {output}: {error:#}");
@@ -500,9 +501,9 @@ impl Server {
             }
         }
         let mode = if matches!(edit, SetEdit::Reset(_)) {
-            v1::ApplyMode::Commit
+            protocol::ApplyMode::Commit
         } else {
-            v1::ApplyMode::Preview
+            protocol::ApplyMode::Preview
         };
         for output in restore {
             let failure = if let Some(group) = self.desired_group_of(&output) {
@@ -525,7 +526,7 @@ impl Server {
     }
 
     /// Runs one coalesced preview and answers its latest waiter.
-    pub(super) fn preview_v1(&mut self, pending: PendingPreview, stop: &wlr_platform::StopToken) {
+    pub(super) fn run_preview(&mut self, pending: PendingPreview, stop: &wlr_platform::StopToken) {
         let PendingPreview {
             outputs,
             values,
@@ -535,13 +536,13 @@ impl Server {
         if stream.set_write_timeout(Some(WRITE_WAIT)).is_err() {
             return;
         }
-        let mut conn = ControlConn::v1(&stream, id, ReplyKind::Property);
+        let mut conn = ControlConn::with_kind(&stream, id, ReplyKind::Property);
         let request = Request::SetProperty {
             outputs,
             values,
-            mode: v1::ApplyMode::Preview,
+            mode: protocol::ApplyMode::Preview,
         };
-        if let Err(error) = self.property_v1(&mut conn, request, stop) {
+        if let Err(error) = self.property_command(&mut conn, request, stop) {
             conn.fail(&error, self.uncertain);
         }
     }
@@ -599,7 +600,7 @@ impl Server {
             &format!("@shared:{group}"),
             &first,
             |_| true,
-            v1::ApplyMode::Preview,
+            protocol::ApplyMode::Preview,
             revisions,
         )
     }
@@ -626,7 +627,7 @@ impl Server {
             super::super::properties::PropertyPlan::InPlace => {
                 self.offer_next_revision(conn, stop)?;
                 let revisions = self.commit_in_place(output, values)?;
-                conn.property(v1::PropertyOutcome::Applied, revisions)
+                conn.property(protocol::PropertyOutcome::Applied, revisions)
             }
             super::super::properties::PropertyPlan::Reprepare { assignment, .. } => {
                 self.reprepare(conn, output, &assignment, stop)
@@ -670,7 +671,7 @@ impl Server {
             .cloned()
             .collect();
         let revisions = self.reset_in_place(output, &removed, changes)?;
-        conn.property(v1::PropertyOutcome::Applied, revisions)
+        conn.property(protocol::PropertyOutcome::Applied, revisions)
     }
 
     /// Applies `assignment` to `output` through the ordinary `apply`
@@ -697,7 +698,7 @@ impl Server {
 }
 
 /// The output set of a property command.
-fn property_outputs(request: &Request) -> Option<&v1::OutputSet> {
+fn property_outputs(request: &Request) -> Option<&protocol::OutputSet> {
     match request {
         Request::SetProperty { outputs, .. }
         | Request::SelectPreset { outputs, .. }
@@ -709,7 +710,7 @@ fn property_outputs(request: &Request) -> Option<&v1::OutputSet> {
 
 /// The one output of a property command's set (a set of several takes
 /// [`Server::property_set`]).
-fn one(outputs: &v1::OutputSet) -> &str {
+fn one(outputs: &protocol::OutputSet) -> &str {
     outputs.as_slice().first().map_or("", String::as_str)
 }
 
@@ -758,18 +759,18 @@ fn rejected(rejection: PropertyRejection) -> anyhow::Error {
     refusal.into()
 }
 
-fn rejection_code(code: RejectionCode) -> v1::RejectionCode {
+fn rejection_code(code: RejectionCode) -> protocol::RejectionCode {
     match code {
-        RejectionCode::UnknownProperty => v1::RejectionCode::UnknownProperty,
-        RejectionCode::TypeMismatch => v1::RejectionCode::TypeMismatch,
-        RejectionCode::OutOfRange => v1::RejectionCode::OutOfRange,
-        RejectionCode::NoSuchOption => v1::RejectionCode::NoSuchOption,
-        RejectionCode::UnknownPreset => v1::RejectionCode::UnknownPreset,
-        RejectionCode::NotSupported => v1::RejectionCode::NotSupported,
+        RejectionCode::UnknownProperty => protocol::RejectionCode::UnknownProperty,
+        RejectionCode::TypeMismatch => protocol::RejectionCode::TypeMismatch,
+        RejectionCode::OutOfRange => protocol::RejectionCode::OutOfRange,
+        RejectionCode::NoSuchOption => protocol::RejectionCode::NoSuchOption,
+        RejectionCode::UnknownPreset => protocol::RejectionCode::UnknownPreset,
+        RejectionCode::NotSupported => protocol::RejectionCode::NotSupported,
     }
 }
 
-fn store_values(values: BTreeMap<String, v1::PropertyValue>) -> StoreValues {
+fn store_values(values: BTreeMap<String, protocol::PropertyValue>) -> StoreValues {
     values
         .into_iter()
         .map(|(name, value)| (name, config::property_from_wire(value)))
@@ -784,17 +785,17 @@ pub(in super::super) fn property_applied(
     sent: Option<(&wlr_content::PropertyValue, bool)>,
 ) -> Result<Event> {
     let outcome = match &result.outcome {
-        ApplyOutcome::Applied { note } => v1::LiveOutcome::Applied {
-            note: note.map(|AppliedNote::NoConsumer| v1::AppliedNote::NoConsumer),
+        ApplyOutcome::Applied { note } => protocol::LiveOutcome::Applied {
+            note: note.map(|AppliedNote::NoConsumer| protocol::AppliedNote::NoConsumer),
         },
-        ApplyOutcome::Rejected { reason } => v1::LiveOutcome::Rejected {
+        ApplyOutcome::Rejected { reason } => protocol::LiveOutcome::Rejected {
             code: rejection_code(reason.code),
             message: reason.message.clone(),
         },
-        ApplyOutcome::NeedsReprepare => v1::LiveOutcome::NeedsReprepare {},
+        ApplyOutcome::NeedsReprepare => protocol::LiveOutcome::NeedsReprepare {},
     };
     let value = sent.map(|(value, _)| config::property_to_wire(value));
-    let target = v1::Target::Output(output.to_owned());
+    let target = protocol::Target::Output(output.to_owned());
     Ok(Event::PropertyApplied {
         target,
         revision: result.revision,
@@ -828,8 +829,8 @@ struct PreviewState {
 
 /// Merged values of one output set and its most recent waiter.
 pub(in super::super) struct PendingPreview {
-    pub(in super::super) outputs: v1::OutputSet,
-    pub(in super::super) values: BTreeMap<String, v1::PropertyValue>,
+    pub(in super::super) outputs: protocol::OutputSet,
+    pub(in super::super) values: BTreeMap<String, protocol::PropertyValue>,
     pub(in super::super) stream: UnixStream,
     pub(in super::super) id: u64,
 }
@@ -846,13 +847,14 @@ impl Previews {
         self: &Arc<Self>,
         stream: UnixStream,
         id: u64,
-        outputs: v1::OutputSet,
-        values: BTreeMap<String, v1::PropertyValue>,
+        outputs: protocol::OutputSet,
+        values: BTreeMap<String, protocol::PropertyValue>,
         queue: &ControlSender,
     ) {
         let mut names: Vec<String> = outputs.into();
         names.sort_unstable();
-        let outputs = v1::OutputSet::new(names).expect("sorting preserves a valid output set");
+        let outputs =
+            protocol::OutputSet::new(names).expect("sorting preserves a valid output set");
         let mut state = self.lock();
         let open = state.open;
         if let Some(pending) = open
@@ -867,7 +869,7 @@ impl Previews {
                 &replaced,
                 replaced_id,
                 Reply::Property {
-                    outcome: v1::PropertyOutcome::Superseded,
+                    outcome: protocol::PropertyOutcome::Superseded,
                     revisions: BTreeMap::new(),
                 },
             );
@@ -880,7 +882,7 @@ impl Previews {
                 write_error(
                     &stream,
                     Some(id),
-                    v1::ErrorBody::new(ErrorCode::Internal, format!("socket clone: {error}")),
+                    protocol::ErrorBody::new(ErrorCode::Internal, format!("socket clone: {error}")),
                 );
                 return;
             }
@@ -897,7 +899,7 @@ impl Previews {
         };
         if queue.try_send(queued).is_err() {
             drop(state);
-            refuse_busy_v1(&stream, id, "manager busy: control queue is full");
+            refuse_busy(&stream, id, "manager busy: control queue is full");
             return;
         }
         // Dispatch takes the same lock before looking up the marker's ticket.

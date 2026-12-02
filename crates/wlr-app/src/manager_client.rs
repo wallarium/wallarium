@@ -30,7 +30,7 @@ pub(super) fn run(directory: &Path, cli: &Value) -> Result<()> {
         directory.join("manager.sock"),
         ClientOptions::new(CLIENT_NAME),
     );
-    let request = match v2_request(cli)? {
+    let request = match request_from_cli(cli)? {
         Some(request) => request,
         // `set-settings --shared-processes`: the other settings as status
         // reports them, with this one changed.
@@ -164,7 +164,7 @@ fn refused(error: &ErrorBody, accepted: bool) -> Result<()> {
 /// The control protocol form of a CLI request already validated by `manager_runtime::cli`;
 /// `None` for `set-settings --shared-processes`, which needs the current
 /// settings first.
-fn v2_request(cli: &Value) -> Result<Option<Request>> {
+fn request_from_cli(cli: &Value) -> Result<Option<Request>> {
     let outputs = cli["outputs"]
         .as_array()
         .map(|names| {
@@ -635,7 +635,7 @@ mod tests {
 
     #[test]
     fn set_settings_config_passes_automute_to_the_manager() {
-        let request = v2_request(&json!({
+        let request = request_from_cli(&json!({
             "command":"set-settings",
             "outputs":null,
             "config":{"audio":{"automute":false}},
@@ -684,7 +684,8 @@ mod tests {
             (Value::Null, "manager settings must be an object"),
         ] {
             let cli = json!({"command":"set-settings","outputs":null,"config":config});
-            let error = v2_request(&cli).expect_err("malformed settings must fail before sending");
+            let error =
+                request_from_cli(&cli).expect_err("malformed settings must fail before sending");
             assert!(
                 format!("{error:#}").contains(diagnostic),
                 "{cli}: {error:#}"
@@ -706,7 +707,7 @@ mod tests {
                 "config":{"assignments":{"A":assignment("A")},"group":"desk"}}),
             json!({"command":"set-settings","outputs":null,"config":{"shared_process":false}}),
         ] {
-            assert!(v2_request(&cli).is_err(), "{cli}");
+            assert!(request_from_cli(&cli).is_err(), "{cli}");
         }
     }
 }

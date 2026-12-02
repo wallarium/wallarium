@@ -4,27 +4,27 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
-use super::{InspectV1, OutputInfo, StatusV1};
+use super::{Inspect, OutputInfo, Status};
 
 /// The `result` member of a server frame; `type` names the variant.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "kebab-case")]
 pub enum Reply {
     /// Status snapshot (`status`, `pause`, `resume`, `desktop-policy`).
-    Status(StatusV1),
+    Status(Status),
     /// Desktop outputs (`list-outputs`).
     Outputs {
         /// Outputs in compositor order.
         outputs: Vec<OutputInfo>,
     },
     /// Project analysis (`inspect`).
-    Inspect(InspectV1),
+    Inspect(Inspect),
     /// Intent saved durably after `accept`. Not readiness and not display.
     Accepted {
         /// Revision of the saved intent.
         revision: u64,
         /// Status right after the commit.
-        status: StatusV1,
+        status: Status,
     },
     /// Saved audio settings (`set-wallpaper-audio`).
     WallpaperAudio {
@@ -37,7 +37,7 @@ pub enum Reply {
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         outputs: Vec<String>,
         /// Status right after the commit.
-        status: StatusV1,
+        status: Status,
     },
     /// Property change applied (`set-property`, `select-preset`,
     /// `reset-properties`, `revert-preview`).

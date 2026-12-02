@@ -14,8 +14,8 @@ use std::{
 
 use slint::{ComponentHandle, Image, Model, ModelRc, SharedString, Timer, TimerMode, VecModel};
 use wlr_control::protocol::{
-    ApplyMode, Assignment, DesktopMode, InspectV1, ManagerPower, ManagerSettings, OutputInfo,
-    OutputSet, PlaybackRateSupport, PropertyValue, Reply, Request, StatusV1, Target,
+    ApplyMode, Assignment, DesktopMode, Inspect, ManagerPower, ManagerSettings, OutputInfo,
+    OutputSet, PlaybackRateSupport, PropertyValue, Reply, Request, Status, Target,
     TransactionPhase,
 };
 use wlr_gui::{
@@ -435,7 +435,7 @@ impl PendingRequest {
         &self,
         failure: &Failure,
         form: &mut wlr_gui::precondition::Form,
-        status: Option<&StatusV1>,
+        status: Option<&Status>,
     ) -> FormFailure {
         let (Pending::Settings { .. } | Pending::Knob { .. }, Some((_, sent))) =
             (&self.action, &self.watch)
@@ -550,7 +550,7 @@ impl ManagerEditQueue {
 
     fn next_request(
         &mut self,
-        status: Option<&StatusV1>,
+        status: Option<&Status>,
         now: Instant,
     ) -> Option<(Request, Pending)> {
         // Each request replaces the whole section, so wait for the status to
@@ -710,7 +710,7 @@ impl LaunchApply {
     fn inspection_failed(
         &mut self,
         ticket: Option<Ticket>,
-        result: &Result<Box<InspectV1>, Failure>,
+        result: &Result<Box<Inspect>, Failure>,
     ) -> bool {
         if !matches!(self.inspection, LaunchInspection::Pending(pending) if ticket == Some(pending))
         {
@@ -732,7 +732,7 @@ impl LaunchApply {
 
 enum EffectiveInspect {
     Loading(Ticket),
-    Ready(Box<InspectV1>),
+    Ready(Box<Inspect>),
     Failed,
 }
 
@@ -747,7 +747,7 @@ impl AssignedDetails {
             && self.assignment.properties == assignment.properties
     }
 
-    fn receive(&mut self, ticket: Ticket, result: Result<Box<InspectV1>, Failure>) -> bool {
+    fn receive(&mut self, ticket: Ticket, result: Result<Box<Inspect>, Failure>) -> bool {
         if !matches!(self.inspection, EffectiveInspect::Loading(current) if current == ticket) {
             return false;
         }
@@ -758,7 +758,7 @@ impl AssignedDetails {
         true
     }
 
-    fn ready(&self) -> Option<&InspectV1> {
+    fn ready(&self) -> Option<&Inspect> {
         match &self.inspection {
             EffectiveInspect::Ready(inspect) => Some(inspect),
             _ => None,
@@ -866,7 +866,7 @@ pub struct App {
     online: bool,
     generation: Option<Generation>,
     was_online: bool,
-    status: Option<StatusV1>,
+    status: Option<Status>,
     /// Newest committed assignment of each target: hides older rejections.
     accepted: rejected::Accepted,
     /// Accepted "Apply" requests followed to their first frame or rollback.
@@ -876,7 +876,7 @@ pub struct App {
     monitors: Rc<VecModel<MonitorData>>,
     targets: BTreeSet<String>,
     targets_touched: bool,
-    inspected: HashMap<PathBuf, InspectV1>,
+    inspected: HashMap<PathBuf, Inspect>,
     /// Effective inspections for the per-monitor pointer switch.
     monitor_pointer_inspects: HashMap<String, AssignedDetails>,
     inspecting: Option<PathBuf>,
@@ -1630,7 +1630,7 @@ impl App {
         }
     }
 
-    fn selected_inspection(&self, project: &Path) -> Option<&InspectV1> {
+    fn selected_inspection(&self, project: &Path) -> Option<&Inspect> {
         match &self.assigned_details {
             Some(details) if details.project == project => details.ready(),
             _ => self.inspected.get(project),
@@ -2669,7 +2669,7 @@ impl App {
         &mut self,
         output: &str,
         ticket: Ticket,
-        result: Result<Box<InspectV1>, Failure>,
+        result: Result<Box<Inspect>, Failure>,
     ) {
         if let Some(details) = self.monitor_pointer_inspects.get_mut(output)
             && matches!(details.inspection, EffectiveInspect::Loading(current) if current == ticket)
@@ -2700,7 +2700,7 @@ impl App {
         self.refresh_pointer_available();
     }
 
-    fn on_inspected(&mut self, project: PathBuf, result: Result<Box<InspectV1>, Failure>) {
+    fn on_inspected(&mut self, project: PathBuf, result: Result<Box<Inspect>, Failure>) {
         let was_prefetch = self.prefetching.remove(&project);
         let wizard_candidate = self.wizard_checking.remove(&project);
         if self.inspecting.as_ref() == Some(&project) {
@@ -2820,7 +2820,7 @@ impl App {
         Some(ticket)
     }
 
-    fn on_status(&mut self, status: StatusV1, forget_source: Option<ForgetStatusSource>) -> bool {
+    fn on_status(&mut self, status: Status, forget_source: Option<ForgetStatusSource>) -> bool {
         let first = self.status.is_none();
         if !self.receive_status(status) {
             return false;
@@ -2879,7 +2879,7 @@ impl App {
         }
     }
 
-    fn receive_status(&mut self, status: StatusV1) -> bool {
+    fn receive_status(&mut self, status: Status) -> bool {
         let hotplug = model::connections_changed(self.status.as_ref(), &status);
         if !update_status(&mut self.status, status) {
             return false;
@@ -2930,7 +2930,7 @@ impl App {
 
     /// Uses a deadline read to settle its watch. It can update an existing
     /// connection snapshot but cannot establish the connection's first status.
-    fn on_pending_status(&mut self, batch: apply_truth::Batch, status: Option<StatusV1>) {
+    fn on_pending_status(&mut self, batch: apply_truth::Batch, status: Option<Status>) {
         let mut deadline_status = status;
         let status = if self.status.is_some()
             && let Some(status) = deadline_status.take()
@@ -3380,7 +3380,7 @@ impl App {
         }
     }
 
-    fn on_manager_edit_status(&mut self, edit: Ticket, status: Option<StatusV1>) {
+    fn on_manager_edit_status(&mut self, edit: Ticket, status: Option<Status>) {
         if let Some(status) = status {
             self.on_status(status, None);
         }
@@ -3832,7 +3832,7 @@ impl App {
     fn on_launch_inspected(
         &mut self,
         ticket: Option<Ticket>,
-        result: &Result<Box<InspectV1>, Failure>,
+        result: &Result<Box<Inspect>, Failure>,
     ) {
         if self
             .pending_apply
@@ -3892,7 +3892,7 @@ impl App {
     }
 
     /// A deadline snapshot can supply failure details before the connection has status.
-    fn notice_with_status(&mut self, notice: Notice, snapshot: Option<&StatusV1>) {
+    fn notice_with_status(&mut self, notice: Notice, snapshot: Option<&Status>) {
         self.wizard_notice(&notice);
         let status = snapshot.or(self.status.as_ref());
         match notice {
@@ -4137,7 +4137,7 @@ fn policy_modes_differ(
 }
 
 /// The outputs of `targets` as one set; `None` for none.
-fn update_status(current: &mut Option<StatusV1>, incoming: StatusV1) -> bool {
+fn update_status(current: &mut Option<Status>, incoming: Status) -> bool {
     if current
         .as_ref()
         .is_some_and(|status| status.revision > incoming.revision)
@@ -5044,8 +5044,8 @@ mod tests {
         assert!(!is_applying(&pending, &feedback));
     }
 
-    fn status(revision: u64) -> StatusV1 {
-        StatusV1 {
+    fn status(revision: u64) -> Status {
+        Status {
             wallpapers: Vec::new(),
             revision,
             durability_unknown: false,
@@ -5522,7 +5522,7 @@ mod tests {
             "the pointer edit must wait for the saved shared-processes value"
         );
 
-        let fresh = StatusV1 {
+        let fresh = Status {
             revision: REVISION,
             settings: manager,
             ..stale
@@ -6024,7 +6024,7 @@ mod tests {
             assignment: assigned,
             inspection: EffectiveInspect::Loading(Ticket(2)),
         };
-        let reply = InspectV1 {
+        let reply = Inspect {
             kind: ProjectKind::Scene,
             title: None,
             verdict: Verdict::Supported {},

@@ -9,7 +9,7 @@
 
 use std::{collections::BTreeSet, time::Instant};
 
-use wlr_control::protocol::{Assignment, FpsMode, PowerMode, PresentationMode, Request, StatusV1};
+use wlr_control::protocol::{Assignment, FpsMode, PowerMode, PresentationMode, Request, Status};
 
 use crate::{
     assign::{Settings, edited_policy},
@@ -435,7 +435,7 @@ impl ForgetConfirm {
     /// deadline can also unlock a retry for monitors still listed.
     pub fn observe_status(
         &mut self,
-        status: &StatusV1,
+        status: &Status,
         read_started_at: Option<Instant>,
     ) -> Vec<String> {
         let present = |name: &str| status.outputs.iter().any(|output| output.name == name);
@@ -753,8 +753,8 @@ mod tests {
         assert!(dialog.ask(&outputs).unwrap().is_some());
     }
 
-    fn status(revision: u64, names: &[&str]) -> StatusV1 {
-        StatusV1 {
+    fn status(revision: u64, names: &[&str]) -> Status {
+        Status {
             revision,
             durability_unknown: false,
             previous_owner_unconfirmed: false,

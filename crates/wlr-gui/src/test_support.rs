@@ -33,8 +33,8 @@ impl Drop for TempDir {
 }
 
 /// A status without outputs, to fill with `..empty_status()`.
-pub fn empty_status() -> wlr_control::protocol::StatusV1 {
-    wlr_control::protocol::StatusV1 {
+pub fn empty_status() -> wlr_control::protocol::Status {
+    wlr_control::protocol::Status {
         wallpapers: Vec::new(),
         revision: 1,
         durability_unknown: false,

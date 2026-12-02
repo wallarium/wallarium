@@ -11,7 +11,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use wlr_control::protocol::{Assignment, ErrorCode, Request, StatusV1};
+use wlr_control::protocol::{Assignment, ErrorCode, Request, Status};
 
 use crate::{
     assign::Settings,
@@ -28,7 +28,7 @@ pub struct Base(pub Option<Assignment>);
 impl Base {
     /// The base of `output` in `status`: `null` is for an output without an
     /// assignment.
-    pub fn of(status: Option<&StatusV1>, output: &str) -> Option<Self> {
+    pub fn of(status: Option<&Status>, output: &str) -> Option<Self> {
         Some(Self(status.and_then(|status| {
             status
                 .outputs
@@ -47,7 +47,7 @@ pub struct Bases(pub BTreeMap<String, Option<Assignment>>);
 
 impl Bases {
     /// The bases of `outputs` in `status`.
-    pub fn of(status: Option<&StatusV1>, outputs: &[String]) -> Self {
+    pub fn of(status: Option<&Status>, outputs: &[String]) -> Self {
         Self(
             outputs
                 .iter()
@@ -116,7 +116,7 @@ pub struct Form {
 impl Form {
     /// The form is filled from `status` for `outputs`; an output without an
     /// assignment has no settings to edit and is left out.
-    pub fn fill(&mut self, status: Option<&StatusV1>, outputs: &[String]) {
+    pub fn fill(&mut self, status: Option<&Status>, outputs: &[String]) {
         self.outputs = outputs.to_vec();
         self.own = outputs
             .iter()
@@ -256,7 +256,7 @@ impl Form {
         &mut self,
         failure: &Failure,
         request_outputs: &[&str],
-        status: Option<&StatusV1>,
+        status: Option<&Status>,
     ) -> bool {
         if failure.code != Some(ErrorCode::Conflict)
             || !self.contains_outputs(request_outputs)
@@ -301,8 +301,8 @@ mod tests {
         a
     }
 
-    fn status(outputs: &[(&str, Option<Assignment>)]) -> StatusV1 {
-        StatusV1 {
+    fn status(outputs: &[(&str, Option<Assignment>)]) -> Status {
+        Status {
             outputs: outputs
                 .iter()
                 .map(|(name, desired)| OutputStatus {
@@ -334,7 +334,7 @@ mod tests {
     }
 
     /// The save of `edited` from `form` over `st`.
-    fn save(form: &Form, st: &StatusV1, edited: &Settings) -> Request {
+    fn save(form: &Form, st: &Status, edited: &Settings) -> Request {
         settings_request_for(Some(st), &form.edits(edited, NONE), form.bases()).expect("request")
     }
 

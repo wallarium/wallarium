@@ -12,7 +12,7 @@ use std::{
 
 use wlr_control::protocol::{
     Assignment, Dependency, FpsMode, OutputAssignments, OutputPower, PowerMode, PowerPolicy,
-    PresentationMode, Request, StatusV1, VideoColor,
+    PresentationMode, Request, Status, VideoColor,
 };
 
 use crate::limits::clamp_fps;
@@ -45,7 +45,7 @@ pub struct Content {
 
 impl Content {
     /// From an `inspect` result.
-    pub fn of(inspect: &wlr_control::protocol::InspectV1) -> Self {
+    pub fn of(inspect: &wlr_control::protocol::Inspect) -> Self {
         Self {
             pointer: crate::capability::pointer_available(Some(inspect)),
             fit: crate::fit::Takes::of(&inspect.capabilities.fit),
@@ -78,7 +78,7 @@ pub enum AssignError {
 ///
 /// [`AssignError::NoOutputs`], [`AssignError::BadOutput`].
 pub fn apply_request(
-    status: Option<&StatusV1>,
+    status: Option<&Status>,
     choice: &ApplyChoice,
 ) -> Result<Request, AssignError> {
     if choice.outputs.is_empty() {
@@ -290,7 +290,7 @@ impl Settings {
 ///
 /// As [`settings_request_for`].
 pub fn settings_request(
-    status: Option<&StatusV1>,
+    status: Option<&Status>,
     output: &str,
     settings: &Settings,
     base: Option<&crate::precondition::Base>,
@@ -314,7 +314,7 @@ pub fn settings_request(
 /// [`AssignError::NoOutputs`] for no output, [`AssignError::NoAssignment`]
 /// when an output has no assignment.
 pub fn settings_request_for(
-    status: Option<&StatusV1>,
+    status: Option<&Status>,
     edits: &[(String, Settings)],
     bases: Option<&crate::precondition::Bases>,
 ) -> Result<Request, AssignError> {
@@ -331,7 +331,7 @@ pub fn settings_request_for(
 }
 
 /// The assignment the settings of `output` are edited over: its desired one.
-pub fn settings_base(status: Option<&StatusV1>, output: &str) -> Option<Assignment> {
+pub fn settings_base(status: Option<&Status>, output: &str) -> Option<Assignment> {
     status?
         .outputs
         .iter()
@@ -350,7 +350,7 @@ pub fn normalize(assignment: &mut Assignment) {
 /// ([`settings_base`]), or a new one that inherits the Steam assets directory
 /// of another assignment. Worker and browser paths are the manager's own
 /// (decision `packaging/worker-paths-install-property`).
-fn base_assignment(status: Option<&StatusV1>, output: &str) -> Assignment {
+fn base_assignment(status: Option<&Status>, output: &str) -> Assignment {
     if let Some(existing) = settings_base(status, output) {
         return existing;
     }
@@ -431,8 +431,8 @@ mod tests {
         assert_eq!(assignment.fps, Some(70));
     }
 
-    fn status_with(outputs: Vec<(&str, Option<Assignment>)>) -> StatusV1 {
-        StatusV1 {
+    fn status_with(outputs: Vec<(&str, Option<Assignment>)>) -> Status {
+        Status {
             revision: 3,
             outputs: outputs
                 .into_iter()
@@ -467,7 +467,7 @@ mod tests {
     }
 
     /// The request of a choice.
-    fn apply_one(status: Option<&StatusV1>, choice: &ApplyChoice) -> Result<Request, AssignError> {
+    fn apply_one(status: Option<&Status>, choice: &ApplyChoice) -> Result<Request, AssignError> {
         apply_request(status, choice)
     }
 

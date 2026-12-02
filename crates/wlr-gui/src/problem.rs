@@ -116,16 +116,16 @@ mod tests {
 
     #[test]
     fn status_requires_a_known_problem_code_even_without_a_message() {
-        use wlr_control::protocol::StatusV1;
+        use wlr_control::protocol::Status;
 
         let mut wire = serde_json::to_value(crate::test_support::empty_status()).unwrap();
         wire["last_error"] = serde_json::json!({"code": "restart-blocked"});
-        let parsed: StatusV1 = serde_json::from_value(wire.clone()).unwrap();
+        let parsed: Status = serde_json::from_value(wire.clone()).unwrap();
         let problem = parsed.last_error.unwrap();
         assert_eq!(problem.message, None);
         assert_eq!(shown(&problem).key, ErrorKey::StartBlocked);
         wire["last_error"]["code"] = serde_json::json!("future-problem");
-        assert!(serde_json::from_value::<StatusV1>(wire).is_err());
+        assert!(serde_json::from_value::<Status>(wire).is_err());
     }
 
     fn problem_keys() -> impl Iterator<Item = ErrorKey> {

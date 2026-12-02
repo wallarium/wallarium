@@ -714,7 +714,7 @@ fn protocol_stop(fixture: &Fixture, output: &str) {
 }
 
 /// The published snapshot includes all commands that have replied.
-fn controller_state(fixture: &Fixture) -> wlr_control::protocol::StatusV1 {
+fn controller_state(fixture: &Fixture) -> wlr_control::protocol::Status {
     use wlr_control::{
         client::{Client, ClientOptions},
         protocol::{Reply, Request},
@@ -791,11 +791,11 @@ fn retired(fixture: &Fixture) {
 }
 
 // ---------------------------------------------------------------------------
-// `manager quiesce` (the unit's ExecStop through the launcher) over protocol
-// v2 with the manager pinned (decision `protocol/v1-quiesce-pinned-pidfd`).
+// `manager quiesce` (the unit's ExecStop through the launcher) over the control protocol
+// with the manager pinned (decision `protocol/v1-quiesce-pinned-pidfd`).
 
 /// A stand-in manager in its own process (so the CLI's pinned exit wait ends
-/// when it exits), started by [`quiesce_peer`]. It speaks v2 only.
+/// when it exits), started by [`quiesce_peer`].
 #[test]
 fn quiesce_peer_process() {
     use wlr_control::{
@@ -876,7 +876,7 @@ fn quiesce_peer() -> (Output, Option<std::process::ExitStatus>) {
     (output, exited)
 }
 
-/// The launcher's `stop` runs `manager quiesce`: it speaks v2 to the manager, and succeeds only after that manager's process ended.
+/// The launcher's `stop` runs `manager quiesce`: it sends a quiesce request to the manager, and succeeds only after that manager's process ended.
 #[test]
 fn cli_quiesce_succeeds_only_after_the_manager_exited() {
     let (output, exited) = quiesce_peer();

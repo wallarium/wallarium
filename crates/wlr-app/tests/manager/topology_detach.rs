@@ -168,7 +168,7 @@ pub(super) fn confirm(server: &mut Server, peer: &mut UnixStream, output: &str) 
 }
 
 pub(super) fn process(server: &Server, output: &str) -> wlr_control::protocol::ProcessStatus {
-    let status = server.status_v1(&mut super::super::control::WireCache::default());
+    let status = server.wire_status(&mut super::super::control::WireCache::default());
     status
         .outputs
         .into_iter()

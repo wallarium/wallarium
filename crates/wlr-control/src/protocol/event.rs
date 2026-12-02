@@ -2,7 +2,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use super::{LiveOutcome, OutputInfo, PropertyValue, RejectedCode, StatusV1, Target};
+use super::{LiveOutcome, OutputInfo, PropertyValue, RejectedCode, Status, Target};
 
 /// The `event` member of a server frame on a subscription.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -13,14 +13,14 @@ pub enum Event {
         /// Strictly increasing within one manager lifetime.
         seq: u64,
         /// The snapshot.
-        status: StatusV1,
+        status: Status,
     },
     /// Status changed; intermediate states may be coalesced (last wins).
     StatusChanged {
         /// Strictly increasing within one manager lifetime.
         seq: u64,
         /// The new snapshot.
-        status: StatusV1,
+        status: Status,
     },
     /// Offer, commit or failure of a mutating command for an output. With
     /// capability `transaction-terminal` every accepted change that wants

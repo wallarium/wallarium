@@ -35,13 +35,13 @@ use crate::manager_runtime::group_edit::Desired;
 use crate::manager_runtime::group_runtime::Launch;
 use crate::manager_runtime::group_runtime::output_owners::{GroupSlot, IndependentSlot, Owner};
 use crate::manager_runtime::owned_scope::{Episode, IntentSnapshot};
-use wlr_control::protocol as v1;
+use wlr_control::protocol;
 
-pub(super) fn launch_failure_code(error: &anyhow::Error) -> v1::RejectedCode {
+pub(super) fn launch_failure_code(error: &anyhow::Error) -> protocol::RejectedCode {
     if error.is::<crate::manager::OutputRecoveryRequired>() {
-        v1::RejectedCode::RecoveryRequired
+        protocol::RejectedCode::RecoveryRequired
     } else {
-        v1::RejectedCode::ActivationFailed
+        protocol::RejectedCode::ActivationFailed
     }
 }
 
@@ -73,11 +73,11 @@ struct Fallback {
 /// (decision `manager/rollback-before-first-frame`).
 #[derive(Debug, Clone)]
 struct RecoveryFallback {
-    required: Option<v1::Problem>,
+    required: Option<protocol::Problem>,
     group_cleanup_ticket: Option<crate::manager::Ticket>,
     stale_cleanup_ticket: Option<crate::manager::Ticket>,
     presentation_cleanup: Vec<PresentationCleanupBlocker>,
-    last_failure: Option<v1::Problem>,
+    last_failure: Option<protocol::Problem>,
     episode: Option<Episode>,
 }
 
@@ -154,7 +154,7 @@ impl SettingsFallbacks {
 /// successful assignment of the same output.
 #[derive(Debug, Clone)]
 pub(crate) struct Rejected {
-    code: v1::RejectedCode,
+    code: protocol::RejectedCode,
     project: String,
     preset: Option<std::path::PathBuf>,
     message: String,
@@ -241,11 +241,11 @@ const MESSAGE_BYTES: usize = 1024;
 
 impl Rejections {
     /// Status form of the rejection of `output`, if any.
-    pub(crate) fn wire(&self, output: &str) -> Option<v1::RejectedAssignment> {
+    pub(crate) fn wire(&self, output: &str) -> Option<protocol::RejectedAssignment> {
         self.rejected
             .get(output)
-            .map(|rejected| v1::RejectedAssignment {
-                target: v1::Target::Output(output.to_owned()),
+            .map(|rejected| protocol::RejectedAssignment {
+                target: protocol::Target::Output(output.to_owned()),
                 project: rejected.project.clone(),
                 preset: rejected.preset.clone(),
                 code: rejected.code,
@@ -676,12 +676,12 @@ impl Server {
     fn emit_superseded(&mut self, name: &str, revision: u64, superseding_revision: u64) {
         self.emit_one(
             name.to_owned(),
-            v1::TransactionPhase::Failed,
+            protocol::TransactionPhase::Failed,
             revision,
             Some(format!(
                 "superseded by a newer change (revision {superseding_revision})"
             )),
-            Some(v1::RejectedCode::Superseded),
+            Some(protocol::RejectedCode::Superseded),
             None,
         );
     }
@@ -693,12 +693,12 @@ impl Server {
             self.settle_settings_output(&output);
             self.events
                 .shutdown_transactions
-                .push(v1::Event::Transaction {
+                .push(protocol::Event::Transaction {
                     output,
-                    phase: v1::TransactionPhase::Failed,
+                    phase: protocol::TransactionPhase::Failed,
                     revision: debt.revision,
                     message: Some(reason.to_owned()),
-                    code: Some(v1::RejectedCode::Superseded),
+                    code: Some(protocol::RejectedCode::Superseded),
                     applied: None,
                 });
         }
@@ -743,7 +743,7 @@ impl Server {
                 names
             }
         };
-        self.fail_outputs(&outputs, v1::RejectedCode::RecoveryRequired, reason);
+        self.fail_outputs(&outputs, protocol::RejectedCode::RecoveryRequired, reason);
     }
 
     pub(super) fn fail_blocked_wallpaper_outputs(&mut self, blocked: &BTreeSet<String>) {
@@ -756,7 +756,7 @@ impl Server {
     /// Ends a blocked first-frame transaction and keeps its desired assignment for recover.
     pub(super) fn fail_recovery_blocked_commit(&mut self, name: &str, reason: &str) {
         self.rejections.fallbacks.remove(name);
-        self.fail_output(name, v1::RejectedCode::RecoveryRequired, reason);
+        self.fail_output(name, protocol::RejectedCode::RecoveryRequired, reason);
     }
 
     /// Ends presentation debt when the exited active worker has no successor.
@@ -780,7 +780,7 @@ impl Server {
             && !self.recovery.apply_queued(name)
             && !self.recovery.retry_pending(name)
         {
-            self.fail_output(name, v1::RejectedCode::ActivationFailed, reason);
+            self.fail_output(name, protocol::RejectedCode::ActivationFailed, reason);
         }
     }
 
@@ -864,20 +864,20 @@ impl Server {
             .and_then(|debt| debt.cleanup)
             .is_some_and(|cleanup| cleanup.first_frame == Some(process))
         {
-            v1::Applied::FirstFrame
+            protocol::Applied::FirstFrame
         } else {
-            v1::Applied::Live
+            protocol::Applied::Live
         };
         self.commit_transaction(name, applied);
         true
     }
 
-    fn commit_transaction(&mut self, name: &str, applied: v1::Applied) {
+    fn commit_transaction(&mut self, name: &str, applied: protocol::Applied) {
         let Some((name, debt)) = self.rejections.owed.remove_entry(name) else {
             return;
         };
         let fallback = self.rejections.fallbacks.remove(&name);
-        if applied == v1::Applied::FirstFrame {
+        if applied == protocol::Applied::FirstFrame {
             self.rejections.rejected.remove(&name);
             if fallback.is_some() {
                 // Cleanup delayed settlement past the frame's Store write.
@@ -889,7 +889,7 @@ impl Server {
         self.settle_settings_output(&name);
         self.emit_one(
             name,
-            v1::TransactionPhase::Committed,
+            protocol::TransactionPhase::Committed,
             debt.revision,
             None,
             None,
@@ -956,15 +956,15 @@ impl Server {
         }
         let (phase, message, code, applied) = match result {
             Ok(()) => (
-                v1::TransactionPhase::Committed,
+                protocol::TransactionPhase::Committed,
                 None,
                 None,
-                Some(v1::Applied::Live),
+                Some(protocol::Applied::Live),
             ),
             Err(reason) => (
-                v1::TransactionPhase::Failed,
+                protocol::TransactionPhase::Failed,
                 Some(bounded_message(reason)),
-                Some(v1::RejectedCode::ActivationFailed),
+                Some(protocol::RejectedCode::ActivationFailed),
                 None,
             ),
         };
@@ -1190,10 +1190,10 @@ impl Server {
     fn emit_removal_failure(&mut self, output: String, revision: u64, reason: &str) {
         self.emit_one(
             output,
-            v1::TransactionPhase::Failed,
+            protocol::TransactionPhase::Failed,
             revision,
             Some(bounded_message(reason)),
-            Some(v1::RejectedCode::ActivationFailed),
+            Some(protocol::RejectedCode::ActivationFailed),
             None,
         );
     }
@@ -1204,7 +1204,7 @@ impl Server {
     pub(super) fn fail_outputs(
         &mut self,
         outputs: &[String],
-        code: v1::RejectedCode,
+        code: protocol::RejectedCode,
         reason: &str,
     ) {
         for name in outputs {
@@ -1219,7 +1219,7 @@ impl Server {
             && let Some(revision) = worker.transaction_revision
             && self.rejections.owed(name) == Some(revision)
         {
-            self.fail_output(name, v1::RejectedCode::ActivationFailed, reason);
+            self.fail_output(name, protocol::RejectedCode::ActivationFailed, reason);
         }
     }
 
@@ -1232,7 +1232,7 @@ impl Server {
     ) {
         if let Some(revision) = self.rejections.owed(name) {
             if handoff_revision == Some(revision) {
-                self.fail_output(name, v1::RejectedCode::ActivationFailed, reason);
+                self.fail_output(name, protocol::RejectedCode::ActivationFailed, reason);
             } else {
                 self.fail_recovery_blocked_commit(name, reason);
                 let launch = self
@@ -1245,7 +1245,7 @@ impl Server {
         }
     }
 
-    fn fail_output(&mut self, name: &str, code: v1::RejectedCode, reason: &str) {
+    fn fail_output(&mut self, name: &str, code: protocol::RejectedCode, reason: &str) {
         // The event carries the revision of the change it ends.
         let Some(debt) = self.rejections.owed.remove(name) else {
             return;
@@ -1253,7 +1253,7 @@ impl Server {
         self.settle_settings_output(name);
         self.emit_one(
             name.to_owned(),
-            v1::TransactionPhase::Failed,
+            protocol::TransactionPhase::Failed,
             debt.revision,
             Some(bounded_message(reason)),
             Some(code),
@@ -1265,7 +1265,7 @@ impl Server {
     pub(super) fn fail_transaction(
         &mut self,
         subject: &Subject,
-        code: v1::RejectedCode,
+        code: protocol::RejectedCode,
         reason: &str,
     ) {
         let outputs = self.subject_outputs(subject);
@@ -1275,7 +1275,7 @@ impl Server {
     #[cfg(test)]
     pub(super) fn assignment_committed(&mut self, name: &str, shown: &Assignment) {
         if self.desired.get(name) == Some(shown) {
-            self.commit_transaction(name, v1::Applied::FirstFrame);
+            self.commit_transaction(name, protocol::Applied::FirstFrame);
         }
     }
 
@@ -1339,7 +1339,7 @@ impl Server {
         let settled = process.is_some_and(|process| !self.displaced_resources_held(name, process));
         self.persist_first_frame(name, ticket, settled)?;
         if settled {
-            self.commit_transaction(name, v1::Applied::FirstFrame);
+            self.commit_transaction(name, protocol::Applied::FirstFrame);
         } else if let Some(process) = process
             && let Some(debt) = self.rejections.owed.get_mut(name)
         {
@@ -1360,7 +1360,7 @@ impl Server {
     pub(super) fn reject_assignment(
         &mut self,
         subject: &Subject,
-        code: v1::RejectedCode,
+        code: protocol::RejectedCode,
         reason: &str,
     ) -> Result<bool> {
         let outputs = self.subject_outputs(subject);
@@ -1381,7 +1381,7 @@ impl Server {
     pub(super) fn reject_outputs(
         &mut self,
         outputs: &[String],
-        code: v1::RejectedCode,
+        code: protocol::RejectedCode,
         reason: &str,
     ) -> Result<bool> {
         let current = self.desired_edit();
@@ -1523,7 +1523,7 @@ impl Server {
             }
             self.emit_one(
                 name.clone(),
-                v1::TransactionPhase::Failed,
+                protocol::TransactionPhase::Failed,
                 self.revision,
                 Some(message.clone()),
                 Some(code),
@@ -1605,11 +1605,11 @@ impl Server {
     fn emit_one(
         &mut self,
         output: String,
-        phase: v1::TransactionPhase,
+        phase: protocol::TransactionPhase,
         revision: u64,
         message: Option<String>,
-        code: Option<v1::RejectedCode>,
-        applied: Option<v1::Applied>,
+        code: Option<protocol::RejectedCode>,
+        applied: Option<protocol::Applied>,
     ) {
         // A rollback can report its own revision. Track completion here
         // because the bounded outbox can evict events before apply returns.
@@ -1621,7 +1621,7 @@ impl Server {
             let accepted = restore.accepted;
             self.emit_superseded(&output, previous.revision, accepted);
         }
-        self.emit(v1::Event::Transaction {
+        self.emit(protocol::Event::Transaction {
             output,
             phase,
             revision,

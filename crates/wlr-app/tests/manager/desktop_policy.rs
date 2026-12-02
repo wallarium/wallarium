@@ -495,7 +495,7 @@ fn desktop_policy_manager_commands_preserve_intent_and_prune_replaced_domain() {
     fixture.server.enabled.extend(["A".into(), "B".into()]);
     fixture.server.persist(None, false).unwrap();
     let before = fixture.server.store.read().unwrap();
-    use crate::manager_runtime::tests::{outputs, v1};
+    use crate::manager_runtime::tests::{outputs, run_accepted};
     use wlr_control::protocol::{Request, ServerFrame};
     let a = outputs(Some("A"));
     let b = outputs(Some("B"));
@@ -504,7 +504,7 @@ fn desktop_policy_manager_commands_preserve_intent_and_prune_replaced_domain() {
         Request::Pause { outputs: b },
         Request::Resume { outputs: a },
     ] {
-        let reply = v1(&mut fixture.server, request).unwrap();
+        let reply = run_accepted(&mut fixture.server, request).unwrap();
         assert!(matches!(reply, ServerFrame::Result { .. }), "{reply:?}");
     }
     let power = OutputPower::default();

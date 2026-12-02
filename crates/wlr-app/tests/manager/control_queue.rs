@@ -1,4 +1,4 @@
-//! Control queue and client retry checks over v2 frames and private Unix sockets.
+//! Control queue and client retry checks over protocol frames and private Unix sockets.
 
 use super::*;
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
@@ -14,7 +14,7 @@ use wlr_control::{
     framing::{FrameReader, write_frame},
     protocol::{
         ClientFrame, ClientHello, DesktopMode, DesktopPolicyStatus, ErrorBody, Offer, OutputSet,
-        PROTOCOL_VERSION, Reply, Request, ServerFrame, ServerHello, StatusV1,
+        PROTOCOL_VERSION, Reply, Request, ServerFrame, ServerHello, Status,
     },
 };
 
@@ -45,8 +45,8 @@ impl Drop for Dir {
     }
 }
 
-fn status(revision: u64) -> StatusV1 {
-    StatusV1 {
+fn status(revision: u64) -> Status {
+    Status {
         revision,
         durability_unknown: false,
         previous_owner_unconfirmed: false,
@@ -117,7 +117,7 @@ impl Harness {
             latency::Clock::default(),
         ));
         let (accept, receiver) = queue
-            .spawn_v1(socket, stop.clone(), front, enqueued.clone())
+            .spawn(socket, stop.clone(), front, enqueued.clone())
             .unwrap();
         let stopped = stop.clone();
         let dispatch = thread::spawn(move || {
@@ -125,7 +125,7 @@ impl Harness {
                 match receiver.next_control(Duration::from_millis(5)) {
                     Ok(Some(control::Dispatch {
                         mut stream,
-                        incoming: control::Incoming::V1 { id, request, .. },
+                        incoming: control::Incoming::Request { id, request, .. },
                         ..
                     })) => {
                         handle(&mut stream, id, request);

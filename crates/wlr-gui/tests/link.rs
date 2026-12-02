@@ -13,13 +13,13 @@ use wlr_control::{
     framing::{FrameReader, write_frame},
     protocol::{
         Capability, ClientFrame, DesktopMode, DesktopPolicyStatus, Event, Reply, Request,
-        ServerFrame, ServerHello, StatusV1,
+        ServerFrame, ServerHello, Status,
     },
 };
 use wlr_gui::link::{FailureKind, LinkEvent, ManagerLink, REQUIRED_CAPABILITIES};
 
-fn status(revision: u64) -> StatusV1 {
-    StatusV1 {
+fn status(revision: u64) -> Status {
+    Status {
         wallpapers: Vec::new(),
         revision,
         durability_unknown: false,

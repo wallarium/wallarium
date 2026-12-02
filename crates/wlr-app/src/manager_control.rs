@@ -11,7 +11,7 @@
 //! * **Queue.** Mutations run one at a time, with explicit acceptance for
 //!   transactional commands (decision `protocol/bounded-connection-queue`).
 //! * **Snapshot.** After every loop iteration the loop publishes a typed
-//!   [`StatusV1`] ([`Publisher`]); subscribers get it as `status-changed`,
+//!   [`Status`] ([`Publisher`]); subscribers get it as `status-changed`,
 //!   followed by the iteration's other events (`property-applied`).
 //! * **Properties.** `set-property`, `select-preset`, `reset-properties`,
 //!   `revert-preview` and the preview coalescing live in
@@ -38,9 +38,9 @@ use serde_json::{Value, json};
 use wlr_control::{
     framing::{self, FrameError, FrameReader},
     protocol::{
-        self as v1, Capability, ClientFrame, ClientHello, ErrorBody, ErrorCode, Event, OutputInfo,
+        self, Capability, ClientFrame, ClientHello, ErrorBody, ErrorCode, Event, OutputInfo,
         PROTOCOL_VERSION, ProblemCode, ProtocolRange, Reply, Request, ServerFrame, ServerHello,
-        StatusV1,
+        Status,
     },
 };
 
@@ -131,12 +131,12 @@ pub(super) use shared_content::check_shared_content;
 pub(super) struct Refusal {
     code: ErrorCode,
     message: Cow<'static, str>,
-    rejection: Option<v1::RejectionCode>,
+    rejection: Option<protocol::RejectionCode>,
     /// Current assignment of the target carried by `conflict` (decision `protocol/assignment-precondition`).
-    assignment: Option<Box<v1::Assignment>>,
+    assignment: Option<Box<protocol::Assignment>>,
     /// Current sound of the wallpaper carried by the `conflict` of
     /// `set-wallpaper-audio` (decision `audio/sound-belongs-to-wallpaper`).
-    pub(super) audio: Option<v1::WallpaperAudio>,
+    pub(super) audio: Option<protocol::WallpaperAudio>,
 }
 
 impl Refusal {
@@ -237,14 +237,14 @@ impl ReplyKind {
 }
 
 #[derive(Debug, Clone, Copy)]
-struct V1Exchange {
+struct Exchange {
     id: u64,
     kind: ReplyKind,
 }
 
 /// A queued command's exchange over the control protocol, or an in-process command with no peer.
 pub(super) struct ControlConn<'a> {
-    exchange: Option<(&'a UnixStream, V1Exchange)>,
+    exchange: Option<(&'a UnixStream, Exchange)>,
     accepted_offer: Option<u64>,
     /// Enabled outputs a `set-wallpaper-audio` change applies to.
     wallpaper_outputs: Vec<String>,
@@ -253,9 +253,9 @@ pub(super) struct ControlConn<'a> {
 }
 
 impl<'a> ControlConn<'a> {
-    fn v1(stream: &'a UnixStream, id: u64, kind: ReplyKind) -> Self {
+    fn with_kind(stream: &'a UnixStream, id: u64, kind: ReplyKind) -> Self {
         Self {
-            exchange: Some((stream, V1Exchange { id, kind })),
+            exchange: Some((stream, Exchange { id, kind })),
             accepted_offer: None,
             wallpaper_outputs: Vec::new(),
             deferred_property_revisions: None,
@@ -265,8 +265,8 @@ impl<'a> ControlConn<'a> {
 
     /// A connection answering `request` with id `id`.
     #[cfg(test)]
-    pub(super) fn v1_for(stream: &'a UnixStream, id: u64, request: &Request) -> Self {
-        Self::v1(stream, id, ReplyKind::of(request))
+    pub(super) fn for_request(stream: &'a UnixStream, id: u64, request: &Request) -> Self {
+        Self::with_kind(stream, id, ReplyKind::of(request))
     }
 
     /// Startup restore runs the regular command path and accepts its own offers.
@@ -345,7 +345,7 @@ impl<'a> ControlConn<'a> {
             stream,
             &ServerFrame::Offer {
                 id: exchange.id,
-                offer: v1::Offer {
+                offer: protocol::Offer {
                     token: revision,
                     meaning: meaning.to_owned(),
                 },
@@ -433,7 +433,7 @@ impl<'a> ControlConn<'a> {
         let Some((stream, exchange)) = self.exchange else {
             return Ok(());
         };
-        let mut status = server.status_v1(&mut WireCache::default());
+        let mut status = server.wire_status(&mut WireCache::default());
         status.diagnostics = server.diagnostics();
         // Publish before replying so the next out-of-queue status sees the
         // current state.
@@ -447,15 +447,15 @@ impl<'a> ControlConn<'a> {
                 status,
             },
             ReplyKind::Property => Reply::Property {
-                outcome: v1::PropertyOutcome::Reprepared,
+                outcome: protocol::PropertyOutcome::Reprepared,
                 revisions,
             },
             ReplyKind::WallpaperAudio => Reply::WallpaperAudio {
                 revision: accepted_revision,
                 applied: if self.wallpaper_outputs.is_empty() {
-                    v1::WallpaperAudioApplied::Stored
+                    protocol::WallpaperAudioApplied::Stored
                 } else {
-                    v1::WallpaperAudioApplied::Transaction
+                    protocol::WallpaperAudioApplied::Transaction
                 },
                 outputs: self.wallpaper_outputs.clone(),
                 status,
@@ -546,7 +546,7 @@ fn write_error(stream: &UnixStream, id: Option<u64>, error: ErrorBody) {
 }
 
 /// Non-blocking `busy` for a request that was not executed.
-pub(super) fn refuse_busy_v1(stream: &UnixStream, id: u64, reason: &str) {
+pub(super) fn refuse_busy(stream: &UnixStream, id: u64, reason: &str) {
     refuse_now(stream, id, ErrorCode::Busy, reason);
 }
 
@@ -561,7 +561,7 @@ fn refuse_now(stream: &UnixStream, id: u64, code: ErrorCode, reason: &str) {
 }
 
 /// `terminating` for a queued request dequeued during shutdown.
-pub(super) fn refuse_terminating_v1(stream: &UnixStream, id: u64) {
+pub(super) fn refuse_terminating(stream: &UnixStream, id: u64) {
     // A queued client with a full receive buffer cannot delay worker reaping.
     refuse_now(
         stream,
@@ -625,7 +625,7 @@ impl Read for Deadline<'_> {
 /// What the intake already read from a queued connection.
 pub(super) enum Incoming {
     /// A validated mutating request.
-    V1 {
+    Request {
         id: u64,
         request: Request,
         real_since: Instant,
@@ -642,10 +642,10 @@ impl Incoming {
     /// Refuses a request that waited too long in the queue.
     pub(super) fn refuse_busy(&self, stream: &UnixStream, reason: &str) {
         match self {
-            Self::V1 { id, .. } => refuse_busy_v1(stream, *id, reason),
+            Self::Request { id, .. } => refuse_busy(stream, *id, reason),
             Self::Preview { previews, ticket } => {
                 if let Some(pending) = previews.take(*ticket) {
-                    refuse_busy_v1(&pending.stream, pending.id, reason);
+                    refuse_busy(&pending.stream, pending.id, reason);
                 }
             }
         }
@@ -675,7 +675,7 @@ impl Server {
         let configured = stream.set_read_timeout(Some(WRITE_WAIT)).is_ok()
             && stream.set_write_timeout(Some(WRITE_WAIT)).is_ok();
         match incoming {
-            Incoming::V1 { id, request, .. } => {
+            Incoming::Request { id, request, .. } => {
                 let mut trace = latency::Trace::new(id, request.kind(), since, dequeued);
                 if !configured {
                     trace.request_failed(ErrorCode::Internal);
@@ -686,7 +686,7 @@ impl Server {
                 // after shutdown is not part of the request latency.
                 self.latency.executing = Some(trace);
                 let marks = latency::ExchangeMarks::new(self.latency.clock.clone());
-                let mut conn = ControlConn::v1(&stream, id, ReplyKind::of(&request));
+                let mut conn = ControlConn::with_kind(&stream, id, ReplyKind::of(&request));
                 conn.latency_marks = Some(&marks);
                 let refusal_wait = if matches!(request, Request::Quiesce {}) {
                     QUIESCE_REPLY_WAIT
@@ -694,7 +694,7 @@ impl Server {
                     WRITE_WAIT
                 };
                 let code = self
-                    .request_v1(&mut conn, request, stop)
+                    .handle_request(&mut conn, request, stop)
                     .err()
                     .map(|error| conn.fail_within(&error, self.uncertain, refusal_wait));
                 self.refresh_latency();
@@ -717,7 +717,7 @@ impl Server {
             }
             Incoming::Preview { previews, ticket } if configured => {
                 if let Some(pending) = previews.take(ticket) {
-                    self.preview_v1(pending, stop);
+                    self.run_preview(pending, stop);
                 }
             }
             Incoming::Preview { .. } => {}
@@ -726,7 +726,7 @@ impl Server {
 
     /// Executes a mutating request. A failed result write leaves the
     /// command's outcome intact.
-    pub(super) fn request_v1(
+    pub(super) fn handle_request(
         &mut self,
         conn: &mut ControlConn<'_>,
         request: Request,
@@ -734,7 +734,7 @@ impl Server {
     ) -> Result<()> {
         // Quiesce retains the connection for its reply after shutdown.
         let replies_now = conn.exchange.is_some() && !matches!(request, Request::Quiesce {});
-        match self.execute_v1(conn, request, stop) {
+        match self.execute(conn, request, stop) {
             Err(error) if error.is::<ReplyWriteFailed>() => {
                 conn.record_reply(latency::ReplyDelivery::Lost);
                 Ok(())
@@ -748,7 +748,7 @@ impl Server {
     }
 
     /// Translates a mutating request into the shared command core.
-    fn execute_v1(
+    fn execute(
         &mut self,
         conn: &mut ControlConn<'_>,
         request: Request,
@@ -837,8 +837,8 @@ impl Server {
             },
             Request::DesktopPolicy { mode } => ManagerCommand::DesktopPolicy {
                 mode: match mode {
-                    v1::DesktopMode::Off => desktop_policy::Mode::Off,
-                    v1::DesktopMode::Auto => desktop_policy::Mode::Auto,
+                    protocol::DesktopMode::Off => desktop_policy::Mode::Off,
+                    protocol::DesktopMode::Auto => desktop_policy::Mode::Auto,
                 },
             },
             Request::Quiesce {} => ManagerCommand::Quiesce,
@@ -847,7 +847,7 @@ impl Server {
             request @ (Request::SetProperty { .. }
             | Request::SelectPreset { .. }
             | Request::ResetProperties { .. }
-            | Request::RevertPreview { .. }) => return self.property_v1(conn, request, stop),
+            | Request::RevertPreview { .. }) => return self.property_command(conn, request, stop),
             other => {
                 return Err(Refusal::new(
                     ErrorCode::Internal,
@@ -944,7 +944,7 @@ impl Server {
     fn set_settings(
         &mut self,
         conn: &mut ControlConn<'_>,
-        manager: v1::ManagerSettings,
+        manager: protocol::ManagerSettings,
         stop: &wlr_platform::StopToken,
     ) -> Result<()> {
         let document = json!({ "manager": manager });
@@ -966,7 +966,7 @@ impl Server {
     fn forget_outputs(
         &mut self,
         conn: &mut ControlConn<'_>,
-        outputs: &v1::OutputSet,
+        outputs: &protocol::OutputSet,
         stop: &wlr_platform::StopToken,
     ) -> Result<()> {
         for name in outputs.as_slice() {
@@ -1275,7 +1275,7 @@ impl Server {
 /// Caches wire conversions across status snapshots.
 #[derive(Default)]
 pub(super) struct WireCache {
-    entries: Vec<(Assignment, v1::Assignment)>,
+    entries: Vec<(Assignment, protocol::Assignment)>,
 }
 
 /// The plan's reasons and inputs, shared by replies and the loop publisher.
@@ -1283,12 +1283,12 @@ pub(super) struct WireCache {
 pub(super) struct StatusReasons(
     Option<(
         crate::manager_runtime::topology_apply::merge::TopologyInputs,
-        BTreeMap<String, v1::SeparateReason>,
+        BTreeMap<String, protocol::SeparateReason>,
     )>,
 );
 
 impl StatusReasons {
-    fn reasons(&mut self, server: &Server) -> BTreeMap<String, v1::SeparateReason> {
+    fn reasons(&mut self, server: &Server) -> BTreeMap<String, protocol::SeparateReason> {
         let inputs = server.topology_inputs();
         if let Some((planned, reasons)) = &self.0
             && *planned == inputs
@@ -1304,7 +1304,7 @@ impl StatusReasons {
 impl WireCache {
     const LIMIT: usize = 128;
 
-    fn wire(&mut self, assignment: &Assignment) -> v1::Assignment {
+    fn wire(&mut self, assignment: &Assignment) -> protocol::Assignment {
         if let Some((_, wire)) = self.entries.iter().find(|(key, _)| key == assignment) {
             return wire.clone();
         }
@@ -1323,24 +1323,24 @@ impl WireCache {
 /// a stopped, waiting, preparing or failed output has no effect to report (GUI
 /// and tray would read `run` as a running wallpaper).
 fn output_power(
-    stage: v1::Stage,
+    stage: protocol::Stage,
     decision: &super::desktop_policy::Decision,
-) -> Option<v1::PowerState> {
+) -> Option<protocol::PowerState> {
     matches!(
         stage,
-        v1::Stage::Prepared | v1::Stage::Activating | v1::Stage::Active
+        protocol::Stage::Prepared | protocol::Stage::Activating | protocol::Stage::Active
     )
     .then(|| power_state(decision))
 }
 
 /// Wire form of the power decision for one output.
-fn power_state(decision: &super::desktop_policy::Decision) -> v1::PowerState {
+fn power_state(decision: &super::desktop_policy::Decision) -> protocol::PowerState {
     use super::desktop_policy::Effect;
-    v1::PowerState {
+    protocol::PowerState {
         effect: match decision.effect {
-            Effect::Run => v1::PowerEffect::Run,
-            Effect::Cap(_) => v1::PowerEffect::Cap,
-            Effect::Pause => v1::PowerEffect::Pause,
+            Effect::Run => protocol::PowerEffect::Run,
+            Effect::Cap(_) => protocol::PowerEffect::Cap,
+            Effect::Pause => protocol::PowerEffect::Pause,
         },
         cap: decision.cap(),
         reasons: decision
@@ -1353,20 +1353,20 @@ fn power_state(decision: &super::desktop_policy::Decision) -> v1::PowerState {
 }
 
 /// Typed stage of an independent output's worker.
-pub(super) fn worker_stage(stage: Option<Stage>) -> v1::Stage {
+pub(super) fn worker_stage(stage: Option<Stage>) -> protocol::Stage {
     match stage {
-        None => v1::Stage::Stopped,
-        Some(Stage::Waiting) => v1::Stage::WaitingForOutput,
-        Some(Stage::Content) => v1::Stage::PreparingContent,
-        Some(Stage::Preparing) => v1::Stage::Preparing,
-        Some(Stage::Prepared) => v1::Stage::Prepared,
+        None => protocol::Stage::Stopped,
+        Some(Stage::Waiting) => protocol::Stage::WaitingForOutput,
+        Some(Stage::Content) => protocol::Stage::PreparingContent,
+        Some(Stage::Preparing) => protocol::Stage::Preparing,
+        Some(Stage::Prepared) => protocol::Stage::Prepared,
         Some(Stage::Submitted | Stage::RetiringOld | Stage::Confirming | Stage::AudioHandoff) => {
-            v1::Stage::Activating
+            protocol::Stage::Activating
         }
-        Some(Stage::Active) => v1::Stage::Active,
-        Some(Stage::Retiring) => v1::Stage::Retiring,
-        Some(Stage::Failed) => v1::Stage::Failed,
-        Some(Stage::CleanupUnconfirmed) => v1::Stage::RecoveryRequired,
+        Some(Stage::Active) => protocol::Stage::Active,
+        Some(Stage::Retiring) => protocol::Stage::Retiring,
+        Some(Stage::Failed) => protocol::Stage::Failed,
+        Some(Stage::CleanupUnconfirmed) => protocol::Stage::RecoveryRequired,
     }
 }
 
@@ -1374,9 +1374,9 @@ impl Server {
     /// Sound analysis of the independent output `name` (decision `audio/analysis-enabled-by-default`): off
     /// by its wallpaper's sound, else what its display process reported;
     /// `None` until it reports or while no process runs.
-    pub(super) fn output_analysis(&self, name: &str) -> Option<v1::AnalysisState> {
+    pub(super) fn output_analysis(&self, name: &str) -> Option<protocol::AnalysisState> {
         if self.desired.contains_key(name) && !self.wallpaper_audio_of(name).analysis {
-            return Some(v1::AnalysisState::Off);
+            return Some(protocol::AnalysisState::Off);
         }
         self.active
             .get(name)
@@ -1395,13 +1395,13 @@ impl Server {
         name: &str,
         group: Option<&str>,
         memberships: &BTreeMap<String, String>,
-        reasons: &BTreeMap<String, v1::SeparateReason>,
-    ) -> v1::ProcessStatus {
+        reasons: &BTreeMap<String, protocol::SeparateReason>,
+    ) -> protocol::ProcessStatus {
         let separate_reason = || self.separate_reason(name, reasons);
         let Some(id) = group else {
-            return v1::ProcessStatus {
-                kind: v1::ProcessKind::Separate,
-                id: v1::ProcessId(format!("output:{name}")),
+            return protocol::ProcessStatus {
+                kind: protocol::ProcessKind::Separate,
+                id: protocol::ProcessId(format!("output:{name}")),
                 peers: Vec::new(),
                 reason: Some(separate_reason()),
                 restart: None,
@@ -1420,13 +1420,13 @@ impl Server {
             .filter(|output| output != name)
             .collect();
         let shared = !peers.is_empty();
-        v1::ProcessStatus {
+        protocol::ProcessStatus {
             kind: if shared {
-                v1::ProcessKind::Shared
+                protocol::ProcessKind::Shared
             } else {
-                v1::ProcessKind::Separate
+                protocol::ProcessKind::Separate
             },
-            id: v1::ProcessId(format!("shared:{id}")),
+            id: protocol::ProcessId(format!("shared:{id}")),
             peers,
             reason: (!shared).then(separate_reason),
             // A process running without sound reports its silenced
@@ -1445,12 +1445,12 @@ impl Server {
     fn separate_reason(
         &self,
         name: &str,
-        reasons: &BTreeMap<String, v1::SeparateReason>,
-    ) -> v1::SeparateReason {
+        reasons: &BTreeMap<String, protocol::SeparateReason>,
+    ) -> protocol::SeparateReason {
         match reasons.get(name) {
             Some(reason) => reason.clone(),
-            None if self.desktop.manager().shared_processes => v1::SeparateReason::Alone,
-            None => v1::SeparateReason::Disabled,
+            None if self.desktop.manager().shared_processes => protocol::SeparateReason::Alone,
+            None => protocol::SeparateReason::Disabled,
         }
     }
 
@@ -1483,7 +1483,7 @@ impl Server {
     }
 
     /// Typed status without diagnostics.
-    pub(super) fn status_v1(&self, cache: &mut WireCache) -> StatusV1 {
+    pub(super) fn wire_status(&self, cache: &mut WireCache) -> Status {
         #[cfg(test)]
         {
             let count = &self.test_counts.status_builds;
@@ -1531,7 +1531,7 @@ impl Server {
                 let state = self.state.outputs.get(name);
                 let worker = self.candidates.get(name).or_else(|| self.active.get(name));
                 let stage = if self.unclean_owner {
-                    v1::Stage::RecoveryRequired
+                    protocol::Stage::RecoveryRequired
                 } else if state.is_some_and(|state| state.recovery_required.is_some()) {
                     // While the group's own restart is under way the member
                     // has failed, it does not need `recover` (decision `groups/auto-restart-outputs-failed`).
@@ -1541,11 +1541,11 @@ impl Server {
                     if self.group_restart_pending(name)
                         || self.recovery.retry_after_retirement_pending(name)
                     {
-                        v1::Stage::Failed
+                        protocol::Stage::Failed
                     } else {
-                        v1::Stage::RecoveryRequired
+                        protocol::Stage::RecoveryRequired
                     }
-                } else if let Some(stage) = self.group_output_stage_v1(name) {
+                } else if let Some(stage) = self.group_output_wire_stage(name) {
                     stage
                 } else {
                     worker_stage(worker.map(|worker| worker.stage))
@@ -1577,7 +1577,7 @@ impl Server {
                 let pending_cleanup = state.is_some_and(|state| {
                     state.group_cleanup_ticket.is_some() || !state.presentation_cleanup.is_empty()
                 });
-                v1::OutputStatus {
+                protocol::OutputStatus {
                     last_rejected: self.rejections.wire(name),
                     name: name.clone(),
                     connected,
@@ -1590,7 +1590,7 @@ impl Server {
                     refresh_mhz: seen.and_then(|seen| seen.refresh_mhz),
                     stage,
                     enabled: self.enabled.contains(name),
-                    paused: v1::PauseState {
+                    paused: protocol::PauseState {
                         manual: self.desktop.manual_paused(name),
                         automatic: self.desktop.automatic_paused(name, &power),
                     },
@@ -1646,9 +1646,9 @@ impl Server {
                         .filter(|_| {
                             !matches!(
                                 stage,
-                                v1::Stage::Stopped
-                                    | v1::Stage::Failed
-                                    | v1::Stage::RecoveryRequired
+                                protocol::Stage::Stopped
+                                    | protocol::Stage::Failed
+                                    | protocol::Stage::RecoveryRequired
                             )
                         })
                         .and_then(|worker| worker.desktop_stacking.clone()),
@@ -1664,15 +1664,15 @@ impl Server {
                 }
             })
             .collect();
-        StatusV1 {
+        Status {
             revision: self.revision,
             durability_unknown: self.uncertain,
             previous_owner_unconfirmed: self.unclean_owner,
             last_error: self.last_error.clone(),
-            desktop_policy: v1::DesktopPolicyStatus {
+            desktop_policy: protocol::DesktopPolicyStatus {
                 mode: match self.desktop.mode {
-                    super::desktop_policy::Mode::Off => v1::DesktopMode::Off,
-                    super::desktop_policy::Mode::Auto => v1::DesktopMode::Auto,
+                    super::desktop_policy::Mode::Off => protocol::DesktopMode::Off,
+                    super::desktop_policy::Mode::Auto => protocol::DesktopMode::Auto,
                 },
             },
             outputs,
@@ -1693,7 +1693,7 @@ impl Server {
 pub(super) struct Publisher {
     hub: Arc<Hub>,
     cache: WireCache,
-    last_core: Option<StatusV1>,
+    last_core: Option<Status>,
     diagnostics_at: Option<Instant>,
 }
 
@@ -1727,7 +1727,7 @@ impl Publisher {
     }
 
     fn publish_status(&mut self, server: &Server) {
-        let core = server.status_v1(&mut self.cache);
+        let core = server.wire_status(&mut self.cache);
         let stale = self
             .diagnostics_at
             .is_none_or(|at| at.elapsed() >= DIAGNOSTICS_REFRESH);
@@ -1743,12 +1743,12 @@ impl Publisher {
 
 /// The complete snapshot as the Hub serves it: `core` plus diagnostics when
 /// they fit in [`SNAPSHOT_BYTES`].
-fn with_diagnostics(mut status: StatusV1, server: &Server) -> StatusV1 {
+fn with_diagnostics(mut status: Status, server: &Server) -> Status {
     status.diagnostics = server.diagnostics();
     cap_diagnostics(status)
 }
 
-fn cap_diagnostics(mut status: StatusV1) -> StatusV1 {
+fn cap_diagnostics(mut status: Status) -> Status {
     if status.diagnostics.is_some()
         && serde_json::to_vec(&status).map_or(true, |bytes| bytes.len() > SNAPSHOT_BYTES)
     {
@@ -1759,8 +1759,8 @@ fn cap_diagnostics(mut status: StatusV1) -> StatusV1 {
 
 /// The Hub's first snapshot, built like every published one so that the first
 /// `status` equals the next one when nothing changed in between.
-pub(super) fn initial_snapshot(server: &Server) -> StatusV1 {
-    with_diagnostics(server.status_v1(&mut WireCache::default()), server)
+pub(super) fn initial_snapshot(server: &Server) -> Status {
+    with_diagnostics(server.wire_status(&mut WireCache::default()), server)
 }
 
 /// Subscription events waiting to be published.
@@ -1804,7 +1804,7 @@ pub(super) struct Hub {
 
 struct HubState {
     seq: u64,
-    latest: Arc<StatusV1>,
+    latest: Arc<Status>,
     subscribers: Vec<Arc<Subscriber>>,
     closed: bool,
 }
@@ -1823,7 +1823,7 @@ struct Pending {
 
 /// One undelivered subscription event.
 enum HubItem {
-    Changed(u64, Arc<StatusV1>),
+    Changed(u64, Arc<Status>),
     Other(Arc<Event>),
 }
 
@@ -1836,7 +1836,7 @@ enum Next {
 }
 
 impl Hub {
-    pub(super) fn new(initial: StatusV1) -> Self {
+    pub(super) fn new(initial: Status) -> Self {
         Self {
             state: Mutex::new(HubState {
                 seq: 1,
@@ -1855,14 +1855,14 @@ impl Hub {
     }
 
     /// The latest snapshot and its sequence number.
-    pub(super) fn latest(&self) -> (u64, Arc<StatusV1>) {
+    pub(super) fn latest(&self) -> (u64, Arc<Status>) {
         let state = self.lock();
         (state.seq, Arc::clone(&state.latest))
     }
 
     /// Publishes `status` if it differs from the latest. Never blocks on a
     /// subscriber: a full subscriber buffer is dropped and marked lagged.
-    pub(super) fn publish(&self, status: StatusV1) -> bool {
+    pub(super) fn publish(&self, status: Status) -> bool {
         let mut state = self.lock();
         if *state.latest == status {
             return false;
@@ -1994,12 +1994,12 @@ impl Subscriber {
 struct Subscription {
     hub: Arc<Hub>,
     subscriber: Arc<Subscriber>,
-    initial: (u64, Arc<StatusV1>),
+    initial: (u64, Arc<Status>),
     last_status_seq: u64,
 }
 
 impl Subscription {
-    fn resync(&mut self) -> (u64, Arc<StatusV1>) {
+    fn resync(&mut self) -> (u64, Arc<Status>) {
         let snapshot = self.hub.latest();
         self.last_status_seq = snapshot.0;
         snapshot
@@ -2154,7 +2154,7 @@ impl Front {
             }
         };
         match serde_json::from_slice::<ClientFrame>(&bytes) {
-            Ok(ClientFrame::Hello(hello)) => self.serve_v1(stream, &hello, queue, permit),
+            Ok(ClientFrame::Hello(hello)) => self.serve(stream, &hello, queue, permit),
             Ok(_) => refuse_protocol(&stream, "expected hello as the first frame"),
             Err(error) => {
                 // A JSON object without hello is a protocol refusal. Hello validation
@@ -2180,7 +2180,7 @@ impl Front {
         }
     }
 
-    fn serve_v1(
+    fn serve(
         &self,
         stream: UnixStream,
         hello: &ClientHello,
@@ -2318,7 +2318,7 @@ impl Front {
                     Request::SetProperty {
                         outputs,
                         values,
-                        mode: v1::ApplyMode::Preview,
+                        mode: protocol::ApplyMode::Preview,
                     } => {
                         self.previews.coalesce(stream, id, outputs, values, queue);
                         return;
@@ -2329,14 +2329,14 @@ impl Front {
                 let queued = Queued {
                     stream,
                     since,
-                    incoming: Incoming::V1 {
+                    incoming: Incoming::Request {
                         id,
                         request,
                         real_since,
                     },
                 };
                 if let Some(queued) = self.previews.enqueue(queue, queued) {
-                    refuse_busy_v1(&queued.stream, id, "manager busy: control queue is full");
+                    refuse_busy(&queued.stream, id, "manager busy: control queue is full");
                 }
             }
         }
@@ -2344,7 +2344,7 @@ impl Front {
 
     fn read_only(&self, request: Request) -> Result<Reply, ErrorBody> {
         match request {
-            Request::Status {} => Ok(Reply::Status(StatusV1::clone(&self.hub.latest().1))),
+            Request::Status {} => Ok(Reply::Status(Status::clone(&self.hub.latest().1))),
             Request::ListOutputs {} => {
                 (self.lister)(LIST_OUTPUTS_WAIT).map(|outputs| Reply::Outputs { outputs })
             }
@@ -2408,7 +2408,7 @@ impl Front {
         let (seq, status) = &subscription.initial;
         let snapshot = Event::Snapshot {
             seq: *seq,
-            status: StatusV1::clone(status),
+            status: Status::clone(status),
         };
         if write(stream, &ServerFrame::Event(snapshot)).is_err() {
             return;
@@ -2424,7 +2424,7 @@ impl Front {
                 }
                 Next::Event(HubItem::Changed(seq, status)) => vec![Event::StatusChanged {
                     seq,
-                    status: StatusV1::clone(&status),
+                    status: Status::clone(&status),
                 }],
                 Next::Event(HubItem::Other(event)) => vec![Event::clone(&event)],
                 Next::Lagged => {
@@ -2433,7 +2433,7 @@ impl Front {
                         Event::Lagged {},
                         Event::Snapshot {
                             seq,
-                            status: StatusV1::clone(&status),
+                            status: Status::clone(&status),
                         },
                     ]
                 }
@@ -2478,7 +2478,7 @@ fn frame_id(bytes: &[u8]) -> Option<u64> {
 }
 
 /// Desired-config version of documents built for `ManagerCommand::Apply`.
-const WIRE_VERSION: u32 = v1::DESIRED_VERSION;
+const WIRE_VERSION: u32 = protocol::DESIRED_VERSION;
 
 /// Checks a mutating request before it is queued; failures are `invalid-request`.
 /// Assignments pass the manager's typed validator (decision `protocol/one-assignment-validator-over-wire-type`).
@@ -2543,7 +2543,7 @@ fn validate(request: &Request) -> Result<(), ErrorBody> {
     Ok(())
 }
 
-fn output_set(outputs: v1::OutputSet) -> BTreeSet<String> {
+fn output_set(outputs: protocol::OutputSet) -> BTreeSet<String> {
     Vec::from(outputs).into_iter().collect()
 }
 
@@ -2552,7 +2552,7 @@ enum Subject {
     /// A project directory with explicit preset dependencies.
     Project {
         project: PathBuf,
-        dependencies: Vec<v1::Dependency>,
+        dependencies: Vec<protocol::Dependency>,
         assets: Option<PathBuf>,
     },
     /// The saved assignment of an output, with effective values.
@@ -2564,8 +2564,8 @@ fn inspect_within(
     subject: Subject,
     counter: &Arc<AtomicUsize>,
     wait: Duration,
-) -> Result<v1::InspectV1, ErrorBody> {
-    let job: Box<dyn FnOnce() -> Result<v1::InspectV1> + Send> = match subject {
+) -> Result<protocol::Inspect, ErrorBody> {
+    let job: Box<dyn FnOnce() -> Result<protocol::Inspect> + Send> = match subject {
         Subject::Project {
             project,
             dependencies,
@@ -2592,8 +2592,8 @@ fn inspect_within(
 fn run_inspect(
     counter: &Arc<AtomicUsize>,
     wait: Duration,
-    job: impl FnOnce() -> Result<v1::InspectV1> + Send + 'static,
-) -> Result<v1::InspectV1, ErrorBody> {
+    job: impl FnOnce() -> Result<protocol::Inspect> + Send + 'static,
+) -> Result<protocol::Inspect, ErrorBody> {
     let Some(permit) = Permit::acquire(counter, MAX_INSPECT_THREADS) else {
         return Err(ErrorBody::new(
             ErrorCode::Busy,
@@ -2636,5 +2636,5 @@ pub(super) fn foreign_live_link(link: &Path, own: &Path) -> bool {
 }
 
 #[cfg(test)]
-#[path = "../tests/manager/control_v1_unit.rs"]
+#[path = "../tests/manager/control_unit.rs"]
 mod tests;

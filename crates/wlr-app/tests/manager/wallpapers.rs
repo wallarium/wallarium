@@ -18,7 +18,7 @@ use super::super::{
     Server, Stage, arguments, control,
     group_runtime::transitions::seam,
     send,
-    tests::{Fixture, apply_request, memory_roots, v1, v1_reply},
+    tests::{Fixture, apply_request, memory_roots, reply_before_poll, run_accepted},
 };
 use crate::config::{Assignment, WallpaperAudio};
 
@@ -86,7 +86,7 @@ fn poll_until(server: &mut Server, what: &str, done: impl Fn(&Server) -> bool) {
 }
 
 fn accepted_revision(server: &mut Server, request: Request) -> u64 {
-    let reply = v1(server, request).expect("accepted assignment or start");
+    let reply = run_accepted(server, request).expect("accepted assignment or start");
     let ServerFrame::Result {
         reply: Reply::Accepted { revision, .. },
         ..
@@ -154,7 +154,7 @@ fn install_with_sound(
 }
 
 fn remove(server: &mut Server, outputs: &[&str]) {
-    v1(
+    run_accepted(
         server,
         Request::RemoveAssignment {
             outputs: OutputSet::new(outputs.iter().map(|name| (*name).to_owned()).collect())
@@ -301,7 +301,7 @@ fn record_for_a_wallpaper_without_assignment_is_invalid_request() {
         },
     );
     let before = fixture.server.revision;
-    let error = v1(&mut fixture.server, request).unwrap_err();
+    let error = run_accepted(&mut fixture.server, request).unwrap_err();
     assert_eq!(
         control::error_code(&error, false),
         ErrorCode::InvalidRequest,
@@ -391,7 +391,7 @@ fn restart_keeps_wallpaper_sound_through_a_dangling_project_alias() {
         sound(26).value(),
         "the Store must keep the sound while A still refers to the project: {saved}"
     );
-    let status = server.status_v1(&mut control::WireCache::default());
+    let status = server.wire_status(&mut control::WireCache::default());
     assert!(
         status
             .wallpapers
@@ -523,7 +523,7 @@ fn set_audio(
     volume: u8,
     expected: Option<wlr_control::protocol::WallpaperAudio>,
 ) -> anyhow::Result<wlr_control::protocol::ServerFrame> {
-    v1(
+    run_accepted(
         server,
         Request::SetWallpaperAudio {
             wallpaper: key.to_owned(),
@@ -871,7 +871,7 @@ fn set_wallpaper_audio_owes_a_transaction_on_every_enabled_output_of_the_wallpap
     let mut a_peer = hand_in_candidate(&mut fixture, "A");
     let mut b_peer = hand_in_candidate(&mut fixture, "B");
     let key = fixture.server.wallpaper_key_of("A").unwrap().to_owned();
-    let reply = v1_reply(
+    let reply = reply_before_poll(
         &mut fixture.server,
         Request::SetWallpaperAudio {
             wallpaper: key.clone(),
@@ -1203,7 +1203,7 @@ fn set_assignment_saves_new_wallpapers_with_their_sound_in_one_revision() {
     seam::hand_in_output_candidate(worker);
     let key = crate::config::wallpaper_key(&a).unwrap();
     let before = fixture.server.revision;
-    v1(
+    run_accepted(
         &mut fixture.server,
         Request::SetAssignment {
             assignments: OutputAssignments::new(vec![a.to_wire()]).unwrap(),

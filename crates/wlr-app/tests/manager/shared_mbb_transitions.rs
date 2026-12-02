@@ -12,7 +12,7 @@ use crate::manager_runtime::group_runtime::output_owners::{GroupSlot, Owner};
 use crate::manager_runtime::group_runtime::transitions::seam;
 use crate::manager_runtime::group_runtime::{CandidateFit, GroupSwitch, Launch};
 use crate::manager_runtime::rejection::Subject;
-use crate::manager_runtime::tests::v1;
+use crate::manager_runtime::tests::run_accepted;
 use wlr_control::protocol::RejectedCode::{ActivationFailed, Superseded};
 use wlr_control::protocol::TransactionPhase::{Committed, Failed};
 use wlr_control::protocol::{
@@ -332,7 +332,7 @@ fn unconfirmed_cleanup_of_a_displaced_worker_keeps_the_other_member_showing() {
         candidate: 0,
     };
     let server = fixture.server();
-    let reply = v1(
+    let reply = run_accepted(
         server,
         Request::SetSettings {
             manager: ManagerSettings {
@@ -396,7 +396,7 @@ fn unconfirmed_cleanup_of_a_displaced_worker_keeps_the_other_member_showing() {
     });
     let server = fixture.server();
     server.settle_transactions();
-    let status = server.status_v1(&mut Default::default());
+    let status = server.wire_status(&mut Default::default());
     let output = |name: &str| {
         status
             .outputs
@@ -510,7 +510,7 @@ fn stop_retires_the_candidate_too() {
     let mut fixture = MbbFixture::new();
     candidate_saved(&mut fixture);
     let server = fixture.server();
-    v1(server, Request::Stop { outputs: None }).expect("stop");
+    run_accepted(server, Request::Stop { outputs: None }).expect("stop");
     assert_eq!(
         seam::retirements(),
         [("desk".to_owned(), "stopped".to_owned())]
@@ -527,7 +527,7 @@ fn stop_retires_the_candidate_too() {
 fn stop_members(server: &mut Server, outputs: &[&str]) {
     let outputs = OutputSet::new(outputs.iter().map(|name| (*name).to_owned()).collect()).unwrap();
     let before = server.revision;
-    let reply = v1(
+    let reply = run_accepted(
         server,
         Request::Stop {
             outputs: Some(outputs),
@@ -912,7 +912,7 @@ fn assert_removal_through_candidate_commit(phase: CandidatePhase) {
         .expected
         .address
         .ticket;
-    let reply = v1(
+    let reply = run_accepted(
         server,
         Request::RemoveAssignment {
             outputs: OutputSet::new(vec!["A".into()]).unwrap(),
@@ -983,7 +983,7 @@ fn removing_showing_candidate_members_reports_only_the_failed_detach() {
     seam::fail_next_member_stop("A");
     let server = fixture.server();
     let before_remove = server.revision;
-    let reply = v1(
+    let reply = run_accepted(
         server,
         Request::RemoveAssignment {
             outputs: OutputSet::new(vec!["A".into(), "B".into()]).unwrap(),
