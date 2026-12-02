@@ -49,7 +49,11 @@ use super::{
     OutputFailures, Queued, RuntimeConfig, Server, Stage, bounded, desktop_policy, latency,
     receive_bytes_until, stop_output_worker,
 };
-use crate::config::Durability;
+use crate::{
+    config::Durability,
+    inspect_json::{self, Prepared},
+    scene_admission::{ChildError, Launcher},
+};
 
 /// Server name announced in the hello.
 const SERVER_NAME: &str = concat!("wallarium/", env!("CARGO_PKG_VERSION"));
@@ -86,7 +90,7 @@ const CAPABILITIES: [Capability; 15] = [
 const MAX_INTAKE: usize = 32;
 /// Concurrent out-of-queue requests (`status`, `list-outputs`, `inspect`).
 pub(super) const OUT_OF_QUEUE: usize = 4;
-/// Bounds live inspect workers even after their reply deadlines pass.
+/// Bounds live inspect threads, whose child wait ends at the admission deadline.
 /// Four allows a full [`OUT_OF_QUEUE`] pool of concurrent inspections.
 const MAX_INSPECT_THREADS: usize = 4;
 /// Concurrent subscribers.
@@ -2085,6 +2089,7 @@ impl Drop for Permit {
 pub(super) struct Front {
     hub: Arc<Hub>,
     lister: Lister,
+    admission: Launcher,
     intake: Arc<AtomicUsize>,
     pool: Arc<AtomicUsize>,
     inspect_threads: Arc<AtomicUsize>,
@@ -2098,12 +2103,14 @@ impl Front {
     pub(super) fn new(
         hub: Arc<Hub>,
         lister: Lister,
+        admission: Launcher,
         stop: wlr_platform::StopToken,
         clock: latency::Clock,
     ) -> Self {
         Self {
             hub,
             lister,
+            admission,
             intake: Arc::new(AtomicUsize::new(0)),
             pool: Arc::new(AtomicUsize::new(0)),
             inspect_threads: Arc::new(AtomicUsize::new(0)),
@@ -2370,7 +2377,13 @@ impl Front {
                         ));
                     }
                 };
-                inspect_within(subject, &self.inspect_threads, INSPECT_WAIT).map(Reply::Inspect)
+                inspect_within(
+                    subject,
+                    &self.inspect_threads,
+                    &self.admission,
+                    INSPECT_WAIT,
+                )
+                .map(Reply::Inspect)
             }
             other => Err(ErrorBody::new(
                 ErrorCode::Internal,
@@ -2563,9 +2576,33 @@ enum Subject {
 fn inspect_within(
     subject: Subject,
     counter: &Arc<AtomicUsize>,
+    admission: &Launcher,
     wait: Duration,
 ) -> Result<protocol::Inspect, ErrorBody> {
-    let job: Box<dyn FnOnce() -> Result<protocol::Inspect> + Send> = match subject {
+    let deadline = Instant::now() + wait;
+    let admission = admission.clone();
+    let inspect = move |prepared: Result<Prepared>,
+                        project: &Path,
+                        dependencies: &BTreeMap<String, PathBuf>,
+                        assets: Option<&Path>| {
+        let preflight_failed =
+            |error| ErrorBody::new(ErrorCode::PreflightFailed, format!("{error:#}"));
+        match prepared.map_err(preflight_failed)? {
+            Prepared::Unsupported(inspect) => Ok(inspect),
+            Prepared::Resolved(analysis) => {
+                let verdict = admission
+                    .verdict(project, dependencies, assets, deadline)
+                    .map_err(|error| match error {
+                        ChildError::DeadlineExceeded => inspect_timeout(wait),
+                        ChildError::Failed(text) => {
+                            ErrorBody::new(ErrorCode::PreflightFailed, text)
+                        }
+                    })?;
+                analysis.finish(verdict).map_err(preflight_failed)
+            }
+        }
+    };
+    let job: Box<dyn FnOnce() -> Result<protocol::Inspect, ErrorBody> + Send> = match subject {
         Subject::Project {
             project,
             dependencies,
@@ -2581,18 +2618,23 @@ fn inspect_within(
                 )?;
             }
             Box::new(move || {
-                crate::inspect_json::inspect(
+                let assets = assets.as_deref();
+                inspect(
+                    inspect_json::prepare(&project, &allowed, assets),
                     &project,
                     &allowed,
-                    assets.as_deref(),
-                    None,
-                    &wlr_platform::StopToken::default(),
+                    assets,
                 )
             })
         }
-        Subject::Assignment(assignment) => {
-            Box::new(move || crate::inspect_json::inspect_assignment(&assignment))
-        }
+        Subject::Assignment(assignment) => Box::new(move || {
+            inspect(
+                inspect_json::prepare_assignment(&assignment),
+                &assignment.project,
+                &assignment.dependencies,
+                assignment.assets.as_deref(),
+            )
+        }),
     };
     run_inspect(counter, wait, job)
 }
@@ -2600,7 +2642,7 @@ fn inspect_within(
 fn run_inspect(
     counter: &Arc<AtomicUsize>,
     wait: Duration,
-    job: impl FnOnce() -> Result<protocol::Inspect> + Send + 'static,
+    job: impl FnOnce() -> Result<protocol::Inspect, ErrorBody> + Send + 'static,
 ) -> Result<protocol::Inspect, ErrorBody> {
     let Some(permit) = Permit::acquire(counter, MAX_INSPECT_THREADS) else {
         return Err(ErrorBody::new(
@@ -2609,29 +2651,31 @@ fn run_inspect(
         ));
     };
     let (sender, receiver) = mpsc::sync_channel(1);
-    // The worker can outlive the wait. A failed spawn drops its closure and permit.
+    // The worker kills and reaps its child at the deadline. The reply wait also
+    // bounds how long the requester waits for static analysis.
     thread::Builder::new()
         .name("manager-inspect".into())
         .spawn(move || {
-            let _permit = permit;
-            let _ = sender.send(job());
+            let result = job();
+            drop(permit);
+            let _ = sender.send(result);
         })
         .map_err(|error| ErrorBody::new(ErrorCode::Internal, error.to_string()))?;
     match receiver.recv_timeout(wait) {
-        Ok(Ok(inspect)) => Ok(inspect),
-        Ok(Err(error)) => Err(ErrorBody::new(
-            ErrorCode::PreflightFailed,
-            format!("{error:#}"),
-        )),
-        Err(mpsc::RecvTimeoutError::Timeout) => Err(ErrorBody::new(
-            ErrorCode::DeadlineExceeded,
-            format!("inspect did not finish within {} s", wait.as_secs()),
-        )),
+        Ok(result) => result,
+        Err(mpsc::RecvTimeoutError::Timeout) => Err(inspect_timeout(wait)),
         Err(mpsc::RecvTimeoutError::Disconnected) => Err(ErrorBody::new(
             ErrorCode::Internal,
             "inspect worker ended without a result",
         )),
     }
+}
+
+fn inspect_timeout(wait: Duration) -> ErrorBody {
+    ErrorBody::new(
+        ErrorCode::DeadlineExceeded,
+        format!("inspect did not finish within {} s", wait.as_secs()),
+    )
 }
 
 /// Production output lister: a short-lived Wayland connection without GPU.

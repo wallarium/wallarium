@@ -55,6 +55,11 @@ pub(crate) struct Installation {
 }
 
 impl Installation {
+    /// Returns the shader worker path from the admitted Scene installation.
+    pub(crate) fn shader_worker(&self) -> Option<&Path> {
+        self.scene.as_ref().ok().map(|paths| paths.shader.as_path())
+    }
+
     /// The installation of this user: `$XDG_DATA_HOME` (absolute) or
     /// `~/.local/share`, then `/usr/share`; paths admitted for the effective user.
     pub(crate) fn locate() -> Self {

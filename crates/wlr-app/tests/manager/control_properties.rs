@@ -874,6 +874,7 @@ fn previews_of_a_set_coalesce_like_one_output() {
     let front = Arc::new(Front::new(
         hub,
         no_outputs(),
+        crate::scene_admission::Launcher::absent(),
         wlr_platform::StopToken::default(),
         fixture.server.latency.clock.clone(),
     ));

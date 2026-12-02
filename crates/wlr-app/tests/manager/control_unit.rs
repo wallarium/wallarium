@@ -5,79 +5,234 @@ use super::*;
 use anyhow::Context as _;
 
 #[test]
-fn timed_out_inspects_hold_their_slots_until_the_workers_exit() {
+fn a_full_inspect_pool_is_busy() {
+    let inspect = || protocol::Inspect {
+        kind: protocol::ProjectKind::Scene,
+        title: None,
+        verdict: protocol::Verdict::Supported {},
+        properties: Vec::new(),
+        preset: None,
+        capabilities: protocol::WallpaperCapabilities {
+            playback_rate: protocol::PlaybackRateSupport::Supported {
+                min: 0.25,
+                max: 4.0,
+                step: 0.01,
+            },
+            audio: protocol::Support::Supported {},
+            audio_reactive: protocol::Support::Supported {},
+            pointer: protocol::Support::Supported {},
+            shared: protocol::SharedSupport::Supported {},
+            fit: protocol::FitSupport::Supported {
+                modes: vec![protocol::Fit::Cover],
+            },
+        },
+    };
     let counter = Arc::new(AtomicUsize::new(0));
-    let inspect_wait = Duration::from_millis(5);
+    let inspect_wait = Duration::from_secs(10);
     let sync_wait = Duration::from_secs(2);
-    let (started, starts) = mpsc::channel();
-    let mut releases = Vec::new();
-    for _ in 0..MAX_INSPECT_THREADS {
-        let (release, released) = mpsc::channel::<()>();
-        let started = started.clone();
-        let error = run_inspect(&counter, inspect_wait, move || {
-            let _ = started.send(());
-            let _ = released.recv();
-            anyhow::bail!("blocked inspect job was released")
+    thread::scope(|scope| {
+        let (started, starts) = mpsc::channel();
+        let mut releases = Vec::new();
+        let mut requests = Vec::new();
+        for _ in 0..MAX_INSPECT_THREADS {
+            let (release, released) = mpsc::channel::<()>();
+            let started = started.clone();
+            let counter = Arc::clone(&counter);
+            requests.push(scope.spawn(move || {
+                run_inspect(&counter, inspect_wait, move || {
+                    started.send(()).unwrap();
+                    let _ = released.recv();
+                    Ok(inspect())
+                })
+            }));
+            releases.push(release);
+            starts.recv_timeout(sync_wait).expect("inspect job started");
+        }
+
+        let (called, calls) = mpsc::channel();
+        let error = run_inspect(&counter, sync_wait, move || {
+            called.send(()).unwrap();
+            Ok(inspect())
         })
-        .expect_err("blocked inspect must time out");
-        assert_eq!(error.code, ErrorCode::DeadlineExceeded);
-        starts
-            .recv_timeout(sync_wait)
-            .expect("timed-out inspect worker started");
-        releases.push(release);
+        .expect_err("inspect at capacity must be refused");
+        assert_eq!(error.code, ErrorCode::Busy);
+        assert_eq!(
+            calls.try_recv(),
+            Err(mpsc::TryRecvError::Disconnected),
+            "the refused job must be dropped without running"
+        );
+
+        releases.pop().unwrap().send(()).unwrap();
+        requests.pop().unwrap().join().unwrap().unwrap();
+        assert_eq!(counter.load(Ordering::Acquire), MAX_INSPECT_THREADS - 1);
+        let response = run_inspect(&counter, sync_wait, move || Ok(inspect())).unwrap();
+        assert_eq!(response.kind, protocol::ProjectKind::Scene);
+
+        drop(releases);
+        for request in requests {
+            request.join().unwrap().unwrap();
+        }
+    });
+}
+
+#[cfg(target_os = "linux")]
+fn inspect_fixture() -> (tempfile::TempDir, PathBuf) {
+    let dir = tempfile::tempdir().unwrap();
+    let project = dir.path().join("project");
+    std::fs::create_dir(&project).unwrap();
+    std::fs::write(
+        project.join("project.json"),
+        br#"{"type":"web","file":"index.html","title":"Page",
+             "general":{"properties":{"showclock":{"type":"bool","value":false}}}}"#,
+    )
+    .unwrap();
+    (dir, project)
+}
+
+#[cfg(target_os = "linux")]
+fn inspect_project(project: &Path) -> Subject {
+    Subject::Project {
+        project: project.to_owned(),
+        dependencies: Vec::new(),
+        assets: None,
     }
+}
 
-    let (called, calls) = mpsc::channel();
-    let error = run_inspect(&counter, inspect_wait, move || {
-        let _ = called.send(());
-        anyhow::bail!("inspect job ran at capacity")
-    })
-    .expect_err("inspect at capacity must be refused");
-    assert_eq!(error.code, ErrorCode::Busy);
-    assert_eq!(
-        calls.try_recv(),
-        Err(mpsc::TryRecvError::Disconnected),
-        "the refused job must be dropped without running"
+#[cfg(target_os = "linux")]
+#[test]
+fn inspect_verdict_comes_from_the_admission_child() {
+    let (dir, project) = inspect_fixture();
+    let admission = Launcher::scripted(
+        dir.path(),
+        r#"echo "$@" > "$0.args"
+echo '{"type":"unsupported","code":"unsupported-content","reason":"stub"}'"#,
     );
+    let counter = Arc::new(AtomicUsize::new(0));
+    let response = inspect_within(
+        inspect_project(&project),
+        &counter,
+        &admission,
+        Duration::from_secs(5),
+    )
+    .unwrap();
+    assert_eq!(
+        response.verdict,
+        protocol::Verdict::Unsupported {
+            code: "unsupported-content".into(),
+            reason: "stub".into(),
+        },
+    );
+    assert_eq!(response.title.as_deref(), Some("Page"));
+    let args = std::fs::read_to_string(dir.path().join("admission.args")).unwrap();
+    assert!(args.starts_with(&format!("inspect --verdict {}", project.display())));
+}
 
-    releases
-        .pop()
-        .expect("a blocked inspect to release")
-        .send(())
-        .expect("blocked inspect still waiting");
-    let deadline = Instant::now() + sync_wait;
-    while counter.load(Ordering::Acquire) != MAX_INSPECT_THREADS - 1 {
+#[cfg(target_os = "linux")]
+#[test]
+fn assignment_admission_uses_project_dependencies_and_assets() {
+    let (dir, project) = inspect_fixture();
+    let assets = dir.path().join("assets");
+    let preset = dir.path().join("preset");
+    std::fs::create_dir(&assets).unwrap();
+    std::fs::create_dir(&preset).unwrap();
+    std::fs::write(
+        preset.join("project.json"),
+        br#"{"dependency":"base","preset":{"showclock":false}}"#,
+    )
+    .unwrap();
+    let assignment = Assignment::parse(&json!({
+        "output":"DP-1", "project":project, "dependencies":[["base",project]],
+        "assets":assets, "preset":preset,
+        "properties":{"showclock":{"type":"bool","value":true}}
+    }))
+    .unwrap();
+    let admission = Launcher::scripted(
+        dir.path(),
+        r#"printf '%s\n' "$@" > "$0.args"
+echo '{"type":"supported"}'"#,
+    );
+    let response = inspect_within(
+        Subject::Assignment(Box::new(assignment)),
+        &Arc::new(AtomicUsize::new(0)),
+        &admission,
+        Duration::from_secs(5),
+    )
+    .unwrap();
+    assert_eq!(response.verdict, protocol::Verdict::Supported {});
+    assert_eq!(response.preset.as_deref(), Some(preset.as_path()));
+    assert_eq!(
+        response.properties[0].source,
+        Some(protocol::ValueSource::User)
+    );
+    assert_eq!(
+        response.properties[0].value,
+        Some(protocol::PropertyValue::Bool(true))
+    );
+    let args = std::fs::read_to_string(dir.path().join("admission.args")).unwrap();
+    assert_eq!(
+        args,
+        format!(
+            "inspect\n--verdict\n{}\n--dependency\nbase={}\n--assets\n{}\n",
+            project.display(),
+            project.display(),
+            assets.display(),
+        )
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn inspect_admission_child_is_killed_at_the_deadline() {
+    let (dir, project) = inspect_fixture();
+    let admission = Launcher::scripted(dir.path(), "echo $$ > \"$0.pid\"\nexec /bin/sleep 30");
+    let counter = Arc::new(AtomicUsize::new(0));
+    let started = Instant::now();
+    let error = inspect_within(
+        inspect_project(&project),
+        &counter,
+        &admission,
+        Duration::from_millis(300),
+    )
+    .unwrap_err();
+    assert_eq!(error.code, ErrorCode::DeadlineExceeded);
+    let deadline = started + Duration::from_secs(2);
+    assert!(
+        Instant::now() < deadline,
+        "inspect exceeded its reply deadline"
+    );
+    while counter.load(Ordering::Acquire) != 0 {
         assert!(
             Instant::now() < deadline,
-            "released inspect still holds its slot"
+            "timed-out admission still holds its inspect slot"
         );
         thread::sleep(Duration::from_millis(1));
     }
-    let inspect = run_inspect(&counter, sync_wait, || {
-        Ok(protocol::Inspect {
-            kind: protocol::ProjectKind::Scene,
-            title: None,
-            verdict: protocol::Verdict::Supported {},
-            properties: Vec::new(),
-            preset: None,
-            capabilities: protocol::WallpaperCapabilities {
-                playback_rate: protocol::PlaybackRateSupport::Supported {
-                    min: 0.25,
-                    max: 4.0,
-                    step: 0.01,
-                },
-                audio: protocol::Support::Supported {},
-                audio_reactive: protocol::Support::Supported {},
-                pointer: protocol::Support::Supported {},
-                shared: protocol::SharedSupport::Supported {},
-                fit: protocol::FitSupport::Supported {
-                    modes: vec![protocol::Fit::Cover],
-                },
-            },
-        })
-    })
-    .expect("inspect with a free slot returns its result");
-    assert_eq!(inspect.kind, protocol::ProjectKind::Scene);
+    let pid = std::fs::read_to_string(dir.path().join("admission.pid")).unwrap();
+    let pid = pid.trim().parse::<u32>().unwrap();
+    assert!(!Path::new("/proc").join(pid.to_string()).exists());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn failed_admission_child_is_preflight_failed() {
+    let (dir, project) = inspect_fixture();
+    let counter = Arc::new(AtomicUsize::new(0));
+    for (script, message) in [
+        ("exit 3", "exited with"),
+        ("exit 0", "printed no verdict"),
+        ("echo not-json", "printed no valid verdict"),
+    ] {
+        let admission = Launcher::scripted(dir.path(), script);
+        let error = inspect_within(
+            inspect_project(&project),
+            &counter,
+            &admission,
+            Duration::from_secs(5),
+        )
+        .unwrap_err();
+        assert_eq!(error.code, ErrorCode::PreflightFailed, "{script}");
+        assert!(error.message.contains(message), "{script}: {error:?}");
+    }
 }
 
 #[test]

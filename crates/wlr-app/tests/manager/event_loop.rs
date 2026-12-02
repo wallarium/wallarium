@@ -57,6 +57,7 @@ impl Running {
         let front = Arc::new(control::Front::new(
             Arc::clone(&hub),
             Box::new(|_| Ok(Vec::new())),
+            crate::scene_admission::Launcher::absent(),
             stop.clone(),
             server.latency.clock.clone(),
         ));

@@ -2518,6 +2518,11 @@ fn serve(directory: &Path, intent: Option<&Path>) -> Result<()> {
     }
     // Once per serve: the workers' paths are the installation's (decision `packaging/worker-paths-install-property`).
     server.installation = install::Installation::locate();
+    let admission = crate::scene_admission::Launcher::new(
+        crate::process_supervisor::pinned_exec_path(&server.engine)
+            .context("pinning engine executable for scene admission")?,
+        server.installation.shader_worker().map(Path::to_owned),
+    );
     eprintln!("{}", server.installation.summary());
     server.service_epoch = Some(service_epoch);
     server.recovery = recovery;
@@ -2551,6 +2556,7 @@ fn serve(directory: &Path, intent: Option<&Path>) -> Result<()> {
     let front = std::sync::Arc::new(control::Front::new(
         std::sync::Arc::clone(&hub),
         server.registry_lister(),
+        admission,
         accept_stop.clone(),
         server.latency.clock.clone(),
     ));

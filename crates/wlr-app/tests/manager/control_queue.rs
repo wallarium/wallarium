@@ -113,6 +113,7 @@ impl Harness {
         let front = Arc::new(control::Front::new(
             Arc::new(control::Hub::new(status(0))),
             Box::new(|_| Ok(Vec::new())),
+            crate::scene_admission::Launcher::absent(),
             stop.clone(),
             latency::Clock::default(),
         ));

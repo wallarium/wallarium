@@ -1,9 +1,10 @@
 //! Typed project analysis for the manager's `inspect` request and
 //! `wallarium inspect --json PROJECT`.
 //!
-//! Scene verdicts come from [`crate::scene_admission::verdict`], which loads
-//! scenes on the CPU without GPU access. Property schemas and capabilities
-//! come from static analysis. Inspection currently issues no `partial` verdicts.
+//! The manager gets its verdict through [`crate::scene_admission::Launcher`].
+//! The offline commands load scenes themselves, on the CPU. Property schemas
+//! and capabilities come from static analysis. Inspection currently issues no
+//! `partial` verdicts.
 
 use std::{
     collections::BTreeMap,
@@ -35,12 +36,12 @@ pub(crate) fn inspect(
     shader_worker: Option<&Path>,
     stop: &StopToken,
 ) -> Result<Inspect> {
-    match resolve(project, dependencies, assets)? {
-        Resolution::Resolved(resolved) => {
-            let verdict = crate::scene_admission::verdict(&resolved, assets, shader_worker, stop)?;
-            analyse(&resolved, Values::Schema, assets, verdict)
+    match prepare(project, dependencies, assets)? {
+        Prepared::Resolved(analysis) => {
+            let verdict = analysis.load_verdict(shader_worker, stop)?;
+            analysis.finish(verdict)
         }
-        Resolution::Unsupported(inspect) => Ok(inspect),
+        Prepared::Unsupported(inspect) => Ok(inspect),
     }
 }
 
@@ -56,58 +57,76 @@ pub(crate) fn verdict(
     shader_worker: Option<&Path>,
     stop: &StopToken,
 ) -> Result<Verdict> {
-    match resolve(project, dependencies, assets)? {
-        Resolution::Resolved(resolved) => {
-            crate::scene_admission::verdict(&resolved, assets, shader_worker, stop)
-        }
-        Resolution::Unsupported(inspect) => Ok(inspect.verdict),
+    match prepare(project, dependencies, assets)? {
+        Prepared::Resolved(analysis) => analysis.load_verdict(shader_worker, stop),
+        Prepared::Unsupported(inspect) => Ok(inspect.verdict),
     }
 }
 
-enum Resolution {
-    Resolved(wlr_content::ResolvedProject),
+pub(crate) enum Prepared {
+    Resolved(Analysis),
     Unsupported(Inspect),
 }
 
-fn resolve(
+pub(crate) struct Analysis {
+    resolved: wlr_content::ResolvedProject,
+    values: Values,
+    assets: Option<PathBuf>,
+}
+
+impl Analysis {
+    fn prepare(
+        resolution: Result<wlr_content::ResolvedProject>,
+        values: Values,
+        assets: Option<&Path>,
+    ) -> Result<Prepared> {
+        match resolution {
+            Ok(resolved) => Ok(Prepared::Resolved(Self {
+                resolved,
+                values,
+                assets: assets.map(Path::to_owned),
+            })),
+            Err(error) => unsupported(&error).map(Prepared::Unsupported).ok_or(error),
+        }
+    }
+
+    fn load_verdict(&self, shader_worker: Option<&Path>, stop: &StopToken) -> Result<Verdict> {
+        crate::scene_admission::verdict(&self.resolved, self.assets.as_deref(), shader_worker, stop)
+    }
+
+    /// Completes static analysis using the supplied support verdict.
+    pub(crate) fn finish(self, verdict: Verdict) -> Result<Inspect> {
+        analyse(&self.resolved, self.values, self.assets.as_deref(), verdict)
+    }
+}
+
+/// Resolves the selected project for schema analysis without loading the scene.
+pub(crate) fn prepare(
     project: &Path,
     dependencies: &BTreeMap<String, PathBuf>,
     assets: Option<&Path>,
-) -> Result<Resolution> {
+) -> Result<Prepared> {
     if let Some(assets) = assets {
         ensure!(
             assets.is_absolute(),
             "assets directory must be an absolute path"
         );
     }
-    match crate::project_selection::resolve(project, dependencies) {
-        Ok(resolved) => Ok(Resolution::Resolved(resolved)),
-        Err(error) => unsupported(&error)
-            .map(Resolution::Unsupported)
-            .ok_or(error),
-    }
+    Analysis::prepare(
+        crate::project_selection::resolve(project, dependencies),
+        Values::Schema,
+        assets,
+    )
 }
 
-/// Analyses the saved `assignment` of an output: its project, preset and user
-/// values, with each property's effective value and the layer supplying it.
-///
-/// # Errors
-///
-/// As [`inspect`], plus saved user values that no longer validate.
-pub(crate) fn inspect_assignment(assignment: &crate::config::Assignment) -> Result<Inspect> {
-    let resolved = match crate::project_selection::resolve_assignment(assignment) {
-        Ok(resolved) => resolved,
-        Err(error) => return unsupported(&error).ok_or(error),
-    };
-    let assets = assignment.assets.as_deref();
-    let verdict = crate::scene_admission::verdict(&resolved, assets, None, &StopToken::default())?;
-    analyse(
-        &resolved,
+/// Resolves the saved assignment for effective values and their sources.
+pub(crate) fn prepare_assignment(assignment: &crate::config::Assignment) -> Result<Prepared> {
+    Analysis::prepare(
+        crate::project_selection::resolve_assignment(assignment),
         Values::Effective {
             preset: assignment.preset.clone(),
         },
-        assets,
-        verdict,
+        assignment.assets.as_deref(),
     )
 }
 
@@ -371,6 +390,9 @@ pub(crate) fn cli(args: &[String]) -> Result<()> {
             println!("{}", serde_json::to_string_pretty(&result)?);
         }
         Mode::Verdict => {
+            crate::scene_admission::PROFILE
+                .apply()
+                .context("scene admission limits")?;
             let result = verdict(&project, &dependencies, assets, shader_worker, &stop)?;
             println!("{}", serde_json::to_string(&result)?);
         }

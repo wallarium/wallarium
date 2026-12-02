@@ -34,6 +34,7 @@ fn queue_request(
     let front = Arc::new(control::Front::new(
         hub,
         Box::new(|_| Ok(Vec::new())),
+        crate::scene_admission::Launcher::absent(),
         stop.clone(),
         clock.clone(),
     ));

@@ -1,8 +1,7 @@
 //! Control server over a real Unix socket: the production accept thread,
 //! intake, out-of-queue pool, snapshot hub and dispatch (`Server::dispatch`)
 //! in front of a CPU-only `Server`. Clients are `wlr_control::client` or raw
-//! frames. No GPU, compositor or wallpaper process; the one worker launch
-//! (set-assignment) runs a fake engine that only performs the handshake.
+//! frames. No GPU or compositor; display and admission workers are test doubles.
 
 use super::control::{Front, Hub, Lister, Publisher, WireCache};
 use super::tests::{Fixture, memory_roots};
@@ -43,6 +42,10 @@ impl Harness {
         let front = Arc::new(Front::new(
             Arc::clone(&hub),
             lister,
+            crate::scene_admission::Launcher::scripted(
+                socket.parent().unwrap(),
+                r#"echo '{"type":"supported"}'"#,
+            ),
             accept_stop.clone(),
             server.latency.clock.clone(),
         ));

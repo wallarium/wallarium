@@ -667,9 +667,8 @@ manager сохраняет настройки устойчивой запись�
 
 ```json
 {"id":6,"result":{"type":"inspect","kind":"scene","title":"Aurora",
-  "verdict":{"type":"partial","reasons":["effect 'godrays' is not supported"]},
+  "verdict":{"type":"supported"},
   "properties":[],
-  "presets":[],
   "capabilities":{
     "playback_rate":{"type":"supported","min":0.25,"max":4.0,"step":0.01},
     "audio":{"type":"supported"},
@@ -680,14 +679,17 @@ manager сохраняет настройки устойчивой запись�
 ```
 
 - Вместо `project` можно указать `output`: разбирается сохранённое назначение
-  этого output (проект, preset, значения пользователя; `dependencies` и `assets`
-  не передаются). Нет назначения — `unknown-output`.
+  этого output. Вердикт определяется по проекту, `dependencies` и `assets`
+  назначения, без учёта preset и значений пользователя. В запросе с `output`
+  поля `dependencies` и `assets` опускаются. Нет назначения — `unknown-output`.
 - Тот же разбор, что `wallarium inspect`: без GPU, окон, звука
   и побочных эффектов. Офлайн-форма `wallarium inspect --json PROJECT`
   печатает в stdout тот же объект, что `result` ответа, без поля `type`.
 - `kind`: `scene` | `video` | `web` | `application` | `unsupported`.
-- `verdict`: `supported` | `partial` с `reasons` | `unsupported` с `code`
-  и `reason`. Неподдержанное перечисляется, а не теряется.
+- `verdict` бывает `supported` или `unsupported` с `code` и `reason`. Для Scene
+  вердикт даёт загрузка сцены на CPU в отдельном короткоживущем процессе с
+  ограничениями. Manager разрешает проект, читает свойства и определяет
+  `capabilities`. `partial` пока не выдаётся.
 - `properties` — типизированные схемы свойств в порядке проекта (`order`, затем
   имя): `name`, `kind` (`bool`, `slider`, `color`, `combo`, `textinput`, `file`,
   `directory`, `scenetexture`, `text`, `group`, `untyped` или `{"unknown":ИМЯ}`),
@@ -1470,7 +1472,7 @@ Outputs с одинаковыми обоями manager может показыв
 | Ожидание `accept` | 5 с |
 | Запись кадра | 5 с |
 | `list-outputs` | 2 с |
-| `inspect` | 10 с на ответ manager, до 4 одновременно работающих разборов. По истечении срока разбор занимает слот до завершения. При исчерпании слотов — `busy` |
+| `inspect` | 10 с на ответ manager, до 4 одновременных разборов. По истечении срока процесс загрузки сцены останавливается и слот освобождается. При исчерпании слотов — `busy` |
 | Повторы клиента | 2 с, паузы 10, 20, 40… мс |
 | Ожидание первого ответа клиентом | 10 с; для `inspect` — 15 с |
 | Ожидание итога `quiesce` клиентом | до общего срока 25 с |
