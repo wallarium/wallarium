@@ -110,8 +110,8 @@ debt = "web-cef-launch-supervised"
 [[exception]]
 check = "sleep"
 path = "crates/wlr-app/src/audio.rs"
-reason = "Audio group acquisition retries while the owner identity is being initialized."
-debt = "audio-poll-sleep"
+reason = "Retry interval while another process finishes writing the owner identity. There is no readiness source."
+debt = "none"
 count = 1
 
 [[exception]]
@@ -218,20 +218,6 @@ path = "crates/wlr-app/src/web.rs"
 reason = "Web capture polls for paints, browser recreation and browser shutdown."
 debt = "web-poll-sleep"
 count = 4
-
-[[exception]]
-check = "sleep"
-path = "crates/wlr-audio/src/monitor.rs"
-reason = "Monitor shutdown polls for the monitor thread to finish."
-debt = "audio-poll-sleep"
-count = 1
-
-[[exception]]
-check = "sleep"
-path = "crates/wlr-audio/src/playback.rs"
-reason = "Playback retirement polls for the playback thread to finish."
-debt = "audio-poll-sleep"
-count = 1
 
 [[exception]]
 check = "sleep"

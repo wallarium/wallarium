@@ -14,9 +14,12 @@ use crate::{
     scene_spectrum::SCENE_RATE,
 };
 use std::{
+    convert::Infallible,
+    io,
     sync::{
         Arc, Condvar, Mutex,
         atomic::{AtomicBool, AtomicU8, Ordering},
+        mpsc,
     },
     thread::{self, JoinHandle},
     time::{Duration, Instant},
@@ -177,16 +180,44 @@ impl Shared {
         }
     }
 }
-/// Owns bounded capture and FFT processing on a dedicated worker.
-enum Worker {
+enum WorkerThread {
     Plain(JoinHandle<()>),
     Raw(JoinHandle<Recorder>),
 }
+
+/// The monitor thread and the channel it closes as its last action.
+struct Worker {
+    thread: WorkerThread,
+    // Keep MonitorCapture Sync. Only its mutable owner can receive completion.
+    done: Mutex<mpsc::Receiver<Infallible>>,
+}
 impl Worker {
-    fn is_finished(&self) -> bool {
-        match self {
-            Self::Plain(worker) => worker.is_finished(),
-            Self::Raw(worker) => worker.is_finished(),
+    fn spawn<T: Send + 'static>(
+        kind: impl FnOnce(JoinHandle<T>) -> WorkerThread,
+        run: impl FnOnce() -> T + Send + 'static,
+    ) -> io::Result<Self> {
+        let (done_send, done) = mpsc::channel::<Infallible>();
+        let thread = thread::Builder::new()
+            .name("audio-monitor".into())
+            .spawn(move || {
+                let _done = done_send;
+                run()
+            })?;
+        Ok(Self {
+            thread: kind(thread),
+            done: Mutex::new(done),
+        })
+    }
+
+    fn wait_until(&mut self, deadline: Instant) -> bool {
+        let done = self
+            .done
+            .get_mut()
+            .expect("monitor completion lock poisoned");
+        match done.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+            Err(mpsc::RecvTimeoutError::Disconnected) => true,
+            Err(mpsc::RecvTimeoutError::Timeout) => false,
+            Ok(never) => match never {},
         }
     }
 }
@@ -233,12 +264,12 @@ impl MonitorCapture {
     ) -> Result<Self, AudioError> {
         let shared = Arc::new(Shared::new());
         let work = Arc::clone(&shared);
-        let worker = thread::Builder::new()
-            .name("audio-monitor".into())
-            .spawn(move || run_plain(&work, profile, &mut attempt))?;
+        let worker = Worker::spawn(WorkerThread::Plain, move || {
+            run_plain(&work, profile, &mut attempt)
+        })?;
         Ok(Self {
             shared,
-            worker: Some(Worker::Plain(worker)),
+            worker: Some(worker),
             raw: None,
         })
     }
@@ -264,51 +295,49 @@ impl MonitorCapture {
         let (recorder, status) = Recorder::allocate(limits)?;
         let shared = Arc::new(Shared::new());
         let work = Arc::clone(&shared);
-        let worker = thread::Builder::new()
-            .name("audio-monitor".into())
-            .spawn(move || {
-                let mut raw = Some(recorder);
-                let mut generation = 0_u64;
-                while !work.cancelled.load(Ordering::Acquire)
-                    && !raw.as_mut().expect("raw recorder").expired()
-                {
-                    let Some(next) = generation.checked_add(1) else {
-                        raw.as_mut().expect("raw recorder").counter_overflow();
-                        break;
-                    };
-                    generation = next;
-                    raw.as_mut().expect("raw recorder").attempt(generation);
-                    publish(
-                        &work,
-                        SpectrumSnapshot::zero(SpectrumState::Unavailable, generation),
-                    );
-                    let end = native::capture::<true>(
-                        &work,
-                        &target,
-                        generation,
-                        CaptureProfile::Web,
-                        &mut raw,
-                    );
-                    record_raw_capture_end(&work, raw.as_mut().expect("raw recorder"), end);
-                    if raw.as_mut().expect("raw recorder").expired() {
-                        break;
-                    }
-                    publish(
-                        &work,
-                        SpectrumSnapshot::zero(SpectrumState::Unavailable, generation),
-                    );
-                    work.delay(RETRY_DELAY, false);
-                }
-                raw.as_mut().expect("raw recorder").stopped();
+        let worker = Worker::spawn(WorkerThread::Raw, move || {
+            let mut raw = Some(recorder);
+            let mut generation = 0_u64;
+            while !work.cancelled.load(Ordering::Acquire)
+                && !raw.as_mut().expect("raw recorder").expired()
+            {
+                let Some(next) = generation.checked_add(1) else {
+                    raw.as_mut().expect("raw recorder").counter_overflow();
+                    break;
+                };
+                generation = next;
+                raw.as_mut().expect("raw recorder").attempt(generation);
                 publish(
                     &work,
-                    SpectrumSnapshot::zero(SpectrumState::Stopped, generation),
+                    SpectrumSnapshot::zero(SpectrumState::Unavailable, generation),
                 );
-                raw.expect("raw recorder")
-            })?;
+                let end = native::capture::<true>(
+                    &work,
+                    &target,
+                    generation,
+                    CaptureProfile::Web,
+                    &mut raw,
+                );
+                record_raw_capture_end(&work, raw.as_mut().expect("raw recorder"), end);
+                if raw.as_mut().expect("raw recorder").expired() {
+                    break;
+                }
+                publish(
+                    &work,
+                    SpectrumSnapshot::zero(SpectrumState::Unavailable, generation),
+                );
+                work.delay(RETRY_DELAY, false);
+            }
+            raw.as_mut().expect("raw recorder").stopped();
+            publish(
+                &work,
+                SpectrumSnapshot::zero(SpectrumState::Stopped, generation),
+            );
+            raw.expect("raw recorder")
+        })?;
         Ok(Self {
             shared,
-            worker: Some(Worker::Raw(worker)),
+            worker: Some(worker),
             raw: Some(RawOwner {
                 status,
                 recording: None,
@@ -392,24 +421,21 @@ impl MonitorCapture {
         self.shared.cancelled.store(true, Ordering::Release);
         self.shared.signal();
         let deadline = Instant::now() + Duration::from_secs(3);
-        if let Some(worker) = &self.worker {
-            while !worker.is_finished() {
-                if Instant::now() >= deadline {
-                    if let Some(raw) = &mut self.raw {
-                        raw.cleanup_fault
-                            .get_or_insert_with(|| "joining monitor deadline".into());
-                    }
-                    return Err(AudioError::Timeout("joining monitor"));
-                }
-                thread::sleep(Duration::from_millis(1));
+        if let Some(worker) = &mut self.worker
+            && !worker.wait_until(deadline)
+        {
+            if let Some(raw) = &mut self.raw {
+                raw.cleanup_fault
+                    .get_or_insert_with(|| "joining monitor deadline".into());
             }
+            return Err(AudioError::Timeout("joining monitor"));
         }
         if let Some(worker) = self.worker.take() {
-            match worker {
-                Worker::Plain(worker) => worker
+            match worker.thread {
+                WorkerThread::Plain(worker) => worker
                     .join()
                     .map_err(|_| AudioError::Backend("monitor worker panicked".into()))?,
-                Worker::Raw(worker) => match worker.join() {
+                WorkerThread::Raw(worker) => match worker.join() {
                     Ok(recorder) => {
                         let raw = self.raw.as_mut().expect("raw owner");
                         if raw.cleanup_fault.is_none() {
@@ -646,6 +672,30 @@ fn record_raw_capture_end(
 mod tests {
     use super::*;
     use crate::scene_spectrum::frame_duration;
+
+    #[test]
+    fn monitor_stop_joins_without_polling() {
+        for _ in 0..64 {
+            let mut capture = raw_tests::owned_capture(false);
+            capture.stop().unwrap();
+            assert!(capture.worker.is_none());
+            assert!(capture.raw_status().unwrap().joined);
+        }
+
+        let (started, ready) = mpsc::channel();
+        let mut capture = MonitorCapture::spawn_plain(CaptureProfile::Web, move |shared, _| {
+            started.send(()).unwrap();
+            shared.delay(Duration::from_secs(10), false);
+            Err(AudioError::Input("monitor cancelled"))
+        })
+        .unwrap();
+        ready.recv_timeout(Duration::from_secs(1)).unwrap();
+        let start = Instant::now();
+        capture.stop().unwrap();
+        assert!(start.elapsed() < Duration::from_millis(500));
+        assert!(capture.worker.is_none());
+    }
+
     #[test]
     fn capture_profiles_have_ten_millisecond_fragments_and_bounded_maximum() {
         for (profile, rate, fragment, maximum) in [
@@ -1045,7 +1095,7 @@ mod raw_tests {
         }
     }
 
-    fn owned_capture(panic: bool) -> MonitorCapture {
+    pub(super) fn owned_capture(panic: bool) -> MonitorCapture {
         let (mut recorder, status) =
             Recorder::allocate(MonitorRawLimits::new(NonZeroU64::new(480).unwrap()).unwrap())
                 .unwrap();
@@ -1060,16 +1110,17 @@ mod raw_tests {
             channel_map: [1, 2],
         }));
         recorder.data(&[0; 8], Instant::now(), MonitorRawTiming::default());
-        let worker = thread::spawn(move || {
+        let worker = Worker::spawn(WorkerThread::Raw, move || {
             assert!(!panic, "injected raw worker panic");
             recorder.stopped();
             recorder
-        });
+        })
+        .unwrap();
         let shared = Shared::new();
         *shared.snapshot.lock().unwrap() = SpectrumSnapshot::zero(SpectrumState::Stopped, 1);
         MonitorCapture {
             shared: Arc::new(shared),
-            worker: Some(Worker::Raw(worker)),
+            worker: Some(worker),
             raw: Some(RawOwner {
                 status,
                 recording: None,
@@ -1083,10 +1134,7 @@ mod raw_tests {
     fn raw_trace_stopped_snapshot_is_not_actual_join_or_take_permission() {
         let mut capture = owned_capture(false);
         let deadline = Instant::now() + Duration::from_secs(1);
-        while !capture.worker.as_ref().unwrap().is_finished() {
-            assert!(Instant::now() < deadline);
-            thread::yield_now();
-        }
+        assert!(capture.worker.as_mut().unwrap().wait_until(deadline));
         assert_eq!(
             capture.snapshot(Instant::now()).state,
             SpectrumState::Stopped

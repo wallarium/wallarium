@@ -11,9 +11,12 @@
 use crate::{AudioError, BLOCK_SAMPLES, CHANNELS, QUEUE_FRAMES, SAMPLE_RATE, frames::frame_time};
 use std::{
     collections::VecDeque,
+    convert::Infallible,
+    io,
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, AtomicU64, Ordering},
+        mpsc,
     },
     thread::{self, JoinHandle},
     time::{Duration, Instant, SystemTime},
@@ -295,10 +298,54 @@ struct Shared {
     terminal_underflows: AtomicU64,
 }
 
+/// The playback thread and the channel it closes as its last action.
+struct Worker {
+    thread: JoinHandle<WorkerOutcome>,
+    // Keep Playback Sync. Only its mutable owner can receive completion.
+    done: Mutex<mpsc::Receiver<Infallible>>,
+}
+impl Worker {
+    fn spawn(run: impl FnOnce() -> WorkerOutcome + Send + 'static) -> io::Result<Self> {
+        let (done_send, done) = mpsc::channel::<Infallible>();
+        let thread = thread::Builder::new()
+            .name("audio-playback".into())
+            .spawn(move || {
+                let _done = done_send;
+                run()
+            })?;
+        Ok(Self {
+            thread,
+            done: Mutex::new(done),
+        })
+    }
+
+    fn finished(&mut self) -> bool {
+        matches!(
+            self.done
+                .get_mut()
+                .expect("playback completion lock poisoned")
+                .try_recv(),
+            Err(mpsc::TryRecvError::Disconnected)
+        )
+    }
+
+    fn wait_until(&mut self, deadline: Instant) -> bool {
+        let done = self
+            .done
+            .get_mut()
+            .expect("playback completion lock poisoned");
+        match done.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+            Err(mpsc::RecvTimeoutError::Disconnected) => true,
+            Err(mpsc::RecvTimeoutError::Timeout) => false,
+            Ok(never) => match never {},
+        }
+    }
+}
+
 /// Owns one bounded PCM queue and a worker that alone uses the native Pulse stream.
 pub struct Playback {
     shared: Arc<Shared>,
-    worker: Option<JoinHandle<WorkerOutcome>>,
+    worker: Option<Worker>,
     operational_fault: Option<Arc<str>>,
     cleanup_fault: Option<Arc<str>>,
     retirement_started: Option<Instant>,
@@ -395,27 +442,25 @@ impl Playback {
             terminal_underflows: AtomicU64::new(0),
         });
         let work = Arc::clone(&shared);
-        let worker = thread::Builder::new()
-            .name("audio-playback".into())
-            .spawn(move || {
-                let result = native::run(&work, &options, group.as_deref(), buffer);
-                if let Some(error) = result
-                    .operational_fault
-                    .as_deref()
-                    .map(str::to_owned)
-                    .or_else(|| result.cleanup.as_ref().err().map(ToString::to_string))
-                {
-                    let mut control = work.control.lock().expect("playback lock poisoned");
-                    control.pcm.clear();
-                    control.snapshot.state = PlaybackState::Failed;
-                    control
-                        .snapshot
-                        .recovery_reason
-                        .get_or_insert(PlaybackRecoveryReason::BackendUnavailable);
-                    control.snapshot.error.get_or_insert_with(|| error.into());
-                }
-                result
-            })?;
+        let worker = Worker::spawn(move || {
+            let result = native::run(&work, &options, group.as_deref(), buffer);
+            if let Some(error) = result
+                .operational_fault
+                .as_deref()
+                .map(str::to_owned)
+                .or_else(|| result.cleanup.as_ref().err().map(ToString::to_string))
+            {
+                let mut control = work.control.lock().expect("playback lock poisoned");
+                control.pcm.clear();
+                control.snapshot.state = PlaybackState::Failed;
+                control
+                    .snapshot
+                    .recovery_reason
+                    .get_or_insert(PlaybackRecoveryReason::BackendUnavailable);
+                control.snapshot.error.get_or_insert_with(|| error.into());
+            }
+            result
+        })?;
         Ok(Self {
             shared,
             worker: Some(worker),
@@ -655,8 +700,8 @@ impl Playback {
         }
         if self
             .worker
-            .as_ref()
-            .is_some_and(|worker| !worker.is_finished())
+            .as_mut()
+            .is_some_and(|worker| !worker.finished())
         {
             return Ok(None);
         }
@@ -717,8 +762,8 @@ impl Playback {
         let started = *self.retirement_started.get_or_insert_with(Instant::now);
         if self
             .worker
-            .as_ref()
-            .is_some_and(|worker| !worker.is_finished())
+            .as_mut()
+            .is_some_and(|worker| !worker.finished())
         {
             if started.elapsed() >= Duration::from_secs(3) {
                 return Err(AudioError::Timeout("polling playback retirement"));
@@ -740,20 +785,17 @@ impl Playback {
             return Err(AudioError::Backend(fault.to_string()));
         }
         let deadline = Instant::now() + timeout;
-        if let Some(worker) = &self.worker {
-            while !worker.is_finished() {
-                if Instant::now() >= deadline {
-                    return Err(AudioError::Timeout("joining playback"));
-                }
-                thread::sleep(Duration::from_millis(1));
-            }
+        if let Some(worker) = &mut self.worker
+            && !worker.wait_until(deadline)
+        {
+            return Err(AudioError::Timeout("joining playback"));
         }
         self.join_finished()
     }
-    // The caller establishes worker completion. Never consume an unfinished owner.
+    // The caller establishes completion through the done channel.
     fn join_finished(&mut self) -> Result<PlaybackRetirement, AudioError> {
-        debug_assert!(self.worker.as_ref().is_none_or(JoinHandle::is_finished));
-        let outcome = match self.worker.take().map(JoinHandle::join) {
+        debug_assert!(self.worker.as_mut().is_none_or(Worker::finished));
+        let outcome = match self.worker.take().map(|worker| worker.thread.join()) {
             Some(Ok(outcome)) => Some(outcome),
             Some(Err(_)) => {
                 let fault: Arc<str> = "playback worker panicked".into();
@@ -1099,7 +1141,7 @@ mod retirement_tests {
                 underflow_notifications: AtomicU64::new(0),
                 terminal_underflows: AtomicU64::new(0),
             }),
-            worker: Some(thread::spawn(run)),
+            worker: Some(Worker::spawn(run).unwrap()),
             operational_fault: None,
             cleanup_fault: None,
             retirement_started: None,

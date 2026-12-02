@@ -1,6 +1,6 @@
 //! Source controls only: injected outcomes do not prove a native Pulse drain.
 use super::*;
-use std::sync::{Barrier, mpsc};
+use std::sync::Barrier;
 
 fn held_worker() -> (Playback, mpsc::Sender<WorkerOutcome>) {
     let shared = Arc::new(Shared {
@@ -29,7 +29,7 @@ fn held_worker() -> (Playback, mpsc::Sender<WorkerOutcome>) {
     (
         Playback {
             shared,
-            worker: Some(thread::spawn(move || receive.recv().unwrap())),
+            worker: Some(Worker::spawn(move || receive.recv().unwrap()).unwrap()),
             operational_fault: None,
             cleanup_fault: None,
             retirement_started: None,
@@ -43,12 +43,27 @@ fn release(playback: &mut Playback, send: mpsc::Sender<WorkerOutcome>) {
     send.send(WorkerOutcome::operational(Ok(()))).unwrap();
     playback.retire().unwrap();
 }
-fn wait_finished(playback: &Playback) {
+fn wait_finished(playback: &mut Playback) {
     let deadline = Instant::now() + Duration::from_secs(1);
-    while !playback.worker.as_ref().unwrap().is_finished() {
-        assert!(Instant::now() < deadline);
-        thread::yield_now();
+    assert!(playback.worker.as_mut().unwrap().wait_until(deadline));
+}
+#[test]
+fn retire_joins_finished_worker() {
+    for _ in 0..64 {
+        let (mut playback, send) = held_worker();
+        release(&mut playback, send);
+        assert!(!playback.retirement_pending());
+        assert_eq!(playback.snapshot().state, PlaybackState::Stopped);
     }
+
+    let (mut playback, send) = held_worker();
+    assert!(matches!(
+        playback.retire_with_timeout(Duration::from_millis(20)),
+        Err(AudioError::Timeout("joining playback"))
+    ));
+    assert!(playback.retirement_pending());
+    release(&mut playback, send);
+    assert!(!playback.retirement_pending());
 }
 #[test]
 fn submit_and_finish_share_one_atomic_boundary() {
@@ -142,7 +157,7 @@ fn empty_finish_is_explicit_and_join_still_required() {
         finish: Some(report.clone()),
     })
     .unwrap();
-    wait_finished(&playback);
+    wait_finished(&mut playback);
     assert!(playback.retirement_pending());
     assert_eq!(playback.poll_finish().unwrap(), Some(report.clone()));
     assert!(!playback.retirement_pending());
@@ -209,7 +224,7 @@ fn deadline_does_not_reset_and_timeout_retains_owner_for_cleanup() {
     assert!(playback.retirement_pending());
     assert!(playback.poll_finish().is_err());
     send.send(WorkerOutcome::operational(Ok(()))).unwrap();
-    wait_finished(&playback);
+    wait_finished(&mut playback);
     playback.poll_retire().unwrap().unwrap();
     assert!(!playback.retirement_pending());
     assert!(playback.poll_finish().is_err());
@@ -224,7 +239,7 @@ fn cancellation_or_missing_worker_evidence_never_reports_clean_eos() {
             assert!(playback.poll_retire().unwrap().is_none());
         }
         send.send(WorkerOutcome::operational(Ok(()))).unwrap();
-        wait_finished(&playback);
+        wait_finished(&mut playback);
         assert!(playback.poll_finish().is_err());
         playback.retire().unwrap();
         assert!(!playback.retirement_pending());
@@ -241,7 +256,7 @@ fn cleanup_failure_stays_failure_after_actual_join() {
         finish: None,
     })
     .unwrap();
-    wait_finished(&playback);
+    wait_finished(&mut playback);
     assert!(playback.poll_finish().is_err());
     assert!(!playback.retirement_pending());
     assert!(playback.poll_retire().is_err());
@@ -333,7 +348,7 @@ fn pause_after_seal_cancels_eos_and_cannot_resume_the_generation() {
         finish: Some(report),
     })
     .unwrap();
-    wait_finished(&playback);
+    wait_finished(&mut playback);
     assert!(playback.poll_finish().is_err());
     assert!(playback.retirement_pending());
     playback.poll_retire().unwrap().unwrap();
