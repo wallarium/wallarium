@@ -3,7 +3,7 @@
 #[path = "../../wlr-content/tests/support/local_multipass.rs"]
 pub mod controls;
 use std::{
-    path::PathBuf,
+    path::Path,
     time::{Duration, Instant},
 };
 use wlr_content::{ImageEffect, PassContext, PassTexture, Scene};
@@ -53,117 +53,34 @@ const _: () = {
 struct Prepared {
     case: controls::Case,
     scene: Scene,
-    directory: PathBuf,
+    _fixture: controls::Fixture,
 }
 struct Suite {
-    root: PathBuf,
     cases: Vec<Prepared>,
     budget: Scene,
-    deadline: Instant,
 }
-fn plan(scene: &Scene) -> String {
-    let mut text = String::new();
-    for (image_index, image) in scene.images.iter().enumerate() {
-        text.push_str(&format!("image{image_index} size={:?}\n", image.size));
-        for (draw_index, effect) in image.effects.iter().enumerate() {
-            let ImageEffect::AuthoredPass(pass) = effect else {
-                continue;
-            };
-            text.push_str(&format!(
-                "draw{draw_index} context={:?} output={:?} copy={:?} closure={:?}\n",
-                pass.context,
-                pass.output_extent,
-                pass.source_copy
-                    .as_ref()
-                    .map(|copy| (&copy.info.storage, &copy.info.logical)),
-                pass.pipeline.closure
-            ));
-            for (slot, texture) in &pass.textures {
-                match texture {
-                    PassTexture::SceneSnapshot(read) => text.push_str(&format!("slot{slot} sceneSnapshot={read:?}\n")),
-                    PassTexture::LayerOutput(read) => text.push_str(&format!("slot{slot} layerOutput={read:?}\n")),
-                    PassTexture::LocalTarget {
-                        id,
-                        extent,
-                        sampling,
-                        anisotropy,
-                    } => text.push_str(&format!(
-                        "slot{slot} local={id:?} extent={extent:?} sampling={sampling:?} anisotropy={anisotropy}\n"
-                    )),
-                    PassTexture::LocalHistory { id, extent, sampling, anisotropy } => text.push_str(&format!("slot{slot} history={id:?} extent={extent:?} sampling={sampling:?} anisotropy={anisotropy}\n")),
-                    PassTexture::CurrentImage(sampling) => {
-                        text.push_str(&format!("slot{slot} legacyCurrent sampling={sampling:?}\n"))
-                    }
-                    asset @ (PassTexture::Asset(_) | PassTexture::SharedAsset(_)) => {
-                        let texture = asset.asset_texture().expect("matched TEX asset");
-                        text.push_str(&format!("slot{slot} asset={:?}\n", texture.info))
-                    }
-                    PassTexture::Raw(source) => {
-                        text.push_str(&format!("slot{slot} raw={:?}\n", source.extent()))
-                    }
-                }
-            }
-        }
-    }
-    text
-}
-fn prepare() -> Result<Suite, String> {
-    controls::literals()?;
-    let root = PathBuf::from(
-        std::env::var_os("WLR_LOCAL_MULTIPASS_OUT")
-            .ok_or("WLR_LOCAL_MULTIPASS_OUT new absolute evidence directory required")?,
-    );
-    if !root.is_absolute() {
-        return Err("evidence path must be absolute".into());
-    }
-    controls::directory(&root)?;
-    let deadline = Instant::now() + Duration::from_secs(100);
-    controls::write_new(&root.join("oracle-pin.txt"),format!("{}\nobservation=public Scene final RGBA8 capture; opaque full-viewport pixels equal final graph target\ncore_bound_allRGBA_LSB=0\nlinear8_actual_not_covered=true\nfixed_cases=20 fixed_captures=40 times_active_ms=0,375\n",controls::ORACLE_PIN).as_bytes())?;
-    // Every expected file is written before the FIRST candidate loader or GPU call.
-    let mut inputs = Vec::new();
+
+fn prepare(dir: &Path, worker: &Path) -> Result<Suite, String> {
+    let mut cases = Vec::new();
     for kind in controls::KINDS {
         let case = controls::Case::new(kind);
-        let fixture = controls::Fixture::at(root.join(case.label), &case)?;
-        controls::write_new(&fixture.root().join("expected.rgba"), &case.expected)?;
-        controls::write_new(
-            &fixture.root().join("expected.sha256"),
-            format!("{}\n", case.expected_sha256()).as_bytes(),
-        )?;
-        inputs.push((case, fixture));
-    }
-    let worker = controls::worker()?;
-    let mut cases = Vec::new();
-    for (case, fixture) in inputs {
-        controls::check(deadline)?;
-        let result = fixture.load(
-            &wlr_shader_worker::ShaderWorkerLauncher::new(&worker),
-            deadline,
-        );
-        let directory = fixture.preserve(); // Retain first-party inputs even on the first failure.
-        let scene = match result {
-            Ok(scene) => scene,
-            Err(error) => {
-                controls::write_new(
-                    &directory.join("load-error.txt"),
-                    error.to_string().as_bytes(),
-                )?;
-                return Err(error.to_string());
-            }
-        };
-        controls::write_new(
-            &directory.join("prepared-plan.txt"),
-            plan(&scene).as_bytes(),
-        )?;
+        let fixture = controls::Fixture::at(dir.join(case.label), &case)?;
+        let scene = fixture
+            .load(
+                &wlr_shader_worker::ShaderWorkerLauncher::new(worker),
+                Instant::now() + Duration::from_secs(90),
+            )
+            .map_err(|error| format!("{}: {error}", case.label))?;
         cases.push(Prepared {
             case,
             scene,
-            directory,
+            _fixture: fixture,
         });
     }
     // A zero-sampler base avoids allocating large CPU images. The image chains
     // fill the GPU profile with RGBA8 outputs before geometry and uniforms.
     let budget_case = controls::Case::new(controls::Kind::PQ);
-    let fixture = controls::Fixture::at(root.join("budget"), &budget_case)?;
+    let fixture = controls::Fixture::at(dir.join("budget"), &budget_case)?;
     fixture.write(
         "materials/source0.json",
         br#"{"passes":[{"shader":"budget_base"}]}"#,
@@ -227,21 +144,12 @@ fn prepare() -> Result<Suite, String> {
         "scene.json",
         &serde_json::to_vec(&budget_scene).map_err(|e| e.to_string())?,
     )?;
-    let result = fixture.load(
-        &wlr_shader_worker::ShaderWorkerLauncher::new(&worker),
-        deadline,
-    );
-    let directory = fixture.preserve();
-    let budget = match result {
-        Ok(scene) => scene,
-        Err(error) => {
-            controls::write_new(
-                &directory.join("load-error.txt"),
-                error.to_string().as_bytes(),
-            )?;
-            return Err(error.to_string());
-        }
-    };
+    let budget = fixture
+        .load(
+            &wlr_shader_worker::ShaderWorkerLauncher::new(worker),
+            Instant::now() + Duration::from_secs(90),
+        )
+        .map_err(|error| format!("budget: {error}"))?;
     // Count each image's outputs, geometry, uniforms, and final composite Params.
     assert_eq!(
         budget.images.len(),
@@ -315,28 +223,7 @@ fn prepare() -> Result<Suite, String> {
     assert_eq!(reserved - BUDGET_METADATA_BYTES, SCENE_GPU_PROFILE_BYTES);
     assert!(reserved > SCENE_GPU_PROFILE_BYTES);
     assert!(reserved - BUDGET_TARGET_BYTES < SCENE_GPU_PROFILE_BYTES);
-    controls::write_new(
-        &directory.join("reservation.txt"),
-        format!(
-            "side={BUDGET_SIDE} images={BUDGET_IMAGES} effect_draws_per_image={BUDGET_DRAWS} \
-             rgba_outputs_per_image={BUDGET_OUTPUTS} output_bytes_per_image={BUDGET_IMAGE_OUTPUT_BYTES} \
-             metadata_bytes_per_image={BUDGET_IMAGE_METADATA_BYTES} \
-             output_bytes={BUDGET_OUTPUT_BYTES} metadata_bytes={BUDGET_METADATA_BYTES} \
-             expected_bytes={EXPECTED_RESERVATION} actual_descriptor_bytes={reserved} \
-             limit_bytes={SCENE_GPU_PROFILE_BYTES} gpu_allocations=NOT_RUN\n"
-        )
-        .as_bytes(),
-    )?;
-    controls::write_new(
-        &directory.join("prepared-plan.txt"),
-        plan(&budget).as_bytes(),
-    )?;
-    Ok(Suite {
-        root,
-        cases,
-        budget,
-        deadline,
-    })
+    Ok(Suite { cases, budget })
 }
 
 #[test]
@@ -345,69 +232,26 @@ fn local_multipass_literals_and_wrong_counterparts_are_frozen() {
 }
 
 #[test]
-#[ignore = "CPU-only: explicit WLR_SHADER_WORKER and fresh WLR_LOCAL_MULTIPASS_OUT required; no GPU"]
-fn freeze_local_multipass_literals_and_prepare_public_scenes_cpu_only() -> Result<(), String> {
-    let suite = prepare()?;
-    controls::check(suite.deadline)?;
-    controls::write_new(&suite.root.join("cpu-only.txt"),b"20 literal scenes and budget Scene loaded before GPU. GPU NOT_RUN; no formula/corpus rendering proof.\n")?;
-    assert_eq!(suite.cases.len(), 20);
-    Ok(())
-}
-
-#[test]
-#[ignore = "Root/ENV explicit GPU appointment: fresh roles/worker, external120s wall+bounded cleanup+sampled2GiB guard; no desktop"]
+#[ignore = "Vulkan GPU and WLR_SHADER_WORKER"]
 fn public_loader_local_versions_metadata_crop_and_scope_all_pixels() -> Result<(), String> {
-    let suite = prepare()?;
-    controls::check(suite.deadline)?;
-    let gpu = match Gpu::new(Gpu::instance(), None) {
-        Ok(gpu) => gpu,
-        Err(error) => {
-            controls::write_new(
-                &suite.root.join("driver-error.txt"),
-                error.to_string().as_bytes(),
-            )?;
-            return Err(error.to_string());
-        }
-    };
-    controls::write_new(
-        &suite.root.join("adapter.txt"),
-        format!("{:#?}\n", gpu.adapter.get_info()).as_bytes(),
-    )?;
+    controls::literals()?;
+    let worker = controls::worker()?;
+    let dir = tempfile::TempDir::new().map_err(|error| error.to_string())?;
+    let suite = prepare(dir.path(), &worker)?;
+    assert_eq!(suite.cases.len(), 20);
+    let gpu = Gpu::new(Gpu::instance(), None).map_err(|error| error.to_string())?;
     let mut captures = 0;
     for prepared in &suite.cases {
-        controls::check(suite.deadline)?;
+        let label = prepared.case.label;
         let mut renderer =
-            match SceneRenderer::new(&gpu, &prepared.scene, wgpu::TextureFormat::Rgba8Unorm) {
-                Ok(renderer) => renderer,
-                Err(error) => {
-                    controls::write_new(
-                        &prepared.directory.join("driver-prepare-error.txt"),
-                        error.to_string().as_bytes(),
-                    )?;
-                    return Err(error.to_string());
-                }
-            };
+            SceneRenderer::new(&gpu, &prepared.scene, wgpu::TextureFormat::Rgba8Unorm)
+                .map_err(|error| format!("{label}: {error}"))?;
         let mut previous: Option<Vec<u8>> = None;
         for time in controls::TIMES {
-            controls::check(suite.deadline)?;
-            let actual = match renderer.capture(&gpu, prepared.case.extent, time, 0) {
-                Ok(actual) => actual,
-                Err(error) => {
-                    controls::write_new(
-                        &prepared
-                            .directory
-                            .join(format!("driver-error-{}.txt", time.as_millis())),
-                        error.to_string().as_bytes(),
-                    )?;
-                    return Err(error.to_string());
-                }
-            };
-            controls::write_new(
-                &prepared
-                    .directory
-                    .join(format!("capture-{}.rgba", time.as_millis())),
-                &actual,
-            )?;
+            let time_ms = time.as_millis();
+            let actual = renderer
+                .capture(&gpu, prepared.case.extent, time, 0)
+                .map_err(|error| format!("{label} at {time_ms} ms: {error}"))?;
             let difference = controls::difference(&actual, &prepared.case.expected);
             let exact_repeat = previous.as_ref().is_none_or(|previous| previous == &actual);
             let uploads = renderer.source_upload_count();
@@ -422,16 +266,17 @@ fn public_loader_local_versions_metadata_crop_and_scope_all_pixels() -> Result<(
                     .expected;
                 controls::difference(&actual, expected)
             });
-            controls::write_new(&prepared.directory.join(format!("metrics-{}.txt",time.as_millis())),format!("observation=public-final-RGBA8,target-equivalent-opaque\nmax_allRGBA_LSB={difference} bound=0\nstatic_repeat_exact={exact_repeat}\nactual_source_uploads={uploads:?} expected={expected_uploads}\nwrong_vs_correct_gap={negative_gap:?} required_gt1=true\nactive_ms={} animated={}\n",time.as_millis(),renderer.has_animated_images()).as_bytes())?;
+            let animated = renderer.has_animated_images();
             if difference != 0
                 || !exact_repeat
                 || uploads != Some(expected_uploads)
-                || renderer.has_animated_images()
+                || animated
                 || negative_gap.is_some_and(|gap| gap <= 1)
             {
                 return Err(format!(
-                    "{} literal admission failed; capture retained",
-                    prepared.case.label
+                    "{label} at {time_ms} ms: RGBA difference={difference}, exact repeat={exact_repeat}, \
+                     source uploads={uploads:?} (expected {expected_uploads}), animated={animated}, \
+                     wrong-vs-correct gap={negative_gap:?}"
                 ));
             }
             previous = Some(actual);
@@ -440,12 +285,10 @@ fn public_loader_local_versions_metadata_crop_and_scope_all_pixels() -> Result<(
     }
     // Existing public renderer budget boundary; Gpu already exists. This is not
     // a claim that no driver/target allocation has happened before this error.
-    controls::check(suite.deadline)?;
     match SceneRenderer::new(&gpu, &suite.budget, wgpu::TextureFormat::Rgba8Unorm) {
         Err(RenderError::Input(reason))
             if reason.contains(&format!("{SCENE_GPU_PROFILE_MIB} MiB GPU profile")) =>
         {
-            controls::write_new(&suite.root.join("budget-error.txt"), reason.as_bytes())?;
             assert!(
                 reason.contains(&format!(
                     "requested {EXPECTED_RESERVATION}, limit {SCENE_GPU_PROFILE_BYTES}"
@@ -457,6 +300,5 @@ fn public_loader_local_versions_metadata_crop_and_scope_all_pixels() -> Result<(
         Ok(_) => return Err("oversized graph unexpectedly admitted".into()),
     }
     assert_eq!(captures, 40);
-    controls::write_new(&suite.root.join("complete.txt"),b"40 captures matched preregistered exact synthetic literals; no actual blur/shine parity claim.\n")?;
     Ok(())
 }

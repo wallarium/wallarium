@@ -26,6 +26,7 @@ wlr-cpu.workspace = true
 wlr-script-protocol.workspace = true
 
 [dev-dependencies]
+tempfile.workspace = true
 wlr-content = { path = ".", features = ["test-support"] }
 
 # Unix only: anchored opens (fs_beneath).

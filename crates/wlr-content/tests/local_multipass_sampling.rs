@@ -1,10 +1,11 @@
-//! Driver-free preregistration plus explicitly appointed real-loader controls.
+//! Driver-free literal references and real-loader sampling controls.
 #![cfg(target_os = "linux")]
 #[path = "support/local_multipass_sampling.rs"]
 pub mod controls;
 #[path = "support/shader_host.rs"]
 mod shader_host;
 use controls::{Case, Family, Mode};
+use std::time::{Duration, Instant};
 #[test]
 fn affine_literals_and_decisive_wrong_filter_counterparts_are_fixed_before_load() {
     let l = Case {
@@ -54,28 +55,21 @@ fn affine_literals_and_decisive_wrong_filter_counterparts_are_fixed_before_load(
             .expected()
         );
     }
-    // The reference is recorded for8, NEVER a numerical quality gate for8.
+    // Local8 shares the linear reference for comparison.
     assert_eq!(controls::cases().len(), 6);
 }
 #[test]
-#[ignore = "ENV CPU only: new WLR_MULTIPASS_SAMPLING_OUT; first-party fixtures compile in-process; external120s bound"]
 fn real_loader_distinguishes_ordinary_linear1_and_named_local8_versions() -> Result<(), String> {
-    let root = controls::output_environment()?;
-    controls::directory(&root)?;
-    let deadline = controls::deadline();
+    let dir = tempfile::TempDir::new().map_err(|e| e.to_string())?;
     for case in controls::cases() {
-        controls::check(deadline)?;
-        let dir = root.join(case.label());
-        let fixture = controls::Fixture::at(dir, case)?;
-        controls::write_new(
-            &fixture.root.join("expected-before-load.rgba"),
-            &case.expected(),
-        )?;
+        let fixture = controls::Fixture::at(dir.path().join(case.label()), case)?;
         let scene = fixture
-            .load(&shader_host::InProcess, deadline)
-            .map_err(|e| e.to_string())?;
-        let plan = controls::verify_scene(case, &scene);
-        controls::write_new(&fixture.root.join("loaded-plan.txt"), plan.as_bytes())?;
+            .load(
+                &shader_host::InProcess,
+                Instant::now() + Duration::from_secs(90),
+            )
+            .map_err(|e| format!("{}: {e}", case.label()))?;
+        controls::verify_scene(case, &scene);
     }
     Ok(())
 }

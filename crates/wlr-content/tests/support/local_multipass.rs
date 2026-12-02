@@ -1,8 +1,7 @@
 //! First-party inputs and preregistered literal pixels; no candidate graph evaluator.
 use std::{
-    fs::{self, DirBuilder, OpenOptions},
-    io::Write,
-    os::unix::fs::{DirBuilderExt, OpenOptionsExt},
+    fs::{self, DirBuilder},
+    os::unix::fs::DirBuilderExt,
     path::{Path, PathBuf},
     sync::atomic::{AtomicU64, Ordering},
     time::{Duration, Instant},
@@ -459,7 +458,7 @@ pub fn graph(kind: Kind) -> String {
 static NEXT: AtomicU64 = AtomicU64::new(0);
 #[derive(Debug)]
 pub struct Fixture {
-    root: Option<PathBuf>,
+    root: PathBuf,
 }
 impl Fixture {
     pub fn new(case: &Case) -> Result<Self, String> {
@@ -472,7 +471,7 @@ impl Fixture {
     }
     pub fn at(root: PathBuf, case: &Case) -> Result<Self, String> {
         directory(&root)?;
-        let fixture = Self { root: Some(root) };
+        let fixture = Self { root };
         fixture.write("project.json", br#"{"type":"scene","file":"scene.json"}"#)?;
         let image_extent = if case.extent == [4, 2] {
             [2, 2]
@@ -605,7 +604,7 @@ impl Fixture {
         Ok(fixture)
     }
     pub fn root(&self) -> &Path {
-        self.root.as_deref().expect("owned fixture root")
+        &self.root
     }
     pub fn write(&self, name: &str, bytes: &[u8]) -> Result<(), String> {
         let path = self.root().join(name);
@@ -625,15 +624,10 @@ impl Fixture {
         };
         load_scene_with_options(self.root(), None, &metadata, &options)
     }
-    pub fn preserve(mut self) -> PathBuf {
-        self.root.take().expect("owned fixture root")
-    }
 }
 impl Drop for Fixture {
     fn drop(&mut self) {
-        if let Some(root) = self.root.take() {
-            let _ = fs::remove_dir_all(root);
-        }
+        let _ = fs::remove_dir_all(&self.root);
     }
 }
 pub fn tex(storage: [u32; 2], logical: [u32; 2], rgba: &[u8]) -> Vec<u8> {
@@ -656,31 +650,18 @@ pub fn tex(storage: [u32; 2], logical: [u32; 2], rgba: &[u8]) -> Vec<u8> {
 }
 /// Exact trusted worker capability path for tests using this helper.
 pub fn worker() -> Result<PathBuf, String> {
-    let path = PathBuf::from(
-        std::env::var_os("WLR_SHADER_WORKER")
-            .ok_or("WLR_SHADER_WORKER exact capability path required")?,
-    );
+    let path =
+        PathBuf::from(std::env::var_os("WLR_SHADER_WORKER").ok_or("WLR_SHADER_WORKER required")?);
     if !path.is_absolute() {
         return Err("worker path must be absolute".into());
     }
     Ok(path)
 }
-pub fn directory(path: &Path) -> Result<(), String> {
+fn directory(path: &Path) -> Result<(), String> {
     DirBuilder::new()
         .mode(0o700)
         .create(path)
         .map_err(|e| format!("{}: {e}", path.display()))
-}
-pub fn write_new(path: &Path, bytes: &[u8]) -> Result<(), String> {
-    let mut file = OpenOptions::new()
-        .create_new(true)
-        .write(true)
-        .mode(0o600)
-        .open(path)
-        .map_err(|e| e.to_string())?;
-    file.write_all(bytes)
-        .and_then(|()| file.sync_all())
-        .map_err(|e| e.to_string())
 }
 pub fn check(deadline: Instant) -> Result<(), String> {
     if Instant::now() >= deadline {

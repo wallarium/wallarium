@@ -1,11 +1,5 @@
 //! L/A literals are fixed before loading. No hardware anisotropy numerical oracle.
-use std::{
-    fs::{self, DirBuilder, OpenOptions},
-    io::Write,
-    os::unix::fs::{DirBuilderExt, OpenOptionsExt},
-    path::{Path, PathBuf},
-    time::{Duration, Instant},
-};
+use std::{fs, path::PathBuf, time::Instant};
 use wlr_content::{
     ImageEffect, PassContext, PassTexture, Scene, SceneLoadOptions, TextureAddress, TextureFilter,
     load_project, load_scene_with_options,
@@ -114,26 +108,6 @@ pub fn difference(a: &[u8], b: &[u8]) -> u8 {
             .unwrap_or(0)
     }
 }
-pub fn directory(p: &Path) -> Result<(), String> {
-    DirBuilder::new()
-        .mode(0o700)
-        .create(p)
-        .map_err(|e| e.to_string())
-}
-pub fn write_new(p: &Path, b: &[u8]) -> Result<(), String> {
-    if b.len() > 1 << 20 {
-        return Err("evidence output exceeds1MiB".into());
-    }
-    let mut f = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(p)
-        .map_err(|e| e.to_string())?;
-    f.write_all(b)
-        .and_then(|()| f.sync_all())
-        .map_err(|e| e.to_string())
-}
 fn tex(side: u32, pixels: &[u8]) -> Vec<u8> {
     assert_eq!(pixels.len(), (side * side * 4) as usize);
     let mut b = b"TEXV0005\0TEXI0001\0".to_vec();
@@ -153,7 +127,7 @@ pub struct Fixture {
 }
 impl Fixture {
     pub fn at(root: PathBuf, case: Case) -> Result<Self, String> {
-        directory(&root)?;
+        fs::create_dir_all(&root).map_err(|e| e.to_string())?;
         let f = Self { root, case };
         let s = case.source_side();
         let out = case.output_side();
@@ -224,7 +198,7 @@ impl Fixture {
     fn write(&self, name: &str, b: &[u8]) -> Result<(), String> {
         let p = self.root.join(name);
         fs::create_dir_all(p.parent().unwrap()).map_err(|e| e.to_string())?;
-        write_new(&p, b)
+        fs::write(p, b).map_err(|e| e.to_string())
     }
     pub fn load(
         &self,
@@ -244,13 +218,12 @@ impl Fixture {
         )
     }
 }
-pub fn verify_scene(case: Case, scene: &Scene) -> String {
+pub fn verify_scene(case: Case, scene: &Scene) {
     let effects = &scene.images[0].effects;
     assert_eq!(
         effects.len(),
         if case.mode == Mode::Producer { 1 } else { 2 }
     );
-    let mut plan = String::new();
     for (i, e) in effects.iter().enumerate() {
         let ImageEffect::AuthoredPass(p) = e else {
             panic!("authored effect required")
@@ -309,41 +282,5 @@ pub fn verify_scene(case: Case, scene: &Scene) -> String {
             );
             assert_eq!(sampling.address, TextureAddress::ClampToEdge);
         }
-        plan.push_str(&format!(
-            "draw={i} context={:?} textures={:?}\n",
-            p.context, p.textures
-        ));
-    }
-    plan
-}
-pub fn environment() -> Result<(PathBuf, PathBuf), String> {
-    let worker = std::env::var_os("WLR_SHADER_WORKER")
-        .map(PathBuf::from)
-        .ok_or("WLR_SHADER_WORKER required")?;
-    if !worker.is_absolute() {
-        return Err(
-            "worker must be absolute; ENV holds trusted worker procfd for entire selector".into(),
-        );
-    }
-    Ok((worker, output_environment()?))
-}
-/// Evidence directory for CPU-only runs that need no worker capability.
-pub fn output_environment() -> Result<PathBuf, String> {
-    let output = std::env::var_os("WLR_MULTIPASS_SAMPLING_OUT")
-        .map(PathBuf::from)
-        .ok_or("WLR_MULTIPASS_SAMPLING_OUT required")?;
-    if !output.is_absolute() {
-        return Err("output must be absolute".into());
-    }
-    Ok(output)
-}
-pub fn deadline() -> Instant {
-    Instant::now() + Duration::from_secs(120)
-}
-pub fn check(d: Instant) -> Result<(), String> {
-    if Instant::now() >= d {
-        Err("sampling proof120s deadline".into())
-    } else {
-        Ok(())
     }
 }

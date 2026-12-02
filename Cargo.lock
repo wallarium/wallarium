@@ -5873,6 +5873,7 @@ dependencies = [
  "serde_json",
  "sha2",
  "skrifa 0.50.0",
+ "tempfile",
  "thiserror 2.0.18",
  "unicode-linebreak",
  "windows-sys 0.61.2",
