@@ -1,9 +1,10 @@
-//! Appointed12-capture first-party native mask proof. No display/window mutation.
+//! Offscreen pixel checks for native Tint mask versions, sampling, animation, and compositing.
 #![cfg(target_os = "linux")]
 #[path = "../../wlr-shader-worker/tests/support/tint_masks.rs"]
-mod controls;
+pub mod controls;
+
 use wlr_render::{Gpu, SceneRenderer};
-pub fn difference(a: &[u8], b: &[u8]) -> u8 {
+fn difference(a: &[u8], b: &[u8]) -> u8 {
     if a.len() != b.len() {
         return 255;
     }
@@ -18,51 +19,20 @@ fn native_tint_mask_renderer_literals_are_nonvacuous() {
     controls::literals().unwrap();
 }
 #[test]
-#[ignore = "Root/ENV finite GPU appointment only; exact source/ELF/worker/native inputs and external wall/RSS guard required"]
+#[ignore = "Vulkan GPU; needs private originals: old and Steam Wallpaper Engine shared assets with the native Tint shaders (WLR_TINT_OLD_ASSETS, WLR_TINT_STEAM_ASSETS), plus WLR_SHADER_WORKER"]
 fn native_tint_versions_mask_uv_mips_raw_clock_and_composite_pixels() -> Result<(), String> {
     let suite = controls::prepare()?;
-    controls::check(suite.deadline)?;
     let gpu = Gpu::new(Gpu::instance(), None).map_err(|e| e.to_string())?;
-    controls::write(
-        &suite.root.join("adapter.txt"),
-        format!("{:#?}\n", gpu.adapter.get_info()).as_bytes(),
-    )?;
     let mut captures = 0;
     for case in &suite.cases {
-        controls::check(suite.deadline)?;
-        let mut renderer =
-            match SceneRenderer::new(&gpu, &case.scene, wgpu::TextureFormat::Rgba8Unorm) {
-                Ok(renderer) => renderer,
-                Err(error) => {
-                    controls::write(
-                        &suite.root.join(format!("{}.prepare-error.txt", case.label)),
-                        error.to_string().as_bytes(),
-                    )?;
-                    return Err(error.to_string());
-                }
-            };
+        let label = &case.label;
+        let mut renderer = SceneRenderer::new(&gpu, &case.scene, wgpu::TextureFormat::Rgba8Unorm)
+            .map_err(|e| format!("{label}: {e}"))?;
         let mut previous = None;
         for (index, step) in case.steps.iter().enumerate() {
-            controls::check(suite.deadline)?;
-            suite.verify()?;
-            let actual = match renderer.capture(&gpu, case.size, step.time, 0) {
-                Ok(pixels) => pixels,
-                Err(error) => {
-                    controls::write(
-                        &suite
-                            .root
-                            .join(format!("{}-{index}.driver-error.txt", case.label)),
-                        error.to_string().as_bytes(),
-                    )?;
-                    return Err(error.to_string());
-                }
-            };
-            controls::write(
-                &suite
-                    .root
-                    .join(format!("{}-{index}.actual.rgba", case.label)),
-                &actual,
-            )?;
+            let actual = renderer
+                .capture(&gpu, case.size, step.time, 0)
+                .map_err(|e| format!("{label}-{index}: {e}"))?;
             let max = difference(&actual, &step.expected);
             let alpha = actual.len() == step.expected.len()
                 && actual
@@ -79,7 +49,6 @@ fn native_tint_versions_mask_uv_mips_raw_clock_and_composite_pixels() -> Result<
                     .is_none_or(|(time, pixels): &(std::time::Duration, Vec<u8>)| {
                         *time != step.time || *pixels == actual
                     });
-            controls::write(&suite.root.join(format!("{}-{index}.metrics.txt",case.label)),format!("max_allRGBA_LSB={max} bound=1 exactalpha={alpha} sourcewrites={uploads:?} expected={} animated={animated} expected_animated={} same_time_exact={repeat} active_millis={}\n",step.uploads,case.animated,step.time.as_millis()).as_bytes())?;
             if max > 1
                 || !alpha
                 || uploads != Some(step.uploads)
@@ -87,8 +56,12 @@ fn native_tint_versions_mask_uv_mips_raw_clock_and_composite_pixels() -> Result<
                 || !repeat
             {
                 return Err(format!(
-                    "{}-{index} frozen admission FAIL; pixels/metrics retained",
-                    case.label
+                    "{label}-{index} @{} ms: max diff {max}, exact alpha {alpha}, uploads {uploads:?} (expected {}), animated {animated} (expected {}), same-time pixels match {repeat}, bytes {}/{}",
+                    step.time.as_millis(),
+                    step.uploads,
+                    case.animated,
+                    actual.len(),
+                    step.expected.len()
                 ));
             }
             previous = Some((step.time, actual));
@@ -96,8 +69,7 @@ fn native_tint_versions_mask_uv_mips_raw_clock_and_composite_pixels() -> Result<
         }
     }
     if captures != 12 {
-        return Err("wrong capture count".into());
+        return Err(format!("expected 12 captures, got {captures}"));
     }
-    suite.verify()?;
-    controls::write(&suite.root.join("gpu-success.txt"),b"PASS12captures9publicScene nativeMASKversions/UV/mips/samplers/Rawclock/composite; SAMEadapter; allRGBA<=1 exactalpha; sourceuploadcounts; mixedproofseparate\n")
+    Ok(())
 }

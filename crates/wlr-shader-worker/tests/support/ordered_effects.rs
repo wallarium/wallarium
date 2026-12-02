@@ -1,13 +1,12 @@
-//! Shared first-party fixtures and independent literal oracles. Native Tint source
-//! stays external: the real loader's pinned identity checks are never bypassed.
+//! First-party mixed-order fixtures and independent literal oracles. Native Tint stages
+//! come from the owner's shared assets.
 use std::{
     collections::BTreeMap,
-    fs::{DirBuilder, File, OpenOptions},
-    io::Write,
-    os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt},
+    fs,
     path::{Path, PathBuf},
     time::{Duration, Instant},
 };
+use tempfile::TempDir;
 use wlr_content::{
     AuthoredPass, DecodedImage, ImageEffect, ImageSource, PassTexture, Scene, SceneLoadOptions,
     SourceCopy, TextureAddress, TextureFilter, TextureInfo, TextureSampling,
@@ -54,14 +53,6 @@ const RESET_AUTHORED_FIRST: [[u8; 4]; 3] = [
 pub enum Order {
     NativeFirst,
     AuthoredFirst,
-}
-impl Order {
-    fn label(self) -> &'static str {
-        match self {
-            Self::NativeFirst => "native-first",
-            Self::AuthoredFirst => "authored-first",
-        }
-    }
 }
 fn pixels(table: &[[u8; 4]; 3]) -> Vec<u8> {
     let mut bytes = Vec::new();
@@ -194,95 +185,34 @@ pub fn validate_literal_controls() -> Result<(), String> {
     }
     Ok(())
 }
-pub fn write(path: &Path, bytes: &[u8]) -> Result<(), String> {
-    let mut file = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(path)
-        .map_err(|e| format!("{}: {e}", path.display()))?;
-    file.write_all(bytes)
-        .and_then(|()| file.sync_all())
-        .map_err(|e| e.to_string())
-}
-fn directory(path: &Path) -> Result<(), String> {
-    DirBuilder::new()
-        .mode(0o700)
-        .create(path)
-        .map_err(|e| format!("{}: {e}", path.display()))
-}
-fn required(name: &str) -> Result<PathBuf, String> {
-    std::env::var_os(name)
-        .map(PathBuf::from)
-        .ok_or_else(|| format!("{name} required; no skip-success"))
-}
-pub fn check(deadline: Instant) -> Result<(), String> {
-    if Instant::now() >= deadline {
-        Err("absolute deadline exceeded between operations; not driver interruption".into())
-    } else {
-        Ok(())
+fn write(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
     }
+    fs::write(path, bytes).map_err(|e| format!("{}: {e}", path.display()))
 }
-#[derive(Debug, PartialEq, Eq)]
-struct Stamp {
-    dev: u64,
-    ino: u64,
-    len: u64,
-    mtime: i64,
-    mtime_ns: i64,
-    ctime: i64,
-    ctime_ns: i64,
+
+struct Environment {
+    worker: PathBuf,
+    shared: PathBuf,
 }
-impl Stamp {
-    fn read(meta: &std::fs::Metadata) -> Self {
-        Self {
-            dev: meta.dev(),
-            ino: meta.ino(),
-            len: meta.len(),
-            mtime: meta.mtime(),
-            mtime_ns: meta.mtime_nsec(),
-            ctime: meta.ctime(),
-            ctime_ns: meta.ctime_nsec(),
+
+impl Environment {
+    fn read() -> Result<Self, String> {
+        fn path(name: &str) -> Result<PathBuf, String> {
+            let path =
+                PathBuf::from(std::env::var_os(name).ok_or_else(|| format!("{name} required"))?);
+            if !path.is_absolute() {
+                return Err(format!("{name} must be absolute"));
+            }
+            Ok(path)
         }
-    }
-}
-struct Pin {
-    path: PathBuf,
-    file: File,
-    stamp: Stamp,
-}
-impl Pin {
-    fn open(path: PathBuf, executable: bool) -> Result<Self, String> {
-        if !path.is_absolute() {
-            return Err("appointed capability path must be absolute".into());
-        }
-        let file = File::open(&path).map_err(|e| e.to_string())?;
-        let meta = file.metadata().map_err(|e| e.to_string())?;
-        if !meta.is_file() || (executable && meta.permissions().mode() & 0o111 == 0) {
-            return Err("appointed input not a regular executable/data file".into());
-        }
+
         Ok(Self {
-            path,
-            file,
-            stamp: Stamp::read(&meta),
+            worker: path("WLR_SHADER_WORKER")?,
+            shared: path("WLR_ORDER_SHARED_ASSETS")?,
         })
     }
-    fn verify(&self) -> Result<(), String> {
-        if self.stamp != Stamp::read(&self.file.metadata().map_err(|e| e.to_string())?)
-            || self.stamp != Stamp::read(&std::fs::metadata(&self.path).map_err(|e| e.to_string())?)
-        {
-            return Err("appointed worker/native shader identity changed".into());
-        }
-        Ok(())
-    }
-}
-fn declared_sha(name: &str) -> Result<String, String> {
-    let value =
-        std::env::var(name).map_err(|_| format!("{name} external SHA256 binding required"))?;
-    if value.len() != 64 || !value.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return Err(format!("invalid {name}"));
-    }
-    Ok(value)
 }
 
 pub struct Case {
@@ -291,20 +221,8 @@ pub struct Case {
     pub expected: Vec<u8>,
 }
 pub struct Suite {
-    pub root: PathBuf,
-    pub deadline: Instant,
     pub cases: Vec<Case>,
-    worker: Pin,
-    native: [Pin; 2],
-}
-impl Suite {
-    pub fn verify(&self) -> Result<(), String> {
-        self.worker.verify()?;
-        for pin in &self.native {
-            pin.verify()?;
-        }
-        Ok(())
-    }
+    _dir: TempDir,
 }
 fn gif() -> Vec<u8> {
     let mut data = b"GIF89a\x07\0\x05\0\xf2\0\0".to_vec();
@@ -345,16 +263,8 @@ fn fixture(
     legacy: bool,
 ) -> Result<(PathBuf, PathBuf), String> {
     let dir = root.join(label);
-    directory(&dir)?;
     let base = dir.join("base");
     let preset = dir.join("preset");
-    directory(&base)?;
-    directory(&preset)?;
-    for dir in ["models", "materials", "shaders", "effects"] {
-        directory(&base.join(dir))?;
-    }
-    directory(&base.join("effects/tint"))?;
-    directory(&preset.join("files"))?;
     write(&base.join("project.json"),br#"{"type":"scene","file":"scene.json","general":{"properties":{"picture":{"type":"scenetexture","value":""}}}}"#)?;
     write(
         &preset.join("project.json"),
@@ -534,61 +444,11 @@ fn padded(scene: &mut Scene) -> Result<(), String> {
     Ok(())
 }
 pub fn prepare() -> Result<Suite, String> {
-    let start = Instant::now();
-    let prep = start + Duration::from_secs(90);
-    let deadline = start + Duration::from_secs(120);
-    let root = required("WLR_ORDER_EVIDENCE")?;
-    directory(&root)?;
-    let worker = Pin::open(required("WLR_SHADER_WORKER")?, true)?;
-    let shared = required("WLR_ORDER_SHARED_ASSETS")?;
-    if !shared.is_absolute() {
-        return Err("shared-assets capability must be exact absolute path".into());
-    }
-    let native = [
-        Pin::open(shared.join("shaders/effects/tint.vert"), false)?,
-        Pin::open(shared.join("shaders/effects/tint.frag"), false)?,
-    ];
-    let mut bindings = String::from(
-        "SHA256 values must be externally verified before launch; in-process stamps check held/path identity. Native Tint production hash checks stay enabled. No sibling/PATH search.\n",
-    );
-    for key in [
-        "WLR_ORDER_SOURCE_SHA256",
-        "WLR_ORDER_TEST_ELF_SHA256",
-        "WLR_ORDER_WORKER_SHA256",
-        "WLR_ORDER_TINT_VERTEX_SHA256",
-        "WLR_ORDER_TINT_FRAGMENT_SHA256",
-    ] {
-        bindings.push_str(&format!("{key}={}\n", declared_sha(key)?));
-    }
-    bindings.push_str(&format!(
-        "worker={} {:?}\nshared={}\nvertex={:?}\nfragment={:?}\n",
-        worker.path.display(),
-        worker.stamp,
-        shared.display(),
-        native[0].stamp,
-        native[1].stamp
-    ));
-    write(&root.join("binding.txt"), bindings.as_bytes())?;
+    let env = Environment::read()?;
+    let dir =
+        TempDir::new().map_err(|e| format!("create ordered effects fixture directory: {e}"))?;
     validate_literal_controls()?;
-    for order in [Order::NativeFirst, Order::AuthoredFirst] {
-        write(
-            &root.join(format!("{}.expected.rgba", order.label())),
-            &expected(order),
-        )?;
-        for (label, wrong) in negative_buffers(order) {
-            write(
-                &root.join(format!("{}.{label}.wrong.rgba", order.label())),
-                &wrong,
-            )?;
-        }
-    }
-    let mut suite = Suite {
-        root,
-        deadline,
-        cases: Vec::new(),
-        worker,
-        native,
-    };
+    let mut cases = Vec::new();
     for (label, order, legacy, padding) in [
         ("raw-native-first", Order::NativeFirst, false, false),
         ("raw-authored-first", Order::AuthoredFirst, false, false),
@@ -596,31 +456,27 @@ pub fn prepare() -> Result<Suite, String> {
         ("padded-authored-first", Order::AuthoredFirst, false, true),
         ("legacy-default999", Order::NativeFirst, true, false),
     ] {
-        check(prep)?;
-        suite.verify()?;
-        let (base, preset) = fixture(&suite.root, label, order, legacy)?;
+        let (base, preset) =
+            fixture(dir.path(), label, order, legacy).map_err(|e| format!("{label}: {e}"))?;
         let resolved = resolve_project(&preset, &BTreeMap::from([("base".into(), base)]))
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| format!("{label}: {e}"))?;
         let options = SceneLoadOptions {
-            shader_host: &wlr_shader_worker::ShaderWorkerLauncher::new(&suite.worker.path),
-            deadline: prep,
+            shader_host: &wlr_shader_worker::ShaderWorkerLauncher::new(&env.worker),
+            deadline: Instant::now() + Duration::from_secs(60),
             cancel: &|| false,
         };
-        let mut scene = load_scene_from_resolved_with_options(&resolved, Some(&shared), &options)
-            .map_err(|e| e.to_string())?;
-        suite.verify()?;
-        let resolution = validate(&scene, order, legacy)?;
+        let mut scene =
+            load_scene_from_resolved_with_options(&resolved, Some(&env.shared), &options)
+                .map_err(|e| format!("{label}: {e}"))?;
+        validate(&scene, order, legacy).map_err(|e| format!("{label}: {e}"))?;
         if padding {
-            padded(&mut scene)?;
+            padded(&mut scene).map_err(|e| format!("{label}: {e}"))?;
         }
-        write(&suite.root.join(format!("{label}.prepared.txt")),format!("JSON_order={order:?} disabled_tint_retained=true legacy_resolution_default={legacy} padded_TYPED_counterpart={padding} extent7x5 actual_packed_Current0_resolution={resolution:?} all_prepare_before_GPU=true\n").as_bytes())?;
-        suite.cases.push(Case {
+        cases.push(Case {
             label: label.into(),
             scene,
             expected: expected(order),
         });
     }
-    write(&suite.root.join("prepared.txt"),b"observed_public_Scene_loads=5 authored_programs=5 expected_one_shot_worker_requests=10 (structural, not process telemetry)\nRaw_time_replay=REUSE_immutable_raw_images_proof_aede1bf1_not_executed_here App_pause=NOT_CLAIMED\npadded_cases=typed_source_metadata_counterparts_not_TEX_codec_tests\n")?;
-    suite.verify()?;
-    Ok(suite)
+    Ok(Suite { cases, _dir: dir })
 }
