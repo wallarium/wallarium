@@ -156,10 +156,12 @@ impl WebAssets {
         (self.root, self.entry)
     }
 
+    #[cfg(test)]
     pub(crate) fn entry_url(&self) -> String {
         format!("{ORIGIN}{}", encode_path(&self.entry))
     }
 
+    #[cfg(test)]
     pub(crate) fn request(
         &mut self,
         url: &str,

@@ -2,8 +2,7 @@
 
 A limited offline HTML/CSS/JavaScript renderer using an explicitly selected CEF135
 runtime and a separate owned helper process. Actual `OnPaint` callbacks supply owned
-CPU frames to the shared wgpu uploader. The crate also retains a separate trusted
-first-party Chromium screenshot diagnostic. No browser is bundled, downloaded by the
+CPU frames to the shared wgpu uploader. No browser is bundled, downloaded by the
 engine, or attached to a user profile.
 
 ## CEF project rendering
@@ -282,25 +281,7 @@ The verified CEF library stays mapped until this dedicated helper process exits.
 shutdown and callback-reference barriers still complete; Rust does not `dlclose` Chromium
 while native process-exit/TLS work may remain.
 
-## Screenshot diagnostic
-
-`WebProbe::launch(&BrowserConfig, WebAssets, Viewport)` uses an explicitly selected
-Chromium executable and CDP interception at `https://wallpaper.invalid/`; no TLS
-connection is made. `capture_after(Duration)` decodes a real screenshot into owned
-RGBA8/sRGB/straight-alpha pixels. It is a synchronous trusted-first-party diagnostic,
-not the CEF paint stream, and has no aggregate process-tree memory/PID limits.
-Viewport dimensions are at most 2048 per axis; capture delay at most 10 seconds; CDP
-messages at most 24 MiB/4096 messages/128 MiB total; PNG allocation at most 64 MiB. Its
-independent browser lifetime defaults to 20 seconds and accepts 1 ms..30 seconds.
-
-```sh
-WLR_WEB_CHROMIUM=/path/to/dedicated/chrome tools/dev cargo test --locked -p wlr-web --test probe -- --ignored --test-threads=1
-WLR_WEB_CHROMIUM=/path/to/dedicated/chrome tools/dev cargo test --locked -p wlr-web --lib browser::tests -- --ignored --test-threads=1
-tools/dev cargo run --locked -p wlr-web --example first_party_probe -- /path/to/dedicated/chrome artifacts/types-web
-```
-
-The fixture-only example checks known colors, temporal changes, shared-wgpu equality
-and resize. The application does not dispatch arbitrary projects to this diagnostic.
+## Dependencies
 
 Dependencies reuse workspace image, serde_json, thiserror and rustix. The additional
 base64 0.22.1 codec is MIT/Apache-2.0 and libloading 0.8.9 is ISC; dynamic loading avoids a

@@ -37,13 +37,9 @@ pub(crate) struct SandboxTools {
 }
 
 impl SandboxTools {
-    /// Also refuses a host whose layout the shared profile cannot project.
-    pub(crate) fn resolve() -> Result<Self, WebError> {
-        Self::resolve_on(crate::sandbox::host_root()?.as_fd(), &resolve)
-    }
-
     /// The host is `root` (its `/` descriptor) and `resolve`; the layout check
-    /// comes before any tool.
+    /// comes before any tool, so a host whose layout the shared profile cannot
+    /// project is refused.
     fn resolve_on(root: BorrowedFd<'_>, resolve: Resolver<'_>) -> Result<Self, WebError> {
         crate::sandbox::require_merged_usr(root)?;
         Ok(Self {

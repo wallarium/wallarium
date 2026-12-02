@@ -7,11 +7,11 @@
 //! is source WIP with separate callback ACK and paint identity; see the crate README.
 //! A fixed configured-FPS General callback is source WIP after document readiness.
 //! Explicit bounded pointer injection is prepared separately; no native/global input source.
-//! Other general properties, keyboard/touch, GPU/WebGL remain unsupported. Browser activity is an asynchronous per-session lifecycle boundary. [`WebProbe`] remains a synchronous,
-//! trusted-first-party screenshot diagnostic, with no aggregate browser resource caps.
+//! Other general properties, keyboard/touch, GPU/WebGL remain unsupported.
+//! Browser activity is an asynchronous per-session lifecycle boundary.
 //!
 //! The browser runtime (sandbox, resource scope, descriptor transport, GPU
-//! selection, CEF itself, the probe and the asset server) exists on Linux only;
+//! selection, CEF itself and the asset server) exists on Linux only;
 //! elsewhere the crate holds the shared vocabulary and wire protocol, and Web
 //! wallpapers are unavailable (decision `platform/cfg-module-boundary`, `docs/behavior/web.md` «Изоляция»).
 // Off Linux nothing drives the protocol modules: type-checked, otherwise unused.
@@ -67,16 +67,12 @@ mod cef_viewport;
 mod cef_wayland;
 pub use cef_lifetime::CefLifetime;
 pub use cef_viewport::CefViewport;
-#[cfg(target_os = "linux")]
-mod browser;
 mod timezone;
 pub use timezone::validate_timezone;
 
 #[cfg(target_os = "linux")]
 pub use assets::WebAssets;
 pub use audio::{AUDIO_BANDS, AudioState, OwnedPcm, PCM_CHUNK_FRAMES, SPECTRUM_MAX_AGE};
-#[cfg(target_os = "linux")]
-pub use browser::{BrowserConfig, WebProbe};
 
 use std::time::Duration;
 
@@ -117,20 +113,6 @@ impl Viewport {
     pub fn height(self) -> u32 {
         self.height
     }
-}
-
-/// An owned, top-left, tightly packed RGBA8 frame with straight alpha and sRGB RGB.
-#[derive(Debug)]
-pub struct ProbeFrame {
-    /// Frame width in pixels.
-    pub width: u32,
-    /// Frame height in pixels.
-    pub height: u32,
-    /// Rows contain exactly `width * 4` bytes without padding.
-    pub pixels: Vec<u8>,
-    /// Actual elapsed wall time since document load when capture was requested.
-    /// Browser time runs normally; this is not a compositor presentation timestamp.
-    pub timestamp: Duration,
 }
 
 /// Failures of isolated probe validation, browser execution, and bounded frame transport.

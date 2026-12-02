@@ -1,6 +1,5 @@
-//! The browser sandbox on Linux: one bubblewrap profile shared by CEF sessions
-//! and the `WebProbe` diagnostic, and the owned resource scope a rooted CEF
-//! session runs in.
+//! Linux browser isolation for rooted CEF sessions through a bubblewrap profile
+//! and an owned resource scope.
 //!
 //! A scope is either a transient user-manager scope (`systemd-run --user
 //! --scope`, "scoped") or an exclusive group beneath the current delegated

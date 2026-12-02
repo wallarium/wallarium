@@ -85,12 +85,6 @@ debt = "none"
 
 [[exception]]
 check = "spawn"
-path = "crates/wlr-web/src/browser.rs"
-reason = "The browser probe launches its browser through bubblewrap and owns the resulting child."
-debt = "web-cef-launch-supervised"
-
-[[exception]]
-check = "spawn"
 path = "crates/wlr-web/src/cef_caps.rs"
 reason = "The trusted bootstrap invokes the sandbox executable directly after checking its own kernel limits."
 debt = "web-cef-launch-supervised"
@@ -330,13 +324,6 @@ path = "crates/wlr-video/src/worker.rs"
 reason = "Decoder workers poll for output and shutdown, with additional delays in Unix retirement tests."
 debt = "video-decode-poll-sleep"
 count = 8
-
-[[exception]]
-check = "sleep"
-path = "crates/wlr-web/src/browser.rs"
-reason = "The browser probe polls command pipe writability and browser messages."
-debt = "web-poll-sleep"
-count = 3
 
 [[exception]]
 check = "sleep"
