@@ -4,7 +4,12 @@ use crate::managed_audio::{
     ipc::{Identity, MAX_PACKET, Snapshot},
     sound_ipc::WorkerLink,
 };
+use crate::wake::Waker;
 use anyhow::{Result, ensure};
+use rustix::{
+    event::{PollFd, PollFlags, poll},
+    io::Errno,
+};
 use std::{
     io,
     os::{fd::AsFd, unix::net::UnixDatagram},
@@ -13,10 +18,8 @@ use std::{
         atomic::{AtomicBool, Ordering},
     },
     thread::{self, JoinHandle},
-    time::Duration,
 };
 
-const WAKE: Duration = Duration::from_millis(5);
 const DRAIN_LIMIT: usize = 32;
 
 pub(crate) fn duplicate_endpoint(fd: impl AsFd) -> Result<UnixDatagram> {
@@ -48,6 +51,7 @@ fn validate_request(identity: Identity, control: &WorkerControl) -> Result<()> {
 
 pub(crate) struct Reader {
     stop: Arc<AtomicBool>,
+    wake: Waker,
     join: Option<JoinHandle<Result<()>>>,
 }
 
@@ -59,12 +63,15 @@ impl Reader {
     ) -> Result<Self> {
         validate_request(identity, &control)?;
         socket.set_nonblocking(true)?;
+        let wake = Waker::new()?;
+        control.set_audio_clock_wake(wake.clone())?;
+        let thread_wake = wake.clone();
         let stop = Arc::new(AtomicBool::new(false));
         let thread_stop = Arc::clone(&stop);
         let join = thread::Builder::new()
             .name("renderer-audio-clock".into())
             .spawn(move || {
-                let result = read(socket, identity, &control, &thread_stop);
+                let result = read(socket, identity, &control, &thread_stop, &thread_wake);
                 if result.is_err() {
                     control.request_source_stop();
                 }
@@ -72,12 +79,18 @@ impl Reader {
             })?;
         Ok(Self {
             stop,
+            wake,
             join: Some(join),
         })
     }
 
-    pub(crate) fn finish(mut self) -> Result<()> {
+    fn signal_stop(&self) {
         self.stop.store(true, Ordering::Release);
+        self.wake.wake();
+    }
+
+    pub(crate) fn finish(mut self) -> Result<()> {
+        self.signal_stop();
         self.join
             .take()
             .expect("owned clock reader")
@@ -88,8 +101,8 @@ impl Reader {
 
 impl Drop for Reader {
     fn drop(&mut self) {
-        self.stop.store(true, Ordering::Release);
         if let Some(join) = self.join.take() {
+            self.signal_stop();
             let _ = join.join();
         }
     }
@@ -100,19 +113,30 @@ fn read(
     identity: Identity,
     control: &WorkerControl,
     stop: &AtomicBool,
+    wake: &Waker,
 ) -> Result<()> {
     // One extra byte detects a truncated/oversized datagram even when the kernel
     // clips a larger message to the supplied receive buffer.
     let mut bytes = [0; MAX_PACKET + 1];
     let mut latest: Option<Snapshot> = None;
+    let mut fds = [
+        PollFd::new(wake, PollFlags::IN),
+        PollFd::new(&socket, PollFlags::IN),
+    ];
+    let mut peer_open = true;
     loop {
+        // Drain before inspecting state so a later wake stays pending for poll.
+        wake.drain();
+        // The owner always calls finish, so control.stop and finished can be
+        // checked on wake (decision `audio/poll-sleep-wait-mechanisms`).
         if stop.load(Ordering::Acquire)
             || control.0.stop.is_stopped()
             || control.0.finished.load(Ordering::Acquire)
         {
             return Ok(());
         }
-        for _ in 0..DRAIN_LIMIT {
+        let drain_limit = if peer_open { DRAIN_LIMIT } else { 0 };
+        for _ in 0..drain_limit {
             match socket.recv(&mut bytes) {
                 Ok(count) => {
                     if let Some(ended) =
@@ -161,7 +185,30 @@ fn read(
                     .apply(snapshot)?;
             }
         }
-        thread::sleep(WAKE);
+        let wait_on = if peer_open {
+            &mut fds[..]
+        } else {
+            &mut fds[..1]
+        };
+        loop {
+            match poll(wait_on, None) {
+                Ok(_) => break,
+                Err(Errno::INTR) => continue,
+                Err(error) => return Err(error.into()),
+            }
+        }
+        if peer_open {
+            let events = fds[1].revents();
+            if events.contains(PollFlags::NVAL) {
+                return Err(Errno::BADF.into());
+            }
+            if events.contains(PollFlags::HUP) && !events.intersects(PollFlags::IN | PollFlags::ERR)
+            {
+                // A closed peer leaves HUP set. Wait for lifecycle wakes
+                // after the last datagram, since peer closure grants no EOF.
+                peer_open = false;
+            }
+        }
     }
 }
 

@@ -6,7 +6,7 @@ use crate::{
     },
     manager::Ticket,
 };
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 fn control(request: u64) -> (WorkerControl, std::sync::mpsc::Receiver<serde_json::Value>) {
     let (control, events) = WorkerControl::channel(
@@ -65,6 +65,93 @@ fn attach_hosted_installs_sound_link_and_starts_reader() {
         .expect("hosted audio must start a clock reader");
     assert!(control.sound_link().is_some());
     control.0.stop.stop();
+    reader.finish().unwrap();
+}
+
+#[test]
+fn reader_finish_wakes_idle_reader() {
+    let identity = Identity::new(1, "0123456789abcdef0123456789abcdef").unwrap();
+    for finish in [true, false] {
+        let (_sender, socket) = UnixDatagram::pair().unwrap();
+        let (control, _events) = control(1);
+        let reader = Reader::spawn(socket, identity, control.clone()).unwrap();
+        thread::sleep(Duration::from_millis(20));
+
+        let (done, completion) = std::sync::mpsc::channel();
+        let cleanup = thread::spawn(move || {
+            let result = if finish {
+                reader.finish()
+            } else {
+                drop(reader);
+                Ok(())
+            };
+            done.send(result).unwrap();
+        });
+        completion
+            .recv_timeout(Duration::from_secs(1))
+            .unwrap_or_else(|_| {
+                panic!(
+                    "idle reader hung during {}",
+                    if finish { "finish" } else { "drop" }
+                )
+            })
+            .unwrap();
+        cleanup.join().unwrap();
+        assert!(!control.0.stop.is_stopped());
+    }
+}
+
+fn send_paused_snapshot(writer: &mut Writer, request: u64) {
+    writer.cut(cut(request, 4800)).unwrap();
+    assert!(
+        writer
+            .send(Some(Observation {
+                generation: 7,
+                frame: 5280,
+                accepted: 5760,
+                at: crate::managed_audio::clock::monotonic_ns().unwrap(),
+                running: false,
+                detached: false,
+                mapping: None,
+            }))
+            .unwrap()
+    );
+}
+
+fn wait_for_paused_snapshot(control: &WorkerControl) {
+    let deadline = Instant::now() + Duration::from_secs(1);
+    while control.controller_media_time().unwrap() != Duration::from_millis(10) {
+        assert!(Instant::now() < deadline, "paused snapshot was not applied");
+        thread::sleep(Duration::from_millis(5));
+    }
+}
+
+#[test]
+fn reader_applies_snapshot_after_idle() {
+    let identity = Identity::new(1, "0123456789abcdef0123456789abcdef").unwrap();
+    let (mut writer, socket) = Writer::pair(identity).unwrap();
+    let (control, _events) = control(1);
+    let reader = Reader::spawn(socket, identity, control.clone()).unwrap();
+    control.prepared(1, 1, 4).unwrap();
+    thread::sleep(Duration::from_millis(30));
+
+    send_paused_snapshot(&mut writer, 1);
+    wait_for_paused_snapshot(&control);
+    reader.finish().unwrap();
+}
+
+#[test]
+fn reader_applies_held_snapshot_when_source_becomes_prepared() {
+    let identity = Identity::new(1, "0123456789abcdef0123456789abcdef").unwrap();
+    let (mut writer, socket) = Writer::pair(identity).unwrap();
+    let (control, _events) = control(1);
+    let reader = Reader::spawn(socket, identity, control.clone()).unwrap();
+    send_paused_snapshot(&mut writer, 1);
+    thread::sleep(Duration::from_millis(20));
+    assert_eq!(control.controller_media_time().unwrap(), Duration::ZERO);
+
+    control.prepared(1, 1, 4).unwrap();
+    wait_for_paused_snapshot(&control);
     reader.finish().unwrap();
 }
 

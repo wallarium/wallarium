@@ -1152,6 +1152,9 @@ struct WorkerState {
     group: Mutex<Option<Arc<crate::manager_runtime::group_runtime::Control>>>,
     visual: Mutex<crate::manager_visual::State>,
     audio_clock: Mutex<crate::managed_audio::clock::MediaClock>,
+    /// Wakes the clock reader on preparation so it can apply a retained snapshot
+    /// without waiting for another datagram.
+    audio_clock_wake: std::sync::OnceLock<Waker>,
     properties: Mutex<crate::live_properties::PropertyInbox>,
     /// Script sound control over the hosted clock endpoint (decision `audio/control-via-renderer-clock-socket`).
     sound_link: std::sync::OnceLock<Arc<crate::managed_audio::sound_ipc::WorkerLink>>,
@@ -1367,6 +1370,7 @@ impl WorkerControl {
         self.0.cleanup_clean.store(false, Ordering::Release);
         self.0.sequence.store(1, Ordering::Release);
         self.0.prepared.store(true, Ordering::Release);
+        self.wake_audio_clock();
         self.emit(json!({"event":"shared-profile-prepared","sequence":1}))
     }
     pub(crate) fn shared_presented(&self, confirmation: u64) {
@@ -1797,6 +1801,7 @@ impl WorkerControl {
             group: Mutex::new(None),
             visual: Mutex::new(crate::manager_visual::State::default()),
             audio_clock: Mutex::new(crate::managed_audio::clock::MediaClock::default()),
+            audio_clock_wake: std::sync::OnceLock::new(),
             properties: Mutex::new(crate::live_properties::PropertyInbox::default()),
             sound_link: std::sync::OnceLock::new(),
             property_waker: Mutex::new(None),
@@ -1955,6 +1960,18 @@ impl WorkerControl {
     }
     pub fn set_controller_audio(&self, hosted: bool) {
         self.0.controller_audio.store(hosted, Ordering::Release);
+    }
+    /// Registers the worker's single clock reader for preparation notifications.
+    pub(crate) fn set_audio_clock_wake(&self, waker: Waker) -> Result<()> {
+        self.0
+            .audio_clock_wake
+            .set(waker)
+            .map_err(|_| anyhow::anyhow!("clock reader already attached"))
+    }
+    fn wake_audio_clock(&self) {
+        if let Some(waker) = self.0.audio_clock_wake.get() {
+            waker.wake();
+        }
     }
     /// Installs the renderer end of script sound control, once.
     pub(crate) fn set_sound_link(&self, link: Arc<crate::managed_audio::sound_ipc::WorkerLink>) {
@@ -2237,6 +2254,7 @@ impl WorkerControl {
         .validate()?;
         let sequence = self.0.sequence.load(Ordering::Acquire);
         self.0.prepared.store(true, Ordering::Release);
+        self.wake_audio_clock();
         self.emit(json!({"event":"prepared","sequence":sequence,"width":width,
             "height":height,"rgba_bytes":rgba_bytes}))?;
         // A committed worker can recover/reconfigure itself; a new candidate

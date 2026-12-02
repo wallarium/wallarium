@@ -221,13 +221,6 @@ count = 4
 
 [[exception]]
 check = "sleep"
-path = "crates/wlr-app/src/worker_audio_clock.rs"
-reason = "The worker audio clock periodically reads the shared snapshot."
-debt = "audio-poll-sleep"
-count = 1
-
-[[exception]]
-check = "sleep"
 path = "crates/wlr-audio/src/monitor.rs"
 reason = "Monitor shutdown polls for the monitor thread to finish."
 debt = "audio-poll-sleep"
