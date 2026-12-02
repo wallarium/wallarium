@@ -124,8 +124,8 @@ count = 3
 [[exception]]
 check = "sleep"
 path = "crates/wlr-app/src/display_hold.rs"
-reason = "Unix hold tests delay the fake X server disconnect in a combined cfg module."
-debt = "manager-wait-poll-sleep"
+reason = "False positives from the #[cfg(all(test, unix))] test module, which the check does not strip."
+debt = "none"
 count = 2
 
 [[exception]]
@@ -145,8 +145,8 @@ count = 1
 [[exception]]
 check = "sleep"
 path = "crates/wlr-app/src/manager_owned_scope.rs"
-reason = "The test-only cleanup helper polls for retirement of partial worker roots."
-debt = "manager-wait-poll-sleep"
+reason = "False positive from the #[cfg(test)] helper cleanup_test_partials, which the check does not strip."
+debt = "none"
 count = 1
 
 [[exception]]
