@@ -1,7 +1,13 @@
 //! Private creation-request/owned-handle/bind-entry observation; no policy knob.
+#[allow(
+    dead_code,
+    reason = "shared support module: this unit test uses its fixtures, the integration tests use its environment and deadline helpers"
+)]
+#[path = "../../wlr-content/tests/support/local_multipass_sampling.rs"]
+mod sampling;
 use super::super::{PreparedPass as DrawPass, SceneRenderer};
 use super::*;
-use crate::scene_snapshot_tests::sampling::{self, Case, Family, Mode};
+use sampling::{Case, Family, Mode};
 use std::{
     fs,
     time::{Duration, Instant},

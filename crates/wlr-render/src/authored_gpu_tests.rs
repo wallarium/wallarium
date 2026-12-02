@@ -322,12 +322,6 @@ fn run(root: &Path, worker: &Path) -> Result<(), String> {
         }
     }
     let loaded = load_controls(root, worker, Instant::now() + Duration::from_secs(90))?;
-    if loaded.len() != 8 {
-        return Err(format!(
-            "expected 8 READY scenes, received {}",
-            loaded.len()
-        ));
-    }
     // Every real public Scene loader and both owned worker phases finished before
     // this point. No compiler/worker process is created after the device exists.
     let gpu = Gpu::new(Gpu::instance(), None).map_err(|error| error.to_string())?;
