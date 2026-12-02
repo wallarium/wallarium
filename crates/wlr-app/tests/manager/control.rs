@@ -86,7 +86,7 @@ impl Harness {
     }
 
     fn client(&self) -> Client {
-        Client::new(&self.socket, ClientOptions::new("control-v2-test"))
+        Client::new(&self.socket, ClientOptions::new("control-test"))
     }
 
     fn wait_for_output_launch(&self, name: &str) -> Arc<Status> {
@@ -139,7 +139,7 @@ fn serve(fixture: &mut Fixture, queue: ControlQueue, lister: Lister) -> Harness 
     ));
     let placeholder = Server::restore(Store::open(&spare).unwrap(), &spare, false).unwrap();
     let server = std::mem::replace(&mut fixture.server, placeholder);
-    Harness::start(server, fixture.root.join("v1.sock"), queue, lister)
+    Harness::start(server, fixture.root.join("control.sock"), queue, lister)
 }
 
 fn restore(fixture: &mut Fixture, harness: Harness) {
@@ -719,7 +719,7 @@ fn set_assignment_expected_assignment_guards_against_a_lost_update() {
     };
     fixture.server.persist(Some(&confirmed), true).unwrap();
     assert!(fixture.server.revision > before, "the Store revision moved");
-    fs::remove_file(fixture.root.join("v1.sock")).unwrap();
+    fs::remove_file(fixture.root.join("control.sock")).unwrap();
     let harness = serve(&mut fixture, ControlQueue::MANAGER, no_outputs());
     let client = harness.client();
     // The GUI saves volume (here: fps) on its base: accepted. A default
@@ -969,7 +969,7 @@ fn property_commands_on_a_group_target_are_invalid_requests() {
     );
     match raw.frame() {
         Some(ServerFrame::Error { id: Some(9), error }) => {
-            // v2 has no group targets (decision `protocol/v2-without-groups`).
+            // the protocol has no group targets (decision `protocol/v2-without-groups`).
             assert_eq!(error.code, ErrorCode::InvalidRequest);
         }
         other => panic!("{other:?}"),
