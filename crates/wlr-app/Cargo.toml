@@ -63,6 +63,7 @@ futures-lite.workspace = true
 # Simulated native output for the closed-loop clock tests; never in the shipped build.
 wlr-audio = { workspace = true, features = ["sim"] }
 sha2.workspace = true
+tempfile.workspace = true
 wlr-platform = { workspace = true, features = ["test-support"] }
 wlr-video = { workspace = true, features = ["test-support"] }
 # Helper-less CEF owners for the WebPlayback restart-limit tests.

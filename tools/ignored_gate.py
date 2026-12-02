@@ -21,6 +21,7 @@ Runnable groups:
   gpu                Vulkan only; nextest with `--features wlr-app/bench`.
   gpu-shader-worker  Vulkan plus WLR_SHADER_WORKER = the debug wlr-shader-worker.
   vaapi              FFmpeg with libx264 and VA-API H.264 decode.
+  ffmpeg             System FFmpeg/ffprobe with libx264, no VA-API; Vulkan when the test renders.
   script-worker      WLR_SCRIPT_WORKER_BIN / WLR_APP_SCRIPT_WORKER = the debug
                      wlr-script-worker; one test at a time.
   kernel-scope       cgroup2 tests, each as the main process of a transient
@@ -61,6 +62,8 @@ GROUPS = {g.name: g for g in (
     Group("gpu-shader-worker", True, "Vulkan GPU and the matched wlr-shader-worker",
           ("WLR_SHADER_WORKER",)),
     Group("vaapi", True, "FFmpeg with libx264 and VA-API H.264 decode"),
+    Group("ffmpeg", True,
+          "system FFmpeg/ffprobe with libx264, no VA-API; Vulkan when the test renders"),
     Group("script-worker", True, "CPU, the matched wlr-script-worker; serial",
           ("WLR_SCRIPT_WORKER_BIN", "WLR_APP_SCRIPT_WORKER")),
     Group("kernel-scope", True,
@@ -190,6 +193,9 @@ def classify(test: IgnoredTest) -> str:
         return "appointment"
     if re.search(r'\bFFmpeg\b.*\blibx264\b.*\bVA-API H\.264 decode\b', reason, re.I):
         return "vaapi"
+    # Keep VA-API DMA-BUF import in the GPU group.
+    if re.search(r'\b(ffmpeg|ffprobe)\b', reason, re.I) and not re.search(r'VA-?API', reason, re.I):
+        return "ffmpeg"
     if re.search(r'Vulkan|GPU|image gate', reason, re.I):
         return "gpu"
     if "cef" in Path(test.path).name:

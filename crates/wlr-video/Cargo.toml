@@ -25,6 +25,7 @@ pkg-config.workspace = true
 
 [dev-dependencies]
 sha2.workspace = true
+tempfile.workspace = true
 
 [target.'cfg(unix)'.dev-dependencies]
 wlr-process = { workspace = true, features = ["test-support"] }

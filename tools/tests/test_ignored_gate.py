@@ -90,6 +90,17 @@ class ClassifyTest(unittest.TestCase):
         self.assertEqual(ignored('odd oracle', path='crates/wlr-web/tests/cef_pointer.rs').group, 'cef')
         self.assertEqual(ignored('something new').group, 'unclassified')
 
+    def test_ffmpeg_group(self):
+        self.cases('ffmpeg', ['requires installed FFmpeg and Vulkan; production CLI VFR pixel oracle',
+                              'needs offscreen Vulkan and ffmpeg',
+                              'requires system FFmpeg with libx264, CPU only',
+                              'requires ffprobe to inspect a synthetic video'])
+        self.cases('vaapi', ['requires FFmpeg with libx264 and VA-API H.264 decode'])
+        self.cases('gpu', ['requires FFmpeg with libx264, a VA-API shim build and Vulkan DMA-BUF import'])
+        self.cases('appointment', ['ENV-only bounded FFmpeg + Vulkan appointment',
+                                   'requires FFmpeg and fresh WLR_X_EVIDENCE'])
+        self.cases('audio', ['requires owned Pulse sink and FFmpeg'])
+
     def test_shader_is_not_sha(self):
         self.assertEqual(ignored('requires matched WLR_SHADER_WORKER and Vulkan').group,
                          'gpu-shader-worker')
@@ -121,6 +132,16 @@ class CommandTest(unittest.TestCase):
         self.assertIn('cargo nextest run', vaapi)
         self.assertIn('--run-ignored only', vaapi)
         self.assertIn('package(wlr-video)', vaapi)
+
+    def test_run_group_ffmpeg_plans_one_heavy_nextest(self):
+        stdout = StringIO()
+        with redirect_stdout(stdout):
+            self.assertEqual(gate.main(['run', '--group', 'ffmpeg', '--dry-run']), 0)
+        commands = [line for line in stdout.getvalue().splitlines() if line.startswith('+ ')]
+        self.assertEqual(len(commands), 1, commands)
+        self.assertIn('cargo nextest run', commands[0])
+        self.assertIn('tools/heavy.sh --exclusive', commands[0])
+        self.assertIn('--run-ignored only', commands[0])
 
     def test_heavy_exclusive_and_slot(self):
         self.assertEqual(gate.heavy(['cargo', 'x', '-j', '6'])[1:3], ['--exclusive', '--'])

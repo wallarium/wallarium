@@ -58,6 +58,8 @@ pub use sound::{
     SceneSoundSession, SceneSoundSnapshot,
 };
 pub use sound_playlist::RandomTrack;
+#[cfg(feature = "test-support")]
+pub use tools::{trusted_ffmpeg, trusted_ffprobe};
 pub use tools::{use_hwdec_helper, use_vaapi_render_node, vaapi_render_node};
 pub use worker::{
     VideoBackend, VideoBackendStatus, VideoDecodePolicy, VideoDecoder, VideoFallbackReason,

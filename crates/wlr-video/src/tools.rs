@@ -51,6 +51,30 @@ pub(crate) fn ffprobe() -> Result<&'static Path, VideoError> {
     tool(&FFPROBE, "ffprobe", "WLR_TOOL_FFPROBE")
 }
 
+/// Returns the trusted `ffmpeg` executable for generating synthetic test inputs.
+///
+/// Uses the decoder's [`TrustedExecutable`] resolution with `WLR_TOOL_FFMPEG`
+/// or fixed system directories.
+///
+/// # Errors
+/// A trusted `ffmpeg` executable could not be resolved.
+#[cfg(feature = "test-support")]
+pub fn trusted_ffmpeg() -> Result<&'static Path, VideoError> {
+    ffmpeg()
+}
+
+/// Returns the trusted `ffprobe` executable for inspecting synthetic test inputs.
+///
+/// Uses the metadata probe's [`TrustedExecutable`] resolution with `WLR_TOOL_FFPROBE`
+/// or fixed system directories.
+///
+/// # Errors
+/// A trusted `ffprobe` executable could not be resolved.
+#[cfg(feature = "test-support")]
+pub fn trusted_ffprobe() -> Result<&'static Path, VideoError> {
+    ffprobe()
+}
+
 /// Pins the VAAPI render node of this process before any hardware decode, so
 /// video decodes on the GPU the process renders on.
 ///
