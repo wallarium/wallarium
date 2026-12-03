@@ -88,8 +88,6 @@ GROUPS = {g.name: g for g in (
           "runs inside a delegated unit under its own tools/*_probe.py, which owns the state dir"),
     Group("measurement", False,
           "measurement or benchmark: prints figures, no pass/fail; its report runs it in release"),
-    Group("never-run", False,
-          "authors marked it source-only / NOT_RUN; a first run is a separate task"),
     Group("cef", True,
           "pinned CEF135 runtime from --cef-runtime or the install record, debug wlr-cef-helper "
           "from this run; serial under the exclusive slot",
@@ -183,8 +181,6 @@ def classify(test: IgnoredTest) -> str:
         return "probe"
     if re.search(r'measurement|benchmark|timing|prints|uevent', reason, re.I):
         return "measurement"
-    if re.search(r'NOT_RUN|source-only', reason):
-        return "never-run"
     local_env = any(LOCAL_ENV.search(v) for v in env)
     # After the child-process helpers above, "helper" is the CEF helper.
     needs_cef = (re.search(r'CEF|Chromium|browser|\bhelper\b', reason, re.I)

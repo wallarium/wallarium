@@ -1,4 +1,5 @@
-//! Prepared only: explicit CEF/GPU slot. CPU route controls live in the library.
+//! Preset imports through CEF: imported images and their aliases, live property updates and
+//! same-origin fetch/XHR.
 use std::{
     collections::BTreeMap,
     path::{Path, PathBuf},
@@ -77,6 +78,18 @@ impl Drop for Fixture {
         let _ = std::fs::remove_dir_all(&self.root);
     }
 }
+fn config() -> CefConfig {
+    CefConfig::new(
+        Path::new(env!("CARGO_BIN_EXE_wlr-cef-helper")),
+        &PathBuf::from(
+            std::env::var_os("WLR_CEF_RUNTIME")
+                .expect("WLR_CEF_RUNTIME names the pinned CEF runtime"),
+        ),
+    )
+    .unwrap()
+    .with_lifetime(CefLifetime::Bounded(Duration::from_secs(30)))
+    .unwrap()
+}
 fn matches(frame: &OwnedPaint, flag: bool) -> bool {
     assert_eq!((frame.width, frame.height, frame.stride), (128, 96, 512));
     assert_eq!(frame.pixels.len(), 128 * 96 * 4);
@@ -146,21 +159,13 @@ fn gpu_equal(gpu: &Gpu, renderer: &mut FrameRenderer, frame: &OwnedPaint) {
     }
 }
 #[test]
-#[ignore = "coordinated CEF/GPU slot with pinned WLR_CEF_RUNTIME; source-only until ENV"]
+#[ignore = "requires the pinned CEF135 runtime (WLR_CEF_RUNTIME), the matched wlr-cef-helper and a Vulkan GPU"]
 fn resolved_png_callback_url_and_bool_update_retain_authored_pixels() {
     let gpu = Gpu::new(Gpu::instance(), None).unwrap();
     let mut renderer = FrameRenderer::new(&gpu, wgpu::TextureFormat::Rgba8Unorm).unwrap();
     let fixture = Fixture::new();
     let resolved = fixture.resolved(true);
-    let config = CefConfig::new(
-        Path::new(env!("CARGO_BIN_EXE_wlr-cef-helper")),
-        &PathBuf::from(std::env::var_os("WLR_CEF_RUNTIME").expect("explicit runtime")),
-    )
-    .unwrap()
-    .with_lifetime(CefLifetime::Bounded(Duration::from_secs(30)))
-    .unwrap()
-    .with_resolved_user_properties(&resolved)
-    .unwrap();
+    let config = config().with_resolved_user_properties(&resolved).unwrap();
     let mut session = CefSession::launch_project_scaled(
         &config,
         WebAssets::open(&fixture.base, "index.html").unwrap(),
@@ -227,18 +232,12 @@ fn uniform_ready_revision(
     }
 }
 #[test]
-#[ignore = "coordinated CEF/GPU slot with pinned WLR_CEF_RUNTIME; source-only until ENV"]
+#[ignore = "requires the pinned CEF135 runtime (WLR_CEF_RUNTIME), the matched wlr-cef-helper and a Vulkan GPU"]
 fn exact_file_prefix_image_aliases_load_and_plain_descriptor_stays_native() {
     let gpu = Gpu::new(Gpu::instance(), None).unwrap();
     let mut renderer = FrameRenderer::new(&gpu, wgpu::TextureFormat::Rgba8Unorm).unwrap();
     let fixture = Fixture::new();
-    let configured = CefConfig::new(
-        Path::new(env!("CARGO_BIN_EXE_wlr-cef-helper")),
-        &PathBuf::from(std::env::var_os("WLR_CEF_RUNTIME").expect("explicit runtime")),
-    )
-    .unwrap()
-    .with_lifetime(CefLifetime::Bounded(Duration::from_secs(30)))
-    .unwrap();
+    let configured = config();
     // Same process/config factory, but no imports: untouched native setter. Bwrap
     // clears caller env; the imports-only catalogue never leaks to this helper.
     let mut plain = CefSession::launch_project_scaled(
@@ -348,7 +347,7 @@ fn jpeg_authored(session: &mut CefSession, flag: bool, after_document: u64) -> O
     }
 }
 #[test]
-#[ignore = "coordinated exact CEF135 sandbox slot with pinned WLR_CEF_RUNTIME; CPU oracle first"]
+#[ignore = "requires the pinned CEF135 runtime (WLR_CEF_RUNTIME), the matched wlr-cef-helper and a Vulkan GPU"]
 fn resolved_jpeg_pattern_pixels_literal_marker_and_actual_same_origin_reload() {
     let fixture = Fixture::new();
     let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/preset-imports");
@@ -357,15 +356,7 @@ fn resolved_jpeg_pattern_pixels_literal_marker_and_actual_same_origin_reload() {
     }
     std::fs::write(fixture.preset.join("files/selected.jpeg"), jpeg_pattern()).unwrap();
     let resolved = fixture.resolved_image(true, "files/selected.jpeg");
-    let config = CefConfig::new(
-        Path::new(env!("CARGO_BIN_EXE_wlr-cef-helper")),
-        &PathBuf::from(std::env::var_os("WLR_CEF_RUNTIME").expect("explicit exact runtime")),
-    )
-    .unwrap()
-    .with_lifetime(CefLifetime::Bounded(Duration::from_secs(30)))
-    .unwrap()
-    .with_resolved_user_properties(&resolved)
-    .unwrap();
+    let config = config().with_resolved_user_properties(&resolved).unwrap();
     let mut session = CefSession::launch_project_scaled(
         &config,
         WebAssets::open(&fixture.base, "jpeg.html").unwrap(),
@@ -385,7 +376,7 @@ fn resolved_jpeg_pattern_pixels_literal_marker_and_actual_same_origin_reload() {
 }
 
 #[test]
-#[ignore = "coordinated CEF/GPU slot with pinned WLR_CEF_RUNTIME; source-only until ENV"]
+#[ignore = "requires the pinned CEF135 runtime (WLR_CEF_RUNTIME), the matched wlr-cef-helper and a Vulkan GPU"]
 fn exact_imported_image_set_attribute_aliases_preserve_native_dom_semantics() {
     let gpu = Gpu::new(Gpu::instance(), None).unwrap();
     let mut renderer = FrameRenderer::new(&gpu, wgpu::TextureFormat::Rgba8Unorm).unwrap();
@@ -394,15 +385,7 @@ fn exact_imported_image_set_attribute_aliases_preserve_native_dom_semantics() {
     for name in ["set-attribute.html", "set-attribute.js"] {
         std::fs::copy(source.join(name), fixture.base.join(name)).unwrap();
     }
-    let configured = CefConfig::new(
-        &PathBuf::from(
-            std::env::var_os("WLR_CEF_HELPER").expect("explicit matched production helper"),
-        ),
-        &PathBuf::from(std::env::var_os("WLR_CEF_RUNTIME").expect("explicit runtime")),
-    )
-    .unwrap()
-    .with_lifetime(CefLifetime::Bounded(Duration::from_secs(30)))
-    .unwrap();
+    let configured = config();
     let mut plain = CefSession::launch_project_scaled(
         &configured,
         WebAssets::open(&fixture.base, "set-attribute.html").unwrap(),
@@ -445,7 +428,7 @@ fn exact_imported_image_set_attribute_aliases_preserve_native_dom_semantics() {
 }
 
 #[test]
-#[ignore = "coordinated CEF/GPU slot with pinned WLR_CEF_RUNTIME; source-only until ENV"]
+#[ignore = "requires the pinned CEF135 runtime (WLR_CEF_RUNTIME), the matched wlr-cef-helper and a Vulkan GPU"]
 fn same_origin_fetch_and_xhr_deliver_json_and_deny_foreign_connect() {
     let fixture = Fixture::new();
     let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/preset-imports");
@@ -476,17 +459,7 @@ fn same_origin_fetch_and_xhr_deliver_json_and_deny_foreign_connect() {
     assert_eq!(wav.len(), 52);
     std::fs::write(fixture.base.join("local-audio.wav"), wav).unwrap();
     let resolved = fixture.resolved(true);
-    let config = CefConfig::new(
-        &PathBuf::from(
-            std::env::var_os("WLR_CEF_HELPER").expect("explicit matched production helper"),
-        ),
-        &PathBuf::from(std::env::var_os("WLR_CEF_RUNTIME").expect("explicit runtime")),
-    )
-    .unwrap()
-    .with_lifetime(CefLifetime::Bounded(Duration::from_secs(30)))
-    .unwrap()
-    .with_resolved_user_properties(&resolved)
-    .unwrap();
+    let config = config().with_resolved_user_properties(&resolved).unwrap();
     let gpu = Gpu::new(Gpu::instance(), None).unwrap();
     let mut renderer = FrameRenderer::new(&gpu, wgpu::TextureFormat::Rgba8Unorm).unwrap();
     let mut session = CefSession::launch_project_scaled(

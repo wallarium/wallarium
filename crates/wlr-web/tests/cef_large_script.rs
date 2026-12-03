@@ -1,4 +1,4 @@
-//! Prepared first-party >4MiB JavaScript delivery/execution/GPU control; no Unity closure claim.
+//! A first-party JavaScript file over 4 MiB is delivered, executed to its final statement and painted.
 use std::{
     fs::File,
     io::Write,
@@ -56,14 +56,17 @@ fn literal(frame: &OwnedPaint) -> bool {
         .all(|pixel| *pixel == [223, 109, 23, 255])
 }
 #[test]
-#[ignore = "Root/ENV coordinated pinned CEF/GPU slot; author execution NOT_RUN"]
+#[ignore = "requires the pinned CEF135 runtime (WLR_CEF_RUNTIME), the matched wlr-cef-helper and a Vulkan GPU"]
 fn large_valid_script_final_statement_paints_literal_pixels_and_stops() {
     let fixture = Fixture::new();
     let gpu = Gpu::new(Gpu::instance(), None).unwrap();
     let mut renderer = FrameRenderer::new(&gpu, wgpu::TextureFormat::Rgba8Unorm).unwrap();
     let config = CefConfig::new(
         Path::new(env!("CARGO_BIN_EXE_wlr-cef-helper")),
-        &PathBuf::from(std::env::var_os("WLR_CEF_RUNTIME").expect("explicit pinned runtime")),
+        &PathBuf::from(
+            std::env::var_os("WLR_CEF_RUNTIME")
+                .expect("WLR_CEF_RUNTIME names the pinned CEF runtime"),
+        ),
     )
     .unwrap()
     .with_lifetime(CefLifetime::Bounded(Duration::from_secs(30)))
