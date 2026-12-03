@@ -127,10 +127,10 @@ fn no_audio_is_explicit_and_bad_input_fails() {
 }
 
 #[test]
-#[ignore = "requires explicit task-owned virtual sink in WLR_VIDEO_TEST_SINK"]
+#[ignore = "needs the gate's null sink WLR_AUDIO_TEST_SINK on its isolated Pulse server"]
 fn real_audio_master_offsets_unequal_ends_three_cycles() {
     use wlr_video::{VideoAudioOpen, VideoAudioSession};
-    let sink = std::env::var("WLR_VIDEO_TEST_SINK").expect("explicit owned sink required");
+    let sink = std::env::var("WLR_AUDIO_TEST_SINK").expect("the audio gate supplies the null sink");
     assert!(
         sink.starts_with("wlr_audio_test_"),
         "only task-owned sink names admitted"
@@ -234,10 +234,10 @@ fn real_audio_master_offsets_unequal_ends_three_cycles() {
 }
 
 #[test]
-#[ignore = "requires explicit task-owned virtual sink in WLR_VIDEO_TEST_SINK"]
+#[ignore = "needs the gate's null sink WLR_AUDIO_TEST_SINK on its isolated Pulse server"]
 fn audio_underflow_recovers_generation_without_media_rewind() {
     use wlr_video::{VideoAudioOpen, VideoAudioSession};
-    let sink = std::env::var("WLR_VIDEO_TEST_SINK").expect("explicit owned sink required");
+    let sink = std::env::var("WLR_AUDIO_TEST_SINK").expect("the audio gate supplies the null sink");
     assert!(sink.starts_with("wlr_audio_test_"));
     let fixture = fixture("underflow", true);
     let VideoAudioOpen::Session(mut session) = VideoAudioSession::open(
@@ -293,10 +293,10 @@ fn audio_underflow_recovers_generation_without_media_rewind() {
 }
 
 #[test]
-#[ignore = "requires WLR_VIDEO_REAL_MEDIA and explicit task-owned sink WLR_VIDEO_TEST_SINK"]
+#[ignore = "requires local real media WLR_VIDEO_REAL_MEDIA and the gate's null sink WLR_AUDIO_TEST_SINK"]
 fn real_wallpaper_audio_master_two_loops_monitor_pcm() {
     use wlr_video::{VideoAudioOpen, VideoAudioSession};
-    let sink = std::env::var("WLR_VIDEO_TEST_SINK").expect("explicit owned sink required");
+    let sink = std::env::var("WLR_AUDIO_TEST_SINK").expect("the audio gate supplies the null sink");
     assert!(sink.starts_with("wlr_audio_test_"));
     let path =
         std::env::var_os("WLR_VIDEO_REAL_MEDIA").expect("explicit local real media required");
@@ -525,10 +525,10 @@ fn absolute_video_seek_preserves_nonzero_source_pts() {
 }
 
 #[test]
-#[ignore = "requires explicit task-owned virtual sink in WLR_VIDEO_TEST_SINK"]
+#[ignore = "needs the gate's null sink WLR_AUDIO_TEST_SINK on its isolated Pulse server"]
 fn nv12_audio_master_keeps_rgba_clock_and_drift_bounds() {
     use wlr_video::{MediaFrame, VideoAudioOpen, VideoAudioSession, VideoOutput};
-    let sink = std::env::var("WLR_VIDEO_TEST_SINK").expect("explicit owned sink required");
+    let sink = std::env::var("WLR_AUDIO_TEST_SINK").expect("the audio gate supplies the null sink");
     assert!(
         sink.starts_with("wlr_audio_test_"),
         "only task-owned sink names admitted"

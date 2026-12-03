@@ -1,13 +1,13 @@
-//! Native playback test. Follow the reviewed test procedure and use a private
-//! 48 kHz, unity-gain, f32 null sink named `wlr-eos-*`, with no other routed clients.
-//! The operator owns route creation/removal and protection of desktop processes.
-//! This test never changes defaults, modules, device volume or any system sink.
-//! A captured marker proves a server-monitor tail, not physical speaker timing.
+//! Native playback drain on a 48 kHz, unity-gain, f32 null sink in the gate's
+//! isolated Pulse server. The captured marker proves the tail reached the monitor.
+mod support;
+
 use std::{
     num::NonZeroU64,
     thread,
     time::{Duration, Instant},
 };
+use support::OwnedNullSink;
 use wlr_audio::{
     BLOCK_FRAMES, CHANNELS, MonitorCapture, MonitorRawLimits, MonitorTarget, Playback,
     PlaybackOptions, SAMPLE_RATE, SubmitStatus,
@@ -28,24 +28,13 @@ fn marker() -> Vec<f32> {
         .collect()
 }
 #[test]
-#[ignore = "ENV only: reviewed protocol/GO and owned isolated Pulse route required"]
+#[ignore = "needs the gate's isolated Pulse server (PULSE_SERVER) for a unity-gain null sink"]
 fn exact_final_tail_survives_native_drain_disconnect_and_join() {
-    assert_eq!(
-        std::env::var("WLR_AUDIO_EOS_NATIVE_GO").as_deref(),
-        Ok("owned-isolated-route-v1")
-    );
-    let sink = std::env::var("WLR_AUDIO_EOS_OWNED_SINK").expect("owned sink required");
-    assert!(
-        sink.starts_with("wlr-eos-")
-            && sink.len() <= 128
-            && sink
-                .bytes()
-                .all(|byte| byte.is_ascii_alphanumeric() || b"_-".contains(&byte))
-    );
+    let mut sink = OwnedNullSink::create(format!("wlr-eos-{}", std::process::id()));
     let limits =
         MonitorRawLimits::new(NonZeroU64::new(u64::from(SAMPLE_RATE) * 8).unwrap()).unwrap();
     let mut capture =
-        MonitorCapture::new_with_raw_trace(MonitorTarget::Sink(sink.clone()), limits).unwrap();
+        MonitorCapture::new_with_raw_trace(MonitorTarget::Sink(sink.name.clone()), limits).unwrap();
     let ready_by = Instant::now() + Duration::from_secs(2);
     loop {
         let status = capture.raw_status().unwrap();
@@ -63,7 +52,7 @@ fn exact_final_tail_survives_native_drain_disconnect_and_join() {
         thread::sleep(Duration::from_millis(2));
     }
     let mut playback = Playback::new(PlaybackOptions {
-        sink: Some(sink),
+        sink: Some(sink.name.clone()),
         volume: 1.,
         muted: false,
     })
@@ -143,4 +132,5 @@ fn exact_final_tail_survives_native_drain_disconnect_and_join() {
         report.drained,
         !playback.retirement_pending()
     );
+    sink.unload();
 }

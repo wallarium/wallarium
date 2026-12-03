@@ -1,57 +1,13 @@
-//! Opt-in lifecycle proof against owned temporary output devices only.
+//! Monitor lifecycle tests against fixtures in the gate's isolated Pulse server.
+mod support;
+
 use std::{
-    process::Command,
     thread,
     time::{Duration, Instant},
 };
+use support::{OwnedModule, OwnedNullSink, pactl};
 use wlr_audio::{MonitorCapture, MonitorTarget, SpectrumSnapshot, SpectrumState};
 
-fn pactl(args: &[&str]) -> String {
-    let output = Command::new("pactl")
-        .args(args)
-        .output()
-        .expect("run pactl");
-    assert!(
-        output.status.success(),
-        "pactl failed: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    String::from_utf8(output.stdout)
-        .expect("UTF-8 pactl output")
-        .trim()
-        .to_owned()
-}
-struct OwnedSink {
-    name: String,
-    module: Option<String>,
-}
-impl OwnedSink {
-    fn load(&mut self) {
-        assert!(self.module.is_none());
-        self.module = Some(pactl(&[
-            "load-module",
-            "module-null-sink",
-            &format!("sink_name={}", self.name),
-            "rate=48000",
-            "channels=2",
-        ]));
-    }
-    fn unload(&mut self) {
-        if let Some(module) = &self.module {
-            pactl(&["unload-module", module]);
-            self.module = None;
-        }
-    }
-}
-impl Drop for OwnedSink {
-    fn drop(&mut self) {
-        if let Some(module) = self.module.take() {
-            let _ = Command::new("pactl")
-                .args(["unload-module", &module])
-                .status();
-        }
-    }
-}
 fn until(
     capture: &MonitorCapture,
     predicate: impl Fn(&SpectrumSnapshot) -> bool,
@@ -77,19 +33,12 @@ fn zero(snapshot: &SpectrumSnapshot) {
     assert_eq!(snapshot.peak, [0.; 2]);
 }
 #[test]
-#[ignore = "requires WLR_AUDIO_MONITOR_RUNTIME=1 and authorizes an owned temporary null sink"]
+#[ignore = "needs the gate's isolated Pulse server (PULSE_SERVER) for its own sink and source"]
 fn owned_monitor_disconnect_reconnect_and_input_rejection() {
-    assert_eq!(
-        std::env::var("WLR_AUDIO_MONITOR_RUNTIME").as_deref(),
-        Ok("1")
-    );
-    let default_sink = pactl(&["get-default-sink"]);
-    let default_source = pactl(&["get-default-source"]);
-    let mut sink = OwnedSink {
-        name: format!("wlr_audio_test_monitor_{}", std::process::id()),
-        module: None,
-    };
-    sink.load();
+    let server = support::server();
+    let default_sink = pactl(&server, &["get-default-sink"]);
+    let default_source = pactl(&server, &["get-default-source"]);
+    let mut sink = OwnedNullSink::create(format!("wlr_audio_test_monitor_{}", std::process::id()));
     let mut capture = MonitorCapture::new(MonitorTarget::Sink(sink.name.clone())).unwrap();
     let initial = until(&capture, |s| s.state == SpectrumState::Fresh);
     zero(&initial);
@@ -118,23 +67,56 @@ fn owned_monitor_disconnect_reconnect_and_input_rejection() {
         capture.snapshot(Instant::now()).state,
         SpectrumState::Stopped
     );
-    // Introspection only: establish that this existing default source is a real input.
-    // MonitorCapture must reject it before creating any record stream.
-    let sources = pactl(&["list", "sources"]);
-    let input_verified = sources.split("Source #").any(|block| {
-        block
+    // Expose the sink's silent monitor as a regular source for the rejection path.
+    // The server picks the source's name (pipewire-pulse prefixes `output.`), so the
+    // test takes the one source the module added and checks it is not a monitor.
+    let source_names = || -> Vec<String> {
+        pactl(&server, &["list", "short", "sources"])
             .lines()
-            .any(|line| line.trim() == format!("Name: {default_source}"))
-            && block
+            .filter_map(|line| line.split('\t').nth(1).map(str::to_owned))
+            .collect()
+    };
+    let before = source_names();
+    let input = OwnedModule::load(&[
+        "load-module",
+        "module-virtual-source",
+        &format!("source_name={}_input", sink.name),
+        &format!("master={}.monitor", sink.name),
+    ]);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let input_name = loop {
+        let added: Vec<String> = source_names()
+            .into_iter()
+            .filter(|name| !before.contains(name))
+            .collect();
+        match added.as_slice() {
+            [name] => break name.clone(),
+            [] => {
+                assert!(Instant::now() < deadline, "virtual source never appeared");
+                thread::sleep(Duration::from_millis(20));
+            }
+            many => panic!("virtual source module added several sources: {many:?}"),
+        }
+    };
+    let sources = pactl(&server, &["list", "sources"]);
+    let input_is_monitor = sources
+        .split("Source #")
+        .find(|block| {
+            block
+                .lines()
+                .any(|line| line.trim() == format!("Name: {input_name}"))
+        })
+        .map(|block| {
+            !block
                 .lines()
                 .any(|line| line.trim() == "Monitor of Sink: n/a")
-    });
-    assert!(
-        input_verified,
-        "test requires the existing default source to be a non-monitor input"
+        });
+    assert_eq!(
+        input_is_monitor,
+        Some(false),
+        "test input {input_name} must be listed as a non-monitor source"
     );
-    let mut rejected =
-        MonitorCapture::new(MonitorTarget::MonitorSource(default_source.clone())).unwrap();
+    let mut rejected = MonitorCapture::new(MonitorTarget::MonitorSource(input_name)).unwrap();
     let rejection = until(&rejected, |s| {
         s.state == SpectrumState::Unavailable && rejected.failure_reason().is_some()
     });
@@ -146,38 +128,32 @@ fn owned_monitor_disconnect_reconnect_and_input_rejection() {
             .contains("source is not an output monitor")
     );
     rejected.stop().unwrap();
+    input.unload();
     sink.unload();
-    assert_eq!(pactl(&["get-default-sink"]), default_sink);
-    assert_eq!(pactl(&["get-default-source"]), default_source);
+    assert_eq!(pactl(&server, &["get-default-sink"]), default_sink);
+    assert_eq!(pactl(&server, &["get-default-source"]), default_source);
     let artifact = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../artifacts/audio/monitor-reconnect-runtime.json");
     std::fs::create_dir_all(artifact.parent().unwrap()).unwrap();
-    std::fs::write(artifact, format!("{{\"initial_generation\":{},\"recovered_generation\":{},\"loss_ms\":{loss_ms},\"recovery_ms\":{recovery_ms},\"stop_ms\":{stop_ms},\"real_input_rejected_before_capture\":true,\"defaults_unchanged\":true}}\n", initial.generation, recovered.generation)).unwrap();
+    std::fs::write(artifact, format!("{{\"initial_generation\":{},\"recovered_generation\":{},\"loss_ms\":{loss_ms},\"recovery_ms\":{recovery_ms},\"stop_ms\":{stop_ms},\"non_monitor_input_rejected_before_capture\":true,\"defaults_unchanged\":true}}\n", initial.generation, recovered.generation)).unwrap();
 }
 /// Source-outputs (record streams) currently attached to `source`, by `pactl` short listing.
 fn record_streams_on(source: &str) -> usize {
-    let index = pactl(&["list", "short", "sources"])
+    let server = support::server();
+    let index = pactl(&server, &["list", "short", "sources"])
         .lines()
         .find(|line| line.split('\t').nth(1) == Some(source))
         .and_then(|line| line.split('\t').next().map(str::to_owned))
         .expect("owned monitor source listed");
-    pactl(&["list", "short", "source-outputs"])
+    pactl(&server, &["list", "short", "source-outputs"])
         .lines()
         .filter(|line| line.split('\t').nth(1) == Some(index.as_str()))
         .count()
 }
 #[test]
-#[ignore = "requires WLR_AUDIO_MONITOR_RUNTIME=1 and authorizes an owned temporary null sink"]
+#[ignore = "needs the gate's isolated Pulse server (PULSE_SERVER) for its own null sink"]
 fn owned_monitor_pause_releases_stream_and_resume_returns_fresh_data() {
-    assert_eq!(
-        std::env::var("WLR_AUDIO_MONITOR_RUNTIME").as_deref(),
-        Ok("1")
-    );
-    let mut sink = OwnedSink {
-        name: format!("wlr_audio_test_pause_{}", std::process::id()),
-        module: None,
-    };
-    sink.load();
+    let mut sink = OwnedNullSink::create(format!("wlr_audio_test_pause_{}", std::process::id()));
     let monitor = format!("{}.monitor", sink.name);
     let mut capture = MonitorCapture::new(MonitorTarget::Sink(sink.name.clone())).unwrap();
     let initial = until(&capture, |s| s.state == SpectrumState::Fresh);

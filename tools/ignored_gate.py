@@ -27,6 +27,8 @@ Runnable groups:
   kernel-scope       cgroup2 tests, each as the main process of a transient
                      `Delegate=yes`, `DelegateSubgroup=manager` user unit named
                      `wlr-owned-scope-test-<pid>` (never the live service).
+  audio              isolated PipeWire in user unit `wlr-audio-test-<pid>`; tests
+                     use its Pulse socket and null sink with `--test-threads 1`.
 
 On this host run Python tools with /usr/bin/python3.
 """
@@ -34,19 +36,25 @@ On this host run Python tools with /usr/bin/python3.
 from __future__ import annotations
 
 import argparse
+import contextlib
 import dataclasses
 import json
 import os
 import re
 import shlex
+import shutil
 import subprocess
 import sys
+import tempfile
+import time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 FEATURES = "wlr-app/bench"
 DEFAULT_HEAVY_TIMEOUT = "60m"
 UNIT_MAX_SECONDS = 300
+# Leave room for the exclusive slot queue and DEFAULT_HEAVY_TIMEOUT if the gate dies.
+AUDIO_UNIT_MAX_SECONDS = 7200
 
 
 @dataclasses.dataclass(frozen=True)
@@ -80,9 +88,10 @@ GROUPS = {g.name: g for g in (
     Group("cef", False,
           "needs the pinned CEF135 runtime and helper (WLR_CEF_RUNTIME/WLR_CEF_HELPER, "
           "WLR_WEB_CHROMIUM) and an exclusive CEF/GPU slot; no runtime contract for the gate yet"),
-    Group("audio", False,
-          "creates or owns a sink on the audio server; on this host that is the user's "
-          "live desktop sound, and there is no isolated audio server for tests"),
+    Group("audio", True,
+          "own PipeWire, pipewire-pulse and WirePlumber in a transient user unit; "
+          "no devices or session D-Bus, tests use its socket and null sink",
+          ("WLR_AUDIO_TEST_SINK",)),
     Group("desktop", False,
           "needs a live X server or Wayland compositor; the gate never touches the user's desktop"),
     Group("local-content", False,
@@ -175,6 +184,10 @@ def classify(test: IgnoredTest) -> str:
     # "Pulse" capitalised is the sound server; a lowercase pulse is the scene effect.
     if (re.search(r'(?i:\bsink\b|monitor)|\bPulse\b', reason)
             or any(v.startswith("WLR_AUDIO_") or v.endswith("_SINK") for v in env)):
+        if LOCAL.search(reason) or any(LOCAL_ENV.search(v) for v in env if "SINK" not in v):
+            return "local-content"
+        if env - PROVIDED_ENV:
+            return "appointment"
         return "audio"
     if re.search(r'X server|Wayland', reason):
         return "desktop"
@@ -273,13 +286,149 @@ def build_workers_command() -> list[str]:
             "-p", "wlr-script", "--bin", "wlr-script-worker"]
 
 
+def transient_unit(
+    unit: str, max_seconds: int, command: list[str], *, wait: bool,
+    properties: tuple[str, ...] = (), env: dict[str, str] | None = None,
+) -> list[str]:
+    cmd = ["systemd-run", "--user"]
+    if wait:
+        cmd += ["--wait", "--pipe"]
+    cmd += ["--collect"]
+    for prop in (*properties, f"RuntimeMaxSec={max_seconds}"):
+        cmd += ["-p", prop]
+    for key, value in (env or {}).items():
+        cmd += ["-E", f"{key}={value}"]
+    return [*cmd, f"--unit={unit}", *command]
+
+
 def unit_command(binary: str, full_name: str, pid: int) -> list[str]:
-    return ["systemd-run", "--user", "--wait", "--pipe", "--collect",
-            "-p", "Delegate=yes", "-p", "DelegateSubgroup=manager",
-            "-p", f"RuntimeMaxSec={UNIT_MAX_SECONDS}",
-            "-E", "WLR_MANAGER_SCOPE_FIXTURE=1",
-            f"--unit=wlr-owned-scope-test-{pid}",
-            binary, "--exact", full_name, "--ignored", "--test-threads=1"]
+    return transient_unit(
+        f"wlr-owned-scope-test-{pid}", UNIT_MAX_SECONDS,
+        [binary, "--exact", full_name, "--ignored", "--test-threads=1"],
+        wait=True, properties=("Delegate=yes", "DelegateSubgroup=manager"),
+        env={"WLR_MANAGER_SCOPE_FIXTURE": "1"})
+
+
+def audio_unit_name(pid: int) -> str:
+    return f"wlr-audio-test-{pid}"
+
+
+def audio_sink_name(pid: int) -> str:
+    return f"wlr_audio_test_{pid}"
+
+
+def audio_config() -> dict[str, str]:
+    no_dbus = "context.properties = { support.dbus = false }\n"
+    return {
+        "wireplumber/wireplumber.conf.d/90-wlr-audio-test.conf": """\
+wireplumber.profiles = {
+  main = {
+    monitor.alsa = disabled
+    monitor.alsa-midi = disabled
+    monitor.bluez = disabled
+    monitor.bluez-midi = disabled
+    monitor.v4l2 = disabled
+    monitor.libcamera = disabled
+    support.dbus = disabled
+    support.reserve-device = disabled
+    support.logind = disabled
+    support.portal-permissionstore = disabled
+  }
+}
+""",
+        "pipewire/pipewire.conf.d/90-wlr-audio-test.conf": no_dbus,
+        "pipewire/pipewire-pulse.conf.d/90-wlr-audio-test.conf":
+            no_dbus + "pulse.properties = { pulse.cmd.always-sink = false }\n",
+    }
+
+
+def audio_unit_command(root: Path, pid: int) -> list[str]:
+    # The packaged units have startup ordering and socket activation. This unit owns its socket.
+    start = ('pipewire &\n'
+             'while [ ! -S "$PIPEWIRE_RUNTIME_DIR/pipewire-0" ]; do sleep 0.05; done\n'
+             'wireplumber &\n'
+             'pipewire-pulse &\n'
+             'wait')
+    return transient_unit(
+        audio_unit_name(pid), AUDIO_UNIT_MAX_SECONDS,
+        ["sh", "-c", start],
+        wait=False,
+        properties=("UnsetEnvironment=DBUS_SESSION_BUS_ADDRESS PULSE_SERVER PULSE_RUNTIME_PATH "
+                    "PIPEWIRE_REMOTE PIPEWIRE_CORE PIPEWIRE_CONFIG_DIR PIPEWIRE_CONFIG_PREFIX "
+                    "PIPEWIRE_CONFIG_NAME WIREPLUMBER_CONFIG_DIR DISPLAY WAYLAND_DISPLAY",),
+        env={"XDG_RUNTIME_DIR": str(root), "PIPEWIRE_RUNTIME_DIR": str(root),
+             "XDG_CONFIG_HOME": str(root / "config"), "XDG_STATE_HOME": str(root / "state")})
+
+
+def audio_test_env(root: Path, pid: int) -> dict[str, str]:
+    return {"PULSE_SERVER": f"unix:{root / 'pulse' / 'native'}",
+            "WLR_AUDIO_TEST_SINK": audio_sink_name(pid),
+            "XDG_RUNTIME_DIR": str(root), "PIPEWIRE_RUNTIME_DIR": str(root)}
+
+
+def audio_socket_in_runtime(root: Path, server: str) -> bool:
+    if not server.startswith("unix:"):
+        return False
+    try:
+        socket = Path(server.removeprefix("unix:")).resolve()
+        return socket == root.resolve() / "pulse" / "native"
+    except (OSError, RuntimeError):
+        return False
+
+
+def isolation_problems(root: Path, server: str, sink: str, sinks: str, sources: str) -> list[str]:
+    issues = []
+    if not audio_socket_in_runtime(root, server):
+        issues.append(f"socket outside the gate directory: {server}")
+    for kind, listing, expected in (("sink", sinks, sink),
+                                    ("source", sources, f"{sink}.monitor")):
+        names = {line.partition("\t")[2].partition("\t")[0] for line in listing.splitlines()}
+        if names != {expected}:
+            issues.append(f"unexpected {kind}(s) {sorted(names)!r}; expected only {expected!r}")
+    return issues
+
+
+@contextlib.contextmanager
+def audio_server(run, dry_run: bool, pid: int, socket_timeout: float = 10.0):
+    root = (Path(tempfile.gettempdir()) / "wlr-audio-test-XXXXXX" if dry_run
+            else Path(tempfile.mkdtemp(prefix="wlr-audio-test-")).absolute())
+    env = audio_test_env(root, pid)
+    server, sink = env["PULSE_SERVER"], env["WLR_AUDIO_TEST_SINK"]
+    refusal = "ignored_gate: audio: refusing to run: "
+    try:
+        if not dry_run:
+            for path, config in audio_config().items():
+                dst = root / "config" / path
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                dst.write_text(config, encoding="utf-8")
+            (root / "state").mkdir()
+        try:
+            run(audio_unit_command(root, pid))
+            if not dry_run:
+                socket = root / "pulse" / "native"
+                deadline = time.monotonic() + socket_timeout
+                while not socket.exists():
+                    if time.monotonic() >= deadline:
+                        raise SystemExit(f"{refusal}timed out waiting for {socket}")
+                    time.sleep(0.05)
+                # Check before the first pactl command, which changes the server.
+                if not audio_socket_in_runtime(root, server):
+                    raise SystemExit(f"{refusal}socket outside the gate directory: {server}")
+            pulse = ["pactl", "--server", server]
+            run([*pulse, "load-module", "module-null-sink", f"sink_name={sink}",
+                 "format=float32le", "rate=48000", "channels=2"], capture=True)
+            sinks = run([*pulse, "list", "short", "sinks"], capture=True)
+            sources = run([*pulse, "list", "short", "sources"], capture=True)
+            if not dry_run:
+                issues = isolation_problems(root, server, sink, sinks, sources)
+                if issues:
+                    raise SystemExit(refusal + "; ".join(issues))
+            yield env
+        finally:
+            run(["systemctl", "--user", "stop", audio_unit_name(pid)], check=False)
+    finally:
+        if not dry_run:
+            shutil.rmtree(root, ignore_errors=True)
 
 
 def listed_matches(listing: dict) -> set[tuple[str, str]]:
@@ -302,10 +451,11 @@ def missing_from_listing(tests: list[IgnoredTest], listed: set[tuple[str, str]])
     return missing
 
 
-def lib_test_binary(package: str, run, exclusive: bool = True) -> str:
-    """Path of the lib unit-test binary of `package`, built with the gate's features."""
+def bin_test_binary(package: str, run, exclusive: bool = True) -> str:
+    """Path of the binary target's unit-test harness, built with the gate's features."""
     out = run(heavy(["cargo", "test", "-j", "6", "-p", package, "--features", "bench",
-                     "--lib", "--no-run", "--message-format", "json"], exclusive), capture=True)
+                     "--bins", "--no-run", "--message-format", "json"], exclusive), capture=True)
+    binaries = []
     for line in out.splitlines():
         try:
             message = json.loads(line)
@@ -313,9 +463,11 @@ def lib_test_binary(package: str, run, exclusive: bool = True) -> str:
             continue
         target = message.get("target", {})
         if (message.get("reason") == "compiler-artifact" and message.get("executable")
-                and "lib" in target.get("kind", []) and message.get("profile", {}).get("test")):
-            return message["executable"]
-    raise SystemExit(f"ignored_gate: no lib test binary for {package}")
+                and "bin" in target.get("kind", []) and message.get("profile", {}).get("test")):
+            binaries.append(message["executable"])
+    if len(binaries) != 1:
+        raise SystemExit(f"ignored_gate: expected one bin test binary for {package}, got {binaries}")
+    return binaries[0]
 
 
 def full_test_name(binary: str, name: str, run) -> str:
@@ -385,7 +537,7 @@ def cmd_verify(args) -> int:
     listing = run(heavy(nextest_command(nextest, "list"), exclusive=False), capture=True)
     missing = missing_from_listing(nextest, listed_matches(json.loads(listing)))
     for t in selected.get("kernel-scope", []):
-        binary = lib_test_binary(t.package, run, exclusive=False)
+        binary = bin_test_binary(t.package, run, exclusive=False)
         print(f"kernel-scope: {full_test_name(binary, t.name, run)}")
     for line in missing:
         print(f"ignored_gate: not found by the filter: {line}", file=sys.stderr)
@@ -415,11 +567,18 @@ def cmd_run(args) -> int:
             if group == "kernel-scope":
                 for t in members:
                     if args.dry_run:
-                        binary, full = f"<{t.package} lib test binary>", f"<...>::{t.name}"
+                        binary, full = f"<{t.package} bin test binary>", f"<...>::{t.name}"
                     else:
-                        binary = lib_test_binary(t.package, run)
+                        binary = bin_test_binary(t.package, run)
                         full = full_test_name(binary, t.name, run)
                     run(heavy(unit_command(binary, full, os.getpid())))
+            elif group == "audio":
+                try:
+                    with audio_server(_runner(args.dry_run, {}), args.dry_run, os.getpid()) as env:
+                        _runner(args.dry_run, env)(heavy(nextest_command(members, "run", serial=True)))
+                except SystemExit as error:
+                    results[group] = f"REFUSED: {error}"
+                    continue
             else:
                 run(heavy(nextest_command(members, "run", serial=group == "script-worker")))
             results[group] = "dry-run" if args.dry_run else "ok"
