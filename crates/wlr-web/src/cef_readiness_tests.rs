@@ -72,14 +72,15 @@ fn next_before(session: &mut CefSession, until: Instant) -> OwnedPaint {
         }
     }
 }
-fn command(session: &mut CefSession, band: usize) {
+fn submit(session: &mut CefSession, band: usize) -> bool {
     let mut levels = [0.0; 128];
     levels[band] = 0.75;
-    assert!(
-        session
-            .submit_spectrum(&levels, 1, Instant::now())
-            .expect("fresh authored command")
-    );
+    session
+        .submit_spectrum(&levels, 1, Instant::now())
+        .expect("fresh authored command")
+}
+fn command(session: &mut CefSession, band: usize) {
+    assert!(submit(session, band));
 }
 fn gpu_equal(gpu: &Gpu, renderer: &mut FrameRenderer, frame: &OwnedPaint) {
     renderer
@@ -360,6 +361,7 @@ fn failed_navigation(entry: &str, expected: &str) {
     session.recycle_paint(first).unwrap();
     let until = Instant::now() + Duration::from_secs(10);
     let mut last = Instant::now() - Duration::from_secs(1);
+    let mut navigating = false;
     loop {
         assert!(
             Instant::now() < until,
@@ -367,7 +369,16 @@ fn failed_navigation(entry: &str, expected: &str) {
             session.diagnostics()
         );
         if last.elapsed() >= Duration::from_millis(40) {
-            command(&mut session, 0);
+            // The first accepted command starts the authored navigation; its fault
+            // ends the helper, so a later command may meet the closed pipe and be
+            // refused before poll_frame reports the fault.
+            let accepted = submit(&mut session, 0);
+            assert!(
+                accepted || (navigating && session.disconnected_since.is_some()),
+                "authored command refused by a live helper: {}",
+                session.diagnostics()
+            );
+            navigating = true;
             last = Instant::now();
         }
         match session.poll_frame() {

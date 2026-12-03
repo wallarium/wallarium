@@ -12,8 +12,8 @@ Subcommands:
            Exit 1 when a test is unclassified.
   verify   Build the test binaries and list (never run) the ignored tests of
            the runnable groups; fail when a classified test is not found by its
-           filter. Heavy: goes through `tools/heavy.sh --exclusive`.
-  run [--group G ...] [--dry-run]
+           filter. Heavy: takes one slot through `tools/heavy.sh`.
+  run [--group G ...] [--cef-runtime DIR] [--dry-run]
            Run the runnable groups (default: all) through
            `tools/heavy.sh --exclusive`. Only at the train gate.
 
@@ -24,6 +24,8 @@ Runnable groups:
   ffmpeg             System FFmpeg/ffprobe with libx264, no VA-API; Vulkan when the test renders.
   script-worker      WLR_SCRIPT_WORKER_BIN / WLR_APP_SCRIPT_WORKER = the debug
                      wlr-script-worker; one test at a time.
+  cef                WLR_CEF_RUNTIME from --cef-runtime or the install record;
+                     WLR_CEF_HELPER = the debug wlr-cef-helper; --test-threads 1.
   kernel-scope       cgroup2 tests, each as the main process of a transient
                      `Delegate=yes`, `DelegateSubgroup=manager` user unit named
                      `wlr-owned-scope-test-<pid>` (never the live service).
@@ -48,6 +50,9 @@ import sys
 import tempfile
 import time
 from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import package as pkg  # noqa: E402
 
 ROOT = Path(__file__).resolve().parent.parent
 FEATURES = "wlr-app/bench"
@@ -85,9 +90,11 @@ GROUPS = {g.name: g for g in (
           "measurement or benchmark: prints figures, no pass/fail; its report runs it in release"),
     Group("never-run", False,
           "authors marked it source-only / NOT_RUN; a first run is a separate task"),
-    Group("cef", False,
-          "needs the pinned CEF135 runtime and helper (WLR_CEF_RUNTIME/WLR_CEF_HELPER, "
-          "WLR_WEB_CHROMIUM) and an exclusive CEF/GPU slot; no runtime contract for the gate yet"),
+    Group("cef", True,
+          "pinned CEF135 runtime from --cef-runtime or the install record, debug wlr-cef-helper "
+          "from this run; serial under the exclusive slot",
+          ("WLR_CEF_RUNTIME", "WLR_CEF_HELPER")),
+    Group("cef-audio", False, "CEF plus an isolated sound server sink; not runnable yet"),
     Group("audio", True,
           "own PipeWire, pipewire-pulse and WirePlumber in a transient user unit; "
           "no devices or session D-Bus, tests use its socket and null sink",
@@ -178,15 +185,23 @@ def classify(test: IgnoredTest) -> str:
         return "measurement"
     if re.search(r'NOT_RUN|source-only', reason):
         return "never-run"
+    local_env = any(LOCAL_ENV.search(v) for v in env)
     # After the child-process helpers above, "helper" is the CEF helper.
-    if (re.search(r'CEF|Chromium|browser|\bhelper\b', reason, re.I)
-            or any(v.startswith(("WLR_CEF_", "WLR_WEB_")) for v in env)):
+    needs_cef = (re.search(r'CEF|Chromium|browser|\bhelper\b', reason, re.I)
+                 or any(v.startswith(("WLR_CEF_", "WLR_WEB_")) for v in env))
+    cef_file = "cef" in Path(test.path).name
+    if needs_cef or cef_file:
+        if local_env:
+            return "local-content"
+        if re.search(r'\bsink\b', reason, re.I) or env & {"WLR_AUDIO_TEST_SINK", "WLR_WEB_ROUTE_RUNTIME"}:
+            return "cef-audio"
+    if needs_cef:
         return "cef"
     if re.search(r'X server|Wayland', reason):
         return "desktop"
     if APPOINTMENT.search(reason):
         return "appointment"
-    if LOCAL.search(reason) or any(LOCAL_ENV.search(v) for v in env):
+    if LOCAL.search(reason) or local_env:
         return "local-content"
     if env - PROVIDED_ENV:
         return "appointment"
@@ -208,7 +223,7 @@ def classify(test: IgnoredTest) -> str:
         return "ffmpeg"
     if re.search(r'Vulkan|GPU|image gate', reason, re.I):
         return "gpu"
-    if "cef" in Path(test.path).name:
+    if cef_file:
         return "cef"
     return "unclassified"
 
@@ -252,6 +267,20 @@ def target_dir(root: Path = ROOT) -> Path:
     return Path(value) if value else root / "target"
 
 
+def cef_runtime(explicit: str | None, environ=None) -> Path:
+    if explicit is None:
+        try:
+            data_home = pkg.gui_locations(environ=environ)["data_home"]
+            explicit = pkg.existing_cef_runtime(data_home + "/" + pkg.INSTALL_FILE)
+        except pkg.PackageError as error:
+            raise SystemExit("no CEF135 runtime: pass --cef-runtime DIR") from error
+    if explicit:
+        runtime = Path(explicit).absolute()
+        if (runtime / "libcef.so").is_file():
+            return runtime
+    raise SystemExit("no CEF135 runtime: pass --cef-runtime DIR")
+
+
 def heavy(command: list[str], exclusive: bool = True) -> list[str]:
     """The gate holds all three slots; `verify` (a listing) takes one, with cargo -j 4."""
     if exclusive:
@@ -275,12 +304,14 @@ def nextest_command(tests: list[IgnoredTest], action: str, serial: bool = False)
 def worker_env(target: Path) -> dict[str, str]:
     script = str(target / "debug" / "wlr-script-worker")
     return {"WLR_SHADER_WORKER": str(target / "debug" / "wlr-shader-worker"),
-            "WLR_SCRIPT_WORKER_BIN": script, "WLR_APP_SCRIPT_WORKER": script}
+            "WLR_SCRIPT_WORKER_BIN": script, "WLR_APP_SCRIPT_WORKER": script,
+            "WLR_CEF_HELPER": str(target / "debug" / "wlr-cef-helper")}
 
 
 def build_workers_command() -> list[str]:
     return ["cargo", "build", "-j", "6", "-p", "wlr-shader-worker", "--bin", "wlr-shader-worker",
-            "-p", "wlr-script", "--bin", "wlr-script-worker"]
+            "-p", "wlr-script", "--bin", "wlr-script-worker",
+            "-p", "wlr-web", "--bin", "wlr-cef-helper"]
 
 
 def transient_unit(
@@ -554,10 +585,17 @@ def cmd_run(args) -> int:
     selected = _selected(tests, groups)
     target = target_dir()
     workers = worker_env(target)
-    if {"gpu-shader-worker", "script-worker"} & selected.keys():
-        _runner(args.dry_run, {})(heavy(build_workers_command()))
     results: dict[str, str] = {}
+    if "cef" in selected:
+        try:
+            workers["WLR_CEF_RUNTIME"] = str(cef_runtime(args.cef_runtime))
+        except SystemExit as error:
+            results["cef"] = f"REFUSED: {error}"
+    if {"gpu-shader-worker", "script-worker", "cef"} & (selected.keys() - results.keys()):
+        _runner(args.dry_run, {})(heavy(build_workers_command()))
     for group, members in selected.items():
+        if group in results:
+            continue
         env = {k: v for k, v in workers.items() if k in GROUPS[group].env}
         run = _runner(args.dry_run, env)
         try:
@@ -577,7 +615,7 @@ def cmd_run(args) -> int:
                     results[group] = f"REFUSED: {error}"
                     continue
             else:
-                run(heavy(nextest_command(members, "run", serial=group == "script-worker")))
+                run(heavy(nextest_command(members, "run", serial=group in {"script-worker", "cef"})))
             results[group] = "dry-run" if args.dry_run else "ok"
         except subprocess.CalledProcessError as error:
             results[group] = f"FAILED (exit {error.returncode})"
@@ -599,6 +637,7 @@ def main(argv: list[str] | None = None) -> int:
     sub.add_parser("verify").set_defaults(func=cmd_verify)
     run = sub.add_parser("run")
     run.add_argument("--group", action="append", choices=[g for g in GROUPS if GROUPS[g].runnable])
+    run.add_argument("--cef-runtime", metavar="DIR")
     run.add_argument("--dry-run", action="store_true")
     run.set_defaults(func=cmd_run)
     args = parser.parse_args(argv)

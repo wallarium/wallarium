@@ -294,16 +294,17 @@ fn trial(scale: u32, odd: bool) {
             target,
             CefPointerEvent::LeftUp { x: 224, y: 16 },
         );
-        ledger = Ledger::default();
+        // The authored click handler navigates; a gesture navigation is cancelled
+        // (decision input/pointer-toggle) and the same document keeps its ledger.
+        ledger.add(3, 3, 224, 16, [16, 16], 0);
+        ledger.add(4, 3, 224, 16, [16, 16], 0);
         seq = await_ledger(&mut session, view, &ledger, seq, &gpu_device, &mut renderer);
-        let next_target = session
+        let same_target = session
             .pointer_target()
-            .expect("new document target after current Ready");
-        assert!(next_target.document_revision().get() > target.document_revision().get());
-        assert!(
-            session
-                .inject_pointer(target, CefPointerEvent::LeftUp { x: 224, y: 16 })
-                .is_err()
+            .expect("the document survives its cancelled gesture navigation");
+        assert_eq!(
+            same_target.document_revision().get(),
+            target.document_revision().get()
         );
         let resized = CefViewport::new([288, 192], scale).unwrap();
         session.resize_viewport(resized).unwrap();

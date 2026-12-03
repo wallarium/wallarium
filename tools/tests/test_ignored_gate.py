@@ -72,13 +72,15 @@ class ClassifyTest(unittest.TestCase):
         self.cases('vaapi', ['requires FFmpeg with libx264 and VA-API H.264 decode'])
         self.cases('script-worker', ['ENV supplies WLR_SCRIPT_WORKER_BIN; external timeout5s, serial',
                                      'requires ENV-bound WLR_APP_SCRIPT_WORKER ELF, CPU only'])
+        self.cases('cef', ['requires explicit CEF135 helper/runtime',
+                           'coordinated DEBUG helper native slot',
+                           'requires exact CEF135/local audio capture',
+                           'requires WLR_CEF_HELPER and WLR_CEF_RUNTIME'])
+        self.assertTrue(gate.GROUPS['cef'].runnable)
         self.assertEqual(ignored('sole operator', '"WLR_MANAGER_SCOPE_FIXTURE"').group, 'kernel-scope')
 
     def test_skipped_groups(self):
         self.cases('helper', ['owned subprocess helper', 'run by x in a child process'])
-        self.cases('cef', ['requires explicit CEF135 helper/runtime',
-                           'coordinated DEBUG helper native slot',
-                           'requires explicit WLR_WEB_CHROMIUM and Linux browser sandbox'])
         self.cases('desktop', ['needs a running X server', 'needs a running Wayland compositor'])
         self.cases('measurement', ['timing benchmark; run in release', 'measurement, prints timings'])
         self.cases('never-run', ['coordinated slot; source-only until ENV'])
@@ -90,8 +92,25 @@ class ClassifyTest(unittest.TestCase):
                                    'ENV only: first-party WAV -> worker',
                                    'requires Vulkan and WLR_RENDER_PIXEL_BASELINE'])
         self.assertEqual(ignored('explicit Vulkan gate', '"WLR_CAM03_OUTPUT"').group, 'appointment')
-        self.assertEqual(ignored('odd oracle', path='crates/wlr-web/tests/cef_pointer.rs').group, 'cef')
         self.assertEqual(ignored('something new').group, 'unclassified')
+
+    def test_cef_filename_is_a_fallback(self):
+        path = 'crates/wlr-web/tests/cef_pointer.rs'
+        self.assertEqual(ignored('odd oracle', path=path).group, 'cef')
+        self.assertEqual(ignored('requires Vulkan', path=path).group, 'gpu')
+
+    def test_cef_audio_needs_a_sink(self):
+        self.cases('cef-audio', ['requires CEF and a sink',
+                                 'requires CEF and WLR_AUDIO_TEST_SINK',
+                                 'requires WLR_WEB_ROUTE_RUNTIME'])
+        self.cases('cef-audio', ['requires CEF'], '"WLR_AUDIO_TEST_SINK"')
+        self.assertEqual(ignored('requires a sink', path='crates/wlr-web/tests/cef_audio.rs').group,
+                         'cef-audio')
+        self.assertFalse(gate.GROUPS['cef-audio'].runnable)
+
+    def test_cef_local_content_takes_precedence_over_a_sink(self):
+        self.cases('local-content', ['requires CEF and an isolated sink'],
+                   '"WLR_CEF_CLOCK_PROJECT_ROOT"')
 
     def test_ffmpeg_group(self):
         self.cases('ffmpeg', ['requires installed FFmpeg and Vulkan; production CLI VFR pixel oracle',
@@ -118,6 +137,32 @@ class ClassifyTest(unittest.TestCase):
                                    'requires WLR_AUDIO_TEST_REAL_SINK_SILENT'])
 
 
+class CefRuntimeTest(unittest.TestCase):
+    def test_explicit_runtime_takes_precedence_over_install_record(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            data = Path(tmp)
+            explicit = data / 'explicit'
+            installed = data / 'installed'
+            for runtime in (explicit, installed):
+                runtime.mkdir()
+                (runtime / 'libcef.so').touch()
+            record = data / 'wallarium' / 'install.json'
+            record.parent.mkdir()
+            record.write_bytes(gate.pkg.install_record(None, cef_runtime=str(installed)))
+            env = {'HOME': tmp, 'XDG_DATA_HOME': tmp}
+            self.assertEqual(gate.cef_runtime(str(explicit), env), explicit)
+            self.assertEqual(gate.cef_runtime(None, env), installed)
+            (explicit / 'libcef.so').unlink()
+            with self.assertRaisesRegex(SystemExit, '--cef-runtime DIR'):
+                gate.cef_runtime(str(explicit), env)
+
+    def test_missing_install_record_or_home_refuses(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            for env in ({}, {'HOME': tmp, 'XDG_DATA_HOME': tmp}):
+                with self.subTest(env=env), self.assertRaisesRegex(SystemExit, '--cef-runtime DIR'):
+                    gate.cef_runtime(None, env)
+
+
 class CommandTest(unittest.TestCase):
     def test_filter_groups_names_by_package(self):
         tests = [ignored('requires Vulkan', name='b'), ignored('requires Vulkan', name='a'),
@@ -136,8 +181,9 @@ class CommandTest(unittest.TestCase):
 
     def test_default_run_plans_vaapi_nextest(self):
         stdout = StringIO()
-        with redirect_stdout(stdout):
-            self.assertEqual(gate.main(['run', '--dry-run']), 0)
+        with tempfile.TemporaryDirectory() as tmp, redirect_stdout(stdout):
+            (Path(tmp) / 'libcef.so').touch()
+            self.assertEqual(gate.main(['run', '--cef-runtime', tmp, '--dry-run']), 0)
         commands = [line for line in stdout.getvalue().splitlines() if line.startswith('+ ')]
         name = 'vaapi_and_cpu_decode_first_video_track_even_when_second_is_default'
         vaapi, = [line for line in commands if name in line]
@@ -154,6 +200,28 @@ class CommandTest(unittest.TestCase):
         self.assertIn('cargo nextest run', commands[0])
         self.assertIn('tools/heavy.sh --exclusive', commands[0])
         self.assertIn('--run-ignored only', commands[0])
+
+    def test_run_group_cef_plans_debug_helper_and_serial_nextest(self):
+        stdout = StringIO()
+        with tempfile.TemporaryDirectory() as tmp, redirect_stdout(stdout), \
+                patch.dict('os.environ', {'CARGO_TARGET_DIR': '/t'}):
+            (Path(tmp) / 'libcef.so').touch()
+            self.assertEqual(gate.main(['run', '--group', 'cef', '--cef-runtime', tmp, '--dry-run']), 0)
+        build, nextest = [line for line in stdout.getvalue().splitlines() if line.startswith('+ ')]
+        self.assertIn('tools/heavy.sh --exclusive -- cargo build', build)
+        self.assertIn('-p wlr-web --bin wlr-cef-helper', build)
+        self.assertIn('tools/heavy.sh --exclusive -- cargo nextest run', nextest)
+        self.assertIn('--test-threads 1', nextest)
+        self.assertCountEqual([arg for arg in nextest.split() if arg.startswith('WLR_')],
+                              [f'WLR_CEF_RUNTIME={tmp}', 'WLR_CEF_HELPER=/t/debug/wlr-cef-helper'])
+
+    def test_run_group_cef_refuses_before_build_without_runtime(self):
+        stdout = StringIO()
+        with tempfile.TemporaryDirectory() as tmp, redirect_stdout(stdout), \
+                patch.dict('os.environ', {'HOME': tmp, 'XDG_DATA_HOME': tmp}):
+            self.assertEqual(gate.main(['run', '--group', 'cef', '--dry-run']), 1)
+        self.assertIn('REFUSED: no CEF135 runtime: pass --cef-runtime DIR', stdout.getvalue())
+        self.assertNotIn('\n+ ', stdout.getvalue())
 
     def test_heavy_exclusive_and_slot(self):
         self.assertEqual(gate.heavy(['cargo', 'x', '-j', '6'])[1:3], ['--exclusive', '--'])
@@ -176,6 +244,7 @@ class CommandTest(unittest.TestCase):
         env = gate.worker_env(Path('/t'))
         self.assertEqual(env['WLR_SHADER_WORKER'], '/t/debug/wlr-shader-worker')
         self.assertEqual(env['WLR_SCRIPT_WORKER_BIN'], env['WLR_APP_SCRIPT_WORKER'])
+        self.assertEqual(env['WLR_CEF_HELPER'], '/t/debug/wlr-cef-helper')
 
     def test_audio_unit_command_isolates_the_server(self):
         cmd = gate.audio_unit_command(Path('/r'), 42)
@@ -335,8 +404,9 @@ class ListingTest(unittest.TestCase):
         with self.assertRaises(SystemExit):
             gate.full_test_name('bin', 'y', lambda *a, **k: out)
 
-    def test_verify_resolves_kernel_scope_from_bin_target(self):
+    def test_verify_lists_cef_and_resolves_kernel_scope_from_bin_target(self):
         audio = ignored('requires WLR_AUDIO_TEST_SINK', name='audio_test', package='wlr-audio')
+        cef = ignored('requires CEF', name='cef_test', package='wlr-web')
         scope = ignored('sole operator', '"WLR_MANAGER_SCOPE_FIXTURE"',
                         name='scope_test', package='wlr-app')
         binary = '/target/debug/deps/wallarium-test'
@@ -346,10 +416,11 @@ class ListingTest(unittest.TestCase):
             self.assertTrue(capture)
             if cmd[2:5] == ['cargo', 'nextest', 'list']:
                 self.assertIn('audio_test', cmd[-1])
-                return json.dumps({'rust-suites': {'wlr-audio': {
-                    'package-name': 'wlr-audio',
-                    'testcases': {'audio_test': {'filter-match': {'status': 'matches'}}},
-                }}})
+                self.assertIn('cef_test', cmd[-1])
+                return json.dumps({'rust-suites': {test.package: {
+                    'package-name': test.package,
+                    'testcases': {test.name: {'filter-match': {'status': 'matches'}}},
+                } for test in (audio, cef)}})
             if cmd[2:4] == ['cargo', 'test']:
                 self.assertIn('--bins', cmd)
                 self.assertNotIn('--lib', cmd)
@@ -364,10 +435,11 @@ class ListingTest(unittest.TestCase):
             return f'{full_name}: test\n'
 
         stdout = StringIO()
-        with patch.object(gate, 'scan', return_value=[audio, scope]), \
+        with patch.object(gate, 'scan', return_value=[audio, cef, scope]), \
                 patch.object(gate, '_runner', return_value=run), redirect_stdout(stdout):
             self.assertEqual(gate.main(['verify']), 0)
         self.assertIn(f'kernel-scope: {full_name}', stdout.getvalue())
+        self.assertIn('verify: 2/2 nextest tests found', stdout.getvalue())
 
 
 if __name__ == '__main__':
