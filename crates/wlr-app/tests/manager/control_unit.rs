@@ -77,16 +77,56 @@ fn a_full_inspect_pool_is_busy() {
 
 #[cfg(target_os = "linux")]
 fn inspect_fixture() -> (tempfile::TempDir, PathBuf) {
+    kind_fixture("scene", "scene.json")
+}
+
+/// A project of `kind` titled "Page" whose entry `file` exists.
+#[cfg(target_os = "linux")]
+fn kind_fixture(kind: &str, file: &str) -> (tempfile::TempDir, PathBuf) {
     let dir = tempfile::tempdir().unwrap();
     let project = dir.path().join("project");
     std::fs::create_dir(&project).unwrap();
     std::fs::write(
         project.join("project.json"),
-        br#"{"type":"web","file":"index.html","title":"Page",
-             "general":{"properties":{"showclock":{"type":"bool","value":false}}}}"#,
+        serde_json::to_vec(&json!({
+            "type": kind, "file": file, "title": "Page",
+            "general": {"properties": {"showclock": {"type": "bool", "value": false}}}
+        }))
+        .unwrap(),
     )
     .unwrap();
+    std::fs::write(project.join(file), b"{}").unwrap();
     (dir, project)
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn video_and_web_inspects_start_no_admission_child() {
+    for (kind, file, expected) in [
+        ("video", "clip.mp4", protocol::ProjectKind::Video),
+        ("web", "index.html", protocol::ProjectKind::Web),
+    ] {
+        let (dir, project) = kind_fixture(kind, file);
+        let marker = dir.path().join("admission.ran");
+        let admission = Launcher::scripted(
+            dir.path(),
+            r#"touch "$0.ran"
+echo '{"type":"unsupported","code":"unsupported-content","reason":"stub"}'"#,
+        );
+        let response = inspect_within(
+            inspect_project(&project),
+            &Arc::new(AtomicUsize::new(0)),
+            &admission,
+            Duration::from_secs(5),
+        )
+        .unwrap();
+        assert_eq!(response.kind, expected, "{kind}");
+        assert_eq!(response.verdict, protocol::Verdict::Supported {}, "{kind}");
+        assert!(
+            !marker.exists(),
+            "{kind} inspect started the admission child"
+        );
+    }
 }
 
 #[cfg(target_os = "linux")]

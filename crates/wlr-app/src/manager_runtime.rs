@@ -1178,9 +1178,11 @@ fn arguments(
             }
         }
     }
-    for (id, root) in &assignment.dependencies {
-        args.extend(["--dependency".into(), format!("{id}={}", path(root)?)]);
-    }
+    args.extend(crate::project_selection::content_arguments(
+        &assignment.dependencies,
+        assignment.assets.as_deref(),
+        paths.shader_worker.as_deref(),
+    )?);
     args.extend(crate::project_selection::worker_arguments(assignment)?);
     if sound.mute {
         args.push("--mute".into());
@@ -1188,12 +1190,6 @@ fn arguments(
     // `--audio-source` is added by the caller from `analysis_source`.
     if let Some(sink) = &sound.sink {
         args.extend(["--audio-sink".to_owned(), sink.clone()]);
-    }
-    if let Some(assets) = &assignment.assets {
-        args.extend(["--assets".into(), path(assets)?]);
-    }
-    if let Some(worker) = &paths.shader_worker {
-        args.extend(["--shader-worker".into(), path(worker)?]);
     }
     if let Some(worker) = &paths.script_worker {
         args.extend(["--script-worker".into(), path(worker)?]);

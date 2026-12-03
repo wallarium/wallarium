@@ -2591,7 +2591,7 @@ fn inspect_within(
             Prepared::Unsupported(inspect) => Ok(inspect),
             Prepared::Resolved(analysis) => {
                 let verdict = admission
-                    .verdict(project, dependencies, assets, deadline)
+                    .verdict(analysis.kind(), project, dependencies, assets, deadline)
                     .map_err(|error| match error {
                         ChildError::DeadlineExceeded => inspect_timeout(wait),
                         ChildError::Failed(text) => {

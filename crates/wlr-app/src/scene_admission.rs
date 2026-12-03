@@ -77,14 +77,19 @@ impl Launcher {
         }
     }
 
-    /// Gets the child's verdict and reaps it before returning.
+    /// Gets the verdict for a resolved project of `kind`. A Scene's comes from
+    /// a child, reaped before returning; other kinds start no process.
     pub(crate) fn verdict(
         &self,
+        kind: ProjectKind,
         project: &Path,
         dependencies: &BTreeMap<String, PathBuf>,
         assets: Option<&Path>,
         deadline: Instant,
     ) -> Result<Verdict, ChildError> {
+        if !loads(kind) {
+            return Ok(Verdict::Supported {});
+        }
         let arguments = arguments(project, dependencies, assets, self.shader_worker.as_deref())?;
         if Instant::now() >= deadline {
             return Err(ChildError::DeadlineExceeded);
@@ -185,20 +190,17 @@ fn arguments(
     assets: Option<&Path>,
     shader_worker: Option<&Path>,
 ) -> Result<Vec<OsString>, ChildError> {
+    let content = crate::project_selection::content_arguments(dependencies, assets, shader_worker)
+        .map_err(|error| ChildError::Failed(format!("{error:#}")))?;
     let mut args = vec!["inspect".into(), "--verdict".into(), project.into()];
-    for (id, root) in dependencies {
-        let root = root
-            .to_str()
-            .ok_or_else(|| ChildError::Failed("dependency root is not UTF-8".into()))?;
-        args.extend(["--dependency".into(), format!("{id}={root}").into()]);
-    }
-    if let Some(assets) = assets {
-        args.extend(["--assets".into(), assets.into()]);
-    }
-    if let Some(shader_worker) = shader_worker {
-        args.extend(["--shader-worker".into(), shader_worker.into()]);
-    }
+    args.extend(content.into_iter().map(OsString::from));
     Ok(args)
+}
+
+/// Whether a project of `kind` gets its verdict from loading the scene. Other
+/// resolved kinds are supported without loading anything.
+fn loads(kind: ProjectKind) -> bool {
+    kind == ProjectKind::Scene
 }
 
 /// A scene ready for inspection and its whole-scene script count, when applicable.
@@ -255,7 +257,7 @@ pub(crate) fn verdict(
     shader_worker: Option<&Path>,
     stop: &StopToken,
 ) -> Result<Verdict> {
-    if resolved.project().kind() != ProjectKind::Scene {
+    if !loads(resolved.project().kind()) {
         return Ok(Verdict::Supported {});
     }
     match load(resolved, assets, shader_worker, stop) {
@@ -293,16 +295,17 @@ mod tests {
     fn arguments_carry_project_dependencies_assets_and_shader_worker() {
         let dependencies = BTreeMap::from([
             ("123".into(), "/wallpapers/base".into()),
-            ("456".into(), "/wallpapers/another base".into()),
+            ("456".into(), "/wallpapers/another=base".into()),
         ]);
+        let args = arguments(
+            Path::new("/wallpapers/aurora"),
+            &dependencies,
+            Some(Path::new("/opt/wallarium/assets")),
+            Some(Path::new("/opt/wallarium/shader-worker")),
+        )
+        .unwrap();
         assert_eq!(
-            arguments(
-                Path::new("/wallpapers/aurora"),
-                &dependencies,
-                Some(Path::new("/opt/wallarium/assets")),
-                Some(Path::new("/opt/wallarium/shader-worker")),
-            )
-            .unwrap(),
+            args,
             [
                 "inspect",
                 "--verdict",
@@ -310,7 +313,7 @@ mod tests {
                 "--dependency",
                 "123=/wallpapers/base",
                 "--dependency",
-                "456=/wallpapers/another base",
+                "456=/wallpapers/another=base",
                 "--assets",
                 "/opt/wallarium/assets",
                 "--shader-worker",
@@ -318,6 +321,13 @@ mod tests {
             ]
             .map(OsString::from),
         );
+        let mut parsed = BTreeMap::new();
+        for [flag, value] in args[3..].as_chunks::<2>().0 {
+            if flag == "--dependency" {
+                crate::project_selection::argument(&mut parsed, value.to_str().unwrap()).unwrap();
+            }
+        }
+        assert_eq!(parsed, dependencies);
     }
 
     #[test]

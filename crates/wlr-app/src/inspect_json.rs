@@ -94,6 +94,11 @@ impl Analysis {
         crate::scene_admission::verdict(&self.resolved, self.assets.as_deref(), shader_worker, stop)
     }
 
+    /// The resolved project's kind, which decides whether its verdict needs a scene load.
+    pub(crate) fn kind(&self) -> wlr_content::ProjectKind {
+        self.resolved.project().kind()
+    }
+
     /// Completes static analysis using the supplied support verdict.
     pub(crate) fn finish(self, verdict: Verdict) -> Result<Inspect> {
         analyse(&self.resolved, self.values, self.assets.as_deref(), verdict)

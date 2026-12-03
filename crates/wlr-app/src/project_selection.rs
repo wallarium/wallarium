@@ -52,6 +52,35 @@ pub(crate) fn argument(dependencies: &mut BTreeMap<String, PathBuf>, value: &str
     insert(dependencies, id, root)
 }
 
+/// The flags that pass a project's content inputs to another `wallarium`
+/// process: each dependency as `--dependency ID=ROOT` (read back by
+/// [`argument`]), then `--assets` and `--shader-worker`.
+///
+/// # Errors
+///
+/// A path that is not UTF-8.
+pub(crate) fn content_arguments(
+    dependencies: &BTreeMap<String, PathBuf>,
+    assets: Option<&Path>,
+    shader_worker: Option<&Path>,
+) -> Result<Vec<String>> {
+    fn utf8(path: &Path) -> Result<&str> {
+        path.to_str()
+            .with_context(|| format!("path is not UTF-8: {}", path.display()))
+    }
+    let mut args = Vec::new();
+    for (id, root) in dependencies {
+        args.extend(["--dependency".into(), format!("{id}={}", utf8(root)?)]);
+    }
+    if let Some(assets) = assets {
+        args.extend(["--assets".into(), utf8(assets)?.to_owned()]);
+    }
+    if let Some(shader_worker) = shader_worker {
+        args.extend(["--shader-worker".into(), utf8(shader_worker)?.to_owned()]);
+    }
+    Ok(args)
+}
+
 pub(crate) fn resolve(
     selected: &Path,
     dependencies: &BTreeMap<String, PathBuf>,
