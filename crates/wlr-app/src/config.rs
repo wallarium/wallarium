@@ -360,6 +360,11 @@ impl Wallpapers {
         self.records.retain(|key, _| keep(key));
     }
 
+    /// Memory follows a written boot Store: the records it evicted are gone.
+    pub fn forget(&mut self, evicted: &BTreeSet<PathBuf>) {
+        self.retain(|key| !evicted.contains(key));
+    }
+
     fn by_recency(&self) -> Vec<(&Path, &WallpaperRecord)> {
         let mut entries: Vec<_> = self
             .records
@@ -1023,6 +1028,15 @@ pub(crate) enum Durability {
     VisibleNotSynced(String),
 }
 
+/// A written boot Store document ([`Store::write_manager`]).
+#[derive(Debug)]
+pub(crate) struct ManagerWrite {
+    pub(crate) durability: Durability,
+    /// Wallpaper records given up to fit the document within [`MAX_BYTES`];
+    /// whoever holds the records in memory forgets them ([`Wallpapers::forget`]).
+    pub(crate) evicted: BTreeSet<PathBuf>,
+}
+
 /// Distinguishes a missing document from one set aside during loading.
 #[derive(Debug)]
 pub(crate) enum VersionedState {
@@ -1325,8 +1339,36 @@ impl Store {
         self.directory.sync_all()
     }
 
+    /// Writes the boot Store document; the only way `manager.json` is
+    /// written. Over [`MAX_BYTES`] the least recently used wallpaper records
+    /// that `keep` does not name are evicted to fit the document (decision
+    /// `audio/wallpaper-sound-remembered-after-unassign`). `before` sees the
+    /// document exactly as it is written (a Shared service epoch reserves it).
     /// A failed pre-rename write leaves the previously committed bytes untouched.
-    pub fn replace(&self, bytes: &[u8]) -> Result<Durability> {
+    pub(crate) fn write_manager(
+        &self,
+        document: &mut Value,
+        keep: impl Fn(&Path) -> bool,
+        before: impl FnOnce(&Self, &Value) -> Result<()>,
+    ) -> Result<ManagerWrite> {
+        let fitted = crate::manager_runtime::wallpapers::fit_store_document(document, keep)?;
+        before(self, document)?;
+        let durability = self.replace_entry(BOOT_STORE_FILE, &fitted.bytes, MAX_BYTES)?;
+        for key in &fitted.evicted {
+            eprintln!(
+                "manager: wallpaper sound record {} evicted: the saved state would exceed {MAX_BYTES} bytes",
+                key.display(),
+            );
+        }
+        Ok(ManagerWrite {
+            durability,
+            evicted: fitted.evicted,
+        })
+    }
+
+    /// Test input: `manager.json` written as given, unfitted.
+    #[cfg(test)]
+    pub(crate) fn replace(&self, bytes: &[u8]) -> Result<Durability> {
         self.replace_entry(BOOT_STORE_FILE, bytes, MAX_BYTES)
     }
 

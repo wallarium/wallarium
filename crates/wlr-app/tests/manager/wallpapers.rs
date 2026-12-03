@@ -247,6 +247,42 @@ fn wallpaper_record_removed_by_saved_key_when_its_directory_is_gone() {
 }
 
 #[test]
+fn unassigned_record_kept_while_its_directory_cannot_be_checked() {
+    use std::os::unix::fs::PermissionsExt;
+
+    /// Restores the parent's permissions so the fixture can clean up.
+    struct Unlock<'a>(&'a Path);
+    impl Drop for Unlock<'_> {
+        fn drop(&mut self) {
+            fs::set_permissions(self.0, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+    }
+
+    let mut fixture = Fixture::new();
+    let parent = fixture.root.join("library");
+    let key = parent.join("wallpaper");
+    fs::create_dir_all(&key).unwrap();
+    let server = &mut fixture.server;
+    server.wallpapers.set(key.clone(), sound(26));
+    server.persist(None, false).unwrap();
+
+    fs::set_permissions(&parent, fs::Permissions::from_mode(0o000)).unwrap();
+    let _unlock = Unlock(&parent);
+    assert_eq!(
+        fs::metadata(&key).unwrap_err().kind(),
+        std::io::ErrorKind::PermissionDenied,
+        "the directory cannot be checked"
+    );
+    server.persist(None, false).unwrap();
+
+    assert_eq!(server.wallpapers.audio(&key).volume, 26);
+    assert_eq!(
+        saved_desired(server)["wallpapers"][key.to_str().unwrap()]["audio"]["volume"],
+        26
+    );
+}
+
+#[test]
 fn record_kept_while_an_assignment_key_is_unknown() {
     let mut fixture = Fixture::new();
     let a = fixture.scene_assignment("A");

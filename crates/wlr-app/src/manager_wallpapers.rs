@@ -240,37 +240,39 @@ impl WallpaperKeys {
 }
 
 /// A record without an assignment stays while its project directory exists.
+/// Only a directory known to be gone (or replaced by a non-directory) drops
+/// it; a directory that cannot be checked keeps it.
 fn unassigned_record_kept(key: &Path) -> bool {
-    key.is_dir()
-}
-
-/// A boot Store document serialized within [`MAX_BYTES`], and the
-/// wallpaper records it had to give up for that.
-pub(super) struct FittedStore {
-    pub(super) bytes: Vec<u8>,
-    pub(super) evicted: BTreeSet<PathBuf>,
-}
-
-impl FittedStore {
-    /// Reports the records given up, once the document is written.
-    pub(super) fn report_evicted(&self) {
-        for key in &self.evicted {
+    match fs::metadata(key) {
+        Ok(metadata) => metadata.is_dir(),
+        Err(error) if matches!(error.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {
+            false
+        }
+        Err(error) => {
             eprintln!(
-                "manager: wallpaper sound record {} evicted: the saved state would exceed {MAX_BYTES} bytes",
-                key.display(),
+                "manager: wallpaper sound record {} kept: its project directory cannot be checked: {error}",
+                key.display()
             );
+            true
         }
     }
 }
 
-/// Serializes a boot Store document for writing; every writer of
-/// `manager.json` goes through it. Over [`MAX_BYTES`] it evicts the
+/// A boot Store document serialized within [`MAX_BYTES`], and the
+/// wallpaper records it had to give up for that.
+pub(crate) struct FittedStore {
+    pub(crate) bytes: Vec<u8>,
+    pub(crate) evicted: BTreeSet<PathBuf>,
+}
+
+/// Serializes a boot Store document for [`crate::config::Store::write_manager`],
+/// the one writer of `manager.json`. Over [`MAX_BYTES`] it evicts the
 /// fewest least recently used records that fit the document into the limit
 /// (decision `audio/wallpaper-sound-remembered-after-unassign`). Records of
 /// any wallpaper the document assigns, or can roll back to, and those
 /// `keep` names are never evicted. The document is changed only by an
 /// eviction.
-pub(super) fn fit_store_document(
+pub(crate) fn fit_store_document(
     document: &mut Value,
     keep: impl Fn(&Path) -> bool,
 ) -> Result<FittedStore> {
@@ -406,12 +408,6 @@ impl Server {
         next.touch_matching(|key| keys.retains(key));
         next.retain(|key| keys.retains(key) || unassigned_record_kept(key));
         (next, keys)
-    }
-
-    /// Memory follows a written Store: the records it evicted are gone.
-    pub(super) fn forget_evicted(&mut self, fitted: &FittedStore) {
-        fitted.report_evicted();
-        self.wallpapers.retain(|key| !fitted.evicted.contains(key));
     }
 
     /// Whether `key` has a record that the next Store write keeps without

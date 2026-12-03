@@ -110,7 +110,7 @@ mod service_recovery;
 mod intent;
 
 #[path = "manager_wallpapers.rs"]
-mod wallpapers;
+pub(crate) mod wallpapers;
 
 #[path = "manager_rejection.rs"]
 mod rejection;
@@ -3436,21 +3436,24 @@ impl Server {
             "desired":desired,
             "enabled":self.enabled,"runtime_active":runtime_active,"failures":failures});
         wallpapers.save_into(&mut doc)?;
-        // The command's own edits are never given up for room.
-        let fitted = wallpapers::fit_store_document(&mut doc, |key| {
-            wallpaper_keys.retains(key)
-                || self
-                    .pending_wallpapers
-                    .as_ref()
-                    .is_some_and(|edits| edits.contains_key(key))
-        })?;
-        if let Some(epoch) = &mut self.service_epoch {
-            epoch.prepare_store(&self.store, &doc)?;
-        }
-        let durability = self.store.replace(&fitted.bytes)?;
-        fitted.report_evicted();
-        wallpapers.retain(|key| !fitted.evicted.contains(key));
-        match durability {
+        let written = self.store.write_manager(
+            &mut doc,
+            // The command's own edits are never given up for room.
+            |key| {
+                wallpaper_keys.retains(key)
+                    || self
+                        .pending_wallpapers
+                        .as_ref()
+                        .is_some_and(|edits| edits.contains_key(key))
+            },
+            |store, doc| {
+                self.service_epoch
+                    .as_mut()
+                    .map_or(Ok(()), |epoch| epoch.prepare_store(store, doc))
+            },
+        )?;
+        wallpapers.forget(&written.evicted);
+        match written.durability {
             Durability::Durable => {
                 self.wallpapers = wallpapers;
                 self.wallpaper_keys = wallpaper_keys;
@@ -4971,12 +4974,11 @@ impl Server {
             .as_object_mut()
             .context("saved failures missing")?
             .extend(self.saved_output_failures(true));
-        let fitted =
-            wallpapers::fit_store_document(&mut saved, |key| self.wallpaper_keys.retains(key))?;
         // A Shared quiesce certifies only after the genuine Shared
         // retirement; saved desired has no groups any more to tell it
         // (decision `shared/auto-topology`), runtime facts do (review K7-1).
-        if self.shared_quiesce() {
+        let shared = self.shared_quiesce();
+        if shared {
             ensure!(
                 self.store
                     .read()?
@@ -4987,14 +4989,22 @@ impl Server {
                 "Shared Store changed during accepted quiesce"
             );
             self.validate_shared_quiescent_terminal()?;
-            self.service_epoch
-                .as_mut()
-                .context("Shared service epoch missing")?
-                .prepare_store(&self.store, &saved)?;
         }
-        let durability = self.store.replace(&fitted.bytes)?;
-        self.forget_evicted(&fitted);
-        match durability {
+        let written = self.store.write_manager(
+            &mut saved,
+            |key| self.wallpaper_keys.retains(key),
+            |store, saved| {
+                if !shared {
+                    return Ok(());
+                }
+                self.service_epoch
+                    .as_mut()
+                    .context("Shared service epoch missing")?
+                    .prepare_store(store, saved)
+            },
+        )?;
+        self.wallpapers.forget(&written.evicted);
+        match written.durability {
             Durability::Durable => {
                 self.revision = revision;
                 self.saved_runtime_active = false;

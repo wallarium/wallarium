@@ -168,10 +168,8 @@ pub(crate) fn seed_boot_store(boot: &Store, intent: &Intent) -> Result<bool> {
     intent.wallpapers.save_into(&mut doc)?;
     crate::config::recovery_state(&serde_json::to_vec(&doc)?)
         .context("saved intent does not form a valid boot Store")?;
-    let fitted = super::wallpapers::fit_store_document(&mut doc, |_| false)?;
-    let durability = boot.replace(&fitted.bytes)?;
-    fitted.report_evicted();
-    match durability {
+    let written = boot.write_manager(&mut doc, |_| false, |_, _| Ok(()))?;
+    match written.durability {
         Durability::Durable => Ok(true),
         Durability::VisibleNotSynced(reason) => {
             bail!("seeded boot Store is visible but its durability is unknown: {reason}")

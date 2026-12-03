@@ -1012,24 +1012,27 @@ fn bootstrap_with(
                     .context("revision exhausted")?
             );
             recovered["runtime_active"] = json!(false);
-            let fitted =
-                crate::manager_runtime::wallpapers::fit_store_document(&mut recovered, |_| false)?;
-            if changed.is_empty() {
-                // Publish both adjacent Store states and the exact replay checkpoint
-                // before clearing the dirty marker. A death before/after either atomic
-                // replacement cannot turn the saved disabled member into fresh intent.
-                let mut reservation = Epoch {
-                    record: json!({"version":SCHEMA,"coverage":COVERAGE,"owner":second.owner,"stores":[document,recovered],"recovered_previous":true,"startup_replay_revision":recovered["revision"],"unsupported_reason":null}),
-                    blocked: false,
-                    startup_intent_held: false,
-                    recovered_store: Some(recovered.clone()),
-                    startup_attempted: false,
-                };
-                reservation.write(store)?;
-            }
-            let durability = store.replace(&fitted.bytes)?;
-            fitted.report_evicted();
-            match durability {
+            let written = store.write_manager(
+                &mut recovered,
+                |_| false,
+                |store, recovered| {
+                    if changed.is_empty() {
+                        // Publish both adjacent Store states and the exact replay checkpoint
+                        // before clearing the dirty marker. A death before/after either atomic
+                        // replacement cannot turn the saved disabled member into fresh intent.
+                        let mut reservation = Epoch {
+                            record: json!({"version":SCHEMA,"coverage":COVERAGE,"owner":second.owner,"stores":[document,recovered],"recovered_previous":true,"startup_replay_revision":recovered["revision"],"unsupported_reason":null}),
+                            blocked: false,
+                            startup_intent_held: false,
+                            recovered_store: Some(recovered.clone()),
+                            startup_attempted: false,
+                        };
+                        reservation.write(store)?;
+                    }
+                    Ok(())
+                },
+            )?;
+            match written.durability {
                 Durability::Durable => {}
                 Durability::VisibleNotSynced(reason) => {
                     bail!("startup recovery visible but durability unconfirmed: {reason}")
