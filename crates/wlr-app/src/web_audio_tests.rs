@@ -58,7 +58,7 @@ fn monitor_listener_proof(startup_muted: bool) -> Result<()> {
     );
     if startup_muted {
         anyhow::ensure!(
-            sink_inputs(&sink).is_empty(),
+            sink_inputs(&sink)?.is_empty(),
             "owned sink must be idle before muted page"
         );
     }
@@ -84,7 +84,7 @@ fn monitor_listener_proof(startup_muted: bool) -> Result<()> {
 
         if startup_muted {
             anyhow::ensure!(
-                sink_inputs(&sink).is_empty(),
+                sink_inputs(&sink)?.is_empty(),
                 "authored muted page created a native stream"
             );
         }
@@ -171,7 +171,7 @@ fn monitor_listener_proof(startup_muted: bool) -> Result<()> {
                     );
                     first_tone = Some(captured_at);
                     if startup_muted {
-                        let inputs = sink_inputs(&sink);
+                        let inputs = sink_inputs(&sink)?;
                         anyhow::ensure!(
                             inputs.len() == 1,
                             "only external producer may own a native input during muted reaction"
@@ -238,7 +238,7 @@ fn monitor_listener_proof(startup_muted: bool) -> Result<()> {
                     if matched {
                         if startup_muted {
                             anyhow::ensure!(
-                                sink_inputs(&sink).len() == 1,
+                                sink_inputs(&sink)?.len() == 1,
                                 "muted page introduced authored native playback"
                             );
                         }
@@ -275,7 +275,7 @@ fn monitor_listener_proof(startup_muted: bool) -> Result<()> {
         if startup_muted {
             let deadline = Instant::now() + Duration::from_secs(1);
             let quiet = (|| -> Result<()> {
-                while !sink_inputs(&sink).is_empty() {
+                while !sink_inputs(&sink)?.is_empty() {
                     anyhow::ensure!(
                         Instant::now() < deadline,
                         "external producer input survived shutdown"
@@ -435,7 +435,7 @@ fn prove_fault_isolated_from_paint(
     gpu: &wlr_render::Gpu,
     renderer: &mut wlr_render::FrameRenderer,
 ) -> Result<()> {
-    let inputs = sink_inputs(sink);
+    let inputs = sink_inputs(sink)?;
     anyhow::ensure!(
         inputs.len() == 1,
         "fault injection requires exactly one ownedsink stream"
@@ -455,22 +455,25 @@ fn prove_fault_isolated_from_paint(
     std::thread::scope(|s| -> Result<()> {
         let kill = s.spawn(|| kill_sink_input(inputs[0]));
         let deadline = Instant::now() + Duration::from_secs(4);
+        // Keep servicing production ingress until the kill thread ends, so the test never
+        // starves PCM. kill_sink_input bounds every pactl/pw-cli run and returns within
+        // about 7 s; an update error ends the scope, which joins the thread within that bound.
         loop {
-            // Continue servicing production ingress while the kill thread waits for the
-            // input to disappear (its own 3s deadline); no test-induced PCM starvation.
-            // An early return still joins the thread when the scope ends.
             playback.update()?;
             if kill.is_finished() {
-                return kill
-                    .join()
-                    .map_err(|_| anyhow::anyhow!("owned sink-input kill failed"));
+                break;
             }
-            anyhow::ensure!(Instant::now() < deadline, "sink-input kill exceeded 4s");
             std::thread::sleep(playback.update_interval());
         }
+        let finished = Instant::now();
+        kill.join()
+            .map_err(|_| anyhow::anyhow!("owned sink-input kill thread panicked"))?
+            .context("owned sink-input kill failed")?;
+        anyhow::ensure!(finished < deadline, "sink-input kill exceeded 4s");
+        Ok(())
     })?;
     anyhow::ensure!(
-        sink_inputs(sink).is_empty(),
+        sink_inputs(sink)?.is_empty(),
         "retirement did not expose native0 before recovery"
     );
     let band = |hz: f64| ((hz / 20.).ln() / 1000_f64.ln() * 64.).floor() as usize;
@@ -556,7 +559,7 @@ fn prove_fault_isolated_from_paint(
         }
         std::thread::sleep(playback.update_interval());
     }
-    let ids = sink_inputs(sink);
+    let ids = sink_inputs(sink)?;
     anyhow::ensure!(
         ids.len() == 1 && ids[0] != inputs[0],
         "recovery did not create exactly one NEW native input"
