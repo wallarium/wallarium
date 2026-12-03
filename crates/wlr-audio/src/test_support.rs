@@ -6,7 +6,7 @@
 //! hanging the test.
 
 use std::{
-    io::{self, Read},
+    io,
     path::Path,
     process::{Command, Stdio},
     thread,
@@ -34,74 +34,42 @@ pub fn server() -> io::Result<String> {
     Ok(server)
 }
 
-/// Runs `command` for at most `limit` and returns its trimmed stdout; a failed status,
-/// non-UTF-8 output or an overrun (the child is killed) is an error naming the command.
-fn run_bounded(mut command: Command, limit: Duration) -> io::Result<String> {
-    let name = format!("{command:?}");
-    let mut child = command
+/// Runs `program` with `args` under `/usr/bin/timeout` for at most `limit` and returns its
+/// trimmed stdout; a failed status, an overrun (timeout's exit 124) or non-UTF-8 output is an
+/// error naming the command.
+fn run_within(program: &str, args: &[&str], limit: Duration) -> io::Result<String> {
+    let name = format!("{program} {}", args.join(" "));
+    let output = Command::new("/usr/bin/timeout")
+        .arg(format!("{:.3}s", limit.as_secs_f64()))
+        .arg(program)
+        .args(args)
+        // Untranslated labels: kill_sink_input reads the long sink-input listing.
+        .env("LC_ALL", "C")
         .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|error| io::Error::other(format!("spawn {name}: {error}")))?;
-    // Drained on their own threads so a large listing cannot fill the pipe and stall
-    // the child; on overrun they are left to end with the killed child's pipes.
-    let drain = |pipe: Option<Box<dyn Read + Send>>| {
-        thread::spawn(move || {
-            let mut bytes = Vec::new();
-            if let Some(mut pipe) = pipe {
-                pipe.read_to_end(&mut bytes)?;
-            }
-            io::Result::Ok(bytes)
-        })
-    };
-    let stdout = drain(child.stdout.take().map(|pipe| Box::new(pipe) as _));
-    let stderr = drain(child.stderr.take().map(|pipe| Box::new(pipe) as _));
-    let deadline = Instant::now() + limit;
-    let status = loop {
-        let polled = child.try_wait();
-        match polled {
-            Ok(Some(status)) => break status,
-            Ok(None) if Instant::now() < deadline => thread::sleep(Duration::from_millis(5)),
-            Ok(None) | Err(_) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(match polled {
-                    Err(error) => io::Error::other(format!("wait for {name}: {error}")),
-                    Ok(_) => io::Error::new(
-                        io::ErrorKind::TimedOut,
-                        format!("{name} exceeded {limit:?}"),
-                    ),
-                });
-            }
-        }
-    };
-    let collect = |reader: thread::JoinHandle<io::Result<Vec<u8>>>| {
-        reader
-            .join()
-            .map_err(|_| io::Error::other(format!("read output of {name}: reader panicked")))?
-    };
-    let stdout = collect(stdout)?;
-    let stderr = collect(stderr)?;
-    if !status.success() {
+        .output()
+        .map_err(|error| io::Error::other(format!("run {name}: {error}")))?;
+    if output.status.code() == Some(124) {
+        return Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            format!("{name} exceeded {limit:?}"),
+        ));
+    }
+    if !output.status.success() {
         return Err(io::Error::other(format!(
-            "{name} failed ({status}): {}",
-            String::from_utf8_lossy(&stderr).trim()
+            "{name} failed ({}): {}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr).trim()
         )));
     }
-    String::from_utf8(stdout)
+    String::from_utf8(output.stdout)
         .map(|text| text.trim().to_owned())
         .map_err(|_| io::Error::other(format!("{name} printed non-UTF-8 output")))
 }
 
 fn pactl_within(server: &str, args: &[&str], limit: Duration) -> io::Result<String> {
-    let mut command = Command::new("pactl");
-    // Untranslated labels: kill_sink_input reads the long sink-input listing.
-    command
-        .env("LC_ALL", "C")
-        .args(["--server", server])
-        .args(args);
-    run_bounded(command, limit)
+    let mut full = vec!["--server", server];
+    full.extend_from_slice(args);
+    run_within("pactl", &full, limit)
 }
 
 /// Runs `pactl` against `server` for at most 2 s and returns its trimmed output.
@@ -257,9 +225,13 @@ pub fn kill_sink_input(index: u32) -> io::Result<()> {
             ))
         })?
         .join("pipewire-0");
-    let mut destroy = Command::new("pw-cli");
-    destroy.arg("-r").arg(&remote).args(["destroy", &node]);
-    run_bounded(destroy, CLIENT_TIMEOUT)?;
+    let remote = remote.to_str().ok_or_else(|| {
+        io::Error::other(format!(
+            "non-UTF-8 PipeWire socket path {}",
+            remote.display()
+        ))
+    })?;
+    run_within("pw-cli", &["-r", remote, "destroy", &node], CLIENT_TIMEOUT)?;
     // pw-cli also exits 0 when no object matched: wait for the input to go away.
     let deadline = Instant::now() + KILL_SETTLE;
     loop {
