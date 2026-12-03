@@ -168,7 +168,13 @@ pub(crate) fn seed_boot_store(boot: &Store, intent: &Intent) -> Result<bool> {
     intent.wallpapers.save_into(&mut doc)?;
     crate::config::recovery_state(&serde_json::to_vec(&doc)?)
         .context("saved intent does not form a valid boot Store")?;
-    let written = boot.write_manager(&mut doc, |_| false, |_, _| Ok(()))?;
+    let written = super::wallpapers::write_boot_store(
+        boot,
+        &mut doc,
+        &super::wallpapers::WallpaperKeys::default(),
+        None,
+        |_, _| Ok(()),
+    )?;
     match written.durability {
         Durability::Durable => Ok(true),
         Durability::VisibleNotSynced(reason) => {

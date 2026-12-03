@@ -2559,17 +2559,7 @@ impl Server {
             .context("accepted intent missing from Store")?;
         let mut document: Value = serde_json::from_slice(&bytes)?;
         document["confirmed"] = serde_json::from_slice(&self.state.confirmed().encode()?)?;
-        let written = self.store.write_manager(
-            &mut document,
-            |key| self.wallpaper_keys.retains(key),
-            |store, document| {
-                self.service_epoch
-                    .as_mut()
-                    .map_or(Ok(()), |epoch| epoch.prepare_store(store, document))
-            },
-        )?;
-        self.wallpapers.forget(&written.evicted);
-        match written.durability {
+        match self.write_store(&mut document, true)? {
             Durability::Durable => Ok(()),
             Durability::VisibleNotSynced(reason) => {
                 self.uncertain = true;

@@ -1,5 +1,5 @@
-//! Wallpaper records: one record per wallpaper key, alive while the wallpaper
-//! is assigned or its project directory exists, within the Store's byte limit
+//! Wallpaper records: one record per wallpaper key, alive after the last
+//! assignment until the Store's byte limit evicts it
 //! (decisions `audio/sound-belongs-to-wallpaper`,
 //! `audio/wallpaper-sound-remembered-after-unassign`).
 
@@ -234,51 +234,20 @@ fn wallpaper_record_kept_after_last_assignment() {
 }
 
 #[test]
-fn wallpaper_record_removed_by_saved_key_when_its_directory_is_gone() {
+fn unassigned_record_kept_while_its_directory_is_gone() {
+    // A library on an unmounted disk looks like a deleted one: the sound stays.
     let mut fixture = Fixture::new();
     let a = fixture.scene_assignment("A");
     let other = fixture.scene_assignment("B");
     install_with_sound(&mut fixture, vec![a.clone(), other], "A", 40);
+    let key = fixture.server.wallpaper_key_of("A").unwrap().to_owned();
     fs::remove_dir_all(&a.project).unwrap();
 
     remove(&mut fixture.server, &["A"]);
-    assert!(fixture.server.wallpapers.is_empty());
-    assert!(saved_desired(&fixture.server).get("wallpapers").is_none());
-}
-
-#[test]
-fn unassigned_record_kept_while_its_directory_cannot_be_checked() {
-    use std::os::unix::fs::PermissionsExt;
-
-    /// Restores the parent's permissions so the fixture can clean up.
-    struct Unlock<'a>(&'a Path);
-    impl Drop for Unlock<'_> {
-        fn drop(&mut self) {
-            fs::set_permissions(self.0, fs::Permissions::from_mode(0o700)).unwrap();
-        }
-    }
-
-    let mut fixture = Fixture::new();
-    let parent = fixture.root.join("library");
-    let key = parent.join("wallpaper");
-    fs::create_dir_all(&key).unwrap();
-    let server = &mut fixture.server;
-    server.wallpapers.set(key.clone(), sound(26));
-    server.persist(None, false).unwrap();
-
-    fs::set_permissions(&parent, fs::Permissions::from_mode(0o000)).unwrap();
-    let _unlock = Unlock(&parent);
+    assert_eq!(fixture.server.wallpapers.audio(&key).volume, 40);
     assert_eq!(
-        fs::metadata(&key).unwrap_err().kind(),
-        std::io::ErrorKind::PermissionDenied,
-        "the directory cannot be checked"
-    );
-    server.persist(None, false).unwrap();
-
-    assert_eq!(server.wallpapers.audio(&key).volume, 26);
-    assert_eq!(
-        saved_desired(server)["wallpapers"][key.to_str().unwrap()]["audio"]["volume"],
-        26
+        saved_desired(&fixture.server)["wallpapers"][key.to_str().unwrap()]["audio"]["volume"],
+        40
     );
 }
 
@@ -301,7 +270,7 @@ fn record_kept_while_an_assignment_key_is_unknown() {
 }
 
 #[test]
-fn unassigned_record_with_an_existing_directory_is_kept_while_another_output_key_is_unknown() {
+fn unassigned_record_is_kept_while_another_output_key_is_unknown() {
     let mut fixture = Fixture::new();
     let a = fixture.scene_assignment("A");
     let c = fixture.scene_assignment("C");
@@ -965,7 +934,7 @@ fn set_wallpaper_audio_of_a_remembered_unassigned_wallpaper_is_stored() {
 }
 
 #[test]
-fn set_wallpaper_audio_of_a_remembered_wallpaper_without_its_directory_is_invalid_request() {
+fn set_wallpaper_audio_of_a_remembered_wallpaper_without_its_directory_is_stored() {
     let mut fixture = Fixture::new();
     let a = fixture.scene_assignment("A");
     let b = fixture.scene_assignment("B");
@@ -976,14 +945,13 @@ fn set_wallpaper_audio_of_a_remembered_wallpaper_without_its_directory_is_invali
     fs::remove_dir_all(&key).unwrap();
 
     let before = fixture.server.revision;
-    let error = set_audio(&mut fixture.server, &key, 40, None).unwrap_err();
+    set_audio(&mut fixture.server, &key, 40, None).unwrap();
+    assert_eq!(fixture.server.revision, before + 1);
+    assert_eq!(fixture.server.wallpapers.audio(&key).volume, 40);
     assert_eq!(
-        control::error_code(&error, false),
-        ErrorCode::InvalidRequest,
-        "the next Store write would drop the record"
+        saved_desired(&fixture.server)["wallpapers"][key.to_str().unwrap()]["audio"]["volume"],
+        40
     );
-    assert_eq!(fixture.server.revision, before, "nothing changes");
-    assert_eq!(fixture.server.wallpapers.audio(&key).volume, 26);
 }
 
 #[test]

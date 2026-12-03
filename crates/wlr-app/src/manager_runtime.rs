@@ -110,7 +110,7 @@ mod service_recovery;
 mod intent;
 
 #[path = "manager_wallpapers.rs"]
-pub(crate) mod wallpapers;
+mod wallpapers;
 
 #[path = "manager_rejection.rs"]
 mod rejection;
@@ -3428,7 +3428,7 @@ impl Server {
         // Machine-wide power settings live in the desired document; written
         // only when they differ from the defaults.
         self.desktop.manager().store_into(&mut desired);
-        let (mut wallpapers, wallpaper_keys) = self.next_wallpapers();
+        let (wallpapers, wallpaper_keys) = self.next_wallpapers();
         let intent_desired = desired.clone();
         let mut doc = json!({"version":crate::config::STORE_VERSION,"revision":revision,
             "confirmed":serde_json::from_slice::<Value>(&confirmed.unwrap_or(&current).encode()?)?,
@@ -3436,26 +3436,8 @@ impl Server {
             "desired":desired,
             "enabled":self.enabled,"runtime_active":runtime_active,"failures":failures});
         wallpapers.save_into(&mut doc)?;
-        let written = self.store.write_manager(
-            &mut doc,
-            // The command's own edits are never given up for room.
-            |key| {
-                wallpaper_keys.retains(key)
-                    || self
-                        .pending_wallpapers
-                        .as_ref()
-                        .is_some_and(|edits| edits.contains_key(key))
-            },
-            |store, doc| {
-                self.service_epoch
-                    .as_mut()
-                    .map_or(Ok(()), |epoch| epoch.prepare_store(store, doc))
-            },
-        )?;
-        wallpapers.forget(&written.evicted);
-        match written.durability {
+        match self.write_store(&mut doc, true)? {
             Durability::Durable => {
-                self.wallpapers = wallpapers;
                 self.wallpaper_keys = wallpaper_keys;
                 self.pending_wallpapers = None;
                 #[cfg(test)]
@@ -3497,7 +3479,6 @@ impl Server {
             }
             Durability::VisibleNotSynced(reason) => {
                 // Visible: memory follows what a restart would read.
-                self.wallpapers = wallpapers;
                 self.wallpaper_keys = wallpaper_keys;
                 self.pending_wallpapers = None;
                 self.uncertain = true;
@@ -4989,22 +4970,9 @@ impl Server {
                 "Shared Store changed during accepted quiesce"
             );
             self.validate_shared_quiescent_terminal()?;
+            ensure!(self.service_epoch.is_some(), "Shared service epoch missing");
         }
-        let written = self.store.write_manager(
-            &mut saved,
-            |key| self.wallpaper_keys.retains(key),
-            |store, saved| {
-                if !shared {
-                    return Ok(());
-                }
-                self.service_epoch
-                    .as_mut()
-                    .context("Shared service epoch missing")?
-                    .prepare_store(store, saved)
-            },
-        )?;
-        self.wallpapers.forget(&written.evicted);
-        match written.durability {
+        match self.write_store(&mut saved, shared)? {
             Durability::Durable => {
                 self.revision = revision;
                 self.saved_runtime_active = false;

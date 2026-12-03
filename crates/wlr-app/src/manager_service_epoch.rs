@@ -1012,9 +1012,11 @@ fn bootstrap_with(
                     .context("revision exhausted")?
             );
             recovered["runtime_active"] = json!(false);
-            let written = store.write_manager(
+            let written = crate::manager_runtime::wallpapers::write_boot_store(
+                store,
                 &mut recovered,
-                |_| false,
+                &crate::manager_runtime::wallpapers::WallpaperKeys::default(),
+                None,
                 |store, recovered| {
                     if changed.is_empty() {
                         // Publish both adjacent Store states and the exact replay checkpoint
