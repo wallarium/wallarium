@@ -49,6 +49,12 @@ debt = "none"
 
 [[exception]]
 check = "spawn"
+path = "crates/wlr-audio/src/test_support.rs"
+reason = "Test fixtures behind the test-support feature run pactl and pw-cli under timeout against the test audio server; the product never builds this module."
+debt = "none"
+
+[[exception]]
+check = "spawn"
 path = "crates/wlr-gui/src/bin/wallarium-picker/main.rs"
 reason = "The picker hands off the wallpaper folder to the desktop file manager."
 debt = "none"
@@ -212,6 +218,13 @@ path = "crates/wlr-app/src/web.rs"
 reason = "Web capture polls for paints, browser recreation and browser shutdown."
 debt = "web-poll-sleep"
 count = 4
+
+[[exception]]
+check = "sleep"
+path = "crates/wlr-audio/src/test_support.rs"
+reason = "Test fixture polls the sink-input listing of the test audio server until a destroyed input leaves it; pactl offers no event to wait on within one call."
+debt = "none"
+count = 1
 
 [[exception]]
 check = "sleep"
