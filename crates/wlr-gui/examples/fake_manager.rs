@@ -150,7 +150,8 @@ struct State {
     next_process: u64,
     /// Accepted revisions still owed a terminal event, including unplugged outputs.
     owed: BTreeMap<String, u64>,
-    /// Sound of each assigned wallpaper, by key (`desired.wallpapers`).
+    /// Sound of each assigned or remembered wallpaper, by key
+    /// (`desired.wallpapers`).
     wallpapers: BTreeMap<PathBuf, WallpaperAudio>,
     /// Playback state reported for every playing wallpaper (`--sound`).
     sound: Option<SoundFlag>,

@@ -1489,3 +1489,60 @@ fn unassigned_records_over_the_size_limit_evict_the_least_recently_used() {
     assert!(records.contains_key(newest.to_str().unwrap()));
     assert!(records.contains_key(assigned.to_str().unwrap()));
 }
+
+/// The manager's start applies the saved Store through the ordinary command
+/// path: an assignment next to more remembered records than a request may
+/// carry starts its output and keeps every record in its order of use.
+#[test]
+fn start_restores_an_assignment_next_to_many_remembered_records() {
+    use wlr_control::protocol::{MAX_OUTPUTS, ProblemCode};
+
+    let mut fixture = Fixture::new();
+    let a = fixture.scene_assignment("A");
+    install_with_sound(&mut fixture, vec![a], "A", 26);
+    let assigned = fixture.server.wallpaper_key_of("A").unwrap().to_owned();
+    fixture.server.enabled.insert("A".to_owned());
+    fixture.fill_store_with_remembered_sound();
+    let (saved, _) = saved_store(&fixture.server);
+    let records = saved["desired"]["wallpapers"].clone();
+    let recency = saved["wallpaper_recency"].clone();
+    assert!(
+        records.as_object().unwrap().len() > MAX_OUTPUTS + 1,
+        "more remembered records than a request may carry"
+    );
+    assert_eq!(saved["enabled"], json!(["A"]));
+
+    restart_from_saved_store(&mut fixture);
+    let mut peer = hand_in_candidate(&mut fixture, "A");
+    let server = &mut fixture.server;
+    server
+        .restore_intent(&wlr_platform::StopToken::default())
+        .expect("the start-up restore is accepted");
+    assert!(
+        server
+            .last_error
+            .as_ref()
+            .is_none_or(|problem| problem.code != ProblemCode::RestoreFailed),
+        "{:?}",
+        server.last_error
+    );
+    submit_candidate_frame(server, &mut peer, "A");
+    confirm_candidate_frame(server, &mut peer, "A");
+    assert!(server.active.contains_key("A"), "the output runs");
+    assert!(server.enabled.contains("A"));
+    assert_eq!(server.wallpaper_audio_for(&server.desired["A"]), sound(26));
+
+    let order: Vec<Value> = server
+        .wallpapers
+        .oldest_first()
+        .map(|key| json!(key))
+        .collect();
+    assert_eq!(Value::Array(order), recency, "the order of use is kept");
+    let (saved, _) = saved_store(server);
+    assert_eq!(
+        saved["desired"]["wallpapers"], records,
+        "every record is kept"
+    );
+    assert_eq!(saved["wallpaper_recency"], recency);
+    assert_eq!(records[assigned.to_str().unwrap()]["audio"]["volume"], 26);
+}

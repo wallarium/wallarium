@@ -29,8 +29,10 @@ pub struct Status {
     /// now or not (decision `protocol/v2-without-groups`): the manager
     /// remembers monitors, clients do not.
     pub outputs: Vec<OutputStatus>,
-    /// One entry per assigned wallpaper, in key order. Assignments kept by
-    /// disconnected outputs or by `stop` still count.
+    /// One entry per wallpaper the manager keeps a record for, in key order:
+    /// every assigned wallpaper (assignments kept by disconnected outputs or
+    /// by `stop` still count) and every remembered wallpaper without an
+    /// assignment whose saved sound the Store still holds.
     pub wallpapers: Vec<WallpaperStatus>,
     /// Machine-wide settings in effect, written like the desired-state
     /// `manager` section (only non-default keys): power policies,

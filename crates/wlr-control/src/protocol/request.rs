@@ -71,8 +71,10 @@ pub enum Request {
         wallpapers: BTreeMap<PathBuf, WallpaperSettings>,
     },
     /// Replace the wallpaper's full audio record (offer/accept; decision
-    /// `audio/sound-belongs-to-wallpaper`). The manager refuses a key without
-    /// an assignment with `invalid-request`.
+    /// `audio/sound-belongs-to-wallpaper`). The key is an assigned wallpaper
+    /// or a remembered one without an assignment (one of `status.wallpapers`);
+    /// a remembered key is only saved and answered with `applied: stored`.
+    /// Any other key is refused with `invalid-request`.
     SetWallpaperAudio {
         /// Absolute path to the canonical base project directory.
         wallpaper: PathBuf,

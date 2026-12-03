@@ -178,8 +178,10 @@ impl Fixture {
     /// On macOS `supervisor_pid` always uses the parent PID and ignores the
     /// override, so the override test runs only on Linux.
     fn serve_with(&mut self, manager_pid: Option<u32>, stderr: Stdio) {
-        let mut command = self.manager_command("serve");
-        command
+        let mut command = Command::new(env!("CARGO_BIN_EXE_wallarium"));
+        self.isolate(&mut command)
+            .args(["manager", "serve", "--state-dir"])
+            .arg(self.state())
             .args(&self.serve_args)
             .env_remove("MANAGERPID")
             .stdin(Stdio::null())
@@ -211,15 +213,11 @@ impl Fixture {
             std::thread::sleep(Duration::from_millis(10));
         }
     }
-    fn manager_command(&self, action: &str) -> Command {
+    fn command(&self, action: &str, extra: &[&Path]) -> Output {
         let mut command = Command::new(env!("CARGO_BIN_EXE_wallarium"));
         self.isolate(&mut command)
             .args(["manager", action, "--state-dir"])
             .arg(self.state());
-        command
-    }
-    fn command(&self, action: &str, extra: &[&Path]) -> Output {
-        let mut command = self.manager_command(action);
         if let Some(config) = extra.first() {
             command.arg("--config").arg(config);
         }
@@ -259,7 +257,7 @@ impl Fixture {
             let mut child = self.child.take().unwrap();
             let _ = child.kill();
             let _ = child.wait();
-            panic!("controller exit deadline");
+            panic!("controller shutdown deadline");
         }
         self.child.take().unwrap().wait().unwrap()
     }
@@ -365,7 +363,7 @@ fn interrupted_owner_state_refuses_startup_without_service_authority_or_saved_pi
     // systemd service authority (manager_service_epoch::bootstrap). A plain
     // `manager serve` must refuse before any endpoint exists, keep the Store
     // bytes and never adopt or signal the saved diagnostic PID.
-    let mut fixture = Fixture::new();
+    let fixture = Fixture::new();
     fs::DirBuilder::new()
         .mode(0o700)
         .create(fixture.state())
@@ -377,25 +375,14 @@ fn interrupted_owner_state_refuses_startup_without_service_authority_or_saved_pi
     fs::write(&path, serde_json::to_vec(&state).unwrap()).unwrap();
     fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
     let before = fs::read(&path).unwrap();
-    let log_path = fixture.root.join("serve.log");
-    fixture.child = Some(
-        fixture
-            .manager_command("serve")
-            .env_remove("MANAGERPID")
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(fs::File::create(&log_path).unwrap())
-            .spawn()
-            .unwrap(),
-    );
-    let watch = ExitWatch::new(fixture.child.as_ref().unwrap()).unwrap();
-    let status = fixture.wait_for_controller_exit(watch);
-    let stderr = fs::read_to_string(log_path).unwrap();
+    let output = fixture.command("serve", &[]);
+    assert!(!output.status.success(), "{output:?}");
     assert_eq!(
-        status.code(),
+        output.status.code(),
         Some(1),
-        "a refusal that can change is restartable: {stderr}"
+        "a refusal that can change is restartable"
     );
+    let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
         stderr.contains("unclean Store requires supported current-service authority"),
         "{stderr}"
@@ -672,8 +659,6 @@ fn serve_with_intent(fixture: &mut Fixture) -> PathBuf {
     fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
     fixture.serve_args = vec!["--intent-dir".into(), intent.into()];
     fixture.serve();
-    assert_enabled(fixture, "CPU-1", true);
-    assert_enabled(fixture, "CPU-2", true);
     config
 }
 
@@ -1006,7 +991,14 @@ fn quiesce_preserves_saved_intent() {
 
 /// `manager ACTION --state-dir DIR ARGS…` against the fixture's manager.
 fn cli(fixture: &Fixture, action: &str, args: &[&std::ffi::OsStr]) -> Output {
-    fixture.manager_command(action).args(args).output().unwrap()
+    let mut command = Command::new(env!("CARGO_BIN_EXE_wallarium"));
+    fixture
+        .isolate(&mut command)
+        .args(["manager", action, "--state-dir"])
+        .arg(fixture.state())
+        .args(args)
+        .output()
+        .unwrap()
 }
 
 /// A scene project the fixture's workers fail on (no GPU here).

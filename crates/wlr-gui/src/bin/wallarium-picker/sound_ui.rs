@@ -1,9 +1,12 @@
 //! «Sound» of the selected wallpaper in the details panel (`ui/sound.slint`,
 //! decision `gui/wallpaper-sound-in-details-panel`).
 //!
-//! A wallpaper on monitors sends each edit with `set-wallpaper-audio`, paced
-//! by [`wlr_gui::wallpaper_audio::Sender`]; a wallpaper on no monitor keeps the
-//! edit as a draft that "Apply" sends in `set-assignment.wallpapers`.
+//! A wallpaper the manager knows (assigned, or remembered without a monitor)
+//! sends each edit with `set-wallpaper-audio`, paced by
+//! [`wlr_gui::wallpaper_audio::Sender`]; the manager stores the sound of a
+//! wallpaper on no monitor (`applied: stored`). A wallpaper the manager has no
+//! record of keeps the edit as a draft that "Apply" sends in
+//! `set-assignment.wallpapers`.
 //! Failures of the per-monitor `transaction` events reach the user through
 //! the common feedback; `applied: stored` and `conflict` show a note here.
 
@@ -31,7 +34,8 @@ use super::{App, Pending, with_app};
 pub struct SoundUi {
     /// Edits on their way, per wallpaper key.
     senders: HashMap<PathBuf, Sender<WallpaperAudio>>,
-    /// Sound set for a wallpaper on no monitor, per key; "Apply" sends it.
+    /// Sound set for a wallpaper without an assignment or saved sound, per
+    /// key; "Apply" sends it.
     drafts: HashMap<PathBuf, WallpaperAudio>,
     /// Fires [`Sender::tick`] of a throttled drag.
     timer: Timer,
