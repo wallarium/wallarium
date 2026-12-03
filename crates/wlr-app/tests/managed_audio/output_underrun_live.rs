@@ -1,9 +1,9 @@
-//! Manual real-stream regression for a native underrun: the production output
+//! Real-stream regression for a native underrun: the production output
 //! actor (`Running::tick`) drives an actual Pulse `Playback`; the test plays the
 //! CPU producer and withholds PCM twice (right after the native start and in
 //! the middle), so the server really runs dry. The renderer endpoint and
 //! `MediaClock` check that the clock holds instead of running ahead and that
-//! nothing faults. PCM is silent (gain 0) on every sink.
+//! nothing faults. The test plays silent PCM into the gate's owned null sink.
 use super::super::{
     clock::{Domain, MediaClock, monotonic_ns},
     ipc::{Identity, MAX_PACKET, Snapshot},
@@ -18,19 +18,11 @@ const GROUP: &str = "wlr-audio-live-underrun";
 const MIDDLE: Duration = Duration::from_millis(2_000);
 const TOTAL: Duration = Duration::from_millis(4_500);
 
-fn sink() -> Option<String> {
-    if let Ok(sink) = std::env::var("WLR_AUDIO_TEST_SINK") {
-        assert!(sink.starts_with("wlr_audio_test_"), "refuse non-test sink");
-        return Some(sink);
-    }
-    if let Ok(sink) = std::env::var("WLR_AUDIO_TEST_REAL_SINK_SILENT") {
-        return Some(sink);
-    }
-    assert!(
-        std::env::var_os("WLR_AUDIO_TEST_DEFAULT_SINK_SILENT").is_some(),
-        "WLR_AUDIO_TEST_SINK, WLR_AUDIO_TEST_REAL_SINK_SILENT or WLR_AUDIO_TEST_DEFAULT_SINK_SILENT required"
-    );
-    None
+fn sink() -> String {
+    let sink = std::env::var("WLR_AUDIO_TEST_SINK")
+        .expect("WLR_AUDIO_TEST_SINK must name the gate's null sink");
+    assert!(sink.starts_with("wlr_audio_test_"), "refuse non-test sink");
+    sink
 }
 
 /// The test is the producer: keep the CPU reserve at `target` frames.
@@ -55,7 +47,7 @@ fn top_up(actor: &mut Running, ordinal: &mut u64, target: usize) {
 }
 
 #[test]
-#[ignore = "requires WLR_AUDIO_TEST_SINK (owned null sink), WLR_AUDIO_TEST_REAL_SINK_SILENT or WLR_AUDIO_TEST_DEFAULT_SINK_SILENT, and an isolated XDG_RUNTIME_DIR"]
+#[ignore = "requires the gate's owned null sink (WLR_AUDIO_TEST_SINK) for silent PCM"]
 fn native_underrun_holds_the_clock_and_recovers_on_a_real_stream() {
     let key = SourceKey::new(1, 1).unwrap();
     let identity = Identity::new(1, TOKEN).unwrap();
@@ -64,7 +56,7 @@ fn native_underrun_holds_the_clock_and_recovers_on_a_real_stream() {
     // The managed output's own native request and underrun policy.
     let playback = AudioOutput::open(
         PlaybackOptions {
-            sink: sink(),
+            sink: Some(sink()),
             volume: 0.,
             muted: false,
         },
@@ -227,7 +219,7 @@ fn native_underrun_holds_the_clock_and_recovers_on_a_real_stream() {
 /// stops for `WLR_UNDERRUN_SWEEP_MS` (comma-separated) and the run reports
 /// whether the server ran dry. No assertion: a measurement for the report.
 #[test]
-#[ignore = "requires WLR_UNDERRUN_SWEEP_MS, a sink as above and an isolated XDG_RUNTIME_DIR"]
+#[ignore = "measurement of WLR_UNDERRUN_SWEEP_MS stalls on the owned null sink (WLR_AUDIO_TEST_SINK)"]
 fn startup_stall_tolerance_sweep_on_a_real_stream() {
     let sweep = std::env::var("WLR_UNDERRUN_SWEEP_MS").expect("WLR_UNDERRUN_SWEEP_MS");
     for stall in sweep
@@ -240,7 +232,7 @@ fn startup_stall_tolerance_sweep_on_a_real_stream() {
         let (active_clock, _socket) = Writer::pair(identity).unwrap();
         let playback = AudioOutput::open(
             PlaybackOptions {
-                sink: sink(),
+                sink: Some(sink()),
                 volume: 0.,
                 muted: false,
             },

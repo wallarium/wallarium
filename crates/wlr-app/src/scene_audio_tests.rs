@@ -625,7 +625,7 @@ fn actual_rick_authored_pulse_responds_to_real_monitor_stereo_and_returns_to_sil
 }
 
 #[test]
-#[ignore = "requires generated first-party scene, explicit owned sink and real decoder/monitor"]
+#[ignore = "requires artifacts/audio-daily-scene generated from local original pulse shader sources, an owned sink and a real decoder/monitor"]
 fn authored_scene_sound_objects_keep_distinct_gains_across_loops_restart_and_mute() -> Result<()> {
     let root = fixture().canonicalize()?;
     let scene = wlr_content::load_scene(&root, None)?;
@@ -967,7 +967,7 @@ fn actual_rick_roi_preflight_without_devices() -> Result<()> {
 }
 
 #[test]
-#[ignore = "requires generated scene and exclusive owned sink; actual scheduling gap and decoded monitor markers"]
+#[ignore = "requires artifacts/audio-daily-scene generated from local original pulse shader sources and an exclusive owned sink for the scheduling gap and decoded monitor markers"]
 fn healthy_scene_sound_gap_retires_old_pcm_and_resumes_at_frozen_visual_anchor() -> Result<()> {
     let root = fixture().canonicalize()?;
     let scene = wlr_content::load_scene(&root, None)?;
