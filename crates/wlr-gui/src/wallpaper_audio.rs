@@ -249,14 +249,14 @@ impl<A: Clone + PartialEq> Sender<A> {
 /// Where the edits of the section go.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Mode<'a> {
-    /// The wallpaper is assigned to these monitors (in name order, on or
-    /// off): edits go to the manager at once.
+    /// The wallpaper is assigned or has saved sound. Edits go to the manager
+    /// at once.
     Live {
-        /// The monitors that show the wallpaper.
+        /// Assigned monitors in name order, empty for an unassigned wallpaper.
         outputs: &'a [String],
     },
-    /// The wallpaper is on no monitor: edits are a draft that "Apply" sends
-    /// with the wallpaper.
+    /// The wallpaper is unassigned and has no saved sound. "Apply" sends
+    /// the draft with the wallpaper.
     Draft,
     /// No manager: view only.
     Offline,
@@ -317,6 +317,10 @@ pub fn silent(volume: u8, mute: bool) -> bool {
 
 fn subtitle(mode: Mode<'_>) -> String {
     match mode {
+        Mode::Live { outputs: [] } => {
+            tr!("Saved for this wallpaper: it will play once the wallpaper is on a monitor.")
+                .to_owned()
+        }
         Mode::Live { outputs: [one] } => tr!("Plays on {}. Changes apply at once.", one),
         Mode::Live { outputs } => tr!(
             "One sound for every monitor with this wallpaper: {}. Changes apply at once.",
@@ -678,6 +682,16 @@ mod tests {
             "View only: the wallpaper service is not running."
         );
         assert!(!offline.editable);
+    }
+
+    #[test]
+    fn remembered_sound_without_monitors_is_editable() {
+        let remembered = plain(Mode::Live { outputs: &[] });
+        assert_eq!(
+            remembered.subtitle,
+            "Saved for this wallpaper: it will play once the wallpaper is on a monitor."
+        );
+        assert!(remembered.editable);
     }
 
     #[test]

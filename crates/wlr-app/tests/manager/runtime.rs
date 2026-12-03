@@ -4351,7 +4351,7 @@ fn package_quiesce_preserves_history_order_failures_and_disabled_outputs() {
         .unwrap(),
     )
     .unwrap();
-    let saved = json!({"version":5,"revision":9,"confirmed":current,"previous_confirmed":previous,
+    let saved = json!({"version":crate::config::STORE_VERSION,"revision":9,"confirmed":current,"previous_confirmed":previous,
         "desired":current,"enabled":["B"],"runtime_active":false,
         "failures":{"A":{"code":"activation-failed","message":"historical refusal"}}});
     fixture

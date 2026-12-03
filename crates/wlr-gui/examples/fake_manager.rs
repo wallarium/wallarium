@@ -750,12 +750,13 @@ fn status(state: &State) -> Status {
     status
 }
 
-/// The keys of the assigned wallpapers, in key order.
+/// The keys of assigned wallpapers and remembered sound, in key order.
 fn wallpaper_keys(state: &State) -> Vec<PathBuf> {
     let keys: std::collections::BTreeSet<PathBuf> = state
         .assignments
         .values()
         .map(|out| key_of(&out.desired.project))
+        .chain(state.wallpapers.keys().cloned())
         .collect();
     keys.into_iter().collect()
 }
@@ -763,6 +764,15 @@ fn wallpaper_keys(state: &State) -> Vec<PathBuf> {
 /// The audio record of `key` (defaults when none is saved).
 fn audio_of(state: &State, key: &Path) -> WallpaperAudio {
     state.wallpapers.get(key).cloned().unwrap_or_default()
+}
+
+fn save_audio(state: &mut State, key: PathBuf, audio: WallpaperAudio) {
+    let audio = audio.canonical();
+    if audio == WallpaperAudio::default() {
+        state.wallpapers.remove(&key);
+    } else {
+        state.wallpapers.insert(key, audio);
+    }
 }
 
 /// Playback of a wallpaper that an active monitor shows; `--sound` decides
@@ -1437,7 +1447,10 @@ fn serve(stream: UnixStream, shared: &Shared, reply_delay: Duration) -> anyhow::
                 if !wallpaper_keys(&state).contains(&key) {
                     Some(error(
                         ErrorCode::InvalidRequest,
-                        &format!("wallpaper {} has no assignment", wallpaper.display()),
+                        &format!(
+                            "wallpaper {} has no assignment and no remembered record",
+                            wallpaper.display()
+                        ),
                     ))
                 } else if expected_audio.is_some_and(|expected| expected.canonical() != current) {
                     let mut body = error(
@@ -1460,7 +1473,7 @@ fn serve(stream: UnixStream, shared: &Shared, reply_delay: Duration) -> anyhow::
             let mut state = shared.lock().expect("state lock");
             let before = audio_of(&state, &key);
             let audio = audio.canonical();
-            state.wallpapers.insert(key.clone(), audio.clone());
+            save_audio(&mut state, key.clone(), audio.clone());
             state.revision += 1;
             let revision = state.revision;
             let outputs: Vec<String> = state
@@ -1788,7 +1801,7 @@ fn mutate(state: &mut State, request: Request) -> Vec<String> {
                 set(state, assignment.clone(), &mut started);
             }
             for (key, settings) in wallpapers {
-                state.wallpapers.insert(key_of(&key), settings.audio);
+                save_audio(state, key_of(&key), settings.audio);
             }
         }
         Request::Apply { config, outputs } => {
@@ -1801,7 +1814,7 @@ fn mutate(state: &mut State, request: Request) -> Vec<String> {
                 }
             }
             for (key, settings) in config.wallpapers() {
-                state.wallpapers.insert(key_of(key), settings.audio.clone());
+                save_audio(state, key_of(key), settings.audio.clone());
             }
         }
         Request::RemoveAssignment { outputs } => {
@@ -1847,9 +1860,6 @@ fn mutate(state: &mut State, request: Request) -> Vec<String> {
         }
         _ => {}
     }
-    // A wallpaper's sound goes with its last assignment.
-    let assigned = wallpaper_keys(state);
-    state.wallpapers.retain(|key, _| assigned.contains(key));
     // Nothing runs on a disconnected monitor: it waits for it.
     for name in &started {
         if !state.outputs.iter().any(|o| &o.name == name)

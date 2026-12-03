@@ -38,21 +38,47 @@ fn desired() -> Value {
     json!({"version":11,"assignments":[
         {"output":"A","project":"/fixture/scene"},{"output":"B","project":"/fixture/scene"}]})
 }
+/// `desired()` with a remembered sound for its wallpaper.
+fn with_sound() -> Value {
+    let mut desired = desired();
+    desired["wallpapers"] = json!({"/fixture/scene":{"audio":{"volume":30}}});
+    desired
+}
+
 #[test]
 fn intent_refuses_invalid_content_of_the_current_schema() {
     for (case, document) in [
-        ("missing", json!({"schema":8,"desired":desired()})),
+        ("missing", json!({"schema":SCHEMA,"desired":desired()})),
         (
             "extra",
-            json!({"schema":8,"desired":desired(),"enabled":[],"alias":1}),
+            json!({"schema":SCHEMA,"desired":desired(),"enabled":[],"alias":1}),
         ),
         (
             "unknown-output",
-            json!({"schema":8,"desired":desired(),"enabled":["C"]}),
+            json!({"schema":SCHEMA,"desired":desired(),"enabled":["C"]}),
         ),
         (
             "duplicate",
-            json!({"schema":8,"desired":desired(),"enabled":["A","A"]}),
+            json!({"schema":SCHEMA,"desired":desired(),"enabled":["A","A"]}),
+        ),
+        (
+            "recency-without-records",
+            json!({"schema":SCHEMA,"desired":desired(),"enabled":[],
+                "wallpaper_recency":["/fixture/scene"]}),
+        ),
+        (
+            "records-without-recency",
+            json!({"schema":SCHEMA,"desired":with_sound(),"enabled":[]}),
+        ),
+        (
+            "recency-of-another-key",
+            json!({"schema":SCHEMA,"desired":with_sound(),"enabled":[],
+                "wallpaper_recency":["/fixture/other"]}),
+        ),
+        (
+            "duplicate-recency",
+            json!({"schema":SCHEMA,"desired":with_sound(),"enabled":[],
+                "wallpaper_recency":["/fixture/scene","/fixture/scene"]}),
         ),
     ] {
         let dirs = Dirs::new();
@@ -69,7 +95,7 @@ fn intent_refuses_invalid_content_of_the_current_schema() {
 #[test]
 fn current_intent_with_groups_is_refused() {
     let dirs = Dirs::new();
-    let document = json!({"schema":8,"enabled":["A","B"],"desired":{"version":11,"assignments":[
+    let document = json!({"schema":SCHEMA,"enabled":["A","B"],"desired":{"version":11,"assignments":[
         {"output":"A","project":"/fixture/scene"},{"output":"B","project":"/fixture/scene"}],
         "groups":[{"id":"desk","members":["A","B"]}]}});
     let store = Store::open(&dirs.intent()).unwrap();
@@ -85,7 +111,7 @@ fn current_intent_with_groups_is_refused() {
 fn older_intent_schema_is_set_aside_without_reading_the_payload() {
     let dirs = Dirs::new();
     let directory = dirs.intent();
-    let bytes = br#"{"schema":7,"desired":{"version":10,"assignments":"opaque"},"enabled":null}"#;
+    let bytes = br#"{"schema":8,"desired":{"version":11,"assignments":"opaque"},"enabled":null}"#;
     {
         let store = Store::open(&directory).unwrap();
         store.replace_intent(bytes).unwrap();
@@ -94,7 +120,7 @@ fn older_intent_schema_is_set_aside_without_reading_the_payload() {
     assert_eq!(intent.intent(), &Intent::empty());
     assert!(intent.store().read_intent().unwrap().is_none());
     assert_eq!(
-        std::fs::read(directory.join("intent.json.old-v7")).unwrap(),
+        std::fs::read(directory.join("intent.json.old-v8")).unwrap(),
         bytes
     );
 }
@@ -147,4 +173,72 @@ fn desired_input_refuses_an_older_version_without_writes() {
     );
     assert_eq!(std::fs::read(&path).unwrap(), bytes);
     assert_eq!(std::fs::read_dir(&dirs.root).unwrap().count(), 1);
+}
+
+#[test]
+fn intent_without_wallpaper_records_restores_stopped_outputs() {
+    use super::super::service_recovery::{StartupApply, saved_intent_decision};
+
+    let dirs = Dirs::new();
+    let document = json!({"schema":SCHEMA,"desired":desired(),"enabled":["B"]});
+    {
+        let store = Store::open(&dirs.intent()).unwrap();
+        store
+            .replace_intent(&serde_json::to_vec(&document).unwrap())
+            .unwrap();
+    }
+    let intent = IntentStore::open(&dirs.intent()).unwrap();
+    let boot_dir = dirs.root.join("boot");
+    {
+        let boot = Store::open(&boot_dir).unwrap();
+        assert!(seed_boot_store(&boot, intent.intent()).unwrap());
+    }
+    let boot = Store::open(&boot_dir).unwrap();
+    boot.prepare_boot_store().unwrap();
+    assert!(!seed_boot_store(&boot, intent.intent()).unwrap());
+    let (document, state) =
+        crate::config::parse_boot_state(&boot.read().unwrap().unwrap()).unwrap();
+    assert_eq!(document["desired"], intent.intent().desired);
+    assert_eq!(state.enabled, BTreeSet::from(["B".to_owned()]));
+    assert!(state.wallpapers.is_empty());
+    assert!(matches!(
+        saved_intent_decision(Some(&document), &intent.intent().desired),
+        StartupApply::Subset(enabled) if enabled == state.enabled
+    ));
+}
+
+/// Remembered wallpaper sound and its recency survive the intent and seed the boot Store.
+#[test]
+fn wallpaper_recency_round_trips_and_seeds_the_boot_store() {
+    let dirs = Dirs::new();
+    let mut desired = with_sound();
+    desired["assignments"] = json!([]);
+    let saved = Intent {
+        desired,
+        enabled: BTreeSet::new(),
+        wallpaper_recency: Some(json!(["/fixture/scene"])),
+    };
+    {
+        let mut intent = IntentStore::open(&dirs.intent()).unwrap();
+        intent.record(saved.clone()).unwrap();
+    }
+    let intent = IntentStore::open(&dirs.intent()).unwrap();
+    assert_eq!(
+        intent.intent().desired["wallpapers"],
+        saved.desired["wallpapers"]
+    );
+    assert_eq!(intent.intent().wallpaper_recency, saved.wallpaper_recency);
+
+    let boot_dir = dirs.root.join("boot");
+    let boot = Store::open(&boot_dir).unwrap();
+    assert!(seed_boot_store(&boot, intent.intent()).unwrap());
+    let seeded: Value = serde_json::from_slice(&boot.read().unwrap().unwrap()).unwrap();
+    assert_eq!(seeded["wallpaper_recency"], json!(["/fixture/scene"]));
+    let (_, state) =
+        crate::config::parse_boot_state(&serde_json::to_vec(&seeded).unwrap()).unwrap();
+    assert!(state.desired.assignments.is_empty());
+    assert_eq!(
+        state.wallpapers.audio(Path::new("/fixture/scene")).volume,
+        30
+    );
 }

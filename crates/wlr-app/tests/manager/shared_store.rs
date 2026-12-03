@@ -75,7 +75,7 @@ fn shared_config(value: &Value) -> SharedConfig {
 }
 
 fn manager_document(desired: Value) -> Value {
-    json!({"version":5,"revision":41,"confirmed":{"version":11,"assignments":[]},
+    json!({"version":crate::config::STORE_VERSION,"revision":41,"confirmed":{"version":11,"assignments":[]},
         "previous_confirmed":{"version":11,"assignments":[]},"desired":desired,"enabled":["eDP-1","HDMI-A-1"],
         "runtime_active":false,"failures":{}})
 }

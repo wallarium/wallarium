@@ -265,7 +265,7 @@ fn restore_of_current_intent_starts_with_the_installation_workers() {
     let scene = scripted_scene(&fixture, "DP-1");
     let desired = json!({"version":11,"assignments":[{"output":"DP-1","project":scene.project}]});
     let empty = json!({"version":11,"assignments":[]});
-    let saved = json!({"version":5,"revision":3,"confirmed":empty,"previous_confirmed":empty,
+    let saved = json!({"version":crate::config::STORE_VERSION,"revision":3,"confirmed":empty,"previous_confirmed":empty,
         "desired":desired,"enabled":["DP-1"],"runtime_active":false,"failures":{}});
     fixture
         .server

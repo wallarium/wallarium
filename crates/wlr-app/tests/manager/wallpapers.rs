@@ -1,5 +1,7 @@
-//! Wallpaper records: one record per wallpaper key, alive while the
-//! wallpaper has an assignment (decision `audio/sound-belongs-to-wallpaper`).
+//! Wallpaper records: one record per wallpaper key, alive while the wallpaper
+//! is assigned or its project directory exists, within the Store's byte limit
+//! (decisions `audio/sound-belongs-to-wallpaper`,
+//! `audio/wallpaper-sound-remembered-after-unassign`).
 
 use std::{
     fs,
@@ -16,8 +18,9 @@ use wlr_control::protocol::{
 
 use super::super::{
     Server, Stage, arguments, control,
+    control_tests::recording_engine,
     group_runtime::transitions::seam,
-    send,
+    install, send,
     tests::{Fixture, apply_request, memory_roots, reply_before_poll, run_accepted},
 };
 use crate::config::{Assignment, WallpaperAudio};
@@ -74,6 +77,24 @@ fn confirm_candidate_frame(server: &mut Server, peer: &mut UnixStream, output: &
     )
     .unwrap();
     server.poll().unwrap();
+}
+
+fn retire_replaced_wallpaper(server: &mut Server, peer: &mut UnixStream, running: u64) {
+    send(
+        peer,
+        &json!({"event":"retired","request":running,"clean":true,"ok":true}),
+    )
+    .unwrap();
+    poll_until(
+        server,
+        "replacement can confirm after X retires",
+        |server| {
+            server
+                .candidates
+                .get("A")
+                .is_some_and(|worker| worker.stage == Stage::Confirming)
+        },
+    );
 }
 
 fn poll_until(server: &mut Server, what: &str, done: impl Fn(&Server) -> bool) {
@@ -183,7 +204,7 @@ fn two_outputs_with_one_wallpaper_have_one_record() {
 }
 
 #[test]
-fn wallpaper_record_removed_with_last_assignment() {
+fn wallpaper_record_kept_after_last_assignment() {
     let mut fixture = Fixture::new();
     let a = fixture.scene_assignment("A");
     install_with_sound(&mut fixture, vec![a.clone(), on(&a, "B")], "A", 26);
@@ -199,10 +220,17 @@ fn wallpaper_record_removed_with_last_assignment() {
 
     let before = fixture.server.revision;
     remove(&mut fixture.server, &["B"]);
-    assert!(fixture.server.wallpapers.is_empty());
-    assert_eq!(fixture.server.revision, before + 1, "one revision for both");
-    assert!(saved_desired(&fixture.server).get("wallpapers").is_none());
-    assert!(fixture.server.wallpaper_statuses().is_empty());
+    assert_eq!(fixture.server.revision, before + 1, "one revision");
+    assert_eq!(fixture.server.wallpapers.audio(&key).volume, 26);
+    assert_eq!(
+        saved_desired(&fixture.server)["wallpapers"],
+        json!({key.to_str().unwrap(): {"audio":{"volume":26}}})
+    );
+    let statuses = fixture.server.wallpaper_statuses();
+    assert_eq!(statuses.len(), 1, "{statuses:?}");
+    assert_eq!(statuses[0].key, key);
+    assert_eq!(statuses[0].audio.volume, Some(26));
+    assert!(statuses[0].sound.is_none(), "no monitor plays it");
 }
 
 #[test]
@@ -237,7 +265,7 @@ fn record_kept_while_an_assignment_key_is_unknown() {
 }
 
 #[test]
-fn wallpaper_records_are_cleaned_while_another_output_key_is_unknown() {
+fn unassigned_record_with_an_existing_directory_is_kept_while_another_output_key_is_unknown() {
     let mut fixture = Fixture::new();
     let a = fixture.scene_assignment("A");
     let c = fixture.scene_assignment("C");
@@ -261,25 +289,28 @@ fn wallpaper_records_are_cleaned_while_another_output_key_is_unknown() {
         saved["wallpapers"][missing.to_str().unwrap()]["audio"]["volume"],
         40
     );
-    assert!(
-        saved["wallpapers"].get(orphan.to_str().unwrap()).is_none(),
+    assert_eq!(
+        saved["wallpapers"][orphan.to_str().unwrap()]["audio"]["volume"],
+        26,
         "{saved}"
     );
 }
 
 #[test]
-fn changing_the_wallpaper_drops_the_old_record() {
+fn changing_the_wallpaper_keeps_the_old_record() {
     let mut fixture = Fixture::new();
     let a = fixture.scene_assignment("A");
-    install_with_sound(&mut fixture, vec![a.clone()], "A", 26);
-    let mut next = fixture.scene_assignment("B");
-    next.output = "A".to_owned();
-    fixture.server.desired.insert("A".to_owned(), next);
-    fixture.server.persist(None, false).unwrap();
-    assert!(
-        fixture.server.wallpapers.is_empty(),
-        "new wallpapers start with the default sound"
+    install_with_sound(&mut fixture, vec![a], "A", 26);
+    let next = on(&fixture.scene_assignment("B"), "A");
+    let server = &mut fixture.server;
+    let key = server.wallpaper_key_of("A").unwrap().to_owned();
+    server.desired.insert("A".to_owned(), next.clone());
+    server.persist(None, false).unwrap();
+    assert_eq!(
+        saved_desired(server)["wallpapers"],
+        json!({key.to_str().unwrap(): {"audio":{"volume":26}}})
     );
+    assert_eq!(server.wallpaper_audio_for(&next), WallpaperAudio::default());
 }
 
 #[test]
@@ -857,6 +888,47 @@ fn set_wallpaper_audio_of_an_unassigned_wallpaper_is_invalid_request() {
 }
 
 #[test]
+fn set_wallpaper_audio_of_a_remembered_unassigned_wallpaper_is_stored() {
+    let mut fixture = Fixture::new();
+    let a = fixture.scene_assignment("A");
+    let b = fixture.scene_assignment("B");
+    install_with_sound(&mut fixture, vec![a, b], "A", 26);
+    let key = fixture.server.wallpaper_key_of("A").unwrap().to_owned();
+    remove(&mut fixture.server, &["A"]);
+    assert!(!fixture.server.wallpaper_assigned(&key));
+
+    let before = fixture.server.revision;
+    let reply = set_audio(&mut fixture.server, &key, 40, Some(wire_volume(26))).unwrap();
+    let ServerFrame::Result {
+        reply:
+            Reply::WallpaperAudio {
+                revision,
+                applied,
+                outputs,
+                status,
+            },
+        ..
+    } = reply
+    else {
+        panic!("expected a wallpaper-audio reply, got {reply:?}");
+    };
+    assert_eq!(applied, WallpaperAudioApplied::Stored);
+    assert!(outputs.is_empty());
+    assert_eq!(revision, before + 1);
+    assert!(
+        status
+            .wallpapers
+            .iter()
+            .any(|wallpaper| wallpaper.key == key && wallpaper.audio == wire_volume(40))
+    );
+    assert_eq!(fixture.server.wallpapers.audio(&key).volume, 40);
+    assert_eq!(
+        saved_desired(&fixture.server)["wallpapers"][key.to_str().unwrap()]["audio"]["volume"],
+        40
+    );
+}
+
+#[test]
 fn set_wallpaper_audio_owes_a_transaction_on_every_enabled_output_of_the_wallpaper() {
     let mut fixture = Fixture::new();
     let a = fixture.scene_assignment("A");
@@ -1046,7 +1118,7 @@ fn wallpaper_sound_of_the_previous_wallpaper_survives_a_rollback_before_first_fr
 }
 
 #[test]
-fn wallpaper_sound_record_of_the_replaced_wallpaper_goes_after_commit() {
+fn wallpaper_sound_record_of_the_replaced_wallpaper_stays_after_commit() {
     let mut fixture = Fixture::new();
     let previous = fixture.scene_assignment("A");
     let next = on(&fixture.scene_assignment("next"), "A");
@@ -1067,21 +1139,7 @@ fn wallpaper_sound_record_of_the_replaced_wallpaper_goes_after_commit() {
     );
 
     submit_candidate_frame(server, &mut next_peer, "A");
-    send(
-        &mut running_peer,
-        &json!({"event":"retired","request":running,"clean":true,"ok":true}),
-    )
-    .unwrap();
-    poll_until(
-        server,
-        "replacement can confirm after X retires",
-        |server| {
-            server
-                .candidates
-                .get("A")
-                .is_some_and(|worker| worker.stage == Stage::Confirming)
-        },
-    );
+    retire_replaced_wallpaper(server, &mut running_peer, running);
     assert_eq!(
         saved_desired(server)["wallpapers"][key_text]["audio"]["volume"],
         40,
@@ -1094,12 +1152,15 @@ fn wallpaper_sound_record_of_the_replaced_wallpaper_goes_after_commit() {
     );
     let saved = saved_desired(server);
     assert_eq!(saved["assignments"][0]["project"], json!(next.project));
-    assert!(saved["wallpapers"].get(key_text).is_none(), "{saved}");
+    assert_eq!(
+        saved["wallpapers"][key_text]["audio"]["volume"], 40,
+        "{saved}"
+    );
     assert!(
         server
             .wallpaper_statuses()
             .iter()
-            .all(|wallpaper| wallpaper.key != key)
+            .any(|wallpaper| wallpaper.key == key && wallpaper.audio == wire_volume(40))
     );
 }
 
@@ -1223,4 +1284,194 @@ fn set_assignment_saves_new_wallpapers_with_their_sound_in_one_revision() {
         saved_desired(&fixture.server)["wallpapers"],
         json!({key.to_str().unwrap(): {"audio":{"volume":30}}})
     );
+}
+
+#[test]
+fn volume_survives_switching_to_another_wallpaper_and_back() {
+    use wlr_control::protocol::{OutputAssignments, WallpaperSettings};
+
+    let mut fixture = Fixture::new();
+    let first = fixture.scene_assignment("A");
+    let second = on(&fixture.scene_assignment("B"), "A");
+    let key = crate::config::wallpaper_key(&first).unwrap();
+    let mut first_peer = hand_in_candidate(&mut fixture, "A");
+    let server = &mut fixture.server;
+    let revision = accepted_revision(
+        server,
+        Request::SetAssignment {
+            assignments: OutputAssignments::new(vec![first.to_wire()]).unwrap(),
+            wallpapers: std::collections::BTreeMap::from([(
+                key.clone(),
+                WallpaperSettings {
+                    audio: wire_volume(30),
+                },
+            )]),
+            expected_assignment: None,
+        },
+    );
+    submit_candidate_frame(server, &mut first_peer, "A");
+    confirm_candidate_frame(server, &mut first_peer, "A");
+    assert_eq!(
+        transactions(server, revision),
+        [&first_frame_commit("A", revision)]
+    );
+
+    let mut second_peer = hand_in_candidate(&mut fixture, "A");
+    let server = &mut fixture.server;
+    let running = server.active["A"].ticket.request;
+    let revision = accepted_revision(server, Request::set_assignment(second.to_wire()).unwrap());
+    submit_candidate_frame(server, &mut second_peer, "A");
+    retire_replaced_wallpaper(server, &mut first_peer, running);
+    confirm_candidate_frame(server, &mut second_peer, "A");
+    assert_eq!(
+        transactions(server, revision),
+        [&first_frame_commit("A", revision)]
+    );
+    assert_eq!(server.desired["A"], second);
+    assert_eq!(
+        saved_desired(server)["wallpapers"][key.to_str().unwrap()]["audio"]["volume"],
+        30,
+        "A is remembered after B replaces it"
+    );
+    let remembered = server.wire_status(&mut control::WireCache::default());
+    let status = remembered
+        .wallpapers
+        .iter()
+        .find(|wallpaper| wallpaper.key == key)
+        .unwrap();
+    assert_eq!(status.audio.volume, Some(30));
+    assert!(status.sound.is_none());
+
+    server.engine = recording_engine(&fixture.root);
+    accepted_revision(server, Request::set_assignment(first.to_wire()).unwrap());
+    let status = server.wire_status(&mut control::WireCache::default());
+    let status = status
+        .wallpapers
+        .iter()
+        .find(|wallpaper| wallpaper.key == key)
+        .unwrap();
+    assert_eq!(status.audio.volume, Some(30));
+    let pid = server.candidates["A"].owned.id();
+    let path = fixture.root.join(format!("bootstrap-{pid}.json"));
+    poll_until(server, "worker receives its bootstrap", |_| path.is_file());
+    let message: Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+    let config =
+        crate::config::Config::parse(&serde_json::to_vec(&message["config"]).unwrap()).unwrap();
+    assert_eq!(config.assignments, [first]);
+    let sound = WallpaperAudio::parse(&message["audio"]).unwrap();
+    let paths = install::WorkerPaths::from_bootstrap(&message["installation"]).unwrap();
+    let argv = arguments(
+        &config.assignments[0],
+        &sound,
+        &paths,
+        message["pointer"].as_bool().unwrap(),
+    )
+    .unwrap();
+    assert!(
+        argv.windows(2).any(|pair| pair == ["--audio-volume", "30"]),
+        "{argv:?}"
+    );
+}
+
+#[test]
+fn sixty_fifth_wallpaper_remembers_the_volume_of_the_first() {
+    let mut fixture = Fixture::new();
+    let wallpapers: Vec<Assignment> = (0..65)
+        .map(|index| on(&fixture.scene_assignment(&format!("W{index}")), "A"))
+        .collect();
+    fixture.install(vec![wallpapers[0].clone()]);
+    for (index, wallpaper) in (1u8..).zip(&wallpapers) {
+        let server = &mut fixture.server;
+        server.desired.insert("A".to_owned(), wallpaper.clone());
+        let key = crate::config::wallpaper_key(wallpaper).unwrap();
+        server.wallpapers.set(key, sound(index));
+        server.persist(None, false).unwrap();
+    }
+    let server = &mut fixture.server;
+    let first = crate::config::wallpaper_key(&wallpapers[0]).unwrap();
+    assert_eq!(
+        saved_desired(server)["wallpapers"]
+            .as_object()
+            .map(serde_json::Map::len),
+        Some(65)
+    );
+    server.desired.insert("A".to_owned(), wallpapers[0].clone());
+    server.persist(None, false).unwrap();
+    assert_eq!(server.wallpaper_audio_for(&wallpapers[0]), sound(1));
+    assert_eq!(server.wallpapers.audio(&first), sound(1));
+}
+
+/// The saved Store document and its byte length.
+fn saved_store(server: &Server) -> (Value, usize) {
+    let bytes = server.store.read().unwrap().expect("a saved Store");
+    (serde_json::from_slice(&bytes).unwrap(), bytes.len())
+}
+
+#[test]
+fn unassigned_records_over_the_size_limit_evict_the_least_recently_used() {
+    let mut fixture = Fixture::new();
+    let a = fixture.scene_assignment("A");
+    install_with_sound(&mut fixture, vec![a], "A", 26);
+    let assigned = fixture.server.wallpaper_key_of("A").unwrap().to_owned();
+    // Long keys fill the 1 MiB Store with a few hundred records.
+    let mut library = fixture.root.join("library");
+    for segment in ["a", "b", "c"] {
+        library.push(segment.repeat(250));
+    }
+    fs::create_dir_all(&library).unwrap();
+    let remembered = |index: usize| library.join(format!("{index:04}{}", "w".repeat(200)));
+    let add_record = |server: &mut Server, index: usize| {
+        let key = remembered(index);
+        fs::create_dir(&key).unwrap();
+        server.wallpapers.set(key, sound(30));
+    };
+    // Two copies of each key: the record and its recency entry.
+    let per_record = 2 * (remembered(0).as_os_str().len() + 40);
+    let added = (crate::config::MAX_BYTES + 8 * 1024) / per_record + 1;
+    for index in 0..added {
+        add_record(&mut fixture.server, index);
+    }
+    fixture.server.persist(None, false).unwrap();
+
+    let (saved, bytes) = saved_store(&fixture.server);
+    assert!(bytes <= crate::config::MAX_BYTES, "{bytes}");
+    let records = saved["desired"]["wallpapers"].as_object().unwrap();
+    assert_eq!(
+        records[assigned.to_str().unwrap()]["audio"]["volume"],
+        26,
+        "an assigned wallpaper keeps its record"
+    );
+    let kept: Vec<usize> = (0..added)
+        .filter(|index| records.contains_key(remembered(*index).to_str().unwrap()))
+        .collect();
+    let evicted = added - kept.len();
+    assert!(evicted > 0, "the Store needed room");
+    assert_eq!(
+        kept,
+        (evicted..added).collect::<Vec<_>>(),
+        "the least recently used records go first"
+    );
+    let recency = saved["wallpaper_recency"].clone();
+    assert_eq!(
+        recency.as_array().unwrap().last(),
+        Some(&json!(assigned)),
+        "the assignment is the most recent use"
+    );
+
+    restart_from_saved_store(&mut fixture);
+    assert_eq!(
+        fixture.server.wallpapers.recency_value().unwrap(),
+        Some(recency)
+    );
+    add_record(&mut fixture.server, added);
+    fixture.server.persist(None, false).unwrap();
+    let (saved, bytes) = saved_store(&fixture.server);
+    assert!(bytes <= crate::config::MAX_BYTES, "{bytes}");
+    let records = saved["desired"]["wallpapers"].as_object().unwrap();
+    assert!(
+        !records.contains_key(remembered(evicted).to_str().unwrap()),
+        "the order survives a restart: the next oldest record goes"
+    );
+    assert!(records.contains_key(remembered(added).to_str().unwrap()));
+    assert!(records.contains_key(assigned.to_str().unwrap()));
 }

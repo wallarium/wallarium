@@ -1930,6 +1930,9 @@ msgstr "служба обоев закрыла соединение"
 msgid "could not pin the wallpaper service socket: {}"
 msgstr "не удалось закрепить сокет службы обоев: {}"
 
+msgid "Saved for this wallpaper: it will play once the wallpaper is on a monitor."
+msgstr "Сохранено для этих обоев: зазвучит, когда их поставят на монитор."
+
 msgid "Plays on {}. Changes apply at once."
 msgstr "Звучит на {}. Меняется сразу."
 

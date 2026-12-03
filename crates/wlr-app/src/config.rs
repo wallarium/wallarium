@@ -19,7 +19,7 @@ use wlr_control::protocol::{self as wire, FPS_RANGE, MAX_OUTPUT_NAME_BYTES, MAX_
 pub(crate) const MAX_BYTES: usize = 1 << 20;
 /// Boot Store (`manager.json`) schema. It holds current-version configs (with
 /// `wallpapers`) and structured failures.
-pub(crate) const STORE_VERSION: u64 = 5;
+pub(crate) const STORE_VERSION: u64 = 6;
 pub(crate) const BOOT_STORE_FILE: &str = "manager.json";
 pub(crate) const DESKTOP_POLICY_FILE: &str = "desktop-policy.json";
 pub(crate) const DESKTOP_POLICY_MAX_BYTES: usize = 4096;
@@ -154,23 +154,56 @@ impl WallpaperAudio {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct WallpaperRecord {
+    audio: WallpaperAudio,
+    used: u64,
+}
+
+impl WallpaperRecord {
+    fn value(&self) -> Value {
+        json!({"audio":self.audio.value()})
+    }
+}
+
 /// Saved wallpaper records keyed by the canonical base project directory
 /// ([`wallpaper_key`]). A wallpaper without a record plays with the default
 /// sound; a record with only defaults is never kept.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub(crate) struct Wallpapers(BTreeMap<PathBuf, WallpaperAudio>);
+pub(crate) struct Wallpapers {
+    records: BTreeMap<PathBuf, WallpaperRecord>,
+    clock: u64,
+}
 
 impl Wallpapers {
     /// The `wallpapers` section of a desired document; absent is empty.
     /// Records with only defaults are dropped.
     pub fn from_document(document: &Value) -> Result<Self> {
-        let records = Self::parse_records(document, None)?;
-        Ok(Self(
-            records
-                .into_iter()
-                .filter(|(_, audio)| !audio.is_default())
-                .collect(),
-        ))
+        let mut wallpapers = Self::default();
+        for (key, audio) in Self::parse_records(document, None)? {
+            wallpapers.set(key, audio);
+        }
+        Ok(wallpapers)
+    }
+
+    /// Reads saved records in their persisted order, oldest first.
+    pub fn from_saved(document: &Value, recency: Option<&Value>) -> Result<Self> {
+        const MISMATCH: &str = "saved wallpaper recency does not match the records";
+
+        let mut remaining = Self::parse_records(document, None)?;
+        let mut wallpapers = Self::default();
+        if remaining.is_empty() && recency.is_none() {
+            return Ok(wallpapers);
+        }
+        let keys = recency.and_then(Value::as_array).context(MISMATCH)?;
+        ensure!(!keys.is_empty() && keys.len() == remaining.len(), MISMATCH);
+        for key in keys {
+            let key = key.as_str().context(MISMATCH)?;
+            let (path, audio) = remaining.remove_entry(Path::new(key)).context(MISMATCH)?;
+            ensure!(path.as_os_str() == key && !audio.is_default(), MISMATCH);
+            wallpapers.set(path, audio);
+        }
+        Ok(wallpapers)
     }
 
     /// The records a request carries, defaults kept: a default record
@@ -221,13 +254,13 @@ impl Wallpapers {
         let fields = document
             .as_object_mut()
             .context("desired document is not an object")?;
-        if self.0.is_empty() {
+        if self.records.is_empty() {
             fields.remove("wallpapers");
             return Ok(());
         }
         let mut records = Map::new();
-        for (key, sound) in &self.0 {
-            records.insert(path_text(key)?.to_owned(), json!({"audio":sound.value()}));
+        for (key, record) in &self.records {
+            records.insert(path_text(key)?.to_owned(), record.value());
         }
         fields.insert("wallpapers".to_owned(), Value::Object(records));
         Ok(())
@@ -235,29 +268,108 @@ impl Wallpapers {
 
     /// The saved sound of `key`, or the default sound.
     pub fn audio(&self, key: &Path) -> WallpaperAudio {
-        self.0.get(key).cloned().unwrap_or_default()
+        self.records
+            .get(key)
+            .map(|record| record.audio.clone())
+            .unwrap_or_default()
     }
 
     /// Replaces the record of `key`; the default sound removes it.
     pub fn set(&mut self, key: PathBuf, sound: WallpaperAudio) {
         if sound.is_default() {
-            self.0.remove(&key);
+            self.records.remove(&key);
         } else {
-            self.0.insert(key, sound);
+            self.records.insert(
+                key,
+                WallpaperRecord {
+                    audio: sound,
+                    used: self.clock,
+                },
+            );
+            self.clock += 1;
         }
     }
 
+    pub fn contains(&self, key: &Path) -> bool {
+        self.records.contains_key(key)
+    }
+
     pub fn keys(&self) -> impl Iterator<Item = &Path> {
-        self.0.keys().map(PathBuf::as_path)
+        self.records.keys().map(PathBuf::as_path)
+    }
+
+    /// Marks all matching records as used, in key order.
+    pub fn touch_matching(&mut self, mut matches: impl FnMut(&Path) -> bool) {
+        for (key, record) in &mut self.records {
+            if matches(key) {
+                record.used = self.clock;
+                self.clock += 1;
+            }
+        }
     }
 
     pub fn retain(&mut self, mut keep: impl FnMut(&Path) -> bool) {
-        self.0.retain(|key, _| keep(key));
+        self.records.retain(|key, _| keep(key));
+    }
+
+    fn by_recency(&self) -> Vec<(&Path, &WallpaperRecord)> {
+        let mut entries: Vec<_> = self
+            .records
+            .iter()
+            .map(|(key, record)| (key.as_path(), record))
+            .collect();
+        entries.sort_unstable_by_key(|(_, record)| record.used);
+        entries
+    }
+
+    /// The saved key order, omitted when there are no records.
+    pub fn recency_value(&self) -> Result<Option<Value>> {
+        if self.records.is_empty() {
+            return Ok(None);
+        }
+        let keys = self
+            .by_recency()
+            .into_iter()
+            .map(|(key, _)| path_text(key))
+            .collect::<Result<Vec<_>>>()?;
+        Ok(Some(json!(keys)))
+    }
+
+    /// Evicts the oldest unprotected records in a batch sized by the Store's
+    /// excess bytes. The caller checks the exact document size between batches.
+    pub fn evict_least_recent(
+        &mut self,
+        mut excess: usize,
+        protected: impl Fn(&Path) -> bool,
+    ) -> Result<Vec<PathBuf>> {
+        let mut evicted = Vec::new();
+        for (key, record) in self.by_recency() {
+            if protected(key) {
+                continue;
+            }
+            let text = path_text(key)?;
+            // Including the enclosing fields gives an upper bound on the
+            // bytes this removal can save, even for the last record. Stop
+            // before a further eviction could be unnecessary.
+            let sample = json!({
+                "desired":{"wallpapers":{text:record.value()}},
+                "wallpaper_recency":[text],
+            });
+            excess = excess.saturating_sub(serde_json::to_vec_pretty(&sample)?.len());
+            evicted.push(key.to_owned());
+            if excess == 0 {
+                break;
+            }
+        }
+        for key in &evicted {
+            self.records.remove(key);
+        }
+        Ok(evicted)
     }
 
     #[cfg(test)]
     pub fn is_empty(&self) -> bool {
-        self.0.is_empty()
+        self.records.is_empty()
     }
 }
 
@@ -414,7 +526,7 @@ impl Config {
         Self::parse_with_wallpaper_limit(bytes, Some(MAX_OUTPUTS))
     }
 
-    /// Saved documents can include sounds kept for rollback, within the file size limit.
+    /// Saved documents can include remembered sounds, within the file size limit.
     pub(crate) fn parse_saved(bytes: &[u8]) -> Result<Self> {
         Self::parse_with_wallpaper_limit(bytes, None)
     }
@@ -806,6 +918,7 @@ pub(crate) fn parse_boot_state(bytes: &[u8]) -> Result<(Value, BootState)> {
         "enabled",
         "runtime_active",
         "failures",
+        "wallpaper_recency",
     ];
     let fields = object(&value, &keys)?;
     ensure!(
@@ -813,7 +926,7 @@ pub(crate) fn parse_boot_state(bytes: &[u8]) -> Result<(Value, BootState)> {
         "unsupported manager state version {}; this release reads {STORE_VERSION}",
         value["version"]
     );
-    for key in keys {
+    for key in keys.into_iter().filter(|key| *key != "wallpaper_recency") {
         ensure!(
             fields.contains_key(key),
             "manager state is missing field {key}"
@@ -829,7 +942,7 @@ pub(crate) fn parse_boot_state(bytes: &[u8]) -> Result<(Value, BootState)> {
     let previous_confirmed = Config::parse(&serde_json::to_vec(&value["previous_confirmed"])?)?;
     let desired = Config::parse_saved(&serde_json::to_vec(&value["desired"])?)?;
     let manager_power = power::ManagerPower::from_document(&value["desired"])?.unwrap_or_default();
-    let wallpapers = Wallpapers::from_document(&value["desired"])?;
+    let wallpapers = Wallpapers::from_saved(&value["desired"], fields.get("wallpaper_recency"))?;
     let names: BTreeSet<_> = [&confirmed, &previous_confirmed, &desired]
         .into_iter()
         .flat_map(|config| &config.assignments)

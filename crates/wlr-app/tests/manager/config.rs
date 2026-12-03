@@ -217,6 +217,23 @@ fn atomic_store_is_private_exclusive_and_oversize_failure_preserves_old_bytes() 
 }
 
 #[test]
+fn previous_boot_store_schema_is_set_aside() {
+    let fixture = Fixture::new();
+    let path = fixture.0.join("state");
+    let store = Store::open(&path).unwrap();
+    let previous = br#"{"version":5,"desired":"opaque"}"#;
+    durable(store.replace(previous).unwrap());
+
+    store.prepare_boot_store().unwrap();
+
+    assert!(store.read().unwrap().is_none());
+    assert_eq!(
+        fs::read(path.join("manager.json.old-v5")).unwrap(),
+        previous
+    );
+}
+
+#[test]
 fn symlinks_hardlinks_and_public_directories_cannot_redirect_state() {
     let fixture = Fixture::new();
     let state = fixture.0.join("state");
@@ -692,14 +709,44 @@ fn saved_state_holds_current_configs_without_groups() {
         "an older Store is never read"
     );
     let mut with_sound = desired.clone();
-    with_sound["wallpapers"] = json!({"/fixture":{"audio":{"volume":26}}});
-    let (_, boot) =
-        crate::config::parse_boot_state(&state(crate::config::STORE_VERSION, &with_sound)).unwrap();
+    with_sound["wallpapers"] = json!({"/fixture":{"audio":{"volume":26}},
+        "/other":{"audio":{"volume":30}}});
+    let remembered = |recency: Option<serde_json::Value>| {
+        let mut document: serde_json::Value =
+            serde_json::from_slice(&state(crate::config::STORE_VERSION, &with_sound)).unwrap();
+        if let Some(recency) = recency {
+            document["wallpaper_recency"] = recency;
+        }
+        crate::config::parse_boot_state(&serde_json::to_vec(&document).unwrap())
+    };
+    let (_, boot) = remembered(Some(json!(["/other", "/fixture"]))).unwrap();
     assert_eq!(
         boot.wallpapers
             .audio(std::path::Path::new("/fixture"))
             .volume,
         26
+    );
+    assert_eq!(
+        boot.wallpapers.recency_value().unwrap(),
+        Some(json!(["/other", "/fixture"])),
+        "the saved order is read"
+    );
+    for bad in [
+        None,
+        Some(json!(["/fixture"])),
+        Some(json!(["/fixture", "/fixture"])),
+        Some(json!(["/fixture", "/other", "/third"])),
+        Some(json!(["/fixture", "/third"])),
+        Some(json!("/fixture")),
+    ] {
+        assert!(remembered(bad.clone()).is_err(), "{bad:?}");
+    }
+    let mut document: serde_json::Value =
+        serde_json::from_slice(&state(crate::config::STORE_VERSION, &desired)).unwrap();
+    document["wallpaper_recency"] = json!([]);
+    assert!(
+        crate::config::parse_boot_state(&serde_json::to_vec(&document).unwrap()).is_err(),
+        "recency without records"
     );
     let mut grouped = desired.clone();
     grouped["groups"] = json!([{"id":"desk","members":["A"]}]);

@@ -28,7 +28,7 @@ impl Fixture {
             .unwrap();
         let store = Store::open(&directory).unwrap();
         let desired:Value = serde_json::from_slice(&Config::parse(br#"{"version":11,"assignments":[{"output":"Scene-A","project":"/fixture/scene","fps":37},{"output":"Scene-B","project":"/fixture/other","fps":21}]}"#).unwrap().encode().unwrap()).unwrap();
-        let clean = json!({"version":5,"revision":14,"runtime_active":false,"desired":desired,"confirmed":desired,"previous_confirmed":{"version":11,"assignments":[]},"enabled":["Scene-A","Scene-B"],"failures":{"Scene-B":{"code":"process-exited","message":"old failure remains factual"}}});
+        let clean = json!({"version":crate::config::STORE_VERSION,"revision":14,"runtime_active":false,"desired":desired,"confirmed":desired,"previous_confirmed":{"version":11,"assignments":[]},"enabled":["Scene-A","Scene-B"],"failures":{"Scene-B":{"code":"process-exited","message":"old failure remains factual"}}});
         assert!(matches!(
             store.replace(&serde_json::to_vec(&clean).unwrap()).unwrap(),
             Durability::Durable
@@ -1390,6 +1390,7 @@ fn start_after_logout_seeds_intent_and_creates_clean_service_epoch() {
         .record(intent::Intent {
             desired: fixture.clean["desired"].clone(),
             enabled: enabled.clone(),
+            wallpaper_recency: None,
         })
         .unwrap();
     drop(saved_intent);

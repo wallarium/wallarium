@@ -1,9 +1,10 @@
 //! Saved wallpaper records (decision `audio/sound-belongs-to-wallpaper`):
-//! the sound of each assigned wallpaper, keyed by its canonical base project
+//! the sound of each wallpaper, keyed by its canonical base project
 //! directory, and the keys of the assignments that show them.
 //!
-//! A record lives while its wallpaper is assigned or can return on rollback.
-//! Saved keys follow those assignments even after a project disappears.
+//! Unassigned wallpapers with an existing project directory keep their sound
+//! within the Store's byte limit (decision
+//! `audio/wallpaper-sound-remembered-after-unassign`).
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -230,7 +231,7 @@ impl WallpaperKeys {
 
     /// An unresolved selection can match the literal or expanded path of its
     /// project or a dependency.
-    fn retains(&self, key: &Path) -> bool {
+    pub(super) fn retains(&self, key: &Path) -> bool {
         self.entries().any(|entry| match &entry.key {
             SelectionKey::Resolved(known) => key == known.as_path(),
             SelectionKey::Unresolved(spellings) => spellings.contains(key),
@@ -289,8 +290,8 @@ impl Server {
     }
 
     /// Combines the saved records and the command's pending edits for the
-    /// next Store write. Drops records with no matching desired or rollback
-    /// assignment.
+    /// next Store write. Assigned and rollback keys stay current and may
+    /// outlive a missing directory. Other keys stay while the directory exists.
     pub(super) fn next_wallpapers(&self) -> (Wallpapers, WallpaperKeys) {
         let keys = self.wallpaper_keys.refreshed(
             &self.desired,
@@ -303,7 +304,8 @@ impl Server {
                 next.set(key.clone(), sound.clone());
             }
         }
-        next.retain(|key| keys.retains(key));
+        next.touch_matching(|key| keys.retains(key));
+        next.retain(|key| keys.retains(key) || key.is_dir());
         (next, keys)
     }
 
@@ -382,7 +384,7 @@ impl Server {
     }
 
     /// `set-wallpaper-audio` (decision `audio/sound-belongs-to-wallpaper`):
-    /// replaces the sound of the wallpaper `key` in one accepted revision.
+    /// replaces the sound of an assigned or remembered wallpaper in one revision.
     /// With no enabled output showing it the record is only stored; else
     /// every such output is rebuilt with the new sound and ends in its own
     /// terminal `transaction` (an output in recovery fails alone with
@@ -400,9 +402,9 @@ impl Server {
         };
         let sound =
             WallpaperAudio::from_wire(audio).map_err(|error| invalid(format!("{error:#}")))?;
-        if !self.wallpaper_assigned(&key) {
+        if !self.wallpaper_assigned(&key) && !self.wallpapers.contains(&key) {
             return Err(invalid(format!(
-                "wallpaper {} has no assignment; its key is status.wallpapers[].key",
+                "wallpaper {} has no assignment and no remembered record; its key is status.wallpapers[].key",
                 key.display()
             )));
         }
@@ -703,7 +705,7 @@ impl Server {
             .any(|name| self.wallpaper_key_of(name) == Some(key))
     }
 
-    /// `status.wallpapers`: every assigned wallpaper and every kept record,
+    /// `status.wallpapers`: every assigned wallpaper and every remembered record,
     /// in key order, with its saved sound and hosted playback state.
     pub(super) fn wallpaper_statuses(&self) -> Vec<wlr_control::protocol::WallpaperStatus> {
         let mut keys: BTreeSet<&Path> = self

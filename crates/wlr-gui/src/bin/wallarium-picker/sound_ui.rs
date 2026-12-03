@@ -39,9 +39,9 @@ pub struct SoundUi {
 
 /// Where the selected wallpaper's sound lives now.
 enum Target {
-    /// On monitors: the manager's record.
+    /// The manager's sound settings for an assigned or remembered wallpaper.
     Live { key: PathBuf, outputs: Vec<String> },
-    /// On no monitor: a draft.
+    /// A draft for a wallpaper without an assignment or saved sound.
     Draft { key: PathBuf },
 }
 

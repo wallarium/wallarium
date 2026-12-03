@@ -1,5 +1,5 @@
-//! Boot-independent user intent: desired assignments plus which outputs are
-//! enabled (decision `manager/intent-stored-outside-boot-store`).
+//! Boot-independent user intent: desired assignments, which outputs are enabled
+//! and remembered wallpaper sound (decision `manager/intent-stored-outside-boot-store`).
 //!
 //! The per-boot Store (`--state-dir`, `$XDG_RUNTIME_DIR/wallarium/store` in the
 //! release launcher, so it ends with the runtime directory) keeps runtime
@@ -17,18 +17,20 @@ use serde_json::{Value, json};
 
 use crate::config::{
     CURRENT_VERSION, Durability, INTENT_FILE, MAX_BYTES, RuntimeConfig, STORE_VERSION, Store,
+    Wallpapers,
 };
 
 /// Current `intent.json` schema, containing a current-version desired
-/// document with its `wallpapers` records.
-const SCHEMA: u64 = 8;
+/// document and the recency of its `wallpapers` records.
+const SCHEMA: u64 = 9;
 
 /// The saved intent: a desired document (`desired.json` form, with the
-/// optional `manager` section) and the enabled outputs.
+/// optional `manager` section), the enabled outputs and wallpaper recency.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Intent {
     pub(crate) desired: Value,
     pub(crate) enabled: BTreeSet<String>,
+    pub(crate) wallpaper_recency: Option<Value>,
 }
 
 impl Intent {
@@ -36,12 +38,18 @@ impl Intent {
         Self {
             desired: json!({"version":CURRENT_VERSION,"assignments":[]}),
             enabled: BTreeSet::new(),
+            wallpaper_recency: None,
         }
     }
 
     /// Validates and canonicalizes the desired state and its enabled outputs.
-    fn checked(desired: Value, enabled: BTreeSet<String>) -> Result<Self> {
-        let desired = crate::config::canonical_desired(&desired)
+    fn checked(
+        desired: &Value,
+        enabled: BTreeSet<String>,
+        wallpaper_recency: Option<Value>,
+    ) -> Result<Self> {
+        Wallpapers::from_saved(desired, wallpaper_recency.as_ref())?;
+        let desired = crate::config::canonical_desired(desired)
             .context("saved intent has an invalid desired state")?;
         let config = RuntimeConfig::parse_saved(&serde_json::to_vec(&desired)?)?;
         let outputs: BTreeSet<&str> = config
@@ -53,33 +61,47 @@ impl Intent {
             enabled.iter().all(|name| outputs.contains(name.as_str())),
             "saved intent enables an output without an assignment"
         );
-        Ok(Self { desired, enabled })
+        Ok(Self {
+            desired,
+            enabled,
+            wallpaper_recency,
+        })
     }
 
     fn decode(value: Value) -> Result<Self> {
         let fields = value.as_object().context("saved intent is not an object")?;
         ensure!(
-            fields.len() == 3
+            fields.len() == 3 + usize::from(fields.contains_key("wallpaper_recency"))
                 && ["schema", "desired", "enabled"]
                     .iter()
                     .all(|key| fields.contains_key(*key)),
             "saved intent has unknown or missing fields"
         );
         let enabled = enabled_set(&value["enabled"])?;
-        Self::checked(value["desired"].clone(), enabled)
+        Self::checked(
+            &value["desired"],
+            enabled,
+            fields.get("wallpaper_recency").cloned(),
+        )
     }
 
     fn encode(&self) -> Result<Vec<u8>> {
-        Ok(serde_json::to_vec_pretty(
-            &json!({"schema":SCHEMA,"desired":self.desired,"enabled":self.enabled}),
-        )?)
+        let mut doc = json!({"schema":SCHEMA,"desired":self.desired,"enabled":self.enabled});
+        self.store_recency_into(&mut doc);
+        Ok(serde_json::to_vec_pretty(&doc)?)
     }
 
-    /// Whether anything would start from this intent.
-    pub(crate) fn has_assignments(&self) -> bool {
-        self.desired["assignments"]
-            .as_array()
-            .is_some_and(|assignments| !assignments.is_empty())
+    fn store_recency_into(&self, doc: &mut Value) {
+        if let Some(recency) = &self.wallpaper_recency {
+            doc["wallpaper_recency"] = recency.clone();
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.wallpaper_recency.is_none()
+            && self.desired["assignments"]
+                .as_array()
+                .is_some_and(Vec::is_empty)
     }
 }
 
@@ -150,12 +172,13 @@ impl IntentStore {
 /// manager restores it exactly like a Store of this boot. Nothing is written
 /// for an empty intent or when this boot already has a Store.
 pub(crate) fn seed_boot_store(boot: &Store, intent: &Intent) -> Result<bool> {
-    if boot.read()?.is_some() || !intent.has_assignments() {
+    if boot.read()?.is_some() || intent.is_empty() {
         return Ok(false);
     }
     let empty = json!({"version":CURRENT_VERSION,"assignments":[]});
-    let doc = json!({"version":STORE_VERSION,"revision":0,"confirmed":empty,"previous_confirmed":empty,
+    let mut doc = json!({"version":STORE_VERSION,"revision":0,"confirmed":empty,"previous_confirmed":empty,
         "desired":intent.desired,"enabled":intent.enabled,"runtime_active":false,"failures":{}});
+    intent.store_recency_into(&mut doc);
     crate::config::recovery_state(&serde_json::to_vec(&doc)?)
         .context("saved intent does not form a valid boot Store")?;
     match boot.replace(&serde_json::to_vec_pretty(&doc)?)? {

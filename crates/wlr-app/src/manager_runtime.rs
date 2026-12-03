@@ -3428,17 +3428,50 @@ impl Server {
         // Machine-wide power settings live in the desired document; written
         // only when they differ from the defaults.
         self.desktop.manager().store_into(&mut desired);
-        let (wallpapers, wallpaper_keys) = self.next_wallpapers();
-        wallpapers.store_into(&mut desired)?;
-        let doc = json!({"version":crate::config::STORE_VERSION,"revision":revision,
+        let (mut wallpapers, wallpaper_keys) = self.next_wallpapers();
+        let mut doc = json!({"version":crate::config::STORE_VERSION,"revision":revision,
             "confirmed":serde_json::from_slice::<Value>(&confirmed.unwrap_or(&current).encode()?)?,
             "previous_confirmed":serde_json::from_slice::<Value>(&current.encode()?)?,
             "desired":desired,
             "enabled":self.enabled,"runtime_active":runtime_active,"failures":failures});
+        let protected = |key: &Path| {
+            wallpaper_keys.retains(key)
+                || self
+                    .pending_wallpapers
+                    .as_ref()
+                    .is_some_and(|edits| edits.contains_key(key))
+        };
+        let mut evicted = Vec::new();
+        let bytes = loop {
+            wallpapers.store_into(&mut doc["desired"])?;
+            if let Some(recency) = wallpapers.recency_value()? {
+                doc["wallpaper_recency"] = recency;
+            } else {
+                doc.as_object_mut()
+                    .expect("manager Store document is an object")
+                    .remove("wallpaper_recency");
+            }
+            let bytes = serde_json::to_vec_pretty(&doc)?;
+            let excess = bytes.len().saturating_sub(crate::config::MAX_BYTES);
+            if excess == 0 {
+                break bytes;
+            }
+            let batch = wallpapers.evict_least_recent(excess, protected)?;
+            ensure!(!batch.is_empty(), "manager metadata exceeds byte limit");
+            evicted.extend(batch);
+        };
         if let Some(epoch) = &mut self.service_epoch {
             epoch.prepare_store(&self.store, &doc)?;
         }
-        match self.store.replace(&serde_json::to_vec_pretty(&doc)?)? {
+        let durability = self.store.replace(&bytes)?;
+        for key in evicted {
+            eprintln!(
+                "manager: wallpaper sound record {} evicted: the saved state would exceed {} bytes",
+                key.display(),
+                crate::config::MAX_BYTES,
+            );
+        }
+        match durability {
             Durability::Durable => {
                 self.wallpapers = wallpapers;
                 self.wallpaper_keys = wallpaper_keys;
@@ -3473,6 +3506,7 @@ impl Server {
                     if let Err(error) = intent.record(intent::Intent {
                         desired: doc["desired"].clone(),
                         enabled: self.enabled.clone(),
+                        wallpaper_recency: doc.get("wallpaper_recency").cloned(),
                     }) {
                         eprintln!("manager: saving boot-independent intent failed: {error:#}");
                     }
