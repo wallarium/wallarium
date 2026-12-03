@@ -1,11 +1,10 @@
 //! Monitor lifecycle tests against fixtures in the gate's isolated Pulse server.
-mod support;
 
 use std::{
     thread,
     time::{Duration, Instant},
 };
-use support::{OwnedModule, OwnedNullSink, pactl};
+use wlr_audio::test_support::{self, OwnedModule, OwnedNullSink, pactl};
 use wlr_audio::{MonitorCapture, MonitorTarget, SpectrumSnapshot, SpectrumState};
 
 fn until(
@@ -35,7 +34,7 @@ fn zero(snapshot: &SpectrumSnapshot) {
 #[test]
 #[ignore = "needs the gate's isolated Pulse server (PULSE_SERVER) for its own sink and source"]
 fn owned_monitor_disconnect_reconnect_and_input_rejection() {
-    let server = support::server();
+    let server = test_support::server();
     let default_sink = pactl(&server, &["get-default-sink"]);
     let default_source = pactl(&server, &["get-default-source"]);
     let mut sink = OwnedNullSink::create(format!("wlr_audio_test_monitor_{}", std::process::id()));
@@ -139,7 +138,7 @@ fn owned_monitor_disconnect_reconnect_and_input_rejection() {
 }
 /// Source-outputs (record streams) currently attached to `source`, by `pactl` short listing.
 fn record_streams_on(source: &str) -> usize {
-    let server = support::server();
+    let server = test_support::server();
     let index = pactl(&server, &["list", "short", "sources"])
         .lines()
         .find(|line| line.split('\t').nth(1) == Some(source))

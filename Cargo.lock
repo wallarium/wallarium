@@ -5856,6 +5856,7 @@ dependencies = [
  "libpulse-binding",
  "rustfft",
  "thiserror 2.0.18",
+ "wlr-audio",
 ]
 
 [[package]]

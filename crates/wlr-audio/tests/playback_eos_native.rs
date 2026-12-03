@@ -1,13 +1,11 @@
 //! Native playback drain on a 48 kHz, unity-gain, f32 null sink in the gate's
 //! isolated Pulse server. The captured marker proves the tail reached the monitor.
-mod support;
-
 use std::{
     num::NonZeroU64,
     thread,
     time::{Duration, Instant},
 };
-use support::OwnedNullSink;
+use wlr_audio::test_support::OwnedNullSink;
 use wlr_audio::{
     BLOCK_FRAMES, CHANNELS, MonitorCapture, MonitorRawLimits, MonitorTarget, Playback,
     PlaybackOptions, SAMPLE_RATE, SubmitStatus,

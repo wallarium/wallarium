@@ -15,6 +15,8 @@ mod scene_spectrum;
 mod sim;
 mod spectrum;
 pub mod tempo;
+#[cfg(feature = "test-support")]
+pub mod test_support;
 pub use monitor::{
     MonitorCapture, MonitorFailure, MonitorFailureKind, MonitorTarget, SceneMonitorCapture,
 };

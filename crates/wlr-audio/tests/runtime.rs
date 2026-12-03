@@ -1,13 +1,10 @@
 //! Playback and recovery tests on the ignored-test gate's isolated Pulse server.
-mod support;
 
 use std::{
-    path::Path,
-    process::Command,
     thread,
     time::{Duration, Instant},
 };
-use support::{OwnedNullSink, pactl, server};
+use wlr_audio::test_support::{OwnedNullSink, kill_sink_input, server, sink_inputs};
 use wlr_audio::{
     MonitorCapture, MonitorTarget, Playback, PlaybackOptions, SpectrumSnapshot, SpectrumState,
     SubmitStatus,
@@ -236,80 +233,6 @@ fn missing_sink_fault_retires_without_cleanup_failure() {
         "RETIRE_RUNTIME operational_fault={:?}; cleanup=Ok; state=Failed; repeated_retire=Ok; PCM_submitted=0",
         report.operational_fault
     );
-}
-
-fn sink_index(name: &str) -> u32 {
-    pactl(&server(), &["list", "short", "sinks"])
-        .lines()
-        .find_map(|line| {
-            let mut fields = line.split('\t');
-            let index = fields.next()?;
-            (fields.next() == Some(name)).then(|| index.parse().expect("numeric sink index"))
-        })
-        .expect("owned sink exists")
-}
-
-fn sink_inputs(name: &str) -> Vec<u32> {
-    let sink = sink_index(name).to_string();
-    pactl(&server(), &["list", "short", "sink-inputs"])
-        .lines()
-        .filter_map(|line| {
-            let mut fields = line.split('\t');
-            let index = fields.next()?;
-            (fields.next() == Some(sink.as_str()))
-                .then(|| index.parse().expect("numeric sink-input index"))
-        })
-        .collect()
-}
-
-/// Kills one sink input on the gate's server, as `pa_context_kill_sink_input` would: its
-/// client gets "Entity killed". pactl has no kill command, so the stream node behind the
-/// input is destroyed through the PipeWire socket next to the Pulse socket.
-fn kill_sink_input(index: u32) {
-    let server = server();
-    let listing = pactl(&server, &["list", "sink-inputs"]);
-    let node = listing
-        .split("Sink Input #")
-        .find_map(|block| {
-            let (header, properties) = block.split_once('\n')?;
-            (header.trim() == index.to_string()).then(|| {
-                properties.lines().find_map(|line| {
-                    line.trim()
-                        .strip_prefix("object.id = \"")?
-                        .strip_suffix('"')
-                        .map(str::to_owned)
-                })
-            })?
-        })
-        .unwrap_or_else(|| panic!("sink input {index} with a PipeWire node id"));
-    let remote = Path::new(server.strip_prefix("unix:").expect("checked by server()"))
-        .parent()
-        .and_then(Path::parent)
-        .expect("the gate's socket is <runtime dir>/pulse/native")
-        .join("pipewire-0");
-    let output = Command::new("pw-cli")
-        .arg("-r")
-        .arg(&remote)
-        .args(["destroy", &node])
-        .output()
-        .expect("run pw-cli");
-    assert!(
-        output.status.success(),
-        "pw-cli destroy {node} failed: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    // pw-cli also exits 0 when no object matched: wait for the input to go away.
-    let deadline = Instant::now() + Duration::from_secs(3);
-    while pactl(&server, &["list", "short", "sink-inputs"])
-        .lines()
-        .any(|line| line.split('\t').next() == Some(index.to_string().as_str()))
-    {
-        assert!(
-            Instant::now() < deadline,
-            "sink input {index} survived destroying node {node}"
-        );
-        thread::sleep(Duration::from_millis(10));
-    }
 }
 
 fn daily_retire(playback: &mut Playback) {

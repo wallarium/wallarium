@@ -5,7 +5,10 @@ use std::{
     os::unix::fs::{DirBuilderExt, OpenOptionsExt},
     process::{Command, Stdio},
 };
-use wlr_audio::MonitorTarget;
+use wlr_audio::{
+    MonitorTarget,
+    test_support::{kill_sink_input, sink_inputs},
+};
 
 #[test]
 #[ignore = "requires explicit test-owned Pulse sink, enforced CEF helper/runtime and Vulkan"]
@@ -55,7 +58,7 @@ fn monitor_listener_proof(startup_muted: bool) -> Result<()> {
     );
     if startup_muted {
         anyhow::ensure!(
-            owned_sink_inputs(&sink)?.is_empty(),
+            sink_inputs(&sink).is_empty(),
             "owned sink must be idle before muted page"
         );
     }
@@ -81,7 +84,7 @@ fn monitor_listener_proof(startup_muted: bool) -> Result<()> {
 
         if startup_muted {
             anyhow::ensure!(
-                owned_sink_inputs(&sink)?.is_empty(),
+                sink_inputs(&sink).is_empty(),
                 "authored muted page created a native stream"
             );
         }
@@ -168,7 +171,7 @@ fn monitor_listener_proof(startup_muted: bool) -> Result<()> {
                     );
                     first_tone = Some(captured_at);
                     if startup_muted {
-                        let inputs = owned_sink_inputs(&sink)?;
+                        let inputs = sink_inputs(&sink);
                         anyhow::ensure!(
                             inputs.len() == 1,
                             "only external producer may own a native input during muted reaction"
@@ -235,7 +238,7 @@ fn monitor_listener_proof(startup_muted: bool) -> Result<()> {
                     if matched {
                         if startup_muted {
                             anyhow::ensure!(
-                                owned_sink_inputs(&sink)?.len() == 1,
+                                sink_inputs(&sink).len() == 1,
                                 "muted page introduced authored native playback"
                             );
                         }
@@ -272,7 +275,7 @@ fn monitor_listener_proof(startup_muted: bool) -> Result<()> {
         if startup_muted {
             let deadline = Instant::now() + Duration::from_secs(1);
             let quiet = (|| -> Result<()> {
-                while !owned_sink_inputs(&sink)?.is_empty() {
+                while !sink_inputs(&sink).is_empty() {
                     anyhow::ensure!(
                         Instant::now() < deadline,
                         "external producer input survived shutdown"
@@ -425,36 +428,6 @@ fn actual_authored_web_pcm_to_native_playback_to_independent_monitor() -> Result
     finish(result, cleanup)
 }
 
-fn owned_sink_inputs(sink: &str) -> Result<Vec<u32>> {
-    let list = |kind: &str| -> Result<String> {
-        let result = Command::new("/usr/bin/timeout")
-            .args(["2s", "/usr/bin/pactl", "list", "short", kind])
-            .output()?;
-        anyhow::ensure!(
-            result.status.success(),
-            "bounded ownedsink inventory failed"
-        );
-        Ok(String::from_utf8(result.stdout)?)
-    };
-    let sinks = list("sinks")?;
-    let sink_index = sinks
-        .lines()
-        .find_map(|line| {
-            let mut fields = line.split_whitespace();
-            let index = fields.next()?;
-            (fields.next()? == sink).then_some(index)
-        })
-        .context("test-owned sink missing")?;
-    list("sink-inputs")?
-        .lines()
-        .filter_map(|line| {
-            let mut fields = line.split_whitespace();
-            let index = fields.next()?;
-            (fields.next()? == sink_index).then(|| index.parse::<u32>())
-        })
-        .collect::<std::result::Result<Vec<_>, _>>()
-        .map_err(anyhow::Error::from)
-}
 fn prove_fault_isolated_from_paint(
     playback: &mut WebPlayback,
     monitor: &MonitorCapture,
@@ -462,9 +435,7 @@ fn prove_fault_isolated_from_paint(
     gpu: &wlr_render::Gpu,
     renderer: &mut wlr_render::FrameRenderer,
 ) -> Result<()> {
-    let helper = std::env::var_os("WLR_AUDIO_KILL_INPUT_HELPER")
-        .context("trusted exact-index kill helper required for native fault proof")?;
-    let inputs = owned_sink_inputs(sink)?;
+    let inputs = sink_inputs(sink);
     anyhow::ensure!(
         inputs.len() == 1,
         "fault injection requires exactly one ownedsink stream"
@@ -481,36 +452,25 @@ fn prove_fault_isolated_from_paint(
         .context("positive native generation missing")?
         .generation;
     let killed = Instant::now();
-    let mut child = Command::new("/usr/bin/timeout")
-        .arg("4s")
-        .arg(helper)
-        .arg(inputs[0].to_string())
-        .stdin(Stdio::null())
-        .spawn()?;
-    let removal = (|| -> Result<()> {
+    std::thread::scope(|s| -> Result<()> {
+        let kill = s.spawn(|| kill_sink_input(inputs[0]));
         let deadline = Instant::now() + Duration::from_secs(4);
         loop {
-            // Continue servicing production ingress while the native helper verifies
-            // removal (its own3s deadline); no test-induced PCM starvation.
+            // Continue servicing production ingress while the kill thread waits for the
+            // input to disappear (its own 3s deadline); no test-induced PCM starvation.
+            // An early return still joins the thread when the scope ends.
             playback.update()?;
-            if let Some(status) = child.try_wait()? {
-                anyhow::ensure!(status.success(), "owned sink-input kill helper failed");
-                return Ok(());
+            if kill.is_finished() {
+                return kill
+                    .join()
+                    .map_err(|_| anyhow::anyhow!("owned sink-input kill failed"));
             }
-            anyhow::ensure!(Instant::now() < deadline, "native kill helper exceeded4s");
+            anyhow::ensure!(Instant::now() < deadline, "sink-input kill exceeded 4s");
             std::thread::sleep(playback.update_interval());
         }
-    })();
-    let cleanup = (|| -> Result<()> {
-        if child.try_wait()?.is_none() {
-            child.kill()?;
-        }
-        child.wait()?;
-        Ok(())
-    })();
-    finish(removal, cleanup)?;
+    })?;
     anyhow::ensure!(
-        owned_sink_inputs(sink)?.is_empty(),
+        sink_inputs(sink).is_empty(),
         "retirement did not expose native0 before recovery"
     );
     let band = |hz: f64| ((hz / 20.).ln() / 1000_f64.ln() * 64.).floor() as usize;
@@ -596,7 +556,7 @@ fn prove_fault_isolated_from_paint(
         }
         std::thread::sleep(playback.update_interval());
     }
-    let ids = owned_sink_inputs(sink)?;
+    let ids = sink_inputs(sink);
     anyhow::ensure!(
         ids.len() == 1 && ids[0] != inputs[0],
         "recovery did not create exactly one NEW native input"
