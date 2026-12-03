@@ -115,7 +115,8 @@ SHADER_WORKER_HELPER = re.compile(r'\bworker\(\)')
 APPOINTMENT = re.compile(r'(?i:appoint|evidence|fresh|\bbind)|\bRoot\b|\bSHA(256)?\b|procfd')
 LOCAL = re.compile(r'Steam|Workshop|corpus|Rick|private|local real|local Scene|receipt|original',
                    re.I)
-LOCAL_ENV = re.compile(r'CORPUS|PROJECT|ASSETS|REAL_|_SOURCE|LOCAL_C')
+# A REAL_SINK is a real output device (an appointment), not local content.
+LOCAL_ENV = re.compile(r'CORPUS|PROJECT|ASSETS|REAL_(?!SINK)|_SOURCE|LOCAL_C')
 
 
 @dataclasses.dataclass
@@ -181,14 +182,6 @@ def classify(test: IgnoredTest) -> str:
     if (re.search(r'CEF|Chromium|browser|\bhelper\b', reason, re.I)
             or any(v.startswith(("WLR_CEF_", "WLR_WEB_")) for v in env)):
         return "cef"
-    # "Pulse" capitalised is the sound server; a lowercase pulse is the scene effect.
-    if (re.search(r'(?i:\bsink\b|monitor)|\bPulse\b', reason)
-            or any(v.startswith("WLR_AUDIO_") or v.endswith("_SINK") for v in env)):
-        if LOCAL.search(reason) or any(LOCAL_ENV.search(v) for v in env if "SINK" not in v):
-            return "local-content"
-        if env - PROVIDED_ENV:
-            return "appointment"
-        return "audio"
     if re.search(r'X server|Wayland', reason):
         return "desktop"
     if APPOINTMENT.search(reason):
@@ -197,6 +190,10 @@ def classify(test: IgnoredTest) -> str:
         return "local-content"
     if env - PROVIDED_ENV:
         return "appointment"
+    # "Pulse" capitalised is the sound server; a lowercase pulse is the scene effect.
+    if (re.search(r'(?i:\bsink\b|monitor)|\bPulse\b', reason)
+            or any(v.startswith("WLR_AUDIO_") or v.endswith("_SINK") for v in env)):
+        return "audio"
     if env & {"WLR_SCRIPT_WORKER_BIN", "WLR_APP_SCRIPT_WORKER"}:
         return "script-worker"
     if "WLR_SHADER_WORKER" in env or test.calls_shader_worker:

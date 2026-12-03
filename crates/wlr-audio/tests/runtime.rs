@@ -2,6 +2,8 @@
 mod support;
 
 use std::{
+    path::Path,
+    process::Command,
     thread,
     time::{Duration, Instant},
 };
@@ -260,56 +262,54 @@ fn sink_inputs(name: &str) -> Vec<u32> {
         .collect()
 }
 
-#[cfg(target_os = "linux")]
+/// Kills one sink input on the gate's server, as `pa_context_kill_sink_input` would: its
+/// client gets "Entity killed". pactl has no kill command, so the stream node behind the
+/// input is destroyed through the PipeWire socket next to the Pulse socket.
 fn kill_sink_input(index: u32) {
-    use libpulse_binding::{
-        context::{Context, FlagSet, State},
-        mainloop::standard::{IterateResult, Mainloop},
-    };
-    use std::{cell::Cell, rc::Rc};
-
-    let mut mainloop = Mainloop::new().expect("allocate Pulse mainloop");
-    let mut context =
-        Context::new(&mainloop, "wlr-audio-runtime-test").expect("allocate Pulse context");
-    context
-        .connect(Some(&server()), FlagSet::NOAUTOSPAWN, None)
-        .expect("connect to the gate's Pulse server");
+    let server = server();
+    let listing = pactl(&server, &["list", "sink-inputs"]);
+    let node = listing
+        .split("Sink Input #")
+        .find_map(|block| {
+            let (header, properties) = block.split_once('\n')?;
+            (header.trim() == index.to_string()).then(|| {
+                properties.lines().find_map(|line| {
+                    line.trim()
+                        .strip_prefix("object.id = \"")?
+                        .strip_suffix('"')
+                        .map(str::to_owned)
+                })
+            })?
+        })
+        .unwrap_or_else(|| panic!("sink input {index} with a PipeWire node id"));
+    let remote = Path::new(server.strip_prefix("unix:").expect("checked by server()"))
+        .parent()
+        .and_then(Path::parent)
+        .expect("the gate's socket is <runtime dir>/pulse/native")
+        .join("pipewire-0");
+    let output = Command::new("pw-cli")
+        .arg("-r")
+        .arg(&remote)
+        .args(["destroy", &node])
+        .output()
+        .expect("run pw-cli");
+    assert!(
+        output.status.success(),
+        "pw-cli destroy {node} failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    // pw-cli also exits 0 when no object matched: wait for the input to go away.
     let deadline = Instant::now() + Duration::from_secs(3);
-    let mut iterate = || {
+    while pactl(&server, &["list", "short", "sink-inputs"])
+        .lines()
+        .any(|line| line.split('\t').next() == Some(index.to_string().as_str()))
+    {
         assert!(
             Instant::now() < deadline,
-            "Pulse kill-sink-input {index} timed out"
+            "sink input {index} survived destroying node {node}"
         );
-        assert!(
-            matches!(mainloop.iterate(false), IterateResult::Success(_)),
-            "Pulse mainloop failed while retiring input {index}"
-        );
-        thread::sleep(Duration::from_millis(1));
-    };
-    while !matches!(
-        context.get_state(),
-        State::Ready | State::Failed | State::Terminated
-    ) {
-        iterate();
+        thread::sleep(Duration::from_millis(10));
     }
-    assert_eq!(
-        context.get_state(),
-        State::Ready,
-        "Pulse context unavailable"
-    );
-    let completed = Rc::new(Cell::new(None));
-    let reply = Rc::clone(&completed);
-    let _operation = context
-        .introspect()
-        .kill_sink_input(index, move |success| reply.set(Some(success)));
-    while completed.get().is_none() {
-        iterate();
-    }
-    assert_eq!(
-        completed.get(),
-        Some(true),
-        "could not retire input {index}"
-    );
 }
 
 fn daily_retire(playback: &mut Playback) {
@@ -331,7 +331,6 @@ fn daily_wait_failed(playback: &Playback) {
     }
     assert_eq!(playback.snapshot().state, wlr_audio::PlaybackState::Failed);
 }
-#[cfg(target_os = "linux")]
 fn daily_probe(playback: &Playback, monitor: &MonitorCapture, frames: &mut u64, marker: bool) {
     let start = Instant::now();
     let frequencies = if marker {
@@ -419,7 +418,6 @@ fn daily_probe(playback: &Playback, monitor: &MonitorCapture, frames: &mut u64, 
     );
 }
 #[test]
-#[cfg(target_os = "linux")]
 #[ignore = "needs the gate's isolated Pulse server (PULSE_SERVER) for its own null sink"]
 fn daily_owned_sink_explicit_generation_recovery() {
     let mut sink = OwnedNullSink::create(format!("wlr_audio_test_daily_{}", std::process::id()));

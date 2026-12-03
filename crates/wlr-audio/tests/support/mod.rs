@@ -14,7 +14,11 @@ pub(super) fn server() -> String {
 
 fn pactl_command(server: &str, args: &[&str]) -> Command {
     let mut command = Command::new("pactl");
-    command.args(["--server", server]).args(args);
+    // Untranslated labels: runtime.rs reads the long sink-input listing.
+    command
+        .env("LC_ALL", "C")
+        .args(["--server", server])
+        .args(args);
     command
 }
 
