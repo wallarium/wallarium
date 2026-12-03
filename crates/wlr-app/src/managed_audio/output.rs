@@ -19,7 +19,7 @@ use wlr_audio::{
 };
 
 use super::{
-    BLOCK, CutReceipt, Gain, MAX_OUTPUT_LEAD, NATIVE_BUFFER, SERVICE_BOUND, START_FRAMES,
+    BLOCK, CutReceipt, Gain, LOST, MAX_OUTPUT_LEAD, NATIVE_BUFFER, SERVICE_BOUND, START_FRAMES,
     SourceKey,
     ipc::{Boundary, End, MAX_PACKET, Observation, Writer},
     mixer::LayerId,
@@ -32,6 +32,9 @@ use super::{
 #[cfg(test)]
 use super::RESERVE_CAP_FRAMES;
 const TICK: Duration = Duration::from_millis(5);
+/// While idle on pause, only the clock publication needs a wake. A quarter
+/// of the loss bound leaves room for scheduler delay and a missed observation.
+const PAUSED_CLOCK_PERIOD: Duration = Duration::from_millis(LOST.as_millis() as u64 / 4);
 /// Producer blocks one actor tick admits into a reserve at most (`fill`).
 const FILL_BLOCKS: usize = 8;
 const TERMINAL_DELIVERY_BOUND: Duration = Duration::from_millis(100);
@@ -80,6 +83,8 @@ pub(crate) struct Preparation {
 }
 
 pub(crate) enum Command {
+    /// Wake an actor waiting for commands and stop it as the cancellation flag would.
+    Stop,
     InitialPresented(NonZeroU64),
     Prepare(Box<Preparation>),
     CancelPreparation(NonZeroU64),
@@ -516,6 +521,11 @@ impl Output {
     }
     pub(crate) fn stop(&self) {
         self.cancelled.store(true, Ordering::Release);
+        // A full queue already wakes the actor, which will see the flag.
+        // A disconnected receiver means the actor has already exited.
+        match self.commands.try_send(Command::Stop) {
+            Ok(()) | Err(TrySendError::Full(_) | TrySendError::Disconnected(_)) => {}
+        }
     }
 
     /// Cancels every output before waiting under one deadline. Returns the
@@ -1048,6 +1058,7 @@ impl Running {
 
     fn command(&mut self, command: Command) -> Result<()> {
         match command {
+            Command::Stop => self.stop(),
             Command::InitialPresented(request) => {
                 ensure!(
                     request == self.initial.request && !self.initial_presented,
@@ -1249,6 +1260,38 @@ impl Running {
             self.fault = Some(message);
         }
         self.stop();
+    }
+
+    fn next_wait(&self, now: Instant) -> Duration {
+        // Startup, finish, handoff and retirement still need their regular
+        // service tick. A pending native error is also judged on that tick.
+        if !self.paused
+            || self.stopped
+            || matches!(self.path, Path::Initial(_))
+            || self.finish.is_some()
+            || self.candidate.is_some()
+            || !self.retired.is_empty()
+            || self.cancelling.is_some()
+            || self.cut_deadline.is_some()
+            || self.retirement_requested.is_some()
+            || self.recovery.retiring.is_some()
+            || self.recovery.native_error.is_some()
+        {
+            return TICK;
+        }
+
+        let clock_deadline = self.clock_at.map_or(now, |at| at + PAUSED_CLOCK_PERIOD);
+        // Keep a minimum wait when a clock publication is due but has not
+        // been sent. A due backoff, on the other hand, advances on the tick.
+        let clock_wait = clock_deadline.saturating_duration_since(now).max(TICK);
+        if let Some(Episode {
+            phase: Phase::Backoff { until },
+            ..
+        }) = self.path.episode()
+        {
+            return clock_wait.min(until.saturating_duration_since(now));
+        }
+        clock_wait
     }
 
     fn tick(&mut self, now: Instant) -> Result<()> {
@@ -2298,7 +2341,7 @@ fn run(
         if cancelled.load(Ordering::Acquire) {
             actor.stop();
         }
-        match commands.recv_timeout(TICK) {
+        match commands.recv_timeout(actor.next_wait(Instant::now())) {
             Ok(command) if !actor.stopped => {
                 if let Err(error) = actor.command(command) {
                     actor.fail(error);
@@ -2307,8 +2350,8 @@ fn run(
             Ok(_) | Err(mpsc::RecvTimeoutError::Timeout) => {}
             Err(mpsc::RecvTimeoutError::Disconnected) => actor.stop(),
         }
-        // Stop cannot sit behind an unbounded queue: capacity is eight. Every
-        // iteration still services the output once, independent of IPC activity.
+        // The cancellation flag bypasses queued commands even if the wake
+        // could not be enqueued. Each wake services or retires the output once.
         if !actor.stopped {
             if let Err(error) = actor
                 .tick(Instant::now())

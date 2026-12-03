@@ -679,64 +679,114 @@ fn cancelling_a_continuation_keeps_the_live_source_and_clock() {
     }
 }
 
+struct ClockRig {
+    // Drop the gate first so the held producer can join even on unwind.
+    _gate: Gate,
+    actor: Running,
+    sink: SimulatedOutput,
+    socket: UnixDatagram,
+    events: Receiver<Event>,
+    identity: Identity,
+    domain: Domain,
+    base: Instant,
+}
+
+impl ClockRig {
+    fn new() -> Self {
+        let base = Instant::now();
+        let key = SourceKey::new(1, 1).unwrap();
+        let identity = Identity::new(1, TOKEN).unwrap();
+        let (active_clock, socket) = Writer::pair(identity).unwrap();
+        socket.set_nonblocking(true).unwrap();
+        let sink = SimulatedOutput::new(base).unwrap();
+        let output =
+            AudioOutput::open_simulated(&sink, super::super::NATIVE_BUFFER, UNDERRUN_POLICY)
+                .unwrap();
+        let generation = NonZeroU64::new(output.snapshot().generation).unwrap();
+        let (active, release) = Worker::cpu_held(key);
+        let (events, event_receiver) = mpsc::sync_channel(64);
+        // Actor and renderer share one fixed monotonic mapping of simulated time.
+        let domain = || Domain::from_bracket(base, 1_000_000_000_000, base).unwrap();
+        let renderer_domain = domain();
+        let actor = Running {
+            initial: key,
+            initial_presented: true,
+            initial_ready: true,
+            active,
+            candidate: None,
+            retired: Vec::new(),
+            path: Path::Started(Box::new(Started {
+                handoff: Handoff::new(
+                    generation,
+                    Reserve::new(key, Gain::new(1., false).unwrap(), RESERVE_CAP_FRAMES).unwrap(),
+                ),
+                native: Some(output),
+                episode: None,
+            })),
+            group: crate::audio::GroupClient::cpu_held(),
+            sink: None,
+            started: false,
+            paused: false,
+            stopped: false,
+            fault: None,
+            clock_at: None,
+            cut_deadline: None,
+            retirement_requested: None,
+            cancelling: None,
+            last_cancelled: None,
+            finish: None,
+            active_request: key.request,
+            active_clock,
+            stall: Stall::default(),
+            clock_domain: domain(),
+            events: Events {
+                sender: events,
+                wake: crate::wake::Waker::new().unwrap(),
+            },
+            sound: SoundHub::default(),
+            recovery: Recovery::simulated(Vec::new()),
+            rate: RateControl::default(),
+        };
+        Self {
+            _gate: Gate(release),
+            actor,
+            sink,
+            socket,
+            events: event_receiver,
+            identity,
+            domain: renderer_domain,
+            base,
+        }
+    }
+
+    fn service(&mut self, now: Instant, ordinal: &mut u64, renderer: &mut MediaClock) {
+        self.sink.set_now(now);
+        self.sink.refresh(now);
+        top_up(&mut self.actor, ordinal);
+        self.actor.tick(now).unwrap();
+        self.actor.reap_retired().unwrap();
+        let mut pending = VecDeque::new();
+        drain(&self.socket, self.identity, now, &mut pending);
+        for (_, snapshot) in pending {
+            renderer.apply(snapshot).unwrap();
+        }
+    }
+}
+
 #[test]
 fn renderer_clock_stays_fresh_with_actor_and_sink_on_simulated_time() {
-    let base = Instant::now();
-    let key = SourceKey::new(1, 1).unwrap();
-    let identity = Identity::new(1, TOKEN).unwrap();
-    let (active_clock, socket) = Writer::pair(identity).unwrap();
-    socket.set_nonblocking(true).unwrap();
-    let sink = SimulatedOutput::new(base).unwrap();
-    let output =
-        AudioOutput::open_simulated(&sink, super::super::NATIVE_BUFFER, UNDERRUN_POLICY).unwrap();
-    let generation = NonZeroU64::new(output.snapshot().generation).unwrap();
-    let (active, release) = Worker::cpu_held(key);
-    let (events, event_receiver) = mpsc::sync_channel(64);
-    // Actor and renderer share one fixed monotonic mapping of simulated time.
-    let domain = || Domain::from_bracket(base, 1_000_000_000_000, base).unwrap();
-    let renderer_domain = domain();
-    let mut actor = Running {
-        initial: key,
-        initial_presented: true,
-        initial_ready: true,
-        active,
-        candidate: None,
-        retired: Vec::new(),
-        path: Path::Started(Box::new(Started {
-            handoff: Handoff::new(
-                generation,
-                Reserve::new(key, Gain::new(1., false).unwrap(), RESERVE_CAP_FRAMES).unwrap(),
-            ),
-            native: Some(output),
-            episode: None,
-        })),
-        group: crate::audio::GroupClient::cpu_held(),
-        sink: None,
-        started: false,
-        paused: false,
-        stopped: false,
-        fault: None,
-        clock_at: None,
-        cut_deadline: None,
-        retirement_requested: None,
-        cancelling: None,
-        last_cancelled: None,
-        finish: None,
-        active_request: key.request,
-        active_clock,
-        stall: Stall::default(),
-        clock_domain: domain(),
-        events: Events {
-            sender: events,
-            wake: crate::wake::Waker::new().unwrap(),
-        },
-        sound: SoundHub::default(),
-        recovery: Recovery::simulated(Vec::new()),
-        rate: RateControl::default(),
-    };
-    // Declared after the actor: dropped first, so a failing assertion cannot
-    // leave the held producer blocking the actor's emergency join.
-    let _gate = Gate(release);
+    let mut rig = ClockRig::new();
+    let ClockRig {
+        actor,
+        sink,
+        socket,
+        events: event_receiver,
+        identity,
+        domain: renderer_domain,
+        base,
+        ..
+    } = &mut rig;
+    let (base, identity) = (*base, *identity);
 
     let mut rng = Rng(0x9e37_79b9_7f4a_7c15);
     let mut ordinal = 0_u64;
@@ -773,7 +823,7 @@ fn renderer_clock_stays_fresh_with_actor_and_sink_on_simulated_time() {
                     .command(Command::Pause(paused))
                     .expect("policy pause command");
             }
-            top_up(&mut actor, &mut ordinal);
+            top_up(actor, &mut ordinal);
             // The next native refresh may land after `now` was read and
             // before the actor's snapshot: evidence newer than the tick.
             let mut deliver_at = now;
@@ -801,7 +851,7 @@ fn renderer_clock_stays_fresh_with_actor_and_sink_on_simulated_time() {
                     panic!("actor fault event at {t:?}: {fault}");
                 }
             }
-            drain(&socket, identity, deliver_at, &mut pending);
+            drain(socket, identity, deliver_at, &mut pending);
             next_tick = t + TICK + Duration::from_millis(rng.below(4) / 3);
         }
         // Renderer reader wakes every 5 ms and applies arrived datagrams.
@@ -867,6 +917,121 @@ fn renderer_clock_stays_fresh_with_actor_and_sink_on_simulated_time() {
         "visual {visual:?} vs audible {:?}",
         sink.position()
     );
+}
+
+#[test]
+fn paused_actor_publishes_the_clock_at_the_paused_period() {
+    let mut rig = ClockRig::new();
+    let mut renderer = MediaClock::default();
+    let mut ordinal = 0;
+    let play = Duration::from_secs(1);
+    let pause = Duration::from_secs(3);
+    let period = Duration::from_millis(500);
+    let mut now = rig.base;
+    let paused_at = now + play;
+    while now < paused_at {
+        rig.service(now, &mut ordinal, &mut renderer);
+        now += TICK;
+    }
+    let mut visual = renderer.sample(rig.domain.at(now).unwrap()).unwrap();
+    assert!(visual > Duration::ZERO, "renderer has a playing clock");
+
+    rig.sink.set_now(now);
+    rig.actor.command(Command::Pause(true)).unwrap();
+    // The pause command itself wakes the actor, just like in run.
+    rig.service(now, &mut ordinal, &mut renderer);
+    let paused_position = rig.sink.position();
+    let resume_at = now + pause;
+    let mut next_tick = now + rig.actor.next_wait(now);
+    let mut paused_ticks = 1;
+    while now < resume_at {
+        now = (now + TICK).min(next_tick).min(resume_at);
+        if now == next_tick {
+            rig.service(now, &mut ordinal, &mut renderer);
+            paused_ticks += 1;
+            next_tick = now + rig.actor.next_wait(now);
+        }
+        let sampled = renderer
+            .sample(rig.domain.at(now).unwrap())
+            .expect("renderer clock remains available throughout the pause");
+        assert!(sampled >= visual, "paused visual time went backwards");
+        visual = sampled;
+    }
+    assert!(
+        paused_ticks <= pause.as_millis() / period.as_millis() + 2,
+        "{paused_ticks} actor ticks in a {pause:?} pause"
+    );
+    let last_published = rig
+        .actor
+        .clock_at
+        .expect("clock published during the pause");
+    assert_eq!(rig.actor.next_wait(last_published), period);
+    assert_eq!(rig.sink.position(), paused_position);
+
+    rig.sink.set_now(now);
+    rig.actor.command(Command::Pause(false)).unwrap();
+    assert_eq!(rig.actor.next_wait(now), TICK);
+    loop {
+        rig.service(now, &mut ordinal, &mut renderer);
+        if now == resume_at + play {
+            break;
+        }
+        now += TICK;
+    }
+    let resumed = renderer.sample(rig.domain.at(now).unwrap()).unwrap();
+    assert!(resumed > visual, "renderer clock advances after resume");
+    assert!(
+        resumed.abs_diff(rig.sink.position()) <= Duration::from_millis(20),
+        "visual {resumed:?} vs audible {:?}",
+        rig.sink.position()
+    );
+    assert!(rig.actor.fault.is_none(), "{:?}", rig.actor.fault);
+    for event in rig.events.try_iter() {
+        if let Event::Fault(fault) = event {
+            panic!("actor fault event: {fault}");
+        }
+    }
+}
+
+#[test]
+fn paused_wait_keeps_tick_while_work_is_pending() {
+    let gain = Gain::new(1., false).unwrap();
+    let mut rig = HandoffRig::new(gain);
+    rig.actor.command(Command::Pause(true)).unwrap();
+    let idle_wait = rig.actor.next_wait(rig.now);
+    // A continuation can only be prepared while playing.
+    rig.actor.command(Command::Pause(false)).unwrap();
+    let _candidate_clock = rig.prepare(2, continuation_recipe("text-unicode"), gain);
+    assert!(rig.actor.candidate.is_some());
+    rig.actor.command(Command::Pause(true)).unwrap();
+    assert_eq!(rig.actor.next_wait(rig.now), TICK);
+    assert!(idle_wait > TICK, "the idle actor can sleep longer");
+}
+
+#[test]
+fn paused_wait_respects_the_backoff_deadline() {
+    let mut rig = ClockRig::new();
+    let now = rig.base;
+    rig.actor.command(Command::Pause(true)).unwrap();
+    rig.actor.clock_at = Some(now);
+    let until = now + Duration::from_millis(250);
+    let started = rig.actor.path.started_mut().unwrap();
+    started.native = None;
+    started.episode = Some(Episode {
+        reason: DegradeReason::BackendUnavailable,
+        since: now,
+        attempt: 1,
+        wall: Wall {
+            frame: 0,
+            at: now,
+            running: false,
+        },
+        phase: Phase::Backoff { until },
+        failures: VecDeque::new(),
+    });
+    assert_eq!(rig.actor.next_wait(now), until - now);
+    assert_eq!(rig.actor.next_wait(until - TICK / 2), TICK / 2);
+    assert_eq!(rig.actor.next_wait(until), Duration::ZERO);
 }
 
 /// Keeps the CPU reserve at `target` frames: a producer that is only just in

@@ -703,6 +703,41 @@ fn running_stream_without_timing_counts_the_lead_from_written_frames() {
     assert!(!lead_available(&blind(START_FRAMES), 96_000, now).unwrap());
 }
 
+#[test]
+fn stop_wakes_an_actor_blocked_on_commands() {
+    let bound = Duration::from_millis(100);
+    let (output, _events, commands) = Output::cpu_channel();
+    let (ready, waiting) = mpsc::sync_channel(0);
+    let (received, done) = mpsc::channel();
+    let actor = thread::spawn(move || {
+        ready.send(()).unwrap();
+        let _ = received.send(commands.recv());
+    });
+    waiting.recv().unwrap();
+    output.stop();
+    let command = done.recv_timeout(bound);
+    drop(output);
+    actor.join().unwrap();
+    assert!(matches!(
+        command.expect("stop wakes the command receiver"),
+        Ok(Command::Stop)
+    ));
+
+    let (output, _events, commands) = Output::cpu_channel();
+    for _ in 0..8 {
+        assert!(output.command(Command::SetMuted(true)).is_ok());
+    }
+    let (stopped, done) = mpsc::channel();
+    let stopper = thread::spawn(move || {
+        output.stop();
+        let _ = stopped.send(output.cancelled.load(Ordering::Acquire));
+    });
+    let cancelled = done.recv_timeout(bound);
+    drop(commands);
+    stopper.join().unwrap();
+    assert!(cancelled.expect("stop returns even while the command queue is full"));
+}
+
 fn output_that_retires_at_stop() -> Output {
     let (mut output, _events, _commands) = Output::cpu_channel();
     let cancelled = Arc::clone(&output.cancelled);

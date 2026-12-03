@@ -3,21 +3,15 @@ use anyhow::{Result, ensure};
 use serde_json::{Value, json};
 use std::time::Duration;
 
-use super::{CutReceipt, RATE, SERVICE_BOUND};
+use super::{CutReceipt, LOST, RATE, SERVICE_BOUND};
 use wlr_audio::frames::{frame_time, saturating_frames};
 
-/// Freshness follows the publisher's contract instead of a frame cadence. The
-/// output actor publishes at most every `SERVICE_BOUND` (plus one 5 ms actor
-/// tick) and only evidence that is itself at most `SERVICE_BOUND` old; the
-/// renderer reader wakes every 5 ms. Paused presentation, frame caps and
-/// reduce never enter this bound: the reader and publisher run on their own
-/// threads.
+/// Freshness of a running clock follows the publisher's cadence. It targets
+/// one publication per `SERVICE_BOUND` (plus one 5 ms actor tick) with native
+/// evidence at most `SERVICE_BOUND` old. The renderer reader wakes every 5 ms.
 const FRESH_NS: u64 = 2 * SERVICE_BOUND.as_nanos() as u64 + FRESH_SLACK_NS;
 /// Actor tick + reader wake + one ordinary scheduler delay.
 const FRESH_SLACK_NS: u64 = 20_000_000;
-/// A live endpoint that has published nothing for this long is lost, not late.
-/// Until then a late observation holds the visual clock instead of failing it.
-const LOST_NS: u64 = 2_000_000_000;
 /// One late-clock warning per this interval per renderer clock.
 const WARN_INTERVAL_NS: u64 = 10_000_000_000;
 
@@ -331,11 +325,12 @@ impl MediaClock {
         let age = now
             .checked_sub(observation.at)
             .ok_or_else(|| anyhow::anyhow!("future native media observation"))?;
-        if observation.detached && age <= LOST_NS {
+        let lost = age > LOST.as_nanos() as u64;
+        if observation.detached && !lost {
             // Degraded audio (decision `audio/stall-degradation-wallclock`): the publisher's frame is wall-clock
             // time, so extrapolating it is exact. It neither holds at a late
             // observation nor stops at accepted PCM: the picture keeps running.
-            // A publisher silent for `LOST_NS` is still lost below.
+            // Evidence older than `LOST` still fails below.
             self.late.in_episode = false;
             let delta = if observation.running {
                 u64::try_from(u128::from(age) * u128::from(RATE) / 1_000_000_000)?
@@ -356,7 +351,7 @@ impl MediaClock {
             self.last = self.last.max(position);
             return Ok(MediaTime::without_pcm(self.last));
         }
-        if age > LOST_NS {
+        if lost {
             ensure!(
                 self.draining_end.is_some(),
                 "native media observation stale: none for {} ms",
@@ -434,7 +429,7 @@ impl MediaClock {
                 "hosted media clock late: observation age {} ms (fresh bound {} ms, lost at {} ms); holding visual time; episodes={} max_age_ms={}",
                 age / 1_000_000,
                 FRESH_NS / 1_000_000,
-                LOST_NS / 1_000_000,
+                LOST.as_millis(),
                 self.late.episodes,
                 self.late.max_age / 1_000_000
             );

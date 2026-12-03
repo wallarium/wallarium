@@ -22,6 +22,9 @@ const BLOCK: usize = wlr_audio::BLOCK_FRAMES;
 const RESTART_BOUND: Duration = Duration::from_secs(1);
 const CLEANUP_BOUND: Duration = Duration::from_secs(1);
 const SERVICE_BOUND: Duration = Duration::from_millis(50);
+/// A live clock with evidence older than this fails and the renderer detaches
+/// from managed audio. Until then a late observation can hold the visual clock.
+const LOST: Duration = Duration::from_secs(2);
 const WITHDRAW_BOUND: Duration = Duration::from_millis(200);
 const FRESH_SUBMIT_BOUND: Duration = Duration::from_millis(100);
 const RESERVE_FRAMES: usize = ((RESTART_BOUND.as_millis()

@@ -30,7 +30,7 @@ fn eos_waits_for_clean_server_drain_then_explicitly_freewheels_without_claiming_
     );
     assert_eq!(clock.late.episodes, 1, "200 ms is late (hold), not lost");
     assert_eq!(
-        clock.sample(at + LOST_NS + 1).unwrap(),
+        clock.sample(at + LOST.as_nanos() as u64 + 1).unwrap(),
         Duration::from_millis(10),
         "pending drain holds last observed time after the clock is lost"
     );
@@ -144,7 +144,7 @@ fn stale_future_regressing_or_wrong_generation_clock_never_advances_visuals() {
     clock.cut(&cut(), 9).unwrap();
     clock.observe(&observation(97_440, at, true)).unwrap();
     assert!(clock.sample(at - 1).is_err());
-    assert!(clock.sample(at + LOST_NS + 1).is_err());
+    assert!(clock.sample(at + LOST.as_nanos() as u64 + 1).is_err());
     assert!(clock.observe(&observation(97_439, at + 1, true)).is_err());
     let mut wrong = observation(97_441, at + 1, true);
     wrong["generation"] = json!(4);
@@ -370,31 +370,33 @@ fn worst_case_publisher_contract_is_never_late() {
 #[test]
 fn late_running_observation_holds_visual_time_then_resumes_without_jump_back() {
     let at = 8_000_000_000;
+    let lost = LOST.as_nanos() as u64;
     let mut clock = MediaClock::default();
     clock.cut(&cut(), 9).unwrap();
     clock.observe(&long_observation(97_440, at, true)).unwrap();
     let fresh = clock.sample(at + FRESH_NS).unwrap();
     assert_eq!(fresh, Duration::from_millis(120));
     // Late: neither fails nor freewheels past the last validated position.
-    for late in [FRESH_NS + 1, 150_000_000, 500_000_000, LOST_NS] {
+    for late in [FRESH_NS + 1, 150_000_000, 500_000_000, lost] {
         assert_eq!(clock.sample(at + late).unwrap(), fresh, "late {late}");
     }
     assert_eq!(clock.late.episodes, 1);
     // A fresh observation resumes from the real audio position.
-    let resumed_at = at + LOST_NS;
+    let resumed_at = at + lost;
     clock
         .observe(&long_observation(97_440 + 96_000, resumed_at, true))
         .unwrap();
     assert_eq!(clock.sample(resumed_at).unwrap(), Duration::from_secs(2));
     assert!(!clock.late.in_episode);
     // Lost: a running endpoint silent past the bound is a source fault.
-    let error = clock.sample(resumed_at + LOST_NS + 1).unwrap_err();
+    let error = clock.sample(resumed_at + lost + 1).unwrap_err();
     assert!(format!("{error:#}").contains("native media observation stale"));
 }
 
 #[test]
 fn paused_observation_is_suspended_not_stale_and_resume_keeps_sync() {
     let at = 8_000_000_000;
+    let lost = LOST.as_nanos() as u64;
     let mut clock = MediaClock::default();
     clock.cut(&cut(), 9).unwrap();
     clock.observe(&observation(97_440, at, true)).unwrap();
@@ -409,7 +411,7 @@ fn paused_observation_is_suspended_not_stale_and_resume_keeps_sync() {
     clock
         .observe(&observation(97_440 + 1_440, paused_at, false))
         .unwrap();
-    for late in [0, 66_666_666, 300_000_000, 1_000_000_000, LOST_NS] {
+    for late in [0, 66_666_666, 300_000_000, 1_000_000_000, lost] {
         assert_eq!(
             clock.sample(paused_at + late).unwrap(),
             Duration::from_millis(30),
@@ -418,7 +420,7 @@ fn paused_observation_is_suspended_not_stale_and_resume_keeps_sync() {
     }
     assert_eq!(clock.late.episodes, 0, "pause is not a late clock");
     // Resume: the next running observation continues from the paused frame.
-    let resumed_at = paused_at + LOST_NS;
+    let resumed_at = paused_at + lost;
     clock
         .observe(&observation(97_440 + 1_440, resumed_at, true))
         .unwrap();
