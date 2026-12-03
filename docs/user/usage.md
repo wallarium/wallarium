@@ -41,9 +41,14 @@ the mouse and the selected wallpaper, so the open window stays light.
 
 ### Details and applying
 
-Selecting a card opens the details panel: a large preview, title, type, tags, description and the
-compatibility verdict. The verdict is based on the project type; a scene that uses an
-unsupported feature is refused when you apply it, and **Details** in the message names the reason.
+Select a card to see a large preview, title, type, tags, description and the engine's compatibility
+verdict in the details panel. If the engine finds an unsupported feature while loading a scene,
+the card shows **Not supported**. The reason is visible when you hover over the card and in the
+details panel. The **Apply** button is disabled and reads **Not supported by the engine**.
+
+If the service is running, you can still press **Apply** while the check is pending or if it failed
+to finish. If the engine refuses the wallpaper, the previous wallpaper stays in place.
+Open **Details** in the message to see why. See [compatibility](compatibility.md#how-a-refusal-reaches-you).
 
 1. Under the details, a map shows your monitors in their real arrangement, each with its current
    wallpaper. Click monitors to select them, or choose **All monitors**. A disconnected monitor can be

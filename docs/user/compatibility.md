@@ -11,19 +11,24 @@ The full checklist of supported scene, video and web features is on
 
 ## How a refusal reaches you
 
-Before you apply a wallpaper, the picker checks only the project's metadata. It marks
-**Not supported by the engine** with the reason (hover the badge) for application wallpapers,
-projects of an unknown type and presets whose base wallpaper is not installed. For scenes, videos and
-web wallpapers the details panel says **Supported by the engine** once the project and its files can
-be read; the scene's features are not checked at this point, so a scene can still be refused when
-it starts.
+The picker marks application wallpapers, projects of an unknown type and presets whose base wallpaper
+is missing as **Not supported** as soon as it reads their metadata. For scenes, videos and web
+wallpapers, it asks the engine to check the selected wallpaper right away and the rest of the library
+in the background. You can turn off **Check all wallpapers in advance** in **Settings** → **Library**.
+The picker remembers the result until the project changes or the engine is updated.
 
-A scene that uses an unsupported feature is refused when you apply it: it does not start, the
-monitor goes back to its previous wallpaper, and the picker shows **Wallpaper “…” was not applied**.
-Open **Details** under that message to see the engine's reason, which names the file and the
-feature (for example `particle operator vortex`). The same reason is in the service log
-(`journalctl --user -u wallarium.service -b`). The command-line `wallarium preview` prints it in
-the terminal.
+The engine checks a scene by loading it in a separate process without using the GPU. If it finds
+an unsupported feature, the card gets a **Not supported** badge. Hover over the card or open the
+details panel to see the reason. The **Apply** button is disabled and reads **Not supported by the
+engine**. If the scene loads, the details panel shows **Supported by the engine**.
+
+A scene can still fail when you apply it if the check is still running, reaches its 10-second
+deadline or could not run because the service was busy or stopped. The same can happen if the
+project changes after the check or if a problem arises while preparing to render on the GPU. Your
+previous wallpaper stays in place and the picker shows **Wallpaper “…” was not applied**. Open
+**Details** under that message to see the engine's reason (for example, `particle operator vortex`).
+The same reason appears in the service log (`journalctl --user -u wallarium.service -b`), and
+`wallarium preview` prints it in the terminal.
 
 In the latest check of the developer's library, 68 of its 70 scenes loaded and drew; the other two
 stop on a refraction normal map format and on a video texture inside the scene. Loading proves that
