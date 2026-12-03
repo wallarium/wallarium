@@ -207,3 +207,50 @@ fn forgetting_a_waiting_shared_member_keeps_its_state_until_release() {
         }]
     );
 }
+
+/// A live property confirmation that grows `confirmed` in a Store full of
+/// remembered wallpaper sound evicts the oldest record instead of failing
+/// (decision `audio/wallpaper-sound-remembered-after-unassign`).
+#[test]
+fn live_confirmation_in_a_full_store_evicts_the_oldest_remembered_sound() {
+    use crate::manager_runtime::tests::Fixture;
+
+    let mut fixture = Fixture::new();
+    let a = fixture.scene_assignment("A");
+    fixture.install(vec![a]);
+    let remembered = fixture.fill_store_with_remembered_sound();
+    let server = &mut fixture.server;
+    let oldest_kept = remembered
+        .iter()
+        .find(|key| server.wallpapers.contains(key))
+        .unwrap()
+        .clone();
+    server
+        .state
+        .outputs
+        .get_mut("A")
+        .and_then(|output| output.confirmed.as_mut())
+        .unwrap()
+        .properties
+        .insert(
+            "caption".into(),
+            wlr_content::PropertyValue::Text("x".repeat(3000)),
+        );
+
+    server.persist_live_group_confirmed().unwrap();
+
+    let bytes = server.store.read().unwrap().unwrap();
+    assert!(bytes.len() <= crate::config::MAX_BYTES, "{}", bytes.len());
+    let (saved, state) = crate::config::parse_boot_state(&bytes).unwrap();
+    assert_eq!(
+        saved["confirmed"]["assignments"][0]["properties"]["caption"]["value"],
+        json!("x".repeat(3000))
+    );
+    assert!(!server.wallpapers.contains(&oldest_kept), "the oldest goes");
+    assert_eq!(
+        state.wallpapers, server.wallpapers,
+        "memory follows the Store"
+    );
+    let newest = remembered.last().unwrap();
+    assert!(server.wallpapers.contains(newest));
+}

@@ -1390,7 +1390,7 @@ fn start_after_logout_seeds_intent_and_creates_clean_service_epoch() {
         .record(intent::Intent {
             desired: fixture.clean["desired"].clone(),
             enabled: enabled.clone(),
-            wallpaper_recency: None,
+            wallpapers: crate::config::Wallpapers::default(),
         })
         .unwrap();
     drop(saved_intent);

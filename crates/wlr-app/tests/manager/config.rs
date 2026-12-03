@@ -727,8 +727,11 @@ fn saved_state_holds_current_configs_without_groups() {
         26
     );
     assert_eq!(
-        boot.wallpapers.recency_value().unwrap(),
-        Some(json!(["/other", "/fixture"])),
+        boot.wallpapers.oldest_first().collect::<Vec<_>>(),
+        [
+            std::path::Path::new("/other"),
+            std::path::Path::new("/fixture")
+        ],
         "the saved order is read"
     );
     for bad in [

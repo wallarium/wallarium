@@ -1012,6 +1012,8 @@ fn bootstrap_with(
                     .context("revision exhausted")?
             );
             recovered["runtime_active"] = json!(false);
+            let fitted =
+                crate::manager_runtime::wallpapers::fit_store_document(&mut recovered, |_| false)?;
             if changed.is_empty() {
                 // Publish both adjacent Store states and the exact replay checkpoint
                 // before clearing the dirty marker. A death before/after either atomic
@@ -1025,7 +1027,9 @@ fn bootstrap_with(
                 };
                 reservation.write(store)?;
             }
-            match store.replace(&serde_json::to_vec_pretty(&recovered)?)? {
+            let durability = store.replace(&fitted.bytes)?;
+            fitted.report_evicted();
+            match durability {
                 Durability::Durable => {}
                 Durability::VisibleNotSynced(reason) => {
                     bail!("startup recovery visible but durability unconfirmed: {reason}")

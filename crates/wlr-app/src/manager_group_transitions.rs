@@ -2559,10 +2559,16 @@ impl Server {
             .context("accepted intent missing from Store")?;
         let mut document: Value = serde_json::from_slice(&bytes)?;
         document["confirmed"] = serde_json::from_slice(&self.state.confirmed().encode()?)?;
+        let fitted =
+            crate::manager_runtime::wallpapers::fit_store_document(&mut document, |key| {
+                self.wallpaper_keys.retains(key)
+            })?;
         if let Some(epoch) = &mut self.service_epoch {
             epoch.prepare_store(&self.store, &document)?;
         }
-        match self.store.replace(&serde_json::to_vec_pretty(&document)?)? {
+        let durability = self.store.replace(&fitted.bytes)?;
+        self.forget_evicted(&fitted);
+        match durability {
             Durability::Durable => Ok(()),
             Durability::VisibleNotSynced(reason) => {
                 self.uncertain = true;

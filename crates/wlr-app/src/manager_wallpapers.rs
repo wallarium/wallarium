@@ -13,14 +13,14 @@ use std::{
     path::{Component, Path, PathBuf},
 };
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
 use wlr_control::protocol::{self, ErrorCode};
 
 use super::{
     ApplyOrigin, ManagerCommand, Server, Stage, Worker, control, group_runtime::GroupWorker,
 };
-use crate::config::{Assignment, Config, WallpaperAudio, Wallpapers, wallpaper_key};
+use crate::config::{Assignment, Config, MAX_BYTES, WallpaperAudio, Wallpapers, wallpaper_key};
 
 /// How long a live volume or mute change may wait for the process socket.
 const LIVE_SOUND_SEND: std::time::Duration = std::time::Duration::from_millis(250);
@@ -239,6 +239,105 @@ impl WallpaperKeys {
     }
 }
 
+/// A record without an assignment stays while its project directory exists.
+fn unassigned_record_kept(key: &Path) -> bool {
+    key.is_dir()
+}
+
+/// A boot Store document serialized within [`MAX_BYTES`], and the
+/// wallpaper records it had to give up for that.
+pub(super) struct FittedStore {
+    pub(super) bytes: Vec<u8>,
+    pub(super) evicted: BTreeSet<PathBuf>,
+}
+
+impl FittedStore {
+    /// Reports the records given up, once the document is written.
+    pub(super) fn report_evicted(&self) {
+        for key in &self.evicted {
+            eprintln!(
+                "manager: wallpaper sound record {} evicted: the saved state would exceed {MAX_BYTES} bytes",
+                key.display(),
+            );
+        }
+    }
+}
+
+/// Serializes a boot Store document for writing; every writer of
+/// `manager.json` goes through it. Over [`MAX_BYTES`] it evicts the
+/// fewest least recently used records that fit the document into the limit
+/// (decision `audio/wallpaper-sound-remembered-after-unassign`). Records of
+/// any wallpaper the document assigns, or can roll back to, and those
+/// `keep` names are never evicted. The document is changed only by an
+/// eviction.
+pub(super) fn fit_store_document(
+    document: &mut Value,
+    keep: impl Fn(&Path) -> bool,
+) -> Result<FittedStore> {
+    let bytes = serde_json::to_vec_pretty(document)?;
+    if bytes.len() <= MAX_BYTES {
+        return Ok(FittedStore {
+            bytes,
+            evicted: BTreeSet::new(),
+        });
+    }
+    let wallpapers = Wallpapers::from_saved(document)?;
+    let assigned = saved_assignment_keys(document)?;
+    let candidates: Vec<&Path> = wallpapers
+        .oldest_first()
+        .filter(|key| !assigned.iter().any(|keys| keys.retains(key)) && !keep(key))
+        .collect();
+    // The size of the document without the `count` oldest candidates,
+    // measured on the serialization that is written.
+    let mut without = |count: usize| -> Result<Vec<u8>> {
+        let mut kept = wallpapers.clone();
+        for key in &candidates[..count] {
+            kept.remove(key);
+        }
+        kept.save_into(document)?;
+        Ok(serde_json::to_vec_pretty(document)?)
+    };
+    ensure!(
+        without(candidates.len())?.len() <= MAX_BYTES,
+        "manager metadata exceeds byte limit"
+    );
+    // Fewer evictions never shrink the document: find the fewest that fit.
+    let (mut fails, mut fits) = (0, candidates.len());
+    while fits - fails > 1 {
+        let middle = fails + (fits - fails) / 2;
+        if without(middle)?.len() <= MAX_BYTES {
+            fits = middle;
+        } else {
+            fails = middle;
+        }
+    }
+    let bytes = without(fits)?;
+    Ok(FittedStore {
+        bytes,
+        evicted: candidates[..fits]
+            .iter()
+            .map(|key| key.to_path_buf())
+            .collect(),
+    })
+}
+
+/// The keys of the wallpapers a boot Store document assigns or keeps for
+/// rollback (`desired`, `confirmed`, `previous_confirmed`).
+fn saved_assignment_keys(document: &Value) -> Result<Vec<WallpaperKeys>> {
+    ["desired", "confirmed", "previous_confirmed"]
+        .into_iter()
+        .map(|field| {
+            let assignments = Config::parse_saved(&serde_json::to_vec(&document[field])?)
+                .with_context(|| format!("saved {field} assignments"))?
+                .assignments
+                .into_iter()
+                .map(|assignment| (assignment.output.clone(), assignment))
+                .collect();
+            Ok(WallpaperKeys::default().refreshed(&assignments, std::iter::empty()))
+        })
+        .collect()
+}
+
 impl Server {
     /// Selects the requested sound records and adds their enabled outputs to Apply.
     pub(super) fn stage_wallpaper_apply(
@@ -305,8 +404,20 @@ impl Server {
             }
         }
         next.touch_matching(|key| keys.retains(key));
-        next.retain(|key| keys.retains(key) || key.is_dir());
+        next.retain(|key| keys.retains(key) || unassigned_record_kept(key));
         (next, keys)
+    }
+
+    /// Memory follows a written Store: the records it evicted are gone.
+    pub(super) fn forget_evicted(&mut self, fitted: &FittedStore) {
+        fitted.report_evicted();
+        self.wallpapers.retain(|key| !fitted.evicted.contains(key));
+    }
+
+    /// Whether `key` has a record that the next Store write keeps without
+    /// an assignment.
+    fn wallpaper_remembered(&self, key: &Path) -> bool {
+        self.wallpapers.contains(key) && unassigned_record_kept(key)
     }
 
     /// Refuses records whose wallpaper would have no assignment once
@@ -402,7 +513,7 @@ impl Server {
         };
         let sound =
             WallpaperAudio::from_wire(audio).map_err(|error| invalid(format!("{error:#}")))?;
-        if !self.wallpaper_assigned(&key) && !self.wallpapers.contains(&key) {
+        if !self.wallpaper_assigned(&key) && !self.wallpaper_remembered(&key) {
             return Err(invalid(format!(
                 "wallpaper {} has no assignment and no remembered record; its key is status.wallpapers[].key",
                 key.display()

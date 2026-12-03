@@ -929,6 +929,28 @@ fn set_wallpaper_audio_of_a_remembered_unassigned_wallpaper_is_stored() {
 }
 
 #[test]
+fn set_wallpaper_audio_of_a_remembered_wallpaper_without_its_directory_is_invalid_request() {
+    let mut fixture = Fixture::new();
+    let a = fixture.scene_assignment("A");
+    let b = fixture.scene_assignment("B");
+    install_with_sound(&mut fixture, vec![a.clone(), b], "A", 26);
+    let key = fixture.server.wallpaper_key_of("A").unwrap().to_owned();
+    remove(&mut fixture.server, &["A"]);
+    assert_eq!(fixture.server.wallpapers.audio(&key).volume, 26);
+    fs::remove_dir_all(&key).unwrap();
+
+    let before = fixture.server.revision;
+    let error = set_audio(&mut fixture.server, &key, 40, None).unwrap_err();
+    assert_eq!(
+        control::error_code(&error, false),
+        ErrorCode::InvalidRequest,
+        "the next Store write would drop the record"
+    );
+    assert_eq!(fixture.server.revision, before, "nothing changes");
+    assert_eq!(fixture.server.wallpapers.audio(&key).volume, 26);
+}
+
+#[test]
 fn set_wallpaper_audio_owes_a_transaction_on_every_enabled_output_of_the_wallpaper() {
     let mut fixture = Fixture::new();
     let a = fixture.scene_assignment("A");
@@ -1413,25 +1435,9 @@ fn unassigned_records_over_the_size_limit_evict_the_least_recently_used() {
     let a = fixture.scene_assignment("A");
     install_with_sound(&mut fixture, vec![a], "A", 26);
     let assigned = fixture.server.wallpaper_key_of("A").unwrap().to_owned();
-    // Long keys fill the 1 MiB Store with a few hundred records.
-    let mut library = fixture.root.join("library");
-    for segment in ["a", "b", "c"] {
-        library.push(segment.repeat(250));
-    }
-    fs::create_dir_all(&library).unwrap();
-    let remembered = |index: usize| library.join(format!("{index:04}{}", "w".repeat(200)));
-    let add_record = |server: &mut Server, index: usize| {
-        let key = remembered(index);
-        fs::create_dir(&key).unwrap();
-        server.wallpapers.set(key, sound(30));
-    };
-    // Two copies of each key: the record and its recency entry.
-    let per_record = 2 * (remembered(0).as_os_str().len() + 40);
-    let added = (crate::config::MAX_BYTES + 8 * 1024) / per_record + 1;
-    for index in 0..added {
-        add_record(&mut fixture.server, index);
-    }
-    fixture.server.persist(None, false).unwrap();
+    let remembered = fixture.fill_store_with_remembered_sound();
+    let added = remembered.len();
+    let remembered = |index: usize| remembered[index].clone();
 
     let (saved, bytes) = saved_store(&fixture.server);
     assert!(bytes <= crate::config::MAX_BYTES, "{bytes}");
@@ -1445,7 +1451,6 @@ fn unassigned_records_over_the_size_limit_evict_the_least_recently_used() {
         .filter(|index| records.contains_key(remembered(*index).to_str().unwrap()))
         .collect();
     let evicted = added - kept.len();
-    assert!(evicted > 0, "the Store needed room");
     assert_eq!(
         kept,
         (evicted..added).collect::<Vec<_>>(),
@@ -1459,11 +1464,16 @@ fn unassigned_records_over_the_size_limit_evict_the_least_recently_used() {
     );
 
     restart_from_saved_store(&mut fixture);
-    assert_eq!(
-        fixture.server.wallpapers.recency_value().unwrap(),
-        Some(recency)
-    );
-    add_record(&mut fixture.server, added);
+    let order: Vec<Value> = fixture
+        .server
+        .wallpapers
+        .oldest_first()
+        .map(|key| json!(key))
+        .collect();
+    assert_eq!(Value::Array(order), recency);
+    let newest = remembered(0).with_file_name(format!("newest{}", "w".repeat(200)));
+    fs::create_dir(&newest).unwrap();
+    fixture.server.wallpapers.set(newest.clone(), sound(30));
     fixture.server.persist(None, false).unwrap();
     let (saved, bytes) = saved_store(&fixture.server);
     assert!(bytes <= crate::config::MAX_BYTES, "{bytes}");
@@ -1472,6 +1482,6 @@ fn unassigned_records_over_the_size_limit_evict_the_least_recently_used() {
         !records.contains_key(remembered(evicted).to_str().unwrap()),
         "the order survives a restart: the next oldest record goes"
     );
-    assert!(records.contains_key(remembered(added).to_str().unwrap()));
+    assert!(records.contains_key(newest.to_str().unwrap()));
     assert!(records.contains_key(assigned.to_str().unwrap()));
 }

@@ -3429,48 +3429,27 @@ impl Server {
         // only when they differ from the defaults.
         self.desktop.manager().store_into(&mut desired);
         let (mut wallpapers, wallpaper_keys) = self.next_wallpapers();
+        let intent_desired = desired.clone();
         let mut doc = json!({"version":crate::config::STORE_VERSION,"revision":revision,
             "confirmed":serde_json::from_slice::<Value>(&confirmed.unwrap_or(&current).encode()?)?,
             "previous_confirmed":serde_json::from_slice::<Value>(&current.encode()?)?,
             "desired":desired,
             "enabled":self.enabled,"runtime_active":runtime_active,"failures":failures});
-        let protected = |key: &Path| {
+        wallpapers.save_into(&mut doc)?;
+        // The command's own edits are never given up for room.
+        let fitted = wallpapers::fit_store_document(&mut doc, |key| {
             wallpaper_keys.retains(key)
                 || self
                     .pending_wallpapers
                     .as_ref()
                     .is_some_and(|edits| edits.contains_key(key))
-        };
-        let mut evicted = Vec::new();
-        let bytes = loop {
-            wallpapers.store_into(&mut doc["desired"])?;
-            if let Some(recency) = wallpapers.recency_value()? {
-                doc["wallpaper_recency"] = recency;
-            } else {
-                doc.as_object_mut()
-                    .expect("manager Store document is an object")
-                    .remove("wallpaper_recency");
-            }
-            let bytes = serde_json::to_vec_pretty(&doc)?;
-            let excess = bytes.len().saturating_sub(crate::config::MAX_BYTES);
-            if excess == 0 {
-                break bytes;
-            }
-            let batch = wallpapers.evict_least_recent(excess, protected)?;
-            ensure!(!batch.is_empty(), "manager metadata exceeds byte limit");
-            evicted.extend(batch);
-        };
+        })?;
         if let Some(epoch) = &mut self.service_epoch {
             epoch.prepare_store(&self.store, &doc)?;
         }
-        let durability = self.store.replace(&bytes)?;
-        for key in evicted {
-            eprintln!(
-                "manager: wallpaper sound record {} evicted: the saved state would exceed {} bytes",
-                key.display(),
-                crate::config::MAX_BYTES,
-            );
-        }
+        let durability = self.store.replace(&fitted.bytes)?;
+        fitted.report_evicted();
+        wallpapers.retain(|key| !fitted.evicted.contains(key));
         match durability {
             Durability::Durable => {
                 self.wallpapers = wallpapers;
@@ -3504,9 +3483,9 @@ impl Server {
                     // holds it and rolling memory back would split the two. The
                     // next change writes the whole intent again.
                     if let Err(error) = intent.record(intent::Intent {
-                        desired: doc["desired"].clone(),
+                        desired: intent_desired,
                         enabled: self.enabled.clone(),
-                        wallpaper_recency: doc.get("wallpaper_recency").cloned(),
+                        wallpapers: self.wallpapers.clone(),
                     }) {
                         eprintln!("manager: saving boot-independent intent failed: {error:#}");
                     }
@@ -4992,6 +4971,8 @@ impl Server {
             .as_object_mut()
             .context("saved failures missing")?
             .extend(self.saved_output_failures(true));
+        let fitted =
+            wallpapers::fit_store_document(&mut saved, |key| self.wallpaper_keys.retains(key))?;
         // A Shared quiesce certifies only after the genuine Shared
         // retirement; saved desired has no groups any more to tell it
         // (decision `shared/auto-topology`), runtime facts do (review K7-1).
@@ -5011,7 +4992,9 @@ impl Server {
                 .context("Shared service epoch missing")?
                 .prepare_store(&self.store, &saved)?;
         }
-        match self.store.replace(&serde_json::to_vec_pretty(&saved)?)? {
+        let durability = self.store.replace(&fitted.bytes)?;
+        self.forget_evicted(&fitted);
+        match durability {
             Durability::Durable => {
                 self.revision = revision;
                 self.saved_runtime_active = false;

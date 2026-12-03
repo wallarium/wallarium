@@ -21,16 +21,17 @@ use crate::config::{
 };
 
 /// Current `intent.json` schema, containing a current-version desired
-/// document and the recency of its `wallpapers` records.
+/// document with its `wallpapers` records and their order of use.
 const SCHEMA: u64 = 9;
 
 /// The saved intent: a desired document (`desired.json` form, with the
-/// optional `manager` section), the enabled outputs and wallpaper recency.
+/// optional `manager` section and without wallpaper records), the enabled
+/// outputs and the wallpaper records.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Intent {
     pub(crate) desired: Value,
     pub(crate) enabled: BTreeSet<String>,
-    pub(crate) wallpaper_recency: Option<Value>,
+    pub(crate) wallpapers: Wallpapers,
 }
 
 impl Intent {
@@ -38,17 +39,12 @@ impl Intent {
         Self {
             desired: json!({"version":CURRENT_VERSION,"assignments":[]}),
             enabled: BTreeSet::new(),
-            wallpaper_recency: None,
+            wallpapers: Wallpapers::default(),
         }
     }
 
     /// Validates and canonicalizes the desired state and its enabled outputs.
-    fn checked(
-        desired: &Value,
-        enabled: BTreeSet<String>,
-        wallpaper_recency: Option<Value>,
-    ) -> Result<Self> {
-        Wallpapers::from_saved(desired, wallpaper_recency.as_ref())?;
+    fn checked(desired: &Value, enabled: BTreeSet<String>, wallpapers: Wallpapers) -> Result<Self> {
         let desired = crate::config::canonical_desired(desired)
             .context("saved intent has an invalid desired state")?;
         let config = RuntimeConfig::parse_saved(&serde_json::to_vec(&desired)?)?;
@@ -64,41 +60,32 @@ impl Intent {
         Ok(Self {
             desired,
             enabled,
-            wallpaper_recency,
+            wallpapers,
         })
     }
 
-    fn decode(value: Value) -> Result<Self> {
+    fn decode(mut value: Value) -> Result<Self> {
+        let wallpapers = Wallpapers::take_saved(&mut value)?;
         let fields = value.as_object().context("saved intent is not an object")?;
         ensure!(
-            fields.len() == 3 + usize::from(fields.contains_key("wallpaper_recency"))
+            fields.len() == 3
                 && ["schema", "desired", "enabled"]
                     .iter()
                     .all(|key| fields.contains_key(*key)),
             "saved intent has unknown or missing fields"
         );
         let enabled = enabled_set(&value["enabled"])?;
-        Self::checked(
-            &value["desired"],
-            enabled,
-            fields.get("wallpaper_recency").cloned(),
-        )
+        Self::checked(&value["desired"], enabled, wallpapers)
     }
 
     fn encode(&self) -> Result<Vec<u8>> {
         let mut doc = json!({"schema":SCHEMA,"desired":self.desired,"enabled":self.enabled});
-        self.store_recency_into(&mut doc);
+        self.wallpapers.save_into(&mut doc)?;
         Ok(serde_json::to_vec_pretty(&doc)?)
     }
 
-    fn store_recency_into(&self, doc: &mut Value) {
-        if let Some(recency) = &self.wallpaper_recency {
-            doc["wallpaper_recency"] = recency.clone();
-        }
-    }
-
     fn is_empty(&self) -> bool {
-        self.wallpaper_recency.is_none()
+        self.wallpapers.is_empty()
             && self.desired["assignments"]
                 .as_array()
                 .is_some_and(Vec::is_empty)
@@ -178,10 +165,13 @@ pub(crate) fn seed_boot_store(boot: &Store, intent: &Intent) -> Result<bool> {
     let empty = json!({"version":CURRENT_VERSION,"assignments":[]});
     let mut doc = json!({"version":STORE_VERSION,"revision":0,"confirmed":empty,"previous_confirmed":empty,
         "desired":intent.desired,"enabled":intent.enabled,"runtime_active":false,"failures":{}});
-    intent.store_recency_into(&mut doc);
+    intent.wallpapers.save_into(&mut doc)?;
     crate::config::recovery_state(&serde_json::to_vec(&doc)?)
         .context("saved intent does not form a valid boot Store")?;
-    match boot.replace(&serde_json::to_vec_pretty(&doc)?)? {
+    let fitted = super::wallpapers::fit_store_document(&mut doc, |_| false)?;
+    let durability = boot.replace(&fitted.bytes)?;
+    fitted.report_evicted();
+    match durability {
         Durability::Durable => Ok(true),
         Durability::VisibleNotSynced(reason) => {
             bail!("seeded boot Store is visible but its durability is unknown: {reason}")

@@ -213,21 +213,29 @@ fn wallpaper_recency_round_trips_and_seeds_the_boot_store() {
     let dirs = Dirs::new();
     let mut desired = with_sound();
     desired["assignments"] = json!([]);
+    let mut document = json!({"desired":desired,"wallpaper_recency":["/fixture/scene"]});
     let saved = Intent {
-        desired,
+        wallpapers: Wallpapers::take_saved(&mut document).unwrap(),
+        desired: document["desired"].clone(),
         enabled: BTreeSet::new(),
-        wallpaper_recency: Some(json!(["/fixture/scene"])),
     };
     {
         let mut intent = IntentStore::open(&dirs.intent()).unwrap();
         intent.record(saved.clone()).unwrap();
     }
+    let file: Value = serde_json::from_slice(
+        &IntentStore::open(&dirs.intent())
+            .unwrap()
+            .store()
+            .read_intent()
+            .unwrap()
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(file["desired"]["wallpapers"], with_sound()["wallpapers"]);
+    assert_eq!(file["wallpaper_recency"], json!(["/fixture/scene"]));
     let intent = IntentStore::open(&dirs.intent()).unwrap();
-    assert_eq!(
-        intent.intent().desired["wallpapers"],
-        saved.desired["wallpapers"]
-    );
-    assert_eq!(intent.intent().wallpaper_recency, saved.wallpaper_recency);
+    assert_eq!(intent.intent(), &saved);
 
     let boot_dir = dirs.root.join("boot");
     let boot = Store::open(&boot_dir).unwrap();

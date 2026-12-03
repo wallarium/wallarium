@@ -264,6 +264,37 @@ impl Fixture {
         .unwrap();
         assignment
     }
+    /// Remembers the sound of unassigned wallpapers with long keys until the
+    /// saved Store has evicted some of them: it is then full to its byte
+    /// limit. Returns the remembered keys, oldest use first.
+    pub(super) fn fill_store_with_remembered_sound(&mut self) -> Vec<PathBuf> {
+        let mut library = self.root.join("library");
+        for segment in ["a", "b", "c"] {
+            library.push(segment.repeat(250));
+        }
+        fs::create_dir_all(&library).unwrap();
+        let key = |index: usize| library.join(format!("{index:04}{}", "w".repeat(200)));
+        // Two copies of each key: the record and its recency entry.
+        let per_record = 2 * (key(0).as_os_str().len() + 40);
+        let keys: Vec<PathBuf> = (0..(crate::config::MAX_BYTES + 8 * 1024) / per_record + 1)
+            .map(key)
+            .collect();
+        for key in &keys {
+            fs::create_dir(key).unwrap();
+            let sound = crate::config::WallpaperAudio {
+                volume: 30,
+                ..crate::config::WallpaperAudio::default()
+            };
+            self.server.wallpapers.set(key.clone(), sound);
+        }
+        self.server.persist(None, false).unwrap();
+        assert!(
+            keys.iter().any(|key| !self.server.wallpapers.contains(key)),
+            "the Store needed room"
+        );
+        keys
+    }
+
     pub(super) fn install(&mut self, assignments: Vec<Assignment>) {
         self.server.state = Manager::restore(Config {
             assignments: assignments.clone(),
