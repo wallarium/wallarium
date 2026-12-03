@@ -4,10 +4,11 @@
 use std::{
     collections::BTreeMap,
     ffi::OsString,
-    fmt,
-    io::Read,
+    fs::File,
+    io::{self, Read},
     path::{Path, PathBuf},
     process::Command,
+    sync::Arc,
     thread,
     time::Instant,
 };
@@ -53,26 +54,20 @@ pub(crate) enum ChildError {
     Failed(String),
 }
 
-impl fmt::Display for ChildError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::DeadlineExceeded => f.write_str("scene admission exceeded its deadline"),
-            Self::Failed(message) => f.write_str(message),
-        }
-    }
-}
-
-/// The manager's pinned engine and its installation's shader worker path.
+/// The manager's open engine executable and its installation's shader worker path.
 #[derive(Clone, Debug)]
 pub(crate) struct Launcher {
-    engine: PathBuf,
+    /// The manager's engine descriptor, shared by clones of this launcher.
+    /// Each child is spawned from a path pinned to it at that moment, which
+    /// stays valid because this descriptor stays open while the launcher lives.
+    engine: Arc<File>,
     shader_worker: Option<PathBuf>,
 }
 
 impl Launcher {
-    pub(crate) fn new(engine: PathBuf, shader_worker: Option<PathBuf>) -> Self {
+    pub(crate) fn new(engine: File, shader_worker: Option<PathBuf>) -> Self {
         Self {
-            engine,
+            engine: Arc::new(engine),
             shader_worker,
         }
     }
@@ -94,12 +89,16 @@ impl Launcher {
         if Instant::now() >= deadline {
             return Err(ChildError::DeadlineExceeded);
         }
-        let mut child =
-            Supervised::spawn_piped(Command::new(&self.engine).args(arguments), &PROFILE).map_err(
-                |error| ChildError::Failed(format!("scene admission could not start: {error}")),
-            )?;
+        let engine =
+            crate::process_supervisor::pinned_exec_path(&self.engine).map_err(|error| {
+                ChildError::Failed(format!("scene admission could not pin the engine: {error}"))
+            })?;
+        let mut child = Supervised::spawn_piped(Command::new(engine).args(arguments), &PROFILE)
+            .map_err(|error| {
+                ChildError::Failed(format!("scene admission could not start: {error}"))
+            })?;
         drop(child.take_stdin());
-        let stdout = child
+        let mut stdout = child
             .take_stdout()
             .expect("spawn_piped opens the child's stdout");
         let reap = |child: &mut Supervised| {
@@ -107,15 +106,18 @@ impl Launcher {
                 ChildError::Failed(format!("scene admission could not be reaped: {error}"))
             })
         };
-        // Drain concurrently so a full pipe cannot prevent the child from exiting.
+        // Drain to EOF concurrently so a full pipe cannot prevent the child from
+        // exiting; output past the limit is discarded and refused after exit.
         // Reaping the child closes its writer. Helpers get their own stdout pipes.
         let reader = match thread::Builder::new()
             .name("scene-admission-stdout".into())
             .spawn(move || {
                 let mut bytes = Vec::new();
                 stdout
+                    .by_ref()
                     .take(MAX_VERDICT_BYTES as u64 + 1)
                     .read_to_end(&mut bytes)?;
+                io::copy(&mut stdout, &mut io::sink())?;
                 Ok::<_, std::io::Error>(bytes)
             }) {
             Ok(reader) => reader,
@@ -172,15 +174,22 @@ impl Launcher {
     pub(crate) fn scripted(dir: &Path, body: &str) -> Self {
         use std::{fs, os::unix::fs::PermissionsExt as _};
 
+        // The child runs from a pinned descriptor path, so `$script` names the
+        // script's own path for the files a test body leaves next to it.
         let path = dir.join("admission");
-        fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+        fs::write(
+            &path,
+            format!("#!/bin/sh\nscript='{}'\n{body}\n", path.display()),
+        )
+        .unwrap();
         fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
-        Self::new(path, None)
+        Self::new(File::open(&path).unwrap(), None)
     }
 
+    /// An engine that cannot be executed: any Scene admission fails to start.
     #[cfg(test)]
     pub(crate) fn absent() -> Self {
-        Self::new("/nonexistent/wallarium".into(), None)
+        Self::new(File::open("/dev/null").unwrap(), None)
     }
 }
 

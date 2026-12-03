@@ -2515,8 +2515,10 @@ fn serve(directory: &Path, intent: Option<&Path>) -> Result<()> {
     // Once per serve: the workers' paths are the installation's (decision `packaging/worker-paths-install-property`).
     server.installation = install::Installation::locate();
     let admission = crate::scene_admission::Launcher::new(
-        crate::process_supervisor::pinned_exec_path(&server.engine)
-            .context("pinning engine executable for scene admission")?,
+        server
+            .engine
+            .try_clone()
+            .context("sharing the engine descriptor with scene admission")?,
         server.installation.shader_worker().map(Path::to_owned),
     );
     eprintln!("{}", server.installation.summary());

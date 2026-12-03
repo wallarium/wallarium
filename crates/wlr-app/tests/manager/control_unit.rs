@@ -110,7 +110,7 @@ fn video_and_web_inspects_start_no_admission_child() {
         let marker = dir.path().join("admission.ran");
         let admission = Launcher::scripted(
             dir.path(),
-            r#"touch "$0.ran"
+            r#"touch "$script.ran"
 echo '{"type":"unsupported","code":"unsupported-content","reason":"stub"}'"#,
         );
         let response = inspect_within(
@@ -144,7 +144,7 @@ fn inspect_verdict_comes_from_the_admission_child() {
     let (dir, project) = inspect_fixture();
     let admission = Launcher::scripted(
         dir.path(),
-        r#"echo "$@" > "$0.args"
+        r#"echo "$@" > "$script.args"
 echo '{"type":"unsupported","code":"unsupported-content","reason":"stub"}'"#,
     );
     let counter = Arc::new(AtomicUsize::new(0));
@@ -188,7 +188,7 @@ fn assignment_admission_uses_project_dependencies_and_assets() {
     .unwrap();
     let admission = Launcher::scripted(
         dir.path(),
-        r#"printf '%s\n' "$@" > "$0.args"
+        r#"printf '%s\n' "$@" > "$script.args"
 echo '{"type":"supported"}'"#,
     );
     let response = inspect_within(
@@ -224,7 +224,7 @@ echo '{"type":"supported"}'"#,
 #[test]
 fn inspect_admission_child_is_killed_at_the_deadline() {
     let (dir, project) = inspect_fixture();
-    let admission = Launcher::scripted(dir.path(), "echo $$ > \"$0.pid\"\nexec /bin/sleep 30");
+    let admission = Launcher::scripted(dir.path(), "echo $$ > \"$script.pid\"\nexec /bin/sleep 30");
     let counter = Arc::new(AtomicUsize::new(0));
     let started = Instant::now();
     let error = inspect_within(
@@ -261,6 +261,8 @@ fn failed_admission_child_is_preflight_failed() {
         ("exit 3", "exited with"),
         ("exit 0", "printed no verdict"),
         ("echo not-json", "printed no valid verdict"),
+        // Far beyond the pipe buffer plus the limit: the child must still exit.
+        ("head -c 1048576 /dev/zero", "verdict exceeds 64 KiB"),
     ] {
         let admission = Launcher::scripted(dir.path(), script);
         let error = inspect_within(
