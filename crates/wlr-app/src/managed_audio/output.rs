@@ -401,6 +401,9 @@ enum Native {
         ended: bool,
         stage: Option<CutStage>,
         cut: Option<CutReceipt>,
+        /// The native stream itself reports no playback, whatever the pause
+        /// policy asks of it.
+        stopped: bool,
     },
 }
 
@@ -592,6 +595,16 @@ impl Drop for Output {
     }
 }
 
+/// The desktop pause of the actor. The native output goes on playing for a
+/// moment after the request, so a pause is settled only once the renderer has
+/// been sent the stopped clock; until then the actor keeps its service tick.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Pause {
+    Off,
+    Stopping,
+    Settled,
+}
+
 struct Running {
     initial: SourceKey,
     initial_presented: bool,
@@ -603,7 +616,7 @@ struct Running {
     group: crate::audio::GroupClient,
     sink: Option<String>,
     started: bool,
-    paused: bool,
+    pause: Pause,
     stopped: bool,
     fault: Option<String>,
     clock_at: Option<Instant>,
@@ -868,7 +881,7 @@ impl Running {
             group: start.group,
             sink: start.sink,
             started: false,
-            paused: false,
+            pause: Pause::Off,
             stopped: false,
             fault: None,
             clock_at: None,
@@ -1016,7 +1029,7 @@ impl Running {
         // (decision `audio/manager-sound-handover`). Match the inputs the producer opens.
         if !self.started
             || self.stopped
-            || self.paused
+            || self.paused()
             || self.path.native().is_none()
             || self.path.degraded()
             || self.path.active().eof()
@@ -1205,7 +1218,11 @@ impl Running {
                         .native_error
                         .get_or_insert_with(|| error.to_string());
                 }
-                self.paused = paused;
+                self.pause = match (paused, self.pause) {
+                    (false, _) => Pause::Off,
+                    (true, Pause::Off) => Pause::Stopping,
+                    (true, pause) => pause,
+                };
                 if let Some(handoff) = self.path.handoff_mut() {
                     handoff.pause(paused);
                 }
@@ -1262,10 +1279,15 @@ impl Running {
         self.stop();
     }
 
+    fn paused(&self) -> bool {
+        self.pause != Pause::Off
+    }
+
     fn next_wait(&self, now: Instant) -> Duration {
         // Startup, finish, handoff and retirement still need their regular
-        // service tick. A pending native error is also judged on that tick.
-        if !self.paused
+        // service tick, and so does a pause until the renderer knows that the
+        // sound stopped. A pending native error is also judged on that tick.
+        if self.pause != Pause::Settled
             || self.stopped
             || matches!(self.path, Path::Initial(_))
             || self.finish.is_some()
@@ -1399,7 +1421,7 @@ impl Running {
         // A destructive replacement needs a running native output: while the
         // audio path restarts, the candidate waits prepared (decision `audio/stall-degradation-wallclock`).
         if let Some(request) = self.retirement_requested
-            && !self.paused
+            && !self.paused()
             && !self.path.degraded()
             && ready_to_retire
             && self.probe_candidate_clock()?
@@ -1432,7 +1454,7 @@ impl Running {
                 Ok(playback) => {
                     let generation = NonZeroU64::new(playback.snapshot().generation)
                         .ok_or_else(|| anyhow::anyhow!("native output generation is zero"))?;
-                    if let Err(error) = playback.set_policy_paused(self.paused) {
+                    if let Err(error) = playback.set_policy_paused(self.paused()) {
                         self.recovery.native_error = Some(error.to_string());
                     }
                     self.start_path(generation, Some(playback))?;
@@ -1466,20 +1488,21 @@ impl Running {
         if self.path.native().is_none() {
             return Ok(());
         }
-        let (snapshot, ended, stage, accepted_cut) = match self.service_native(now)? {
+        let (snapshot, ended, stage, accepted_cut, stopped) = match self.service_native(now)? {
             Native::Failed(reason, detail) => return self.degrade(now, reason, detail),
             Native::Serviced {
                 snapshot,
                 ended,
                 stage,
                 cut,
-            } => (snapshot, ended, stage, cut),
+                stopped,
+            } => (snapshot, ended, stage, cut, stopped),
         };
         if let Some(receipt) = accepted_cut {
             self.install_cut(receipt)?;
         }
-        self.publish_clock(&snapshot, now)?;
-        if !self.paused && ended {
+        self.publish_clock(&snapshot, stopped, now)?;
+        if !self.paused() && ended {
             if let Some(candidate) = &self.candidate {
                 let request = candidate.key.request;
                 ensure!(
@@ -1524,6 +1547,7 @@ impl Running {
     /// path itself comes back as `Native::Failed`, not as an error: the caller
     /// degrades or counts a failed restart attempt (decision `audio/stall-degradation-wallclock`).
     fn service_native(&mut self, now: Instant) -> Result<Native> {
+        let paused = self.paused();
         let Started {
             handoff,
             native: Some(playback),
@@ -1539,12 +1563,11 @@ impl Running {
             ));
         }
         let mut snapshot = playback.snapshot();
-        if self.paused
-            && matches!(
-                snapshot.state,
-                PlaybackState::Playing | PlaybackState::Underrun
-            )
-        {
+        let stopped = !matches!(
+            snapshot.state,
+            PlaybackState::Playing | PlaybackState::Underrun
+        );
+        if paused && !stopped {
             snapshot.state = PlaybackState::Ready;
         }
         if let Some(held) = self.stall.observe(&snapshot, now)
@@ -1631,7 +1654,7 @@ impl Running {
         let written = handoff.next_output_frame() - base;
         let ended = handoff.ended();
         if !self.started
-            && !self.paused
+            && !paused
             // Start by fill: once no further piece fits the lead. At 1x the
             // pieces are whole blocks and this is `written >= START_FRAMES`;
             // stretched pieces (hops of 512) can stop just short of it.
@@ -1645,6 +1668,7 @@ impl Running {
             ended,
             stage: handoff.stage(),
             cut: accepted_cut,
+            stopped,
         })
     }
 
@@ -1691,7 +1715,7 @@ impl Running {
             wall: Wall {
                 frame,
                 at: now,
-                running: !self.paused,
+                running: !self.paused(),
             },
             phase: Phase::Backoff { until: now },
             failures: VecDeque::new(),
@@ -1883,7 +1907,7 @@ impl Running {
     /// released, the attempt reopens the native stream at the clock position
     /// and recovers once the server confirms running audio.
     fn tick_degraded(&mut self, now: Instant) -> Result<()> {
-        let paused = self.paused;
+        let paused = self.paused();
         let (handoff, episode) = self.path.degraded_mut()?;
         if episode.wall.running == paused {
             episode.wall.set_running(now, !paused);
@@ -1941,10 +1965,12 @@ impl Running {
         if attempting && self.path.native().is_some() {
             match self.service_native(now)? {
                 Native::Failed(reason, detail) => self.attempt_failed(now, reason, detail)?,
-                Native::Serviced { snapshot, .. } => {
+                Native::Serviced {
+                    snapshot, stopped, ..
+                } => {
                     if self.resumed(&snapshot, now)? {
                         self.recover(now)?;
-                        return self.publish_clock(&snapshot, now);
+                        return self.publish_clock(&snapshot, stopped, now);
                     }
                 }
             }
@@ -1983,7 +2009,7 @@ impl Running {
                 );
             }
         };
-        if let Err(error) = playback.set_policy_paused(self.paused) {
+        if let Err(error) = playback.set_policy_paused(self.paused()) {
             self.recovery.native_error = Some(error.to_string());
         }
         let started = self.path.started_mut()?;
@@ -2035,15 +2061,15 @@ impl Running {
     /// The wall clock, published like a native observation (same period,
     /// same endpoint) with the `detached` flag.
     fn publish_detached(&mut self, now: Instant) -> Result<()> {
-        if !clock_due(self.clock_at, now) {
-            return Ok(());
-        }
         let Some((handoff, Episode { wall, .. })) = self.path.handoff().zip(self.path.episode())
         else {
             anyhow::bail!("audio path not degraded");
         };
-        let generation = handoff.output_generation().get();
         let running = wall.running;
+        if !self.publication_due(now, Some(running)) {
+            return Ok(());
+        }
+        let generation = handoff.output_generation().get();
         let mut frame = wall.position(now);
         let mut at = self.clock_domain.at(now)?;
         let mut accepted = frame;
@@ -2063,7 +2089,8 @@ impl Running {
             mapping: None,
         });
         self.clock_at = Some(now);
-        let _ = self.active_clock.send(Some(observation))?;
+        let sent = self.active_clock.send(Some(observation))?;
+        self.settle_pause(sent, !running);
         self.heard(frame)?;
         self.probe_candidate_clock()?;
         Ok(())
@@ -2241,10 +2268,37 @@ impl Running {
         }
     }
 
-    fn publish_clock(&mut self, snapshot: &PlaybackSnapshot, now: Instant) -> Result<()> {
-        if !clock_due(self.clock_at, now) {
-            return Ok(());
+    /// A start or stop of the sound is published at once: until the renderer
+    /// hears of it, it extrapolates the previous state.
+    fn publication_due(&self, now: Instant, running: Option<bool>) -> bool {
+        clock_due(self.clock_at, now)
+            || running
+                .zip(self.active_clock.observation())
+                .is_some_and(|(running, last)| running != last.running)
+    }
+
+    /// After a publication: the pause is settled once the sound has `stopped`
+    /// and the renderer does not hold a running clock.
+    fn settle_pause(&mut self, sent: bool, stopped: bool) {
+        if self.pause == Pause::Stopping
+            && sent
+            && stopped
+            && self
+                .active_clock
+                .observation()
+                .is_none_or(|last| !last.running)
+        {
+            self.pause = Pause::Settled;
         }
+    }
+
+    /// `stopped` is the native stream's own state, see [`Native::Serviced`].
+    fn publish_clock(
+        &mut self,
+        snapshot: &PlaybackSnapshot,
+        stopped: bool,
+        now: Instant,
+    ) -> Result<()> {
         let handoff = &self.path.started()?.handoff;
         let clock = native_observation(
             snapshot,
@@ -2253,12 +2307,15 @@ impl Running {
             &self.clock_domain,
         )?
         .map(|clock| logical(clock, handoff));
-        if !clock_sendable(self.clock_at, now, clock.is_some()) {
+        if !self.publication_due(now, clock.map(|clock| clock.running))
+            || !clock_sendable(self.clock_at, now, clock.is_some())
+        {
             return Ok(());
         }
         self.clock_at = Some(now);
         let clock = clock.map(|clock| self.mapped(clock));
-        let _ = self.active_clock.send(clock)?;
+        let sent = self.active_clock.send(clock)?;
+        self.settle_pause(sent, stopped);
         if let Some(clock) = clock {
             self.heard(clock.frame)?;
         }
@@ -2515,7 +2572,8 @@ fn evidence_age(now: Instant, at: Instant) -> Option<Duration> {
     Some(wlr_audio::observation_age(now, at)).filter(|age| *age <= SERVICE_BOUND)
 }
 
-/// One fresh native observation is published per `SERVICE_BOUND`.
+/// One fresh native observation is published per `SERVICE_BOUND`, and one more
+/// when the sound starts or stops (`Running::publication_due`).
 fn clock_due(last: Option<Instant>, now: Instant) -> bool {
     last.is_none_or(|last| now.saturating_duration_since(last) >= SERVICE_BOUND)
 }

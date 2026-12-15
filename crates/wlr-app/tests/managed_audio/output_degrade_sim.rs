@@ -129,7 +129,7 @@ fn run_with_mute(scenario: Scenario, mute_at: Option<Duration>) -> Run {
         group: crate::audio::GroupClient::cpu_held(),
         sink: None,
         started: false,
-        paused: false,
+        pause: Pause::Off,
         stopped: false,
         fault: None,
         clock_at: None,

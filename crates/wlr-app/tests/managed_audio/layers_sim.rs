@@ -159,7 +159,7 @@ impl Harness {
             group: crate::audio::GroupClient::cpu_held(),
             sink: None,
             started: false,
-            paused: false,
+            pause: Pause::Off,
             stopped: false,
             fault: None,
             clock_at: None,

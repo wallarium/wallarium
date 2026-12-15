@@ -48,6 +48,10 @@ struct State {
     base_pts: Option<Duration>,
     started: bool,
     paused: bool,
+    /// How long the server keeps playing after a pause request.
+    stop_delay: Duration,
+    /// A requested pause that the server applies at this instant.
+    stops_at: Option<Instant>,
     volume: f32,
     muted: bool,
     /// `Hold`: the server ran dry and holds the position until PCM past it exists.
@@ -93,6 +97,14 @@ impl State {
             .is_some_and(|seal| seal.final_frame == self.accepted)
     }
     fn advance(&mut self, to: Instant) {
+        if let Some(at) = self.stops_at.filter(|at| *at <= to) {
+            self.play(at);
+            self.stops_at = None;
+            self.paused = true;
+        }
+        self.play(to);
+    }
+    fn play(&mut self, to: Instant) {
         assert!(to >= self.clock, "simulated server time went backwards");
         if self.running() {
             let end = self.end();
@@ -164,6 +176,8 @@ impl SimulatedOutput {
             base_pts: None,
             started: false,
             paused: false,
+            stop_delay: Duration::ZERO,
+            stops_at: None,
             volume: 1.,
             muted: false,
             stalled: false,
@@ -230,6 +244,11 @@ impl SimulatedOutput {
             }
         }
         state.clock = at + gap;
+    }
+    /// Keep playing for `delay` after each later pause request, as a real
+    /// server does until its cork takes effect.
+    pub fn delay_stop(&self, delay: Duration) {
+        self.state().stop_delay = delay;
     }
     /// Drop timing replies observed before `from` (a late first timing).
     pub fn delay_timing_until(&self, from: Instant) {
@@ -333,7 +352,13 @@ impl SimulatedOutput {
         if state.recovery.is_some() {
             return Err(AudioError::Input("playback requires resynchronization"));
         }
-        state.paused = paused;
+        if !paused {
+            state.paused = false;
+            state.stops_at = None;
+        } else if !state.paused && state.stops_at.is_none() {
+            state.stops_at = Some(now + state.stop_delay);
+            state.advance(now);
+        }
         Ok(())
     }
     pub(crate) fn set_volume(&self, volume: f32) -> Result<(), AudioError> {
@@ -396,7 +421,8 @@ impl SimulatedOutput {
         if state.policy == UnderrunPolicy::Retire && state.underruns > 0 {
             return Err(AudioError::Backend(UNDERRUN.into()));
         }
-        if (!state.started || state.paused) && state.accepted != 0 {
+        let paused = state.paused || state.stops_at.is_some();
+        if (!state.started || paused) && state.accepted != 0 {
             return Err(AudioError::Input("playback finish deferred while paused"));
         }
         state.finish = Some(Seal {

@@ -38,6 +38,8 @@ struct Stats {
     ages_over_100ms: u64,
     max_publication_gap_ns: u64,
     max_arrival_age_ns: u64,
+    /// Largest advance of the renderer clock from a pause request to the resume.
+    max_pause_advance: Duration,
     publications: u64,
     first_fault: Option<String>,
 }
@@ -95,6 +97,9 @@ fn hosted_clock_stays_fresh_on_a_real_sink_through_pause_cycles() -> Result<()> 
     let mut bytes = [0_u8; MAX_PACKET + 1];
     let mut latest_at = 0_u64;
     let mut latest_arrival = 0_u64;
+    // A stopped clock is published at the slower paused period.
+    let mut latest_running = false;
+    let mut paused_position = Duration::ZERO;
     // (arrival, ordinal, at, running) of every datagram, for gap forensics.
     let mut arrivals: std::collections::VecDeque<(u64, u64, u64, bool)> =
         std::collections::VecDeque::new();
@@ -123,6 +128,13 @@ fn hosted_clock_stays_fresh_on_a_real_sink_through_pause_cycles() -> Result<()> 
             break;
         }
         if pause_every != 0 && toggled.elapsed() >= Duration::from_millis(pause_every) {
+            let position = renderer.sample(monotonic_ns()?)?;
+            if paused {
+                stats.max_pause_advance = stats
+                    .max_pause_advance
+                    .max(position.saturating_sub(paused_position));
+            }
+            paused_position = position;
             paused = !paused;
             toggled = Instant::now();
             output
@@ -149,7 +161,7 @@ fn hosted_clock_stays_fresh_on_a_real_sink_through_pause_cycles() -> Result<()> 
                     if let Some(observation) = snapshot.clock
                         && observation.at != latest_at
                     {
-                        if latest_arrival != 0 {
+                        if latest_arrival != 0 && latest_running {
                             let gap = now - latest_arrival;
                             stats.max_publication_gap_ns = stats.max_publication_gap_ns.max(gap);
                             if gap > 80_000_000 {
@@ -176,6 +188,7 @@ fn hosted_clock_stays_fresh_on_a_real_sink_through_pause_cycles() -> Result<()> 
                         stats.publications += 1;
                         latest_at = observation.at;
                         latest_arrival = now;
+                        latest_running = observation.running;
                     }
                     renderer.apply(snapshot)?;
                 }
@@ -184,7 +197,7 @@ fn hosted_clock_stays_fresh_on_a_real_sink_through_pause_cycles() -> Result<()> 
             }
         }
         let now = monotonic_ns()?;
-        if latest_at != 0 {
+        if latest_running {
             let age = now.saturating_sub(latest_at);
             stats.max_age_ns = stats.max_age_ns.max(age);
             stats.ages_over_100ms += u64::from(age > 100_000_000);
@@ -209,13 +222,14 @@ fn hosted_clock_stays_fresh_on_a_real_sink_through_pause_cycles() -> Result<()> 
         thread::sleep(Duration::from_millis(10));
     }
     eprintln!(
-        "clock-probe secs={seconds} pause_ms={pause_every} load={load} samples={} resends={resends} publications={} max_age_ms={:.1} ages_over_100ms={} max_publication_gap_ms={:.1} max_arrival_age_ms={:.1} sample_faults={} first_fault={:?}",
+        "clock-probe secs={seconds} pause_ms={pause_every} load={load} samples={} resends={resends} publications={} max_age_ms={:.1} ages_over_100ms={} max_publication_gap_ms={:.1} max_arrival_age_ms={:.1} max_pause_advance_ms={:.1} sample_faults={} first_fault={:?}",
         stats.samples,
         stats.publications,
         stats.max_age_ns as f64 / 1e6,
         stats.ages_over_100ms,
         stats.max_publication_gap_ns as f64 / 1e6,
         stats.max_arrival_age_ns as f64 / 1e6,
+        stats.max_pause_advance.as_secs_f64() * 1e3,
         stats.sample_faults,
         stats.first_fault,
     );

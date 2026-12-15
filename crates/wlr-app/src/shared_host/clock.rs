@@ -13,12 +13,21 @@ use wlr_control::protocol::PlaybackRate;
 use super::single::ClockPolicy;
 use crate::managed_audio::clock::MediaTime;
 use crate::manager::WorkerControl;
-use crate::playback_rate::RateClock;
+use crate::playback_rate::{RateClock, media_span};
+
+/// Hosted sound and its picture are paused together, but the sound stops and
+/// resumes a moment later or earlier. An advance up to this long (wall time) is
+/// that skew, and the picture resumes at the sound's position: excluding it
+/// would leave the picture behind the sound for good, a little more with every
+/// pause. A longer advance means that the sound played while the picture stood
+/// still. The value is the allowed A/V distance at transitions.
+const PAUSE_SKEW: Duration = Duration::from_millis(200);
 
 /// Presenter-local elapsed time excludes intentional policy pauses. Hosted
 /// controller media time remains owned by App. Only media advance actually
-/// observed across a pause is excluded, so already-frozen PCM is not rebased twice.
-pub(super) struct SourceClock {
+/// observed across a pause and longer than [`PAUSE_SKEW`] is excluded, so
+/// already-frozen PCM is not rebased twice.
+pub(crate) struct SourceClock {
     started: Instant,
     paused_since: Option<Instant>,
     paused_total: Duration,
@@ -42,7 +51,7 @@ impl SourceClock {
     /// A clock at normal speed. A held clock ([`ClockPolicy::hold_until_audio`])
     /// starts at its first sample with sound allowed; otherwise local time is
     /// the elapsed time since `started`.
-    pub(super) fn new(started: Instant, policy: ClockPolicy) -> Self {
+    pub(crate) fn new(started: Instant, policy: ClockPolicy) -> Self {
         let media = if policy.hold_until_audio {
             RateClock::new(PlaybackRate::NORMAL)
         } else {
@@ -62,7 +71,7 @@ impl SourceClock {
         }
     }
 
-    pub(super) fn with_rate(mut self, rate: PlaybackRate) -> Self {
+    pub(crate) fn with_rate(mut self, rate: PlaybackRate) -> Self {
         self.media.set_rate(rate);
         self
     }
@@ -121,7 +130,7 @@ impl SourceClock {
         }
     }
 
-    fn hosted_visual(&mut self, observed: MediaTime) -> Duration {
+    pub(crate) fn hosted_visual(&mut self, observed: MediaTime) -> Duration {
         let paused = self.paused();
         let mut elapsed = self.hosted_elapsed(observed.position, paused);
         if !paused {
@@ -164,7 +173,7 @@ impl SourceClock {
         self.paused_since.is_some()
     }
 
-    pub(super) fn set_paused(&mut self, now: Instant, paused: bool) {
+    pub(crate) fn set_paused(&mut self, now: Instant, paused: bool) {
         if paused {
             self.paused_since.get_or_insert(now);
         } else if let Some(since) = self.paused_since.take() {
@@ -181,15 +190,16 @@ impl SourceClock {
             .saturating_sub(self.paused_total)
     }
 
-    pub(super) fn hosted_elapsed(&mut self, observed: Duration, paused: bool) -> Duration {
+    pub(crate) fn hosted_elapsed(&mut self, observed: Duration, paused: bool) -> Duration {
         if paused {
             let anchor = *self.hosted_pause_anchor.get_or_insert(observed);
             anchor.saturating_sub(self.hosted_excluded)
         } else {
             if let Some(anchor) = self.hosted_pause_anchor.take() {
-                self.hosted_excluded = self
-                    .hosted_excluded
-                    .saturating_add(observed.saturating_sub(anchor));
+                let advance = observed.saturating_sub(anchor);
+                if advance > media_span(self.rate(), PAUSE_SKEW) {
+                    self.hosted_excluded = self.hosted_excluded.saturating_add(advance);
+                }
             }
             observed.saturating_sub(self.hosted_excluded)
         }

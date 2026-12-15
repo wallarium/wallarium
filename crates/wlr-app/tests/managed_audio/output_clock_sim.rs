@@ -13,6 +13,7 @@ use super::super::{
     ipc::{Identity, MAX_PACKET, Snapshot},
 };
 use super::*;
+use crate::shared_host::{clock::SourceClock, single::ClockPolicy};
 use std::{collections::VecDeque, os::unix::net::UnixDatagram};
 use wlr_audio::SimulatedOutput;
 
@@ -163,7 +164,7 @@ impl HandoffRig {
             group: crate::audio::GroupClient::cpu_held(),
             sink: None,
             started: false,
-            paused: false,
+            pause: Pause::Off,
             stopped: false,
             fault: None,
             clock_at: None,
@@ -726,7 +727,7 @@ impl ClockRig {
             group: crate::audio::GroupClient::cpu_held(),
             sink: None,
             started: false,
-            paused: false,
+            pause: Pause::Off,
             stopped: false,
             fault: None,
             clock_at: None,
@@ -993,11 +994,267 @@ fn paused_actor_publishes_the_clock_at_the_paused_period() {
     }
 }
 
+/// Audible-minus-visual distance and wakeups over repeated desktop pauses.
+#[derive(Debug, Default)]
+struct PauseRun {
+    /// After each resume, once playback has run for a while (audible minus visual, ms).
+    lag_ms: Vec<f64>,
+    /// Largest renderer clock position past the audible one, ms.
+    max_ahead_ms: f64,
+    /// Largest age of a running observation while paused, ms.
+    max_running_age_ms: f64,
+    /// Largest move of the picture while it is paused, ms.
+    max_paused_move_ms: f64,
+    /// Actor wakes during the last second of each pause.
+    steady_wakes: Vec<u32>,
+}
+
+/// The manager pauses the picture, then the sound 1 ms later; the server goes
+/// on playing for `stop_delay`. The actor waits as `run` does (`next_wait`).
+fn pause_run(stop_delay: Duration, pauses: u64, pause: Duration, rate: u16) -> PauseRun {
+    const STEP: Duration = Duration::from_millis(1);
+    let play = Duration::from_millis(733);
+    let mut rig = ClockRig::new();
+    rig.sink.delay_stop(stop_delay);
+    if rate != wlr_audio::tempo::RATE_ONE {
+        rig.actor.command(Command::SetRate(rate)).unwrap();
+    }
+    let mut renderer = MediaClock::default();
+    let mut picture = SourceClock::new(rig.base, ClockPolicy::GROUP).with_rate(
+        wlr_control::protocol::PlaybackRate::from_hundredths(rate).expect("rate on the grid"),
+    );
+    let mut ordinal = 0;
+    let mut run = PauseRun::default();
+    let mut shown = Duration::ZERO;
+    let (mut paused, mut sound_paused, mut frozen, mut wakes) = (false, false, None, 0);
+    let mut next_tick = rig.base;
+    let mut toggle_at = rig.base + play;
+    let mut toggled_at = rig.base;
+    let mut cycles = 0;
+    let mut now = rig.base;
+    let ms = |to: Duration, from: Duration| (to.as_secs_f64() - from.as_secs_f64()) * 1e3;
+    loop {
+        rig.sink.advance(now);
+        let observed_ns = rig.domain.at(now).unwrap();
+        if now == toggle_at {
+            if !paused && cycles > 0 {
+                let frame = saturating_frames(rig.sink.position());
+                let audible = frame_time(rig.actor.path.handoff().unwrap().media_at(frame));
+                run.lag_ms.push(ms(audible, shown));
+                if cycles == pauses {
+                    return run;
+                }
+            }
+            let observed = renderer.sample(observed_ns).unwrap();
+            paused = !paused;
+            picture.hosted_elapsed(observed, paused);
+            picture.set_paused(now, paused);
+            if paused {
+                frozen = None;
+                toggle_at = now + pause;
+            } else {
+                run.steady_wakes.push(wakes);
+                cycles += 1;
+                // Vary the phase between the pause and the 50 ms publications.
+                toggle_at = now + play + Duration::from_millis(cycles * 7 % 50);
+            }
+            wakes = 0;
+            toggled_at = now;
+        }
+        if now.duration_since(rig.base).as_millis().is_multiple_of(5) {
+            rig.sink.refresh(now);
+        }
+        rig.sink.set_now(now);
+        // The sound hears of a change one step after the picture.
+        let command = paused != sound_paused && now > toggled_at;
+        if command {
+            sound_paused = paused;
+            rig.actor.command(Command::Pause(paused)).unwrap();
+        }
+        if command || now >= next_tick {
+            top_up(&mut rig.actor, &mut ordinal);
+            rig.actor.tick(now).unwrap();
+            let mut pending = VecDeque::new();
+            drain(&rig.socket, rig.identity, now, &mut pending);
+            for (_, snapshot) in pending {
+                renderer.apply(snapshot).unwrap();
+            }
+            next_tick = now + rig.actor.next_wait(now);
+            if paused && toggle_at - now <= Duration::from_secs(1) {
+                wakes += 1;
+            }
+        }
+        let sample = renderer
+            .sample_with_lead(observed_ns, Duration::ZERO)
+            .unwrap();
+        shown = picture.hosted_visual(sample);
+        let frame = saturating_frames(rig.sink.position());
+        let audible = frame_time(rig.actor.path.handoff().unwrap().media_at(frame));
+        run.max_ahead_ms = run.max_ahead_ms.max(ms(sample.position, audible));
+        if paused {
+            run.max_paused_move_ms = run
+                .max_paused_move_ms
+                .max(ms(shown, *frozen.get_or_insert(shown)));
+            if let Some(last) = rig.actor.active_clock.observation()
+                && last.running
+            {
+                let age = (observed_ns.saturating_sub(last.at)) as f64 / 1e6;
+                run.max_running_age_ms = run.max_running_age_ms.max(age);
+            }
+        }
+        now += STEP;
+    }
+}
+
+/// A server that plays on after the pause request must neither move the picture
+/// away from the sound nor add up over many pauses, and the renderer must hear
+/// of the stop at once instead of extrapolating a sound that is gone.
+#[test]
+fn repeated_pauses_keep_the_picture_with_the_sound() {
+    const PAUSES: u64 = 20;
+    for rate in [100, 200] {
+        for stop_delay in [0, 10, 30, 80].map(Duration::from_millis) {
+            // 20 ms ends before the slower servers have stopped at all.
+            for pause in [20, 60, 400, 1_500].map(Duration::from_millis) {
+                let run = pause_run(stop_delay, PAUSES, pause, rate);
+                let case = format!("rate {rate}, stop after {stop_delay:?}, pause {pause:?}");
+                assert_eq!(run.lag_ms.len() as u64, PAUSES);
+                for (index, lag) in run.lag_ms.iter().enumerate() {
+                    assert!(
+                        lag.abs() <= 10.,
+                        "{case}: the picture is {lag:.1} ms behind after {} pauses",
+                        index + 1
+                    );
+                }
+                assert!(
+                    run.max_paused_move_ms <= 0.,
+                    "{case}: the paused picture moved {:.1} ms",
+                    run.max_paused_move_ms
+                );
+                assert!(
+                    run.max_ahead_ms <= 10. * f64::from(rate) / 100.,
+                    "{case}: the renderer clock ran {:.1} ms past the sound",
+                    run.max_ahead_ms
+                );
+                assert!(
+                    run.max_running_age_ms <= 60.,
+                    "{case}: paused with a {:.1} ms old running clock",
+                    run.max_running_age_ms
+                );
+                if pause > Duration::from_secs(1) {
+                    assert!(
+                        run.steady_wakes.iter().all(|wakes| *wakes <= 3),
+                        "{case}: wakes in the last second of a pause {:?}",
+                        run.steady_wakes
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn a_pause_keeps_the_tick_until_the_stopped_sound_is_published() {
+    let mut rig = ClockRig::new();
+    let mut renderer = MediaClock::default();
+    let mut ordinal = 0;
+    let stop_delay = Duration::from_millis(80);
+    rig.sink.delay_stop(stop_delay);
+    let mut now = rig.base;
+    while now < rig.base + Duration::from_millis(500) {
+        rig.service(now, &mut ordinal, &mut renderer);
+        now += TICK;
+    }
+    let paused_at = now;
+    rig.sink.set_now(now);
+    rig.actor.command(Command::Pause(true)).unwrap();
+    rig.service(now, &mut ordinal, &mut renderer);
+    assert!(!rig.actor.active_clock.observation().unwrap().running);
+    while rig.actor.next_wait(now) == TICK {
+        now += TICK;
+        assert!(now <= paused_at + stop_delay + 2 * SERVICE_BOUND);
+        rig.service(now, &mut ordinal, &mut renderer);
+    }
+    assert!(now >= paused_at + stop_delay);
+    // The renderer holds the position where the sound stopped.
+    let stopped = renderer.sample(rig.domain.at(now).unwrap()).unwrap();
+    assert!(stopped.abs_diff(rig.sink.position()) <= frame_time(1));
+    // A repeated pause changes nothing; a resume is heard on the next tick.
+    rig.actor.command(Command::Pause(true)).unwrap();
+    assert!(rig.actor.next_wait(now) > SERVICE_BOUND);
+    rig.sink.set_now(now);
+    rig.actor.command(Command::Pause(false)).unwrap();
+    assert_eq!(rig.actor.next_wait(now), TICK);
+    now += TICK;
+    rig.service(now, &mut ordinal, &mut renderer);
+    assert!(rig.actor.active_clock.observation().unwrap().running);
+}
+
+#[test]
+fn a_pause_before_the_first_sound_settles_without_a_clock() {
+    let mut rig = ClockRig::new();
+    let mut renderer = MediaClock::default();
+    let mut ordinal = 0;
+    let mut now = rig.base;
+    rig.actor.command(Command::Pause(true)).unwrap();
+    for _ in 0..30 {
+        rig.service(now, &mut ordinal, &mut renderer);
+        now += TICK;
+    }
+    assert!(rig.actor.next_wait(now) > SERVICE_BOUND);
+    assert!(!rig.sink.started());
+}
+
+#[test]
+fn a_pause_of_degraded_sound_stops_the_renderer_clock_at_once() {
+    let mut rig = ClockRig::new();
+    let mut renderer = MediaClock::default();
+    let mut ordinal = 0;
+    let mut now = rig.base;
+    while now < rig.base + Duration::from_millis(500) {
+        rig.service(now, &mut ordinal, &mut renderer);
+        now += TICK;
+    }
+    let frame = rig.actor.active_clock.observation().unwrap().frame;
+    let started = rig.actor.path.started_mut().unwrap();
+    started.native = None;
+    started.episode = Some(Episode {
+        reason: DegradeReason::BackendUnavailable,
+        since: now,
+        attempt: 1,
+        wall: Wall {
+            frame,
+            at: now,
+            running: true,
+        },
+        phase: Phase::Backoff {
+            until: now + Duration::from_secs(10),
+        },
+        failures: VecDeque::new(),
+    });
+    rig.actor.clock_at = None;
+    rig.service(now, &mut ordinal, &mut renderer);
+    now += TICK;
+    rig.actor.command(Command::Pause(true)).unwrap();
+    rig.service(now, &mut ordinal, &mut renderer);
+    let frozen = renderer.sample(rig.domain.at(now).unwrap()).unwrap();
+    assert!(rig.actor.next_wait(now) > SERVICE_BOUND);
+    let later = now + Duration::from_millis(450);
+    assert_eq!(
+        renderer.sample(rig.domain.at(later).unwrap()).unwrap(),
+        frozen,
+        "the paused wall clock does not run in the renderer"
+    );
+}
+
 #[test]
 fn paused_wait_keeps_tick_while_work_is_pending() {
     let gain = Gain::new(1., false).unwrap();
     let mut rig = HandoffRig::new(gain);
     rig.actor.command(Command::Pause(true)).unwrap();
+    for _ in 0..=SERVICE_BOUND.as_millis() / TICK.as_millis() {
+        rig.tick(true);
+    }
     let idle_wait = rig.actor.next_wait(rig.now);
     // A continuation can only be prepared while playing.
     rig.actor.command(Command::Pause(false)).unwrap();
@@ -1013,6 +1270,7 @@ fn paused_wait_respects_the_backoff_deadline() {
     let mut rig = ClockRig::new();
     let now = rig.base;
     rig.actor.command(Command::Pause(true)).unwrap();
+    rig.actor.pause = Pause::Settled;
     rig.actor.clock_at = Some(now);
     let until = now + Duration::from_millis(250);
     let started = rig.actor.path.started_mut().unwrap();
@@ -1117,7 +1375,7 @@ fn underrun_run_frozen(
         group: crate::audio::GroupClient::cpu_held(),
         sink: None,
         started: false,
-        paused: false,
+        pause: Pause::Off,
         stopped: false,
         fault: None,
         clock_at: None,

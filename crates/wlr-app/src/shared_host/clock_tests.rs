@@ -330,6 +330,24 @@ fn desktop_pause_hosted_clock_excludes_only_observed_advance_without_double_subt
     }
 }
 
+/// The sound stops a moment after the picture. Excluding that moment would put
+/// the picture behind the sound by as much again with every pause.
+#[test]
+fn desktop_pauses_do_not_add_up_the_moment_the_sound_stops_later() {
+    for (speed, skew) in [(100, ms(80)), (400, ms(320))] {
+        let mut clock = SourceClock::new(Instant::now(), ClockPolicy::GROUP).with_rate(rate(speed));
+        let mut sound = ms(10_000);
+        for _ in 0..20 {
+            assert_eq!(clock.hosted_elapsed(sound, false), sound);
+            assert_eq!(clock.hosted_elapsed(sound, true), sound);
+            assert_eq!(clock.hosted_elapsed(sound + skew, true), sound);
+            sound += skew;
+            assert_eq!(clock.hosted_elapsed(sound, false), sound);
+            sound += ms(1_000);
+        }
+    }
+}
+
 #[test]
 fn detached_hosted_sound_continues_the_picture_from_its_last_position() {
     let start = Instant::now();

@@ -146,7 +146,7 @@ fn failed_b_clock_preserves_a_waits_for_cancelled_join_and_terminal_backpressure
         group: crate::audio::GroupClient::cpu_held(),
         sink: None,
         started: false,
-        paused: false,
+        pause: Pause::Off,
         stopped: false,
         fault: None,
         clock_at: None,
@@ -237,7 +237,7 @@ fn failed_b_clock_preserves_a_waits_for_cancelled_join_and_terminal_backpressure
         "post-seal pause must cancel generation rather than silently keep draining"
     );
     assert!(
-        !actor.paused,
+        !actor.paused(),
         "terminal pause error cannot pretend to be a resumable successful pause"
     );
     // Exercise the production publisher without native I/O: clocks go only to
@@ -256,6 +256,7 @@ fn failed_b_clock_preserves_a_waits_for_cancelled_join_and_terminal_backpressure
                     timing_at: Some(now),
                     ..PlaybackSnapshot::default()
                 },
+                false,
                 now,
             )
             .unwrap();
@@ -425,7 +426,7 @@ fn empty_replacement_preserves_the_playing_reserve_and_acknowledges_after_join()
         group: crate::audio::GroupClient::cpu_held(),
         sink: None,
         started: true,
-        paused: false,
+        pause: Pause::Off,
         stopped: false,
         fault: None,
         clock_at: None,

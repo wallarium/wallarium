@@ -17,7 +17,7 @@ pub(crate) use video::VideoStart;
 use wlr_platform::{OutputMode, StopToken};
 use wlr_render::{Gpu, RenderError};
 
-mod clock;
+pub(crate) mod clock;
 mod group;
 mod logic;
 mod managed_control;
