@@ -212,6 +212,22 @@ class InstallTests(GuiFixture):
         self.assertNotIn(str(self.release) + "/", config)
         self.assertIn("niri autostart block moved", text)
 
+    def test_autostarted_tray_waits_for_the_panel(self):
+        # At login the panel takes the StatusNotifierWatcher name seconds after niri starts the tray.
+        self.install(niri_autostart=True)
+        self.assertIn(f'spawn-at-startup "{self.release}/bin/wallarium-tray" "--wait-for-host" "300"\n',
+                      self.real_config.read_text())
+
+    def test_block_of_the_same_release_without_the_wait_is_updated(self):
+        self.install(niri_autostart=True)
+        wanted = self.real_config.read_bytes()
+        self.real_config.write_bytes(wanted.replace(b' "--wait-for-host" "300"', b""))
+        self.assertNotEqual(self.real_config.read_bytes(), wanted)
+        result, _ = self.install()
+        self.assertEqual(result["status"], "applied")
+        self.assertEqual(self.real_config.read_bytes(), wanted)
+        self.assertEqual(self.install()[0]["status"], "unchanged")
+
     def test_block_in_the_middle_is_replaced_in_place(self):
         self.real_config.write_bytes(b"a\n" + package.niri_block("/old/bin/wallarium-tray").encode() + b"z\n")
         self.install(niri_autostart=True)

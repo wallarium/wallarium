@@ -116,6 +116,9 @@ NIRI_END = "// END wallarium tray"
 # Tray autostart needs a panel that shows StatusNotifierItem icons (decision `gui/tray-autostart-install-flag`).
 SNI_WATCHER = "org.kde.StatusNotifierWatcher"
 TRAY_AUTOSTART = ("auto", "force", "off")
+# niri starts the tray and the panel together, and the panel takes the watcher name later:
+# the autostarted tray waits for it (the longest --wait-for-host the tray accepts).
+TRAY_WAIT_SECONDS = 300
 SYSTEM_BIN = ("/usr/bin", "/bin")  # session bus clients come from here, never from PATH
 DBUS_DEST = ("org.freedesktop.DBus", "/org/freedesktop/DBus")
 SNI_CLIENTS = (
@@ -306,7 +309,7 @@ def render_desktop(data, binary, release_dir):
 
 def niri_block(tray):
     return (f"{NIRI_BEGIN} (tools/package.py gui-install; remove with gui-uninstall --niri-autostart)\n"
-            f'spawn-at-startup "{tray}"\n'
+            f'spawn-at-startup "{tray}" "--wait-for-host" "{TRAY_WAIT_SECONDS}"\n'
             f"{NIRI_END}\n")
 
 
@@ -349,7 +352,7 @@ def niri_current_tray(data):
     if found is None:
         return None
     for line in lines[found[0] + 1:found[1]]:
-        match = re.fullmatch(r'\s*spawn-at-startup\s+"([^"]*)"\s*', line)
+        match = re.fullmatch(r'\s*spawn-at-startup\s+"([^"]*)"(?:\s+"[^"]*")*\s*', line)
         if match:
             return match.group(1)
     return ""
@@ -787,14 +790,15 @@ def gui_install(release_dir, niri_autostart=False, dry_run=False, data_home=None
         current = niri_current_tray(data) if data is not None else None
         if current is None:
             notes.append(f"tray autostart in niri not configured; add it with --niri-autostart ({niri})")
-        elif current != tray:
+        elif niri_edit(data, niri_block(tray)) != data:
             # The marked block is ours: keep it on the release being installed, otherwise
             # it would point at a release that a later update removes.
             change = Change(niri, None, label="niri", absent_ok=False)
             change.after = niri_edit(change.before, niri_block(tray))
             changes.append(change)
             managed_niri = niri
-            notes.append(f"niri autostart block moved from {current or '?'} to {tray}")
+            notes.append(f"niri autostart block moved from {current or '?'} to {tray}" if current != tray
+                         else f"niri autostart block of {tray} updated")
     elif not niri_exists:
         notes.append(f"niri config not found ({niri}); tray autostart not configured")
     changes.append(Change(install_path, record))

@@ -46,7 +46,8 @@ StatusNotifierItem host (KDE, waybar, DankMaterialShell, GNOME with the
   --socket PATH            manager control socket (default: $WLR_CONTROL_SOCKET,
                            then $XDG_RUNTIME_DIR/wallarium/manager.sock)
   --wait-for-host SECONDS  wait up to SECONDS (1..=300) for the panel's
-                           StatusNotifierWatcher instead of exiting at once
+                           StatusNotifierWatcher instead of exiting at once;
+                           for autostart, where the panel may start later
   WLR_GUI_BIN               path of wallarium-picker (default: next to this binary)
 
 Exit codes: 0 quit from the menu, 3 no StatusNotifierWatcher in the session
@@ -316,7 +317,9 @@ pub fn run() -> anyhow::Result<ExitCode> {
         icons: Icons::load(),
         tx: tx.clone(),
     };
-    let handle = match tray.spawn() {
+    // A tray told to wait has just seen the watcher's name appear: the panel's host may
+    // register a moment later and is not "no host". The panel may also restart right now.
+    let handle = match tray.assume_sni_available(wait.is_some()).spawn() {
         Ok(handle) => handle,
         Err(error) if classify(&error) == SpawnFailure::NoHost => {
             eprintln!("{}", tray_host::no_host_message());
