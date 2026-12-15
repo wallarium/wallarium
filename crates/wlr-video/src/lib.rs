@@ -1009,6 +1009,32 @@ pub(crate) mod tests {
 
     use super::*;
 
+    /// Thread pidfd of one of our own threads, taken while it runs, so its exit can be awaited
+    /// as an event. A joined thread is not yet gone from `/proc/self/task`: join returns on the
+    /// clear-tid wake, before the kernel finishes the task's exit.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn watch_thread_exit(tid: rustix::thread::Pid) -> std::os::fd::OwnedFd {
+        // PIDFD_THREAD is defined by the kernel as O_EXCL; rustix has no name for it.
+        let thread = rustix::process::PidfdFlags::from_bits_retain(rustix::fs::OFlags::EXCL.bits());
+        rustix::process::pidfd_open(tid, thread).expect("open thread pidfd")
+    }
+
+    /// Asserts that the thread behind `pidfd` exits within one second.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn assert_thread_exits(pidfd: &std::os::fd::OwnedFd, what: &str) {
+        use rustix::event::{PollFd, PollFlags, Timespec, poll};
+        let mut fds = [PollFd::new(pidfd, PollFlags::IN)];
+        let ready = poll(
+            &mut fds,
+            Some(&Timespec {
+                tv_sec: 1,
+                tv_nsec: 0,
+            }),
+        )
+        .expect("poll thread pidfd");
+        assert_eq!(ready, 1, "{what} did not exit");
+    }
+
     #[test]
     fn vaapi_command_names_the_discovered_render_node_or_fails_before_spawn() {
         let info = VideoInfo {

@@ -1395,7 +1395,9 @@ pub(crate) fn panicking_decoder() -> AudioDecoder {
 
 #[cfg(test)]
 mod queue_retirement_tests {
+    #[cfg(target_os = "linux")]
     use super::*;
+    #[cfg(target_os = "linux")]
     #[test]
     fn confirmed_full_pcm_payload_stop_reaps_exact_worker_and_ffmpeg() {
         let path = std::env::temp_dir().join(format!("wlr-audio-full-{}.mkv", std::process::id()));
@@ -1443,10 +1445,13 @@ mod queue_retirement_tests {
                 .split_whitespace()
                 .any(|pid| pid == child.to_string())
         );
+        let worker_exit = crate::tests::watch_thread_exit(
+            rustix::thread::Pid::from_raw(i32::try_from(tid).unwrap()).unwrap(),
+        );
         let started = Instant::now();
         decoder.stop().unwrap();
         assert!(started.elapsed() < Duration::from_secs(1));
-        assert!(!std::path::Path::new(&worker_path).exists());
+        crate::tests::assert_thread_exits(&worker_exit, "audio decode worker");
         assert!(!std::path::Path::new(&child_path).exists());
         decoder.stop().unwrap();
         assert!(matches!(

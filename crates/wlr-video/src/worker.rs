@@ -2142,19 +2142,19 @@ mod tests {
             "ffmpeg",
             "unexpected name for owned decoder child {child_pid}"
         );
+        let worker_exit = crate::tests::watch_thread_exit(tid);
         let started = Instant::now();
         drop(decoder);
         assert!(
             started.elapsed() < Duration::from_secs(1),
             "full queue blocked Drop"
         );
-        for path in [worker, child] {
-            assert!(
-                !path.exists(),
-                "public Drop left owned task/process {}",
-                path.display()
-            );
-        }
+        crate::tests::assert_thread_exits(&worker_exit, "public Drop left owned video worker");
+        assert!(
+            !child.exists(),
+            "public Drop left owned process {}",
+            child.display()
+        );
     }
 }
 
