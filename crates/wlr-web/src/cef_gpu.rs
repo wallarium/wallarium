@@ -135,6 +135,7 @@ pub(crate) struct Hardware {
     identity: NodeIdentity,
     sysfs_parent: PathBuf,
     sysfs_render: PathBuf,
+    nvidia: Option<nvidia::Nvidia>,
     description: String,
 }
 impl Hardware {
@@ -211,6 +212,10 @@ impl Hardware {
             .ok_or_else(|| unavailable("ICD must be an explicit system catalog file"))?;
         let (icd, driver) = open_icd(layout, catalog, relative, expected_drivers)?;
         let loader = runtime::open_system_loader(layout)?;
+        let nvidia = nvidia::Nvidia::open(
+            &node.parent,
+            node.pci.as_ref().map(|pci| pci.address.as_str()),
+        )?;
         let pci = display_pci(&node).map_or_else(|_| "non-PCI".to_owned(), |pci| pci.to_string());
         let description = format!(
             "{} {pci} ICD {} driver {} loader {}",
@@ -227,12 +232,20 @@ impl Hardware {
             identity,
             sysfs_parent: node.parent,
             sysfs_render: node.render,
+            nvidia,
             description,
         })
     }
     /// Chosen node, GPU identity, ICD, driver and loader, for diagnostics.
     pub(crate) fn description(&self) -> &str {
         &self.description
+    }
+    /// Whether the driver can render into a LINEAR DMA-BUF, the only layout the
+    /// DMA-BUF frame path admits. NVIDIA's proprietary Vulkan driver offers the
+    /// LINEAR modifier for sampling only, never as a color attachment, so
+    /// Chromium cannot create a surface on such a buffer and paints nothing.
+    pub(crate) fn renders_to_linear(&self) -> bool {
+        self.nvidia.is_none()
     }
     pub(crate) fn mount_runtime(
         &self,
@@ -272,10 +285,14 @@ impl Hardware {
             .args(["--dir", "/wlr-gpu", "--ro-bind-data"])
             .arg(icd.as_raw_fd().to_string())
             .arg(ICD_DEST);
+        let mut files = vec![render, sysfs, icd];
+        if let Some(nvidia) = &self.nvidia {
+            files.extend(nvidia.mount(command)?);
+        }
         hardware_environment(command, self.identity);
         // bwrap dev-bind canonicalizes source paths. The retained O_PATH pins
         // inode reuse, but only the early helper guard verifies the mounted node.
-        Ok(vec![render, sysfs, icd])
+        Ok(files)
     }
 }
 
@@ -1091,3 +1108,6 @@ mod tests;
 
 #[path = "cef_gpu_runtime.rs"]
 mod runtime;
+
+#[path = "cef_gpu_nvidia.rs"]
+mod nvidia;

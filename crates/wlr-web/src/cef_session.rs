@@ -298,6 +298,17 @@ impl CefConfig {
             .map(crate::cef_gpu::Hardware::description)
     }
 
+    /// Whether the hardware renderer can deliver frames on the DMA-BUF path, whose
+    /// buffers are LINEAR. False without hardware WebGL, and on a GPU that cannot
+    /// render into LINEAR images: such a session keeps WebGL on the GPU and hands
+    /// frames over through shared memory instead.
+    #[must_use]
+    pub fn dmabuf_frames_supported(&self) -> bool {
+        self.hardware
+            .as_deref()
+            .is_some_and(crate::cef_gpu::Hardware::renders_to_linear)
+    }
+
     /// Authorizes hardware ANGLE/Vulkan using one render node and one system ICD.
     /// The CPU default is unchanged. Config/recovery share retained inode handles;
     /// no card node, display socket, software fallback or sandbox bypass is enabled.

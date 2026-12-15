@@ -104,6 +104,11 @@ pub fn hardware_or_software(config: wlr_web::CefConfig) -> Result<wlr_web::CefCo
         Ok(hardware) => {
             if let Some(chosen) = hardware.hardware_webgl() {
                 eprintln!("web hardware renderer: {chosen}");
+                if !hardware.dmabuf_frames_supported() {
+                    eprintln!(
+                        "web: this GPU cannot render into LINEAR DMA-BUFs; frames use shared memory"
+                    );
+                }
             }
             Ok(hardware)
         }
@@ -847,7 +852,7 @@ impl WebPlayback {
     ) -> Result<Self> {
         Self::launch_presented_with(
             frame_path,
-            config.hardware_webgl().is_some(),
+            config.dmabuf_frames_supported(),
             viewport,
             |slots| match slots {
                 Some(slots) => CefSession::launch_project_scaled(
@@ -862,12 +867,12 @@ impl WebPlayback {
 
     fn launch_presented_with(
         frame_path: &WebFramePath,
-        hardware_webgl: bool,
+        dmabuf_frames: bool,
         viewport: CefViewport,
         launch: impl FnOnce(Option<Arc<WebGpuFrames>>) -> Result<CefSession, wlr_web::WebError>,
     ) -> Result<Self> {
         let gpu_frames =
-            (hardware_webgl && !frame_path.cpu_only.load(Ordering::Relaxed)).then(|| {
+            (dmabuf_frames && !frame_path.cpu_only.load(Ordering::Relaxed)).then(|| {
                 AcceleratedWebFrames {
                     slots: Arc::new(WebGpuFrames::default()),
                     cpu_only: Arc::clone(&frame_path.cpu_only),
@@ -2141,6 +2146,23 @@ mod tests {
         let viewport = CefViewport::new([128, 128], 120).unwrap();
         WebPlayback::launch_presented_with(&WebFramePath::default(), true, viewport, |slots| {
             assert!(slots.is_some(), "the default must attach GPU frame slots");
+            Ok(CefSession::recoverable_fixture(
+                wlr_web::CefRecoveryReason::TransportDisconnected,
+            ))
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn hardware_web_without_linear_render_targets_starts_on_cpu_frames() {
+        // NVIDIA's proprietary driver: WebGL stays on the GPU, but the LINEAR-only
+        // DMA-BUF frame path would paint nothing, so it is never attempted.
+        let viewport = CefViewport::new([128, 128], 120).unwrap();
+        WebPlayback::launch_presented_with(&WebFramePath::default(), false, viewport, |slots| {
+            assert!(
+                slots.is_none(),
+                "no GPU frame slots without LINEAR rendering"
+            );
             Ok(CefSession::recoverable_fixture(
                 wlr_web::CefRecoveryReason::TransportDisconnected,
             ))
