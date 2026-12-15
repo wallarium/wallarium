@@ -974,14 +974,30 @@ impl CoordinateInvocation<'_> {
                 arg2: None,
                 arg3: None,
             } => {
-                let Number(n) = self.expression(*arg) else {
-                    panic!("scalar trigonometry only")
+                // Vulkan bounds sin/cos error only inside [-pi, pi]. The slack is
+                // for the rounded turn count of week-long arguments.
+                let trig = |value: fn(f32) -> f32, n: f32| {
+                    assert!(
+                        n.abs() <= std::f32::consts::PI * 1.1,
+                        "{fun:?}({n}) is outside the range GPUs must evaluate"
+                    );
+                    value(n)
                 };
-                Number(match fun {
-                    naga::MathFunction::Sin => n.sin(),
-                    naga::MathFunction::Cos => n.cos(),
+                let scalar = |n: f32| match fun {
+                    naga::MathFunction::Sin => trig(f32::sin, n),
+                    naga::MathFunction::Cos => trig(f32::cos, n),
+                    naga::MathFunction::Tan => trig(f32::tan, n),
+                    naga::MathFunction::Round => n.round_ties_even(),
                     other => panic!("unsupported coordinate math {other:?}"),
-                })
+                };
+                let component = |value| match value {
+                    Number(n) => Number(scalar(n)),
+                    other => panic!("coordinate math operand {other:?}"),
+                };
+                match self.expression(*arg) {
+                    Parts(parts) => Parts(parts.into_iter().map(component).collect()),
+                    value => component(value),
+                }
             }
             E::Select {
                 condition,
@@ -1420,6 +1436,43 @@ uv=a_TexCoord*g_Texture1Resolution.xy;gl_Position=mul(vec4(position,1.0),g_Model
     assert!(
         matches!(uploaded(&pipeline,&program,host()),Err(ContentError::Unsupported{feature,..}) if feature=="resolution for missing texture slot 1")
     );
+}
+
+/// A wallpaper runs for days, so `speed * g_Time` leaves the range where GPUs
+/// must evaluate trigonometry (Intel breaks past 2^16 quarter turns, 5.7 h at
+/// speed 5). Shapes cover a scalar, a vector, a helper and nested calls.
+#[test]
+fn trigonometry_of_long_running_time_stays_in_the_range_gpus_must_evaluate() {
+    let vertex = "attribute vec3 a_Position;attribute vec2 a_TexCoord;varying vec4 ripple;\nuniform float g_Time;\nfloat wave(float phase){return sin(phase);}\nvoid main(){gl_Position=vec4(a_Position,1.0);vec2 turn=cos(g_Time*vec2(5.0,-0.8)+a_TexCoord);ripple=vec4(wave(5.0*g_Time),turn,tan(sin(g_Time)));}";
+    let fragment = "varying vec4 ripple;void main(){gl_FragColor=ripple;}";
+    let mut input = source(vertex, fragment);
+    input.material_textures.clear();
+    let pipeline = frontend::prepare(&input).unwrap();
+    let program = compiler::compile_with_sampling(&pipeline, &[]).unwrap();
+    for time in [0.5_f32, 600.0, 20_600.0, 86_400.0, 604_800.0] {
+        let uniforms = BTreeMap::from([("g_Time", CoordinateValue::Number(time))]);
+        let CoordinateValue::Parts(actual) =
+            compiled_coordinate_output(&program.vertex, &uniforms, 0)
+        else {
+            panic!("coordinate vector")
+        };
+        // The same f32 arguments, evaluated independently in f64.
+        let expected = [
+            f64::from(5.0 * time).sin(),
+            f64::from(time * 5.0 + 0.25).cos(),
+            f64::from(time * -0.8 + 0.75).cos(),
+            f64::from(time).sin().tan(),
+        ];
+        for (actual, expected) in actual.iter().zip(expected) {
+            let CoordinateValue::Number(actual) = actual else {
+                panic!("coordinate scalar")
+            };
+            assert!(
+                (f64::from(*actual) - expected).abs() <= 2e-6,
+                "time {time}: {actual} instead of {expected}"
+            );
+        }
+    }
 }
 
 #[test]

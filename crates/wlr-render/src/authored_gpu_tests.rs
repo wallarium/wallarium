@@ -370,5 +370,7 @@ fn production_worker_scene_renderer_literal_lod_and_wrap() -> Result<(), String>
     run(dir.path(), &worker)
 }
 
+#[path = "authored_long_time_gpu_tests.rs"]
+mod long_time;
 #[path = "authored_pulse_gpu_tests.rs"]
 mod pulse;

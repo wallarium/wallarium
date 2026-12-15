@@ -58,8 +58,12 @@ pub fn red_only_texture_bindings(program: &CompiledProgram) -> std::collections:
     texture_channels::program(program)
 }
 
+#[path = "ir_remap.rs"]
+mod ir_remap;
 #[path = "static_loop.rs"]
 mod static_loop;
+#[path = "trig_range.rs"]
+mod trig_range;
 
 fn parse(source: &str, stage: Stage, route: CompilerRoute) -> Result<Module, SpikeError> {
     if source.len() > 1024 * 1024 || source.contains('\0') {
@@ -468,13 +472,16 @@ fn compile_stage(
         .map_err(|error| failure(stage, "static_loop", "unsupported_or_over_budget", error))?;
     let pruned = field_usage::prune_dead_locals(&mut module)
         .map_err(|error| failure(stage, "field_liveness", "dead_local_analysis", error))?;
-    let info = if lowered || pruned {
+    // After loop admission: its budgets count authored operations only.
+    let reduced = trig_range::lower(&mut module)
+        .map_err(|error| failure(stage, "trig_range", "argument_reduction", error))?;
+    let info = if lowered || pruned || reduced {
         naga::valid::Validator::new(
             naga::valid::ValidationFlags::all(),
             naga::valid::Capabilities::empty(),
         )
         .validate(&module)
-        .map_err(|error| failure(stage, "static_loop", "revalidation", error_chain(&error)))?
+        .map_err(|error| failure(stage, "lowered_ir", "revalidation", error_chain(&error)))?
     } else {
         original_info
     };

@@ -10,6 +10,8 @@
 use naga::{Block, Expression as E, Function, Handle, LocalVariable, Module, Statement as S};
 use std::collections::{BTreeMap, BTreeSet};
 
+use super::ir_remap::Remap;
+
 const MAX_ITERATIONS: u64 = 50;
 const MAX_STATEMENTS: u64 = 4096;
 const MAX_TEXTURE_OPERATIONS: u64 = 512;
@@ -779,179 +781,6 @@ fn remappable(expression: &E) -> bool {
             | E::ArrayLength(_)
     )
 }
-fn remap_expression(expression: &E, map: &BTreeMap<Handle<E>, Handle<E>>) -> Result<E, String> {
-    let change = |handle: &mut Handle<E>| {
-        if let Some(replacement) = map.get(handle) {
-            *handle = *replacement;
-        }
-    };
-    // This is the owned semantic copy for one admitted iteration. Global/type/
-    // local/function handles stay identities; only function-expression edges move.
-    let mut result = expression.clone();
-    match &mut result {
-        E::Literal(_)
-        | E::Constant(_)
-        | E::Override(_)
-        | E::ZeroValue(_)
-        | E::FunctionArgument(_)
-        | E::GlobalVariable(_)
-        | E::LocalVariable(_)
-        | E::CallResult(_) => {}
-        E::Compose { components, .. } => {
-            for component in components {
-                change(component);
-            }
-        }
-        E::Access { base, index } => {
-            change(base);
-            change(index);
-        }
-        E::AccessIndex { base, .. } => change(base),
-        E::Splat { value, .. } => change(value),
-        E::Swizzle { vector, .. } => change(vector),
-        E::Load { pointer } => change(pointer),
-        E::ImageSample {
-            image,
-            sampler,
-            coordinate,
-            array_index,
-            offset,
-            level,
-            depth_ref,
-            ..
-        } => {
-            change(image);
-            change(sampler);
-            change(coordinate);
-            for h in array_index
-                .iter_mut()
-                .chain(offset.iter_mut())
-                .chain(depth_ref.iter_mut())
-            {
-                change(h);
-            }
-            match level {
-                naga::SampleLevel::Auto | naga::SampleLevel::Zero => {}
-                naga::SampleLevel::Exact(h) | naga::SampleLevel::Bias(h) => change(h),
-                naga::SampleLevel::Gradient { x, y } => {
-                    change(x);
-                    change(y);
-                }
-            }
-        }
-        E::ImageLoad {
-            image,
-            coordinate,
-            array_index,
-            sample,
-            level,
-        } => {
-            change(image);
-            change(coordinate);
-            for h in array_index
-                .iter_mut()
-                .chain(sample.iter_mut())
-                .chain(level.iter_mut())
-            {
-                change(h);
-            }
-        }
-        E::ImageQuery { image, query } => {
-            change(image);
-            if let naga::ImageQuery::Size { level: Some(h) } = query {
-                change(h);
-            }
-        }
-        E::Unary { expr, .. } | E::Derivative { expr, .. } | E::As { expr, .. } => change(expr),
-        E::Binary { left, right, .. } => {
-            change(left);
-            change(right);
-        }
-        E::Select {
-            condition,
-            accept,
-            reject,
-        } => {
-            change(condition);
-            change(accept);
-            change(reject);
-        }
-        E::Relational { argument, .. } => change(argument),
-        E::Math {
-            arg,
-            arg1,
-            arg2,
-            arg3,
-            ..
-        } => {
-            change(arg);
-            for h in arg1
-                .iter_mut()
-                .chain(arg2.iter_mut())
-                .chain(arg3.iter_mut())
-            {
-                change(h);
-            }
-        }
-        E::ArrayLength(h) => change(h),
-        _ => return Err(err("unsupported expression in canonical loop expansion")),
-    }
-    Ok(result)
-}
-fn remap_block(
-    body: &Block,
-    map: &BTreeMap<Handle<E>, Handle<E>>,
-    skip: Option<usize>,
-) -> Result<Block, String> {
-    let change = |handle: &mut Handle<E>| {
-        if let Some(replacement) = map.get(handle) {
-            *handle = *replacement;
-        }
-    };
-    let mut result = Block::with_capacity(body.len());
-    for (index, (statement, span)) in body.span_iter().enumerate() {
-        if skip == Some(index) {
-            continue;
-        }
-        let mut statement = statement.clone();
-        match &mut statement {
-            S::Emit(range) => {
-                let mut old = range.clone();
-                if let Some(first) = old.next() {
-                    let last = old.last().unwrap_or(first);
-                    *range = naga::Range::new_from_bounds(map[&first], map[&last]);
-                }
-            }
-            S::Store { pointer, value } => {
-                change(pointer);
-                change(value);
-            }
-            S::Call {
-                arguments, result, ..
-            } => {
-                for argument in arguments {
-                    change(argument);
-                }
-                if let Some(result) = result {
-                    change(result);
-                }
-            }
-            S::Block(inner) => *inner = remap_block(inner, map, None)?,
-            S::If {
-                condition,
-                accept,
-                reject,
-            } => {
-                change(condition);
-                *accept = remap_block(accept, map, None)?;
-                *reject = remap_block(reject, map, None)?;
-            }
-            _ => return Err(err("unexpected control while remapping admitted loop")),
-        }
-        result.push(statement, *span);
-    }
-    Ok(result)
-}
 fn rewrite(
     module: &Module,
     i32_ty: Handle<naga::Type>,
@@ -982,18 +811,18 @@ fn rewrite(
             owned_expressions(continuing, &mut owned);
             orphans.extend(&owned);
             for _ in 0..plan.count {
-                let mut map = BTreeMap::new();
+                let mut map = Remap::default();
                 // Arena handles are SSA-ordered. Children already have their
                 // fresh handles before parents/Emit ranges are copied.
                 for &old in &owned {
-                    let expression = remap_expression(&source.expressions[old], &map)?;
+                    let expression = map.expression(&source.expressions[old])?;
                     let fresh = destination
                         .expressions
                         .append(expression, source.expressions.get_span(old));
                     map.insert(old, fresh);
                 }
-                let mut iteration = remap_block(body, &map, Some(plan.guard))?;
-                iteration.extend_block(remap_block(continuing, &map, None)?);
+                let mut iteration = map.block(body, Some(plan.guard))?;
+                iteration.extend_block(map.block(continuing, None)?);
                 result.push(S::Block(iteration), *span);
             }
         } else {
