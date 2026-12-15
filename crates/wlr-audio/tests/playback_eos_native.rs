@@ -1,13 +1,11 @@
 //! Native playback drain on a 48 kHz, unity-gain, f32 null sink in the gate's
 //! isolated Pulse server. The captured marker proves the tail reached the monitor.
-mod support;
-
 use std::{
     num::NonZeroU64,
     thread,
     time::{Duration, Instant},
 };
-use support::OwnedNullSink;
+use wlr_audio::test_support::OwnedNullSink;
 use wlr_audio::{
     BLOCK_FRAMES, CHANNELS, MonitorCapture, MonitorRawLimits, MonitorTarget, Playback,
     PlaybackOptions, SAMPLE_RATE, SubmitStatus,
@@ -30,7 +28,8 @@ fn marker() -> Vec<f32> {
 #[test]
 #[ignore = "needs the gate's isolated Pulse server (PULSE_SERVER) for a unity-gain null sink"]
 fn exact_final_tail_survives_native_drain_disconnect_and_join() {
-    let mut sink = OwnedNullSink::create(format!("wlr-eos-{}", std::process::id()));
+    let mut sink = OwnedNullSink::create(format!("wlr-eos-{}", std::process::id()))
+        .expect("create owned sink");
     let limits =
         MonitorRawLimits::new(NonZeroU64::new(u64::from(SAMPLE_RATE) * 8).unwrap()).unwrap();
     let mut capture =
@@ -132,5 +131,5 @@ fn exact_final_tail_survives_native_drain_disconnect_and_join() {
         report.drained,
         !playback.retirement_pending()
     );
-    sink.unload();
+    sink.unload().expect("unload owned sink");
 }

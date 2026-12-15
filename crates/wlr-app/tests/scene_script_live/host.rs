@@ -56,11 +56,11 @@ impl Project {
         let write = |name: &str, bytes: &[u8]| std::fs::write(root.join(name), bytes).unwrap();
         write(
             "shaders/genericimage2.vert",
-            include_bytes!("../../../wlr-content/tests/fixtures/genericimage2.vert"),
+            include_bytes!("../../../wlr-content/src/shader/reference/genericimage2.vert"),
         );
         write(
             "shaders/genericimage2.frag",
-            include_bytes!("../../../wlr-content/tests/fixtures/genericimage2.frag"),
+            include_bytes!("../../../wlr-content/src/shader/reference/genericimage2.frag"),
         );
         write(
             "font.ttf",

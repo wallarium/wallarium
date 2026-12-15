@@ -10,6 +10,8 @@ use wlr_script::{
     ScriptWorker, TickInput, TransactionId, Vec3, WorkerError, WorkerEvent, hsv_to_rgb,
 };
 
+const HOST_POLL_MARGIN: Duration = Duration::from_secs(1);
+
 fn input(sequence: u64, revision: u64, milliseconds: u64) -> TickInput {
     TickInput {
         transaction: TransactionId {
@@ -30,12 +32,15 @@ fn executable() -> &'static Path {
     Path::new(env!("CARGO_BIN_EXE_wlr-script-worker"))
 }
 fn wait(worker: &mut ScriptWorker) -> Result<WorkerEvent, WorkerError> {
-    let outer = Instant::now() + Duration::from_secs(2);
+    let outer = worker.deadline().expect("wait follows dispatched work") + HOST_POLL_MARGIN;
     loop {
         if let Some(event) = worker.poll()? {
             return Ok(event);
         }
-        assert!(Instant::now() < outer, "host polling exceeded test bound");
+        assert!(
+            Instant::now() < outer,
+            "host polling exceeded host deadline plus test margin"
+        );
         thread::sleep(Duration::from_micros(100));
     }
 }
@@ -582,18 +587,7 @@ fn large_valid_source_has_bounded_transport_without_relaxing_vm_budget() {
     );
     let mut worker =
         ScriptWorker::spawn(executable(), &source, input(0, 0, 0), Limits::default()).unwrap();
-    let end = Instant::now() + Duration::from_secs(2);
-    let result = loop {
-        match worker.poll() {
-            Ok(Some(event)) => break Ok(event),
-            Err(error) => break Err(error),
-            Ok(None) => {}
-        }
-        if Instant::now() >= end {
-            break Err(WorkerError::Timeout);
-        }
-        thread::sleep(Duration::from_millis(1));
-    };
+    let result = wait(&mut worker);
     reap(&mut worker);
     assert!(
         matches!(result, Ok(WorkerEvent::Assignment(_))),

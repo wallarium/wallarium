@@ -76,6 +76,10 @@ class ClassifyTest(unittest.TestCase):
                            'coordinated DEBUG helper native slot',
                            'requires exact CEF135/local audio capture',
                            'requires WLR_CEF_HELPER and WLR_CEF_RUNTIME'])
+        pinned = 'requires the pinned CEF135 runtime (WLR_CEF_RUNTIME), the matched wlr-cef-helper and a Vulkan GPU'
+        self.assertEqual(ignored(pinned).group, 'cef')
+        self.assertEqual(ignored(pinned, path='crates/wlr-web/tests/cef_preset_imports.rs').group,
+                         'cef')
         self.assertTrue(gate.GROUPS['cef'].runnable)
         self.assertEqual(ignored('sole operator', '"WLR_MANAGER_SCOPE_FIXTURE"').group, 'kernel-scope')
 
@@ -83,7 +87,6 @@ class ClassifyTest(unittest.TestCase):
         self.cases('helper', ['owned subprocess helper', 'run by x in a child process'])
         self.cases('desktop', ['needs a running X server', 'needs a running Wayland compositor'])
         self.cases('measurement', ['timing benchmark; run in release', 'measurement, prints timings'])
-        self.cases('never-run', ['coordinated slot; source-only until ENV'])
         self.cases('local-content', ['reads the Steam workshop corpus (WLR_CORPUS_ROOT)',
                                      'requires private accepted receipt'])
         self.cases('appointment', ['Root/ENV GPU appointment only',

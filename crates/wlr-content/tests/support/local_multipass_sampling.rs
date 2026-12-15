@@ -146,11 +146,11 @@ impl Fixture {
         )?;
         f.write(
             "shaders/genericimage2.vert",
-            include_bytes!("../fixtures/genericimage2.vert"),
+            include_bytes!("../../src/shader/reference/genericimage2.vert"),
         )?;
         f.write(
             "shaders/genericimage2.frag",
-            include_bytes!("../fixtures/genericimage2.frag"),
+            include_bytes!("../../src/shader/reference/genericimage2.frag"),
         )?;
         f.write("materials/source.tex", &tex(base, &case.pattern()))?;
         let vert=b"attribute vec3 a_Position;attribute vec2 a_TexCoord;varying vec2 probe_uv;void main(){probe_uv=a_TexCoord;gl_Position=vec4(a_Position,1.0);}";

@@ -1,13 +1,10 @@
 //! Playback and recovery tests on the ignored-test gate's isolated Pulse server.
-mod support;
 
 use std::{
-    path::Path,
-    process::Command,
     thread,
     time::{Duration, Instant},
 };
-use support::{OwnedNullSink, pactl, server};
+use wlr_audio::test_support::{OwnedNullSink, kill_sink_input, server, sink_inputs};
 use wlr_audio::{
     MonitorCapture, MonitorTarget, Playback, PlaybackOptions, SpectrumSnapshot, SpectrumState,
     SubmitStatus,
@@ -214,7 +211,7 @@ fn private_null_sink_playback_monitor() {
 #[test]
 #[ignore = "needs the gate's isolated Pulse server (PULSE_SERVER); emits no PCM"]
 fn missing_sink_fault_retires_without_cleanup_failure() {
-    server();
+    server().expect("the gate's Pulse server");
     let sink = format!("wlr_audio_missing_retire_{}", std::process::id());
     let mut playback = Playback::new(PlaybackOptions {
         sink: Some(sink),
@@ -236,80 +233,6 @@ fn missing_sink_fault_retires_without_cleanup_failure() {
         "RETIRE_RUNTIME operational_fault={:?}; cleanup=Ok; state=Failed; repeated_retire=Ok; PCM_submitted=0",
         report.operational_fault
     );
-}
-
-fn sink_index(name: &str) -> u32 {
-    pactl(&server(), &["list", "short", "sinks"])
-        .lines()
-        .find_map(|line| {
-            let mut fields = line.split('\t');
-            let index = fields.next()?;
-            (fields.next() == Some(name)).then(|| index.parse().expect("numeric sink index"))
-        })
-        .expect("owned sink exists")
-}
-
-fn sink_inputs(name: &str) -> Vec<u32> {
-    let sink = sink_index(name).to_string();
-    pactl(&server(), &["list", "short", "sink-inputs"])
-        .lines()
-        .filter_map(|line| {
-            let mut fields = line.split('\t');
-            let index = fields.next()?;
-            (fields.next() == Some(sink.as_str()))
-                .then(|| index.parse().expect("numeric sink-input index"))
-        })
-        .collect()
-}
-
-/// Kills one sink input on the gate's server, as `pa_context_kill_sink_input` would: its
-/// client gets "Entity killed". pactl has no kill command, so the stream node behind the
-/// input is destroyed through the PipeWire socket next to the Pulse socket.
-fn kill_sink_input(index: u32) {
-    let server = server();
-    let listing = pactl(&server, &["list", "sink-inputs"]);
-    let node = listing
-        .split("Sink Input #")
-        .find_map(|block| {
-            let (header, properties) = block.split_once('\n')?;
-            (header.trim() == index.to_string()).then(|| {
-                properties.lines().find_map(|line| {
-                    line.trim()
-                        .strip_prefix("object.id = \"")?
-                        .strip_suffix('"')
-                        .map(str::to_owned)
-                })
-            })?
-        })
-        .unwrap_or_else(|| panic!("sink input {index} with a PipeWire node id"));
-    let remote = Path::new(server.strip_prefix("unix:").expect("checked by server()"))
-        .parent()
-        .and_then(Path::parent)
-        .expect("the gate's socket is <runtime dir>/pulse/native")
-        .join("pipewire-0");
-    let output = Command::new("pw-cli")
-        .arg("-r")
-        .arg(&remote)
-        .args(["destroy", &node])
-        .output()
-        .expect("run pw-cli");
-    assert!(
-        output.status.success(),
-        "pw-cli destroy {node} failed: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    // pw-cli also exits 0 when no object matched: wait for the input to go away.
-    let deadline = Instant::now() + Duration::from_secs(3);
-    while pactl(&server, &["list", "short", "sink-inputs"])
-        .lines()
-        .any(|line| line.split('\t').next() == Some(index.to_string().as_str()))
-    {
-        assert!(
-            Instant::now() < deadline,
-            "sink input {index} survived destroying node {node}"
-        );
-        thread::sleep(Duration::from_millis(10));
-    }
 }
 
 fn daily_retire(playback: &mut Playback) {
@@ -420,7 +343,8 @@ fn daily_probe(playback: &Playback, monitor: &MonitorCapture, frames: &mut u64, 
 #[test]
 #[ignore = "needs the gate's isolated Pulse server (PULSE_SERVER) for its own null sink"]
 fn daily_owned_sink_explicit_generation_recovery() {
-    let mut sink = OwnedNullSink::create(format!("wlr_audio_test_daily_{}", std::process::id()));
+    let mut sink = OwnedNullSink::create(format!("wlr_audio_test_daily_{}", std::process::id()))
+        .expect("create owned sink");
     let mut monitor = MonitorCapture::new(MonitorTarget::Sink(sink.name.clone())).unwrap();
     let options = PlaybackOptions {
         sink: Some(sink.name.clone()),
@@ -441,7 +365,9 @@ fn daily_owned_sink_explicit_generation_recovery() {
     );
     daily_retire(&mut playback);
     assert!(
-        sink_inputs(&sink.name).is_empty(),
+        sink_inputs(&sink.name)
+            .expect("list owned sink inputs")
+            .is_empty(),
         "old native input survived retirement"
     );
     playback = Playback::new(options.clone()).unwrap();
@@ -452,7 +378,7 @@ fn daily_owned_sink_explicit_generation_recovery() {
 
     // Remove only our own sink; missing-route attempts must not fall back to hardware.
     let before_loss = playback.snapshot().generation;
-    sink.unload();
+    sink.unload().expect("unload owned sink");
     daily_wait_failed(&playback);
     assert_eq!(
         playback.snapshot().recovery_reason,
@@ -462,8 +388,12 @@ fn daily_owned_sink_explicit_generation_recovery() {
     let mut missing = Playback::new(options.clone()).unwrap();
     daily_wait_failed(&missing);
     daily_retire(&mut missing);
-    sink.load();
-    assert!(sink_inputs(&sink.name).is_empty());
+    sink.load().expect("reload owned sink");
+    assert!(
+        sink_inputs(&sink.name)
+            .expect("list owned sink inputs")
+            .is_empty()
+    );
     playback = Playback::new(options.clone()).unwrap();
     assert!(playback.snapshot().generation > before_loss);
     frames = 1_440_000;
@@ -471,10 +401,14 @@ fn daily_owned_sink_explicit_generation_recovery() {
     daily_probe(&playback, &monitor, &mut frames, false);
 
     // Kill the single input routed to this sink on the gate's server.
-    let inputs = sink_inputs(&sink.name);
+    let inputs = sink_inputs(&sink.name).expect("list owned sink inputs");
     assert_eq!(inputs.len(), 1);
-    kill_sink_input(inputs[0]);
-    assert!(sink_inputs(&sink.name).is_empty());
+    kill_sink_input(inputs[0]).expect("kill owned sink input");
+    assert!(
+        sink_inputs(&sink.name)
+            .expect("list owned sink inputs")
+            .is_empty()
+    );
     daily_wait_failed(&playback);
     assert_eq!(
         playback.snapshot().recovery_reason,
@@ -488,16 +422,21 @@ fn daily_owned_sink_explicit_generation_recovery() {
     playback.start();
     daily_probe(&playback, &monitor, &mut frames, true);
     daily_retire(&mut playback);
-    assert!(sink_inputs(&sink.name).is_empty());
+    assert!(
+        sink_inputs(&sink.name)
+            .expect("list owned sink inputs")
+            .is_empty()
+    );
     monitor.stop().unwrap();
-    sink.unload();
+    sink.unload().expect("unload owned sink");
     println!("DAILY_RECOVERY cleanup=Ok default_changes=0 raw_audio_saved=0");
 }
 
 #[test]
 #[ignore = "needs the gate's isolated Pulse server (PULSE_SERVER) for its own null sink; emits no PCM"]
 fn daily_group_fence_blocks_live_native_predecessor() {
-    let mut sink = OwnedNullSink::create(format!("wlr_audio_test_group_{}", std::process::id()));
+    let mut sink = OwnedNullSink::create(format!("wlr_audio_test_group_{}", std::process::id()))
+        .expect("create owned sink");
     let options = PlaybackOptions {
         sink: Some(sink.name.clone()),
         volume: 0.,
@@ -520,7 +459,7 @@ fn daily_group_fence_blocks_live_native_predecessor() {
     };
     let mut predecessor = Playback::new_grouped(options.clone(), group.clone()).unwrap();
     wait_ready(&predecessor);
-    let initial_inputs = sink_inputs(&sink.name);
+    let initial_inputs = sink_inputs(&sink.name).expect("list owned sink inputs");
     assert_eq!(initial_inputs.len(), 1);
     let mut candidate = Playback::new_grouped(options.clone(), group.clone()).unwrap();
     daily_wait_failed(&candidate);
@@ -529,19 +468,32 @@ fn daily_group_fence_blocks_live_native_predecessor() {
         Some(wlr_audio::PlaybackRecoveryReason::BackendUnavailable)
     );
     assert_eq!(
-        sink_inputs(&sink.name),
+        sink_inputs(&sink.name).expect("list owned sink inputs"),
         initial_inputs,
         "fenced candidate opened an overlapping native input"
     );
     daily_retire(&mut candidate);
     daily_retire(&mut predecessor);
-    assert!(sink_inputs(&sink.name).is_empty());
+    assert!(
+        sink_inputs(&sink.name)
+            .expect("list owned sink inputs")
+            .is_empty()
+    );
     let mut replacement = Playback::new_grouped(options, group).unwrap();
     wait_ready(&replacement);
-    assert_eq!(sink_inputs(&sink.name).len(), 1);
+    assert_eq!(
+        sink_inputs(&sink.name)
+            .expect("list owned sink inputs")
+            .len(),
+        1
+    );
     daily_retire(&mut replacement);
-    assert!(sink_inputs(&sink.name).is_empty());
-    sink.unload();
+    assert!(
+        sink_inputs(&sink.name)
+            .expect("list owned sink inputs")
+            .is_empty()
+    );
+    sink.unload().expect("unload owned sink");
     println!(
         "DAILY_GROUP_FENCE live_predecessor=blocked native_overlap=0 replacement_after_retire=Ready PCM_submitted=0 cleanup=Ok"
     );

@@ -160,7 +160,6 @@ impl MaterialRegistry {
 pub(crate) struct LoadedBase {
     pub pass: AuthoredPass,
     pub blend_mode: BlendMode,
-    pub stock_flat: bool,
 }
 
 #[path = "local_pass.rs"]
@@ -257,7 +256,6 @@ pub(crate) fn load_base_with_scene_snapshot(
     Ok(LoadedBase {
         pass,
         blend_mode: base.blend_mode,
-        stock_flat: base.stock_flat,
     })
 }
 

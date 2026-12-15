@@ -5711,7 +5711,17 @@ mod audio_withdrawal {
         }
 
         fn assert_no_activation(&mut self) {
-            assert!(matches!(self.commands.try_recv(), Err(TryRecvError::Empty)));
+            let commands: Vec<_> = self.commands.try_iter().collect();
+            assert!(
+                commands
+                    .iter()
+                    .all(|command| matches!(command, AudioCommand::Stop)),
+                "unexpected audio commands (by discriminant): {:?}",
+                commands
+                    .iter()
+                    .map(std::mem::discriminant)
+                    .collect::<Vec<_>>()
+            );
             self.candidate_peer.set_nonblocking(true).unwrap();
             for line in BufReader::new(&mut self.candidate_peer).lines() {
                 match line {
@@ -6683,6 +6693,10 @@ mod audio_withdrawal {
             assert!(old.visual.withdrawn);
             assert_eq!(old.stage, Stage::Retiring);
             assert!(old.error.is_none());
+            assert!(matches!(
+                handoff.commands.try_recv(),
+                Ok(AudioCommand::Stop)
+            ));
             assert!(matches!(
                 handoff.commands.try_recv(),
                 Err(TryRecvError::Empty)

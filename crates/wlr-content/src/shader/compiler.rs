@@ -94,7 +94,7 @@ mod hlsl_repair;
 /// conversion (decision `shaders/implicit-casts-naga-types`) is repaired in the source and checked again, at
 /// most [`hlsl_repair::MAX_REPAIRS`] times. A shader naga accepts is never
 /// edited; one the repairs cannot fix reports its first unrepaired error.
-fn parse_and_validate(
+pub(super) fn parse_and_validate(
     source: &str,
     stage: Stage,
     route: CompilerRoute,

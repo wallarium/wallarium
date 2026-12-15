@@ -1,11 +1,10 @@
 //! Monitor lifecycle tests against fixtures in the gate's isolated Pulse server.
-mod support;
 
 use std::{
     thread,
     time::{Duration, Instant},
 };
-use support::{OwnedModule, OwnedNullSink, pactl};
+use wlr_audio::test_support::{self, OwnedModule, OwnedNullSink, pactl};
 use wlr_audio::{MonitorCapture, MonitorTarget, SpectrumSnapshot, SpectrumState};
 
 fn until(
@@ -35,14 +34,15 @@ fn zero(snapshot: &SpectrumSnapshot) {
 #[test]
 #[ignore = "needs the gate's isolated Pulse server (PULSE_SERVER) for its own sink and source"]
 fn owned_monitor_disconnect_reconnect_and_input_rejection() {
-    let server = support::server();
-    let default_sink = pactl(&server, &["get-default-sink"]);
-    let default_source = pactl(&server, &["get-default-source"]);
-    let mut sink = OwnedNullSink::create(format!("wlr_audio_test_monitor_{}", std::process::id()));
+    let server = test_support::server().expect("the gate's Pulse server");
+    let default_sink = pactl(&server, &["get-default-sink"]).expect("pactl");
+    let default_source = pactl(&server, &["get-default-source"]).expect("pactl");
+    let mut sink = OwnedNullSink::create(format!("wlr_audio_test_monitor_{}", std::process::id()))
+        .expect("create owned sink");
     let mut capture = MonitorCapture::new(MonitorTarget::Sink(sink.name.clone())).unwrap();
     let initial = until(&capture, |s| s.state == SpectrumState::Fresh);
     zero(&initial);
-    sink.unload();
+    sink.unload().expect("unload owned sink");
     let loss_started = Instant::now();
     let unavailable = until(&capture, |s| {
         s.state == SpectrumState::Unavailable && capture.failure_reason().is_some()
@@ -51,7 +51,7 @@ fn owned_monitor_disconnect_reconnect_and_input_rejection() {
     let loss_ms = loss_started.elapsed().as_millis();
     let advanced = until(&capture, |s| s.generation > initial.generation);
     zero(&advanced);
-    sink.load();
+    sink.load().expect("reload owned sink");
     let recovery_started = Instant::now();
     let recovered = until(&capture, |s| {
         s.state == SpectrumState::Fresh && s.generation > initial.generation
@@ -72,6 +72,7 @@ fn owned_monitor_disconnect_reconnect_and_input_rejection() {
     // test takes the one source the module added and checks it is not a monitor.
     let source_names = || -> Vec<String> {
         pactl(&server, &["list", "short", "sources"])
+            .expect("pactl")
             .lines()
             .filter_map(|line| line.split('\t').nth(1).map(str::to_owned))
             .collect()
@@ -82,7 +83,8 @@ fn owned_monitor_disconnect_reconnect_and_input_rejection() {
         "module-virtual-source",
         &format!("source_name={}_input", sink.name),
         &format!("master={}.monitor", sink.name),
-    ]);
+    ])
+    .expect("load virtual source");
     let deadline = Instant::now() + Duration::from_secs(5);
     let input_name = loop {
         let added: Vec<String> = source_names()
@@ -98,7 +100,7 @@ fn owned_monitor_disconnect_reconnect_and_input_rejection() {
             many => panic!("virtual source module added several sources: {many:?}"),
         }
     };
-    let sources = pactl(&server, &["list", "sources"]);
+    let sources = pactl(&server, &["list", "sources"]).expect("pactl");
     let input_is_monitor = sources
         .split("Source #")
         .find(|block| {
@@ -128,10 +130,16 @@ fn owned_monitor_disconnect_reconnect_and_input_rejection() {
             .contains("source is not an output monitor")
     );
     rejected.stop().unwrap();
-    input.unload();
-    sink.unload();
-    assert_eq!(pactl(&server, &["get-default-sink"]), default_sink);
-    assert_eq!(pactl(&server, &["get-default-source"]), default_source);
+    input.unload().expect("unload virtual source");
+    sink.unload().expect("unload owned sink");
+    assert_eq!(
+        pactl(&server, &["get-default-sink"]).expect("pactl"),
+        default_sink
+    );
+    assert_eq!(
+        pactl(&server, &["get-default-source"]).expect("pactl"),
+        default_source
+    );
     let artifact = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../artifacts/audio/monitor-reconnect-runtime.json");
     std::fs::create_dir_all(artifact.parent().unwrap()).unwrap();
@@ -139,13 +147,15 @@ fn owned_monitor_disconnect_reconnect_and_input_rejection() {
 }
 /// Source-outputs (record streams) currently attached to `source`, by `pactl` short listing.
 fn record_streams_on(source: &str) -> usize {
-    let server = support::server();
+    let server = test_support::server().expect("the gate's Pulse server");
     let index = pactl(&server, &["list", "short", "sources"])
+        .expect("pactl")
         .lines()
         .find(|line| line.split('\t').nth(1) == Some(source))
         .and_then(|line| line.split('\t').next().map(str::to_owned))
         .expect("owned monitor source listed");
     pactl(&server, &["list", "short", "source-outputs"])
+        .expect("pactl")
         .lines()
         .filter(|line| line.split('\t').nth(1) == Some(index.as_str()))
         .count()
@@ -153,7 +163,8 @@ fn record_streams_on(source: &str) -> usize {
 #[test]
 #[ignore = "needs the gate's isolated Pulse server (PULSE_SERVER) for its own null sink"]
 fn owned_monitor_pause_releases_stream_and_resume_returns_fresh_data() {
-    let mut sink = OwnedNullSink::create(format!("wlr_audio_test_pause_{}", std::process::id()));
+    let mut sink = OwnedNullSink::create(format!("wlr_audio_test_pause_{}", std::process::id()))
+        .expect("create owned sink");
     let monitor = format!("{}.monitor", sink.name);
     let mut capture = MonitorCapture::new(MonitorTarget::Sink(sink.name.clone())).unwrap();
     let initial = until(&capture, |s| s.state == SpectrumState::Fresh);
@@ -190,6 +201,6 @@ fn owned_monitor_pause_releases_stream_and_resume_returns_fresh_data() {
     capture.stop().unwrap();
     let stop_ms = stop_started.elapsed().as_millis();
     assert!(stop_ms <= 500, "stop took {stop_ms} ms");
-    sink.unload();
+    sink.unload().expect("unload owned sink");
     eprintln!("pause/resume runtime: resume_to_fresh_ms={resume_ms} stop_ms={stop_ms}");
 }

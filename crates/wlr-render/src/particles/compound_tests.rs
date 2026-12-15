@@ -173,11 +173,11 @@ fn compound_graph_places_distinct_sprites_and_preserves_independent_child_prewar
     );
     write(
         "shaders/genericparticle.vert",
-        include_bytes!("../../../wlr-content/tests/fixtures/genericparticle.vert"),
+        include_bytes!("../../../wlr-content/src/shader/reference/genericparticle.vert"),
     );
     write(
         "shaders/genericparticle.frag",
-        include_bytes!("../../../wlr-content/tests/fixtures/genericparticle.frag"),
+        include_bytes!("../../../wlr-content/src/shader/reference/genericparticle.frag"),
     );
     for (name, width) in [("root", 1u32), ("child", 2u32)] {
         let mut texture = b"TEXV0005\0TEXI0001\0".to_vec();

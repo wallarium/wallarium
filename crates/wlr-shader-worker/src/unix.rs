@@ -438,12 +438,16 @@ impl Worker {
             .map_err(|value| format!("shader response JSON: {value}"))?;
         match (request, &response) {
             (CompileRequest::Prepare(_), CompileResponse::Prepared(_))
-            | (CompileRequest::Compile { .. }, CompileResponse::Compiled(_)) => Ok(response),
+            | (CompileRequest::Compile { .. }, CompileResponse::Compiled(_))
+            | (CompileRequest::Compare(_), CompileResponse::Compared(_)) => Ok(response),
             (CompileRequest::Prepare(_), _) => {
                 Err("shader response phase mismatch: expected prepare".into())
             }
             (CompileRequest::Compile { .. }, _) => {
                 Err("shader response phase mismatch: expected compile".into())
+            }
+            (CompileRequest::Compare(_), _) => {
+                Err("shader response phase mismatch: expected compare".into())
             }
         }
     }

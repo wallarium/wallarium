@@ -34,7 +34,7 @@ fn project() -> Project {
     );
     project.write(
         "shaders/cs.vert",
-        include_bytes!("../../../wlr-content/tests/fixtures/genericimage2.vert"),
+        include_bytes!("../../../wlr-content/src/shader/reference/genericimage2.vert"),
     );
     project.write(
         "shaders/cs.frag",

@@ -1036,7 +1036,7 @@ fn pointer_attraction_drag_envelope_bounds_unscaled_velocity() {
 }
 
 #[test]
-fn trail_and_refraction_profiles_normal_mips_and_native_library_guards_remain_strict() {
+fn trail_and_refraction_profiles_normal_mips_and_native_shader_guard_remain_strict() {
     let props = json!({});
     assert!(matches!(
         parse_renderer(&json!({"name":"spritetrail"}), &props, "renderer").unwrap(),
@@ -1166,27 +1166,22 @@ fn trail_and_refraction_profiles_normal_mips_and_native_library_guards_remain_st
         refraction_normal(&assets, "normal", &mut charge, None),
         Err(ContentError::Unsupported { .. })
     ));
-    // Synthetic stages deliberately do not impersonate pinned Steam libraries.
-    // This loader check proves guard refusal, not full native source admission.
-    fixture.write(
-        "materials/original.json",
-        &serde_json::to_vec(&json!({"passes":[pass]})).unwrap(),
-    );
-    assert!(
-        crate::load_scene(&fixture.0, None)
-            .unwrap_err()
-            .to_string()
-            .contains("common_particles.h")
-    );
     fixture.write("materials/original.json",br#"{"passes":[{"shader":"genericparticle","blending":"additive","textures":["original"],"cullmode":"nocull","depthtest":"disabled","depthwrite":"disabled","combos":{},"constantshadervalues":{}}]}"#);
     let mut node = fixture::node();
     node["renderer"] = json!([{"name":"spritetrail"}]);
     fixture.node("root", &node);
     assert!(
+        crate::load_scene(&fixture.0, None).unwrap().particles[0]
+            .trail
+            .is_some()
+    );
+    // Without the isolated compiler a changed source cannot be compared.
+    fixture.write("shaders/genericparticle.frag", b"void main() {}");
+    assert!(
         crate::load_scene(&fixture.0, None)
             .unwrap_err()
             .to_string()
-            .contains("common_particles.h")
+            .contains("requires the shader worker")
     );
 }
 

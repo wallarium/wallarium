@@ -544,11 +544,11 @@ fn overlay_matches_json_alpha_two_and_normalized_live_update() {
     );
     fixture.write(
         "shaders/genericimage2.vert",
-        include_bytes!("../../../wlr-content/tests/fixtures/genericimage2.vert"),
+        include_bytes!("../../../wlr-content/src/shader/reference/genericimage2.vert"),
     );
     fixture.write(
         "shaders/genericimage2.frag",
-        include_bytes!("../../../wlr-content/tests/fixtures/genericimage2.frag"),
+        include_bytes!("../../../wlr-content/src/shader/reference/genericimage2.frag"),
     );
     let mut tex = b"TEXV0005\0TEXI0001\0".to_vec();
     for n in [0_u32, 2, 1, 1, 1, 1, 0] {

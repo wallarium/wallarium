@@ -1251,9 +1251,10 @@ fn replacement_waits_for_the_departing_actor_to_join_when_nobody_can_take_it() {
     assert!(!server.candidates.contains_key("A"));
     assert_eq!(server.audio["A"].phase, Phase::Stopping);
     assert_eq!(ledger_audio(server, 100), "Submitted(100)");
-    assert!(
-        handover.commands.try_recv().is_err(),
-        "no Prepare while stopping"
+    assert_eq!(
+        drained(&handover.commands),
+        ["stop"],
+        "only Stop is sent while waiting for the actor to join"
     );
 
     server
@@ -1752,7 +1753,7 @@ fn a_failed_handover_candidate_leaves_the_successors_old_worker_showing_silently
     let server = &mut handover.fixture.server;
     server.poll_controller_audio().unwrap();
     assert_eq!(server.audio["B"].phase, Phase::Stopping);
-    assert!(handover.commands.try_recv().is_err());
+    assert_eq!(drained(&handover.commands), ["stop"]);
     assert_eq!(sent_commands(&mut candidate_peer), ["stop"]);
     assert!(sent_commands(&mut handover.old_peer).is_empty());
     assert_eq!(server.active["B"].owned.id(), old_pid);
@@ -1874,7 +1875,7 @@ fn a_failed_handover_tries_the_next_output_and_stops_after_the_last_refusal() {
     server.poll_controller_audio().unwrap();
     assert_eq!(server.audio["C"].phase, Phase::Stopping);
     assert!(!server.audio.contains_key("B"), "B was already tried");
-    assert!(handover.commands.try_recv().is_err());
+    assert_eq!(drained(&handover.commands), ["stop"]);
     assert_eq!(sent_commands(&mut candidate_c_peer), ["stop"]);
     assert!(sent_commands(&mut old_c_peer).is_empty());
     assert_eq!(server.active["C"].owned.id(), c_pid);
@@ -2588,6 +2589,7 @@ fn drained(commands: &std::sync::mpsc::Receiver<AudioCommand>) -> Vec<String> {
     commands
         .try_iter()
         .map(|command| match command {
+            AudioCommand::Stop => "stop".into(),
             AudioCommand::InitialPresented(request) => format!("initial-presented:{request}"),
             AudioCommand::Prepare(_) => "prepare".into(),
             AudioCommand::CancelPreparation(request) => format!("cancel:{request}"),

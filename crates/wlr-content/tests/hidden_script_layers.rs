@@ -54,11 +54,11 @@ impl Fixture {
         );
         fixture.write(
             "shaders/genericimage2.vert",
-            include_bytes!("fixtures/genericimage2.vert"),
+            include_bytes!("../src/shader/reference/genericimage2.vert"),
         );
         fixture.write(
             "shaders/genericimage2.frag",
-            include_bytes!("fixtures/genericimage2.frag"),
+            include_bytes!("../src/shader/reference/genericimage2.frag"),
         );
         fixture.white_texture("materials/white.tex", 2, 2);
         fixture
@@ -175,7 +175,7 @@ fn numeric_uniform_named_script_is_not_a_program() {
     );
     fixture.write(
         "shaders/adjust.vert",
-        include_bytes!("fixtures/genericimage2.vert"),
+        include_bytes!("../src/shader/reference/genericimage2.vert"),
     );
     fixture.write(
         "shaders/adjust.frag",
@@ -263,11 +263,11 @@ fn a_hidden_image_reuses_the_visible_images_material_texture_within_the_pixel_bu
     );
     fixture.write(
         "shaders/shared-image.vert",
-        include_bytes!("fixtures/genericimage2.vert"),
+        include_bytes!("../src/shader/reference/genericimage2.vert"),
     );
     fixture.write(
         "shaders/shared-image.frag",
-        include_bytes!("fixtures/genericimage2.frag"),
+        include_bytes!("../src/shader/reference/genericimage2.frag"),
     );
     // A single 512x512 RGBA8 mip fills the 1 MiB scene budget.
     fixture.white_texture("materials/white.tex", 512, 512);

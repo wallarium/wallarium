@@ -8,8 +8,8 @@
 use std::time::{Duration, Instant};
 
 use super::model::{
-    CompileRequest, CompileResponse, CompiledProgram, CompilerRoute, PipelineInput, SamplerPolicy,
-    SourceProgram,
+    Comparison, CompileRequest, CompileResponse, CompiledProgram, CompilerRoute, PipelineInput,
+    SamplerPolicy, SourceProgram,
 };
 use crate::{ContentError, SceneLoadOptions, invalid};
 
@@ -28,6 +28,9 @@ pub fn serve(request: CompileRequest) -> CompileResponse {
         CompileRequest::Compile { pipeline, policies } => {
             CompileResponse::Compiled(super::compiler::compile_with_sampling(&pipeline, &policies))
         }
+        CompileRequest::Compare(programs) => CompileResponse::Compared(
+            super::equivalence::compare(&programs.supplied, &programs.reference),
+        ),
     }
 }
 
@@ -135,7 +138,7 @@ fn prepared_response(
             pipeline: result.map_err(|value| crate::unsupported(asset, value.to_string()))?,
             deadline,
         }),
-        CompileResponse::Compiled(_) => Err(invalid(
+        _ => Err(invalid(
             asset,
             "shader response phase mismatch: expected prepare",
         )),
@@ -172,9 +175,32 @@ fn compiled_response(
         CompileResponse::Compiled(result) => {
             result.map_err(|value| crate::unsupported(asset, value.to_string()))
         }
-        CompileResponse::Prepared(_) => Err(invalid(
+        _ => Err(invalid(
             asset,
             "shader response phase mismatch: expected compile",
+        )),
+    }
+}
+
+/// Compares two programs in the isolated compiler. The inner error is the
+/// difference; the outer one is a failed transaction.
+pub(crate) fn compare_owned(
+    supplied: SourceProgram,
+    reference: SourceProgram,
+    options: &SceneLoadOptions<'_>,
+) -> Result<Result<(), super::model::SpikeError>, ContentError> {
+    let _trace = crate::load_trace::span(crate::load_trace::Phase::ShaderPrepare);
+    let deadline = Instant::now() + Duration::from_secs(PROGRAM_SECONDS);
+    let asset = supplied.label.clone();
+    let request = CompileRequest::Compare(Box::new(Comparison {
+        supplied,
+        reference,
+    }));
+    match transact(&request, &asset, deadline, options)? {
+        CompileResponse::Compared(result) => Ok(result),
+        _ => Err(invalid(
+            &asset,
+            "shader response phase mismatch: expected compare",
         )),
     }
 }

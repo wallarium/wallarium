@@ -63,7 +63,7 @@ fn constant_project(expression: &str) -> Project {
     );
     project.write(
         "shaders/gain.vert",
-        include_bytes!("../../../wlr-content/tests/fixtures/genericimage2.vert"),
+        include_bytes!("../../../wlr-content/src/shader/reference/genericimage2.vert"),
     );
     project.write(
         "shaders/gain.frag",

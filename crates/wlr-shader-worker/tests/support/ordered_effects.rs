@@ -278,11 +278,11 @@ fn fixture(
     write(&base.join("materials/image.json"),br#"{"passes":[{"shader":"genericimage2","textures":["missing-unused-TEX"],"usertextures":["picture"]}]}"#)?;
     write(
         &base.join("shaders/genericimage2.vert"),
-        include_bytes!("../../../wlr-content/tests/fixtures/genericimage2.vert"),
+        include_bytes!("../../../wlr-content/src/shader/reference/genericimage2.vert"),
     )?;
     write(
         &base.join("shaders/genericimage2.frag"),
-        include_bytes!("../../../wlr-content/tests/fixtures/genericimage2.frag"),
+        include_bytes!("../../../wlr-content/src/shader/reference/genericimage2.frag"),
     )?;
     write(
         &base.join("effects/tint/effect.json"),

@@ -15,9 +15,12 @@ use wlr_process::{
     supervisor::Supervised,
 };
 
-// Delivery/scheduling is distinct from the VM execution budgets (100/5 ms).
-// This is a finite delivery allowance, not a source-size throughput guarantee.
+// Allow delivery and scheduling of ticks and receipts for a running worker.
 const IPC_ALLOWANCE: Duration = Duration::from_millis(250);
+// The host allows time for worker exec, limit setup, and QuickJS startup before
+// the prepare reply. This matches TextWorker's preparation allowance. The worker
+// enforces the VM's init_budget independently.
+const STARTUP_ALLOWANCE: Duration = Duration::from_secs(2);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
@@ -109,7 +112,7 @@ impl ScriptWorker {
             return Err(WorkerError::Script(ScriptError::SourceLimit));
         }
         let deadline = Instant::now()
-            .checked_add(limits.init_budget + IPC_ALLOWANCE)
+            .checked_add(limits.init_budget + STARTUP_ALLOWANCE)
             .ok_or(WorkerError::InvalidInput)?;
         let request = protocol::prepare(source, input, limits);
         let child = Supervised::spawn_piped(&mut Command::new(executable), &LIVE_PROFILE)

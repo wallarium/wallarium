@@ -246,11 +246,11 @@ fn analysis_source_without_a_spectrum_reader_starts_the_wallpaper_without_captur
     );
     write(
         scene.join("shaders/genericimage2.vert"),
-        include_bytes!("../../wlr-content/tests/fixtures/genericimage2.vert"),
+        include_bytes!("../../wlr-content/src/shader/reference/genericimage2.vert"),
     );
     write(
         scene.join("shaders/genericimage2.frag"),
-        include_bytes!("../../wlr-content/tests/fixtures/genericimage2.frag"),
+        include_bytes!("../../wlr-content/src/shader/reference/genericimage2.frag"),
     );
     let mut texture = b"TEXV0005\0TEXI0001\0".to_vec();
     for n in [0u32, 2, 2, 2, 2, 2, 0] {

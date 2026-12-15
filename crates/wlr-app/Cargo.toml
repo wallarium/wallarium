@@ -60,8 +60,9 @@ async-io.workspace = true
 futures-lite.workspace = true
 
 [dev-dependencies]
-# Simulated native output for the closed-loop clock tests; never in the shipped build.
-wlr-audio = { workspace = true, features = ["sim"] }
+# Simulated native output for the closed-loop clock tests and control of the gate's
+# audio server for the web-audio tests; never in the shipped build.
+wlr-audio = { workspace = true, features = ["sim", "test-support"] }
 sha2.workspace = true
 tempfile.workspace = true
 wlr-platform = { workspace = true, features = ["test-support"] }

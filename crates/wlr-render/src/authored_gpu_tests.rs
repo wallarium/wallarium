@@ -138,8 +138,8 @@ fn make_fixture(root: &Path, control: &Control) -> Result<(), String> {
         ("materials/source.json", br#"{"passes":[{"shader":"genericimage2","textures":["source"],"blending":"normal"}]}"#),
         ("effect.json", br#"{"passes":[{"material":"materials/control.json"}]}"#),
         ("materials/control.json", br#"{"passes":[{"shader":"first-party-sampling","textures":[null,"control"]}]}"#),
-        ("shaders/genericimage2.vert", include_bytes!("../../wlr-content/tests/fixtures/genericimage2.vert")),
-        ("shaders/genericimage2.frag", include_bytes!("../../wlr-content/tests/fixtures/genericimage2.frag")),
+        ("shaders/genericimage2.vert", include_bytes!("../../wlr-content/src/shader/reference/genericimage2.vert")),
+        ("shaders/genericimage2.frag", include_bytes!("../../wlr-content/src/shader/reference/genericimage2.frag")),
     ];
     for (name, bytes) in files {
         put(&root.join(name), bytes)?;

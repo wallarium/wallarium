@@ -462,8 +462,8 @@ fn synthetic_files_parse_and_render_exact_asymmetric_pixels() {
         std::fs::write(fixture.0.join(name), text).expect("owned JSON fixture");
     }
     // These are original tiny project fixtures, not proprietary Steam shader copies.
-    let canonical =
-        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../wlr-content/tests/fixtures");
+    let canonical = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../wlr-content/src/shader/reference");
     for name in ["genericimage2.vert", "genericimage2.frag"] {
         std::fs::copy(canonical.join(name), fixture.0.join("shaders").join(name))
             .expect("first-party canonical shader fixture");

@@ -22,8 +22,8 @@ fn scene(root: &Path) -> Result<Scene, String> {
         ("materials/source.json", br#"{"passes":[{"shader":"genericimage2","textures":["source"]}]}"#),
         ("effects/wave/effect.json", br#"{"passes":[{"material":"materials/wave.json"}]}"#),
         ("materials/wave.json", br#"{"passes":[{"shader":"long-wave"}]}"#),
-        ("shaders/genericimage2.vert", include_bytes!("../../wlr-content/tests/fixtures/genericimage2.vert")),
-        ("shaders/genericimage2.frag", include_bytes!("../../wlr-content/tests/fixtures/genericimage2.frag")),
+        ("shaders/genericimage2.vert", include_bytes!("../../wlr-content/src/shader/reference/genericimage2.vert")),
+        ("shaders/genericimage2.frag", include_bytes!("../../wlr-content/src/shader/reference/genericimage2.frag")),
         ("shaders/long-wave.vert", VERTEX),
         ("shaders/long-wave.frag", FRAGMENT),
     ] {

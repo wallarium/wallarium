@@ -341,11 +341,11 @@ fn audio_scene(fixture: &Fixture, mut objects: Value) {
     );
     fixture.write(
         "shaders/genericimage2.vert",
-        include_bytes!("fixtures/genericimage2.vert"),
+        include_bytes!("../src/shader/reference/genericimage2.vert"),
     );
     fixture.write(
         "shaders/genericimage2.frag",
-        include_bytes!("fixtures/genericimage2.frag"),
+        include_bytes!("../src/shader/reference/genericimage2.frag"),
     );
     let mut texture = b"TEXV0005\0TEXI0001\0".to_vec();
     for n in [0u32, 2, 2, 2, 2, 2, 0] {

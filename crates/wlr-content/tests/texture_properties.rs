@@ -28,11 +28,11 @@ impl Fixture {
         f.write("materials/image.json",br#"{"passes":[{"shader":"genericimage2","blending":"translucent","textures":["original"],"usertextures":["picture"]}]}"#);
         f.write(
             "shaders/genericimage2.vert",
-            include_bytes!("fixtures/genericimage2.vert"),
+            include_bytes!("../src/shader/reference/genericimage2.vert"),
         );
         f.write(
             "shaders/genericimage2.frag",
-            include_bytes!("fixtures/genericimage2.frag"),
+            include_bytes!("../src/shader/reference/genericimage2.frag"),
         );
         f.texture("original", [11, 22, 33, 255]);
         f.texture("picture", [91, 82, 73, 255]);

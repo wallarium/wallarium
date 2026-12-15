@@ -87,6 +87,57 @@ fn queued(bytes: &[u8], state: State) -> Fixture {
 }
 
 #[test]
+fn spawn_deadline_covers_process_startup() {
+    let input = TickInput {
+        transaction: id(),
+        value: assignment().value,
+        clock: ClockSnapshot::new(0).unwrap(),
+    };
+    let limits = Limits::default();
+    let allowance = limits.init_budget + STARTUP_ALLOWANCE;
+    let before = Instant::now();
+    let worker =
+        Fixture(ScriptWorker::spawn(Path::new("/usr/bin/python3"), "", input, limits).unwrap());
+    let after = Instant::now();
+    let deadline = worker.0.deadline().unwrap();
+    assert!((before + allowance..=after + allowance).contains(&deadline));
+}
+
+#[test]
+fn tick_and_receipt_deadlines_keep_ipc_allowance() {
+    let previous = id();
+    let mut tick_worker = queued(
+        &[],
+        State::Ready {
+            previous,
+            revision: 1,
+        },
+    );
+    let next = TickInput {
+        transaction: TransactionId {
+            sequence: previous.sequence + 1,
+            base_revision: 1,
+            ..previous
+        },
+        value: assignment().value,
+        clock: ClockSnapshot::new(0).unwrap(),
+    };
+    let allowance = Limits::default().tick_budget + IPC_ALLOWANCE;
+    let before = Instant::now();
+    tick_worker.0.tick(next).unwrap();
+    let after = Instant::now();
+    let deadline = tick_worker.0.deadline().unwrap();
+    assert!((before + allowance..=after + allowance).contains(&deadline));
+
+    let mut receipt_worker = queued(&[], State::AwaitingReceipt(assignment()));
+    let before = Instant::now();
+    receipt_worker.0.accept(previous, 2).unwrap();
+    let after = Instant::now();
+    let deadline = receipt_worker.0.deadline().unwrap();
+    assert!((before + allowance..=after + allowance).contains(&deadline));
+}
+
+#[test]
 fn complete_assignment_and_ack_queued_before_late_host_poll_survive() {
     let batch = assignment();
     let mut worker = queued(

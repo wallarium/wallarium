@@ -269,7 +269,7 @@ pub struct SamplerPolicy {
     pub format: SamplingFormat,
 }
 
-/// Both phases execute in independently retired one-shot CPU children.
+/// Every request executes in an independently retired CPU child.
 #[derive(Debug, Serialize, Deserialize)]
 pub enum CompileRequest {
     Prepare(SourceProgram),
@@ -277,10 +277,20 @@ pub enum CompileRequest {
         pipeline: PipelineInput,
         policies: Vec<SamplerPolicy>,
     },
+    /// Asks whether the supplied program computes what the reference computes.
+    Compare(Box<Comparison>),
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct Comparison {
+    pub supplied: SourceProgram,
+    pub reference: SourceProgram,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum CompileResponse {
     Prepared(Result<PipelineInput, SpikeError>),
     Compiled(Result<CompiledProgram, SpikeError>),
+    /// The error names the first difference or the reason equality is unproven.
+    Compared(Result<(), SpikeError>),
 }

@@ -85,8 +85,8 @@ pub(super) fn effective_combos(
     Ok((blend, mask))
 }
 
-/// Whether the effective Tint stages are one of the two closed native
-/// versions. Any other source (a pack's modified `tint.frag`) compiles on the
+/// Whether the effective Tint stages and their blending library are one of the
+/// two closed native versions. Any other source (a pack's modified `tint.frag`) compiles on the
 /// authored route like modified pulse (decision `scene/modified-tint-authored-path`) instead of refusing.
 pub(super) fn native_sources(
     assets: &Assets,
@@ -101,7 +101,8 @@ pub(super) fn native_sources(
     let (fragment_source, _) =
         assets.read_with_origin_bounded(fragment, crate::shader::input::STAGE_BYTES)?;
     check_preparation(Some(options), fragment)?;
-    Ok(super::fingerprint(&vertex_source) == 0x2a7ca2f0d27b7135
+    Ok(native_library(assets, Some(options))?
+        && super::fingerprint(&vertex_source) == 0x2a7ca2f0d27b7135
         && [0x48f1c28a4c11348c, 0x606220ac2a6e9e52].contains(&super::fingerprint(&fragment_source)))
 }
 
@@ -134,21 +135,27 @@ fn known_shader(
     // two closed stage sources do not grant authority to replace dependencies.
     // An effect-local shared root may omit the helper because native WGSL does
     // not compile GLSL; a present shared helper must be the pinned library.
-    check_preparation(options, LIBRARY)?;
-    match assets.read_with_origin(LIBRARY) {
-        Ok((bytes, "shared")) if crate::shader::input::digest(&bytes) == LIBRARY_SHA => {}
-        Ok(_) => {
-            return Err(unsupported(
-                LIBRARY,
-                "custom native Tint dependency override",
-            ));
-        }
-        Err(ContentError::Invalid { reason, .. })
-            if reason == "asset not found in project, package, or shared assets" => {}
-        Err(error) => return Err(error),
+    if !native_library(assets, options)? {
+        return Err(unsupported(
+            LIBRARY,
+            "custom native Tint dependency override",
+        ));
     }
-    check_preparation(options, LIBRARY)?;
     Ok(amount)
+}
+
+/// Whether the blending library the stages would include is the built-in one.
+fn native_library(
+    assets: &Assets,
+    options: Option<&SceneLoadOptions<'_>>,
+) -> Result<bool, ContentError> {
+    check_preparation(options, LIBRARY)?;
+    let library =
+        assets.read_optional_with_origin_bounded(LIBRARY, crate::shader::input::STAGE_BYTES)?;
+    check_preparation(options, LIBRARY)?;
+    Ok(library.is_none_or(|(bytes, origin)| {
+        origin == "shared" && crate::shader::input::digest(&bytes) == LIBRARY_SHA
+    }))
 }
 
 pub(super) fn load(

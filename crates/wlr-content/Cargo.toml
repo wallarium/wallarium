@@ -5,9 +5,6 @@ license.workspace = true
 edition.workspace = true
 publish.workspace = true
 
-[features]
-test-support = []
-
 [dependencies]
 ab_glyph_rasterizer.workspace = true
 harfrust.workspace = true
@@ -27,7 +24,6 @@ wlr-script-protocol.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
-wlr-content = { path = ".", features = ["test-support"] }
 
 # Unix only: anchored opens (fs_beneath).
 [target.'cfg(unix)'.dependencies]
