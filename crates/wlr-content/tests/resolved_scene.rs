@@ -46,11 +46,11 @@ impl Fixture {
         fixture.write("materials/image.json",br#"{"passes":[{"shader":"genericimage2","blending":"translucent","textures":["image"]}]}"#);
         fixture.write(
             "shaders/genericimage2.vert",
-            include_bytes!("fixtures/genericimage2.vert"),
+            include_bytes!("../src/shader/reference/genericimage2.vert"),
         );
         fixture.write(
             "shaders/genericimage2.frag",
-            include_bytes!("fixtures/genericimage2.frag"),
+            include_bytes!("../src/shader/reference/genericimage2.frag"),
         );
         let mut tex = b"TEXV0005\0TEXI0001\0".to_vec();
         for n in [0u32, 2, 2, 2, 2, 2, 0] {

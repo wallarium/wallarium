@@ -5878,7 +5878,6 @@ dependencies = [
  "thiserror 2.0.18",
  "unicode-linebreak",
  "windows-sys 0.61.2",
- "wlr-content",
  "wlr-cpu",
  "wlr-script-protocol",
 ]

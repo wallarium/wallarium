@@ -156,8 +156,8 @@ fn make_fixture(root: &Path, control: &Control) -> Result<(), String> {
         ("materials/source.json", br#"{"passes":[{"shader":"genericimage2","textures":["source"]}]}"#),
         ("effects/pulse/effect.json", br#"{"passes":[{"material":"materials/probe.json"}]}"#),
         ("materials/probe.json", br#"{"passes":[{"shader":"renamed-pulse-probe","combos":{"AUDIOPROCESSING":1},"textures":[null,"pulse-noise"]}]}"#),
-        ("shaders/genericimage2.vert", include_bytes!("../../wlr-content/tests/fixtures/genericimage2.vert")),
-        ("shaders/genericimage2.frag", include_bytes!("../../wlr-content/tests/fixtures/genericimage2.frag")),
+        ("shaders/genericimage2.vert", include_bytes!("../../wlr-content/src/shader/reference/genericimage2.vert")),
+        ("shaders/genericimage2.frag", include_bytes!("../../wlr-content/src/shader/reference/genericimage2.frag")),
         ("shaders/renamed-pulse-probe.vert", VERTEX.as_bytes()),
     ] {
         put(&root.join(name), bytes)?;

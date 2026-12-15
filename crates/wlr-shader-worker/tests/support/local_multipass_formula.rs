@@ -429,11 +429,11 @@ impl Fixture {
         this.write("materials/formula_source.json",br#"{"passes":[{"shader":"genericimage2","blending":"normal","textures":["formula_source"]}]}"#)?;
         this.write(
             "shaders/genericimage2.vert",
-            include_bytes!("../../../wlr-content/tests/fixtures/genericimage2.vert"),
+            include_bytes!("../../../wlr-content/src/shader/reference/genericimage2.vert"),
         )?;
         this.write(
             "shaders/genericimage2.frag",
-            include_bytes!("../../../wlr-content/tests/fixtures/genericimage2.frag"),
+            include_bytes!("../../../wlr-content/src/shader/reference/genericimage2.frag"),
         )?;
         let extent = case.extent();
         let source = match case.formula {

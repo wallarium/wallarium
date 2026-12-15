@@ -50,19 +50,19 @@ impl Fixture {
 const SHADERS: [(&str, &[u8]); 4] = [
     (
         "shaders/genericimage2.vert",
-        include_bytes!("fixtures/genericimage2.vert"),
+        include_bytes!("../src/shader/reference/genericimage2.vert"),
     ),
     (
         "shaders/genericimage2.frag",
-        include_bytes!("fixtures/genericimage2.frag"),
+        include_bytes!("../src/shader/reference/genericimage2.frag"),
     ),
     (
         "shaders/genericparticle.vert",
-        include_bytes!("fixtures/genericparticle.vert"),
+        include_bytes!("../src/shader/reference/genericparticle.vert"),
     ),
     (
         "shaders/genericparticle.frag",
-        include_bytes!("fixtures/genericparticle.frag"),
+        include_bytes!("../src/shader/reference/genericparticle.frag"),
     ),
 ];
 

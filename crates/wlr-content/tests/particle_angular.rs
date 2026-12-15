@@ -28,11 +28,11 @@ impl Fixture {
         fixture.write("materials/original.json", br#"{"passes":[{"shader":"genericparticle","blending":"additive","textures":["original"]}]}"#);
         fixture.write(
             "shaders/genericparticle.vert",
-            include_bytes!("fixtures/genericparticle.vert"),
+            include_bytes!("../src/shader/reference/genericparticle.vert"),
         );
         fixture.write(
             "shaders/genericparticle.frag",
-            include_bytes!("fixtures/genericparticle.frag"),
+            include_bytes!("../src/shader/reference/genericparticle.frag"),
         );
         let mut texture = b"TEXV0005\0TEXI0001\0".to_vec();
         for value in [0u32, 2, 1, 1, 1, 1, 0] {

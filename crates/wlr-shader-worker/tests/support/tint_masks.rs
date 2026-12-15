@@ -291,11 +291,11 @@ fn fixture(root: &Path, label: &str, size: [u32; 2], kind: Kind) -> Result<Fixtu
     write(&base.join("materials/image.json"),format!(r#"{{"passes":[{{"shader":"genericimage2","textures":["base"],"blending":"{blending}"}}]}}"#).as_bytes())?;
     write(
         &base.join("shaders/genericimage2.vert"),
-        include_bytes!("../../../wlr-content/tests/fixtures/genericimage2.vert"),
+        include_bytes!("../../../wlr-content/src/shader/reference/genericimage2.vert"),
     )?;
     write(
         &base.join("shaders/genericimage2.frag"),
-        include_bytes!("../../../wlr-content/tests/fixtures/genericimage2.frag"),
+        include_bytes!("../../../wlr-content/src/shader/reference/genericimage2.frag"),
     )?;
     write(
         &base.join("materials/base.tex"),

@@ -284,11 +284,11 @@ impl Fixture {
             f.file("materials/image.json", br#"{"passes":[{"shader":"genericimage2","textures":["missing-unused-original"],"usertextures":["picture"]}]}"#)?;
             f.file(
                 "shaders/genericimage2.vert",
-                include_bytes!("../../wlr-content/tests/fixtures/genericimage2.vert"),
+                include_bytes!("../../wlr-content/src/shader/reference/genericimage2.vert"),
             )?;
             f.file(
                 "shaders/genericimage2.frag",
-                include_bytes!("../../wlr-content/tests/fixtures/genericimage2.frag"),
+                include_bytes!("../../wlr-content/src/shader/reference/genericimage2.frag"),
             )?;
             f.file("scene.json", if row { br#"{"general":{"orthogonalprojection":{"width":1,"height":1}},"objects":[{"image":"models/image.json","origin":[0.375,0.5,0],"size":[1,1]}]}"# } else { br#"{"general":{"orthogonalprojection":{"width":1,"height":1}},"objects":[{"image":"models/image.json","origin":[0.5,0.5,0],"size":[1,1]}]}"# })?;
         }

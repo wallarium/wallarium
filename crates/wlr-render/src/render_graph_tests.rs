@@ -230,7 +230,7 @@ fn solid_options(host: &(dyn ShaderCompileHost + Sync)) -> wlr_content::SceneLoa
 }
 
 #[test]
-fn only_stock_flat_bases_with_constant_zero_alpha_and_no_effects_can_skip() {
+fn only_solid_bases_with_constant_zero_alpha_and_no_effects_can_skip() {
     use serde_json::json;
 
     let fixture = solid_fixture();
@@ -249,21 +249,13 @@ fn only_stock_flat_bases_with_constant_zero_alpha_and_no_effects_can_skip() {
         let live = LiveSource::for_image(image, None, 0, true);
         composite_is_identity(&params, blend, blend_prefix, &live)
     };
-    let load_fixture = |scene: &serde_json::Value| {
+    let load = |scene: &serde_json::Value| {
         solid_load(&fixture, scene, &solid_options(&shader_host::InProcess))
     };
-    let zero_alpha = solid_scene(json!(0.0));
-    assert!(
-        !is_identity(&load_fixture(&zero_alpha), 1, None, 0.0),
-        "fixture without digest substitution"
-    );
-    let load = |scene: &serde_json::Value| {
-        wlr_content::with_stock_flat_stages(FLAT_VERTEX, FLAT_FRAGMENT, || load_fixture(scene))
-    };
-    let stock_scene = load(&zero_alpha);
+    let stock_scene = load(&solid_scene(json!(0.0)));
     assert!(
         is_identity(&stock_scene, 1, None, 0.0),
-        "zero alpha with digest substitution"
+        "a rewritten shader with the same math"
     );
     let animated = json!({
         "value":0,
@@ -340,16 +332,15 @@ fn only_stock_flat_bases_with_constant_zero_alpha_and_no_effects_can_skip() {
             .unwrap();
         let mut outcome = plan.authored_outcome();
         outcome.layers[1].changes.alpha = init_alpha;
-        let scene = wlr_content::with_stock_flat_stages(FLAT_VERTEX, FLAT_FRAGMENT, || {
-            plan.load_with_options(
+        let scene = plan
+            .load_with_options(
                 &resolved,
                 Some(&shared),
                 &outcome,
                 wlr_content::SceneCpuBudget::default(),
                 Some(&solid_options(&shader_host::InProcess)),
             )
-            .unwrap()
-        });
+            .unwrap();
         assert_eq!(is_identity(&scene, 1, None, 0.0), expected, "{name}");
     }
 
@@ -395,55 +386,6 @@ fn only_stock_flat_bases_with_constant_zero_alpha_and_no_effects_can_skip() {
 }
 
 #[test]
-fn stock_zero_alpha_solid_can_skip_when_loaded_on_a_spawned_thread() {
-    let fixture = solid_fixture();
-    wlr_content::with_stock_flat_stages(FLAT_VERTEX, FLAT_FRAGMENT, || {
-        std::thread::scope(|scope| {
-            scope.spawn(|| {
-                let solid = solid_scene(serde_json::json!(0.0));
-                let scene = solid_load(&fixture, &solid, &solid_options(&shader_host::InProcess));
-                let image = &scene.images[1];
-                assert!(matches!(&image.source, ImageSource::AuthoredBase(_)));
-                let mut params = image_composite_params(image, [scene.width, scene.height]);
-                assert_eq!(params.v[9][3], 1.0);
-                params.v[0][0] = 0.0;
-                let live = LiveSource::for_image(image, None, 0, true);
-                assert!(
-                    composite_is_identity(&params, 1, None, &live),
-                    "a zero-alpha solid using the substituted stock stages is an identity"
-                );
-            });
-        });
-    });
-}
-
-#[test]
-#[ignore = "requires matched WLR_SHADER_WORKER and Vulkan GPU"]
-fn capture_on_a_spawned_thread_skips_the_stock_zero_alpha_solid() {
-    let worker = controls::worker().unwrap();
-    let launcher = wlr_shader_worker::ShaderWorkerLauncher::new(&worker);
-    let fixture = solid_fixture();
-    let gpu = Gpu::new(Gpu::instance(), None).expect("Vulkan GPU required");
-    wlr_content::with_stock_flat_stages(FLAT_VERTEX, FLAT_FRAGMENT, || {
-        std::thread::scope(|scope| {
-            scope.spawn(|| {
-                let solid = solid_scene(serde_json::json!(0.0));
-                let scene = solid_load(&fixture, &solid, &solid_options(&launcher));
-                let format = wgpu::TextureFormat::Rgba8Unorm;
-                let mut renderer = SceneRenderer::new(&gpu, &scene, format).unwrap();
-                renderer
-                    .capture(&gpu, [scene.width, scene.height], Duration::ZERO, 0)
-                    .unwrap();
-                assert_eq!(
-                    renderer.production_statistics().unwrap().skipped_composites,
-                    1
-                );
-            });
-        });
-    });
-}
-
-#[test]
 #[ignore = "requires matched WLR_SHADER_WORKER and Vulkan GPU"]
 fn skipping_the_stock_zero_alpha_solid_preserves_rgba_in_both_compositors() {
     let worker = controls::worker().unwrap();
@@ -462,9 +404,7 @@ fn skipping_the_stock_zero_alpha_solid_preserves_rgba_in_both_compositors() {
                     "origin": "1 1 0", "size": "2 2", "copybackground": true,
                 }));
         }
-        let scene = wlr_content::with_stock_flat_stages(FLAT_VERTEX, FLAT_FRAGMENT, || {
-            solid_load(&fixture, &scene, &solid_options(&launcher))
-        });
+        let scene = solid_load(&fixture, &scene, &solid_options(&launcher));
         let size = [scene.width, scene.height];
         let mut renderer = SceneRenderer::new(&gpu, &scene, format).unwrap();
         assert_eq!(renderer.snapshot.is_some(), snapshot);

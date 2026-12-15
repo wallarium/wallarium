@@ -55,6 +55,7 @@ use crate::property_animation::{
     self, ImageAnimations, ImageProperty, ImagePropertyAnimation, ImagePropertyAnimations,
 };
 use crate::shader::input::{self, ImagePass, TextureBinding};
+use crate::shader::native::{NativeMatch, NativeShader};
 use crate::shader::prefetch::Helpers;
 use crate::{
     AudioPulse, BlendMode, ContentError, DecodedImage, Godrays, ImageEffect, Limits, Scene,
@@ -1558,8 +1559,26 @@ impl ImageObject<'_> {
             None
         };
         let fullscreen_snapshot = snapshot.is_some_and(|s| s.screen.is_none());
-        let authored_base =
+        let mut authored_base =
             authored_base_material(&pass, bindings.has_media_thumbnail_binding(), material_name)?;
+        if authored_base.is_none() {
+            let shader = NativeShader::Image;
+            match shader.check(
+                assets,
+                shader.name(),
+                &pass.combos(),
+                &bindings.slots(),
+                options,
+            )? {
+                NativeMatch::Same => {}
+                NativeMatch::Different(_) => {
+                    authored_base = Some(AuthoredBase::Shader(shader.name()));
+                }
+                NativeMatch::Unverified => {
+                    return Err(unsupported(shader.name(), UNVERIFIED_SHADER));
+                }
+            }
+        }
         let color4 = if authored_base.is_some() {
             Some(authored_color4(object.get("color"), props, name)?)
         } else {
@@ -1607,10 +1626,16 @@ impl ImageObject<'_> {
                         scene_size: [width, height],
                     }),
                 )?;
-                // The stock flat fragment's g_Alpha is packed from object opacity.
-                base.pass.constant_zero_alpha = base.stock_flat
-                    && object_builtins.opacity == 0.0
-                    && !context.dynamic_alpha.contains(&object_index);
+                // The alpha of a solid is g_Alpha, packed from object opacity.
+                base.pass.constant_zero_alpha = object_builtins.opacity == 0.0
+                    && !context.dynamic_alpha.contains(&object_index)
+                    && NativeShader::Solid.check(
+                        assets,
+                        text(pass.pass, "shader", material_name)?,
+                        &pass.combos(),
+                        &BTreeMap::new(),
+                        Some(options),
+                    )? == NativeMatch::Same;
                 if offscreen
                     && base
                         .pass
@@ -1663,10 +1688,9 @@ impl ImageObject<'_> {
                     Some(sampling),
                 )
             } else {
-                // Preserve the existing verified native image path. Other
-                // shader names share the generic authored Base preparation.
+                // The resolved shader computes what the native image path draws.
+                // Every other one shares the generic authored Base preparation.
                 assets.diagnose_pass_constant_animations(material_name, &material);
-                verify_generic_shaders(assets, "genericimage2")?;
                 let plan = imports::BindingPlan::base(stamp, bindings);
                 plan.verify(assets, options)?;
                 match plan.binding(0)? {
@@ -2677,7 +2701,7 @@ fn load_effect_chain(
     Ok(effects)
 }
 
-fn check_preparation(
+pub(crate) fn check_preparation(
     options: Option<&crate::SceneLoadOptions<'_>>,
     asset: &str,
 ) -> Result<(), ContentError> {
@@ -3779,42 +3803,9 @@ fn verify_identity(
     Ok(())
 }
 
-fn verify_generic_shaders(assets: &Assets, shader: &str) -> Result<(), ContentError> {
-    verify_generic_shaders_with_options(assets, shader, None)
-}
-
-fn verify_generic_shaders_with_options(
-    assets: &Assets,
-    shader: &str,
-    options: Option<&crate::SceneLoadOptions<'_>>,
-) -> Result<(), ContentError> {
-    // Shared Steam source and first-party minimal fixtures are independent known variants.
-    let stages = match shader {
-        "genericimage2" => [
-            ("vert", [0xa38691555d7c441e, 0xc7281110f822d77d]),
-            ("frag", [0x98507ca717ac379e, 0x8faf4e11f1ddc6d1]),
-        ],
-        "genericparticle" => [
-            ("vert", [0x8a0173e030b088b1, 0xb118239d09c8dc7d]),
-            ("frag", [0xb0ba3403a6332d66, 0x4a324c2f82d95478]),
-        ],
-        _ => return Err(unsupported(shader, "generic shader")),
-    };
-    for (extension, known) in stages {
-        let path = format!("shaders/{shader}.{extension}");
-        // Resolve the actual override with exactly the same project/package/shared precedence.
-        check_preparation(options, &path)?;
-        let source = assets.read(&path)?;
-        check_preparation(options, &path)?;
-        verify_identity(
-            &source,
-            &known,
-            &path,
-            "modified shader has no native implementation",
-        )?;
-    }
-    Ok(())
-}
+/// A shader that differs from the native reference cannot be compared without
+/// the isolated compiler.
+const UNVERIFIED_SHADER: &str = "modified shader requires the shader worker";
 
 fn blur_variant(horizontal: &Value, vertical: &Value, asset: &str) -> Result<u32, ContentError> {
     let kernel = combo(horizontal, "KERNEL", 1, asset)?;

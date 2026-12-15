@@ -13,19 +13,19 @@ const PARTICLE_SYSTEMS: usize = 4;
 const SHADERS: [(&str, &[u8]); 4] = [
     (
         "genericimage2.vert",
-        include_bytes!("../../../wlr-content/tests/fixtures/genericimage2.vert"),
+        include_bytes!("../../../wlr-content/src/shader/reference/genericimage2.vert"),
     ),
     (
         "genericimage2.frag",
-        include_bytes!("../../../wlr-content/tests/fixtures/genericimage2.frag"),
+        include_bytes!("../../../wlr-content/src/shader/reference/genericimage2.frag"),
     ),
     (
         "genericparticle.vert",
-        include_bytes!("../../../wlr-content/tests/fixtures/genericparticle.vert"),
+        include_bytes!("../../../wlr-content/src/shader/reference/genericparticle.vert"),
     ),
     (
         "genericparticle.frag",
-        include_bytes!("../../../wlr-content/tests/fixtures/genericparticle.frag"),
+        include_bytes!("../../../wlr-content/src/shader/reference/genericparticle.frag"),
     ),
 ];
 

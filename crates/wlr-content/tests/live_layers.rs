@@ -31,11 +31,11 @@ impl Fixture {
         let f = Self(root);
         f.write(
             "shaders/genericimage2.vert",
-            include_bytes!("fixtures/genericimage2.vert"),
+            include_bytes!("../src/shader/reference/genericimage2.vert"),
         );
         f.write(
             "shaders/genericimage2.frag",
-            include_bytes!("fixtures/genericimage2.frag"),
+            include_bytes!("../src/shader/reference/genericimage2.frag"),
         );
         f.write(
             "font.ttf",

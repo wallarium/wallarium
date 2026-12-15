@@ -495,11 +495,11 @@ impl Fixture {
         }
         fixture.write(
             "shaders/genericimage2.vert",
-            include_bytes!("../fixtures/genericimage2.vert"),
+            include_bytes!("../../src/shader/reference/genericimage2.vert"),
         )?;
         fixture.write(
             "shaders/genericimage2.frag",
-            include_bytes!("../fixtures/genericimage2.frag"),
+            include_bytes!("../../src/shader/reference/genericimage2.frag"),
         )?;
         let (storage, pixels) = if matches!(case.kind, Kind::Padded | Kind::WrongRepeatedCrop) {
             ([4, 2], bytes(&PADDED))

@@ -7,24 +7,10 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Component, Path};
-#[cfg(any(test, feature = "test-support"))]
-use std::{
-    sync::{Condvar, Mutex},
-    thread::{self, ThreadId},
-};
 pub const STAGE_BYTES: usize = 1 << 20;
 const JSON_BYTES: usize = 4 << 20;
 const FILES: usize = 64;
 const DEPTH: usize = 16;
-
-/// Matching both stock stage digests in a closure with no includes identifies
-/// the shader whose fragment alpha is `g_Alpha`, scaled by `v_Color.a` only in
-/// the `VERTEXCOLOR` variant. Tests substitute the digest pair for fixture shaders.
-const STOCK_FLAT_FRAGMENT_SHA256: &str =
-    "7e0503a1821089475b884e4e8b0fb1987108f7d00c5cb353da7695eac7796477";
-/// Stock vertex stage paired with `STOCK_FLAT_FRAGMENT_SHA256`.
-const STOCK_FLAT_VERTEX_SHA256: &str =
-    "3659d0455c48d9c57b329675c42ce0e7f76628865bc2ce7c8452e1b63fdb9805";
 
 #[path = "local_input.rs"]
 mod local;
@@ -32,89 +18,6 @@ pub(crate) use local::load as load_local_effect;
 
 pub fn digest(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))
-}
-
-#[cfg(any(test, feature = "test-support"))]
-static STOCK_FLAT_OVERRIDE: Mutex<Option<(String, String)>> = Mutex::new(None);
-#[cfg(any(test, feature = "test-support"))]
-static STOCK_FLAT_OWNER: Mutex<Option<ThreadId>> = Mutex::new(None);
-#[cfg(any(test, feature = "test-support"))]
-static STOCK_FLAT_AVAILABLE: Condvar = Condvar::new();
-
-// Ownership spans the closure. The mutex only protects changes to ownership.
-#[cfg(any(test, feature = "test-support"))]
-struct StockFlatScope {
-    outermost: bool,
-}
-
-#[cfg(any(test, feature = "test-support"))]
-impl StockFlatScope {
-    fn acquire() -> Self {
-        let caller = thread::current().id();
-        let mut owner = STOCK_FLAT_AVAILABLE
-            .wait_while(
-                STOCK_FLAT_OWNER
-                    .lock()
-                    .expect("stock-flat owner mutex poisoned"),
-                |owner| owner.is_some_and(|owner| owner != caller),
-            )
-            .expect("stock-flat owner mutex poisoned while waiting");
-        let outermost = owner.is_none();
-        *owner = Some(caller);
-        Self { outermost }
-    }
-}
-
-#[cfg(any(test, feature = "test-support"))]
-impl Drop for StockFlatScope {
-    fn drop(&mut self) {
-        if self.outermost {
-            *STOCK_FLAT_OWNER
-                .lock()
-                .expect("stock-flat owner mutex poisoned") = None;
-            STOCK_FLAT_AVAILABLE.notify_one();
-        }
-    }
-}
-
-/// Test support for substituting the stock-flat stage digests process-wide.
-///
-/// Substitutions on different threads are serialized. The calling thread can
-/// nest substitutions, and threads spawned inside `run` can read the active
-/// pair. The previous pair is restored on return or during unwinding.
-/// Available in tests and with `test-support`.
-#[cfg(any(test, feature = "test-support"))]
-pub fn with_stock_flat_stages<R>(vertex: &[u8], fragment: &[u8], run: impl FnOnce() -> R) -> R {
-    struct Restore(Option<(String, String)>);
-    impl Drop for Restore {
-        fn drop(&mut self) {
-            *STOCK_FLAT_OVERRIDE
-                .lock()
-                .expect("stock-flat digest mutex poisoned") = self.0.take();
-        }
-    }
-
-    let pair = (digest(vertex), digest(fragment));
-    let _owner = StockFlatScope::acquire();
-    // Restore the digests before the ownership guard lets another caller in.
-    let _restore = Restore(
-        STOCK_FLAT_OVERRIDE
-            .lock()
-            .expect("stock-flat digest mutex poisoned")
-            .replace(pair),
-    );
-    run()
-}
-
-#[cfg(test)]
-fn with_real_stock_flat_stages<R>(run: impl FnOnce() -> R) -> R {
-    let _owner = StockFlatScope::acquire();
-    let uses_real_stages = STOCK_FLAT_OVERRIDE
-        .lock()
-        .expect("stock-flat digest mutex poisoned")
-        .is_none();
-    assert!(uses_real_stages, "expected the restored stock-flat digests");
-    run()
 }
 
 /// Lexical comment handling for directives/metadata; shader code itself is retained.
@@ -320,6 +223,21 @@ impl Sources<'_, '_> {
     fn stamps(&self) -> Vec<SourceStamp> {
         self.stamps.values().cloned().collect()
     }
+}
+/// Expands the includes of both stages and returns them with their closure.
+pub(crate) fn load_stages(
+    assets: &Assets,
+    paths: [&str; 2],
+    options: &SceneLoadOptions<'_>,
+) -> Result<([String; 2], Vec<SourceStamp>), SpikeError> {
+    let mut sources = Sources {
+        assets,
+        options,
+        stamps: BTreeMap::new(),
+    };
+    let stages = [sources.stage(paths[0])?, sources.stage(paths[1])?];
+    sources.verify()?;
+    Ok((stages, sources.stamps()))
 }
 fn string<'a>(value: &'a Value, key: &str) -> Result<&'a str, SpikeError> {
     value
@@ -572,6 +490,14 @@ pub(crate) struct TextureBindings {
 }
 
 impl TextureBindings {
+    /// Bound slots with the names their textures resolve to.
+    pub(crate) fn slots(&self) -> BTreeMap<u32, String> {
+        self.textures
+            .iter()
+            .map(|(&slot, binding)| (slot, binding.name().to_owned()))
+            .collect()
+    }
+
     pub(crate) fn has_media_thumbnail_binding(&self) -> bool {
         self.media_thumbnails.values().any(Option::is_some)
     }
@@ -1083,7 +1009,6 @@ pub(crate) struct BaseSource {
     pub animations: BTreeMap<String, Value>,
     pub media_thumbnails: BTreeMap<u32, MediaThumbnailKind>,
     pub blend_mode: crate::BlendMode,
-    pub stock_flat: bool,
 }
 
 #[cfg(test)]
@@ -1130,11 +1055,7 @@ pub(crate) fn load_base_with_imports(
         &stamp.path,
         pass,
         props,
-        bindings
-            .textures
-            .iter()
-            .map(|(&slot, binding)| (slot, binding.name().to_owned()))
-            .collect(),
+        bindings.slots(),
         active_media_thumbnail_slots(&bindings.media_thumbnails),
     )
 }
@@ -1195,31 +1116,6 @@ pub(crate) fn base_material_state(
     Ok(blend_mode)
 }
 
-fn is_stock_flat(
-    stamps: &BTreeMap<String, SourceStamp>,
-    vertex_path: &str,
-    fragment_path: &str,
-) -> bool {
-    let matches_stages = |vertex_sha256: &str, fragment_sha256: &str| {
-        stamps.len() == 2
-            && [
-                (vertex_path, vertex_sha256),
-                (fragment_path, fragment_sha256),
-            ]
-            .into_iter()
-            .all(|(path, sha256)| stamps.get(path).is_some_and(|stamp| stamp.sha256 == sha256))
-    };
-    #[cfg(any(test, feature = "test-support"))]
-    if let Some((vertex, fragment)) = STOCK_FLAT_OVERRIDE
-        .lock()
-        .expect("stock-flat digest mutex poisoned")
-        .as_ref()
-    {
-        return matches_stages(vertex, fragment);
-    }
-    matches_stages(STOCK_FLAT_VERTEX_SHA256, STOCK_FLAT_FRAGMENT_SHA256)
-}
-
 fn load_base_inner(
     mut sources: Sources<'_, '_>,
     material_name: &str,
@@ -1238,7 +1134,6 @@ fn load_base_inner(
     let material_stamps = std::mem::take(&mut sources.stamps);
     let vertex = sources.stage(&vertex_path)?;
     let fragment = sources.stage(&fragment_path)?;
-    let stock_flat = is_stock_flat(&sources.stamps, &vertex_path, &fragment_path);
     for stamp in material_stamps.into_values() {
         sources.record_stamp(stamp)?;
     }
@@ -1262,7 +1157,6 @@ fn load_base_inner(
         animations: animated_constants(material_values, override_values, material_name),
         media_thumbnails,
         blend_mode,
-        stock_flat,
     })
 }
 
@@ -1467,168 +1361,6 @@ mod tests {
     use serde_json::json;
     use std::path::PathBuf;
     use std::time::{Duration, Instant};
-
-    #[test]
-    fn stock_flat_requires_both_stage_digests_and_no_includes() {
-        let vertex = "shaders/renamed.vert";
-        let fragment = "shaders/renamed.frag";
-        let stamp = |path: &str, sha256: &str| SourceStamp {
-            path: path.into(),
-            sha256: sha256.into(),
-            origin: "shared".into(),
-            bytes: 0,
-        };
-        let mut stamps = BTreeMap::from([
-            (vertex.into(), stamp(vertex, STOCK_FLAT_VERTEX_SHA256)),
-            (fragment.into(), stamp(fragment, STOCK_FLAT_FRAGMENT_SHA256)),
-        ]);
-        with_real_stock_flat_stages(|| {
-            assert!(is_stock_flat(&stamps, vertex, fragment), "exact stage pair");
-
-            stamps.get_mut(fragment).unwrap().sha256 = digest(b"modified fragment");
-            assert!(!is_stock_flat(&stamps, vertex, fragment), "modified stage");
-            stamps.get_mut(fragment).unwrap().sha256 = STOCK_FLAT_FRAGMENT_SHA256.into();
-
-            let include = "shaders/common.glsl";
-            stamps.insert(include.into(), stamp(include, &digest(b"include")));
-            assert!(!is_stock_flat(&stamps, vertex, fragment), "extra include");
-            stamps.remove(include);
-
-            stamps.get_mut(vertex).unwrap().origin = "project".into();
-            stamps.get_mut(fragment).unwrap().origin = "package".into();
-            assert!(
-                is_stock_flat(&stamps, vertex, fragment),
-                "stock bytes from other origins"
-            );
-        });
-    }
-
-    #[test]
-    fn stock_flat_stage_override_is_scoped() {
-        let vertex = "shaders/fixture.vert";
-        let fragment = "shaders/fixture.frag";
-        let stamps = |vertex_sha256: &str, fragment_sha256: &str| {
-            [(vertex, vertex_sha256), (fragment, fragment_sha256)]
-                .into_iter()
-                .map(|(path, sha256)| {
-                    (
-                        path.into(),
-                        SourceStamp {
-                            path: path.into(),
-                            sha256: sha256.into(),
-                            origin: "shared".into(),
-                            bytes: 0,
-                        },
-                    )
-                })
-                .collect()
-        };
-        let stock = stamps(STOCK_FLAT_VERTEX_SHA256, STOCK_FLAT_FRAGMENT_SHA256);
-        let synthetic = stamps(&digest(b"v"), &digest(b"f"));
-
-        with_stock_flat_stages(b"v", b"f", || {
-            assert!(is_stock_flat(&synthetic, vertex, fragment));
-            assert!(!is_stock_flat(&stock, vertex, fragment));
-
-            let result = std::panic::catch_unwind(|| {
-                with_stock_flat_stages(b"inner v", b"inner f", || panic!("unwind nested override"));
-            });
-            assert!(result.is_err());
-            assert!(is_stock_flat(&synthetic, vertex, fragment));
-        });
-
-        with_real_stock_flat_stages(|| {
-            assert!(is_stock_flat(&stock, vertex, fragment));
-            assert!(!is_stock_flat(&synthetic, vertex, fragment));
-        });
-    }
-
-    #[test]
-    fn stock_flat_stage_override_is_visible_on_other_threads() {
-        let vertex = "shaders/fixture.vert";
-        let fragment = "shaders/fixture.frag";
-        let stamps = |vertex_sha256: &str, fragment_sha256: &str| {
-            [(vertex, vertex_sha256), (fragment, fragment_sha256)]
-                .into_iter()
-                .map(|(path, sha256)| {
-                    (
-                        path.into(),
-                        SourceStamp {
-                            path: path.into(),
-                            sha256: sha256.into(),
-                            origin: "shared".into(),
-                            bytes: 0,
-                        },
-                    )
-                })
-                .collect()
-        };
-        let stock = stamps(STOCK_FLAT_VERTEX_SHA256, STOCK_FLAT_FRAGMENT_SHA256);
-        let fixture = stamps(&digest(b"v"), &digest(b"f"));
-
-        with_stock_flat_stages(b"v", b"f", || {
-            std::thread::scope(|scope| {
-                scope.spawn(|| {
-                    assert!(
-                        is_stock_flat(&fixture, vertex, fragment),
-                        "the spawned thread must recognize the substituted pair"
-                    );
-                    assert!(
-                        !is_stock_flat(&stock, vertex, fragment),
-                        "the real pair is displaced during the override"
-                    );
-                });
-            });
-        });
-
-        with_real_stock_flat_stages(|| {
-            std::thread::scope(|scope| {
-                scope.spawn(|| {
-                    assert!(
-                        is_stock_flat(&stock, vertex, fragment),
-                        "the real pair is restored when the override ends"
-                    );
-                });
-            });
-        });
-    }
-
-    #[test]
-    fn installed_stock_flat_matches_stage_digests() {
-        let root = std::env::var_os("WLR_ASSETS_ROOT")
-            .map(PathBuf::from)
-            .or_else(|| {
-                std::env::var_os("HOME").map(|home| {
-                    PathBuf::from(home)
-                        .join(".local/share/Steam/steamapps/common/wallpaper_engine/assets")
-                })
-            });
-        let Some(root) = root else {
-            eprintln!("skipping stock-flat digest check: WLR_ASSETS_ROOT and HOME are unset");
-            return;
-        };
-        let [vertex, fragment] =
-            ["shaders/flat.vert", "shaders/flat.frag"].map(|stage| std::fs::read(root.join(stage)));
-        if [&vertex, &fragment].into_iter().any(
-            |stage| matches!(stage, Err(error) if error.kind() == std::io::ErrorKind::NotFound),
-        ) {
-            eprintln!(
-                "skipping stock-flat digest check: shader stages missing under {}",
-                root.display()
-            );
-            return;
-        }
-        assert_eq!(
-            digest(&vertex.expect("read shaders/flat.vert")),
-            STOCK_FLAT_VERTEX_SHA256,
-            "shaders/flat.vert"
-        );
-        assert_eq!(
-            digest(&fragment.expect("read shaders/flat.frag")),
-            STOCK_FLAT_FRAGMENT_SHA256,
-            "shaders/flat.frag"
-        );
-    }
 
     struct Fixture(PathBuf);
     impl Fixture {

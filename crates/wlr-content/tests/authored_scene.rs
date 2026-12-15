@@ -44,11 +44,11 @@ impl Fixture {
         );
         fixture.write(
             "shaders/genericimage2.vert",
-            include_bytes!("fixtures/genericimage2.vert"),
+            include_bytes!("../src/shader/reference/genericimage2.vert"),
         );
         fixture.write(
             "shaders/genericimage2.frag",
-            include_bytes!("fixtures/genericimage2.frag"),
+            include_bytes!("../src/shader/reference/genericimage2.frag"),
         );
         fixture.write(
             "original-effect.json",
@@ -1235,13 +1235,13 @@ fn canonical_scene_snapshots_preserve_order_and_refuse_forged_capabilities() {
     fixture
         .write(
             "shaders/genericparticle.vert",
-            include_bytes!("fixtures/genericparticle.vert"),
+            include_bytes!("../src/shader/reference/genericparticle.vert"),
         )
         .unwrap();
     fixture
         .write(
             "shaders/genericparticle.frag",
-            include_bytes!("fixtures/genericparticle.frag"),
+            include_bytes!("../src/shader/reference/genericparticle.frag"),
         )
         .unwrap();
     fixture.write("materials/snapshot-particle.json",br#"{"passes":[{"shader":"genericparticle","blending":"additive","textures":["source1"]}]}"#).unwrap();

@@ -21,11 +21,11 @@ impl Fixture {
         fixture.write("materials/root.json",br#"{"passes":[{"shader":"genericparticle","blending":"additive","textures":["root"]}]}"#);
         fixture.write(
             "shaders/genericparticle.vert",
-            include_bytes!("../../../wlr-content/tests/fixtures/genericparticle.vert"),
+            include_bytes!("../../../wlr-content/src/shader/reference/genericparticle.vert"),
         );
         fixture.write(
             "shaders/genericparticle.frag",
-            include_bytes!("../../../wlr-content/tests/fixtures/genericparticle.frag"),
+            include_bytes!("../../../wlr-content/src/shader/reference/genericparticle.frag"),
         );
         let mut texture = b"TEXV0005\0TEXI0001\0".to_vec();
         for value in [0u32, 2, 2, 1, 2, 1, 0] {

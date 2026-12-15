@@ -33,19 +33,19 @@ impl Fixture {
         for (name, bytes) in [
             (
                 "genericparticle.vert",
-                include_bytes!("../fixtures/genericparticle.vert").as_slice(),
+                include_bytes!("../../src/shader/reference/genericparticle.vert").as_slice(),
             ),
             (
                 "genericparticle.frag",
-                include_bytes!("../fixtures/genericparticle.frag").as_slice(),
+                include_bytes!("../../src/shader/reference/genericparticle.frag").as_slice(),
             ),
             (
                 "genericimage2.vert",
-                include_bytes!("../fixtures/genericimage2.vert").as_slice(),
+                include_bytes!("../../src/shader/reference/genericimage2.vert").as_slice(),
             ),
             (
                 "genericimage2.frag",
-                include_bytes!("../fixtures/genericimage2.frag").as_slice(),
+                include_bytes!("../../src/shader/reference/genericimage2.frag").as_slice(),
             ),
         ] {
             fixture.write(&format!("shaders/{name}"), bytes);

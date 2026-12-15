@@ -35,11 +35,11 @@ impl Fixture {
         }]}"#);
         fixture.write(
             "shaders/genericimage2.vert",
-            include_bytes!("fixtures/genericimage2.vert"),
+            include_bytes!("../src/shader/reference/genericimage2.vert"),
         );
         fixture.write(
             "shaders/genericimage2.frag",
-            include_bytes!("fixtures/genericimage2.frag"),
+            include_bytes!("../src/shader/reference/genericimage2.frag"),
         );
         fixture.write_tex("materials/util/white.tex", [255, 255, 255, 255]);
         fixture.write_tex("materials/util/black.tex", [0, 0, 0, 255]);
@@ -95,7 +95,7 @@ impl Fixture {
         );
         self.write(
             &format!("shaders/{shader}.vert"),
-            include_bytes!("fixtures/genericimage2.vert"),
+            include_bytes!("../src/shader/reference/genericimage2.vert"),
         );
         self.write(
             &format!("shaders/{shader}.frag"),
@@ -226,7 +226,7 @@ fn instance_combos_override_material_for_shader_and_audio_scan() {
     );
     fixture.write(
         "shaders/cover.vert",
-        include_bytes!("fixtures/genericimage2.vert"),
+        include_bytes!("../src/shader/reference/genericimage2.vert"),
     );
     fixture.write(
         "shaders/cover.frag",
@@ -762,7 +762,7 @@ fn nested_user_alpha_is_not_constant_zero() {
     const VERTEX: &[u8] = b"attribute vec3 a_Position; uniform mat4 g_ModelViewProjectionMatrix;
 void main() { gl_Position = mul(vec4(a_Position, 1.0), g_ModelViewProjectionMatrix); }";
     const FRAGMENT: &[u8] =
-        b"uniform float g_Alpha; void main() { gl_FragColor = vec4(1.0, 1.0, 1.0, g_Alpha); }";
+        b"uniform float g_Alpha; uniform vec3 g_Color; void main() { gl_FragColor = vec4(g_Color, g_Alpha); }";
 
     let fixture = Fixture::new();
     fixture.write(
@@ -790,10 +790,9 @@ void main() { gl_Position = mul(vec4(a_Position, 1.0), g_ModelViewProjectionMatr
         json!({"image": "models/solid.json", "size": [20, 10],
             "alpha": {"value": {"user": "opacity", "value": 1.0}}}),
     ]);
-    let scene = wlr_content::with_stock_flat_stages(VERTEX, FRAGMENT, || {
+    let scene =
         wlr_content::load_scene_with_options(&fixture.0, Some(&shared), &metadata, &options)
-            .unwrap()
-    });
+            .unwrap();
     let ImageSource::AuthoredBase(bound) = &scene.images[1].source else {
         panic!("expected authored flat with bound opacity");
     };

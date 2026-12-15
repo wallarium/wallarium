@@ -503,19 +503,19 @@ mod tests {
             for (name, bytes) in [
                 (
                     "genericimage2.vert",
-                    &include_bytes!("../../tests/fixtures/genericimage2.vert")[..],
+                    &include_bytes!("../shader/reference/genericimage2.vert")[..],
                 ),
                 (
                     "genericimage2.frag",
-                    &include_bytes!("../../tests/fixtures/genericimage2.frag")[..],
+                    &include_bytes!("../shader/reference/genericimage2.frag")[..],
                 ),
                 (
                     "genericparticle.vert",
-                    &include_bytes!("../../tests/fixtures/genericparticle.vert")[..],
+                    &include_bytes!("../shader/reference/genericparticle.vert")[..],
                 ),
                 (
                     "genericparticle.frag",
-                    &include_bytes!("../../tests/fixtures/genericparticle.frag")[..],
+                    &include_bytes!("../shader/reference/genericparticle.frag")[..],
                 ),
             ] {
                 std::fs::write(self.0.join("shaders").join(name), bytes).unwrap();
@@ -1235,6 +1235,9 @@ mod tests {
                 Ok(match request {
                     CompileRequest::Prepare(source) => {
                         CompileResponse::Prepared(frontend::prepare(source))
+                    }
+                    CompileRequest::Compare(_) => {
+                        panic!("text needs no native shader comparison")
                     }
                     CompileRequest::Compile { pipeline, policies } => CompileResponse::Compiled(
                         compiler::compile_with_sampling(pipeline, policies),

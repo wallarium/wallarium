@@ -329,8 +329,8 @@ impl SceneFixture {
                 "materials/layer.json",
                 br#"{"passes":[{"shader":"genericimage2","blending":"translucent","textures":["layer"]}]}"#,
             ),
-            ("shaders/genericimage2.vert", include_bytes!("../tests/fixtures/genericimage2.vert")),
-            ("shaders/genericimage2.frag", include_bytes!("../tests/fixtures/genericimage2.frag")),
+            ("shaders/genericimage2.vert", include_bytes!("shader/reference/genericimage2.vert")),
+            ("shaders/genericimage2.frag", include_bytes!("shader/reference/genericimage2.frag")),
         ] {
             root.write(name, bytes);
         }

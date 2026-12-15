@@ -46,8 +46,6 @@ mod scene_text;
 mod sound_layer;
 pub use scene_text::{SceneFontAliases, SceneTextPlan, SceneTextProgram, SceneTextProperty};
 pub mod shader;
-#[cfg(any(test, feature = "test-support"))]
-pub use shader::input::with_stock_flat_stages;
 mod text;
 mod texture;
 mod texture_animation;

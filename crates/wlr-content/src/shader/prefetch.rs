@@ -399,8 +399,10 @@ impl<'a> PrefetchHost<'a> {
             return Ok((*response).clone());
         }
         let response = transact()?;
-        if matches!(response, CompileResponse::Compiled(Ok(_)))
-            && let Some(bytes) = serialized_response_len(&response)
+        if matches!(
+            response,
+            CompileResponse::Compiled(Ok(_)) | CompileResponse::Compared(_)
+        ) && let Some(bytes) = serialized_response_len(&response)
         {
             let mut memo = self.memo.lock().expect("shader prefetch memo poisoned");
             let Memo {
@@ -474,7 +476,10 @@ impl ShaderCompileHost for PrefetchHost<'_> {
         cancel: &dyn Fn() -> bool,
     ) -> Result<CompileResponse, ShaderHostError> {
         let transact = || self.options.shader_host.transact(request, deadline, cancel);
-        if matches!(request, CompileRequest::Compile { .. }) {
+        if matches!(
+            request,
+            CompileRequest::Compile { .. } | CompileRequest::Compare(_)
+        ) {
             return self.compile(request, deadline, cancel);
         }
         let Some(&index) = serde_json::to_vec(request)

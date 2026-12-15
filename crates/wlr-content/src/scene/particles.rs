@@ -4,9 +4,10 @@ use serde_json::Value;
 
 use super::{
     array, blend, boolean, check_preparation, first_texture, integer, number, particle_flags,
-    range, text, vector, verify_generic_shaders_with_options,
+    range, text, vector,
 };
 use crate::assets::{Assets, validate_name};
+use crate::shader::native::{NativeMatch, NativeShader};
 use crate::{
     BlendMode, ContentError, ParticleAlpha, ParticleAlphaChange, ParticleAlphaComposition,
     ParticleAlphaOscillation, ParticleAngularMotion, ParticleBlend, ParticleColorChange,
@@ -306,52 +307,60 @@ fn box_shape(
     })
 }
 
-fn atlas_material_profile(
+/// The native particle path must compute what the resolved shader computes in
+/// the variant the engine would select for this system.
+fn check_native_shader(
     assets: &Assets,
     pass: &Value,
+    props: &Value,
     asset: &str,
+    system: &ParticleVariant,
     options: Option<&SceneLoadOptions<'_>>,
-    refraction: bool,
 ) -> Result<(), ContentError> {
-    if refraction {
-        particle_material_state(pass, asset, true)?;
-    } else {
-        atlas_material_state(pass, asset)?;
-    }
-    // Native mapping is a fixed builtin-library contract. Known top-level stage
-    // identities cannot silently authorize a project/package include override.
-    // Accept byte-identical winning libraries, reject every different dependency.
-    const LIBRARIES: [(&str, &str); 5] = [
-        (
-            "shaders/common_particles.h",
-            "a8a73e28ea5e72c7628d032a11e5f223a996f89fbe9e8318d71b483f0e5078be",
-        ),
-        (
-            "shaders/common_fragment.h",
-            "811378cbaffd98be2800eb820d04c707d471b1cd360d6f295855a4e656e97fe4",
-        ),
-        (
-            "shaders/common_fog.h",
-            "a10116adc59b2232e24e06f9c01079393901c45cf47d45ecd17baa2583146201",
-        ),
-        (
-            "shaders/common.h",
-            "acf56edaeca256e6d40b4fc29ababe1f9742197300c418589137911bc8f82ed1",
-        ),
-        (
-            "shaders/declarations.json",
-            "2af6daf88bb1aed2a542e133e97ae08635210178949402b4eaedf306cce7ad19",
-        ),
-    ];
-    for (name, expected) in LIBRARIES {
-        check_preparation(options, name)?;
-        let bytes = assets.read_with_origin_bounded(name, 1 << 20)?.0;
-        if crate::shader::input::digest(bytes.as_slice()) != expected {
-            return Err(unsupported(name, "modified particle atlas builtin library"));
+    let textures = crate::shader::input::texture_names(pass, props)
+        .map_err(|error| invalid(asset, error.to_string()))?;
+    let format = match textures.get(&0) {
+        Some(name) => {
+            let path = crate::texture::asset_path(name);
+            let bytes = assets.read(&path)?;
+            crate::texture::read_texture_storage(&bytes, &path, assets.limits)?.format
         }
-        check_preparation(options, name)?;
+        None => 0,
+    };
+    let (format, set) = (Value::from(format), Value::from(1));
+    let mut combos = crate::shader::input::layered_combos(pass.get("combos"), None);
+    for (name, selected) in [
+        ("SPRITESHEET", system.atlas),
+        ("SPRITESHEETBLEND", system.atlas && system.frame_blend),
+        ("THICKFORMAT", system.atlas || system.trail),
+        ("TRAILRENDERER", system.trail),
+        ("NORMALMAP", system.refraction && textures.contains_key(&1)),
+    ] {
+        if selected {
+            combos.insert(name.to_owned(), &set);
+        }
     }
-    Ok(())
+    combos.insert("TEX0FORMAT".to_owned(), &format);
+    let shader = NativeShader::Particle;
+    match shader.check(assets, shader.name(), &combos, &textures, options)? {
+        NativeMatch::Same => Ok(()),
+        NativeMatch::Different(difference) => Err(unsupported(
+            asset,
+            format!(
+                "particle shader {} differs from its native implementation ({difference})",
+                shader.name()
+            ),
+        )),
+        NativeMatch::Unverified => Err(unsupported(shader.name(), super::UNVERIFIED_SHADER)),
+    }
+}
+
+/// What the engine derives from a system when it selects shader combos.
+struct ParticleVariant {
+    atlas: bool,
+    frame_blend: bool,
+    trail: bool,
+    refraction: bool,
 }
 
 fn atlas_material_state(pass: &Value, asset: &str) -> Result<(), ContentError> {
@@ -363,15 +372,17 @@ const MAX_EVENT_PREWARM: f32 = 1.;
 /// Bound of `ui_editor_properties_refract_amount` (decision `particles/refraction-wider-support`).
 pub(crate) const MAX_REFRACT_AMOUNT: f64 = 8.;
 
-/// `[COMBO]` defaults of `genericparticle.frag`. The stage is pinned by
-/// identity (`verify_generic_shaders_with_options`), so the table cannot drift
-/// from the shader the native path replaces.
-const GENERICPARTICLE_COMBO_DEFAULTS: [(&str, i64); 5] = [
+/// `[COMBO]` defaults of `genericparticle.frag`. A combo that selects other
+/// math still fails [`check_native_shader`], so the table only admits spellings.
+const GENERICPARTICLE_COMBO_DEFAULTS: [(&str, i64); 8] = [
     ("LIGHTING", 0),
     ("DOUBLESIDEDLIGHTING", 0),
     ("FOG", 1),
     ("REFRACT", 0),
     ("CUTOUT", 0),
+    ("AMBIENTLIGHTING", 1),
+    ("SOFTBLENDING", 0),
+    ("DEPTHOFFSET", 0),
 ];
 
 fn is_genericparticle_combo_default(name: &str, value: &Value) -> bool {
@@ -1562,7 +1573,6 @@ fn parse_node(
     if !(0. ..=MAX_OVERBRIGHT as f32).contains(&overbright) {
         return Err(invalid(material_name, "particle overbright outside 0..64"));
     }
-    verify_generic_shaders_with_options(assets, "genericparticle", options)?;
     let texture = context.atlases.load(
         assets,
         &first_texture(&passes[0], props, material_name)?,
@@ -1572,10 +1582,10 @@ fn parse_node(
     if !refraction_requested
         && (matches!(&texture, crate::ParticleTexture::Atlas(_)) || trail.is_some())
     {
-        atlas_material_profile(assets, &passes[0], material_name, options, false)?;
+        atlas_material_state(&passes[0], material_name)?;
     }
     let refraction = if refraction_requested {
-        atlas_material_profile(assets, &passes[0], material_name, options, true)?;
+        particle_material_state(&passes[0], material_name, true)?;
         let names = crate::shader::input::texture_names(&passes[0], props)
             .map_err(|error| invalid(material_name, error.to_string()))?;
         // Decision `particles/refraction-atlas-no-normal`: no normal slot refracts nothing (genericparticle
@@ -1632,6 +1642,19 @@ fn parse_node(
     } else {
         None
     };
+    check_native_shader(
+        assets,
+        &passes[0],
+        props,
+        material_name,
+        &ParticleVariant {
+            atlas: matches!(&texture, crate::ParticleTexture::Atlas(_)),
+            frame_blend: flags & 2 == 0,
+            trail: trail.is_some(),
+            refraction: refraction.is_some(),
+        },
+        options,
+    )?;
     validate_trail_basis(&model, trail.is_some() || rope.is_some(), name)?;
     let mut angular_velocity_min = [0.; 3];
     let mut angular_velocity_max = [0.; 3];
