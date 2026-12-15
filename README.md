@@ -156,8 +156,8 @@ for CPU, memory and GPU; frames/s should match the content (30 for scenes and we
 | Floating In Space (video, 1080p H.264, 24 fps) | 2 | 5.1–5.5 / 8.0–9.3 / 22.7–24.5 | 95 / 103–104 / 565–566 | 8 / 7–9 / 45–46 | 24 / 24 / 57–59² | 8.9–9.4 / 7.4–8.0 / 15.0 |
 | black_clock (web) | 1 | 16.1–17.9 / 16.4–18.9 / 39.5–41.7 | 492–496 / 397–415 / 597–601 | 25–26 / 24–25 / 14 | 20 / 29 / 25–27 | 6.2–6.6 / 7.8–8.1 / 10.5–10.7 |
 | black_clock (web) | 2 | 33.0–34.9 / 18.4–18.7 / 66.1–66.9 | 707–708 / 394–408 / 889–900 | 32–34 / 26–27 / 18–19 | 20–21 / 29 / 16–18 | 7.6–7.9 / 7.9–8.2 / 9.0–9.4 |
-| Hexagon New (web, WebGL) | 1 | 35.1–42.5 / 32.5–34.0 / n/s | 487–488 / 370–374 / n/s | 95 / 94–95 / n/s | 3–4 / 11 / n/s | 4.0–4.5 / 5.9–6.4 / n/s |
-| Hexagon New (web, WebGL) | 2 | 28.3–44.7 / 31.1–33.1 / n/s | 680–683 / 360–368 / n/s | 93 / 94 / n/s | 1 / 11 / n/s | 3.8 / 5.9–6.1 / n/s |
+| Hexagon New (web, Canvas 2D) | 1 | 35.1–42.5 / 32.5–34.0 / n/s | 487–488 / 370–374 / n/s | 95 / 94–95 / n/s | 3–4 / 11 / n/s | 4.0–4.5 / 5.9–6.4 / n/s |
+| Hexagon New (web, Canvas 2D) | 2 | 28.3–44.7 / 31.1–33.1 / n/s | 680–683 / 360–368 / n/s | 93 / 94 / n/s | 1 / 11 / n/s | 3.8 / 5.9–6.1 / n/s |
 
 ¹ linux-wallpaperengine does not run this scene's colour cycle, so it does less work here than the other two.
 ² linux-wallpaperengine redraws video at its 60 fps cap instead of the source rate.
@@ -165,11 +165,16 @@ for CPU, memory and GPU; frames/s should match the content (30 for scenes and we
 
 Application wallpapers are not in the table: none of the three players supports them.
 
-**Where Wallarium loses.** Web is its weak spot: black_clock reaches only ~20 frames/s instead of 30,
-and on two monitors it uses about 1.8× the CPU and memory of Waywallen, because each monitor
-gets its own sandboxed browser. On the GPU-heavy Hexagon New it shows 1–4 frames/s against Waywallen's 11.
-On scenes linux-wallpaperengine uses less CPU (but 2–3× more GPU and about twice the memory), and
-Waywallen keeps the compositor (niri) slightly less busy on scenes and video.
+**Where Wallarium loses.** Web is its weak spot: on two monitors black_clock uses about 1.8× the CPU
+and memory of Waywallen, because each monitor gets its own sandboxed browser
+([#1](https://github.com/wallarium/wallarium/issues/1)). On the GPU-heavy Hexagon New it shows
+1–4 frames/s against Waywallen's 11 ([#2](https://github.com/wallarium/wallarium/issues/2)).
+On scenes linux-wallpaperengine uses less CPU (but 2–3× more GPU and about twice the memory).
+
+Two columns need a note. black_clock's ~20 frames/s is not a slowdown: the page animates for only
+about half of every second, and Wallarium sends a frame only when the picture changes, while Waywallen
+sends one on every tick. The niri column is not like for like either: Waywallen does not draw on the
+layer niri uses for wallpapers, so niri does less work for it.
 
 <details>
 <summary>How it was measured</summary>
