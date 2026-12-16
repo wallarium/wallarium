@@ -24,12 +24,13 @@ fn gpu_paint_selection_requires_the_leased_slot() {
             .is_none()
     );
     let slot = wlr_web::GpuSlot {
+        view: wlr_web::CefViewId::FIRST.next().unwrap(),
         index: 3,
         extent: [2, 1],
     };
     assert!(matches!(
-        gpu_paint_texture(Some(slot), |index| {
-            assert_eq!(index, 3);
+        gpu_paint_texture(Some(slot), |lookup| {
+            assert_eq!(lookup, slot);
             None
         }),
         Err(RenderError::Input(_))
@@ -71,6 +72,7 @@ fn gpu_paint_publishes_the_canvas_used_by_capture() {
         size,
     );
     let slot = wlr_web::GpuSlot {
+        view: wlr_web::CefViewId::FIRST.next().unwrap(),
         index: 3,
         extent: [1, 1],
     };
@@ -81,8 +83,8 @@ fn gpu_paint_publishes_the_canvas_used_by_capture() {
         || panic!("GPU paint must bypass the CPU upload"),
         None,
         Some(slot),
-        |index| {
-            assert_eq!(index, slot.index);
+        |lookup| {
+            assert_eq!(lookup, slot);
             Some((texture, slot.extent))
         },
     )

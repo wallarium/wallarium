@@ -16,8 +16,8 @@ main-document load, including legitimately black documents.
 
 A `CefInstance` owns the helper process tree and the browser pages of one wallpaper, its
 views. The launch opens `CefViewId::FIRST`; `create_view(viewport)` opens another page of
-the same project on the CPU frame path (at most five views hold places, a closed view's
-place frees once its browser is gone) and returns its number, never reused in the
+the same project on either frame path (at most `CEF_MAX_VIEWS`, five, views hold places, a
+closed view's place frees once its browser is gone) and returns its number, never reused in the
 instance; `close_view(id)` closes one, never the last, and only after its held paint
 was returned. Process-wide operations (`poll_audio`, user properties, media, spectrum,
 recovery, `stop`) are `CefInstance` methods; property and media updates reach every view,
@@ -33,6 +33,12 @@ are `None` for a view that is not open, and `view_ids()` lists the open ones. Se
 any view files the statuses and frames of every view, so each view's waiting state is
 current whichever is polled next. Recovery recreates the instance with one view,
 `CefViewId::FIRST`.
+
+On the DMA-BUF frame path every view has its own GPU slots at its own extent:
+`GpuFrameSink::copy_in` names the view it copies for, a GPU paint's `GpuSlot` names its
+view, and `GpuFrameSink::release_view` frees a closed view's slots once its browser is
+gone. A failed GPU copy still moves the whole instance to the CPU frame path. The
+browser's private display has one output that covers every view not closed yet.
 
 `poll_frame()` returns `Pending`, an owned `OwnedPaint`, or `Stopped`. Each frame is
 opaque, top-left, tightly packed BGRA8 with sRGB RGB, a monotonic sequence, viewport

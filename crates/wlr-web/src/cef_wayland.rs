@@ -21,7 +21,7 @@ use wayland_server::backend::{ClientData, ClientId, DisconnectReason, ObjectId};
 use wayland_server::protocol::wl_output::WlOutput;
 use wayland_server::{BindError, Client, Display, DisplayHandle, ListeningSocket, Resource};
 
-use crate::WebError;
+use crate::{CefViewId, WebError};
 
 macro_rules! dispatch {
     (
@@ -109,7 +109,7 @@ const FLUSH_RETRY: Timespec = Timespec {
 
 struct State {
     output: [i32; 2],
-    requested_output: Arc<Mutex<[i32; 2]>>,
+    requested_output: Arc<Mutex<OutputViews>>,
     outputs: HashMap<ObjectId, WlOutput>,
     feedback: dmabuf::Feedback,
     surfaces: HashMap<ObjectId, core::Surface>,
@@ -236,17 +236,51 @@ impl Connections {
     }
 }
 
+/// The physical sizes of the views not closed yet and the output mode that covers
+/// them all: the component-wise maximum (decision `web/dmabuf-path-per-view`).
+#[derive(Debug)]
+struct OutputViews {
+    views: Vec<(CefViewId, [i32; 2])>,
+    /// The requested mode; it stays when no view is left.
+    output: [i32; 2],
+}
+
+impl OutputViews {
+    fn new(view: CefViewId, output: [i32; 2]) -> Self {
+        Self {
+            views: vec![(view, output)],
+            output,
+        }
+    }
+
+    /// Recomputes the mode and reports whether it changed.
+    fn cover(&mut self) -> bool {
+        let Some(output) = self
+            .views
+            .iter()
+            .map(|(_, size)| *size)
+            .reduce(|[width, height], [w, h]| [width.max(w), height.max(h)])
+        else {
+            return false;
+        };
+        let changed = self.output != output;
+        self.output = output;
+        changed
+    }
+}
+
 /// Owns the private display and its worker thread.
 #[derive(Debug)]
 pub(crate) struct WaylandStub {
     wake: OwnedFd,
-    requested_output: Arc<Mutex<[i32; 2]>>,
+    requested_output: Arc<Mutex<OutputViews>>,
     connections: Arc<Mutex<Connections>>,
     worker: Option<JoinHandle<io::Result<()>>>,
 }
 
 impl WaylandStub {
-    /// Binds an absolute socket path in a private directory before starting the display.
+    /// Binds an absolute socket path in a private directory before starting the display,
+    /// whose output covers the first `view` of `physical` size.
     ///
     /// # Errors
     /// Returns an error for an invalid output size, render node or socket path, or
@@ -254,6 +288,7 @@ impl WaylandStub {
     pub(crate) fn start(
         socket: &Path,
         render_node: &Path,
+        view: CefViewId,
         physical: [u32; 2],
     ) -> Result<Self, WebError> {
         let output = output_size(physical)?;
@@ -296,7 +331,7 @@ impl WaylandStub {
         let poll_wake = wake.try_clone()?;
         let connections = Arc::new(Mutex::new(Connections::default()));
         let worker_connections = Arc::clone(&connections);
-        let requested_output = Arc::new(Mutex::new(output));
+        let requested_output = Arc::new(Mutex::new(OutputViews::new(view, output)));
         let state = State {
             output,
             requested_output: Arc::clone(&requested_output),
@@ -319,22 +354,38 @@ impl WaylandStub {
         })
     }
 
-    /// Queues a new physical output mode and reports whether the requested mode changed.
-    pub(crate) fn set_physical(&self, physical: [u32; 2]) -> bool {
-        let Ok(output) = output_size(physical) else {
+    /// Records the physical size of `view` and reports whether the requested output
+    /// mode, which covers every view not closed yet, changed; the worker then sends
+    /// the new mode to every bound output.
+    pub(crate) fn set_view(&self, view: CefViewId, physical: [u32; 2]) -> bool {
+        let Ok(size) = output_size(physical) else {
             return false;
         };
+        self.update(
+            |views| match views.views.iter_mut().find(|(id, _)| *id == view) {
+                Some((_, known)) => *known = size,
+                None => views.views.push((view, size)),
+            },
+        )
+    }
+
+    /// The browser of `view` is gone: the output mode covers the remaining views.
+    pub(crate) fn remove_view(&self, view: CefViewId) {
+        self.update(|views| views.views.retain(|(id, _)| *id != view));
+    }
+
+    fn update(&self, change: impl FnOnce(&mut OutputViews)) -> bool {
         let mut requested = self
             .requested_output
             .lock()
             .expect("Wayland requested_output mutex poisoned");
-        if *requested == output {
-            return false;
-        }
-        *requested = output;
+        change(&mut requested);
+        let changed = requested.cover();
         drop(requested);
-        self.wake_worker();
-        true
+        if changed {
+            self.wake_worker();
+        }
+        changed
     }
 
     fn wake_worker(&self) {

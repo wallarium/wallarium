@@ -584,11 +584,12 @@ impl View {
         self.generation.store(generation, Ordering::Release);
         self.document_ready.store(false, Ordering::Release);
         // Queue the display update before arming captures for the new generation.
+        // Only the view whose size changed the output retries a cropped capture.
         let output_changed = self
             .process
             .wayland
             .as_ref()
-            .is_some_and(|stub| stub.set_physical(viewport.physical_size()));
+            .is_some_and(|stub| stub.set_view(self.id, viewport.physical_size()));
         self.readiness
             .lock()
             .unwrap_or_else(|_| std::process::abort())
@@ -1950,6 +1951,7 @@ unsafe extern "C" fn on_accelerated_paint(
             return;
         };
         let request = Request {
+            view: view.id,
             slot: 0,
             extent: [width, height],
             stride: plane.stride,
@@ -2747,6 +2749,7 @@ fn run_cef(arguments: &[String], abi_only: bool, browser_process: bool) -> Resul
         let stub = WaylandStub::start(
             std::path::Path::new(cef_gpu_frames::WAYLAND_SOCKET),
             &render_node,
+            crate::CefViewId::FIRST,
             viewport.physical_size(),
         )
         .unwrap_or_else(|_| fail_gpu_path(&output, CopyFault::Startup));
@@ -2971,6 +2974,20 @@ fn build_view(
     if let Some(levels) = spectrum {
         bridge.offer(levels);
     }
+    let mut readiness = Readiness::new(
+        params.generation,
+        params.startup_deadline,
+        template.accelerated,
+    );
+    // The output covers the view before its browser exists. A view that grows it
+    // retries a capture cropped by the old output, as after a resize.
+    if process
+        .wayland
+        .as_ref()
+        .is_some_and(|stub| stub.set_view(params.id, params.viewport.physical_size()))
+    {
+        readiness.resize(params.generation, super::readiness::now(), true);
+    }
     Ok(Arc::new(View {
         id: params.id,
         process: Arc::clone(process),
@@ -2991,11 +3008,7 @@ fn build_view(
         request: AtomicPtr::new(ptr::null_mut()),
         observer: AtomicPtr::new(ptr::null_mut()),
         startup_diagnostic: Mutex::new(super::startup_diagnostic::FirstError::new()),
-        readiness: Mutex::new(Readiness::new(
-            params.generation,
-            params.startup_deadline,
-            template.accelerated,
-        )),
+        readiness: Mutex::new(readiness),
         startup_cutoff: AtomicU64::new(0),
         document_ready: AtomicBool::new(false),
         document_revision: AtomicU64::new(0),
@@ -3253,6 +3266,10 @@ impl Views {
                 view.sequence.load(Ordering::Acquire),
                 view.id.get()
             ));
+            // The output no longer needs to cover the closed browser.
+            if let Some(stub) = &view.process.wayland {
+                stub.remove_view(view.id);
+            }
             if self.ids.state(view.id) == cef_ipc::ViewState::Closing {
                 match self.ids.released(view.id) {
                     Ok(()) => self.released.push(view.id),
@@ -5473,19 +5490,15 @@ fn address(ids: &cef_ipc::ViewIds, control: &[u8]) -> Result<Option<Addressed>, 
     })
 }
 
-/// `WLVC`: admits the view the host creates. Only the next number is accepted, while
-/// fewer than `MAX_VIEWS` are open; an instance on the GPU frame path holds one view.
+/// `WLVC`: admits the view the host creates, on either frame path. Only the next
+/// number is accepted, while fewer than `MAX_VIEWS` are open.
 fn admit_create(
     ids: &mut cef_ipc::ViewIds,
     control: &[u8],
-    gpu_frames: bool,
 ) -> Result<Option<cef_ipc::CreateView>, WebError> {
     let Some(create) = cef_ipc::CreateView::decode(control)? else {
         return Ok(None);
     };
-    if gpu_frames {
-        return Err(WebError::Limit("CEF view creation on the GPU frame path"));
-    }
     ids.create(create.view)?;
     Ok(Some(create))
 }
@@ -5626,7 +5639,7 @@ fn route_control(
                 }
             }
             Addressed::Instance(InstanceControl::CreateView) => {
-                match admit_create(&mut views.ids, control_bytes, process.gpu_capture.is_some()) {
+                match admit_create(&mut views.ids, control_bytes) {
                     Ok(None) => ControlStep::Wait,
                     // A view created while the instance stops is never opened: it is
                     // open in name only and closes with the instance.
@@ -6390,8 +6403,12 @@ mod tests {
     }
 
     fn view_state(process: Arc<Process>) -> Arc<View> {
+        numbered_view_state(process, crate::CefViewId::FIRST)
+    }
+
+    fn numbered_view_state(process: Arc<Process>, id: crate::CefViewId) -> Arc<View> {
         Arc::new(View {
-            id: crate::CefViewId::FIRST,
+            id,
             process,
             width: AtomicU32::new(1),
             height: AtomicU32::new(1),
@@ -6454,7 +6471,11 @@ mod tests {
     }
 
     fn ready_gpu_state() -> Arc<View> {
-        let view = state();
+        ready_state(state())
+    }
+
+    /// `view` with its startup readiness sequence complete.
+    fn ready_state(view: Arc<View>) -> Arc<View> {
         {
             let mut ready = view.readiness.lock().unwrap();
             ready.navigate(Duration::ZERO);
@@ -6587,7 +6608,7 @@ mod tests {
         let extent = [1, 1];
 
         let leased_slot = take_gpu_slot(&view, &mut pool, extent).unwrap();
-        let mut slots = cef_gpu_frames::SlotTable::new(1, extent);
+        let mut slots = cef_gpu_frames::ViewSlotTables::launched(1, extent);
         slots.record_fixture_copy(leased_slot, extent);
         receiver.allow_gpu(Arc::new(Mutex::new(slots)));
         sender
@@ -6700,6 +6721,167 @@ mod tests {
                 .reject(RejectReason::Modifier),
             Some(CopyFault::PersistentReject(RejectReason::Modifier)),
         );
+    }
+
+    fn gpu_capture(socket: File) -> GpuCapture {
+        let (_read, fault_output) = std::io::pipe().unwrap();
+        GpuCapture {
+            socket,
+            fault_output: File::from(std::os::fd::OwnedFd::from(fault_output)),
+            rejected: AtomicU64::new(0),
+            reject_streak: Mutex::new(RejectStreak::default()),
+        }
+    }
+
+    #[test]
+    fn gpu_copy_requests_carry_their_view() {
+        use crate::{
+            CefViewId,
+            cef_gpu_frames::{CopyWorker, GpuFrame, GpuFrameError, GpuFrameSink, ViewSlotTables},
+        };
+        #[derive(Default)]
+        struct Recording(Mutex<Vec<(CefViewId, usize, [u32; 2])>>);
+        impl GpuFrameSink for Recording {
+            fn copy_in(
+                &self,
+                view: CefViewId,
+                slot: usize,
+                frame: GpuFrame<'_>,
+            ) -> Result<(), GpuFrameError> {
+                self.0.lock().unwrap().push((view, slot, frame.extent));
+                Ok(())
+            }
+            fn release_view(&self, _: CefViewId) {}
+        }
+
+        let second = CefViewId::FIRST.next().unwrap();
+        let (host, socket) = crate::cef_frames::pair().unwrap();
+        let tables = Arc::new(Mutex::new(ViewSlotTables::launched(1, [1, 1])));
+        tables.lock().unwrap().create(second, 1, [1, 1]).unwrap();
+        let sink = Arc::new(Recording::default());
+        let _worker = CopyWorker::start(host, sink.clone(), tables).unwrap();
+        let view = ready_state(numbered_view_state(
+            process_state(Some(gpu_capture(socket))),
+            second,
+        ));
+        view.pool.lock().unwrap().gpu_free = (0..cef_gpu_frames::SLOTS).rev().collect();
+        let mut handler = Object {
+            // SAFETY: The C handler table contains only integers and nullable callbacks.
+            api: unsafe { mem::zeroed::<cef_render_handler_t>() },
+            refs: AtomicUsize::new(1),
+            view,
+        };
+        let source = File::open("/dev/null").unwrap();
+        // SAFETY: This CEF value type contains only integers and C geometry structs.
+        let mut info: cef_accelerated_paint_info_t = unsafe { mem::zeroed() };
+        info.size = mem::size_of_val(&info);
+        info.extra.size = mem::size_of_val(&info.extra);
+        info.extra.coded_size.width = 1;
+        info.extra.coded_size.height = 1;
+        info.plane_count = 1;
+        info.format = cef_color_type_t_CEF_COLOR_TYPE_BGRA_8888;
+        info.planes[0].stride = 4;
+        info.planes[0].size = 4;
+        info.planes[0].fd = source.as_raw_fd();
+        // SAFETY: The live stack handler, paint info and its open plane fd remain
+        // valid throughout the call. The test transfers no browser reference.
+        unsafe {
+            on_accelerated_paint(
+                &raw mut handler.api,
+                ptr::null_mut(),
+                cef_paint_element_type_t_PET_VIEW,
+                0,
+                ptr::null(),
+                &info,
+            );
+        }
+        assert_eq!(*sink.0.lock().unwrap(), [(second, 0, [1, 1])]);
+        let capture = handler.view.process.gpu_capture.as_ref().unwrap();
+        assert_eq!(capture.rejected.load(Ordering::Relaxed), 0);
+        assert!(matches!(
+            handler.view.pool.lock().unwrap().take_publication(),
+            Some((paint, Damage::Full)) if paint.gpu_slot() == Some(0)
+        ));
+    }
+
+    #[test]
+    fn create_view_is_admitted_on_the_gpu_frame_path() {
+        use crate::CefViewId;
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let directory = std::env::temp_dir().join(format!(
+            "wlr-helper-wl-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        let second = CefViewId::FIRST.next().unwrap();
+        let third = second.next().unwrap();
+        let mut ids = crate::cef_ipc::ViewIds::launched();
+        for view in [second, third] {
+            assert_eq!(
+                admit_create(&mut ids, &create_view(view))
+                    .unwrap()
+                    .map(|create| create.view),
+                Some(view)
+            );
+        }
+        let (socket, _peer) = crate::cef_frames::pair().unwrap();
+        let first_viewport = crate::CefViewport::new([64, 48], 120).unwrap();
+        let process = Arc::new(Process {
+            wayland: Some(
+                WaylandStub::start(
+                    &directory.join("wayland-0"),
+                    std::path::Path::new("/dev/zero"),
+                    CefViewId::FIRST,
+                    first_viewport.physical_size(),
+                )
+                .unwrap(),
+            ),
+            ..Arc::into_inner(process_state(Some(gpu_capture(socket)))).unwrap()
+        });
+        let template = PageTemplate {
+            accelerated: true,
+            ..template(false)
+        };
+        let first = build_view(&process, &template, params(CefViewId::FIRST), None).unwrap();
+        // The second view is taller than the output: the output grows, so its
+        // readiness retries a capture cropped by the old output.
+        let grown = build_view(
+            &process,
+            &template,
+            ViewParams {
+                viewport: crate::CefViewport::new([32, 96], 120).unwrap(),
+                ..params(second)
+            },
+            None,
+        )
+        .unwrap();
+        let within = build_view(
+            &process,
+            &template,
+            ViewParams {
+                viewport: crate::CefViewport::new([16, 16], 120).unwrap(),
+                ..params(third)
+            },
+            None,
+        )
+        .unwrap();
+        for (view, retries) in [(&first, false), (&grown, true), (&within, false)] {
+            assert_eq!(
+                view.readiness.lock().unwrap().revision(),
+                u64::from(retries),
+                "{:?}",
+                view.id
+            );
+            assert_eq!(
+                view.pool.lock().unwrap().gpu_free.len(),
+                cef_gpu_frames::SLOTS as usize,
+                "{:?} has its own GPU slots",
+                view.id
+            );
+        }
+        drop((first, grown, within));
+        drop(process);
+        std::fs::remove_dir_all(directory).unwrap();
     }
 
     #[test]
@@ -7166,18 +7348,18 @@ mod tests {
         server.watch_document(view, 1, Some(&url)).unwrap();
         for _ in 1..crate::cef_ipc::MAX_VIEWS {
             view = view.next().unwrap();
-            admit_create(&mut ids, &create_view(view), false).unwrap();
+            admit_create(&mut ids, &create_view(view)).unwrap();
             server.watch_document(view, 1, Some(&url)).unwrap();
         }
         let closed = crate::CefViewId::FIRST.next().unwrap();
         admit_close(&mut ids, &mut server, &crate::cef_ipc::close_view(closed)).unwrap();
         let next = view.next().unwrap();
         assert!(
-            admit_create(&mut ids, &create_view(next), false).is_err(),
+            admit_create(&mut ids, &create_view(next)).is_err(),
             "a closing view holds its place until its browser is gone"
         );
         ids.released(closed).unwrap();
-        admit_create(&mut ids, &create_view(next), false).unwrap();
+        admit_create(&mut ids, &create_view(next)).unwrap();
         server
             .watch_document(next, 1, Some(&url))
             .expect("the closed view's watch is gone, so the next view can watch");
@@ -7191,31 +7373,25 @@ mod tests {
         let mut ids = crate::cef_ipc::ViewIds::launched();
         for wrong in [third, CefViewId::FIRST] {
             assert!(matches!(
-                admit_create(&mut ids, &create_view(wrong), false),
+                admit_create(&mut ids, &create_view(wrong)),
                 Err(WebError::Limit(_))
             ));
         }
         assert_eq!(
-            admit_create(&mut ids, &create_view(second)[..39], false).unwrap(),
+            admit_create(&mut ids, &create_view(second)[..39]).unwrap(),
             None,
             "a partial creation waits for the rest"
         );
         assert_eq!(
-            admit_create(&mut ids, &create_view(second), false)
+            admit_create(&mut ids, &create_view(second))
                 .unwrap()
                 .map(|create| create.view),
             Some(second)
         );
         assert!(
-            admit_create(&mut ids, &create_view(second), false).is_err(),
+            admit_create(&mut ids, &create_view(second)).is_err(),
             "a number is issued once"
         );
-        let mut gpu = crate::cef_ipc::ViewIds::launched();
-        assert!(
-            admit_create(&mut gpu, &create_view(second), true).is_err(),
-            "the GPU frame path holds one view"
-        );
-        assert_eq!(gpu.state(second), crate::cef_ipc::ViewState::Unissued);
     }
 
     #[test]
@@ -7224,11 +7400,11 @@ mod tests {
         let mut view = crate::CefViewId::FIRST;
         for _ in 1..crate::cef_ipc::MAX_VIEWS {
             view = view.next().unwrap();
-            assert!(admit_create(&mut ids, &create_view(view), false).is_ok());
+            assert!(admit_create(&mut ids, &create_view(view)).is_ok());
         }
         let beyond = view.next().unwrap();
         assert!(matches!(
-            admit_create(&mut ids, &create_view(beyond), false),
+            admit_create(&mut ids, &create_view(beyond)),
             Err(WebError::Limit(_))
         ));
         assert_eq!(ids.state(beyond), crate::cef_ipc::ViewState::Unissued);
@@ -7240,7 +7416,7 @@ mod tests {
         .unwrap();
         ids.released(view).unwrap();
         assert_eq!(
-            admit_create(&mut ids, &create_view(beyond), false)
+            admit_create(&mut ids, &create_view(beyond))
                 .unwrap()
                 .map(|create| create.view),
             Some(beyond),
@@ -7259,7 +7435,7 @@ mod tests {
             admit_close(&mut ids, server, &close_view(first)),
             Err(WebError::Limit(_))
         ));
-        admit_create(&mut ids, &create_view(second), false).unwrap();
+        admit_create(&mut ids, &create_view(second)).unwrap();
         assert_eq!(
             admit_close(&mut ids, server, &close_view(first)[..15]).unwrap(),
             None
@@ -7283,7 +7459,7 @@ mod tests {
         let first = CefViewId::FIRST;
         let second = first.next().unwrap();
         let mut ids = cef_ipc::ViewIds::launched();
-        admit_create(&mut ids, &create_view(second), false).unwrap();
+        admit_create(&mut ids, &create_view(second)).unwrap();
         admit_close(&mut ids, &mut asset_server(), &cef_ipc::close_view(first)).unwrap();
         let addressed = |signature: &[u8; 4], length: usize, view: CefViewId| {
             let mut message = vec![0; length];

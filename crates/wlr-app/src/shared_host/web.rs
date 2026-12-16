@@ -808,7 +808,7 @@ pub(crate) fn upload_web_paint(
         #[cfg(target_os = "linux")]
         paint.gpu_slot(),
         #[cfg(target_os = "linux")]
-        |index| playback.gpu_slot_texture(index),
+        |slot| playback.gpu_slot_texture(slot),
     )
 }
 
@@ -818,7 +818,9 @@ fn upload_paint<'paint>(
     cpu_view: impl FnOnce() -> Result<wlr_content::CpuFrameView<'paint>, RenderError>,
     region: Option<[u32; 4]>,
     #[cfg(target_os = "linux")] slot: Option<wlr_web::GpuSlot>,
-    #[cfg(target_os = "linux")] lookup: impl FnOnce(usize) -> Option<(wgpu::Texture, [u32; 2])>,
+    #[cfg(target_os = "linux")] lookup: impl FnOnce(
+        wlr_web::GpuSlot,
+    ) -> Option<(wgpu::Texture, [u32; 2])>,
 ) -> Result<u64, RenderError> {
     #[cfg(target_os = "linux")]
     if let Some((texture, extent)) = gpu_paint_texture(slot, lookup)? {
@@ -830,15 +832,17 @@ fn upload_paint<'paint>(
 #[cfg(target_os = "linux")]
 fn gpu_paint_texture(
     slot: Option<wlr_web::GpuSlot>,
-    lookup: impl FnOnce(usize) -> Option<(wgpu::Texture, [u32; 2])>,
+    lookup: impl FnOnce(wlr_web::GpuSlot) -> Option<(wgpu::Texture, [u32; 2])>,
 ) -> Result<Option<(wgpu::Texture, [u32; 2])>, RenderError> {
     slot.map(|slot| {
-        lookup(slot.index)
+        lookup(slot)
             .filter(|(_, extent)| *extent == slot.extent)
             .ok_or_else(|| {
                 RenderError::Input(format!(
-                    "Web GPU slot {} has no texture for extent {:?}",
-                    slot.index, slot.extent
+                    "Web GPU slot {} of view {} has no texture for extent {:?}",
+                    slot.index,
+                    slot.view.get(),
+                    slot.extent
                 ))
             })
     })

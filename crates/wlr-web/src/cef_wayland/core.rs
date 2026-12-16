@@ -221,10 +221,11 @@ global!(wl_output::WlOutput, |state, output| {
 });
 
 pub(super) fn update_output(state: &mut State) {
-    let output = *state
+    let output = state
         .requested_output
         .lock()
-        .expect("Wayland requested_output mutex poisoned");
+        .expect("Wayland requested_output mutex poisoned")
+        .output;
     if state.output == output {
         return;
     }

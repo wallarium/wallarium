@@ -1000,7 +1000,7 @@ impl CefInstance {
         let (host, helper) = crate::cef_frames::pair()?;
         let channel = crate::cef_frames::FrameChannel::new(host);
         let (gpu_worker, gpu_writer) = if let Some(sink) = sink {
-            let slots = Arc::new(Mutex::new(cef_gpu_frames::SlotTable::new(
+            let slots = Arc::new(Mutex::new(cef_gpu_frames::ViewSlotTables::launched(
                 first.generation,
                 viewport.physical_size(),
             )));
@@ -1388,9 +1388,9 @@ impl CefInstance {
     ///
     /// # Errors
     /// Without touching the helper: `Stopped` for a stopped or failed instance,
-    /// `Limit` on the GPU frame path, while the most views an instance holds
-    /// take every place (a closed view's place is free once its browser is
-    /// gone) or for a viewport beyond the paint budget; the error of writing
+    /// `Limit` while the most views an instance holds take every place (a
+    /// closed view's place is free once its browser is gone) or for a viewport
+    /// beyond the paint budget; the error of writing
     /// the browser scope's limits raised for one more view, which happens
     /// before the helper learns of it. A failed control write stops the
     /// instance.
@@ -1398,11 +1398,6 @@ impl CefInstance {
         let Self { instance, views } = self;
         if instance.child.is_none() || instance.terminal.is_some() || instance.input.is_none() {
             return Err(WebError::Stopped);
-        }
-        if instance.gpu_worker.is_some() {
-            return Err(WebError::Limit(
-                "additional browser views need the CPU frame path",
-            ));
         }
         if views.ids.full() {
             return Err(WebError::Limit("browser view limit reached"));
@@ -1412,7 +1407,7 @@ impl CefInstance {
         let id = views.ids.last().next()?;
         let deadline_ns =
             crate::audio::monotonic_nanos() + CEF_FIRST_PAINT_BUDGET.as_nanos() as u64;
-        let view = View::opened(
+        let mut view = View::opened(
             id,
             (instance.id, instance.epoch),
             viewport,
@@ -1438,6 +1433,14 @@ impl CefInstance {
             let written = instance.apply_scope_limits(limits);
             instance.scope_budget.applied(limits);
             written?;
+        }
+        if let Some(worker) = &instance.gpu_worker {
+            // The table exists before `WLVC` is written, so no copy of the view
+            // can arrive first.
+            worker.create_view(id, view.generation, viewport.physical_size())?;
+            if let Some(frames) = &mut view.frames {
+                frames.allow_gpu(Arc::clone(worker.tables()));
+            }
         }
         views.create(view)?;
         instance.priority.create(create.encode())?;
@@ -1490,6 +1493,10 @@ impl CefInstance {
             sound.map(cef_ipc::sound_view),
             cef_ipc::close_view(view),
         )?;
+        // Copies of the view are skipped from before its `WLVX` is written.
+        if let Some(worker) = &instance.gpu_worker {
+            worker.close_view(view)?;
+        }
         if let Some(next) = sound {
             views.sound.select(next);
         }
@@ -2939,7 +2946,12 @@ impl Instance {
                     view.property_observed =
                         Some((header.generation, header.sequence, header.nanos == 1));
                 }
-                Kind::ViewClosed(view) if self.caps_verified => views.ids.released(view)?,
+                Kind::ViewClosed(view) if self.caps_verified => {
+                    views.ids.released(view)?;
+                    if let Some(worker) = &self.gpu_worker {
+                        worker.release_view(view)?;
+                    }
+                }
                 Kind::SoundMoved(view) if self.caps_verified => {
                     if !self.local_audio {
                         return Err(WebError::Limit("CEF sound moved without local audio"));

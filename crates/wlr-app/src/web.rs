@@ -1009,8 +1009,11 @@ impl WebPlayback {
         }
     }
 
-    pub(crate) fn gpu_slot_texture(&self, index: usize) -> Option<(wgpu::Texture, [u32; 2])> {
-        self.gpu_frames.as_ref()?.slots.slot_texture(index)
+    pub(crate) fn gpu_slot_texture(
+        &self,
+        slot: wlr_web::GpuSlot,
+    ) -> Option<(wgpu::Texture, [u32; 2])> {
+        self.gpu_frames.as_ref()?.slots.slot_texture(slot)
     }
 
     fn sync_gpu_frame_path(&mut self) {
@@ -2226,7 +2229,15 @@ mod tests {
 
         assert!(playback.recovery_requested);
         assert!(playback.gpu_frames.is_none());
-        assert!(playback.gpu_slot_texture(0).is_none());
+        assert!(
+            playback
+                .gpu_slot_texture(wlr_web::GpuSlot {
+                    view: wlr_web::CefViewId::FIRST,
+                    index: 0,
+                    extent: [1, 1],
+                })
+                .is_none()
+        );
         assert!(frame_path.cpu_only.load(Ordering::Relaxed));
         assert_eq!(Arc::strong_count(&frames), 1);
 

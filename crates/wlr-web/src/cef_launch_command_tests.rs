@@ -466,9 +466,15 @@ fn hardware_profile_launch_argv_is_the_fixed_sandbox_profile() {
 
 struct Sink;
 impl GpuFrameSink for Sink {
-    fn copy_in(&self, _: usize, _: crate::GpuFrame<'_>) -> Result<(), crate::GpuFrameError> {
+    fn copy_in(
+        &self,
+        _: crate::CefViewId,
+        _: usize,
+        _: crate::GpuFrame<'_>,
+    ) -> Result<(), crate::GpuFrameError> {
         panic!("building the command must not copy a frame");
     }
+    fn release_view(&self, _: crate::CefViewId) {}
 }
 
 #[test]
@@ -739,7 +745,10 @@ fn gpu_owner(
         },
         scope: None,
     });
-    let slots = Arc::new(Mutex::new(cef_gpu_frames::SlotTable::new(1, [1, 1])));
+    let slots = Arc::new(Mutex::new(cef_gpu_frames::ViewSlotTables::launched(
+        1,
+        [1, 1],
+    )));
     let (host, frame_peer) = crate::cef_frames::pair().unwrap();
     owner.instance.frames = Some(crate::cef_frames::FrameChannel::new(host));
     let mut receiver = crate::cef_frames::FrameReceiver::with_identity(
@@ -2213,6 +2222,7 @@ fn status_hangup_with_queued_final_starts_a_window_after_the_startup_budget() {
 
 fn gpu_copy_request() -> cef_gpu_frames::Request {
     cef_gpu_frames::Request {
+        view: crate::CefViewId::FIRST,
         slot: 0,
         extent: [1, 1],
         stride: 4,
@@ -2227,9 +2237,15 @@ fn gpu_copy_request() -> cef_gpu_frames::Request {
 
 struct CopySink;
 impl GpuFrameSink for CopySink {
-    fn copy_in(&self, _: usize, _: crate::GpuFrame<'_>) -> Result<(), crate::GpuFrameError> {
+    fn copy_in(
+        &self,
+        _: crate::CefViewId,
+        _: usize,
+        _: crate::GpuFrame<'_>,
+    ) -> Result<(), crate::GpuFrameError> {
         Ok(())
     }
+    fn release_view(&self, _: crate::CefViewId) {}
 }
 
 #[test]
@@ -2402,9 +2418,15 @@ fn frame_peer_close_after_ready_waits_for_final_before_selecting_cpu() {
 fn copy_protocol_violations_are_terminal_without_cpu_fallback() {
     struct CopySink;
     impl GpuFrameSink for CopySink {
-        fn copy_in(&self, _: usize, _: crate::GpuFrame<'_>) -> Result<(), crate::GpuFrameError> {
+        fn copy_in(
+            &self,
+            _: crate::CefViewId,
+            _: usize,
+            _: crate::GpuFrame<'_>,
+        ) -> Result<(), crate::GpuFrameError> {
             Ok(())
         }
+        fn release_view(&self, _: crate::CefViewId) {}
     }
 
     let runtime = Runtime::new();
@@ -2466,11 +2488,17 @@ fn copy_protocol_violations_are_terminal_without_cpu_fallback() {
 fn sink_import_refusal_reports_the_sink_error_without_an_authorizing_final() {
     struct RefusingSink;
     impl GpuFrameSink for RefusingSink {
-        fn copy_in(&self, _: usize, _: crate::GpuFrame<'_>) -> Result<(), crate::GpuFrameError> {
+        fn copy_in(
+            &self,
+            _: crate::CefViewId,
+            _: usize,
+            _: crate::GpuFrame<'_>,
+        ) -> Result<(), crate::GpuFrameError> {
             Err(crate::GpuFrameError::Failed(
                 "fixture DMA-BUF import refusal".into(),
             ))
         }
+        fn release_view(&self, _: crate::CefViewId) {}
     }
 
     let runtime = Runtime::new();
@@ -2789,5 +2817,191 @@ fn malformed_pcm_remains_terminal_when_the_wrapper_reports_exit_86() {
         Err(WebError::Limit("truncated CEF PCM header"))
     ));
     assert_eq!(owner.recovery_reason(), None);
+    owner.stop().unwrap();
+}
+
+/// Records the copies and releases of every view.
+#[derive(Default)]
+struct ViewSink {
+    copies: Mutex<Vec<(crate::CefViewId, usize, [u32; 2])>>,
+    released: Mutex<Vec<crate::CefViewId>>,
+}
+impl GpuFrameSink for ViewSink {
+    fn copy_in(
+        &self,
+        view: crate::CefViewId,
+        slot: usize,
+        frame: crate::GpuFrame<'_>,
+    ) -> Result<(), crate::GpuFrameError> {
+        self.copies.lock().unwrap().push((view, slot, frame.extent));
+        Ok(())
+    }
+    fn release_view(&self, view: crate::CefViewId) {
+        self.released.lock().unwrap().push(view);
+    }
+}
+
+/// The stand-in directory of a contained scope, removed with it.
+struct ScopeDirectory(PathBuf);
+impl Drop for ScopeDirectory {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// A [`gpu_owner`] whose `cat` stand-in runs verified in a contained scope over a
+/// plain directory, as a launched instance does, so views open and close. Returns
+/// the copy peer, the frame peer, the status writer and the scope directory.
+fn gpu_views_owner(
+    runtime: &Runtime,
+    sink: Arc<ViewSink>,
+) -> (CefInstance, File, File, File, ScopeDirectory) {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let (mut owner, _config, copy_peer, frame_peer) = gpu_owner(runtime, sink);
+    start_cat_peer(&mut owner);
+    let pid = owner.instance.child.as_ref().unwrap().id();
+    owner.instance.supervisor.bind(pid);
+    owner.instance.caps_verified = true;
+    owner.instance.startup_deadline_ns = u64::MAX;
+    owner.instance.heartbeat = Some(Instant::now());
+    resource_counters(&mut owner, false);
+    let scope = ScopeDirectory(std::env::temp_dir().join(format!(
+        "wlr-web-gpu-views-{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    )));
+    let group = scope.0.join("g");
+    std::fs::create_dir_all(&group).unwrap();
+    let one =
+        sandbox::ScopeProfile::SoftwareComposited.limits(crate::cef_scope_limits::ViewCount::ONE);
+    for (name, value) in [
+        ("memory.max", one.memory_max.to_string()),
+        ("pids.max", one.pids_max.to_string()),
+        ("memory.current", "0\n".into()),
+        ("pids.current", "0\n".into()),
+    ] {
+        std::fs::write(group.join(name), value).unwrap();
+    }
+    owner.instance.contained_scope = Some(crate::cef_contained::Scope::fixture(
+        File::open(&scope.0).unwrap(),
+        "g",
+        (
+            resource_counter(b"oom 0\noom_kill 0\n"),
+            resource_counter(b"max 0\n"),
+        ),
+    ));
+    let status = status_pipe(&mut owner);
+    (owner, copy_peer, frame_peer, status, scope)
+}
+
+/// A copy of `view`, whose viewport is `extent` at `generation`.
+fn view_copy(
+    view: crate::CefViewId,
+    generation: u64,
+    extent: [u32; 2],
+    sequence: u64,
+) -> cef_gpu_frames::Request {
+    cef_gpu_frames::Request {
+        view,
+        extent,
+        stride: extent[0] * 4,
+        generation,
+        sequence,
+        ..gpu_copy_request()
+    }
+}
+
+#[test]
+fn created_view_on_the_gpu_path_copies_into_its_own_table() {
+    use cef_gpu_frames::CopyOutcome;
+    let runtime = Runtime::new();
+    let sink = Arc::new(ViewSink::default());
+    let (mut owner, copy_peer, _frame_peer, _status, _scope) =
+        gpu_views_owner(&runtime, Arc::clone(&sink));
+    let second = owner
+        .create_view(CefViewport::new([2, 3], 120).unwrap())
+        .unwrap();
+    assert_eq!(second, crate::CefViewId::FIRST.next().unwrap());
+    let generation = owner.views.open[1].generation;
+    let source = File::open("/dev/null").unwrap();
+    for request in [
+        view_copy(second, generation, [2, 3], 1),
+        gpu_copy_request(),
+        view_copy(second, generation, [2, 3], 2),
+    ] {
+        assert_eq!(
+            cef_gpu_frames::copy(&copy_peer, request, source.as_fd()),
+            Ok(CopyOutcome::Copied)
+        );
+    }
+    assert_eq!(
+        *sink.copies.lock().unwrap(),
+        [
+            (second, 0, [2, 3]),
+            (crate::CefViewId::FIRST, 0, [1, 1]),
+            (second, 0, [2, 3]),
+        ]
+    );
+    let worker = owner.instance.gpu_worker.as_ref().unwrap();
+    assert!(worker.protocol_violation().is_none());
+    // A copy of the third view, whose `WLVC` was never written, is a violation.
+    assert_eq!(
+        cef_gpu_frames::copy(
+            &copy_peer,
+            view_copy(second.next().unwrap(), generation, [2, 3], 1),
+            source.as_fd()
+        ),
+        Err(cef_gpu_frames::CopyFault::ProtocolViolation)
+    );
+    owner.stop().unwrap();
+}
+
+#[test]
+fn closed_view_status_releases_its_sink_ring() {
+    use cef_gpu_frames::CopyOutcome;
+    let runtime = Runtime::new();
+    let sink = Arc::new(ViewSink::default());
+    let (mut owner, copy_peer, _frame_peer, mut status, _scope) =
+        gpu_views_owner(&runtime, Arc::clone(&sink));
+    let second = owner
+        .create_view(CefViewport::new([2, 3], 120).unwrap())
+        .unwrap();
+    let generation = owner.views.open[1].generation;
+    let source = File::open("/dev/null").unwrap();
+    let copy = |request| cef_gpu_frames::copy(&copy_peer, request, source.as_fd());
+    assert_eq!(
+        copy(view_copy(second, generation, [2, 3], 1)),
+        Ok(CopyOutcome::Copied)
+    );
+    owner.close_view(second).unwrap();
+    assert_eq!(
+        copy(view_copy(second, generation, [2, 3], 2)),
+        Ok(CopyOutcome::SkippedViewport)
+    );
+    assert!(sink.released.lock().unwrap().is_empty());
+
+    status
+        .write_all(&cef_ipc::view_closed_status(second).encode())
+        .unwrap();
+    let mut poll_first = || {
+        owner
+            .view_mut(crate::CefViewId::FIRST)
+            .unwrap()
+            .poll_frame()
+            .unwrap()
+    };
+    assert!(matches!(poll_first(), CefPoll::Pending));
+    assert!(matches!(poll_first(), CefPoll::Pending));
+    assert_eq!(*sink.released.lock().unwrap(), [second]);
+    assert_eq!(
+        copy(view_copy(second, generation, [2, 3], 2)),
+        Ok(CopyOutcome::SkippedViewport)
+    );
+    assert_eq!(copy(gpu_copy_request()), Ok(CopyOutcome::Copied));
+    assert_eq!(
+        *sink.copies.lock().unwrap(),
+        [(second, 0, [2, 3]), (crate::CefViewId::FIRST, 0, [1, 1])]
+    );
+    assert_eq!(owner.views.ids.state(second), cef_ipc::ViewState::Closed);
     owner.stop().unwrap();
 }

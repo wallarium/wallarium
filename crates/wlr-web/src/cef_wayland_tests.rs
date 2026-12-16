@@ -48,7 +48,13 @@ impl Fixture {
     }
 
     fn start(&self, physical: [u32; 2]) -> WaylandStub {
-        WaylandStub::start(&self.socket, Path::new(RENDER_NODE), physical).unwrap()
+        WaylandStub::start(
+            &self.socket,
+            Path::new(RENDER_NODE),
+            crate::CefViewId::FIRST,
+            physical,
+        )
+        .unwrap()
     }
 
     fn connect(&self) -> (Connection, GlobalList, EventQueue<Events>) {
@@ -385,7 +391,7 @@ fn output_advertises_physical_mode_and_scale_one() {
 
 #[test]
 #[should_panic(expected = "Wayland requested_output mutex poisoned")]
-fn set_physical_panics_when_requested_output_is_poisoned() {
+fn set_view_panics_when_requested_output_is_poisoned() {
     let fixture = Fixture::new();
     let stub = fixture.start([1397, 843]);
     let requested_output = Arc::clone(&stub.requested_output);
@@ -395,7 +401,7 @@ fn set_physical_panics_when_requested_output_is_poisoned() {
     });
     assert!(poison.join().is_err());
 
-    stub.set_physical([3000, 2000]);
+    stub.set_view(crate::CefViewId::FIRST, [3000, 2000]);
 }
 
 #[test]
@@ -413,7 +419,7 @@ fn output_resize_updates_bound_and_new_clients_once() {
     events.output.clear();
     v1_events.output.clear();
 
-    stub.set_physical([3000, 2000]);
+    stub.set_view(crate::CefViewId::FIRST, [3000, 2000]);
     queue.roundtrip(&mut events).unwrap();
     v1_queue.roundtrip(&mut v1_events).unwrap();
     let (_new_connection, new_globals, mut new_queue) = fixture.connect();
@@ -460,12 +466,53 @@ fn output_resize_updates_bound_and_new_clients_once() {
     assert_mode(mode);
 
     events.output.clear();
-    stub.set_physical([3000, 2000]);
+    stub.set_view(crate::CefViewId::FIRST, [3000, 2000]);
     queue.roundtrip(&mut events).unwrap();
     assert!(
         events.output.is_empty(),
         "duplicate resize emitted an event"
     );
+}
+
+#[test]
+fn output_covers_every_unclosed_view() {
+    let fixture = Fixture::new();
+    let first = crate::CefViewId::FIRST;
+    let second = first.next().unwrap();
+    let third = second.next().unwrap();
+    let stub = fixture.start([1200, 800]);
+    assert!(stub.set_view(second, [600, 1000]));
+    let (_connection, globals, mut queue) = fixture.connect();
+    let _output: wl_output::WlOutput = globals.bind(&queue.handle(), 4..=4, ()).unwrap();
+    let mut events = Events::default();
+    queue.roundtrip(&mut events).unwrap();
+    let mut modes = |events: &mut Events| -> Vec<(i32, i32)> {
+        queue.roundtrip(events).unwrap();
+        let modes = events
+            .output
+            .iter()
+            .filter_map(|event| match event {
+                wl_output::Event::Mode { width, height, .. } => Some((*width, *height)),
+                _ => None,
+            })
+            .collect();
+        events.output.clear();
+        modes
+    };
+    assert_eq!(modes(&mut events), [(1200, 1000)]);
+
+    // A view growing past the output raises it.
+    assert!(stub.set_view(third, [1600, 700]));
+    assert_eq!(modes(&mut events), [(1600, 1000)]);
+    // Views within the output leave it as it is.
+    assert!(!stub.set_view(first, [1000, 900]));
+    assert!(!stub.set_view(third, [1600, 700]));
+    assert_eq!(modes(&mut events), []);
+    // The largest view leaves: the output falls to the next maximum.
+    stub.remove_view(third);
+    assert_eq!(modes(&mut events), [(1000, 1000)]);
+    stub.remove_view(second);
+    assert_eq!(modes(&mut events), [(1000, 900)]);
 }
 
 #[test]
@@ -495,7 +542,8 @@ fn regular_file_is_rejected_as_a_render_node() {
     let fixture = Fixture::new();
     let node = fixture.root.join("regular");
     File::create(&node).unwrap();
-    let error = WaylandStub::start(&fixture.socket, &node, [1280, 720]).unwrap_err();
+    let error = WaylandStub::start(&fixture.socket, &node, crate::CefViewId::FIRST, [1280, 720])
+        .unwrap_err();
     assert!(
         error.to_string().contains("is not a character device"),
         "{error}"

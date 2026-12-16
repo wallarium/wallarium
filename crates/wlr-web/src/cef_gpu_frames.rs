@@ -17,7 +17,10 @@ use rustix::{
     net,
 };
 
-use crate::{WebError, cef_ipc::frame_bytes};
+use crate::{
+    CefViewId, WebError,
+    cef_ipc::{MAX_VIEWS, frame_bytes},
+};
 
 /// GPU slots for two outstanding publications, the pending paint and the held paint.
 pub const SLOTS: u32 = 4;
@@ -76,9 +79,16 @@ pub enum GpuFrameError {
 }
 
 /// Copies CEF frames into host-owned GPU slots on the session's copy worker.
+///
+/// Slots belong to a view: each view of an instance has its own [`SLOTS`] slots and
+/// its own frame extent, and at most [`crate::CEF_MAX_VIEWS`] views hold slots at once.
 pub trait GpuFrameSink: Send + Sync {
-    /// Copy into `slot` and wait for the GPU submission before returning success.
+    /// Copy into `slot` of `view` and wait for the GPU submission before returning
+    /// success.
     ///
+    /// Called on the copy worker, one copy at a time per instance. The first copy
+    /// of a view may set up its slots. A view's frame extent changes only when no
+    /// slot of that view is leased to the presenter; other views keep their slots.
     /// The source is leased for this call. Cached imports must only be read during
     /// a new lease for that buffer. Use bounded GPU waits so retirement can join the worker.
     ///
@@ -86,11 +96,25 @@ pub trait GpuFrameSink: Send + Sync {
     /// Return [`GpuFrameError::Skip`] only if the destination is untouched and the
     /// producer can reuse the source. [`GpuFrameError::Failed`] terminates the
     /// browser session to prevent source reuse when copy completion is uncertain.
-    fn copy_in(&self, slot: usize, frame: GpuFrame<'_>) -> Result<(), GpuFrameError>;
+    fn copy_in(
+        &self,
+        view: CefViewId,
+        slot: usize,
+        frame: GpuFrame<'_>,
+    ) -> Result<(), GpuFrameError>;
+
+    /// The browser of the closed `view` is gone: free its slots.
+    ///
+    /// Called once per closed view, on the session's thread, after every copy of
+    /// that view has returned and after its last paint went back to the session;
+    /// no copy of `view` follows. Slots of other views stay, and their copies may
+    /// run concurrently.
+    fn release_view(&self, view: CefViewId);
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Request {
+    pub(crate) view: CefViewId,
     pub(crate) slot: u32,
     pub(crate) extent: [u32; 2],
     pub(crate) stride: u32,
@@ -105,7 +129,7 @@ pub(crate) struct Request {
 impl Request {
     fn encode(self) -> [u8; REQUEST_BYTES] {
         let mut bytes = [0; REQUEST_BYTES];
-        bytes[..8].copy_from_slice(b"WLGPUF03");
+        bytes[..8].copy_from_slice(b"WLGPUF04");
         for (offset, value) in [
             (8, self.slot),
             (12, self.extent[0]),
@@ -124,11 +148,12 @@ impl Request {
         ] {
             bytes[offset..offset + 8].copy_from_slice(&value.to_le_bytes());
         }
+        bytes[60..].copy_from_slice(&self.view.get().to_le_bytes());
         bytes
     }
 
     fn decode(bytes: [u8; REQUEST_BYTES], fds: usize) -> Result<Self, &'static str> {
-        if !bytes.starts_with(b"WLGPUF03") || bytes[60..] != [0; 4] || fds != 1 {
+        if !bytes.starts_with(b"WLGPUF04") || fds != 1 {
             return Err("invalid DMA-BUF request envelope");
         }
         let u32_at = |offset: usize| {
@@ -146,6 +171,7 @@ impl Request {
             )
         };
         Ok(Self {
+            view: CefViewId::from_wire(u32_at(60)).ok_or("invalid DMA-BUF request envelope")?,
             slot: u32_at(8),
             extent: [u32_at(12), u32_at(16)],
             stride: u32_at(20),
@@ -417,9 +443,10 @@ enum CopyAdmission {
     SkipViewport,
 }
 
-/// Shared by the session's frame receiver and copy worker. The lock orders
-/// viewport changes, copy admission/completion, publication and recycle ACKs.
-/// GPU work runs outside the lock while its destination is marked Copying.
+/// The slots of one view, shared by its frame receiver and the copy worker under
+/// the lock of [`ViewSlotTables`]. The lock orders viewport changes, copy
+/// admission/completion, publication and recycle ACKs. GPU work runs outside the
+/// lock while its destination is marked Copying.
 #[derive(Debug)]
 pub(crate) struct SlotTable {
     viewport: (u64, [u32; 2]),
@@ -475,6 +502,13 @@ impl SlotTable {
         // after the sink replaces the textures for a new extent.
         self.slots[index] = SlotState::Copying(if changes_extent { None } else { previous });
         Ok(CopyAdmission::Copy)
+    }
+
+    /// A copy into one of the slots is admitted and not finished.
+    fn copying(&self) -> bool {
+        self.slots
+            .iter()
+            .any(|slot| matches!(slot, SlotState::Copying(_)))
     }
 
     fn finish_copy(&mut self, request: Request, result: &Result<(), GpuFrameError>) {
@@ -541,11 +575,156 @@ impl SlotTable {
     }
 }
 
+/// Whether copies of a view that has a slot table are admitted.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ViewCopies {
+    /// Open: its table admits copies.
+    Open,
+    /// The host sent `WLVX`: copies are skipped until the view-closed status
+    /// removes the table.
+    Closing,
+}
+
 #[derive(Debug)]
+struct ViewSlots {
+    view: CefViewId,
+    copies: ViewCopies,
+    table: SlotTable,
+}
+
+/// The slot tables of one instance's views under one lock, shared by the copy
+/// worker and the views' frame receivers (decision `web/dmabuf-path-per-view`).
+/// A view's table exists from before its `WLVC` until its view-closed status;
+/// no other lock is taken while this one is held.
+#[derive(Debug)]
+pub(crate) struct ViewSlotTables {
+    /// The highest view number issued: a copy for a higher one is a violation.
+    last: CefViewId,
+    views: Vec<ViewSlots>,
+}
+
+impl ViewSlotTables {
+    /// The tables of a launched instance: the first view's, open.
+    pub(crate) fn launched(generation: u64, extent: [u32; 2]) -> Self {
+        let mut views = Vec::with_capacity(MAX_VIEWS);
+        views.push(ViewSlots {
+            view: CefViewId::FIRST,
+            copies: ViewCopies::Open,
+            table: SlotTable::new(generation, extent),
+        });
+        Self {
+            last: CefViewId::FIRST,
+            views,
+        }
+    }
+
+    /// Opens the table of `view`, the number after the last issued one.
+    pub(crate) fn create(
+        &mut self,
+        view: CefViewId,
+        generation: u64,
+        extent: [u32; 2],
+    ) -> Result<(), WebError> {
+        if view != self.last.next()? {
+            return Err(WebError::Limit("GPU slot table created out of order"));
+        }
+        if self.views.len() >= MAX_VIEWS {
+            return Err(WebError::Limit("GPU slot tables exceed the view limit"));
+        }
+        self.last = view;
+        self.views.push(ViewSlots {
+            view,
+            copies: ViewCopies::Open,
+            table: SlotTable::new(generation, extent),
+        });
+        Ok(())
+    }
+
+    /// The host closes `view`: its later copies are skipped.
+    pub(crate) fn close(&mut self, view: CefViewId) -> Result<(), WebError> {
+        let slots = self
+            .views
+            .iter_mut()
+            .find(|slots| slots.view == view && slots.copies == ViewCopies::Open)
+            .ok_or(WebError::Limit("GPU slot table of an open view is missing"))?;
+        slots.copies = ViewCopies::Closing;
+        Ok(())
+    }
+
+    /// Removes the table of the closed `view`. The helper reports a view closed only
+    /// after the host answered its last copy, and the host answers after finishing
+    /// the copy under this lock: a copy still in progress is a protocol violation,
+    /// and the table stays.
+    pub(crate) fn remove(&mut self, view: CefViewId) -> Result<(), WebError> {
+        let at = self
+            .views
+            .iter()
+            .position(|slots| slots.view == view)
+            .ok_or(WebError::Limit(
+                "GPU slot table of a closed view is missing",
+            ))?;
+        if self.views[at].table.copying() {
+            return Err(WebError::Limit("GPU view closed during its copy"));
+        }
+        self.views.swap_remove(at);
+        Ok(())
+    }
+
+    /// The table of `view`, while it has one.
+    pub(crate) fn table(&mut self, view: CefViewId) -> Option<&mut SlotTable> {
+        self.views
+            .iter_mut()
+            .find(|slots| slots.view == view)
+            .map(|slots| &mut slots.table)
+    }
+
+    fn begin_copy(&mut self, request: Request) -> Result<CopyAdmission, &'static str> {
+        if request.view > self.last {
+            return Err("GPU copy for an unissued view");
+        }
+        match self
+            .views
+            .iter_mut()
+            .find(|slots| slots.view == request.view)
+        {
+            Some(ViewSlots {
+                copies: ViewCopies::Open,
+                table,
+                ..
+            }) => table.begin_copy(request),
+            // A closing or closed view's source goes back to CEF untouched.
+            Some(ViewSlots {
+                copies: ViewCopies::Closing,
+                ..
+            })
+            | None => Ok(CopyAdmission::SkipViewport),
+        }
+    }
+
+    fn finish_copy(&mut self, request: Request, result: &Result<(), GpuFrameError>) {
+        self.table(request.view)
+            .expect("a table with an admitted copy is never removed: remove refuses it")
+            .finish_copy(request, result);
+    }
+}
+
+/// The copy worker of one instance with the sink and the slot tables of its views.
 pub(crate) struct CopyWorker {
     stop: File,
     worker: Option<JoinHandle<()>>,
     fault: Arc<Mutex<Option<CopyFailure>>>,
+    sink: Arc<dyn GpuFrameSink>,
+    tables: Arc<Mutex<ViewSlotTables>>,
+}
+
+impl fmt::Debug for CopyWorker {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CopyWorker")
+            .field("worker", &self.worker)
+            .field("fault", &self.fault)
+            .field("tables", &self.tables)
+            .finish_non_exhaustive()
+    }
 }
 
 #[derive(Debug)]
@@ -558,23 +737,67 @@ impl CopyWorker {
     pub(crate) fn start(
         socket: File,
         sink: Arc<dyn GpuFrameSink>,
-        slots: Arc<Mutex<SlotTable>>,
+        tables: Arc<Mutex<ViewSlotTables>>,
     ) -> Result<Self, WebError> {
         let stop = socket.try_clone()?;
         let fault = Arc::new(Mutex::new(None));
         let worker_fault = Arc::clone(&fault);
+        let worker_sink = Arc::clone(&sink);
+        let worker_tables = Arc::clone(&tables);
         let worker = thread::Builder::new()
             .name("wlr-gpu-frames".into())
-            .spawn(
-                move || {
-                    while copy_one(&socket, sink.as_ref(), &slots, &worker_fault).is_ok() {}
-                },
-            )?;
+            .spawn(move || {
+                while copy_one(&socket, worker_sink.as_ref(), &worker_tables, &worker_fault).is_ok()
+                {
+                }
+            })?;
         Ok(Self {
             stop,
             worker: Some(worker),
             fault,
+            sink,
+            tables,
         })
+    }
+
+    /// The slot tables of the instance's views.
+    pub(crate) fn tables(&self) -> &Arc<Mutex<ViewSlotTables>> {
+        &self.tables
+    }
+
+    /// Opens the table of the created `view` before its `WLVC` can reach the helper,
+    /// so no copy of it can arrive first.
+    pub(crate) fn create_view(
+        &self,
+        view: CefViewId,
+        generation: u64,
+        extent: [u32; 2],
+    ) -> Result<(), WebError> {
+        self.lock_tables().create(view, generation, extent)
+    }
+
+    /// The host closes `view`: its copies are skipped from now on.
+    pub(crate) fn close_view(&self, view: CefViewId) -> Result<(), WebError> {
+        self.lock_tables().close(view)
+    }
+
+    /// The helper reports the browser of `view` gone. The helper writes that status
+    /// on the turn of its UI thread, where the view's copies ran synchronously, so
+    /// they all returned: the table goes and the sink frees the view's slots.
+    ///
+    /// # Errors
+    /// `Limit` if a copy of `view` is still in progress or it has no table: the
+    /// status violates the protocol, and nothing is freed.
+    pub(crate) fn release_view(&self, view: CefViewId) -> Result<(), WebError> {
+        self.lock_tables().remove(view)?;
+        self.sink.release_view(view);
+        Ok(())
+    }
+
+    fn lock_tables(&self) -> std::sync::MutexGuard<'_, ViewSlotTables> {
+        self.tables
+            .lock()
+            .expect("GPU frame slot table mutex poisoned")
     }
 
     pub(crate) fn take_refusal(&self) -> Option<String> {
@@ -609,7 +832,7 @@ impl Drop for CopyWorker {
 fn copy_one(
     socket: &File,
     sink: &dyn GpuFrameSink,
-    slots: &Mutex<SlotTable>,
+    slots: &Mutex<ViewSlotTables>,
     fault: &Mutex<Option<CopyFailure>>,
 ) -> Result<(), Errno> {
     let mut watched = [PollFd::new(socket, PollFlags::IN | PollFlags::RDHUP)];
@@ -648,6 +871,7 @@ fn copy_one(
         }
         let copy = || {
             sink.copy_in(
+                request.view,
                 request.slot as usize,
                 GpuFrame {
                     extent: request.extent,
@@ -704,9 +928,11 @@ fn copy_one(
 }
 
 #[cfg(test)]
-impl SlotTable {
+impl ViewSlotTables {
+    /// Records a completed copy into `slot` of the first view at generation 1.
     pub(crate) fn record_fixture_copy(&mut self, slot: u32, extent: [u32; 2]) {
         let request = Request {
+            view: CefViewId::FIRST,
             slot,
             extent,
             stride: extent[0] * 4,
@@ -717,7 +943,7 @@ impl SlotTable {
             generation: 1,
             sequence: 1,
         };
-        self.begin_copy(request).unwrap();
+        assert_eq!(self.begin_copy(request), Ok(CopyAdmission::Copy));
         self.finish_copy(request, &Ok(()));
     }
 }
@@ -730,6 +956,7 @@ mod tests {
 
     fn request() -> Request {
         Request {
+            view: CefViewId::FIRST,
             slot: SLOTS - 1,
             extent: [7, 5],
             stride: 32,
@@ -748,7 +975,7 @@ mod tests {
         let file = File::open("/dev/null").unwrap();
         let request = request();
         let wire = request.encode();
-        assert_eq!(&wire[..8], b"WLGPUF03");
+        assert_eq!(&wire[..8], b"WLGPUF04");
         assert_eq!(&wire[44..52], &request.generation.to_le_bytes());
         assert_eq!(&wire[52..60], &request.sequence.to_le_bytes());
         let rights = [file.as_fd(), file.as_fd()];
@@ -831,16 +1058,37 @@ mod tests {
                 "{invalid:?}"
             );
         }
-        for index in [0, 7, 60, 63] {
+        for index in [0, 7] {
             let mut bytes = valid.encode();
             bytes[index] ^= 1;
             assert!(Request::decode(bytes, 1).is_err(), "byte {index}");
         }
     }
 
+    #[test]
+    fn request_carries_its_view_and_rejects_view_zero() {
+        let view = CefViewId::FIRST.next().unwrap().next().unwrap();
+        let request = Request { view, ..request() };
+        let wire = request.encode();
+        assert_eq!(&wire[60..], &3u32.to_le_bytes());
+        assert_eq!(Request::decode(wire, 1).unwrap().view, view);
+        let mut zero = wire;
+        zero[60..].fill(0);
+        assert_eq!(
+            Request::decode(zero, 1),
+            Err("invalid DMA-BUF request envelope")
+        );
+    }
+
     struct TestSink(bool);
     impl GpuFrameSink for TestSink {
-        fn copy_in(&self, slot: usize, frame: GpuFrame<'_>) -> Result<(), GpuFrameError> {
+        fn copy_in(
+            &self,
+            view: CefViewId,
+            slot: usize,
+            frame: GpuFrame<'_>,
+        ) -> Result<(), GpuFrameError> {
+            assert_eq!(view, CefViewId::FIRST);
             assert_eq!(slot, request().slot as usize);
             assert_eq!(frame.extent, [7, 5]);
             assert_eq!(frame.stride, 32);
@@ -852,6 +1100,9 @@ mod tests {
             } else {
                 Err(GpuFrameError::Failed("import refused".into()))
             }
+        }
+        fn release_view(&self, _: CefViewId) {
+            unreachable!("no view closes");
         }
     }
 
@@ -880,11 +1131,19 @@ mod tests {
         #[derive(Default)]
         struct SkippingSink(AtomicUsize);
         impl GpuFrameSink for SkippingSink {
-            fn copy_in(&self, _: usize, _: GpuFrame<'_>) -> Result<(), GpuFrameError> {
+            fn copy_in(
+                &self,
+                _: CefViewId,
+                _: usize,
+                _: GpuFrame<'_>,
+            ) -> Result<(), GpuFrameError> {
                 match self.0.fetch_add(1, Ordering::Relaxed) {
                     0 | 2 => Err(GpuFrameError::Skip),
                     _ => Ok(()),
                 }
+            }
+            fn release_view(&self, _: CefViewId) {
+                unreachable!("no view closes");
             }
         }
 
@@ -912,7 +1171,8 @@ mod tests {
             copy(&helper, next, file.as_fd()).unwrap(),
             CopyOutcome::Skipped
         );
-        let mut slots = slots.lock().unwrap();
+        let mut tables = slots.lock().unwrap();
+        let slots = first(&mut tables);
         let stamp = SlotFrame {
             generation: request.generation,
             extent: request.extent,
@@ -932,19 +1192,26 @@ mod tests {
         slots.accept_notice(request.slot, stamp).unwrap();
     }
 
-    fn slots(request: Request) -> Arc<Mutex<SlotTable>> {
-        Arc::new(Mutex::new(SlotTable::new(
+    fn slots(request: Request) -> Arc<Mutex<ViewSlotTables>> {
+        Arc::new(Mutex::new(ViewSlotTables::launched(
             request.generation,
             request.extent,
         )))
     }
 
+    fn first(tables: &mut ViewSlotTables) -> &mut SlotTable {
+        tables.table(CefViewId::FIRST).unwrap()
+    }
+
     #[derive(Default)]
     struct CountingSink(AtomicUsize);
     impl GpuFrameSink for CountingSink {
-        fn copy_in(&self, _: usize, _: GpuFrame<'_>) -> Result<(), GpuFrameError> {
+        fn copy_in(&self, _: CefViewId, _: usize, _: GpuFrame<'_>) -> Result<(), GpuFrameError> {
             self.0.fetch_add(1, Ordering::Relaxed);
             Ok(())
+        }
+        fn release_view(&self, _: CefViewId) {
+            unreachable!("no view closes");
         }
     }
 
@@ -987,9 +1254,7 @@ mod tests {
                     copy(&helper, request, file.as_fd()).unwrap(),
                     CopyOutcome::Copied
                 );
-                slots
-                    .lock()
-                    .unwrap()
+                first(&mut slots.lock().unwrap())
                     .accept_notice(
                         request.slot,
                         SlotFrame {
@@ -1000,7 +1265,7 @@ mod tests {
                     )
                     .unwrap();
                 // Ownership remains decisive even for an otherwise valid old request.
-                slots.lock().unwrap().resize(request.generation + 1, [6, 5]);
+                first(&mut slots.lock().unwrap()).resize(request.generation + 1, [6, 5]);
             }
             assert_eq!(
                 copy(&helper, candidate, file.as_fd()),
@@ -1037,7 +1302,8 @@ mod tests {
         let worker = CopyWorker::start(host, sink.clone(), Arc::clone(&slots)).unwrap();
         let file = File::open("/dev/null").unwrap();
         {
-            let mut slots = slots.lock().unwrap();
+            let mut tables = slots.lock().unwrap();
+            let slots = first(&mut tables);
             slots.resize(intermediate.generation, intermediate.extent);
             slots.resize(next.generation, next.extent);
         }
@@ -1060,7 +1326,8 @@ mod tests {
     fn a_recycle_waiting_for_its_ack_keeps_its_slot_and_extent_leased() {
         let request = request();
         let slots = slots(request);
-        let mut slots = slots.lock().unwrap();
+        let mut tables = slots.lock().unwrap();
+        let slots = first(&mut tables);
         slots.begin_copy(request).unwrap();
         slots.finish_copy(request, &Ok(()));
         slots
@@ -1093,7 +1360,8 @@ mod tests {
     fn a_notice_cannot_lend_a_slot_whose_copy_was_replaced() {
         let request = request();
         let slots = slots(request);
-        let mut slots = slots.lock().unwrap();
+        let mut tables = slots.lock().unwrap();
+        let slots = first(&mut tables);
         slots.begin_copy(request).unwrap();
         slots.finish_copy(request, &Ok(()));
         let next = Request {
@@ -1118,5 +1386,204 @@ mod tests {
                 },
             )
             .unwrap();
+    }
+
+    #[derive(Default)]
+    struct RecordingSink(Mutex<Vec<(CefViewId, usize, [u32; 2])>>);
+    impl GpuFrameSink for RecordingSink {
+        fn copy_in(
+            &self,
+            view: CefViewId,
+            slot: usize,
+            frame: GpuFrame<'_>,
+        ) -> Result<(), GpuFrameError> {
+            self.0.lock().unwrap().push((view, slot, frame.extent));
+            Ok(())
+        }
+        fn release_view(&self, _: CefViewId) {}
+    }
+
+    fn view_request(view: CefViewId, slot: u32, extent: [u32; 2], sequence: u64) -> Request {
+        Request {
+            view,
+            slot,
+            extent,
+            stride: extent[0] * 4,
+            offset: 0,
+            generation: 1,
+            sequence,
+            ..request()
+        }
+    }
+
+    #[test]
+    fn copies_land_in_the_slot_table_of_their_view() {
+        let second = CefViewId::FIRST.next().unwrap();
+        let (host, helper) = crate::cef_frames::pair().unwrap();
+        let tables = Arc::new(Mutex::new(ViewSlotTables::launched(1, [7, 5])));
+        tables.lock().unwrap().create(second, 1, [3, 9]).unwrap();
+        let sink = Arc::new(RecordingSink::default());
+        let worker = CopyWorker::start(host, sink.clone(), Arc::clone(&tables)).unwrap();
+        let file = File::open("/dev/null").unwrap();
+        // Sequences are per view: both views copy their own first frame into slot 0.
+        for request in [
+            view_request(CefViewId::FIRST, 0, [7, 5], 1),
+            view_request(second, 0, [3, 9], 1),
+            view_request(second, 1, [3, 9], 2),
+        ] {
+            assert_eq!(
+                copy(&helper, request, file.as_fd()),
+                Ok(CopyOutcome::Copied)
+            );
+        }
+        assert_eq!(
+            *sink.0.lock().unwrap(),
+            [
+                (CefViewId::FIRST, 0, [7, 5]),
+                (second, 0, [3, 9]),
+                (second, 1, [3, 9]),
+            ]
+        );
+        let stamp = |request: Request| SlotFrame {
+            generation: request.generation,
+            extent: request.extent,
+            sequence: request.sequence,
+        };
+        // A copy of the first view does not match the second view's viewport.
+        assert_eq!(
+            copy(&helper, view_request(second, 2, [7, 5], 3), file.as_fd()),
+            Err(CopyFault::ProtocolViolation)
+        );
+        drop(worker);
+
+        let (host, helper) = crate::cef_frames::pair().unwrap();
+        let tables = Arc::new(Mutex::new(ViewSlotTables::launched(1, [7, 5])));
+        tables.lock().unwrap().create(second, 1, [3, 9]).unwrap();
+        let sink = Arc::new(RecordingSink::default());
+        let worker = CopyWorker::start(host, sink.clone(), Arc::clone(&tables)).unwrap();
+        let first_copy = view_request(CefViewId::FIRST, 0, [7, 5], 1);
+        for request in [first_copy, view_request(second, 0, [3, 9], 1)] {
+            assert_eq!(
+                copy(&helper, request, file.as_fd()),
+                Ok(CopyOutcome::Copied)
+            );
+        }
+        {
+            let mut tables = tables.lock().unwrap();
+            first(&mut tables)
+                .accept_notice(first_copy.slot, stamp(first_copy))
+                .unwrap();
+            // The second view grows: the first view's lease and viewport stay.
+            tables.table(second).unwrap().resize(2, [4, 9]);
+        }
+        // The extent change waits only for the second view's own leases.
+        let grown = Request {
+            generation: 2,
+            ..view_request(second, 1, [4, 9], 2)
+        };
+        assert_eq!(copy(&helper, grown, file.as_fd()), Ok(CopyOutcome::Copied));
+        let next_first = view_request(CefViewId::FIRST, 1, [7, 5], 2);
+        assert_eq!(
+            copy(&helper, next_first, file.as_fd()),
+            Ok(CopyOutcome::Copied)
+        );
+        // The first view's published slot is still leased to the presenter.
+        assert_eq!(
+            copy(
+                &helper,
+                view_request(CefViewId::FIRST, 0, [7, 5], 3),
+                file.as_fd()
+            ),
+            Err(CopyFault::ProtocolViolation)
+        );
+        assert!(matches!(
+            worker.protocol_violation(),
+            Some(WebError::Limit("GPU copy slot is not owned by the helper"))
+        ));
+        assert_eq!(
+            *sink.0.lock().unwrap(),
+            [
+                (CefViewId::FIRST, 0, [7, 5]),
+                (second, 0, [3, 9]),
+                (second, 1, [4, 9]),
+                (CefViewId::FIRST, 1, [7, 5]),
+            ]
+        );
+    }
+
+    #[test]
+    fn copy_for_a_closing_or_closed_view_is_skipped_and_for_an_unissued_view_is_a_violation() {
+        let second = CefViewId::FIRST.next().unwrap();
+        let third = second.next().unwrap();
+        let (host, helper) = crate::cef_frames::pair().unwrap();
+        let tables = Arc::new(Mutex::new(ViewSlotTables::launched(1, [7, 5])));
+        let sink = Arc::new(RecordingSink::default());
+        let worker = CopyWorker::start(host, sink.clone(), Arc::clone(&tables)).unwrap();
+        worker.create_view(second, 1, [3, 9]).unwrap();
+        let file = File::open("/dev/null").unwrap();
+        assert_eq!(
+            copy(&helper, view_request(second, 0, [3, 9], 1), file.as_fd()),
+            Ok(CopyOutcome::Copied)
+        );
+        worker.close_view(second).unwrap();
+        assert_eq!(
+            copy(&helper, view_request(second, 1, [3, 9], 2), file.as_fd()),
+            Ok(CopyOutcome::SkippedViewport)
+        );
+        worker.release_view(second).unwrap();
+        assert!(tables.lock().unwrap().table(second).is_none());
+        assert_eq!(
+            copy(&helper, view_request(second, 1, [3, 9], 2), file.as_fd()),
+            Ok(CopyOutcome::SkippedViewport)
+        );
+        assert_eq!(
+            copy(
+                &helper,
+                view_request(CefViewId::FIRST, 0, [7, 5], 1),
+                file.as_fd()
+            ),
+            Ok(CopyOutcome::Copied)
+        );
+        assert_eq!(sink.0.lock().unwrap().len(), 2);
+        assert!(worker.protocol_violation().is_none());
+        assert_eq!(
+            copy(&helper, view_request(third, 0, [3, 9], 1), file.as_fd()),
+            Err(CopyFault::ProtocolViolation)
+        );
+        assert!(matches!(
+            worker.protocol_violation(),
+            Some(WebError::Limit("GPU copy for an unissued view"))
+        ));
+        assert_eq!(sink.0.lock().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn closing_a_view_during_its_copy_is_a_violation_and_keeps_the_table() {
+        let second = CefViewId::FIRST.next().unwrap();
+        let mut tables = ViewSlotTables::launched(1, [7, 5]);
+        tables.create(second, 1, [3, 9]).unwrap();
+        tables.close(second).unwrap();
+        let mut copying = view_request(second, 0, [3, 9], 1);
+        // Admitted before the close; the closing marker only skips later copies.
+        assert_eq!(
+            tables.table(second).unwrap().begin_copy(copying),
+            Ok(CopyAdmission::Copy)
+        );
+        assert!(matches!(
+            tables.remove(second),
+            Err(WebError::Limit("GPU view closed during its copy"))
+        ));
+        assert!(tables.table(second).is_some());
+        tables.finish_copy(copying, &Ok(()));
+        tables.remove(second).unwrap();
+        assert!(tables.table(second).is_none());
+        copying.sequence += 1;
+        assert_eq!(tables.begin_copy(copying), Ok(CopyAdmission::SkipViewport));
+        assert!(matches!(
+            tables.remove(second),
+            Err(WebError::Limit(
+                "GPU slot table of a closed view is missing"
+            ))
+        ));
     }
 }

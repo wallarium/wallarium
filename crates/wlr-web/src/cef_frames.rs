@@ -5,7 +5,7 @@
 use crate::{
     CefDocumentState, CefFrameIdentity, CefInstanceId, CefViewId, WebError,
     cef_damage::{Damage, Rect},
-    cef_gpu_frames::{SlotFrame, SlotTable},
+    cef_gpu_frames::{SlotFrame, SlotTable, ViewSlotTables},
     cef_ipc::{CanvasId, Header, OwnedPaint, PaintPixels, PaintStorage, frame_bytes},
 };
 use rustix::{fs, io, net};
@@ -1154,7 +1154,8 @@ pub(crate) struct FrameReceiver {
     base: Option<CanvasId>,
     lent: Option<CanvasId>,
     lent_gpu: Option<Notice>,
-    gpu_slots: Option<Arc<Mutex<SlotTable>>>,
+    /// The instance's slot tables on the GPU frame path; this view uses its own.
+    gpu_slots: Option<Arc<Mutex<ViewSlotTables>>>,
     /// Last paint the consumer marked uploaded, and every canvas change since it.
     /// Upload damage is a conservative union of all copied notices, including
     /// paints recycled without upload.
@@ -1202,16 +1203,24 @@ impl FrameReceiver {
             metrics: crate::cef_metrics::IoMetrics::new("pread", crate::cef_metrics::enabled()),
         }
     }
-    pub(crate) fn allow_gpu(&mut self, slots: Arc<Mutex<SlotTable>>) {
-        self.gpu_slots = Some(slots);
+    /// Receives GPU paints copied into this view's table among `tables`.
+    pub(crate) fn allow_gpu(&mut self, tables: Arc<Mutex<ViewSlotTables>>) {
+        self.gpu_slots = Some(tables);
+    }
+    /// Runs `use_table` on this view's slot table on the GPU frame path.
+    fn gpu_table<R>(&self, use_table: impl FnOnce(&mut SlotTable) -> R) -> Option<R> {
+        let mut tables = self
+            .gpu_slots
+            .as_ref()?
+            .lock()
+            .expect("GPU frame slot table mutex poisoned");
+        let table = tables
+            .table(self.view)
+            .expect("an open view's slot table lives until its view-closed status, after its receiver is gone");
+        Some(use_table(table))
     }
     pub(crate) fn resize_gpu(&mut self, generation: u64, extent: [u32; 2]) {
-        if let Some(slots) = &self.gpu_slots {
-            slots
-                .lock()
-                .expect("GPU frame slot table mutex poisoned")
-                .resize(generation, extent);
-        }
+        self.gpu_table(|table| table.resize(generation, extent));
     }
     pub(crate) fn disable_gpu(&mut self) {
         self.gpu_slots = None;
@@ -1261,12 +1270,9 @@ impl FrameReceiver {
         self.lent = None;
         self.lease_state.store(0, Ordering::Release);
         if let Some(notice) = self.lent_gpu.take()
-            && let (Some(gpu), Some(slots)) = (notice.gpu, &self.gpu_slots)
+            && let Some(gpu) = notice.gpu
+            && self.gpu_table(|table| table.recycle(gpu.slot)).is_some()
         {
-            slots
-                .lock()
-                .expect("GPU frame slot table mutex poisoned")
-                .recycle(gpu.slot);
             self.ack = Some(notice);
             self.flush_ack(channel)?;
         }
@@ -1296,15 +1302,11 @@ impl FrameReceiver {
     fn flush_ack(&mut self, channel: &FrameChannel) -> Result<bool, WebError> {
         if let Some(notice) = self.ack {
             let send_ack = || channel.send_ack(notice);
-            let sent = if let Some(gpu) = notice.gpu
-                && let Some(slots) = &self.gpu_slots
-            {
-                slots
-                    .lock()
-                    .expect("GPU frame slot table mutex poisoned")
-                    .ack(gpu.slot, send_ack)?
-            } else {
-                send_ack()?
+            let sent = match notice.gpu {
+                Some(gpu) if self.gpu_slots.is_some() => self
+                    .gpu_table(|table| table.ack(gpu.slot, send_ack))
+                    .expect("this arm has the slot tables")?,
+                _ => send_ack()?,
             };
             if !sent {
                 return Ok(false);
@@ -1404,20 +1406,20 @@ impl FrameReceiver {
                 if let Some(file) = &file {
                     validate_file(file, notice.bytes as usize)?;
                 } else {
-                    let (Some(slots), Some(gpu)) = (&self.gpu_slots, notice.gpu) else {
-                        return Err(WebError::Limit("unexpected GPU frame publication"));
-                    };
-                    slots
-                        .lock()
-                        .expect("GPU frame slot table mutex poisoned")
-                        .accept_notice(
+                    let gpu = notice
+                        .gpu
+                        .ok_or(WebError::Limit("unexpected GPU frame publication"))?;
+                    self.gpu_table(|table| {
+                        table.accept_notice(
                             gpu.slot,
                             SlotFrame {
                                 generation: notice.generation,
                                 extent: [notice.width, notice.height],
                                 sequence: gpu.copy_sequence,
                             },
-                        )?;
+                        )
+                    })
+                    .ok_or(WebError::Limit("unexpected GPU frame publication"))??;
                 }
                 if notice.generation < generation {
                     self.ack = Some(notice);
@@ -1473,7 +1475,8 @@ impl FrameReceiver {
                         .gpu
                         .ok_or(WebError::Limit("missing GPU publication slot"))?;
                     let pixels = PaintStorage::Gpu(crate::GpuSlot {
-                        index: gpu.slot as usize,
+                        view: self.view,
+                        index: gpu.slot,
                         extent: [notice.width, notice.height],
                     });
                     let paint = self.finish(notice, pixels)?;
@@ -1843,21 +1846,28 @@ mod tests {
 
         struct Sink;
         impl GpuFrameSink for Sink {
-            fn copy_in(&self, _: usize, _: GpuFrame<'_>) -> Result<(), GpuFrameError> {
+            fn copy_in(
+                &self,
+                _: CefViewId,
+                _: usize,
+                _: GpuFrame<'_>,
+            ) -> Result<(), GpuFrameError> {
                 Ok(())
             }
+            fn release_view(&self, _: CefViewId) {}
         }
 
         const SLOT: u32 = cef_gpu_frames::SLOTS - 1;
         let (host, helper) = pair().unwrap();
         let mut sender = OneViewSender::new(helper, 0);
         let mut receiver = OneViewReceiver::new(host, 0);
-        let slots = Arc::new(Mutex::new(SlotTable::new(1, [2, 2])));
+        let slots = Arc::new(Mutex::new(ViewSlotTables::launched(1, [2, 2])));
         receiver.allow_gpu(Arc::clone(&slots));
         let (host, helper) = pair().unwrap();
         let _worker = CopyWorker::start(host, Arc::new(Sink), slots).unwrap();
         let source = File::open("/dev/null").unwrap();
         let request = Request {
+            view: CefViewId::FIRST,
             slot: SLOT,
             extent: [2, 2],
             stride: 8,
@@ -1892,7 +1902,8 @@ mod tests {
         assert_eq!(
             paint.gpu_slot(),
             Some(crate::GpuSlot {
-                index: SLOT as usize,
+                view: CefViewId::FIRST,
+                index: SLOT,
                 extent: [2, 2]
             })
         );
@@ -2001,7 +2012,7 @@ mod tests {
         ] {
             let (host, helper) = pair().unwrap();
             let mut receiver = OneViewReceiver::new(host, 0);
-            let mut slots = SlotTable::new(1, [1, 1]);
+            let mut slots = ViewSlotTables::launched(1, [1, 1]);
             if copied {
                 slots.record_fixture_copy(0, [1, 1]);
             }
@@ -2039,7 +2050,7 @@ mod tests {
 
         let (host, helper) = pair().unwrap();
         let mut receiver = OneViewReceiver::new(host, 0);
-        let mut slots = SlotTable::new(1, [1, 1]);
+        let mut slots = ViewSlotTables::launched(1, [1, 1]);
         slots.record_fixture_copy(0, [1, 1]);
         receiver.allow_gpu(Arc::new(Mutex::new(slots)));
         raw_packet(&helper, &pending.encode(), &[]);
@@ -2071,7 +2082,7 @@ mod tests {
         let (host, helper) = pair().unwrap();
         let instance = CefInstanceId::fresh().unwrap();
         let mut receiver = OneViewReceiver::with_identity(host, 0, instance, CefViewId::FIRST, 0);
-        let mut slots = SlotTable::new(1, [1, 1]);
+        let mut slots = ViewSlotTables::launched(1, [1, 1]);
         slots.record_fixture_copy(0, [1, 1]);
         let slots = Arc::new(Mutex::new(slots));
         receiver.allow_gpu(Arc::clone(&slots));
@@ -2095,6 +2106,8 @@ mod tests {
         slots
             .lock()
             .unwrap()
+            .table(CefViewId::FIRST)
+            .unwrap()
             .accept_notice(
                 0,
                 SlotFrame {
@@ -2114,19 +2127,26 @@ mod tests {
 
         struct Sink;
         impl GpuFrameSink for Sink {
-            fn copy_in(&self, _: usize, _: GpuFrame<'_>) -> Result<(), GpuFrameError> {
+            fn copy_in(
+                &self,
+                _: CefViewId,
+                _: usize,
+                _: GpuFrame<'_>,
+            ) -> Result<(), GpuFrameError> {
                 Ok(())
             }
+            fn release_view(&self, _: CefViewId) {}
         }
 
         let (host, helper) = pair().unwrap();
         let mut receiver = OneViewReceiver::new(host, 0);
-        let slots = Arc::new(Mutex::new(SlotTable::new(1, [1, 1])));
+        let slots = Arc::new(Mutex::new(ViewSlotTables::launched(1, [1, 1])));
         receiver.allow_gpu(Arc::clone(&slots));
         let (copy_host, copy_peer) = pair().unwrap();
         let _worker = CopyWorker::start(copy_host, Arc::new(Sink), slots).unwrap();
         let fd = File::open("/dev/null").unwrap();
         let old = Request {
+            view: CefViewId::FIRST,
             slot: 0,
             extent: [1, 1],
             stride: 4,
@@ -2155,6 +2175,7 @@ mod tests {
 
         // The copy channel can reach the host before it drains the old Notice.
         let next = Request {
+            view: CefViewId::FIRST,
             slot: 1,
             generation: 2,
             extent: [2, 1],
@@ -2202,6 +2223,7 @@ mod tests {
         assert_eq!(
             paint.gpu_slot(),
             Some(crate::GpuSlot {
+                view: CefViewId::FIRST,
                 index: 1,
                 extent: [2, 1]
             })
@@ -2212,6 +2234,7 @@ mod tests {
         ));
         receiver.recycle(paint).unwrap();
         let reuse = Request {
+            view: CefViewId::FIRST,
             slot: old.slot,
             sequence: 3,
             ..next

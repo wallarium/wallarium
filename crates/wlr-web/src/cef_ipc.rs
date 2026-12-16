@@ -24,7 +24,7 @@ pub(crate) const CLOSE_VIEW_BYTES: usize = 16;
 /// `WLSV`: signature, view.
 pub(crate) const SOUND_VIEW_BYTES: usize = 8;
 /// Views one instance holds at once (decision `web/browser-scope-limits-follow-views`).
-pub(crate) const MAX_VIEWS: usize = 5;
+pub const MAX_VIEWS: usize = 5;
 pub(crate) const MAX_WIDTH: u32 = 8192;
 pub(crate) const MAX_HEIGHT: u32 = 8192;
 pub(crate) const MAX_FRAME_BYTES: usize = 16 * 1024 * 1024 * 4;
@@ -128,8 +128,10 @@ pub enum PaintDamage {
 #[cfg(target_os = "linux")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct GpuSlot {
-    /// Index passed to the session's GPU frame sink.
-    pub index: usize,
+    /// View whose slots the sink copied into.
+    pub view: CefViewId,
+    /// Index among the view's slots passed to the session's GPU frame sink.
+    pub index: u32,
     /// Physical frame dimensions in pixels.
     pub extent: [u32; 2],
 }

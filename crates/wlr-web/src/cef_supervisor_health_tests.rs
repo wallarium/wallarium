@@ -1619,33 +1619,6 @@ fn scope_limit_failures_refuse_the_view_or_fail_the_instance() {
     peer.retire();
 }
 
-#[test]
-fn create_view_refuses_on_the_gpu_frame_path() {
-    struct Sink;
-    impl crate::GpuFrameSink for Sink {
-        fn copy_in(&self, _: usize, _: crate::GpuFrame<'_>) -> Result<(), crate::GpuFrameError> {
-            Ok(())
-        }
-    }
-    let mut peer = Peer::scoped();
-    let (host, _helper) = crate::cef_frames::pair().unwrap();
-    let slots = Arc::new(Mutex::new(cef_gpu_frames::SlotTable::new(1, [2, 2])));
-    peer.owner.instance.gpu_worker = Some(CopyWorker::start(host, Arc::new(Sink), slots).unwrap());
-    let before = peer.owner.views.ids.clone();
-    assert!(matches!(
-        peer.owner.create_view(small_viewport()),
-        Err(WebError::Limit(
-            "additional browser views need the CPU frame path"
-        ))
-    ));
-    assert_eq!(peer.owner.views.ids, before);
-    assert_eq!(peer.owner.views.open.len(), 1);
-    assert!(!peer.owner.instance.priority.pending());
-    assert!(peer.written().is_empty());
-    peer.owner.instance.gpu_worker.take();
-    peer.retire();
-}
-
 /// Open and closing views hold places: a closed view's place is free only after
 /// the helper reports its browser gone, and a refusal writes nothing.
 #[test]

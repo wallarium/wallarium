@@ -155,7 +155,7 @@ pub enum WebError {
 }
 
 mod cef_ipc;
-pub use cef_ipc::{OwnedPaint, PaintDamage, PaintPixels};
+pub use cef_ipc::{MAX_VIEWS as CEF_MAX_VIEWS, OwnedPaint, PaintDamage, PaintPixels};
 
 #[cfg(target_os = "linux")]
 #[allow(
