@@ -958,6 +958,7 @@ mod tests {
             clear_color: [0.; 4],
             bloom: None,
             parallax: None,
+            camera_zoom: wlr_content::CameraZoom::ONE,
             shake: None,
             images: vec![],
             particles: vec![],

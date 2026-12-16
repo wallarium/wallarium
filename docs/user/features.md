@@ -35,7 +35,7 @@ the exact limits are in [Details](#details).
 - [x] Camera
   - [x] Parallax
   - [x] Shake
-  - [ ] Zoom
+  - [x] Zoom
   - [ ] Path
 - [x] Audio
   - [x] Loop
@@ -132,7 +132,7 @@ How to read the list:
 
 - [x] Parallax (see Effects)
 - [x] Camera shake
-- [ ] Camera zoom (ignored: the scene is drawn without it)
+- [x] Camera zoom (partial: a zoom below 1 and an animated zoom are refused)
 - [ ] Camera paths
 
 #### Audio

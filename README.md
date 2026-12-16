@@ -210,7 +210,7 @@ Pick the one that suits your desktop; the numbers above should help.
 - **Web wallpapers are experimental.** Pages with heavy canvas or WebGL effects can be very slow,
   and each monitor runs its own browser, so two monitors cost twice as much.
 - **Not every scene works.** Some particle operators, shader features, 3D-tilted layers, 3D models
-  and video textures inside scenes are still missing, and camera zoom is ignored.
+  and video textures inside scenes are still missing.
   If the engine detects an unsupported feature during the scene load check, the picker marks the
   scene as **Not supported** and shows the reason before you apply it; a scene with puppet physics
   is marked **Partially supported** and names what is not played. See

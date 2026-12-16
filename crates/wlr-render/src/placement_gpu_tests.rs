@@ -1,4 +1,4 @@
-//! Placement on the output: contain, stretch, cover position and visible crop.
+//! Placement on the output: contain, stretch, cover position, camera zoom and visible crop.
 use std::time::Duration;
 
 use super::*;
@@ -33,17 +33,22 @@ fn differing(expected: &[u8], actual: &[u8]) -> usize {
 /// Scene 320x200 (16:10): a gray middle framed by 24-unit strips, left red,
 /// right blue, top green, bottom yellow (left/right take the corners).
 fn edge_scene() -> Scene {
+    textured_scene(|x, y| match () {
+        () if x < 24 => RED,
+        () if x >= 320 - 24 => BLUE,
+        () if y < 24 => GREEN,
+        () if y >= 200 - 24 => YELLOW,
+        () => GRAY,
+    })
+}
+
+/// Scene 320x200 whose one opaque layer shows `pixel(x, y)` per scene unit.
+fn textured_scene(pixel: impl Fn(u32, u32) -> [u8; 4]) -> Scene {
     let (width, height) = (320u32, 200u32);
     let mut rgba = Vec::with_capacity((width * height * 4) as usize);
     for y in 0..height {
         for x in 0..width {
-            rgba.extend(match () {
-                () if x < 24 => RED,
-                () if x >= width - 24 => BLUE,
-                () if y < 24 => GREEN,
-                () if y >= height - 24 => YELLOW,
-                () => GRAY,
-            });
+            rgba.extend(pixel(x, y));
         }
     }
     let (_, mut scene) = super::visible_crop_gpu_tests::scenes().swap_remove(0);
@@ -300,6 +305,162 @@ fn visible_crop_is_exact_under_contain_stretch_and_position() {
                     let count = differing(&expected, &actual);
                     assert_eq!(count, 0, "{name} {placement:?} {size:?} at {time:?}");
                 }
+            }
+        }
+    }
+}
+
+/// A 16-unit checkerboard whose colour also encodes the position, so a shift
+/// or a wrong window shows up in every cell.
+fn checker_scene() -> Scene {
+    textured_scene(|x, y| {
+        let dark = (x / 16 + y / 16) % 2 == 0;
+        [
+            (x * 255 / 319) as u8,
+            (y * 255 / 199) as u8,
+            if dark { 32 } else { 224 },
+            255,
+        ]
+    })
+}
+
+fn zoom(value: f32) -> wlr_content::CameraZoom {
+    wlr_content::CameraZoom::new(value).expect("zoom in 1..=16")
+}
+
+/// The largest channel difference between the zoomed frame and the central
+/// window of the unzoomed frame rendered at twice the size: zoom 2 on `size`
+/// samples the scene at the same points as zoom 1 on `2 * size`.
+fn central_window_difference(zoomed: &[u8], wide: &[u8], size: [u32; 2]) -> u8 {
+    let wide_size = [size[0] * 2, size[1] * 2];
+    let mut worst = 0u8;
+    for y in 0..size[1] {
+        for x in 0..size[0] {
+            let a = pixel(zoomed, size, x, y);
+            let b = pixel(wide, wide_size, x + size[0] / 2, y + size[1] / 2);
+            for channel in 0..4 {
+                worst = worst.max(a[channel].abs_diff(b[channel]));
+            }
+        }
+    }
+    worst
+}
+
+/// Camera zoom 2 shows the central half of the scene on each axis, stretched
+/// over the whole output, under cover, contain and stretch alike.
+#[test]
+fn zoomed_scene_shows_central_window() {
+    let gpu = Gpu::new(Gpu::instance(), None).expect("Vulkan GPU required");
+    let plain = checker_scene();
+    let mut zoomed_scene = checker_scene();
+    zoomed_scene.camera_zoom = zoom(2.);
+    let size = [320, 200];
+    let wide = placed(&gpu, &plain, Placement::default(), [640, 400]);
+    for placement in [Placement::default(), fit(Fit::Contain), fit(Fit::Stretch)] {
+        let zoomed = placed(&gpu, &zoomed_scene, placement, size);
+        let worst = central_window_difference(&zoomed, &wide, size);
+        assert!(
+            worst <= 2,
+            "{placement:?}: central window differs by {worst}"
+        );
+    }
+    // The output's corners show the scene units at a quarter from each edge.
+    let zoomed = placed(&gpu, &zoomed_scene, Placement::default(), size);
+    let unzoomed = placed(&gpu, &plain, Placement::default(), size);
+    assert_eq!(
+        pixel(&zoomed, size, 0, 0),
+        pixel(&wide, [640, 400], 160, 100)
+    );
+    assert_ne!(pixel(&zoomed, size, 0, 0), pixel(&unzoomed, size, 0, 0));
+    // A contain margin of the unzoomed scene shows the scene once zoomed.
+    let frame = placed(&gpu, &zoomed_scene, fit(Fit::Contain), WIDE);
+    assert_ne!(pixel(&frame, WIDE, 10, 90), BLACK, "zoom fills the margin");
+}
+
+/// One white eight-unit particle in the middle of a dark 320x200 scene.
+fn particle_scene(bloom: bool) -> Scene {
+    let mut scene = textured_scene(|x, y| [(x * 120 / 319) as u8, (y * 120 / 199) as u8, 40, 255]);
+    let mut system = crate::particles::layer_test_system();
+    system.perspective = false;
+    system.max_count = 1;
+    system.rate = 1.;
+    system.lifetime = [100.; 2];
+    system.velocity_min = [0.; 3];
+    system.velocity_max = [0.; 3];
+    // Authored size 16 is an eight-unit quad (see the production fixture).
+    system.size = [16.; 2];
+    system.fade_in = 0.;
+    scene.particles = vec![system];
+    scene.bloom = bloom.then_some(BloomSettings {
+        strength: 0.,
+        threshold: 1.,
+    });
+    scene
+}
+
+/// Particles and the bloom present take the same zoomed transform as the
+/// layers: the zoomed frame is the central window of the unzoomed frame, and
+/// the particle doubles in size.
+#[test]
+fn zoomed_bloom_and_particles_follow_zoom() {
+    let gpu = Gpu::new(Gpu::instance(), None).expect("Vulkan GPU required");
+    let size = [320, 200];
+    let time = Duration::from_secs(1);
+    let render = |scene: &Scene, size| {
+        let mut renderer =
+            SceneRenderer::new(&gpu, scene, wgpu::TextureFormat::Rgba8Unorm).expect("scene");
+        rendered(&gpu, &mut renderer, size, time)
+    };
+    for bloom in [false, true] {
+        let plain = particle_scene(bloom);
+        let mut zoomed_scene = particle_scene(bloom);
+        zoomed_scene.camera_zoom = zoom(2.);
+        let wide = render(&plain, [640, 400]);
+        let zoomed = render(&zoomed_scene, size);
+        let worst = central_window_difference(&zoomed, &wide, size);
+        assert!(
+            worst <= 2,
+            "bloom={bloom}: central window differs by {worst}"
+        );
+        // Scene 320x200 on 320x200: the eight-unit particle covers 8 pixels
+        // unzoomed and 16 pixels zoomed, both centred.
+        let unzoomed = render(&plain, size);
+        let white = [255; 4];
+        assert_eq!(pixel(&unzoomed, size, 160, 100), white, "bloom={bloom}");
+        assert_eq!(pixel(&zoomed, size, 160, 100), white, "bloom={bloom}");
+        assert_ne!(pixel(&unzoomed, size, 166, 100), white, "bloom={bloom}");
+        assert_eq!(pixel(&zoomed, size, 166, 100), white, "bloom={bloom}");
+        assert_ne!(pixel(&zoomed, size, 170, 100), white, "bloom={bloom}");
+    }
+}
+
+/// Visible crop under zoom: poison against off, byte for byte.
+#[test]
+fn visible_crop_is_exact_under_zoom() {
+    let gpu = Gpu::new(Gpu::instance(), None).expect("Vulkan GPU required");
+    let sizes = [[160, 100], [252, 108], [90, 160]];
+    let placements = [
+        Placement::default(),
+        fit(Fit::Contain),
+        Placement::new(Fit::Cover, [0., 1.]).expect("position"),
+    ];
+    for (name, mut scene) in super::visible_crop_gpu_tests::scenes() {
+        scene.camera_zoom = zoom(1.7);
+        for placement in placements {
+            let mut whole =
+                SceneRenderer::new(&gpu, &scene, wgpu::TextureFormat::Rgba8Unorm).expect("scene");
+            whole.set_visible_crop(VisibleCrop::Off);
+            whole.set_placement(placement);
+            let mut cropped =
+                SceneRenderer::new(&gpu, &scene, wgpu::TextureFormat::Rgba8Unorm).expect("scene");
+            cropped.set_visible_crop(VisibleCrop::Poison);
+            cropped.set_placement(placement);
+            for size in sizes {
+                cropped.set_visible_outputs(&[size]).expect("size");
+                let actual = rendered(&gpu, &mut cropped, size, Duration::from_millis(7_700));
+                let expected = rendered(&gpu, &mut whole, size, Duration::from_millis(7_700));
+                let count = differing(&expected, &actual);
+                assert_eq!(count, 0, "{name} {placement:?} {size:?}");
             }
         }
     }

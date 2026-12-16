@@ -133,6 +133,7 @@ fn static_scene() -> wlr_content::Scene {
         property_modules: vec![],
         bloom: None,
         parallax: None,
+        camera_zoom: wlr_content::CameraZoom::ONE,
         shake: Some(CameraShake {
             amplitude: 16.,
             roughness: 0.,

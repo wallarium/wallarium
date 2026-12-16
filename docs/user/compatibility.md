@@ -45,7 +45,7 @@ Supported, in short (details and limits: [supported features](features.md)):
   `upright` sprites, trails and ropes, and particles that are pulled towards or pushed away from
   the mouse cursor;
 - text layers with fonts, including system font aliases;
-- puppet (skeletal) animation, lighting, camera shake and parallax;
+- puppet (skeletal) animation, lighting, camera shake, parallax and zoom;
 - sound objects, including several files played in order, and audio-reactive effects;
 - property animation, user properties and presets;
 - SceneScript, run in a sandboxed worker;
@@ -62,6 +62,7 @@ Refused (the reason names the feature):
 - 3D model objects;
 - video files used as textures inside a scene;
 - volumetric lights;
+- camera zoom below 1 and animated camera zoom;
 - text in scripts other than Latin, Cyrillic, Arabic and CJK, Arabic mixed with left-to-right text,
   non-zero letter or line spacing, variable fonts;
 - animated PNG and WebP images;
@@ -74,7 +75,6 @@ Shown as partially supported (the picker names what is not played):
 
 Ignored without a refusal (the scene plays, but differs from Wallpaper Engine):
 
-- camera zoom;
 - the HDR bloom settings (the standard bloom is used);
 - a particle emitter placed on a control point that follows the mouse emits from its own origin.
 

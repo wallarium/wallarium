@@ -447,6 +447,7 @@ mod offscreen {
         Scene {
             draw_order: None,
             parallax: None,
+            camera_zoom: wlr_content::CameraZoom::ONE,
             shake: None,
             width: extent[0],
             height: extent[1],

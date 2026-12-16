@@ -342,6 +342,7 @@ fn fireworks_child_executes_at_exact_death_location_through_actual_renderer() {
     let scene = Scene {
         draw_order: None,
         parallax: None,
+        camera_zoom: wlr_content::CameraZoom::ONE,
         shake: None,
         width: 4,
         height: 1,

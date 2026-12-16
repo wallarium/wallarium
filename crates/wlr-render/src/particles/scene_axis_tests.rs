@@ -168,6 +168,7 @@ fn assert_visible_pointer_attraction(gpu: &Gpu, system: ParticleSystem, emitter_
         property_modules: Vec::new(),
         bloom: None,
         parallax: None,
+        camera_zoom: wlr_content::CameraZoom::ONE,
         shake: None,
     };
     let mut renderer = crate::SceneRenderer::new(gpu, &scene, wgpu::TextureFormat::Rgba8Unorm)

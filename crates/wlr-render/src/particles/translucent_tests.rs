@@ -27,6 +27,7 @@ fn scene(blends: [ParticleBlend; 2]) -> Scene {
     Scene {
         draw_order: None,
         parallax: None,
+        camera_zoom: wlr_content::CameraZoom::ONE,
         shake: None,
         width: 1,
         height: 1,

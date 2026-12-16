@@ -24,8 +24,8 @@ use wlr_content::SceneDraw;
 
 use crate::{
     CameraOffset, Gpu, RenderError, SceneRenderer, VisibleCrop, begin_timed_pass, bloom,
-    camera_origin, gpu_timing, particles::PreparedParticles, shared_scene::Publication,
-    visible_crop,
+    camera_origin, gpu_timing, particles::PreparedParticles, placement::Transform,
+    shared_scene::Publication, visible_crop,
 };
 
 #[cfg(test)]
@@ -135,6 +135,7 @@ impl SceneRenderer {
             VisibleCrop::On | VisibleCrop::Poison => self.crop_outputs.region(
                 self.scene_size,
                 self.output_placement,
+                self.camera_zoom,
                 self.layer_revision,
             ),
         };
@@ -322,8 +323,14 @@ impl SceneRenderer {
         // their uploaded uniforms and inputs, so the redraw equals the
         // production's own draws wherever both wrote.
         let size = [output.width(), output.height()];
+        let output_transform = self.output_transform(size);
         self.crop_outputs.touch(size, self.layer_revision);
-        let shown = visible_crop::output_region(self.scene_size, size, self.output_placement);
+        let shown = visible_crop::output_region(
+            self.scene_size,
+            size,
+            self.output_placement,
+            self.camera_zoom,
+        );
         let mut crop = produced_crop;
         if let Some(produced) = produced_crop
             && !(produced.region.contains(shown)
@@ -332,7 +339,12 @@ impl SceneRenderer {
         {
             let region = self
                 .crop_outputs
-                .region(self.scene_size, self.output_placement, self.layer_revision)
+                .region(
+                    self.scene_size,
+                    self.output_placement,
+                    self.camera_zoom,
+                    self.layer_revision,
+                )
                 .map_or(shown, |region| region.union(shown))
                 .union(produced.region);
             crop = self
@@ -385,14 +397,13 @@ impl SceneRenderer {
                         .and_then(|timing| timing.pass("compose_clear")),
                 );
             }
-            // Identity on bloom's scene-sized composition for any placement.
-            let placed = self.output_placement.transform(
-                self.scene_size,
-                [
-                    composition.texture().width(),
-                    composition.texture().height(),
-                ],
-            );
+            // Bloom composes the whole scene at its own size and is placed and
+            // zoomed by its present; otherwise the composition is the output.
+            let placed = if self.bloom.is_some() {
+                Transform::IDENTITY
+            } else {
+                output_transform
+            };
             if let Some(snapshot) = &self.snapshot {
                 let mut params = snapshot.present.params;
                 params.v[10] = placed.uniform();
@@ -483,6 +494,7 @@ impl SceneRenderer {
                                 &production.particles,
                                 (start, len),
                                 particle_pose,
+                                placed,
                                 timing.as_deref_mut(),
                             )?
                         }
@@ -508,8 +520,13 @@ impl SceneRenderer {
             if process_bloom {
                 bloom.process::<TIMED>(&mut encoder, timing.as_deref_mut());
             }
-            let placed = self.output_placement.transform(self.scene_size, size);
-            bloom.present::<TIMED>(gpu, &mut encoder, view, placed, timing.as_deref_mut())?;
+            bloom.present::<TIMED>(
+                gpu,
+                &mut encoder,
+                view,
+                output_transform,
+                timing.as_deref_mut(),
+            )?;
         }
         // Do not batch outputs behind one submit: writes to shared uniform buffers
         // must be flushed before the next output installs its own placement/camera.

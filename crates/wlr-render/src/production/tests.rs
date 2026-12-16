@@ -79,6 +79,7 @@ fn scene(with_particles: bool) -> Scene {
         width: 200,
         height: 100,
         parallax: None,
+        camera_zoom: wlr_content::CameraZoom::ONE,
         shake: None,
         clear_color: [0.; 4],
         images: vec![background, marker, overlay],

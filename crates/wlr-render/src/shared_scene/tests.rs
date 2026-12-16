@@ -12,6 +12,7 @@ fn scene() -> Scene {
     Scene {
         draw_order: None,
         parallax: None,
+        camera_zoom: wlr_content::CameraZoom::ONE,
         shake: None,
         width: SIZE[0],
         height: SIZE[1],

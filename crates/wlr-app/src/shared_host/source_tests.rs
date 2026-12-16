@@ -478,6 +478,7 @@ fn paused_fast_member_does_not_drive_live_service() {
         property_modules: vec![],
         bloom: None,
         parallax: None,
+        camera_zoom: wlr_content::CameraZoom::ONE,
         shake: Some(wlr_content::CameraShake {
             amplitude: 2.0,
             roughness: 0.0,

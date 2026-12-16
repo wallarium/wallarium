@@ -57,6 +57,7 @@ fn scene() -> Scene {
         draw_order: None,
         bloom: None,
         parallax: None,
+        camera_zoom: wlr_content::CameraZoom::ONE,
         shake: None,
     }
 }

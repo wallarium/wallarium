@@ -366,7 +366,13 @@ fn stationary_cursor_reuses_hits_until_geometry_changes() {
     let position = [25.0, 37.5];
     let calls = Cell::new(0);
     let tick = |live: &mut LiveScripts, surface: &mut ScenePointer, time, revision, center| {
-        let inputs = script_pointer_inputs(surface, placement, CURSOR_SCENE, Some(CURSOR_OUTPUT));
+        let inputs = script_pointer_inputs(
+            surface,
+            placement,
+            CURSOR_SCENE,
+            Some(CURSOR_OUTPUT),
+            wlr_content::CameraZoom::ONE,
+        );
         let (tick, consumed) = live.tick_input(time, &inputs, revision, |image, point| {
             assert_eq!(image, 0);
             calls.set(calls.get() + 1);
@@ -447,7 +453,13 @@ fn queue_cursor_tick(
     runtime: f64,
     centers: &[[f64; 2]],
 ) -> SceneTick {
-    let inputs = script_pointer_inputs(surface, placement, CURSOR_SCENE, Some(CURSOR_OUTPUT));
+    let inputs = script_pointer_inputs(
+        surface,
+        placement,
+        CURSOR_SCENE,
+        Some(CURSOR_OUTPUT),
+        wlr_content::CameraZoom::ONE,
+    );
     let mut queued = None;
     let consumed = live
         .queue_tick(
@@ -490,7 +502,13 @@ fn tick_input_hits_the_layer_in_the_cover_crop() {
         },
     );
 
-    let unknown = script_pointer_inputs(&surface, placement, CURSOR_SCENE, None);
+    let unknown = script_pointer_inputs(
+        &surface,
+        placement,
+        CURSOR_SCENE,
+        None,
+        wlr_content::CameraZoom::ONE,
+    );
     assert_eq!(unknown.pointer, None);
     assert!(!unknown.pointer_inside);
     assert!(unknown.cursor_down);
@@ -761,7 +779,13 @@ fn busy_queue_keeps_the_native_edge_and_dispatch_state_for_retry() {
             position: [25.0, 50.0],
         },
     );
-    let inputs = script_pointer_inputs(&surface, placement, CURSOR_SCENE, Some(CURSOR_OUTPUT));
+    let inputs = script_pointer_inputs(
+        &surface,
+        placement,
+        CURSOR_SCENE,
+        Some(CURSOR_OUTPUT),
+        wlr_content::CameraZoom::ONE,
+    );
     let mut rejected = Vec::new();
     let result = live.queue_tick(
         0.0,
@@ -866,7 +890,13 @@ fn fixed_clock_acknowledges_edges_on_a_queued_tick() {
         },
     );
     let placement = Placement::new(Fit::Contain, Placement::CENTER).unwrap();
-    let inputs = script_pointer_inputs(&surface, placement, CURSOR_SCENE, Some(CURSOR_OUTPUT));
+    let inputs = script_pointer_inputs(
+        &surface,
+        placement,
+        CURSOR_SCENE,
+        Some(CURSOR_OUTPUT),
+        wlr_content::CameraZoom::ONE,
+    );
     let now = Instant::now();
     let consumed = live.service(
         Duration::ZERO,
@@ -952,7 +982,13 @@ fn hidden_texture_source_receives_no_down() {
             position: [25.0, 37.5],
         },
     );
-    let inputs = script_pointer_inputs(&surface, placement, CURSOR_SCENE, Some(CURSOR_OUTPUT));
+    let inputs = script_pointer_inputs(
+        &surface,
+        placement,
+        CURSOR_SCENE,
+        Some(CURSOR_OUTPUT),
+        wlr_content::CameraZoom::ONE,
+    );
     let (tick, _) = live.tick_input(
         0.0,
         &inputs,

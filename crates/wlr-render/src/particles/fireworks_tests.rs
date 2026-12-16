@@ -64,6 +64,7 @@ fn scene(particles: Vec<ParticleSystem>, extent: [u32; 2]) -> Scene {
             len: particles.len(),
         }]),
         parallax: None,
+        camera_zoom: wlr_content::CameraZoom::ONE,
         shake: None,
         width: extent[0],
         height: extent[1],

@@ -18,6 +18,7 @@ fn scene(images: Vec<SceneImage>, size: [u32; 2]) -> Scene {
         draw_order: None,
         bloom: None,
         parallax: None,
+        camera_zoom: wlr_content::CameraZoom::ONE,
         shake: None,
     }
 }

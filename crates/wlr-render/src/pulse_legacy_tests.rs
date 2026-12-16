@@ -88,6 +88,7 @@ fn scene() -> Scene {
         clear_color: [0.; 4],
         draw_order: None,
         parallax: None,
+        camera_zoom: wlr_content::CameraZoom::ONE,
         shake: None,
         bloom: None,
         particles: vec![],

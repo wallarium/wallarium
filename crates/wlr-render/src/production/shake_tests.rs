@@ -48,6 +48,7 @@ fn scene(translated: bool, shake: bool) -> Scene {
         clear_color: [0., 0., 0., 1.],
         draw_order: None,
         parallax: None,
+        camera_zoom: wlr_content::CameraZoom::ONE,
         shake: shake.then_some(CameraShake {
             amplitude: 8.,
             roughness: 0.,

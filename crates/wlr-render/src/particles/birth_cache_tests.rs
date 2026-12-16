@@ -374,6 +374,7 @@ fn visible_cached_births_and_scratch_match_reference_across_time_repeat_and_seek
         draw_order: Some(vec![wlr_content::SceneDraw::Particles { start: 0, len: 1 }]),
         bloom: None,
         parallax: None,
+        camera_zoom: wlr_content::CameraZoom::ONE,
         shake: None,
     };
     let gpu = Gpu::new(Gpu::instance(), None).unwrap();

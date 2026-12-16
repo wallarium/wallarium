@@ -91,6 +91,7 @@ fn empty_group_can_be_elided(scene: &Scene, image: &SceneImage) -> bool {
         property_modules: vec![],
         bloom: None,
         parallax: None,
+        camera_zoom: wlr_content::CameraZoom::ONE,
         shake: None,
     };
     isolated
@@ -745,6 +746,7 @@ mod tests {
             property_modules: vec![],
             bloom: None,
             parallax: None,
+            camera_zoom: wlr_content::CameraZoom::ONE,
             shake: None,
         }
     }
@@ -1213,6 +1215,7 @@ mod tests {
             property_modules: vec![],
             bloom: None,
             parallax: None,
+            camera_zoom: wlr_content::CameraZoom::ONE,
             shake: None,
         };
         scene.validated_draw_order().unwrap();

@@ -631,6 +631,7 @@ impl SceneProducer {
             placement: self.renderer.placement(),
             scene_size: self.renderer.scene_size(),
             output_size,
+            zoom: self.renderer.camera_zoom(),
         }
     }
     /// Composes the renderer's current production into `output` with the runtime
@@ -721,9 +722,11 @@ pub(crate) fn script_pointer_inputs(
     placement: Placement,
     scene_size: [u32; 2],
     output_size: Option<[u32; 2]>,
+    zoom: wlr_content::CameraZoom,
 ) -> Inputs {
-    let to_content =
-        |uv| output_size.and_then(|output| placement.surface_to_content_uv(uv, scene_size, output));
+    let to_content = |uv| {
+        output_size.and_then(|output| placement.surface_to_content_uv(uv, scene_size, output, zoom))
+    };
     let pointer = surface.sample().and_then(to_content);
     Inputs {
         pointer,

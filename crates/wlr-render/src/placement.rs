@@ -6,6 +6,13 @@
 //! CPU/video frames, the visible-crop region and the pointer mapping. A
 //! transform onto a target of the content's own size is the identity for any
 //! placement, so intermediate scene-sized compositions never move.
+//!
+//! The scene's camera zoom (decision `scene/camera-zoom-scene-centre`) is one
+//! more link on top of the placement, [`Transform::zoomed`]: the scene renderer
+//! applies it on every output path. Scene-sized intermediate compositions
+//! (bloom, snapshot prefixes) never receive it; they use [`Transform::IDENTITY`].
+use wlr_content::CameraZoom;
+
 use crate::RenderError;
 
 /// How the content is scaled into the output.
@@ -93,15 +100,17 @@ impl Placement {
         self.position
     }
 
-    /// Maps a normalized surface point to normalized content coordinates.
-    /// Both use a top-left origin with Y down. Returns `None` in a contain
-    /// margin or for invalid dimensions or surface coordinates.
+    /// Maps a normalized surface point to normalized content coordinates of a
+    /// scene shown with camera `zoom`. Both use a top-left origin with Y down.
+    /// Returns `None` in a contain margin or for invalid dimensions or surface
+    /// coordinates.
     #[must_use]
     pub fn surface_to_content_uv(
         self,
         surface_uv: [f64; 2],
         content_size: [u32; 2],
         output_size: [u32; 2],
+        zoom: CameraZoom,
     ) -> Option<[f64; 2]> {
         if content_size.contains(&0)
             || output_size.contains(&0)
@@ -110,6 +119,7 @@ impl Placement {
             return None;
         }
         self.transform(content_size, output_size)
+            .zoomed(zoom)
             .surface_to_content(surface_uv)
     }
 
@@ -181,6 +191,22 @@ pub(crate) struct Transform {
 }
 
 impl Transform {
+    /// Content drawn onto a target of its own size, unplaced and unzoomed.
+    pub(crate) const IDENTITY: Self = Self {
+        scale: [1.0, 1.0],
+        offset: [0.0, 0.0],
+    };
+
+    /// The placement of a scene whose camera shows the central `1 / zoom`
+    /// window of it: the scale grows, the offset stays. The only place the
+    /// camera zoom enters a transform; one keeps the transform bit for bit.
+    pub(crate) fn zoomed(self, zoom: CameraZoom) -> Self {
+        Self {
+            scale: self.scale.map(|scale| scale * zoom.get()),
+            offset: self.offset,
+        }
+    }
+
     /// `v[10]` of `scene.wgsl`.
     pub(crate) fn uniform(self) -> [f32; 4] {
         [self.scale[0], self.scale[1], self.offset[0], self.offset[1]]

@@ -102,6 +102,7 @@ fn appended_compound_preserves_an_existing_tint_slot_source_and_original_identit
     let mut scene = crate::Scene {
         draw_order: None,
         parallax: None,
+        camera_zoom: crate::CameraZoom::ONE,
         shake: None,
         width: 200,
         height: 200,

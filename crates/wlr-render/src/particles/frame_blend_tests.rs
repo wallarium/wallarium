@@ -71,6 +71,7 @@ fn capture_blends_the_correct_texels_of_adjacent_rotated_frames() {
     let scene = Scene {
         draw_order: Some(vec![SceneDraw::Particles { start: 0, len: 1 }]),
         parallax: None,
+        camera_zoom: wlr_content::CameraZoom::ONE,
         shake: None,
         width: PAGE_SIDE,
         height: PAGE_SIDE,

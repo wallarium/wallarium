@@ -260,6 +260,7 @@ fn scene(profile: Profile) -> Scene {
             strength: 5.0,
             threshold: 0.5,
         }),
+        camera_zoom: wlr_content::CameraZoom::ONE,
         shake: None,
         parallax: Some(CameraParallax {
             amount: profile.amount as f32,

@@ -2423,8 +2423,6 @@ pub(crate) struct ParticleRenderer {
     additive_refraction_pipeline: Option<wgpu::RenderPipeline>,
     refraction_snapshot: Option<ImageTarget>,
     scene_size: [u32; 2],
-    /// Scene placement on outputs; identity on scene-sized targets.
-    placement: crate::Placement,
     has_parallax: bool,
     event_runtime: Option<event_death::Runtime>,
     frame_interval: Option<Duration>,
@@ -2897,13 +2895,8 @@ impl ParticleRenderer {
             additive_refraction_pipeline,
             refraction_snapshot,
             scene_size: [scene.width, scene.height],
-            placement: crate::Placement::default(),
             has_parallax,
         })
-    }
-
-    pub(crate) fn set_placement(&mut self, placement: crate::Placement) {
-        self.placement = placement;
     }
 
     pub(crate) fn set_pointer_position(&mut self, position: Option<[f32; 2]>) {
@@ -3103,13 +3096,17 @@ impl ParticleRenderer {
             prepared,
             (start, len),
             RasterPose::STILL,
+            crate::placement::Transform::IDENTITY,
             None,
         )
     }
 
+    /// Draws `range` onto `view` placed by `placed`: the scene's output
+    /// transform on an output, [`crate::placement::Transform::IDENTITY`] on a
+    /// scene-sized composition.
     #[expect(
         clippy::too_many_arguments,
-        reason = "range draws carry the output pose and optional GPU timing"
+        reason = "range draws carry the output pose, placement and optional GPU timing"
     )]
     pub(crate) fn draw_range_with_camera<const TIMED: bool>(
         &self,
@@ -3119,6 +3116,7 @@ impl ParticleRenderer {
         prepared: &PreparedParticles,
         range: (usize, usize),
         pose: RasterPose,
+        placed: crate::placement::Transform,
         timing: Option<&mut Timing>,
     ) -> Result<(), RenderError> {
         let (start, len) = range;
@@ -3155,6 +3153,7 @@ impl ParticleRenderer {
                             RenderError::Input("particle draw outside prepared frame".into())
                         })?,
                         pose,
+                        placed,
                         timing.as_mut(),
                     )?;
                 }
@@ -3175,6 +3174,7 @@ impl ParticleRenderer {
                     system,
                     prepared,
                     pose,
+                    placed,
                     timing.as_mut(),
                 )?;
             }
@@ -3184,7 +3184,7 @@ impl ParticleRenderer {
 
     #[expect(
         clippy::too_many_arguments,
-        reason = "particle draws carry the output pose and optional range timing"
+        reason = "particle draws carry the output pose, placement and optional range timing"
     )]
     fn draw_one<const TIMED: bool>(
         &self,
@@ -3194,16 +3194,13 @@ impl ParticleRenderer {
         system: &ParticleDraw,
         prepared: &PreparedSystem,
         pose: RasterPose,
+        placed: crate::placement::Transform,
         timing: Option<&mut RangeTiming<'_>>,
     ) -> Result<(), RenderError> {
         let mut timing = if TIMED { timing } else { None };
         if prepared.count == 0 {
             return Ok(());
         }
-        let placed = self.placement.transform(
-            self.scene_size,
-            [view.texture().width(), view.texture().height()],
-        );
         let (scale, offset) = (placed.scale, placed.offset);
         let mut params = rendered_uniform(
             system.state.params,
@@ -4185,6 +4182,7 @@ mod gpu_tests {
         let scene = Scene {
             draw_order: None,
             parallax: None,
+            camera_zoom: wlr_content::CameraZoom::ONE,
             shake: None,
             width: 200,
             height: 200,
@@ -4368,6 +4366,7 @@ mod gpu_tests {
         let scene = Scene {
             draw_order: None,
             parallax: None,
+            camera_zoom: wlr_content::CameraZoom::ONE,
             shake: None,
             width: 200,
             height: 100,
@@ -4425,6 +4424,7 @@ mod gpu_tests {
         let scene = Scene {
             draw_order: None,
             parallax: None,
+            camera_zoom: wlr_content::CameraZoom::ONE,
             shake: None,
             width: 200,
             height: 100,
@@ -4486,6 +4486,7 @@ mod gpu_tests {
         let scene = Scene {
             draw_order: None,
             parallax: None,
+            camera_zoom: wlr_content::CameraZoom::ONE,
             shake: None,
             width: 200,
             height: 100,

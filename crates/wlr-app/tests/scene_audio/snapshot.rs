@@ -169,6 +169,7 @@ fn ordinary_snapshot_worker_owns_ranges_and_emits_exact_real_pcm_then_joins() {
         clear_color: [0.; 4],
         bloom: None,
         parallax: None,
+        camera_zoom: wlr_content::CameraZoom::ONE,
         shake: None,
         images: Vec::new(),
         particles: Vec::new(),

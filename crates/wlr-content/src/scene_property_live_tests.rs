@@ -56,6 +56,20 @@ fn routes_follow_the_consumers_of_each_property() {
 }
 
 #[test]
+fn camera_zoom_binding_is_prepared_again() {
+    let data = json!({"general":{"zoom":{"user":"glow","value":1}},"objects":[
+        {"image":"models/a.json","color":{"user":"tint","value":"1 1 1"}}
+    ]});
+    let bindings = bindings(&data);
+    assert_eq!(bindings.route("glow"), ScenePropertyRoute::Reprepare);
+    assert_eq!(
+        bindings.plan("glow", &json!(2), &[Some(0)]).unwrap(),
+        ScenePropertyPlan::Reprepare
+    );
+    assert_eq!(bindings.route("tint"), ScenePropertyRoute::InPlace);
+}
+
+#[test]
 fn any_script_makes_every_change_a_reprepare() {
     let data = json!({"objects":[{"image":"models/a.json",
         "color":{"user":"tint","value":"1 1 1"},

@@ -115,6 +115,7 @@ mod scene_shape_tests {
             width: 64,
             height: 64,
             parallax: None,
+            camera_zoom: wlr_content::CameraZoom::ONE,
             shake: None,
             clear_color: [0.; 4],
             images: (0..images).map(|_| image()).collect(),
@@ -1744,6 +1745,9 @@ pub struct SceneRenderer {
     puppet_pipelines: Vec<wgpu::RenderPipeline>,
     clear: wgpu::Color,
     scene_size: [u32; 2],
+    /// Camera zoom of the prepared scene, applied on top of `output_placement`
+    /// on every output path (decision `scene/camera-zoom-scene-centre`).
+    camera_zoom: wlr_content::CameraZoom,
     prepared_bytes: u64,
     /// Storage reserved by the host for outputs during live replacement.
     live_external_bytes: u64,
@@ -3151,6 +3155,7 @@ impl SceneRenderer {
                 a: c[3] as f64,
             },
             scene_size: [scene.width, scene.height],
+            camera_zoom: scene.camera_zoom,
             prepared_bytes: reservation,
             live_external_bytes: 0,
             retired_source_uploads,
@@ -3279,6 +3284,7 @@ impl SceneRenderer {
                     surface.components(),
                     self.scene_size,
                     output_size,
+                    self.camera_zoom,
                 ) else {
                     return Ok(());
                 };
@@ -3303,11 +3309,24 @@ impl SceneRenderer {
             self.hit_revision = self.hit_revision.wrapping_add(1);
         }
         self.output_placement = placement;
-        self.particles.set_placement(placement);
     }
 
     pub fn placement(&self) -> Placement {
         self.output_placement
+    }
+
+    /// Camera zoom of the prepared scene; pointer mapping outside the renderer
+    /// passes it to [`Placement::surface_to_content_uv`].
+    pub fn camera_zoom(&self) -> wlr_content::CameraZoom {
+        self.camera_zoom
+    }
+
+    /// The scene on an output of `output` pixels: the user's placement after
+    /// the scene's camera zoom. Every output path of the scene takes it from here.
+    fn output_transform(&self, output: [u32; 2]) -> placement::Transform {
+        self.output_placement
+            .transform(self.scene_size, output)
+            .zoomed(self.camera_zoom)
     }
 
     /// Supplies the target production interval for adaptive particle solving.
@@ -4532,6 +4551,7 @@ impl SceneRenderer {
                                 particles::RasterPose::new(camera, self.scene_size, shake)?
                             }
                         };
+                        // The snapshot prefix is scene-sized: never placed or zoomed.
                         self.particles.draw_range_with_camera::<TIMED>(
                             gpu,
                             &mut encoder,
@@ -4539,6 +4559,7 @@ impl SceneRenderer {
                             &particles,
                             (start, len),
                             pose,
+                            placement::Transform::IDENTITY,
                             timing.as_deref_mut(),
                         )?;
                         continue;
@@ -5262,6 +5283,7 @@ mod tests {
             ],
             draw_order: None,
             parallax: None,
+            camera_zoom: wlr_content::CameraZoom::ONE,
             shake: Some(wlr_content::CameraShake {
                 amplitude: 8.0,
                 roughness: 0.0,
@@ -5326,6 +5348,7 @@ mod tests {
                 delay: 0.0,
                 mouse_influence: 1.0,
             }),
+            camera_zoom: wlr_content::CameraZoom::ONE,
             shake: None,
             bloom: None,
             particles: vec![],
@@ -5605,6 +5628,7 @@ mod tests {
         Scene {
             draw_order: None,
             parallax: None,
+            camera_zoom: wlr_content::CameraZoom::ONE,
             shake: None,
             width: 1,
             height: 1,
@@ -5943,6 +5967,7 @@ mod tests {
         let scene = Scene {
             draw_order: None,
             parallax: None,
+            camera_zoom: wlr_content::CameraZoom::ONE,
             shake: None,
             width: 2,
             height: 1,
@@ -6003,6 +6028,7 @@ mod tests {
             let scene = Scene {
                 draw_order: None,
                 parallax: None,
+                camera_zoom: wlr_content::CameraZoom::ONE,
                 shake: None,
                 width: 26,
                 height: 26,

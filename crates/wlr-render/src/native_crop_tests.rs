@@ -121,6 +121,7 @@ fn scene(storage: [u32; 2], tint: bool) -> Scene {
         property_modules: Vec::new(),
         bloom: None,
         parallax: None,
+        camera_zoom: wlr_content::CameraZoom::ONE,
         shake: None,
     }
 }

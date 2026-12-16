@@ -1091,6 +1091,7 @@ fn tint_scene(blend_mode: u32, alpha: f32, color: [f32; 3]) -> Scene {
         property_modules: Vec::new(),
         bloom: None,
         parallax: None,
+        camera_zoom: wlr_content::CameraZoom::ONE,
         shake: None,
     }
 }

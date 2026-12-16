@@ -5,7 +5,9 @@ mod fixture;
 
 use fixture::Fixture;
 use serde_json::{Value, json};
-use wlr_content::{CameraParallax, ContentError, SceneScriptPlan, load_scene, resolve_project};
+use wlr_content::{
+    CameraParallax, CameraZoom, ContentError, SceneScriptPlan, load_scene, resolve_project,
+};
 
 fn scene(fixture: &Fixture, settings: Value, objects: Value) {
     let mut general = json!({"orthogonalprojection":{"width":200,"height":100}});
@@ -364,4 +366,72 @@ fn particle_layer_depth_is_retained_for_templates_but_child_metadata_stays_stric
         json!([{"particle":"particles/root.json","parallaxDepth":{"script":"ignored while inactive"}}]),
     );
     assert_eq!(load_scene(&fixture.0, None).unwrap().particles.len(), 1);
+}
+
+fn zoom_scene(fixture: &Fixture, zoom: Value) -> Result<wlr_content::Scene, ContentError> {
+    scene(
+        fixture,
+        json!({ "zoom": zoom }),
+        json!([{"image":"models/base.json"}]),
+    );
+    load_scene(&fixture.0, None)
+}
+
+#[test]
+fn camera_zoom_is_read() {
+    let fixture = Fixture::new();
+    let loaded = zoom_scene(&fixture, json!(1.02)).unwrap();
+    assert_eq!(loaded.camera_zoom, CameraZoom::new(1.02).unwrap());
+    assert_eq!(loaded.camera_zoom.get(), 1.02);
+
+    fixture.write(
+        "project.json",
+        br#"{"type":"scene","file":"scene.json","general":{"properties":{
+            "zoom":{"type":"slider","value":1.5,"min":1,"max":4}
+        }}}"#,
+    );
+    let loaded = zoom_scene(&fixture, json!({"user":"zoom","value":1.0})).unwrap();
+    assert_eq!(loaded.camera_zoom.get(), 1.5);
+    let error = zoom_scene(&fixture, json!(16.5)).unwrap_err();
+    assert!(
+        matches!(&error, ContentError::Invalid { reason, .. } if reason == "camera zoom above 16"),
+        "{error:?}"
+    );
+}
+
+#[test]
+fn camera_zoom_absent_is_one() {
+    let fixture = Fixture::new();
+    scene(&fixture, json!({}), json!([{"image":"models/base.json"}]));
+    let loaded = load_scene(&fixture.0, None).unwrap();
+    assert_eq!(loaded.camera_zoom, CameraZoom::ONE);
+    assert_eq!(loaded.camera_zoom.get(), 1.0);
+}
+
+#[test]
+fn camera_zoom_below_one_is_refused() {
+    let fixture = Fixture::new();
+    let error = zoom_scene(&fixture, json!(0.5)).unwrap_err();
+    assert!(
+        matches!(&error, ContentError::Unsupported { feature, .. } if feature == "camera zoom below 1"),
+        "{error:?}"
+    );
+    assert_eq!(CameraZoom::new(0.99), None);
+    assert_eq!(CameraZoom::new(f32::NAN), None);
+    assert_eq!(CameraZoom::new(f32::INFINITY), None);
+}
+
+#[test]
+fn animated_camera_zoom_is_refused() {
+    let fixture = Fixture::new();
+    let keys = json!({"c0":[{"frame":0,"value":1.0},{"frame":30,"value":2.0}],
+        "options":{"fps":30,"length":30,"mode":"loop"}});
+    let error = zoom_scene(&fixture, json!({"animation":keys,"value":1.05})).unwrap_err();
+    assert!(
+        matches!(&error, ContentError::Unsupported { feature, .. } if feature == "animated camera zoom"),
+        "{error:?}"
+    );
+    // A null animation slot is a plain value.
+    let loaded = zoom_scene(&fixture, json!({"animation":null,"value":1.05})).unwrap();
+    assert_eq!(loaded.camera_zoom.get(), 1.05);
 }

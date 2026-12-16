@@ -11,6 +11,7 @@
 
 use std::{collections::VecDeque, sync::Arc};
 
+use wlr_content::CameraZoom;
 use wlr_platform::{PointerCancelReason, SurfaceInputEvent, SurfacePointerKind};
 use wlr_render::{Placement, shared_scene::Publication};
 
@@ -48,12 +49,13 @@ pub(crate) struct PointerPlacement {
     pub(crate) placement: Placement,
     pub(crate) scene_size: [u32; 2],
     pub(crate) output_size: [u32; 2],
+    pub(crate) zoom: CameraZoom,
 }
 
 impl PointerPlacement {
     fn map(self, uv: [f64; 2]) -> Option<[f64; 2]> {
         self.placement
-            .surface_to_content_uv(uv, self.scene_size, self.output_size)
+            .surface_to_content_uv(uv, self.scene_size, self.output_size, self.zoom)
     }
 }
 

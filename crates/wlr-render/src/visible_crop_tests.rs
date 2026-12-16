@@ -22,11 +22,21 @@ fn inside(rect: Rect, point: [f64; 2]) -> bool {
 #[test]
 fn a_wide_scene_on_a_16_10_output_shows_its_middle_two_thirds() {
     // 1888636115: 3440×1440 on eDP 2880×1800, cover scale 1.25.
-    let region = output_region([3440, 1440], [2880, 1800], crate::Placement::default());
+    let region = output_region(
+        [3440, 1440],
+        [2880, 1800],
+        crate::Placement::default(),
+        wlr_content::CameraZoom::ONE,
+    );
     assert_eq!(region, rect(568., 0., 2872., 1440.));
     // Same aspect: the whole scene.
     assert_eq!(
-        output_region([1920, 1080], [3840, 2160], crate::Placement::default()),
+        output_region(
+            [1920, 1080],
+            [3840, 2160],
+            crate::Placement::default(),
+            wlr_content::CameraZoom::ONE
+        ),
         rect(0., 0., 1920., 1080.)
     );
 }
@@ -182,25 +192,45 @@ fn unread_slots_need_nothing_and_unknown_modes_need_everything() {
 fn output_sizes_union_age_out_and_evict_the_least_recent() {
     let scene = [3440, 1440];
     let mut outputs = Outputs::default();
-    assert_eq!(outputs.region(scene, crate::Placement::default(), 0), None);
+    assert_eq!(
+        outputs.region(
+            scene,
+            crate::Placement::default(),
+            wlr_content::CameraZoom::ONE,
+            0
+        ),
+        None
+    );
     outputs.touch([2880, 1800], 1);
     outputs.touch([1920, 1080], 1);
     // eDP ∪ 16:9: the wider 16:9 crop.
     assert_eq!(
-        outputs.region(scene, crate::Placement::default(), 2),
+        outputs.region(
+            scene,
+            crate::Placement::default(),
+            wlr_content::CameraZoom::ONE,
+            2
+        ),
         Some(output_region(
             scene,
             [1920, 1080],
-            crate::Placement::default()
+            crate::Placement::default(),
+            wlr_content::CameraZoom::ONE
         ))
     );
     outputs.touch([2880, 1800], 300);
     assert_eq!(
-        outputs.region(scene, crate::Placement::default(), 300),
+        outputs.region(
+            scene,
+            crate::Placement::default(),
+            wlr_content::CameraZoom::ONE,
+            300
+        ),
         Some(output_region(
             scene,
             [2880, 1800],
-            crate::Placement::default()
+            crate::Placement::default(),
+            wlr_content::CameraZoom::ONE
         )),
         "a size nobody composed for RETAIN productions stops widening"
     );

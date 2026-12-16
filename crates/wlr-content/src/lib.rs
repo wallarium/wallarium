@@ -249,6 +249,28 @@ pub struct Scene {
     pub parallax: Option<CameraParallax>,
     /// Optional deterministic orthographic camera shake (port policy, not Windows parity).
     pub shake: Option<CameraShake>,
+    /// Authored camera zoom about the scene centre, applied before output placement
+    /// (decision `scene/camera-zoom-scene-centre`); one when the scene has none.
+    pub camera_zoom: CameraZoom,
+}
+
+/// Static camera zoom about the scene centre: finite and in `[1, 16]`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CameraZoom(f32);
+
+impl CameraZoom {
+    /// No zoom: the whole scene is visible.
+    pub const ONE: Self = Self(1.0);
+
+    /// Accepts a finite zoom in `[1, 16]`.
+    pub fn new(zoom: f32) -> Option<Self> {
+        (1.0..=16.0).contains(&zoom).then_some(Self(zoom))
+    }
+
+    /// Scale factor of the visible scene window; its extent is `1 / zoom` per axis.
+    pub fn get(self) -> f32 {
+        self.0
+    }
 }
 
 /// Bounded port camera-shake controls; disabled settings are not resolved.

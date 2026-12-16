@@ -682,6 +682,7 @@ fn load_scene_indexed(
         bloom: scene_bloom(general, props, name)?,
         parallax: scene_parallax(general, props, name)?,
         shake,
+        camera_zoom: scene_zoom(general, props, name)?,
     };
     let objects = array(&data, "objects", name)?;
     if objects.len() > 4096 {
@@ -3730,6 +3731,25 @@ fn parallax_depth(object: &Value, props: &Value, asset: &str) -> Result<[f32; 2]
         return Err(invalid(asset, "camera parallax depth outside -64..64"));
     }
     Ok(depth)
+}
+
+/// Static camera zoom (decision `scene/camera-zoom-scene-centre`). Keyframes are
+/// camera paths and are refused before the static fallback value could hide them.
+fn scene_zoom(
+    general: &Value,
+    props: &Value,
+    asset: &str,
+) -> Result<crate::CameraZoom, ContentError> {
+    let authored = general.get("zoom");
+    let animated = |value: &Value| value.get("animation").is_some_and(|keys| !keys.is_null());
+    if authored.is_some_and(animated) || resolved(authored, props, asset)?.is_some_and(animated) {
+        return Err(unsupported(asset, "animated camera zoom"));
+    }
+    let zoom = number(authored, 1.0, props, asset)?;
+    if zoom < 1.0 {
+        return Err(unsupported(asset, "camera zoom below 1"));
+    }
+    crate::CameraZoom::new(zoom).ok_or_else(|| invalid(asset, "camera zoom above 16"))
 }
 
 fn scene_bloom(

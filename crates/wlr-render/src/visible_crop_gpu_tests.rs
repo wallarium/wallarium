@@ -96,6 +96,7 @@ fn scene(images: Vec<SceneImage>) -> Scene {
         width: 344,
         height: 144,
         parallax: None,
+        camera_zoom: wlr_content::CameraZoom::ONE,
         shake: None,
         clear_color: [0.1, 0.2, 0.3, 1.],
         images,

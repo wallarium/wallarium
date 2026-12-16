@@ -15,6 +15,7 @@ fn asymmetric_rgba_pixels_survive_gpu() {
     let scene = Scene {
         draw_order: None,
         parallax: None,
+        camera_zoom: wlr_content::CameraZoom::ONE,
         shake: None,
         width: 4,
         height: 2,
@@ -82,6 +83,7 @@ fn typed_tint_commits_preserve_rgb_across_epoch_changes() {
     let mut scene = Scene {
         draw_order: None,
         parallax: None,
+        camera_zoom: wlr_content::CameraZoom::ONE,
         shake: None,
         width: 1,
         height: 1,
@@ -197,6 +199,7 @@ fn fill_crops_center_and_preserves_square_shape_in_both_aspects() {
     let scene = Scene {
         draw_order: None,
         parallax: None,
+        camera_zoom: wlr_content::CameraZoom::ONE,
         shake: None,
         width: 8,
         height: 4,
@@ -387,6 +390,7 @@ fn single_image_scene(
     Scene {
         draw_order: None,
         parallax: None,
+        camera_zoom: wlr_content::CameraZoom::ONE,
         shake: None,
         width,
         height,
@@ -544,6 +548,7 @@ fn authored_audio_pulse_uses_channel_band_mask_and_clears_to_silence() {
     let scene = Scene {
         draw_order: None,
         parallax: None,
+        camera_zoom: wlr_content::CameraZoom::ONE,
         shake: None,
         width: 2,
         height: 1,
@@ -651,6 +656,7 @@ fn water_ripple_displaces_only_authored_mask_region() {
     let scene = Scene {
         draw_order: None,
         parallax: None,
+        camera_zoom: wlr_content::CameraZoom::ONE,
         shake: None,
         width: 4,
         height: 1,

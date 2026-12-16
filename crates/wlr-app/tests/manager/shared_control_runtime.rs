@@ -380,6 +380,7 @@ fn owned_tint_scene() -> wlr_content::Scene {
         draw_order: None,
         bloom: None,
         parallax: None,
+        camera_zoom: wlr_content::CameraZoom::ONE,
         shake: None,
         particles: Vec::new(),
         particle_atlases: Vec::new(),

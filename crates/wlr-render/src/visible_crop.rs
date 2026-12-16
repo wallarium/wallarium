@@ -133,31 +133,44 @@ impl Rect {
 }
 
 /// Scene rectangle (scene units, Y up) an output of `output` physical pixels
-/// shows under `placement`: the cover crop window at its position (centered
-/// by default, as [`crate::cover_scale`]); contain and stretch show the whole
-/// scene.
+/// shows under `placement` and camera `zoom`. The placement picks its window
+/// from the camera's view: the cover crop window at its position (centered by
+/// default, as [`crate::cover_scale`]), the whole view and its margins under
+/// contain, the whole view under stretch. The camera's view is the scene
+/// contracted toward its centre by `1 / zoom` (`Transform::zoomed` in scene
+/// units); what lies on the scene is visible.
 pub(crate) fn output_region(
     scene: [u32; 2],
     output: [u32; 2],
     placement: crate::Placement,
+    zoom: wlr_content::CameraZoom,
 ) -> Rect {
     let [sw, sh] = scene.map(f64::from);
-    if placement.fit() != crate::Fit::Cover {
-        return Rect {
-            x0: 0.,
-            y0: 0.,
-            x1: sw,
-            y1: sh,
-        };
-    }
     let [ow, oh] = output.map(f64::from);
-    let scale = (ow / sw).max(oh / sh);
-    let (w, h) = (ow / scale, oh / scale);
+    let (w, h) = match placement.fit() {
+        crate::Fit::Cover => {
+            let scale = (ow / sw).max(oh / sh);
+            (ow / scale, oh / scale)
+        }
+        crate::Fit::Contain => {
+            let scale = (ow / sw).min(oh / sh);
+            (ow / scale, oh / scale)
+        }
+        crate::Fit::Stretch => (sw, sh),
+    };
     // Position Y is top-down, the scene Y up: 0 shows the scene's top.
     let [px, py] = placement.position();
     let (x0, x1) = window(sw, w, px);
     let (y0, y1) = window(sh, h, 1. - py);
-    Rect { x0, y0, x1, y1 }
+    // Zoom one contracts by zero and keeps every bit.
+    let shown = Rect { x0, y0, x1, y1 }
+        .scaled_toward(1. - 1. / f64::from(zoom.get()), [sw * 0.5, sh * 0.5]);
+    Rect {
+        x0: shown.x0.max(0.),
+        y0: shown.y0.max(0.),
+        x1: shown.x1.min(sw),
+        y1: shown.y1.min(sh),
+    }
 }
 
 /// `[start, end)` of a window of `shown` units at `position` along `whole`;
@@ -216,13 +229,14 @@ impl Outputs {
         &mut self,
         scene: [u32; 2],
         placement: crate::Placement,
+        zoom: wlr_content::CameraZoom,
         revision: u64,
     ) -> Option<Rect> {
         self.entries
             .retain(|entry| revision.saturating_sub(entry.1) <= RETAIN);
         self.entries
             .iter()
-            .map(|entry| output_region(scene, entry.0, placement))
+            .map(|entry| output_region(scene, entry.0, placement, zoom))
             .reduce(Rect::union)
     }
 }

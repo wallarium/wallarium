@@ -171,6 +171,7 @@ fn angular_velocity_and_force_rotate_sprite_coverage_with_exact_replay() {
         let scene = Scene {
             draw_order: None,
             parallax: None,
+            camera_zoom: wlr_content::CameraZoom::ONE,
             shake: None,
             width: 200,
             height: 200,

@@ -558,6 +558,7 @@ fn clamp_scene(row: &Scene) -> Result<Scene, String> {
         property_modules: Vec::new(),
         bloom: None,
         parallax: None,
+        camera_zoom: wlr_content::CameraZoom::ONE,
         shake: None,
     })
 }
