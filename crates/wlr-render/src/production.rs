@@ -515,19 +515,18 @@ impl SceneRenderer {
                 timing.as_deref_mut(),
             )?;
         }
-        // Layers may spill past the scene edges, and the zoomed scene past the
-        // camera window, into contain margins: they are painted over.
-        if compose || self.bloom.is_some() {
-            let margin_span = timing.as_deref_mut().and_then(|timing| {
-                if on_output.content_pixels() == [0, 0, size[0], size[1]] {
-                    return None;
-                }
-                timing.open(&mut encoder, "margins")
-            });
-            self.margins.paint(&mut encoder, view, on_output);
-            if let Some(timing) = timing.as_deref() {
-                timing.close(&mut encoder, margin_span);
+        // Every output gets its margins last, after composition or the bloom
+        // present: layers may spill past the scene edges, and the zoomed scene
+        // past the camera window, into contain margins.
+        let margin_span = timing.as_deref_mut().and_then(|timing| {
+            if on_output.content_pixels() == [0, 0, size[0], size[1]] {
+                return None;
             }
+            timing.open(&mut encoder, "margins")
+        });
+        self.margins.paint(&mut encoder, view, on_output);
+        if let Some(timing) = timing.as_deref() {
+            timing.close(&mut encoder, margin_span);
         }
         // Do not batch outputs behind one submit: writes to shared uniform buffers
         // must be flushed before the next output installs its own placement/camera.
