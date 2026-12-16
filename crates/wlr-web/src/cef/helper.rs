@@ -2754,8 +2754,9 @@ fn run_cef(arguments: &[String], abi_only: bool, browser_process: bool) -> Resul
         }
     }
     diagnostic(format_args!("CEF135: initialize returned {initialized}"));
+    let frame_channel = crate::cef_frames::PublishChannel::new(frame_output);
     let frames = {
-        let mut sender = crate::cef_frames::FrameSender::new(frame_output, epoch);
+        let mut sender = crate::cef_frames::FrameSender::new(crate::CefViewId::FIRST, epoch);
         sender.trace(process.transfer_trace);
         sender
     };
@@ -2776,6 +2777,7 @@ fn run_cef(arguments: &[String], abi_only: bool, browser_process: bool) -> Resul
                 control: &mut input,
                 status: &mut output,
                 audio: pcm_output.as_mut(),
+                frames: &frame_channel,
             },
             lifetime,
             &mut asset_server,
@@ -4806,10 +4808,10 @@ impl<'a> ViewLoop<'a> {
 
     /// Services frame credits, records startup and activation publication, recycles
     /// returned buffers and begins the next prepared publication.
-    fn publish(&mut self, fault: &mut LoopFault<'_>) {
+    fn publish(&mut self, channel: &crate::cef_frames::PublishChannel, fault: &mut LoopFault<'_>) {
         let view = self.view;
         let sender = &mut self.frames;
-        if let Err(error) = sender.tick() {
+        if let Err(error) = sender.tick(channel) {
             fault.replace(error);
         }
         if let Some(sequence) = sender.published_sequence()
@@ -5047,12 +5049,13 @@ fn send_heartbeat(status: &mut File, last: &mut Instant, fault: &LoopFault<'_>) 
     }
 }
 
-/// The process ends of the helper channels: fd3 control input, fd4 status output and the
-/// optional PCM pipe.
+/// The process ends of the helper channels: fd3 control input, fd4 status output, the
+/// optional PCM pipe and the frame channel every view publishes through.
 struct ProcessPipes<'a> {
     control: &'a mut File,
     status: &'a mut File,
     audio: Option<&'a mut File>,
+    frames: &'a crate::cef_frames::PublishChannel,
 }
 
 /// Runs the helper UI loop: pumps CEF, reads and routes control, sends PCM and heartbeats,
@@ -5069,6 +5072,7 @@ fn run_process(
         control: input,
         status: output,
         audio: mut pcm_output,
+        frames,
     } = pipes;
     let mut fault = LoopFault {
         stopping: &process.stopping,
@@ -5185,7 +5189,13 @@ fn run_process(
                 fault.replace(error);
             }
             phases.finish(UiPhase::Audio, &mut phase);
-            view.publish(&mut fault);
+            // The single open view is also the last issued one.
+            // A violated ACK stops publication on this turn: the cause stays the fault.
+            if let Err(error) = frames.dispatch_acks(&mut [&mut view.frames], view.id) {
+                fault.replace(error);
+            } else {
+                view.publish(frames, &mut fault);
+            }
             phases.finish(UiPhase::Publication, &mut phase);
         }
         view.tick_media(api);
@@ -5798,8 +5808,8 @@ mod tests {
         let view = state();
         let mut pool = view.pool.lock().unwrap();
         let (host, helper) = crate::cef_frames::pair().unwrap();
-        let mut sender = crate::cef_frames::FrameSender::new(helper, 0);
-        let mut receiver = crate::cef_frames::FrameReceiver::new(host, 0);
+        let mut sender = crate::cef_frames::OneViewSender::new(helper, 0);
+        let mut receiver = crate::cef_frames::OneViewReceiver::new(host, 0);
         let extent = [1, 1];
 
         let leased_slot = take_gpu_slot(&view, &mut pool, extent).unwrap();

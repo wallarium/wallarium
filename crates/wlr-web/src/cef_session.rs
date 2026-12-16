@@ -555,6 +555,8 @@ struct Instance {
     heartbeat: Option<Instant>,
     heartbeat_sent: Instant,
     disconnected_since: Option<Instant>,
+    /// The frame channel every view's records arrive on; gone once stopped.
+    frames: Option<crate::cef_frames::FrameChannel>,
     frame_transport_closed: bool,
     supervisor: cef_caps::supervisor::Observed,
     final_pcm_deferred: bool,
@@ -658,12 +660,6 @@ impl LaunchRecipe {
         }
         Ok(session)
     }
-}
-fn frame_transport_disconnected(error: &std::io::Error) -> bool {
-    matches!(
-        error.kind(),
-        ErrorKind::UnexpectedEof | ErrorKind::BrokenPipe | ErrorKind::ConnectionReset
-    )
 }
 
 fn error_context(
@@ -855,8 +851,8 @@ impl CefInstance {
             CefLifetime::Continuous => None,
         };
         let (host, helper) = crate::cef_frames::pair()?;
+        let channel = crate::cef_frames::FrameChannel::new(host);
         let mut receiver = crate::cef_frames::FrameReceiver::with_identity(
-            host,
             epoch,
             instance,
             crate::CefViewId::FIRST,
@@ -948,6 +944,7 @@ impl CefInstance {
                 heartbeat: None,
                 heartbeat_sent: started,
                 disconnected_since: None,
+                frames: Some(channel),
                 frame_transport_closed: false,
                 supervisor: cef_caps::supervisor::Observed::default(),
                 final_pcm_deferred: false,
@@ -1393,6 +1390,13 @@ impl CefInstance {
                 .frames
                 .as_ref()
                 .is_some_and(|frames| frames.needs_service())
+            // Records the channel has not read yet belong to no view until the
+            // next service reads them; that service is due now.
+            || self
+                .instance
+                .frames
+                .as_ref()
+                .is_some_and(crate::cef_frames::FrameChannel::unread)
     }
     /// Whether this session still owns its GPU copy worker and slot leases.
     /// Once false, the presenter may drop its GPU slots and DMA-BUF import cache.
@@ -1616,6 +1620,7 @@ impl CefInstance {
         }
         instance.cleanup_failure = None;
         instance.gpu_worker.take();
+        instance.frames.take();
         if let Some(frames) = view.frames.take()
             && crate::cef_metrics::enabled()
         {
@@ -1927,8 +1932,9 @@ impl CefViewMut<'_> {
 }
 impl Instance {
     fn receive_frame(&mut self, view: &mut View) -> Result<Option<OwnedPaint>, WebError> {
-        match view.receive_frame() {
-            Err(WebError::Io(error)) if frame_transport_disconnected(&error) => {
+        let channel = self.frames.as_ref().ok_or(WebError::Stopped)?;
+        match view.receive_frame(channel) {
+            Err(WebError::Io(error)) if crate::cef_frames::transport_disconnected(&error) => {
                 self.observe_frame_disconnect(Instant::now());
                 Ok(None)
             }
@@ -1936,8 +1942,11 @@ impl Instance {
         }
     }
     fn recycle_paint(&mut self, view: &mut View, paint: OwnedPaint) -> Result<(), WebError> {
-        match view.recycle_paint(paint) {
-            Err(WebError::Io(error)) if frame_transport_disconnected(&error) => {
+        let Some(channel) = self.frames.as_ref() else {
+            return Ok(());
+        };
+        match view.recycle_paint(channel, paint) {
+            Err(WebError::Io(error)) if crate::cef_frames::transport_disconnected(&error) => {
                 // Recycling released the local lease. Reconcile this disconnect
                 // with the helper's typed copy fault and the supervisor in poll.
                 self.observe_frame_disconnect(Instant::now());
@@ -2046,6 +2055,15 @@ impl Instance {
             self.gpu_fault = None;
             self.recovery_reason = None;
             return Err(error);
+        }
+        Ok(())
+    }
+    /// Reads every ready frame channel record into the inbox of its view, so
+    /// each view's waiting state is current whichever view is polled next.
+    fn drain_frames(&mut self, view: &mut View) -> Result<(), WebError> {
+        if let (Some(channel), Some(receiver)) = (&mut self.frames, &mut view.frames) {
+            // The single open view is also the last issued one.
+            channel.drain(&mut [receiver], view.id)?;
         }
         Ok(())
     }
@@ -2549,6 +2567,7 @@ impl Instance {
             return Err(WebError::Browser(error.clone()));
         }
         self.check_gpu_copy_protocol()?;
+        self.drain_frames(view)?;
         self.drain_errors()?;
         self.open_systemd_events();
         let exited = self
@@ -2741,8 +2760,8 @@ impl Instance {
             return Ok(());
         }
         if timeout_pending
-            && let Some(frames) = &view.frames
-            && frames.transport_eof()?
+            && let (Some(channel), Some(frames)) = (&self.frames, &view.frames)
+            && frames.transport_eof(channel)
         {
             // poll_frame may be holding a canvas or about to hit a watchdog
             // before its receiver gets to read the closed peer.
@@ -3060,9 +3079,12 @@ impl Instance {
 }
 impl View {
     /// Polls the frame stream; a closed transport is returned to the instance.
-    fn receive_frame(&mut self) -> Result<Option<OwnedPaint>, WebError> {
+    fn receive_frame(
+        &mut self,
+        channel: &crate::cef_frames::FrameChannel,
+    ) -> Result<Option<OwnedPaint>, WebError> {
         let frames = self.frames.as_mut().ok_or(WebError::Stopped)?;
-        let frame = frames.poll(self.generation, self.viewport.physical_size())?;
+        let frame = frames.poll(channel, self.generation, self.viewport.physical_size())?;
         if frame.is_some()
             && matches!(
                 frames.document_state(),
@@ -3074,11 +3096,15 @@ impl View {
         Ok(frame)
     }
     /// Returns a lease; a closed transport is returned to the instance.
-    fn recycle_paint(&mut self, paint: OwnedPaint) -> Result<(), WebError> {
+    fn recycle_paint(
+        &mut self,
+        channel: &crate::cef_frames::FrameChannel,
+        paint: OwnedPaint,
+    ) -> Result<(), WebError> {
         let Some(receiver) = self.frames.as_mut() else {
             return Ok(());
         };
-        receiver.recycle(paint)
+        receiver.recycle(channel, paint)
     }
     fn activation_state(&self, document: &crate::CefDocumentState) -> crate::CefActivationState {
         if !matches!(document, crate::CefDocumentState::Ready { .. }) {
@@ -3874,13 +3900,21 @@ mod tests {
         // Project paint bodies travel as sealed memfd publications on the frame
         // socket (decisions `web/damage-rect-upload`, `web/memfd-per-frame-kept`), not on stdout: an unread notice of a published
         // MAX paint, with the helper bounded by its ACK credits, is the backpressure.
+        // The notice is unread in the channel, or in the view inbox if the last
+        // service before this window drained it.
         assert!(
             session
-                .view
+                .instance
                 .frames
                 .as_ref()
-                .expect("project frame transport")
-                .update_waiting(),
+                .expect("project frame channel")
+                .unread()
+                || session
+                    .view
+                    .frames
+                    .as_ref()
+                    .expect("project frame receiver")
+                    .update_waiting(),
             "actual MAX paint publication is backpressured on the frame channel"
         );
         assert!(
@@ -4409,6 +4443,7 @@ impl CefInstance {
                 heartbeat: None,
                 heartbeat_sent: Instant::now(),
                 disconnected_since: None,
+                frames: None,
                 frame_transport_closed: false,
                 supervisor: cef_caps::supervisor::Observed::default(),
                 final_pcm_deferred: false,

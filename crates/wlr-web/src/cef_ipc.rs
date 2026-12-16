@@ -406,16 +406,27 @@ pub(crate) fn frame_bytes(width: u32, height: u32) -> Result<usize, WebError> {
 
 /// Writes the number of the addressed view right after the signature.
 pub(crate) fn put_view(message: &mut [u8], view: CefViewId) {
-    message[4..VIEW_ADDRESS_END].copy_from_slice(&view.get().to_le_bytes());
+    put_view_field(message, 4, view);
 }
 
 /// Reads the number of the addressed view of a message at least
 /// [`VIEW_ADDRESS_END`] bytes long.
 pub(crate) fn view_at(message: &[u8]) -> Result<CefViewId, WebError> {
+    view_field(message, 4)
+}
+
+/// Writes a view number as the `u32` LE field at `at`: the one encoding of a
+/// view address in control messages and frame channel records.
+pub(crate) fn put_view_field(message: &mut [u8], at: usize, view: CefViewId) {
+    message[at..at + 4].copy_from_slice(&view.get().to_le_bytes());
+}
+
+/// Reads the view number field at `at`; zero is a protocol violation.
+pub(crate) fn view_field(message: &[u8], at: usize) -> Result<CefViewId, WebError> {
     let mut value = [0; 4];
-    value.copy_from_slice(&message[4..VIEW_ADDRESS_END]);
+    value.copy_from_slice(&message[at..at + 4]);
     CefViewId::from_wire(u32::from_le_bytes(value))
-        .ok_or(WebError::Limit("CEF control addresses view 0"))
+        .ok_or(WebError::Limit("CEF message addresses view 0"))
 }
 
 /// A host control that concerns the whole instance.

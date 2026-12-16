@@ -692,13 +692,9 @@ fn gpu_owner(
     });
     let slots = Arc::new(Mutex::new(cef_gpu_frames::SlotTable::new(1, [1, 1])));
     let (host, frame_peer) = crate::cef_frames::pair().unwrap();
-    let mut receiver = crate::cef_frames::FrameReceiver::with_identity(
-        host,
-        0,
-        owner.instance.id,
-        owner.view.id,
-        1,
-    );
+    owner.instance.frames = Some(crate::cef_frames::FrameChannel::new(host));
+    let mut receiver =
+        crate::cef_frames::FrameReceiver::with_identity(0, owner.instance.id, owner.view.id, 1);
     receiver.allow_gpu(Arc::clone(&slots));
     owner.view.frames = Some(receiver);
     let (host, copy_peer) = crate::cef_frames::pair().unwrap();
@@ -958,7 +954,7 @@ fn old_generation_backlog_cannot_keep_accelerated_startup_alive() {
     let old_generation = owner.view().generation();
     let viewport = owner.view.viewport;
     owner.view_mut().resize_viewport(viewport).unwrap();
-    let mut sender = crate::cef_frames::FrameSender::new(frame_peer, owner.epoch());
+    let mut sender = crate::cef_frames::OneViewSender::new(frame_peer, owner.epoch());
     let until = Instant::now() + Duration::from_secs(1);
     let error = loop {
         assert!(
@@ -984,7 +980,7 @@ fn paints_below_the_activity_floor_cannot_keep_accelerated_startup_alive() {
     let (_status, _pcm_peer) = expire_first_paint_with_clean_status_and_pcm(&mut owner);
     owner.view.activity.paint_floor = u64::MAX;
     let generation = owner.view().generation();
-    let mut sender = crate::cef_frames::FrameSender::new(frame_peer, owner.epoch());
+    let mut sender = crate::cef_frames::OneViewSender::new(frame_peer, owner.epoch());
     let until = Instant::now() + Duration::from_secs(1);
     let error = loop {
         assert!(
@@ -1009,7 +1005,7 @@ fn paints_below_the_activity_floor_cannot_keep_accelerated_startup_alive() {
 }
 
 fn queue_startup_paints(
-    sender: &mut crate::cef_frames::FrameSender,
+    sender: &mut crate::cef_frames::OneViewSender,
     generation: u64,
     until: Instant,
 ) {
@@ -1067,14 +1063,14 @@ fn assert_accelerated_first_paint_timeout(
 
 #[test]
 fn queued_gpu_frame_at_the_startup_deadline_keeps_acceleration_after_cpu_seed() {
-    use crate::cef_frames::{FrameSender, GpuPaint, Pixels};
+    use crate::cef_frames::{GpuPaint, OneViewSender, Pixels};
 
     let runtime = Runtime::new();
     let (mut owner, config, copy_peer, frame_peer) = gpu_owner(&runtime, Arc::new(CopySink));
     let (_status, _pcm_peer) = expire_first_paint_with_clean_status_and_pcm(&mut owner);
     owner.instance.startup_deadline_ns = u64::MAX;
 
-    let mut sender = FrameSender::new(frame_peer, owner.epoch());
+    let mut sender = OneViewSender::new(frame_peer, owner.epoch());
     let seed_header = Header {
         kind: 1,
         generation: owner.view().generation(),
@@ -1130,6 +1126,12 @@ fn queued_gpu_frame_at_the_startup_deadline_keeps_acceleration_after_cpu_seed() 
         )
         .unwrap();
     send_paint(&mut sender, request.sequence);
+    assert!(
+        owner.needs_frame_service(),
+        "the unread channel record needs service"
+    );
+    // An instance service reads the channel record into the inbox of its view.
+    assert!(owner.poll_audio().unwrap().is_none());
     assert!(owner.view().paint_update_waiting());
     owner.instance.startup_deadline_ns = crate::audio::monotonic_nanos().saturating_sub(1);
 
@@ -1160,7 +1162,7 @@ fn first_frame_queued_at_the_accelerated_deadline_survives_audio_polling() {
     let [width, height] = viewport.physical_size();
     let size = cef_ipc::frame_bytes(width, height).unwrap();
     let generation = owner.view().generation();
-    let mut sender = crate::cef_frames::FrameSender::new(frame_peer, owner.epoch());
+    let mut sender = crate::cef_frames::OneViewSender::new(frame_peer, owner.epoch());
     sender
         .begin(
             Header {
@@ -1267,7 +1269,7 @@ fn accelerated_startup_timeout_after_delivering_cpu_capture_keeps_the_session() 
             .spawn()
             .unwrap(),
     );
-    let mut sender = crate::cef_frames::FrameSender::new(frame_peer, 0);
+    let mut sender = crate::cef_frames::OneViewSender::new(frame_peer, 0);
     for sequence in 1..=2 {
         let paint = Header {
             kind: 1,
@@ -1319,8 +1321,8 @@ fn first_paint_received_while_paused_keeps_the_session_past_startup_deadline() {
             owner.instance.terminal = None;
             owner.instance.cleanup_failure = None;
             let (host, frame_peer) = crate::cef_frames::pair().unwrap();
+            owner.instance.frames = Some(crate::cef_frames::FrameChannel::new(host));
             owner.view.frames = Some(crate::cef_frames::FrameReceiver::with_identity(
-                host,
                 owner.epoch(),
                 owner.instance.id,
                 owner.view.id,
@@ -1342,7 +1344,7 @@ fn first_paint_received_while_paused_keeps_the_session_past_startup_deadline() {
                 .spawn()
                 .unwrap(),
         );
-        let mut sender = crate::cef_frames::FrameSender::new(frame_peer, epoch);
+        let mut sender = crate::cef_frames::OneViewSender::new(frame_peer, epoch);
         let mut send_cpu_paint = |sequence| {
             let paint = Header {
                 kind: 1,
@@ -1431,7 +1433,7 @@ fn first_paint_received_while_paused_keeps_the_session_past_startup_deadline() {
     }
 }
 
-fn send_paint(sender: &mut crate::cef_frames::FrameSender, sequence: u64) {
+fn send_paint(sender: &mut crate::cef_frames::OneViewSender, sequence: u64) {
     let until = Instant::now() + Duration::from_secs(1);
     while sender.published_sequence() != Some(sequence) {
         assert!(Instant::now() < until, "paint {sequence} was not sent");
@@ -1455,7 +1457,7 @@ fn activity_ack(serial: u64, paused: bool) -> [u8; HEADER_BYTES] {
 
 #[test]
 fn first_gpu_paint_while_pausing_prevents_startup_timeout_and_cpu_fallback() {
-    use crate::cef_frames::{FrameSender, GpuPaint, Pixels};
+    use crate::cef_frames::{GpuPaint, OneViewSender, Pixels};
     use crate::{CefBrowserActivity, CefBrowserActivityStatus};
 
     let runtime = Runtime::new();
@@ -1482,7 +1484,7 @@ fn first_gpu_paint_while_pausing_prevents_startup_timeout_and_cpu_fallback() {
             cef_gpu_frames::copy(&copy_peer, request, source.as_fd()),
             Ok(cef_gpu_frames::CopyOutcome::Copied)
         );
-        let mut sender = FrameSender::new(frame_peer, owner.epoch());
+        let mut sender = OneViewSender::new(frame_peer, owner.epoch());
         sender
             .begin_view_damage(
                 Header {
@@ -1556,8 +1558,8 @@ fn pausing_cpu_owner(
     owner.instance.terminal = None;
     owner.instance.cleanup_failure = None;
     let (host, frame_peer) = crate::cef_frames::pair().unwrap();
+    owner.instance.frames = Some(crate::cef_frames::FrameChannel::new(host));
     owner.view.frames = Some(crate::cef_frames::FrameReceiver::with_identity(
-        host,
         owner.epoch(),
         owner.instance.id,
         owner.view.id,
@@ -1591,12 +1593,12 @@ fn pausing_cpu_owner(
 
 #[test]
 fn first_ready_frame_starts_the_activity_ack_clock() {
-    use crate::cef_frames::{FrameSender, Pixels};
+    use crate::cef_frames::{OneViewSender, Pixels};
 
     // poll_frame uses the real clock; keep the startup budget far away.
     let deadline = crate::audio::monotonic_nanos() + 30_000_000_000;
     let (mut owner, mut status, frame_peer) = pausing_cpu_owner(None, deadline);
-    let mut sender = FrameSender::new(frame_peer, owner.epoch());
+    let mut sender = OneViewSender::new(frame_peer, owner.epoch());
     let ready = Header {
         kind: 1,
         generation: owner.view.generation,
@@ -1723,8 +1725,8 @@ fn resumed_startup_owner(
         owner.instance.terminal = None;
         owner.instance.cleanup_failure = None;
         let (host, frame_peer) = crate::cef_frames::pair().unwrap();
+        owner.instance.frames = Some(crate::cef_frames::FrameChannel::new(host));
         owner.view.frames = Some(crate::cef_frames::FrameReceiver::with_identity(
-            host,
             owner.epoch(),
             owner.instance.id,
             owner.view.id,
@@ -1802,7 +1804,7 @@ fn first_paint_can_arrive_after_a_pause_beyond_the_startup_deadline() {
         let kernel_start = crate::audio::monotonic_nanos();
         let (mut owner, mut status, frame_peer, _copy_peer) =
             resumed_startup_owner(&runtime, accelerated, kernel_start);
-        let mut sender = crate::cef_frames::FrameSender::new(frame_peer, owner.epoch());
+        let mut sender = crate::cef_frames::OneViewSender::new(frame_peer, owner.epoch());
         let paint = Header {
             kind: 1,
             generation: owner.view.generation,
@@ -2032,7 +2034,7 @@ impl GpuFrameSink for CopySink {
 
 #[test]
 fn frame_peer_close_after_ready_waits_for_final_before_selecting_cpu() {
-    use crate::cef_frames::{FrameSender, GpuPaint, Pixels};
+    use crate::cef_frames::{GpuPaint, OneViewSender, Pixels};
 
     let runtime = Runtime::new();
     for (final_arrives, oom) in [(true, false), (true, true), (false, false)] {
@@ -2059,7 +2061,7 @@ fn frame_peer_close_after_ready_waits_for_final_before_selecting_cpu() {
             Ok(cef_gpu_frames::CopyOutcome::Copied)
         );
         let shutdown_peer = frame_peer.try_clone().unwrap();
-        let mut sender = FrameSender::new(frame_peer, 0);
+        let mut sender = OneViewSender::new(frame_peer, 0);
         sender
             .begin_view_damage(
                 Header {

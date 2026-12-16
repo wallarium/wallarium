@@ -40,7 +40,8 @@ fn held_stderr_child() {
     output.set_nonblocking(true).unwrap();
     owner.instance.output = stream_file(output);
     let (receiver, _live_frame_writer) = crate::cef_frames::pair().unwrap();
-    owner.view.frames = Some(crate::cef_frames::FrameReceiver::new(receiver, 0));
+    owner.instance.frames = Some(crate::cef_frames::FrameChannel::new(receiver));
+    owner.view.frames = Some(crate::cef_frames::FrameReceiver::new(0));
     // Force the actual pread reporting branch without a five-second sleep.
     owner.view.frames.as_mut().unwrap().force_host_report();
     owner.instance.heartbeat_sent = Instant::now() - Duration::from_secs(1);
@@ -76,7 +77,7 @@ fn held_stderr_child() {
                 .frames
                 .as_mut()
                 .unwrap()
-                .poll(1, [1, 1])
+                .poll(owner.instance.frames.as_ref().unwrap(), 1, [1, 1])
                 .unwrap()
                 .is_none()
         );

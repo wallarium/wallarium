@@ -75,7 +75,8 @@ impl Peer {
         control.set_nonblocking(true).unwrap();
         owner.instance.input = Some(stream_file(control));
         let (reader, frame) = crate::cef_frames::pair().unwrap();
-        owner.view.frames = Some(crate::cef_frames::FrameReceiver::new(reader, 0));
+        owner.instance.frames = Some(crate::cef_frames::FrameChannel::new(reader));
+        owner.view.frames = Some(crate::cef_frames::FrameReceiver::new(0));
         owner.instance.oom_events = Some(counters(b"oom 0\noom_kill 0\n"));
         owner.instance.pids_events = Some(counters(b"max 0\n"));
         owner.instance.supervisor.bind(pid);
@@ -239,7 +240,7 @@ fn final_precedes_delayed_wrapper_exit_and_only_authorizes_retirement_entry() {
 #[test]
 fn fatal_final_in_the_last_status_read_suppresses_queued_ready() {
     let mut peer = Peer::new();
-    let mut sender = crate::cef_frames::FrameSender::new(peer.frame.take().unwrap(), 0);
+    let mut sender = crate::cef_frames::OneViewSender::new(peer.frame.take().unwrap(), 0);
     sender
         .begin_view_damage(
             Header {

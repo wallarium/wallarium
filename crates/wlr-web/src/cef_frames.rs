@@ -1,4 +1,6 @@
-//! CPU memfd and GPU slot publication with exactly two ACK-tracked credits.
+//! The instance's frame channel: one socket carries the records of every view,
+//! each addressed by view number; CPU memfd and GPU slot publication keeps
+//! exactly two ACK-tracked credits per view and the host a bounded inbox per view.
 //! No mapping or borrowed cross-process pixel memory enters Rust references.
 use crate::{
     CefDocumentState, CefFrameIdentity, CefInstanceId, CefViewId, WebError,
@@ -25,9 +27,31 @@ const SEALS: fs::SealFlags = fs::SealFlags::WRITE
     .union(fs::SealFlags::SEAL);
 const CHUNK: usize = 64 * 1024;
 const WORK_BYTES: usize = 2 * 1024 * 1024;
-const NOTICE_BYTES: usize = 112;
-const DOCUMENT_MAGIC: &[u8; 8] = b"WLDOC003";
-const ACTIVATION_MAGIC: &[u8; 8] = b"WLACT003";
+/// Every channel record: body, view number at [`VIEW_AT`], four reserved zero bytes.
+const NOTICE_BYTES: usize = 120;
+const VIEW_AT: usize = 112;
+const FRAME_MAGIC: &[u8; 8] = b"WLFRAME6";
+const ACK_MAGIC: &[u8; 8] = b"WLFACK06";
+const DOCUMENT_MAGIC: &[u8; 8] = b"WLDOC004";
+const ACTIVATION_MAGIC: &[u8; 8] = b"WLACT004";
+/// Packets one drain reads at most: legitimate traffic is bounded by two credits
+/// and coalesced records per view, so the bound only stops a peer that keeps
+/// writing packets for closed views from holding the host in one drain.
+const DRAIN_PACKETS: usize = 64;
+
+/// Writes the addressed view of a channel record; reserved bytes stay zero.
+fn put_record_view(bytes: &mut [u8; NOTICE_BYTES], view: CefViewId) {
+    crate::cef_ipc::put_view_field(bytes, VIEW_AT, view);
+}
+/// Reads the addressed view of a channel record and checks its reserved bytes.
+fn record_view(bytes: &[u8; NOTICE_BYTES]) -> Result<CefViewId, WebError> {
+    if bytes[VIEW_AT + 4..].iter().any(|byte| *byte != 0) {
+        return Err(WebError::Limit(
+            "CEF frame record reserved bytes are not zero",
+        ));
+    }
+    crate::cef_ipc::view_field(bytes, VIEW_AT)
+}
 #[derive(Debug)]
 pub(crate) enum Pixels {
     Cpu(Vec<u8>),
@@ -52,6 +76,7 @@ struct PublicationFlags {
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Notice {
+    view: CefViewId,
     epoch: u64,
     serial: u64,
     generation: u64,
@@ -73,7 +98,7 @@ struct Notice {
 impl Notice {
     fn encode(self, ack: bool) -> [u8; NOTICE_BYTES] {
         let mut b = [0; NOTICE_BYTES];
-        b[..8].copy_from_slice(if ack { b"WLFACK05" } else { b"WLFRAME5" });
+        b[..8].copy_from_slice(if ack { ACK_MAGIC } else { FRAME_MAGIC });
         for (at, value) in [
             (8, self.epoch),
             (16, self.serial),
@@ -109,12 +134,14 @@ impl Notice {
         b[92..96].copy_from_slice(&flags.to_le_bytes());
         b[96..104].copy_from_slice(&self.document.to_le_bytes());
         b[104..112].copy_from_slice(&self.properties.to_le_bytes());
+        put_record_view(&mut b, self.view);
         b
     }
     fn decode(b: [u8; NOTICE_BYTES], ack: bool) -> Result<Self, WebError> {
-        if &b[..8] != if ack { b"WLFACK05" } else { b"WLFRAME5" } {
+        if &b[..8] != if ack { ACK_MAGIC } else { FRAME_MAGIC } {
             return Err(WebError::Limit("invalid immutable frame message magic"));
         }
+        let view = record_view(&b)?;
         let u64_at = |at| {
             u64::from_le_bytes([
                 b[at],
@@ -134,6 +161,7 @@ impl Notice {
             copy_sequence: u64_at(64),
         });
         let n = Self {
+            view,
             epoch: u64_at(8),
             serial: u64_at(16),
             generation: u64_at(24),
@@ -191,12 +219,22 @@ impl Notice {
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct DocumentPending {
+    view: CefViewId,
     epoch: u64,
     generation: u64,
     document: u64,
     properties: u64,
 }
 impl DocumentPending {
+    /// Whether `next` moves back from this record: the sender refuses to queue
+    /// such a record and a receiver queue refuses to coalesce it over this one.
+    fn regressed_by(self, next: Self) -> bool {
+        next.view != self.view
+            || next.epoch != self.epoch
+            || next.generation < self.generation
+            || next.document < self.document
+            || (next.document == self.document && next.properties < self.properties)
+    }
     fn encode(self) -> [u8; NOTICE_BYTES] {
         let mut bytes = [0; NOTICE_BYTES];
         bytes[..8].copy_from_slice(DOCUMENT_MAGIC);
@@ -208,6 +246,7 @@ impl DocumentPending {
         ] {
             bytes[offset..offset + 8].copy_from_slice(&value.to_le_bytes());
         }
+        put_record_view(&mut bytes, self.view);
         bytes
     }
     fn decode(bytes: [u8; NOTICE_BYTES]) -> Result<Self, WebError> {
@@ -217,13 +256,14 @@ impl DocumentPending {
             u64::from_le_bytes(value)
         };
         let value = Self {
+            view: record_view(&bytes)?,
             epoch: read(8),
             generation: read(16),
             document: read(24),
             properties: read(32),
         };
         if &bytes[..8] != DOCUMENT_MAGIC
-            || bytes[40..].iter().any(|byte| *byte != 0)
+            || bytes[40..VIEW_AT].iter().any(|byte| *byte != 0)
             || value.generation == 0
             || value.document == 0
         {
@@ -234,12 +274,12 @@ impl DocumentPending {
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct ActivationPending {
-    view: DocumentPending,
+    document: DocumentPending,
     floor: u64,
 }
 impl ActivationPending {
     fn encode(self) -> [u8; NOTICE_BYTES] {
-        let mut bytes = self.view.encode();
+        let mut bytes = self.document.encode();
         bytes[..8].copy_from_slice(ACTIVATION_MAGIC);
         bytes[40..48].copy_from_slice(&self.floor.to_le_bytes());
         bytes
@@ -252,9 +292,34 @@ impl ActivationPending {
         bytes[40..48].fill(0);
         bytes[..8].copy_from_slice(DOCUMENT_MAGIC);
         Ok(Self {
-            view: DocumentPending::decode(bytes)?,
+            document: DocumentPending::decode(bytes)?,
             floor,
         })
+    }
+}
+/// A record the host channel read, decoded and addressed to one view.
+#[derive(Debug)]
+enum Record {
+    Frame(Notice, Option<File>),
+    Document(DocumentPending),
+    Activation(ActivationPending),
+}
+impl Record {
+    fn decode((bytes, file): Packet) -> Result<Self, WebError> {
+        Ok(if &bytes[..8] == DOCUMENT_MAGIC {
+            Self::Document(DocumentPending::decode(bytes)?)
+        } else if &bytes[..8] == ACTIVATION_MAGIC {
+            Self::Activation(ActivationPending::decode(bytes)?)
+        } else {
+            Self::Frame(Notice::decode(bytes, false)?, file)
+        })
+    }
+    fn view(&self) -> CefViewId {
+        match self {
+            Self::Frame(notice, _) => notice.view,
+            Self::Document(pending) => pending.view,
+            Self::Activation(pending) => pending.document.view,
+        }
     }
 }
 
@@ -393,9 +458,46 @@ enum Slot {
         _file: Option<File>,
     },
 }
+/// Helper end of the instance's frame channel: owns the socket every view
+/// publishes through and hands each received ACK to the sender of its view.
+#[derive(Debug)]
+pub(crate) struct PublishChannel {
+    socket: File,
+}
+impl PublishChannel {
+    pub(crate) fn new(socket: File) -> Self {
+        Self { socket }
+    }
+    /// Reads queued ACKs and gives each to the sender of its view. An ACK for a
+    /// closed view (issued, no open sender) is dropped: the host sent it before
+    /// it learned of the closing. An ACK for a view never issued — numbered
+    /// above `issued` — is a protocol violation.
+    pub(crate) fn dispatch_acks(
+        &self,
+        senders: &mut [&mut FrameSender],
+        issued: CefViewId,
+    ) -> Result<(), WebError> {
+        for _ in 0..8 * senders.len().max(1) {
+            let Some((bytes, _)) = receive(&self.socket, false)? else {
+                break;
+            };
+            let ack = Notice::decode(bytes, true)?;
+            if ack.view > issued {
+                return Err(WebError::Limit("frame ACK for an unissued view"));
+            }
+            if let Some(sender) = senders.iter_mut().find(|sender| sender.view == ack.view) {
+                sender.acknowledge(ack)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Publication state of one view: two credits, serial, prepared and published
+/// canvas and its coalesced document/activation records.
 #[derive(Debug)]
 pub(crate) struct FrameSender {
-    socket: File,
+    view: CefViewId,
     epoch: u64,
     serial: u64,
     slots: [Slot; 2],
@@ -406,14 +508,14 @@ pub(crate) struct FrameSender {
     published: Option<CanvasId>,
     prepared_patch_base: bool,
     published_patch_base: bool,
-    view: Option<DocumentPending>,
+    document: Option<DocumentPending>,
     pending_status: Option<DocumentPending>,
     pending_activation: Option<ActivationPending>,
 }
 impl FrameSender {
-    pub(crate) fn new(socket: File, epoch: u64) -> Self {
+    pub(crate) fn new(view: CefViewId, epoch: u64) -> Self {
         Self {
-            socket,
+            view,
             epoch,
             serial: 0,
             slots: [Slot::Free, Slot::Free],
@@ -424,7 +526,7 @@ impl FrameSender {
             published: None,
             prepared_patch_base: false,
             published_patch_base: false,
-            view: None,
+            document: None,
             pending_status: None,
             pending_activation: None,
         }
@@ -469,6 +571,7 @@ impl FrameSender {
         properties: u64,
     ) -> Result<(), WebError> {
         let next = DocumentPending {
+            view: self.view,
             epoch: self.epoch,
             generation,
             document,
@@ -476,19 +579,15 @@ impl FrameSender {
         };
         if document == 0
             || generation == 0
-            || self.view.is_some_and(|old| {
-                generation < old.generation
-                    || document < old.document
-                    || (document == old.document && properties < old.properties)
-            })
+            || self.document.is_some_and(|old| old.regressed_by(next))
         {
             return Err(WebError::Limit("stale CEF sender document identity"));
         }
-        if self.view == Some(next) {
+        if self.document == Some(next) {
             return Ok(());
         }
         self.discard_unpublished();
-        self.view = Some(next);
+        self.document = Some(next);
         self.pending_status = Some(next);
         self.pending_activation = None;
         Ok(())
@@ -503,7 +602,8 @@ impl FrameSender {
         self.document_pending(generation, document, properties)?;
         self.discard_unpublished();
         self.pending_activation = Some(ActivationPending {
-            view: DocumentPending {
+            document: DocumentPending {
+                view: self.view,
                 epoch: self.epoch,
                 generation,
                 document,
@@ -643,6 +743,7 @@ impl FrameSender {
             _ => (Rect::full(header.width, header.height), true),
         };
         let notice = Notice {
+            view: self.view,
             epoch: self.epoch,
             serial: self.serial,
             generation: header.generation,
@@ -701,43 +802,43 @@ impl FrameSender {
         self.slots[index] = slot;
         Ok(())
     }
-    pub(crate) fn tick(&mut self) -> Result<(), WebError> {
+    /// Returns the credit of the exact in-flight publication the host ACKed.
+    fn acknowledge(&mut self, ack: Notice) -> Result<(), WebError> {
+        let index = ack.slot as usize;
+        if ack.epoch != self.epoch || ack.serial < self.last_serial[index] {
+            return Ok(());
+        }
+        match &self.slots[index] {
+            Slot::InFlight { notice, .. } if *notice == ack => {
+                if let Some(gpu) = notice.gpu {
+                    self.recycled.push(Pixels::Gpu(gpu));
+                }
+                self.slots[index] = Slot::Free;
+            }
+            Slot::Free if ack.serial == self.last_serial[index] => {}
+            _ => {
+                return Err(WebError::Limit(
+                    "frame ACK does not match current credit/publication",
+                ));
+            }
+        }
+        Ok(())
+    }
+    /// Sends pending records and publications through the instance channel.
+    /// A full channel stops this view's writing until the next tick.
+    pub(crate) fn tick(&mut self, channel: &PublishChannel) -> Result<(), WebError> {
         use crate::cef_metrics::WriterStop;
 
         self.metrics.service();
-        for _ in 0..8 {
-            let Some((bytes, _)) = receive(&self.socket, false)? else {
-                break;
-            };
-            let ack = Notice::decode(bytes, true)?;
-            let index = ack.slot as usize;
-            if ack.epoch != self.epoch || ack.serial < self.last_serial[index] {
-                continue;
-            }
-            match &self.slots[index] {
-                Slot::InFlight { notice, .. } if *notice == ack => {
-                    if let Some(gpu) = notice.gpu {
-                        self.recycled.push(Pixels::Gpu(gpu));
-                    }
-                    self.slots[index] = Slot::Free;
-                }
-                Slot::Free if ack.serial == self.last_serial[index] => {}
-                _ => {
-                    return Err(WebError::Limit(
-                        "frame ACK does not match current credit/publication",
-                    ));
-                }
-            }
-        }
         if let Some(status) = self.pending_status {
-            if !send(&self.socket, &status.encode(), None)? {
+            if !send(&channel.socket, &status.encode(), None)? {
                 self.metrics.writer_stop(WriterStop::SendBlocked);
                 return Ok(());
             }
             self.pending_status = None;
         }
         if let Some(status) = self.pending_activation {
-            if !send(&self.socket, &status.encode(), None)? {
+            if !send(&channel.socket, &status.encode(), None)? {
                 self.metrics.writer_stop(WriterStop::SendBlocked);
                 return Ok(());
             }
@@ -845,7 +946,7 @@ impl FrameSender {
                 {
                     return Err(WebError::Limit("damage publication predecessor not sent"));
                 }
-                if !send(&self.socket, &notice.encode(false), file.as_ref())? {
+                if !send(&channel.socket, &notice.encode(false), file.as_ref())? {
                     stop = Some(WriterStop::SendBlocked);
                     break;
                 }
@@ -886,6 +987,142 @@ impl FrameSender {
         Ok(())
     }
 }
+/// Whether a frame channel I/O error means the helper closed its end: the one
+/// classification of a disconnect, for reading and for writing ACKs.
+pub(crate) fn transport_disconnected(error: &std::io::Error) -> bool {
+    matches!(
+        error.kind(),
+        std::io::ErrorKind::UnexpectedEof
+            | std::io::ErrorKind::BrokenPipe
+            | std::io::ErrorKind::ConnectionReset
+    )
+}
+
+/// Host end of the instance's frame channel: owns the socket, reads every
+/// ready record and files it into the inbox of the view it addresses.
+#[derive(Debug)]
+pub(crate) struct FrameChannel {
+    socket: File,
+    /// The helper closed its end; every record before the close was read.
+    closed: bool,
+}
+impl FrameChannel {
+    pub(crate) fn new(socket: File) -> Self {
+        Self {
+            socket,
+            closed: false,
+        }
+    }
+    /// Records wait in the socket that no drain has read yet.
+    pub(crate) fn unread(&self) -> bool {
+        !self.closed && io::ioctl_fionread(&self.socket).is_ok_and(|bytes| bytes > 0)
+    }
+    /// Reads the ready records into the inboxes of the `open` views. A record
+    /// for an issued view that is no longer open (numbered up to `issued`) is
+    /// dropped with its memfd: the helper wrote it before it learned of the
+    /// closing. A record for a view never issued is a protocol violation, as
+    /// is a view inbox overflowing its credits.
+    pub(crate) fn drain(
+        &mut self,
+        open: &mut [&mut FrameReceiver],
+        issued: CefViewId,
+    ) -> Result<(), WebError> {
+        for _ in 0..DRAIN_PACKETS {
+            if self.closed {
+                break;
+            }
+            let packet = match receive(&self.socket, true) {
+                Ok(Some(packet)) => packet,
+                Ok(None) => break,
+                Err(WebError::Io(error)) if transport_disconnected(&error) => {
+                    self.closed = true;
+                    break;
+                }
+                Err(error) => return Err(error),
+            };
+            let record = Record::decode(packet)?;
+            let view = record.view();
+            if view > issued {
+                return Err(WebError::Limit("frame record for an unissued view"));
+            }
+            if let Some(receiver) = open.iter_mut().find(|receiver| receiver.view == view) {
+                receiver.inbox.push(record)?;
+            }
+        }
+        Ok(())
+    }
+    fn send_ack(&self, notice: Notice) -> Result<bool, WebError> {
+        send(&self.socket, &notice.encode(true), None)
+    }
+}
+
+/// Records of one view the channel read and the view has not yet polled:
+/// at most two frames (its credits) and, after the last of them, document and
+/// activation records coalesced the way the sender coalesces unsent ones.
+#[derive(Debug, Default)]
+struct Inbox {
+    records: std::collections::VecDeque<Record>,
+    frames: usize,
+}
+impl Inbox {
+    fn push(&mut self, record: Record) -> Result<(), WebError> {
+        match &record {
+            Record::Frame(..) => {
+                if self.frames == 2 {
+                    return Err(WebError::Limit("frame credit exceeded"));
+                }
+                self.frames += 1;
+            }
+            Record::Document(next) => {
+                // A document record replaces every record after the last frame;
+                // a document record there is the first of them.
+                let tail = self
+                    .records
+                    .iter()
+                    .rposition(|record| matches!(record, Record::Frame(..)))
+                    .map_or(0, |frame| frame + 1);
+                if let Some(Record::Document(old)) = self.records.get(tail)
+                    && old.regressed_by(*next)
+                {
+                    return Err(WebError::Limit("stale CEF document Pending record"));
+                }
+                self.records.truncate(tail);
+            }
+            Record::Activation(next) => {
+                // An activation record replaces the activation record after the
+                // last frame and belongs to the document record before it.
+                if let Some(Record::Activation(old)) = self.records.back() {
+                    if old.document != next.document || next.floor < old.floor {
+                        return Err(WebError::Limit(
+                            "activation Pending identity/cutoff mismatch",
+                        ));
+                    }
+                    self.records.pop_back();
+                }
+                if let Some(Record::Document(document)) = self.records.back()
+                    && *document != next.document
+                {
+                    return Err(WebError::Limit(
+                        "activation Pending identity/cutoff mismatch",
+                    ));
+                }
+            }
+        }
+        self.records.push_back(record);
+        Ok(())
+    }
+    fn pop(&mut self) -> Option<Record> {
+        let record = self.records.pop_front()?;
+        if matches!(record, Record::Frame(..)) {
+            self.frames -= 1;
+        }
+        Some(record)
+    }
+    fn is_empty(&self) -> bool {
+        self.records.is_empty()
+    }
+}
+
 #[derive(Debug)]
 struct Copying {
     notice: Notice,
@@ -893,9 +1130,11 @@ struct Copying {
     pixels: Vec<u8>,
     offset: usize,
 }
+/// Reception state of one view: its inbox, the frame being copied, the ACK
+/// owed, the canvas and its lease, and the observed document and activation.
 #[derive(Debug)]
 pub(crate) struct FrameReceiver {
-    socket: File,
+    inbox: Inbox,
     epoch: u64,
     last_serial: u64,
     last_sequence: u64,
@@ -920,24 +1159,17 @@ pub(crate) struct FrameReceiver {
 }
 impl FrameReceiver {
     #[cfg(test)]
-    pub(crate) fn new(socket: File, epoch: u64) -> Self {
-        Self::with_identity(
-            socket,
-            epoch,
-            CefInstanceId::fresh().unwrap(),
-            CefViewId::FIRST,
-            1,
-        )
+    pub(crate) fn new(epoch: u64) -> Self {
+        Self::with_identity(epoch, CefInstanceId::fresh().unwrap(), CefViewId::FIRST, 1)
     }
     pub(crate) fn with_identity(
-        socket: File,
         epoch: u64,
         instance: CefInstanceId,
         view: CefViewId,
         generation: u64,
     ) -> Self {
         Self {
-            socket,
+            inbox: Inbox::default(),
             epoch,
             instance,
             view,
@@ -990,7 +1222,11 @@ impl FrameReceiver {
     pub(crate) fn activation_state(&self) -> crate::CefActivationState {
         self.activation.state()
     }
-    pub(crate) fn recycle(&mut self, paint: OwnedPaint) -> Result<(), WebError> {
+    pub(crate) fn recycle(
+        &mut self,
+        channel: &FrameChannel,
+        paint: OwnedPaint,
+    ) -> Result<(), WebError> {
         let (storage, lease) = paint.pixels.take_lease();
         let lease = lease.ok_or(WebError::Limit(
             "unleased diagnostic paint cannot be recycled",
@@ -1022,12 +1258,14 @@ impl FrameReceiver {
                 .expect("GPU frame slot table mutex poisoned")
                 .recycle(gpu.slot);
             self.ack = Some(notice);
-            self.flush_ack()?;
+            self.flush_ack(channel)?;
         }
         Ok(())
     }
+    /// A record of this view waits in its inbox or a paint is being copied.
+    /// Records of other views and records the channel has not read yet do not count.
     pub(crate) fn update_waiting(&self) -> bool {
-        self.copying.is_some() || io::ioctl_fionread(&self.socket).is_ok_and(|bytes| bytes > 0)
+        self.copying.is_some() || !self.inbox.is_empty()
     }
     pub(crate) fn needs_service(&self) -> bool {
         if self.lent.is_some() {
@@ -1035,26 +1273,15 @@ impl FrameReceiver {
                 || self.ack.is_some()
                 || self.update_waiting();
         }
-        self.copying.is_some()
-            || self.ack.is_some()
-            || io::ioctl_fionread(&self.socket).is_ok_and(|bytes| bytes > 0)
+        self.update_waiting() || self.ack.is_some()
     }
-    pub(crate) fn transport_eof(&self) -> Result<bool, WebError> {
-        let mut byte = [0];
-        match net::recv(
-            &self.socket,
-            &mut byte[..],
-            net::RecvFlags::PEEK | net::RecvFlags::DONTWAIT,
-        ) {
-            Ok((_, bytes)) => Ok(bytes == 0),
-            Err(io::Errno::AGAIN | io::Errno::INTR) => Ok(false),
-            Err(io::Errno::PIPE | io::Errno::CONNRESET) => Ok(true),
-            Err(error) => Err(std::io::Error::from(error).into()),
-        }
+    /// The channel closed and this view has read every record sent before.
+    pub(crate) fn transport_eof(&self, channel: &FrameChannel) -> bool {
+        channel.closed && self.inbox.is_empty()
     }
-    fn flush_ack(&mut self) -> Result<bool, WebError> {
+    fn flush_ack(&mut self, channel: &FrameChannel) -> Result<bool, WebError> {
         if let Some(notice) = self.ack {
-            let send_ack = || send(&self.socket, &notice.encode(true), None);
+            let send_ack = || channel.send_ack(notice);
             let sent = if let Some(gpu) = notice.gpu
                 && let Some(slots) = &self.gpu_slots
             {
@@ -1072,24 +1299,27 @@ impl FrameReceiver {
         }
         Ok(true)
     }
+    /// Takes this view's records from its inbox, which the channel fills.
     pub(crate) fn poll(
         &mut self,
+        channel: &FrameChannel,
         generation: u64,
         physical: [u32; 2],
     ) -> Result<Option<OwnedPaint>, WebError> {
         self.metrics.service();
-        if !self.flush_ack()? {
+        if !self.flush_ack(channel)? {
             return Ok(None);
         }
         if self.lent.is_some() {
             // The single canvas lease also gates ordered control observation.
             // Caller must return it on update_waiting before servicing a queued
-            // Pending; no hidden FD queue or second mutable canvas is retained.
+            // Pending. Records wait in the explicit inbox, bounded by two
+            // frames; no second mutable canvas is retained.
             return if self.lease_state.load(Ordering::Acquire) == 2 {
                 Err(WebError::Limit(
                     "paint canvas lease abandoned without recycle",
                 ))
-            } else if self.transport_eof()? {
+            } else if self.transport_eof(channel) {
                 Err(frame_eof())
             } else {
                 Ok(None)
@@ -1099,45 +1329,49 @@ impl FrameReceiver {
         let mut work = 0;
         for _ in 0..2 {
             if self.copying.is_none() {
-                let Some((bytes, file)) = receive(&self.socket, true)? else {
-                    return Ok(None);
+                let Some(record) = self.inbox.pop() else {
+                    return if channel.closed {
+                        Err(frame_eof())
+                    } else {
+                        Ok(None)
+                    };
                 };
-                if &bytes[..8] == DOCUMENT_MAGIC {
-                    let pending = DocumentPending::decode(bytes)?;
-                    if pending.epoch != self.epoch {
-                        return Err(WebError::Limit("CEF document epoch mismatch"));
-                    }
-                    self.document.pending(CefFrameIdentity::new(
-                        self.instance,
-                        self.view,
-                        pending.epoch,
-                        pending.generation,
-                        pending.document,
-                        pending.properties,
-                    ))?;
-                    self.activation.document(self.document.state().identity());
-                    self.base = None;
-                    continue;
-                }
-                if &bytes[..8] == ACTIVATION_MAGIC {
-                    let pending = ActivationPending::decode(bytes)?;
-                    if pending.view.epoch != self.epoch {
-                        return Err(WebError::Limit("activation epoch mismatch"));
-                    }
-                    self.activation.pending(
-                        CefFrameIdentity::new(
+                let (notice, file) = match record {
+                    Record::Frame(notice, file) => (notice, file),
+                    Record::Document(pending) => {
+                        if pending.epoch != self.epoch {
+                            return Err(WebError::Limit("CEF document epoch mismatch"));
+                        }
+                        self.document.pending(CefFrameIdentity::new(
                             self.instance,
                             self.view,
-                            pending.view.epoch,
-                            pending.view.generation,
-                            pending.view.document,
-                            pending.view.properties,
-                        ),
-                        pending.floor,
-                    )?;
-                    continue;
-                }
-                let notice = Notice::decode(bytes, false)?;
+                            pending.epoch,
+                            pending.generation,
+                            pending.document,
+                            pending.properties,
+                        ))?;
+                        self.activation.document(self.document.state().identity());
+                        self.base = None;
+                        continue;
+                    }
+                    Record::Activation(pending) => {
+                        if pending.document.epoch != self.epoch {
+                            return Err(WebError::Limit("activation epoch mismatch"));
+                        }
+                        self.activation.pending(
+                            CefFrameIdentity::new(
+                                self.instance,
+                                self.view,
+                                pending.document.epoch,
+                                pending.document.generation,
+                                pending.document.document,
+                                pending.document.properties,
+                            ),
+                            pending.floor,
+                        )?;
+                        continue;
+                    }
+                };
                 if notice.epoch != self.epoch
                     || notice.serial <= self.last_serial
                     || notice.sequence <= self.last_sequence
@@ -1174,7 +1408,7 @@ impl FrameReceiver {
                 if notice.generation < generation {
                     self.ack = Some(notice);
                     drop(file);
-                    if !self.flush_ack()? {
+                    if !self.flush_ack(channel)? {
                         return Ok(None);
                     }
                     continue;
@@ -1200,7 +1434,7 @@ impl FrameReceiver {
                 if notice.activation != 0 && !self.activation.accepts(identity, notice.sequence) {
                     self.ack = Some(notice);
                     drop(file);
-                    if !self.flush_ack()? {
+                    if !self.flush_ack(channel)? {
                         return Ok(None);
                     }
                     continue;
@@ -1274,7 +1508,7 @@ impl FrameReceiver {
                 self.base = None;
                 self.canvas = Some(old.pixels);
                 drop(old.file);
-                if !self.flush_ack()? {
+                if !self.flush_ack(channel)? {
                     return Ok(None);
                 }
                 continue;
@@ -1319,7 +1553,7 @@ impl FrameReceiver {
                 .ok_or(WebError::Limit("missing completed frame cursor"))?;
             self.ack = Some(copy.notice);
             drop(copy.file);
-            self.flush_ack()?;
+            self.flush_ack(channel)?;
             return self
                 .finish(copy.notice, PaintStorage::Cpu(copy.pixels))
                 .map(Some);
@@ -1403,6 +1637,108 @@ impl FrameReceiver {
     }
 }
 
+/// Test fixture: a helper channel end with the sender of its one view.
+#[cfg(test)]
+#[derive(Debug)]
+pub(crate) struct OneViewSender {
+    pub(crate) channel: PublishChannel,
+    pub(crate) sender: FrameSender,
+}
+#[cfg(test)]
+impl OneViewSender {
+    pub(crate) fn new(socket: File, epoch: u64) -> Self {
+        Self {
+            channel: PublishChannel::new(socket),
+            sender: FrameSender::new(CefViewId::FIRST, epoch),
+        }
+    }
+    /// One helper turn: ACK dispatch, then this view's sending.
+    pub(crate) fn tick(&mut self) -> Result<(), WebError> {
+        let issued = self.sender.view;
+        self.channel
+            .dispatch_acks(&mut [&mut self.sender], issued)?;
+        self.sender.tick(&self.channel)
+    }
+}
+#[cfg(test)]
+impl std::ops::Deref for OneViewSender {
+    type Target = FrameSender;
+    fn deref(&self) -> &FrameSender {
+        &self.sender
+    }
+}
+#[cfg(test)]
+impl std::ops::DerefMut for OneViewSender {
+    fn deref_mut(&mut self) -> &mut FrameSender {
+        &mut self.sender
+    }
+}
+/// Test fixture: a host channel end with the receiver of its one view; every
+/// query first drains the channel, as each instance service does.
+#[cfg(test)]
+#[derive(Debug)]
+pub(crate) struct OneViewReceiver {
+    pub(crate) channel: FrameChannel,
+    pub(crate) receiver: FrameReceiver,
+}
+#[cfg(test)]
+impl OneViewReceiver {
+    pub(crate) fn new(socket: File, epoch: u64) -> Self {
+        Self {
+            channel: FrameChannel::new(socket),
+            receiver: FrameReceiver::new(epoch),
+        }
+    }
+    pub(crate) fn with_identity(
+        socket: File,
+        epoch: u64,
+        instance: CefInstanceId,
+        view: CefViewId,
+        generation: u64,
+    ) -> Self {
+        Self {
+            channel: FrameChannel::new(socket),
+            receiver: FrameReceiver::with_identity(epoch, instance, view, generation),
+        }
+    }
+    pub(crate) fn drain(&mut self) -> Result<(), WebError> {
+        let issued = self.receiver.view;
+        self.channel.drain(&mut [&mut self.receiver], issued)
+    }
+    pub(crate) fn poll(
+        &mut self,
+        generation: u64,
+        physical: [u32; 2],
+    ) -> Result<Option<OwnedPaint>, WebError> {
+        self.drain()?;
+        self.receiver.poll(&self.channel, generation, physical)
+    }
+    pub(crate) fn recycle(&mut self, paint: OwnedPaint) -> Result<(), WebError> {
+        self.receiver.recycle(&self.channel, paint)
+    }
+    pub(crate) fn update_waiting(&mut self) -> bool {
+        self.drain().expect("test channel drains");
+        self.receiver.update_waiting()
+    }
+    pub(crate) fn needs_service(&mut self) -> bool {
+        self.drain().expect("test channel drains");
+        self.receiver.needs_service()
+    }
+}
+#[cfg(test)]
+impl std::ops::Deref for OneViewReceiver {
+    type Target = FrameReceiver;
+    fn deref(&self) -> &FrameReceiver {
+        &self.receiver
+    }
+}
+#[cfg(test)]
+impl std::ops::DerefMut for OneViewReceiver {
+    fn deref_mut(&mut self) -> &mut FrameReceiver {
+        &mut self.receiver
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1422,6 +1758,7 @@ mod tests {
 
     fn notice() -> Notice {
         Notice {
+            view: CefViewId::FIRST,
             epoch: 0,
             serial: 1,
             generation: 1,
@@ -1499,8 +1836,8 @@ mod tests {
 
         const SLOT: u32 = cef_gpu_frames::SLOTS - 1;
         let (host, helper) = pair().unwrap();
-        let mut sender = FrameSender::new(helper, 0);
-        let mut receiver = FrameReceiver::new(host, 0);
+        let mut sender = OneViewSender::new(helper, 0);
+        let mut receiver = OneViewReceiver::new(host, 0);
         let slots = Arc::new(Mutex::new(SlotTable::new(1, [2, 2])));
         receiver.allow_gpu(Arc::clone(&slots));
         let (host, helper) = pair().unwrap();
@@ -1608,6 +1945,7 @@ mod tests {
             ..notice()
         };
         let pending = DocumentPending {
+            view: CefViewId::FIRST,
             epoch: 0,
             generation: 1,
             document: 1,
@@ -1648,7 +1986,7 @@ mod tests {
             ),
         ] {
             let (host, helper) = pair().unwrap();
-            let mut receiver = FrameReceiver::new(host, 0);
+            let mut receiver = OneViewReceiver::new(host, 0);
             let mut slots = SlotTable::new(1, [1, 1]);
             if copied {
                 slots.record_fixture_copy(0, [1, 1]);
@@ -1686,7 +2024,7 @@ mod tests {
         }
 
         let (host, helper) = pair().unwrap();
-        let mut receiver = FrameReceiver::new(host, 0);
+        let mut receiver = OneViewReceiver::new(host, 0);
         let mut slots = SlotTable::new(1, [1, 1]);
         slots.record_fixture_copy(0, [1, 1]);
         receiver.allow_gpu(Arc::new(Mutex::new(slots)));
@@ -1718,7 +2056,7 @@ mod tests {
     fn future_generation_gpu_notice_does_not_consume_a_copy_token_or_ack() {
         let (host, helper) = pair().unwrap();
         let instance = CefInstanceId::fresh().unwrap();
-        let mut receiver = FrameReceiver::with_identity(host, 0, instance, CefViewId::FIRST, 0);
+        let mut receiver = OneViewReceiver::with_identity(host, 0, instance, CefViewId::FIRST, 0);
         let mut slots = SlotTable::new(1, [1, 1]);
         slots.record_fixture_copy(0, [1, 1]);
         let slots = Arc::new(Mutex::new(slots));
@@ -1768,7 +2106,7 @@ mod tests {
         }
 
         let (host, helper) = pair().unwrap();
-        let mut receiver = FrameReceiver::new(host, 0);
+        let mut receiver = OneViewReceiver::new(host, 0);
         let slots = Arc::new(Mutex::new(SlotTable::new(1, [1, 1])));
         receiver.allow_gpu(Arc::clone(&slots));
         let (copy_host, copy_peer) = pair().unwrap();
@@ -1825,6 +2163,7 @@ mod tests {
         ));
 
         let pending = DocumentPending {
+            view: CefViewId::FIRST,
             epoch: 0,
             generation: 2,
             document: 1,
@@ -1900,7 +2239,7 @@ mod tests {
     fn backpressure_keeps_owned_file_and_retries_same_publication_once() {
         let (host, helper) = pair().unwrap();
         net::sockopt::set_socket_send_buffer_size(&helper, 4096).unwrap();
-        let mut sender = FrameSender::new(helper, 0);
+        let mut sender = OneViewSender::new(helper, 0);
         sender.document_pending(1, 1, 0).unwrap();
         sender.tick().unwrap();
         let (pending, fd) = receive(&host, true).unwrap().unwrap();
@@ -1908,7 +2247,7 @@ mod tests {
         assert_eq!(DocumentPending::decode(pending).unwrap().document, 1);
         let filler = [0; NOTICE_BYTES];
         let queued = (0..4096)
-            .find(|_| !send(&sender.socket, &filler, None).unwrap())
+            .find(|_| !send(&sender.channel.socket, &filler, None).unwrap())
             .expect("bounded local send queue must reach AGAIN");
         assert!(queued > 0);
         sender.begin(header(1, 1, 1, 1), vec![73; 4]).unwrap();
@@ -2055,7 +2394,7 @@ mod tests {
         assert_eq!(count(), initial);
         for mode in 0..5 {
             let (host, helper) = pair().unwrap();
-            let mut receiver = FrameReceiver::new(host, 0);
+            let mut receiver = OneViewReceiver::new(host, 0);
             let file = test_file(
                 if mode == 1 { 8 } else { 4 },
                 if mode == 0 {
@@ -2086,8 +2425,8 @@ mod tests {
         assert_eq!(count(), initial);
         {
             let (host, helper) = pair().unwrap();
-            let mut sender = FrameSender::new(helper, 0);
-            let mut receiver = FrameReceiver::new(host, 0);
+            let mut sender = OneViewSender::new(helper, 0);
+            let mut receiver = OneViewReceiver::new(host, 0);
             publish(&mut sender, header(2048, 1024, 1, 1), 1);
             let baseline = count();
             assert!(receiver.poll(1, [2048, 1024]).unwrap().is_none());
@@ -2098,6 +2437,48 @@ mod tests {
             assert!(sender.tick().is_err());
         }
         assert_eq!(count(), initial, "terminal sender/drop leaked descriptors");
+        {
+            // A record of a closed view drops its memfd; a record of an unissued
+            // view and a third frame of a view fail without retaining theirs.
+            let (host, helper) = pair().unwrap();
+            let mut channel = FrameChannel::new(host);
+            let mut open =
+                FrameReceiver::with_identity(0, CefInstanceId::fresh().unwrap(), second_view(), 1);
+            let baseline = count();
+            let file = test_file(4, SEALS);
+            assert!(send(&helper, &notice().encode(false), Some(&file)).unwrap());
+            channel.drain(&mut [&mut open], second_view()).unwrap();
+            assert!(open.inbox.is_empty());
+            drop(file);
+            assert_eq!(count(), baseline, "closed-view memfd leaked");
+            let file = test_file(4, SEALS);
+            let unissued = Notice {
+                view: second_view().next().unwrap(),
+                ..notice()
+            };
+            assert!(send(&helper, &unissued.encode(false), Some(&file)).unwrap());
+            assert!(channel.drain(&mut [&mut open], second_view()).is_err());
+            drop(file);
+            assert_eq!(count(), baseline, "unissued-view memfd leaked");
+            let file = test_file(4, SEALS);
+            for serial in 1..=3 {
+                let frame = Notice {
+                    view: second_view(),
+                    serial,
+                    sequence: serial,
+                    ..notice()
+                };
+                assert!(send(&helper, &frame.encode(false), Some(&file)).unwrap());
+            }
+            drop(file);
+            assert!(matches!(
+                channel.drain(&mut [&mut open], second_view()),
+                Err(WebError::Limit("frame credit exceeded"))
+            ));
+            drop(open); // The two accepted frames close with their inbox.
+            assert_eq!(count(), baseline, "credit violation leaked");
+        }
+        assert_eq!(count(), initial, "multiplexed channel leaked descriptors");
     }
 
     fn header(width: u32, height: u32, sequence: u64, generation: u64) -> Header {
@@ -2112,7 +2493,7 @@ mod tests {
             view: None,
         }
     }
-    fn publish(sender: &mut FrameSender, h: Header, value: u8) {
+    fn publish(sender: &mut OneViewSender, h: Header, value: u8) {
         sender.begin(h, vec![value; h.payload as usize]).unwrap();
         for _ in 0..256 {
             sender.tick().unwrap();
@@ -2126,7 +2507,7 @@ mod tests {
         }
         panic!("bounded publication made no progress");
     }
-    fn complete(receiver: &mut FrameReceiver, generation: u64, extent: [u32; 2]) -> OwnedPaint {
+    fn complete(receiver: &mut OneViewReceiver, generation: u64, extent: [u32; 2]) -> OwnedPaint {
         for _ in 0..256 {
             if let Some(frame) = receiver.poll(generation, extent).unwrap() {
                 return frame;
@@ -2137,8 +2518,8 @@ mod tests {
     #[test]
     fn two_credits_include_inflight_and_ack_reuse_cannot_free_new_publication() {
         let (host, helper) = pair().unwrap();
-        let mut sender = FrameSender::new(helper, 7);
-        let mut receiver = FrameReceiver::new(host, 7);
+        let mut sender = OneViewSender::new(helper, 7);
+        let mut receiver = OneViewReceiver::new(host, 7);
         publish(&mut sender, header(128, 64, 1, 1), 17);
         publish(&mut sender, header(128, 64, 2, 1), 29);
         assert!(!sender.has_credit());
@@ -2153,7 +2534,7 @@ mod tests {
         sender.tick().unwrap();
         assert!(sender.has_credit());
         publish(&mut sender, header(128, 64, 3, 1), 31);
-        send(&receiver.socket, &old.encode(true), None).unwrap();
+        send(&receiver.channel.socket, &old.encode(true), None).unwrap();
         sender.tick().unwrap();
         assert!(
             !sender.has_credit(),
@@ -2171,8 +2552,8 @@ mod tests {
     #[test]
     fn future_generation_cpu_frame_is_a_protocol_error_without_ack() {
         let (host, helper) = pair().unwrap();
-        let mut sender = FrameSender::new(helper.try_clone().unwrap(), 0);
-        let mut receiver = FrameReceiver::new(host, 0);
+        let mut sender = OneViewSender::new(helper.try_clone().unwrap(), 0);
+        let mut receiver = OneViewReceiver::new(host, 0);
         publish(&mut sender, header(1, 1, 1, 2), 79);
 
         let result = receiver.poll(1, [1, 1]);
@@ -2189,8 +2570,8 @@ mod tests {
     #[test]
     fn chunked_copy_resize_discards_and_acks_old_frame_before_current_frame() {
         let (host, helper) = pair().unwrap();
-        let mut sender = FrameSender::new(helper, 0);
-        let mut receiver = FrameReceiver::new(host, 0);
+        let mut sender = OneViewSender::new(helper, 0);
+        let mut receiver = OneViewReceiver::new(host, 0);
         publish(&mut sender, header(2048, 1024, 1, 1), 43);
         assert!(receiver.needs_service());
         assert!(receiver.poll(1, [2048, 1024]).unwrap().is_none());
@@ -2207,8 +2588,8 @@ mod tests {
     #[test]
     fn navigation_cancels_only_unpublished_pixels_and_retains_inflight_credit() {
         let (host, helper) = pair().unwrap();
-        let mut sender = FrameSender::new(helper, 0);
-        let mut receiver = FrameReceiver::new(host, 0);
+        let mut sender = OneViewSender::new(helper, 0);
+        let mut receiver = OneViewReceiver::new(host, 0);
         publish(&mut sender, header(128, 64, 1, 1), 31);
         sender
             .begin(header(128, 64, 2, 1), vec![43; 128 * 64 * 4])
@@ -2250,7 +2631,7 @@ mod tests {
     fn unsealed_wrong_size_and_extra_descriptors_are_rejected() {
         for mode in 0..3 {
             let (host, helper) = pair().unwrap();
-            let mut receiver = FrameReceiver::new(host, 0);
+            let mut receiver = OneViewReceiver::new(host, 0);
             let file: File = fs::memfd_create(
                 c"negative-frame",
                 fs::MemfdFlags::CLOEXEC | fs::MemfdFlags::ALLOW_SEALING,
@@ -2262,6 +2643,7 @@ mod tests {
                 fs::fcntl_add_seals(&file, SEALS).unwrap();
             }
             let n = Notice {
+                view: CefViewId::FIRST,
                 epoch: 0,
                 serial: 1,
                 generation: 1,
@@ -2301,14 +2683,15 @@ mod tests {
     #[test]
     fn malformed_extent_epoch_and_disconnected_peer_fail_closed() {
         let (host, helper) = pair().unwrap();
-        let mut sender = FrameSender::new(helper, 9);
-        let mut receiver = FrameReceiver::new(host, 10);
+        let mut sender = OneViewSender::new(helper, 9);
+        let mut receiver = OneViewReceiver::new(host, 10);
         publish(&mut sender, header(1, 1, 1, 1), 0);
         assert!(receiver.poll(1, [1, 1]).is_err());
         let (host, helper) = pair().unwrap();
         drop(helper);
-        assert!(FrameReceiver::new(host, 0).poll(1, [1, 1]).is_err());
+        assert!(OneViewReceiver::new(host, 0).poll(1, [1, 1]).is_err());
         let n = Notice {
+            view: CefViewId::FIRST,
             epoch: 0,
             serial: 1,
             generation: 1,
@@ -2354,7 +2737,7 @@ mod tests {
             }
         }
     }
-    fn drain_publications(sender: &mut FrameSender) {
+    fn drain_publications(sender: &mut OneViewSender) {
         for _ in 0..256 {
             sender.tick().unwrap();
             if sender
@@ -2371,8 +2754,8 @@ mod tests {
     fn damage_fifo_again_coalescing_matches_every_full_reference_channel_without_clone_on_host() {
         let (host, helper) = pair().unwrap();
         net::sockopt::set_socket_send_buffer_size(&helper, 4096).unwrap();
-        let mut sender = FrameSender::new(helper, 17);
-        let mut receiver = FrameReceiver::new(host, 17);
+        let mut sender = OneViewSender::new(helper, 17);
+        let mut receiver = OneViewReceiver::new(host, 17);
         let mut reference = pixel_reference(7, 5, 13);
         sender
             .begin_damage(
@@ -2395,7 +2778,7 @@ mod tests {
         // Fill only transport capacity. No receiver polls while fake packets are present.
         let filler = [0; NOTICE_BYTES];
         let queued = (0..4096)
-            .take_while(|_| send(&sender.socket, &filler, None).unwrap())
+            .take_while(|_| send(&sender.channel.socket, &filler, None).unwrap())
             .count();
         assert!(queued > 0 && queued < 4096);
         let b = Rect {
@@ -2436,7 +2819,10 @@ mod tests {
             .unwrap();
         assert!(!sender.has_credit());
         for _ in 0..queued {
-            assert_eq!(receive(&receiver.socket, false).unwrap().unwrap().0, filler);
+            assert_eq!(
+                receive(&receiver.channel.socket, false).unwrap().unwrap().0,
+                filler
+            );
         }
         drain_publications(&mut sender);
         let mut sent = sender
@@ -2496,8 +2882,8 @@ mod tests {
     #[test]
     fn orphan_delta_is_rejected_before_any_accepted_canvas_mutation() {
         let (host, helper) = pair().unwrap();
-        let mut sender = FrameSender::new(helper, 2);
-        let mut receiver = FrameReceiver::new(host, 2);
+        let mut sender = OneViewSender::new(helper, 2);
+        let mut receiver = OneViewReceiver::new(host, 2);
         let reference = pixel_reference(7, 5, 43);
         sender.begin(header(7, 5, 1, 1), reference.clone()).unwrap();
         drain_publications(&mut sender);
@@ -2506,6 +2892,7 @@ mod tests {
         sender.tick().unwrap();
         let file = test_file(4, SEALS);
         let bad = Notice {
+            view: CefViewId::FIRST,
             epoch: 2,
             serial: 2,
             generation: 1,
@@ -2529,7 +2916,7 @@ mod tests {
             activation: 0,
             gpu: None,
         };
-        assert!(send(&sender.socket, &bad.encode(false), Some(&file)).unwrap());
+        assert!(send(&sender.channel.socket, &bad.encode(false), Some(&file)).unwrap());
         assert!(matches!(
             receiver.poll(1, [7, 5]),
             Err(WebError::Limit("orphan immutable damage base"))
@@ -2553,13 +2940,13 @@ mod tests {
     fn abandoned_foreign_and_unleased_canvas_returns_cannot_leave_quiet_pending() {
         for foreign in [false, true] {
             let (host, helper) = pair().unwrap();
-            let mut sender = FrameSender::new(helper, 1);
-            let mut receiver = FrameReceiver::new(host, 1);
+            let mut sender = OneViewSender::new(helper, 1);
+            let mut receiver = OneViewReceiver::new(host, 1);
             publish(&mut sender, header(1, 1, 1, 1), 9);
             let paint = complete(&mut receiver, 1, [1, 1]);
             if foreign {
                 let (other, _peer) = pair().unwrap();
-                let mut wrong = FrameReceiver::new(other, 2);
+                let mut wrong = OneViewReceiver::new(other, 2);
                 assert!(wrong.recycle(paint).is_err());
             } else {
                 drop(paint);
@@ -2573,7 +2960,7 @@ mod tests {
             ));
         }
         let (host, _peer) = pair().unwrap();
-        let mut receiver = FrameReceiver::new(host, 1);
+        let mut receiver = OneViewReceiver::new(host, 1);
         let fake = OwnedPaint {
             width: 1,
             height: 1,
@@ -2589,8 +2976,8 @@ mod tests {
     #[test]
     fn every_extent_or_viewport_generation_transition_requires_full_then_reuses_bounded_canvas() {
         let (host, helper) = pair().unwrap();
-        let mut sender = FrameSender::new(helper, 4);
-        let mut receiver = FrameReceiver::new(host, 4);
+        let mut sender = OneViewSender::new(helper, 4);
+        let mut receiver = OneViewReceiver::new(host, 4);
         for (index, (width, height, generation)) in [(7, 5, 1), (11, 9, 2), (3, 2, 3), (3, 2, 4)]
             .into_iter()
             .enumerate()
@@ -2623,8 +3010,8 @@ mod tests {
     #[test]
     fn same_extent_full_frames_reuse_the_recycled_canvas() {
         let (host, helper) = pair().unwrap();
-        let mut sender = FrameSender::new(helper, 4);
-        let mut receiver = FrameReceiver::new(host, 4);
+        let mut sender = OneViewSender::new(helper, 4);
+        let mut receiver = OneViewReceiver::new(host, 4);
         let first = pixel_reference(7, 5, 13);
         sender.begin(header(7, 5, 1, 1), first.clone()).unwrap();
         drain_publications(&mut sender);
@@ -2646,8 +3033,8 @@ mod tests {
     #[test]
     fn full_frames_match_the_canvas_length_after_growth_and_shrink() {
         let (host, helper) = pair().unwrap();
-        let mut sender = FrameSender::new(helper, 4);
-        let mut receiver = FrameReceiver::new(host, 4);
+        let mut sender = OneViewSender::new(helper, 4);
+        let mut receiver = OneViewReceiver::new(host, 4);
         for (width, height, generation) in [(7, 5, 1), (11, 9, 2), (3, 2, 3)] {
             let expected = pixel_reference(width, height, generation as u8);
             sender
@@ -2668,8 +3055,8 @@ mod tests {
     #[test]
     fn large_full_frame_is_published_only_after_the_copy_finishes() {
         let (host, helper) = pair().unwrap();
-        let mut sender = FrameSender::new(helper, 4);
-        let mut receiver = FrameReceiver::new(host, 4);
+        let mut sender = OneViewSender::new(helper, 4);
+        let mut receiver = OneViewReceiver::new(host, 4);
         let extent = [1024, 1024];
         let [width, height] = extent;
         let expected = pixel_reference(width, height, 13);
@@ -2696,8 +3083,8 @@ mod tests {
     #[test]
     fn generation_change_overwrites_the_canvas_from_an_interrupted_full_copy() {
         let (host, helper) = pair().unwrap();
-        let mut sender = FrameSender::new(helper, 4);
-        let mut receiver = FrameReceiver::new(host, 4);
+        let mut sender = OneViewSender::new(helper, 4);
+        let mut receiver = OneViewReceiver::new(host, 4);
         let extent = [1024, 1024];
         let [width, height] = extent;
         let first = pixel_reference(width, height, 13);
@@ -2765,7 +3152,7 @@ mod tests {
     }
 
     fn publish_document(
-        sender: &mut FrameSender,
+        sender: &mut OneViewSender,
         sequence: u64,
         generation: u64,
         document: u64,
@@ -2796,8 +3183,8 @@ mod tests {
     fn exact_catchup_copy_opens_ready_for_the_same_static_frame_and_old_lease_keeps_identity() {
         let (host, helper) = pair().unwrap();
         let instance = CefInstanceId::fresh().unwrap();
-        let mut receiver = FrameReceiver::with_identity(host, 0, instance, CefViewId::FIRST, 1);
-        let mut sender = FrameSender::new(helper, 0);
+        let mut receiver = OneViewReceiver::with_identity(host, 0, instance, CefViewId::FIRST, 1);
+        let mut sender = OneViewSender::new(helper, 0);
         publish_document(&mut sender, 1, 1, 1, false, 31);
         let mut p = complete(&mut receiver, 1, [2, 2]);
         let identity = p.source_identity().unwrap();
@@ -2878,8 +3265,8 @@ mod tests {
     fn discarded_old_viewport_catchup_never_opens_ready_for_new_viewport() {
         let (host, helper) = pair().unwrap();
         let instance = CefInstanceId::fresh().unwrap();
-        let mut receiver = FrameReceiver::with_identity(host, 0, instance, CefViewId::FIRST, 1);
-        let mut sender = FrameSender::new(helper, 0);
+        let mut receiver = OneViewReceiver::with_identity(host, 0, instance, CefViewId::FIRST, 1);
+        let mut sender = OneViewSender::new(helper, 0);
         publish_document(&mut sender, 1, 1, 1, true, 31);
         assert!(receiver.poll(2, [2, 2]).unwrap().is_none());
         sender.tick().unwrap();
@@ -2910,6 +3297,7 @@ mod tests {
     #[test]
     fn document_control_requires_no_fd_and_unknown_or_nonfull_ready_flags_fail_closed() {
         let pending = DocumentPending {
+            view: CefViewId::FIRST,
             epoch: 0,
             generation: 1,
             document: 1,
@@ -2936,7 +3324,7 @@ mod tests {
         assert!(DocumentPending::decode(bytes).is_err());
         let (host, helper) = pair().unwrap();
         let instance = CefInstanceId::fresh().unwrap();
-        let mut receiver = FrameReceiver::with_identity(host, 0, instance, CefViewId::FIRST, 1);
+        let mut receiver = OneViewReceiver::with_identity(host, 0, instance, CefViewId::FIRST, 1);
         assert!(send(&helper, &notice().encode(false), Some(&file)).unwrap());
         assert!(
             matches!(
@@ -2957,7 +3345,7 @@ mod tests {
         let queued = (0..4096)
             .find(|_| !send(&helper, &filler, None).unwrap())
             .unwrap();
-        let mut sender = FrameSender::new(helper, 0);
+        let mut sender = OneViewSender::new(helper, 0);
         sender.document_pending(1, 1, 0).unwrap();
         sender.tick().unwrap();
         assert_eq!(sender.pending_status.unwrap().document, 1);
@@ -2980,8 +3368,8 @@ mod tests {
     fn late_old_document_notice_after_pending_is_rejected_before_canvas_mutation() {
         let (host, helper) = pair().unwrap();
         let instance = CefInstanceId::fresh().unwrap();
-        let mut receiver = FrameReceiver::with_identity(host, 0, instance, CefViewId::FIRST, 1);
-        let mut sender = FrameSender::new(helper, 0);
+        let mut receiver = OneViewReceiver::with_identity(host, 0, instance, CefViewId::FIRST, 1);
+        let mut sender = OneViewSender::new(helper, 0);
         publish_document(&mut sender, 1, 1, 1, true, 31);
         let old = complete(&mut receiver, 1, [2, 2]);
         receiver.recycle(old).unwrap();
@@ -3000,7 +3388,7 @@ mod tests {
             ..notice()
         };
         let file = test_file(16, SEALS);
-        assert!(send(&sender.socket, &stale.encode(false), Some(&file)).unwrap());
+        assert!(send(&sender.channel.socket, &stale.encode(false), Some(&file)).unwrap());
         assert!(matches!(
             receiver.poll(1, [2, 2]),
             Err(WebError::Limit(
@@ -3020,7 +3408,7 @@ mod tests {
             ))
         );
     }
-    fn publish_ready_header(sender: &mut FrameSender, h: Header, color: u8) {
+    fn publish_ready_header(sender: &mut OneViewSender, h: Header, color: u8) {
         sender
             .begin_view_damage(
                 h,
@@ -3041,7 +3429,7 @@ mod tests {
         }
         panic!("bounded ready publication did not send");
     }
-    fn await_large_partial_q(receiver: &mut FrameReceiver) {
+    fn await_large_partial_q(receiver: &mut OneViewReceiver) {
         for _ in 0..256 {
             assert!(receiver.poll(1, [2048, 1024]).unwrap().is_none());
             let copy = receiver
@@ -3063,8 +3451,8 @@ mod tests {
     fn large_catchup_barrier_stays_pending_until_its_exact_full_copy_finishes() {
         let (host, helper) = pair().unwrap();
         let instance = CefInstanceId::fresh().unwrap();
-        let mut receiver = FrameReceiver::with_identity(host, 0, instance, CefViewId::FIRST, 1);
-        let mut sender = FrameSender::new(helper, 0);
+        let mut receiver = OneViewReceiver::with_identity(host, 0, instance, CefViewId::FIRST, 1);
+        let mut sender = OneViewSender::new(helper, 0);
         publish_ready_header(&mut sender, header(2048, 1024, 1, 1), 79);
         await_large_partial_q(&mut receiver);
         let copy = receiver
@@ -3112,8 +3500,8 @@ mod tests {
     fn resize_cancels_partial_ready_catchup_without_promoting_its_old_viewport() {
         let (host, helper) = pair().unwrap();
         let instance = CefInstanceId::fresh().unwrap();
-        let mut receiver = FrameReceiver::with_identity(host, 0, instance, CefViewId::FIRST, 1);
-        let mut sender = FrameSender::new(helper, 0);
+        let mut receiver = OneViewReceiver::with_identity(host, 0, instance, CefViewId::FIRST, 1);
+        let mut sender = OneViewSender::new(helper, 0);
         publish_ready_header(&mut sender, header(2048, 1024, 1, 1), 31);
         await_large_partial_q(&mut receiver);
         assert!(receiver.copying.as_ref().unwrap().notice.ready_barrier);
@@ -3140,7 +3528,7 @@ mod tests {
         receiver.recycle(q).unwrap();
         sender.tick().unwrap();
     }
-    fn finish_activation_publication(sender: &mut FrameSender) {
+    fn finish_activation_publication(sender: &mut OneViewSender) {
         let deadline = Instant::now() + Duration::from_secs(2);
         while sender
             .slots
@@ -3154,8 +3542,8 @@ mod tests {
     #[test]
     fn exact_activation_full_is_coherent_static_receipt_and_never_an_ordinary_patch_base() {
         let (host, helper) = pair().unwrap();
-        let mut sender = FrameSender::new(helper, 0);
-        let mut receiver = FrameReceiver::new(host, 0);
+        let mut sender = OneViewSender::new(helper, 0);
+        let mut receiver = OneViewReceiver::new(host, 0);
         publish_document(&mut sender, 1, 1, 1, true, 19);
         let initial = complete(&mut receiver, 1, [2, 2]);
         let identity = initial.source_identity().unwrap();
@@ -3229,8 +3617,8 @@ mod tests {
     #[test]
     fn no_listener_full_has_stable_fallback_but_no_capture_receipt() {
         let (host, helper) = pair().unwrap();
-        let mut sender = FrameSender::new(helper, 0);
-        let mut receiver = FrameReceiver::new(host, 0);
+        let mut sender = OneViewSender::new(helper, 0);
+        let mut receiver = OneViewReceiver::new(host, 0);
         publish_document(&mut sender, 1, 1, 1, true, 0);
         let q = complete(&mut receiver, 1, [2, 2]);
         let identity = q.source_identity().unwrap();
@@ -3263,8 +3651,8 @@ mod tests {
     #[test]
     fn partial_activation_copy_cannot_publish_receipt_and_resize_cancels_it() {
         let (host, helper) = pair().unwrap();
-        let mut sender = FrameSender::new(helper, 0);
-        let mut receiver = FrameReceiver::new(host, 0);
+        let mut sender = OneViewSender::new(helper, 0);
+        let mut receiver = OneViewReceiver::new(host, 0);
         publish_ready_header(&mut sender, header(2048, 1024, 1, 1), 19);
         let q = complete(&mut receiver, 1, [2048, 1024]);
         receiver.recycle(q).unwrap();
@@ -3320,7 +3708,8 @@ mod tests {
         n.base_sequence = 1;
         assert!(Notice::decode(n.encode(false), false).is_err());
         let pending = ActivationPending {
-            view: DocumentPending {
+            document: DocumentPending {
+                view: CefViewId::FIRST,
                 epoch: 0,
                 generation: 1,
                 document: 1,
@@ -3387,8 +3776,8 @@ mod tests {
     #[test]
     fn partial_uploads_rebuild_every_full_reference_and_count_uploaded_bytes() {
         let (host, helper) = pair().unwrap();
-        let mut sender = FrameSender::new(helper, 9);
-        let mut receiver = FrameReceiver::new(host, 9);
+        let mut sender = OneViewSender::new(helper, 9);
+        let mut receiver = OneViewReceiver::new(host, 9);
         let [mut width, mut height] = [64u32, 32];
         let mut generation = 1;
         let mut reference = pixel_reference(width, height, 3);
@@ -3458,5 +3847,383 @@ mod tests {
             "synthetic web upload bytes: partial={} full={} uploads=8",
             texture.bytes, full_bytes
         );
+    }
+
+    fn second_view() -> CefViewId {
+        CefViewId::FIRST.next().unwrap()
+    }
+    /// Both ends of one channel carrying views 1 and 2.
+    struct TwoViews {
+        publish: PublishChannel,
+        senders: [FrameSender; 2],
+        channel: FrameChannel,
+        receivers: [FrameReceiver; 2],
+    }
+    impl TwoViews {
+        fn new(epoch: u64) -> Self {
+            let (host, helper) = pair().unwrap();
+            let instance = CefInstanceId::fresh().unwrap();
+            Self {
+                publish: PublishChannel::new(helper),
+                senders: [
+                    FrameSender::new(CefViewId::FIRST, epoch),
+                    FrameSender::new(second_view(), epoch),
+                ],
+                channel: FrameChannel::new(host),
+                receivers: [
+                    FrameReceiver::with_identity(epoch, instance, CefViewId::FIRST, 1),
+                    FrameReceiver::with_identity(epoch, instance, second_view(), 1),
+                ],
+            }
+        }
+        fn tick(&mut self) {
+            let [first, second] = &mut self.senders;
+            self.publish
+                .dispatch_acks(&mut [first, second], second_view())
+                .unwrap();
+            first.tick(&self.publish).unwrap();
+            second.tick(&self.publish).unwrap();
+        }
+        fn drain(&mut self) -> Result<(), WebError> {
+            let [first, second] = &mut self.receivers;
+            self.channel.drain(&mut [first, second], second_view())
+        }
+        fn publish(&mut self, view: usize, h: Header, value: u8) {
+            self.senders[view]
+                .begin(h, vec![value; h.payload as usize])
+                .unwrap();
+            for _ in 0..256 {
+                self.tick();
+                if self.senders[view].published_sequence() == Some(h.sequence) {
+                    return;
+                }
+            }
+            panic!("bounded publication made no progress");
+        }
+        fn complete(&mut self, view: usize) -> OwnedPaint {
+            for _ in 0..256 {
+                self.drain().unwrap();
+                if let Some(frame) = self.receivers[view].poll(&self.channel, 1, [2, 2]).unwrap() {
+                    return frame;
+                }
+            }
+            panic!("bounded frame copy made no progress");
+        }
+        fn recycle(&mut self, view: usize, paint: OwnedPaint) {
+            self.receivers[view].recycle(&self.channel, paint).unwrap();
+        }
+    }
+
+    #[test]
+    fn two_views_share_the_channel_with_independent_credits() {
+        let mut views = TwoViews::new(3);
+        views.publish(0, header(2, 2, 1, 1), 11);
+        views.publish(0, header(2, 2, 2, 1), 12);
+        assert!(!views.senders[0].has_credit());
+        assert!(views.senders[1].has_credit(), "view 2 keeps both credits");
+        views.publish(1, header(2, 2, 1, 1), 21);
+        views.publish(1, header(2, 2, 2, 1), 22);
+        assert!(!views.senders[1].has_credit());
+
+        let paint = views.complete(1);
+        assert_eq!((paint.sequence, paint.pixels[0]), (1, 21));
+        views.recycle(1, paint);
+        views.tick();
+        assert!(
+            views.senders[1].has_credit(),
+            "view 2 ACK frees a view 2 credit"
+        );
+        assert!(!views.senders[0].has_credit(), "and never a view 1 credit");
+
+        for (view, expected) in [(0, [11, 12]), (1, [22, 22])] {
+            let paint = views.complete(view);
+            assert_eq!(paint.pixels[0], expected[0]);
+            assert_eq!(
+                paint.source_identity().map(CefFrameIdentity::view),
+                Some(views.receivers[view].view)
+            );
+            views.recycle(view, paint);
+            if view == 0 {
+                let paint = views.complete(0);
+                assert_eq!(paint.pixels[0], expected[1]);
+                views.recycle(0, paint);
+            }
+        }
+        views.tick();
+        assert!(views.senders.iter().all(FrameSender::has_credit));
+    }
+
+    #[test]
+    fn unpolled_view_does_not_block_the_other_stream() {
+        let mut views = TwoViews::new(0);
+        views.publish(0, header(2, 2, 1, 1), 1);
+        views.publish(0, header(2, 2, 2, 1), 2);
+        for sequence in 1..=8 {
+            views.publish(1, header(2, 2, sequence, 1), sequence as u8);
+            let paint = views.complete(1);
+            assert_eq!(paint.sequence, sequence);
+            assert!(paint.pixels.iter().all(|byte| *byte == sequence as u8));
+            views.recycle(1, paint);
+        }
+        // View 1 still holds exactly its two unread frames.
+        assert_eq!(views.receivers[0].inbox.frames, 2);
+        assert!(views.receivers[0].update_waiting());
+        assert!(!views.receivers[1].update_waiting());
+        let paint = views.complete(0);
+        assert_eq!(paint.sequence, 1);
+        views.recycle(0, paint);
+    }
+
+    #[test]
+    fn unpolled_view_inbox_coalesces_records_after_its_last_frame() {
+        let mut views = TwoViews::new(0);
+        views.publish(0, header(2, 2, 1, 1), 1);
+        let sender = &mut views.senders[0];
+        sender.document_pending(1, 2, 0).unwrap();
+        views.tick();
+        views.drain().unwrap();
+        views.senders[0].document_pending(1, 3, 0).unwrap();
+        views.tick();
+        views.drain().unwrap();
+        views.senders[0].activation_pending(1, 3, 0, 4).unwrap();
+        views.tick();
+        views.drain().unwrap();
+        views.senders[0].activation_pending(1, 3, 0, 5).unwrap();
+        views.tick();
+        views.drain().unwrap();
+        let shape: Vec<_> = views.receivers[0]
+            .inbox
+            .records
+            .iter()
+            .map(|record| match record {
+                Record::Frame(notice, _) => (0, notice.document, 0),
+                Record::Document(pending) => (1, pending.document, 0),
+                Record::Activation(pending) => (2, pending.document.document, pending.floor),
+            })
+            .collect();
+        assert_eq!(shape, [(1, 1, 0), (0, 1, 0), (1, 3, 0), (2, 3, 5)]);
+
+        // A record moving back from the coalesced one stays a protocol violation.
+        let stale = DocumentPending {
+            view: CefViewId::FIRST,
+            epoch: 0,
+            generation: 1,
+            document: 2,
+            properties: 0,
+        };
+        raw_packet(&views.publish.socket, &stale.encode(), &[]);
+        assert!(matches!(
+            views.drain(),
+            Err(WebError::Limit("stale CEF document Pending record"))
+        ));
+
+        let paint = views.complete(0);
+        assert_eq!(paint.sequence, 1);
+        views.recycle(0, paint);
+        assert!(
+            views.receivers[0]
+                .poll(&views.channel, 1, [2, 2])
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(
+            views.receivers[0]
+                .document_state()
+                .identity()
+                .document_revision()
+                .get(),
+            3
+        );
+        assert!(views.receivers[0].inbox.is_empty());
+    }
+
+    #[test]
+    fn third_frame_of_a_view_is_a_credit_violation() {
+        let (host, helper) = pair().unwrap();
+        let mut receiver = OneViewReceiver::new(host, 0);
+        let file = test_file(4, SEALS);
+        for serial in 1..=2 {
+            let frame = Notice {
+                serial,
+                sequence: serial,
+                ..notice()
+            };
+            raw_packet(&helper, &frame.encode(false), &[&file]);
+        }
+        receiver.drain().unwrap();
+        let third = Notice {
+            serial: 3,
+            sequence: 3,
+            ..notice()
+        };
+        raw_packet(&helper, &third.encode(false), &[&file]);
+        assert!(matches!(
+            receiver.drain(),
+            Err(WebError::Limit("frame credit exceeded"))
+        ));
+        assert_eq!(receiver.inbox.frames, 2);
+    }
+
+    #[test]
+    fn packet_for_a_closed_view_is_dropped_and_for_an_unissued_view_rejected() {
+        let (host, helper) = pair().unwrap();
+        let mut channel = FrameChannel::new(host);
+        let instance = CefInstanceId::fresh().unwrap();
+        // View 1 was issued and closed; view 2 is the open, last issued view.
+        let mut open = FrameReceiver::with_identity(0, instance, second_view(), 1);
+        let file = test_file(4, SEALS);
+        let pending = DocumentPending {
+            view: CefViewId::FIRST,
+            epoch: 0,
+            generation: 1,
+            document: 1,
+            properties: 0,
+        };
+        raw_packet(&helper, &pending.encode(), &[]);
+        raw_packet(&helper, &notice().encode(false), &[&file]);
+        raw_packet(
+            &helper,
+            &DocumentPending {
+                view: second_view(),
+                ..pending
+            }
+            .encode(),
+            &[],
+        );
+        channel.drain(&mut [&mut open], second_view()).unwrap();
+        assert_eq!(open.inbox.records.len(), 1, "only view 2's record is kept");
+        assert!(!channel.unread());
+
+        let unissued = DocumentPending {
+            view: second_view().next().unwrap(),
+            ..pending
+        };
+        raw_packet(&helper, &unissued.encode(), &[]);
+        assert!(matches!(
+            channel.drain(&mut [&mut open], second_view()),
+            Err(WebError::Limit("frame record for an unissued view"))
+        ));
+    }
+
+    #[test]
+    fn ack_for_a_closed_view_is_dropped_by_the_sender_channel() {
+        let (host, helper) = pair().unwrap();
+        let publish = PublishChannel::new(helper);
+        let receiver = FrameChannel::new(host);
+        let mut open = FrameSender::new(second_view(), 0);
+        open.begin(header(1, 1, 1, 1), vec![5; 4]).unwrap();
+        while open.published_sequence() != Some(1) {
+            open.tick(&publish).unwrap();
+        }
+        assert!(open.has_credit());
+        let in_flight = match open.slots[0] {
+            Slot::InFlight { notice, .. } => notice,
+            _ => panic!("view 2 publication in flight"),
+        };
+        // An ACK of closed view 1 arrives before view 2's own ACK.
+        assert!(
+            receiver
+                .send_ack(Notice {
+                    view: CefViewId::FIRST,
+                    ..in_flight
+                })
+                .unwrap()
+        );
+        assert!(receiver.send_ack(in_flight).unwrap());
+        publish
+            .dispatch_acks(&mut [&mut open], second_view())
+            .unwrap();
+        assert!(matches!(open.slots[0], Slot::Free));
+
+        assert!(
+            receiver
+                .send_ack(Notice {
+                    view: second_view().next().unwrap(),
+                    ..in_flight
+                })
+                .unwrap()
+        );
+        assert!(matches!(
+            publish.dispatch_acks(&mut [&mut open], second_view()),
+            Err(WebError::Limit("frame ACK for an unissued view"))
+        ));
+    }
+
+    #[test]
+    fn waiting_is_per_view() {
+        let mut views = TwoViews::new(0);
+        views.publish(0, header(2, 2, 1, 1), 1);
+        // Unread records wait in the channel and make no view waiting.
+        assert!(views.channel.unread());
+        assert!(!views.receivers[0].update_waiting());
+        assert!(!views.receivers[1].update_waiting());
+        views.drain().unwrap();
+        assert!(!views.channel.unread());
+        assert!(views.receivers[0].update_waiting());
+        assert!(views.receivers[0].needs_service());
+        assert!(!views.receivers[1].update_waiting());
+        assert!(!views.receivers[1].needs_service());
+        let paint = views.complete(0);
+        assert!(!views.receivers[0].update_waiting());
+        views.recycle(0, paint);
+        assert!(!views.receivers[0].needs_service());
+    }
+
+    #[test]
+    fn record_rejects_zero_view_and_nonzero_reserved_bytes() {
+        let frame = Notice {
+            view: second_view(),
+            ..notice()
+        };
+        let pending = DocumentPending {
+            view: second_view(),
+            epoch: 0,
+            generation: 1,
+            document: 1,
+            properties: 0,
+        };
+        let activation = ActivationPending {
+            document: pending,
+            floor: 3,
+        };
+        let records = [
+            frame.encode(false),
+            frame.encode(true),
+            pending.encode(),
+            activation.encode(),
+        ];
+        let decode = |kind: usize, bytes: [u8; NOTICE_BYTES]| match kind {
+            0 => Notice::decode(bytes, false).map(|notice| notice.view),
+            1 => Notice::decode(bytes, true).map(|notice| notice.view),
+            2 => DocumentPending::decode(bytes).map(|pending| pending.view),
+            _ => ActivationPending::decode(bytes).map(|pending| pending.document.view),
+        };
+        assert_eq!(NOTICE_BYTES, 120);
+        for (kind, bytes) in records.into_iter().enumerate() {
+            assert_eq!(&bytes[VIEW_AT..VIEW_AT + 4], &2u32.to_le_bytes());
+            assert_eq!(decode(kind, bytes).unwrap(), second_view());
+            let mut zero = bytes;
+            zero[VIEW_AT..VIEW_AT + 4].fill(0);
+            assert!(
+                matches!(
+                    decode(kind, zero),
+                    Err(WebError::Limit("CEF message addresses view 0"))
+                ),
+                "record {kind} with view 0"
+            );
+            for at in VIEW_AT + 4..NOTICE_BYTES {
+                let mut reserved = bytes;
+                reserved[at] = 1;
+                assert!(
+                    matches!(
+                        decode(kind, reserved),
+                        Err(WebError::Limit(
+                            "CEF frame record reserved bytes are not zero"
+                        ))
+                    ),
+                    "record {kind} reserved byte {at}"
+                );
+            }
+        }
     }
 }
