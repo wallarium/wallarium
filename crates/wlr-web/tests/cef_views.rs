@@ -509,6 +509,30 @@ fn native_second_view_raises_scope_limits_and_closing_it_lowers_them() {
     session.stop().unwrap();
 }
 
+/// A view created right after launch, before the first paint, raises the scope
+/// limits while `systemd-run` may still be starting the scope and the sandbox
+/// may still be checking them: the instance starts and both views paint. The
+/// instance runs in a systemd scope (no contained service is configured).
+#[test]
+#[ignore = "requires exact installed CEF135 runtime and sandbox, explicit WLR_CEF_RUNTIME"]
+fn second_view_right_after_launch_keeps_the_instance() {
+    const TWO_VIEWS: (u64, u32) = (1_879_048_192, 192);
+    let mut session = animated(first_viewport());
+    let second = session.create_view(second_viewport()).unwrap();
+    let until = Instant::now() + Duration::from_secs(40);
+    for (view, viewport) in [
+        (CefViewId::FIRST, first_viewport()),
+        (second, second_viewport()),
+    ] {
+        let paint = frame(&mut session, view, until);
+        assert_anchors(&paint, viewport.physical_size());
+        recycle(&mut session, view, paint);
+    }
+    assert_eq!(scope_limits(), TWO_VIEWS);
+    assert_eq!(session.recovery_reason(), None);
+    session.stop().unwrap();
+}
+
 /// At the view limit, a closed view's place frees only once its browser is
 /// gone: closing and creating in quick turns never exceeds the limit, and the
 /// instance and its other views go on.

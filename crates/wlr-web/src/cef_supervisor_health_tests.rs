@@ -1452,10 +1452,12 @@ impl Peer {
         scope.write("pids.max", &one.pids_max.to_string());
         scope.write("memory.current", "0\n");
         scope.write("pids.current", "0\n");
-        peer.owner.instance.contained_scope = Some(crate::cef_contained::Scope::fixture(
-            File::open(&scope.0).unwrap(),
-            "g",
-            (counters(b"oom 0\noom_kill 0\n"), counters(b"max 0\n")),
+        peer.owner.instance.owned_scope = Some(sandbox::OwnedScope::Contained(
+            crate::cef_contained::Scope::fixture(
+                File::open(&scope.0).unwrap(),
+                "g",
+                (counters(b"oom 0\noom_kill 0\n"), counters(b"max 0\n")),
+            ),
         ));
         peer.scope = Some(scope);
         peer
@@ -1616,6 +1618,123 @@ fn scope_limit_failures_refuse_the_view_or_fail_the_instance() {
         peer.health(1000),
         Err(WebError::IsolationUnavailable(reason)) if reason.contains("browser scope limits")
     ));
+    peer.retire();
+}
+
+/// A stand-in user manager for a systemd scope: a `systemctl` script in a
+/// fresh directory that appends each call to `calls` and refuses to change a
+/// unit, as the user manager does, until `registered` exists.
+struct StandInUserManager(PathBuf);
+impl StandInUserManager {
+    fn new() -> Self {
+        use std::os::unix::fs::PermissionsExt;
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let directory = std::env::temp_dir().join(format!(
+            "wlr-web-user-manager-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&directory).unwrap();
+        let script = directory.join("systemctl");
+        let quoted = directory.display();
+        std::fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\n\
+                 echo \"$*\" >> '{quoted}/calls'\n\
+                 [ -e '{quoted}/registered' ] && exit 0\n\
+                 echo \"Failed to set unit properties on $4: Unit $4 not found.\" >&2\n\
+                 exit 1\n"
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
+        Self(directory)
+    }
+    /// `systemd-run` has started the unit.
+    fn register(&self) {
+        std::fs::write(self.0.join("registered"), "").unwrap();
+    }
+    /// The `set-property` calls so far, one argument line each.
+    fn limit_writes(&self) -> Vec<String> {
+        std::fs::read_to_string(self.0.join("calls"))
+            .unwrap_or_default()
+            .lines()
+            .filter(|line| line.contains("set-property"))
+            .map(str::to_owned)
+            .collect()
+    }
+}
+impl Drop for StandInUserManager {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// A view created right after a systemd launch, before `systemd-run` started
+/// the scope, writes no limit into a unit the user manager does not know yet:
+/// it fails without a write, leaves the applied limits as they were, and once
+/// the start finished the next view raises them.
+#[test]
+fn create_view_writes_systemd_scope_limits_only_after_the_scope_started() {
+    const UNIT: &str = "wlr-web-00000000000000000000000000000000.scope";
+    let manager = StandInUserManager::new();
+    let mut peer = Peer::new();
+    let mut tools = crate::cef_tools::CefTools::unexecuted();
+    tools.systemctl = crate::cef_tools::ScopeTool::Resolved(manager.0.join("systemctl"));
+    peer.owner.instance.rooted = Some(Rooted {
+        recipe: LaunchRecipe {
+            instance: peer.owner.instance.id,
+            config: CefConfig {
+                helper: PathBuf::from("not-executed"),
+                runtime: PathBuf::from("not-loaded"),
+                lifetime: CefLifetime::Continuous,
+                timezone: "UTC".into(),
+                local_audio: false,
+                contained_service: false,
+                contained_parent: None,
+                frame_rate: 30,
+                properties: None,
+                hardware: None,
+                gpu_frames: GpuFrameConfig::default(),
+                tools,
+                injected_fault: None,
+            },
+            root: Arc::new(File::open("/dev/null").unwrap()),
+            entry: "index.html".into(),
+            pointer_ordinal: 0,
+        },
+        scope: Some(UNIT.into()),
+    });
+    // The bootstrap has not run yet: the write end of the notice is open here.
+    let (notice, notifier) = std::io::pipe().unwrap();
+    peer.owner.instance.owned_scope = Some(sandbox::OwnedScope::Systemd(
+        sandbox::SystemdStart::new(File::from(OwnedFd::from(notice)), Duration::ZERO),
+    ));
+    let before = peer.owner.views.ids.clone();
+
+    let error = peer
+        .owner
+        .create_view(small_viewport())
+        .expect_err("the scope has not started");
+    assert!(
+        matches!(&error, WebError::IsolationUnavailable(reason) if reason.contains("start timed out")),
+        "{error:?}"
+    );
+    assert_eq!(manager.limit_writes(), Vec::<String>::new());
+    assert_eq!(peer.owner.views.ids, before);
+    assert!(peer.written().is_empty());
+
+    manager.register();
+    drop(notifier);
+    let created = peer.owner.create_view(small_viewport()).unwrap();
+    assert_eq!(created, second_view());
+    assert_eq!(
+        manager.limit_writes(),
+        [format!(
+            "--user set-property --runtime {UNIT} MemoryMax=1879048192 TasksMax=192"
+        )]
+    );
     peer.retire();
 }
 

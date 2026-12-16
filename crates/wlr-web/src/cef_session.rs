@@ -590,7 +590,8 @@ struct Instance {
     diagnostic_tail_discarded: u64,
     error_bytes: usize,
     error_rate: Option<crate::cef_rate::FixedWindow>,
-    contained_scope: Option<crate::cef_contained::Scope>,
+    /// The scope the instance owns, until `stop` confirmed it gone.
+    owned_scope: Option<sandbox::OwnedScope>,
     /// The limits applied to the scope and the pending lower after a view closed.
     scope_budget: Budget,
     caps_verified: bool,
@@ -758,7 +759,7 @@ impl Views {
 struct LaunchCommand {
     command: Command,
     scope: Option<String>,
-    contained_scope: Option<crate::cef_contained::Scope>,
+    owned_scope: sandbox::OwnedScope,
     scope_profile: sandbox::ScopeProfile,
 }
 struct LaunchWriters {
@@ -1026,7 +1027,7 @@ impl CefInstance {
         let LaunchCommand {
             mut command,
             scope,
-            contained_scope,
+            owned_scope,
             scope_profile,
         } = Self::launch_command(
             config,
@@ -1117,7 +1118,7 @@ impl CefInstance {
                 } else {
                     None
                 },
-                contained_scope,
+                owned_scope: Some(owned_scope),
                 scope_budget: Budget::new(scope_profile),
                 caps_verified: false,
                 oom_events: None,
@@ -1311,7 +1312,7 @@ impl CefInstance {
             scope_profile,
         )?;
         let mut command = confined.command;
-        let contained_scope = confined.contained;
+        let owned_scope = confined.owner;
         let scope = Some(confined.unit);
         for file in import_files {
             sandbox::inherit_file(&mut command, file)?;
@@ -1350,7 +1351,7 @@ impl CefInstance {
         Ok(LaunchCommand {
             command,
             scope,
-            contained_scope,
+            owned_scope,
             scope_profile,
         })
     }
@@ -1426,6 +1427,9 @@ impl CefInstance {
             startup_deadline: Duration::from_nanos(deadline_ns),
         };
         if let Some(limits) = raised {
+            // Nothing is written before the scope exists, so a scope whose start
+            // does not finish leaves the applied limits as they were.
+            instance.scope_started()?;
             // A failed write may still have changed some limit in the kernel (one
             // file written, or systemctl killed after the manager applied it), so
             // the raise counts as applied either way: the pending lower rewrites
@@ -1853,9 +1857,9 @@ impl CefInstance {
         if let Some(rooted) = instance.rooted.as_mut()
             && let Some(scope) = rooted.scope.as_ref()
         {
-            let result = match &mut instance.contained_scope {
-                Some(owner) => owner.stop(),
-                None => sandbox::stop_scope(&rooted.recipe.config.tools.systemctl, scope),
+            let result = match &mut instance.owned_scope {
+                Some(sandbox::OwnedScope::Contained(owner)) => owner.stop(),
+                _ => sandbox::stop_scope(&rooted.recipe.config.tools.systemctl, scope),
             };
             if let Err(error) = result {
                 instance
@@ -1870,7 +1874,7 @@ impl CefInstance {
                     error
                 });
             }
-            instance.contained_scope.take();
+            instance.owned_scope.take();
             rooted.scope.take();
         }
         instance.cleanup_failure = None;
@@ -2324,10 +2328,27 @@ impl Instance {
             .as_ref()
             .and_then(|rooted| rooted.scope.as_deref())
     }
+    /// The contained group of a contained launch.
+    fn contained_scope(&self) -> Option<&crate::cef_contained::Scope> {
+        match &self.owned_scope {
+            Some(sandbox::OwnedScope::Contained(scope)) => Some(scope),
+            _ => None,
+        }
+    }
+    /// Returns once the owned scope can take limits: a systemd scope once
+    /// `systemd-run` is done starting it, which may be after `launch` returned
+    /// (decision `web/systemd-scope-limits-written-after-its-start`).
+    fn scope_started(&mut self) -> Result<(), WebError> {
+        match &mut self.owned_scope {
+            Some(sandbox::OwnedScope::Systemd(start)) => start.finished(),
+            _ => Ok(()),
+        }
+    }
     /// Writes `limits` to the owned scope: the contained group directly, a
-    /// systemd scope through its user manager.
-    fn apply_scope_limits(&self, limits: ScopeLimits) -> Result<(), WebError> {
-        if let Some(scope) = &self.contained_scope {
+    /// systemd scope through its user manager once it was started.
+    fn apply_scope_limits(&mut self, limits: ScopeLimits) -> Result<(), WebError> {
+        self.scope_started()?;
+        if let Some(scope) = self.contained_scope() {
             return scope.apply(limits);
         }
         match (&self.rooted, self.scope()) {
@@ -2341,7 +2362,7 @@ impl Instance {
     }
     /// The owned scope's current memory and task counts.
     fn scope_usage(&self) -> Result<Usage, WebError> {
-        if let Some(scope) = &self.contained_scope {
+        if let Some(scope) = self.contained_scope() {
             return scope.usage();
         }
         match (&self.child, self.scope()) {
@@ -2433,7 +2454,7 @@ impl Instance {
     fn open_systemd_events(&mut self) {
         // systemd-run --scope execs the supervisor in the same owned process.
         if !self.caps_verified
-            && self.contained_scope.is_none()
+            && self.contained_scope().is_none()
             && self.oom_events.is_none()
             && let (Some(child), Some(unit)) = (&self.child, self.scope())
             && let Ok((memory, pids)) = crate::cef_contained::verify_systemd_scope(child.id(), unit)
@@ -2444,7 +2465,7 @@ impl Instance {
     }
     fn capture_terminal_counts(&mut self) -> ResourceCounts {
         // The group is still owned here, but systemd may already have removed it.
-        let (memory, pids) = self.contained_scope.as_ref().map_or(
+        let (memory, pids) = self.contained_scope().map_or(
             (self.oom_events.as_ref(), self.pids_events.as_ref()),
             |scope| {
                 let (memory, pids) = scope.events();
@@ -2493,7 +2514,7 @@ impl Instance {
         if self.child.as_ref().map(Child::id) != Some(pid) {
             return Err(WebError::Limit("supervisor differs from owned Child"));
         }
-        let verified = if let Some(scope) = &self.contained_scope {
+        let verified = if let Some(scope) = self.contained_scope() {
             scope.verify(pid)
         } else if self.oom_events.is_some() {
             Ok(())
@@ -5168,7 +5189,7 @@ impl CefInstance {
                 diagnostic_tail_discarded: 0,
                 error_bytes: 0,
                 error_rate: None,
-                contained_scope: None,
+                owned_scope: None,
                 scope_budget: Budget::new(sandbox::ScopeProfile::SoftwareComposited),
                 caps_verified: true,
                 oom_events: None,

@@ -100,6 +100,7 @@ fn normalized(command: &Command) -> Vec<String> {
             "/proc/self/fd/",
             "--wlr-frame-fd=",
             "--wlr-pcm-fd=",
+            sandbox::SYSTEMD_SCOPE_ARG,
             cef_gpu_frames::FD_ARG,
         ]
         .into_iter()
@@ -175,7 +176,7 @@ impl Expected<'_> {
                 "--caps-bootstrap",
                 "<unit>",
                 scope_profile_arg,
-                "--systemd-scope",
+                "--systemd-scope=<fd>",
             ]));
         }
         argv.extend(strings(&[
@@ -338,7 +339,10 @@ fn launch_with_sockets(config: &CefConfig, runtime: &Runtime, accelerated: bool)
     )
     .expect("launch command");
     assert!(launch.scope.is_some());
-    assert!(launch.contained_scope.is_none());
+    assert!(matches!(
+        launch.owned_scope,
+        sandbox::OwnedScope::Systemd(_)
+    ));
     normalized(&launch.command)
 }
 
@@ -375,7 +379,7 @@ fn assert_scope_memory(argv: &[String], profile: crate::sandbox::ScopeProfile) {
                 "--caps-bootstrap",
                 "<unit>",
                 profile.bootstrap_arg(),
-                "--systemd-scope",
+                "--systemd-scope=<fd>",
                 "/test/bwrap"
             ])),
         "expected bootstrap argument {}: {argv:?}",
@@ -2882,12 +2886,14 @@ fn gpu_views_owner(
     ] {
         std::fs::write(group.join(name), value).unwrap();
     }
-    owner.instance.contained_scope = Some(crate::cef_contained::Scope::fixture(
-        File::open(&scope.0).unwrap(),
-        "g",
-        (
-            resource_counter(b"oom 0\noom_kill 0\n"),
-            resource_counter(b"max 0\n"),
+    owner.instance.owned_scope = Some(sandbox::OwnedScope::Contained(
+        crate::cef_contained::Scope::fixture(
+            File::open(&scope.0).unwrap(),
+            "g",
+            (
+                resource_counter(b"oom 0\noom_kill 0\n"),
+                resource_counter(b"max 0\n"),
+            ),
         ),
     ));
     let status = status_pipe(&mut owner);

@@ -8,16 +8,23 @@
 //! (`wlr-cef-helper --caps-bootstrap`), which checks the kernel limits before
 //! executing bubblewrap. Every host tool is a `TrustedExecutable` resolved once
 //! by [`crate::cef_tools`]; nothing here consults `PATH`.
+//!
+//! A systemd scope exists only once `systemd-run` has started it, which happens
+//! after the launch returns: its limits are rewritten only after
+//! [`SystemdStart::finished`] (decision
+//! `web/systemd-scope-limits-written-after-its-start`).
 
 use std::fs::File;
 use std::io::Read;
+use std::os::fd::{AsRawFd, OwnedFd};
 use std::os::unix::ffi::OsStringExt;
 use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
-use rustix::io::FdFlags;
+use rustix::event::{PollFd, PollFlags, Timespec};
+use rustix::io::{Errno, FdFlags};
 
 use crate::WebError;
 use crate::cef_contained::Scope;
@@ -229,8 +236,79 @@ pub(crate) struct Confined {
     pub(crate) command: Command,
     /// The scope name the bootstrap verifies its own membership against.
     pub(crate) unit: String,
-    /// The exclusive group of a contained launch; `None` for a systemd scope.
-    pub(crate) contained: Option<Scope>,
+    pub(crate) owner: OwnedScope,
+}
+
+/// The resource scope a launch owns and rewrites the limits of.
+#[derive(Debug)]
+pub(crate) enum OwnedScope {
+    /// An exclusive group beneath the delegated service, created before the spawn.
+    Contained(Scope),
+    /// A transient user-manager scope that `systemd-run` starts after the spawn.
+    Systemd(SystemdStart),
+}
+
+/// The bootstrap argument that names a systemd launch and carries the
+/// descriptor of its start notice.
+pub(crate) const SYSTEMD_SCOPE_ARG: &str = "--systemd-scope=";
+
+/// How long a limits rewrite waits for `systemd-run` to finish starting the
+/// scope; the same bound as the rewrite itself.
+const SCOPE_START_LIMIT: Duration = Duration::from_millis(2500);
+
+/// The launcher's end of a systemd scope's start notice: a pipe nothing writes
+/// to, whose other end `systemd-run` and then the bootstrap inherit.
+/// `systemd-run --scope` executes the bootstrap only once the scope's start
+/// job completed, and the bootstrap closes the notice first; `systemd-run`
+/// that fails to start the scope exits. End of file therefore means
+/// `systemd-run` is done starting the scope: it exists, or the launch failed.
+#[derive(Debug)]
+pub(crate) struct SystemdStart {
+    /// `None` once end of file was observed.
+    notice: Option<File>,
+    limit: Duration,
+}
+impl SystemdStart {
+    /// Watches `notice`; [`Self::finished`] waits for it at most `limit`.
+    pub(crate) fn new(notice: File, limit: Duration) -> Self {
+        Self {
+            notice: Some(notice),
+            limit,
+        }
+    }
+    /// Returns once `systemd-run` is done starting the scope, at once after
+    /// the first time.
+    ///
+    /// # Errors
+    /// `IsolationUnavailable` when it is not done within the limit; the notice
+    /// is kept, so a later call waits again.
+    pub(crate) fn finished(&mut self) -> Result<(), WebError> {
+        let Some(notice) = &self.notice else {
+            return Ok(());
+        };
+        let deadline = Instant::now() + self.limit;
+        loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            let timeout = Timespec {
+                tv_sec: i64::try_from(remaining.as_secs()).unwrap_or(i64::MAX),
+                tv_nsec: remaining.subsec_nanos().into(),
+            };
+            let mut watched = [PollFd::new(notice, PollFlags::IN)];
+            match rustix::event::poll(&mut watched, Some(&timeout)) {
+                // Nothing writes to the notice: any readiness is end of file.
+                Ok(0) => {
+                    return Err(WebError::IsolationUnavailable(
+                        "browser scope start timed out".into(),
+                    ));
+                }
+                Ok(_) => break,
+                Err(Errno::INTR) => {}
+                Err(error) => return Err(std::io::Error::from(error).into()),
+            }
+        }
+        self.notice = None;
+        Ok(())
+    }
 }
 
 pub(crate) enum ScopeLocation<'a> {
@@ -262,9 +340,11 @@ pub(crate) fn confine(
         return Ok(Confined {
             command,
             unit,
-            contained: Some(scope),
+            owner: OwnedScope::Contained(scope),
         });
     }
+    let (notice, notifier) = std::io::pipe()?;
+    let notifier = File::from(OwnedFd::from(notifier));
     let mut command = Command::new(tools.systemd_run.path()?);
     command
         .args(["--user", "--scope", "--quiet", "--collect", "--unit"])
@@ -286,12 +366,20 @@ pub(crate) fn confine(
             || "RuntimeMaxSec=infinity".to_owned(),
             |duration| format!("RuntimeMaxSec={}s", duration.as_secs_f64() + 2.0),
         ));
-    let bootstrap = bootstrap(helper, &bwrap, &unit, scope_profile, true);
+    let bootstrap = bootstrap(
+        helper,
+        &bwrap,
+        &unit,
+        scope_profile,
+        Some(notifier.as_raw_fd()),
+    );
     command
         .arg(bootstrap.get_program())
         .args(bootstrap.get_args());
     user_bus(&mut command)?;
     inherit_file(&mut command, root)?;
+    // The launcher's copy closes with the command, after the spawn.
+    inherit_file(&mut command, notifier)?;
     command
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -299,7 +387,10 @@ pub(crate) fn confine(
     Ok(Confined {
         command,
         unit,
-        contained: None,
+        owner: OwnedScope::Systemd(SystemdStart::new(
+            File::from(OwnedFd::from(notice)),
+            SCOPE_START_LIMIT,
+        )),
     })
 }
 
@@ -312,27 +403,28 @@ fn contained_command(
     scope_profile: ScopeProfile,
     root: File,
 ) -> Result<Command, WebError> {
-    let mut command = bootstrap(helper, bwrap, unit, scope_profile, false);
+    let mut command = bootstrap(helper, bwrap, unit, scope_profile, None);
     command.env_clear();
     inherit_file(&mut command, root)?;
     Ok(command)
 }
 
-/// The trusted bootstrap that verifies the scope, then executes `bwrap`.
+/// The trusted bootstrap that verifies the scope, then executes `bwrap`; a
+/// systemd launch passes the descriptor of its start notice.
 fn bootstrap(
     helper: &Path,
     bwrap: &Command,
     unit: &str,
     scope_profile: ScopeProfile,
-    systemd: bool,
+    systemd_notice: Option<std::os::fd::RawFd>,
 ) -> Command {
     let mut command = Command::new(helper);
     command
         .arg("--caps-bootstrap")
         .arg(unit)
         .arg(scope_profile.bootstrap_arg());
-    if systemd {
-        command.arg("--systemd-scope");
+    if let Some(fd) = systemd_notice {
+        command.arg(format!("{SYSTEMD_SCOPE_ARG}{fd}"));
     }
     command.arg(bwrap.get_program()).args(bwrap.get_args());
     command
@@ -462,7 +554,59 @@ pub(crate) fn set_scope_limits(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::os::fd::AsRawFd;
+
+    /// A child holding the write end of a start notice, its command dropped so
+    /// this process keeps no copy: `/usr/bin/sh -c <script>` with `{fd}` in
+    /// `script` replaced by the descriptor number, stdin piped and kept open.
+    fn notice_holder(script: &str) -> (SystemdStart, std::process::Child) {
+        let (notice, notifier) = std::io::pipe().unwrap();
+        let notifier = File::from(OwnedFd::from(notifier));
+        let mut command = Command::new("/usr/bin/sh");
+        command
+            .arg("-c")
+            .arg(script.replace("{fd}", &notifier.as_raw_fd().to_string()))
+            .env_clear()
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        inherit_file(&mut command, notifier).unwrap();
+        let child = command.spawn().unwrap();
+        drop(command);
+        (
+            SystemdStart::new(File::from(OwnedFd::from(notice)), Duration::ZERO),
+            child,
+        )
+    }
+
+    /// While a living process holds the notice, the start is not finished and
+    /// a wait ends at its limit, again on a second call.
+    #[test]
+    fn systemd_start_is_unfinished_while_the_notice_is_held() {
+        let (mut start, mut child) = notice_holder("exec /usr/bin/cat");
+        for _ in 0..2 {
+            let error = start.finished().expect_err("the notice is still held");
+            assert!(
+                matches!(&error, WebError::IsolationUnavailable(reason) if reason.contains("start timed out")),
+                "{error:?}"
+            );
+        }
+        child.kill().unwrap();
+        child.wait().unwrap();
+    }
+
+    /// The start finishes once the holder closes the notice, while the holder
+    /// itself goes on, as the bootstrap does; later calls return at once.
+    #[test]
+    fn systemd_start_finishes_when_the_holder_closes_the_notice() {
+        let (mut start, mut child) = notice_holder("exec {fd}>&-; exec /usr/bin/cat");
+        start.limit = Duration::from_secs(30);
+        start.finished().expect("the holder closed the notice");
+        assert!(child.try_wait().unwrap().is_none(), "the holder goes on");
+        start.limit = Duration::ZERO;
+        start.finished().expect("finished stays finished");
+        child.kill().unwrap();
+        child.wait().unwrap();
+    }
 
     /// A scoped launch without a trusted `systemd-run` fails before spawning
     /// anything; the contained path never consults it.

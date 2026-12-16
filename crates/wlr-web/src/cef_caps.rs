@@ -471,8 +471,47 @@ fn verify_scope_limits(
     Ok(())
 }
 
+/// The start notice descriptor a systemd launch passes as the bootstrap's
+/// fourth argument (`--systemd-scope=<fd>`); `None` for a contained launch,
+/// whose fourth argument is the sandbox command.
+fn systemd_start_notice(
+    argument: Option<&std::ffi::OsStr>,
+) -> Result<Option<std::os::fd::RawFd>, WebError> {
+    let Some(fd) = argument
+        .and_then(|argument| argument.to_str())
+        .and_then(|argument| argument.strip_prefix(crate::sandbox::SYSTEMD_SCOPE_ARG))
+    else {
+        return Ok(None);
+    };
+    match fd.parse() {
+        Ok(fd) if fd > 2 => Ok(Some(fd)),
+        _ => Err(WebError::IsolationUnavailable(
+            "invalid systemd scope start notice".into(),
+        )),
+    }
+}
+
+/// Closes the inherited start notice `fd` of a systemd launch.
+#[allow(
+    unsafe_code,
+    reason = "closes a descriptor inherited by number, which no owned handle in this process holds"
+)]
+fn close_start_notice(fd: std::os::fd::RawFd) {
+    // SAFETY: the launcher handed this descriptor over only for this close;
+    // nothing in this process opened, borrowed or owns it, so no handle is left
+    // pointing at a closed or reused number.
+    unsafe { rustix::io::close(fd) };
+}
+
 pub(crate) fn bootstrap() -> Result<(), WebError> {
     let arguments: Vec<_> = std::env::args_os().collect();
+    // `systemd-run` executed this bootstrap after starting the scope: closing
+    // the notice first tells the launcher the scope exists
+    // (`sandbox::SystemdStart`).
+    let systemd_notice = systemd_start_notice(arguments.get(4).map(|arg| arg.as_os_str()))?;
+    if let Some(fd) = systemd_notice {
+        close_start_notice(fd);
+    }
     let unit = arguments
         .get(2)
         .and_then(|value| value.to_str())
@@ -515,7 +554,7 @@ pub(crate) fn bootstrap() -> Result<(), WebError> {
     verify_scope_limits(scope_profile, |name| {
         std::fs::read_to_string(root.join(name))
     })?;
-    let systemd = arguments.get(4).is_some_and(|arg| arg == "--systemd-scope");
+    let systemd = systemd_notice.is_some();
     let executable_index = if systemd { 5 } else { 4 };
     let executable = arguments
         .get(executable_index)
@@ -747,6 +786,30 @@ mod scope_sigterm {
 mod classification_tests {
     use super::*;
     use crate::cef_scope_limits::ViewCount;
+
+    /// A systemd launch names its start notice, a descriptor beyond stdio; a
+    /// contained launch's fourth argument is the sandbox command.
+    #[test]
+    fn bootstrap_reads_the_systemd_start_notice() {
+        use std::ffi::OsStr;
+        assert_eq!(
+            systemd_start_notice(Some(OsStr::new("--systemd-scope=7"))).unwrap(),
+            Some(7)
+        );
+        assert_eq!(
+            systemd_start_notice(Some(OsStr::new("/usr/bin/bwrap"))).unwrap(),
+            None
+        );
+        assert_eq!(systemd_start_notice(None).unwrap(), None);
+        for invalid in ["--systemd-scope=", "--systemd-scope=2", "--systemd-scope=x"] {
+            let error = systemd_start_notice(Some(OsStr::new(invalid)))
+                .expect_err("not a start notice descriptor");
+            assert!(
+                matches!(&error, WebError::IsolationUnavailable(reason) if reason.contains("start notice")),
+                "{invalid}: {error:?}"
+            );
+        }
+    }
 
     #[test]
     fn scope_counts_distinguish_memory_exhaustion_from_recovery_denial() {
