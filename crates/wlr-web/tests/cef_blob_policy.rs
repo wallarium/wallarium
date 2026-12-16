@@ -1,7 +1,7 @@
 //! Native Blob loader policy control; requires the owned CEF helper boundary.
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
-use wlr_web::{CefConfig, CefLifetime, CefPoll, CefSession, Viewport, WebAssets};
+use wlr_web::{CefConfig, CefInstance, CefLifetime, CefPoll, Viewport, WebAssets};
 
 #[test]
 #[ignore = "requires exact CEF135, user scope and sandbox; explicit WLR_CEF_RUNTIME"]
@@ -13,7 +13,7 @@ fn blob_script_chain_completes_while_data_remote_eval_and_function_are_csp_block
         .with_lifetime(CefLifetime::Bounded(Duration::from_secs(20)))
         .expect("bounded helper");
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/web/blob-script-policy");
-    let mut session = CefSession::launch_project(
+    let mut session = CefInstance::launch_project(
         &config,
         WebAssets::open(&root, "index.html").expect("authored policy fixture"),
         Viewport::new(128, 96).expect("finite viewport"),
@@ -26,7 +26,11 @@ fn blob_script_chain_completes_while_data_remote_eval_and_function_are_csp_block
             "Blob policy completion timed out: {}",
             session.diagnostics()
         );
-        match session.poll_frame().expect("actual CEF paint stream") {
+        match session
+            .view_mut()
+            .poll_frame()
+            .expect("actual CEF paint stream")
+        {
             CefPoll::Frame(frame) => {
                 assert_eq!((frame.width, frame.height, frame.stride), (128, 96, 512));
                 assert_eq!(frame.pixels.len(), 128 * 96 * 4);
@@ -39,6 +43,7 @@ fn blob_script_chain_completes_while_data_remote_eval_and_function_are_csp_block
                     .iter()
                     .all(|pixel| *pixel == [67, 157, 19, 255]);
                 session
+                    .view_mut()
                     .recycle_paint(frame)
                     .expect("return bounded paint lease");
                 if complete {
@@ -53,5 +58,8 @@ fn blob_script_chain_completes_while_data_remote_eval_and_function_are_csp_block
         }
     }
     session.stop().expect("normal owned helper stop");
-    assert!(matches!(session.poll_frame().unwrap(), CefPoll::Stopped));
+    assert!(matches!(
+        session.view_mut().poll_frame().unwrap(),
+        CefPoll::Stopped
+    ));
 }

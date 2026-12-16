@@ -112,7 +112,7 @@ impl ObservedActivation {
 mod tests {
     use super::*;
     fn identity() -> CefFrameIdentity {
-        CefFrameIdentity::new(crate::CefSessionInstance::fresh().unwrap(), 0, 1, 1, 0)
+        CefFrameIdentity::new(crate::CefInstanceId::fresh().unwrap(), 0, 1, 1, 0)
     }
     #[test]
     fn exact_capture_receipt_is_idempotent_not_a_later_ordinary_sequence() {

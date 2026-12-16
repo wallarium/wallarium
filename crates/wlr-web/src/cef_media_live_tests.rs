@@ -4,8 +4,8 @@ use std::{
 };
 
 use crate::{
-    CefConfig, CefMediaPlayback, CefMediaProperties, CefMediaSnapshot, CefMediaThumbnail, CefPoll,
-    CefSession, Viewport, WebAssets, cef_preset_fixture::Fixture,
+    CefConfig, CefInstance, CefMediaPlayback, CefMediaProperties, CefMediaSnapshot,
+    CefMediaThumbnail, CefPoll, Viewport, WebAssets, cef_preset_fixture::Fixture,
 };
 
 #[test]
@@ -19,7 +19,7 @@ fn renderer_registers_all_media_listeners_and_decodes_the_cover() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/fixtures/media-listeners");
     let assets = WebAssets::open(&root, "index.html").unwrap();
     let mut session =
-        CefSession::launch_project(&config, assets, Viewport::new(32, 32).unwrap()).unwrap();
+        CefInstance::launch_project(&config, assets, Viewport::new(32, 32).unwrap()).unwrap();
     let png = Fixture::png([11, 29, 47, 255]);
     session
         .update_media_snapshot(CefMediaSnapshot {
@@ -42,7 +42,7 @@ fn renderer_registers_all_media_listeners_and_decodes_the_cover() {
             "media listener fixture: {}",
             session.diagnostics()
         );
-        match session.poll_frame().unwrap() {
+        match session.view_mut().poll_frame().unwrap() {
             CefPoll::Frame(frame) => {
                 let passed = frame
                     .pixels
@@ -50,7 +50,7 @@ fn renderer_registers_all_media_listeners_and_decodes_the_cover() {
                     .0
                     .iter()
                     .all(|pixel| *pixel == [0, 255, 0, 255]);
-                session.recycle_paint(frame).unwrap();
+                session.view_mut().recycle_paint(frame).unwrap();
                 if passed {
                     break;
                 }

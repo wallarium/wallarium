@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 use serde_json::Value;
 use wlr_content::{AlphaMode, ColorSpace, CpuFrameView, PixelFormat};
 use wlr_render::{FrameRenderer, Gpu};
-use wlr_web::{CefConfig, CefLifetime, CefPoll, CefSession, CefViewport, OwnedPaint, WebAssets};
+use wlr_web::{CefConfig, CefInstance, CefLifetime, CefPoll, CefViewport, OwnedPaint, WebAssets};
 
 const WIDTH: usize = 128;
 const HEIGHT: usize = 160;
@@ -269,7 +269,7 @@ fn verify_gpu(gpu: &Gpu, renderer: &mut FrameRenderer, frame: &OwnedPaint) -> Re
 }
 
 fn observe(
-    session: &mut CefSession,
+    session: &mut CefInstance,
     gpu: &Gpu,
     renderer: &mut FrameRenderer,
     hardware: bool,
@@ -279,6 +279,7 @@ fn observe(
     let mut first = None;
     while Instant::now() < deadline {
         match session
+            .view_mut()
             .poll_frame()
             .map_err(|error| format!("CEF poll: {error}; {}", session.diagnostics()))?
         {
@@ -287,7 +288,12 @@ fn observe(
             CefPoll::Frame(frame) => {
                 let result: Result<bool, String> = (|| {
                     if (frame.width, frame.height, frame.stride, frame.generation)
-                        != (WIDTH as u32, HEIGHT as u32, WIDTH * 4, session.generation())
+                        != (
+                            WIDTH as u32,
+                            HEIGHT as u32,
+                            WIDTH * 4,
+                            session.view().generation(),
+                        )
                     {
                         return Err("wrong native physical geometry/stride/generation".into());
                     }
@@ -324,6 +330,7 @@ fn observe(
                     }
                 })();
                 let recycled = session
+                    .view_mut()
                     .recycle_paint(frame)
                     .map_err(|error| format!("return immutable lease: {error}"));
                 recycled?;
@@ -385,7 +392,7 @@ fn run_native_profile(config: &CefConfig, hardware: bool) {
     let mut renderer =
         FrameRenderer::new(&gpu, wgpu::TextureFormat::Rgba8Unorm).expect("shared uploader");
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/web/webgl-capability");
-    let mut session = CefSession::launch_project_scaled(
+    let mut session = CefInstance::launch_project_scaled(
         config,
         WebAssets::open(&root, "index.html").expect("bounded first-party fixture"),
         CefViewport::new([WIDTH as u32, HEIGHT as u32], 120).expect("DPR1 exact telemetry pixels"),

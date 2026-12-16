@@ -5,7 +5,7 @@ use super::*;
 use std::os::unix::net::UnixStream;
 
 struct Peer {
-    owner: CefSession,
+    owner: CefInstance,
     status: Option<UnixStream>,
     _control: Option<UnixStream>,
     frame: Option<File>,
@@ -185,6 +185,7 @@ impl Peer {
             self.owner.poll_audio().map(|data| data.is_none())
         } else {
             self.owner
+                .view_mut()
                 .poll_frame()
                 .map(|data| matches!(data, CefPoll::Pending))
         }
@@ -264,11 +265,11 @@ fn fatal_final_in_the_last_status_read_suppresses_queued_ready() {
     }
     peer.send(peer.final_record(0, 7, false, 1, [1; 3]));
 
-    assert!(peer.owner.poll_frame().is_err());
+    assert!(peer.owner.view_mut().poll_frame().is_err());
     assert_eq!(peer.owner.instance.supervisor.final_reason(), Some(None));
-    assert!(peer.owner.paint_update_waiting());
+    assert!(peer.owner.view().paint_update_waiting());
     assert!(matches!(
-        peer.owner.document_state(),
+        peer.owner.view().document_state(),
         crate::CefDocumentState::Pending(_)
     ));
     assert_eq!(peer.owner.recovery_reason(), None);
@@ -436,7 +437,7 @@ fn stop_after_oom_propagates_a_typed_error_through_retirement() {
         peer.kill_wrapper();
         close(peer.status.take());
 
-        let mut session = Some(std::mem::replace(&mut peer.owner, CefSession::inert()));
+        let mut session = Some(std::mem::replace(&mut peer.owner, CefInstance::inert()));
         let mut recovery = CefRecovery::stop(&mut session).unwrap();
         let until = Instant::now() + Duration::from_secs(2);
         loop {
@@ -488,7 +489,7 @@ fn stop_drains_full_status_pipe_before_wrapper_exit_to_receive_oom_final() {
         }
     }
 
-    let mut owner = CefSession::inert();
+    let mut owner = CefInstance::inert();
     owner.instance.terminal = None;
     owner.instance.cleanup_failure = None;
     owner.instance.output = output;
@@ -518,7 +519,7 @@ fn scope_stop_failure_preserves_typed_oom_cause() {
     use std::error::Error;
 
     const STOP_FAILURE: &str = "scope stop is unavailable in this fixture";
-    let mut owner = CefSession::inert();
+    let mut owner = CefInstance::inert();
     owner.instance.cleanup_failure = None;
     owner.instance.oom_events = Some(counters(b"oom 1\noom_kill 1\n"));
     owner.instance.pids_events = Some(counters(b"max 0\n"));
@@ -767,9 +768,12 @@ fn unknown_bare_status_and_frame_eof_keep_the_original_200ms_failure() {
     peer.retire();
     let mut peer = Peer::new();
     close(peer.frame.take());
-    assert!(matches!(peer.owner.poll_frame().unwrap(), CefPoll::Pending));
+    assert!(matches!(
+        peer.owner.view_mut().poll_frame().unwrap(),
+        CefPoll::Pending
+    ));
     peer.owner.instance.disconnected_since = Some(Instant::now() - Duration::from_millis(201));
-    assert!(peer.owner.poll_frame().is_err());
+    assert!(peer.owner.view_mut().poll_frame().is_err());
     assert_eq!(peer.owner.recovery_reason(), None);
     peer.retire();
 }
@@ -780,9 +784,12 @@ fn frame_eof_uses_valid_closing_then_final_without_new_wait_window() {
     peer.send(peer.closing(kernel + 2_000_000_000, 3));
     close(peer.frame.take());
     peer.owner.instance.disconnected_since = Some(Instant::now() - Duration::from_millis(201));
-    assert!(matches!(peer.owner.poll_frame().unwrap(), CefPoll::Pending));
+    assert!(matches!(
+        peer.owner.view_mut().poll_frame().unwrap(),
+        CefPoll::Pending
+    ));
     peer.send(peer.final_record(kernel + 2_000_000_000, 3, true, 9, [1; 3]));
-    assert!(peer.owner.poll_frame().is_err());
+    assert!(peer.owner.view_mut().poll_frame().is_err());
     assert_eq!(
         peer.owner.recovery_reason(),
         Some(CefRecoveryReason::TransportDisconnected)
@@ -813,7 +820,10 @@ fn deadline_user_stop_and_forged_stderr_cannot_resurrect() {
     // not reopen a stopped owner or confer a retry token after explicit Stop.
     close(peer.owner.instance.child.as_mut().unwrap().stdin.take());
     peer.owner.stop().unwrap();
-    assert!(matches!(peer.owner.poll_frame().unwrap(), CefPoll::Stopped));
+    assert!(matches!(
+        peer.owner.view_mut().poll_frame().unwrap(),
+        CefPoll::Stopped
+    ));
     assert_eq!(peer.owner.recovery_reason(), None);
     peer.retire();
 }
@@ -847,7 +857,7 @@ fn pending_real_priority_does_not_preempt_buffered_final_on_closed_control() {
         .viewport(cef_ipc::viewport_control(peer.owner.view.viewport, 2));
     peer.close_control();
     peer.send(peer.final_record(0, 7, false, 0, [1; 3]));
-    assert!(peer.owner.poll_frame().is_err());
+    assert!(peer.owner.view_mut().poll_frame().is_err());
     assert_eq!(
         peer.owner.recovery_reason(),
         Some(CefRecoveryReason::TransportDisconnected)
@@ -865,7 +875,7 @@ fn actual_setters_retain_requests_on_broken_pipe_before_final_classification() {
         peer.close_control();
         if resize {
             let viewport = CefViewport::new([2, 2], 120).unwrap();
-            peer.owner.resize_viewport(viewport).unwrap();
+            peer.owner.view_mut().resize_viewport(viewport).unwrap();
             assert_eq!(peer.owner.view.viewport, viewport);
             assert_eq!(peer.owner.view.generation, 2);
         } else {
@@ -883,7 +893,7 @@ fn actual_setters_retain_requests_on_broken_pipe_before_final_classification() {
         assert!(peer.owner.instance.terminal.is_none());
         assert_eq!(peer.owner.recovery_reason(), None);
         peer.send(peer.final_record(0, 7, false, 0, [1; 3]));
-        assert!(peer.owner.poll_frame().is_err());
+        assert!(peer.owner.view_mut().poll_frame().is_err());
         assert_eq!(
             peer.owner.recovery_reason(),
             Some(CefRecoveryReason::TransportDisconnected)
@@ -912,7 +922,7 @@ fn command_broken_pipe_without_final_is_bounded_and_other_write_error_is_fatal()
     assert!(peer.owner.instance.terminal.is_some());
     assert_eq!(peer.owner.recovery_reason(), None);
     peer.send(peer.final_record(0, 7, false, 0, [1; 3]));
-    assert!(peer.owner.poll_frame().is_err());
+    assert!(peer.owner.view_mut().poll_frame().is_err());
     assert_eq!(peer.owner.recovery_reason(), None);
     peer.retire();
 }
@@ -944,7 +954,7 @@ fn valid_closing_skips_pending_outgoing_and_direct_sample_failure_has_no_retry_t
     assert!(peer.poll_pending(false).unwrap());
     assert!(peer.owner.instance.terminal.is_none() && peer.owner.instance.priority.pending());
     peer.send(peer.final_record(kernel + 2_000_000_000, 3, true, 9, [1; 3]));
-    assert!(peer.owner.poll_frame().is_err());
+    assert!(peer.owner.view_mut().poll_frame().is_err());
     assert_eq!(
         peer.owner.recovery_reason(),
         Some(CefRecoveryReason::TransportDisconnected)

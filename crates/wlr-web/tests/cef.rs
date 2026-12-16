@@ -2,7 +2,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant};
 
-use wlr_web::{CefConfig, CefPoll, CefSession, Viewport};
+use wlr_web::{CefConfig, CefInstance, CefPoll, Viewport};
 
 fn helper() -> PathBuf {
     Path::new(env!("CARGO_BIN_EXE_wlr-cef-helper")).to_owned()
@@ -65,10 +65,10 @@ fn timed_project() -> wlr_web::WebAssets {
     wlr_web::WebAssets::open(&root, "index.html").expect("first-party timed project")
 }
 
-fn frame(session: &mut CefSession, until: Instant) -> wlr_web::OwnedPaint {
+fn frame(session: &mut CefInstance, until: Instant) -> wlr_web::OwnedPaint {
     loop {
         assert!(Instant::now() < until, "bounded CEF paint wait");
-        match session.poll_frame().expect("owned CEF stream") {
+        match session.view_mut().poll_frame().expect("owned CEF stream") {
             CefPoll::Frame(frame) => return frame,
             CefPoll::Pending => std::thread::sleep(Duration::from_millis(2)),
             CefPoll::Stopped => panic!("unexpected stop before frame"),
@@ -80,7 +80,7 @@ fn frame(session: &mut CefSession, until: Instant) -> wlr_web::OwnedPaint {
 #[ignore = "requires exact installed CEF135 runtime and sandbox, explicit WLR_CEF_RUNTIME"]
 fn real_onpaint_temporal_frame_resize_and_clean_restart() {
     let config = CefConfig::new(&helper(), &runtime()).expect("matching runtime resource manifest");
-    let mut session = CefSession::launch_project(
+    let mut session = CefInstance::launch_project(
         &config,
         timed_project(),
         Viewport::new(128, 96).expect("viewport"),
@@ -111,9 +111,13 @@ fn real_onpaint_temporal_frame_resize_and_clean_restart() {
             &paint.pixels[(paint.width as usize + 1) * 4..(paint.width as usize + 1) * 4 + 4];
         red |= sample == [40, 30, 220, 255];
         green |= red && sample == [60, 210, 20, 255];
-        session.recycle_paint(paint).expect("return canvas");
+        session
+            .view_mut()
+            .recycle_paint(paint)
+            .expect("return canvas");
     }
     session
+        .view_mut()
         .resize(Viewport::new(160, 90).expect("resize viewport"))
         .expect("request resize");
     let resized = frame(&mut session, until);
@@ -130,20 +134,29 @@ fn real_onpaint_temporal_frame_resize_and_clean_restart() {
         &resized.pixels[(160 + 1) * 4..(160 + 1) * 4 + 4],
         &[60, 210, 20, 255]
     );
-    session.recycle_paint(resized).expect("return canvas");
+    session
+        .view_mut()
+        .recycle_paint(resized)
+        .expect("return canvas");
     session
         .stop()
         .expect("CEF closes browser, shutdown releases roots, helper exits zero");
     session.stop().expect("repeat stop");
-    assert!(matches!(session.poll_frame(), Ok(CefPoll::Stopped)));
-    let mut recovered = CefSession::launch_project(
+    assert!(matches!(
+        session.view_mut().poll_frame(),
+        Ok(CefPoll::Stopped)
+    ));
+    let mut recovered = CefInstance::launch_project(
         &config,
         timed_project(),
         Viewport::new(64, 48).expect("viewport"),
     )
     .expect("fresh helper");
     let paint = frame(&mut recovered, Instant::now() + Duration::from_secs(8));
-    recovered.recycle_paint(paint).expect("return canvas");
+    recovered
+        .view_mut()
+        .recycle_paint(paint)
+        .expect("return canvas");
     recovered.stop().expect("recovered close");
 }
 
@@ -175,7 +188,7 @@ fn capped_project_root_survives_original_path_replacement() {
         .with_timezone("Asia/Yekaterinburg")
         .expect("explicit timezone");
     let mut session =
-        CefSession::launch_project(&config, assets, Viewport::new(128, 96).expect("viewport"))
+        CefInstance::launch_project(&config, assets, Viewport::new(128, 96).expect("viewport"))
             .expect("owned capped project");
     let until = Instant::now() + Duration::from_secs(10);
     let mut red = false;
@@ -187,6 +200,7 @@ fn capped_project_root_survives_original_path_replacement() {
         red |= sample == [40, 30, 220, 255];
         green |= red && sample == [60, 210, 20, 255];
         session
+            .view_mut()
             .recycle_paint(paint)
             .expect("return immutable canvas");
     }

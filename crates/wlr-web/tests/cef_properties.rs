@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 use wlr_content::{AlphaMode, ColorSpace, CpuFrameView, PixelFormat, PropertySnapshot};
 use wlr_render::{FrameRenderer, Gpu};
 use wlr_web::{
-    CefConfig, CefDocumentState, CefLifetime, CefPoll, CefSession, CefUserPropertyState,
+    CefConfig, CefDocumentState, CefInstance, CefLifetime, CefPoll, CefUserPropertyState,
     CefViewport, OwnedPaint, WebAssets,
 };
 
@@ -28,8 +28,8 @@ fn config() -> CefConfig {
     )
     .unwrap()
 }
-fn launch(entry: &str) -> CefSession {
-    CefSession::launch_project_scaled(
+fn launch(entry: &str) -> CefInstance {
+    CefInstance::launch_project_scaled(
         &config(),
         WebAssets::open(&root(), entry).unwrap(),
         CefViewport::new([128, 96], 120).unwrap(),
@@ -82,11 +82,11 @@ enum InitialPolicy {
     DeclaredListener,
     Other,
 }
-fn ready(session: &mut CefSession, property: u64, after: u64) -> OwnedPaint {
+fn ready(session: &mut CefInstance, property: u64, after: u64) -> OwnedPaint {
     ready_document(session, property, after, 0, InitialPolicy::Other)
 }
 fn ready_document(
-    session: &mut CefSession,
+    session: &mut CefInstance,
     property: u64,
     after: u64,
     document_after: u64,
@@ -100,7 +100,11 @@ fn ready_document(
             "property ready{property}: {}",
             session.diagnostics()
         );
-        match session.poll_frame().expect("bounded property session") {
+        match session
+            .view_mut()
+            .poll_frame()
+            .expect("bounded property session")
+        {
             CefPoll::Frame(frame) => {
                 let identity = frame.source_identity().expect("opaque owned provenance");
                 if matches!(initial, InitialPolicy::DeclaredListener) {
@@ -125,7 +129,7 @@ fn ready_document(
                 if let CefDocumentState::Ready {
                     identity: current,
                     through_sequence,
-                } = session.document_state()
+                } = session.view().document_state()
                     && current == identity
                     && identity.property_revision().get() == property
                     && frame.sequence >= through_sequence
@@ -134,7 +138,7 @@ fn ready_document(
                 {
                     return frame;
                 }
-                session.recycle_paint(frame).unwrap();
+                session.view_mut().recycle_paint(frame).unwrap();
             }
             CefPoll::Pending => std::thread::sleep(Duration::from_millis(1)),
             CefPoll::Stopped => panic!("stopped before property readiness"),
@@ -202,18 +206,21 @@ fn initial_changed_only_and_real_navigation_full_replay_preserve_literal_data() 
             "new property ACK: {}",
             session.diagnostics()
         );
-        assert!(matches!(session.poll_frame().unwrap(), CefPoll::Pending));
+        assert!(matches!(
+            session.view_mut().poll_frame().unwrap(),
+            CefPoll::Pending
+        ));
         literal(&a, [0, 0, 255, 255]);
         assert_eq!(a.source_identity(), Some(aid));
         std::thread::sleep(Duration::from_millis(1));
     }
-    session.recycle_paint(a).unwrap();
+    session.view_mut().recycle_paint(a).unwrap();
     let b = ready(&mut session, 2, seq);
     literal(&b, [0, 255, 0, 255]);
     gpu_equal(&gpu, &mut renderer, &b);
     let bid = b.source_identity().unwrap();
     let seq = b.sequence;
-    session.recycle_paint(b).unwrap();
+    session.view_mut().recycle_paint(b).unwrap();
     assert_eq!(
         session
             .update_user_properties(&preset.values(serde_json::json!({"phase":2,"navigate":true})))
@@ -234,7 +241,7 @@ fn initial_changed_only_and_real_navigation_full_replay_preserve_literal_data() 
         c.source_identity().unwrap().document_revision().get() > bid.document_revision().get(),
         "actual authored location/context replacement"
     );
-    session.recycle_paint(c).unwrap();
+    session.view_mut().recycle_paint(c).unwrap();
     session.stop().unwrap();
     session.stop().unwrap();
     println!(
@@ -260,7 +267,10 @@ fn no_listener_then_causal_authored_install_retries_full_before_applied_paint() 
     while !matches!(session.user_property_state(),CefUserPropertyState::NoListener{desired,..} if desired.get()==1)
     {
         assert!(Instant::now() < deadline);
-        assert!(matches!(session.poll_frame().unwrap(), CefPoll::Pending));
+        assert!(matches!(
+            session.view_mut().poll_frame().unwrap(),
+            CefPoll::Pending
+        ));
         std::thread::sleep(Duration::from_millis(1));
     }
     // Signal through the existing production spectrum listener only AFTER actual
@@ -280,12 +290,15 @@ fn no_listener_then_causal_authored_install_retries_full_before_applied_paint() 
             assert!(session.submit_spectrum(&bands, 1, Instant::now()).unwrap());
             last = Instant::now();
         }
-        assert!(matches!(session.poll_frame().unwrap(), CefPoll::Pending));
+        assert!(matches!(
+            session.view_mut().poll_frame().unwrap(),
+            CefPoll::Pending
+        ));
         literal(&zero, [0, 0, 0, 255]);
         assert_eq!(zero.source_identity(), Some(identity));
         std::thread::sleep(Duration::from_millis(1));
     }
-    session.recycle_paint(zero).unwrap();
+    session.view_mut().recycle_paint(zero).unwrap();
     let applied = ready(&mut session, 1, seq);
     literal(&applied, [157, 79, 19, 255]);
     gpu_equal(&gpu, &mut renderer, &applied);
@@ -294,7 +307,7 @@ fn no_listener_then_causal_authored_install_retries_full_before_applied_paint() 
         identity.document_revision(),
         "property does not invent navigation"
     );
-    session.recycle_paint(applied).unwrap();
+    session.view_mut().recycle_paint(applied).unwrap();
     session.stop().unwrap();
     println!(
         "PROPERTY NoListener Ready0 -> real authored install -> Applied1/QReady1 exact GPU PASS"
@@ -310,11 +323,11 @@ fn exception(entry: &str) {
             "explicit property exception: {}",
             session.diagnostics()
         );
-        match session.poll_frame() {
+        match session.view_mut().poll_frame() {
             Err(error) => break error,
             Ok(CefPoll::Pending) => std::thread::sleep(Duration::from_millis(1)),
             Ok(CefPoll::Frame(frame)) => {
-                session.recycle_paint(frame).unwrap();
+                session.view_mut().recycle_paint(frame).unwrap();
                 panic!("failed listener must not publish initial property Ready");
             }
             Ok(CefPoll::Stopped) => panic!("silent stop is not property exception evidence"),
@@ -357,7 +370,7 @@ fn user_layer_value_reaches_the_page_listener_as_a_change_event() {
     let a = ready_document(&mut session, 1, 0, 0, InitialPolicy::DeclaredListener);
     literal(&a, [0, 0, 255, 255]);
     let seq = a.sequence;
-    session.recycle_paint(a).unwrap();
+    session.view_mut().recycle_paint(a).unwrap();
     // The engine's user layer (assignment values / --set), not a preset project.
     let mut resolved = wlr_content::resolve_project(&root(), &BTreeMap::new()).unwrap();
     resolved
@@ -380,7 +393,7 @@ fn user_layer_value_reaches_the_page_listener_as_a_change_event() {
     // The listener paints green only for a second call carrying exactly {phase: 2}.
     let b = ready(&mut session, 2, seq);
     literal(&b, [0, 255, 0, 255]);
-    session.recycle_paint(b).unwrap();
+    session.view_mut().recycle_paint(b).unwrap();
     session.stop().unwrap();
     println!("PROPERTY user-layer phase=2 delivered as a changed-only event PASS");
 }

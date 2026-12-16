@@ -3,7 +3,7 @@
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use wlr_web::{CefConfig, CefPoll, CefSession, Viewport, WebAssets};
+use wlr_web::{CefConfig, CefInstance, CefPoll, Viewport, WebAssets};
 
 const SAMPLE_RATE: u64 = 48_000;
 const SAMPLES_PER_SECOND: usize = 48_000 * 2;
@@ -34,7 +34,7 @@ fn amplitude(samples: &[f32], frequency: f64, channel: usize) -> f64 {
 
 fn decoded_stereo(entry: &str, codec: &str) {
     let assets = WebAssets::open(&fixture(), entry).expect("bounded authored codec project");
-    let mut session = CefSession::launch_project(
+    let mut session = CefInstance::launch_project(
         &configuration(),
         assets,
         Viewport::new(128, 128).expect("small codec paint viewport"),
@@ -95,10 +95,15 @@ fn decoded_stereo(entry: &str, codec: &str) {
             let remaining = SAMPLES_PER_SECOND.saturating_sub(samples.len());
             samples.extend_from_slice(&block.samples[..remaining.min(block.samples.len())]);
         }
-        if let CefPoll::Frame(frame) = session.poll_frame().expect("paint alongside codec PCM") {
+        if let CefPoll::Frame(frame) = session
+            .view_mut()
+            .poll_frame()
+            .expect("paint alongside codec PCM")
+        {
             assert_eq!((frame.width, frame.height), (128, 128));
             paints += 1;
             session
+                .view_mut()
                 .recycle_paint(frame)
                 .expect("return immutable canvas");
         }

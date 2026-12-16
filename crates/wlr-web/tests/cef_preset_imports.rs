@@ -8,7 +8,7 @@ use std::{
 use wlr_content::{AlphaMode, ColorSpace, CpuFrameView, PixelFormat};
 use wlr_render::{FrameRenderer, Gpu};
 use wlr_web::{
-    CefConfig, CefDocumentState, CefLifetime, CefPoll, CefSession, CefViewport, OwnedPaint,
+    CefConfig, CefDocumentState, CefInstance, CefLifetime, CefPoll, CefViewport, OwnedPaint,
     WebAssets,
 };
 struct Fixture {
@@ -110,7 +110,7 @@ fn matches(frame: &OwnedPaint, flag: bool) -> bool {
                 }
         })
 }
-fn authored(session: &mut CefSession, revision: u64, after: u64, flag: bool) -> OwnedPaint {
+fn authored(session: &mut CefInstance, revision: u64, after: u64, flag: bool) -> OwnedPaint {
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
         assert!(
@@ -118,13 +118,17 @@ fn authored(session: &mut CefSession, revision: u64, after: u64, flag: bool) -> 
             "import authored deadline: {}",
             session.diagnostics()
         );
-        match session.poll_frame().expect("live import session") {
+        match session
+            .view_mut()
+            .poll_frame()
+            .expect("live import session")
+        {
             CefPoll::Frame(frame) => {
-                let current = matches!(session.document_state(),CefDocumentState::Ready{identity,through_sequence} if frame.source_identity()==Some(identity)&&frame.sequence>=through_sequence&&identity.property_revision().get()==revision);
+                let current = matches!(session.view().document_state(),CefDocumentState::Ready{identity,through_sequence} if frame.source_identity()==Some(identity)&&frame.sequence>=through_sequence&&identity.property_revision().get()==revision);
                 if current && frame.sequence > after && matches(&frame, flag) {
                     return frame;
                 }
-                session.recycle_paint(frame).unwrap();
+                session.view_mut().recycle_paint(frame).unwrap();
             }
             CefPoll::Pending => std::thread::sleep(Duration::from_millis(1)),
             CefPoll::Stopped => panic!("stopped before imported image"),
@@ -166,7 +170,7 @@ fn resolved_png_callback_url_and_bool_update_retain_authored_pixels() {
     let fixture = Fixture::new();
     let resolved = fixture.resolved(true);
     let config = config().with_resolved_user_properties(&resolved).unwrap();
-    let mut session = CefSession::launch_project_scaled(
+    let mut session = CefInstance::launch_project_scaled(
         &config,
         WebAssets::open(&fixture.base, "index.html").unwrap(),
         CefViewport::new([128, 96], 120).unwrap(),
@@ -175,7 +179,7 @@ fn resolved_png_callback_url_and_bool_update_retain_authored_pixels() {
     let initial = authored(&mut session, 1, 0, true);
     gpu_equal(&gpu, &mut renderer, &initial);
     let sequence = initial.sequence;
-    session.recycle_paint(initial).unwrap();
+    session.view_mut().recycle_paint(initial).unwrap();
     let updated = fixture.resolved(false);
     assert_eq!(
         session
@@ -186,7 +190,7 @@ fn resolved_png_callback_url_and_bool_update_retain_authored_pixels() {
     );
     let changed = authored(&mut session, 2, sequence, false);
     gpu_equal(&gpu, &mut renderer, &changed);
-    session.recycle_paint(changed).unwrap();
+    session.view_mut().recycle_paint(changed).unwrap();
     session.stop().unwrap();
     session.stop().unwrap();
     println!(
@@ -194,11 +198,11 @@ fn resolved_png_callback_url_and_bool_update_retain_authored_pixels() {
     );
 }
 
-fn uniform_ready(session: &mut CefSession, expected: [u8; 4]) -> OwnedPaint {
+fn uniform_ready(session: &mut CefInstance, expected: [u8; 4]) -> OwnedPaint {
     uniform_ready_revision(session, expected, 0)
 }
 fn uniform_ready_revision(
-    session: &mut CefSession,
+    session: &mut CefInstance,
     expected: [u8; 4],
     revision: u64,
 ) -> OwnedPaint {
@@ -209,11 +213,11 @@ fn uniform_ready_revision(
             "plain prototype readiness: {}",
             session.diagnostics()
         );
-        match session.poll_frame().expect("plain source") {
+        match session.view_mut().poll_frame().expect("plain source") {
             CefPoll::Frame(frame) => {
                 assert_eq!((frame.width, frame.height, frame.stride), (128, 96, 512));
                 assert_eq!(frame.pixels.len(), 128 * 96 * 4);
-                let ready = matches!(session.document_state(),CefDocumentState::Ready{identity,through_sequence} if frame.source_identity()==Some(identity)&&frame.sequence>=through_sequence&&identity.property_revision().get()==revision);
+                let ready = matches!(session.view().document_state(),CefDocumentState::Ready{identity,through_sequence} if frame.source_identity()==Some(identity)&&frame.sequence>=through_sequence&&identity.property_revision().get()==revision);
                 if ready
                     && frame
                         .pixels
@@ -224,7 +228,7 @@ fn uniform_ready_revision(
                 {
                     return frame;
                 }
-                session.recycle_paint(frame).unwrap();
+                session.view_mut().recycle_paint(frame).unwrap();
             }
             CefPoll::Pending => std::thread::sleep(Duration::from_millis(1)),
             CefPoll::Stopped => panic!("plain source stopped"),
@@ -240,7 +244,7 @@ fn exact_file_prefix_image_aliases_load_and_plain_descriptor_stays_native() {
     let configured = config();
     // Same process/config factory, but no imports: untouched native setter. Bwrap
     // clears caller env; the imports-only catalogue never leaks to this helper.
-    let mut plain = CefSession::launch_project_scaled(
+    let mut plain = CefInstance::launch_project_scaled(
         &configured,
         WebAssets::open(&fixture.base, "plain.html").unwrap(),
         CefViewport::new([128, 96], 120).unwrap(),
@@ -248,12 +252,12 @@ fn exact_file_prefix_image_aliases_load_and_plain_descriptor_stays_native() {
     .unwrap();
     let frame = uniform_ready(&mut plain, [11, 39, 71, 255]);
     gpu_equal(&gpu, &mut renderer, &frame);
-    plain.recycle_paint(frame).unwrap();
+    plain.view_mut().recycle_paint(frame).unwrap();
     plain.stop().unwrap();
     plain.stop().unwrap();
     let resolved = fixture.resolved(true);
     let imported = configured.with_resolved_user_properties(&resolved).unwrap();
-    let mut session = CefSession::launch_project_scaled(
+    let mut session = CefInstance::launch_project_scaled(
         &imported,
         WebAssets::open(&fixture.base, "alias.html").unwrap(),
         CefViewport::new([128, 96], 120).unwrap(),
@@ -265,7 +269,7 @@ fn exact_file_prefix_image_aliases_load_and_plain_descriptor_stays_native() {
     let initial = authored(&mut session, 1, 0, true);
     gpu_equal(&gpu, &mut renderer, &initial);
     let sequence = initial.sequence;
-    session.recycle_paint(initial).unwrap();
+    session.view_mut().recycle_paint(initial).unwrap();
     let updated = fixture.resolved(false);
     assert_eq!(
         session
@@ -276,7 +280,7 @@ fn exact_file_prefix_image_aliases_load_and_plain_descriptor_stays_native() {
     );
     let changed = authored(&mut session, 2, sequence, false);
     gpu_equal(&gpu, &mut renderer, &changed);
-    session.recycle_paint(changed).unwrap();
+    session.view_mut().recycle_paint(changed).unwrap();
     session.stop().unwrap();
     session.stop().unwrap();
     println!(
@@ -324,7 +328,7 @@ fn jpeg_matches(frame: &OwnedPaint, flag: bool) -> bool {
             }
         })
 }
-fn jpeg_authored(session: &mut CefSession, flag: bool, after_document: u64) -> OwnedPaint {
+fn jpeg_authored(session: &mut CefInstance, flag: bool, after_document: u64) -> OwnedPaint {
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
         assert!(
@@ -332,14 +336,14 @@ fn jpeg_authored(session: &mut CefSession, flag: bool, after_document: u64) -> O
             "JPEG authored full-frame/reload: {}",
             session.diagnostics()
         );
-        match session.poll_frame().unwrap() {
+        match session.view_mut().poll_frame().unwrap() {
             CefPoll::Frame(frame) => {
-                let ready = matches!(session.document_state(),CefDocumentState::Ready{identity,through_sequence}
+                let ready = matches!(session.view().document_state(),CefDocumentState::Ready{identity,through_sequence}
                     if frame.source_identity()==Some(identity)&&frame.sequence>=through_sequence&&identity.document_revision().get()>after_document);
                 if ready && jpeg_matches(&frame, flag) {
                     return frame;
                 }
-                session.recycle_paint(frame).unwrap();
+                session.view_mut().recycle_paint(frame).unwrap();
             }
             CefPoll::Pending => std::thread::sleep(Duration::from_millis(1)),
             CefPoll::Stopped => panic!("JPEG helper stopped before authored pixels"),
@@ -357,7 +361,7 @@ fn resolved_jpeg_pattern_pixels_literal_marker_and_actual_same_origin_reload() {
     std::fs::write(fixture.preset.join("files/selected.jpeg"), jpeg_pattern()).unwrap();
     let resolved = fixture.resolved_image(true, "files/selected.jpeg");
     let config = config().with_resolved_user_properties(&resolved).unwrap();
-    let mut session = CefSession::launch_project_scaled(
+    let mut session = CefInstance::launch_project_scaled(
         &config,
         WebAssets::open(&fixture.base, "jpeg.html").unwrap(),
         CefViewport::new([128, 96], 120).unwrap(),
@@ -365,13 +369,13 @@ fn resolved_jpeg_pattern_pixels_literal_marker_and_actual_same_origin_reload() {
     .unwrap();
     let initial = jpeg_authored(&mut session, true, 0);
     let document = initial.source_identity().unwrap().document_revision().get();
-    session.recycle_paint(initial).unwrap();
+    session.view_mut().recycle_paint(initial).unwrap();
     let updated = fixture.resolved_image(false, "files/selected.jpeg");
     session
         .update_user_properties(updated.properties())
         .unwrap();
     let reloaded = jpeg_authored(&mut session, false, document);
-    session.recycle_paint(reloaded).unwrap();
+    session.view_mut().recycle_paint(reloaded).unwrap();
     session.stop().unwrap();
 }
 
@@ -386,7 +390,7 @@ fn exact_imported_image_set_attribute_aliases_preserve_native_dom_semantics() {
         std::fs::copy(source.join(name), fixture.base.join(name)).unwrap();
     }
     let configured = config();
-    let mut plain = CefSession::launch_project_scaled(
+    let mut plain = CefInstance::launch_project_scaled(
         &configured,
         WebAssets::open(&fixture.base, "set-attribute.html").unwrap(),
         CefViewport::new([128, 96], 120).unwrap(),
@@ -394,12 +398,12 @@ fn exact_imported_image_set_attribute_aliases_preserve_native_dom_semantics() {
     .unwrap();
     let frame = uniform_ready(&mut plain, [11, 39, 71, 255]);
     gpu_equal(&gpu, &mut renderer, &frame);
-    plain.recycle_paint(frame).unwrap();
+    plain.view_mut().recycle_paint(frame).unwrap();
     plain.stop().unwrap();
     plain.stop().unwrap();
     let resolved = fixture.resolved(true);
     let imported = configured.with_resolved_user_properties(&resolved).unwrap();
-    let mut session = CefSession::launch_project_scaled(
+    let mut session = CefInstance::launch_project_scaled(
         &imported,
         WebAssets::open(&fixture.base, "set-attribute.html").unwrap(),
         CefViewport::new([128, 96], 120).unwrap(),
@@ -408,7 +412,7 @@ fn exact_imported_image_set_attribute_aliases_preserve_native_dom_semantics() {
     let initial = authored(&mut session, 1, 0, true);
     gpu_equal(&gpu, &mut renderer, &initial);
     let sequence = initial.sequence;
-    session.recycle_paint(initial).unwrap();
+    session.view_mut().recycle_paint(initial).unwrap();
     let updated = fixture.resolved(false);
     assert_eq!(
         session
@@ -419,7 +423,7 @@ fn exact_imported_image_set_attribute_aliases_preserve_native_dom_semantics() {
     );
     let changed = authored(&mut session, 2, sequence, false);
     gpu_equal(&gpu, &mut renderer, &changed);
-    session.recycle_paint(changed).unwrap();
+    session.view_mut().recycle_paint(changed).unwrap();
     session.stop().unwrap();
     session.stop().unwrap();
     println!(
@@ -462,7 +466,7 @@ fn same_origin_fetch_and_xhr_deliver_json_and_deny_foreign_connect() {
     let config = config().with_resolved_user_properties(&resolved).unwrap();
     let gpu = Gpu::new(Gpu::instance(), None).unwrap();
     let mut renderer = FrameRenderer::new(&gpu, wgpu::TextureFormat::Rgba8Unorm).unwrap();
-    let mut session = CefSession::launch_project_scaled(
+    let mut session = CefInstance::launch_project_scaled(
         &config,
         WebAssets::open(&fixture.base, "local-fetch.html").unwrap(),
         CefViewport::new([128, 96], 120).unwrap(),
@@ -473,7 +477,7 @@ fn same_origin_fetch_and_xhr_deliver_json_and_deny_foreign_connect() {
     // This is transport/HTML proof, never audible playback or browser seek proof.
     let frame = uniform_ready_revision(&mut session, [231, 101, 17, 255], 1);
     gpu_equal(&gpu, &mut renderer, &frame);
-    session.recycle_paint(frame).unwrap();
+    session.view_mut().recycle_paint(frame).unwrap();
     session.stop().unwrap();
     session.stop().unwrap();
 }

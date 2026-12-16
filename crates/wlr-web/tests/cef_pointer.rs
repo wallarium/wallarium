@@ -4,8 +4,8 @@ use std::time::{Duration, Instant};
 use wlr_content::{AlphaMode, ColorSpace, CpuFrameView, PixelFormat};
 use wlr_render::{FrameRenderer, Gpu};
 use wlr_web::{
-    CefActivationState, CefConfig, CefDocumentState, CefLifetime, CefPointerAdmission,
-    CefPointerEvent, CefPointerTarget, CefPoll, CefSession, CefViewport, OwnedPaint, WebAssets,
+    CefActivationState, CefConfig, CefDocumentState, CefInstance, CefLifetime, CefPointerAdmission,
+    CefPointerEvent, CefPointerTarget, CefPoll, CefViewport, OwnedPaint, WebAssets,
 };
 const CELL_COLUMNS: usize = 64;
 const CELL_ROWS: usize = 48;
@@ -113,7 +113,7 @@ fn observed_words(frame: &OwnedPaint, view: CefViewport) -> Vec<u16> {
     words
 }
 fn await_ledger(
-    session: &mut CefSession,
+    session: &mut CefInstance,
     view: CefViewport,
     ledger: &Ledger,
     after: u64,
@@ -124,7 +124,11 @@ fn await_ledger(
     let deadline = Instant::now() + Duration::from_secs(5);
     let mut last = None;
     while Instant::now() < deadline {
-        match session.poll_frame().expect("bounded pointer session") {
+        match session
+            .view_mut()
+            .poll_frame()
+            .expect("bounded pointer session")
+        {
             CefPoll::Pending => std::thread::sleep(Duration::from_millis(1)),
             CefPoll::Stopped => panic!("stopped before pointer ledger: {}", session.diagnostics()),
             CefPoll::Frame(frame) => {
@@ -134,10 +138,10 @@ fn await_ledger(
                         view.physical_size()[1],
                         view.physical_size()[0] as usize * 4,
                     )
-                    && frame.generation == session.generation()
+                    && frame.generation == session.view().generation()
                     && frame.sequence > after
-                    && matches!(session.document_state(),CefDocumentState::Ready{identity,through_sequence} if frame.source_identity()==Some(identity) && frame.sequence>=through_sequence)
-                    && matches!(session.activation_state(),CefActivationState::NoListenerReady{identity,through_sequence} if frame.source_identity()==Some(identity) && frame.sequence>=through_sequence)
+                    && matches!(session.view().document_state(),CefDocumentState::Ready{identity,through_sequence} if frame.source_identity()==Some(identity) && frame.sequence>=through_sequence)
+                    && matches!(session.view().activation_state(),CefActivationState::NoListenerReady{identity,through_sequence} if frame.source_identity()==Some(identity) && frame.sequence>=through_sequence)
                     && frame.pixels.as_ref() == expected.as_slice();
                 if valid {
                     gpu(gpu_device, renderer, &frame);
@@ -150,12 +154,12 @@ fn await_ledger(
                         view.dom_inner_size(),
                         view.scale120()
                     );
-                    session.recycle_paint(frame).unwrap();
+                    session.view_mut().recycle_paint(frame).unwrap();
                     assert!(Instant::now() < deadline, "post-GPU ledger deadline");
                     return seq;
                 }
                 last = Some(observed_words(&frame, view));
-                session.recycle_paint(frame).unwrap();
+                session.view_mut().recycle_paint(frame).unwrap();
             }
         }
     }
@@ -165,9 +169,10 @@ fn await_ledger(
         session.diagnostics()
     );
 }
-fn inject(session: &mut CefSession, target: CefPointerTarget, event: CefPointerEvent) {
+fn inject(session: &mut CefInstance, target: CefPointerTarget, event: CefPointerEvent) {
     assert!(matches!(
         session
+            .view_mut()
             .inject_pointer(target, event)
             .expect("explicit host admission"),
         CefPointerAdmission::Queued { .. }
@@ -184,7 +189,7 @@ fn trial(scale: u32, odd: bool) {
     let mut renderer = FrameRenderer::new(&gpu_device, wgpu::TextureFormat::Rgba8Unorm).unwrap();
     let view = CefViewport::new(if odd { [701, 503] } else { [256, 192] }, scale).unwrap();
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/pointer");
-    let mut session = CefSession::launch_project_scaled(
+    let mut session = CefInstance::launch_project_scaled(
         &config,
         WebAssets::open(&root, "index.html").unwrap(),
         view,
@@ -194,12 +199,12 @@ fn trial(scale: u32, odd: bool) {
     let mut seq = await_ledger(&mut session, view, &ledger, 0, &gpu_device, &mut renderer);
     let deadline = Instant::now() + Duration::from_secs(5);
     let target = loop {
-        if let Some(t) = session.pointer_target() {
+        if let Some(t) = session.view().pointer_target() {
             break t;
         }
         assert!(Instant::now() < deadline, "pointer target readiness");
-        if let CefPoll::Frame(frame) = session.poll_frame().unwrap() {
-            session.recycle_paint(frame).unwrap();
+        if let CefPoll::Frame(frame) = session.view_mut().poll_frame().unwrap() {
+            session.view_mut().recycle_paint(frame).unwrap();
         }
         std::thread::sleep(Duration::from_millis(1));
     };
@@ -214,6 +219,7 @@ fn trial(scale: u32, odd: bool) {
         assert!(
             matches!(
                 session
+                    .view_mut()
                     .inject_pointer(target, CefPointerEvent::Move { x: 701, y: 502 })
                     .unwrap(),
                 CefPointerAdmission::Cancelled { .. }
@@ -253,6 +259,7 @@ fn trial(scale: u32, odd: bool) {
         seq = await_ledger(&mut session, view, &ledger, seq, &gpu_device, &mut renderer);
         assert!(
             session
+                .view_mut()
                 .inject_pointer(target, CefPointerEvent::LeftUp { x: 32, y: 16 })
                 .is_err(),
             "trailing Up cannot create a click after cancel"
@@ -300,6 +307,7 @@ fn trial(scale: u32, odd: bool) {
         ledger.add(4, 3, 224, 16, [16, 16], 0);
         seq = await_ledger(&mut session, view, &ledger, seq, &gpu_device, &mut renderer);
         let same_target = session
+            .view()
             .pointer_target()
             .expect("the document survives its cancelled gesture navigation");
         assert_eq!(
@@ -307,10 +315,11 @@ fn trial(scale: u32, odd: bool) {
             target.document_revision().get()
         );
         let resized = CefViewport::new([288, 192], scale).unwrap();
-        session.resize_viewport(resized).unwrap();
-        assert!(session.pointer_target().is_none());
+        session.view_mut().resize_viewport(resized).unwrap();
+        assert!(session.view().pointer_target().is_none());
         assert!(
             session
+                .view_mut()
                 .inject_pointer(target, CefPointerEvent::LeftDown { x: 32, y: 16 })
                 .is_err()
         );
@@ -327,8 +336,8 @@ fn trial(scale: u32, odd: bool) {
         "POINTER_BOUNDARY completed scale120={scale} odd={odd} lastsequence={seq}; no compositor/global source proof"
     );
     session.stop().expect("bounded clean pointer retirement");
-    assert!(session.pointer_target().is_none());
-    assert!(session.cancel_pointer().is_err());
+    assert!(session.view().pointer_target().is_none());
+    assert!(session.view_mut().cancel_pointer().is_err());
     session.stop().unwrap();
 }
 #[test]

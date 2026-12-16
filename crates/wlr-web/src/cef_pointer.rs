@@ -1,11 +1,11 @@
 //! Explicit injected pointer admission; no compositor/global input source.
-use crate::{CefDocumentState, CefFrameIdentity, CefSessionInstance, DocumentRevision, WebError};
+use crate::{CefDocumentState, CefFrameIdentity, CefInstanceId, DocumentRevision, WebError};
 use std::io::{ErrorKind, Write};
 
 /// Once-Ready view/document target, independent of effective property revision.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CefPointerTarget {
-    instance: CefSessionInstance,
+    instance: CefInstanceId,
     wire: Target,
 }
 impl CefPointerTarget {
@@ -19,8 +19,8 @@ impl CefPointerTarget {
             },
         }
     }
-    /// Logical host session, retained across helper recreation.
-    pub fn instance(self) -> CefSessionInstance {
+    /// Browser instance, retained across helper recreation.
+    pub fn instance(self) -> CefInstanceId {
         self.instance
     }
     /// Native helper epoch; old input is never replayed after recovery.
@@ -424,13 +424,7 @@ impl Native {
 mod tests {
     use super::*;
     fn identity(document: u64, properties: u64) -> CefFrameIdentity {
-        CefFrameIdentity::new(
-            CefSessionInstance::fresh().unwrap(),
-            0,
-            1,
-            document,
-            properties,
-        )
+        CefFrameIdentity::new(CefInstanceId::fresh().unwrap(), 0, 1, document, properties)
     }
     fn ready(identity: CefFrameIdentity) -> CefDocumentState {
         CefDocumentState::Ready {
@@ -700,7 +694,7 @@ mod pipe_tests {
             assert!(filled <= 2 * 1024 * 1024);
         }
         println!("POINTER_CPU nonblocking_pipe_filled4096_bytes={filled} no_capacity_change=true");
-        let id = CefFrameIdentity::new(CefSessionInstance::fresh().unwrap(), 0, 1, 1, 0);
+        let id = CefFrameIdentity::new(CefInstanceId::fresh().unwrap(), 0, 1, 1, 0);
         let target = CefPointerTarget::from_frame(id);
         let mut q = Queue::default();
         q.observe(CefDocumentState::Ready {
@@ -805,7 +799,7 @@ mod cancellation_tests {
     }
     #[test]
     fn outside_unpressed_hover_cancels_and_cannot_arm_a_trailing_up() {
-        let id = CefFrameIdentity::new(CefSessionInstance::fresh().unwrap(), 0, 1, 1, 0);
+        let id = CefFrameIdentity::new(CefInstanceId::fresh().unwrap(), 0, 1, 1, 0);
         let target = CefPointerTarget::from_frame(id);
         let mut q = Queue::default();
         q.observe(CefDocumentState::Ready {

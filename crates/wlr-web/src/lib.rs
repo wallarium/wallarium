@@ -1,6 +1,6 @@
 //! Bounded Chromium offscreen rendering with isolated resources and owned process lifetime.
 //!
-//! [`CefSession::launch_project`] streams owned CEF135 CPU paints from a securely rooted
+//! [`CefInstance::launch_project`] streams owned CEF135 CPU paints from a securely rooted
 //! project under mandatory aggregate memory/PID caps and network/filesystem isolation.
 //! This limited offline HTML/CSS/JS profile supports the bounded WE audio listener
 //! and explicit local-media/WebAudio capture capability. Typed user-property ingress
@@ -34,7 +34,7 @@ mod cef_frames;
 mod cef_general;
 mod cef_identity;
 pub use cef_identity::{
-    CefDocumentState, CefFrameIdentity, CefSessionInstance, CefUserPropertyState, DocumentRevision,
+    CefDocumentState, CefFrameIdentity, CefInstanceId, CefUserPropertyState, DocumentRevision,
     PropertyRevision,
 };
 #[cfg(target_os = "linux")]
@@ -204,8 +204,8 @@ pub use cef_ipc::GpuSlot;
 mod cef_session;
 #[cfg(target_os = "linux")]
 pub use cef_session::{
-    CefConfig, CefPoll, CefRecovery, CefRecoveryPoll, CefRecoveryReason, CefRetirementDiagnostics,
-    CefSession, fit_cef_viewport,
+    CefConfig, CefInstance, CefPoll, CefRecovery, CefRecoveryPoll, CefRecoveryReason,
+    CefRetirementDiagnostics, CefView, CefViewMut, fit_cef_viewport,
 };
 
 #[cfg(target_os = "linux")]

@@ -510,10 +510,26 @@ pub enum CefRecoveryReason {
 /// Project launches require aggregate resource caps and securely rooted asset ingress.
 /// Fixture launches embed only the repository's trusted HTML/CSS/JS. Both use a private
 /// profile and isolation from host home/network. See the crate README for profile limits.
+/// Process-wide operations are methods of this type; its one browser page is
+/// reached through [`CefInstance::view`] and [`CefInstance::view_mut`].
 #[derive(Debug)]
-pub struct CefSession {
+pub struct CefInstance {
     instance: Instance,
     view: View,
+}
+
+/// Observed state of one browser page of a [`CefInstance`]; performs no I/O.
+#[derive(Clone, Copy, Debug)]
+pub struct CefView<'a> {
+    instance: &'a Instance,
+    view: &'a View,
+}
+
+/// Actions on one browser page of a [`CefInstance`].
+#[derive(Debug)]
+pub struct CefViewMut<'a> {
+    instance: &'a mut Instance,
+    view: &'a mut View,
 }
 
 /// The helper process tree and everything it owns once per process: scope,
@@ -521,7 +537,7 @@ pub struct CefSession {
 /// wallpaper's retained spectrum and property state.
 #[derive(Debug)]
 struct Instance {
-    id: crate::CefSessionInstance,
+    id: crate::CefInstanceId,
     child: Option<Child>,
     input: Option<File>,
     output: File,
@@ -619,15 +635,15 @@ struct Rooted {
 }
 #[derive(Clone, Debug)]
 struct LaunchRecipe {
-    instance: crate::CefSessionInstance,
+    instance: crate::CefInstanceId,
     config: CefConfig,
     root: std::sync::Arc<File>,
     entry: String,
     pointer_ordinal: u64,
 }
 impl LaunchRecipe {
-    fn launch(&self, viewport: CefViewport, epoch: u64) -> Result<CefSession, WebError> {
-        let mut session = CefSession::launch_mount(
+    fn launch(&self, viewport: CefViewport, epoch: u64) -> Result<CefInstance, WebError> {
+        let mut session = CefInstance::launch_mount(
             &self.config,
             (self.root.try_clone()?, self.entry.clone()),
             viewport,
@@ -744,7 +760,7 @@ fn compact_trace_error_context(
     result
 }
 
-impl CefSession {
+impl CefInstance {
     /// Consumes a securely opened project root and launches only inside enforced caps.
     ///
     /// Its exact descriptor is mounted read-only without reopening the original path.
@@ -783,7 +799,7 @@ impl CefSession {
             assets.into_mount(),
             viewport,
             0,
-            crate::CefSessionInstance::fresh()?,
+            crate::CefInstanceId::fresh()?,
         )
     }
     fn launch_mount(
@@ -791,7 +807,7 @@ impl CefSession {
         mount: (File, String),
         viewport: CefViewport,
         epoch: u64,
-        instance: crate::CefSessionInstance,
+        instance: crate::CefInstanceId,
     ) -> Result<Self, WebError> {
         config.launch_frame_path(config.hardware.is_some(), |sink| {
             Self::launch_attempt(
@@ -810,7 +826,7 @@ impl CefSession {
         mount: (File, String),
         viewport: CefViewport,
         epoch: u64,
-        instance: crate::CefSessionInstance,
+        instance: crate::CefInstanceId,
         sink: Option<Arc<dyn GpuFrameSink>>,
     ) -> Result<Self, WebError> {
         #[cfg(test)]
@@ -1202,125 +1218,20 @@ impl CefSession {
         })
     }
 
-    /// Polls a bounded amount of pipe data without waiting for JS.
-    ///
-    /// A partial payload survives the next poll. The caller owns each delivered buffer.
-    /// Holding a canvas lease blocks ordered project-frame/control observation. Return
-    /// it when `paint_update_waiting()` is true, then poll before using observed Ready
-    /// for prepare/activation. Polling alone cannot advance past a held canvas.
-    /// Old generations are drained after resize. GPU publications require a
-    /// matching completed copy before the slot can be displayed or returned.
-    /// Fatal errors close commands and retain native ownership for explicit stop or
-    /// nonblocking CefRecovery retirement. A DMA-BUF fallback joins the copy
-    /// worker before returning its error.
-    ///
-    /// # Errors
-    /// Stops the owned tree for malformed/truncated IPC, process failure, or deadline.
-    pub fn poll_frame(&mut self) -> Result<CefPoll, WebError> {
-        let Self { instance, view } = self;
-        let result = match instance.poll_inner(view) {
-            Ok(CefPoll::Frame(frame)) => {
-                instance.record_paint_progress(view, &frame);
-                if view.accepts_paint(&frame) {
-                    Ok(CefPoll::Frame(frame))
-                } else {
-                    instance.recycle_paint(view, frame)?;
-                    Ok(CefPoll::Pending)
-                }
-            }
-            other => other,
-        };
-        let result = result.and_then(|poll| {
-            if instance.child.is_some() {
-                instance.drain_pcm(view)?;
-            }
-            Ok(poll)
-        });
-        let result = instance
-            .check_gpu_copy_protocol()
-            .and(result)
-            .map_err(|error| instance.classify_terminal_error(error));
-        if let Err(error) = &result {
-            instance.note_frame_path_failure(view, error);
-            instance.mark_terminal(view);
-        } else {
-            instance.refresh_pointer(view)?;
+    /// Borrows the observed state of this instance's browser page.
+    pub fn view(&self) -> CefView<'_> {
+        CefView {
+            instance: &self.instance,
+            view: &self.view,
         }
-        result
     }
 
-    /// An ordered paint/control packet is queued or a paint is being copied.
-    /// A caller holding a staged canvas must return it before polling to observe
-    /// queued document changes, including while presentation is stalled.
-    pub fn paint_update_waiting(&self) -> bool {
-        self.view.paint_update_waiting()
-    }
-
-    /// Returns an immutable canvas lease after upload or deliberate discard.
-    /// GPU consumers must finish using the slot before returning the paint.
-    /// The private token establishes identity. Dropping a leased paint makes
-    /// later polling fail explicitly.
-    ///
-    /// # Errors
-    /// Rejects unleased, foreign or already retired canvas ownership.
-    pub fn recycle_paint(&mut self, paint: OwnedPaint) -> Result<(), WebError> {
-        self.instance.recycle_paint(&mut self.view, paint)
-    }
-
-    /// Requests one browser's native activity transition. This is acceptance,
-    /// not synchronous application; keep servicing poll_frame/poll_audio while
-    /// pending or paused. Opposite pending requests coalesce to the latest state.
-    /// Output is gated immediately; native failure/timeouts remain terminal.
-    /// Date/performance elapsed clocks are not rewritten or frozen.
-    /// # Errors
-    /// Rejects stopped sessions.
-    pub fn request_browser_activity(
-        &mut self,
-        activity: crate::CefBrowserActivity,
-    ) -> Result<(), WebError> {
-        if self.instance.child.is_none()
-            || self.instance.terminal.is_some()
-            || self.instance.input.is_none()
-        {
-            return Err(WebError::Stopped);
+    /// Borrows this instance's browser page for actions.
+    pub fn view_mut(&mut self) -> CefViewMut<'_> {
+        CefViewMut {
+            instance: &mut self.instance,
+            view: &mut self.view,
         }
-        if activity == crate::CefBrowserActivity::Paused
-            && self.view.activity.active()
-            && let Err(error) = self.cancel_pointer()
-        {
-            self.instance.mark_terminal(&mut self.view);
-            return Err(error);
-        }
-        let Self { instance, view } = self;
-        view.activity.request(activity);
-        instance.spectrum_sent = None;
-        if !view.activity.active() {
-            if let Some(frame) = view.pending_paint.take()
-                && let Err(error) = instance.recycle_paint(view, frame)
-            {
-                instance.mark_terminal(view);
-                return Err(error);
-            }
-            instance.pcm.clear();
-            instance.pcm_frames = 0;
-        }
-        let result = instance
-            .service_activity(view, Instant::now())
-            .and_then(|()| instance.flush_priority(view).map(|_| ()));
-        if result.is_err() {
-            instance.mark_terminal(view);
-        }
-        result
-    }
-    /// Last asynchronous applied activity. Pipe writes/DevTools submission alone
-    /// never publish Paused. Continue ordinary service for the transition to finish.
-    /// # Errors
-    /// Stopped/failed sessions cannot report an applied state.
-    pub fn browser_activity(&self) -> Result<crate::CefBrowserActivityStatus, WebError> {
-        if self.instance.child.is_none() || self.instance.terminal.is_some() {
-            return Err(WebError::Stopped);
-        }
-        Ok(self.view.activity.status())
     }
 
     /// Polls bounded browser PCM, preserving paints for poll_frame. Returned chunks
@@ -1449,7 +1360,11 @@ impl CefSession {
         }
         State::observed(
             desired.revision,
-            self.document_state().identity().document_revision().get(),
+            self.view()
+                .document_state()
+                .identity()
+                .document_revision()
+                .get(),
             self.view.property_observed,
         )
     }
@@ -1491,103 +1406,6 @@ impl CefSession {
     /// Native helper epoch, advanced only after confirmed retirement and recreation.
     pub fn epoch(&self) -> u64 {
         self.instance.epoch
-    }
-
-    /// Observed helper document publication state, ordered with project paint.
-    /// A local resize/stop immediately invalidates readiness. Remote navigation is
-    /// known only after its ordered Pending record arrives; this is not an
-    /// omniscient cross-process begin-navigation fence. This getter performs no IO:
-    /// while holding a canvas, return it on `paint_update_waiting()` and service
-    /// `poll_frame()` before prepare/activation. A held lease preserves the last
-    /// observed state, even when a newer Pending record is queued.
-    pub fn document_state(&self) -> crate::CefDocumentState {
-        self.instance.document_state(&self.view)
-    }
-
-    /// Cached once-Ready logical view/document target. Property-only Pending keeps
-    /// it valid; navigation/resize/recovery/closed cancels it. No I/O, no global input.
-    /// Return held paints on paint_update_waiting and poll before using observed state.
-    pub fn pointer_target(&self) -> Option<crate::CefPointerTarget> {
-        if !self.view.activity.active() {
-            return None;
-        }
-        if self.instance.terminal.is_some()
-            || self.instance.child.is_none()
-            || self.instance.input.is_none()
-        {
-            return None;
-        }
-        let state = self.document_state();
-        if state.identity().document_revision().get() == 0 {
-            return None;
-        }
-        let projected = crate::CefPointerTarget::from_frame(state.identity());
-        if matches!(state, crate::CefDocumentState::Ready { .. })
-            || self.view.pointer.target() == Some(projected)
-        {
-            Some(projected)
-        } else {
-            None
-        }
-    }
-    /// Queues explicit local logical DIP input, not native/DOM/paint completion.
-    /// Only the last unsent Move may coalesce. Full returns Backpressured without
-    /// consuming an ordinal/edge; outside Move/Up while pressed explicitly cancels.
-    /// # Errors
-    /// Rejects stale/unready targets, invalid coordinates/edges and ordinal overflow.
-    pub fn inject_pointer(
-        &mut self,
-        target: crate::CefPointerTarget,
-        event: crate::CefPointerEvent,
-    ) -> Result<crate::CefPointerAdmission, WebError> {
-        self.instance.refresh_pointer(&mut self.view)?;
-        if self.pointer_target() != Some(target) {
-            return Err(WebError::Limit("stale or unready pointer target"));
-        }
-        let admitted = self
-            .view
-            .pointer
-            .inject(target, event, self.view.viewport.css_size())?;
-        if let Some(recipe) = self.instance.recipe_mut() {
-            recipe.pointer_ordinal = self.view.pointer.ordinal();
-        }
-        Ok(admitted)
-    }
-    /// Discards all unsent ordinary input and reserves one capture-cancel barrier,
-    /// even if the current document is Pending or all32 ordinary slots were full.
-    /// Some is its ordinal; None means no target was ever observed in this session.
-    /// No synthetic mouseup/click or release is replayed into a new document.
-    /// # Errors
-    /// Fails on closed transport or exhausted checked ordinal; caller must retire.
-    pub fn cancel_pointer(&mut self) -> Result<Option<u64>, WebError> {
-        if self.instance.terminal.is_some()
-            || self.instance.child.is_none()
-            || self.instance.input.is_none()
-        {
-            return Err(WebError::Stopped);
-        }
-        let ordinal = match self.view.pointer.cancel() {
-            Ok(ordinal) => ordinal,
-            Err(error) => {
-                self.instance.mark_terminal(&mut self.view);
-                return Err(error);
-            }
-        };
-        if let Some(recipe) = self.instance.recipe_mut() {
-            recipe.pointer_ordinal = self.view.pointer.ordinal();
-        }
-        Ok(ordinal)
-    }
-
-    /// Last observed activation capture or settled absence. No I/O or consumption;
-    /// return held canvases on paint_update_waiting and service the ordered channel
-    /// before admission. Captured names only its exact FULL, never later Draws.
-    pub fn activation_state(&self) -> crate::CefActivationState {
-        self.view.activation_state(&self.document_state())
-    }
-    /// Returns the currently requested viewport generation, including pending resize.
-    pub fn generation(&self) -> u64 {
-        self.view.generation
     }
 
     /// Returns bounded diagnostics and unverified cumulative trace snapshots.
@@ -1685,53 +1503,6 @@ impl CefSession {
             self.instance.spectrum_sent = Some(now);
         }
         Ok(accepted)
-    }
-
-    /// Requests a new viewport generation while preserving the continuous browser session.
-    ///
-    /// # Errors
-    /// Rejects excessive extents without changing the session. Partial/other failed
-    /// writes stop it; BrokenPipe retains the request for bounded status reconciliation.
-    /// Backpressure retains the latest requested viewport.
-    pub fn resize(&mut self, viewport: Viewport) -> Result<(), WebError> {
-        self.resize_viewport(viewport.into())
-    }
-
-    /// Requests a new CSS/device-scale generation, discarding old physical frames.
-    ///
-    /// # Errors
-    /// Rejects excessive paint budgets or partial/other failed control writes.
-    /// BrokenPipe retains the request pending bounded status reconciliation.
-    /// Success accepts the requested generation, not helper delivery/paint. Latest
-    /// unsent resizes may coalesce; old frames keep their own immutable generation.
-    pub fn resize_viewport(&mut self, viewport: CefViewport) -> Result<(), WebError> {
-        cef_ipc::frame_bytes(viewport.physical_size()[0], viewport.physical_size()[1])?;
-        if self.view.generation as u32 == u32::MAX {
-            return Err(WebError::Limit("CEF viewport generation exhausted"));
-        }
-        if self.instance.child.is_none()
-            || self.instance.terminal.is_some()
-            || self.instance.input.is_none()
-        {
-            return Err(WebError::Stopped);
-        }
-        let generation = self
-            .view
-            .generation
-            .checked_add(1)
-            .ok_or(WebError::Limit("CEF generation overflow"))?;
-        // Publish the authorization before the helper can read the new viewport.
-        if let Some(frames) = &mut self.view.frames {
-            frames.resize_gpu(generation, viewport.physical_size());
-        }
-        self.instance
-            .priority
-            .viewport(cef_ipc::viewport_control(viewport, generation));
-        self.instance.flush_priority(&mut self.view)?;
-        self.view.generation = generation;
-        self.view.viewport = viewport;
-        self.instance.refresh_pointer(&mut self.view)?;
-        Ok(())
     }
 
     /// Closes the browser while its message pump runs, then reaps its owned sandbox.
@@ -1860,6 +1631,287 @@ impl CefSession {
         if let Some(error) = operational {
             return Err(instance.classify_resource_error(counts, WebError::Browser(error)));
         }
+        Ok(())
+    }
+}
+
+impl CefView<'_> {
+    /// An ordered paint/control packet is queued or a paint is being copied.
+    /// A caller holding a staged canvas must return it before polling to observe
+    /// queued document changes, including while presentation is stalled.
+    pub fn paint_update_waiting(&self) -> bool {
+        self.view.paint_update_waiting()
+    }
+
+    /// Last asynchronous applied activity. Pipe writes/DevTools submission alone
+    /// never publish Paused. Continue ordinary service for the transition to finish.
+    /// # Errors
+    /// Stopped/failed sessions cannot report an applied state.
+    pub fn browser_activity(&self) -> Result<crate::CefBrowserActivityStatus, WebError> {
+        if self.instance.child.is_none() || self.instance.terminal.is_some() {
+            return Err(WebError::Stopped);
+        }
+        Ok(self.view.activity.status())
+    }
+
+    /// Observed helper document publication state, ordered with project paint.
+    /// A local resize/stop immediately invalidates readiness. Remote navigation is
+    /// known only after its ordered Pending record arrives; this is not an
+    /// omniscient cross-process begin-navigation fence. This getter performs no IO:
+    /// while holding a canvas, return it on `paint_update_waiting()` and service
+    /// `poll_frame()` before prepare/activation. A held lease preserves the last
+    /// observed state, even when a newer Pending record is queued.
+    pub fn document_state(&self) -> crate::CefDocumentState {
+        self.instance.document_state(self.view)
+    }
+
+    /// Cached once-Ready logical view/document target. Property-only Pending keeps
+    /// it valid; navigation/resize/recovery/closed cancels it. No I/O, no global input.
+    /// Return held paints on paint_update_waiting and poll before using observed state.
+    pub fn pointer_target(&self) -> Option<crate::CefPointerTarget> {
+        if !self.view.activity.active() {
+            return None;
+        }
+        if self.instance.terminal.is_some()
+            || self.instance.child.is_none()
+            || self.instance.input.is_none()
+        {
+            return None;
+        }
+        let state = self.document_state();
+        if state.identity().document_revision().get() == 0 {
+            return None;
+        }
+        let projected = crate::CefPointerTarget::from_frame(state.identity());
+        if matches!(state, crate::CefDocumentState::Ready { .. })
+            || self.view.pointer.target() == Some(projected)
+        {
+            Some(projected)
+        } else {
+            None
+        }
+    }
+
+    /// Last observed activation capture or settled absence. No I/O or consumption;
+    /// return held canvases on paint_update_waiting and service the ordered channel
+    /// before admission. Captured names only its exact FULL, never later Draws.
+    pub fn activation_state(&self) -> crate::CefActivationState {
+        self.view.activation_state(&self.document_state())
+    }
+
+    /// Returns the currently requested viewport generation, including pending resize.
+    pub fn generation(&self) -> u64 {
+        self.view.generation
+    }
+}
+
+impl CefViewMut<'_> {
+    /// Reads the observed state of this page.
+    pub fn view(&self) -> CefView<'_> {
+        CefView {
+            instance: self.instance,
+            view: self.view,
+        }
+    }
+
+    /// Polls a bounded amount of pipe data without waiting for JS.
+    ///
+    /// A partial payload survives the next poll. The caller owns each delivered buffer.
+    /// Holding a canvas lease blocks ordered project-frame/control observation. Return
+    /// it when `paint_update_waiting()` is true, then poll before using observed Ready
+    /// for prepare/activation. Polling alone cannot advance past a held canvas.
+    /// Old generations are drained after resize. GPU publications require a
+    /// matching completed copy before the slot can be displayed or returned.
+    /// Fatal errors close commands and retain native ownership for explicit stop or
+    /// nonblocking CefRecovery retirement. A DMA-BUF fallback joins the copy
+    /// worker before returning its error.
+    ///
+    /// # Errors
+    /// Stops the owned tree for malformed/truncated IPC, process failure, or deadline.
+    pub fn poll_frame(&mut self) -> Result<CefPoll, WebError> {
+        let Self { instance, view } = self;
+        let result = match instance.poll_inner(view) {
+            Ok(CefPoll::Frame(frame)) => {
+                instance.record_paint_progress(view, &frame);
+                if view.accepts_paint(&frame) {
+                    Ok(CefPoll::Frame(frame))
+                } else {
+                    instance.recycle_paint(view, frame)?;
+                    Ok(CefPoll::Pending)
+                }
+            }
+            other => other,
+        };
+        let result = result.and_then(|poll| {
+            if instance.child.is_some() {
+                instance.drain_pcm(view)?;
+            }
+            Ok(poll)
+        });
+        let result = instance
+            .check_gpu_copy_protocol()
+            .and(result)
+            .map_err(|error| instance.classify_terminal_error(error));
+        if let Err(error) = &result {
+            instance.note_frame_path_failure(view, error);
+            instance.mark_terminal(view);
+        } else {
+            instance.refresh_pointer(view)?;
+        }
+        result
+    }
+
+    /// Returns an immutable canvas lease after upload or deliberate discard.
+    /// GPU consumers must finish using the slot before returning the paint.
+    /// The private token establishes identity. Dropping a leased paint makes
+    /// later polling fail explicitly.
+    ///
+    /// # Errors
+    /// Rejects unleased, foreign or already retired canvas ownership.
+    pub fn recycle_paint(&mut self, paint: OwnedPaint) -> Result<(), WebError> {
+        self.instance.recycle_paint(self.view, paint)
+    }
+
+    /// Requests one browser's native activity transition. This is acceptance,
+    /// not synchronous application; keep servicing poll_frame/poll_audio while
+    /// pending or paused. Opposite pending requests coalesce to the latest state.
+    /// Output is gated immediately; native failure/timeouts remain terminal.
+    /// Date/performance elapsed clocks are not rewritten or frozen.
+    /// # Errors
+    /// Rejects stopped sessions.
+    pub fn request_browser_activity(
+        &mut self,
+        activity: crate::CefBrowserActivity,
+    ) -> Result<(), WebError> {
+        if self.instance.child.is_none()
+            || self.instance.terminal.is_some()
+            || self.instance.input.is_none()
+        {
+            return Err(WebError::Stopped);
+        }
+        if activity == crate::CefBrowserActivity::Paused
+            && self.view.activity.active()
+            && let Err(error) = self.cancel_pointer()
+        {
+            self.instance.mark_terminal(self.view);
+            return Err(error);
+        }
+        let Self { instance, view } = self;
+        view.activity.request(activity);
+        instance.spectrum_sent = None;
+        if !view.activity.active() {
+            if let Some(frame) = view.pending_paint.take()
+                && let Err(error) = instance.recycle_paint(view, frame)
+            {
+                instance.mark_terminal(view);
+                return Err(error);
+            }
+            instance.pcm.clear();
+            instance.pcm_frames = 0;
+        }
+        let result = instance
+            .service_activity(view, Instant::now())
+            .and_then(|()| instance.flush_priority(view).map(|_| ()));
+        if result.is_err() {
+            instance.mark_terminal(view);
+        }
+        result
+    }
+
+    /// Queues explicit local logical DIP input, not native/DOM/paint completion.
+    /// Only the last unsent Move may coalesce. Full returns Backpressured without
+    /// consuming an ordinal/edge; outside Move/Up while pressed explicitly cancels.
+    /// # Errors
+    /// Rejects stale/unready targets, invalid coordinates/edges and ordinal overflow.
+    pub fn inject_pointer(
+        &mut self,
+        target: crate::CefPointerTarget,
+        event: crate::CefPointerEvent,
+    ) -> Result<crate::CefPointerAdmission, WebError> {
+        self.instance.refresh_pointer(self.view)?;
+        if self.view().pointer_target() != Some(target) {
+            return Err(WebError::Limit("stale or unready pointer target"));
+        }
+        let admitted = self
+            .view
+            .pointer
+            .inject(target, event, self.view.viewport.css_size())?;
+        if let Some(recipe) = self.instance.recipe_mut() {
+            recipe.pointer_ordinal = self.view.pointer.ordinal();
+        }
+        Ok(admitted)
+    }
+
+    /// Discards all unsent ordinary input and reserves one capture-cancel barrier,
+    /// even if the current document is Pending or all32 ordinary slots were full.
+    /// Some is its ordinal; None means no target was ever observed in this session.
+    /// No synthetic mouseup/click or release is replayed into a new document.
+    /// # Errors
+    /// Fails on closed transport or exhausted checked ordinal; caller must retire.
+    pub fn cancel_pointer(&mut self) -> Result<Option<u64>, WebError> {
+        if self.instance.terminal.is_some()
+            || self.instance.child.is_none()
+            || self.instance.input.is_none()
+        {
+            return Err(WebError::Stopped);
+        }
+        let ordinal = match self.view.pointer.cancel() {
+            Ok(ordinal) => ordinal,
+            Err(error) => {
+                self.instance.mark_terminal(self.view);
+                return Err(error);
+            }
+        };
+        if let Some(recipe) = self.instance.recipe_mut() {
+            recipe.pointer_ordinal = self.view.pointer.ordinal();
+        }
+        Ok(ordinal)
+    }
+
+    /// Requests a new viewport generation while preserving the continuous browser session.
+    ///
+    /// # Errors
+    /// Rejects excessive extents without changing the session. Partial/other failed
+    /// writes stop it; BrokenPipe retains the request for bounded status reconciliation.
+    /// Backpressure retains the latest requested viewport.
+    pub fn resize(&mut self, viewport: Viewport) -> Result<(), WebError> {
+        self.resize_viewport(viewport.into())
+    }
+
+    /// Requests a new CSS/device-scale generation, discarding old physical frames.
+    ///
+    /// # Errors
+    /// Rejects excessive paint budgets or partial/other failed control writes.
+    /// BrokenPipe retains the request pending bounded status reconciliation.
+    /// Success accepts the requested generation, not helper delivery/paint. Latest
+    /// unsent resizes may coalesce; old frames keep their own immutable generation.
+    pub fn resize_viewport(&mut self, viewport: CefViewport) -> Result<(), WebError> {
+        cef_ipc::frame_bytes(viewport.physical_size()[0], viewport.physical_size()[1])?;
+        if self.view.generation as u32 == u32::MAX {
+            return Err(WebError::Limit("CEF viewport generation exhausted"));
+        }
+        if self.instance.child.is_none()
+            || self.instance.terminal.is_some()
+            || self.instance.input.is_none()
+        {
+            return Err(WebError::Stopped);
+        }
+        let generation = self
+            .view
+            .generation
+            .checked_add(1)
+            .ok_or(WebError::Limit("CEF generation overflow"))?;
+        // Publish the authorization before the helper can read the new viewport.
+        if let Some(frames) = &mut self.view.frames {
+            frames.resize_gpu(generation, viewport.physical_size());
+        }
+        self.instance
+            .priority
+            .viewport(cef_ipc::viewport_control(viewport, generation));
+        self.instance.flush_priority(self.view)?;
+        self.view.generation = generation;
+        self.view.viewport = viewport;
+        self.instance.refresh_pointer(self.view)?;
         Ok(())
     }
 }
@@ -3033,7 +3085,7 @@ impl View {
         self.activity.active() && self.paint_proves_progress(frame)
     }
 }
-impl Drop for CefSession {
+impl Drop for CefInstance {
     fn drop(&mut self) {
         let _ = self.stop();
     }
@@ -3131,7 +3183,7 @@ mod tests {
     fn first_paint_timeout_includes_helper_diagnostics() {
         use std::os::unix::net::UnixStream;
 
-        let mut session = CefSession::inert();
+        let mut session = CefInstance::inert();
         session.instance.terminal = None;
         session.instance.first_paint = None;
         let (_status_writer, status_reader) = UnixStream::pair().expect("fixture status socket");
@@ -3245,7 +3297,7 @@ mod tests {
             assert_eq!(config.frame_rate_argument(), "--wlr-fps=30");
             assert!(config.clone().with_frame_rate(0).is_err());
             let recipe = LaunchRecipe {
-                instance: crate::CefSessionInstance::fresh().unwrap(),
+                instance: crate::CefInstanceId::fresh().unwrap(),
                 config: config.with_frame_rate(fps).unwrap(),
                 root: std::sync::Arc::new(File::open("/dev/null").unwrap()),
                 entry: "not-opened.html".into(),
@@ -3306,7 +3358,7 @@ mod tests {
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/web/timed");
         WebAssets::open(&root, "index.html").expect("first-party timed project")
     }
-    fn snapshot(session: &CefSession) -> Vec<u32> {
+    fn snapshot(session: &CefInstance) -> Vec<u32> {
         let pid = session
             .instance
             .child
@@ -3321,7 +3373,7 @@ mod tests {
     #[test]
     #[ignore = "requires explicit WLR_CEF_HELPER/WLR_CEF_RUNTIME and Linux CEF sandbox"]
     fn cef_renderer_sandbox_tree_profile_and_clean_stop() {
-        let mut session = CefSession::launch_project(
+        let mut session = CefInstance::launch_project(
             &configuration(),
             timed_project(),
             Viewport::new(128, 96).expect("viewport"),
@@ -3331,7 +3383,7 @@ mod tests {
         loop {
             assert!(Instant::now() < until, "initial OnPaint");
             if matches!(
-                session.poll_frame().expect("paint transport"),
+                session.view_mut().poll_frame().expect("paint transport"),
                 CefPoll::Frame(_)
             ) {
                 break;
@@ -3407,7 +3459,7 @@ mod tests {
     fn initialized_lifetime_guard_aborts_unwind_and_closed_stderr_is_nonpanicking() {
         let mut config = configuration();
         config.injected_fault = Some("--wlr-panic-after-initialize");
-        let mut session = CefSession::launch_project(
+        let mut session = CefInstance::launch_project(
             &config,
             timed_project(),
             Viewport::new(32, 24).expect("viewport"),
@@ -3455,7 +3507,7 @@ mod tests {
         assert_dead(&pids);
         let until = Instant::now() + Duration::from_secs(8);
         config.injected_fault = Some("--wlr-close-stderr-after-initialize");
-        let mut quiet = CefSession::launch_project(
+        let mut quiet = CefInstance::launch_project(
             &config,
             timed_project(),
             Viewport::new(32, 24).expect("viewport"),
@@ -3468,6 +3520,7 @@ mod tests {
             );
             if matches!(
                 quiet
+                    .view_mut()
                     .poll_frame()
                     .expect("nonpanicking closed-stderr diagnostics"),
                 CefPoll::Frame(_)
@@ -3490,7 +3543,7 @@ mod tests {
                 Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/web/audio-freshness");
             let assets =
                 WebAssets::open(&root, "index.html").expect("sticky authored freshness oracle");
-            let mut session = CefSession::launch_project(
+            let mut session = CefInstance::launch_project(
                 &config,
                 assets,
                 Viewport::new(128, 128).expect("viewport"),
@@ -3502,10 +3555,13 @@ mod tests {
             let until = Instant::now() + Duration::from_secs(6);
             loop {
                 assert!(Instant::now() < until, "authored initial oracle");
-                if let CefPoll::Frame(frame) = session.poll_frame().expect("initial authored paint")
+                if let CefPoll::Frame(frame) = session
+                    .view_mut()
+                    .poll_frame()
+                    .expect("initial authored paint")
                 {
                     let matched = frame.pixels[(127 * 128) * 4 + 1] > 0;
-                    session.recycle_paint(frame).unwrap();
+                    session.view_mut().recycle_paint(frame).unwrap();
                     if matched {
                         break;
                     }
@@ -3529,6 +3585,7 @@ mod tests {
                     session.diagnostics()
                 );
                 let poll = session
+                    .view_mut()
                     .poll_frame()
                     .expect("ACK under2s keeps browser live");
                 for line in session.diagnostics().lines() {
@@ -3547,10 +3604,10 @@ mod tests {
                             frame.pixels[(127 * 128) * 4 + 1] > 0,
                             "actual listener called with zero levels"
                         );
-                        session.recycle_paint(frame).unwrap();
+                        session.view_mut().recycle_paint(frame).unwrap();
                         break;
                     }
-                    session.recycle_paint(frame).unwrap();
+                    session.view_mut().recycle_paint(frame).unwrap();
                 }
                 std::thread::sleep(Duration::from_millis(2));
             }
@@ -3573,10 +3630,13 @@ mod tests {
                     Instant::now() < until,
                     "fresh follow-up listener remains alive"
                 );
-                if let CefPoll::Frame(frame) = session.poll_frame().expect("fresh follow-up paint")
+                if let CefPoll::Frame(frame) = session
+                    .view_mut()
+                    .poll_frame()
+                    .expect("fresh follow-up paint")
                 {
                     let matched = frame.pixels[(8 * 128 + 8) * 4 + 2] == 255;
-                    session.recycle_paint(frame).unwrap();
+                    session.view_mut().recycle_paint(frame).unwrap();
                     if matched {
                         break;
                     }
@@ -3594,7 +3654,7 @@ mod tests {
         let mut config = configuration();
         config.injected_fault = Some("--wlr-audio-test-reload");
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/web/audio-reload");
-        let mut session = CefSession::launch_project(
+        let mut session = CefInstance::launch_project(
             &config,
             WebAssets::open(&root, "index.html").expect("fixture"),
             Viewport::new(128, 128).expect("extent"),
@@ -3610,7 +3670,7 @@ mod tests {
                 "reload+old ACK proof: {}",
                 session.diagnostics()
             );
-            let polled = session.poll_frame().expect("new document paint");
+            let polled = session.view_mut().poll_frame().expect("new document paint");
             if let CefPoll::Frame(frame) = polled {
                 if frame.pixels[127 * 128 * 4 + 1] == 2
                     && session
@@ -3622,10 +3682,10 @@ mod tests {
                         &[0, 0, 0, 255],
                         "fresh positive old-context replay never invokes replacement or disposed listener"
                     );
-                    session.recycle_paint(frame).unwrap();
+                    session.view_mut().recycle_paint(frame).unwrap();
                     break;
                 }
-                session.recycle_paint(frame).unwrap();
+                session.view_mut().recycle_paint(frame).unwrap();
             }
             std::thread::sleep(Duration::from_millis(2));
         }
@@ -3639,9 +3699,13 @@ mod tests {
             session
                 .submit_spectrum(&values, 7, Instant::now())
                 .expect("fresh replacement data");
-            if let CefPoll::Frame(frame) = session.poll_frame().expect("fresh replacement paint") {
+            if let CefPoll::Frame(frame) = session
+                .view_mut()
+                .poll_frame()
+                .expect("fresh replacement paint")
+            {
                 let matched = frame.pixels[(8 * 128 + 8) * 4 + 2] == 255;
-                session.recycle_paint(frame).unwrap();
+                session.view_mut().recycle_paint(frame).unwrap();
                 if matched {
                     break;
                 }
@@ -3660,7 +3724,7 @@ mod tests {
         let mut config = configuration();
         config.injected_fault = Some("--wlr-audio-test-no-ack");
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/web/audio-freshness");
-        let mut session = CefSession::launch_project(
+        let mut session = CefInstance::launch_project(
             &config,
             WebAssets::open(&root, "index.html").expect("fixture"),
             Viewport::new(128, 128).expect("extent"),
@@ -3675,8 +3739,12 @@ mod tests {
                 Instant::now() < initial_deadline,
                 "authored initial ACK oracle"
             );
-            if let CefPoll::Frame(frame) = session.poll_frame().expect("initial authored frame") {
-                session.recycle_paint(frame).unwrap();
+            if let CefPoll::Frame(frame) = session
+                .view_mut()
+                .poll_frame()
+                .expect("initial authored frame")
+            {
+                session.view_mut().recycle_paint(frame).unwrap();
                 break;
             }
             std::thread::sleep(Duration::from_millis(2));
@@ -3696,8 +3764,9 @@ mod tests {
             session
                 .submit_spectrum(&[1.0; 128], 7, Instant::now())
                 .expect("latest bounded submission");
-            match session.poll_frame() {
+            match session.view_mut().poll_frame() {
                 Ok(CefPoll::Frame(frame)) => session
+                    .view_mut()
                     .recycle_paint(frame)
                     .expect("return ACK-oracle canvas"),
                 Err(error) => {
@@ -3746,7 +3815,7 @@ mod tests {
     fn native_pcm_continues_with_actual_maximum_paint_pipe_backpressure() {
         let root =
             Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/web/audio-backpressure");
-        let mut session = CefSession::launch_project(
+        let mut session = CefInstance::launch_project(
             &configuration().with_local_audio(),
             WebAssets::open(&root, "index.html").expect("fixture"),
             Viewport::new(1280, 720).expect("extent"),
@@ -3756,9 +3825,9 @@ mod tests {
         loop {
             assert!(Instant::now() < until, "first actual MAX paint");
             while session.poll_audio().expect("drain startup PCM").is_some() {}
-            if let CefPoll::Frame(frame) = session.poll_frame().expect("paint") {
+            if let CefPoll::Frame(frame) = session.view_mut().poll_frame().expect("paint") {
                 assert_eq!((frame.width, frame.height), (1280, 720));
-                session.recycle_paint(frame).unwrap();
+                session.view_mut().recycle_paint(frame).unwrap();
                 break;
             }
             std::thread::sleep(Duration::from_millis(1));
@@ -3809,15 +3878,16 @@ mod tests {
                 Instant::now() < until,
                 "actual MAX paint progress after resume"
             );
-            if let CefPoll::Frame(frame) = session.poll_frame().expect("resume paint") {
+            if let CefPoll::Frame(frame) = session.view_mut().poll_frame().expect("resume paint") {
                 assert_eq!((frame.width, frame.height), (1280, 720));
                 paints += 1;
-                session.recycle_paint(frame).unwrap();
+                session.view_mut().recycle_paint(frame).unwrap();
             }
             while session.poll_audio().expect("continue PCM").is_some() {}
             std::thread::sleep(Duration::from_millis(1));
         }
         session
+            .view_mut()
             .resize(Viewport::new(1280, 700).expect("extent"))
             .expect("resize");
         std::thread::sleep(Duration::from_millis(50));
@@ -3837,7 +3907,7 @@ mod tests {
 #[derive(Debug)]
 pub enum CefRecoveryPoll {
     Pending,
-    Ready(Box<CefSession>),
+    Ready(Box<CefInstance>),
     Retryable,
     Failed,
     Stopped,
@@ -3880,7 +3950,7 @@ fn bounded_diagnostic(mut text: String, limit: usize) -> (String, usize) {
 }
 impl CefRetirementDiagnostics {
     fn collect(
-        owner: &mut CefSession,
+        owner: &mut CefInstance,
         identity: crate::CefFrameIdentity,
         stop_error: Option<WebError>,
     ) -> Self {
@@ -3984,7 +4054,7 @@ impl RetirementDiagnostics {
 }
 struct RecoveryWork {
     retired: RetirementDiagnostics,
-    owner: Option<CefSession>,
+    owner: Option<CefInstance>,
     recipe: Option<LaunchRecipe>,
     viewport: CefViewport,
     epoch: u64,
@@ -3999,7 +4069,7 @@ impl RecoveryWork {
     fn run(&mut self, cancel: &std::sync::atomic::AtomicBool) -> (RecoveryStatus, Option<String>) {
         use std::sync::atomic::Ordering;
         if let Some(owner) = self.owner.as_mut() {
-            let identity = owner.document_state().identity();
+            let identity = owner.view().document_state().identity();
             let recovery_authorized = owner.instance.recovery_reason.is_some();
             let error = owner.stop().err();
             if owner.instance.child.is_some()
@@ -4089,14 +4159,14 @@ fn next_epoch(epoch: u64, recreate: bool) -> Result<u64, WebError> {
 impl CefRecovery {
     /// Transfers the session only after an empty receiving worker was spawned.
     /// Spawn/transfer failure leaves ownership in the supplied Option.
-    pub fn recreate(owner: &mut Option<CefSession>) -> Result<Self, WebError> {
+    pub fn recreate(owner: &mut Option<CefInstance>) -> Result<Self, WebError> {
         Self::begin(owner, true)
     }
     /// Retires the session without starting a replacement.
-    pub fn stop(owner: &mut Option<CefSession>) -> Result<Self, WebError> {
+    pub fn stop(owner: &mut Option<CefInstance>) -> Result<Self, WebError> {
         Self::begin(owner, false)
     }
-    fn begin(owner: &mut Option<CefSession>, recreate: bool) -> Result<Self, WebError> {
+    fn begin(owner: &mut Option<CefInstance>, recreate: bool) -> Result<Self, WebError> {
         let session = owner.as_ref().ok_or(WebError::Stopped)?;
         if recreate
             && (session.instance.cleanup_failure.is_some()
@@ -4299,13 +4369,13 @@ impl Drop for CefRecovery {
 /// Owners without a native helper: for tests in this crate and, with the
 /// `test-support` feature, for callers that drive their own recovery policy.
 #[cfg(any(test, feature = "test-support"))]
-impl CefSession {
+impl CefInstance {
     /// A retired-looking owner: no child, no scope, a sticky cleanup failure.
     fn inert() -> Self {
         let null = File::open("/dev/null").expect("fixture opens /dev/null");
-        CefSession {
+        CefInstance {
             instance: Instance {
-                id: crate::CefSessionInstance::fresh().expect("fixture session instance"),
+                id: crate::CefInstanceId::fresh().expect("fixture session instance"),
                 child: None,
                 input: None,
                 output: null.try_clone().expect("fixture duplicates /dev/null"),
@@ -4583,8 +4653,8 @@ mod recovery_tests {
             assert_eq!(failed.failure(), Some("preserved cause"));
         }
     }
-    pub(super) fn inert_owner() -> CefSession {
-        CefSession::inert()
+    pub(super) fn inert_owner() -> CefInstance {
+        CefInstance::inert()
     }
     #[test]
     fn unverified_stop_report_survives_tail_and_cannot_authorize_recovery() {
@@ -4650,7 +4720,7 @@ mod recovery_tests {
         .unwrap()
     }
     fn native_frame(
-        session: &mut CefSession,
+        session: &mut CefInstance,
         authored: impl Fn(&OwnedPaint) -> bool,
     ) -> OwnedPaint {
         let until = Instant::now() + Duration::from_secs(10);
@@ -4660,11 +4730,16 @@ mod recovery_tests {
                 "authored paint; {}",
                 session.diagnostics()
             );
-            match session.poll_frame().expect("native sealed frame") {
+            match session
+                .view_mut()
+                .poll_frame()
+                .expect("native sealed frame")
+            {
                 CefPoll::Frame(frame) if authored(&frame) => return frame,
-                CefPoll::Frame(frame) => {
-                    session.recycle_paint(frame).expect("return skipped canvas")
-                }
+                CefPoll::Frame(frame) => session
+                    .view_mut()
+                    .recycle_paint(frame)
+                    .expect("return skipped canvas"),
                 CefPoll::Pending => std::thread::sleep(Duration::from_millis(1)),
                 CefPoll::Stopped => panic!("stopped"),
             }
@@ -4686,7 +4761,7 @@ mod recovery_tests {
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/web/daily-geometry");
         let assets = WebAssets::open(&root, "static.html").unwrap();
         let started = Instant::now();
-        let mut owner = CefSession::launch_project_scaled(
+        let mut owner = CefInstance::launch_project_scaled(
             &config,
             assets,
             CefViewport::new([701, 503], 150).unwrap(),
@@ -4697,6 +4772,7 @@ mod recovery_tests {
         assert_eq!([frame.width, frame.height], [877, 629]);
         assert!(owner.recovery_reason().is_none());
         owner
+            .view_mut()
             .poll_frame()
             .expect("first late frame must not trigger immediate steady timeout");
         owner.stop().expect("late startup clean shutdown");
@@ -4720,7 +4796,7 @@ mod recovery_tests {
         .unwrap();
         let assets = WebAssets::open(&path, "index.html").unwrap();
         let mut owner = Some(
-            CefSession::launch_project_scaled(
+            CefInstance::launch_project_scaled(
                 &native_config(),
                 assets,
                 CefViewport::new([128, 96], 120).unwrap(),
@@ -4743,7 +4819,12 @@ mod recovery_tests {
                 .iter()
                 .all(|pixel| pixel == &[157, 79, 19, 255])
         );
-        owner.as_mut().unwrap().recycle_paint(first).unwrap();
+        owner
+            .as_mut()
+            .unwrap()
+            .view_mut()
+            .recycle_paint(first)
+            .unwrap();
         std::fs::rename(&path, &moved).unwrap();
         std::fs::create_dir(&path).unwrap();
         std::fs::write(
@@ -4805,7 +4886,7 @@ mod recovery_tests {
 
         let until = Instant::now() + Duration::from_secs(2);
         loop {
-            if owner.as_mut().unwrap().poll_frame().is_err() {
+            if owner.as_mut().unwrap().view_mut().poll_frame().is_err() {
                 break;
             }
             assert!(Instant::now() < until);
@@ -4988,7 +5069,7 @@ mod recovery_tests {
         if std::env::var_os(CHILD).is_some() {
             let root =
                 Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/web/daily-geometry");
-            let mut owner = CefSession::launch_project_scaled(
+            let mut owner = CefInstance::launch_project_scaled(
                 &native_config(),
                 WebAssets::open(&root, "static.html").unwrap(),
                 CefViewport::new([128, 96], 120).unwrap(),
@@ -4998,7 +5079,7 @@ mod recovery_tests {
             println!("\nDAILY_SCOPE={}", owner.instance.scope().unwrap());
             std::io::stdout().flush().unwrap();
             loop {
-                owner.poll_frame().unwrap();
+                owner.view_mut().poll_frame().unwrap();
                 std::thread::sleep(Duration::from_millis(2));
             }
         }

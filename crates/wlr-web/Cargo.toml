@@ -10,7 +10,7 @@ name = "wlr-cef-helper"
 path = "src/bin/wlr-cef-helper.rs"
 
 [features]
-# Helper-less CefSession/CefRecovery fixtures for callers' restart-policy tests.
+# Helper-less CefInstance/CefRecovery fixtures for callers' restart-policy tests.
 test-support = []
 
 [dependencies]

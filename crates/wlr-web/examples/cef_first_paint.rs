@@ -2,7 +2,7 @@
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-use wlr_web::{CefConfig, CefPoll, CefSession, Viewport, WebAssets};
+use wlr_web::{CefConfig, CefInstance, CefPoll, Viewport, WebAssets};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
@@ -12,7 +12,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let config = CefConfig::new(Path::new(&args[0]), Path::new(&args[1]))?;
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/web/timed");
     let assets = WebAssets::open(&root, "index.html")?;
-    let mut session = CefSession::launch_project(&config, assets, Viewport::new(128, 96)?)?;
+    let mut session = CefInstance::launch_project(&config, assets, Viewport::new(128, 96)?)?;
     let output = Path::new(&args[2]);
     std::fs::create_dir_all(output)?;
     let deadline = Instant::now() + Duration::from_secs(15);
@@ -20,7 +20,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut green = false;
     let mut count = 0;
     while Instant::now() < deadline {
-        match session.poll_frame()? {
+        match session.view_mut().poll_frame()? {
             CefPoll::Pending => std::thread::sleep(Duration::from_millis(2)),
             CefPoll::Stopped => return Err("unexpected stop before real paints".into()),
             CefPoll::Frame(frame) => {
@@ -58,7 +58,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         image::ImageFormat::Png,
                     )?;
                 }
-                session.recycle_paint(frame)?;
+                session.view_mut().recycle_paint(frame)?;
                 if red && green {
                     break;
                 }

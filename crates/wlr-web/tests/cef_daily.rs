@@ -3,7 +3,7 @@
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use wlr_web::{CefConfig, CefLifetime, CefPoll, CefSession, CefViewport, OwnedPaint, WebAssets};
+use wlr_web::{CefConfig, CefInstance, CefLifetime, CefPoll, CefViewport, OwnedPaint, WebAssets};
 
 const CASES: [([u32; 2], [u32; 2]); 5] = [
     ([701, 503], [877, 629]),
@@ -176,7 +176,7 @@ impl AuthoredProgress {
     }
 }
 
-fn service_pause(session: &CefSession) {
+fn service_pause(session: &CefInstance) {
     // Partial frame/ACK work receives prompt service; do not impose8ms per2MiB.
     std::thread::sleep(Duration::from_millis(if session.needs_frame_service() {
         1
@@ -213,9 +213,9 @@ fn geometry_observation(frame: &OwnedPaint, viewport: CefViewport) -> String {
     )
 }
 
-fn await_geometry(session: &mut CefSession, viewport: CefViewport, delivery: &mut Delivery) {
+fn await_geometry(session: &mut CefInstance, viewport: CefViewport, delivery: &mut Delivery) {
     let deadline = Instant::now() + Duration::from_secs(8);
-    let generation = session.generation();
+    let generation = session.view().generation();
     let mut observed_frames = 0u64;
     let mut pending_polls = 0u64;
     let mut last_observation = None;
@@ -232,6 +232,7 @@ fn await_geometry(session: &mut CefSession, viewport: CefViewport, delivery: &mu
         }
         delivery.serviced();
         match session
+            .view_mut()
             .poll_frame()
             .expect("public production frame transport")
         {
@@ -273,11 +274,13 @@ fn await_geometry(session: &mut CefSession, viewport: CefViewport, delivery: &mu
                         delivery.max_service_gap
                     );
                     session
+                        .view_mut()
                         .recycle_paint(frame)
                         .expect("return immutable canvas");
                     return;
                 }
                 session
+                    .view_mut()
                     .recycle_paint(frame)
                     .expect("return immutable canvas");
             }
@@ -325,17 +328,18 @@ fn exact_authored_geometry_cases_and_static_fixture_are_bounded() {
 fn exact_css_scale_and_static_resize_publish_final_new_generation() {
     let first = CefViewport::new(CASES[0].0, 150).expect("odd scaled geometry");
     let assets = WebAssets::open(&fixture(), "static.html").expect("authored static project");
-    let mut session = CefSession::launch_project_scaled(&configuration(60), assets, first)
+    let mut session = CefInstance::launch_project_scaled(&configuration(60), assets, first)
         .expect("bounded scaled production session");
     let mut delivery = Delivery::default();
     await_geometry(&mut session, first, &mut delivery);
     for (css, _) in &CASES[1..] {
         let viewport = CefViewport::new(*css, 150).expect("next exact CSS geometry");
-        let old_generation = session.generation();
+        let old_generation = session.view().generation();
         session
+            .view_mut()
             .resize_viewport(viewport)
             .expect("new scaled viewport");
-        assert!(session.generation() > old_generation);
+        assert!(session.view().generation() > old_generation);
         await_geometry(&mut session, viewport, &mut delivery);
     }
     // Static final paint must be obtainable without an authored animation tick.
@@ -344,11 +348,16 @@ fn exact_css_scale_and_static_resize_publish_final_new_generation() {
     let final_viewport = CefViewport::new(CASES[CASES.len() - 1].0, 150).expect("final viewport");
     while Instant::now() < end {
         delivery.serviced();
-        if let CefPoll::Frame(frame) = session.poll_frame().expect("static final service") {
-            validate_envelope(&frame, final_viewport, session.generation());
+        if let CefPoll::Frame(frame) = session
+            .view_mut()
+            .poll_frame()
+            .expect("static final service")
+        {
+            validate_envelope(&frame, final_viewport, session.view().generation());
             delivery.received(&frame);
             assert!(matches_geometry(&frame, final_viewport));
             session
+                .view_mut()
                 .recycle_paint(frame)
                 .expect("return immutable canvas");
         }
@@ -360,7 +369,10 @@ fn exact_css_scale_and_static_resize_publish_final_new_generation() {
     );
     session.stop().expect("owned static session cleanup");
     assert!(
-        matches!(session.poll_frame(), Ok(CefPoll::Stopped) | Err(_)),
+        matches!(
+            session.view_mut().poll_frame(),
+            Ok(CefPoll::Stopped) | Err(_)
+        ),
         "no late paint after stop"
     );
 }
@@ -371,7 +383,7 @@ fn exact_edp_animation_delivers_observable_progress_for_120_seconds() {
     let viewport = CefViewport::new([2304, 1440], 150).expect("current eDP CSS/scale");
     let assets = WebAssets::open(&fixture(), "animated.html").expect("authored animated project");
     //120s observation plus explicit bounded startup/shutdown margin; never continuous fallback.
-    let mut session = CefSession::launch_project_scaled(&configuration(140), assets, viewport)
+    let mut session = CefInstance::launch_project_scaled(&configuration(140), assets, viewport)
         .expect("bounded production animated session");
     let mut delivery = Delivery::default();
     await_geometry(&mut session, viewport, &mut delivery);
@@ -386,7 +398,7 @@ fn exact_edp_animation_delivers_observable_progress_for_120_seconds() {
     let mut authored = AuthoredProgress::default();
     let mut counter_changes = 0;
     let mut previous_changes = 0;
-    let generation = session.generation();
+    let generation = session.view().generation();
     loop {
         // Check before consuming another frame too: an overdue arrival must not
         // erase an already expired authored-progress deadline after a service gap.
@@ -396,7 +408,11 @@ fn exact_edp_animation_delivers_observable_progress_for_120_seconds() {
             session.diagnostics()
         );
         delivery.serviced();
-        match session.poll_frame().expect("production delivered paint") {
+        match session
+            .view_mut()
+            .poll_frame()
+            .expect("production delivered paint")
+        {
             CefPoll::Frame(frame) => {
                 validate_envelope(&frame, viewport, generation);
                 delivery.received(&frame);
@@ -417,6 +433,7 @@ fn exact_edp_animation_delivers_observable_progress_for_120_seconds() {
                     counter_changes += 1;
                 }
                 session
+                    .view_mut()
                     .recycle_paint(frame)
                     .expect("return immutable canvas");
             }
@@ -453,7 +470,10 @@ fn exact_edp_animation_delivers_observable_progress_for_120_seconds() {
     }
     session.stop().expect("owned120second trial cleanup");
     assert!(
-        matches!(session.poll_frame(), Ok(CefPoll::Stopped) | Err(_)),
+        matches!(
+            session.view_mut().poll_frame(),
+            Ok(CefPoll::Stopped) | Err(_)
+        ),
         "no late paint after stop"
     );
 }

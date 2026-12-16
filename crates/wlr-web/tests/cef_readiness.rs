@@ -4,7 +4,7 @@ use std::time::{Duration, Instant};
 
 use wlr_content::{AlphaMode, ColorSpace, CpuFrameView, PixelFormat};
 use wlr_render::{FrameRenderer, Gpu};
-use wlr_web::{CefConfig, CefLifetime, CefPoll, CefSession, CefViewport, OwnedPaint, WebAssets};
+use wlr_web::{CefConfig, CefInstance, CefLifetime, CefPoll, CefViewport, OwnedPaint, WebAssets};
 
 #[derive(Clone, Copy, Debug)]
 enum Oracle {
@@ -63,14 +63,18 @@ fn verify(frame: &OwnedPaint, oracle: Oracle, viewport: CefViewport, generation:
     }
 }
 
-fn next(session: &mut CefSession, deadline: Instant) -> OwnedPaint {
+fn next(session: &mut CefInstance, deadline: Instant) -> OwnedPaint {
     loop {
         assert!(
             Instant::now() < deadline,
             "first captured frame deadline: {}",
             session.diagnostics()
         );
-        match session.poll_frame().expect("bounded candidate startup") {
+        match session
+            .view_mut()
+            .poll_frame()
+            .expect("bounded candidate startup")
+        {
             CefPoll::Frame(frame) => return frame,
             CefPoll::Pending => std::thread::sleep(Duration::from_millis(1)),
             CefPoll::Stopped => panic!("stopped before first frame: {}", session.diagnostics()),
@@ -125,14 +129,14 @@ fn candidate(entry: &str, oracle: Oracle, resize: bool) {
     let mut renderer =
         FrameRenderer::new(&gpu, wgpu::TextureFormat::Rgba8Unorm).expect("shared renderer");
     let view = CefViewport::new([128, 96], 150).expect("exact160x120 physical at DPR1.25");
-    let mut session = CefSession::launch_project_scaled(
+    let mut session = CefInstance::launch_project_scaled(
         &config,
         WebAssets::open(&root, entry).expect("first-party assets"),
         view,
     )
     .expect("capped isolated project");
     let mut first = next(&mut session, Instant::now() + Duration::from_secs(10));
-    verify(&first, oracle, view, session.generation());
+    verify(&first, oracle, view, session.view().generation());
     verify_gpu(&gpu, &mut renderer, &first);
     let mut sequence = first.sequence;
     println!(
@@ -140,6 +144,7 @@ fn candidate(entry: &str, oracle: Oracle, resize: bool) {
         first.generation, first.width, first.height, first.timestamp
     );
     session
+        .view_mut()
         .recycle_paint(first)
         .expect("return first immutable lease");
     let catchup = next(&mut session, Instant::now() + Duration::from_secs(10));
@@ -148,9 +153,10 @@ fn candidate(entry: &str, oracle: Oracle, resize: bool) {
         "Q catch-up must actually arrive"
     );
     sequence = catchup.sequence;
-    verify(&catchup, oracle, view, session.generation());
+    verify(&catchup, oracle, view, session.view().generation());
     verify_gpu(&gpu, &mut renderer, &catchup);
     session
+        .view_mut()
         .recycle_paint(catchup)
         .expect("return startup catch-up lease");
     if resize {
@@ -161,23 +167,28 @@ fn candidate(entry: &str, oracle: Oracle, resize: bool) {
             view,
         ] {
             session
+                .view_mut()
                 .resize_viewport(viewport)
                 .expect("new viewport generation");
             first = next(&mut session, Instant::now() + Duration::from_secs(10));
             assert!(first.sequence > sequence);
             sequence = first.sequence;
-            verify(&first, oracle, viewport, session.generation());
+            verify(&first, oracle, viewport, session.view().generation());
             verify_gpu(&gpu, &mut renderer, &first);
-            session.recycle_paint(first).expect("return resize lease");
+            session
+                .view_mut()
+                .recycle_paint(first)
+                .expect("return resize lease");
             let catchup = next(&mut session, Instant::now() + Duration::from_secs(10));
             assert!(
                 catchup.sequence > sequence,
                 "resize Q catch-up must actually arrive"
             );
             sequence = catchup.sequence;
-            verify(&catchup, oracle, viewport, session.generation());
+            verify(&catchup, oracle, viewport, session.view().generation());
             verify_gpu(&gpu, &mut renderer, &catchup);
             session
+                .view_mut()
                 .recycle_paint(catchup)
                 .expect("return resized catch-up lease");
         }
@@ -185,14 +196,16 @@ fn candidate(entry: &str, oracle: Oracle, resize: bool) {
     let until = Instant::now() + Duration::from_millis(700);
     while Instant::now() < until {
         match session
+            .view_mut()
             .poll_frame()
             .expect("no delayed stale OnPaint rollback")
         {
             CefPoll::Frame(frame) => {
                 assert!(frame.sequence > sequence);
                 sequence = frame.sequence;
-                verify(&frame, oracle, view, session.generation());
+                verify(&frame, oracle, view, session.view().generation());
                 session
+                    .view_mut()
                     .recycle_paint(frame)
                     .expect("return quiet/late paint lease");
             }
@@ -223,7 +236,7 @@ fn blocking_load_resource_placeholder_is_never_first_ready_pixels() {
 }
 
 // Native production geometry is a separate proof from the small lifecycle cases.
-fn fullsize_session(root: &Path, entry: &str, timezone: &str) -> CefSession {
+fn fullsize_session(root: &Path, entry: &str, timezone: &str) -> CefInstance {
     let runtime =
         PathBuf::from(std::env::var_os("WLR_CEF_RUNTIME").expect("explicit CEF135 runtime"));
     let config = CefConfig::new(Path::new(env!("CARGO_BIN_EXE_wlr-cef-helper")), &runtime)
@@ -234,7 +247,7 @@ fn fullsize_session(root: &Path, entry: &str, timezone: &str) -> CefSession {
         .unwrap()
         .with_timezone(timezone)
         .expect("explicit trusted timezone");
-    CefSession::launch_project_scaled(
+    CefInstance::launch_project_scaled(
         &config,
         WebAssets::open(root, entry).expect("explicit rooted project"),
         CefViewport::new([2304, 1440], 150).unwrap(),
@@ -284,13 +297,13 @@ fn production_extent_cold_first_frame_and_catchup_match_every_authored_pixel() {
         let frame = next(&mut session, Instant::now() + Duration::from_secs(10));
         assert!(frame.sequence > sequence);
         sequence = frame.sequence;
-        fullsize_literal(&frame, session.generation());
+        fullsize_literal(&frame, session.view().generation());
         verify_gpu(&gpu, &mut renderer, &frame);
         println!(
             "FULLSIZE literal phase={phase} seq={} t={:?} requestedDIP=2304x1440 scale120=150 actual=2880x1800 CEF60 all-authored-pixels/GPU PASS",
             frame.sequence, frame.timestamp
         );
-        session.recycle_paint(frame).unwrap();
+        session.view_mut().recycle_paint(frame).unwrap();
     }
     session.stop().expect("fullsize normal retirement");
 }
@@ -313,7 +326,7 @@ fn explicit_real_clock_first_frame_fullsize_nonblank_and_exact_gpu_transfer() {
     let mut renderer = FrameRenderer::new(&gpu, wgpu::TextureFormat::Rgba8Unorm).unwrap();
     let mut session = fullsize_session(&root, &entry, &timezone);
     let first = next(&mut session, Instant::now() + Duration::from_secs(10));
-    fullsize_envelope(&first, session.generation());
+    fullsize_envelope(&first, session.view().generation());
     // A deliberately limited nonblank control. This does not prove the authored
     // time/digits; the independent reviewer must inspect the first actual PNG.
     let bright = first
@@ -359,11 +372,11 @@ fn explicit_real_clock_first_frame_fullsize_nonblank_and_exact_gpu_transfer() {
         "first actual Clock capture is essentially flat"
     );
     let sequence = first.sequence;
-    session.recycle_paint(first).unwrap();
+    session.view_mut().recycle_paint(first).unwrap();
     let catchup = next(&mut session, Instant::now() + Duration::from_secs(10));
-    fullsize_envelope(&catchup, session.generation());
+    fullsize_envelope(&catchup, session.view().generation());
     assert!(catchup.sequence > sequence);
     verify_gpu(&gpu, &mut renderer, &catchup);
-    session.recycle_paint(catchup).unwrap();
+    session.view_mut().recycle_paint(catchup).unwrap();
     session.stop().expect("real project normal retirement");
 }

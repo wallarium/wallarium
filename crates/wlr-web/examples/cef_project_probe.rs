@@ -4,7 +4,7 @@ use std::time::{Duration, Instant};
 
 use wlr_content::{AlphaMode, ColorSpace, CpuFrameView, PixelFormat};
 use wlr_render::{FrameRenderer, Gpu};
-use wlr_web::{CefConfig, CefPoll, CefSession, OwnedPaint, Viewport, WebAssets};
+use wlr_web::{CefConfig, CefInstance, CefPoll, OwnedPaint, Viewport, WebAssets};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let arguments: Vec<_> = std::env::args_os().skip(1).collect();
@@ -16,7 +16,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .with_timezone(timezone)?;
     let entry = arguments[3].to_str().ok_or("entry must be UTF-8")?;
     let assets = WebAssets::open(Path::new(&arguments[2]), entry)?;
-    let mut session = CefSession::launch_project(&config, assets, Viewport::new(1280, 720)?)?;
+    let mut session = CefInstance::launch_project(&config, assets, Viewport::new(1280, 720)?)?;
     let output = Path::new(&arguments[5]);
     std::fs::create_dir_all(output)?;
     let gpu = Gpu::new(Gpu::instance(), None)?;
@@ -26,7 +26,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut saved = 0;
     let mut last_time = None;
     while Instant::now() < until && saved < 3 {
-        match session.poll_frame()? {
+        match session.view_mut().poll_frame()? {
             CefPoll::Pending => std::thread::sleep(Duration::from_millis(2)),
             CefPoll::Stopped => return Err("unexpected capped browser stop".into()),
             CefPoll::Frame(frame) => {
@@ -36,7 +36,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     })
                     || frame.pixels == previous
                 {
-                    session.recycle_paint(frame)?;
+                    session.view_mut().recycle_paint(frame)?;
                     continue;
                 }
                 render_save(
@@ -56,7 +56,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 );
                 last_time = Some(frame.timestamp);
                 previous = frame.pixels.to_vec();
-                session.recycle_paint(frame)?;
+                session.view_mut().recycle_paint(frame)?;
                 saved += 1;
             }
         }
@@ -68,16 +68,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         )
         .into());
     }
-    session.resize(Viewport::new(1280, 640)?)?;
+    session.view_mut().resize(Viewport::new(1280, 640)?)?;
     loop {
         if Instant::now() >= until {
             return Err("new-generation resize paint deadline exceeded".into());
         }
-        match session.poll_frame()? {
+        match session.view_mut().poll_frame()? {
             CefPoll::Pending => std::thread::sleep(Duration::from_millis(2)),
             CefPoll::Stopped => return Err("unexpected stop before resize frame".into()),
             CefPoll::Frame(frame) => {
-                if frame.generation != session.generation()
+                if frame.generation != session.view().generation()
                     || (frame.width, frame.height) != (1280, 640)
                 {
                     return Err("resize delivered wrong generation or extent".into());
@@ -91,7 +91,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     frame.width,
                     frame.height
                 );
-                session.recycle_paint(frame)?;
+                session.view_mut().recycle_paint(frame)?;
                 break;
             }
         }

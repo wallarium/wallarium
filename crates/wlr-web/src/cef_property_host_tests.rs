@@ -104,7 +104,7 @@ fn accepted_desired_tokens_schema_failure_overflow_and_recovery_share_exact_data
     let mut launch = configured.clone();
     launch.properties = Some(desired.clone());
     let recipe = LaunchRecipe {
-        instance: crate::CefSessionInstance::fresh().unwrap(),
+        instance: crate::CefInstanceId::fresh().unwrap(),
         config: launch,
         root: std::sync::Arc::new(File::open("/dev/null").unwrap()),
         entry: "not-opened".into(),

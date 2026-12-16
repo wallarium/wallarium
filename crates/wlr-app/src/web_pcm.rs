@@ -2,7 +2,7 @@ use anyhow::{Result, bail};
 use std::time::{Duration, Instant};
 use wlr_audio::reopen::ReopenBackoff;
 use wlr_audio::{Playback, PlaybackOptions, PlaybackRecoveryReason, PlaybackState, SubmitStatus};
-use wlr_web::{CefSession, OwnedPcm};
+use wlr_web::{CefInstance, OwnedPcm};
 
 pub(crate) const UPDATE_INTERVAL: Duration = Duration::from_millis(8);
 const MAX_PACKET_BYTES: usize = wlr_web::PCM_CHUNK_FRAMES * 2 * size_of::<f32>();
@@ -235,19 +235,19 @@ impl WebPcmPlayback {
         playback.start();
         self.started = true;
     }
-    pub fn update(&mut self, session: &mut CefSession) -> Result<()> {
+    pub fn update(&mut self, session: &mut CefInstance) -> Result<()> {
         self.update_inner(session, None)
     }
     pub fn update_grouped(
         &mut self,
-        session: &mut CefSession,
+        session: &mut CefInstance,
         group: &mut crate::audio::GroupClient,
     ) -> Result<()> {
         self.update_inner(session, Some(group))
     }
     fn update_inner(
         &mut self,
-        session: &mut CefSession,
+        session: &mut CefInstance,
         mut group: Option<&mut crate::audio::GroupClient>,
     ) -> Result<()> {
         let now = Instant::now();

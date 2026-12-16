@@ -4,10 +4,10 @@ use std::time::{Duration, Instant};
 use wlr_content::{AlphaMode, ColorSpace, CpuFrameView, PixelFormat};
 use wlr_render::{FrameRenderer, Gpu};
 use wlr_web::{
-    AudioState, CefActivationState, CefConfig, CefLifetime, CefPoll, CefSession, CefViewport,
+    AudioState, CefActivationState, CefConfig, CefInstance, CefLifetime, CefPoll, CefViewport,
     OwnedPaint, WebAssets,
 };
-fn launch(entry: &str) -> CefSession {
+fn launch(entry: &str) -> CefInstance {
     let config = CefConfig::new(
         Path::new(env!("CARGO_BIN_EXE_wlr-cef-helper")),
         &PathBuf::from(std::env::var_os("WLR_CEF_RUNTIME").expect("explicit pinned runtime")),
@@ -16,7 +16,7 @@ fn launch(entry: &str) -> CefSession {
     .with_lifetime(CefLifetime::Bounded(Duration::from_secs(30)))
     .unwrap();
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/web/activation-capture");
-    CefSession::launch_project_scaled(
+    CefInstance::launch_project_scaled(
         &config,
         WebAssets::open(&root, entry).unwrap(),
         CefViewport::new([128, 96], 120).unwrap(),
@@ -60,7 +60,7 @@ fn gpu_equal(gpu: &Gpu, renderer: &mut FrameRenderer, frame: &OwnedPaint) {
         assert_eq!(*rgba, [bgra[2], bgra[1], bgra[0], bgra[3]]);
     }
 }
-fn qualifier(session: &mut CefSession, captured: bool) -> OwnedPaint {
+fn qualifier(session: &mut CefInstance, captured: bool) -> OwnedPaint {
     let deadline = Instant::now() + Duration::from_secs(15);
     loop {
         assert!(
@@ -68,10 +68,10 @@ fn qualifier(session: &mut CefSession, captured: bool) -> OwnedPaint {
             "activation: {}",
             session.diagnostics()
         );
-        match session.poll_frame().unwrap() {
+        match session.view_mut().poll_frame().unwrap() {
             CefPoll::Frame(frame) => {
                 let identity = frame.source_identity().unwrap();
-                match session.activation_state() {
+                match session.view().activation_state() {
                     CefActivationState::Captured(receipt) => {
                         if let Some(actual) = frame.activation_receipt() {
                             assert!(captured);
@@ -99,7 +99,7 @@ fn qualifier(session: &mut CefSession, captured: bool) -> OwnedPaint {
                         "witness cannot lag exact static FULL"
                     ),
                 }
-                session.recycle_paint(frame).unwrap();
+                session.view_mut().recycle_paint(frame).unwrap();
             }
             CefPoll::Pending => std::thread::sleep(Duration::from_millis(1)),
             CefPoll::Stopped => panic!("silent activation stop"),
@@ -119,11 +119,11 @@ fn exact_capture_full_upload_then_ordinary_stream_has_no_inherited_receipt() {
     let identity = capture.source_identity();
     for _ in 0..3 {
         assert_eq!(
-            session.activation_state(),
+            session.view().activation_state(),
             CefActivationState::Captured(receipt)
         );
     }
-    session.recycle_paint(capture).unwrap();
+    session.view_mut().recycle_paint(capture).unwrap();
     session.set_spectrum_state(AudioState::Running, 1).unwrap();
     let mut bands = [0.; 128];
     bands[0] = 0.75;
@@ -135,20 +135,20 @@ fn exact_capture_full_upload_then_ordinary_stream_has_no_inherited_receipt() {
             "ordinary stream: {}",
             session.diagnostics()
         );
-        match session.poll_frame().unwrap() {
+        match session.view_mut().poll_frame().unwrap() {
             CefPoll::Frame(frame) => {
                 assert!(frame.activation_receipt().is_none());
                 assert_eq!(frame.source_identity(), identity);
                 assert!(frame.sequence > receipt.sequence());
                 assert_eq!(
-                    session.activation_state(),
+                    session.view().activation_state(),
                     CefActivationState::Captured(receipt)
                 );
                 let green = literal(&frame, [0, 255, 0, 255]);
                 if green {
                     gpu_equal(&gpu, &mut renderer, &frame);
                 }
-                session.recycle_paint(frame).unwrap();
+                session.view_mut().recycle_paint(frame).unwrap();
                 if green {
                     break;
                 }
@@ -172,21 +172,21 @@ fn static_noop_black_capture_and_settled_no_listener_complete_without_natural_wa
         let frame = qualifier(&mut session, captured);
         assert!(literal(&frame, [0, 0, 0, 255]));
         gpu_equal(&gpu, &mut renderer, &frame);
-        let state = session.activation_state();
-        session.recycle_paint(frame).unwrap();
+        let state = session.view().activation_state();
+        session.view_mut().recycle_paint(frame).unwrap();
         let deadline = Instant::now() + Duration::from_millis(700);
         while Instant::now() < deadline {
-            match session.poll_frame().unwrap() {
+            match session.view_mut().poll_frame().unwrap() {
                 CefPoll::Frame(frame) => {
                     assert!(frame.activation_receipt().is_none());
                     assert!(literal(&frame, [0, 0, 0, 255]));
-                    session.recycle_paint(frame).unwrap();
+                    session.view_mut().recycle_paint(frame).unwrap();
                 }
                 CefPoll::Pending => std::thread::sleep(Duration::from_millis(1)),
                 CefPoll::Stopped => panic!("static activation stopped"),
             }
             assert_eq!(
-                session.activation_state(),
+                session.view().activation_state(),
                 state,
                 "idempotent witness; NoListener retries must not reprepare"
             );

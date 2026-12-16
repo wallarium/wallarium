@@ -1,6 +1,6 @@
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
-use wlr_web::{AudioState, CefConfig, CefPoll, CefSession, Viewport, WebAssets};
+use wlr_web::{AudioState, CefConfig, CefInstance, CefPoll, Viewport, WebAssets};
 
 fn config() -> CefConfig {
     let runtime =
@@ -12,7 +12,7 @@ fn pixel(frame: &wlr_web::OwnedPaint, x: usize, y: usize) -> &[u8] {
     &frame.pixels[(y * frame.width as usize + x) * 4..(y * frame.width as usize + x) * 4 + 4]
 }
 fn await_frame(
-    session: &mut CefSession,
+    session: &mut CefInstance,
     values: Option<(&[f32; 128], u64)>,
     matches: impl Fn(&wlr_web::OwnedPaint) -> bool,
 ) {
@@ -28,10 +28,15 @@ fn await_frame(
                 .submit_spectrum(levels, generation, Instant::now())
                 .expect("fresh bounded host spectrum");
         }
-        match session.poll_frame().expect("CEF native renderer stream") {
+        match session
+            .view_mut()
+            .poll_frame()
+            .expect("CEF native renderer stream")
+        {
             CefPoll::Frame(frame) => {
                 let matched = matches(&frame);
                 session
+                    .view_mut()
                     .recycle_paint(frame)
                     .expect("return immutable canvas");
                 if matched {
@@ -49,7 +54,7 @@ fn await_frame(
 fn registered_renderer_listener_has_stereo_order_freshness_pause_and_generations() {
     let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/web/audio-listener");
     let assets = WebAssets::open(&fixture, "index.html").expect("authored fixture");
-    let mut session = CefSession::launch_project(
+    let mut session = CefInstance::launch_project(
         &config(),
         assets,
         Viewport::new(128, 128).expect("viewport"),
@@ -191,7 +196,7 @@ fn html_local_wav_produces_contiguous_normalized_stereo_pcm_through_cef() {
     std::fs::write(temporary.join("tone.wav"), wav_tones())
         .expect("write tiny authored stereo WAV");
     let assets = WebAssets::open(&temporary, "index.html").expect("rooted local audio fixture");
-    let mut session = CefSession::launch_project(
+    let mut session = CefInstance::launch_project(
         &config().with_local_audio(),
         assets,
         Viewport::new(1280, 720).expect("viewport"),
@@ -246,10 +251,15 @@ fn html_local_wav_produces_contiguous_normalized_stereo_pcm_through_cef() {
             samples.extend(block.samples);
         }
         // The shared decoder must preserve paints while the PCM consumer drains it.
-        if let CefPoll::Frame(frame) = session.poll_frame().expect("paint alongside PCM") {
+        if let CefPoll::Frame(frame) = session
+            .view_mut()
+            .poll_frame()
+            .expect("paint alongside PCM")
+        {
             assert_eq!((frame.width, frame.height), (1280, 720));
             paints += 1;
             session
+                .view_mut()
                 .recycle_paint(frame)
                 .expect("return immutable canvas");
         }
@@ -303,7 +313,7 @@ fn stalled_pcm_reader_fails_explicitly_and_stop_rejects_late_audio() {
     }
     std::fs::write(root.0.join("tone.wav"), wav_tones()).expect("write authored WAV");
     let assets = WebAssets::open(&root.0, "index.html").expect("rooted assets");
-    let mut session = CefSession::launch_project(
+    let mut session = CefInstance::launch_project(
         &config().with_local_audio(),
         assets,
         Viewport::new(128, 96).expect("viewport"),

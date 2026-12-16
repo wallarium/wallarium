@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use wlr_web::{CefConfig, CefPoll, CefSession, Viewport, WebAssets};
+use wlr_web::{CefConfig, CefInstance, CefPoll, Viewport, WebAssets};
 
 static NEXT_DIRECTORY: AtomicU64 = AtomicU64::new(0);
 
@@ -81,13 +81,13 @@ fn runtime() -> PathBuf {
         .expect("set WLR_CEF_RUNTIME to the exact installed CEF135 runtime directory")
 }
 
-fn frame(session: &mut CefSession, until: Instant) -> wlr_web::OwnedPaint {
+fn frame(session: &mut CefInstance, until: Instant) -> wlr_web::OwnedPaint {
     loop {
         assert!(
             Instant::now() < until,
             "page never turned green after checking network, host files and window.open"
         );
-        match session.poll_frame().expect("owned CEF stream") {
+        match session.view_mut().poll_frame().expect("owned CEF stream") {
             CefPoll::Frame(frame) => return frame,
             CefPoll::Pending => std::thread::sleep(Duration::from_millis(2)),
             CefPoll::Stopped => panic!("unexpected stop before frame"),
@@ -134,7 +134,7 @@ fn network_host_files_and_popup_access_are_denied() {
     );
     fs::write(project.join("index.html"), html).expect("write adversarial fixture");
     let config = CefConfig::new(&helper(), &runtime()).expect("matching runtime resource manifest");
-    let mut session = CefSession::launch_project(
+    let mut session = CefInstance::launch_project(
         &config,
         WebAssets::open(&project, "index.html").expect("assets"),
         Viewport::new(128, 96).expect("viewport"),
@@ -145,7 +145,10 @@ fn network_host_files_and_popup_access_are_denied() {
         let paint = frame(&mut session, until);
         let offset = (paint.width as usize + 1) * 4;
         let green = paint.pixels[offset..offset + 4] == [60, 210, 20, 255];
-        session.recycle_paint(paint).expect("return canvas");
+        session
+            .view_mut()
+            .recycle_paint(paint)
+            .expect("return canvas");
         if green {
             break;
         }

@@ -24,8 +24,8 @@ fn config(fault: Option<&'static str>) -> CefConfig {
     config.injected_fault = fault;
     config
 }
-fn launch(entry: &str, fault: Option<&'static str>) -> CefSession {
-    let mut session = CefSession::launch_project(
+fn launch(entry: &str, fault: Option<&'static str>) -> CefInstance {
+    let mut session = CefInstance::launch_project(
         &config(fault),
         WebAssets::open(&fixture(), entry).expect("first-party rooted assets"),
         Viewport::new(128, 96).expect("small native oracle"),
@@ -55,31 +55,31 @@ fn solid(frame: &OwnedPaint, color: [u8; 4]) -> bool {
         .iter()
         .all(|pixel| *pixel == color)
 }
-fn next(session: &mut CefSession) -> OwnedPaint {
+fn next(session: &mut CefInstance) -> OwnedPaint {
     next_before(session, Instant::now() + Duration::from_secs(10))
 }
-fn next_before(session: &mut CefSession, until: Instant) -> OwnedPaint {
+fn next_before(session: &mut CefInstance, until: Instant) -> OwnedPaint {
     loop {
         assert!(
             Instant::now() < until,
             "next frame deadline; {}",
             session.diagnostics()
         );
-        match session.poll_frame().expect("candidate frame") {
+        match session.view_mut().poll_frame().expect("candidate frame") {
             CefPoll::Frame(frame) => return frame,
             CefPoll::Pending => std::thread::sleep(Duration::from_millis(1)),
             CefPoll::Stopped => panic!("unexpected stop: {}", session.diagnostics()),
         }
     }
 }
-fn submit(session: &mut CefSession, band: usize) -> bool {
+fn submit(session: &mut CefInstance, band: usize) -> bool {
     let mut levels = [0.0; 128];
     levels[band] = 0.75;
     session
         .submit_spectrum(&levels, 1, Instant::now())
         .expect("fresh authored command")
 }
-fn command(session: &mut CefSession, band: usize) {
+fn command(session: &mut CefInstance, band: usize) {
     assert!(submit(session, band));
 }
 fn gpu_equal(gpu: &Gpu, renderer: &mut FrameRenderer, frame: &OwnedPaint) {
@@ -149,6 +149,7 @@ fn navigation_case(entry: &str, fault: Option<&'static str>) {
         }
         assert!(matches!(
             session
+                .view_mut()
                 .poll_frame()
                 .expect("service while old lease is held"),
             CefPoll::Pending
@@ -160,11 +161,12 @@ fn navigation_case(entry: &str, fault: Option<&'static str>) {
         std::thread::sleep(Duration::from_millis(1));
     }
     assert_eq!(
-        session.generation(),
+        session.view().generation(),
         generation,
         "main navigation is not a viewport resize"
     );
     session
+        .view_mut()
         .recycle_paint(old)
         .expect("return old lease while replacement is live");
     let until = Instant::now() + Duration::from_secs(10);
@@ -185,12 +187,16 @@ fn navigation_case(entry: &str, fault: Option<&'static str>) {
             "only A or the authored intermediate may precede B"
         );
         session
+            .view_mut()
             .recycle_paint(frame)
             .expect("discard only pre-B in-flight A");
     };
     gpu_equal(&gpu, &mut renderer, &replacement);
     let mut sequence = replacement.sequence;
-    session.recycle_paint(replacement).expect("return B seed");
+    session
+        .view_mut()
+        .recycle_paint(replacement)
+        .expect("return B seed");
     let until = Instant::now() + Duration::from_secs(5);
     let mut saw_listener = false;
     let mut saw_catchup = false;
@@ -201,6 +207,7 @@ fn navigation_case(entry: &str, fault: Option<&'static str>) {
             last_command = Instant::now();
         }
         match session
+            .view_mut()
             .poll_frame()
             .expect("new context, late results and paintings")
         {
@@ -218,6 +225,7 @@ fn navigation_case(entry: &str, fault: Option<&'static str>) {
                     gpu_equal(&gpu, &mut renderer, &frame);
                 }
                 session
+                    .view_mut()
                     .recycle_paint(frame)
                     .expect("return new-context lease");
             }
@@ -232,7 +240,11 @@ fn navigation_case(entry: &str, fault: Option<&'static str>) {
             // Continue a bounded observation after actual new-listener pixels.
             let quiet = Instant::now() + Duration::from_millis(700);
             while Instant::now() < quiet {
-                match session.poll_frame().expect("700ms no-rollback observation") {
+                match session
+                    .view_mut()
+                    .poll_frame()
+                    .expect("700ms no-rollback observation")
+                {
                     CefPoll::Frame(frame) => {
                         assert!(
                             solid(&frame, B) || solid(&frame, REPLACEMENT_LISTENER),
@@ -241,6 +253,7 @@ fn navigation_case(entry: &str, fault: Option<&'static str>) {
                         assert!(frame.sequence > sequence);
                         sequence = frame.sequence;
                         session
+                            .view_mut()
                             .recycle_paint(frame)
                             .expect("return late current paint");
                     }
@@ -299,10 +312,11 @@ fn missing_capture_result_times_out_without_ready_pixels() {
             "missing result did not terminate: {}",
             session.diagnostics()
         );
-        match session.poll_frame() {
+        match session.view_mut().poll_frame() {
             Err(error) => break error,
             Ok(CefPoll::Frame(frame)) => {
                 session
+                    .view_mut()
                     .recycle_paint(frame)
                     .expect("return unexpected frame");
                 panic!("withheld P must not become ready");
@@ -341,7 +355,7 @@ fn stop_pending_capture_rejects_late_publication_and_retires_once() {
             "actual pending result seam not reached"
         );
         assert!(matches!(
-            session.poll_frame().expect("pending capture"),
+            session.view_mut().poll_frame().expect("pending capture"),
             CefPoll::Pending
         ));
         std::thread::sleep(Duration::from_millis(1));
@@ -349,7 +363,10 @@ fn stop_pending_capture_rejects_late_publication_and_retires_once() {
     session.stop().expect("stop pending capture");
     session.stop().expect("repeat stop pending capture");
     assert!(
-        matches!(session.poll_frame(), Ok(CefPoll::Stopped) | Err(_)),
+        matches!(
+            session.view_mut().poll_frame(),
+            Ok(CefPoll::Stopped) | Err(_)
+        ),
         "no late ready publication after stop"
     );
 }
@@ -358,7 +375,7 @@ fn failed_navigation(entry: &str, expected: &str) {
     let mut session = launch(entry, None);
     let first = next(&mut session);
     assert!(solid(&first, A));
-    session.recycle_paint(first).unwrap();
+    session.view_mut().recycle_paint(first).unwrap();
     let until = Instant::now() + Duration::from_secs(10);
     let mut last = Instant::now() - Duration::from_secs(1);
     let mut navigating = false;
@@ -381,7 +398,7 @@ fn failed_navigation(entry: &str, expected: &str) {
             navigating = true;
             last = Instant::now();
         }
-        match session.poll_frame() {
+        match session.view_mut().poll_frame() {
             Err(error) => {
                 assert!(
                     error.to_string().contains(expected),
@@ -395,7 +412,7 @@ fn failed_navigation(entry: &str, expected: &str) {
                     solid(&frame, A),
                     "failed navigation must never publish empty404/external pixels"
                 );
-                session.recycle_paint(frame).unwrap();
+                session.view_mut().recycle_paint(frame).unwrap();
             }
             Ok(CefPoll::Pending) => std::thread::sleep(Duration::from_millis(1)),
             Ok(CefPoll::Stopped) => panic!("silent negative-navigation stop"),
@@ -428,7 +445,7 @@ fn external_main_navigation_is_cancelled_inside_project_boundary() {
 
 // A helper's deliberate exit(1) is operational failure, not evidence of failed
 // retirement. Inspect private ownership and the sticky cleanup failure separately.
-fn retire_after_fault(session: &mut CefSession) {
+fn retire_after_fault(session: &mut CefInstance) {
     if let Err(error) = session.stop() {
         assert!(
             matches!(error, WebError::Browser(ref message) if message.starts_with("CEF helper exited ") && message.contains("exit status: 1")),
@@ -458,25 +475,29 @@ fn pending_capture_same_size_resize_ignores_old_result_and_publishes_new_full() 
             session.diagnostics()
         );
         assert!(matches!(
-            session.poll_frame().expect("pending old capture"),
+            session
+                .view_mut()
+                .poll_frame()
+                .expect("pending old capture"),
             CefPoll::Pending
         ));
         std::thread::sleep(Duration::from_millis(1));
     }
-    let old_generation = session.generation();
+    let old_generation = session.view().generation();
     session
+        .view_mut()
         .resize(Viewport::new(128, 96).unwrap())
         .expect("same-size cancellation");
-    assert!(session.generation() > old_generation);
+    assert!(session.view().generation() > old_generation);
     let mut sequence = 0;
     for _ in 0..2 {
         let frame = next(&mut session);
-        assert_eq!(frame.generation, session.generation());
+        assert_eq!(frame.generation, session.view().generation());
         assert!(frame.sequence > sequence);
         sequence = frame.sequence;
         assert!(solid(&frame, A));
         gpu_equal(&gpu, &mut renderer, &frame);
-        session.recycle_paint(frame).unwrap();
+        session.view_mut().recycle_paint(frame).unwrap();
     }
     let until = Instant::now() + Duration::from_secs(3);
     while !session
@@ -484,10 +505,10 @@ fn pending_capture_same_size_resize_ignores_old_result_and_publishes_new_full() 
         .contains("CEF TEST readiness late-result ignored")
     {
         assert!(Instant::now() < until, "old result replay not reached");
-        if let CefPoll::Frame(frame) = session.poll_frame().expect("late old result") {
+        if let CefPoll::Frame(frame) = session.view_mut().poll_frame().expect("late old result") {
             assert!(solid(&frame, A));
-            assert_eq!(frame.generation, session.generation());
-            session.recycle_paint(frame).unwrap();
+            assert_eq!(frame.generation, session.view().generation());
+            session.view_mut().recycle_paint(frame).unwrap();
         }
         std::thread::sleep(Duration::from_millis(1));
     }
@@ -503,7 +524,7 @@ fn negative_capture_result_fails_without_ready_pixels() {
     let until = Instant::now() + Duration::from_secs(10);
     loop {
         assert!(Instant::now() < until, "negative capture did not fail");
-        match session.poll_frame() {
+        match session.view_mut().poll_frame() {
             Err(error) => {
                 assert!(
                     error
@@ -516,7 +537,7 @@ fn negative_capture_result_fails_without_ready_pixels() {
             }
             Ok(CefPoll::Pending) => std::thread::sleep(Duration::from_millis(1)),
             Ok(CefPoll::Frame(frame)) => {
-                session.recycle_paint(frame).unwrap();
+                session.view_mut().recycle_paint(frame).unwrap();
                 panic!("negative result cannot publish ready pixels");
             }
             Ok(CefPoll::Stopped) => panic!("negative result silently stopped"),
@@ -534,7 +555,7 @@ fn negative_capture_result_fails_without_ready_pixels() {
 #[test]
 #[ignore = "requires coordinated exact CEF135 helper/native GPU slot"]
 fn actual_navigation_ready_frame_has_immutable_document_identity() {
-    fn ready(session: &mut CefSession, until: Instant) -> OwnedPaint {
+    fn ready(session: &mut CefInstance, until: Instant) -> OwnedPaint {
         loop {
             let frame = next_before(session, until);
             let identity = frame
@@ -543,13 +564,14 @@ fn actual_navigation_ready_frame_has_immutable_document_identity() {
             if let crate::CefDocumentState::Ready {
                 identity: current,
                 through_sequence,
-            } = session.document_state()
+            } = session.view().document_state()
                 && current == identity
                 && frame.sequence >= through_sequence
             {
                 return frame;
             }
             session
+                .view_mut()
                 .recycle_paint(frame)
                 .expect("Pending seed must return its only canvas");
         }
@@ -577,12 +599,15 @@ fn actual_navigation_ready_frame_has_immutable_document_identity() {
             command(&mut session, 0);
             sent = Instant::now();
         }
-        assert!(matches!(session.poll_frame().unwrap(), CefPoll::Pending));
+        assert!(matches!(
+            session.view_mut().poll_frame().unwrap(),
+            CefPoll::Pending
+        ));
         assert_eq!(old.source_identity(), Some(original));
         assert!(solid(&old, A));
         std::thread::sleep(Duration::from_millis(1));
     }
-    session.recycle_paint(old).unwrap();
+    session.view_mut().recycle_paint(old).unwrap();
     let replacement = ready(&mut session, Instant::now() + Duration::from_secs(10));
     let identity = replacement.source_identity().unwrap();
     assert_eq!(identity.instance(), original.instance());
@@ -595,11 +620,11 @@ fn actual_navigation_ready_frame_has_immutable_document_identity() {
     assert!(replacement.sequence > old_sequence);
     assert!(solid(&replacement, B));
     gpu_equal(&gpu, &mut renderer, &replacement);
-    session.recycle_paint(replacement).unwrap();
+    session.view_mut().recycle_paint(replacement).unwrap();
     session.stop().expect("normal owned retirement");
     session.stop().unwrap();
     assert!(matches!(
-        session.document_state(),
+        session.view().document_state(),
         crate::CefDocumentState::Pending(_)
     ));
 }

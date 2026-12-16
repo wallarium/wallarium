@@ -7,12 +7,20 @@ engine, or attached to a user profile.
 
 ## CEF project rendering
 
-`CefSession::launch_project(&CefConfig, WebAssets, Viewport)` consumes a securely opened
+`CefInstance::launch_project(&CefConfig, WebAssets, Viewport)` consumes a securely opened
 asset root, starts a mandatory capped user scope, and mounts that exact directory
 file descriptor read-only. Renaming or replacing its original path does not redirect
 asset access. A bounded HTTP server serves the project only inside the private network
 namespace; no host HTTP port is opened. The first delivered frame follows the authored
 main-document load, including legitimately black documents.
+
+A `CefInstance` owns the helper process tree and its one browser page. Process-wide
+operations (`poll_audio`, user properties, media, spectrum, recovery, `stop`) are
+`CefInstance` methods; the page is reached through borrowed handles: `view()` returns
+a `CefView` for observed page state (`generation`, `document_state`, `activation_state`,
+`pointer_target`, `paint_update_waiting`, `browser_activity`) and `view_mut()` returns a
+`CefViewMut` for page actions (`poll_frame`, `recycle_paint`, `resize`, `resize_viewport`,
+`request_browser_activity`, `inject_pointer`, `cancel_pointer`).
 
 `poll_frame()` returns `Pending`, an owned `OwnedPaint`, or `Stopped`. Each frame is
 opaque, top-left, tightly packed BGRA8 with sRGB RGB, a monotonic sequence, viewport
@@ -25,13 +33,13 @@ across coalesced snapshots; two publications remain ordered and ACK tracked. Inv
 or skipped callback damage forces a subsequent full snapshot. The existing full
 OnPaint copy and full GPU upload remain; this change reduces intermediate payloads.
 The host applies damage to one retained full canvas. `OwnedPaint.pixels` is read only;
-return every delivered paint using `CefSession::recycle_paint` after upload or discard.
+return every delivered paint using `CefViewMut::recycle_paint` after upload or discard.
 The private token, rather than mutable diagnostic headers, identifies the owner and
 base. Dropping or returning a foreign lease fails explicitly. A held final static
 paint does not busy poll; queued successors permit staged replacement before upload.
 
 Project paints also carry private `CefFrameIdentity` provenance. Observe
-`CefSession::document_state()` and accept prepared frames only for matching Ready
+`CefView::document_state()` and accept prepared frames only for matching Ready
 identity and sequence at least its `through_sequence`. A zero-FD Pending record precedes
 new document pixels on the same ordered socket; the exact copied catch-up FULL
 carries the Ready barrier and is returned in that same poll. This is helper context
@@ -162,8 +170,8 @@ anchored once at first paint. Host commands renew an independent5second bootstra
 Host EOF closes downstream input and gives CEF2seconds to close, then kills/reaps the
 sandbox independently of its UI pump. Owned scopes use--collect, including failed exits.
 
-`CefRecovery::{recreate,stop}(&mut Option<CefSession>)` transfers only after worker spawn.
-`poll()` returns Pending/Ready(Box<Session>)/Retryable/Failed/Stopped. Retryable preserves
+`CefRecovery::{recreate,stop}(&mut Option<CefInstance>)` transfers only after worker spawn.
+`poll()` returns Pending/Ready(Box<CefInstance>)/Retryable/Failed/Stopped. Retryable preserves
 the securely opened root across backoff. A new checked epoch begins only after old
 native retirement; viewport and browser-PCM generations include that epoch. Protocol,
 asset and known resource faults cannot recreate. `recovery_reason()` exposes classified
@@ -171,7 +179,7 @@ operational failures; missing resource evidence stays fatal. Failed retains its 
 and requires the application's fatal shutdown path. Normal loops poll retirement;
 Drop is a blocking best-effort fallback, not cleanup evidence.
 
-`CefSession::launch` is a narrower embedded-first-party-fixture entry and does **not**
+`CefInstance::launch` is a narrower embedded-first-party-fixture entry and does **not**
 provide aggregate memory/PID caps. It must not be repurposed for external projects.
 
 ## Runtime and checks

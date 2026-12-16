@@ -1,7 +1,7 @@
 //! CPU memfd and GPU slot publication with exactly two ACK-tracked credits.
 //! No mapping or borrowed cross-process pixel memory enters Rust references.
 use crate::{
-    CefDocumentState, CefFrameIdentity, CefSessionInstance, WebError,
+    CefDocumentState, CefFrameIdentity, CefInstanceId, WebError,
     cef_damage::{Damage, Rect},
     cef_gpu_frames::{SlotFrame, SlotTable},
     cef_ipc::{CanvasId, Header, OwnedPaint, PaintPixels, PaintStorage, frame_bytes},
@@ -913,19 +913,19 @@ pub(crate) struct FrameReceiver {
     dirty: Damage,
     lease_state: Arc<AtomicU8>,
     metrics: crate::cef_metrics::IoMetrics,
-    instance: CefSessionInstance,
+    instance: CefInstanceId,
     document: crate::cef_identity::ObservedDocument,
     activation: crate::cef_activation::ObservedActivation,
 }
 impl FrameReceiver {
     #[cfg(test)]
     pub(crate) fn new(socket: File, epoch: u64) -> Self {
-        Self::with_identity(socket, epoch, CefSessionInstance::fresh().unwrap(), 1)
+        Self::with_identity(socket, epoch, CefInstanceId::fresh().unwrap(), 1)
     }
     pub(crate) fn with_identity(
         socket: File,
         epoch: u64,
-        instance: CefSessionInstance,
+        instance: CefInstanceId,
         generation: u64,
     ) -> Self {
         Self {
@@ -1704,7 +1704,7 @@ mod tests {
     #[test]
     fn future_generation_gpu_notice_does_not_consume_a_copy_token_or_ack() {
         let (host, helper) = pair().unwrap();
-        let instance = CefSessionInstance::fresh().unwrap();
+        let instance = CefInstanceId::fresh().unwrap();
         let mut receiver = FrameReceiver::with_identity(host, 0, instance, 0);
         let mut slots = SlotTable::new(1, [1, 1]);
         slots.record_fixture_copy(0, [1, 1]);
@@ -2781,7 +2781,7 @@ mod tests {
     #[test]
     fn exact_catchup_copy_opens_ready_for_the_same_static_frame_and_old_lease_keeps_identity() {
         let (host, helper) = pair().unwrap();
-        let instance = CefSessionInstance::fresh().unwrap();
+        let instance = CefInstanceId::fresh().unwrap();
         let mut receiver = FrameReceiver::with_identity(host, 0, instance, 1);
         let mut sender = FrameSender::new(helper, 0);
         publish_document(&mut sender, 1, 1, 1, false, 31);
@@ -2863,7 +2863,7 @@ mod tests {
     #[test]
     fn discarded_old_viewport_catchup_never_opens_ready_for_new_viewport() {
         let (host, helper) = pair().unwrap();
-        let instance = CefSessionInstance::fresh().unwrap();
+        let instance = CefInstanceId::fresh().unwrap();
         let mut receiver = FrameReceiver::with_identity(host, 0, instance, 1);
         let mut sender = FrameSender::new(helper, 0);
         publish_document(&mut sender, 1, 1, 1, true, 31);
@@ -2921,7 +2921,7 @@ mod tests {
         bytes[40] = 1;
         assert!(DocumentPending::decode(bytes).is_err());
         let (host, helper) = pair().unwrap();
-        let instance = CefSessionInstance::fresh().unwrap();
+        let instance = CefInstanceId::fresh().unwrap();
         let mut receiver = FrameReceiver::with_identity(host, 0, instance, 1);
         assert!(send(&helper, &notice().encode(false), Some(&file)).unwrap());
         assert!(
@@ -2965,7 +2965,7 @@ mod tests {
     #[test]
     fn late_old_document_notice_after_pending_is_rejected_before_canvas_mutation() {
         let (host, helper) = pair().unwrap();
-        let instance = CefSessionInstance::fresh().unwrap();
+        let instance = CefInstanceId::fresh().unwrap();
         let mut receiver = FrameReceiver::with_identity(host, 0, instance, 1);
         let mut sender = FrameSender::new(helper, 0);
         publish_document(&mut sender, 1, 1, 1, true, 31);
@@ -3041,7 +3041,7 @@ mod tests {
     #[test]
     fn large_catchup_barrier_stays_pending_until_its_exact_full_copy_finishes() {
         let (host, helper) = pair().unwrap();
-        let instance = CefSessionInstance::fresh().unwrap();
+        let instance = CefInstanceId::fresh().unwrap();
         let mut receiver = FrameReceiver::with_identity(host, 0, instance, 1);
         let mut sender = FrameSender::new(helper, 0);
         publish_ready_header(&mut sender, header(2048, 1024, 1, 1), 79);
@@ -3090,7 +3090,7 @@ mod tests {
     #[test]
     fn resize_cancels_partial_ready_catchup_without_promoting_its_old_viewport() {
         let (host, helper) = pair().unwrap();
-        let instance = CefSessionInstance::fresh().unwrap();
+        let instance = CefInstanceId::fresh().unwrap();
         let mut receiver = FrameReceiver::with_identity(host, 0, instance, 1);
         let mut sender = FrameSender::new(helper, 0);
         publish_ready_header(&mut sender, header(2048, 1024, 1, 1), 31);

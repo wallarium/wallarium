@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 use wlr_content::{AlphaMode, ColorSpace, CpuFrameView, PixelFormat};
 use wlr_render::{FrameRenderer, Gpu};
-use wlr_web::{CefConfig, CefLifetime, CefPoll, CefSession, CefViewport, WebAssets};
+use wlr_web::{CefConfig, CefInstance, CefLifetime, CefPoll, CefViewport, WebAssets};
 
 #[test]
 #[ignore = "separate coordinated CEF135/GPU native slot after readiness acceptance"]
@@ -18,7 +18,7 @@ fn spaces_unicode_and_literal_percent_resources_execute_in_their_exact_namespace
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/web/url-paths");
     let gpu = Gpu::new(Gpu::instance(), None).expect("root-owned native GPU slot");
     let mut renderer = FrameRenderer::new(&gpu, wgpu::TextureFormat::Rgba8Unorm).unwrap();
-    let mut session = CefSession::launch_project_scaled(
+    let mut session = CefInstance::launch_project_scaled(
         &config,
         WebAssets::open(&root, "入口 % start.html").unwrap(),
         CefViewport::new([128, 96], 120).unwrap(),
@@ -33,7 +33,11 @@ fn spaces_unicode_and_literal_percent_resources_execute_in_their_exact_namespace
                 "URL literal deadline: {}",
                 session.diagnostics()
             );
-            match session.poll_frame().expect("rooted URL execution") {
+            match session
+                .view_mut()
+                .poll_frame()
+                .expect("rooted URL execution")
+            {
                 CefPoll::Frame(frame) => break frame,
                 CefPoll::Pending => std::thread::sleep(Duration::from_millis(1)),
                 CefPoll::Stopped => panic!("stopped before authored URL proof"),
@@ -42,7 +46,7 @@ fn spaces_unicode_and_literal_percent_resources_execute_in_their_exact_namespace
         assert_eq!([frame.width, frame.height], [128, 96]);
         assert_eq!(frame.stride, 128 * 4);
         assert_eq!(frame.pixels.len(), 128 * 96 * 4);
-        assert_eq!(frame.generation, session.generation());
+        assert_eq!(frame.generation, session.view().generation());
         assert!(frame.sequence > sequence);
         sequence = frame.sequence;
         assert!(
@@ -78,7 +82,7 @@ fn spaces_unicode_and_literal_percent_resources_execute_in_their_exact_namespace
                 .all(|pixel| *pixel == [19, 79, 157, 255])
         );
         println!("URL namespace {phase} seq={sequence} literal15scripts + exactGPU PASS");
-        session.recycle_paint(frame).unwrap();
+        session.view_mut().recycle_paint(frame).unwrap();
     }
     session.stop().expect("bounded URL test retirement");
 }

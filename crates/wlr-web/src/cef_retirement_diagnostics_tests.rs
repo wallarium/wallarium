@@ -4,14 +4,14 @@ use std::sync::{
     Arc,
     atomic::{AtomicBool, Ordering},
 };
-fn owner(text: &str) -> CefSession {
+fn owner(text: &str) -> CefInstance {
     let mut owner = super::recovery_tests::inert_owner();
     owner.instance.terminal = None;
     owner.instance.cleanup_failure = None;
     owner.instance.diagnostics = text.as_bytes().to_vec();
     owner
 }
-fn work(owner: CefSession) -> RecoveryWork {
+fn work(owner: CefInstance) -> RecoveryWork {
     RecoveryWork {
         retired: RetirementDiagnostics::default(),
         owner: Some(owner),
@@ -170,7 +170,7 @@ fn old_record_does_not_identify_new_failed_owner_and_unpainted_owner_keeps_conte
     let mut new = owner("new still retained");
     new.instance.epoch = 7;
     new.view.generation = 19;
-    let new_identity = new.document_state().identity();
+    let new_identity = new.view().document_state().identity();
     let mut retired = RetirementDiagnostics::default();
     retired.push(old);
     let mut handle = CefRecovery {

@@ -27,7 +27,7 @@ pub struct OwnedPaint {
     /// Bytes per row. GPU paints have stride zero.
     pub stride: usize,
     /// Immutable pixels. Check `gpu_slot()` before reading bytes. Return the
-    /// paint with `CefSession::recycle_paint` after consumption.
+    /// paint with `CefViewMut::recycle_paint` after consumption.
     pub pixels: PaintPixels,
     /// Helper snapshot/callback time since initialization, not compositor PTS.
     /// Requeued ordinary snapshots retain their original time.
@@ -120,7 +120,7 @@ pub struct GpuSlot {
 }
 
 /// Immutable owned pixels. Transport-backed pixels carry an opaque canvas lease;
-/// return their owning paint with `CefSession::recycle_paint` after consumption.
+/// return their owning paint with `CefViewMut::recycle_paint` after consumption.
 /// Dropping such a lease without returning it makes subsequent polling fail explicitly.
 /// On Linux, check `gpu_slot()` before reading bytes. GPU paints dereference to an
 /// empty slice.

@@ -2,10 +2,10 @@
 use crate::WebError;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-/// Process-local identity of one logical session; retained across helper recovery.
+/// Process-local identity of one browser instance; retained across helper recovery.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct CefSessionInstance(u64);
-impl CefSessionInstance {
+pub struct CefInstanceId(u64);
+impl CefInstanceId {
     pub(crate) fn fresh() -> Result<Self, WebError> {
         static NEXT: AtomicU64 = AtomicU64::new(1);
         Self::allocate(&NEXT)
@@ -97,7 +97,7 @@ impl CefUserPropertyState {
 /// Immutable provenance of a transport-owned project canvas.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CefFrameIdentity {
-    instance: CefSessionInstance,
+    instance: CefInstanceId,
     epoch: u64,
     generation: u64,
     document: DocumentRevision,
@@ -105,7 +105,7 @@ pub struct CefFrameIdentity {
 }
 impl CefFrameIdentity {
     pub(crate) fn new(
-        instance: CefSessionInstance,
+        instance: CefInstanceId,
         epoch: u64,
         generation: u64,
         document: u64,
@@ -119,11 +119,11 @@ impl CefFrameIdentity {
             properties: PropertyRevision(properties),
         }
     }
-    /// Returns the logical host session, distinct even for two fresh epoch0 launches.
-    pub fn instance(self) -> CefSessionInstance {
+    /// Returns the browser instance, distinct even for two fresh epoch0 launches.
+    pub fn instance(self) -> CefInstanceId {
         self.instance
     }
-    /// Returns the helper recovery epoch within this host session.
+    /// Returns the helper recovery epoch within this browser instance.
     pub fn transport_epoch(self) -> u64 {
         self.epoch
     }
@@ -224,14 +224,14 @@ mod tests {
     #[test]
     fn fresh_session_collision_and_counter_overflow_are_explicit() {
         let counter = AtomicU64::new(1);
-        let a = CefSessionInstance::allocate(&counter).unwrap();
-        let b = CefSessionInstance::allocate(&counter).unwrap();
+        let a = CefInstanceId::allocate(&counter).unwrap();
+        let b = CefInstanceId::allocate(&counter).unwrap();
         assert_ne!(
             CefFrameIdentity::new(a, 0, 1, 1, 0),
             CefFrameIdentity::new(b, 0, 1, 1, 0)
         );
         let exhausted = AtomicU64::new(u64::MAX);
-        assert!(CefSessionInstance::allocate(&exhausted).is_err());
+        assert!(CefInstanceId::allocate(&exhausted).is_err());
         assert_eq!(exhausted.load(Ordering::Relaxed), u64::MAX);
     }
     #[test]
@@ -274,7 +274,7 @@ mod tests {
     }
     #[test]
     fn new_document_can_be_unapplied_then_apply_same_host_revision() {
-        let instance = CefSessionInstance::fresh().unwrap();
+        let instance = CefInstanceId::fresh().unwrap();
         let a = CefFrameIdentity::new(instance, 0, 1, 1, 1);
         let b0 = CefFrameIdentity::new(instance, 0, 1, 2, 0);
         let b1 = CefFrameIdentity::new(instance, 0, 1, 2, 1);
@@ -303,7 +303,7 @@ mod tests {
     }
     #[test]
     fn pending_and_exact_copy_barrier_keep_view_document_and_properties_distinct() {
-        let instance = CefSessionInstance::fresh().unwrap();
+        let instance = CefInstanceId::fresh().unwrap();
         let first = CefFrameIdentity::new(instance, 0, 1, 1, 0);
         let mut state = ObservedDocument::new(CefFrameIdentity::new(instance, 0, 1, 0, 0));
         state.pending(first).unwrap();

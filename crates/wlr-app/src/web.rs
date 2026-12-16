@@ -11,8 +11,8 @@ use std::{
 use wlr_audio::{MonitorCapture, SpectrumSnapshot, SpectrumState};
 use wlr_content::{AlphaMode, ColorSpace, CpuFrameView, PixelFormat};
 use wlr_web::{
-    AudioState, CEF_FIRST_PAINT_BUDGET, CefLifetime, CefPoll, CefRecovery, CefRecoveryPoll,
-    CefSession, CefViewport, OwnedPaint, Viewport,
+    AudioState, CEF_FIRST_PAINT_BUDGET, CefInstance, CefLifetime, CefPoll, CefRecovery,
+    CefRecoveryPoll, CefViewport, OwnedPaint, Viewport,
 };
 pub(crate) use wlr_web::{CefConfig, WebAssets};
 
@@ -773,7 +773,7 @@ pub struct WebPlayback {
     pointer: crate::pointer_input::Interaction,
     pointer_target: Option<wlr_web::CefPointerTarget>,
     trace: Option<WebTrace>,
-    session: Option<CefSession>,
+    session: Option<CefInstance>,
     gpu_frames: Option<AcceleratedWebFrames>,
     capture_waits_for_ready: bool,
     recovery: Option<CefRecovery>,
@@ -909,7 +909,7 @@ impl WebPlayback {
     #[cfg(test)]
     pub fn launch(config: &CefConfig, assets: WebAssets, viewport: Viewport) -> Result<Self> {
         let viewport = CefViewport::new([viewport.width(), viewport.height()], 120)?;
-        let session = CefSession::launch_project_scaled(config, assets, viewport)?;
+        let session = CefInstance::launch_project_scaled(config, assets, viewport)?;
         Ok(Self::from_session(session, viewport, None))
     }
     pub(crate) fn launch_presented(
@@ -923,12 +923,12 @@ impl WebPlayback {
             config.dmabuf_frames_supported(),
             viewport,
             |slots| match slots {
-                Some(slots) => CefSession::launch_project_scaled(
+                Some(slots) => CefInstance::launch_project_scaled(
                     &config.clone().with_gpu_frames(slots),
                     assets,
                     viewport,
                 ),
-                None => CefSession::launch_project_scaled(config, assets, viewport),
+                None => CefInstance::launch_project_scaled(config, assets, viewport),
             },
         )
     }
@@ -937,7 +937,7 @@ impl WebPlayback {
         frame_path: &WebFramePath,
         dmabuf_frames: bool,
         viewport: CefViewport,
-        launch: impl FnOnce(Option<Arc<WebGpuFrames>>) -> Result<CefSession, wlr_web::WebError>,
+        launch: impl FnOnce(Option<Arc<WebGpuFrames>>) -> Result<CefInstance, wlr_web::WebError>,
     ) -> Result<Self> {
         let gpu_frames =
             (dmabuf_frames && !frame_path.cpu_only.load(Ordering::Relaxed)).then(|| {
@@ -951,11 +951,11 @@ impl WebPlayback {
     }
 
     fn from_session(
-        session: CefSession,
+        session: CefInstance,
         viewport: CefViewport,
         gpu_frames: Option<AcceleratedWebFrames>,
     ) -> Self {
-        let generation = session.generation();
+        let generation = session.view().generation();
         let capture_waits_for_ready = gpu_frames.is_some();
         let mut playback = Self {
             desktop: DesktopActivity::default(),
@@ -1040,12 +1040,15 @@ impl WebPlayback {
             self.pointer.unavailable(event.left_pressed);
             return self.cancel_surface_pointer();
         }
-        let target = self.session.as_ref().and_then(CefSession::pointer_target);
+        let target = self
+            .session
+            .as_ref()
+            .and_then(|session| session.view().pointer_target());
         if self.pointer_target != target {
             self.pointer.invalidate();
             if self.pointer_target.is_some()
                 && let Some(session) = &mut self.session
-                && let Err(error) = session.cancel_pointer()
+                && let Err(error) = session.view_mut().cancel_pointer()
             {
                 self.pointer_target = None;
                 return self.request_recovery(error);
@@ -1061,16 +1064,17 @@ impl WebPlayback {
                 .receive(event.kind, event.left_pressed, event.geometry.size.css_size);
         let result =
             crate::pointer_input::deliver(&mut self.pointer, intent, |command| match command {
-                Command::Cancel => session.cancel_pointer().map(|_| Dispatch::Cancelled),
-                Command::Event(event) => {
-                    session
-                        .inject_pointer(target, event)
-                        .map(|admission| match admission {
-                            wlr_web::CefPointerAdmission::Queued { .. } => Dispatch::Queued,
-                            wlr_web::CefPointerAdmission::Backpressured => Dispatch::Backpressured,
-                            wlr_web::CefPointerAdmission::Cancelled { .. } => Dispatch::Cancelled,
-                        })
-                }
+                Command::Cancel => session
+                    .view_mut()
+                    .cancel_pointer()
+                    .map(|_| Dispatch::Cancelled),
+                Command::Event(event) => session.view_mut().inject_pointer(target, event).map(
+                    |admission| match admission {
+                        wlr_web::CefPointerAdmission::Queued { .. } => Dispatch::Queued,
+                        wlr_web::CefPointerAdmission::Backpressured => Dispatch::Backpressured,
+                        wlr_web::CefPointerAdmission::Cancelled { .. } => Dispatch::Cancelled,
+                    },
+                ),
             });
         match result {
             Ok(()) => Ok(()),
@@ -1083,7 +1087,7 @@ impl WebPlayback {
         let had_target = self.pointer_target.take().is_some();
         if had_target
             && let Some(session) = &mut self.session
-            && let Err(error) = session.cancel_pointer()
+            && let Err(error) = session.view_mut().cancel_pointer()
         {
             return self.request_recovery(error);
         }
@@ -1115,7 +1119,7 @@ impl WebPlayback {
         audio_update_interval(
             self.session
                 .as_ref()
-                .is_some_and(CefSession::needs_frame_service),
+                .is_some_and(CefInstance::needs_frame_service),
             self.pcm.is_some(),
             self.monitor.is_some(),
         )
@@ -1170,9 +1174,9 @@ impl WebPlayback {
     pub(crate) fn desktop_presentation_allowed(&self) -> bool {
         !self.desktop.engaged
             || self.session.as_ref().is_some_and(|session| {
-                session
-                    .browser_activity()
-                    .is_ok_and(|status| self.desktop.active(session.generation(), status))
+                let view = session.view();
+                view.browser_activity()
+                    .is_ok_and(|status| self.desktop.active(view.generation(), status))
             })
     }
     fn update_with_admission(&mut self, admission: PaintAdmission) -> Result<()> {
@@ -1241,12 +1245,14 @@ impl WebPlayback {
             .running(!self.recovery_requested, Instant::now());
         let paused = if self.desktop.engaged {
             let session = self.session.as_mut().context("live CEF session")?;
-            let generation = session.generation();
+            let generation = session.view().generation();
             if let Some(request) = self.desktop.request(generation) {
-                session.request_browser_activity(request)?;
+                session.view_mut().request_browser_activity(request)?;
                 self.desktop.sent = Some((generation, self.desktop.paused));
             }
-            !self.desktop.active(generation, session.browser_activity()?)
+            !self
+                .desktop
+                .active(generation, session.view().browser_activity()?)
         } else {
             false
         };
@@ -1299,7 +1305,7 @@ impl WebPlayback {
             && self
                 .session
                 .as_ref()
-                .is_some_and(CefSession::paint_update_waiting)
+                .is_some_and(|session| session.view().paint_update_waiting())
         {
             self.discard_staged()?;
             if let Some(trace) = &mut self.trace {
@@ -1312,6 +1318,7 @@ impl WebPlayback {
             .session
             .as_mut()
             .context("live CEF session")?
+            .view_mut()
             .poll_frame()
         {
             Err(error) => return self.request_recovery(error),
@@ -1321,9 +1328,9 @@ impl WebPlayback {
                 // poll_frame may consume the matching Active ACK and its sole
                 // fresh static paint together. Decide using the post-poll state.
                 let active = if self.desktop.engaged {
-                    let session = self.session.as_ref().context("live CEF session")?;
+                    let view = self.session.as_ref().context("live CEF session")?.view();
                     self.desktop
-                        .active(session.generation(), session.browser_activity()?)
+                        .active(view.generation(), view.browser_activity()?)
                 } else {
                     true
                 };
@@ -1343,7 +1350,7 @@ impl WebPlayback {
                                 identity: self
                                     .session
                                     .as_ref()
-                                    .map(|session| session.document_state().identity()),
+                                    .map(|session| session.view().document_state().identity()),
                                 provider: self.session.as_ref().map(|s| {
                                     DiagnosticText::new(s.diagnostics(), WEB_SAMPLE_BYTES)
                                 }),
@@ -1453,11 +1460,11 @@ impl WebPlayback {
                 self.recovery = None;
                 self.sync_gpu_frame_path();
                 let session = self.session.as_mut().context("recreated CEF session")?;
-                if let Err(error) = session.resize_viewport(self.viewport) {
+                if let Err(error) = session.view_mut().resize_viewport(self.viewport) {
                     self.record_resource_exhaustion(&error);
                     return Err(error.into());
                 }
-                self.generation = session.generation();
+                self.generation = session.view().generation();
                 self.discard_staged()?;
                 self.spectrum = SpectrumForwarding::default();
                 if let Some(managed) = &mut self.management {
@@ -1530,14 +1537,18 @@ impl WebPlayback {
         if self.recovery_requested || self.cleanup_failure.is_some() {
             return None;
         }
-        self.session.as_ref().map(CefSession::document_state)
+        self.session
+            .as_ref()
+            .map(|session| session.view().document_state())
     }
     /// One-time capture-after-dispatch receipt; cached, with no getter I/O.
     pub fn activation_state(&self) -> Option<wlr_web::CefActivationState> {
         if self.recovery_requested || self.cleanup_failure.is_some() {
             return None;
         }
-        self.session.as_ref().map(CefSession::activation_state)
+        self.session
+            .as_ref()
+            .map(|session| session.view().activation_state())
     }
     fn keep_activation_paint(&self, admission: PaintAdmission) -> bool {
         let PaintAdmission::Managed { submitted } = admission else {
@@ -1567,6 +1578,7 @@ impl WebPlayback {
         self.session
             .as_mut()
             .context("live CEF canvas owner")?
+            .view_mut()
             .recycle_paint(paint)
             .inspect_err(|error| self.record_resource_exhaustion(error))?;
         Ok(())
@@ -1593,8 +1605,8 @@ impl WebPlayback {
         if !self.recovery_requested
             && let Some(session) = &mut self.session
         {
-            let resized = session.resize_viewport(viewport);
-            self.generation = session.generation();
+            let resized = session.view_mut().resize_viewport(viewport);
+            self.generation = session.view().generation();
             if let Err(error) = resized {
                 self.request_recovery(error)?;
             }
@@ -1608,6 +1620,7 @@ impl WebPlayback {
                 .session
                 .as_mut()
                 .context("live CEF session")?
+                .view_mut()
                 .poll_frame();
             self.sync_gpu_frame_path();
             match polled.inspect_err(|error| self.record_resource_exhaustion(error))? {
@@ -1720,7 +1733,7 @@ impl WebPlayback {
         let live = self
             .session
             .as_mut()
-            .map_or(Ok(()), CefSession::stop)
+            .map_or(Ok(()), CefInstance::stop)
             .inspect_err(|error| report_web_exhaustion(control, error))
             .map_err(Into::into);
         let recovery = if let Some(recovery) = &mut self.recovery {
@@ -1790,7 +1803,7 @@ impl WebPlayback {
             identity: self
                 .session
                 .as_ref()
-                .map(|s| s.document_state().identity())
+                .map(|s| s.view().document_state().identity())
                 .or_else(|| {
                     if !self.diagnostics_finalized {
                         return None;
@@ -1922,12 +1935,12 @@ fn report_web_exhaustion(
 #[cfg(test)]
 pub(crate) fn memory_exhausted_playback_for_test() -> WebPlayback {
     let mut playback = diagnostic_tests::empty_playback();
-    playback.session = Some(CefSession::memory_exhausted_fixture());
+    playback.session = Some(CefInstance::memory_exhausted_fixture());
     playback
 }
 
-fn can_recover_session(session: Option<&CefSession>) -> bool {
-    session.and_then(CefSession::recovery_reason).is_some()
+fn can_recover_session(session: Option<&CefInstance>) -> bool {
+    session.and_then(CefInstance::recovery_reason).is_some()
 }
 
 fn audio_update_interval(frame_service: bool, pcm: bool, monitor: bool) -> Duration {
@@ -2163,7 +2176,7 @@ mod tests {
     #[test]
     fn scope_stop_failure_receipt_includes_memory_exhaustion() {
         let mut playback = super::diagnostic_tests::empty_playback();
-        playback.session = Some(CefSession::memory_exhausted_fixture_with_scope_stop_failure());
+        playback.session = Some(CefInstance::memory_exhausted_fixture_with_scope_stop_failure());
         let (control, events) = crate::manager::WorkerControl::for_test(crate::manager::Ticket {
             request: 1,
             connection: 0,
@@ -2193,7 +2206,7 @@ mod tests {
             cpu_only: Arc::clone(&frame_path.cpu_only),
         });
         let timeout = wlr_web::CefRecoveryReason::AcceleratedStartupTimeout;
-        playback.session = Some(CefSession::recoverable_fixture(timeout));
+        playback.session = Some(CefInstance::recoverable_fixture(timeout));
 
         playback
             .request_recovery(wlr_web::WebError::Stopped)
@@ -2207,7 +2220,7 @@ mod tests {
 
         WebPlayback::launch_presented_with(&frame_path, true, playback.viewport, |slots| {
             assert!(slots.is_none(), "a later presenter must try CPU directly");
-            Ok(CefSession::recoverable_fixture(timeout))
+            Ok(CefInstance::recoverable_fixture(timeout))
         })
         .unwrap();
     }
@@ -2217,7 +2230,7 @@ mod tests {
         let viewport = CefViewport::new([128, 128], 120).unwrap();
         WebPlayback::launch_presented_with(&WebFramePath::default(), true, viewport, |slots| {
             assert!(slots.is_some(), "the default must attach GPU frame slots");
-            Ok(CefSession::recoverable_fixture(
+            Ok(CefInstance::recoverable_fixture(
                 wlr_web::CefRecoveryReason::TransportDisconnected,
             ))
         })
@@ -2234,7 +2247,7 @@ mod tests {
                 slots.is_none(),
                 "no GPU frame slots without LINEAR rendering"
             );
-            Ok(CefSession::recoverable_fixture(
+            Ok(CefInstance::recoverable_fixture(
                 wlr_web::CefRecoveryReason::TransportDisconnected,
             ))
         })
@@ -2246,7 +2259,7 @@ mod tests {
         let frame_path = WebFramePath::starting(true);
         let viewport = CefViewport::new([128, 128], 120).unwrap();
         let fixture =
-            || CefSession::recoverable_fixture(wlr_web::CefRecoveryReason::TransportDisconnected);
+            || CefInstance::recoverable_fixture(wlr_web::CefRecoveryReason::TransportDisconnected);
         let first = WebPlayback::launch_presented_with(&frame_path, true, viewport, |slots| {
             assert!(
                 slots.is_some(),
@@ -2353,7 +2366,7 @@ mod tests {
     fn playback_browser_crashes_end_at_the_restart_limit() {
         use crate::restart_policy::MAX_FAILURES;
         let mut playback = super::diagnostic_tests::empty_playback();
-        playback.session = Some(CefSession::recoverable_fixture(
+        playback.session = Some(CefInstance::recoverable_fixture(
             wlr_web::CefRecoveryReason::ProcessExited,
         ));
         for failure in 1..MAX_FAILURES {

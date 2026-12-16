@@ -3,7 +3,7 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 use wlr_content::{AlphaMode, ColorSpace, CpuFrameView, PixelFormat};
 use wlr_render::{FrameRenderer, Gpu};
-use wlr_web::{AudioState, CefConfig, CefPoll, CefSession, Viewport, WebAssets};
+use wlr_web::{AudioState, CefConfig, CefInstance, CefPoll, Viewport, WebAssets};
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
     if args.len() >= 7 {
@@ -14,7 +14,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     let config = CefConfig::new(Path::new(&args[0]), Path::new(&args[1]))?;
     let assets = WebAssets::open(Path::new(&args[2]), args[3].to_str().ok_or("UTF8 entry")?)?;
-    let mut session = CefSession::launch_project(&config, assets, Viewport::new(640, 360)?)?;
+    let mut session = CefInstance::launch_project(&config, assets, Viewport::new(640, 360)?)?;
     session.set_spectrum_state(AudioState::Running, 1)?;
     let output = Path::new(&args[4]);
     std::fs::create_dir_all(output)?;
@@ -33,7 +33,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         };
         let levels = if phase == 1 { [1.0; 128] } else { [0.0; 128] };
         session.submit_spectrum(&levels, 1, Instant::now())?;
-        match session.poll_frame()? {
+        match session.view_mut().poll_frame()? {
             CefPoll::Frame(frame)
                 if !saved[phase] && elapsed > Duration::from_secs([2, 5, 10][phase]) =>
             {
@@ -77,9 +77,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     levels[0], frame.sequence, frame.timestamp
                 );
                 saved[phase] = true;
-                session.recycle_paint(frame)?;
+                session.view_mut().recycle_paint(frame)?;
             }
-            CefPoll::Frame(frame) => session.recycle_paint(frame)?,
+            CefPoll::Frame(frame) => session.view_mut().recycle_paint(frame)?,
             CefPoll::Stopped => return Err("unexpected CEF stop".into()),
             _ => std::thread::sleep(Duration::from_millis(2)),
         }
@@ -154,7 +154,7 @@ fn monitor_probe(args: &[std::ffi::OsString]) -> Result<(), Box<dyn std::error::
     let sink = args[6].to_str().ok_or("UTF8 sink")?.to_owned();
     let mut monitor = MonitorCapture::new(MonitorTarget::Sink(sink))?;
     let config = CefConfig::new(Path::new(&args[0]), Path::new(&args[1]))?;
-    let mut session = CefSession::launch_project(
+    let mut session = CefInstance::launch_project(
         &config,
         WebAssets::open(&root, args[3].to_str().ok_or("UTF8 entry")?)?,
         Viewport::new(640, 360)?,
@@ -189,7 +189,7 @@ fn monitor_probe(args: &[std::ffi::OsString]) -> Result<(), Box<dyn std::error::
         {
             session.submit_spectrum(&bands, snapshot.generation, captured)?;
         }
-        match session.poll_frame()? {
+        match session.view_mut().poll_frame()? {
             CefPoll::Frame(frame) => {
                 let start = *started.get_or_insert_with(|| {println!("MONITOR_READY:15s trial; baseline0..3s; moderate tone3..9s; silence9..15s; derived={derived}");Instant::now()});
                 let elapsed = start.elapsed();
@@ -287,7 +287,7 @@ fn monitor_probe(args: &[std::ffi::OsString]) -> Result<(), Box<dyn std::error::
                     );
                     saved[phase] = true;
                 }
-                session.recycle_paint(frame)?;
+                session.view_mut().recycle_paint(frame)?;
                 if elapsed > Duration::from_secs(15) {
                     break;
                 }

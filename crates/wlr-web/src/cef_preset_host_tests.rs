@@ -58,7 +58,7 @@ fn resolved_config_scalar_update_and_recovery_retain_exact_capabilities() {
     );
     let argument = retained.snapshot.imports().unwrap().argument().unwrap();
     let recipe = LaunchRecipe {
-        instance: crate::CefSessionInstance::fresh().unwrap(),
+        instance: crate::CefInstanceId::fresh().unwrap(),
         config: configured.clone(),
         root: std::sync::Arc::new(File::open(&fixture.base).unwrap()),
         entry: "index.html".into(),
