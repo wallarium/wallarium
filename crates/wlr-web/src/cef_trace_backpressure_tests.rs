@@ -24,26 +24,26 @@ fn held_stderr_child() {
     };
     assert!(matches!(mode.as_str(), "legacy" | "fixed"));
     let mut owner = super::recovery_tests::inert_owner();
-    owner.terminal = None;
-    owner.cleanup_failure = None;
+    owner.instance.terminal = None;
+    owner.instance.cleanup_failure = None;
     let (mut errors, reader) = UnixStream::pair().unwrap();
-    owner.errors = stream_file(reader);
-    nonblocking(&owner.errors);
+    owner.instance.errors = stream_file(reader);
+    nonblocking(&owner.instance.errors);
     errors
         .write_all(b"CEF-transfer side=pwrite elapsed_ns=1 bytes=32\n")
         .unwrap();
     let (control, mut heartbeat_reader) = UnixStream::pair().unwrap();
     control.set_nonblocking(true).unwrap();
     heartbeat_reader.set_nonblocking(true).unwrap();
-    owner.input = Some(stream_file(control));
+    owner.instance.input = Some(stream_file(control));
     let (output, _live_output_writer) = UnixStream::pair().unwrap();
     output.set_nonblocking(true).unwrap();
-    owner.output = stream_file(output);
+    owner.instance.output = stream_file(output);
     let (receiver, _live_frame_writer) = crate::cef_frames::pair().unwrap();
-    owner.frames = Some(crate::cef_frames::FrameReceiver::new(receiver, 0));
+    owner.view.frames = Some(crate::cef_frames::FrameReceiver::new(receiver, 0));
     // Force the actual pread reporting branch without a five-second sleep.
-    owner.frames.as_mut().unwrap().force_host_report();
-    owner.heartbeat_sent = Instant::now() - Duration::from_secs(1);
+    owner.view.frames.as_mut().unwrap().force_host_report();
+    owner.instance.heartbeat_sent = Instant::now() - Duration::from_secs(1);
     // libtest runs this function on a worker, not necessarily the process leader.
     let thread = std::fs::read_link("/proc/thread-self").unwrap();
     let tid: u32 = thread
@@ -59,6 +59,7 @@ fn held_stderr_child() {
         // injected at its original position. This is a mechanism baseline, not
         // a measurement of the historical protected Clock process.
         owner
+            .instance
             .drain_errors_observing(|bytes| {
                 std::io::stderr().lock().write_all(bytes).unwrap();
             })
@@ -68,9 +69,10 @@ fn held_stderr_child() {
     let mut heartbeats = 0;
     let mut heartbeat_bytes = Vec::new();
     while began.elapsed() < Duration::from_millis(650) {
-        owner.health().unwrap();
+        owner.instance.health(&mut owner.view).unwrap();
         assert!(
             owner
+                .view
                 .frames
                 .as_mut()
                 .unwrap()

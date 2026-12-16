@@ -52,12 +52,12 @@ fn counters(bytes: &[u8]) -> File {
 impl Peer {
     fn new() -> Self {
         let mut owner = super::recovery_tests::inert_owner();
-        owner.terminal = None;
-        owner.cleanup_failure = None;
+        owner.instance.terminal = None;
+        owner.instance.cleanup_failure = None;
         let spawning = SPAWN
             .lock()
             .expect("a cat spawn panicked while holding the spawn lock");
-        owner.child = Some(
+        owner.instance.child = Some(
             Command::new("/usr/bin/cat")
                 .env_clear()
                 .stdin(Stdio::piped())
@@ -67,21 +67,21 @@ impl Peer {
                 .unwrap(),
         );
         drop(spawning);
-        let pid = owner.child.as_ref().unwrap().id();
+        let pid = owner.instance.child.as_ref().unwrap().id();
         let (status, reader) = UnixStream::pair().unwrap();
         reader.set_nonblocking(true).unwrap();
-        owner.output = stream_file(reader);
+        owner.instance.output = stream_file(reader);
         let (control, sink) = UnixStream::pair().unwrap();
         control.set_nonblocking(true).unwrap();
-        owner.input = Some(stream_file(control));
+        owner.instance.input = Some(stream_file(control));
         let (reader, frame) = crate::cef_frames::pair().unwrap();
-        owner.frames = Some(crate::cef_frames::FrameReceiver::new(reader, 0));
-        owner.oom_events = Some(counters(b"oom 0\noom_kill 0\n"));
-        owner.pids_events = Some(counters(b"max 0\n"));
-        owner.supervisor.bind(pid);
+        owner.view.frames = Some(crate::cef_frames::FrameReceiver::new(reader, 0));
+        owner.instance.oom_events = Some(counters(b"oom 0\noom_kill 0\n"));
+        owner.instance.pids_events = Some(counters(b"max 0\n"));
+        owner.instance.supervisor.bind(pid);
         let time = Instant::now();
-        owner.heartbeat = Some(time);
-        owner.heartbeat_sent = time;
+        owner.instance.heartbeat = Some(time);
+        owner.instance.heartbeat_sent = time;
         Self {
             owner,
             status: Some(status),
@@ -136,7 +136,7 @@ impl Peer {
         }
     }
     fn kill_wrapper(&mut self) {
-        let wrapper = self.owner.child.as_mut().unwrap();
+        let wrapper = self.owner.instance.child.as_mut().unwrap();
         wrapper.kill().unwrap();
         wrapper.wait().unwrap();
     }
@@ -166,8 +166,9 @@ impl Peer {
         let time = self.time + Duration::from_millis(millis);
         let mono = self.mono + millis * 1_000_000;
         self.owner
-            .health_with_clock(|| (time, mono))
-            .map_err(|error| self.owner.classify_terminal_error(error))
+            .instance
+            .health_with_clock(&mut self.owner.view, || (time, mono))
+            .map_err(|error| self.owner.instance.classify_terminal_error(error))
     }
     fn close_control(&mut self) {
         close(self._control.take());
@@ -175,8 +176,8 @@ impl Peer {
     fn pcm_pipe(&mut self) -> UnixStream {
         let (writer, reader) = UnixStream::pair().unwrap();
         reader.set_nonblocking(true).unwrap();
-        self.owner.local_audio = true;
-        self.owner.pcm_output = Some(stream_file(reader));
+        self.owner.instance.local_audio = true;
+        self.owner.instance.pcm_output = Some(stream_file(reader));
         writer
     }
     fn poll_pending(&mut self, audio: bool) -> Result<bool, WebError> {
@@ -189,19 +190,19 @@ impl Peer {
         }
     }
     fn retire(&mut self) {
-        if let Some(mut child) = self.owner.child.take() {
+        if let Some(mut child) = self.owner.instance.child.take() {
             let _ = child.kill();
             let _status = child.wait().unwrap();
             assert!(child.try_wait().unwrap().is_some(), "owned wrapper reaped");
         }
         self.owner.stop().unwrap();
-        assert!(self.owner.child.is_none() && self.owner.scope().is_none());
+        assert!(self.owner.instance.child.is_none() && self.owner.instance.scope().is_none());
     }
 }
 impl Drop for Peer {
     fn drop(&mut self) {
         // Exact owned child only. No scope/global process discovery or signalling.
-        if let Some(mut child) = self.owner.child.take() {
+        if let Some(mut child) = self.owner.instance.child.take() {
             let _ = child.kill();
             let _ = child.wait();
         }
@@ -218,6 +219,7 @@ fn final_precedes_delayed_wrapper_exit_and_only_authorizes_retirement_entry() {
     );
     assert!(
         peer.owner
+            .instance
             .child
             .as_mut()
             .unwrap()
@@ -263,7 +265,7 @@ fn fatal_final_in_the_last_status_read_suppresses_queued_ready() {
     peer.send(peer.final_record(0, 7, false, 1, [1; 3]));
 
     assert!(peer.owner.poll_frame().is_err());
-    assert_eq!(peer.owner.supervisor.final_reason(), Some(None));
+    assert_eq!(peer.owner.instance.supervisor.final_reason(), Some(None));
     assert!(peer.owner.paint_update_waiting());
     assert!(matches!(
         peer.owner.document_state(),
@@ -306,8 +308,8 @@ fn resolved_resource_counts_gate_recovery() {
         (b"", b"", [1; 3], false),
     ] {
         let mut peer = Peer::new();
-        peer.owner.oom_events = Some(counters(memory));
-        peer.owner.pids_events = Some(counters(pids));
+        peer.owner.instance.oom_events = Some(counters(memory));
+        peer.owner.instance.pids_events = Some(counters(pids));
         peer.send(peer.final_record(0, 7, false, 0, final_counts));
         let error = peer.health(0).unwrap_err();
         assert!(matches!(&error, WebError::Browser(_)), "{error:?}");
@@ -327,18 +329,21 @@ fn resolved_resource_counts_gate_recovery() {
 #[test]
 fn oom_before_ready_with_contained_counter_fds() {
     let mut peer = Peer::new();
-    peer.owner.caps_verified = false;
-    peer.owner.supervisor = cef_caps::supervisor::Observed::default();
+    peer.owner.instance.caps_verified = false;
+    peer.owner.instance.supervisor = cef_caps::supervisor::Observed::default();
     // Stand-ins for the host's controller fds, readable after the wrapper is reaped.
-    peer.owner.oom_events = Some(counters(b"oom 1\noom_kill 0\noom_group_kill 3\n"));
+    peer.owner.instance.oom_events = Some(counters(b"oom 1\noom_kill 0\noom_group_kill 3\n"));
     peer.health(0).unwrap();
-    assert_eq!(peer.owner.known_host_counts, ResourceCounts::default());
+    assert_eq!(
+        peer.owner.instance.known_host_counts,
+        ResourceCounts::default()
+    );
     peer.kill_wrapper();
     close(peer.status.take());
     peer.health(1).unwrap();
     assert!(matches!(peer.health(202), Err(WebError::MemoryExhausted)));
-    assert!(!peer.owner.caps_verified);
-    assert!(peer.owner.supervisor.final_reason().is_none());
+    assert!(!peer.owner.instance.caps_verified);
+    assert!(peer.owner.instance.supervisor.final_reason().is_none());
     assert_eq!(peer.owner.recovery_reason(), None);
     peer.retire();
 }
@@ -347,11 +352,11 @@ fn oom_before_ready_with_contained_counter_fds() {
 fn systemd_final_after_reap_can_supply_counts_before_verified_ready() {
     for (counts, exhausted) in [([3, 4, 1], true), ([1; 3], false)] {
         let mut peer = Peer::new();
-        peer.owner.caps_verified = false;
-        peer.owner.supervisor = cef_caps::supervisor::Observed::default();
-        peer.owner.oom_events = None;
-        peer.owner.pids_events = None;
-        let wrapper = peer.owner.child.as_mut().unwrap();
+        peer.owner.instance.caps_verified = false;
+        peer.owner.instance.supervisor = cef_caps::supervisor::Observed::default();
+        peer.owner.instance.oom_events = None;
+        peer.owner.instance.pids_events = None;
+        let wrapper = peer.owner.instance.child.as_mut().unwrap();
         close(wrapper.stdin.take());
         wrapper.wait().unwrap();
 
@@ -370,8 +375,8 @@ fn systemd_final_after_reap_can_supply_counts_before_verified_ready() {
 
         let error = peer.health(0).unwrap_err();
         assert_eq!(matches!(error, WebError::MemoryExhausted), exhausted);
-        assert!(!peer.owner.caps_verified);
-        assert!(peer.owner.supervisor.final_reason().is_some());
+        assert!(!peer.owner.instance.caps_verified);
+        assert!(peer.owner.instance.supervisor.final_reason().is_some());
         assert_eq!(peer.owner.recovery_reason(), None);
         peer.retire();
     }
@@ -384,8 +389,8 @@ fn failed_host_pread_uses_final_or_leaves_counts_unknown() {
         let (memory, _writer) = std::io::pipe().unwrap();
         let memory = File::from(OwnedFd::from(memory));
         assert!(rustix::io::pread(&memory, &mut [0], 0).is_err());
-        peer.owner.oom_events = Some(memory);
-        peer.owner.pids_events = None;
+        peer.owner.instance.oom_events = Some(memory);
+        peer.owner.instance.pids_events = None;
         if final_arrives {
             peer.send(peer.final_record(0, 8, true, 9, [5, 3, 1]));
         }
@@ -420,13 +425,13 @@ fn stop_after_oom_propagates_a_typed_error_through_retirement() {
             peer.owner.recovery_reason(),
             Some(CefRecoveryReason::HeartbeatTimeout)
         );
-        assert!(peer.owner.known_host_counts.within_limits());
+        assert!(peer.owner.instance.known_host_counts.within_limits());
         if use_final {
             let (memory, _writer) = std::io::pipe().unwrap();
-            peer.owner.oom_events = Some(File::from(OwnedFd::from(memory)));
+            peer.owner.instance.oom_events = Some(File::from(OwnedFd::from(memory)));
             peer.send(peer.final_record(0, 8, true, 15, [3, 4, 1]));
         } else {
-            peer.owner.oom_events = Some(counters(b"oom 2\noom_kill 3\n"));
+            peer.owner.instance.oom_events = Some(counters(b"oom 2\noom_kill 3\n"));
         }
         peer.kill_wrapper();
         close(peer.status.take());
@@ -484,13 +489,13 @@ fn stop_drains_full_status_pipe_before_wrapper_exit_to_receive_oom_final() {
     }
 
     let mut owner = CefSession::inert();
-    owner.terminal = None;
-    owner.cleanup_failure = None;
-    owner.output = output;
+    owner.instance.terminal = None;
+    owner.instance.cleanup_failure = None;
+    owner.instance.output = output;
     let (memory, _memory_writer) = std::io::pipe().unwrap();
     let memory = File::from(OwnedFd::from(memory));
     assert!(rustix::io::pread(&memory, &mut [0], 0).is_err());
-    owner.oom_events = Some(memory);
+    owner.instance.oom_events = Some(memory);
 
     let mut child = Command::new(std::env::current_exe().unwrap())
         .args(["--exact", TEST])
@@ -500,9 +505,9 @@ fn stop_drains_full_status_pipe_before_wrapper_exit_to_receive_oom_final() {
         .stderr(Stdio::from(writer))
         .spawn()
         .unwrap();
-    owner.input = Some(File::from(OwnedFd::from(child.stdin.take().unwrap())));
-    owner.supervisor.bind(child.id());
-    owner.child = Some(child);
+    owner.instance.input = Some(File::from(OwnedFd::from(child.stdin.take().unwrap())));
+    owner.instance.supervisor.bind(child.id());
+    owner.instance.child = Some(child);
 
     let error = owner.stop().expect_err("the wrapper reported a scope OOM");
     assert!(matches!(error, WebError::MemoryExhausted), "{error:?}");
@@ -514,14 +519,14 @@ fn scope_stop_failure_preserves_typed_oom_cause() {
 
     const STOP_FAILURE: &str = "scope stop is unavailable in this fixture";
     let mut owner = CefSession::inert();
-    owner.cleanup_failure = None;
-    owner.oom_events = Some(counters(b"oom 1\noom_kill 1\n"));
-    owner.pids_events = Some(counters(b"max 0\n"));
+    owner.instance.cleanup_failure = None;
+    owner.instance.oom_events = Some(counters(b"oom 1\noom_kill 1\n"));
+    owner.instance.pids_events = Some(counters(b"max 0\n"));
     let mut tools = crate::cef_tools::CefTools::unexecuted();
     tools.systemctl = crate::cef_tools::ScopeTool::Unavailable(STOP_FAILURE.into());
-    owner.rooted = Some(Rooted {
+    owner.instance.rooted = Some(Rooted {
         recipe: LaunchRecipe {
-            instance: owner.instance,
+            instance: owner.instance.id,
             config: CefConfig {
                 helper: PathBuf::from("not-executed"),
                 runtime: PathBuf::from("not-loaded"),
@@ -547,7 +552,7 @@ fn scope_stop_failure_preserves_typed_oom_cause() {
     let error = owner.stop().expect_err("scope retirement failed");
     assert!(error.to_string().contains(STOP_FAILURE), "{error:?}");
     assert!(!matches!(error, WebError::MemoryExhausted), "{error:?}");
-    assert!(owner.scope().is_some());
+    assert!(owner.instance.scope().is_some());
     let has_oom_cause =
         std::iter::successors(error.source(), |&cause| cause.source()).any(|cause| {
             matches!(
@@ -570,7 +575,7 @@ fn peer_with_recovery_before_task_limit() -> Peer {
         peer.owner.recovery_reason(),
         Some(CefRecoveryReason::HeartbeatTimeout)
     );
-    let events = peer.owner.pids_events.as_ref().unwrap();
+    let events = peer.owner.instance.pids_events.as_ref().unwrap();
     let updated = b"max 1\n";
     assert_eq!(
         rustix::io::pwrite(events, updated, 0).unwrap(),
@@ -582,7 +587,7 @@ fn peer_with_recovery_before_task_limit() -> Peer {
 #[test]
 fn stop_revokes_recovery_after_host_records_task_limit() {
     let mut peer = peer_with_recovery_before_task_limit();
-    let child = peer.owner.child.as_mut().unwrap();
+    let child = peer.owner.instance.child.as_mut().unwrap();
     close(child.stdin.take());
     assert!(child.wait().unwrap().success());
 
@@ -595,6 +600,7 @@ fn terminal_error_revokes_recovery_after_host_records_task_limit() {
     let mut peer = peer_with_recovery_before_task_limit();
     let error = peer
         .owner
+        .instance
         .classify_terminal_error(WebError::Browser("helper disconnected".into()));
     assert!(error.to_string().contains("browser task limit reached"));
     assert_eq!(peer.owner.recovery_reason(), None);
@@ -604,15 +610,15 @@ fn terminal_error_revokes_recovery_after_host_records_task_limit() {
 #[test]
 fn unreadable_host_counters_preserve_the_highest_known_values() {
     let mut peer = Peer::new();
-    peer.owner.oom_events = Some(counters(b"oom 4\noom_kill 2\n"));
-    peer.owner.pids_events = Some(counters(b"max 5\n"));
-    let before = peer.owner.capture_terminal_counts();
-    peer.owner.oom_events = None;
-    peer.owner.pids_events = None;
+    peer.owner.instance.oom_events = Some(counters(b"oom 4\noom_kill 2\n"));
+    peer.owner.instance.pids_events = Some(counters(b"max 5\n"));
+    let before = peer.owner.instance.capture_terminal_counts();
+    peer.owner.instance.oom_events = None;
+    peer.owner.instance.pids_events = None;
     peer.send(peer.final_record(0, 8, true, 9, [2, 4, 2]));
     assert!(matches!(peer.health(0), Err(WebError::MemoryExhausted)));
     assert_eq!(
-        peer.owner.terminal_counts(),
+        peer.owner.instance.terminal_counts(),
         ResourceCounts {
             oom_kill: Some(3),
             ..before
@@ -643,7 +649,7 @@ fn late_host_drains_expired_closing_at_budget_edge_then_already_written_final() 
 fn earliest_eof_anchor_duplicate_and_heartbeat_cannot_renew_delivery() {
     let mut peer = Peer::new();
     let expired = peer.mono - 10_000_000_000;
-    peer.owner.disconnected_since = Some(peer.time);
+    peer.owner.instance.disconnected_since = Some(peer.time);
     peer.send(peer.closing(expired, 3));
     peer.health(199).unwrap();
     peer.send(peer.closing(expired, 3));
@@ -656,7 +662,7 @@ fn earliest_eof_anchor_duplicate_and_heartbeat_cannot_renew_delivery() {
 fn original_unexpired_grace_bridges_early_eof_but_missing_final_is_fatal() {
     let mut peer = Peer::new();
     let deadline = peer.mono + 2_000_000_000;
-    peer.owner.disconnected_since = Some(peer.time - Duration::from_secs(1));
+    peer.owner.instance.disconnected_since = Some(peer.time - Duration::from_secs(1));
     peer.send(peer.closing(deadline, 3));
     peer.health(0).unwrap();
     peer.health(1999).unwrap();
@@ -673,7 +679,8 @@ fn fresh_record_clock_accepts_closing_created_after_initial_poll_sample() {
     let time = peer.time;
     let mono = peer.mono;
     peer.owner
-        .health_with_clock(|| {
+        .instance
+        .health_with_clock(&mut peer.owner.view, || {
             calls += 1;
             let offset = if calls == 1 { 0 } else { 1 };
             (
@@ -738,10 +745,10 @@ fn partial_status_cannot_become_heartbeat_or_wrapper_success_recovery() {
             .write_all(&bytes[..31])
             .unwrap();
         if exited {
-            let mut wrapper = peer.owner.child.take().unwrap();
+            let mut wrapper = peer.owner.instance.child.take().unwrap();
             close(wrapper.stdin.take());
             assert!(wrapper.wait().unwrap().success());
-            peer.owner.child = Some(wrapper);
+            peer.owner.instance.child = Some(wrapper);
         }
         assert!(peer.health(6000).is_err());
         assert_eq!(peer.owner.recovery_reason(), None);
@@ -761,7 +768,7 @@ fn unknown_bare_status_and_frame_eof_keep_the_original_200ms_failure() {
     let mut peer = Peer::new();
     close(peer.frame.take());
     assert!(matches!(peer.owner.poll_frame().unwrap(), CefPoll::Pending));
-    peer.owner.disconnected_since = Some(Instant::now() - Duration::from_millis(201));
+    peer.owner.instance.disconnected_since = Some(Instant::now() - Duration::from_millis(201));
     assert!(peer.owner.poll_frame().is_err());
     assert_eq!(peer.owner.recovery_reason(), None);
     peer.retire();
@@ -772,7 +779,7 @@ fn frame_eof_uses_valid_closing_then_final_without_new_wait_window() {
     let kernel = crate::audio::monotonic_nanos();
     peer.send(peer.closing(kernel + 2_000_000_000, 3));
     close(peer.frame.take());
-    peer.owner.disconnected_since = Some(Instant::now() - Duration::from_millis(201));
+    peer.owner.instance.disconnected_since = Some(Instant::now() - Duration::from_millis(201));
     assert!(matches!(peer.owner.poll_frame().unwrap(), CefPoll::Pending));
     peer.send(peer.final_record(kernel + 2_000_000_000, 3, true, 9, [1; 3]));
     assert!(peer.owner.poll_frame().is_err());
@@ -785,7 +792,7 @@ fn frame_eof_uses_valid_closing_then_final_without_new_wait_window() {
 #[test]
 fn deadline_user_stop_and_forged_stderr_cannot_resurrect() {
     let mut peer = Peer::new();
-    peer.owner.deadline = Some(peer.time + Duration::from_millis(1));
+    peer.owner.instance.deadline = Some(peer.time + Duration::from_millis(1));
     peer.send(peer.final_record(0, 7, false, 0, [1; 3]));
     assert!(matches!(
         peer.health(1),
@@ -794,7 +801,7 @@ fn deadline_user_stop_and_forged_stderr_cannot_resurrect() {
     assert_eq!(peer.owner.recovery_reason(), None);
     peer.retire();
     let mut peer = Peer::new();
-    peer.owner.stop_diagnostics.feed(format!("WLR_CAPS_STOP1 {{\"pid\":{},\"phase\":\"final\",\"first\":\"host_lease_expired\",\"host_age_ms\":6000,\"queued\":0,\"io_errno\":null,\"child_code\":0,\"child_signal\":null,\"oom\":0,\"oom_kill\":0,\"pids_max\":0}}\n", peer.pid).as_bytes());
+    peer.owner.instance.stop_diagnostics.feed(format!("WLR_CAPS_STOP1 {{\"pid\":{},\"phase\":\"final\",\"first\":\"host_lease_expired\",\"host_age_ms\":6000,\"queued\":0,\"io_errno\":null,\"child_code\":0,\"child_signal\":null,\"oom\":0,\"oom_kill\":0,\"pids_max\":0}}\n", peer.pid).as_bytes());
     close(peer.status.take());
     peer.health(0).unwrap();
     assert!(peer.health(201).is_err());
@@ -804,7 +811,7 @@ fn deadline_user_stop_and_forged_stderr_cannot_resurrect() {
     peer.send(peer.final_record(0, 7, false, 0, [1; 3]));
     // Closing actual owned cat stdin lets stop reap it normally; unread Final must
     // not reopen a stopped owner or confer a retry token after explicit Stop.
-    close(peer.owner.child.as_mut().unwrap().stdin.take());
+    close(peer.owner.instance.child.as_mut().unwrap().stdin.take());
     peer.owner.stop().unwrap();
     assert!(matches!(peer.owner.poll_frame().unwrap(), CefPoll::Stopped));
     assert_eq!(peer.owner.recovery_reason(), None);
@@ -815,12 +822,12 @@ fn wrapper_exit0_without_final_recovers_only_with_clean_caps() {
     for clean in [true, false] {
         let mut peer = Peer::new();
         if !clean {
-            peer.owner.pids_events = None;
+            peer.owner.instance.pids_events = None;
         }
-        let mut wrapper = peer.owner.child.take().unwrap();
+        let mut wrapper = peer.owner.instance.child.take().unwrap();
         close(wrapper.stdin.take());
         assert!(wrapper.wait().unwrap().success());
-        peer.owner.child = Some(wrapper);
+        peer.owner.instance.child = Some(wrapper);
         peer.health(0).unwrap();
         assert!(peer.health(201).is_err());
         assert_eq!(
@@ -835,8 +842,9 @@ fn wrapper_exit0_without_final_recovers_only_with_clean_caps() {
 fn pending_real_priority_does_not_preempt_buffered_final_on_closed_control() {
     let mut peer = Peer::new();
     peer.owner
+        .instance
         .priority
-        .viewport(cef_ipc::viewport_control(peer.owner.viewport, 2));
+        .viewport(cef_ipc::viewport_control(peer.owner.view.viewport, 2));
     peer.close_control();
     peer.send(peer.final_record(0, 7, false, 0, [1; 3]));
     assert!(peer.owner.poll_frame().is_err());
@@ -845,7 +853,7 @@ fn pending_real_priority_does_not_preempt_buffered_final_on_closed_control() {
         Some(CefRecoveryReason::TransportDisconnected)
     );
     assert!(
-        peer.owner.priority.pending(),
+        peer.owner.instance.priority.pending(),
         "no outgoing flush before Final classification"
     );
     peer.retire();
@@ -858,18 +866,21 @@ fn actual_setters_retain_requests_on_broken_pipe_before_final_classification() {
         if resize {
             let viewport = CefViewport::new([2, 2], 120).unwrap();
             peer.owner.resize_viewport(viewport).unwrap();
-            assert_eq!(peer.owner.viewport, viewport);
-            assert_eq!(peer.owner.generation, 2);
+            assert_eq!(peer.owner.view.viewport, viewport);
+            assert_eq!(peer.owner.view.generation, 2);
         } else {
             peer.owner
                 .set_spectrum_state(crate::AudioState::Running, 7)
                 .unwrap();
-            assert_eq!(peer.owner.spectrum_state, crate::AudioState::Running);
-            assert_eq!(peer.owner.spectrum_generation, 7);
+            assert_eq!(
+                peer.owner.instance.spectrum_state,
+                crate::AudioState::Running
+            );
+            assert_eq!(peer.owner.instance.spectrum_generation, 7);
         }
-        assert!(peer.owner.priority.pending());
-        assert!(peer.owner.disconnected_since.is_some());
-        assert!(peer.owner.terminal.is_none());
+        assert!(peer.owner.instance.priority.pending());
+        assert!(peer.owner.instance.disconnected_since.is_some());
+        assert!(peer.owner.instance.terminal.is_none());
         assert_eq!(peer.owner.recovery_reason(), None);
         peer.send(peer.final_record(0, 7, false, 0, [1; 3]));
         assert!(peer.owner.poll_frame().is_err());
@@ -887,18 +898,18 @@ fn command_broken_pipe_without_final_is_bounded_and_other_write_error_is_fatal()
     peer.owner
         .set_spectrum_state(crate::AudioState::Running, 7)
         .unwrap();
-    peer.owner.disconnected_since = Some(peer.time);
+    peer.owner.instance.disconnected_since = Some(peer.time);
     assert!(peer.health(201).is_err());
     assert_eq!(peer.owner.recovery_reason(), None);
     peer.retire();
     let mut peer = Peer::new();
-    peer.owner.input = Some(File::open("/dev/null").unwrap());
+    peer.owner.instance.input = Some(File::open("/dev/null").unwrap());
     assert!(
         peer.owner
             .set_spectrum_state(crate::AudioState::Running, 7)
             .is_err()
     );
-    assert!(peer.owner.terminal.is_some());
+    assert!(peer.owner.instance.terminal.is_some());
     assert_eq!(peer.owner.recovery_reason(), None);
     peer.send(peer.final_record(0, 7, false, 0, [1; 3]));
     assert!(peer.owner.poll_frame().is_err());
@@ -918,19 +929,20 @@ fn valid_closing_skips_pending_outgoing_and_direct_sample_failure_has_no_retry_t
             .submit_spectrum(&[0.0; 128], 7, Instant::now())
             .unwrap()
     );
-    assert!(peer.owner.disconnected_since.is_some());
-    assert!(peer.owner.terminal.is_none());
+    assert!(peer.owner.instance.disconnected_since.is_some());
+    assert!(peer.owner.instance.terminal.is_none());
     assert_eq!(peer.owner.recovery_reason(), None);
     peer.retire();
     let mut peer = Peer::new();
     let kernel = crate::audio::monotonic_nanos();
     peer.owner
+        .instance
         .priority
-        .viewport(cef_ipc::viewport_control(peer.owner.viewport, 2));
+        .viewport(cef_ipc::viewport_control(peer.owner.view.viewport, 2));
     peer.close_control();
     peer.send(peer.closing(kernel + 2_000_000_000, 3));
     assert!(peer.poll_pending(false).unwrap());
-    assert!(peer.owner.terminal.is_none() && peer.owner.priority.pending());
+    assert!(peer.owner.instance.terminal.is_none() && peer.owner.instance.priority.pending());
     peer.send(peer.final_record(kernel + 2_000_000_000, 3, true, 9, [1; 3]));
     assert!(peer.owner.poll_frame().is_err());
     assert_eq!(
@@ -960,7 +972,7 @@ fn clean_pcm_eof_during_closing_waits_for_final_in_frame_and_audio_poll() {
         let kernel = crate::audio::monotonic_nanos();
         peer.send(peer.closing(kernel + 2_000_000_000, 3));
         assert!(peer.poll_pending(audio).unwrap());
-        assert!(peer.owner.terminal.is_none());
+        assert!(peer.owner.instance.terminal.is_none());
         assert_eq!(peer.owner.recovery_reason(), None);
         peer.send(peer.final_record(kernel + 2_000_000_000, 3, true, 9, [1; 3]));
         assert!(peer.poll_pending(audio).is_err());
@@ -988,7 +1000,7 @@ fn clean_pcm_eof_without_final_cannot_extend_closing_or_bare_delivery() {
         let writer = peer.pcm_pipe();
         close(Some(writer));
         assert!(peer.poll_pending(audio).unwrap());
-        peer.owner.disconnected_since = Some(Instant::now() - Duration::from_millis(201));
+        peer.owner.instance.disconnected_since = Some(Instant::now() - Duration::from_millis(201));
         assert!(peer.poll_pending(audio).is_err());
         assert_eq!(peer.owner.recovery_reason(), None);
         peer.retire();
@@ -1020,7 +1032,7 @@ fn actual_truncated_pcm_header_and_payload_stay_fatal_even_with_buffered_final()
                     "{audio} {payload} {final_queued}: {polled:?}"
                 );
                 assert_eq!(peer.owner.recovery_reason(), None);
-                assert!(peer.owner.terminal.is_some());
+                assert!(peer.owner.instance.terminal.is_some());
                 peer.retire();
             }
         }
@@ -1035,14 +1047,14 @@ fn final_defers_non_eof_partial_pcm_then_accepts_completed_valid_packet() {
         writer.write_all(&header[..31]).unwrap();
         peer.send(peer.final_record(0, 7, false, 0, [1; 3]));
         assert!(peer.poll_pending(audio).unwrap());
-        assert_eq!(peer.owner.pcm_header_bytes.len(), 31);
-        assert!(peer.owner.terminal.is_none());
+        assert_eq!(peer.owner.instance.pcm_header_bytes.len(), 31);
+        assert!(peer.owner.instance.terminal.is_none());
         assert_eq!(peer.owner.recovery_reason(), None);
         writer.write_all(&header[31..]).unwrap();
         writer.write_all(&[0; 8]).unwrap();
         close(Some(writer));
         assert!(peer.poll_pending(audio).is_err());
-        assert_eq!(peer.owner.pcm_received_frames, 1);
+        assert_eq!(peer.owner.instance.pcm_received_frames, 1);
         assert_eq!(
             peer.owner.recovery_reason(),
             Some(CefRecoveryReason::TransportDisconnected)
@@ -1055,7 +1067,7 @@ fn final_defers_non_eof_partial_pcm_then_accepts_completed_valid_packet() {
     writer.write_all(&pcm_header().encode()[..31]).unwrap();
     peer.send(peer.final_record(0, 7, false, 0, [1; 3]));
     assert!(peer.poll_pending(true).unwrap());
-    peer.owner.disconnected_since = Some(peer.time);
+    peer.owner.instance.disconnected_since = Some(peer.time);
     assert!(peer.health(201).is_err());
     assert_eq!(peer.owner.recovery_reason(), None);
     close(Some(writer));
@@ -1074,18 +1086,18 @@ fn fill_actual_pcm_fifo(peer: &mut Peer, writer: &mut UnixStream) {
         writer.write_all(&header.encode()).unwrap();
         for _ in 0..50 {
             writer.write_all(&[0; 512]).unwrap();
-            assert!(peer.owner.drain_pcm().unwrap());
+            assert!(peer.owner.instance.drain_pcm(&peer.owner.view).unwrap());
         }
     }
-    assert_eq!(peer.owner.pcm_generation, 1);
-    assert_eq!(peer.owner.pcm_frames, 9600);
-    assert_eq!(peer.owner.pcm_received_frames, 9600);
-    assert_eq!(peer.owner.pcm_packet_sequence, 3);
-    assert_eq!(peer.owner.pcm.len(), 3);
-    assert!(peer.owner.pcm_header.is_none());
-    assert!(peer.owner.pcm_header_bytes.is_empty());
-    assert!(peer.owner.pcm_payload.is_empty());
-    assert!(peer.owner.terminal.is_none());
+    assert_eq!(peer.owner.instance.pcm_generation, 1);
+    assert_eq!(peer.owner.instance.pcm_frames, 9600);
+    assert_eq!(peer.owner.instance.pcm_received_frames, 9600);
+    assert_eq!(peer.owner.instance.pcm_packet_sequence, 3);
+    assert_eq!(peer.owner.instance.pcm.len(), 3);
+    assert!(peer.owner.instance.pcm_header.is_none());
+    assert!(peer.owner.instance.pcm_header_bytes.is_empty());
+    assert!(peer.owner.instance.pcm_payload.is_empty());
+    assert!(peer.owner.instance.terminal.is_none());
     assert_eq!(peer.owner.recovery_reason(), None);
 }
 #[test]
@@ -1117,13 +1129,13 @@ fn final_does_not_hide_pcm_sequence_or_fifo_overflow_failure() {
                 "first error must be {expected}, got {error:?}"
             );
             assert_eq!(peer.owner.recovery_reason(), None);
-            assert!(peer.owner.terminal.is_some());
+            assert!(peer.owner.instance.terminal.is_some());
             if overflow {
-                assert_eq!(peer.owner.pcm_generation, 1);
-                assert_eq!(peer.owner.pcm_frames, 9600);
-                assert_eq!(peer.owner.pcm_received_frames, 9600);
-                assert_eq!(peer.owner.pcm_packet_sequence, 3);
-                assert_eq!(peer.owner.pcm.len(), 3);
+                assert_eq!(peer.owner.instance.pcm_generation, 1);
+                assert_eq!(peer.owner.instance.pcm_frames, 9600);
+                assert_eq!(peer.owner.instance.pcm_received_frames, 9600);
+                assert_eq!(peer.owner.instance.pcm_packet_sequence, 3);
+                assert_eq!(peer.owner.instance.pcm.len(), 3);
             }
             peer.retire();
         }
@@ -1140,14 +1152,17 @@ fn actual_new_pcm_generation_resets_full_fifo_before_approved_final() {
         header.generation = 2;
         writer.write_all(&header.encode()).unwrap();
         writer.write_all(&[0; 8]).unwrap();
-        assert!(peer.owner.drain_pcm().unwrap());
-        assert_eq!(peer.owner.pcm_generation, 2);
-        assert_eq!(peer.owner.pcm_frames, 1);
-        assert_eq!(peer.owner.pcm_received_frames, 1);
-        assert_eq!(peer.owner.pcm_packet_sequence, 1);
-        assert_eq!(peer.owner.pcm.len(), 1);
-        assert_eq!(peer.owner.pcm.front().unwrap().header.generation, 2);
-        assert!(peer.owner.terminal.is_none());
+        assert!(peer.owner.instance.drain_pcm(&peer.owner.view).unwrap());
+        assert_eq!(peer.owner.instance.pcm_generation, 2);
+        assert_eq!(peer.owner.instance.pcm_frames, 1);
+        assert_eq!(peer.owner.instance.pcm_received_frames, 1);
+        assert_eq!(peer.owner.instance.pcm_packet_sequence, 1);
+        assert_eq!(peer.owner.instance.pcm.len(), 1);
+        assert_eq!(
+            peer.owner.instance.pcm.front().unwrap().header.generation,
+            2
+        );
+        assert!(peer.owner.instance.terminal.is_none());
         assert_eq!(peer.owner.recovery_reason(), None);
         close(Some(writer));
         peer.send(peer.final_record(0, 7, false, 0, [1; 3]));
@@ -1176,7 +1191,7 @@ fn final_pcm_budget_cannot_hide_truncation_after_sixteen_complete_packets() {
         close(Some(writer));
         peer.send(peer.final_record(0, 7, false, 0, [1; 3]));
         assert!(peer.poll_pending(audio).is_err());
-        assert_eq!(peer.owner.pcm_received_frames, 16);
+        assert_eq!(peer.owner.instance.pcm_received_frames, 16);
         assert_eq!(peer.owner.recovery_reason(), None);
         peer.retire();
     }
@@ -1199,8 +1214,8 @@ fn deferred_final_rejects_late_completed_pcm_in_frame_and_audio_poll() {
             }
             peer.send(peer.final_record(deadline, if closing { 3 } else { 7 }, false, 0, [1; 3]));
             assert!(peer.poll_pending(audio).unwrap());
-            assert!(peer.owner.final_pcm_deferred);
-            let first_anchor = peer.owner.disconnected_since;
+            assert!(peer.owner.instance.final_pcm_deferred);
+            let first_anchor = peer.owner.instance.disconnected_since;
             assert!(first_anchor.is_some());
             assert_eq!(peer.owner.recovery_reason(), None);
             // Exercise the actual public poll entry clocks. Wait past the fixed
@@ -1227,15 +1242,15 @@ fn deferred_final_rejects_late_completed_pcm_in_frame_and_audio_poll() {
                 "late completion cannot renew {audio}/{closing}"
             );
             assert_eq!(
-                peer.owner.disconnected_since, first_anchor,
+                peer.owner.instance.disconnected_since, first_anchor,
                 "earliest anchor never reset"
             );
             assert_eq!(peer.owner.recovery_reason(), None);
             assert_eq!(
-                peer.owner.pcm_received_frames, 0,
+                peer.owner.instance.pcm_received_frames, 0,
                 "expired continuation fails before late parser work"
             );
-            assert!(peer.owner.terminal.is_some());
+            assert!(peer.owner.instance.terminal.is_some());
             peer.retire();
         }
     }

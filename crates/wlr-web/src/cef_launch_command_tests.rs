@@ -588,13 +588,13 @@ fn gpu_fault_status_requires_an_approved_final_to_select_cpu() {
             (Some(7), true, false),
         ] {
             let (mut owner, config, _copy_peer, _frame_peer) = gpu_owner(&runtime, Arc::new(Sink));
-            owner.gpu_ready = ready;
-            owner.caps_verified = true;
+            owner.instance.gpu_ready = ready;
+            owner.instance.caps_verified = true;
             resource_counters(&mut owner, exhausted);
             record_child_exit(&mut owner, "1");
-            owner.disconnected_since = None;
-            let pid = owner.child.as_ref().unwrap().id();
-            owner.supervisor.bind(pid);
+            owner.instance.disconnected_since = None;
+            let pid = owner.instance.child.as_ref().unwrap().id();
+            owner.instance.supervisor.bind(pid);
             let mut writer = status_pipe(&mut owner);
             writer
                 .write_all(
@@ -641,7 +641,7 @@ fn gpu_fault_status_requires_an_approved_final_to_select_cpu() {
                     )
                     .unwrap();
             } else {
-                owner.disconnected_since = Some(Instant::now() - Duration::from_secs(1));
+                owner.instance.disconnected_since = Some(Instant::now() - Duration::from_secs(1));
             }
             let error = owner.poll_frame().unwrap_err();
             if exhausted {
@@ -673,11 +673,11 @@ fn gpu_owner(
 ) -> (CefSession, CefConfig, File, File) {
     let config = config(runtime, CefLifetime::Continuous, false).with_gpu_frames(sink);
     let mut owner = CefSession::inert();
-    owner.terminal = None;
-    owner.cleanup_failure = None;
-    owner.rooted = Some(Rooted {
+    owner.instance.terminal = None;
+    owner.instance.cleanup_failure = None;
+    owner.instance.rooted = Some(Rooted {
         recipe: LaunchRecipe {
-            instance: owner.instance,
+            instance: owner.instance.id,
             config: config.clone(),
             root: Arc::new(runtime.project()),
             entry: "index.html".into(),
@@ -687,11 +687,12 @@ fn gpu_owner(
     });
     let slots = Arc::new(Mutex::new(cef_gpu_frames::SlotTable::new(1, [1, 1])));
     let (host, frame_peer) = crate::cef_frames::pair().unwrap();
-    let mut receiver = crate::cef_frames::FrameReceiver::with_identity(host, 0, owner.instance, 1);
+    let mut receiver =
+        crate::cef_frames::FrameReceiver::with_identity(host, 0, owner.instance.id, 1);
     receiver.allow_gpu(Arc::clone(&slots));
-    owner.frames = Some(receiver);
+    owner.view.frames = Some(receiver);
     let (host, copy_peer) = crate::cef_frames::pair().unwrap();
-    owner.gpu_worker =
+    owner.instance.gpu_worker =
         Some(CopyWorker::start(host, config.gpu_frames.sink(true).unwrap(), slots).unwrap());
     (owner, config, copy_peer, frame_peer)
 }
@@ -700,7 +701,7 @@ fn status_pipe(owner: &mut CefSession) -> File {
     let (reader, writer) = std::io::pipe().unwrap();
     let reader = File::from(OwnedFd::from(reader));
     rustix::fs::fcntl_setfl(&reader, OFlags::NONBLOCK).unwrap();
-    owner.output = reader;
+    owner.instance.output = reader;
     File::from(OwnedFd::from(writer))
 }
 
@@ -742,8 +743,8 @@ fn record_child_exit(owner: &mut CefSession, code: &str) {
         .spawn()
         .unwrap();
     assert_eq!(child.wait().unwrap().code().unwrap().to_string(), code);
-    owner.child = Some(child);
-    owner.disconnected_since = Some(Instant::now() - Duration::from_secs(1));
+    owner.instance.child = Some(child);
+    owner.instance.disconnected_since = Some(Instant::now() - Duration::from_secs(1));
 }
 
 fn resource_counter(bytes: &[u8]) -> File {
@@ -755,12 +756,12 @@ fn resource_counter(bytes: &[u8]) -> File {
 }
 
 fn resource_counters(owner: &mut CefSession, exhausted: bool) {
-    owner.oom_events = Some(resource_counter(if exhausted {
+    owner.instance.oom_events = Some(resource_counter(if exhausted {
         b"oom 1\noom_kill 1\n"
     } else {
         b"oom 0\noom_kill 0\n"
     }));
-    owner.pids_events = Some(resource_counter(b"max 0\n"));
+    owner.instance.pids_events = Some(resource_counter(b"max 0\n"));
 }
 
 fn start_cat_peer(owner: &mut CefSession) {
@@ -772,20 +773,20 @@ fn start_cat_peer(owner: &mut CefSession) {
         .unwrap();
     let input = child.stdin.take().unwrap();
     rustix::fs::fcntl_setfl(&input, OFlags::NONBLOCK).unwrap();
-    owner.input = Some(File::from(OwnedFd::from(input)));
-    owner.child = Some(child);
+    owner.instance.input = Some(File::from(OwnedFd::from(input)));
+    owner.instance.child = Some(child);
 }
 
 fn expire_first_paint_with_clean_status_and_pcm(owner: &mut CefSession) -> (File, File) {
     start_cat_peer(owner);
-    owner.first_paint = None;
-    owner.startup_deadline_ns = crate::audio::monotonic_nanos().saturating_sub(1);
+    owner.instance.first_paint = None;
+    owner.instance.startup_deadline_ns = crate::audio::monotonic_nanos().saturating_sub(1);
     resource_counters(owner, false);
     let mut status = status_pipe(owner);
     status.write_all(&status_heartbeat().encode()).unwrap();
     let (pcm, pcm_peer) = pcm_pipe().unwrap();
     rustix::fs::fcntl_setfl(&pcm, OFlags::NONBLOCK).unwrap();
-    owner.pcm_output = Some(pcm);
+    owner.instance.pcm_output = Some(pcm);
     (status, pcm_peer)
 }
 
@@ -795,37 +796,42 @@ fn uninitialized_first_paint_budget_is_thirty_seconds_on_cpu_and_gpu() {
     for accelerated in [false, true] {
         let (mut owner, config, _copy_peer, _frame_peer) = gpu_owner(&runtime, Arc::new(Sink));
         if !accelerated {
-            owner.gpu_worker.take();
+            owner.instance.gpu_worker.take();
         }
-        owner.first_paint = None;
-        owner.input = Some(File::options().write(true).open("/dev/null").unwrap());
+        owner.instance.first_paint = None;
+        owner.instance.input = Some(File::options().write(true).open("/dev/null").unwrap());
         resource_counters(&mut owner, false);
         let _status = status_pipe(&mut owner);
         for seconds in 10..30 {
             let elapsed = Duration::from_secs(seconds);
-            let now = owner.started + elapsed;
+            let now = owner.instance.started + elapsed;
             owner
-                .health_with_clock(|| (now, elapsed.as_nanos() as u64))
+                .instance
+                .health_with_clock(&mut owner.view, || (now, elapsed.as_nanos() as u64))
                 .unwrap();
         }
         let elapsed = Duration::from_secs(30);
-        let deadline = owner.started + elapsed;
+        let deadline = owner.instance.started + elapsed;
         let error = owner
-            .health_with_clock(|| (deadline, elapsed.as_nanos() as u64))
+            .instance
+            .health_with_clock(&mut owner.view, || (deadline, elapsed.as_nanos() as u64))
             .unwrap_err();
-        assert!(!owner.initialized());
+        assert!(!owner.instance.initialized());
         assert!(matches!(&error, WebError::Browser(message)
             if message.contains("CEF authored first paint timeout")));
         assert_eq!(
             owner.recovery_reason(),
             accelerated.then_some(CefRecoveryReason::AcceleratedStartupTimeout)
         );
-        owner.note_frame_path_failure(&error);
+        owner
+            .instance
+            .note_frame_path_failure(&mut owner.view, &error);
         assert!(!owner.gpu_frames_active());
         assert_eq!(config.gpu_frames.sink(true).is_none(), accelerated);
         if accelerated {
             let mut launches = Vec::new();
             owner
+                .instance
                 .recipe_mut()
                 .unwrap()
                 .config
@@ -851,27 +857,35 @@ fn accelerated_first_paint_timeout_requires_clean_attested_ipc_and_resource_coun
         (true, Some(false), true, false),
     ] {
         let (mut owner, config, _copy_peer, _frame_peer) = gpu_owner(&runtime, Arc::new(Sink));
-        owner.first_paint = None;
-        owner.input = Some(File::options().write(true).open("/dev/null").unwrap());
+        owner.instance.first_paint = None;
+        owner.instance.input = Some(File::options().write(true).open("/dev/null").unwrap());
         if let Some(exhausted) = exhausted {
             resource_counters(&mut owner, exhausted);
         }
         let mut writer = status_pipe(&mut owner);
         writer.write_all(&status_heartbeat().encode()).unwrap();
         if !fresh {
-            let early = owner.started + Duration::from_secs(1);
-            owner.health_with_clock(|| (early, 1_000_000_000)).unwrap();
+            let early = owner.instance.started + Duration::from_secs(1);
+            owner
+                .instance
+                .health_with_clock(&mut owner.view, || (early, 1_000_000_000))
+                .unwrap();
         }
         if partial_status {
             writer.write_all(&[0]).unwrap();
         }
 
-        let now = owner.started + CEF_FIRST_PAINT_BUDGET;
-        let kernel = owner.startup_deadline_ns;
-        let error = owner.health_with_clock(|| (now, kernel)).unwrap_err();
-        assert!(owner.initialized());
-        owner.note_frame_path_failure(&error);
-        owner.mark_terminal();
+        let now = owner.instance.started + CEF_FIRST_PAINT_BUDGET;
+        let kernel = owner.instance.startup_deadline_ns;
+        let error = owner
+            .instance
+            .health_with_clock(&mut owner.view, || (now, kernel))
+            .unwrap_err();
+        assert!(owner.instance.initialized());
+        owner
+            .instance
+            .note_frame_path_failure(&mut owner.view, &error);
+        owner.instance.mark_terminal(&mut owner.view);
         assert!(
             error
                 .to_string()
@@ -930,7 +944,7 @@ fn old_generation_backlog_cannot_keep_accelerated_startup_alive() {
     let (mut owner, config, _copy_peer, frame_peer) = gpu_owner(&runtime, Arc::new(Sink));
     let (_status, _pcm_peer) = expire_first_paint_with_clean_status_and_pcm(&mut owner);
     let old_generation = owner.generation();
-    owner.resize_viewport(owner.viewport).unwrap();
+    owner.resize_viewport(owner.view.viewport).unwrap();
     let mut sender = crate::cef_frames::FrameSender::new(frame_peer, owner.epoch());
     let until = Instant::now() + Duration::from_secs(1);
     let error = loop {
@@ -955,7 +969,7 @@ fn paints_below_the_activity_floor_cannot_keep_accelerated_startup_alive() {
     let runtime = Runtime::new();
     let (mut owner, config, _copy_peer, frame_peer) = gpu_owner(&runtime, Arc::new(Sink));
     let (_status, _pcm_peer) = expire_first_paint_with_clean_status_and_pcm(&mut owner);
-    owner.activity.paint_floor = u64::MAX;
+    owner.view.activity.paint_floor = u64::MAX;
     let generation = owner.generation();
     let mut sender = crate::cef_frames::FrameSender::new(frame_peer, owner.epoch());
     let until = Instant::now() + Duration::from_secs(1);
@@ -1020,7 +1034,7 @@ fn assert_accelerated_first_paint_timeout(
     config: &CefConfig,
     error: &WebError,
 ) {
-    assert!(owner.first_paint.is_none());
+    assert!(owner.instance.first_paint.is_none());
     assert!(
         cef_gpu_frames::failure_reason(error)
             .is_some_and(|reason| reason.contains("CEF authored first paint timeout"))
@@ -1044,7 +1058,7 @@ fn queued_gpu_frame_at_the_startup_deadline_keeps_acceleration_after_cpu_seed() 
     let runtime = Runtime::new();
     let (mut owner, config, copy_peer, frame_peer) = gpu_owner(&runtime, Arc::new(CopySink));
     let (_status, _pcm_peer) = expire_first_paint_with_clean_status_and_pcm(&mut owner);
-    owner.startup_deadline_ns = u64::MAX;
+    owner.instance.startup_deadline_ns = u64::MAX;
 
     let mut sender = FrameSender::new(frame_peer, owner.epoch());
     let seed_header = Header {
@@ -1068,9 +1082,9 @@ fn queued_gpu_frame_at_the_startup_deadline_keeps_acceleration_after_cpu_seed() 
     };
     assert_eq!(seed.sequence, seed_header.sequence);
     assert!(seed.gpu_slot().is_none());
-    assert!(owner.first_paint.is_some());
-    assert!(!owner.gpu_ready);
-    owner.activity.paint_floor = seed.sequence;
+    assert!(owner.instance.first_paint.is_some());
+    assert!(!owner.instance.gpu_ready);
+    owner.view.activity.paint_floor = seed.sequence;
     owner.recycle_paint(seed).unwrap();
 
     let request = cef_gpu_frames::Request {
@@ -1102,7 +1116,7 @@ fn queued_gpu_frame_at_the_startup_deadline_keeps_acceleration_after_cpu_seed() 
         .unwrap();
     send_paint(&mut sender, request.sequence);
     assert!(owner.paint_update_waiting());
-    owner.startup_deadline_ns = crate::audio::monotonic_nanos().saturating_sub(1);
+    owner.instance.startup_deadline_ns = crate::audio::monotonic_nanos().saturating_sub(1);
 
     let CefPoll::Frame(frame) = owner.poll_frame().unwrap() else {
         panic!("expected the queued GPU frame at the startup deadline");
@@ -1110,7 +1124,7 @@ fn queued_gpu_frame_at_the_startup_deadline_keeps_acceleration_after_cpu_seed() 
     assert_eq!(frame.generation, owner.generation());
     assert_eq!(frame.sequence, request.sequence);
     assert_eq!(frame.gpu_slot().map(|slot| slot.index), Some(0));
-    assert!(owner.gpu_ready);
+    assert!(owner.instance.gpu_ready);
     owner.recycle_paint(frame).unwrap();
     assert!(
         config
@@ -1151,9 +1165,9 @@ fn first_frame_queued_at_the_accelerated_deadline_survives_audio_polling() {
         assert!(Instant::now() < until, "first paint was not queued");
         sender.tick().unwrap();
     }
-    owner.startup_deadline_ns = crate::audio::monotonic_nanos();
+    owner.instance.startup_deadline_ns = crate::audio::monotonic_nanos();
     let until = Instant::now() + Duration::from_secs(2);
-    while owner.first_paint.is_none() {
+    while owner.instance.first_paint.is_none() {
         assert!(Instant::now() < until, "first paint was not recorded");
         assert!(owner.poll_audio().unwrap().is_none());
     }
@@ -1179,8 +1193,9 @@ fn recreate_stops_when_retirement_records_a_late_task_limit() {
     start_cat_peer(&mut owner);
     let _status = status_pipe(&mut owner);
     resource_counters(&mut owner, false);
-    owner.startup_deadline_ns = u64::MAX;
-    owner.first_paint = Some(Instant::now() - UI_HEARTBEAT_BUDGET - Duration::from_millis(1));
+    owner.instance.startup_deadline_ns = u64::MAX;
+    owner.instance.first_paint =
+        Some(Instant::now() - UI_HEARTBEAT_BUDGET - Duration::from_millis(1));
     let error = owner.poll_frame().unwrap_err();
     assert!(error.to_string().contains("CEF UI heartbeat timeout"));
     assert_eq!(
@@ -1189,7 +1204,7 @@ fn recreate_stops_when_retirement_records_a_late_task_limit() {
     );
     let updated = b"max 1\n";
     assert_eq!(
-        rustix::io::pwrite(owner.pids_events.as_ref().unwrap(), updated, 0).unwrap(),
+        rustix::io::pwrite(owner.instance.pids_events.as_ref().unwrap(), updated, 0).unwrap(),
         updated.len()
     );
 
@@ -1220,13 +1235,13 @@ fn recreate_stops_when_retirement_records_a_late_task_limit() {
 fn accelerated_startup_timeout_after_delivering_cpu_capture_keeps_the_session() {
     let runtime = Runtime::new();
     let (mut owner, config, _copy_peer, frame_peer) = gpu_owner(&runtime, Arc::new(Sink));
-    owner.first_paint = None;
-    owner.startup_deadline_ns = u64::MAX;
-    owner.input = Some(File::options().write(true).open("/dev/null").unwrap());
+    owner.instance.first_paint = None;
+    owner.instance.startup_deadline_ns = u64::MAX;
+    owner.instance.input = Some(File::options().write(true).open("/dev/null").unwrap());
     resource_counters(&mut owner, false);
     let mut status = status_pipe(&mut owner);
     let (reader, keepalive) = std::io::pipe().unwrap();
-    owner.child = Some(
+    owner.instance.child = Some(
         Command::new("/usr/bin/cat")
             .stdin(Stdio::from(reader))
             .stdout(Stdio::null())
@@ -1257,7 +1272,7 @@ fn accelerated_startup_timeout_after_delivering_cpu_capture_keeps_the_session() 
         owner.recycle_paint(frame).unwrap();
         if sequence == 1 {
             assert!(!owner.cpu_frames_on_next_launch());
-            owner.startup_deadline_ns = crate::audio::monotonic_nanos();
+            owner.instance.startup_deadline_ns = crate::audio::monotonic_nanos();
         }
     }
 
@@ -1281,25 +1296,25 @@ fn first_paint_received_while_paused_keeps_the_session_past_startup_deadline() {
             (owner, frame_peer, Some(copy_peer))
         } else {
             let mut owner = CefSession::inert();
-            owner.terminal = None;
-            owner.cleanup_failure = None;
+            owner.instance.terminal = None;
+            owner.instance.cleanup_failure = None;
             let (host, frame_peer) = crate::cef_frames::pair().unwrap();
-            owner.frames = Some(crate::cef_frames::FrameReceiver::with_identity(
+            owner.view.frames = Some(crate::cef_frames::FrameReceiver::with_identity(
                 host,
                 owner.epoch(),
-                owner.instance,
-                owner.generation,
+                owner.instance.id,
+                owner.view.generation,
             ));
             (owner, frame_peer, None)
         };
         let epoch = owner.epoch();
-        owner.first_paint = None;
-        owner.startup_deadline_ns = u64::MAX;
-        owner.input = Some(File::options().write(true).open("/dev/null").unwrap());
+        owner.instance.first_paint = None;
+        owner.instance.startup_deadline_ns = u64::MAX;
+        owner.instance.input = Some(File::options().write(true).open("/dev/null").unwrap());
         resource_counters(&mut owner, false);
         let mut status = status_pipe(&mut owner);
         let (reader, keepalive) = std::io::pipe().unwrap();
-        owner.child = Some(
+        owner.instance.child = Some(
             Command::new("/usr/bin/cat")
                 .stdin(Stdio::from(reader))
                 .stdout(Stdio::null())
@@ -1342,8 +1357,9 @@ fn first_paint_received_while_paused_keeps_the_session_past_startup_deadline() {
             std::thread::yield_now();
         }
 
-        assert!(owner.first_paint.is_some());
-        owner.startup_deadline_ns = crate::audio::monotonic_nanos().saturating_sub(31_000_000_000);
+        assert!(owner.instance.first_paint.is_some());
+        owner.instance.startup_deadline_ns =
+            crate::audio::monotonic_nanos().saturating_sub(31_000_000_000);
         status.write_all(&status_heartbeat().encode()).unwrap();
         assert!(matches!(
             owner
@@ -1419,9 +1435,9 @@ fn first_gpu_paint_while_pausing_prevents_startup_timeout_and_cpu_fallback() {
         start_cat_peer(&mut owner);
         resource_counters(&mut owner, false);
         let mut status = status_pipe(&mut owner);
-        owner.first_paint = None;
+        owner.instance.first_paint = None;
         let deadline = crate::audio::monotonic_nanos() + CEF_FIRST_PAINT_BUDGET.as_nanos() as u64;
-        owner.startup_deadline_ns = deadline;
+        owner.instance.startup_deadline_ns = deadline;
         owner
             .request_browser_activity(CefBrowserActivity::Paused)
             .unwrap();
@@ -1462,15 +1478,15 @@ fn first_gpu_paint_while_pausing_prevents_startup_timeout_and_cpu_fallback() {
 
         if receive_in_grace {
             health_with_heartbeat(&mut owner, &mut status, deadline - 1).unwrap();
-            assert!(owner.first_paint.is_none());
+            assert!(owner.instance.first_paint.is_none());
             health_with_heartbeat(&mut owner, &mut status, deadline).unwrap();
-            assert!(owner.pending_paint.is_none());
+            assert!(owner.view.pending_paint.is_none());
         } else {
             status.write_all(&status_heartbeat().encode()).unwrap();
             assert!(matches!(owner.poll_frame().unwrap(), CefPoll::Pending));
         }
-        assert!(owner.first_paint.is_some());
-        assert!(owner.gpu_ready);
+        assert!(owner.instance.first_paint.is_some());
+        assert!(owner.instance.gpu_ready);
         sender.tick().unwrap();
         assert!(matches!(sender.take_recycled(), Some(Pixels::Gpu(_))));
 
@@ -1503,22 +1519,22 @@ fn pausing_cpu_owner(
     use crate::{CefBrowserActivity, CefBrowserActivityStatus};
 
     let mut owner = CefSession::inert();
-    owner.terminal = None;
-    owner.cleanup_failure = None;
+    owner.instance.terminal = None;
+    owner.instance.cleanup_failure = None;
     let (host, frame_peer) = crate::cef_frames::pair().unwrap();
-    owner.frames = Some(crate::cef_frames::FrameReceiver::with_identity(
+    owner.view.frames = Some(crate::cef_frames::FrameReceiver::with_identity(
         host,
         owner.epoch(),
-        owner.instance,
-        owner.generation,
+        owner.instance.id,
+        owner.view.generation,
     ));
-    owner.first_paint = first_paint;
-    owner.startup_deadline_ns = startup_deadline_ns;
+    owner.instance.first_paint = first_paint;
+    owner.instance.startup_deadline_ns = startup_deadline_ns;
     resource_counters(&mut owner, false);
     let status = status_pipe(&mut owner);
     let (reader, writer) = std::io::pipe().unwrap();
-    owner.input = Some(File::from(OwnedFd::from(writer)));
-    owner.child = Some(
+    owner.instance.input = Some(File::from(OwnedFd::from(writer)));
+    owner.instance.child = Some(
         Command::new("/usr/bin/cat")
             .stdin(Stdio::from(reader))
             .stdout(Stdio::null())
@@ -1533,7 +1549,7 @@ fn pausing_cpu_owner(
         owner.browser_activity().unwrap(),
         CefBrowserActivityStatus::Pausing
     );
-    assert_eq!(owner.activity_clock_from, None);
+    assert_eq!(owner.view.activity_clock_from, None);
     (owner, status, frame_peer)
 }
 
@@ -1547,7 +1563,7 @@ fn first_ready_frame_starts_the_activity_ack_clock() {
     let mut sender = FrameSender::new(frame_peer, owner.epoch());
     let ready = Header {
         kind: 1,
-        generation: owner.generation,
+        generation: owner.view.generation,
         sequence: 1,
         nanos: 0,
         width: 1,
@@ -1569,7 +1585,7 @@ fn first_ready_frame_starts_the_activity_ack_clock() {
         assert!(Instant::now() < until, "Ready frame was not sent");
         sender.tick().unwrap();
     }
-    while owner.activity_clock_from.is_none() {
+    while owner.view.activity_clock_from.is_none() {
         assert!(Instant::now() < until, "Ready frame was not received");
         status.write_all(&status_heartbeat().encode()).unwrap();
         // While pausing, the paint proves progress but is not presented.
@@ -1577,16 +1593,22 @@ fn first_ready_frame_starts_the_activity_ack_clock() {
         std::thread::yield_now();
     }
     assert!(matches!(
-        owner.frames.as_ref().unwrap().document_state(),
+        owner.view.frames.as_ref().unwrap().document_state(),
         crate::CefDocumentState::Ready { .. }
     ));
-    assert!(owner.first_paint.is_some());
-    let anchor = owner.activity_clock_from.unwrap();
+    assert!(owner.instance.first_paint.is_some());
+    let anchor = owner.view.activity_clock_from.unwrap();
     owner
-        .service_activity(anchor + Duration::from_secs(5) - Duration::from_nanos(1))
+        .instance
+        .service_activity(
+            &mut owner.view,
+            anchor + Duration::from_secs(5) - Duration::from_nanos(1),
+        )
         .unwrap();
     assert!(matches!(
-        owner.service_activity(anchor + Duration::from_secs(5)),
+        owner
+            .instance
+            .service_activity(&mut owner.view, anchor + Duration::from_secs(5)),
         Err(WebError::Limit(
             "browser activity applied acknowledgement timeout"
         ))
@@ -1606,20 +1628,28 @@ fn startup_budget_end_starts_the_activity_ack_clock_without_ready() {
         owner.browser_activity().unwrap(),
         CefBrowserActivityStatus::Pausing
     );
-    assert_eq!(owner.activity_clock_from, None);
+    assert_eq!(owner.view.activity_clock_from, None);
     owner
-        .service_activity(Instant::now() + Duration::from_secs(60))
+        .instance
+        .service_activity(&mut owner.view, Instant::now() + Duration::from_secs(60))
         .expect("startup readiness bounds the pause before its budget ends");
 
     health_with_heartbeat(&mut owner, &mut status, deadline).unwrap();
     let anchor = owner
+        .view
         .activity_clock_from
         .expect("the end of the startup budget starts the activity clock");
     owner
-        .service_activity(anchor + Duration::from_secs(5) - Duration::from_nanos(1))
+        .instance
+        .service_activity(
+            &mut owner.view,
+            anchor + Duration::from_secs(5) - Duration::from_nanos(1),
+        )
         .unwrap();
     assert!(matches!(
-        owner.service_activity(anchor + Duration::from_secs(5)),
+        owner
+            .instance
+            .service_activity(&mut owner.view, anchor + Duration::from_secs(5)),
         Err(WebError::Limit(
             "browser activity applied acknowledgement timeout"
         ))
@@ -1633,7 +1663,9 @@ fn health_with_heartbeat(
     kernel_ns: u64,
 ) -> Result<(), WebError> {
     status.write_all(&status_heartbeat().encode()).unwrap();
-    owner.health_with_clock(|| (Instant::now(), kernel_ns))
+    owner
+        .instance
+        .health_with_clock(&mut owner.view, || (Instant::now(), kernel_ns))
 }
 
 fn resumed_startup_owner(
@@ -1648,24 +1680,24 @@ fn resumed_startup_owner(
         (owner, frame_peer, Some(copy_peer))
     } else {
         let mut owner = CefSession::inert();
-        owner.terminal = None;
-        owner.cleanup_failure = None;
+        owner.instance.terminal = None;
+        owner.instance.cleanup_failure = None;
         let (host, frame_peer) = crate::cef_frames::pair().unwrap();
-        owner.frames = Some(crate::cef_frames::FrameReceiver::with_identity(
+        owner.view.frames = Some(crate::cef_frames::FrameReceiver::with_identity(
             host,
             owner.epoch(),
-            owner.instance,
-            owner.generation,
+            owner.instance.id,
+            owner.view.generation,
         ));
         (owner, frame_peer, None)
     };
-    owner.first_paint = None;
-    owner.startup_deadline_ns = kernel_start + 30_000_000_000;
+    owner.instance.first_paint = None;
+    owner.instance.startup_deadline_ns = kernel_start + 30_000_000_000;
     resource_counters(&mut owner, false);
     let mut status = status_pipe(&mut owner);
     let (reader, writer) = std::io::pipe().unwrap();
-    owner.input = Some(File::from(OwnedFd::from(writer)));
-    owner.child = Some(
+    owner.instance.input = Some(File::from(OwnedFd::from(writer)));
+    owner.instance.child = Some(
         Command::new("/usr/bin/cat")
             .stdin(Stdio::from(reader))
             .stdout(Stdio::null())
@@ -1704,7 +1736,7 @@ fn resumed_startup_owner(
     health_with_heartbeat(&mut owner, &mut status, resumed_at)
         .expect("confirmed pause keeps the session alive beyond the original deadline");
     assert_eq!(owner.recovery_reason(), None);
-    assert!(owner.first_paint.is_none());
+    assert!(owner.instance.first_paint.is_none());
 
     owner
         .request_browser_activity(CefBrowserActivity::Active)
@@ -1729,7 +1761,7 @@ fn first_paint_can_arrive_after_a_pause_beyond_the_startup_deadline() {
         let mut sender = crate::cef_frames::FrameSender::new(frame_peer, owner.epoch());
         let paint = Header {
             kind: 1,
-            generation: owner.generation,
+            generation: owner.view.generation,
             sequence: 1,
             nanos: 0,
             width: 1,
@@ -1753,8 +1785,11 @@ fn first_paint_can_arrive_after_a_pause_beyond_the_startup_deadline() {
             std::thread::yield_now();
         };
         assert_eq!(frame.sequence, 1);
-        assert!(owner.first_paint.is_some());
-        assert_eq!(owner.startup_deadline_ns, kernel_start + 69_000_000_000);
+        assert!(owner.instance.first_paint.is_some());
+        assert_eq!(
+            owner.instance.startup_deadline_ns,
+            kernel_start + 69_000_000_000
+        );
         assert_eq!(owner.recovery_reason(), None);
         owner.recycle_paint(frame).unwrap();
         owner.stop().unwrap();
@@ -1794,16 +1829,16 @@ fn first_paint_timeout_defers_to_final_on_clean_eof() {
     let runtime = Runtime::new();
     for (pcm_eof, child_code) in [(true, 1), (false, 1), (true, 0), (false, 0)] {
         let (mut owner, config, _copy_peer, frame_peer) = gpu_owner(&runtime, Arc::new(Sink));
-        owner.first_paint = None;
-        owner.input = Some(File::options().write(true).open("/dev/null").unwrap());
+        owner.instance.first_paint = None;
+        owner.instance.input = Some(File::options().write(true).open("/dev/null").unwrap());
         resource_counters(&mut owner, false);
         let mut status = status_pipe(&mut owner);
         let pid = 123;
-        owner.supervisor.bind(pid);
+        owner.instance.supervisor.bind(pid);
         if pcm_eof {
             let (reader, writer) = std::os::unix::net::UnixStream::pair().unwrap();
             reader.set_nonblocking(true).unwrap();
-            owner.pcm_output = Some(File::from(OwnedFd::from(reader)));
+            owner.instance.pcm_output = Some(File::from(OwnedFd::from(reader)));
             rustix::net::shutdown(&writer, rustix::net::Shutdown::Both).unwrap();
         } else {
             rustix::net::shutdown(&frame_peer, rustix::net::Shutdown::Both).unwrap();
@@ -1811,24 +1846,32 @@ fn first_paint_timeout_defers_to_final_on_clean_eof() {
 
         let disconnect = Instant::now();
         let mono = 1_000_000_000;
-        owner.startup_deadline_ns = mono - 1;
+        owner.instance.startup_deadline_ns = mono - 1;
         for _ in 0..4 {
             status.write_all(&status_heartbeat().encode()).unwrap();
         }
-        owner.health_with_clock(|| (disconnect, mono)).unwrap();
-        assert!(owner.disconnected_since.is_some());
+        owner
+            .instance
+            .health_with_clock(&mut owner.view, || (disconnect, mono))
+            .unwrap();
+        assert!(owner.instance.disconnected_since.is_some());
         assert_eq!(owner.recovery_reason(), None);
 
         status
             .write_all(&child_exit_final(pid, child_code, 1).encode())
             .unwrap();
         let error = owner
-            .health_with_clock(|| (disconnect + Duration::from_millis(1), mono + 1_000_000))
+            .instance
+            .health_with_clock(&mut owner.view, || {
+                (disconnect + Duration::from_millis(1), mono + 1_000_000)
+            })
             .unwrap_err();
-        owner.note_frame_path_failure(&error);
-        owner.mark_terminal();
+        owner
+            .instance
+            .note_frame_path_failure(&mut owner.view, &error);
+        owner.instance.mark_terminal(&mut owner.view);
         let reason = (child_code == 0).then_some(CefRecoveryReason::TransportDisconnected);
-        assert_eq!(owner.supervisor.final_reason(), Some(reason));
+        assert_eq!(owner.instance.supervisor.final_reason(), Some(reason));
         assert!(error.to_string().contains("CEF helper closed IPC"));
         assert_eq!(owner.recovery_reason(), reason);
         assert!(config.gpu_frames.sink(true).is_some());
@@ -1840,27 +1883,32 @@ fn first_paint_timeout_defers_to_final_on_clean_eof() {
 fn first_paint_timeout_with_unread_status_on_open_pipe_cannot_select_cpu() {
     let runtime = Runtime::new();
     let (mut owner, config, _copy_peer, _frame_peer) = gpu_owner(&runtime, Arc::new(Sink));
-    owner.input = Some(File::options().write(true).open("/dev/null").unwrap());
+    owner.instance.input = Some(File::options().write(true).open("/dev/null").unwrap());
     resource_counters(&mut owner, false);
     let mut status = status_pipe(&mut owner);
     for _ in 0..5 {
         status.write_all(&status_heartbeat().encode()).unwrap();
     }
 
-    owner.first_paint = None;
-    let late = owner.started + CEF_FIRST_PAINT_BUDGET + Duration::from_secs(1);
-    let mono = owner.startup_deadline_ns + 1;
-    let error = owner.health_with_clock(|| (late, mono)).unwrap_err();
-    assert!(rustix::io::ioctl_fionread(&owner.output).unwrap() > 0);
-    assert!(owner.disconnected_since.is_none());
+    owner.instance.first_paint = None;
+    let late = owner.instance.started + CEF_FIRST_PAINT_BUDGET + Duration::from_secs(1);
+    let mono = owner.instance.startup_deadline_ns + 1;
+    let error = owner
+        .instance
+        .health_with_clock(&mut owner.view, || (late, mono))
+        .unwrap_err();
+    assert!(rustix::io::ioctl_fionread(&owner.instance.output).unwrap() > 0);
+    assert!(owner.instance.disconnected_since.is_none());
     assert!(
         error
             .to_string()
             .contains("CEF authored first paint timeout")
     );
     assert_eq!(owner.recovery_reason(), None);
-    owner.note_frame_path_failure(&error);
-    owner.mark_terminal();
+    owner
+        .instance
+        .note_frame_path_failure(&mut owner.view, &error);
+    owner.instance.mark_terminal(&mut owner.view);
     assert!(config.gpu_frames.sink(true).is_some());
     owner.stop().unwrap();
 }
@@ -1871,10 +1919,10 @@ fn status_hangup_with_queued_final_starts_a_window_after_the_startup_budget() {
     let (mut owner, config, _copy_peer, _frame_peer) = gpu_owner(&runtime, Arc::new(Sink));
     resource_counters(&mut owner, false);
     let pid = 123;
-    owner.supervisor.bind(pid);
+    owner.instance.supervisor.bind(pid);
     let (writer, reader) = std::os::unix::net::UnixStream::pair().unwrap();
     reader.set_nonblocking(true).unwrap();
-    owner.output = File::from(OwnedFd::from(reader));
+    owner.instance.output = File::from(OwnedFd::from(reader));
     let mut status = File::from(OwnedFd::from(writer));
     for _ in 0..4 {
         status.write_all(&status_heartbeat().encode()).unwrap();
@@ -1884,23 +1932,34 @@ fn status_hangup_with_queued_final_starts_a_window_after_the_startup_budget() {
         .unwrap();
     rustix::net::shutdown(&status, rustix::net::Shutdown::Write).unwrap();
 
-    owner.first_paint = None;
-    let late = owner.started + CEF_FIRST_PAINT_BUDGET + Duration::from_secs(1);
-    let mono = owner.startup_deadline_ns + 1;
-    owner.health_with_clock(|| (late, mono)).unwrap();
-    assert_eq!(owner.disconnected_since, Some(late));
-    assert!(rustix::io::ioctl_fionread(&owner.output).unwrap() > 0);
+    owner.instance.first_paint = None;
+    let late = owner.instance.started + CEF_FIRST_PAINT_BUDGET + Duration::from_secs(1);
+    let mono = owner.instance.startup_deadline_ns + 1;
+    owner
+        .instance
+        .health_with_clock(&mut owner.view, || (late, mono))
+        .unwrap();
+    assert_eq!(owner.instance.disconnected_since, Some(late));
+    assert!(rustix::io::ioctl_fionread(&owner.instance.output).unwrap() > 0);
     assert_eq!(owner.recovery_reason(), None);
 
     let error = owner
-        .health_with_clock(|| (late + Duration::from_millis(1), mono + 1_000_000))
+        .instance
+        .health_with_clock(&mut owner.view, || {
+            (late + Duration::from_millis(1), mono + 1_000_000)
+        })
         .unwrap_err();
     assert_eq!(
         cef_gpu_frames::failure_reason(&error),
         Some("helper exit code 86")
     );
-    assert_eq!(rustix::io::ioctl_fionread(&owner.output).unwrap(), 0);
-    owner.note_frame_path_failure(&error);
+    assert_eq!(
+        rustix::io::ioctl_fionread(&owner.instance.output).unwrap(),
+        0
+    );
+    owner
+        .instance
+        .note_frame_path_failure(&mut owner.view, &error);
     assert!(config.gpu_frames.sink(true).is_none());
     owner.stop().unwrap();
 }
@@ -1934,18 +1993,18 @@ fn frame_peer_close_after_ready_waits_for_final_before_selecting_cpu() {
     for (final_arrives, oom) in [(true, false), (true, true), (false, false)] {
         let (mut owner, config, copy_peer, frame_peer) = gpu_owner(&runtime, Arc::new(CopySink));
         // The inert fixture's startup budget is already spent; only EOF decides here.
-        owner.startup_deadline_ns = u64::MAX;
+        owner.instance.startup_deadline_ns = u64::MAX;
         let mut status = status_pipe(&mut owner);
-        owner.input = Some(File::options().write(true).open("/dev/null").unwrap());
-        owner.child = Some(
+        owner.instance.input = Some(File::options().write(true).open("/dev/null").unwrap());
+        owner.instance.child = Some(
             Command::new("/usr/bin/cat")
                 .stdin(Stdio::piped())
                 .stdout(Stdio::null())
                 .spawn()
                 .unwrap(),
         );
-        let pid = owner.child.as_ref().unwrap().id();
-        owner.supervisor.bind(pid);
+        let pid = owner.instance.child.as_ref().unwrap().id();
+        owner.instance.supervisor.bind(pid);
         resource_counters(&mut owner, false);
 
         let request = gpu_copy_request();
@@ -1981,7 +2040,7 @@ fn frame_peer_close_after_ready_waits_for_final_before_selecting_cpu() {
         let CefPoll::Frame(paint) = owner.poll_frame().unwrap() else {
             panic!("expected the qualifying GPU paint");
         };
-        assert!(owner.gpu_ready);
+        assert!(owner.instance.gpu_ready);
         assert!(matches!(
             owner.document_state(),
             crate::CefDocumentState::Ready { .. }
@@ -1991,22 +2050,22 @@ fn frame_peer_close_after_ready_waits_for_final_before_selecting_cpu() {
         // Keep the canvas leased to exercise EOF without receiving a new notice.
         // The OOM case also exercises EOF at the heartbeat watchdog deadline.
         if oom {
-            owner.first_paint =
+            owner.instance.first_paint =
                 Some(Instant::now() - UI_HEARTBEAT_BUDGET - Duration::from_millis(1));
         }
         assert!(matches!(owner.poll_frame().unwrap(), CefPoll::Pending));
-        assert!(owner.frame_transport_closed);
-        let anchor = owner.disconnected_since.unwrap();
-        assert!(owner.terminal.is_none());
+        assert!(owner.instance.frame_transport_closed);
+        let anchor = owner.instance.disconnected_since.unwrap();
+        assert!(owner.instance.terminal.is_none());
         assert_eq!(owner.recovery_reason(), None);
         owner.recycle_paint(paint).unwrap();
-        assert_eq!(owner.disconnected_since, Some(anchor));
+        assert_eq!(owner.instance.disconnected_since, Some(anchor));
 
         if final_arrives {
             let mut outcome =
                 child_exit_final(pid, u64::from(cef_gpu_frames::FAILURE_EXIT_CODE), 1);
             if oom {
-                owner.oom_events = None;
+                owner.instance.oom_events = None;
                 outcome.sequence = 2
                     | (2 << 4)
                     | (8 << 6)
@@ -2018,7 +2077,7 @@ fn frame_peer_close_after_ready_waits_for_final_before_selecting_cpu() {
             }
             status.write_all(&outcome.encode()).unwrap();
         } else {
-            owner.disconnected_since =
+            owner.instance.disconnected_since =
                 Some(Instant::now() - cef_caps::supervisor::DELIVERY - Duration::from_millis(1));
         }
 
@@ -2060,7 +2119,7 @@ fn frame_peer_close_after_ready_waits_for_final_before_selecting_cpu() {
             ));
             owner = slot.unwrap();
         }
-        owner.child.as_mut().unwrap().stdin.take();
+        owner.instance.child.as_mut().unwrap().stdin.take();
         if oom {
             assert!(matches!(owner.stop(), Err(WebError::MemoryExhausted)));
         } else {
@@ -2122,7 +2181,7 @@ fn copy_protocol_violations_are_terminal_without_cpu_fallback() {
         record_child_exit(&mut owner, "1");
         let error = owner.poll_frame().unwrap_err();
         assert!(matches!(error, WebError::Limit(message) if message == expected));
-        assert!(owner.terminal.is_some());
+        assert!(owner.instance.terminal.is_some());
         assert_eq!(owner.recovery_reason(), None);
         assert!(config.gpu_frames.sink(true).is_some());
         owner.stop().unwrap();
@@ -2181,8 +2240,8 @@ fn exit_86_without_final_reports_the_code_and_cannot_recreate() {
     let runtime = Runtime::new();
     for attested in [false, true] {
         let (mut owner, config, _copy_peer, _frame_peer) = gpu_owner(&runtime, Arc::new(Sink));
-        owner.gpu_ready = attested;
-        owner.caps_verified = attested;
+        owner.instance.gpu_ready = attested;
+        owner.instance.caps_verified = attested;
         if attested {
             resource_counters(&mut owner, false);
         }
@@ -2221,8 +2280,8 @@ fn child_exit_86_final_authorizes_cpu_recreation_only_with_clean_counters() {
         (b"oom 1\noom_kill 1\n", Some(0), 1, false),
     ] {
         let (mut owner, config, _copy_peer, _frame_peer) = gpu_owner(&runtime, Arc::new(Sink));
-        owner.oom_events = Some(resource_counter(memory));
-        owner.pids_events = if let Some(max) = host_pids {
+        owner.instance.oom_events = Some(resource_counter(memory));
+        owner.instance.pids_events = if let Some(max) = host_pids {
             Some(resource_counter(format!("max {max}\n").as_bytes()))
         } else {
             let (reader, _writer) = std::io::pipe().unwrap();
@@ -2231,9 +2290,9 @@ fn child_exit_86_final_authorizes_cpu_recreation_only_with_clean_counters() {
             Some(reader)
         };
         record_child_exit(&mut owner, "86");
-        owner.disconnected_since = None;
-        let pid = owner.child.as_ref().unwrap().id();
-        owner.supervisor.bind(pid);
+        owner.instance.disconnected_since = None;
+        let pid = owner.instance.child.as_ref().unwrap().id();
+        owner.instance.supervisor.bind(pid);
         let mut status = status_pipe(&mut owner);
         status
             .write_all(
@@ -2292,11 +2351,11 @@ fn child_exit_86_final_authorizes_cpu_recreation_only_with_clean_counters() {
 fn fourth_status_final_after_the_first_paint_budget_selects_cpu() {
     let runtime = Runtime::new();
     let (mut owner, config, _copy_peer, _frame_peer) = gpu_owner(&runtime, Arc::new(Sink));
-    owner.startup_deadline_ns = crate::audio::monotonic_nanos() - 1;
+    owner.instance.startup_deadline_ns = crate::audio::monotonic_nanos() - 1;
     resource_counters(&mut owner, false);
     record_child_exit(&mut owner, "86");
-    let pid = owner.child.as_ref().unwrap().id();
-    owner.supervisor.bind(pid);
+    let pid = owner.instance.child.as_ref().unwrap().id();
+    owner.instance.supervisor.bind(pid);
     let mut status = status_pipe(&mut owner);
     for _ in 0..3 {
         status.write_all(&status_heartbeat().encode()).unwrap();
@@ -2333,10 +2392,10 @@ fn fourth_status_final_after_the_first_paint_budget_selects_cpu() {
 fn final_after_gpu_ready_waits_only_for_the_original_status_window() {
     let runtime = Runtime::new();
     let (mut owner, config, _copy_peer, _frame_peer) = gpu_owner(&runtime, Arc::new(Sink));
-    owner.gpu_ready = true;
+    owner.instance.gpu_ready = true;
     resource_counters(&mut owner, false);
     let pid = 123;
-    owner.supervisor.bind(pid);
+    owner.instance.supervisor.bind(pid);
     let mut status = status_pipe(&mut owner);
     for _ in 0..3 {
         status.write_all(&status_heartbeat().encode()).unwrap();
@@ -2348,24 +2407,35 @@ fn final_after_gpu_ready_waits_only_for_the_original_status_window() {
         status.write_all(&status_heartbeat().encode()).unwrap();
     }
 
-    let first = owner.started + CEF_FIRST_PAINT_BUDGET + Duration::from_secs(1);
-    let mono = owner.startup_deadline_ns + 1;
-    owner.health_with_clock(|| (first, mono)).unwrap();
-    assert_eq!(owner.supervisor.final_reason(), Some(None));
+    let first = owner.instance.started + CEF_FIRST_PAINT_BUDGET + Duration::from_secs(1);
+    let mono = owner.instance.startup_deadline_ns + 1;
+    owner
+        .instance
+        .health_with_clock(&mut owner.view, || (first, mono))
+        .unwrap();
+    assert_eq!(owner.instance.supervisor.final_reason(), Some(None));
     assert_eq!(owner.recovery_reason(), None);
     let window = cef_caps::supervisor::DELIVERY;
     owner
-        .health_with_clock(|| (first + window, mono + window.as_nanos() as u64))
+        .instance
+        .health_with_clock(&mut owner.view, || {
+            (first + window, mono + window.as_nanos() as u64)
+        })
         .unwrap();
-    assert_eq!(owner.disconnected_since, Some(first));
+    assert_eq!(owner.instance.disconnected_since, Some(first));
     let delay = window + Duration::from_millis(1);
     let error = owner
-        .health_with_clock(|| (first + delay, mono + delay.as_nanos() as u64))
+        .instance
+        .health_with_clock(&mut owner.view, || {
+            (first + delay, mono + delay.as_nanos() as u64)
+        })
         .unwrap_err();
-    assert!(rustix::io::ioctl_fionread(&owner.output).unwrap() > 0);
+    assert!(rustix::io::ioctl_fionread(&owner.instance.output).unwrap() > 0);
     assert!(error.to_string().contains("CEF helper closed IPC"));
     assert_eq!(owner.recovery_reason(), None);
-    owner.note_frame_path_failure(&error);
+    owner
+        .instance
+        .note_frame_path_failure(&mut owner.view, &error);
     assert!(config.gpu_frames.sink(true).is_some());
     owner.stop().unwrap();
 }
@@ -2407,13 +2477,13 @@ fn terminal_startup_errors_preserve_classification_and_do_not_select_cpu() {
 fn malformed_pcm_remains_terminal_when_the_wrapper_reports_exit_86() {
     let runtime = Runtime::new();
     let (mut owner, _config, _copy_peer, _frame_peer) = gpu_owner(&runtime, Arc::new(Sink));
-    owner.caps_verified = true;
+    owner.instance.caps_verified = true;
     resource_counters(&mut owner, false);
     let pcm = File::from(
         rustix::fs::memfd_create(c"test-cef-pcm", rustix::fs::MemfdFlags::CLOEXEC).unwrap(),
     );
     rustix::io::pwrite(&pcm, &[0], 0).unwrap();
-    owner.pcm_output = Some(pcm);
+    owner.instance.pcm_output = Some(pcm);
     drop(status_pipe(&mut owner));
     record_child_exit(&mut owner, "86");
 

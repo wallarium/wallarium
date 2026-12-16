@@ -374,7 +374,7 @@ fn failed_navigation(entry: &str, expected: &str) {
             // refused before poll_frame reports the fault.
             let accepted = submit(&mut session, 0);
             assert!(
-                accepted || (navigating && session.disconnected_since.is_some()),
+                accepted || (navigating && session.instance.disconnected_since.is_some()),
                 "authored command refused by a live helper: {}",
                 session.diagnostics()
             );
@@ -435,9 +435,9 @@ fn retire_after_fault(session: &mut CefSession) {
             "unexpected retirement error: {error}"
         );
     }
-    assert!(session.child.is_none());
-    assert!(session.scope().is_none());
-    assert!(session.cleanup_failure.is_none());
+    assert!(session.instance.child.is_none());
+    assert!(session.instance.scope().is_none());
+    assert!(session.instance.cleanup_failure.is_none());
     session.stop().expect("repeated fully retired stop");
 }
 

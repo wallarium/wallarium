@@ -6,9 +6,9 @@ use std::sync::{
 };
 fn owner(text: &str) -> CefSession {
     let mut owner = super::recovery_tests::inert_owner();
-    owner.terminal = None;
-    owner.cleanup_failure = None;
-    owner.diagnostics = text.as_bytes().to_vec();
+    owner.instance.terminal = None;
+    owner.instance.cleanup_failure = None;
+    owner.instance.diagnostics = text.as_bytes().to_vec();
     owner
 }
 fn work(owner: CefSession) -> RecoveryWork {
@@ -168,8 +168,8 @@ fn old_record_does_not_identify_new_failed_owner_and_unpainted_owner_keeps_conte
     let old = record("old owner already retired");
     let old_identity = old.identity();
     let mut new = owner("new still retained");
-    new.epoch = 7;
-    new.generation = 19;
+    new.instance.epoch = 7;
+    new.view.generation = 19;
     let new_identity = new.document_state().identity();
     let mut retired = RetirementDiagnostics::default();
     retired.push(old);
@@ -205,9 +205,9 @@ fn old_record_does_not_identify_new_failed_owner_and_unpainted_owner_keeps_conte
     assert!(handle.take_retired_diagnostics().is_none());
     // Separate unpainted startup/cancel owner must retain explicit session context.
     let mut unpainted = owner("no copied paint");
-    unpainted.epoch = 3;
-    unpainted.generation = 11;
-    let instance = unpainted.instance;
+    unpainted.instance.epoch = 3;
+    unpainted.view.generation = 11;
+    let instance = unpainted.instance.id;
     let mut pending = work(unpainted);
     pending.run(&AtomicBool::new(true));
     let snapshot = pending.retired.records.pop_front().unwrap();
@@ -223,7 +223,7 @@ fn diagnostic_eof_absence_is_unknown_even_after_fake_owner_retirement() {
     let (reader, _held_writer) = UnixStream::pair().unwrap();
     reader.set_nonblocking(true).unwrap();
     let mut fake = owner("bounded partial diagnostics");
-    fake.errors = File::from(OwnedFd::from(reader));
+    fake.instance.errors = File::from(OwnedFd::from(reader));
     let mut pending = work(fake);
     let (status, error) = pending.run(&AtomicBool::new(false));
     assert!(matches!(status, RecoveryStatus::Stopped) && error.is_none());

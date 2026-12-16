@@ -512,7 +512,16 @@ pub enum CefRecoveryReason {
 /// profile and isolation from host home/network. See the crate README for profile limits.
 #[derive(Debug)]
 pub struct CefSession {
-    instance: crate::CefSessionInstance,
+    instance: Instance,
+    view: View,
+}
+
+/// The helper process tree and everything it owns once per process: scope,
+/// channels, liveness supervision, GPU copy, PCM, diagnostics and the
+/// wallpaper's retained spectrum and property state.
+#[derive(Debug)]
+struct Instance {
+    id: crate::CefSessionInstance,
     child: Option<Child>,
     input: Option<File>,
     output: File,
@@ -522,8 +531,6 @@ pub struct CefSession {
     pcm_payload: Vec<u8>,
     errors: File,
     header_bytes: Vec<u8>,
-    generation: u64,
-    viewport: CefViewport,
     deadline: Option<Instant>,
     startup_deadline_ns: u64,
     startup_paused_since_ns: Option<u64>,
@@ -535,7 +542,6 @@ pub struct CefSession {
     frame_transport_closed: bool,
     supervisor: cef_caps::supervisor::Observed,
     final_pcm_deferred: bool,
-    frames: Option<crate::cef_frames::FrameReceiver>,
     gpu_worker: Option<CopyWorker>,
     gpu_ready: bool,
     gpu_fallback_selected: bool,
@@ -561,7 +567,6 @@ pub struct CefSession {
     spectrum_generation: u64,
     spectrum_state: crate::AudioState,
     spectrum_sent: Option<Instant>,
-    pending_paint: Option<OwnedPaint>,
     pcm: VecDeque<PcmPacket>,
     pcm_frames: usize,
     pcm_generation: u64,
@@ -571,10 +576,20 @@ pub struct CefSession {
     pcm_emitted_frames: u64,
     local_audio: bool,
     properties: Option<RetainedProperties>,
+    priority: crate::cef_control::Priority,
+}
+
+/// One browser page: its viewport generation, frame stream, activity, pointer
+/// and the property and media transfers bound to its document.
+#[derive(Debug)]
+struct View {
+    generation: u64,
+    viewport: CefViewport,
+    frames: Option<crate::cef_frames::FrameReceiver>,
+    pending_paint: Option<OwnedPaint>,
     property_transfer: Option<crate::cef_property_wire::Transfer>,
     property_observed: Option<(u64, u64, bool)>,
     media: crate::cef_media_wire::Sender,
-    priority: crate::cef_control::Priority,
     activity: crate::cef_activity::Host,
     /// Instant from which activity deadlines (the applied-ACK budget) run:
     /// the first observed Ready, the first activity ACK, or the end of the
@@ -619,8 +634,8 @@ impl LaunchRecipe {
             epoch,
             self.instance,
         )?;
-        session.pointer.restore_ordinal(self.pointer_ordinal);
-        if let Some(recipe) = session.recipe_mut() {
+        session.view.pointer.restore_ordinal(self.pointer_ordinal);
+        if let Some(recipe) = session.instance.recipe_mut() {
             recipe.pointer_ordinal = self.pointer_ordinal;
         }
         Ok(session)
@@ -891,86 +906,90 @@ impl CefSession {
         })?;
         let started = Instant::now();
         let mut session = Self {
-            instance,
-            child: Some(child),
-            input: Some(input),
-            output,
-            pcm_output,
-            pcm_header_bytes: Vec::with_capacity(HEADER_BYTES),
-            pcm_header: None,
-            pcm_payload: Vec::new(),
-            errors,
-            header_bytes: Vec::with_capacity(HEADER_BYTES),
-            generation: seed | 1,
-            viewport,
-            deadline: timeout.map(|duration| Instant::now() + duration),
-            startup_deadline_ns,
-            startup_paused_since_ns: None,
-            first_paint: None,
-            started,
-            heartbeat: None,
-            heartbeat_sent: started,
-            disconnected_since: None,
-            frame_transport_closed: false,
-            supervisor: cef_caps::supervisor::Observed::default(),
-            final_pcm_deferred: false,
-            frames: Some(receiver),
-            gpu_worker,
-            gpu_ready: false,
-            gpu_fallback_selected: false,
-            gpu_fault: None,
-            epoch,
-            terminal: None,
-            recovery_reason: None,
-            cleanup_failure: None,
-            rooted: Some(Rooted { recipe, scope }),
-            diagnostics: Vec::new(),
-            stop_diagnostics: cef_caps::StopDiagnostics::default(),
-            helper_snapshots: crate::cef_metrics::HelperSnapshots::default(),
-            retired_host_snapshot: String::new(),
-            stderr_eof: false,
-            diagnostic_tail_discarded: 0,
-            error_bytes: 0,
-            error_rate: if timeout.is_none() {
-                Some(crate::cef_rate::FixedWindow::new(
-                    1024 * 1024,
-                    Duration::from_secs(60),
-                ))
-            } else {
-                None
+            instance: Instance {
+                id: instance,
+                child: Some(child),
+                input: Some(input),
+                output,
+                pcm_output,
+                pcm_header_bytes: Vec::with_capacity(HEADER_BYTES),
+                pcm_header: None,
+                pcm_payload: Vec::new(),
+                errors,
+                header_bytes: Vec::with_capacity(HEADER_BYTES),
+                deadline: timeout.map(|duration| Instant::now() + duration),
+                startup_deadline_ns,
+                startup_paused_since_ns: None,
+                first_paint: None,
+                started,
+                heartbeat: None,
+                heartbeat_sent: started,
+                disconnected_since: None,
+                frame_transport_closed: false,
+                supervisor: cef_caps::supervisor::Observed::default(),
+                final_pcm_deferred: false,
+                gpu_worker,
+                gpu_ready: false,
+                gpu_fallback_selected: false,
+                gpu_fault: None,
+                epoch,
+                terminal: None,
+                recovery_reason: None,
+                cleanup_failure: None,
+                rooted: Some(Rooted { recipe, scope }),
+                diagnostics: Vec::new(),
+                stop_diagnostics: cef_caps::StopDiagnostics::default(),
+                helper_snapshots: crate::cef_metrics::HelperSnapshots::default(),
+                retired_host_snapshot: String::new(),
+                stderr_eof: false,
+                diagnostic_tail_discarded: 0,
+                error_bytes: 0,
+                error_rate: if timeout.is_none() {
+                    Some(crate::cef_rate::FixedWindow::new(
+                        1024 * 1024,
+                        Duration::from_secs(60),
+                    ))
+                } else {
+                    None
+                },
+                contained_scope,
+                caps_verified: false,
+                oom_events: None,
+                pids_events: None,
+                known_host_counts: ResourceCounts::default(),
+                spectrum_generation: 0,
+                spectrum_state: crate::AudioState::Paused,
+                spectrum_sent: None,
+                pcm: VecDeque::with_capacity(16),
+                pcm_frames: 0,
+                pcm_generation: seed,
+                pcm_packet_sequence: 0,
+                pcm_chunk_sequence: 0,
+                pcm_received_frames: 0,
+                pcm_emitted_frames: 0,
+                local_audio: config.local_audio,
+                properties: config.properties.clone(),
+                priority: crate::cef_control::Priority::default(),
             },
-            contained_scope,
-            caps_verified: false,
-            oom_events: None,
-            pids_events: None,
-            known_host_counts: ResourceCounts::default(),
-            spectrum_generation: 0,
-            spectrum_state: crate::AudioState::Paused,
-            spectrum_sent: None,
-            pending_paint: None,
-            pcm: VecDeque::with_capacity(16),
-            pcm_frames: 0,
-            pcm_generation: seed,
-            pcm_packet_sequence: 0,
-            pcm_chunk_sequence: 0,
-            pcm_received_frames: 0,
-            pcm_emitted_frames: 0,
-            local_audio: config.local_audio,
-            properties: config.properties.clone(),
-            property_observed: None,
-            media,
-            priority: crate::cef_control::Priority::default(),
-            activity: crate::cef_activity::Host::default(),
-            activity_clock_from: None,
-            pointer: crate::cef_pointer::Queue::default(),
-            property_transfer: config.properties.as_ref().map(|properties| {
-                crate::cef_property_wire::Transfer::new(
-                    properties.revision,
-                    std::sync::Arc::clone(&properties.snapshot),
-                )
-            }),
+            view: View {
+                generation: seed | 1,
+                viewport,
+                frames: Some(receiver),
+                pending_paint: None,
+                property_observed: None,
+                media,
+                activity: crate::cef_activity::Host::default(),
+                activity_clock_from: None,
+                pointer: crate::cef_pointer::Queue::default(),
+                property_transfer: config.properties.as_ref().map(|properties| {
+                    crate::cef_property_wire::Transfer::new(
+                        properties.revision,
+                        std::sync::Arc::clone(&properties.snapshot),
+                    )
+                }),
+            },
         };
-        session.open_systemd_events();
+        session.instance.open_systemd_events();
         Ok(session)
     }
 
@@ -1198,33 +1217,34 @@ impl CefSession {
     /// # Errors
     /// Stops the owned tree for malformed/truncated IPC, process failure, or deadline.
     pub fn poll_frame(&mut self) -> Result<CefPoll, WebError> {
-        let result = match self.poll_inner() {
+        let Self { instance, view } = self;
+        let result = match instance.poll_inner(view) {
             Ok(CefPoll::Frame(frame)) => {
-                self.record_paint_progress(&frame);
-                if self.accepts_paint(&frame) {
+                instance.record_paint_progress(view, &frame);
+                if view.accepts_paint(&frame) {
                     Ok(CefPoll::Frame(frame))
                 } else {
-                    self.recycle_paint(frame)?;
+                    instance.recycle_paint(view, frame)?;
                     Ok(CefPoll::Pending)
                 }
             }
             other => other,
         };
         let result = result.and_then(|poll| {
-            if self.child.is_some() {
-                self.drain_pcm()?;
+            if instance.child.is_some() {
+                instance.drain_pcm(view)?;
             }
             Ok(poll)
         });
-        let result = self
+        let result = instance
             .check_gpu_copy_protocol()
             .and(result)
-            .map_err(|error| self.classify_terminal_error(error));
+            .map_err(|error| instance.classify_terminal_error(error));
         if let Err(error) = &result {
-            self.note_frame_path_failure(error);
-            self.mark_terminal();
+            instance.note_frame_path_failure(view, error);
+            instance.mark_terminal(view);
         } else {
-            self.refresh_pointer()?;
+            instance.refresh_pointer(view)?;
         }
         result
     }
@@ -1233,9 +1253,7 @@ impl CefSession {
     /// A caller holding a staged canvas must return it before polling to observe
     /// queued document changes, including while presentation is stalled.
     pub fn paint_update_waiting(&self) -> bool {
-        self.frames
-            .as_ref()
-            .is_some_and(crate::cef_frames::FrameReceiver::update_waiting)
+        self.view.paint_update_waiting()
     }
 
     /// Returns an immutable canvas lease after upload or deliberate discard.
@@ -1246,18 +1264,7 @@ impl CefSession {
     /// # Errors
     /// Rejects unleased, foreign or already retired canvas ownership.
     pub fn recycle_paint(&mut self, paint: OwnedPaint) -> Result<(), WebError> {
-        let Some(receiver) = self.frames.as_mut() else {
-            return Ok(());
-        };
-        match receiver.recycle(paint) {
-            Err(WebError::Io(error)) if frame_transport_disconnected(&error) => {
-                // Recycling released the local lease. Reconcile this disconnect
-                // with the helper's typed copy fault and the supervisor in poll.
-                self.observe_frame_disconnect(Instant::now());
-                Ok(())
-            }
-            other => other,
-        }
+        self.instance.recycle_paint(&mut self.view, paint)
     }
 
     /// Requests one browser's native activity transition. This is acceptance,
@@ -1271,33 +1278,37 @@ impl CefSession {
         &mut self,
         activity: crate::CefBrowserActivity,
     ) -> Result<(), WebError> {
-        if self.child.is_none() || self.terminal.is_some() || self.input.is_none() {
+        if self.instance.child.is_none()
+            || self.instance.terminal.is_some()
+            || self.instance.input.is_none()
+        {
             return Err(WebError::Stopped);
         }
         if activity == crate::CefBrowserActivity::Paused
-            && self.activity.active()
+            && self.view.activity.active()
             && let Err(error) = self.cancel_pointer()
         {
-            self.mark_terminal();
+            self.instance.mark_terminal(&mut self.view);
             return Err(error);
         }
-        self.activity.request(activity);
-        self.spectrum_sent = None;
-        if !self.activity.active() {
-            if let Some(frame) = self.pending_paint.take()
-                && let Err(error) = self.recycle_paint(frame)
+        let Self { instance, view } = self;
+        view.activity.request(activity);
+        instance.spectrum_sent = None;
+        if !view.activity.active() {
+            if let Some(frame) = view.pending_paint.take()
+                && let Err(error) = instance.recycle_paint(view, frame)
             {
-                self.mark_terminal();
+                instance.mark_terminal(view);
                 return Err(error);
             }
-            self.pcm.clear();
-            self.pcm_frames = 0;
+            instance.pcm.clear();
+            instance.pcm_frames = 0;
         }
-        let result = self
-            .service_activity(Instant::now())
-            .and_then(|()| self.flush_priority().map(|_| ()));
+        let result = instance
+            .service_activity(view, Instant::now())
+            .and_then(|()| instance.flush_priority(view).map(|_| ()));
         if result.is_err() {
-            self.mark_terminal();
+            instance.mark_terminal(view);
         }
         result
     }
@@ -1306,23 +1317,12 @@ impl CefSession {
     /// # Errors
     /// Stopped/failed sessions cannot report an applied state.
     pub fn browser_activity(&self) -> Result<crate::CefBrowserActivityStatus, WebError> {
-        if self.child.is_none() || self.terminal.is_some() {
+        if self.instance.child.is_none() || self.instance.terminal.is_some() {
             return Err(WebError::Stopped);
         }
-        Ok(self.activity.status())
+        Ok(self.view.activity.status())
     }
-    fn service_activity(&mut self, now: Instant) -> Result<(), WebError> {
-        // Startup readiness owns the wait before the first Ready, but only
-        // while the startup budget runs. The ACK budget measures elapsed time
-        // from Ready, the first ACK or the end of that budget.
-        let elapsed = self
-            .activity_clock_from
-            .map_or(Duration::ZERO, |ready| now.saturating_duration_since(ready));
-        if let Some(control) = self.activity.control(self.started + elapsed)? {
-            self.priority.activity(control);
-        }
-        Ok(())
-    }
+
     /// Polls bounded browser PCM, preserving paints for poll_frame. Returned chunks
     /// contain at most480 stereo frames at48kHz. Stream generations and sample-count
     /// timestamps are independent of the monitor and viewport. Drain regularly:
@@ -1331,48 +1331,51 @@ impl CefSession {
     /// # Errors
     /// Stops on malformed/truncated IPC, sample/sequence discontinuity or FIFO overflow.
     pub fn poll_audio(&mut self) -> Result<Option<crate::OwnedPcm>, WebError> {
-        if self.child.is_none() {
+        let Self { instance, view } = self;
+        if instance.child.is_none() {
             return Err(WebError::Stopped);
         }
-        let result = self.health().and_then(|()| self.drain_pcm());
-        if let Err(error) = self
+        let result = instance
+            .health(view)
+            .and_then(|()| instance.drain_pcm(view));
+        if let Err(error) = instance
             .check_gpu_copy_protocol()
             .and(result)
-            .map_err(|error| self.classify_terminal_error(error))
+            .map_err(|error| instance.classify_terminal_error(error))
         {
-            self.note_frame_path_failure(&error);
-            self.mark_terminal();
+            instance.note_frame_path_failure(view, &error);
+            instance.mark_terminal(view);
             return Err(error);
         }
-        if !self.activity.active() {
-            self.pcm.clear();
-            self.pcm_frames = 0;
+        if !view.activity.active() {
+            instance.pcm.clear();
+            instance.pcm_frames = 0;
             return Ok(None);
         }
-        let Some(packet) = self.pcm.front_mut() else {
+        let Some(packet) = instance.pcm.front_mut() else {
             return Ok(None);
         };
         let frames = (packet.samples.len() / 2 - packet.offset).min(crate::PCM_CHUNK_FRAMES);
         let samples = packet.samples[packet.offset * 2..(packet.offset + frames) * 2].to_vec();
-        let timestamp = crate::audio::pcm_timestamp(self.pcm_emitted_frames);
-        self.pcm_emitted_frames = self
+        let timestamp = crate::audio::pcm_timestamp(instance.pcm_emitted_frames);
+        instance.pcm_emitted_frames = instance
             .pcm_emitted_frames
             .checked_add(frames as u64)
             .ok_or(WebError::Limit("PCM emitted frame overflow"))?;
         packet.offset += frames;
-        self.pcm_frames -= frames;
+        instance.pcm_frames -= frames;
         let generation = packet.header.generation;
         if packet.offset == packet.samples.len() / 2 {
-            self.pcm.pop_front();
+            instance.pcm.pop_front();
         }
-        self.pcm_chunk_sequence = self
+        instance.pcm_chunk_sequence = instance
             .pcm_chunk_sequence
             .checked_add(1)
             .ok_or(WebError::Limit("PCM chunk sequence exhausted"))?;
         Ok(Some(crate::OwnedPcm {
             samples,
             timestamp,
-            sequence: self.pcm_chunk_sequence,
+            sequence: instance.pcm_chunk_sequence,
             generation,
         }))
     }
@@ -1390,26 +1393,30 @@ impl CefSession {
         &mut self,
         snapshot: &wlr_content::PropertySnapshot,
     ) -> Result<crate::PropertyRevision, WebError> {
-        if self.child.is_none() || self.terminal.is_some() {
+        if self.instance.child.is_none() || self.instance.terminal.is_some() {
             return Err(WebError::Stopped);
         }
-        let previous = self.properties.as_ref().ok_or(WebError::Unsupported(
-            "user properties must be declared in launch configuration",
-        ))?;
+        let previous = self
+            .instance
+            .properties
+            .as_ref()
+            .ok_or(WebError::Unsupported(
+                "user properties must be declared in launch configuration",
+            ))?;
         let Some(desired) = previous.updated(snapshot)? else {
             return Ok(crate::PropertyRevision::accepted(previous.revision));
         };
         let revision = desired.revision;
-        if self.property_transfer.is_none() {
-            self.property_transfer = Some(crate::cef_property_wire::Transfer::new(
+        if self.view.property_transfer.is_none() {
+            self.view.property_transfer = Some(crate::cef_property_wire::Transfer::new(
                 revision,
                 std::sync::Arc::clone(&desired.snapshot),
             ));
         }
-        if let Some(recipe) = self.recipe_mut() {
+        if let Some(recipe) = self.instance.recipe_mut() {
             recipe.config.properties = Some(desired.clone());
         }
-        self.properties = Some(desired);
+        self.instance.properties = Some(desired);
         Ok(crate::PropertyRevision::accepted(revision))
     }
 
@@ -1421,145 +1428,45 @@ impl CefSession {
         &mut self,
         snapshot: crate::CefMediaSnapshot,
     ) -> Result<(), WebError> {
-        if self.child.is_none() || self.terminal.is_some() {
+        if self.instance.child.is_none() || self.instance.terminal.is_some() {
             return Err(WebError::Stopped);
         }
-        self.media.offer(snapshot)
+        self.view.media.offer(snapshot)
     }
     /// Cached last-observed callback ACK; performs no IO. Independent status
     /// channel observations never open paint Ready or alter a canvas lease.
     /// Applied is synchronous invocation only, not painted/Promise completion.
     pub fn user_property_state(&self) -> crate::CefUserPropertyState {
         use crate::CefUserPropertyState as State;
-        let Some(desired) = &self.properties else {
+        let Some(desired) = &self.instance.properties else {
             return State::Unconfigured;
         };
         let pending = State::Pending {
             desired: crate::PropertyRevision::accepted(desired.revision),
         };
-        if self.child.is_none() || self.terminal.is_some() {
+        if self.instance.child.is_none() || self.instance.terminal.is_some() {
             return pending;
         }
         State::observed(
             desired.revision,
             self.document_state().identity().document_revision().get(),
-            self.property_observed,
+            self.view.property_observed,
         )
     }
-    fn flush_priority(&mut self) -> Result<bool, WebError> {
-        if self.disconnected_since.is_some() || self.supervisor.closing() {
-            return Ok(false); // Retain accepted controls; only status may authorize retirement.
-        }
-        if !self.priority.pending() {
-            return Ok(true);
-        }
-        let result = self
-            .priority
-            .flush(self.input.as_mut().ok_or(WebError::Stopped)?);
-        match result {
-            Err(WebError::Io(error)) if error.kind() == ErrorKind::BrokenPipe => {
-                self.disconnected_since.get_or_insert_with(Instant::now);
-                Ok(false)
-            }
-            Err(error) => {
-                self.mark_terminal();
-                Err(error)
-            }
-            result => result,
-        }
-    }
-    fn service_properties(&mut self) -> Result<(), WebError> {
-        self.refresh_pointer()?;
-        if !self.flush_priority()? {
-            return Ok(());
-        }
-        if let Err(error) = self
-            .pointer
-            .flush(self.input.as_mut().ok_or(WebError::Stopped)?)
-        {
-            if matches!(&error, WebError::Io(io) if io.kind() == ErrorKind::BrokenPipe) {
-                self.disconnected_since.get_or_insert_with(Instant::now);
-                return Ok(());
-            }
-            self.mark_terminal();
-            return Err(error);
-        }
-        // Four atomic packets per turn, at most16KiB copied, never write_all. A
-        // partial snapshot stays one transfer; latest desired replaces only the
-        // not-yet-started successor so command framing cannot interleave chunks.
-        let mut packet = [0; crate::cef_property_wire::PACKET];
-        for _ in 0..4 {
-            let Some(transfer) = self.property_transfer.as_mut() else {
-                break;
-            };
-            let size = transfer.packet(&mut packet);
-            match self
-                .input
-                .as_mut()
-                .ok_or(WebError::Stopped)?
-                .write(&packet[..size])
-            {
-                Ok(count) if count == size => {
-                    if transfer.sent(size) {
-                        let completed = transfer.revision();
-                        self.property_transfer = self
-                            .properties
-                            .as_ref()
-                            .filter(|desired| desired.revision > completed)
-                            .map(|desired| {
-                                crate::cef_property_wire::Transfer::new(
-                                    desired.revision,
-                                    std::sync::Arc::clone(&desired.snapshot),
-                                )
-                            });
-                    }
-                }
-                Err(error)
-                    if matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted) =>
-                {
-                    break;
-                }
-                Err(error) if error.kind() == ErrorKind::BrokenPipe => {
-                    self.disconnected_since.get_or_insert_with(Instant::now);
-                    break;
-                }
-                Err(error) => return Err(error.into()),
-                _ => return Err(WebError::Limit("partial atomic property control")),
-            }
-        }
-        Ok(())
-    }
-    fn service_media(&mut self, now: Instant) -> Result<(), WebError> {
-        if !self.activity.active()
-            || self.priority.pending()
-            || self.pointer.pending()
-            || self.property_transfer.is_some()
-            || !self.media.pending()
-        {
-            return Ok(());
-        }
-        let input = self.input.as_mut().ok_or(WebError::Stopped)?;
-        // Send at most one small packet into an empty pipe. This reserves
-        // space for the next urgent control even on a one-page Linux pipe.
-        let idle = rustix::io::ioctl_fionread(&*input).is_ok_and(|bytes| bytes == 0);
-        match self.media.try_write(now, idle, input) {
-            Err(WebError::Io(error)) if error.kind() == ErrorKind::BrokenPipe => {
-                self.disconnected_since.get_or_insert(now);
-                Ok(())
-            }
-            result => result,
-        }
-    }
+
     /// True while a paint, frame-copy/ACK work or supervisor reconciliation needs service.
     /// Service at1ms while true; otherwise use the independent audio/monitor cadence.
     pub fn needs_frame_service(&self) -> bool {
-        (self.disconnected_since.is_some() && self.terminal.is_none() && self.child.is_some())
-            || self.pending_paint.is_some()
-            || self.priority.pending()
-            || self.pointer.pending()
-            || self.property_transfer.is_some()
-            || (self.activity.active() && self.media.pending())
+        (self.instance.disconnected_since.is_some()
+            && self.instance.terminal.is_none()
+            && self.instance.child.is_some())
+            || self.view.pending_paint.is_some()
+            || self.instance.priority.pending()
+            || self.view.pointer.pending()
+            || self.view.property_transfer.is_some()
+            || (self.view.activity.active() && self.view.media.pending())
             || self
+                .view
                 .frames
                 .as_ref()
                 .is_some_and(|frames| frames.needs_service())
@@ -1568,35 +1475,22 @@ impl CefSession {
     /// Once false, the presenter may drop its GPU slots and DMA-BUF import cache.
     #[must_use]
     pub fn gpu_frames_active(&self) -> bool {
-        self.gpu_worker.is_some()
+        self.instance.gpu_worker.is_some()
     }
     /// Reports whether a later launch should use CPU frames even if GPU transport is still live.
     #[must_use]
     pub fn cpu_frames_on_next_launch(&self) -> bool {
-        self.gpu_worker.is_none() || self.gpu_fallback_selected
+        self.instance.gpu_worker.is_none() || self.instance.gpu_fallback_selected
     }
-    /// The recovery recipe of a rooted launch, for in-place updates.
-    fn recipe_mut(&mut self) -> Option<&mut LaunchRecipe> {
-        self.rooted.as_mut().map(|rooted| &mut rooted.recipe)
-    }
-    /// The owned systemd scope until `stop` confirmed it gone.
-    fn scope(&self) -> Option<&str> {
-        self.rooted
-            .as_ref()
-            .and_then(|rooted| rooted.scope.as_deref())
-    }
+
     /// Operational cause eligible for supervised recreation. Losing the accelerated
     /// frame path also updates the recipe so recreation starts with CPU frames.
     pub fn recovery_reason(&self) -> Option<CefRecoveryReason> {
-        if self.cleanup_failure.is_some() {
-            None
-        } else {
-            self.recovery_reason
-        }
+        self.instance.recovery_reason()
     }
     /// Native helper epoch, advanced only after confirmed retirement and recreation.
     pub fn epoch(&self) -> u64 {
-        self.epoch
+        self.instance.epoch
     }
 
     /// Observed helper document publication state, ordered with project paint.
@@ -1607,51 +1501,20 @@ impl CefSession {
     /// `poll_frame()` before prepare/activation. A held lease preserves the last
     /// observed state, even when a newer Pending record is queued.
     pub fn document_state(&self) -> crate::CefDocumentState {
-        let state = self.frames.as_ref().map_or_else(
-            || {
-                crate::CefDocumentState::Pending(crate::CefFrameIdentity::new(
-                    self.instance,
-                    self.epoch,
-                    self.generation,
-                    0,
-                    0,
-                ))
-            },
-            crate::cef_frames::FrameReceiver::document_state,
-        );
-        if self.terminal.is_some()
-            || self.child.is_none()
-            || self.supervisor.final_reason().is_some()
-            || state.identity().viewport_generation() != self.generation
-        {
-            crate::CefDocumentState::Pending(state.identity().with_generation(self.generation))
-        } else {
-            state
-        }
+        self.instance.document_state(&self.view)
     }
-    fn refresh_pointer(&mut self) -> Result<(), WebError> {
-        if self.terminal.is_some() || self.child.is_none() || self.input.is_none() {
-            self.pointer.stop();
-            return Ok(());
-        }
-        let state = self.document_state();
-        if let Err(error) = self.pointer.observe(state) {
-            self.mark_terminal();
-            return Err(error);
-        }
-        if let Some(rooted) = self.rooted.as_mut() {
-            rooted.recipe.pointer_ordinal = self.pointer.ordinal();
-        }
-        Ok(())
-    }
+
     /// Cached once-Ready logical view/document target. Property-only Pending keeps
     /// it valid; navigation/resize/recovery/closed cancels it. No I/O, no global input.
     /// Return held paints on paint_update_waiting and poll before using observed state.
     pub fn pointer_target(&self) -> Option<crate::CefPointerTarget> {
-        if !self.activity.active() {
+        if !self.view.activity.active() {
             return None;
         }
-        if self.terminal.is_some() || self.child.is_none() || self.input.is_none() {
+        if self.instance.terminal.is_some()
+            || self.instance.child.is_none()
+            || self.instance.input.is_none()
+        {
             return None;
         }
         let state = self.document_state();
@@ -1660,7 +1523,7 @@ impl CefSession {
         }
         let projected = crate::CefPointerTarget::from_frame(state.identity());
         if matches!(state, crate::CefDocumentState::Ready { .. })
-            || self.pointer.target() == Some(projected)
+            || self.view.pointer.target() == Some(projected)
         {
             Some(projected)
         } else {
@@ -1677,15 +1540,16 @@ impl CefSession {
         target: crate::CefPointerTarget,
         event: crate::CefPointerEvent,
     ) -> Result<crate::CefPointerAdmission, WebError> {
-        self.refresh_pointer()?;
+        self.instance.refresh_pointer(&mut self.view)?;
         if self.pointer_target() != Some(target) {
             return Err(WebError::Limit("stale or unready pointer target"));
         }
         let admitted = self
+            .view
             .pointer
-            .inject(target, event, self.viewport.css_size())?;
-        if let Some(rooted) = self.rooted.as_mut() {
-            rooted.recipe.pointer_ordinal = self.pointer.ordinal();
+            .inject(target, event, self.view.viewport.css_size())?;
+        if let Some(recipe) = self.instance.recipe_mut() {
+            recipe.pointer_ordinal = self.view.pointer.ordinal();
         }
         Ok(admitted)
     }
@@ -1696,18 +1560,21 @@ impl CefSession {
     /// # Errors
     /// Fails on closed transport or exhausted checked ordinal; caller must retire.
     pub fn cancel_pointer(&mut self) -> Result<Option<u64>, WebError> {
-        if self.terminal.is_some() || self.child.is_none() || self.input.is_none() {
+        if self.instance.terminal.is_some()
+            || self.instance.child.is_none()
+            || self.instance.input.is_none()
+        {
             return Err(WebError::Stopped);
         }
-        let ordinal = match self.pointer.cancel() {
+        let ordinal = match self.view.pointer.cancel() {
             Ok(ordinal) => ordinal,
             Err(error) => {
-                self.mark_terminal();
+                self.instance.mark_terminal(&mut self.view);
                 return Err(error);
             }
         };
-        if let Some(rooted) = self.rooted.as_mut() {
-            rooted.recipe.pointer_ordinal = self.pointer.ordinal();
+        if let Some(recipe) = self.instance.recipe_mut() {
+            recipe.pointer_ordinal = self.view.pointer.ordinal();
         }
         Ok(ordinal)
     }
@@ -1716,17 +1583,11 @@ impl CefSession {
     /// return held canvases on paint_update_waiting and service the ordered channel
     /// before admission. Captured names only its exact FULL, never later Draws.
     pub fn activation_state(&self) -> crate::CefActivationState {
-        if !matches!(self.document_state(), crate::CefDocumentState::Ready { .. }) {
-            return crate::CefActivationState::Pending(Some(self.document_state().identity()));
-        }
-        self.frames.as_ref().map_or(
-            crate::CefActivationState::Pending(None),
-            crate::cef_frames::FrameReceiver::activation_state,
-        )
+        self.view.activation_state(&self.document_state())
     }
     /// Returns the currently requested viewport generation, including pending resize.
     pub fn generation(&self) -> u64 {
-        self.generation
+        self.view.generation
     }
 
     /// Returns bounded diagnostics and unverified cumulative trace snapshots.
@@ -1735,28 +1596,7 @@ impl CefSession {
     /// For measurements record separate start/end snapshots and collection times;
     /// this getter does not manufacture a requested sampling window.
     pub fn diagnostics(&self) -> String {
-        let mut output = String::new();
-        self.stop_diagnostics.append_unverified(&mut output);
-        if crate::cef_metrics::enabled() {
-            use std::fmt::Write as _;
-            let _ = writeln!(
-                output,
-                "CEF-trace-collected elapsed_ns={}",
-                self.started.elapsed().as_nanos()
-            );
-            self.helper_snapshots.append(&mut output);
-            if let Some(frames) = &self.frames {
-                frames.append_trace_snapshot(&mut output);
-            } else if !self.retired_host_snapshot.is_empty() {
-                output.push_str(&self.retired_host_snapshot);
-            } else {
-                output.push_str(
-                    "CEF-trace-snapshot source=host side=pread missing=true receiver_absent=true\n",
-                );
-            }
-        }
-        output.push_str(&String::from_utf8_lossy(&self.diagnostics));
-        output
+        self.instance.diagnostics(&self.view)
     }
 
     /// Selects the independent monitor generation/state and invalidates old spectrum.
@@ -1772,19 +1612,22 @@ impl CefSession {
         state: crate::AudioState,
         generation: u64,
     ) -> Result<(), WebError> {
-        if generation < self.spectrum_generation {
+        if generation < self.instance.spectrum_generation {
             return Err(WebError::Limit("old spectrum generation"));
         }
-        if self.child.is_none() || self.terminal.is_some() || self.input.is_none() {
+        if self.instance.child.is_none()
+            || self.instance.terminal.is_some()
+            || self.instance.input.is_none()
+        {
             return Err(WebError::Stopped);
         }
         let bytes =
             crate::audio::spectrum_control(&[0.0; 128], generation, Duration::ZERO, state, false);
-        self.priority.spectrum(bytes);
-        self.flush_priority()?; // false means retained accepted request, not lost state.
-        self.spectrum_state = state;
-        self.spectrum_generation = generation;
-        self.spectrum_sent = None;
+        self.instance.priority.spectrum(bytes);
+        self.instance.flush_priority(&mut self.view)?; // false means retained accepted request, not lost state.
+        self.instance.spectrum_state = state;
+        self.instance.spectrum_generation = generation;
+        self.instance.spectrum_sent = None;
         Ok(())
     }
 
@@ -1802,10 +1645,10 @@ impl CefSession {
         generation: u64,
         captured_at: Instant,
     ) -> Result<bool, WebError> {
-        if !self.activity.accepts_spectrum_capture(captured_at) {
+        if !self.view.activity.accepts_spectrum_capture(captured_at) {
             return Ok(false);
         }
-        if self.child.is_none() {
+        if self.instance.child.is_none() {
             return Err(WebError::Stopped);
         }
         // The kernel anchor MUST precede the Instant age sample. Preemption can
@@ -1817,49 +1660,31 @@ impl CefSession {
         else {
             return Ok(false);
         };
-        if self.spectrum_state != crate::AudioState::Running
-            || generation != self.spectrum_generation
+        if self.instance.spectrum_state != crate::AudioState::Running
+            || generation != self.instance.spectrum_generation
             || self
+                .instance
                 .spectrum_sent
                 .is_some_and(|last| now.duration_since(last) < Duration::from_millis(34))
         {
             return Ok(false);
         }
         let deadline = Duration::from_nanos(deadline);
-        let bytes =
-            crate::audio::spectrum_control(values, generation, deadline, self.spectrum_state, true);
-        if !self.flush_priority()? {
+        let bytes = crate::audio::spectrum_control(
+            values,
+            generation,
+            deadline,
+            self.instance.spectrum_state,
+            true,
+        );
+        if !self.instance.flush_priority(&mut self.view)? {
             return Ok(false);
         }
-        let accepted = self.write_spectrum(&bytes)?;
+        let accepted = self.instance.write_spectrum(&mut self.view, &bytes)?;
         if accepted {
-            self.spectrum_sent = Some(now);
+            self.instance.spectrum_sent = Some(now);
         }
         Ok(accepted)
-    }
-
-    fn write_spectrum(
-        &mut self,
-        bytes: &[u8; crate::audio::SPECTRUM_CONTROL_BYTES],
-    ) -> Result<bool, WebError> {
-        // The owned Linux pipe is nonblocking and this fixed message is below
-        // PIPE_BUF, so write is all-or-WouldBlock, never a fragmented command.
-        match self.input.as_mut().ok_or(WebError::Stopped)?.write(bytes) {
-            Ok(count) if count == bytes.len() => Ok(true),
-            Err(error) if error.kind() == ErrorKind::WouldBlock => Ok(false),
-            Err(error) if error.kind() == ErrorKind::BrokenPipe => {
-                self.disconnected_since.get_or_insert_with(Instant::now);
-                Ok(false)
-            }
-            Err(error) => {
-                self.mark_terminal();
-                Err(error.into())
-            }
-            _ => {
-                self.mark_terminal();
-                Err(WebError::Limit("partial atomic spectrum command"))
-            }
-        }
     }
 
     /// Requests a new viewport generation while preserving the continuous browser session.
@@ -1881,26 +1706,31 @@ impl CefSession {
     /// unsent resizes may coalesce; old frames keep their own immutable generation.
     pub fn resize_viewport(&mut self, viewport: CefViewport) -> Result<(), WebError> {
         cef_ipc::frame_bytes(viewport.physical_size()[0], viewport.physical_size()[1])?;
-        if self.generation as u32 == u32::MAX {
+        if self.view.generation as u32 == u32::MAX {
             return Err(WebError::Limit("CEF viewport generation exhausted"));
         }
-        if self.child.is_none() || self.terminal.is_some() || self.input.is_none() {
+        if self.instance.child.is_none()
+            || self.instance.terminal.is_some()
+            || self.instance.input.is_none()
+        {
             return Err(WebError::Stopped);
         }
         let generation = self
+            .view
             .generation
             .checked_add(1)
             .ok_or(WebError::Limit("CEF generation overflow"))?;
         // Publish the authorization before the helper can read the new viewport.
-        if let Some(frames) = &mut self.frames {
+        if let Some(frames) = &mut self.view.frames {
             frames.resize_gpu(generation, viewport.physical_size());
         }
-        self.priority
+        self.instance
+            .priority
             .viewport(cef_ipc::viewport_control(viewport, generation));
-        self.flush_priority()?;
-        self.generation = generation;
-        self.viewport = viewport;
-        self.refresh_pointer()?;
+        self.instance.flush_priority(&mut self.view)?;
+        self.view.generation = generation;
+        self.view.viewport = viewport;
+        self.instance.refresh_pointer(&mut self.view)?;
         Ok(())
     }
 
@@ -1914,52 +1744,53 @@ impl CefSession {
     /// Reports `MemoryExhausted` after the owned process and scope are gone.
     /// A retirement failure takes precedence and retains any confirmed `MemoryExhausted` cause.
     pub fn stop(&mut self) -> Result<(), WebError> {
-        self.pointer.stop();
-        self.open_systemd_events();
-        let has_owner = self.child.is_some() || self.scope().is_some();
-        if let Some(input) = self.input.as_mut() {
-            let _ = input.write_all(&cef_ipc::control(0, 0, self.generation));
+        let Self { instance, view } = self;
+        view.pointer.stop();
+        instance.open_systemd_events();
+        let has_owner = instance.child.is_some() || instance.scope().is_some();
+        if let Some(input) = instance.input.as_mut() {
+            let _ = input.write_all(&cef_ipc::control(0, 0, view.generation));
         }
-        self.input.take();
+        instance.input.take();
         let mut operational = None;
-        if self.child.is_some() {
+        if instance.child.is_some() {
             let until = Instant::now() + Duration::from_secs(2);
             loop {
-                let _ = self.drain_errors();
-                let child = self.child.as_mut().ok_or(WebError::Stopped)?;
+                let _ = instance.drain_errors();
+                let child = instance.child.as_mut().ok_or(WebError::Stopped)?;
                 match child.try_wait() {
                     Ok(Some(status)) => {
-                        if self.terminal.is_some()
+                        if instance.terminal.is_some()
                             && status.code().is_some_and(|code| {
                                 code == 1 || code == i32::from(cef_gpu_frames::FAILURE_EXIT_CODE)
                             })
                         {
                             // Keep a deliberate failure exit for retirement diagnostics.
-                            self.retain_diagnostic(&format!(
+                            instance.retain_diagnostic(&format!(
                                 "CEF helper exited {status} after reported failure\n"
                             ));
                         } else if !status.success() {
                             operational = Some(format!(
                                 "CEF helper exited {status}; {}",
-                                self.product_error_context()
+                                instance.product_error_context(view)
                             ));
                         }
                         break;
                     }
-                    Ok(None) => self.drain_retiring_status(),
+                    Ok(None) => instance.drain_retiring_status(view),
                     Err(error) => {
-                        self.cleanup_failure = Some(error.to_string());
+                        instance.cleanup_failure = Some(error.to_string());
                         return Err(error.into());
                     }
                 }
                 if Instant::now() >= until {
-                    let child = self.child.as_mut().ok_or(WebError::Stopped)?;
+                    let child = instance.child.as_mut().ok_or(WebError::Stopped)?;
                     if let Err(error) = child.kill() {
-                        self.cleanup_failure = Some(error.to_string());
+                        instance.cleanup_failure = Some(error.to_string());
                         return Err(error.into());
                     }
                     if let Err(error) = child.wait() {
-                        self.cleanup_failure = Some(error.to_string());
+                        instance.cleanup_failure = Some(error.to_string());
                         return Err(error.into());
                     }
                     operational =
@@ -1969,27 +1800,28 @@ impl CefSession {
                 std::thread::sleep(Duration::from_millis(5));
             }
         }
-        if self.child.is_some() {
-            self.drain_retiring_status();
+        if instance.child.is_some() {
+            instance.drain_retiring_status(view);
         }
-        self.child.take();
+        instance.child.take();
         let counts = if has_owner {
-            self.terminal_counts()
+            instance.terminal_counts()
         } else {
             ResourceCounts::default()
         };
         if counts.memory_exhausted() || counts.task_limit_reached() {
-            self.recovery_reason = None;
+            instance.recovery_reason = None;
         }
-        if let Some(rooted) = self.rooted.as_mut()
+        if let Some(rooted) = instance.rooted.as_mut()
             && let Some(scope) = rooted.scope.as_ref()
         {
-            let result = match &mut self.contained_scope {
+            let result = match &mut instance.contained_scope {
                 Some(owner) => owner.stop(),
                 None => sandbox::stop_scope(&rooted.recipe.config.tools.systemctl, scope),
             };
             if let Err(error) = result {
-                self.cleanup_failure
+                instance
+                    .cleanup_failure
                     .get_or_insert_with(|| error.to_string());
                 return Err(if counts.memory_exhausted() {
                     WebError::RetirementFailed {
@@ -2000,51 +1832,122 @@ impl CefSession {
                     error
                 });
             }
-            self.contained_scope.take();
+            instance.contained_scope.take();
             rooted.scope.take();
         }
-        self.cleanup_failure = None;
-        self.gpu_worker.take();
-        if let Some(frames) = self.frames.take()
+        instance.cleanup_failure = None;
+        instance.gpu_worker.take();
+        if let Some(frames) = view.frames.take()
             && crate::cef_metrics::enabled()
         {
-            self.retired_host_snapshot.clear();
-            frames.append_trace_snapshot(&mut self.retired_host_snapshot);
+            instance.retired_host_snapshot.clear();
+            frames.append_trace_snapshot(&mut instance.retired_host_snapshot);
         }
-        self.header_bytes.clear();
-        self.pcm_output.take();
-        self.pcm_header.take();
-        self.pcm_header_bytes.clear();
-        self.pcm_payload.clear();
-        self.pcm.clear();
-        self.pcm_frames = 0;
-        self.pending_paint.take();
-        self.priority = crate::cef_control::Priority::default();
-        self.property_transfer = None;
-        self.media = crate::cef_media_wire::Sender::default();
+        instance.header_bytes.clear();
+        instance.pcm_output.take();
+        instance.pcm_header.take();
+        instance.pcm_header_bytes.clear();
+        instance.pcm_payload.clear();
+        instance.pcm.clear();
+        instance.pcm_frames = 0;
+        view.pending_paint.take();
+        instance.priority = crate::cef_control::Priority::default();
+        view.property_transfer = None;
+        view.media = crate::cef_media_wire::Sender::default();
         if counts.memory_exhausted() {
             return Err(WebError::MemoryExhausted);
         }
         if let Some(error) = operational {
-            return Err(self.classify_resource_error(counts, WebError::Browser(error)));
+            return Err(instance.classify_resource_error(counts, WebError::Browser(error)));
         }
         Ok(())
     }
-
-    fn drain_retiring_status(&mut self) {
-        if self.supervisor.final_reason().is_some() {
-            return;
-        }
-        // Free space for Final even while the wrapper is still running.
-        let queued = rustix::io::ioctl_fionread(&self.output).unwrap_or(0) as usize;
-        if queued > 0 {
-            let now = Instant::now();
-            let clock = || (now, crate::audio::monotonic_nanos());
-            let limit = (queued + self.header_bytes.len()).div_ceil(HEADER_BYTES);
-            let _ = self.drain_status(now, clock, limit, false, true);
+}
+impl Instance {
+    fn receive_frame(&mut self, view: &mut View) -> Result<Option<OwnedPaint>, WebError> {
+        match view.receive_frame() {
+            Err(WebError::Io(error)) if frame_transport_disconnected(&error) => {
+                self.observe_frame_disconnect(Instant::now());
+                Ok(None)
+            }
+            other => other,
         }
     }
-
+    fn recycle_paint(&mut self, view: &mut View, paint: OwnedPaint) -> Result<(), WebError> {
+        match view.recycle_paint(paint) {
+            Err(WebError::Io(error)) if frame_transport_disconnected(&error) => {
+                // Recycling released the local lease. Reconcile this disconnect
+                // with the helper's typed copy fault and the supervisor in poll.
+                self.observe_frame_disconnect(Instant::now());
+                Ok(())
+            }
+            other => other,
+        }
+    }
+    fn recovery_reason(&self) -> Option<CefRecoveryReason> {
+        if self.cleanup_failure.is_some() {
+            None
+        } else {
+            self.recovery_reason
+        }
+    }
+    fn document_state(&self, view: &View) -> crate::CefDocumentState {
+        let state = view.frames.as_ref().map_or_else(
+            || {
+                crate::CefDocumentState::Pending(crate::CefFrameIdentity::new(
+                    self.id,
+                    self.epoch,
+                    view.generation,
+                    0,
+                    0,
+                ))
+            },
+            crate::cef_frames::FrameReceiver::document_state,
+        );
+        if self.terminal.is_some()
+            || self.child.is_none()
+            || self.supervisor.final_reason().is_some()
+            || state.identity().viewport_generation() != view.generation
+        {
+            crate::CefDocumentState::Pending(state.identity().with_generation(view.generation))
+        } else {
+            state
+        }
+    }
+    fn diagnostics(&self, view: &View) -> String {
+        let mut output = String::new();
+        self.stop_diagnostics.append_unverified(&mut output);
+        if crate::cef_metrics::enabled() {
+            use std::fmt::Write as _;
+            let _ = writeln!(
+                output,
+                "CEF-trace-collected elapsed_ns={}",
+                self.started.elapsed().as_nanos()
+            );
+            self.helper_snapshots.append(&mut output);
+            if let Some(frames) = &view.frames {
+                frames.append_trace_snapshot(&mut output);
+            } else if !self.retired_host_snapshot.is_empty() {
+                output.push_str(&self.retired_host_snapshot);
+            } else {
+                output.push_str(
+                    "CEF-trace-snapshot source=host side=pread missing=true receiver_absent=true\n",
+                );
+            }
+        }
+        output.push_str(&String::from_utf8_lossy(&self.diagnostics));
+        output
+    }
+    /// The recovery recipe of a rooted launch, for in-place updates.
+    fn recipe_mut(&mut self) -> Option<&mut LaunchRecipe> {
+        self.rooted.as_mut().map(|rooted| &mut rooted.recipe)
+    }
+    /// The owned systemd scope until `stop` confirmed it gone.
+    fn scope(&self) -> Option<&str> {
+        self.rooted
+            .as_ref()
+            .and_then(|rooted| rooted.scope.as_deref())
+    }
     /// Appends one host-side line under the same 64 KiB bound as helper stderr.
     fn retain_diagnostic(&mut self, line: &str) {
         self.diagnostics.extend_from_slice(line.as_bytes());
@@ -2056,47 +1959,21 @@ impl CefSession {
             self.diagnostics.drain(..discarded);
         }
     }
-
     fn initialized(&self) -> bool {
         self.heartbeat.is_some() || self.first_paint.is_some()
     }
-
     fn last_ui_progress(&self) -> Option<Instant> {
         // The first paint starts the steady-state watchdog. Only an actual
         // heartbeat can keep it alive after that.
         self.first_paint
             .map(|first| self.heartbeat.map_or(first, |beat| beat.max(first)))
     }
-
-    fn note_frame_path_failure(&mut self, error: &WebError) {
-        let fallback_authorized = match self.recovery_reason {
-            Some(CefRecoveryReason::AcceleratedStartupTimeout) => true,
-            Some(CefRecoveryReason::TransportDisconnected) => self.supervisor.frame_path_failed(),
-            _ => false,
-        };
-        if !fallback_authorized || self.gpu_worker.is_none() || self.terminal.is_some() {
-            return;
-        }
-        let Some(reason) = cef_gpu_frames::failure_reason(error) else {
-            return;
-        };
-        self.select_cpu_for_next_launch(reason);
-        // Shutdown wakes the worker even if a wrapper still owns the peer.
-        // Drop joins the worker so the presenter can release its GPU resources.
-        self.gpu_worker.take();
-        if let Some(frames) = &mut self.frames {
-            frames.disable_gpu();
-        }
-        self.pending_paint.take();
-    }
-
     fn select_cpu_for_next_launch(&mut self, reason: &str) {
         self.gpu_fallback_selected = true;
         if let Some(rooted) = &self.rooted {
             rooted.recipe.config.gpu_frames.fall_back(reason);
         }
     }
-
     fn check_gpu_copy_protocol(&mut self) -> Result<(), WebError> {
         if let Some(error) = self
             .gpu_worker
@@ -2109,17 +1986,9 @@ impl CefSession {
         }
         Ok(())
     }
-
     fn observe_frame_disconnect(&mut self, now: Instant) {
         self.frame_transport_closed = true;
         self.disconnected_since.get_or_insert(now);
-    }
-
-    fn mark_terminal(&mut self) {
-        self.pointer.stop();
-        self.terminal
-            .get_or_insert_with(|| "CEF session failed; retirement required".to_owned());
-        self.input.take();
     }
     fn open_systemd_events(&mut self) {
         // systemd-run --scope execs the supervisor in the same owned process.
@@ -2133,7 +2002,6 @@ impl CefSession {
             self.pids_events = Some(pids);
         }
     }
-
     fn capture_terminal_counts(&mut self) -> ResourceCounts {
         // The group is still owned here, but systemd may already have removed it.
         let (memory, pids) = self.contained_scope.as_ref().map_or(
@@ -2148,7 +2016,6 @@ impl CefSession {
         self.known_host_counts = self.known_host_counts.max(current);
         current
     }
-
     fn terminal_counts(&mut self) -> ResourceCounts {
         let current = self.capture_terminal_counts();
         if current.complete() {
@@ -2158,16 +2025,13 @@ impl CefSession {
                 .max(self.supervisor.final_counts().unwrap_or_default())
         }
     }
-
     fn host_within_limits(&mut self) -> bool {
         self.capture_terminal_counts().within_limits()
     }
-
     fn classify_terminal_error(&mut self, error: WebError) -> WebError {
         let counts = self.terminal_counts();
         self.classify_resource_error(counts, error)
     }
-
     fn classify_resource_error(&mut self, counts: ResourceCounts, error: WebError) -> WebError {
         if counts.memory_exhausted() {
             self.recovery_reason = None;
@@ -2183,7 +2047,6 @@ impl CefSession {
             error
         }
     }
-
     fn accept_scope_ready(&mut self, header: Header) -> Result<(), WebError> {
         let pid = u32::try_from(header.sequence)
             .map_err(|_| WebError::Limit("invalid supervisor PID"))?;
@@ -2222,15 +2085,272 @@ impl CefSession {
         self.caps_verified = true;
         Ok(())
     }
-
-    fn health(&mut self) -> Result<(), WebError> {
-        self.health_with_clock(|| {
+    fn observe_pcm_epoch(&mut self, epoch: u64) {
+        if epoch > self.pcm_generation {
+            self.pcm.clear();
+            self.pcm_frames = 0;
+            self.pcm_packet_sequence = 0;
+            self.pcm_received_frames = 0;
+            self.pcm_emitted_frames = 0;
+            self.pcm_generation = epoch;
+        }
+    }
+    fn gpu_exit_error(&self) -> WebError {
+        self.gpu_fault
+            .as_deref()
+            .map_or_else(cef_gpu_frames::exit_failure, cef_gpu_frames::failure)
+    }
+    fn drain_errors(&mut self) -> Result<(), WebError> {
+        self.drain_errors_observing(|_| {})
+    }
+    // Narrow injection point for the old blocking forward in the owned-pipe test.
+    // Production supplies no writer; this method only reads already-NONBLOCK input.
+    fn drain_errors_observing(&mut self, mut observe: impl FnMut(&[u8])) -> Result<(), WebError> {
+        for _ in 0..16 {
+            let mut bytes = [0; 4096];
+            match self.errors.read(&mut bytes) {
+                Ok(0) => {
+                    self.stderr_eof = true;
+                    break;
+                }
+                Ok(count) => {
+                    // Capture diagnostic-only stop reports before budgets, synchronous trace
+                    // forwarding or rolling-tail truncation; never alter recovery eligibility.
+                    self.stop_diagnostics.feed(&bytes[..count]);
+                    if let Some(rate) = self.error_rate.as_mut() {
+                        rate.charge(Instant::now(), count as u64)?;
+                    } else {
+                        self.error_bytes = self
+                            .error_bytes
+                            .checked_add(count)
+                            .ok_or(WebError::Limit("CEF stderr count overflow"))?;
+                        if self.error_bytes > 1024 * 1024 {
+                            return Err(WebError::Limit("CEF stderr byte budget"));
+                        }
+                    }
+                    if crate::cef_metrics::enabled() {
+                        self.helper_snapshots.feed(&bytes[..count]);
+                    }
+                    observe(&bytes[..count]);
+                    self.diagnostics.extend_from_slice(&bytes[..count]);
+                    if self.diagnostics.len() > 65536 {
+                        let discarded = self.diagnostics.len() - 65536;
+                        self.diagnostic_tail_discarded = self
+                            .diagnostic_tail_discarded
+                            .saturating_add(discarded as u64);
+                        self.diagnostics.drain(..discarded);
+                    }
+                }
+                Err(error) if error.kind() == ErrorKind::WouldBlock => break,
+                Err(error) => return Err(error.into()),
+            }
+        }
+        Ok(())
+    }
+    fn mark_terminal(&mut self, view: &mut View) {
+        view.pointer.stop();
+        self.terminal
+            .get_or_insert_with(|| "CEF session failed; retirement required".to_owned());
+        self.input.take();
+    }
+    fn flush_priority(&mut self, view: &mut View) -> Result<bool, WebError> {
+        if self.disconnected_since.is_some() || self.supervisor.closing() {
+            return Ok(false); // Retain accepted controls; only status may authorize retirement.
+        }
+        if !self.priority.pending() {
+            return Ok(true);
+        }
+        let result = self
+            .priority
+            .flush(self.input.as_mut().ok_or(WebError::Stopped)?);
+        match result {
+            Err(WebError::Io(error)) if error.kind() == ErrorKind::BrokenPipe => {
+                self.disconnected_since.get_or_insert_with(Instant::now);
+                Ok(false)
+            }
+            Err(error) => {
+                self.mark_terminal(view);
+                Err(error)
+            }
+            result => result,
+        }
+    }
+    fn write_spectrum(
+        &mut self,
+        view: &mut View,
+        bytes: &[u8; crate::audio::SPECTRUM_CONTROL_BYTES],
+    ) -> Result<bool, WebError> {
+        // The owned Linux pipe is nonblocking and this fixed message is below
+        // PIPE_BUF, so write is all-or-WouldBlock, never a fragmented command.
+        match self.input.as_mut().ok_or(WebError::Stopped)?.write(bytes) {
+            Ok(count) if count == bytes.len() => Ok(true),
+            Err(error) if error.kind() == ErrorKind::WouldBlock => Ok(false),
+            Err(error) if error.kind() == ErrorKind::BrokenPipe => {
+                self.disconnected_since.get_or_insert_with(Instant::now);
+                Ok(false)
+            }
+            Err(error) => {
+                self.mark_terminal(view);
+                Err(error.into())
+            }
+            _ => {
+                self.mark_terminal(view);
+                Err(WebError::Limit("partial atomic spectrum command"))
+            }
+        }
+    }
+    fn service_activity(&mut self, view: &mut View, now: Instant) -> Result<(), WebError> {
+        // Startup readiness owns the wait before the first Ready, but only
+        // while the startup budget runs. The ACK budget measures elapsed time
+        // from Ready, the first ACK or the end of that budget.
+        let elapsed = view
+            .activity_clock_from
+            .map_or(Duration::ZERO, |ready| now.saturating_duration_since(ready));
+        if let Some(control) = view.activity.control(self.started + elapsed)? {
+            self.priority.activity(control);
+        }
+        Ok(())
+    }
+    fn service_properties(&mut self, view: &mut View) -> Result<(), WebError> {
+        self.refresh_pointer(view)?;
+        if !self.flush_priority(view)? {
+            return Ok(());
+        }
+        if let Err(error) = view
+            .pointer
+            .flush(self.input.as_mut().ok_or(WebError::Stopped)?)
+        {
+            if matches!(&error, WebError::Io(io) if io.kind() == ErrorKind::BrokenPipe) {
+                self.disconnected_since.get_or_insert_with(Instant::now);
+                return Ok(());
+            }
+            self.mark_terminal(view);
+            return Err(error);
+        }
+        // Four atomic packets per turn, at most16KiB copied, never write_all. A
+        // partial snapshot stays one transfer; latest desired replaces only the
+        // not-yet-started successor so command framing cannot interleave chunks.
+        let mut packet = [0; crate::cef_property_wire::PACKET];
+        for _ in 0..4 {
+            let Some(transfer) = view.property_transfer.as_mut() else {
+                break;
+            };
+            let size = transfer.packet(&mut packet);
+            match self
+                .input
+                .as_mut()
+                .ok_or(WebError::Stopped)?
+                .write(&packet[..size])
+            {
+                Ok(count) if count == size => {
+                    if transfer.sent(size) {
+                        let completed = transfer.revision();
+                        view.property_transfer = self
+                            .properties
+                            .as_ref()
+                            .filter(|desired| desired.revision > completed)
+                            .map(|desired| {
+                                crate::cef_property_wire::Transfer::new(
+                                    desired.revision,
+                                    std::sync::Arc::clone(&desired.snapshot),
+                                )
+                            });
+                    }
+                }
+                Err(error)
+                    if matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted) =>
+                {
+                    break;
+                }
+                Err(error) if error.kind() == ErrorKind::BrokenPipe => {
+                    self.disconnected_since.get_or_insert_with(Instant::now);
+                    break;
+                }
+                Err(error) => return Err(error.into()),
+                _ => return Err(WebError::Limit("partial atomic property control")),
+            }
+        }
+        Ok(())
+    }
+    fn service_media(&mut self, view: &mut View, now: Instant) -> Result<(), WebError> {
+        if !view.activity.active()
+            || self.priority.pending()
+            || view.pointer.pending()
+            || view.property_transfer.is_some()
+            || !view.media.pending()
+        {
+            return Ok(());
+        }
+        let input = self.input.as_mut().ok_or(WebError::Stopped)?;
+        // Send at most one small packet into an empty pipe. This reserves
+        // space for the next urgent control even on a one-page Linux pipe.
+        let idle = rustix::io::ioctl_fionread(&*input).is_ok_and(|bytes| bytes == 0);
+        match view.media.try_write(now, idle, input) {
+            Err(WebError::Io(error)) if error.kind() == ErrorKind::BrokenPipe => {
+                self.disconnected_since.get_or_insert(now);
+                Ok(())
+            }
+            result => result,
+        }
+    }
+    fn refresh_pointer(&mut self, view: &mut View) -> Result<(), WebError> {
+        if self.terminal.is_some() || self.child.is_none() || self.input.is_none() {
+            view.pointer.stop();
+            return Ok(());
+        }
+        let state = self.document_state(view);
+        if let Err(error) = view.pointer.observe(state) {
+            self.mark_terminal(view);
+            return Err(error);
+        }
+        if let Some(rooted) = self.rooted.as_mut() {
+            rooted.recipe.pointer_ordinal = view.pointer.ordinal();
+        }
+        Ok(())
+    }
+    fn note_frame_path_failure(&mut self, view: &mut View, error: &WebError) {
+        let fallback_authorized = match self.recovery_reason {
+            Some(CefRecoveryReason::AcceleratedStartupTimeout) => true,
+            Some(CefRecoveryReason::TransportDisconnected) => self.supervisor.frame_path_failed(),
+            _ => false,
+        };
+        if !fallback_authorized || self.gpu_worker.is_none() || self.terminal.is_some() {
+            return;
+        }
+        let Some(reason) = cef_gpu_frames::failure_reason(error) else {
+            return;
+        };
+        self.select_cpu_for_next_launch(reason);
+        // Shutdown wakes the worker even if a wrapper still owns the peer.
+        // Drop joins the worker so the presenter can release its GPU resources.
+        self.gpu_worker.take();
+        if let Some(frames) = &mut view.frames {
+            frames.disable_gpu();
+        }
+        view.pending_paint.take();
+    }
+    fn drain_retiring_status(&mut self, view: &mut View) {
+        if self.supervisor.final_reason().is_some() {
+            return;
+        }
+        // Free space for Final even while the wrapper is still running.
+        let queued = rustix::io::ioctl_fionread(&self.output).unwrap_or(0) as usize;
+        if queued > 0 {
+            let now = Instant::now();
+            let clock = || (now, crate::audio::monotonic_nanos());
+            let limit = (queued + self.header_bytes.len()).div_ceil(HEADER_BYTES);
+            let _ = self.drain_status(view, now, clock, limit, false, true);
+        }
+    }
+    fn health(&mut self, view: &mut View) -> Result<(), WebError> {
+        self.health_with_clock(view, || {
             let kernel = crate::audio::monotonic_nanos();
             (Instant::now(), kernel)
         })
     }
     fn drain_status(
         &mut self,
+        view: &mut View,
         now: Instant,
         mut clock: impl FnMut() -> (Instant, u64),
         limit: usize,
@@ -2289,12 +2409,15 @@ impl CefSession {
                     self.disconnected_since.get_or_insert(now);
                 }
                 8 if self.caps_verified => {
-                    self.accept_activity(crate::cef_activity::Reply {
-                        serial: header.sequence,
-                        paused: header.height == 1,
-                        paint_floor: header.nanos,
-                        pcm_epoch: header.generation,
-                    })?;
+                    self.accept_activity(
+                        view,
+                        crate::cef_activity::Reply {
+                            serial: header.sequence,
+                            paused: header.height == 1,
+                            paint_floor: header.nanos,
+                            pcm_epoch: header.generation,
+                        },
+                    )?;
                 }
                 6 if self.caps_verified => {
                     let desired = self
@@ -2303,7 +2426,7 @@ impl CefSession {
                         .ok_or(WebError::Limit("unexpected user property status"))?
                         .revision;
                     if header.sequence > desired
-                        || self
+                        || view
                             .property_observed
                             .is_some_and(|(doc, revision, applied)| {
                                 header.generation < doc
@@ -2316,7 +2439,7 @@ impl CefSession {
                     {
                         return Err(WebError::Limit("stale user property status"));
                     }
-                    self.property_observed =
+                    view.property_observed =
                         Some((header.generation, header.sequence, header.nanos == 1));
                 }
                 7 if self.caps_verified || reaped || retiring => {
@@ -2348,9 +2471,9 @@ impl CefSession {
         }
         Ok(status_drained)
     }
-
     fn health_with_clock(
         &mut self,
+        view: &mut View,
         mut clock: impl FnMut() -> (Instant, u64),
     ) -> Result<(), WebError> {
         if let Some(error) = &self.terminal {
@@ -2373,13 +2496,14 @@ impl CefSession {
             self.capture_terminal_counts();
             self.disconnected_since.get_or_insert(now);
         }
-        let mut status_drained = self.drain_status(now, &mut clock, 4, exited.is_some(), false)?;
+        let mut status_drained =
+            self.drain_status(view, now, &mut clock, 4, exited.is_some(), false)?;
         let (now, kernel_now) = clock();
         if self.deadline.is_some_and(|deadline| now >= deadline) {
             return Err(WebError::Limit("CEF session deadline exceeded"));
         }
         if self.first_paint.is_none()
-            && self.activity.status() == crate::CefBrowserActivityStatus::Paused
+            && view.activity.status() == crate::CefBrowserActivityStatus::Paused
         {
             self.startup_paused_since_ns.get_or_insert(kernel_now);
         } else if let Some(since) = self.startup_paused_since_ns.take() {
@@ -2392,7 +2516,7 @@ impl CefSession {
         if startup_expired {
             // Readiness no longer bounds a pause sent before Ready: a paint
             // can precede Ready, which the host may then never observe.
-            self.activity_clock_from.get_or_insert(now);
+            view.activity_clock_from.get_or_insert(now);
         }
         let accelerated_startup_expired = startup_expired
             && self.gpu_worker.is_some()
@@ -2440,7 +2564,7 @@ impl CefSession {
             let gpu_exit = self.gpu_worker.is_some() && self.supervisor.frame_path_failed();
             let reason = reason.or(gpu_exit.then_some(CefRecoveryReason::TransportDisconnected));
             let Some(reason) = reason.filter(|_| self.caps_verified && within_limits) else {
-                return Err(self.closed_error());
+                return Err(self.closed_error(view));
             };
             if !status_drained {
                 if self.disconnected_since.is_some_and(|since| {
@@ -2448,7 +2572,7 @@ impl CefSession {
                 }) {
                     return Ok(());
                 }
-                return Err(self.closed_error());
+                return Err(self.closed_error(view));
             }
             // Only a previously deferred PCM continuation is bound here. The
             // first observation of already-buffered complete Final facts stays valid.
@@ -2458,12 +2582,12 @@ impl CefSession {
                 })
                 && !self.supervisor.waiting(kernel)
             {
-                return Err(self.closed_error());
+                return Err(self.closed_error(view));
             }
             // A buffered Final cannot hide already queued PCM truncation. Keep
             // the original bounded parser work; an unfinished non-EOF packet is
             // pending, not automatically malformed or eligible for recreation.
-            let drained = self.drain_pcm()?;
+            let drained = self.drain_pcm(view)?;
             let (observed, kernel) = clock();
             if self.deadline.is_some_and(|deadline| observed >= deadline) {
                 return Err(WebError::Limit("CEF session deadline exceeded"));
@@ -2475,7 +2599,7 @@ impl CefSession {
                 })
                 && !self.supervisor.waiting(kernel)
             {
-                return Err(self.closed_error());
+                return Err(self.closed_error(view));
             }
             if !drained || self.pcm_header.is_some() || !self.pcm_header_bytes.is_empty() {
                 self.final_pcm_deferred = true;
@@ -2485,20 +2609,20 @@ impl CefSession {
                 {
                     return Ok(());
                 }
-                return Err(self.closed_error());
+                return Err(self.closed_error(view));
             }
             self.recovery_reason = Some(reason);
             if gpu_exit {
                 return Err(self.gpu_exit_error());
             }
-            return Err(self.closed_error());
+            return Err(self.closed_error(view));
         }
         if self.caps_verified && self.supervisor.closing() {
             if self.supervisor.waiting(kernel_now) {
                 return Ok(());
             }
             // Missing Final or a denied first cause cannot become heartbeat recovery.
-            return Err(self.closed_error());
+            return Err(self.closed_error(view));
         }
         if let Some(status) = exited {
             // systemd-run can exit before its already-written status bytes are
@@ -2508,14 +2632,14 @@ impl CefSession {
                 return Ok(());
             }
             if !status_drained {
-                return Err(self.closed_error());
+                return Err(self.closed_error(view));
             }
             use std::os::unix::process::ExitStatusExt;
             if self.gpu_worker.is_some()
                 && status.code() == Some(i32::from(cef_gpu_frames::FAILURE_EXIT_CODE))
             {
                 // Only an accepted Final can authorize recovery from a GPU exit.
-                self.drain_pcm()?;
+                self.drain_pcm(view)?;
                 return Err(self.gpu_exit_error());
             }
             let mut reason = None;
@@ -2533,22 +2657,22 @@ impl CefSession {
                 }
             }
             if let Some(reason) = reason
-                && self.drain_pcm()?
+                && self.drain_pcm(view)?
                 && self.pcm_header.is_none()
                 && self.pcm_header_bytes.is_empty()
             {
                 self.recovery_reason = Some(reason);
             }
-            return Err(self.closed_error());
+            return Err(self.closed_error(view));
         }
         if let Some(since) = self.disconnected_since {
             if now.duration_since(since) > cef_caps::supervisor::DELIVERY {
-                return Err(self.closed_error());
+                return Err(self.closed_error(view));
             }
             return Ok(());
         }
         if timeout_pending
-            && let Some(frames) = &self.frames
+            && let Some(frames) = &view.frames
             && frames.transport_eof()?
         {
             // poll_frame may be holding a canvas or about to hit a watchdog
@@ -2558,8 +2682,8 @@ impl CefSession {
         }
         // Classify buffered supervisor facts before any outgoing command can
         // encounter a closed reader. A valid Closing above sends nothing further.
-        self.service_activity(Instant::now())?;
-        self.service_properties()?;
+        self.service_activity(view, Instant::now())?;
+        self.service_properties(view)?;
         if self.disconnected_since.is_some() {
             return Ok(());
         }
@@ -2585,14 +2709,14 @@ impl CefSession {
         if self.disconnected_since.is_some() {
             return Ok(());
         }
-        self.service_media(now)?;
+        self.service_media(view, now)?;
         if self.disconnected_since.is_some() {
             return Ok(());
         }
         let mut clean_accelerated_ipc = false;
         if accelerated_startup_expired && self.caps_verified {
             let pcm_drained = if first_paint_expired {
-                let drained = self.drain_pcm()?;
+                let drained = self.drain_pcm(view)?;
                 if self.disconnected_since.is_some() {
                     // A clean EOF starts supervisor reconciliation, even when
                     // the PCM parser has no partial record left to check.
@@ -2605,24 +2729,24 @@ impl CefSession {
             let grace_deadline_ns = self
                 .startup_deadline_ns
                 .saturating_add(ACCELERATED_FIRST_PAINT_GRACE_NS);
-            if self.frames.is_some() && clock().1 < grace_deadline_ns {
+            if view.frames.is_some() && clock().1 < grace_deadline_ns {
                 // A queued publication may resolve the deadline or prove a
                 // protocol failure, including after a CPU seed was delivered.
                 // A staged paint holds the receiver's only canvas lease.
-                if self.pending_paint.is_none()
-                    && let Some(frame) = self.receive_frame()?
+                if view.pending_paint.is_none()
+                    && let Some(frame) = self.receive_frame(view)?
                 {
-                    self.record_paint_progress(&frame);
-                    if self.accepts_paint(&frame) {
-                        self.pending_paint = Some(frame);
+                    self.record_paint_progress(view, &frame);
+                    if view.accepts_paint(&frame) {
+                        view.pending_paint = Some(frame);
                     } else {
-                        self.recycle_paint(frame)?;
+                        self.recycle_paint(view, frame)?;
                     }
                     if first_paint_expired || self.gpu_ready {
                         return Ok(());
                     }
                 }
-                if self.frame_transport_closed || self.paint_update_waiting() {
+                if self.frame_transport_closed || view.paint_update_waiting() {
                     // The bounded receiver may need another poll to finish.
                     return Ok(());
                 }
@@ -2638,7 +2762,7 @@ impl CefSession {
         }
         if first_paint_expired {
             let accelerated = clean_accelerated_ipc && self.host_within_limits();
-            return Err(self.first_paint_timeout_error(accelerated, clock));
+            return Err(self.first_paint_timeout_error(view, accelerated, clock));
         }
         if heartbeat_expired {
             if self.header_bytes.is_empty() && self.host_within_limits() {
@@ -2648,14 +2772,80 @@ impl CefSession {
                 "CEF UI heartbeat timeout (caps={}, initialized={}): {}",
                 self.caps_verified,
                 self.initialized(),
-                self.product_error_context()
+                self.product_error_context(view)
             )));
         }
         Ok(())
     }
-
+    fn poll_inner(&mut self, view: &mut View) -> Result<CefPoll, WebError> {
+        if self.child.is_none() {
+            return Ok(CefPoll::Stopped);
+        }
+        self.health(view)?;
+        // Health owns the disconnect window, including validation of the status
+        // and PCM tails. A closed frame peer cannot open Ready.
+        if !self.caps_verified
+            || self.frame_transport_closed
+            || self.gpu_fault.is_some()
+            || self.supervisor.final_reason().is_some()
+        {
+            return Ok(CefPoll::Pending);
+        }
+        if let Some(frame) = view.pending_paint.take() {
+            return Ok(CefPoll::Frame(frame));
+        }
+        Ok(self
+            .receive_frame(view)?
+            .map_or(CefPoll::Pending, CefPoll::Frame))
+    }
+    fn accept_activity(
+        &mut self,
+        view: &mut View,
+        reply: crate::cef_activity::Reply,
+    ) -> Result<(), WebError> {
+        view.activity.acknowledge(reply)?;
+        // A pause ACK proves the helper published Ready even if the ordered
+        // frame channel has not delivered the barrier to the host yet.
+        let now = Instant::now();
+        view.activity_clock_from.get_or_insert(now);
+        self.pcm.clear();
+        self.pcm_frames = 0;
+        // Status and PCM use independent pipes. Never rewind a new epoch already
+        // consumed/discarded while pending before this applied ACK arrived.
+        self.observe_pcm_epoch(reply.pcm_epoch);
+        self.spectrum_sent = None;
+        self.service_activity(view, now)
+    }
+    fn product_error_context(&self, view: &View) -> String {
+        error_context(
+            crate::cef_metrics::enabled(),
+            || self.diagnostics(view),
+            || {
+                let mut caps = String::new();
+                self.stop_diagnostics.append_unverified(&mut caps);
+                compact_trace_error_context(
+                    &self.diagnostics,
+                    &caps,
+                    self.caps_verified,
+                    self.initialized(),
+                    self.stderr_eof,
+                    self.diagnostic_tail_discarded,
+                )
+            },
+        )
+    }
+    fn closed_error(&self, view: &View) -> WebError {
+        if let Some(fault) = &self.gpu_fault {
+            return cef_gpu_frames::failure(fault);
+        }
+        WebError::Browser(format!(
+            "CEF helper closed IPC during header/payload; {}",
+            self.product_error_context(view)
+        ))
+    }
     fn first_paint_timeout_error(
         &mut self,
+        view: &View,
         accelerated: bool,
         clock: impl FnOnce() -> (Instant, u64),
     ) -> WebError {
@@ -2663,7 +2853,7 @@ impl CefSession {
         let tail = first_paint_stderr_tail(&self.diagnostics);
         let reason = format!(
             "CEF authored first paint timeout; stderr_tail=\"{tail}\"; {}",
-            self.product_error_context()
+            self.product_error_context(view)
         );
         if accelerated {
             let (observed, _) = clock();
@@ -2675,67 +2865,16 @@ impl CefSession {
         }
         WebError::Browser(reason)
     }
-
-    fn poll_inner(&mut self) -> Result<CefPoll, WebError> {
-        if self.child.is_none() {
-            return Ok(CefPoll::Stopped);
-        }
-        self.health()?;
-        // Health owns the disconnect window, including validation of the status
-        // and PCM tails. A closed frame peer cannot open Ready.
-        if !self.caps_verified
-            || self.frame_transport_closed
-            || self.gpu_fault.is_some()
-            || self.supervisor.final_reason().is_some()
-        {
-            return Ok(CefPoll::Pending);
-        }
-        if let Some(frame) = self.pending_paint.take() {
-            return Ok(CefPoll::Frame(frame));
-        }
-        Ok(self
-            .receive_frame()?
-            .map_or(CefPoll::Pending, CefPoll::Frame))
-    }
-
-    fn receive_frame(&mut self) -> Result<Option<OwnedPaint>, WebError> {
-        let frames = self.frames.as_mut().ok_or(WebError::Stopped)?;
-        match frames.poll(self.generation, self.viewport.physical_size()) {
-            Ok(Some(frame)) => {
-                if matches!(
-                    frames.document_state(),
-                    crate::CefDocumentState::Ready { .. }
-                ) {
-                    self.activity_clock_from.get_or_insert_with(Instant::now);
-                }
-                Ok(Some(frame))
-            }
-            Err(WebError::Io(error)) if frame_transport_disconnected(&error) => {
-                self.observe_frame_disconnect(Instant::now());
-                Ok(None)
-            }
-            other => other,
-        }
-    }
-
-    fn paint_proves_progress(&self, frame: &OwnedPaint) -> bool {
-        frame.generation == self.generation && frame.sequence > self.activity.paint_floor
-    }
-
-    fn accepts_paint(&self, frame: &OwnedPaint) -> bool {
-        self.activity.active() && self.paint_proves_progress(frame)
-    }
-
-    fn record_paint_progress(&mut self, frame: &OwnedPaint) {
+    fn record_paint_progress(&mut self, view: &View, frame: &OwnedPaint) {
         // A fresh paint proves startup progress even while presentation is paused.
-        if self.paint_proves_progress(frame) {
+        if view.paint_proves_progress(frame) {
             self.gpu_ready |= frame.gpu_slot().is_some();
             self.first_paint.get_or_insert_with(Instant::now);
         }
     }
     // True: available input reached EOF/WouldBlock (partial fields remain explicit).
     // False: the existing bounded parser work ended; more input may be queued.
-    fn drain_pcm(&mut self) -> Result<bool, WebError> {
+    fn drain_pcm(&mut self, view: &View) -> Result<bool, WebError> {
         if self.pcm_output.is_none() || (self.scope().is_some() && !self.caps_verified) {
             return Ok(true);
         }
@@ -2786,43 +2925,19 @@ impl CefSession {
                 .ok_or(WebError::Stopped)?
                 .read(&mut bytes[..remaining.min(32768)])
             {
-                Ok(0) => return Err(self.closed_error()),
+                Ok(0) => return Err(self.closed_error(view)),
                 Ok(count) => self.pcm_payload.extend_from_slice(&bytes[..count]),
                 Err(error) if error.kind() == ErrorKind::WouldBlock => return Ok(true),
                 Err(error) => return Err(error.into()),
             }
             if self.pcm_payload.len() == header.payload as usize {
                 self.pcm_header.take();
-                self.accept_pcm(header)?;
+                self.accept_pcm(view, header)?;
             }
         }
         Ok(false)
     }
-    fn observe_pcm_epoch(&mut self, epoch: u64) {
-        if epoch > self.pcm_generation {
-            self.pcm.clear();
-            self.pcm_frames = 0;
-            self.pcm_packet_sequence = 0;
-            self.pcm_received_frames = 0;
-            self.pcm_emitted_frames = 0;
-            self.pcm_generation = epoch;
-        }
-    }
-    fn accept_activity(&mut self, reply: crate::cef_activity::Reply) -> Result<(), WebError> {
-        self.activity.acknowledge(reply)?;
-        // A pause ACK proves the helper published Ready even if the ordered
-        // frame channel has not delivered the barrier to the host yet.
-        let now = Instant::now();
-        self.activity_clock_from.get_or_insert(now);
-        self.pcm.clear();
-        self.pcm_frames = 0;
-        // Status and PCM use independent pipes. Never rewind a new epoch already
-        // consumed/discarded while pending before this applied ACK arrived.
-        self.observe_pcm_epoch(reply.pcm_epoch);
-        self.spectrum_sent = None;
-        self.service_activity(now)
-    }
-    fn accept_pcm(&mut self, header: Header) -> Result<(), WebError> {
+    fn accept_pcm(&mut self, view: &View, header: Header) -> Result<(), WebError> {
         if !self.local_audio {
             return Err(WebError::Browser(
                 "unsolicited PCM without audio capability".into(),
@@ -2862,7 +2977,7 @@ impl CefSession {
             .sequence
             .checked_add(1)
             .ok_or(WebError::Limit("PCM packet sequence exhausted"))?;
-        if self.activity.active() && header.generation >= self.activity.pcm_epoch {
+        if view.activity.active() && header.generation >= view.activity.pcm_epoch {
             self.pcm.push_back(PcmPacket {
                 header,
                 samples,
@@ -2874,84 +2989,48 @@ impl CefSession {
         }
         Ok(())
     }
-    fn product_error_context(&self) -> String {
-        error_context(
-            crate::cef_metrics::enabled(),
-            || self.diagnostics(),
-            || {
-                let mut caps = String::new();
-                self.stop_diagnostics.append_unverified(&mut caps);
-                compact_trace_error_context(
-                    &self.diagnostics,
-                    &caps,
-                    self.caps_verified,
-                    self.initialized(),
-                    self.stderr_eof,
-                    self.diagnostic_tail_discarded,
-                )
-            },
+}
+impl View {
+    /// Polls the frame stream; a closed transport is returned to the instance.
+    fn receive_frame(&mut self) -> Result<Option<OwnedPaint>, WebError> {
+        let frames = self.frames.as_mut().ok_or(WebError::Stopped)?;
+        let frame = frames.poll(self.generation, self.viewport.physical_size())?;
+        if frame.is_some()
+            && matches!(
+                frames.document_state(),
+                crate::CefDocumentState::Ready { .. }
+            )
+        {
+            self.activity_clock_from.get_or_insert_with(Instant::now);
+        }
+        Ok(frame)
+    }
+    /// Returns a lease; a closed transport is returned to the instance.
+    fn recycle_paint(&mut self, paint: OwnedPaint) -> Result<(), WebError> {
+        let Some(receiver) = self.frames.as_mut() else {
+            return Ok(());
+        };
+        receiver.recycle(paint)
+    }
+    fn activation_state(&self, document: &crate::CefDocumentState) -> crate::CefActivationState {
+        if !matches!(document, crate::CefDocumentState::Ready { .. }) {
+            return crate::CefActivationState::Pending(Some(document.identity()));
+        }
+        self.frames.as_ref().map_or(
+            crate::CefActivationState::Pending(None),
+            crate::cef_frames::FrameReceiver::activation_state,
         )
     }
-    fn closed_error(&self) -> WebError {
-        if let Some(fault) = &self.gpu_fault {
-            return cef_gpu_frames::failure(fault);
-        }
-        WebError::Browser(format!(
-            "CEF helper closed IPC during header/payload; {}",
-            self.product_error_context()
-        ))
+    fn paint_update_waiting(&self) -> bool {
+        self.frames
+            .as_ref()
+            .is_some_and(crate::cef_frames::FrameReceiver::update_waiting)
     }
-    fn gpu_exit_error(&self) -> WebError {
-        self.gpu_fault
-            .as_deref()
-            .map_or_else(cef_gpu_frames::exit_failure, cef_gpu_frames::failure)
+    fn paint_proves_progress(&self, frame: &OwnedPaint) -> bool {
+        frame.generation == self.generation && frame.sequence > self.activity.paint_floor
     }
-    fn drain_errors(&mut self) -> Result<(), WebError> {
-        self.drain_errors_observing(|_| {})
-    }
-    // Narrow injection point for the old blocking forward in the owned-pipe test.
-    // Production supplies no writer; this method only reads already-NONBLOCK input.
-    fn drain_errors_observing(&mut self, mut observe: impl FnMut(&[u8])) -> Result<(), WebError> {
-        for _ in 0..16 {
-            let mut bytes = [0; 4096];
-            match self.errors.read(&mut bytes) {
-                Ok(0) => {
-                    self.stderr_eof = true;
-                    break;
-                }
-                Ok(count) => {
-                    // Capture diagnostic-only stop reports before budgets, synchronous trace
-                    // forwarding or rolling-tail truncation; never alter recovery eligibility.
-                    self.stop_diagnostics.feed(&bytes[..count]);
-                    if let Some(rate) = self.error_rate.as_mut() {
-                        rate.charge(Instant::now(), count as u64)?;
-                    } else {
-                        self.error_bytes = self
-                            .error_bytes
-                            .checked_add(count)
-                            .ok_or(WebError::Limit("CEF stderr count overflow"))?;
-                        if self.error_bytes > 1024 * 1024 {
-                            return Err(WebError::Limit("CEF stderr byte budget"));
-                        }
-                    }
-                    if crate::cef_metrics::enabled() {
-                        self.helper_snapshots.feed(&bytes[..count]);
-                    }
-                    observe(&bytes[..count]);
-                    self.diagnostics.extend_from_slice(&bytes[..count]);
-                    if self.diagnostics.len() > 65536 {
-                        let discarded = self.diagnostics.len() - 65536;
-                        self.diagnostic_tail_discarded = self
-                            .diagnostic_tail_discarded
-                            .saturating_add(discarded as u64);
-                        self.diagnostics.drain(..discarded);
-                    }
-                }
-                Err(error) if error.kind() == ErrorKind::WouldBlock => break,
-                Err(error) => return Err(error.into()),
-            }
-        }
-        Ok(())
+    fn accepts_paint(&self, frame: &OwnedPaint) -> bool {
+        self.activity.active() && self.paint_proves_progress(frame)
     }
 }
 impl Drop for CefSession {
@@ -3053,29 +3132,35 @@ mod tests {
         use std::os::unix::net::UnixStream;
 
         let mut session = CefSession::inert();
-        session.terminal = None;
-        session.first_paint = None;
+        session.instance.terminal = None;
+        session.instance.first_paint = None;
         let (_status_writer, status_reader) = UnixStream::pair().expect("fixture status socket");
         status_reader
             .set_nonblocking(true)
             .expect("nonblocking status socket");
-        session.output = File::from(OwnedFd::from(status_reader));
-        session.input = Some(
+        session.instance.output = File::from(OwnedFd::from(status_reader));
+        session.instance.input = Some(
             File::options()
                 .write(true)
                 .open("/dev/null")
                 .expect("fixture control sink"),
         );
         let warning = "Chromium warning: earlier helper stderr line\n";
-        session.diagnostics = warning.repeat(128).into_bytes();
-        assert!(session.diagnostics.len() >= 4096);
+        session.instance.diagnostics = warning.repeat(128).into_bytes();
+        assert!(session.instance.diagnostics.len() >= 4096);
         let marker = "CEF helper: renderer terminated out of memory [first-paint-tail-marker]";
-        session.diagnostics.extend_from_slice(marker.as_bytes());
-        session.diagnostics.push(b'\n');
+        session
+            .instance
+            .diagnostics
+            .extend_from_slice(marker.as_bytes());
+        session.instance.diagnostics.push(b'\n');
 
-        let now = session.started + Duration::from_secs(31);
+        let now = session.instance.started + Duration::from_secs(31);
         let error = session
-            .health_with_clock(|| (now, Duration::from_secs(31).as_nanos() as u64))
+            .instance
+            .health_with_clock(&mut session.view, || {
+                (now, Duration::from_secs(31).as_nanos() as u64)
+            })
             .expect_err("uninitialized session must report the first-paint timeout");
         let WebError::Browser(message) = &error else {
             panic!("expected a browser error, got {error}");
@@ -3222,7 +3307,12 @@ mod tests {
         WebAssets::open(&root, "index.html").expect("first-party timed project")
     }
     fn snapshot(session: &CefSession) -> Vec<u32> {
-        let pid = session.child.as_ref().expect("owned supervisor").id();
+        let pid = session
+            .instance
+            .child
+            .as_ref()
+            .expect("owned supervisor")
+            .id();
         let mut pids = vec![pid];
         descendants(pid, &mut pids);
         pids
@@ -3327,8 +3417,9 @@ mod tests {
         let until = Instant::now() + Duration::from_secs(8);
         let status = loop {
             assert!(Instant::now() < until, "panic helper bounded failure");
-            session.drain_errors().expect("panic diagnostics");
+            session.instance.drain_errors().expect("panic diagnostics");
             if let Some(status) = session
+                .instance
                 .child
                 .as_mut()
                 .expect("owned child")
@@ -3344,7 +3435,10 @@ mod tests {
             status.signal() == Some(6) || status.code() == Some(134),
             "armed lifetime guard aborts rather than allowing native unload: {status}"
         );
-        session.drain_errors().expect("final panic diagnostic");
+        session
+            .instance
+            .drain_errors()
+            .expect("final panic diagnostic");
         let diagnostic = session.diagnostics();
         assert!(
             diagnostic.contains("injected CEF main-thread panic"),
@@ -3589,6 +3683,7 @@ mod tests {
         }
         let owned_tree = snapshot(&session);
         let owned_scope = session
+            .instance
             .scope()
             .map(str::to_owned)
             .expect("owned capped scope identifier");
@@ -3673,11 +3768,12 @@ mod tests {
         let mut expected_sequence = None;
         while started.elapsed() < Duration::from_millis(800) {
             // Intentionally NO poll_audio/poll_inner/output.read: stdout remains unread.
-            session.drain_errors().expect("diagnostics");
+            session.instance.drain_errors().expect("diagnostics");
             session
-                .drain_pcm()
+                .instance
+                .drain_pcm(&session.view)
                 .expect("separate PCM pipe drains with stdout blocked");
-            while let Some(packet) = session.pcm.pop_front() {
+            while let Some(packet) = session.instance.pcm.pop_front() {
                 if let Some(expected) = expected_sequence {
                     assert_eq!(
                         packet.header.sequence, expected,
@@ -3686,7 +3782,7 @@ mod tests {
                 }
                 expected_sequence = Some(packet.header.sequence + 1);
                 frames += (packet.samples.len() / 2) as u64;
-                session.pcm_frames -= packet.samples.len() / 2 - packet.offset;
+                session.instance.pcm_frames -= packet.samples.len() / 2 - packet.offset;
             }
             std::thread::sleep(Duration::from_millis(1));
         }
@@ -3695,6 +3791,7 @@ mod tests {
         // MAX paint, with the helper bounded by its ACK credits, is the backpressure.
         assert!(
             session
+                .view
                 .frames
                 .as_ref()
                 .expect("project frame transport")
@@ -3787,7 +3884,7 @@ impl CefRetirementDiagnostics {
         identity: crate::CefFrameIdentity,
         stop_error: Option<WebError>,
     ) -> Self {
-        let drain_error = owner.drain_errors().err();
+        let drain_error = owner.instance.drain_errors().err();
         let (text, mut truncated_bytes) = bounded_diagnostic(owner.diagnostics(), 65536);
         let mut error_text = |error: Option<WebError>| {
             error.map(|error| {
@@ -3800,11 +3897,11 @@ impl CefRetirementDiagnostics {
         let drain_error = error_text(drain_error);
         Self {
             identity,
-            elapsed: owner.started.elapsed(),
+            elapsed: owner.instance.started.elapsed(),
             text,
             truncated_bytes,
-            stderr_complete: owner.stderr_eof && drain_error.is_none(),
-            tail_discarded_bytes: owner.diagnostic_tail_discarded,
+            stderr_complete: owner.instance.stderr_eof && drain_error.is_none(),
+            tail_discarded_bytes: owner.instance.diagnostic_tail_discarded,
             stop_error,
             drain_error,
         }
@@ -3903,9 +4000,12 @@ impl RecoveryWork {
         use std::sync::atomic::Ordering;
         if let Some(owner) = self.owner.as_mut() {
             let identity = owner.document_state().identity();
-            let recovery_authorized = owner.recovery_reason.is_some();
+            let recovery_authorized = owner.instance.recovery_reason.is_some();
             let error = owner.stop().err();
-            if owner.child.is_some() || owner.scope().is_some() || owner.cleanup_failure.is_some() {
+            if owner.instance.child.is_some()
+                || owner.instance.scope().is_some()
+                || owner.instance.cleanup_failure.is_some()
+            {
                 let failure = error.as_ref().map_or_else(
                     || "native retirement remains unconfirmed".to_owned(),
                     ToString::to_string,
@@ -3918,7 +4018,7 @@ impl RecoveryWork {
                 };
                 return (status, Some(failure));
             }
-            let recovery_revoked = recovery_authorized && owner.recovery_reason.is_none();
+            let recovery_revoked = recovery_authorized && owner.instance.recovery_reason.is_none();
             let memory_exhausted = matches!(&error, Some(WebError::MemoryExhausted));
             self.retired
                 .push(CefRetirementDiagnostics::collect(owner, identity, error));
@@ -3999,23 +4099,28 @@ impl CefRecovery {
     fn begin(owner: &mut Option<CefSession>, recreate: bool) -> Result<Self, WebError> {
         let session = owner.as_ref().ok_or(WebError::Stopped)?;
         if recreate
-            && (session.cleanup_failure.is_some()
-                || (session.terminal.is_some() && session.recovery_reason.is_none()))
+            && (session.instance.cleanup_failure.is_some()
+                || (session.instance.terminal.is_some()
+                    && session.instance.recovery_reason.is_none()))
         {
             return Err(WebError::Limit(
                 "fatal CEF protocol/resource/cleanup failure cannot recreate",
             ));
         }
-        if recreate && session.rooted.is_none() {
+        if recreate && session.instance.rooted.is_none() {
             return Err(WebError::Limit("fixture recreation unsupported"));
         }
-        let epoch = next_epoch(session.epoch, recreate)?;
+        let epoch = next_epoch(session.instance.epoch, recreate)?;
         let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let (sender, worker) = Self::empty_worker(std::sync::Arc::clone(&cancel))?;
         let work = RecoveryWork {
             retired: RetirementDiagnostics::default(),
-            recipe: session.rooted.as_ref().map(|rooted| rooted.recipe.clone()),
-            viewport: session.viewport,
+            recipe: session
+                .instance
+                .rooted
+                .as_ref()
+                .map(|rooted| rooted.recipe.clone()),
+            viewport: session.view.viewport,
             epoch,
             recreate,
             owner: owner.take(),
@@ -4199,72 +4304,76 @@ impl CefSession {
     fn inert() -> Self {
         let null = File::open("/dev/null").expect("fixture opens /dev/null");
         CefSession {
-            instance: crate::CefSessionInstance::fresh().expect("fixture session instance"),
-            child: None,
-            input: None,
-            output: null.try_clone().expect("fixture duplicates /dev/null"),
-            pcm_output: None,
-            pcm_header_bytes: Vec::new(),
-            pcm_header: None,
-            pcm_payload: Vec::new(),
-            errors: null,
-            header_bytes: Vec::new(),
-            generation: 1,
-            viewport: CefViewport::new([1, 1], 120).expect("1x1 at 120 Hz is a valid viewport"),
-            deadline: None,
-            startup_deadline_ns: CEF_FIRST_PAINT_BUDGET.as_nanos() as u64,
-            startup_paused_since_ns: None,
-            first_paint: Some(Instant::now()),
-            started: Instant::now(),
-            heartbeat: None,
-            heartbeat_sent: Instant::now(),
-            disconnected_since: None,
-            frame_transport_closed: false,
-            supervisor: cef_caps::supervisor::Observed::default(),
-            final_pcm_deferred: false,
-            frames: None,
-            gpu_worker: None,
-            gpu_ready: false,
-            gpu_fallback_selected: false,
-            gpu_fault: None,
-            epoch: 0,
-            terminal: Some("retained owner".to_owned()),
-            recovery_reason: None,
-            cleanup_failure: Some("sticky cleanup failure".to_owned()),
-            rooted: None,
-            diagnostics: Vec::new(),
-            stop_diagnostics: cef_caps::StopDiagnostics::default(),
-            helper_snapshots: crate::cef_metrics::HelperSnapshots::default(),
-            retired_host_snapshot: String::new(),
-            stderr_eof: false,
-            diagnostic_tail_discarded: 0,
-            error_bytes: 0,
-            error_rate: None,
-            contained_scope: None,
-            caps_verified: true,
-            oom_events: None,
-            pids_events: None,
-            known_host_counts: ResourceCounts::default(),
-            spectrum_generation: 0,
-            spectrum_state: crate::AudioState::Paused,
-            spectrum_sent: None,
-            pending_paint: None,
-            pcm: VecDeque::new(),
-            pcm_frames: 0,
-            pcm_generation: 0,
-            pcm_packet_sequence: 0,
-            pcm_chunk_sequence: 0,
-            pcm_received_frames: 0,
-            pcm_emitted_frames: 0,
-            local_audio: false,
-            properties: None,
-            property_transfer: None,
-            property_observed: None,
-            media: crate::cef_media_wire::Sender::default(),
-            priority: crate::cef_control::Priority::default(),
-            activity: crate::cef_activity::Host::default(),
-            activity_clock_from: None,
-            pointer: crate::cef_pointer::Queue::default(),
+            instance: Instance {
+                id: crate::CefSessionInstance::fresh().expect("fixture session instance"),
+                child: None,
+                input: None,
+                output: null.try_clone().expect("fixture duplicates /dev/null"),
+                pcm_output: None,
+                pcm_header_bytes: Vec::new(),
+                pcm_header: None,
+                pcm_payload: Vec::new(),
+                errors: null,
+                header_bytes: Vec::new(),
+                deadline: None,
+                startup_deadline_ns: CEF_FIRST_PAINT_BUDGET.as_nanos() as u64,
+                startup_paused_since_ns: None,
+                first_paint: Some(Instant::now()),
+                started: Instant::now(),
+                heartbeat: None,
+                heartbeat_sent: Instant::now(),
+                disconnected_since: None,
+                frame_transport_closed: false,
+                supervisor: cef_caps::supervisor::Observed::default(),
+                final_pcm_deferred: false,
+                gpu_worker: None,
+                gpu_ready: false,
+                gpu_fallback_selected: false,
+                gpu_fault: None,
+                epoch: 0,
+                terminal: Some("retained owner".to_owned()),
+                recovery_reason: None,
+                cleanup_failure: Some("sticky cleanup failure".to_owned()),
+                rooted: None,
+                diagnostics: Vec::new(),
+                stop_diagnostics: cef_caps::StopDiagnostics::default(),
+                helper_snapshots: crate::cef_metrics::HelperSnapshots::default(),
+                retired_host_snapshot: String::new(),
+                stderr_eof: false,
+                diagnostic_tail_discarded: 0,
+                error_bytes: 0,
+                error_rate: None,
+                contained_scope: None,
+                caps_verified: true,
+                oom_events: None,
+                pids_events: None,
+                known_host_counts: ResourceCounts::default(),
+                spectrum_generation: 0,
+                spectrum_state: crate::AudioState::Paused,
+                spectrum_sent: None,
+                pcm: VecDeque::new(),
+                pcm_frames: 0,
+                pcm_generation: 0,
+                pcm_packet_sequence: 0,
+                pcm_chunk_sequence: 0,
+                pcm_received_frames: 0,
+                pcm_emitted_frames: 0,
+                local_audio: false,
+                properties: None,
+                priority: crate::cef_control::Priority::default(),
+            },
+            view: View {
+                generation: 1,
+                viewport: CefViewport::new([1, 1], 120).expect("1x1 at 120 Hz is a valid viewport"),
+                frames: None,
+                pending_paint: None,
+                property_transfer: None,
+                property_observed: None,
+                media: crate::cef_media_wire::Sender::default(),
+                activity: crate::cef_activity::Host::default(),
+                activity_clock_from: None,
+                pointer: crate::cef_pointer::Queue::default(),
+            },
         }
     }
     /// An owner without a helper whose typed recovery cause is `reason`, as
@@ -4274,9 +4383,9 @@ impl CefSession {
     #[must_use]
     pub fn recoverable_fixture(reason: CefRecoveryReason) -> Self {
         let mut owner = Self::inert();
-        owner.terminal = None;
-        owner.cleanup_failure = None;
-        owner.recovery_reason = Some(reason);
+        owner.instance.terminal = None;
+        owner.instance.cleanup_failure = None;
+        owner.instance.recovery_reason = Some(reason);
         owner
     }
 
@@ -4291,9 +4400,9 @@ impl CefSession {
         counts
             .write_all(b"oom 1\noom_kill 1\n")
             .expect("fixture memory events");
-        owner.oom_events = Some(counts);
-        owner.cleanup_failure = None;
-        owner.child = Some(
+        owner.instance.oom_events = Some(counts);
+        owner.instance.cleanup_failure = None;
+        owner.instance.child = Some(
             Command::new("/usr/bin/true")
                 .spawn()
                 .expect("fixture owns a short-lived CPU child"),
@@ -4308,9 +4417,9 @@ impl CefSession {
         use crate::cef_tools::{CefTools, SandboxTools, ScopeTool};
 
         let mut owner = Self::memory_exhausted_fixture();
-        owner.rooted = Some(Rooted {
+        owner.instance.rooted = Some(Rooted {
             recipe: LaunchRecipe {
-                instance: owner.instance,
+                instance: owner.instance.id,
                 config: CefConfig {
                     helper: PathBuf::new(),
                     runtime: PathBuf::new(),
@@ -4351,19 +4460,19 @@ impl CefSession {
     /// Rejects a session without an active GPU worker or one that fails attestation.
     #[cfg(feature = "test-support")]
     pub fn expire_accelerated_startup_for_test(&mut self) -> Result<(), WebError> {
-        if self.gpu_worker.is_none() || self.gpu_ready {
+        if self.instance.gpu_worker.is_none() || self.instance.gpu_ready {
             return Err(WebError::Limit(
                 "expected an unqualified accelerated session",
             ));
         }
-        while !self.caps_verified {
-            self.health()?;
-            if crate::audio::monotonic_nanos() >= self.startup_deadline_ns {
+        while !self.instance.caps_verified {
+            self.instance.health(&mut self.view)?;
+            if crate::audio::monotonic_nanos() >= self.instance.startup_deadline_ns {
                 return Err(WebError::Limit("CEF scope attestation timed out"));
             }
             std::thread::sleep(Duration::from_millis(2));
         }
-        self.startup_deadline_ns = crate::audio::monotonic_nanos();
+        self.instance.startup_deadline_ns = crate::audio::monotonic_nanos();
         Ok(())
     }
 }
@@ -4436,15 +4545,15 @@ mod recovery_tests {
             child
         }
         let mut reported = inert_owner();
-        reported.child = Some(exited("exit 1"));
+        reported.instance.child = Some(exited("exit 1"));
         reported.stop().expect("fault was already reported");
-        assert!(reported.child.is_none());
+        assert!(reported.instance.child.is_none());
         assert!(reported.diagnostics().contains("after reported failure"));
         reported.stop().expect("repeated stop");
 
         let mut unreported = inert_owner();
-        unreported.terminal = None;
-        unreported.child = Some(exited("exit 1"));
+        unreported.instance.terminal = None;
+        unreported.instance.child = Some(exited("exit 1"));
         let error = unreported.stop().expect_err("first report of the exit");
         assert!(
             matches!(error, WebError::Browser(ref message) if message.starts_with("CEF helper exited ")),
@@ -4452,7 +4561,7 @@ mod recovery_tests {
         );
 
         let mut crashed = inert_owner();
-        crashed.child = Some(exited("kill -ABRT $$"));
+        crashed.instance.child = Some(exited("kill -ABRT $$"));
         let error = crashed
             .stop()
             .expect_err("a crash is not the deliberate exit");
@@ -4480,21 +4589,21 @@ mod recovery_tests {
     #[test]
     fn unverified_stop_report_survives_tail_and_cannot_authorize_recovery() {
         let mut owner = inert_owner();
-        owner.recovery_reason = None;
+        owner.instance.recovery_reason = None;
         let forged = b"WLR_CAPS_STOP1 {\"pid\":1,\"phase\":\"first\",\"first\":\"host_lease_expired\",\"host_age_ms\":5001,\"queued\":0,\"io_errno\":null,\"child_code\":null,\"child_signal\":null,\"oom\":null,\"oom_kill\":null,\"pids_max\":null}\n";
-        owner.stop_diagnostics.bind_verified_pid(1);
-        owner.stop_diagnostics.feed(forged);
-        owner.stop_diagnostics.feed(&vec![b'x'; 100_000]);
-        owner.diagnostics = vec![b'x'; 65536];
+        owner.instance.stop_diagnostics.bind_verified_pid(1);
+        owner.instance.stop_diagnostics.feed(forged);
+        owner.instance.stop_diagnostics.feed(&vec![b'x'; 100_000]);
+        owner.instance.diagnostics = vec![b'x'; 65536];
         let text = owner.diagnostics();
         assert!(text.contains("unverified_caps_stop_first="));
         assert!(text.contains("host_lease_expired"));
         assert_eq!(
-            owner.recovery_reason, None,
+            owner.instance.recovery_reason, None,
             "stderr cannot grant retry authority"
         );
         assert!(
-            owner.child.is_none() && owner.scope().is_none(),
+            owner.instance.child.is_none() && owner.instance.scope().is_none(),
             "diagnostics cannot establish native ownership/retirement"
         );
     }
@@ -4522,13 +4631,13 @@ mod recovery_tests {
     fn steady_heartbeat_watchdog_starts_at_first_paint() {
         let mut owner = inert_owner();
         let now = Instant::now();
-        owner.first_paint = None;
-        owner.heartbeat = Some(now - Duration::from_secs(8));
-        assert_eq!(owner.last_ui_progress(), None);
-        owner.first_paint = Some(now);
-        assert_eq!(owner.last_ui_progress(), Some(now));
-        owner.heartbeat = Some(now + Duration::from_secs(1));
-        assert_eq!(owner.last_ui_progress(), owner.heartbeat);
+        owner.instance.first_paint = None;
+        owner.instance.heartbeat = Some(now - Duration::from_secs(8));
+        assert_eq!(owner.instance.last_ui_progress(), None);
+        owner.instance.first_paint = Some(now);
+        assert_eq!(owner.instance.last_ui_progress(), Some(now));
+        owner.instance.heartbeat = Some(now + Duration::from_secs(1));
+        assert_eq!(owner.instance.last_ui_progress(), owner.instance.heartbeat);
     }
 
     fn native_config() -> CefConfig {
@@ -4645,6 +4754,7 @@ mod recovery_tests {
         owner
             .as_mut()
             .unwrap()
+            .instance
             .recipe_mut()
             .unwrap()
             .config
@@ -4652,10 +4762,22 @@ mod recovery_tests {
         use std::os::unix::fs::MetadataExt;
         let session = owner.as_ref().unwrap();
         let mut descendants = Vec::new();
-        tree(session.child.as_ref().unwrap().id(), &mut descendants);
-        let expected =
-            std::fs::metadata(&session.rooted.as_ref().unwrap().recipe.config.helper).unwrap();
-        let unit = session.scope().unwrap();
+        tree(
+            session.instance.child.as_ref().unwrap().id(),
+            &mut descendants,
+        );
+        let expected = std::fs::metadata(
+            &session
+                .instance
+                .rooted
+                .as_ref()
+                .unwrap()
+                .recipe
+                .config
+                .helper,
+        )
+        .unwrap();
+        let unit = session.instance.scope().unwrap();
         let helper = descendants
             .into_iter()
             .find(|pid| {
@@ -4873,7 +4995,7 @@ mod recovery_tests {
             )
             .unwrap();
             native_frame(&mut owner, geometry_corners);
-            println!("\nDAILY_SCOPE={}", owner.scope().unwrap());
+            println!("\nDAILY_SCOPE={}", owner.instance.scope().unwrap());
             std::io::stdout().flush().unwrap();
             loop {
                 owner.poll_frame().unwrap();
@@ -5011,19 +5133,37 @@ mod activity_pcm_tests {
     #[test]
     fn startup_pause_ack_budget_starts_at_first_ready() {
         let mut owner = recovery_tests::inert_owner();
-        let before_ready = owner.started;
+        let before_ready = owner.instance.started;
         let ready = before_ready + Duration::from_secs(6);
-        owner.activity.request(crate::CefBrowserActivity::Paused);
-        owner.service_activity(before_ready).unwrap();
-        assert!(owner.priority.pending(), "send the pause before Ready");
-        owner.service_activity(ready).unwrap();
-
-        owner.activity_clock_from = Some(ready);
         owner
-            .service_activity(ready + Duration::from_secs(5) - Duration::from_nanos(1))
+            .view
+            .activity
+            .request(crate::CefBrowserActivity::Paused);
+        owner
+            .instance
+            .service_activity(&mut owner.view, before_ready)
+            .unwrap();
+        assert!(
+            owner.instance.priority.pending(),
+            "send the pause before Ready"
+        );
+        owner
+            .instance
+            .service_activity(&mut owner.view, ready)
+            .unwrap();
+
+        owner.view.activity_clock_from = Some(ready);
+        owner
+            .instance
+            .service_activity(
+                &mut owner.view,
+                ready + Duration::from_secs(5) - Duration::from_nanos(1),
+            )
             .unwrap();
         assert!(matches!(
-            owner.service_activity(ready + Duration::from_secs(5)),
+            owner
+                .instance
+                .service_activity(&mut owner.view, ready + Duration::from_secs(5)),
             Err(WebError::Limit(
                 "browser activity applied acknowledgement timeout"
             ))
@@ -5033,33 +5173,56 @@ mod activity_pcm_tests {
     #[test]
     fn first_activity_ack_starts_the_activity_clock() {
         let mut owner = recovery_tests::inert_owner();
-        let started = owner.started;
-        owner.activity.request(crate::CefBrowserActivity::Paused);
-        owner.service_activity(started).unwrap();
-        assert_eq!(owner.activity_clock_from, None);
+        let started = owner.instance.started;
+        owner
+            .view
+            .activity
+            .request(crate::CefBrowserActivity::Paused);
+        owner
+            .instance
+            .service_activity(&mut owner.view, started)
+            .unwrap();
+        assert_eq!(owner.view.activity_clock_from, None);
 
         let before = Instant::now();
         owner
-            .accept_activity(crate::cef_activity::Reply {
-                serial: 1,
-                paused: true,
-                paint_floor: 0,
-                pcm_epoch: 0,
-            })
+            .instance
+            .accept_activity(
+                &mut owner.view,
+                crate::cef_activity::Reply {
+                    serial: 1,
+                    paused: true,
+                    paint_floor: 0,
+                    pcm_epoch: 0,
+                },
+            )
             .unwrap();
         let anchor = owner
+            .view
             .activity_clock_from
             .expect("an applied ACK proves Ready and starts the activity clock");
         assert!(before <= anchor && anchor <= Instant::now());
 
         // The next command measures its ACK budget from that anchor.
-        owner.activity.request(crate::CefBrowserActivity::Active);
-        owner.service_activity(anchor).unwrap();
         owner
-            .service_activity(anchor + Duration::from_secs(5) - Duration::from_nanos(1))
+            .view
+            .activity
+            .request(crate::CefBrowserActivity::Active);
+        owner
+            .instance
+            .service_activity(&mut owner.view, anchor)
+            .unwrap();
+        owner
+            .instance
+            .service_activity(
+                &mut owner.view,
+                anchor + Duration::from_secs(5) - Duration::from_nanos(1),
+            )
             .unwrap();
         assert!(matches!(
-            owner.service_activity(anchor + Duration::from_secs(5)),
+            owner
+                .instance
+                .service_activity(&mut owner.view, anchor + Duration::from_secs(5)),
             Err(WebError::Limit(
                 "browser activity applied acknowledgement timeout"
             ))
@@ -5069,9 +5232,12 @@ mod activity_pcm_tests {
     #[test]
     fn applied_ack_preserves_pcm_epoch_already_observed_on_other_pipe() {
         let mut owner = recovery_tests::inert_owner();
-        owner.local_audio = true;
-        owner.activity.request(crate::CefBrowserActivity::Paused);
-        owner.activity.control(Instant::now()).unwrap();
+        owner.instance.local_audio = true;
+        owner
+            .view
+            .activity
+            .request(crate::CefBrowserActivity::Paused);
+        owner.view.activity.control(Instant::now()).unwrap();
         let packet = |sequence, nanos| Header {
             kind: 4,
             generation: 9,
@@ -5081,33 +5247,50 @@ mod activity_pcm_tests {
             height: 2,
             payload: 16,
         };
-        owner.pcm_payload = vec![0; 16];
-        owner.accept_pcm(packet(0, 0)).unwrap();
-        assert!(owner.pcm.is_empty());
+        owner.instance.pcm_payload = vec![0; 16];
         owner
-            .accept_activity(crate::cef_activity::Reply {
-                serial: 1,
-                paused: true,
-                paint_floor: 12,
-                pcm_epoch: 9,
-            })
+            .instance
+            .accept_pcm(&owner.view, packet(0, 0))
+            .unwrap();
+        assert!(owner.instance.pcm.is_empty());
+        owner
+            .instance
+            .accept_activity(
+                &mut owner.view,
+                crate::cef_activity::Reply {
+                    serial: 1,
+                    paused: true,
+                    paint_floor: 12,
+                    pcm_epoch: 9,
+                },
+            )
             .unwrap();
         assert_eq!(
-            (owner.pcm_packet_sequence, owner.pcm_received_frames),
+            (
+                owner.instance.pcm_packet_sequence,
+                owner.instance.pcm_received_frames
+            ),
             (1, 2)
         );
-        owner.pcm_payload = vec![0; 16];
+        owner.instance.pcm_payload = vec![0; 16];
         owner
-            .accept_pcm(packet(1, crate::audio::pcm_nanos(2).unwrap()))
+            .instance
+            .accept_pcm(&owner.view, packet(1, crate::audio::pcm_nanos(2).unwrap()))
             .unwrap();
         assert_eq!(
-            (owner.pcm_packet_sequence, owner.pcm_received_frames),
+            (
+                owner.instance.pcm_packet_sequence,
+                owner.instance.pcm_received_frames
+            ),
             (2, 4)
         );
-        assert!(owner.pcm.is_empty());
-        owner.observe_pcm_epoch(10);
+        assert!(owner.instance.pcm.is_empty());
+        owner.instance.observe_pcm_epoch(10);
         assert_eq!(
-            (owner.pcm_packet_sequence, owner.pcm_received_frames),
+            (
+                owner.instance.pcm_packet_sequence,
+                owner.instance.pcm_received_frames
+            ),
             (0, 0)
         );
     }
