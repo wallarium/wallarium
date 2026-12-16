@@ -31,6 +31,7 @@ import sys
 import tempfile
 import time
 
+import headless_kwin
 from package_engine import render_launcher
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -79,37 +80,6 @@ def status(engine, state):
     return json.loads(result.stdout)
 
 
-def headless_kwin(temp, tag):
-    """Private XDG tree under `temp` and a headless two-output KWin in it.
-
-    Returns (socket name, XDG environment, KWin process). KWin and kscreen
-    persist output layout, caches and config under XDG directories; all of it
-    stays inside the temporary probe tree. The runtime directory is private
-    too: the KWin socket lives there, and a probe manager publishes its control
-    link (`publish_runtime_link`) there, so it can never take the place of the
-    user's live manager in discovery. Only the user manager's own directory is
-    shared: the manager's `systemctl --user show` reaches systemd through
-    `$XDG_RUNTIME_DIR/systemd/private` (the attestation itself pins
-    /run/user/UID/systemd directly).
-    """
-    socket = f"{tag}-kwin"
-    xdg = {name: str(temp / "xdg" / name.lower()) for name in (
-        "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME", "XDG_STATE_HOME")}
-    xdg["XDG_RUNTIME_DIR"] = str(temp / "run")
-    for path in xdg.values():
-        Path(path).mkdir(parents=True, mode=0o700)
-    runtime = xdg["XDG_RUNTIME_DIR"]
-    require(runtime != os.environ.get("XDG_RUNTIME_DIR"), "runtime directory not isolated")
-    Path(runtime, "systemd").symlink_to(Path(os.environ["XDG_RUNTIME_DIR"], "systemd"))
-    kwin_env = {key: value for key, value in os.environ.items()
-                if key not in ("WAYLAND_DISPLAY", "DISPLAY", "NIRI_SOCKET")} | xdg
-    kwin = subprocess.Popen(
-        ["kwin_wayland", "--virtual", "--output-count", "2", "--width", "640",
-         "--height", "360", "--socket", socket, "--no-lockscreen", "--no-global-shortcuts"],
-        env=kwin_env, stdout=subprocess.DEVNULL, stderr=(temp / "kwin.log").open("w"))
-    return socket, xdg, kwin
-
-
 # Legacy member stages and their control protocol v1 wire names.
 STAGES = {"active": "Active", "waiting-for-output": "Waiting"}
 
@@ -122,13 +92,6 @@ def unit_show(unit):
     text = run("systemctl", "--user", "show", unit, "-p",
                "LoadState,ActiveState,SubState,Result,ExecMainStatus").stdout
     return dict(line.split("=", 1) for line in text.splitlines() if "=" in line)
-
-
-def kscreen(socket, xdg, command):
-    # In-process KWayland backend: talks only to the headless KWin socket.
-    env = dict(os.environ, WAYLAND_DISPLAY=socket, KSCREEN_BACKEND_INPROCESS="1",
-               KSCREEN_BACKEND="KWayland") | xdg
-    run("kscreen-doctor", command, env=env)
 
 
 def wait(predicate, timeout, what):
@@ -198,7 +161,7 @@ def main():
         assignments[1]["fps"] = fps_second
         config.write_text(json.dumps({"version": 10, "assignments": assignments}))
     write_desired(assignment["fps"])
-    socket, xdg, kwin = headless_kwin(temp, tag)
+    socket, xdg, kwin = headless_kwin.start(temp, tag)
     runtime = xdg["XDG_RUNTIME_DIR"]
     state = Path(runtime) / "wallarium/store"
     report = {"unit": unit, "stops": []}
@@ -306,7 +269,7 @@ def main():
         saved = stop("both-active")
         require(assignment_fps(saved["confirmed"], outputs[1]) == old_fps,
                 "old assignment not confirmed before the change")
-        kscreen(socket, xdg, "output.Virtual-1.disable")
+        headless_kwin.kscreen(socket, xdg, "output.Virtual-1.disable")
         write_desired(new_fps)
         start(second_waiting, apply=True)
         saved = stop("absent-changed")
@@ -314,36 +277,32 @@ def main():
                 "new assignment not saved as desired")
         require(assignment_fps(saved["confirmed"], outputs[1]) == old_fps,
                 "a never-presented assignment must not be confirmed")
-        kscreen(socket, xdg, "output.Virtual-1.enable")
+        headless_kwin.kscreen(socket, xdg, "output.Virtual-1.enable")
         start(both_active)
         saved = stop("returned")
         require(assignment_fps(saved["confirmed"], outputs[1]) == new_fps,
                 "the returned monitor did not confirm the new assignment")
 
     try:
-        wait(lambda: Path(runtime, socket).exists(), 20, "headless KWin socket")
+        headless_kwin.wait_socket(socket, xdg, kwin)
         for cycle in range(options.cycles):
             if options.change_assignment:
                 change_cycle(cycle)
                 continue
             start(both_active, apply=cycle == 0)
             if options.unplug:
-                kscreen(socket, xdg, "output.Virtual-1.disable")
+                headless_kwin.kscreen(socket, xdg, "output.Virtual-1.disable")
                 wait(lambda: member_stages(status(engine, state)) == second_waiting, 30,
                      "unplugged member Waiting")
             stop("unplugged" if options.unplug else "both-active")
             if options.unplug:
-                kscreen(socket, xdg, "output.Virtual-1.enable")
+                headless_kwin.kscreen(socket, xdg, "output.Virtual-1.enable")
         print(json.dumps({"ok": True, "unit": unit, "cycles": options.cycles,
                           "stops": len(report["stops"])}))
     finally:
         run("systemctl", "--user", "stop", unit, check=False)
         run("systemctl", "--user", "reset-failed", unit, check=False)
-        kwin.terminate()
-        try:
-            kwin.wait(10)
-        except subprocess.TimeoutExpired:
-            kwin.kill()
+        headless_kwin.stop(kwin)
         (temp / "report.json").write_text(json.dumps(report, indent=2))
         if options.keep:
             print(f"kept {temp}", file=sys.stderr)

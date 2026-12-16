@@ -26,6 +26,9 @@ import sys
 import tempfile
 import time
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import headless_kwin  # noqa: E402
+
 ROOT = Path(__file__).resolve().parent.parent
 OUTPUTS = ["Virtual-0", "Virtual-1"]
 
@@ -114,8 +117,6 @@ def main():
     unit = f"{tag}.service"
     temp = Path(tempfile.mkdtemp(prefix=f"{tag}-"))
     home = temp / "home"
-    runtime = temp / "runtime"
-    runtime.mkdir(mode=0o700)
     (home / ".config").mkdir(parents=True, mode=0o700)
     state = temp / "state"
     assignment = {"project": options.project, "fps": 30,
@@ -127,18 +128,11 @@ def main():
                "groups": [{"id": "desk", "members": OUTPUTS}]}
     config = temp / "desired.json"
     config.write_text(json.dumps(desired))
-    socket = "kwin-probe"
-    xdg = {name: str(temp / "xdg" / name.lower()) for name in (
-        "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME", "XDG_STATE_HOME")}
-    for path in xdg.values():
-        Path(path).mkdir(parents=True, mode=0o700)
+    socket, xdg, kwin = headless_kwin.start(temp, tag)
+    runtime = xdg["XDG_RUNTIME_DIR"]
     base = {key: value for key, value in os.environ.items()
             if key not in ("WAYLAND_DISPLAY", "DISPLAY", "NIRI_SOCKET", "MANAGERPID",
-                           "WLR_CONTROL_SOCKET")} | xdg | {"XDG_RUNTIME_DIR": str(runtime)}
-    kwin = subprocess.Popen(
-        ["kwin_wayland", "--virtual", "--output-count", "2", "--width", "640",
-         "--height", "360", "--socket", socket, "--no-lockscreen", "--no-global-shortcuts"],
-        env=base, stdout=subprocess.DEVNULL, stderr=(temp / "kwin.log").open("w"))
+                           "WLR_CONTROL_SOCKET")} | xdg
     client_env = base | {"HOME": str(home)}
     probe = Probe(engine, state, client_env, unit)
     report = {"unit": unit, "steps": []}
@@ -149,7 +143,7 @@ def main():
         print(json.dumps(entry), flush=True)
 
     try:
-        wait(lambda: (runtime / socket).exists(), 20, "headless KWin socket")
+        headless_kwin.wait_socket(socket, xdg, kwin)
         run("systemd-run", "--user", f"--unit={unit}", "--quiet",
             "-p", "Type=exec", "-p", "Delegate=yes", "-p", "DelegateSubgroup=manager",
             "-p", "KillMode=control-group", "-p", "Restart=no", "-p", "UMask=0077",
@@ -228,11 +222,7 @@ def main():
     finally:
         run("systemctl", "--user", "stop", unit, check=False)
         run("systemctl", "--user", "reset-failed", unit, check=False)
-        kwin.terminate()
-        try:
-            kwin.wait(10)
-        except subprocess.TimeoutExpired:
-            kwin.kill()
+        headless_kwin.stop(kwin)
         (temp / "report.json").write_text(json.dumps(report, indent=2))
         if options.keep:
             print(f"kept {temp}", file=sys.stderr)

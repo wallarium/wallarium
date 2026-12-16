@@ -22,7 +22,7 @@ Per run:
     wp_presentation presented events in the WAYLAND_DEBUG=client trace of that
     output's engine, between the window's byte offsets;
   - GPU busy % (DRM fdinfo drm-engine-* deltas, clients deduplicated) and PSS;
-  - hardware check of the CEF GPU process (helper with --type=gpu-process): its
+  - hardware check of the CEF GPU process (`process_type` gpu-process): its
     DRM fdinfo drivers (i915/xe = hardware), whether libvk_swiftshader / swrast /
     llvmpipe are mapped, the GL/ANGLE switches of its command line. `hardware`
     is true when it has a DRM client on a hardware driver and no software
@@ -88,17 +88,100 @@ def ticks(path):
     return int(fields[11]) + int(fields[12]), int(fields[19])
 
 
+def read_process(pid):
+    """(cpu ticks, start time, Pss KiB, SwapPss KiB) of `pid` from /proc.
+
+    Raises OSError when the process is gone; Pss and SwapPss are None when its
+    smaps_rollup cannot be read.
+    """
+    base = Path(f'/proc/{pid}')
+    cpu, start = ticks(base / 'stat')
+    try:
+        rollup = (base / 'smaps_rollup').read_text()
+    except OSError:
+        return cpu, start, None, None
+    pss, swap = (re.search(rf'^{key}:\s+(\d+)', rollup, re.M) for key in ('Pss', 'SwapPss'))
+    if not pss:
+        return cpu, start, None, None
+    return cpu, start, int(pss[1]), int(swap[1]) if swap else 0
+
+
+def engine_argv(bindir, project, output, duration, cef_runtime):
+    """Command line of one `wallarium background` Web engine on `output`, muted, 30 FPS cap."""
+    return [str(bindir / 'wallarium'), 'background', str(project), '--monitor', output,
+            '--duration', str(duration), '--fps', '30', '--mute', '--presentation-mode', 'source',
+            '--web-helper', str(bindir / 'wlr-cef-helper'), '--web-runtime', str(cef_runtime)]
+
+
+def start_engine(argv, env, log):
+    """Start one engine in its own session, stdout and stderr to the file `log`."""
+    with Path(log).open('wb') as stream:
+        return subprocess.Popen(argv, env=env, stdin=subprocess.DEVNULL, stdout=stream,
+                                stderr=subprocess.STDOUT, start_new_session=True)
+
+
+def stop_engines(procs, known=(), timeout=15):
+    """Stop our engines and everything they started, by PID only; returns PIDs that needed SIGKILL.
+
+    The CEF helper runs in a session of its own (bwrap --new-session), so a
+    process-group signal does not reach it. Descendants are recorded as (PID,
+    start time) before the engines are signalled, together with `known` (seen
+    while sampling, in case an engine died earlier and they were reparented);
+    after the engines exit, any of them still alive gets SIGTERM, then SIGKILL
+    after `timeout` s. A PID whose start time changed is not ours any more.
+    """
+    recorded = set(known)
+    for pid in tree([p.pid for p in procs if p.poll() is None]):
+        try:
+            recorded.add((pid, read_process(pid)[1]))
+        except OSError:
+            pass
+    for p in procs:
+        if p.poll() is None:
+            p.terminate()
+    deadline = time.monotonic() + timeout
+    for p in procs:
+        try:
+            p.wait(timeout=max(0.1, deadline - time.monotonic()))
+        except subprocess.TimeoutExpired:
+            p.kill()
+            p.wait()
+
+    def alive():
+        left = []
+        for pid, start in recorded:
+            try:
+                if read_process(pid)[1] == start:
+                    left.append(pid)
+            except (OSError, ValueError, IndexError):
+                pass
+        return left
+
+    def signal_all(pids, sig):
+        for pid in pids:
+            try:
+                os.kill(pid, sig)
+            except ProcessLookupError:
+                pass
+    left = alive()
+    signal_all(left, signal.SIGTERM)
+    deadline = time.monotonic() + timeout
+    while left and time.monotonic() < deadline:
+        time.sleep(0.2)
+        left = alive()
+    signal_all(left, signal.SIGKILL)
+    return left
+
+
 def snapshot(roots):
     procs, threads, clients = {}, {}, {}
     pss = 0
     for pid in tree(roots):
         base = Path(f'/proc/{pid}')
         try:
-            cpu, start = ticks(base / 'stat')
+            cpu, start, process_pss, _ = read_process(pid)
             procs[(pid, start)] = cpu
-            rollup = (base / 'smaps_rollup').read_text()
-            match = re.search(r'^Pss:\s+(\d+)', rollup, re.M)
-            pss += int(match[1]) if match else 0
+            pss += process_pss or 0
             for task in (base / 'task').iterdir():
                 try:
                     if (task / 'comm').read_text().strip() == 'VizCompositorTh':
@@ -121,30 +204,98 @@ def snapshot(roots):
             'pss_kib': pss}
 
 
+def flag(argv, name):
+    """Value of `--name=VALUE` in a decoded argv, or None."""
+    return next((a.split('=', 1)[1] for a in argv if a.startswith(f'--{name}=')), None)
+
+
+def argv_of(pid):
+    return [a.decode(errors='replace')
+            for a in Path(f'/proc/{pid}/cmdline').read_bytes().split(b'\0') if a]
+
+
+def parent_of(pid):
+    stat = Path(f'/proc/{pid}/stat').read_text()
+    return int(stat[stat.rindex(')') + 2:].split()[1])
+
+
+def process_type(pid, argv):
+    """Chromium process type of `pid` with command line `argv`, None for a browser or non-CEF process.
+
+    A process forked by a zygote keeps the zygote's command line (the helper does
+    not retitle it), so `--type=zygote` alone does not say what it is. A zygote's
+    first fork is the zygote proper (inside the PID namespace) and runs no child
+    IO thread; every forked child process does (`Chrome_ChildIOT`). Among those,
+    the GPU process alone runs `GpuWatchdog` and a renderer alone runs the
+    `Compositor` thread; anything else forked is `zygote-child`.
+    """
+    kind = flag(argv, 'type')
+    if kind != 'zygote':
+        return kind
+    if flag(argv_of(parent_of(pid)), 'type') != 'zygote':
+        return 'zygote'
+    threads = set()
+    for task in Path(f'/proc/{pid}/task').iterdir():
+        try:
+            threads.add((task / 'comm').read_text().strip())
+        except OSError:
+            continue
+    if 'Chrome_ChildIOT' not in threads:
+        return 'zygote'
+    if 'GpuWatchdog' in threads:
+        return 'gpu-process'
+    if 'Compositor' in threads:
+        return 'renderer'
+    return 'zygote-child'
+
+
+GPU_SWITCH = re.compile(r'--(use-gl|use-angle|disable-gpu|enable-unsafe-swiftshader|use-vulkan|'
+                        r'enable-features|ozone-platform)')
+HARDWARE_DRIVERS = {'i915', 'xe', 'amdgpu', 'nouveau', 'nvidia-drm', 'nvidia'}
+
+
 def gpu_process_check(roots):
+    """Hardware check of every CEF GPU process in the trees of `roots`.
+
+    Drivers are the DRM fdinfo `drm-driver` values plus `nvidia` when a
+    /dev/nvidiaN device is open (the proprietary driver's render node fdinfo
+    names no driver). GL/ANGLE switches are the process's own, or for a
+    zygote fork (which keeps the zygote's command line) the browser's, which
+    are the ones the GPU process was configured with.
+    """
     found = []
     for pid in tree(roots):
         base = Path(f'/proc/{pid}')
         try:
-            argv = (base / 'cmdline').read_bytes().split(b'\0')
-            if b'--type=gpu-process' not in argv:
+            argv = argv_of(pid)
+            if process_type(pid, argv) != 'gpu-process':
                 continue
-            drivers = set()
+            drivers, devices = set(), set()
             for fd in (base / 'fdinfo').iterdir():
                 try:
                     text = fd.read_text()
+                    target = os.readlink(base / 'fd' / fd.name)
                 except OSError:
                     continue
                 match = re.search(r'^drm-driver:\s+(\S+)', text, re.M)
                 if match:
                     drivers.add(match[1])
+                if target.startswith(('/dev/dri/', '/dev/nvidia')):
+                    devices.add(target)
+                if re.fullmatch(r'/dev/nvidia\d+', target):
+                    drivers.add('nvidia')
             maps = (base / 'maps').read_bytes()
             software = sorted({m.decode() for m in SOFTWARE.findall(maps)})
-            switches = [a.decode(errors='replace') for a in argv
-                        if re.match(rb'--(use-gl|use-angle|disable-gpu|enable-unsafe-swiftshader|use-vulkan|enable-features|ozone-platform)', a)]
-            found.append({'pid': pid, 'drm_drivers': sorted(drivers), 'software_mapped': software,
-                          'switches': switches,
-                          'hardware': bool(drivers & {'i915', 'xe', 'amdgpu', 'nouveau', 'nvidia-drm'}) and not software})
+            source, owner = 'own', pid
+            while flag(argv_of(owner), 'type') is not None:
+                owner = parent_of(owner)
+            if owner != pid:
+                source = f'browser {owner}'
+            switches = [a for a in argv_of(owner) if GPU_SWITCH.match(a)]
+            found.append({'pid': pid, 'drm_drivers': sorted(drivers), 'devices': sorted(devices),
+                          'software_mapped': software, 'switches': switches,
+                          'switches_from': source,
+                          'hardware': bool(drivers & HARDWARE_DRIVERS) and not software})
         except OSError:
             continue
     return found
@@ -182,14 +333,9 @@ def run(label, bindir, scene, args, out, env):
     try:
         for output in OUTPUTS:
             traces[output] = out / f'{tag}-{output}.log'
-            with traces[output].open('wb') as log:
-                procs.append(subprocess.Popen(
-                    [str(bindir / 'wallarium'), 'background', str(project), '--monitor', output,
-                     '--duration', str(args.warmup + args.measure + 15), '--fps', '30', '--mute',
-                     '--presentation-mode', 'source', '--web-helper', str(bindir / 'wlr-cef-helper'),
-                     '--web-runtime', str(args.cef_runtime)],
-                    env=env, stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT,
-                    start_new_session=True))
+            procs.append(start_engine(
+                engine_argv(bindir, project, output, args.warmup + args.measure + 15, args.cef_runtime),
+                env, traces[output]))
         roots = [p.pid for p in procs]
         time.sleep(args.warmup + 3)
         dead = [p.returncode for p in procs if p.poll() is not None]
@@ -216,15 +362,7 @@ def run(label, bindir, scene, args, out, env):
         row['viz_by_pid'] = {str(k): v for k, v in row['viz_by_pid'].items()}
         return row
     finally:
-        for p in procs:                       # our own PIDs only (process groups we created)
-            if p.poll() is None:
-                os.killpg(p.pid, signal.SIGTERM)
-        for p in procs:
-            try:
-                p.wait(timeout=15)
-            except subprocess.TimeoutExpired:
-                os.killpg(p.pid, signal.SIGKILL)
-                p.wait()
+        stop_engines(procs)
 
 
 def main():

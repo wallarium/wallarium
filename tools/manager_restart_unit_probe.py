@@ -22,12 +22,12 @@ import os
 from pathlib import Path
 import shutil
 import signal
-import subprocess
 import sys
 import tempfile
 import time
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import headless_kwin  # noqa: E402
 from manager_execstop_probe import (  # noqa: E402
     member_stages, render_probe_launcher, require, run, service_recovery, status, wait)
 
@@ -107,23 +107,9 @@ def main():
     desired = {"version": 2, "assignments": [dict(assignment, output=o) for o in outputs],
                "groups": [{"id": "desk", "members": outputs}]}
     (home / ".config/wallarium/desired.json").write_text(json.dumps(desired))
-    socket = f"{tag}-kwin"
-    xdg = {name: str(temp / "xdg" / name.lower()) for name in (
-        "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME", "XDG_STATE_HOME")}
-    xdg["XDG_RUNTIME_DIR"] = str(temp / "run")
-    for path in xdg.values():
-        Path(path).mkdir(parents=True, mode=0o700)
+    socket, xdg, kwin = headless_kwin.start(temp, tag)
     runtime = xdg["XDG_RUNTIME_DIR"]
     state = Path(runtime) / "wallarium/store"
-    require(runtime != os.environ.get("XDG_RUNTIME_DIR"), "runtime directory not isolated")
-    # Only the user manager's own directory is shared, for `systemctl --user`.
-    Path(runtime, "systemd").symlink_to(Path(os.environ["XDG_RUNTIME_DIR"], "systemd"))
-    kwin_env = {key: value for key, value in os.environ.items()
-                if key not in ("WAYLAND_DISPLAY", "DISPLAY", "NIRI_SOCKET")} | xdg
-    kwin = subprocess.Popen(
-        ["kwin_wayland", "--virtual", "--output-count", "2", "--width", "640",
-         "--height", "360", "--socket", socket, "--no-lockscreen", "--no-global-shortcuts"],
-        env=kwin_env, stdout=subprocess.DEVNULL, stderr=(temp / "kwin.log").open("w"))
     both_active = {o: "Active" for o in outputs}
     began = time.time()
     report = {"unit": unit, "properties": dict(properties), "scenarios": []}
@@ -173,7 +159,7 @@ def main():
                 f"{name}: service recovery unsupported: {recovery.get('unsupported_reason')}")
 
     try:
-        wait(lambda: Path(runtime, socket).exists(), 20, "headless KWin socket")
+        headless_kwin.wait_socket(socket, xdg, kwin)
         start()
         first = wait(active, options.active_timeout, "first start with the group Active")
         recovery = first.pop("service_recovery")
@@ -229,11 +215,7 @@ def main():
     finally:
         run("systemctl", "--user", "stop", unit, check=False)
         run("systemctl", "--user", "reset-failed", unit, check=False)
-        kwin.terminate()
-        try:
-            kwin.wait(10)
-        except subprocess.TimeoutExpired:
-            kwin.kill()
+        headless_kwin.stop(kwin)
         journal = run("journalctl", "--user", "--no-pager", "-o", "short-precise",
                       "--since", f"@{began - 1:.0f}", "-u", unit, check=False).stdout
         (out / "journal.txt").write_text(journal)
