@@ -402,17 +402,47 @@ fn fail_gpu_path(output: &File, fault: CopyFault) -> ! {
     unsafe { _exit(i32::from(exit_code)) }
 }
 
+/// State that exists once per helper process and outlives every browser view.
 #[derive(Debug)]
-struct Shared {
+struct Process {
     gpu_capture: Option<GpuCapture>,
     wayland: Option<WaylandStub>,
+    transfer_trace: bool,
+    free_string: unsafe extern "C" fn(cef_string_userfree_utf16_t),
+    stopping: AtomicBool,
+    started: Instant,
+    audio: Audio,
+}
+
+/// The process PCM channel with its epoch, position and fault accounting.
+#[derive(Debug)]
+struct Audio {
+    mailbox: crate::cef_pcm::PcmMailbox,
+    // Lock order: edge -> PcmMailbox producer. No native calls or I/O while held.
+    // Couples gate observation, source position, mailbox epoch and frame commit.
+    edge: Mutex<()>,
+    generation: AtomicU64,
+    frames: AtomicU64,
+    packet_frames: AtomicI32,
+    active: AtomicBool,
+    fault: AtomicU32,
+    /// Finite samples clamped into [-1, 1]; reported, never a fault.
+    clamped: AtomicU64,
+    test_delay: AtomicI32,
+    test_sequence: AtomicU64,
+    test_reload: bool,
+}
+
+/// One browser with its document, geometry, frame pool and CEF handler roots.
+#[derive(Debug)]
+struct View {
+    process: Arc<Process>,
     width: AtomicU32,
     height: AtomicU32,
     scale120: AtomicU32,
     generation: AtomicU64,
     sequence: AtomicU64,
     paint_extent: AtomicU64,
-    transfer_trace: bool,
     paint_callbacks: AtomicU64,
     paint_lock_drop: AtomicU64,
     paint_no_buffer: AtomicU64,
@@ -439,27 +469,10 @@ struct Shared {
     target_url: String,
     navigation: Mutex<Navigation>,
     document_response: Mutex<Option<crate::cef_http::DocumentResponse>>,
-    free_string: unsafe extern "C" fn(cef_string_userfree_utf16_t),
     closed: AtomicBool,
-    stopping: AtomicBool,
     pool: Mutex<Pool>,
-    started: Instant,
     spectrum: Mutex<SpectrumBridge>,
-    audio: crate::cef_pcm::PcmMailbox,
     audio_handler: AtomicPtr<cef_audio_handler_t>,
-    // Lock order: audio_edge -> PcmMailbox producer. No native calls or I/O while held.
-    // Couples gate observation, source position, mailbox epoch and frame commit.
-    audio_edge: Mutex<()>,
-    audio_generation: AtomicU64,
-    audio_frames: AtomicU64,
-    audio_packet_frames: AtomicI32,
-    audio_active: AtomicBool,
-    audio_fault: AtomicU32,
-    /// Finite samples clamped into [-1, 1]; reported, never a fault.
-    audio_clamped: AtomicU64,
-    audio_test_delay: AtomicI32,
-    audio_test_sequence: AtomicU64,
-    audio_test_reload: bool,
     #[cfg(debug_assertions)]
     readiness_fault: ReadinessFault,
 }
@@ -507,7 +520,7 @@ impl ReadinessFault {
     }
 }
 
-impl Shared {
+impl View {
     fn resize_view(&self, viewport: crate::CefViewport, generation: u64) {
         let [width, height] = viewport.css_size();
         self.width.store(width, Ordering::Release);
@@ -517,6 +530,7 @@ impl Shared {
         self.document_ready.store(false, Ordering::Release);
         // Queue the display update before arming captures for the new generation.
         let output_changed = self
+            .process
             .wayland
             .as_ref()
             .is_some_and(|stub| stub.set_physical(viewport.physical_size()));
@@ -545,16 +559,19 @@ impl Shared {
             })
             .is_err()
         {
-            self.stopping.store(true, Ordering::Release);
+            self.process.stopping.store(true, Ordering::Release);
         }
     }
-    fn reset_audio_epoch(&self) -> Result<u64, WebError> {
+}
+
+impl Audio {
+    fn reset_epoch(&self) -> Result<u64, WebError> {
         let _edge = self
-            .audio_edge
+            .edge
             .lock()
             .map_err(|_| WebError::Limit("CEF audio edge poisoned"))?;
         let previous = self
-            .audio_generation
+            .generation
             .try_update(Ordering::AcqRel, Ordering::Acquire, |value| {
                 (value as u32 != u32::MAX)
                     .then(|| value.checked_add(1))
@@ -562,26 +579,26 @@ impl Shared {
             })
             .map_err(|_| WebError::Limit("activity PCM epoch exhausted"))?;
         let epoch = previous + 1;
-        self.audio.start(epoch)?;
-        self.audio_frames.store(0, Ordering::Release);
+        self.mailbox.start(epoch)?;
+        self.frames.store(0, Ordering::Release);
         Ok(epoch)
     }
-    fn fail_audio(&self, fault: PcmFault) {
+    fn fail(&self, fault: PcmFault) {
         // Preserve the first failure without allocating, formatting or I/O in callbacks.
-        let _ =
-            self.audio_fault
-                .compare_exchange(0, fault.code(), Ordering::AcqRel, Ordering::Acquire);
+        let _ = self
+            .fault
+            .compare_exchange(0, fault.code(), Ordering::AcqRel, Ordering::Acquire);
     }
 }
 
 // All published API headers are immutable at stable addresses. The atomics provide
-// thread-safe retain/release; callbacks borrow shared Object/Shared only. Arc exists
-// specifically to keep state alive through independent CEF-owned handler references.
+// thread-safe retain/release; callbacks borrow the Object and its View only. Arc
+// keeps the view alive through independent CEF-owned handler references.
 #[repr(C)]
 struct Object<T> {
     api: T,
     refs: AtomicUsize,
-    shared: Arc<Shared>,
+    view: Arc<View>,
 }
 
 unsafe extern "C" fn add_ref<T>(base: *mut cef_base_ref_counted_t) {
@@ -635,11 +652,163 @@ fn base<T>() -> cef_base_ref_counted_t {
     }
 }
 
+/// The seven CEF handler roots of one view, created together and released together.
+///
+/// Each root starts with one Rust-owned reference held here; every client getter
+/// transfers one more reference to CEF. The `View -> AtomicPtr<Object> -> Arc<View>`
+/// cycle is broken only by `ShutdownRoots::release`.
+struct ViewRoots {
+    client: *mut Object<cef_client_t>,
+    render: *mut Object<cef_render_handler_t>,
+    life: *mut Object<cef_life_span_handler_t>,
+    load: *mut Object<cef_load_handler_t>,
+    request: *mut Object<cef_request_handler_t>,
+    observer: *mut Object<cef_dev_tools_message_observer_t>,
+    audio: *mut Object<cef_audio_handler_t>,
+}
+
+impl ViewRoots {
+    fn new(view: &Arc<View>, accelerated: bool, local_audio: bool) -> Self {
+        // SAFETY: CEF C structs consist solely of integers, raw pointers and nullable C
+        // function pointers; all-zero is the documented default, size is then initialized.
+        let mut render: cef_render_handler_t = unsafe { mem::zeroed() };
+        render.base = base::<cef_render_handler_t>();
+        render.get_view_rect = Some(view_rect);
+        render.get_screen_info = Some(screen_info);
+        render.on_paint = Some(on_paint);
+        if accelerated {
+            render.on_accelerated_paint = Some(on_accelerated_paint);
+        }
+        // SAFETY: same generated C POD/default-null validity as render above.
+        let mut life: cef_life_span_handler_t = unsafe { mem::zeroed() };
+        life.base = base::<cef_life_span_handler_t>();
+        life.on_after_created = Some(after_created);
+        life.on_before_close = Some(before_close);
+        life.on_before_popup = Some(before_popup);
+        // SAFETY: generated C POD load handler has valid null-function defaults.
+        let mut load: cef_load_handler_t = unsafe { mem::zeroed() };
+        load.base = base::<cef_load_handler_t>();
+        load.on_load_start = Some(load_start);
+        load.on_load_end = Some(load_end);
+        load.on_loading_state_change = Some(loading_changed);
+        load.on_load_error = Some(load_error);
+        // SAFETY: generated request handler is C POD with nullable callbacks.
+        let mut request: cef_request_handler_t = unsafe { mem::zeroed() };
+        request.base = base::<cef_request_handler_t>();
+        request.on_before_browse = Some(before_browse);
+        request.on_open_urlfrom_tab = Some(open_url_from_tab);
+        // SAFETY: exact generated C POD callback table, nullable functions default null.
+        let mut observer: cef_dev_tools_message_observer_t = unsafe { mem::zeroed() };
+        observer.base = base::<cef_dev_tools_message_observer_t>();
+        observer.on_dev_tools_method_result = Some(capture_result);
+        observer.on_dev_tools_event = Some(startup_event);
+        // SAFETY: same generated C POD/default-null validity; omitted getters return nohandler.
+        let mut client: cef_client_t = unsafe { mem::zeroed() };
+        client.base = base::<cef_client_t>();
+        client.get_render_handler = Some(get_render);
+        client.get_life_span_handler = Some(get_life);
+        client.get_load_handler = Some(get_load);
+        client.get_request_handler = Some(get_request);
+        if local_audio {
+            client.get_audio_handler = Some(get_audio);
+        }
+        client.on_process_message_received = Some(renderer_message);
+        // SAFETY: generated all-null audio callback table is valid before publication.
+        let mut audio: cef_audio_handler_t = unsafe { mem::zeroed() };
+        audio.base = base::<cef_audio_handler_t>();
+        audio.get_audio_parameters = Some(audio_parameters);
+        audio.on_audio_stream_started = Some(audio_started);
+        audio.on_audio_stream_packet = Some(audio_packet);
+        audio.on_audio_stream_stopped = Some(audio_stopped);
+        audio.on_audio_stream_error = Some(audio_error);
+        let audio = object(audio, Arc::clone(view));
+        view.audio_handler.store(audio.cast(), Ordering::Release);
+        let render = object(render, Arc::clone(view));
+        let life = object(life, Arc::clone(view));
+        let load = object(load, Arc::clone(view));
+        let request = object(request, Arc::clone(view));
+        let observer = object(observer, Arc::clone(view));
+        let client = object(client, Arc::clone(view));
+        view.render.store(render.cast(), Ordering::Release);
+        view.life.store(life.cast(), Ordering::Release);
+        view.load.store(load.cast(), Ordering::Release);
+        view.request.store(request.cast(), Ordering::Release);
+        view.observer.store(observer.cast(), Ordering::Release);
+        Self {
+            client,
+            render,
+            life,
+            load,
+            request,
+            observer,
+            audio,
+        }
+    }
+
+    fn client(&self) -> *mut cef_client_t {
+        self.client.cast()
+    }
+
+    /// Fails closed unless each root holds exactly its own reference, then hands
+    /// the roots over for release.
+    ///
+    /// # Safety
+    /// Call only on the initialization thread after `cef_shutdown` returned, so a
+    /// count of one proves that CEF holds no reference to the root.
+    unsafe fn check_after_shutdown(self) -> ShutdownRoots {
+        // SAFETY: inspect our immutable stable Rust roots, without foreign calls. Each
+        // stays allocated while this owner holds its reference. After CEF shutdown
+        // foreign references must be gone; otherwise fail closed/abort instead of
+        // freeing potentially referenced memory or unloading native code.
+        let counts = unsafe {
+            [
+                (*self.client).refs.load(Ordering::Acquire),
+                (*self.life).refs.load(Ordering::Acquire),
+                (*self.render).refs.load(Ordering::Acquire),
+                (*self.load).refs.load(Ordering::Acquire),
+                (*self.audio).refs.load(Ordering::Acquire),
+                (*self.observer).refs.load(Ordering::Acquire),
+                (*self.request).refs.load(Ordering::Acquire),
+            ]
+        };
+        if counts != [1, 1, 1, 1, 1, 1, 1] {
+            diagnostic(format_args!(
+                "CEF retained handler references after shutdown: {counts:?}"
+            ));
+            abort_with_diagnostics(super::diagnostic::DRAIN_TIMEOUT);
+        }
+        ShutdownRoots(self)
+    }
+}
+
+/// View roots that CEF no longer references, produced only by
+/// `ViewRoots::check_after_shutdown`.
+struct ShutdownRoots(ViewRoots);
+
+impl ShutdownRoots {
+    /// Drops the last reference of each root, and with it the roots' hold on the view.
+    fn release(self) {
+        let roots = self.0;
+        // SAFETY: remove the last seven Rust-owned references. These are our Rust-only
+        // release callbacks/destructors, not CEF calls. This value exists only after
+        // cef_shutdown returned and every count was one, so no foreign references remain.
+        unsafe {
+            release::<cef_client_t>(roots.client.cast());
+            release::<cef_life_span_handler_t>(roots.life.cast());
+            release::<cef_render_handler_t>(roots.render.cast());
+            release::<cef_load_handler_t>(roots.load.cast());
+            release::<cef_audio_handler_t>(roots.audio.cast());
+            release::<cef_dev_tools_message_observer_t>(roots.observer.cast());
+            release::<cef_request_handler_t>(roots.request.cast());
+        }
+    }
+}
+
 unsafe extern "C" fn get_render(this: *mut cef_client_t) -> *mut cef_render_handler_t {
     callback(|| {
         // SAFETY: this is a live immutable Object<cef_client_t> API header at offset zero.
-        let shared = &unsafe { &*this.cast::<Object<cef_client_t>>() }.shared;
-        let render = shared.render.load(Ordering::Acquire);
+        let view = &unsafe { &*this.cast::<Object<cef_client_t>>() }.view;
+        let render = view.render.load(Ordering::Acquire);
         // SAFETY: the root owner retains this stable render Object until CEF shutdown.
         // The returned pointer transfers one new retained reference to the CEF caller.
         unsafe {
@@ -651,8 +820,8 @@ unsafe extern "C" fn get_render(this: *mut cef_client_t) -> *mut cef_render_hand
 unsafe extern "C" fn get_life(this: *mut cef_client_t) -> *mut cef_life_span_handler_t {
     callback(|| {
         // SAFETY: live Object<cef_client_t> header, immutable and held by caller reference.
-        let shared = &unsafe { &*this.cast::<Object<cef_client_t>>() }.shared;
-        let life = shared.life.load(Ordering::Acquire);
+        let view = &unsafe { &*this.cast::<Object<cef_client_t>>() }.view;
+        let life = view.life.load(Ordering::Acquire);
         // SAFETY: the root retains life until shutdown; return transfers one CEF reference.
         unsafe {
             add_ref::<cef_life_span_handler_t>(life.cast());
@@ -663,8 +832,8 @@ unsafe extern "C" fn get_life(this: *mut cef_client_t) -> *mut cef_life_span_han
 unsafe extern "C" fn get_load(this: *mut cef_client_t) -> *mut cef_load_handler_t {
     callback(|| {
         // SAFETY: live stable client Object at offset zero, CEF owns a caller reference.
-        let shared = &unsafe { &*this.cast::<Object<cef_client_t>>() }.shared;
-        let load = shared.load.load(Ordering::Acquire);
+        let view = &unsafe { &*this.cast::<Object<cef_client_t>>() }.view;
+        let load = view.load.load(Ordering::Acquire);
         // SAFETY: the root retains this handler through shutdown; transfer a new ref.
         unsafe {
             add_ref::<cef_load_handler_t>(load.cast());
@@ -676,8 +845,8 @@ unsafe extern "C" fn get_load(this: *mut cef_client_t) -> *mut cef_load_handler_
 unsafe extern "C" fn get_request(this: *mut cef_client_t) -> *mut cef_request_handler_t {
     callback(|| {
         // SAFETY: retained immutable client root, called on CEF UI thread.
-        let shared = &unsafe { &*this.cast::<Object<cef_client_t>>() }.shared;
-        let request = shared.request.load(Ordering::Acquire);
+        let view = &unsafe { &*this.cast::<Object<cef_client_t>>() }.view;
+        let request = view.request.load(Ordering::Acquire);
         // SAFETY: transfer one additional handler ref while keeping the Rust root.
         unsafe {
             add_ref::<cef_request_handler_t>(request.cast());
@@ -700,7 +869,7 @@ unsafe fn url_text(value: *const cef_string_t) -> Option<String> {
 
 /// # Safety
 /// The caller retains the generated frame on the CEF UI thread for this call.
-unsafe fn frame_url(shared: &Shared, frame: *mut cef_frame_t) -> Option<String> {
+unsafe fn frame_url(view: &View, frame: *mut cef_frame_t) -> Option<String> {
     // SAFETY: caller supplies the live typed frame and generated API13500 table.
     let get = unsafe { (*frame).get_url }?;
     // SAFETY: caller retains frame for the generated get_url call.
@@ -710,71 +879,67 @@ unsafe fn frame_url(shared: &Shared, frame: *mut cef_frame_t) -> Option<String> 
     if !url.is_null() {
         // SAFETY: release exactly this get_url userfree allocation, including failure.
         unsafe {
-            (shared.free_string)(url);
+            (view.process.free_string)(url);
         }
     }
     text
 }
 
-fn advance_document(shared: &Shared) -> bool {
-    if shared
+fn advance_document(view: &View) -> bool {
+    if view
         .document_revision
         .try_update(Ordering::AcqRel, Ordering::Acquire, |revision| {
             revision.checked_add(1)
         })
         .is_err()
     {
-        shared
-            .readiness
+        view.readiness
             .lock()
             .unwrap_or_else(|_| std::process::abort())
             .fail("CEF document revision exhausted");
-        shared.document_ready.store(false, Ordering::Release);
-        clear_pending_paints(shared);
+        view.document_ready.store(false, Ordering::Release);
+        clear_pending_paints(view);
         return false;
     }
     true
 }
-fn navigation_started(shared: &Shared) {
-    if !advance_document(shared) {
+fn navigation_started(view: &View) {
+    if !advance_document(view) {
         return;
     }
-    shared.document_ready.store(false, Ordering::Release);
-    shared.property_revision.store(0, Ordering::Release);
-    shared.property_fence.store(false, Ordering::Release);
-    shared
-        .properties
+    view.document_ready.store(false, Ordering::Release);
+    view.property_revision.store(0, Ordering::Release);
+    view.property_fence.store(false, Ordering::Release);
+    view.properties
         .lock()
         .unwrap_or_else(|_| std::process::abort())
         .context(None);
-    shared
-        .general
+    view.general
         .lock()
         .unwrap_or_else(|_| std::process::abort())
         .context(None);
-    shared
-        .activation
+    view.activation
         .lock()
         .unwrap_or_else(|_| std::process::abort())
         .context(None);
-    *shared
+    *view
         .document_response
         .lock()
         .unwrap_or_else(|_| std::process::abort()) = None;
     let revision = {
-        let mut readiness = shared
+        let mut readiness = view
             .readiness
             .lock()
             .unwrap_or_else(|_| std::process::abort());
         readiness.navigate(super::readiness::now());
         readiness.revision()
     };
-    clear_pending_paints(shared);
-    let mut bridge = shared
+    clear_pending_paints(view);
+    let mut bridge = view
         .spectrum
         .lock()
         .unwrap_or_else(|_| std::process::abort());
-    if shared.audio_test_reload && bridge.page.is_some() {
+    if view.process.audio.test_reload && bridge.page.is_some() {
         bridge.test_old_page = bridge.page;
     }
     bridge.page = None;
@@ -817,8 +982,8 @@ unsafe extern "C" fn before_browse(
             BrowseDecision::CheckIntent => {}
         }
         // SAFETY: our retained stable request handler root is live for this callback.
-        let shared = &unsafe { &*this.cast::<Object<cef_request_handler_t>>() }.shared;
-        if shared.stopping.load(Ordering::Acquire) {
+        let view = &unsafe { &*this.cast::<Object<cef_request_handler_t>>() }.view;
+        if view.process.stopping.load(Ordering::Acquire) {
             return 1;
         }
         // SAFETY: owned request lives across get_url; its result is owned userfree.
@@ -833,15 +998,14 @@ unsafe extern "C" fn before_browse(
         if !url.is_null() {
             // SAFETY: matching release of the get_url userfree allocation.
             unsafe {
-                (shared.free_string)(url);
+                (view.process.free_string)(url);
             }
         }
         let allowed = target
             .as_deref()
             .ok_or(WebError::Limit("invalid CEF main navigation URL"))
             .and_then(|url| {
-                shared
-                    .navigation
+                view.navigation
                     .lock()
                     .unwrap_or_else(|_| std::process::abort())
                     .intent(url)
@@ -851,16 +1015,15 @@ unsafe extern "C" fn before_browse(
                 WebError::Limit(reason) => reason,
                 _ => "invalid CEF main navigation",
             };
-            shared
-                .readiness
+            view.readiness
                 .lock()
                 .unwrap_or_else(|_| std::process::abort())
                 .fail(reason);
-            shared.document_ready.store(false, Ordering::Release);
-            clear_pending_paints(shared);
+            view.document_ready.store(false, Ordering::Release);
+            clear_pending_paints(view);
             return 1;
         }
-        navigation_started(shared);
+        navigation_started(view);
         0
     })
 }
@@ -939,11 +1102,10 @@ unsafe extern "C" fn load_start(
         let main = unsafe { (*frame).is_main.is_some_and(|is_main| is_main(frame) != 0) };
         if main {
             // SAFETY: live immutable handler root; mutable flag uses atomic access.
-            let shared = &unsafe { &*this.cast::<Object<cef_load_handler_t>>() }.shared;
+            let view = &unsafe { &*this.cast::<Object<cef_load_handler_t>>() }.view;
             // SAFETY: callback owner retains frame throughout this copied URL read.
-            if let Some(url) = unsafe { frame_url(shared, frame) } {
-                shared
-                    .navigation
+            if let Some(url) = unsafe { frame_url(view, frame) } {
+                view.navigation
                     .lock()
                     .unwrap_or_else(|_| std::process::abort())
                     .commit(&url);
@@ -966,32 +1128,32 @@ unsafe extern "C" fn load_end(
             return;
         };
         // SAFETY: our stable handler root and adopted frame are live on CEF UI.
-        let shared = &unsafe { &*this.cast::<Object<cef_load_handler_t>>() }.shared;
+        let view = &unsafe { &*this.cast::<Object<cef_load_handler_t>>() }.view;
         // SAFETY: exact generated frame method table, adopted owner keeps it live.
         if !unsafe { frame.is_main.is_some_and(|call| call(frame.ptr()) != 0) } {
             return;
         }
         // SAFETY: frame is retained and used on its CEF UI thread.
-        let Some(url) = (unsafe { frame_url(shared, frame.ptr()) }) else {
+        let Some(url) = (unsafe { frame_url(view, frame.ptr()) }) else {
             return;
         };
-        let result = shared
+        let result = view
             .navigation
             .lock()
             .unwrap_or_else(|_| std::process::abort())
             .completed(&url, status);
-        if shared.stopping.load(Ordering::Acquire) {
+        if view.process.stopping.load(Ordering::Acquire) {
             return;
         }
         match result {
-            Ok(true) => shared
+            Ok(true) => view
                 .readiness
                 .lock()
                 .unwrap_or_else(|_| std::process::abort())
                 .main_loaded(),
             Ok(false) => {} // superseded load-end cannot open the current intent
             Err(error) => {
-                let intent = shared
+                let intent = view
                     .navigation
                     .lock()
                     .unwrap_or_else(|_| std::process::abort())
@@ -1003,20 +1165,19 @@ unsafe extern "C" fn load_end(
                     WebError::Limit(reason) => reason,
                     _ => "CEF main load failed",
                 };
-                shared.document_ready.store(false, Ordering::Release);
-                shared
-                    .readiness
+                view.document_ready.store(false, Ordering::Release);
+                view.readiness
                     .lock()
                     .unwrap_or_else(|_| std::process::abort())
                     .fail(reason);
-                clear_pending_paints(shared);
+                clear_pending_paints(view);
             }
         }
     });
 }
 
-fn clear_pending_paints(shared: &Shared) {
-    let mut pool = shared.pool.lock().unwrap_or_else(|_| std::process::abort());
+fn clear_pending_paints(view: &View) {
+    let mut pool = view.pool.lock().unwrap_or_else(|_| std::process::abort());
     if let Some(paint) = pool.pending.take() {
         pool.recycle(paint.pixels);
     }
@@ -1024,16 +1185,16 @@ fn clear_pending_paints(shared: &Shared) {
         pool.recycle(paint.pixels);
     }
     pool.damage = crate::cef_damage::Damage::Full;
-    shared.force_full();
+    view.force_full();
 }
 
-fn begin_activity_quiescence(shared: &Shared) {
-    shared.activity_gate.store(false, Ordering::Release);
+fn begin_activity_quiescence(view: &View) {
+    view.activity_gate.store(false, Ordering::Release);
     // Host output is already gated. Keep admitted startup/activation paints and
     // the sender's preparing lease: their real publication settles quiescence.
     // Dropping either here strands Ready/Activation in Queued forever. Pending
     // output is discarded only after those proofs settle, at Activity::Done.
-    let mut spectrum = shared
+    let mut spectrum = view
         .spectrum
         .lock()
         .unwrap_or_else(|_| std::process::abort());
@@ -1042,8 +1203,8 @@ fn begin_activity_quiescence(shared: &Shared) {
     spectrum.dirty = false;
 }
 
-fn startup_published(shared: &Shared, sequence: u64) -> Option<u64> {
-    let ready = shared
+fn startup_published(view: &View, sequence: u64) -> Option<u64> {
+    let ready = view
         .readiness
         .lock()
         .unwrap_or_else(|_| std::process::abort())
@@ -1051,7 +1212,7 @@ fn startup_published(shared: &Shared, sequence: u64) -> Option<u64> {
     if !ready {
         return None;
     }
-    let mut pool = shared.pool.lock().unwrap_or_else(|_| std::process::abort());
+    let mut pool = view.pool.lock().unwrap_or_else(|_| std::process::abort());
     // A final ordinary Draw between Q completion and catch-up publication also
     // needs a bounded final snapshot, even if no further callback ever arrives.
     if let Some(held) = pool.held.take() {
@@ -1060,8 +1221,8 @@ fn startup_published(shared: &Shared, sequence: u64) -> Option<u64> {
         }
         pool.damage = crate::cef_damage::Damage::Full;
     }
-    shared.document_ready.store(true, Ordering::Release);
-    Some(shared.startup_cutoff.load(Ordering::Acquire))
+    view.document_ready.store(true, Ordering::Release);
+    Some(view.startup_cutoff.load(Ordering::Acquire))
 }
 
 unsafe extern "C" fn loading_changed(
@@ -1075,9 +1236,8 @@ unsafe extern "C" fn loading_changed(
         // SAFETY: callback transfers browser +1; the handler self remains borrowed.
         let _browser = unsafe { Ref::owned(browser) };
         // SAFETY: generated stable UI-thread handler root is live during callback.
-        let shared = &unsafe { &*this.cast::<Object<cef_load_handler_t>>() }.shared;
-        shared
-            .readiness
+        let view = &unsafe { &*this.cast::<Object<cef_load_handler_t>>() }.view;
+        view.readiness
             .lock()
             .unwrap_or_else(|_| std::process::abort())
             .loading(loading != 0);
@@ -1101,13 +1261,13 @@ unsafe extern "C" fn load_error(
             // SAFETY: adopted live frame and generated is_main signature.
             if unsafe { frame.is_main.is_some_and(|call| call(frame.ptr()) != 0) } {
                 // SAFETY: live stable UI-thread load handler.
-                let shared = &unsafe { &*this.cast::<Object<cef_load_handler_t>>() }.shared;
+                let view = &unsafe { &*this.cast::<Object<cef_load_handler_t>>() }.view;
                 // SAFETY: failed_url is borrowed UTF16 for this callback, unlike
                 // frame.get_url which may already refer to a replacement document.
                 let Some(failed_url) = (unsafe { url_text(failed_url) }) else {
                     return;
                 };
-                if !shared
+                if !view
                     .navigation
                     .lock()
                     .unwrap_or_else(|_| std::process::abort())
@@ -1115,17 +1275,17 @@ unsafe extern "C" fn load_error(
                 {
                     return;
                 }
-                shared.document_ready.store(false, Ordering::Release);
-                let intent_revision = shared
+                view.document_ready.store(false, Ordering::Release);
+                let intent_revision = view
                     .navigation
                     .lock()
                     .unwrap_or_else(|_| std::process::abort())
                     .revision();
-                let mut readiness = shared
+                let mut readiness = view
                     .readiness
                     .lock()
                     .unwrap_or_else(|_| std::process::abort());
-                let status = shared
+                let status = view
                     .document_response
                     .lock()
                     .unwrap_or_else(|_| std::process::abort())
@@ -1147,7 +1307,7 @@ unsafe extern "C" fn load_error(
                 };
                 readiness.fail(reason);
                 drop(readiness);
-                clear_pending_paints(shared);
+                clear_pending_paints(view);
             }
         }
     });
@@ -1177,12 +1337,12 @@ unsafe extern "C" fn startup_event(
             return;
         };
         // SAFETY: this is our retained exact generated observer Object.
-        let shared = &unsafe { &*this.cast::<Object<cef_dev_tools_message_observer_t>>() }.shared;
-        if !shared.transfer_trace {
+        let view = &unsafe { &*this.cast::<Object<cef_dev_tools_message_observer_t>>() }.view;
+        if !view.process.transfer_trace {
             return;
         }
         // Never wait for the helper loop or write to stderr from this callback.
-        let Ok(mut first) = shared.startup_diagnostic.try_lock() else {
+        let Ok(mut first) = view.startup_diagnostic.try_lock() else {
             return;
         };
         if first.finished() {
@@ -1209,9 +1369,9 @@ unsafe extern "C" fn capture_result(
         // only until this UI-thread callback returns, and never escape that scope.
         let _browser = unsafe { Ref::owned(browser) };
         // SAFETY: this is our retained exact generated observer Object.
-        let shared = &unsafe { &*this.cast::<Object<cef_dev_tools_message_observer_t>>() }.shared;
+        let view = &unsafe { &*this.cast::<Object<cef_dev_tools_message_observer_t>>() }.view;
         {
-            let mut activity = shared
+            let mut activity = view
                 .activity
                 .lock()
                 .unwrap_or_else(|_| std::process::abort());
@@ -1229,13 +1389,13 @@ unsafe extern "C" fn capture_result(
                 return;
             }
         }
-        if shared.transfer_trace
-            && let Ok(mut first) = shared.startup_diagnostic.try_lock()
+        if view.process.transfer_trace
+            && let Ok(mut first) = view.startup_diagnostic.try_lock()
             && first.acknowledge(id, success != 0)
         {
             return;
         }
-        let activation = shared
+        let activation = view
             .activation
             .lock()
             .unwrap_or_else(|_| std::process::abort())
@@ -1243,12 +1403,12 @@ unsafe extern "C" fn capture_result(
         if let Some(request) = activation {
             // SAFETY: same observer callback owns readable result bytes until return.
             unsafe {
-                activation_result(shared, request, success, result, size);
+                activation_result(view, request, success, result, size);
             }
             return;
         }
         let request = {
-            let mut readiness = shared
+            let mut readiness = view
                 .readiness
                 .lock()
                 .unwrap_or_else(|_| std::process::abort());
@@ -1259,28 +1419,27 @@ unsafe extern "C" fn capture_result(
             return;
         };
         #[cfg(debug_assertions)]
-        if shared.readiness_fault.kind == ReadinessFaultKind::NoResult
-            || (shared.readiness_fault.kind == ReadinessFaultKind::ResizeCancel
-                && shared.readiness_fault.old_id.load(Ordering::Acquire) == id)
+        if view.readiness_fault.kind == ReadinessFaultKind::NoResult
+            || (view.readiness_fault.kind == ReadinessFaultKind::ResizeCancel
+                && view.readiness_fault.old_id.load(Ordering::Acquire) == id)
         {
-            if !shared.readiness_fault.withheld.swap(true, Ordering::AcqRel) {
+            if !view.readiness_fault.withheld.swap(true, Ordering::AcqRel) {
                 diagnostic(format_args!("CEF TEST readiness withheld-result id={id}"));
             }
             return;
         }
         #[cfg(debug_assertions)]
-        let success = if shared.readiness_fault.kind == ReadinessFaultKind::NegativeResult {
+        let success = if view.readiness_fault.kind == ReadinessFaultKind::NegativeResult {
             diagnostic(format_args!("CEF TEST readiness negative-result id={id}"));
             0
         } else {
             success
         };
-        if shared.stopping.load(Ordering::Acquire) {
+        if view.process.stopping.load(Ordering::Acquire) {
             return;
         }
         if success == 0 || result.is_null() || size > super::readiness::MAX_RESULT_BYTES {
-            shared
-                .readiness
+            view.readiness
                 .lock()
                 .unwrap_or_else(|_| std::process::abort())
                 .fail("CEF startup capture failed or exceeded result budget");
@@ -1288,22 +1447,21 @@ unsafe extern "C" fn capture_result(
         }
         let extent = crate::CefViewport::new(
             [
-                shared.width.load(Ordering::Acquire),
-                shared.height.load(Ordering::Acquire),
+                view.width.load(Ordering::Acquire),
+                view.height.load(Ordering::Acquire),
             ],
-            shared.scale120.load(Ordering::Acquire),
+            view.scale120.load(Ordering::Acquire),
         )
         .map(|view| view.physical_size())
         .unwrap_or_else(|_| std::process::abort());
-        let mut bytes = shared
+        let mut bytes = view
             .pool
             .lock()
             .unwrap_or_else(|_| std::process::abort())
             .free
             .pop();
         let Some(mut bytes) = bytes.take() else {
-            shared
-                .readiness
+            view.readiness
                 .lock()
                 .unwrap_or_else(|_| std::process::abort())
                 .fail("CEF startup capture has no bounded pixel buffer");
@@ -1313,8 +1471,8 @@ unsafe extern "C" fn capture_result(
         // null and the independent JSON/base64/PNG cap were checked above.
         let json = unsafe { std::slice::from_raw_parts(result.cast::<u8>(), size) };
         let decoded = super::readiness::decode_result(json, extent, &mut bytes);
-        let mut pool = shared.pool.lock().unwrap_or_else(|_| std::process::abort());
-        let mut readiness = shared
+        let mut pool = view.pool.lock().unwrap_or_else(|_| std::process::abort());
+        let mut readiness = view
             .readiness
             .lock()
             .unwrap_or_else(|_| std::process::abort());
@@ -1337,24 +1495,29 @@ unsafe extern "C" fn capture_result(
         match request.capture {
             Capture::Seed => {
                 let [width, height] = extent;
-                let sequence = shared.sequence.fetch_add(1, Ordering::Relaxed) + 1;
+                let sequence = view.sequence.fetch_add(1, Ordering::Relaxed) + 1;
                 let paint = Paint {
                     header: Header {
                         kind: 1,
                         generation: request.generation,
                         sequence,
-                        nanos: shared.started.elapsed().as_nanos().min(u64::MAX as u128) as u64,
+                        nanos: view
+                            .process
+                            .started
+                            .elapsed()
+                            .as_nanos()
+                            .min(u64::MAX as u128) as u64,
                         width,
                         height,
                         payload: bytes.len() as u32,
                     },
                     pixels: Pixels::Cpu(bytes),
                     revision: request.revision,
-                    document: shared.document_revision.load(Ordering::Acquire),
-                    properties: shared.property_revision.load(Ordering::Acquire),
+                    document: view.document_revision.load(Ordering::Acquire),
+                    properties: view.property_revision.load(Ordering::Acquire),
                     ready_barrier: false,
                     activation: 0,
-                    force_cutoff: shared.force_full.load(Ordering::Acquire),
+                    force_cutoff: view.force_full.load(Ordering::Acquire),
                 };
                 if let Some(old) = pool.pending.replace(paint) {
                     pool.recycle(old.pixels);
@@ -1367,30 +1530,29 @@ unsafe extern "C" fn capture_result(
                 // ahead of possibly queued OnPaint callbacks again. Use the held
                 // Draw or request one if the copy was skipped.
                 pool.free.push(bytes);
-                complete_startup_drain(shared, &mut pool, &mut readiness, id);
+                complete_startup_drain(view, &mut pool, &mut readiness, id);
             }
         }
     });
 }
 
-fn complete_startup_drain(shared: &Shared, pool: &mut Pool, readiness: &mut Readiness, id: i32) {
+fn complete_startup_drain(view: &View, pool: &mut Pool, readiness: &mut Readiness, id: i32) {
     readiness.drain_completed(id);
     if let Some(paint) = pool.held.take() {
         if readiness.catchup_queued(paint.revision, paint.header.sequence) {
-            queue_startup_catchup(shared, pool, paint);
+            queue_startup_catchup(view, pool, paint);
         } else {
             pool.recycle(paint.pixels);
             readiness.fail("CEF startup capture has no current held Draw");
         }
     } else {
-        shared.force_full();
+        view.force_full();
     }
 }
 
-fn queue_startup_catchup(shared: &Shared, pool: &mut Pool, mut paint: Paint) {
+fn queue_startup_catchup(view: &View, pool: &mut Pool, mut paint: Paint) {
     paint.ready_barrier = true;
-    shared
-        .startup_cutoff
+    view.startup_cutoff
         .store(paint.force_cutoff, Ordering::Release);
     if let Some(old) = pool.pending.replace(paint) {
         pool.recycle(old.pixels);
@@ -1408,15 +1570,15 @@ unsafe extern "C" fn view_rect(
         // adopt them for this call, preserving separately retained long-lived roots.
         let _browser_owner = unsafe { Ref::owned(browser) };
         // SAFETY: CEF supplies live typed handler and a writable rect for this callback.
-        let shared = &unsafe { &*this.cast::<Object<cef_render_handler_t>>() }.shared;
+        let view = &unsafe { &*this.cast::<Object<cef_render_handler_t>>() }.view;
         if !rect.is_null() {
             // SAFETY: output rect is writable for the callback duration; no alias is retained.
             unsafe {
                 *rect = cef_rect_t {
                     x: 0,
                     y: 0,
-                    width: shared.width.load(Ordering::Acquire) as i32,
-                    height: shared.height.load(Ordering::Acquire) as i32,
+                    width: view.width.load(Ordering::Acquire) as i32,
+                    height: view.height.load(Ordering::Acquire) as i32,
                 };
             }
         }
@@ -1435,16 +1597,16 @@ unsafe extern "C" fn screen_info(
             if info.is_null() {
                 return 0;
             }
-            let shared = &(*this.cast::<Object<cef_render_handler_t>>()).shared;
+            let view = &(*this.cast::<Object<cef_render_handler_t>>()).view;
             let rect = cef_rect_t {
                 x: 0,
                 y: 0,
-                width: shared.width.load(Ordering::Acquire) as i32,
-                height: shared.height.load(Ordering::Acquire) as i32,
+                width: view.width.load(Ordering::Acquire) as i32,
+                height: view.height.load(Ordering::Acquire) as i32,
             };
             *info = cef_screen_info_t {
                 size: mem::size_of::<cef_screen_info_t>(),
-                device_scale_factor: shared.scale120.load(Ordering::Acquire) as f32 / 120.0,
+                device_scale_factor: view.scale120.load(Ordering::Acquire) as f32 / 120.0,
                 depth: 32,
                 depth_per_component: 8,
                 is_monochrome: 0,
@@ -1477,71 +1639,67 @@ unsafe extern "C" fn on_paint(
             return;
         };
         // SAFETY: CEF holds this callback handler reference throughout this call.
-        let shared = &unsafe { &*this.cast::<Object<cef_render_handler_t>>() }.shared;
-        accept_paint(
-            shared,
-            [width as u32, height as u32],
-            |pool, held, header| {
-                let target = if held {
-                    &mut pool.held
-                } else {
-                    &mut pool.pending
-                };
-                let mut bytes = match pool.free.pop() {
-                    Some(bytes) => bytes,
-                    None if target
-                        .as_ref()
-                        .is_some_and(|paint| matches!(paint.pixels, Pixels::Cpu(_))) =>
-                    {
-                        let Paint {
-                            pixels: Pixels::Cpu(bytes),
-                            ..
-                        } = target.take()?
-                        else {
-                            unreachable!("CPU paint selected for buffer reuse");
-                        };
-                        if shared.transfer_trace {
-                            pool.metrics.pending_replacements =
-                                pool.metrics.pending_replacements.saturating_add(1);
-                        }
-                        bytes
-                    }
-                    None => {
-                        no_paint_buffer(shared);
-                        return None;
-                    }
-                };
-                let (damage, area) =
-                    if dirty_count > 0 && dirty_count <= 256 && !dirty_rects.is_null() {
-                        // SAFETY: CEF135 supplies dirty_count readable cef_rect_t entries until
-                        // OnPaint returns. Count is bounded before creating this borrowed slice.
-                        let rects = unsafe { std::slice::from_raw_parts(dirty_rects, dirty_count) };
-                        let values = || rects.iter().map(|r| [r.x, r.y, r.width, r.height]);
-                        let (width, height) = (header.width, header.height);
-                        (
-                            Damage::from_rects(values(), width, height),
-                            if shared.transfer_trace {
-                                crate::cef_metrics::damage_areas(values(), width, height)
-                            } else {
-                                None
-                            },
-                        )
-                    } else {
-                        (Damage::Full, None)
+        let view = &unsafe { &*this.cast::<Object<cef_render_handler_t>>() }.view;
+        accept_paint(view, [width as u32, height as u32], |pool, held, header| {
+            let target = if held {
+                &mut pool.held
+            } else {
+                &mut pool.pending
+            };
+            let mut bytes = match pool.free.pop() {
+                Some(bytes) => bytes,
+                None if target
+                    .as_ref()
+                    .is_some_and(|paint| matches!(paint.pixels, Pixels::Cpu(_))) =>
+                {
+                    let Paint {
+                        pixels: Pixels::Cpu(bytes),
+                        ..
+                    } = target.take()?
+                    else {
+                        unreachable!("CPU paint selected for buffer reuse");
                     };
-                bytes.resize(length, 0);
-                let measured = shared.transfer_trace.then(Instant::now);
-                // SAFETY: CEF135 supplies width*height*4 readable BGRA bytes for PET_VIEW
-                // until return. The extent and byte count were bounded before this copy.
-                bytes.copy_from_slice(unsafe {
-                    std::slice::from_raw_parts(buffer.cast::<u8>(), length)
-                });
-                if let Some(measured) = measured {
-                    pool.metrics.record(area, length, measured.elapsed());
+                    if view.process.transfer_trace {
+                        pool.metrics.pending_replacements =
+                            pool.metrics.pending_replacements.saturating_add(1);
+                    }
+                    bytes
                 }
-                Some((Pixels::Cpu(bytes), damage))
-            },
-        );
+                None => {
+                    no_paint_buffer(view);
+                    return None;
+                }
+            };
+            let (damage, area) = if dirty_count > 0 && dirty_count <= 256 && !dirty_rects.is_null()
+            {
+                // SAFETY: CEF135 supplies dirty_count readable cef_rect_t entries until
+                // OnPaint returns. Count is bounded before creating this borrowed slice.
+                let rects = unsafe { std::slice::from_raw_parts(dirty_rects, dirty_count) };
+                let values = || rects.iter().map(|r| [r.x, r.y, r.width, r.height]);
+                let (width, height) = (header.width, header.height);
+                (
+                    Damage::from_rects(values(), width, height),
+                    if view.process.transfer_trace {
+                        crate::cef_metrics::damage_areas(values(), width, height)
+                    } else {
+                        None
+                    },
+                )
+            } else {
+                (Damage::Full, None)
+            };
+            bytes.resize(length, 0);
+            let measured = view.process.transfer_trace.then(Instant::now);
+            // SAFETY: CEF135 supplies width*height*4 readable BGRA bytes for PET_VIEW
+            // until return. The extent and byte count were bounded before this copy.
+            bytes.copy_from_slice(unsafe {
+                std::slice::from_raw_parts(buffer.cast::<u8>(), length)
+            });
+            if let Some(measured) = measured {
+                pool.metrics.record(area, length, measured.elapsed());
+            }
+            Some((Pixels::Cpu(bytes), damage))
+        });
     });
 }
 
@@ -1560,13 +1718,13 @@ unsafe extern "C" fn on_accelerated_paint(
     callback(|| {
         // SAFETY: this CEF callback transfers a browser reference for this call.
         let _browser_owner = unsafe { Ref::owned(browser) };
-        // SAFETY: CEF holds this handler and its shared state for the entire callback.
-        let shared = &unsafe { &*this.cast::<Object<cef_render_handler_t>>() }.shared;
-        let Some(capture) = &shared.gpu_capture else {
+        // SAFETY: CEF holds this handler and its view state for the entire callback.
+        let view = &unsafe { &*this.cast::<Object<cef_render_handler_t>>() }.view;
+        let Some(capture) = &view.process.gpu_capture else {
             return;
         };
         let reject = |reason| {
-            shared.force_full();
+            view.force_full();
             capture.reject(reason);
         };
         if kind != cef_paint_element_type_t_PET_VIEW || info.is_null() {
@@ -1640,49 +1798,42 @@ unsafe extern "C" fn on_accelerated_paint(
             reject(RejectReason::Layout);
             return;
         }
-        if shared
+        if view
             .paint_viewport()
             .is_none_or(|view| view.physical_size() != request.extent)
         {
             reject(RejectReason::Extent);
             return;
         }
-        accept_paint(shared, request.extent, |pool, held, header| {
-            copy_gpu_paint(
-                shared,
-                pool,
-                held,
-                request.extent,
-                header.sequence,
-                |slot| {
-                    let request = Request {
-                        slot,
-                        generation: header.generation,
-                        sequence: header.sequence,
-                        ..request
-                    };
-                    // SAFETY: CEF keeps the single plane fd open through this callback.
-                    // sendmsg duplicates it and only a completed copy or skip permits return.
-                    let fd = unsafe { BorrowedFd::borrow_raw(plane.fd) };
-                    let outcome = cef_gpu_frames::copy(&capture.socket, request, fd)
-                        .unwrap_or_else(|fault| capture.fail(fault));
-                    // Before Ready, the startup deadline bounds retries for a skipped Draw.
-                    match outcome {
-                        CopyOutcome::Copied => capture.accept(),
-                        CopyOutcome::Skipped if shared.document_ready.load(Ordering::Acquire) => {
-                            capture.reject(RejectReason::SinkStarting);
-                        }
-                        CopyOutcome::Skipped | CopyOutcome::SkippedViewport => {}
+        accept_paint(view, request.extent, |pool, held, header| {
+            copy_gpu_paint(view, pool, held, request.extent, header.sequence, |slot| {
+                let request = Request {
+                    slot,
+                    generation: header.generation,
+                    sequence: header.sequence,
+                    ..request
+                };
+                // SAFETY: CEF keeps the single plane fd open through this callback.
+                // sendmsg duplicates it and only a completed copy or skip permits return.
+                let fd = unsafe { BorrowedFd::borrow_raw(plane.fd) };
+                let outcome = cef_gpu_frames::copy(&capture.socket, request, fd)
+                    .unwrap_or_else(|fault| capture.fail(fault));
+                // Before Ready, the startup deadline bounds retries for a skipped Draw.
+                match outcome {
+                    CopyOutcome::Copied => capture.accept(),
+                    CopyOutcome::Skipped if view.document_ready.load(Ordering::Acquire) => {
+                        capture.reject(RejectReason::SinkStarting);
                     }
-                    outcome
-                },
-            )
+                    CopyOutcome::Skipped | CopyOutcome::SkippedViewport => {}
+                }
+                outcome
+            })
         });
     });
 }
 
 fn copy_gpu_paint(
-    shared: &Shared,
+    view: &View,
     pool: &mut Pool,
     held: bool,
     extent: [u32; 2],
@@ -1696,7 +1847,7 @@ fn copy_gpu_paint(
     } else {
         None
     };
-    let slot = reusable.or_else(|| take_gpu_slot(shared, pool, extent))?;
+    let slot = reusable.or_else(|| take_gpu_slot(view, pool, extent))?;
     match copy(slot) {
         CopyOutcome::Copied => Some((
             Pixels::Gpu(GpuPaint {
@@ -1709,56 +1860,56 @@ fn copy_gpu_paint(
             if reusable.is_none() {
                 pool.gpu_free.push(slot);
             }
-            shared.force_full();
+            view.force_full();
             None
         }
     }
 }
 
-fn take_gpu_slot(shared: &Shared, pool: &mut Pool, extent: [u32; 2]) -> Option<u32> {
+fn take_gpu_slot(view: &View, pool: &mut Pool, extent: [u32; 2]) -> Option<u32> {
     if let Some(slot) = pool.take_gpu_slot(extent) {
         Some(slot)
     } else {
-        no_paint_buffer(shared);
+        no_paint_buffer(view);
         None
     }
 }
 
-fn no_paint_buffer(shared: &Shared) {
-    shared.force_full();
-    if shared.transfer_trace {
-        shared.paint_no_buffer.fetch_add(1, Ordering::Relaxed);
+fn no_paint_buffer(view: &View) {
+    view.force_full();
+    if view.process.transfer_trace {
+        view.paint_no_buffer.fetch_add(1, Ordering::Relaxed);
     }
 }
 
 fn accept_paint(
-    shared: &Shared,
+    view: &View,
     [width, height]: [u32; 2],
     fill: impl FnOnce(&mut Pool, bool, Header) -> Option<(Pixels, Damage)>,
 ) {
     // Already-dispatched capture transactions may finish during Pausing.
     // Host gating prevents presentation; native freeze stops authored work.
     // Both callbacks and epoch/floor publication are serialized on the CEF UI thread.
-    if shared.transfer_trace {
-        shared.paint_callbacks.fetch_add(1, Ordering::Relaxed);
+    if view.process.transfer_trace {
+        view.paint_callbacks.fetch_add(1, Ordering::Relaxed);
     }
-    shared.paint_extent.store(
+    view.paint_extent.store(
         (u64::from(width) << 32) | u64::from(height),
         Ordering::Release,
     );
-    let Some(viewport) = shared.paint_viewport() else {
+    let Some(viewport) = view.paint_viewport() else {
         return;
     };
-    if shared.stopping.load(Ordering::Acquire) {
+    if view.process.stopping.load(Ordering::Acquire) {
         return;
     }
-    if shared.property_fence.load(Ordering::Acquire) {
+    if view.property_fence.load(Ordering::Acquire) {
         // Renderer DOM changes can precede its ACK. Reject pixels under the old tag.
-        shared.force_full();
+        view.force_full();
         return;
     }
     let (revision, held, waiting_for_draw) = {
-        let readiness = shared
+        let readiness = view
             .readiness
             .lock()
             .unwrap_or_else(|_| std::process::abort());
@@ -1772,28 +1923,28 @@ fn accept_paint(
         )
     };
     let held = held
-        || shared
+        || view
             .activation
             .lock()
             .unwrap_or_else(|_| std::process::abort())
             .holding();
     if [width, height] != viewport.physical_size() {
         // A future dirty rectangle may depend on this skipped paint.
-        shared.force_full();
+        view.force_full();
         return;
     }
-    let Ok(mut pool) = shared.pool.try_lock() else {
-        shared.force_full();
-        if shared.transfer_trace {
-            shared.paint_lock_drop.fetch_add(1, Ordering::Relaxed);
+    let Ok(mut pool) = view.pool.try_lock() else {
+        view.force_full();
+        if view.process.transfer_trace {
+            view.paint_lock_drop.fetch_add(1, Ordering::Relaxed);
         }
         return;
     };
-    let force_cutoff = shared.force_full.load(Ordering::Acquire);
-    let sequence = shared.sequence.load(Ordering::Relaxed) + 1;
+    let force_cutoff = view.force_full.load(Ordering::Acquire);
+    let sequence = view.sequence.load(Ordering::Relaxed) + 1;
     let mut header = Header {
         kind: 1,
-        generation: shared.generation.load(Ordering::Acquire),
+        generation: view.generation.load(Ordering::Acquire),
         sequence,
         nanos: 0,
         width,
@@ -1804,8 +1955,13 @@ fn accept_paint(
         return;
     };
     // No CEF calls in fill, so it cannot re-enter another UI sequence producer.
-    shared.sequence.store(sequence, Ordering::Relaxed);
-    header.nanos = shared.started.elapsed().as_nanos().min(u64::MAX as u128) as u64;
+    view.sequence.store(sequence, Ordering::Relaxed);
+    header.nanos = view
+        .process
+        .started
+        .elapsed()
+        .as_nanos()
+        .min(u64::MAX as u128) as u64;
     if let Pixels::Cpu(bytes) = &pixels {
         header.payload = bytes.len() as u32;
     }
@@ -1815,19 +1971,19 @@ fn accept_paint(
         pixels,
         force_cutoff,
         revision,
-        document: shared.document_revision.load(Ordering::Acquire),
-        properties: shared.property_revision.load(Ordering::Acquire),
+        document: view.document_revision.load(Ordering::Acquire),
+        properties: view.property_revision.load(Ordering::Acquire),
         ready_barrier: false,
         activation: 0,
     };
     if waiting_for_draw {
-        let mut readiness = shared
+        let mut readiness = view
             .readiness
             .lock()
             .unwrap_or_else(|_| std::process::abort());
         readiness.check_deadline(super::readiness::now());
         if readiness.catchup_queued(revision, sequence) {
-            queue_startup_catchup(shared, &mut pool, paint);
+            queue_startup_catchup(view, &mut pool, paint);
         } else {
             pool.recycle(paint.pixels);
         }
@@ -1835,7 +1991,7 @@ fn accept_paint(
     }
     let slot = paint.gpu_slot();
     if let Some(previous) = pool.paint_target(held).replace(paint) {
-        if shared.transfer_trace {
+        if view.process.transfer_trace {
             pool.metrics.pending_replacements = pool.metrics.pending_replacements.saturating_add(1);
         }
         // An in-place GPU copy transferred the slot to the new paint.
@@ -1856,15 +2012,16 @@ unsafe extern "C" fn after_created(
             return;
         }
         // SAFETY: live handler/browser supplied by CEF on the browser UI thread.
-        let shared = &unsafe { &*this.cast::<Object<cef_life_span_handler_t>>() }.shared;
-        // SAFETY: retain the callback-borrowed browser for our subsequent UI-thread
-        // resize/close operations. Its matching release occurs in before_close.
+        let view = &unsafe { &*this.cast::<Object<cef_life_span_handler_t>>() }.view;
+        // SAFETY: retained by this view for its subsequent UI-thread resize/close
+        // operations. The matching release occurs in this view's before_close.
         unsafe {
             if let Some(retain) = (*browser).base.add_ref {
                 retain(ptr::addr_of_mut!((*browser).base));
             }
         }
-        if !shared.browser.swap(browser, Ordering::AcqRel).is_null() {
+        // A view owns exactly one browser; a second one on its client is fatal.
+        if !view.browser.swap(browser, Ordering::AcqRel).is_null() {
             abort_with_diagnostics(CALLBACK_DRAIN_TIMEOUT);
         }
     });
@@ -1874,11 +2031,12 @@ unsafe extern "C" fn before_close(this: *mut cef_life_span_handler_t, browser: *
         // SAFETY: generated callback CefRefPtr arguments transfer one reference;
         // adopt them for this call, preserving separately retained long-lived roots.
         let _browser_owner = unsafe { Ref::owned(browser) };
-        // SAFETY: live handler supplied by CEF; shared state roots survive shutdown.
-        let shared = &unsafe { &*this.cast::<Object<cef_life_span_handler_t>>() }.shared;
-        let browser = shared.browser.swap(ptr::null_mut(), Ordering::AcqRel);
+        // SAFETY: live handler supplied by CEF; the view roots survive shutdown.
+        let view = &unsafe { &*this.cast::<Object<cef_life_span_handler_t>>() }.view;
+        let browser = view.browser.swap(ptr::null_mut(), Ordering::AcqRel);
         if !browser.is_null() {
-            // SAFETY: release exactly the retained browser reference from after_created.
+            // SAFETY: release exactly the browser reference retained by this view in
+            // after_created.
             // No browser CEF calls are made after this callback or after shutdown.
             unsafe {
                 if let Some(release) = (*browser).base.release {
@@ -1887,7 +2045,7 @@ unsafe extern "C" fn before_close(this: *mut cef_life_span_handler_t, browser: *
             }
         }
         diagnostic(format_args!("CEF135: OnBeforeClose"));
-        shared.closed.store(true, Ordering::Release);
+        view.closed.store(true, Ordering::Release);
     });
 }
 
@@ -1895,8 +2053,8 @@ unsafe extern "C" fn get_audio(this: *mut cef_client_t) -> *mut cef_audio_handle
     callback(|| {
         // SAFETY: immutable live client/handler roots; getter transfers one extra ref.
         unsafe {
-            let shared = &(*this.cast::<Object<cef_client_t>>()).shared;
-            let handler = shared.audio_handler.load(Ordering::Acquire);
+            let view = &(*this.cast::<Object<cef_client_t>>()).view;
+            let handler = view.audio_handler.load(Ordering::Acquire);
             add_ref::<cef_audio_handler_t>(handler.cast());
             handler
         }
@@ -1933,20 +2091,20 @@ unsafe extern "C" fn audio_started(
         // capture-thread callback. Metadata is copied before return, no V8/host calls.
         unsafe {
             let _browser = Ref::owned(browser);
-            let shared = &(*this.cast::<Object<cef_audio_handler_t>>()).shared;
+            let view = &(*this.cast::<Object<cef_audio_handler_t>>()).view;
             if parameters.is_null()
                 || channels != 2
                 || (*parameters).sample_rate != 48000
                 || (*parameters).channel_layout != cef_channel_layout_t_CEF_CHANNEL_LAYOUT_STEREO
             {
-                shared.fail_audio(PcmFault::UnsupportedStream);
+                view.process.audio.fail(PcmFault::UnsupportedStream);
                 return;
             }
-            if shared.reset_audio_epoch().is_err() {
-                shared.fail_audio(PcmFault::StreamStart);
+            if view.process.audio.reset_epoch().is_err() {
+                view.process.audio.fail(PcmFault::StreamStart);
                 return;
             }
-            shared.audio_active.store(true, Ordering::Release);
+            view.process.audio.active.store(true, Ordering::Release);
         }
     });
 }
@@ -1963,54 +2121,60 @@ unsafe extern "C" fn audio_packet(
         // The checked copy ends here; no pointer enters IPC or another thread.
         unsafe {
             let _browser = Ref::owned(browser);
-            let shared = &(*this.cast::<Object<cef_audio_handler_t>>()).shared;
-            let Ok(_edge) = shared.audio_edge.lock() else {
-                shared.fail_audio(PcmFault::Transfer);
+            let view = &(*this.cast::<Object<cef_audio_handler_t>>()).view;
+            let Ok(_edge) = view.process.audio.edge.lock() else {
+                view.process.audio.fail(PcmFault::Transfer);
                 return;
             };
-            if shared.stopping.load(Ordering::Acquire)
-                || !shared.activity_gate.load(Ordering::Acquire)
+            if view.process.stopping.load(Ordering::Acquire)
+                || !view.activity_gate.load(Ordering::Acquire)
             {
                 return;
             }
-            if !shared.audio_active.load(Ordering::Acquire)
+            if !view.process.audio.active.load(Ordering::Acquire)
                 || frames <= 0
                 || frames > 4096
                 || data.is_null()
                 || (*data).is_null()
                 || (*data.add(1)).is_null()
             {
-                shared.fail_audio(PcmFault::InvalidPlanes);
+                view.process.audio.fail(PcmFault::InvalidPlanes);
                 return;
             }
-            shared.audio_packet_frames.store(frames, Ordering::Release);
-            let position = shared.audio_frames.load(Ordering::Acquire);
+            view.process
+                .audio
+                .packet_frames
+                .store(frames, Ordering::Release);
+            let position = view.process.audio.frames.load(Ordering::Acquire);
             let timestamp = crate::audio::pcm_timestamp(position);
-            let generation = shared.audio_generation.load(Ordering::Acquire);
-            match shared.audio.push_planar(
+            let generation = view.process.audio.generation.load(Ordering::Acquire);
+            match view.process.audio.mailbox.push_planar(
                 std::slice::from_raw_parts(*data, frames as usize),
                 std::slice::from_raw_parts(*data.add(1), frames as usize),
                 timestamp,
                 generation,
             ) {
                 Ok(clamped) => {
-                    shared
-                        .audio_clamped
+                    view.process
+                        .audio
+                        .clamped
                         .fetch_add(clamped as u64, Ordering::Relaxed);
                 }
                 Err(fault) => {
-                    shared.fail_audio(fault);
+                    view.process.audio.fail(fault);
                     return;
                 }
             }
-            if shared
-                .audio_frames
+            if view
+                .process
+                .audio
+                .frames
                 .try_update(Ordering::AcqRel, Ordering::Acquire, |value| {
                     value.checked_add(frames as u64)
                 })
                 .is_err()
             {
-                shared.fail_audio(PcmFault::PositionExhausted);
+                view.process.audio.fail(PcmFault::PositionExhausted);
             }
         }
     });
@@ -2020,12 +2184,12 @@ unsafe extern "C" fn audio_stopped(this: *mut cef_audio_handler_t, browser: *mut
         // SAFETY: callback transfers browser reference; handler root is live.
         unsafe {
             let _browser = Ref::owned(browser);
-            let shared = &(*this.cast::<Object<cef_audio_handler_t>>()).shared;
-            let Ok(_edge) = shared.audio_edge.lock() else {
-                shared.fail_audio(PcmFault::Transfer);
+            let view = &(*this.cast::<Object<cef_audio_handler_t>>()).view;
+            let Ok(_edge) = view.process.audio.edge.lock() else {
+                view.process.audio.fail(PcmFault::Transfer);
                 return;
             };
-            shared.audio_active.store(false, Ordering::Release);
+            view.process.audio.active.store(false, Ordering::Release);
         }
     });
 }
@@ -2039,17 +2203,17 @@ unsafe extern "C" fn audio_error(
         // retained. Report a bounded fault flag without allocation/waits on this thread.
         unsafe {
             let _browser = Ref::owned(browser);
-            let shared = &(*this.cast::<Object<cef_audio_handler_t>>()).shared;
-            shared.fail_audio(PcmFault::NativeError);
+            let view = &(*this.cast::<Object<cef_audio_handler_t>>()).view;
+            view.process.audio.fail(PcmFault::NativeError);
         }
     });
 }
 
-fn object<T>(api: T, shared: Arc<Shared>) -> *mut Object<T> {
+fn object<T>(api: T, view: Arc<View>) -> *mut Object<T> {
     Box::into_raw(Box::new(Object {
         api,
         refs: AtomicUsize::new(1),
-        shared,
+        view,
     }))
 }
 
@@ -2429,16 +2593,35 @@ fn run_cef(arguments: &[String], abi_only: bool, browser_process: bool) -> Resul
         asset_server.continuous();
     }
     let target_url = asset_server.url().to_owned();
-    let shared = Arc::new(Shared {
+    let process = Arc::new(Process {
         gpu_capture,
         wayland,
+        transfer_trace: arguments.iter().any(|arg| arg == "--wlr-transfer-trace"),
+        free_string: api.cef_string_userfree_utf16_free,
+        stopping: AtomicBool::new(false),
+        started: Instant::now(),
+        audio: Audio {
+            mailbox: crate::cef_pcm::PcmMailbox::new(),
+            edge: Mutex::new(()),
+            generation: AtomicU64::new(seed),
+            frames: AtomicU64::new(0),
+            packet_frames: AtomicI32::new(0),
+            active: AtomicBool::new(false),
+            fault: AtomicU32::new(0),
+            clamped: AtomicU64::new(0),
+            test_delay: AtomicI32::new(0),
+            test_sequence: AtomicU64::new(0),
+            test_reload: arguments.iter().any(|arg| arg == "--wlr-audio-test-reload"),
+        },
+    });
+    let view = Arc::new(View {
+        process: Arc::clone(&process),
         width: AtomicU32::new(width),
         height: AtomicU32::new(height),
         scale120: AtomicU32::new(scale120),
         generation: AtomicU64::new(seed | 1),
         sequence: AtomicU64::new(0),
         paint_extent: AtomicU64::new(0),
-        transfer_trace: arguments.iter().any(|arg| arg == "--wlr-transfer-trace"),
         paint_callbacks: AtomicU64::new(0),
         paint_lock_drop: AtomicU64::new(0),
         paint_no_buffer: AtomicU64::new(0),
@@ -2467,9 +2650,7 @@ fn run_cef(arguments: &[String], abi_only: bool, browser_process: bool) -> Resul
         navigation: Mutex::new(Navigation::new(&target_url, true)),
         target_url,
         document_response: Mutex::new(None),
-        free_string: api.cef_string_userfree_utf16_free,
         closed: AtomicBool::new(false),
-        stopping: AtomicBool::new(false),
         pool: Mutex::new(Pool {
             free: (0..3)
                 .map(|_| Vec::with_capacity(MAX_FRAME_BYTES))
@@ -2486,20 +2667,8 @@ fn run_cef(arguments: &[String], abi_only: bool, browser_process: bool) -> Resul
             damage: crate::cef_damage::Damage::Full,
             force_transferred: 0,
         }),
-        started: Instant::now(),
         spectrum: Mutex::new(SpectrumBridge::new()),
-        audio: crate::cef_pcm::PcmMailbox::new(),
         audio_handler: AtomicPtr::new(ptr::null_mut()),
-        audio_edge: Mutex::new(()),
-        audio_generation: AtomicU64::new(seed),
-        audio_frames: AtomicU64::new(0),
-        audio_packet_frames: AtomicI32::new(0),
-        audio_active: AtomicBool::new(false),
-        audio_fault: AtomicU32::new(0),
-        audio_clamped: AtomicU64::new(0),
-        audio_test_delay: AtomicI32::new(0),
-        audio_test_sequence: AtomicU64::new(0),
-        audio_test_reload: arguments.iter().any(|arg| arg == "--wlr-audio-test-reload"),
         #[cfg(debug_assertions)]
         readiness_fault: ReadinessFault::parse(arguments)?,
     });
@@ -2513,76 +2682,12 @@ fn run_cef(arguments: &[String], abi_only: bool, browser_process: bool) -> Resul
         if i64::from(delay).abs() > 500 {
             return Err(WebError::Limit("audio scheduling test delay exceeds500ms"));
         }
-        shared.audio_test_delay.store(delay, Ordering::Release);
+        process.audio.test_delay.store(delay, Ordering::Release);
     }
     if arguments.iter().any(|arg| arg == "--wlr-audio-test-no-ack") {
-        shared.audio_test_delay.store(501, Ordering::Release);
+        process.audio.test_delay.store(501, Ordering::Release);
     }
-    // SAFETY: CEF C structs consist solely of integers, raw pointers and nullable C
-    // function pointers; all-zero is the documented default, size is then initialized.
-    let mut render: cef_render_handler_t = unsafe { mem::zeroed() };
-    render.base = base::<cef_render_handler_t>();
-    render.get_view_rect = Some(view_rect);
-    render.get_screen_info = Some(screen_info);
-    render.on_paint = Some(on_paint);
-    if accelerated {
-        render.on_accelerated_paint = Some(on_accelerated_paint);
-    }
-    // SAFETY: same generated C POD/default-null validity as render above.
-    let mut life: cef_life_span_handler_t = unsafe { mem::zeroed() };
-    life.base = base::<cef_life_span_handler_t>();
-    life.on_after_created = Some(after_created);
-    life.on_before_close = Some(before_close);
-    life.on_before_popup = Some(before_popup);
-    // SAFETY: generated C POD load handler has valid null-function defaults.
-    let mut load: cef_load_handler_t = unsafe { mem::zeroed() };
-    load.base = base::<cef_load_handler_t>();
-    load.on_load_start = Some(load_start);
-    load.on_load_end = Some(load_end);
-    load.on_loading_state_change = Some(loading_changed);
-    load.on_load_error = Some(load_error);
-    // SAFETY: generated request handler is C POD with nullable callbacks.
-    let mut request: cef_request_handler_t = unsafe { mem::zeroed() };
-    request.base = base::<cef_request_handler_t>();
-    request.on_before_browse = Some(before_browse);
-    request.on_open_urlfrom_tab = Some(open_url_from_tab);
-    // SAFETY: exact generated C POD callback table, nullable functions default null.
-    let mut observer: cef_dev_tools_message_observer_t = unsafe { mem::zeroed() };
-    observer.base = base::<cef_dev_tools_message_observer_t>();
-    observer.on_dev_tools_method_result = Some(capture_result);
-    observer.on_dev_tools_event = Some(startup_event);
-    // SAFETY: same generated C POD/default-null validity; omitted getters return nohandler.
-    let mut client: cef_client_t = unsafe { mem::zeroed() };
-    client.base = base::<cef_client_t>();
-    client.get_render_handler = Some(get_render);
-    client.get_life_span_handler = Some(get_life);
-    client.get_load_handler = Some(get_load);
-    client.get_request_handler = Some(get_request);
-    if local_audio {
-        client.get_audio_handler = Some(get_audio);
-    }
-    client.on_process_message_received = Some(renderer_message);
-    // SAFETY: generated all-null audio callback table is valid before publication.
-    let mut audio: cef_audio_handler_t = unsafe { mem::zeroed() };
-    audio.base = base::<cef_audio_handler_t>();
-    audio.get_audio_parameters = Some(audio_parameters);
-    audio.on_audio_stream_started = Some(audio_started);
-    audio.on_audio_stream_packet = Some(audio_packet);
-    audio.on_audio_stream_stopped = Some(audio_stopped);
-    audio.on_audio_stream_error = Some(audio_error);
-    let audio = object(audio, Arc::clone(&shared));
-    shared.audio_handler.store(audio.cast(), Ordering::Release);
-    let render = object(render, Arc::clone(&shared));
-    let life = object(life, Arc::clone(&shared));
-    let load = object(load, Arc::clone(&shared));
-    let request = object(request, Arc::clone(&shared));
-    let observer = object(observer, Arc::clone(&shared));
-    let client = object(client, Arc::clone(&shared));
-    shared.render.store(render.cast(), Ordering::Release);
-    shared.life.store(life.cast(), Ordering::Release);
-    shared.load.store(load.cast(), Ordering::Release);
-    shared.request.store(request.cast(), Ordering::Release);
-    shared.observer.store(observer.cast(), Ordering::Release);
+    let roots = ViewRoots::new(&view, accelerated, local_audio);
     if arguments
         .iter()
         .any(|arg| arg == "--wlr-startup-test-delay")
@@ -2618,7 +2723,7 @@ fn run_cef(arguments: &[String], abi_only: bool, browser_process: bool) -> Resul
         diagnostic(format_args!(
             "CEF initialize returned false; exiting without shutdown or library unload"
         ));
-        if let Some(capture) = &shared.gpu_capture {
+        if let Some(capture) = &process.gpu_capture {
             capture.fail(CopyFault::Startup);
         }
         // process::exit skips destructors; give queued diagnostics their bounded drain.
@@ -2644,15 +2749,15 @@ fn run_cef(arguments: &[String], abi_only: bool, browser_process: bool) -> Resul
     diagnostic(format_args!("CEF135: initialize returned {initialized}"));
     let outcome = run_browser(
         api,
-        &shared,
-        client.cast(),
+        &view,
+        roots.client(),
         BrowserPipes {
             input: &mut input,
             paint: &mut output,
             audio: pcm_output.as_mut(),
             frames: {
                 let mut sender = crate::cef_frames::FrameSender::new(frame_output, epoch);
-                sender.trace(shared.transfer_trace);
+                sender.trace(process.transfer_trace);
                 sender
             },
         },
@@ -2661,47 +2766,19 @@ fn run_cef(arguments: &[String], abi_only: bool, browser_process: bool) -> Resul
         &mut asset_server,
     );
     // SAFETY: browser close is completed by run_browser before successful return;
-    // all callback roots/Shared/Library stay alive throughout shutdown. This executes
+    // all view roots/View/Library stay alive throughout shutdown. This executes
     // on the original initialization thread, and no later CEF function is called.
     unsafe {
         (api.cef_shutdown)();
     }
-    // SAFETY: inspect our immutable stable Rust roots after CEF shutdown, without
-    // foreign calls. Foreign references must be gone; otherwise fail closed/abort
-    // instead of freeing potentially referenced memory or unloading native code.
-    let counts = unsafe {
-        [
-            (*client).refs.load(Ordering::Acquire),
-            (*life).refs.load(Ordering::Acquire),
-            (*render).refs.load(Ordering::Acquire),
-            (*load).refs.load(Ordering::Acquire),
-            (*audio).refs.load(Ordering::Acquire),
-            (*observer).refs.load(Ordering::Acquire),
-            (*request).refs.load(Ordering::Acquire),
-        ]
-    };
-    if counts != [1, 1, 1, 1, 1, 1, 1] {
-        diagnostic(format_args!(
-            "CEF retained handler references after shutdown: {counts:?}"
-        ));
-        abort_with_diagnostics(super::diagnostic::DRAIN_TIMEOUT);
-    }
+    // SAFETY: cef_shutdown has just returned on this initialization thread.
+    let roots = unsafe { roots.check_after_shutdown() };
     lifetime_guard.armed = false;
     diagnostic(format_args!(
         "CEF135: stopped after {} accepted paints",
-        shared.sequence.load(Ordering::Acquire)
+        view.sequence.load(Ordering::Acquire)
     ));
-    // SAFETY: remove the last seven Rust-owned references. These are our Rust-only
-    // release callbacks/destructors, not CEF calls; no foreign references remain.
-    unsafe {
-        release::<cef_client_t>(client.cast());
-        release::<cef_life_span_handler_t>(life.cast());
-        release::<cef_render_handler_t>(render.cast());
-        release::<cef_load_handler_t>(load.cast());
-        release::<cef_audio_handler_t>(audio.cast());
-        release::<cef_dev_tools_message_observer_t>(observer.cast());
-        release::<cef_request_handler_t>(request.cast());
-    }
+    roots.release();
     outcome
 }
 
@@ -2723,23 +2800,22 @@ unsafe extern "C" fn renderer_message(
             if source != 1 || frame.is_null() || message.is_null() {
                 return 0;
             }
-            let shared = &(*this.cast::<Object<cef_client_t>>()).shared;
+            let view = &(*this.cast::<Object<cef_client_t>>()).view;
             if let Some(super::media_ipc::Message::Received(ticket)) =
-                super::media_ipc::decode(shared.free_string, message, false)
+                super::media_ipc::decode(view.process.free_string, message, false)
             {
                 if (*frame).is_main.is_some_and(|call| call(frame) != 0) {
-                    shared
-                        .media
+                    view.media
                         .lock()
                         .unwrap_or_else(|_| std::process::abort())
                         .acknowledge(ticket);
                 }
                 return 1;
             }
-            match super::activity_ipc::decode(shared.free_string, message) {
+            match super::activity_ipc::decode(view.process.free_string, message) {
                 Ok(Some(super::activity_ipc::Message::Reply(ticket, applied, witness))) => {
                     if (*frame).is_main.is_some_and(|call| call(frame) != 0) {
-                        let mut activity = shared
+                        let mut activity = view
                             .activity
                             .lock()
                             .unwrap_or_else(|_| std::process::abort());
@@ -2750,19 +2826,19 @@ unsafe extern "C" fn renderer_message(
                     return 1;
                 }
                 Ok(Some(_)) | Err(_) => {
-                    shared.stopping.store(true, Ordering::Release);
+                    view.process.stopping.store(true, Ordering::Release);
                     return 1;
                 }
                 Ok(None) => {}
             }
-            match super::general_ipc::decode(shared.free_string, message) {
+            match super::general_ipc::decode(view.process.free_string, message) {
                 Ok(Some(general)) => {
                     use crate::cef_general::Acknowledgement;
 
                     if !(*frame).is_main.is_some_and(|call| call(frame) != 0) {
                         return 1;
                     }
-                    let mut state = shared
+                    let mut state = view
                         .general
                         .lock()
                         .unwrap_or_else(|_| std::process::abort());
@@ -2773,7 +2849,7 @@ unsafe extern "C" fn renderer_message(
                             let result = state.acknowledge_with_discovery(
                                 ticket,
                                 outcome,
-                                shared.started.elapsed(),
+                                view.process.started.elapsed(),
                             );
                             if let Ok(Some(ack)) = result {
                                 acknowledged = Some((ticket, outcome, ack));
@@ -2783,8 +2859,7 @@ unsafe extern "C" fn renderer_message(
                         super::general_ipc::Message::Released { context, process } => {
                             state.released(context, process);
                             released = Some((context, process));
-                            shared
-                                .activation
+                            view.activation
                                 .lock()
                                 .unwrap_or_else(|_| std::process::abort())
                                 .released(context, process);
@@ -2796,13 +2871,13 @@ unsafe extern "C" fn renderer_message(
                     };
                     drop(state);
                     if let Some(page) = released {
-                        let mut bridge = shared
+                        let mut bridge = view
                             .spectrum
                             .lock()
                             .unwrap_or_else(|_| std::process::abort());
                         let serial = bridge.inflight.map(|(serial, _)| serial);
                         if bridge.release_page(page)
-                            && shared.transfer_trace
+                            && view.process.transfer_trace
                             && !bridge.release_reported
                         {
                             bridge.release_reported = true;
@@ -2813,11 +2888,10 @@ unsafe extern "C" fn renderer_message(
                         }
                     }
                     if let Some((ticket, outcome, ack)) = acknowledged {
-                        shared
-                            .activation
+                        view.activation
                             .lock()
                             .unwrap_or_else(|_| std::process::abort())
-                            .outcome(ticket, outcome, shared.started.elapsed());
+                            .outcome(ticket, outcome, view.process.started.elapsed());
                         match ack {
                             Acknowledgement::Applied | Acknowledgement::FirstNoListener => {
                                 diagnostic(format_args!(
@@ -2840,8 +2914,7 @@ unsafe extern "C" fn renderer_message(
                             WebError::Limit(reason) => reason,
                             _ => "CEF general property listener exception",
                         };
-                        shared
-                            .readiness
+                        view.readiness
                             .lock()
                             .unwrap_or_else(|_| std::process::abort())
                             .fail(reason);
@@ -2849,8 +2922,7 @@ unsafe extern "C" fn renderer_message(
                     return 1;
                 }
                 Err(_) => {
-                    shared
-                        .readiness
+                    view.readiness
                         .lock()
                         .unwrap_or_else(|_| std::process::abort())
                         .fail("malformed general renderer acknowledgement");
@@ -2858,7 +2930,7 @@ unsafe extern "C" fn renderer_message(
                 }
                 Ok(None) => {}
             }
-            match super::property_ipc::decode(shared.free_string, message) {
+            match super::property_ipc::decode(view.process.free_string, message) {
                 Ok(Some(property)) => {
                     if !(*frame).is_main.is_some_and(|call| call(frame) != 0) {
                         return 1;
@@ -2866,14 +2938,13 @@ unsafe extern "C" fn renderer_message(
                     let Some(outcome) = property.outcome else {
                         return 1;
                     };
-                    acknowledge_properties(shared, property.ticket, outcome, || {
-                        shared.started.elapsed()
+                    acknowledge_properties(view, property.ticket, outcome, || {
+                        view.process.started.elapsed()
                     });
                     return 1;
                 }
                 Err(_) => {
-                    shared
-                        .readiness
+                    view.readiness
                         .lock()
                         .unwrap_or_else(|_| std::process::abort())
                         .fail("malformed property renderer acknowledgement");
@@ -2881,7 +2952,8 @@ unsafe extern "C" fn renderer_message(
                 }
                 Ok(None) => {}
             }
-            let Some(list) = super::renderer::message_list(shared.free_string, message) else {
+            let Some(list) = super::renderer::message_list(view.process.free_string, message)
+            else {
                 return 0;
             };
             if !list.get_size.is_some_and(|call| call(list.ptr()) == 9) {
@@ -2892,17 +2964,19 @@ unsafe extern "C" fn renderer_message(
             };
             let kind = get(list.ptr(), 0);
             let page = (get(list.ptr(), 1), get(list.ptr(), 2));
-            let mut bridge = shared
+            let mut bridge = view
                 .spectrum
                 .lock()
                 .unwrap_or_else(|_| std::process::abort());
-            let observed_old_ticket =
-                if kind == 2 && shared.audio_test_reload && bridge.test_old_page == Some(page) {
-                    bridge.inflight
-                } else {
-                    None
-                };
-            if shared.transfer_trace && (3..=9).contains(&kind) {
+            let observed_old_ticket = if kind == 2
+                && view.process.audio.test_reload
+                && bridge.test_old_page == Some(page)
+            {
+                bridge.inflight
+            } else {
+                None
+            };
+            if view.process.transfer_trace && (3..=9).contains(&kind) {
                 let sequence = u64::from(get(list.ptr(), 5) as u32)
                     | (u64::from(get(list.ptr(), 6) as u32) << 32);
                 let valid_detail = if kind <= 7 {
@@ -2956,60 +3030,55 @@ unsafe extern "C" fn renderer_message(
                 // SAFETY: outer callback owners retain frame throughout this
                 // UI-thread URL copy. New local documents use the current intent,
                 // rather than being permanently tied to the initial entry URL.
-                let matches = frame_url(shared, frame).is_some_and(|url| {
-                    shared
-                        .navigation
+                let matches = frame_url(view, frame).is_some_and(|url| {
+                    view.navigation
                         .lock()
                         .unwrap_or_else(|_| std::process::abort())
                         .current(&url)
                 });
                 if matches {
                     if bridge.page.is_some() && bridge.page != Some(page) {
-                        if !advance_document(shared) {
+                        if !advance_document(view) {
                             return 1;
                         }
-                        shared.document_ready.store(false, Ordering::Release);
-                        shared.property_revision.store(0, Ordering::Release);
-                        shared.property_fence.store(false, Ordering::Release);
-                        shared
-                            .readiness
+                        view.document_ready.store(false, Ordering::Release);
+                        view.property_revision.store(0, Ordering::Release);
+                        view.property_fence.store(false, Ordering::Release);
+                        view.readiness
                             .lock()
                             .unwrap_or_else(|_| std::process::abort())
                             .context_replaced(super::readiness::now());
-                        clear_pending_paints(shared);
+                        clear_pending_paints(view);
                     }
-                    if shared.audio_test_reload
+                    if view.process.audio.test_reload
                         && bridge.page.is_some()
                         && bridge.page != Some(page)
                     {
                         bridge.test_old_page = bridge.page;
                     }
-                    shared
-                        .properties
+                    view.properties
                         .lock()
                         .unwrap_or_else(|_| std::process::abort())
                         .context(Some((
                             page.0,
                             page.1,
-                            shared.document_revision.load(Ordering::Acquire),
+                            view.document_revision.load(Ordering::Acquire),
                         )));
-                    shared
-                        .general
+                    view.general
                         .lock()
                         .unwrap_or_else(|_| std::process::abort())
                         .context(Some((
                             page.0,
                             page.1,
-                            shared.document_revision.load(Ordering::Acquire),
+                            view.document_revision.load(Ordering::Acquire),
                         )));
-                    shared
-                        .activation
+                    view.activation
                         .lock()
                         .unwrap_or_else(|_| std::process::abort())
                         .context(Some((
                             page.0,
                             page.1,
-                            shared.document_revision.load(Ordering::Acquire),
+                            view.document_revision.load(Ordering::Acquire),
                         )));
                     bridge.page = Some(page);
                     bridge.reset_inflight();
@@ -3020,15 +3089,18 @@ unsafe extern "C" fn renderer_message(
             } else if kind == 2 && bridge.page == Some(page) {
                 let sequence = u64::from(get(list.ptr(), 5) as u32)
                     | (u64::from(get(list.ptr(), 6) as u32) << 32);
-                if bridge.acknowledge(page, sequence, shared.transfer_trace.then(Instant::now))
-                    && sequence == shared.audio_test_sequence.load(Ordering::Acquire)
+                if bridge.acknowledge(
+                    page,
+                    sequence,
+                    view.process.transfer_trace.then(Instant::now),
+                ) && sequence == view.process.audio.test_sequence.load(Ordering::Acquire)
                     && sequence != 0
                 {
                     diagnostic(format_args!(
                         "CEF TEST audio-ack after-paint={}",
-                        shared.sequence.load(Ordering::Acquire)
+                        view.sequence.load(Ordering::Acquire)
                     ));
-                    with_host(shared, |host| {
+                    with_host(view, |host| {
                         if let Some(invalidate) = (*host).invalidate {
                             invalidate(host, 0);
                         }
@@ -3049,7 +3121,7 @@ unsafe extern "C" fn renderer_message(
 }
 
 fn acknowledge_properties(
-    shared: &Shared,
+    view: &View,
     ticket: crate::cef_property_state::Ticket,
     outcome: crate::cef_property_state::Outcome,
     now: impl FnOnce() -> Duration,
@@ -3062,7 +3134,7 @@ fn acknowledge_properties(
             ticket.document, ticket.revision
         ));
     };
-    let mut properties = shared
+    let mut properties = view
         .properties
         .lock()
         .unwrap_or_else(|_| std::process::abort());
@@ -3084,18 +3156,17 @@ fn acknowledge_properties(
                 }
             }
             if applied != old {
-                shared.property_revision.store(applied, Ordering::Release);
-                shared.document_ready.store(false, Ordering::Release);
-                shared
-                    .readiness
+                view.property_revision.store(applied, Ordering::Release);
+                view.document_ready.store(false, Ordering::Release);
+                view.readiness
                     .lock()
                     .unwrap_or_else(|_| std::process::abort())
                     .context_replaced(super::readiness::now());
-                clear_pending_paints(shared);
+                clear_pending_paints(view);
             }
             // Actual OnPaint dropped behind the fence already requests full coverage.
             // An unchanged NoListener ACK alone is not a new paint/damage request.
-            shared.property_fence.store(false, Ordering::Release);
+            view.property_fence.store(false, Ordering::Release);
         }
         Ok(None) => {}
         Err(error) => {
@@ -3107,8 +3178,7 @@ fn acknowledge_properties(
                 WebError::Limit(reason) => reason,
                 _ => "CEF user property listener exception",
             };
-            shared
-                .readiness
+            view.readiness
                 .lock()
                 .unwrap_or_else(|_| std::process::abort())
                 .fail(reason);
@@ -3116,9 +3186,9 @@ fn acknowledge_properties(
     }
 }
 
-fn send_activity_command(shared: &Shared, message: &str) -> bool {
+fn send_activity_command(view: &View, message: &str) -> bool {
     let mut sent = false;
-    with_host(shared, |host| {
+    with_host(view, |host| {
         // SAFETY: live UI-thread host borrows the bounded trusted JSON until return.
         unsafe {
             sent = (*host)
@@ -3163,45 +3233,43 @@ impl PendingActivity {
 
 fn tick_activity(
     api: &CefApi,
-    shared: &Shared,
+    view: &View,
     pending: &mut Option<PendingActivity>,
     initial_ready: Option<Instant>,
 ) -> Result<(), WebError> {
     let now = Instant::now();
-    let page = shared
+    let page = view
         .spectrum
         .lock()
         .unwrap_or_else(|_| std::process::abort())
         .page;
-    let document = shared.document_revision.load(Ordering::Acquire);
-    shared
-        .activity
+    let document = view.document_revision.load(Ordering::Acquire);
+    view.activity
         .lock()
         .unwrap_or_else(|_| std::process::abort())
         .check(document, page, now)?;
     if let Some(request) = pending {
         let can_dispatch = request.can_dispatch(initial_ready, now, || {
-            shared
-                .readiness
+            view.readiness
                 .lock()
                 .unwrap_or_else(|_| std::process::abort())
                 .ready()
-                && shared
+                && view
                     .properties
                     .lock()
                     .unwrap_or_else(|_| std::process::abort())
                     .quiescent()
-                && shared
+                && view
                     .general
                     .lock()
                     .unwrap_or_else(|_| std::process::abort())
                     .quiescent()
-                && shared
+                && view
                     .activation
                     .lock()
                     .unwrap_or_else(|_| std::process::abort())
                     .quiescent()
-                && shared
+                && view
                     .spectrum
                     .lock()
                     .unwrap_or_else(|_| std::process::abort())
@@ -3212,8 +3280,7 @@ fn tick_activity(
             && document != 0
             && let Some((context, process)) = page
         {
-            shared
-                .activity
+            view.activity
                 .lock()
                 .unwrap_or_else(|_| std::process::abort())
                 .request(
@@ -3229,14 +3296,14 @@ fn tick_activity(
             *pending = None;
         }
     }
-    let visible = shared
+    let visible = view
         .activity
         .lock()
         .unwrap_or_else(|_| std::process::abort())
         .take_visibility();
     if let Some(visible) = visible {
         let mut result = Err(WebError::Limit("activity OSR visibility API unavailable"));
-        with_host(shared, |host| {
+        with_host(view, |host| {
             // SAFETY: exact generated pinned OSR host, UI-thread synchronous call.
             unsafe {
                 if let Some(hide) = (*host).was_hidden {
@@ -3247,35 +3314,35 @@ fn tick_activity(
         });
         result?;
     }
-    let needs = shared
+    let needs = view
         .activity
         .lock()
         .unwrap_or_else(|_| std::process::abort())
         .needs_command();
     if needs {
-        let id = shared
+        let id = view
             .readiness
             .lock()
             .unwrap_or_else(|_| std::process::abort())
             .reserve_id()
             .ok_or(WebError::Limit("activity DevTools ID exhausted"))?;
-        let message = shared
+        let message = view
             .activity
             .lock()
             .unwrap_or_else(|_| std::process::abort())
             .command(id)
             .ok_or(WebError::Limit("activity command state changed"))?;
-        if !send_activity_command(shared, &message) {
+        if !send_activity_command(view, &message) {
             return Err(WebError::Limit("browser activity DevTools command refused"));
         }
     }
-    let barrier = shared
+    let barrier = view
         .activity
         .lock()
         .unwrap_or_else(|_| std::process::abort())
         .barrier();
     if let Some(ticket) = barrier {
-        let browser = shared.browser.load(Ordering::Acquire);
+        let browser = view.browser.load(Ordering::Acquire);
         if browser.is_null() {
             return Err(WebError::Limit("activity browser unavailable"));
         }
@@ -3296,15 +3363,15 @@ fn tick_activity(
     Ok(())
 }
 
-fn tick_properties(api: &CefApi, shared: &Shared) -> Result<(), WebError> {
+fn tick_properties(api: &CefApi, view: &View) -> Result<(), WebError> {
     let (loaded, capture_cycle_ready) = {
-        let ready = shared
+        let ready = view
             .readiness
             .lock()
             .unwrap_or_else(|_| std::process::abort());
         (ready.loaded(), ready.ready())
     };
-    let property_dispatch_allowed = shared
+    let property_dispatch_allowed = view
         .activation
         .lock()
         .unwrap_or_else(|_| std::process::abort())
@@ -3312,28 +3379,28 @@ fn tick_properties(api: &CefApi, shared: &Shared) -> Result<(), WebError> {
     // Native/output gates are distinct: initial properties must settle before
     // readiness can complete, even if App requested pause before its first poll.
     // Once Activity leaves Idle, no new authored property callback is allowed.
-    let bootstrap_allowed = shared
+    let bootstrap_allowed = view
         .activity
         .lock()
         .unwrap_or_else(|_| std::process::abort())
         .bootstrap_properties_allowed();
-    let delivery = shared
+    let delivery = view
         .properties
         .lock()
         .unwrap_or_else(|_| std::process::abort())
         .request(
-            shared.started.elapsed(),
+            view.process.started.elapsed(),
             loaded
                 && property_dispatch_allowed
-                && (shared.activity_gate.load(Ordering::Acquire) || bootstrap_allowed),
+                && (view.activity_gate.load(Ordering::Acquire) || bootstrap_allowed),
             capture_cycle_ready,
         )?;
     let Some(delivery) = delivery else {
         return Ok(());
     };
     // Set before native send: no property invocation can race an old-tag OnPaint.
-    shared.property_fence.store(true, Ordering::Release);
-    let browser = shared.browser.load(Ordering::Acquire);
+    view.property_fence.store(true, Ordering::Release);
+    let browser = view.browser.load(Ordering::Acquire);
     if browser.is_null() {
         return Err(WebError::Limit("property delivery has no live browser"));
     }
@@ -3349,37 +3416,36 @@ fn tick_properties(api: &CefApi, shared: &Shared) -> Result<(), WebError> {
     Ok(())
 }
 
-fn activation_view(shared: &Shared) -> super::activation::View {
+fn activation_view(view: &View) -> super::activation::View {
     super::activation::View {
-        generation: shared.generation.load(Ordering::Acquire),
-        document: shared.document_revision.load(Ordering::Acquire),
-        properties: shared.property_revision.load(Ordering::Acquire),
+        generation: view.generation.load(Ordering::Acquire),
+        document: view.document_revision.load(Ordering::Acquire),
+        properties: view.property_revision.load(Ordering::Acquire),
     }
 }
-fn next_transport_sequence(shared: &Shared) -> Result<u64, WebError> {
-    shared
-        .sequence
+fn next_transport_sequence(view: &View) -> Result<u64, WebError> {
+    view.sequence
         .try_update(Ordering::Relaxed, Ordering::Relaxed, |old| {
             old.checked_add(1)
         })
         .map(|old| old + 1)
         .map_err(|_| WebError::Limit("CEF transport sequence exhausted"))
 }
-fn activation_published(shared: &Shared, sequence: u64) -> Result<(), WebError> {
+fn activation_published(view: &View, sequence: u64) -> Result<(), WebError> {
     let published = {
-        let mut activation = shared
+        let mut activation = view
             .activation
             .lock()
             .unwrap_or_else(|_| std::process::abort());
-        activation.check(shared.started.elapsed())?;
+        activation.check(view.process.started.elapsed())?;
         activation.published(sequence)
     };
     if !published {
         return Ok(());
     }
-    let mut pool = shared.pool.lock().unwrap_or_else(|_| std::process::abort());
+    let mut pool = view.pool.lock().unwrap_or_else(|_| std::process::abort());
     if let Some(mut ordinary) = pool.held.take() {
-        let next = match next_transport_sequence(shared) {
+        let next = match next_transport_sequence(view) {
             Ok(next) => next,
             Err(error) => {
                 pool.recycle(ordinary.pixels);
@@ -3399,50 +3465,50 @@ fn activation_published(shared: &Shared, sequence: u64) -> Result<(), WebError> 
 }
 fn tick_activation(
     _api: &CefApi,
-    shared: &Shared,
+    view: &View,
     sender: &mut crate::cef_frames::FrameSender,
 ) -> Result<(), WebError> {
-    let view = activation_view(shared);
-    let ready = shared.activity_gate.load(Ordering::Acquire)
-        && shared.document_ready.load(Ordering::Acquire)
-        && shared
+    let snapshot = activation_view(view);
+    let ready = view.activity_gate.load(Ordering::Acquire)
+        && view.document_ready.load(Ordering::Acquire)
+        && view
             .readiness
             .lock()
             .unwrap_or_else(|_| std::process::abort())
             .ready()
-        && !shared.property_fence.load(Ordering::Acquire);
-    let free = shared
+        && !view.property_fence.load(Ordering::Acquire);
+    let free = view
         .pool
         .lock()
         .unwrap_or_else(|_| std::process::abort())
         .free
         .len();
-    let activation = shared
+    let activation = view
         .activation
         .lock()
         .unwrap_or_else(|_| std::process::abort());
-    activation.check(shared.started.elapsed())?;
-    if !activation.needs_capture(view, ready, free) {
+    activation.check(view.process.started.elapsed())?;
+    if !activation.needs_capture(snapshot, ready, free) {
         return Ok(());
     }
     drop(activation);
-    let id = shared
+    let id = view
         .readiness
         .lock()
         .unwrap_or_else(|_| std::process::abort())
         .reserve_id()
         .ok_or(WebError::Limit("CEF activation request ID exhausted"))?;
-    let floor = shared.sequence.load(Ordering::Acquire);
-    let request = shared
+    let floor = view.sequence.load(Ordering::Acquire);
+    let request = view
         .activation
         .lock()
         .unwrap_or_else(|_| std::process::abort())
-        .begin(id, view, floor)
+        .begin(id, snapshot, floor)
         .ok_or(WebError::Limit("CEF activation operation missing"))?;
     // Old pending ordinary pixels may not replace the exact qualifier; latest
     // callbacks use the existing single held slot until its FULL publication.
     {
-        let mut pool = shared.pool.lock().unwrap_or_else(|_| std::process::abort());
+        let mut pool = view.pool.lock().unwrap_or_else(|_| std::process::abort());
         if let Some(old) = pool.pending.take() {
             pool.recycle(old.pixels);
         }
@@ -3451,16 +3517,21 @@ fn tick_activation(
         }
         pool.damage = crate::cef_damage::Damage::Full;
     }
-    sender.activation_pending(view.generation, view.document, view.properties, floor)?;
+    sender.activation_pending(
+        snapshot.generation,
+        snapshot.document,
+        snapshot.properties,
+        floor,
+    )?;
     diagnostic(format_args!(
         "CEF activation capture id={id} kind={} document={} request_after_dispatch=true commit_feedback=unavailable",
-        request.kind, view.document
+        request.kind, snapshot.document
     ));
     let json = format!(
         "{{\"id\":{id},\"method\":\"Page.captureScreenshot\",\"params\":{{\"format\":\"png\",\"fromSurface\":true}}}}"
     );
     let mut sent = false;
-    with_host(shared, |host| {
+    with_host(view, |host| {
         // SAFETY: live UI-thread host, borrowed bounded message for this call.
         unsafe {
             if let Some(send) = (*host).send_dev_tools_message {
@@ -3476,42 +3547,41 @@ fn tick_activation(
 /// # Safety
 /// Result bytes are readable only for this live CEF UI observer callback.
 unsafe fn activation_result(
-    shared: &Shared,
+    view: &View,
     request: super::activation::Request,
     success: i32,
     result: *const std::ffi::c_void,
     size: usize,
 ) {
     let fail = |reason| {
-        shared
-            .readiness
+        view.readiness
             .lock()
             .unwrap_or_else(|_| std::process::abort())
             .fail(reason)
     };
     let valid = || {
-        let expected = shared
+        let expected = view
             .activation
             .lock()
             .unwrap_or_else(|_| std::process::abort())
             .expected(request.id);
-        let ready = shared
+        let ready = view
             .readiness
             .lock()
             .unwrap_or_else(|_| std::process::abort())
             .ready();
         expected == Some(request)
-            && activation_view(shared) == request.view
-            && shared.document_ready.load(Ordering::Acquire)
+            && activation_view(view) == request.view
+            && view.document_ready.load(Ordering::Acquire)
             && ready
-            && !shared.property_fence.load(Ordering::Acquire)
-            && !shared.stopping.load(Ordering::Acquire)
+            && !view.property_fence.load(Ordering::Acquire)
+            && !view.process.stopping.load(Ordering::Acquire)
     };
-    if let Err(error) = shared
+    if let Err(error) = view
         .activation
         .lock()
         .unwrap_or_else(|_| std::process::abort())
-        .check(shared.started.elapsed())
+        .check(view.process.started.elapsed())
     {
         fail(match error {
             WebError::Limit(reason) => reason,
@@ -3528,10 +3598,10 @@ unsafe fn activation_result(
     }
     let extent = match crate::CefViewport::new(
         [
-            shared.width.load(Ordering::Acquire),
-            shared.height.load(Ordering::Acquire),
+            view.width.load(Ordering::Acquire),
+            view.height.load(Ordering::Acquire),
         ],
-        shared.scale120.load(Ordering::Acquire),
+        view.scale120.load(Ordering::Acquire),
     ) {
         Ok(view) => view.physical_size(),
         Err(_) => {
@@ -3539,7 +3609,7 @@ unsafe fn activation_result(
             return;
         }
     };
-    let buffer = shared
+    let buffer = view
         .pool
         .lock()
         .unwrap_or_else(|_| std::process::abort())
@@ -3552,14 +3622,13 @@ unsafe fn activation_result(
     // SAFETY: null/length checked, CEF observer retains readable bytes until return.
     let json = unsafe { std::slice::from_raw_parts(result.cast::<u8>(), size) };
     let decoded = super::readiness::decode_result(json, extent, &mut bytes);
-    let deadline = shared
+    let deadline = view
         .activation
         .lock()
         .unwrap_or_else(|_| std::process::abort())
-        .check(shared.started.elapsed());
+        .check(view.process.started.elapsed());
     if !valid() || decoded.is_err() || deadline.is_err() {
-        shared
-            .pool
+        view.pool
             .lock()
             .unwrap_or_else(|_| std::process::abort())
             .free
@@ -3572,11 +3641,10 @@ unsafe fn activation_result(
         }
         return;
     }
-    let sequence = match next_transport_sequence(shared) {
+    let sequence = match next_transport_sequence(view) {
         Ok(sequence) => sequence,
         Err(_) => {
-            shared
-                .pool
+            view.pool
                 .lock()
                 .unwrap_or_else(|_| std::process::abort())
                 .free
@@ -3585,14 +3653,13 @@ unsafe fn activation_result(
             return;
         }
     };
-    if !shared
+    if !view
         .activation
         .lock()
         .unwrap_or_else(|_| std::process::abort())
         .queued(request, sequence)
     {
-        shared
-            .pool
+        view.pool
             .lock()
             .unwrap_or_else(|_| std::process::abort())
             .free
@@ -3604,14 +3671,19 @@ unsafe fn activation_result(
             kind: 1,
             generation: request.view.generation,
             sequence,
-            nanos: shared.started.elapsed().as_nanos().min(u64::MAX as u128) as u64,
+            nanos: view
+                .process
+                .started
+                .elapsed()
+                .as_nanos()
+                .min(u64::MAX as u128) as u64,
             width: extent[0],
             height: extent[1],
             payload: bytes.len() as u32,
         },
         pixels: Pixels::Cpu(bytes),
-        force_cutoff: shared.force_full.load(Ordering::Acquire),
-        revision: shared
+        force_cutoff: view.force_full.load(Ordering::Acquire),
+        revision: view
             .readiness
             .lock()
             .unwrap_or_else(|_| std::process::abort())
@@ -3621,7 +3693,7 @@ unsafe fn activation_result(
         ready_barrier: false,
         activation: request.kind,
     };
-    let mut pool = shared.pool.lock().unwrap_or_else(|_| std::process::abort());
+    let mut pool = view.pool.lock().unwrap_or_else(|_| std::process::abort());
     if let Some(old) = pool.pending.replace(paint) {
         pool.recycle(old.pixels);
     }
@@ -3629,32 +3701,31 @@ unsafe fn activation_result(
 }
 
 fn general_request(
-    shared: &Shared,
+    view: &View,
     ready: bool,
     now: Duration,
 ) -> Result<Option<crate::cef_general::Ticket>, WebError> {
     // Always service the existing inflight deadline; only new direct authored
     // IPC dispatch is gated from the moment pause intent is admitted.
-    shared
-        .general
+    view.general
         .lock()
         .unwrap_or_else(|_| std::process::abort())
-        .request(now, ready && shared.activity_gate.load(Ordering::Acquire))
+        .request(now, ready && view.activity_gate.load(Ordering::Acquire))
 }
 
-fn tick_general(api: &CefApi, shared: &Shared) -> Result<(), WebError> {
-    let ready = shared.document_ready.load(Ordering::Acquire)
-        && shared
+fn tick_general(api: &CefApi, view: &View) -> Result<(), WebError> {
+    let ready = view.document_ready.load(Ordering::Acquire)
+        && view
             .readiness
             .lock()
             .unwrap_or_else(|_| std::process::abort())
             .ready()
-        && !shared.property_fence.load(Ordering::Acquire);
-    let ticket = general_request(shared, ready, shared.started.elapsed())?;
+        && !view.property_fence.load(Ordering::Acquire);
+    let ticket = general_request(view, ready, view.process.started.elapsed())?;
     let Some(ticket) = ticket else {
         return Ok(());
     };
-    let browser = shared.browser.load(Ordering::Acquire);
+    let browser = view.browser.load(Ordering::Acquire);
     if browser.is_null() {
         return Err(WebError::Limit("general delivery has no live browser"));
     }
@@ -3674,11 +3745,12 @@ fn tick_general(api: &CefApi, shared: &Shared) -> Result<(), WebError> {
     Ok(())
 }
 
-fn tick_media(api: &CefApi, shared: &Shared) {
-    if shared.stopping.load(Ordering::Acquire) || !shared.activity_gate.load(Ordering::Acquire) {
+fn tick_media(api: &CefApi, view: &View) {
+    if view.process.stopping.load(Ordering::Acquire) || !view.activity_gate.load(Ordering::Acquire)
+    {
         return;
     }
-    let page = shared
+    let page = view
         .spectrum
         .lock()
         .unwrap_or_else(|_| std::process::abort())
@@ -3686,14 +3758,14 @@ fn tick_media(api: &CefApi, shared: &Shared) {
     let Some((context, process)) = page else {
         return;
     };
-    let document = shared.document_revision.load(Ordering::Acquire);
-    let next = shared
+    let document = view.document_revision.load(Ordering::Acquire);
+    let next = view
         .media
         .lock()
         .unwrap_or_else(|_| std::process::abort())
         .next((context, process, document));
     let Some((ticket, update)) = next else { return };
-    let browser = shared.browser.load(Ordering::Acquire);
+    let browser = view.browser.load(Ordering::Acquire);
     let sent = !browser.is_null() && {
         // SAFETY: the UI thread owns the live browser through BeforeClose.
         // The getter supplies an owned current main frame; send transfers a
@@ -3703,9 +3775,8 @@ fn tick_media(api: &CefApi, shared: &Shared) {
                 .get_main_frame
                 .and_then(|get| Ref::owned(get(browser)))
                 .filter(|frame| {
-                    frame_url(shared, frame.ptr()).is_some_and(|url| {
-                        shared
-                            .navigation
+                    frame_url(view, frame.ptr()).is_some_and(|url| {
+                        view.navigation
                             .lock()
                             .unwrap_or_else(|_| std::process::abort())
                             .current(&url)
@@ -3718,22 +3789,21 @@ fn tick_media(api: &CefApi, shared: &Shared) {
         }
     };
     if !sent {
-        shared
-            .media
+        view.media
             .lock()
             .unwrap_or_else(|_| std::process::abort())
             .send_failed(ticket);
     }
 }
 
-fn tick_spectrum(api: &CefApi, shared: &Shared) -> Result<(), WebError> {
+fn tick_spectrum(api: &CefApi, view: &View) -> Result<(), WebError> {
     let outgoing = {
-        let mut bridge = shared
+        let mut bridge = view
             .spectrum
             .lock()
             .unwrap_or_else(|_| std::process::abort());
         if bridge.ack_expired(Instant::now()) {
-            if shared.transfer_trace
+            if view.process.transfer_trace
                 && let Some(trace) = bridge.trace.as_mut()
                 && let Some(line) = trace.fault(Instant::now())
             {
@@ -3745,8 +3815,8 @@ fn tick_spectrum(api: &CefApi, shared: &Shared) -> Result<(), WebError> {
             bridge.available = false;
             bridge.dirty = true;
         }
-        if !shared.activity_gate.load(Ordering::Acquire)
-            || !shared.document_ready.load(Ordering::Acquire)
+        if !view.activity_gate.load(Ordering::Acquire)
+            || !view.document_ready.load(Ordering::Acquire)
             || bridge.inflight.is_some()
             || !bridge.dirty
             || bridge.last_sent.elapsed() < Duration::from_millis(34)
@@ -3761,13 +3831,14 @@ fn tick_spectrum(api: &CefApi, shared: &Shared) -> Result<(), WebError> {
             .checked_add(1)
             .ok_or(WebError::Limit("spectrum serial exhausted"))?;
         let delay = if bridge.available {
-            shared.audio_test_delay.swap(0, Ordering::AcqRel)
+            view.process.audio.test_delay.swap(0, Ordering::AcqRel)
         } else {
             0
         };
         if delay != 0 {
-            shared
-                .audio_test_sequence
+            view.process
+                .audio
+                .test_sequence
                 .store(bridge.serial, Ordering::Release);
         }
         let outgoing = (
@@ -3778,7 +3849,7 @@ fn tick_spectrum(api: &CefApi, shared: &Shared) -> Result<(), WebError> {
             bridge.levels,
             bridge.deadline,
             delay,
-            if shared.audio_test_reload && !bridge.test_replayed {
+            if view.process.audio.test_reload && !bridge.test_replayed {
                 let old = bridge.test_old_page;
                 bridge.test_replayed = old.is_some();
                 old
@@ -3787,7 +3858,8 @@ fn tick_spectrum(api: &CefApi, shared: &Shared) -> Result<(), WebError> {
             },
         );
         let now = Instant::now();
-        bridge.trace = shared
+        bridge.trace = view
+            .process
             .transfer_trace
             .then(|| SpectrumTrace::new(page, bridge.serial, bridge.generation, now));
         bridge.inflight = Some((bridge.serial, now));
@@ -3795,10 +3867,10 @@ fn tick_spectrum(api: &CefApi, shared: &Shared) -> Result<(), WebError> {
         bridge.dirty = false;
         outgoing
     };
-    let browser = shared.browser.load(Ordering::Acquire);
+    let browser = view.browser.load(Ordering::Acquire);
     if browser.is_null() {
-        if shared.transfer_trace
-            && let Some(trace) = shared
+        if view.process.transfer_trace
+            && let Some(trace) = view
                 .spectrum
                 .lock()
                 .unwrap_or_else(|_| std::process::abort())
@@ -3809,8 +3881,8 @@ fn tick_spectrum(api: &CefApi, shared: &Shared) -> Result<(), WebError> {
         }
         return Ok(());
     }
-    if shared.transfer_trace
-        && let Some(trace) = shared
+    if view.process.transfer_trace
+        && let Some(trace) = view
             .spectrum
             .lock()
             .unwrap_or_else(|_| std::process::abort())
@@ -3853,14 +3925,14 @@ fn tick_spectrum(api: &CefApi, shared: &Shared) -> Result<(), WebError> {
                 available: outgoing.3,
                 delay_ms: outgoing.6,
             };
-            if shared.transfer_trace {
+            if view.process.transfer_trace {
                 let outcome = super::renderer::send_traced(
                     api,
                     frame.ptr(),
                     envelope,
                     Some((&outgoing.4, outgoing.5)),
                 );
-                if let Some(trace) = shared
+                if let Some(trace) = view
                     .spectrum
                     .lock()
                     .unwrap_or_else(|_| std::process::abort())
@@ -3887,7 +3959,7 @@ struct BrowserPipes<'a> {
 
 fn run_browser(
     api: &CefApi,
-    shared: &Shared,
+    view: &View,
     client: *mut cef_client_t,
     pipes: BrowserPipes<'_>,
     lifetime: Option<Duration>,
@@ -3904,7 +3976,7 @@ fn run_browser(
     let mut window: cef_window_info_t = unsafe { mem::zeroed() };
     window.size = mem::size_of::<cef_window_info_t>();
     window.windowless_rendering_enabled = 1;
-    window.shared_texture_enabled = i32::from(shared.gpu_capture.is_some());
+    window.shared_texture_enabled = i32::from(view.process.gpu_capture.is_some());
     window.runtime_style = 2;
     // SAFETY: generated C POD with size initialized immediately.
     let mut browser_settings: cef_browser_settings_t = unsafe { mem::zeroed() };
@@ -3922,7 +3994,7 @@ fn run_browser(
         ));
     }
     browser_settings.background_color = 0xff000000;
-    let url = &shared.target_url;
+    let url = &view.target_url;
     let (_url_backing, url) = text(url);
     // SAFETY: verified generated API, initialized main thread, live stable retained
     // client root. CEF copies window/settings/url during this async creation call.
@@ -3942,7 +4014,7 @@ fn run_browser(
         )
     } == 0
     {
-        if let Some(capture) = &shared.gpu_capture {
+        if let Some(capture) = &view.process.gpu_capture {
             capture.fail(CopyFault::Startup);
         }
         return Err(WebError::Browser("CEF browser creation refused".into()));
@@ -3966,8 +4038,8 @@ fn run_browser(
     let mut activity_reply: Option<Header> = None;
     let mut activity_release_sent = false;
     let mut last_transfer_report = started;
-    let mut phases = UiPhases::new(shared.transfer_trace, shared.started);
-    let mut last_damage_request = shared.force_full.load(Ordering::Acquire);
+    let mut phases = UiPhases::new(view.process.transfer_trace, view.process.started);
+    let mut last_damage_request = view.force_full.load(Ordering::Acquire);
     let mut close_started = None;
     let mut last_geometry = None;
     let mut geometry_reports = 0;
@@ -3976,7 +4048,7 @@ fn run_browser(
     let mut close_requested = false;
     let mut fault = None;
     let mut observer_registration: Option<Ref<cef_registration_t>> = None;
-    let mut readiness_revision = shared
+    let mut readiness_revision = view
         .readiness
         .lock()
         .unwrap_or_else(|_| std::process::abort())
@@ -3984,23 +4056,23 @@ fn run_browser(
     loop {
         let mut phase = phases.start();
         let turn_started = phase;
-        if shared.transfer_trace && last_transfer_report.elapsed() >= Duration::from_secs(5) {
-            if let Some(capture) = &shared.gpu_capture {
+        if view.process.transfer_trace && last_transfer_report.elapsed() >= Duration::from_secs(5) {
+            if let Some(capture) = &view.process.gpu_capture {
                 diagnostic(format_args!(
                     "CEF accelerated paint rejected={}",
                     capture.rejected.load(Ordering::Relaxed)
                 ));
             }
             let m = {
-                let pool = shared.pool.lock().unwrap_or_else(|_| std::process::abort());
+                let pool = view.pool.lock().unwrap_or_else(|_| std::process::abort());
                 pool.metrics
             };
             diagnostic(format_args!(
                 "CEF-transfer side=OnPaint elapsed_ns={} callbacks={} lock_drop={} no_buffer={} snapshots={} rect_area_sum={} bbox_area={} canvas_area={} invalid_damage={} full_copy_bytes={} full_copy_ns={} pending_replacements={} forced_full={}",
-                shared.started.elapsed().as_nanos(),
-                shared.paint_callbacks.load(Ordering::Relaxed),
-                shared.paint_lock_drop.load(Ordering::Relaxed),
-                shared.paint_no_buffer.load(Ordering::Relaxed),
+                view.process.started.elapsed().as_nanos(),
+                view.paint_callbacks.load(Ordering::Relaxed),
+                view.paint_lock_drop.load(Ordering::Relaxed),
+                view.paint_no_buffer.load(Ordering::Relaxed),
                 m.snapshots,
                 m.rect_area_sum,
                 m.bbox_area,
@@ -4019,7 +4091,7 @@ fn run_browser(
         phases.finish(UiPhase::Report, &mut phase);
         {
             let server = &mut *asset_server;
-            let navigation = shared
+            let navigation = view
                 .navigation
                 .lock()
                 .unwrap_or_else(|_| std::process::abort());
@@ -4027,10 +4099,10 @@ fn run_browser(
             drop(navigation);
             if let Err(error) = server.tick() {
                 fault = Some(error);
-                shared.stopping.store(true, Ordering::Release);
+                view.process.stopping.store(true, Ordering::Release);
             }
             if let Some(response) = server.take_document_response() {
-                *shared
+                *view
                     .document_response
                     .lock()
                     .unwrap_or_else(|_| std::process::abort()) = Some(response);
@@ -4042,53 +4114,51 @@ fn run_browser(
             (api.cef_do_message_loop_work)();
         }
         phases.finish(UiPhase::Pump, &mut phase);
-        let revision = shared
+        let revision = view
             .readiness
             .lock()
             .unwrap_or_else(|_| std::process::abort())
             .revision();
         if revision != readiness_revision {
             readiness_revision = revision;
-            shared
-                .activation
+            view.activation
                 .lock()
                 .unwrap_or_else(|_| std::process::abort())
-                .cancel_view(shared.started.elapsed());
+                .cancel_view(view.process.started.elapsed());
             frames.discard_unpublished();
-            let document = shared.document_revision.load(Ordering::Acquire);
+            let document = view.document_revision.load(Ordering::Acquire);
             if document != 0
                 && let Err(error) = frames.document_pending(
-                    shared.generation.load(Ordering::Acquire),
+                    view.generation.load(Ordering::Acquire),
                     document,
-                    shared.property_revision.load(Ordering::Acquire),
+                    view.property_revision.load(Ordering::Acquire),
                 )
             {
                 fault = Some(error);
-                shared.stopping.store(true, Ordering::Release);
+                view.process.stopping.store(true, Ordering::Release);
             }
         }
-        if !shared.stopping.load(Ordering::Acquire) {
-            if observer_registration.is_none() && !shared.browser.load(Ordering::Acquire).is_null()
-            {
-                with_host(shared, |host| {
+        if !view.process.stopping.load(Ordering::Acquire) {
+            if observer_registration.is_none() && !view.browser.load(Ordering::Acquire).is_null() {
+                with_host(view, |host| {
                     // SAFETY: exact generated API13500 method, UI-thread live host.
                     // Observer argument transfers an additional ref; the root stays
                     // alive through shutdown. Returned registration is owned +1.
                     unsafe {
                         if let Some(add) = (*host).add_dev_tools_message_observer {
-                            let observer = shared.observer.load(Ordering::Acquire);
+                            let observer = view.observer.load(Ordering::Acquire);
                             add_ref::<cef_dev_tools_message_observer_t>(observer.cast());
                             observer_registration = Ref::owned(add(host, observer));
                         }
                     }
                 });
-                if shared.transfer_trace && observer_registration.is_some() {
+                if view.process.transfer_trace && observer_registration.is_some() {
                     // Log.enable includes stored entries, covering early startup
                     // errors before registration. Runtime enables subsequent errors.
                     // Share the capture allocator: CEF may remap reused/negative IDs.
                     for (domain, method) in ["Log.enable", "Runtime.enable"].into_iter().enumerate()
                     {
-                        let id = shared
+                        let id = view
                             .readiness
                             .lock()
                             .unwrap_or_else(|_| std::process::abort())
@@ -4096,14 +4166,13 @@ fn run_browser(
                         let Some(id) = id else {
                             break;
                         };
-                        shared
-                            .startup_diagnostic
+                        view.startup_diagnostic
                             .lock()
                             .unwrap_or_else(|_| std::process::abort())
                             .enabling(domain, id);
                         let message = format!("{{\"id\":{id},\"method\":\"{method}\"}}");
                         let mut sent = false;
-                        with_host(shared, |host| {
+                        with_host(view, |host| {
                             // SAFETY: live UI-thread host and borrowed message bytes.
                             unsafe {
                                 sent = (*host).send_dev_tools_message.is_some_and(|send| {
@@ -4117,15 +4186,14 @@ fn run_browser(
                     }
                 }
                 if observer_registration.is_none() {
-                    shared
-                        .readiness
+                    view.readiness
                         .lock()
                         .unwrap_or_else(|_| std::process::abort())
                         .fail("CEF DevTools observer registration failed");
                 }
             }
-            if shared.transfer_trace {
-                let startup_report = shared
+            if view.process.transfer_trace {
+                let startup_report = view
                     .startup_diagnostic
                     .lock()
                     .unwrap_or_else(|_| std::process::abort())
@@ -4135,25 +4203,25 @@ fn run_browser(
                 }
             }
             let request = {
-                let free_buffers = shared
+                let free_buffers = view
                     .pool
                     .lock()
                     .unwrap_or_else(|_| std::process::abort())
                     .free
                     .len();
                 let (activity_engaged, paused) = {
-                    let activity = shared
+                    let activity = view
                         .activity
                         .lock()
                         .unwrap_or_else(|_| std::process::abort());
                     (activity.engaged(), activity.paused())
                 };
-                let mut ready = shared
+                let mut ready = view
                     .readiness
                     .lock()
                     .unwrap_or_else(|_| std::process::abort());
                 let now = super::readiness::now();
-                let properties_ready = shared
+                let properties_ready = view
                     .properties
                     .lock()
                     .unwrap_or_else(|_| std::process::abort())
@@ -4163,14 +4231,14 @@ fn run_browser(
                     activity_engaged,
                     properties_ready,
                     now,
-                    paint_floor: shared.sequence.load(Ordering::Acquire),
+                    paint_floor: view.sequence.load(Ordering::Acquire),
                     free_buffers,
                 })
             };
             if let Some(request) = request {
                 #[cfg(debug_assertions)]
                 if request.capture == Capture::Seed {
-                    let _ = shared.readiness_fault.old_id.compare_exchange(
+                    let _ = view.readiness_fault.old_id.compare_exchange(
                         0,
                         request.id,
                         Ordering::AcqRel,
@@ -4186,7 +4254,7 @@ fn run_browser(
                     request.id
                 );
                 let mut sent = false;
-                with_host(shared, |host| {
+                with_host(view, |host| {
                     // SAFETY: generated UI-thread host copies this bounded UTF8
                     // message during the call; no pointer/reference escapes it.
                     unsafe {
@@ -4196,36 +4264,35 @@ fn run_browser(
                     }
                 });
                 if !sent {
-                    shared
-                        .readiness
+                    view.readiness
                         .lock()
                         .unwrap_or_else(|_| std::process::abort())
                         .fail("CEF startup capture request refused");
                 }
             }
-            let readiness_fault = shared
+            let readiness_fault = view
                 .readiness
                 .lock()
                 .unwrap_or_else(|_| std::process::abort())
                 .terminal_fault();
             if let Some(readiness_fault) = readiness_fault {
                 fault = Some(WebError::Limit(readiness_fault.reason()));
-                shared.stopping.store(true, Ordering::Release);
+                view.process.stopping.store(true, Ordering::Release);
             }
         }
-        let requested = shared.force_full.load(Ordering::Acquire);
+        let requested = view.force_full.load(Ordering::Acquire);
         if requested != last_damage_request
-            && !shared.property_fence.load(Ordering::Acquire)
-            && !shared.stopping.load(Ordering::Acquire)
-            && (shared.document_ready.load(Ordering::Acquire)
-                || shared
+            && !view.property_fence.load(Ordering::Acquire)
+            && !view.process.stopping.load(Ordering::Acquire)
+            && (view.document_ready.load(Ordering::Acquire)
+                || view
                     .readiness
                     .lock()
                     .unwrap_or_else(|_| std::process::abort())
                     .waiting_for_draw())
         {
             last_damage_request = requested;
-            with_host(shared, |host| {
+            with_host(view, |host| {
                 // SAFETY: UI thread live host; request a fresh full snapshot after a
                 // skipped callback even if the authored page is now static.
                 unsafe {
@@ -4236,31 +4303,31 @@ fn run_browser(
             });
         }
         let geometry = (
-            shared.paint_extent.load(Ordering::Acquire),
-            shared.document_ready.load(Ordering::Acquire),
-            shared.generation.load(Ordering::Acquire),
+            view.paint_extent.load(Ordering::Acquire),
+            view.document_ready.load(Ordering::Acquire),
+            view.generation.load(Ordering::Acquire),
         );
         if geometry.0 != 0 && last_geometry != Some(geometry) {
             last_geometry = Some(geometry);
             if geometry_reports < 16 {
                 geometry_reports += 1;
                 let css = [
-                    shared.width.load(Ordering::Acquire),
-                    shared.height.load(Ordering::Acquire),
+                    view.width.load(Ordering::Acquire),
+                    view.height.load(Ordering::Acquire),
                 ];
-                let scale = shared.scale120.load(Ordering::Acquire);
+                let scale = view.scale120.load(Ordering::Acquire);
                 let actual = [(geometry.0 >> 32) as u32, geometry.0 as u32];
                 let expected = crate::CefViewport::new(css, scale).map(|view| view.physical_size());
                 diagnostic(format_args!(
                     "CEF geometry elapsed={:?} CSS={css:?} scale120={scale} actualOnPaint={actual:?} expected={expected:?} document_ready={} generation={} copied_sequence={}",
-                    shared.started.elapsed(),
+                    view.process.started.elapsed(),
                     geometry.1,
                     geometry.2,
-                    shared.sequence.load(Ordering::Acquire)
+                    view.sequence.load(Ordering::Acquire)
                 ));
             }
         }
-        let clamped = shared.audio_clamped.load(Ordering::Relaxed);
+        let clamped = view.process.audio.clamped.load(Ordering::Relaxed);
         if clamped > clamp_report.0
             && clamp_report
                 .1
@@ -4268,26 +4335,26 @@ fn run_browser(
         {
             diagnostic(format_args!(
                 "CEF PCM clamped finite samples into [-1,1] total={clamped} stream_generation={}",
-                shared.audio_generation.load(Ordering::Acquire)
+                view.process.audio.generation.load(Ordering::Acquire)
             ));
             clamp_report = (clamped, Some(Instant::now()));
         }
-        let audio_fault = shared.audio_fault.load(Ordering::Acquire);
+        let audio_fault = view.process.audio.fault.load(Ordering::Acquire);
         if audio_fault != 0 {
             let reason = PcmFault::from_code(audio_fault)
                 .map_or("CEF PCM invalid fault code", PcmFault::message);
             diagnostic(format_args!(
                 "CEF PCM first fault code={audio_fault} stream_generation={} captured_frames={} callback_frames={}",
-                shared.audio_generation.load(Ordering::Acquire),
-                shared.audio_frames.load(Ordering::Acquire),
-                shared.audio_packet_frames.load(Ordering::Acquire)
+                view.process.audio.generation.load(Ordering::Acquire),
+                view.process.audio.frames.load(Ordering::Acquire),
+                view.process.audio.packet_frames.load(Ordering::Acquire)
             ));
             fault = Some(WebError::Limit(reason));
-            shared.stopping.store(true, Ordering::Release);
+            view.process.stopping.store(true, Ordering::Release);
         }
-        if let Err(error) = property_chunks.check_deadline(shared.started.elapsed()) {
+        if let Err(error) = property_chunks.check_deadline(view.process.started.elapsed()) {
             fault.get_or_insert(error);
-            shared.stopping.store(true, Ordering::Release);
+            view.process.stopping.store(true, Ordering::Release);
         }
         // Sample before the pipe read so time spent reading cannot expire a partial:
         // `Assembly` judges expiry by this instant (contract test
@@ -4298,7 +4365,7 @@ fn run_browser(
         let mut chunk = [0; crate::audio::SPECTRUM_CONTROL_BYTES * 16];
         let remaining = chunk.len().saturating_sub(control_bytes.len());
         match input.read(&mut chunk[..remaining]) {
-            Ok(0) if remaining != 0 => shared.stopping.store(true, Ordering::Release),
+            Ok(0) if remaining != 0 => view.process.stopping.store(true, Ordering::Release),
             Ok(count) => {
                 last_control = Instant::now();
                 control_bytes.extend_from_slice(&chunk[..count]);
@@ -4306,20 +4373,20 @@ fn run_browser(
             Err(error) if error.kind() == ErrorKind::WouldBlock => {}
             Err(error) => {
                 fault = Some(WebError::Io(error));
-                shared.stopping.store(true, Ordering::Release);
+                view.process.stopping.store(true, Ordering::Release);
             }
         }
         if control_bytes.len() > crate::audio::SPECTRUM_CONTROL_BYTES * 16 {
             fault = Some(WebError::Limit("CEF control buffer budget"));
-            shared.stopping.store(true, Ordering::Release);
+            view.process.stopping.store(true, Ordering::Release);
         }
         let mut control_drained = control_bytes.len() < chunk.len();
         let mut pointer_count = 0;
-        if !shared.stopping.load(Ordering::Acquire)
-            && let Err(error) = reconcile_pointer(shared, &mut pointer)
+        if !view.process.stopping.load(Ordering::Acquire)
+            && let Err(error) = reconcile_pointer(view, &mut pointer)
         {
             fault.get_or_insert(error);
-            shared.stopping.store(true, Ordering::Release);
+            view.process.stopping.store(true, Ordering::Release);
         }
         while control_bytes.len() >= 4 {
             if &control_bytes[..4] == b"WLBA" {
@@ -4343,7 +4410,7 @@ fn run_browser(
                     || activity_input.is_some()
                 {
                     fault = Some(WebError::Limit("invalid browser activity control"));
-                    shared.stopping.store(true, Ordering::Release);
+                    view.process.stopping.store(true, Ordering::Release);
                     break;
                 }
                 activity_serial = serial;
@@ -4352,7 +4419,7 @@ fn run_browser(
                     paused: paused == 1,
                     received: Instant::now(),
                 });
-                begin_activity_quiescence(shared);
+                begin_activity_quiescence(view);
                 control_bytes.drain(..24);
                 continue;
             }
@@ -4369,27 +4436,27 @@ fn run_browser(
                 control_bytes.drain(..crate::cef_pointer::BYTES);
                 pointer_count += 1;
                 if let Err(error) =
-                    record.and_then(|record| receive_pointer(shared, &mut pointer, record))
+                    record.and_then(|record| receive_pointer(view, &mut pointer, record))
                 {
                     fault.get_or_insert(error);
-                    shared.stopping.store(true, Ordering::Release);
+                    view.process.stopping.store(true, Ordering::Release);
                     break;
                 }
                 continue;
             }
             if &control_bytes[..4] == b"WLPR" {
-                match property_chunks.push(&control_bytes, shared.started.elapsed()) {
+                match property_chunks.push(&control_bytes, view.process.started.elapsed()) {
                     Ok(Some(chunk)) => {
                         control_bytes.drain(..chunk.consumed);
                         if let Some((revision, bytes)) = chunk.complete
-                            && let Err(error) = shared
+                            && let Err(error) = view
                                 .properties
                                 .lock()
                                 .unwrap_or_else(|_| std::process::abort())
                                 .accept(revision, &bytes)
                         {
                             fault = Some(error);
-                            shared.stopping.store(true, Ordering::Release);
+                            view.process.stopping.store(true, Ordering::Release);
                             break;
                         }
                         continue;
@@ -4397,7 +4464,7 @@ fn run_browser(
                     Ok(None) => break,
                     Err(error) => {
                         fault = Some(error);
-                        shared.stopping.store(true, Ordering::Release);
+                        view.process.stopping.store(true, Ordering::Release);
                         control_bytes.clear();
                         break;
                     }
@@ -4415,7 +4482,7 @@ fn run_browser(
                     Ok(None) => break,
                     Err(error) => {
                         fault = Some(error);
-                        shared.stopping.store(true, Ordering::Release);
+                        view.process.stopping.store(true, Ordering::Release);
                         break;
                     }
                 }
@@ -4426,7 +4493,7 @@ fn run_browser(
                 }
                 if control_bytes[4..20] != [0; 16] || control_bytes[20..24] != 1u32.to_le_bytes() {
                     fault = Some(WebError::Limit("invalid host heartbeat"));
-                    shared.stopping.store(true, Ordering::Release);
+                    view.process.stopping.store(true, Ordering::Release);
                     control_bytes.clear();
                     break;
                 }
@@ -4447,15 +4514,15 @@ fn run_browser(
                     .filter(|_| u32_at(20) == 1 && u32_at(28) == 0)
                 else {
                     fault = Some(WebError::Limit("invalid scaled CEF viewport control"));
-                    shared.stopping.store(true, Ordering::Release);
+                    view.process.stopping.store(true, Ordering::Release);
                     control_bytes.clear();
                     break;
                 };
                 let mut generation = [0; 8];
                 generation.copy_from_slice(&data[12..20]);
-                shared.resize_view(viewport, u64::from_le_bytes(generation));
+                view.resize_view(viewport, u64::from_le_bytes(generation));
                 frames.discard_unpublished();
-                with_host(shared, |host| {
+                with_host(view, |host| {
                     // SAFETY: live retained browser host on its CEF UI thread; screen
                     // info/resize are notifications, no pointer ownership transfer.
                     unsafe {
@@ -4504,11 +4571,11 @@ fn run_browser(
                     || deadline > crate::audio::monotonic_nanos().saturating_add(250_000_000)
                 {
                     fault = Some(WebError::Limit("invalid spectrum control"));
-                    shared.stopping.store(true, Ordering::Release);
+                    view.process.stopping.store(true, Ordering::Release);
                     control_bytes.clear();
                     break;
                 }
-                let mut bridge = shared
+                let mut bridge = view
                     .spectrum
                     .lock()
                     .unwrap_or_else(|_| std::process::abort());
@@ -4528,7 +4595,7 @@ fn run_browser(
             let data = &control_bytes[..CONTROL_BYTES];
             if &data[..4] != b"WLCC" || data[20..24] != 1u32.to_le_bytes() {
                 fault = Some(WebError::Browser("invalid CEF control header".into()));
-                shared.stopping.store(true, Ordering::Release);
+                view.process.stopping.store(true, Ordering::Release);
                 control_bytes.clear();
                 break;
             }
@@ -4545,13 +4612,13 @@ fn run_browser(
             let mut generation = [0; 8];
             generation.copy_from_slice(&data[12..20]);
             if width == 0 && height == 0 {
-                shared.stopping.store(true, Ordering::Release);
+                view.process.stopping.store(true, Ordering::Release);
             } else if let Ok(viewport) = cef_ipc::frame_bytes(width, height).and_then(|_| {
-                crate::CefViewport::new([width, height], shared.scale120.load(Ordering::Acquire))
+                crate::CefViewport::new([width, height], view.scale120.load(Ordering::Acquire))
             }) {
-                shared.resize_view(viewport, u64::from_le_bytes(generation));
+                view.resize_view(viewport, u64::from_le_bytes(generation));
                 frames.discard_unpublished();
-                with_host(shared, |host| {
+                with_host(view, |host| {
                     // SAFETY: UI thread, a retained host returned by the live browser.
                     unsafe {
                         if let Some(resize) = (*host).was_resized {
@@ -4561,37 +4628,37 @@ fn run_browser(
                 });
             } else {
                 fault = Some(WebError::Limit("invalid CEF resize extent"));
-                shared.stopping.store(true, Ordering::Release);
+                view.process.stopping.store(true, Ordering::Release);
             }
             control_bytes.drain(..CONTROL_BYTES);
         }
         if control_drained {
             media_poll.finish();
         }
-        if !shared.stopping.load(Ordering::Acquire)
-            && let Err(error) = tick_activity(api, shared, &mut activity_input, initial_ready)
+        if !view.process.stopping.load(Ordering::Acquire)
+            && let Err(error) = tick_activity(api, view, &mut activity_input, initial_ready)
         {
             fault = Some(error);
-            shared.stopping.store(true, Ordering::Release);
+            view.process.stopping.store(true, Ordering::Release);
         }
-        if activity_reply.is_none() && !shared.stopping.load(Ordering::Acquire) {
-            let done = shared
+        if activity_reply.is_none() && !view.process.stopping.load(Ordering::Acquire) {
+            let done = view
                 .activity
                 .lock()
                 .unwrap_or_else(|_| std::process::abort())
                 .done();
             if let Some(ticket) = done {
-                clear_pending_paints(shared);
+                clear_pending_paints(view);
                 frames.discard_unpublished();
                 // Cleanup must succeed before changing epochs or publishing an
                 // applied ACK. A FIFO/recycle fault leaves the gate closed.
-                // Capture copy+position commit and reset share audio_edge.
+                // Capture copy+position commit and reset share the audio edge.
                 let prepared = sending_audio
-                    .clear(&shared.audio)
-                    .and_then(|()| shared.reset_audio_epoch());
+                    .clear(&view.process.audio.mailbox)
+                    .and_then(|()| view.process.audio.reset_epoch());
                 match prepared {
                     Ok(epoch) => {
-                        let floor = shared.sequence.load(Ordering::Acquire);
+                        let floor = view.sequence.load(Ordering::Acquire);
                         activity_reply = Some(Header {
                             kind: 8,
                             generation: epoch,
@@ -4602,7 +4669,7 @@ fn run_browser(
                             payload: 0,
                         });
                         if !ticket.paused {
-                            let mut spectrum = shared
+                            let mut spectrum = view
                                 .spectrum
                                 .lock()
                                 .unwrap_or_else(|_| std::process::abort());
@@ -4610,8 +4677,8 @@ fn run_browser(
                             spectrum.deadline = 0;
                             spectrum.dirty = false;
                             drop(spectrum);
-                            shared.activity_gate.store(true, Ordering::Release);
-                            with_host(shared, |host| {
+                            view.activity_gate.store(true, Ordering::Release);
+                            with_host(view, |host| {
                                 // SAFETY: live UI-thread host, fixed OSR invalidation.
                                 unsafe {
                                     if let Some(invalidate) = (*host).invalidate {
@@ -4623,7 +4690,7 @@ fn run_browser(
                     }
                     Err(error) => {
                         fault = Some(error);
-                        shared.stopping.store(true, Ordering::Release);
+                        view.process.stopping.store(true, Ordering::Release);
                     }
                 }
             }
@@ -4632,8 +4699,7 @@ fn run_browser(
             match output.write(&reply.encode()) {
                 Ok(64) => {
                     activity_reply = None;
-                    shared
-                        .activity
+                    view.activity
                         .lock()
                         .unwrap_or_else(|_| std::process::abort())
                         .published();
@@ -4642,60 +4708,59 @@ fn run_browser(
                     if matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted) => {}
                 _ => {
                     fault = Some(WebError::Limit("browser activity status channel failed"));
-                    shared.stopping.store(true, Ordering::Release);
+                    view.process.stopping.store(true, Ordering::Release);
                 }
             }
         }
-        if !shared.stopping.load(Ordering::Acquire)
-            && let Err(error) = tick_properties(api, shared)
+        if !view.process.stopping.load(Ordering::Acquire)
+            && let Err(error) = tick_properties(api, view)
         {
             fault = Some(error);
-            shared.stopping.store(true, Ordering::Release);
+            view.process.stopping.store(true, Ordering::Release);
         }
-        if !shared.stopping.load(Ordering::Acquire)
-            && let Err(error) = tick_general(api, shared)
+        if !view.process.stopping.load(Ordering::Acquire)
+            && let Err(error) = tick_general(api, view)
         {
             fault = Some(error);
-            shared.stopping.store(true, Ordering::Release);
+            view.process.stopping.store(true, Ordering::Release);
         }
-        if shared
+        if view
             .activity
             .lock()
             .unwrap_or_else(|_| std::process::abort())
             .engaged()
         {
-            shared
-                .activation
+            view.activation
                 .lock()
                 .unwrap_or_else(|_| std::process::abort())
-                .defer_for_activity(shared.started.elapsed());
+                .defer_for_activity(view.process.started.elapsed());
         }
-        if !shared.stopping.load(Ordering::Acquire)
-            && !shared
+        if !view.process.stopping.load(Ordering::Acquire)
+            && !view
                 .activity
                 .lock()
                 .unwrap_or_else(|_| std::process::abort())
                 .engaged()
-            && let Err(error) = tick_activation(api, shared, &mut frames)
+            && let Err(error) = tick_activation(api, view, &mut frames)
         {
             fault = Some(error);
-            shared.stopping.store(true, Ordering::Release);
+            view.process.stopping.store(true, Ordering::Release);
         }
-        if let Err(error) = tick_spectrum(api, shared) {
+        if let Err(error) = tick_spectrum(api, view) {
             fault = Some(error);
-            shared.stopping.store(true, Ordering::Release);
+            view.process.stopping.store(true, Ordering::Release);
         }
         if deadline.is_some_and(|deadline| Instant::now() >= deadline)
             || last_control.elapsed() > Duration::from_secs(5)
         {
-            shared.stopping.store(true, Ordering::Release);
+            view.process.stopping.store(true, Ordering::Release);
         }
-        let observed = shared
+        let observed = view
             .properties
             .lock()
             .unwrap_or_else(|_| std::process::abort())
             .observed();
-        if !shared.stopping.load(Ordering::Acquire)
+        if !view.process.stopping.load(Ordering::Acquire)
             && let Some((ticket, outcome)) = observed
             && property_status_sent != Some((ticket, outcome))
         {
@@ -4719,7 +4784,7 @@ fn run_browser(
                     if matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted) => {}
                 _ => {
                     fault = Some(WebError::Limit("property status channel failed"));
-                    shared.stopping.store(true, Ordering::Release);
+                    view.process.stopping.store(true, Ordering::Release);
                 }
             }
         }
@@ -4737,58 +4802,54 @@ fn run_browser(
             match output.write(&status) {
                 Ok(64) => last_heartbeat = Instant::now(),
                 Err(e) if e.kind() == ErrorKind::WouldBlock => {}
-                _ => shared.stopping.store(true, Ordering::Release),
+                _ => view.process.stopping.store(true, Ordering::Release),
             }
         }
-        if shared.stopping.load(Ordering::Acquire) {
+        if view.process.stopping.load(Ordering::Acquire) {
             if !activity_release_sent {
                 activity_release_sent = true;
-                if let Some(id) = shared
+                if let Some(id) = view
                     .readiness
                     .lock()
                     .unwrap_or_else(|_| std::process::abort())
                     .reserve_id()
-                    && let Some(message) = shared
+                    && let Some(message) = view
                         .activity
                         .lock()
                         .unwrap_or_else(|_| std::process::abort())
                         .release_command(id)
                 {
-                    send_activity_command(shared, &message);
+                    send_activity_command(view, &message);
                 }
             }
-            shared.document_ready.store(false, Ordering::Release);
-            shared
-                .properties
+            view.document_ready.store(false, Ordering::Release);
+            view.properties
                 .lock()
                 .unwrap_or_else(|_| std::process::abort())
                 .stop();
-            shared
-                .general
+            view.general
                 .lock()
                 .unwrap_or_else(|_| std::process::abort())
                 .stop();
-            shared
-                .readiness
+            view.readiness
                 .lock()
                 .unwrap_or_else(|_| std::process::abort())
                 .stop();
-            shared
-                .activation
+            view.activation
                 .lock()
                 .unwrap_or_else(|_| std::process::abort())
                 .stop();
             close_started.get_or_insert_with(Instant::now);
-            if sending_audio.clear(&shared.audio).is_err() {
-                shared.fail_audio(PcmFault::Recycle);
+            if sending_audio.clear(&view.process.audio.mailbox).is_err() {
+                view.process.audio.fail(PcmFault::Recycle);
             }
-            if !close_requested && !shared.browser.load(Ordering::Acquire).is_null() {
+            if !close_requested && !view.browser.load(Ordering::Acquire).is_null() {
                 if pointer.cancel()
-                    && let Err(error) = pointer_capture_lost(shared)
+                    && let Err(error) = pointer_capture_lost(view)
                 {
                     fault.get_or_insert(error);
                 }
-                with_host(shared, |host| {
+                with_host(view, |host| {
                     // SAFETY: UI thread live host, close while the message pump runs.
                     unsafe {
                         if let Some(close) = (*host).close_browser {
@@ -4799,7 +4860,7 @@ fn run_browser(
                 close_requested = true;
             }
             phases.finish(UiPhase::Control, &mut phase);
-            if shared.closed.load(Ordering::Acquire) {
+            if view.closed.load(Ordering::Acquire) {
                 break;
             }
             // A broken creation/close must never lead to shutdown with live browsers.
@@ -4808,36 +4869,35 @@ fn run_browser(
             }
         } else {
             #[cfg(debug_assertions)]
-            readiness_fault_tick(shared);
+            readiness_fault_tick(view);
             phases.finish(UiPhase::Control, &mut phase);
             if let Some(output) = pcm_output.as_mut()
-                && let Err(error) = sending_audio.tick(&shared.audio, output)
+                && let Err(error) = sending_audio.tick(&view.process.audio.mailbox, output)
             {
                 fault = Some(error);
-                shared.stopping.store(true, Ordering::Release);
+                view.process.stopping.store(true, Ordering::Release);
             }
             phases.finish(UiPhase::Audio, &mut phase);
             {
                 let sender = &mut frames;
                 if let Err(error) = sender.tick() {
                     fault = Some(error);
-                    shared.stopping.store(true, Ordering::Release);
+                    view.process.stopping.store(true, Ordering::Release);
                 }
                 if let Some(sequence) = sender.published_sequence()
-                    && let Some(cutoff) = startup_published(shared, sequence)
+                    && let Some(cutoff) = startup_published(view, sequence)
                 {
                     initial_ready.get_or_insert_with(Instant::now);
                     last_damage_request = cutoff;
                 }
                 if let Some(sequence) = sender.published_sequence()
-                    && let Err(error) = activation_published(shared, sequence)
+                    && let Err(error) = activation_published(view, sequence)
                 {
                     fault = Some(error);
-                    shared.stopping.store(true, Ordering::Release);
+                    view.process.stopping.store(true, Ordering::Release);
                 }
                 while let Some(pixels) = sender.take_recycled() {
-                    shared
-                        .pool
+                    view.pool
                         .lock()
                         .unwrap_or_else(|_| std::process::abort())
                         .recycle(pixels);
@@ -4846,7 +4906,7 @@ fn run_browser(
                 // pending frame is published as soon as one of the two credits returns.
                 if sender.has_credit() {
                     let prepared = {
-                        let mut pool = shared.pool.lock().unwrap_or_else(|_| std::process::abort());
+                        let mut pool = view.pool.lock().unwrap_or_else(|_| std::process::abort());
                         pool.take_publication()
                     };
                     if let Some((paint, damage)) = prepared {
@@ -4872,29 +4932,28 @@ fn run_browser(
                         };
                         if let Err(error) = result {
                             fault = Some(error);
-                            shared.stopping.store(true, Ordering::Release);
+                            view.process.stopping.store(true, Ordering::Release);
                         }
                     }
                 }
             }
             phases.finish(UiPhase::Publication, &mut phase);
         }
-        if !shared.stopping.load(Ordering::Acquire) {
+        if !view.process.stopping.load(Ordering::Acquire) {
             if let Some(update) = complete_media {
-                shared
-                    .media
+                view.media
                     .lock()
                     .unwrap_or_else(|_| std::process::abort())
                     .accept(update);
             }
-            tick_media(api, shared);
+            tick_media(api, view);
         }
         std::thread::sleep(Duration::from_millis(1));
         phases.finish(UiPhase::Sleep, &mut phase);
         phases.turn(turn_started, phase);
     }
-    if shared.transfer_trace {
-        let mut first = shared
+    if view.process.transfer_trace {
+        let mut first = view
             .startup_diagnostic
             .lock()
             .unwrap_or_else(|_| std::process::abort());
@@ -4911,8 +4970,8 @@ fn run_browser(
 }
 
 #[cfg(debug_assertions)]
-fn readiness_fault_tick(shared: &Shared) {
-    let fault = &shared.readiness_fault;
+fn readiness_fault_tick(view: &View) {
+    let fault = &view.readiness_fault;
     if !matches!(
         fault.kind,
         ReadinessFaultKind::LateResult | ReadinessFaultKind::ResizeCancel
@@ -4921,7 +4980,7 @@ fn readiness_fault_tick(shared: &Shared) {
         return;
     }
     let (ready, revision) = {
-        let readiness = shared
+        let readiness = view
             .readiness
             .lock()
             .unwrap_or_else(|_| std::process::abort());
@@ -4930,7 +4989,7 @@ fn readiness_fault_tick(shared: &Shared) {
     if !ready || revision < 2 {
         return;
     }
-    let browser = shared.browser.load(Ordering::Acquire);
+    let browser = view.browser.load(Ordering::Acquire);
     if browser.is_null() {
         return;
     }
@@ -4939,7 +4998,7 @@ fn readiness_fault_tick(shared: &Shared) {
         if id <= 0 {
             abort_with_diagnostics(super::diagnostic::DRAIN_TIMEOUT);
         }
-        let before = shared.sequence.load(Ordering::Acquire);
+        let before = view.sequence.load(Ordering::Acquire);
         // SAFETY: the root keeps this foreign CEF browser alive on its UI thread.
         // Retain through its generated native base table, NOT our Object<T> callback:
         // the foreign object has no Rust Object<T> layout. Transfer that exact +1 to
@@ -4948,7 +5007,7 @@ fn readiness_fault_tick(shared: &Shared) {
         unsafe {
             let browser = super::refs::browser_callback_argument(browser);
             capture_result(
-                shared.observer.load(Ordering::Acquire),
+                view.observer.load(Ordering::Acquire),
                 browser,
                 id,
                 1,
@@ -4956,7 +5015,7 @@ fn readiness_fault_tick(shared: &Shared) {
                 2,
             );
         }
-        if before != shared.sequence.load(Ordering::Acquire) {
+        if before != view.sequence.load(Ordering::Acquire) {
             abort_with_diagnostics(super::diagnostic::DRAIN_TIMEOUT);
         }
         fault.fired.store(true, Ordering::Release);
@@ -4966,55 +5025,53 @@ fn readiness_fault_tick(shared: &Shared) {
     }
 }
 
-fn pointer_target(shared: &Shared) -> crate::cef_pointer::Target {
-    let generation = shared.generation.load(Ordering::Acquire);
+fn pointer_target(view: &View) -> crate::cef_pointer::Target {
+    let generation = view.generation.load(Ordering::Acquire);
     crate::cef_pointer::Target {
         epoch: generation >> 32,
         generation,
-        document: shared.document_revision.load(Ordering::Acquire),
+        document: view.document_revision.load(Ordering::Acquire),
     }
 }
-fn pointer_capture_lost(shared: &Shared) -> Result<(), WebError> {
+fn pointer_capture_lost(view: &View) -> Result<(), WebError> {
     let mut result = Err(WebError::Stopped);
-    with_host(shared, |host| {
+    with_host(view, |host| {
         // SAFETY: with_host owns the live generated host reference on the CEF UI
         // thread; adapter borrows it and retains neither pointer nor input data.
         result = unsafe { super::pointer::capture_lost(host) };
     });
     result
 }
-fn reconcile_pointer(
-    shared: &Shared,
-    native: &mut crate::cef_pointer::Native,
-) -> Result<(), WebError> {
-    if native.observe(pointer_target(shared)) {
-        pointer_capture_lost(shared)?;
+fn reconcile_pointer(view: &View, native: &mut crate::cef_pointer::Native) -> Result<(), WebError> {
+    if native.observe(pointer_target(view)) {
+        pointer_capture_lost(view)?;
     }
     Ok(())
 }
 fn receive_pointer(
-    shared: &Shared,
+    view: &View,
     native: &mut crate::cef_pointer::Native,
     record: crate::cef_pointer::Record,
 ) -> Result<(), WebError> {
-    reconcile_pointer(shared, native)?;
-    if shared.stopping.load(Ordering::Acquire) || !shared.activity_gate.load(Ordering::Acquire) {
+    reconcile_pointer(view, native)?;
+    if view.process.stopping.load(Ordering::Acquire) || !view.activity_gate.load(Ordering::Acquire)
+    {
         return Ok(());
     }
     // Pointer eligibility excludes property-only Pending/readiness/fence.
     let Some(action) = native.accept(
         record,
-        pointer_target(shared),
+        pointer_target(view),
         [
-            shared.width.load(Ordering::Acquire),
-            shared.height.load(Ordering::Acquire),
+            view.width.load(Ordering::Acquire),
+            view.height.load(Ordering::Acquire),
         ],
     )?
     else {
         return Ok(());
     };
     let mut result = Err(WebError::Stopped);
-    with_host(shared, |host| {
+    with_host(view, |host| {
         // SAFETY: borrowed UI-thread host retained for this closure; stack POD
         // event arguments never escape the synchronous generated native adapter.
         result = unsafe { super::pointer::dispatch(host, action) };
@@ -5022,8 +5079,8 @@ fn receive_pointer(
     result
 }
 
-fn with_host(shared: &Shared, work: impl FnOnce(*mut cef_browser_host_t)) {
-    let browser = shared.browser.load(Ordering::Acquire);
+fn with_host(view: &View, work: impl FnOnce(*mut cef_browser_host_t)) {
+    let browser = view.browser.load(Ordering::Acquire);
     if browser.is_null() {
         return;
     }
@@ -5273,17 +5330,39 @@ mod tests {
     use super::*;
 
     unsafe extern "C" fn unused_string_free(_: cef_string_userfree_utf16_t) {}
-    fn state() -> Arc<Shared> {
-        Arc::new(Shared {
-            gpu_capture: None,
+    fn process_state(gpu_capture: Option<GpuCapture>) -> Arc<Process> {
+        Arc::new(Process {
+            gpu_capture,
             wayland: None,
+            transfer_trace: false,
+            free_string: unused_string_free,
+            stopping: AtomicBool::new(false),
+            started: Instant::now(),
+            audio: Audio {
+                mailbox: crate::cef_pcm::PcmMailbox::new(),
+                edge: Mutex::new(()),
+                generation: AtomicU64::new(0),
+                frames: AtomicU64::new(0),
+                packet_frames: AtomicI32::new(0),
+                active: AtomicBool::new(false),
+                fault: AtomicU32::new(0),
+                clamped: AtomicU64::new(0),
+                test_delay: AtomicI32::new(0),
+                test_sequence: AtomicU64::new(0),
+                test_reload: false,
+            },
+        })
+    }
+
+    fn view_state(process: Arc<Process>) -> Arc<View> {
+        Arc::new(View {
+            process,
             width: AtomicU32::new(1),
             height: AtomicU32::new(1),
             scale120: AtomicU32::new(120),
             generation: AtomicU64::new(1),
             sequence: AtomicU64::new(0),
             paint_extent: AtomicU64::new(0),
-            transfer_trace: false,
             paint_callbacks: AtomicU64::new(0),
             paint_lock_drop: AtomicU64::new(0),
             paint_no_buffer: AtomicU64::new(0),
@@ -5314,9 +5393,7 @@ mod tests {
             document_response: Mutex::new(None),
             target_url: String::new(),
             navigation: Mutex::new(Navigation::new("", false)),
-            free_string: unused_string_free,
             closed: AtomicBool::new(false),
-            stopping: AtomicBool::new(false),
             pool: Mutex::new(Pool {
                 free: Vec::new(),
                 gpu_free: (0..cef_gpu_frames::SLOTS).rev().collect(),
@@ -5327,29 +5404,21 @@ mod tests {
                 damage: crate::cef_damage::Damage::Full,
                 force_transferred: 0,
             }),
-            started: Instant::now(),
             spectrum: Mutex::new(SpectrumBridge::new()),
-            audio: crate::cef_pcm::PcmMailbox::new(),
             audio_handler: AtomicPtr::new(ptr::null_mut()),
-            audio_edge: Mutex::new(()),
-            audio_generation: AtomicU64::new(0),
-            audio_frames: AtomicU64::new(0),
-            audio_packet_frames: AtomicI32::new(0),
-            audio_active: AtomicBool::new(false),
-            audio_fault: AtomicU32::new(0),
-            audio_clamped: AtomicU64::new(0),
-            audio_test_delay: AtomicI32::new(0),
-            audio_test_sequence: AtomicU64::new(0),
-            audio_test_reload: false,
             #[cfg(debug_assertions)]
             readiness_fault: ReadinessFault::parse(&[]).unwrap(),
         })
     }
 
-    fn ready_gpu_state() -> Arc<Shared> {
-        let shared = state();
+    fn state() -> Arc<View> {
+        view_state(process_state(None))
+    }
+
+    fn ready_gpu_state() -> Arc<View> {
+        let view = state();
         {
-            let mut ready = shared.readiness.lock().unwrap();
+            let mut ready = view.readiness.lock().unwrap();
             ready.navigate(Duration::ZERO);
             ready.main_loaded();
             ready.loading(false);
@@ -5361,34 +5430,34 @@ mod tests {
             assert!(ready.catchup_queued(drain.revision, 2));
             assert!(ready.published(2, Duration::ZERO));
         }
-        shared.sequence.store(2, Ordering::Relaxed);
-        shared
+        view.sequence.store(2, Ordering::Relaxed);
+        view
     }
 
     #[test]
     fn gpu_paint_stream_uses_three_slots_plus_one_during_activation() {
         use std::collections::{BTreeSet, VecDeque};
 
-        let shared = ready_gpu_state();
+        let view = ready_gpu_state();
         let extent = [1, 1];
         let mut used = BTreeSet::new();
         let mut published = VecDeque::<Paint>::new();
         let render = |published: &VecDeque<Paint>, used: &mut BTreeSet<u32>| {
-            let previous = shared.sequence.load(Ordering::Relaxed);
-            accept_paint(&shared, extent, |pool, held, header| {
-                copy_gpu_paint(&shared, pool, held, extent, header.sequence, |slot| {
+            let previous = view.sequence.load(Ordering::Relaxed);
+            accept_paint(&view, extent, |pool, held, header| {
+                copy_gpu_paint(&view, pool, held, extent, header.sequence, |slot| {
                     assert!(published.iter().all(|paint| paint.gpu_slot() != Some(slot)));
                     used.insert(slot);
                     CopyOutcome::Copied
                 })
             });
-            assert_eq!(shared.sequence.load(Ordering::Relaxed), previous + 1);
+            assert_eq!(view.sequence.load(Ordering::Relaxed), previous + 1);
         };
         for _ in 0..8 {
             for _ in 0..4 {
                 render(&published, &mut used);
             }
-            let mut pool = shared.pool.lock().unwrap();
+            let mut pool = view.pool.lock().unwrap();
             if published.len() == 2 {
                 pool.recycle(published.pop_front().unwrap().pixels);
             }
@@ -5397,7 +5466,7 @@ mod tests {
         assert_eq!(published.len(), 2);
         render(&published, &mut used);
         assert_eq!(used.len(), 3);
-        let pending_slot = shared
+        let pending_slot = view
             .pool
             .lock()
             .unwrap()
@@ -5407,26 +5476,26 @@ mod tests {
             .gpu_slot();
 
         {
-            let mut activation = shared.activation.lock().unwrap();
-            let view = activation_view(&shared);
-            activation.context(Some((1, 2, view.document)));
+            let mut activation = view.activation.lock().unwrap();
+            let snapshot = activation_view(&view);
+            activation.context(Some((1, 2, snapshot.document)));
             activation.outcome(
                 crate::cef_general::Ticket {
                     context: 1,
                     process: 2,
-                    document: view.document,
+                    document: snapshot.document,
                     fps: 30,
                     attempt: 1,
                 },
                 crate::cef_general::Outcome::Applied,
                 Duration::ZERO,
             );
-            let floor = shared.sequence.load(Ordering::Relaxed);
-            assert!(activation.begin(1, view, floor).is_some());
+            let floor = view.sequence.load(Ordering::Relaxed);
+            assert!(activation.begin(1, snapshot, floor).is_some());
         }
         for _ in 0..8 {
             render(&published, &mut used);
-            let pool = shared.pool.lock().unwrap();
+            let pool = view.pool.lock().unwrap();
             assert_eq!(pool.pending.as_ref().unwrap().gpu_slot(), pending_slot);
             assert_ne!(pool.held.as_ref().unwrap().gpu_slot(), pending_slot);
             assert!(pool.gpu_free.is_empty());
@@ -5436,15 +5505,15 @@ mod tests {
 
     #[test]
     fn skipped_in_place_copy_keeps_the_pending_paint_token() {
-        let shared = ready_gpu_state();
+        let view = ready_gpu_state();
         let extent = [1, 1];
-        accept_paint(&shared, extent, |pool, held, header| {
-            copy_gpu_paint(&shared, pool, held, extent, header.sequence, |_| {
+        accept_paint(&view, extent, |pool, held, header| {
+            copy_gpu_paint(&view, pool, held, extent, header.sequence, |_| {
                 CopyOutcome::Copied
             })
         });
-        let sequence = shared.sequence.load(Ordering::Relaxed);
-        let slot = shared
+        let sequence = view.sequence.load(Ordering::Relaxed);
+        let slot = view
             .pool
             .lock()
             .unwrap()
@@ -5452,14 +5521,14 @@ mod tests {
             .as_ref()
             .unwrap()
             .gpu_slot();
-        accept_paint(&shared, extent, |pool, held, header| {
-            copy_gpu_paint(&shared, pool, held, extent, header.sequence, |target| {
+        accept_paint(&view, extent, |pool, held, header| {
+            copy_gpu_paint(&view, pool, held, extent, header.sequence, |target| {
                 assert_eq!(Some(target), slot);
                 CopyOutcome::Skipped
             })
         });
-        assert_eq!(shared.sequence.load(Ordering::Relaxed), sequence);
-        let mut pool = shared.pool.lock().unwrap();
+        assert_eq!(view.sequence.load(Ordering::Relaxed), sequence);
+        let mut pool = view.pool.lock().unwrap();
         assert_eq!(pool.gpu_free.len(), cef_gpu_frames::SLOTS as usize - 1);
         let (paint, damage) = pool.take_publication().unwrap();
         assert_eq!(paint.header.sequence, sequence);
@@ -5472,14 +5541,14 @@ mod tests {
 
     #[test]
     fn gpu_pool_waits_for_publication_ack_and_drops_when_full() {
-        let shared = state();
-        let mut pool = shared.pool.lock().unwrap();
+        let view = state();
+        let mut pool = view.pool.lock().unwrap();
         let (host, helper) = crate::cef_frames::pair().unwrap();
         let mut sender = crate::cef_frames::FrameSender::new(helper, 0);
         let mut receiver = crate::cef_frames::FrameReceiver::new(host, 0);
         let extent = [1, 1];
 
-        let leased_slot = take_gpu_slot(&shared, &mut pool, extent).unwrap();
+        let leased_slot = take_gpu_slot(&view, &mut pool, extent).unwrap();
         let mut slots = cef_gpu_frames::SlotTable::new(1, extent);
         slots.record_fixture_copy(leased_slot, extent);
         receiver.allow_gpu(Arc::new(Mutex::new(slots)));
@@ -5510,17 +5579,17 @@ mod tests {
         assert!(sender.take_recycled().is_none());
 
         let other_slots: Vec<_> = (1..cef_gpu_frames::SLOTS)
-            .map(|_| take_gpu_slot(&shared, &mut pool, extent).unwrap())
+            .map(|_| take_gpu_slot(&view, &mut pool, extent).unwrap())
             .collect();
         assert!(!other_slots.contains(&leased_slot));
-        let cutoff = shared.force_full.load(Ordering::Acquire);
-        assert_eq!(take_gpu_slot(&shared, &mut pool, extent), None);
-        assert_eq!(shared.force_full.load(Ordering::Acquire), cutoff + 1);
+        let cutoff = view.force_full.load(Ordering::Acquire);
+        assert_eq!(take_gpu_slot(&view, &mut pool, extent), None);
+        assert_eq!(view.force_full.load(Ordering::Acquire), cutoff + 1);
 
         receiver.recycle(paint).unwrap();
         sender.tick().unwrap();
         pool.recycle(sender.take_recycled().unwrap());
-        assert_eq!(take_gpu_slot(&shared, &mut pool, extent), Some(leased_slot));
+        assert_eq!(take_gpu_slot(&view, &mut pool, extent), Some(leased_slot));
         assert!(sender.take_recycled().is_none());
     }
 
@@ -5546,21 +5615,20 @@ mod tests {
 
     #[test]
     fn non_linear_modifier_after_ready_counts_towards_the_gpu_fault() {
-        let mut shared = state();
-        shared.document_ready.store(true, Ordering::Release);
         let (socket, _peer) = crate::cef_frames::pair().unwrap();
         let (_read, fault_output) = std::io::pipe().unwrap();
-        Arc::get_mut(&mut shared).unwrap().gpu_capture = Some(GpuCapture {
+        let view = view_state(process_state(Some(GpuCapture {
             socket,
             fault_output: File::from(std::os::fd::OwnedFd::from(fault_output)),
             rejected: AtomicU64::new(0),
             reject_streak: Mutex::new(RejectStreak::default()),
-        });
+        })));
+        view.document_ready.store(true, Ordering::Release);
         let mut handler = Object {
             // SAFETY: The C handler table contains only integers and nullable callbacks.
             api: unsafe { mem::zeroed::<cef_render_handler_t>() },
             refs: AtomicUsize::new(1),
-            shared,
+            view,
         };
         // SAFETY: This CEF value type contains only integers and C geometry structs.
         let mut info: cef_accelerated_paint_info_t = unsafe { mem::zeroed() };
@@ -5583,7 +5651,7 @@ mod tests {
                 );
             }
         }
-        let capture = handler.shared.gpu_capture.as_ref().unwrap();
+        let capture = handler.view.process.gpu_capture.as_ref().unwrap();
         assert_eq!(capture.rejected.load(Ordering::Relaxed), 29);
         // Probe the thirtieth decision without invoking the process exit.
         assert_eq!(
@@ -5598,25 +5666,25 @@ mod tests {
 
     #[test]
     fn skipped_gpu_copy_returns_the_slot_and_requests_full_damage() {
-        let shared = state();
-        let mut pool = shared.pool.lock().unwrap();
+        let view = state();
+        let mut pool = view.pool.lock().unwrap();
         let extent = [1, 1];
-        let cutoff = shared.force_full.load(Ordering::Acquire);
+        let cutoff = view.force_full.load(Ordering::Acquire);
         for _ in 0..cef_gpu_frames::SLOTS {
             assert!(
-                copy_gpu_paint(&shared, &mut pool, false, extent, 1, |_| {
+                copy_gpu_paint(&view, &mut pool, false, extent, 1, |_| {
                     CopyOutcome::Skipped
                 })
                 .is_none()
             );
         }
         assert_eq!(
-            shared.force_full.load(Ordering::Acquire),
+            view.force_full.load(Ordering::Acquire),
             cutoff + u64::from(cef_gpu_frames::SLOTS)
         );
         for expected in 0..cef_gpu_frames::SLOTS {
             assert!(matches!(
-                copy_gpu_paint(&shared, &mut pool, false, extent, 1, |_| CopyOutcome::Copied),
+                copy_gpu_paint(&view, &mut pool, false, extent, 1, |_| CopyOutcome::Copied),
                 Some((Pixels::Gpu(gpu), Damage::Full)) if gpu.slot == expected
             ));
         }
@@ -5624,9 +5692,9 @@ mod tests {
 
     #[test]
     fn skipped_startup_copy_waits_for_the_next_draw_then_publishes_ready() {
-        let shared = state();
+        let view = state();
         let drain = {
-            let mut readiness = shared.readiness.lock().unwrap();
+            let mut readiness = view.readiness.lock().unwrap();
             readiness.main_loaded();
             readiness.loading(false);
             let seed = readiness.request(Duration::ZERO, 0, 3).unwrap();
@@ -5634,55 +5702,57 @@ mod tests {
             readiness.published(1, Duration::ZERO);
             readiness.request(Duration::ZERO, 1, 3).unwrap()
         };
-        shared.sequence.store(1, Ordering::Relaxed);
+        view.sequence.store(1, Ordering::Relaxed);
         let extent = [1, 1];
-        let cutoff = shared.force_full.load(Ordering::Acquire);
-        accept_paint(&shared, extent, |pool, held, header| {
+        let cutoff = view.force_full.load(Ordering::Acquire);
+        accept_paint(&view, extent, |pool, held, header| {
             assert!(held);
-            copy_gpu_paint(&shared, pool, held, extent, header.sequence, |_| {
+            copy_gpu_paint(&view, pool, held, extent, header.sequence, |_| {
                 CopyOutcome::Skipped
             })
         });
-        assert_eq!(shared.sequence.load(Ordering::Relaxed), 1);
-        assert_eq!(shared.force_full.load(Ordering::Acquire), cutoff + 1);
+        assert_eq!(view.sequence.load(Ordering::Relaxed), 1);
+        assert_eq!(view.force_full.load(Ordering::Acquire), cutoff + 1);
         {
-            let mut pool = shared.pool.lock().unwrap();
+            let mut pool = view.pool.lock().unwrap();
             assert!(pool.held.is_none() && pool.pending.is_none());
-            let mut readiness = shared.readiness.lock().unwrap();
-            complete_startup_drain(&shared, &mut pool, &mut readiness, drain.id);
+            let mut readiness = view.readiness.lock().unwrap();
+            complete_startup_drain(&view, &mut pool, &mut readiness, drain.id);
             assert!(readiness.waiting_for_draw());
             assert!(readiness.fault().is_none());
         }
 
-        accept_paint(&shared, extent, |pool, held, header| {
-            copy_gpu_paint(&shared, pool, held, extent, header.sequence, |_| {
+        accept_paint(&view, extent, |pool, held, header| {
+            copy_gpu_paint(&view, pool, held, extent, header.sequence, |_| {
                 CopyOutcome::Copied
             })
         });
-        assert!(!shared.document_ready.load(Ordering::Acquire));
-        let (paint, damage) = shared.pool.lock().unwrap().take_publication().unwrap();
+        assert!(!view.document_ready.load(Ordering::Acquire));
+        let (paint, damage) = view.pool.lock().unwrap().take_publication().unwrap();
         assert!(paint.ready_barrier);
         assert_eq!(damage, Damage::Full);
         assert_eq!(
-            startup_published(&shared, paint.header.sequence),
+            startup_published(&view, paint.header.sequence),
             Some(paint.force_cutoff)
         );
-        assert!(shared.document_ready.load(Ordering::Acquire));
+        assert!(view.document_ready.load(Ordering::Acquire));
     }
 
     #[test]
     fn activity_pcm_reset_serializes_old_copy_position_commit_and_new_epoch() {
-        let shared = state();
-        let old = shared.reset_audio_epoch().unwrap();
+        let view = state();
+        let old = view.process.audio.reset_epoch().unwrap();
         let (entered_tx, entered_rx) = std::sync::mpsc::sync_channel(1);
         let (finish_tx, finish_rx) = std::sync::mpsc::sync_channel(1);
-        let producer = Arc::clone(&shared);
+        let producer = Arc::clone(&view);
         let copying = std::thread::spawn(move || {
-            let _edge = producer.audio_edge.lock().unwrap();
-            let epoch = producer.audio_generation.load(Ordering::Acquire);
-            let position = producer.audio_frames.load(Ordering::Acquire);
+            let _edge = producer.process.audio.edge.lock().unwrap();
+            let epoch = producer.process.audio.generation.load(Ordering::Acquire);
+            let position = producer.process.audio.frames.load(Ordering::Acquire);
             producer
+                .process
                 .audio
+                .mailbox
                 .push_planar(
                     &[0.25; 2],
                     &[0.0; 2],
@@ -5692,28 +5762,28 @@ mod tests {
                 .unwrap();
             entered_tx.send(()).unwrap();
             finish_rx.recv_timeout(Duration::from_secs(1)).unwrap();
-            producer.audio_frames.fetch_add(2, Ordering::AcqRel);
+            producer.process.audio.frames.fetch_add(2, Ordering::AcqRel);
         });
         entered_rx.recv_timeout(Duration::from_secs(1)).unwrap();
-        assert!(shared.audio_edge.try_lock().is_err());
-        shared.activity_gate.store(false, Ordering::Release);
-        let reset = Arc::clone(&shared);
-        let resetting = std::thread::spawn(move || reset.reset_audio_epoch().unwrap());
+        assert!(view.process.audio.edge.try_lock().is_err());
+        view.activity_gate.store(false, Ordering::Release);
+        let reset = Arc::clone(&view);
+        let resetting = std::thread::spawn(move || reset.process.audio.reset_epoch().unwrap());
         finish_tx.send(()).unwrap();
         copying.join().unwrap();
         let new = resetting.join().unwrap();
         assert_eq!(new, old + 1);
-        assert_eq!(shared.audio_frames.load(Ordering::Acquire), 0);
+        assert_eq!(view.process.audio.frames.load(Ordering::Acquire), 0);
         assert!(
-            shared.audio.pop().unwrap().is_none(),
+            view.process.audio.mailbox.pop().unwrap().is_none(),
             "old epoch never donated"
         );
         // Actual callback under a closed gate cannot donate frames/fault a reset.
         // SAFETY: CEF POD handler has nullable callbacks; only its live size/root
-        // and Shared are consulted by the directly invoked callback below.
+        // and View are consulted by the directly invoked callback below.
         let mut handler: cef_audio_handler_t = unsafe { mem::zeroed() };
         handler.base.size = mem::size_of::<cef_audio_handler_t>();
-        let object = object(handler, Arc::clone(&shared));
+        let object = object(handler, Arc::clone(&view));
         let left = [0.5; 2];
         let right = [0.0; 2];
         let mut channels = [left.as_ptr(), right.as_ptr()];
@@ -5723,8 +5793,8 @@ mod tests {
             audio_packet(object.cast(), ptr::null_mut(), channels.as_mut_ptr(), 2, 0);
             drop(Box::from_raw(object));
         }
-        assert_eq!(shared.audio_frames.load(Ordering::Acquire), 0);
-        assert_eq!(shared.audio_fault.load(Ordering::Acquire), 0);
+        assert_eq!(view.process.audio.frames.load(Ordering::Acquire), 0);
+        assert_eq!(view.process.audio.fault.load(Ordering::Acquire), 0);
     }
 
     /// Chromium float PCM is not clamped before CefAudioHandler (WebAudio gain
@@ -5732,14 +5802,14 @@ mod tests {
     /// is clamped once here and never ends the wallpaper.
     #[test]
     fn finite_pcm_sample_outside_unit_range_is_clamped_without_fault() {
-        let shared = state();
-        shared.reset_audio_epoch().unwrap();
-        shared.audio_active.store(true, Ordering::Release);
+        let view = state();
+        view.process.audio.reset_epoch().unwrap();
+        view.process.audio.active.store(true, Ordering::Release);
         // SAFETY: CEF POD handler has nullable callbacks; only its live size/root
-        // and Shared are consulted by the directly invoked callback below.
+        // and View are consulted by the directly invoked callback below.
         let mut handler: cef_audio_handler_t = unsafe { mem::zeroed() };
         handler.base.size = mem::size_of::<cef_audio_handler_t>();
-        let object = object(handler, Arc::clone(&shared));
+        let object = object(handler, Arc::clone(&view));
         let left = [1.5, 0.25];
         let right = [-3.0, -1.0];
         let mut channels = [left.as_ptr(), right.as_ptr()];
@@ -5749,15 +5819,21 @@ mod tests {
             audio_packet(object.cast(), ptr::null_mut(), channels.as_mut_ptr(), 2, 0);
         }
         assert_eq!(
-            shared.audio_fault.load(Ordering::Acquire),
+            view.process.audio.fault.load(Ordering::Acquire),
             0,
             "a loud finite sample is not a terminal PCM fault"
         );
-        assert_eq!(shared.audio_frames.load(Ordering::Acquire), 2);
-        assert_eq!(shared.audio_clamped.load(Ordering::Relaxed), 2);
-        let block = shared.audio.pop().unwrap().expect("clamped packet queued");
+        assert_eq!(view.process.audio.frames.load(Ordering::Acquire), 2);
+        assert_eq!(view.process.audio.clamped.load(Ordering::Relaxed), 2);
+        let block = view
+            .process
+            .audio
+            .mailbox
+            .pop()
+            .unwrap()
+            .expect("clamped packet queued");
         assert_eq!(block.samples, [1.0, -1.0, 0.25, -1.0]);
-        shared.audio.recycle(block).unwrap();
+        view.process.audio.mailbox.recycle(block).unwrap();
         // NaN/Inf remain a fault: they carry no audio and poison the mixer.
         let left = [f32::NAN, 0.0];
         let mut channels = [left.as_ptr(), right.as_ptr()];
@@ -5767,7 +5843,7 @@ mod tests {
             drop(Box::from_raw(object));
         }
         assert_eq!(
-            PcmFault::from_code(shared.audio_fault.load(Ordering::Acquire)),
+            PcmFault::from_code(view.process.audio.fault.load(Ordering::Acquire)),
             Some(PcmFault::NonFiniteSample)
         );
     }
@@ -5776,17 +5852,17 @@ mod tests {
     fn actual_property_ack_no_listener_preserves_coverage_and_late_applied_reset() {
         use crate::cef_property_state::{Outcome, Properties};
 
-        let shared = state();
-        shared.document_revision.store(1, Ordering::Release);
+        let view = state();
+        view.document_revision.store(1, Ordering::Release);
         {
-            let mut properties = shared.properties.lock().unwrap();
+            let mut properties = view.properties.lock().unwrap();
             *properties = Properties::new(1);
             properties.accept(1, br#"{"x":{"value":1}}"#).unwrap();
             properties.context(Some((1, 22, 1)));
         }
-        shared.document_ready.store(true, Ordering::Release);
+        view.document_ready.store(true, Ordering::Release);
         {
-            let mut ready = shared.readiness.lock().unwrap();
+            let mut ready = view.readiness.lock().unwrap();
             ready.navigate(Duration::ZERO);
             ready.main_loaded();
             ready.loading(false);
@@ -5800,7 +5876,7 @@ mod tests {
             assert!(ready.ready());
         }
         let request = |millis| {
-            let ticket = shared
+            let ticket = view
                 .properties
                 .lock()
                 .unwrap()
@@ -5808,26 +5884,26 @@ mod tests {
                 .unwrap()
                 .unwrap()
                 .ticket;
-            shared.property_fence.store(true, Ordering::Release);
+            view.property_fence.store(true, Ordering::Release);
             ticket
         };
         // First NoListener settles initial properties without inventing damage,
         // changing the applied revision or reopening the completed capture cycle.
         let initial = request(0);
-        acknowledge_properties(&shared, initial, Outcome::NoListener, || Duration::ZERO);
-        assert_eq!(shared.force_full.load(Ordering::Acquire), 1);
-        assert!(!shared.property_fence.load(Ordering::Acquire));
-        assert!(shared.document_ready.load(Ordering::Acquire));
-        assert!(shared.readiness.lock().unwrap().ready());
-        assert!(shared.properties.lock().unwrap().capture_ready());
-        assert_eq!(shared.property_revision.load(Ordering::Acquire), 0);
+        acknowledge_properties(&view, initial, Outcome::NoListener, || Duration::ZERO);
+        assert_eq!(view.force_full.load(Ordering::Acquire), 1);
+        assert!(!view.property_fence.load(Ordering::Acquire));
+        assert!(view.document_ready.load(Ordering::Acquire));
+        assert!(view.readiness.lock().unwrap().ready());
+        assert!(view.properties.lock().unwrap().capture_ready());
+        assert_eq!(view.property_revision.load(Ordering::Acquire), 0);
         let retry = request(250);
-        shared.pool.lock().unwrap().free.push(Vec::with_capacity(4));
+        view.pool.lock().unwrap().free.push(Vec::with_capacity(4));
         // SAFETY: generated callback table is a zero-valid C POD; the exact base
         // installed below owns this Rust Object and no CEF runtime is called.
         let mut table: cef_render_handler_t = unsafe { mem::zeroed() };
         table.base = base::<cef_render_handler_t>();
-        let handler = object(table, Arc::clone(&shared));
+        let handler = object(table, Arc::clone(&view));
         // SAFETY: one owned+1 Rust Object with the exact generated offset-zero
         // base; this guard outlives every direct callback invocation below.
         let _owner = unsafe { Ref::owned(handler.cast::<cef_render_handler_t>()) }.unwrap();
@@ -5852,16 +5928,16 @@ mod tests {
                 1,
             );
         }
-        assert!(shared.pool.lock().unwrap().pending.is_none());
-        assert_eq!(shared.sequence.load(Ordering::Acquire), 0);
-        assert_eq!(shared.force_full.load(Ordering::Acquire), 2);
-        acknowledge_properties(&shared, retry, Outcome::NoListener, || {
+        assert!(view.pool.lock().unwrap().pending.is_none());
+        assert_eq!(view.sequence.load(Ordering::Acquire), 0);
+        assert_eq!(view.force_full.load(Ordering::Acquire), 2);
+        acknowledge_properties(&view, retry, Outcome::NoListener, || {
             Duration::from_millis(250)
         });
-        assert_eq!(shared.force_full.load(Ordering::Acquire), 2);
-        assert!(!shared.property_fence.load(Ordering::Acquire));
-        assert!(shared.document_ready.load(Ordering::Acquire));
-        assert!(shared.readiness.lock().unwrap().ready());
+        assert_eq!(view.force_full.load(Ordering::Acquire), 2);
+        assert!(!view.property_fence.load(Ordering::Acquire));
+        assert!(view.document_ready.load(Ordering::Acquire));
+        assert!(view.readiness.lock().unwrap().ready());
         // SAFETY: same retained table/borrowed byte buffers as above.
         unsafe {
             on_paint(
@@ -5875,7 +5951,7 @@ mod tests {
                 1,
             );
         }
-        let pool = shared.pool.lock().unwrap();
+        let pool = view.pool.lock().unwrap();
         let accepted = pool.pending.as_ref().unwrap();
         assert_eq!(accepted.properties, 0);
         assert!(matches!(&accepted.pixels, Pixels::Cpu(bytes) if bytes.as_slice() == buffer));
@@ -5884,35 +5960,35 @@ mod tests {
         // A repeated probe with no Draw must leave the outstanding coverage
         // request unchanged. A listener installed later still applies revision1.
         let retry = request(750);
-        acknowledge_properties(&shared, retry, Outcome::NoListener, || {
+        acknowledge_properties(&view, retry, Outcome::NoListener, || {
             Duration::from_millis(750)
         });
-        assert_eq!(shared.force_full.load(Ordering::Acquire), 2);
-        assert!(shared.readiness.lock().unwrap().ready());
+        assert_eq!(view.force_full.load(Ordering::Acquire), 2);
+        assert!(view.readiness.lock().unwrap().ready());
         let late = request(1750);
-        acknowledge_properties(&shared, late, Outcome::Applied, || {
+        acknowledge_properties(&view, late, Outcome::Applied, || {
             Duration::from_millis(1750)
         });
-        assert!(!shared.property_fence.load(Ordering::Acquire));
-        assert_eq!(shared.property_revision.load(Ordering::Acquire), 1);
-        assert!(!shared.document_ready.load(Ordering::Acquire));
-        assert!(!shared.readiness.lock().unwrap().ready());
-        assert!(shared.pool.lock().unwrap().pending.is_none());
-        assert_eq!(shared.force_full.load(Ordering::Acquire), 3);
-        assert_eq!(shared.generation.load(Ordering::Acquire), 1);
-        assert_eq!(shared.document_revision.load(Ordering::Acquire), 1);
+        assert!(!view.property_fence.load(Ordering::Acquire));
+        assert_eq!(view.property_revision.load(Ordering::Acquire), 1);
+        assert!(!view.document_ready.load(Ordering::Acquire));
+        assert!(!view.readiness.lock().unwrap().ready());
+        assert!(view.pool.lock().unwrap().pending.is_none());
+        assert_eq!(view.force_full.load(Ordering::Acquire), 3);
+        assert_eq!(view.generation.load(Ordering::Acquire), 1);
+        assert_eq!(view.document_revision.load(Ordering::Acquire), 1);
     }
 
     #[test]
     fn old_snapshot_cannot_consume_force_request_created_after_capture() {
-        let shared = state();
+        let view = state();
         let rect = crate::cef_damage::Rect {
             x: 0,
             y: 0,
             width: 1,
             height: 1,
         };
-        let mut pool = shared.pool.lock().unwrap();
+        let mut pool = view.pool.lock().unwrap();
         let paint = |sequence, force_cutoff| Paint {
             header: Header {
                 kind: 1,
@@ -5933,11 +6009,11 @@ mod tests {
         };
         pool.pending = Some(paint(1, 1));
         pool.damage = crate::cef_damage::Damage::Rect(rect);
-        shared.force_full(); // request2 after snapshot1 was captured, before it is taken.
+        view.force_full(); // request2 after snapshot1 was captured, before it is taken.
         let (_, damage) = pool.take_publication().unwrap();
         assert_eq!(damage, crate::cef_damage::Damage::Full);
         assert_eq!(pool.force_transferred, 1);
-        assert_eq!(shared.force_full.load(Ordering::Acquire), 2);
+        assert_eq!(view.force_full.load(Ordering::Acquire), 2);
         pool.pending = Some(paint(2, 2));
         pool.damage = crate::cef_damage::Damage::Rect(rect);
         let (_, damage) = pool.take_publication().unwrap();
@@ -5952,9 +6028,10 @@ mod tests {
     }
     #[test]
     fn callback_references_are_atomic_and_destroy_state_exactly_once() {
-        let shared = state();
-        let weak = Arc::downgrade(&shared);
-        let object = object(base::<cef_base_ref_counted_t>(), shared);
+        let view = state();
+        let weak = Arc::downgrade(&view);
+        let process = Arc::downgrade(&view.process);
+        let object = object(base::<cef_base_ref_counted_t>(), view);
         let address = object as usize;
         std::thread::scope(|scope| {
             for _ in 0..4 {
@@ -5984,27 +6061,31 @@ mod tests {
         assert_eq!(destroyed, 1);
         assert!(
             weak.upgrade().is_none(),
-            "last release destroys shared state exactly once"
+            "last release destroys view state exactly once"
+        );
+        assert!(
+            process.upgrade().is_none(),
+            "the destroyed view releases its process state"
         );
     }
     #[test]
     fn pending_pause_before_first_paint_keeps_the_startup_capture_deadline() {
-        let shared = state();
+        let view = state();
         let deadline = crate::CEF_FIRST_PAINT_BUDGET;
         {
-            let mut ready = shared.readiness.lock().unwrap();
+            let mut ready = view.readiness.lock().unwrap();
             *ready = Readiness::new(1, deadline, false);
             ready.main_loaded();
             ready.loading(false);
         }
-        shared.pool.lock().unwrap().free = vec![vec![0; 4]; 3];
+        view.pool.lock().unwrap().free = vec![vec![0; 4]; 3];
 
-        begin_activity_quiescence(&shared);
-        assert!(!shared.activity_gate.load(Ordering::Acquire));
+        begin_activity_quiescence(&view);
+        assert!(!view.activity_gate.load(Ordering::Acquire));
 
         let tick = |now| {
             let (paused, activity_engaged) = {
-                let activity = shared.activity.lock().unwrap();
+                let activity = view.activity.lock().unwrap();
                 assert!(
                     !activity.paused(),
                     "closing the gate does not confirm pause"
@@ -6012,16 +6093,16 @@ mod tests {
                 assert!(activity.bootstrap_properties_allowed());
                 (activity.paused(), activity.engaged())
             };
-            let free_buffers = shared.pool.lock().unwrap().free.len();
-            let properties_ready = shared.properties.lock().unwrap().capture_ready();
-            let mut ready = shared.readiness.lock().unwrap();
+            let free_buffers = view.pool.lock().unwrap().free.len();
+            let properties_ready = view.properties.lock().unwrap().capture_ready();
+            let mut ready = view.readiness.lock().unwrap();
             assert!(!ready.ready());
             ready.tick(Tick {
                 paused,
                 activity_engaged,
                 properties_ready,
                 now,
-                paint_floor: shared.sequence.load(Ordering::Acquire),
+                paint_floor: view.sequence.load(Ordering::Acquire),
                 free_buffers,
             })
         };
@@ -6029,10 +6110,10 @@ mod tests {
         let request = tick(deadline - Duration::from_nanos(1))
             .expect("startup capture can start while the pause is pending");
         assert_eq!(request.capture, Capture::Seed);
-        assert!(shared.readiness.lock().unwrap().fault().is_none());
+        assert!(view.readiness.lock().unwrap().fault().is_none());
         assert!(tick(deadline).is_none());
         assert!(matches!(
-            shared.readiness.lock().unwrap().terminal_fault(),
+            view.readiness.lock().unwrap().terminal_fault(),
             Some(crate::cef::readiness::Fault::Timeout)
         ));
     }
@@ -6082,57 +6163,56 @@ mod tests {
     #[test]
     fn pause_blocks_new_general_dispatch_but_preserves_inflight_ack_deadline() {
         use crate::cef_general::Outcome;
-        let shared = state();
-        shared.general.lock().unwrap().context(Some((1, 2, 1)));
-        begin_activity_quiescence(&shared);
+        let view = state();
+        view.general.lock().unwrap().context(Some((1, 2, 1)));
+        begin_activity_quiescence(&view);
         assert!(
-            general_request(&shared, true, Duration::ZERO)
+            general_request(&view, true, Duration::ZERO)
                 .unwrap()
                 .is_none()
         );
-        shared.activity_gate.store(true, Ordering::Release);
-        let first = general_request(&shared, true, Duration::ZERO)
+        view.activity_gate.store(true, Ordering::Release);
+        let first = general_request(&view, true, Duration::ZERO)
             .unwrap()
             .unwrap();
-        begin_activity_quiescence(&shared);
-        assert!(!shared.general.lock().unwrap().quiescent());
+        begin_activity_quiescence(&view);
+        assert!(!view.general.lock().unwrap().quiescent());
         assert!(
-            general_request(&shared, true, Duration::from_secs(1))
+            general_request(&view, true, Duration::from_secs(1))
                 .unwrap()
                 .is_none()
         );
         assert!(
-            shared
-                .general
+            view.general
                 .lock()
                 .unwrap()
                 .acknowledge(first, Outcome::NoListener, Duration::from_secs(1))
                 .unwrap()
         );
-        assert!(shared.general.lock().unwrap().quiescent());
+        assert!(view.general.lock().unwrap().quiescent());
         assert!(
-            general_request(&shared, true, Duration::from_secs(2))
+            general_request(&view, true, Duration::from_secs(2))
                 .unwrap()
                 .is_none(),
             "no frozen NoListener retry"
         );
-        shared.activity_gate.store(true, Ordering::Release);
-        let retry = general_request(&shared, true, Duration::from_secs(2))
+        view.activity_gate.store(true, Ordering::Release);
+        let retry = general_request(&view, true, Duration::from_secs(2))
             .unwrap()
             .unwrap();
         assert!(retry.attempt > first.attempt);
-        begin_activity_quiescence(&shared);
+        begin_activity_quiescence(&view);
         assert!(
-            general_request(&shared, true, Duration::from_millis(4001)).is_err(),
+            general_request(&view, true, Duration::from_millis(4001)).is_err(),
             "closed gate never waives existing ACK timeout"
         );
     }
 
     #[test]
     fn pause_keeps_admitted_activation_until_actual_publication_settles() {
-        let shared = state();
+        let view = state();
         let request = {
-            let mut capture = shared.activation.lock().unwrap();
+            let mut capture = view.activation.lock().unwrap();
             capture.context(Some((1, 2, 1)));
             capture.outcome(
                 crate::cef_general::Ticket {
@@ -6159,7 +6239,7 @@ mod tests {
             assert!(capture.queued(request, 6));
             request
         };
-        shared.pool.lock().unwrap().pending = Some(Paint {
+        view.pool.lock().unwrap().pending = Some(Paint {
             header: Header {
                 kind: 1,
                 generation: 1,
@@ -6177,31 +6257,31 @@ mod tests {
             ready_barrier: false,
             activation: request.kind,
         });
-        begin_activity_quiescence(&shared);
-        assert!(!shared.activity_gate.load(Ordering::Acquire));
+        begin_activity_quiescence(&view);
+        assert!(!view.activity_gate.load(Ordering::Acquire));
         assert!(
-            !shared.activation.lock().unwrap().quiescent(),
+            !view.activation.lock().unwrap().quiescent(),
             "pause request is not publication proof"
         );
-        let (paint, _) = shared.pool.lock().unwrap().take_publication().unwrap();
+        let (paint, _) = view.pool.lock().unwrap().take_publication().unwrap();
         assert_eq!((paint.header.sequence, paint.activation), (6, request.kind));
         assert!(
-            !shared.activation.lock().unwrap().quiescent(),
+            !view.activation.lock().unwrap().quiescent(),
             "taking is not publication proof"
         );
-        activation_published(&shared, 5).unwrap();
+        activation_published(&view, 5).unwrap();
         assert!(
-            !shared.activation.lock().unwrap().quiescent(),
+            !view.activation.lock().unwrap().quiescent(),
             "wrong sequence cannot settle"
         );
-        activation_published(&shared, 6).unwrap();
-        assert!(shared.activation.lock().unwrap().quiescent());
+        activation_published(&view, 6).unwrap();
+        assert!(view.activation.lock().unwrap().quiescent());
     }
 
     #[test]
     fn qualifying_publication_reissues_held_pixels_as_new_ordinary_full_ordinal() {
-        let shared = state();
-        shared.sequence.store(8, Ordering::Relaxed);
+        let view = state();
+        view.sequence.store(8, Ordering::Relaxed);
         let ticket = crate::cef_general::Ticket {
             context: 1,
             process: 2,
@@ -6210,7 +6290,7 @@ mod tests {
             attempt: 1,
         };
         {
-            let mut c = shared.activation.lock().unwrap();
+            let mut c = view.activation.lock().unwrap();
             c.context(Some((1, 2, 1)));
             c.outcome(ticket, crate::cef_general::Outcome::Applied, Duration::ZERO);
             let r = c
@@ -6244,9 +6324,9 @@ mod tests {
             ready_barrier: false,
             activation: 0,
         };
-        shared.pool.lock().unwrap().held = Some(paint);
-        activation_published(&shared, 6).unwrap();
-        let pool = shared.pool.lock().unwrap();
+        view.pool.lock().unwrap().held = Some(paint);
+        activation_published(&view, 6).unwrap();
+        let pool = view.pool.lock().unwrap();
         let ordinary = pool.pending.as_ref().unwrap();
         assert_eq!(ordinary.header.sequence, 9);
         assert_eq!(ordinary.header.nanos, 77);
