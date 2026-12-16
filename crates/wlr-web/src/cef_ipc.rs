@@ -278,6 +278,9 @@ pub(crate) enum Kind {
     GpuFault,
     /// 10: the browser of a view the host closed is gone; its place is free.
     ViewClosed(CefViewId),
+    /// 11: the renderer process of a view ended as CEF reports it (code in bytes
+    /// 32..40); the helper stops cleanly.
+    RendererTerminated(CefViewId, RendererTermination),
 }
 impl Kind {
     /// The wire number of this kind.
@@ -293,18 +296,23 @@ impl Kind {
             #[cfg(target_os = "linux")]
             Self::GpuFault => 9,
             Self::ViewClosed(_) => 10,
+            Self::RendererTerminated(..) => 11,
         }
     }
     /// The view a view status answers for.
     pub fn view(self) -> Option<CefViewId> {
         match self {
-            Self::Properties(view) | Self::Activity(view) | Self::ViewClosed(view) => Some(view),
+            Self::Properties(view)
+            | Self::Activity(view)
+            | Self::ViewClosed(view)
+            | Self::RendererTerminated(view, _) => Some(view),
             _ => None,
         }
     }
-    /// Reads the kind numbered `code` with the view field `view` (bytes 56..60):
-    /// `None` for a number no kind has or a view status without its view.
-    fn decode(code: u16, view: u32) -> Option<Self> {
+    /// Reads the kind numbered `code` with the view field `view` (bytes 56..60) and
+    /// the time field `nanos` (bytes 32..40): `None` for a number no kind has, a view
+    /// status without its view or a renderer termination CEF 135 does not define.
+    fn decode(code: u16, view: u32, nanos: u64) -> Option<Self> {
         let addressed = || CefViewId::from_wire(view);
         Some(match code {
             1 => Self::Frame,
@@ -317,6 +325,7 @@ impl Kind {
             #[cfg(target_os = "linux")]
             9 => Self::GpuFault,
             10 => Self::ViewClosed(addressed()?),
+            11 => Self::RendererTerminated(addressed()?, RendererTermination::from_code(nanos)?),
             _ => return None,
         })
     }
@@ -357,6 +366,9 @@ impl Header {
                 data[60..64].copy_from_slice(&2u32.to_le_bytes()); // two channels
             }
             kind => {
+                if let Kind::RendererTerminated(_, termination) = kind {
+                    data[32..40].copy_from_slice(&termination.code().to_le_bytes());
+                }
                 if let Some(view) = kind.view() {
                     data[56..60].copy_from_slice(&view.get().to_le_bytes());
                 }
@@ -387,7 +399,7 @@ impl Header {
         }
         let invalid =
             || WebError::Browser("invalid CEF IPC message kind or control payload".into());
-        let kind = Kind::decode(u16_at(10), u32_at(56)).ok_or_else(invalid)?;
+        let kind = Kind::decode(u16_at(10), u32_at(56), u64_at(32)).ok_or_else(invalid)?;
         let header = Self {
             kind,
             generation: u64_at(16),
@@ -440,6 +452,14 @@ impl Header {
                     && header.generation == 0
                     && header.sequence == 0
                     && header.nanos == 0
+                    && u32_at(48) == 0
+                    && u32_at(60) == 0 => {}
+            Kind::RendererTerminated(..)
+                if header.payload == 0
+                    && header.width == 0
+                    && header.height == 0
+                    && header.generation == 0
+                    && header.sequence == 0
                     && u32_at(48) == 0
                     && u32_at(60) == 0 => {}
             Kind::Supervisor
@@ -677,6 +697,70 @@ pub(crate) fn view_closed_status(view: CefViewId) -> Header {
         generation: 0,
         sequence: 0,
         nanos: 0,
+        width: 0,
+        height: 0,
+        payload: 0,
+    }
+}
+
+/// How CEF 135 reports that a renderer process ended (`cef_termination_status_t`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub(crate) enum RendererTermination {
+    /// A non-zero exit status.
+    Abnormal = 0,
+    /// Killed, for example by a signal.
+    Killed = 1,
+    /// Crashed.
+    Crashed = 2,
+    /// Out of memory.
+    OutOfMemory = 3,
+    /// The process never launched.
+    LaunchFailed = 4,
+    /// The code integrity check failed.
+    IntegrityFailure = 5,
+}
+impl RendererTermination {
+    /// The termination CEF numbers `code`; `None` for a number CEF 135 does not have.
+    pub(crate) fn from_code(code: u64) -> Option<Self> {
+        Some(match code {
+            0 => Self::Abnormal,
+            1 => Self::Killed,
+            2 => Self::Crashed,
+            3 => Self::OutOfMemory,
+            4 => Self::LaunchFailed,
+            5 => Self::IntegrityFailure,
+            _ => return None,
+        })
+    }
+    fn code(self) -> u64 {
+        self as u64
+    }
+}
+impl std::fmt::Display for RendererTermination {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(match self {
+            Self::Abnormal => "exited abnormally",
+            Self::Killed => "was killed",
+            Self::Crashed => "crashed",
+            Self::OutOfMemory => "ran out of memory",
+            Self::LaunchFailed => "failed to launch",
+            Self::IntegrityFailure => "failed its integrity check",
+        })
+    }
+}
+
+/// The status that the renderer of `view` ended as `termination`; the header's
+/// `nanos` is the termination code it is encoded with.
+pub(crate) fn renderer_terminated_status(
+    view: CefViewId,
+    termination: RendererTermination,
+) -> Header {
+    Header {
+        kind: Kind::RendererTerminated(view, termination),
+        generation: 0,
+        sequence: 0,
+        nanos: termination.code(),
         width: 0,
         height: 0,
         payload: 0,
@@ -1176,6 +1260,38 @@ mod tests {
             "the status names its view"
         );
         for at in [16, 24, 32, 40, 44, 48, 52, 60] {
+            let mut invalid = status.encode();
+            invalid[at] = 1;
+            assert!(Header::decode(&invalid).is_err(), "field at {at}");
+        }
+    }
+
+    #[test]
+    fn renderer_terminated_status_requires_view_and_known_code() {
+        let second = CefViewId::FIRST.next().unwrap();
+        for code in 0..=5 {
+            let termination = RendererTermination::from_code(code).unwrap();
+            let status = renderer_terminated_status(second, termination);
+            assert_eq!(status.kind.code(), 11);
+            assert_eq!(status.nanos, code);
+            assert_eq!(Header::decode(&status.encode()).unwrap(), status);
+        }
+        let status = renderer_terminated_status(second, RendererTermination::Killed);
+        let mut anonymous = status.encode();
+        anonymous[56..60].fill(0);
+        assert!(
+            Header::decode(&anonymous).is_err(),
+            "the status names its view"
+        );
+        for code in [6u64, 7, u64::from(u32::MAX), u64::MAX] {
+            let mut unknown = status.encode();
+            unknown[32..40].copy_from_slice(&code.to_le_bytes());
+            assert!(
+                Header::decode(&unknown).is_err(),
+                "CEF 135 has no termination {code}"
+            );
+        }
+        for at in [16, 24, 40, 44, 48, 52, 60] {
             let mut invalid = status.encode();
             invalid[at] = 1;
             assert!(Header::decode(&invalid).is_err(), "field at {at}");

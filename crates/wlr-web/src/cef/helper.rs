@@ -8,7 +8,7 @@ use std::ptr;
 use std::sync::atomic::{
     AtomicBool, AtomicI32, AtomicPtr, AtomicU32, AtomicU64, AtomicUsize, Ordering,
 };
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use rustix::fs::OFlags;
@@ -510,6 +510,9 @@ struct View {
     navigation: Mutex<Navigation>,
     document_response: Mutex<Option<crate::cef_http::DocumentResponse>>,
     closed: AtomicBool,
+    /// The first `cef_termination_status_t` CEF reported for this view's renderer
+    /// outside a stop; the turn reports it and stops the instance.
+    renderer_terminated: OnceLock<cef_termination_status_t>,
     pool: Mutex<Pool>,
     spectrum: Mutex<SpectrumBridge>,
     audio_handler: AtomicPtr<cef_audio_handler_t>,
@@ -751,6 +754,7 @@ impl ViewRoots {
         request.base = base::<cef_request_handler_t>();
         request.on_before_browse = Some(before_browse);
         request.on_open_urlfrom_tab = Some(open_url_from_tab);
+        request.on_render_process_terminated = Some(render_process_terminated);
         // SAFETY: exact generated C POD callback table, nullable functions default null.
         let mut observer: cef_dev_tools_message_observer_t = unsafe { mem::zeroed() };
         observer.base = base::<cef_dev_tools_message_observer_t>();
@@ -1180,6 +1184,28 @@ unsafe extern "C" fn open_url_from_tab(
         let (_browser, _frame) = unsafe { (Ref::owned(browser), Ref::owned(frame)) };
         1
     })
+}
+
+/// Records the first renderer termination of the view outside a stop; the turn
+/// reports it (decision `web/view-renderer-crash-recovers-the-instance`).
+unsafe extern "C" fn render_process_terminated(
+    this: *mut cef_request_handler_t,
+    browser: *mut cef_browser_t,
+    status: cef_termination_status_t,
+    _: i32,
+    _: *const cef_string_t,
+) {
+    callback(|| {
+        // SAFETY: the by-value CefRefPtr browser argument transfers one UI-thread
+        // reference; the error string is borrowed for this call and not read.
+        let _browser = unsafe { Ref::owned(browser) };
+        // SAFETY: our retained stable request handler root is live for this callback.
+        let view = &unsafe { &*this.cast::<Object<cef_request_handler_t>>() }.view;
+        if !view.process.stopping.load(Ordering::Acquire) {
+            // A later termination of the same view finds the first one kept.
+            let _ = view.renderer_terminated.set(status);
+        }
+    });
 }
 
 unsafe extern "C" fn load_start(
@@ -2938,6 +2964,7 @@ fn build_view(
         target_url: template.target_url.clone(),
         document_response: Mutex::new(None),
         closed: AtomicBool::new(false),
+        renderer_terminated: OnceLock::new(),
         pool: Mutex::new(Pool {
             free: (0..3)
                 .map(|_| Vec::with_capacity(MAX_FRAME_BYTES))
@@ -3177,6 +3204,27 @@ impl Views {
     /// No view is open or closing: the instance may shut CEF down.
     fn closed(&self) -> bool {
         self.open.is_empty() && self.closing.is_empty()
+    }
+
+    /// The status of the first view, open or closing, whose renderer ended; an error
+    /// for a termination CEF 135 does not define.
+    fn renderer_terminated(&self) -> Option<Result<Header, WebError>> {
+        self.open
+            .iter()
+            .chain(self.closing.iter().map(|closing| &closing.view))
+            .find_map(|open| {
+                let view = &open.page.view;
+                let status = *view.renderer_terminated.get()?;
+                let termination = cef_ipc::RendererTermination::from_code(u64::from(status))
+                    .ok_or(WebError::Limit("unknown CEF renderer termination"));
+                Some(termination.map(|termination| {
+                    diagnostic(format_args!(
+                        "CEF renderer {termination} view={}",
+                        view.id.get()
+                    ));
+                    cef_ipc::renderer_terminated_status(view.id, termination)
+                }))
+            })
     }
 
     /// Gives each open view's sender the frame ACKs addressed to it.
@@ -5645,6 +5693,8 @@ fn run_process(
         error: None,
     };
     let mut control_bytes = Vec::with_capacity(crate::audio::SPECTRUM_CONTROL_BYTES * 16);
+    // A renderer termination status not yet written: the stop it raised waits for it.
+    let mut terminated: Option<Header> = None;
     let mut sending_audio = crate::cef_pcm_wire::PcmSender::new();
     let started = Instant::now();
     let deadline = lifetime.map(|duration| started + duration);
@@ -5680,6 +5730,18 @@ fn run_process(
             (api.cef_do_message_loop_work)();
         }
         phases.finish(UiPhase::Pump, &mut phase);
+        // The renderer of a view ended: the instance stops cleanly and reports it once.
+        if !process.stopping.load(Ordering::Acquire)
+            && let Some(status) = views.renderer_terminated()
+        {
+            match status {
+                Ok(status) => {
+                    terminated = Some(status);
+                    fault.stop();
+                }
+                Err(error) => fault.replace(error),
+            }
+        }
         for page in views.pages_mut() {
             page.apply_readiness_revision(&mut fault);
             if !process.stopping.load(Ordering::Acquire) {
@@ -5732,6 +5794,7 @@ fn run_process(
             page.send_property_status(output, &mut fault);
         }
         send_heartbeat(output, &mut last_heartbeat, &fault);
+        send_renderer_terminated(output, &mut terminated, &mut fault);
         if process.stopping.load(Ordering::Acquire) {
             views.close_all(&mut fault);
             if sending_audio.clear(&process.audio.mailbox).is_err() {
@@ -5761,7 +5824,7 @@ fn run_process(
             phases.finish(UiPhase::Publication, &mut phase);
         }
         views.service_closing(output, &mut fault);
-        if process.stopping.load(Ordering::Acquire) && views.closed() {
+        if process.stopping.load(Ordering::Acquire) && views.closed() && terminated.is_none() {
             break;
         }
         for page in views.pages_mut() {
@@ -5774,6 +5837,25 @@ fn run_process(
     match fault.error {
         Some(error) => Err(error),
         None => Ok(()),
+    }
+}
+
+/// Writes a pending renderer termination status; a full pipe retries next turn.
+fn send_renderer_terminated(
+    status: &mut File,
+    terminated: &mut Option<Header>,
+    fault: &mut LoopFault<'_>,
+) {
+    let Some(header) = *terminated else {
+        return;
+    };
+    match status.write(&header.encode()) {
+        Ok(64) => *terminated = None,
+        Err(error) if matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted) => {}
+        _ => {
+            *terminated = None;
+            fault.replace(WebError::Limit("renderer terminated status channel failed"));
+        }
     }
 }
 
@@ -6223,6 +6305,7 @@ mod tests {
             target_url: String::new(),
             navigation: Mutex::new(Navigation::new("", false)),
             closed: AtomicBool::new(false),
+            renderer_terminated: OnceLock::new(),
             pool: Mutex::new(Pool {
                 free: Vec::new(),
                 gpu_free: (0..cef_gpu_frames::SLOTS).rev().collect(),
@@ -7505,5 +7588,79 @@ mod tests {
         );
         assert_eq!(ordinary.activation, 0);
         assert_eq!(pool.damage, crate::cef_damage::Damage::Full);
+    }
+
+    /// CEF's first report of a view's renderer ending is kept; later reports and
+    /// reports during a stop are not.
+    #[test]
+    fn renderer_termination_is_kept_once_outside_a_stop() {
+        for (status, termination) in [
+            (
+                cef_termination_status_t_TS_ABNORMAL_TERMINATION,
+                cef_ipc::RendererTermination::Abnormal,
+            ),
+            (
+                cef_termination_status_t_TS_PROCESS_WAS_KILLED,
+                cef_ipc::RendererTermination::Killed,
+            ),
+            (
+                cef_termination_status_t_TS_PROCESS_CRASHED,
+                cef_ipc::RendererTermination::Crashed,
+            ),
+            (
+                cef_termination_status_t_TS_PROCESS_OOM,
+                cef_ipc::RendererTermination::OutOfMemory,
+            ),
+            (
+                cef_termination_status_t_TS_LAUNCH_FAILED,
+                cef_ipc::RendererTermination::LaunchFailed,
+            ),
+            (
+                cef_termination_status_t_TS_INTEGRITY_FAILURE,
+                cef_ipc::RendererTermination::IntegrityFailure,
+            ),
+        ] {
+            assert_eq!(
+                cef_ipc::RendererTermination::from_code(u64::from(status)),
+                Some(termination)
+            );
+        }
+        assert_eq!(
+            cef_ipc::RendererTermination::from_code(u64::from(
+                cef_termination_status_t_TS_NUM_VALUES
+            )),
+            None
+        );
+
+        let terminate = |view: &Arc<View>, status| {
+            // SAFETY: an all-null request handler table is valid; only its base is set.
+            let mut table: cef_request_handler_t = unsafe { mem::zeroed() };
+            table.base = base::<cef_request_handler_t>();
+            let handler = object(table, Arc::clone(view));
+            // SAFETY: the handler root is live; a null browser transfers nothing and
+            // the error string is not read.
+            unsafe {
+                render_process_terminated(handler.cast(), ptr::null_mut(), status, 0, ptr::null());
+            }
+            // SAFETY: the one root reference created above; never used again.
+            let destroyed = unsafe { release::<cef_request_handler_t>(handler.cast()) };
+            assert_eq!(destroyed, 1);
+        };
+        let view = state();
+        terminate(&view, cef_termination_status_t_TS_PROCESS_WAS_KILLED);
+        terminate(&view, cef_termination_status_t_TS_PROCESS_CRASHED);
+        assert_eq!(
+            view.renderer_terminated.get(),
+            Some(&cef_termination_status_t_TS_PROCESS_WAS_KILLED),
+            "the first report stands"
+        );
+        let stopping = state();
+        stopping.process.stopping.store(true, Ordering::Release);
+        terminate(&stopping, cef_termination_status_t_TS_PROCESS_CRASHED);
+        assert_eq!(
+            stopping.renderer_terminated.get(),
+            None,
+            "a stop ends renderers"
+        );
     }
 }

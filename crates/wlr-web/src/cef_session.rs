@@ -503,6 +503,9 @@ pub enum CefRecoveryReason {
     TransportDisconnected,
     /// An attested accelerated session exceeded its budget without delivering a frame.
     AcceleratedStartupTimeout,
+    /// The renderer process of one of the views ended; the helper reported it and
+    /// stopped cleanly. The whole instance is recreated.
+    RendererTerminated,
 }
 
 /// An owned CEF process tree and bounded, versioned BGRA paint stream.
@@ -571,6 +574,8 @@ struct Instance {
     gpu_ready: bool,
     gpu_fallback_selected: bool,
     gpu_fault: Option<String>,
+    /// The view whose renderer ended, as the helper reported it.
+    renderer_terminated: Option<(crate::CefViewId, cef_ipc::RendererTermination)>,
     epoch: u64,
     terminal: Option<String>,
     recovery_reason: Option<CefRecoveryReason>,
@@ -1037,6 +1042,7 @@ impl CefInstance {
                 gpu_ready: false,
                 gpu_fallback_selected: false,
                 gpu_fault: None,
+                renderer_terminated: None,
                 epoch,
                 terminal: None,
                 recovery_reason: None,
@@ -2710,7 +2716,15 @@ impl Instance {
                 Some((_, cef_ipc::ViewState::Unissued)) => {
                     return Err(WebError::Limit("CEF status for an unknown view"));
                 }
-                Some(_) if matches!(header.kind, Kind::ViewClosed(_)) => None,
+                // A closed view's renderer may have ended before its browser closed.
+                Some(_)
+                    if matches!(
+                        header.kind,
+                        Kind::ViewClosed(_) | Kind::RendererTerminated(..)
+                    ) =>
+                {
+                    None
+                }
                 Some((id, cef_ipc::ViewState::Open)) => views.position(id),
                 Some((_, cef_ipc::ViewState::Closing | cef_ipc::ViewState::Closed)) => continue,
             };
@@ -2777,6 +2791,15 @@ impl Instance {
                         Some((header.generation, header.sequence, header.nanos == 1));
                 }
                 Kind::ViewClosed(view) if self.caps_verified => views.ids.released(view)?,
+                Kind::RendererTerminated(view, termination) if self.caps_verified => {
+                    if self.renderer_terminated.is_some()
+                        || self.supervisor.final_reason().is_some()
+                    {
+                        return Err(WebError::Limit("unexpected CEF renderer termination"));
+                    }
+                    // The helper is stopping on its own; its Final decides recovery.
+                    self.renderer_terminated = Some((view, termination));
+                }
                 Kind::Supervisor if self.caps_verified || reaped || retiring => {
                     if !self.caps_verified {
                         // A retiring or reaped launcher can still report counts in Final.
@@ -2905,7 +2928,11 @@ impl Instance {
                 return Err(WebError::Limit("CEF session deadline exceeded"));
             }
             let gpu_exit = self.gpu_worker.is_some() && self.supervisor.frame_path_failed();
-            let reason = reason.or(gpu_exit.then_some(CefRecoveryReason::TransportDisconnected));
+            let reason = if self.renderer_terminated.is_some() && self.supervisor.exited_cleanly() {
+                Some(CefRecoveryReason::RendererTerminated)
+            } else {
+                reason.or(gpu_exit.then_some(CefRecoveryReason::TransportDisconnected))
+            };
             let Some(reason) = reason.filter(|_| self.caps_verified && within_limits) else {
                 return Err(self.closed_error(views));
             };
@@ -3198,6 +3225,13 @@ impl Instance {
     fn closed_error(&self, views: &Views) -> WebError {
         if let Some(fault) = &self.gpu_fault {
             return cef_gpu_frames::failure(fault);
+        }
+        if let Some((view, termination)) = self.renderer_terminated {
+            return WebError::Browser(format!(
+                "CEF renderer of view {} {termination}; {}",
+                view.get(),
+                self.product_error_context(views)
+            ));
         }
         WebError::Browser(format!(
             "CEF helper closed IPC during header/payload; {}",
@@ -3811,6 +3845,106 @@ mod tests {
             !Path::new(&format!("/proc/{}", pids[0])).exists(),
             "owned supervisor reaped"
         );
+    }
+    /// Services the instance until `view` paints and recycles that paint.
+    fn painted(session: &mut CefInstance, view: crate::CefViewId, until: Instant) {
+        loop {
+            assert!(
+                Instant::now() < until,
+                "paint of view {}: {}",
+                view.get(),
+                session.diagnostics()
+            );
+            let mut page = session.view_mut(view).expect("open view");
+            match page.poll_frame().expect("paint transport") {
+                CefPoll::Frame(frame) => {
+                    page.recycle_paint(frame).expect("return canvas");
+                    return;
+                }
+                CefPoll::Pending => std::thread::sleep(Duration::from_millis(2)),
+                CefPoll::Stopped => panic!("stopped before a paint of view {}", view.get()),
+            }
+        }
+    }
+    #[test]
+    #[ignore = "requires explicit WLR_CEF_HELPER/WLR_CEF_RUNTIME and Linux CEF sandbox"]
+    fn renderer_crash_of_one_view_recovers_the_instance() {
+        let mut owner = Some(
+            CefInstance::launch_project(
+                &configuration(),
+                timed_project(),
+                Viewport::new(128, 96).expect("viewport"),
+            )
+            .expect("launch"),
+        );
+        let session = owner.as_mut().unwrap();
+        let until = Instant::now() + Duration::from_secs(15);
+        painted(session, crate::CefViewId::FIRST, until);
+        let second = session
+            .create_view(crate::CefViewport::new([96, 64], 120).unwrap())
+            .expect("second view");
+        painted(session, second, until);
+        // Only a renderer of this instance's own process tree is killed. Renderers
+        // forked from the zygote keep its command line; their compositor task names
+        // them (see `cef_renderer_sandbox_tree_profile_and_clean_stop`).
+        let renderer = snapshot(session)
+            .into_iter()
+            .find(|pid| {
+                std::fs::read_dir(format!("/proc/{pid}/task"))
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Result::ok)
+                    .any(|entry| {
+                        std::fs::read_to_string(entry.path().join("comm"))
+                            .is_ok_and(|name| name.trim() == "Compositor")
+                    })
+            })
+            .expect("a CEF renderer of the instance");
+        rustix::process::kill_process(
+            rustix::process::Pid::from_raw(renderer as i32).expect("renderer pid"),
+            rustix::process::Signal::KILL,
+        )
+        .expect("kill the renderer");
+        let until = Instant::now() + Duration::from_secs(5);
+        while session.recovery_reason() != Some(CefRecoveryReason::RendererTerminated) {
+            assert!(
+                Instant::now() < until,
+                "renderer termination recovers the instance; reason {:?}; {}",
+                session.recovery_reason(),
+                session.diagnostics()
+            );
+            match session
+                .view_mut(crate::CefViewId::FIRST)
+                .expect("first view")
+                .poll_frame()
+            {
+                Ok(CefPoll::Frame(frame)) => session
+                    .view_mut(crate::CefViewId::FIRST)
+                    .unwrap()
+                    .recycle_paint(frame)
+                    .expect("return canvas"),
+                Ok(_) | Err(_) => std::thread::sleep(Duration::from_millis(2)),
+            }
+        }
+        let mut recovery = CefRecovery::recreate(&mut owner).expect("recreate");
+        let until = Instant::now() + Duration::from_secs(15);
+        let mut session = loop {
+            match recovery.poll().expect("recovery") {
+                CefRecoveryPoll::Pending => {
+                    assert!(Instant::now() < until, "bounded recreation");
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+                CefRecoveryPoll::Ready(session) => break *session,
+                other => panic!("unexpected {other:?}; {:?}", recovery.failure()),
+            }
+        };
+        assert_eq!(
+            session.view_ids().collect::<Vec<_>>(),
+            [crate::CefViewId::FIRST],
+            "the recreated instance opens one view"
+        );
+        painted(&mut session, crate::CefViewId::FIRST, until);
+        session.stop().expect("clean stop");
     }
     #[test]
     #[ignore = "requires explicit WLR_CEF_HELPER/WLR_CEF_RUNTIME and Linux CEF sandbox"]
@@ -4836,6 +4970,7 @@ impl CefInstance {
                 gpu_ready: false,
                 gpu_fallback_selected: false,
                 gpu_fault: None,
+                renderer_terminated: None,
                 epoch: 0,
                 terminal: Some("retained owner".to_owned()),
                 recovery_reason: None,

@@ -1935,3 +1935,117 @@ fn created_view_receives_properties_and_media_after_its_creation() {
     );
     peer.retire();
 }
+
+/// A renderer that ended, of an open view, of one the host is closing or of one
+/// already closed, turns the helper's clean exit into recovery for that reason; any other exit
+/// keeps its own classification.
+#[test]
+fn renderer_terminated_status_recovers_with_its_reason() {
+    let terminated =
+        |view| cef_ipc::renderer_terminated_status(view, cef_ipc::RendererTermination::Killed);
+    for state in [
+        cef_ipc::ViewState::Open,
+        cef_ipc::ViewState::Closing,
+        cef_ipc::ViewState::Closed,
+    ] {
+        let mut peer = Peer::new();
+        let view = if state == cef_ipc::ViewState::Open {
+            crate::CefViewId::FIRST
+        } else {
+            let created = peer.owner.create_view(small_viewport()).unwrap();
+            peer.owner.close_view(created).unwrap();
+            if state == cef_ipc::ViewState::Closed {
+                peer.send(cef_ipc::view_closed_status(created));
+                peer.health(0).unwrap();
+            }
+            created
+        };
+        assert_eq!(peer.owner.views.ids.state(view), state);
+        peer.send(terminated(view));
+        peer.health(0).unwrap();
+        assert_eq!(peer.owner.recovery_reason(), None, "the helper still stops");
+        peer.send(peer.final_record(0, 7, false, 0, [1; 3]));
+        let health = peer.health(0);
+        assert!(
+            matches!(&health, Err(WebError::Browser(message))
+                if message.contains(&format!("renderer of view {} was killed", view.get()))),
+            "{health:?}"
+        );
+        assert_eq!(
+            peer.owner.recovery_reason(),
+            Some(CefRecoveryReason::RendererTerminated),
+            "{state:?} view"
+        );
+        peer.retire();
+    }
+
+    let mut peer = Peer::new();
+    peer.send(terminated(crate::CefViewId::FIRST));
+    peer.health(0).unwrap();
+    peer.send(peer.final_record(0, 7, false, 139, [1; 3]));
+    assert!(peer.health(0).is_err());
+    assert_eq!(
+        peer.owner.recovery_reason(),
+        Some(CefRecoveryReason::ProcessExited),
+        "a crashed helper stays a crashed helper"
+    );
+    peer.retire();
+
+    let mut peer = Peer::new();
+    peer.send(terminated(crate::CefViewId::FIRST));
+    peer.send(terminated(crate::CefViewId::FIRST));
+    assert!(matches!(
+        peer.health(0),
+        Err(WebError::Limit("unexpected CEF renderer termination"))
+    ));
+    assert_eq!(
+        peer.owner.recovery_reason(),
+        None,
+        "the helper reports once"
+    );
+    peer.retire();
+    let mut peer = Peer::new();
+    peer.send(peer.final_record(0, 7, false, 0, [1; 3]));
+    peer.send(terminated(crate::CefViewId::FIRST));
+    assert!(matches!(
+        peer.health(0),
+        Err(WebError::Limit("unexpected CEF renderer termination"))
+    ));
+    assert_eq!(peer.owner.recovery_reason(), None, "nothing follows Final");
+    peer.retire();
+}
+
+/// A renderer termination for a number never issued, or from an instance whose
+/// scope is not verified, is a protocol violation, never recovery.
+#[test]
+fn renderer_terminated_status_of_an_unissued_view_is_rejected() {
+    let mut peer = Peer::new();
+    peer.send(cef_ipc::renderer_terminated_status(
+        second_view(),
+        cef_ipc::RendererTermination::Crashed,
+    ));
+    let health = peer.health(0);
+    assert!(
+        matches!(
+            health,
+            Err(WebError::Limit("CEF status for an unknown view"))
+        ),
+        "{health:?}"
+    );
+    assert_eq!(peer.owner.recovery_reason(), None);
+    peer.retire();
+
+    let mut peer = Peer::new();
+    peer.owner.instance.caps_verified = false;
+    peer.send(cef_ipc::renderer_terminated_status(
+        crate::CefViewId::FIRST,
+        cef_ipc::RendererTermination::Crashed,
+    ));
+    let health = peer.health(0);
+    assert!(
+        matches!(health, Err(WebError::Limit("invalid CEF status channel"))),
+        "{health:?}"
+    );
+    assert_eq!(peer.owner.recovery_reason(), None);
+    peer.retire();
+}

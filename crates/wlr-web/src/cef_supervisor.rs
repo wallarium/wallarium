@@ -164,7 +164,7 @@ impl Record {
         };
         match self.cause {
             StopCause::HostLeaseExpired => Some(crate::CefRecoveryReason::TransportDisconnected),
-            StopCause::ChildExit if !signal && status == 0 => {
+            StopCause::ChildExit if self.exited_cleanly() => {
                 Some(crate::CefRecoveryReason::TransportDisconnected)
             }
             StopCause::ChildExit if !signal && matches!(status, 134 | 137 | 139) => {
@@ -175,6 +175,18 @@ impl Record {
             }
             _ => None,
         }
+    }
+
+    fn exited_cleanly(self) -> bool {
+        self.cause == StopCause::ChildExit
+            && matches!(
+                self.phase,
+                Phase::Final {
+                    signal: false,
+                    status: 0,
+                    ..
+                }
+            )
     }
 
     fn frame_path_failed(self) -> bool {
@@ -375,6 +387,10 @@ impl Observed {
     }
     pub(crate) fn final_reason(&self) -> Option<Option<crate::CefRecoveryReason>> {
         self.final_record.map(Record::recovery)
+    }
+    /// Final reports that the helper itself exited with status 0.
+    pub(crate) fn exited_cleanly(&self) -> bool {
+        self.final_record.is_some_and(Record::exited_cleanly)
     }
     pub(crate) fn frame_path_failed(&self) -> bool {
         self.final_record.is_some_and(Record::frame_path_failed)
