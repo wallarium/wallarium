@@ -532,6 +532,8 @@ pub(crate) fn view_field(message: &[u8], at: usize) -> Result<CefViewId, WebErro
         .ok_or(WebError::Limit("CEF message addresses view 0"))
 }
 
+// Routing is read only by the Linux CEF helper.
+#[cfg(target_os = "linux")]
 /// A host control that concerns the whole instance.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum InstanceControl {
@@ -547,6 +549,7 @@ pub(crate) enum InstanceControl {
     CloseView,
 }
 
+#[cfg(target_os = "linux")]
 /// A host control that concerns one view.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ViewControl {
@@ -562,6 +565,7 @@ pub(crate) enum ViewControl {
     Media,
 }
 
+#[cfg(target_os = "linux")]
 /// The addressee of the control at the head of the helper's buffer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Route {
@@ -569,6 +573,7 @@ pub(crate) enum Route {
     View(CefViewId, ViewControl),
 }
 
+#[cfg(target_os = "linux")]
 /// Reads the addressee of the control at the head of `control`. `None` means the
 /// signature or the view number has not fully arrived yet.
 pub(crate) fn route(control: &[u8]) -> Result<Option<Route>, WebError> {
@@ -594,6 +599,7 @@ pub(crate) fn route(control: &[u8]) -> Result<Option<Route>, WebError> {
     Ok(Some(Route::View(view_at(control)?, message)))
 }
 
+#[cfg(target_os = "linux")]
 /// Length of the whole view message of kind `kind` at the head of `control`; `None`
 /// until all of it has arrived. A view the helper no longer holds is skipped by it.
 pub(crate) fn view_message_bytes(
@@ -968,6 +974,7 @@ mod tests {
         );
     }
 
+    #[cfg(target_os = "linux")]
     fn every_view_message(view: CefViewId) -> Vec<(ViewControl, Vec<u8>)> {
         let viewport = crate::CefViewport::new([320, 200], 120).unwrap();
         let mut activity = crate::cef_activity::Host::default();
@@ -1031,6 +1038,7 @@ mod tests {
         ]
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn view_address_round_trips_in_every_view_message() {
         for view in [CefViewId::FIRST, CefViewId::FIRST.next().unwrap()] {
@@ -1049,6 +1057,7 @@ mod tests {
         }
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn view_address_rejects_zero_view() {
         for (control, mut message) in every_view_message(CefViewId::FIRST) {
@@ -1057,6 +1066,7 @@ mod tests {
         }
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn instance_messages_carry_no_view() {
         let spectrum = crate::audio::spectrum_control(
@@ -1135,6 +1145,7 @@ mod tests {
         );
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn view_lifecycle_controls_round_trip() {
         let second = CefViewId::FIRST.next().unwrap();
@@ -1298,6 +1309,7 @@ mod tests {
         }
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn stop_control_is_its_own_message() {
         let stop = stop();

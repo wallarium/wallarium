@@ -419,6 +419,8 @@ fn canvas_claim_follows_pause_and_viewport_in_both_admissions() {
     }
 }
 
+// The browser runtime and its retirement fixtures exist only on Linux.
+#[cfg(target_os = "linux")]
 /// Retires the browser of a managed Web source as an independent worker
 /// does at the end of its run, without the source canvas: the surface
 /// lifetime ends first (`OutputControl::final_retirement`, `retiring`,
@@ -435,6 +437,7 @@ pub(crate) fn retire_managed_browser(
     cleanup.map_err(|cleanup| cleanup.error.into())
 }
 
+#[cfg(target_os = "linux")]
 fn retire_surface(control: &crate::manager::WorkerControl) {
     use super::super::single::{OutputControl, SingleControl};
     let output = OutputControl::Single(SingleControl::new(control.clone(), false));
@@ -447,6 +450,7 @@ fn retire_surface(control: &crate::manager::WorkerControl) {
 /// participant leaves (`SharedSource::leave` → `SourceCore::finish` →
 /// `WebProducer::shutdown`). A browser stopped by memory exhaustion still
 /// confirmed its retirement, so the receipt stays clean.
+#[cfg(target_os = "linux")]
 #[test]
 #[ignore = "requires an offscreen Vulkan adapter"]
 fn source_core_retires_an_exhausted_browser_cleanly() {

@@ -14,7 +14,7 @@ use std::{
     time::{Duration, Instant},
 };
 pub(crate) use video::VideoStart;
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 pub(crate) use web::tests::retire_managed_browser;
 pub(crate) use web::{WebCompletion, WebStart, upload_web_paint};
 use wlr_platform::{OutputMode, StopToken};
