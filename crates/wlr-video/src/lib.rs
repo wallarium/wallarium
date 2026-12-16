@@ -145,7 +145,7 @@ pub enum DecodePoll {
     Frame(VideoFrame),
     /// Explicit opt-in unconverted NV12/P010 frame; never packed sRGB pixels.
     Yuv420Frame(VideoYuv420Frame),
-    /// Explicit opt-in VA-API NV12 frame backed by dmabuf objects.
+    /// Explicit opt-in VA-API NV12/P010 frame backed by dmabuf objects.
     DmabufFrame(VideoDmabufFrame),
     /// Decoder completed or was explicitly stopped.
     Eof,
@@ -728,10 +728,16 @@ impl Decoder {
                     if packet.checksum != Some(frame::payload_adler32(&self.pixels)) {
                         return Err(VideoError::Protocol("hardware framecrc checksum mismatch"));
                     }
+                    let DecodeOutput::Yuv420 { format, color } = self.output else {
+                        return Err(VideoError::Protocol(
+                            "hardware frame outside the 4:2:0 output",
+                        ));
+                    };
                     let record = hw::protocol::Record::decode(
                         &self.pixels,
                         self.info.width,
                         self.info.height,
+                        format,
                     )?;
                     let objects = std::mem::take(&mut link.record_fds);
                     if objects.len() != usize::from(record.objects) {
@@ -739,7 +745,7 @@ impl Decoder {
                             "hardware frame descriptor count mismatch",
                         ));
                     }
-                    Some((record, objects))
+                    Some((record, color, objects))
                 } else {
                     None
                 };
@@ -783,16 +789,7 @@ impl Decoder {
                 self.filled = 0;
                 self.published += 1;
                 #[cfg(target_os = "linux")]
-                if let Some((record, objects)) = hw_record {
-                    let DecodeOutput::Yuv420 {
-                        format: frame::Yuv420Format::Nv12,
-                        color,
-                    } = self.output
-                    else {
-                        return Err(VideoError::Protocol(
-                            "hardware frame outside the NV12 output",
-                        ));
-                    };
+                if let Some((record, color, objects)) = hw_record {
                     let link = self
                         .hw
                         .as_ref()
@@ -803,6 +800,7 @@ impl Decoder {
                         pts,
                         source_pts,
                         duration,
+                        format: record.format,
                         color,
                         modifier: record.modifier,
                         planes: record.planes.map(|plane| DmabufPlane {
@@ -1376,6 +1374,7 @@ pub(crate) mod tests {
                 height: 2,
                 modifier: 0,
                 objects: 1,
+                format: crate::Yuv420Format::Nv12,
                 planes: [
                     PlaneRecord {
                         object: 0,
@@ -1626,6 +1625,7 @@ raise SystemExit({exit_code})
                 height: 2,
                 modifier: 0x0100_0000_0000_0009,
                 objects: 2,
+                format: crate::Yuv420Format::Nv12,
                 planes: [
                     PlaneRecord {
                         object: 0,

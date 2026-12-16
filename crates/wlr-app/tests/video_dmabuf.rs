@@ -1,3 +1,8 @@
+//! VA-API frames imported as DMA-BUFs convert to the same pixels as the CPU
+//! decoder's planes uploaded to the GPU: H.264 NV12, HEVC Main 10 and AV1 Main
+//! 10-bit P010. The chroma byte order of every driver label the helper
+//! accepts (`RG88`/`RG1616` of nvidia-vaapi-driver, `GR88`/`GR1616` of iHD) is
+//! pinned here: a swapped Cb/Cr would miss the bound by far.
 #![cfg(target_os = "linux")]
 #![allow(
     unsafe_code,
@@ -5,45 +10,109 @@
 )]
 
 use std::{
-    fs::{self, File},
+    fs::File,
     path::{Path, PathBuf},
     process::Command,
     sync::Arc,
-    time::{Duration, Instant, SystemTime},
+    time::{Duration, Instant},
 };
 
-use anyhow::{Context, Result, bail};
-use wlr_content::{CpuYuv420FrameView, Yuv420Color, Yuv420Format};
-use wlr_render::{DmabufNv12, DmabufPlane, FrameRenderer, Gpu};
+use anyhow::{Context, Result, bail, ensure};
+use wlr_content::{
+    CpuYuv420FrameView, Yuv420Color, YuvMatrix, YuvPrimaries, YuvRange, YuvTransfer,
+};
+use wlr_render::{DmabufPlane, DmabufYuv420, FrameRenderer, Gpu};
 use wlr_video::{
-    DecodePath, DecodePoll, HwdecSetting, VideoDecodePolicy, VideoDecoder, VideoOutput,
+    DecodePath, DecodePoll, HwdecSetting, ResolvedYuvColor, VideoDecodePolicy, VideoDecoder,
+    VideoOutput, Yuv420Format,
 };
 
 const EXTENT: [u32; 2] = [640, 360];
 
-struct Fixture(PathBuf);
-
-impl Fixture {
-    fn new() -> Result<Self> {
-        let stamp = SystemTime::now()
-            .duration_since(SystemTime::UNIX_EPOCH)?
-            .as_nanos();
-        let dir =
-            std::env::temp_dir().join(format!("wlr-video-dmabuf-{}-{stamp}", std::process::id()));
-        fs::create_dir(&dir)?;
-        Ok(Self(dir))
-    }
+struct Clip {
+    file: &'static str,
+    /// Graph and encoder arguments after the lavfi `testsrc2` input.
+    encode: &'static [&'static str],
+    format: Yuv420Format,
+    /// The stream's resolved colour and the renderer's view of it.
+    color: (ResolvedYuvColor, Yuv420Color),
 }
 
-impl Drop for Fixture {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
+const BT709_LIMITED: (ResolvedYuvColor, Yuv420Color) =
+    (ResolvedYuvColor::BT709_LIMITED, Yuv420Color::BT709_LIMITED);
+
+fn clips() -> [Clip; 3] {
+    [
+        Clip {
+            file: "h264-bt709.mp4",
+            encode: &[
+                "-vf",
+                "setparams=range=tv:color_primaries=bt709:color_trc=bt709:colorspace=bt709",
+                "-c:v",
+                "libx264",
+                "-pix_fmt",
+                "yuv420p",
+            ],
+            format: Yuv420Format::Nv12,
+            color: BT709_LIMITED,
+        },
+        Clip {
+            file: "hevc-main10-bt2020.mkv",
+            encode: &[
+                "-vf",
+                "format=yuv420p10le,setparams=range=tv:color_primaries=bt2020:color_trc=bt2020-10:colorspace=bt2020nc",
+                "-c:v",
+                "libx265",
+                "-x265-params",
+                "log-level=error",
+                "-pix_fmt",
+                "yuv420p10le",
+            ],
+            format: Yuv420Format::P010,
+            color: (
+                ResolvedYuvColor {
+                    matrix: wlr_video::YuvMatrix::Bt2020Ncl,
+                    transfer: wlr_video::YuvTransfer::Bt2020_10,
+                    primaries: wlr_video::YuvPrimaries::Bt2020,
+                    range: wlr_video::YuvRange::Limited,
+                },
+                Yuv420Color {
+                    matrix: YuvMatrix::Bt2020Ncl,
+                    transfer: YuvTransfer::Bt2020_10,
+                    primaries: YuvPrimaries::Bt2020,
+                    range: YuvRange::Limited,
+                },
+            ),
+        },
+        Clip {
+            file: "av1-main10-bt709.mkv",
+            encode: &[
+                "-vf",
+                "format=yuv420p10le,setparams=range=tv:color_primaries=bt709:color_trc=bt709:colorspace=bt709",
+                "-c:v",
+                "libsvtav1",
+                "-pix_fmt",
+                "yuv420p10le",
+            ],
+            format: Yuv420Format::P010,
+            color: BT709_LIMITED,
+        },
+    ]
+}
+
+/// The renderer's sample layout for a decoded format.
+fn content_format(format: Yuv420Format) -> wlr_content::Yuv420Format {
+    match format {
+        Yuv420Format::Nv12 => wlr_content::Yuv420Format::Nv12,
+        Yuv420Format::P010 => wlr_content::Yuv420Format::P010,
     }
 }
 
 #[test]
-#[ignore = "requires FFmpeg with libx264, a VA-API shim build and Vulkan DMA-BUF import"]
-fn vaapi_dmabuf_matches_cpu_nv12() -> Result<()> {
+#[ignore = "requires FFmpeg with libx264, libx265 and libsvtav1, a VA-API shim build and Vulkan DMA-BUF import"]
+fn vaapi_dmabuf_matches_cpu_yuv420() -> Result<()> {
+    // Only a missing build, render node, GPU capability or import skips the
+    // test; on a host that has them every clip must take the DMA-BUF path.
     if !wlr_video::hw::path::BUILT_WITH_VAAPI {
         return Ok(());
     }
@@ -52,7 +121,7 @@ fn vaapi_dmabuf_matches_cpu_nv12() -> Result<()> {
     };
     let pci = wlr_host_env::drm::pci_address_of_node(&node)?;
     let gpu = Gpu::new_on(Gpu::instance(), None, pci.as_deref())?;
-    if !gpu.dmabuf_import() {
+    if !gpu.dmabuf_import() || !gpu.yuv420_p010() {
         return Ok(());
     }
     let info = gpu.adapter.get_info();
@@ -69,35 +138,46 @@ fn vaapi_dmabuf_matches_cpu_nv12() -> Result<()> {
         vec!["video-hwdec".into()],
     )?;
 
-    let fixture = Fixture::new()?;
-    let clip = fixture.0.join("bt709.mp4");
-    generate_clip(&clip)?;
+    let dir = tempfile::Builder::new()
+        .prefix("wlr-video-dmabuf-")
+        .tempdir_in(env!("CARGO_TARGET_TMPDIR"))?;
+    for clip in clips() {
+        let path = dir.path().join(clip.file);
+        encode(&path, &clip)?;
+        compare(&gpu, &path, &clip).with_context(|| clip.file)?;
+    }
+    Ok(())
+}
+
+/// Decodes the first three frames through the helper and the CPU decoder and
+/// requires the converted pixels to agree within the parity bound (2 per channel).
+fn compare(gpu: &Gpu, path: &Path, clip: &Clip) -> Result<()> {
+    let output = VideoOutput::Yuv420 { p010: true };
     let mut hw = VideoDecoder::open_with_output(
-        File::open(&clip)?,
+        File::open(path)?,
         VideoDecodePolicy::ZeroCopy {
             setting: HwdecSetting::Auto,
             dmabuf_import: gpu.dmabuf_import(),
         },
-        VideoOutput::Yuv420 { p010: false },
+        output,
     )?;
-    assert!(
+    ensure!(
         matches!(hw.decode_path(), DecodePath::Vaapi(_)),
-        "{:?}",
+        "decode path {}",
         hw.decode_path()
     );
-    let mut cpu = VideoDecoder::open_with_output(
-        File::open(&clip)?,
-        VideoDecodePolicy::Software,
-        VideoOutput::Yuv420 { p010: false },
-    )?;
-    let mut imported = FrameRenderer::new(&gpu, wgpu::TextureFormat::Rgba8Unorm)?;
-    let mut uploaded = FrameRenderer::new(&gpu, wgpu::TextureFormat::Rgba8Unorm)?;
+    let mut cpu =
+        VideoDecoder::open_with_output(File::open(path)?, VideoDecodePolicy::Software, output)?;
+    let mut imported = FrameRenderer::new(gpu, wgpu::TextureFormat::Rgba8Unorm)?;
+    let mut uploaded = FrameRenderer::new(gpu, wgpu::TextureFormat::Rgba8Unorm)?;
+    let format = content_format(clip.format);
+    let (resolved, color) = clip.color;
     for index in 0..3 {
         let DecodePoll::DmabufFrame(frame) = next_frame(&mut hw)? else {
             bail!("frame {index}: decoder used {:?}", hw.backend_status());
         };
         let DecodePoll::Yuv420Frame(reference) = next_frame(&mut cpu)? else {
-            bail!("frame {index}: missing CPU NV12 reference");
+            bail!("frame {index}: missing CPU 4:2:0 reference");
         };
         assert_eq!(
             frame.pts, reference.pts,
@@ -109,51 +189,66 @@ fn vaapi_dmabuf_matches_cpu_nv12() -> Result<()> {
         );
         assert_eq!([frame.width, frame.height], EXTENT);
         assert_eq!([reference.width, reference.height], EXTENT);
-        assert_eq!(frame.color, wlr_video::ResolvedYuvColor::BT709_LIMITED);
-        assert_eq!(reference.color, frame.color);
-        assert_eq!(reference.format, wlr_video::Yuv420Format::Nv12);
+        assert_eq!((frame.format, frame.color), (clip.format, resolved));
+        assert_eq!((reference.format, reference.color), (clip.format, resolved));
 
+        let modifier = frame.modifier;
         let frame = Arc::new(frame);
         let plane = |i: usize| {
             let layout = frame.planes[i];
             DmabufPlane {
-                fd: frame.plane_fd(i).expect("helper returned both NV12 planes"),
+                fd: frame.plane_fd(i).expect("helper returned both planes"),
                 offset: layout.offset,
                 pitch: layout.pitch,
             }
         };
-        let view = DmabufNv12 {
+        let view = DmabufYuv420 {
             extent: EXTENT,
-            modifier: frame.modifier,
+            format,
+            modifier,
             planes: [plane(0), plane(1)],
-            color: Yuv420Color::BT709_LIMITED,
+            color,
         };
         // SAFETY: These exact layouts came from the helper's synchronized
         // VA-API surface on the same GPU. Its release guard stays with the pass.
-        unsafe { imported.upload_nv12_dmabuf(&gpu, view, Box::new(Arc::clone(&frame))) }
-            .with_context(|| format!("importing frame {index}, modifier {:#x}", frame.modifier))?;
+        unsafe { imported.upload_yuv420_dmabuf(gpu, view, Box::new(Arc::clone(&frame))) }
+            .with_context(|| format!("importing frame {index}, modifier {modifier:#x}"))?;
         drop(frame);
 
-        let width = reference.width as usize;
-        let (y, uv) = reference.bytes.split_at(width * reference.height as usize);
+        let row = reference.width as usize * format.sample_bytes();
+        let (y, uv) = reference.bytes.split_at(row * reference.height as usize);
         uploaded.upload_yuv420(
-            &gpu,
+            gpu,
             CpuYuv420FrameView {
                 y,
                 uv,
                 width: reference.width,
                 height: reference.height,
-                y_stride: width,
-                uv_stride: width,
+                y_stride: row,
+                uv_stride: row,
                 timestamp: reference.pts,
-                format: Yuv420Format::Nv12,
-                color: Yuv420Color::BT709_LIMITED,
+                format,
+                color,
             },
         )?;
-        let actual = imported.capture(&gpu, EXTENT)?;
-        let expected = uploaded.capture(&gpu, EXTENT)?;
+        let actual = imported.capture(gpu, EXTENT)?;
+        let expected = uploaded.capture(gpu, EXTENT)?;
         imported.poll_dmabuf();
         assert_eq!(actual.len(), expected.len());
+        let (max, differing) =
+            actual
+                .iter()
+                .zip(&expected)
+                .fold((0, 0_usize), |(max, differing), (a, b)| {
+                    let delta = a.abs_diff(*b);
+                    (max.max(delta), differing + usize::from(delta != 0))
+                });
+        println!(
+            "{} frame {index} {:?} modifier {modifier:#x}: max {max}, differing channels {differing}/{}",
+            clip.file,
+            clip.format,
+            actual.len()
+        );
         if let Some((channel, (a, b))) = actual
             .iter()
             .zip(&expected)
@@ -172,10 +267,8 @@ fn vaapi_dmabuf_matches_cpu_nv12() -> Result<()> {
     Ok(())
 }
 
-fn generate_clip(path: &Path) -> Result<()> {
-    // FFmpeg 9 output options leave lavfi primaries and transfer unspecified.
-    // The probe treats untagged SD as BT.601, which falls outside the NV12 profile.
-    let result = Command::new("/usr/bin/ffmpeg")
+fn encode(path: &Path, clip: &Clip) -> Result<()> {
+    let result = Command::new(wlr_video::trusted_ffmpeg()?)
         .args([
             "-nostdin",
             "-hide_banner",
@@ -183,22 +276,16 @@ fn generate_clip(path: &Path) -> Result<()> {
             "error",
             "-f",
             "lavfi",
-            "-i",
-            "testsrc2=size=640x360:rate=30",
-            "-vf",
-            "setparams=range=tv:color_primaries=bt709:color_trc=bt709:colorspace=bt709",
-            "-frames:v",
-            "3",
-            "-c:v",
-            "libx264",
-            "-pix_fmt",
-            "yuv420p",
         ])
+        .args(["-i", "testsrc2=size=640x360:rate=30", "-frames:v", "3"])
+        .args(clip.encode)
+        .args(["-chroma_sample_location", "left", "-threads", "1", "-y"])
         .arg(path)
         .output()?;
     if !result.status.success() {
         bail!(
-            "FFmpeg fixture generation: {}",
+            "FFmpeg fixture {}: {}",
+            clip.file,
             String::from_utf8_lossy(&result.stderr)
         );
     }

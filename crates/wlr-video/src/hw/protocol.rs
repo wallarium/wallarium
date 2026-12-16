@@ -10,13 +10,16 @@
 
 use std::{ffi::OsString, path::PathBuf};
 
-use crate::VideoError;
+use crate::{VideoError, frame::Yuv420Format};
 
 /// Size of one frame record on stdout.
 pub(crate) const RECORD_BYTES: usize = 64;
 const MAGIC: u32 = 0x574C_4844; // "WLHD"
 /// Dmabuf objects (descriptors) one frame may carry.
 pub(crate) const MAX_OBJECTS: usize = 4;
+/// Record codes of [`Record::format`].
+const FORMAT_NV12: u8 = 0;
+const FORMAT_P010: u8 = 1;
 
 /// Upper bound on the number of unreleased frames in one helper.
 pub(crate) const MAX_HELD_LIMIT: usize = 10;
@@ -135,6 +138,8 @@ pub(crate) struct Record {
     pub(crate) height: u32,
     pub(crate) modifier: u64,
     pub(crate) objects: u8,
+    /// Sample layout of both planes.
+    pub(crate) format: Yuv420Format,
     /// Y, then interleaved CbCr.
     pub(crate) planes: [PlaneRecord; 2],
 }
@@ -144,6 +149,10 @@ impl Record {
         let mut bytes = [0; RECORD_BYTES];
         bytes[0..4].copy_from_slice(&MAGIC.to_le_bytes());
         bytes[4] = self.objects;
+        bytes[5] = match self.format {
+            Yuv420Format::Nv12 => FORMAT_NV12,
+            Yuv420Format::P010 => FORMAT_P010,
+        };
         bytes[8..16].copy_from_slice(&self.id.to_le_bytes());
         bytes[16..20].copy_from_slice(&self.width.to_le_bytes());
         bytes[20..24].copy_from_slice(&self.height.to_le_bytes());
@@ -157,9 +166,15 @@ impl Record {
         bytes
     }
 
-    /// Validates a record against the probed extent: two planes inside the
-    /// received objects, NV12 pitches at least the row width.
-    pub(crate) fn decode(bytes: &[u8], width: u32, height: u32) -> Result<Self, VideoError> {
+    /// Validates a record against the probed extent and the format the owner
+    /// expects: two planes inside the received objects, pitches at least the row
+    /// bytes. A frame of another extent or format ends the stream as unsupported.
+    pub(crate) fn decode(
+        bytes: &[u8],
+        width: u32,
+        height: u32,
+        format: Yuv420Format,
+    ) -> Result<Self, VideoError> {
         let bytes: &[u8; RECORD_BYTES] = bytes
             .try_into()
             .map_err(|_| VideoError::Protocol("hardware frame record size"))?;
@@ -174,6 +189,11 @@ impl Record {
             height: u32_at(20),
             modifier: u64_at(24),
             objects: bytes[4],
+            format: match bytes[5] {
+                FORMAT_NV12 => Yuv420Format::Nv12,
+                FORMAT_P010 => Yuv420Format::P010,
+                _ => return Err(VideoError::Protocol("hardware frame format")),
+            },
             planes: [0, 1].map(|index| {
                 let at = 32 + index * 12;
                 PlaneRecord {
@@ -186,6 +206,9 @@ impl Record {
         if record.width != width || record.height != height {
             return Err(VideoError::Unsupported("dynamic video dimensions"));
         }
+        if record.format != format {
+            return Err(VideoError::Unsupported("hardware frame format change"));
+        }
         if record.objects == 0 || usize::from(record.objects) > MAX_OBJECTS {
             return Err(VideoError::Protocol("hardware frame object count"));
         }
@@ -196,8 +219,13 @@ impl Record {
         {
             return Err(VideoError::Protocol("hardware frame plane object"));
         }
-        // Luma rows are `width` bytes, chroma rows `width` bytes (two per pair).
-        if record.planes.iter().any(|plane| plane.pitch < width) {
+        // Luma and chroma rows both hold `width` samples (chroma: two per pair).
+        let row_bytes = u64::from(width) * format.sample_bytes() as u64;
+        if record
+            .planes
+            .iter()
+            .any(|plane| u64::from(plane.pitch) < row_bytes)
+        {
             return Err(VideoError::Protocol("hardware frame plane pitch"));
         }
         Ok(record)
@@ -261,6 +289,7 @@ mod tests {
             height: 2160,
             modifier: 0x0100_0000_0000_0009,
             objects: 1,
+            format: Yuv420Format::Nv12,
             planes: [
                 PlaneRecord {
                     object: 0,
@@ -278,16 +307,23 @@ mod tests {
 
     #[test]
     fn record_round_trips_and_rejects_inconsistent_frames() {
+        const NV12: Yuv420Format = Yuv420Format::Nv12;
         let bytes = record().encode();
-        assert_eq!(Record::decode(&bytes, 3840, 2160).unwrap(), record());
-        assert!(Record::decode(&bytes[..63], 3840, 2160).is_err());
+        assert_eq!(Record::decode(&bytes, 3840, 2160, NV12).unwrap(), record());
+        assert!(Record::decode(&bytes[..63], 3840, 2160, NV12).is_err());
         assert!(matches!(
-            Record::decode(&bytes, 1920, 1080),
+            Record::decode(&bytes, 1920, 1080, NV12),
             Err(VideoError::Unsupported(_))
         ));
         let mut bad = bytes;
         bad[0] ^= 1;
-        assert!(Record::decode(&bad, 3840, 2160).is_err());
+        assert!(Record::decode(&bad, 3840, 2160, NV12).is_err());
+        let mut unknown_format = bytes;
+        unknown_format[5] = 2;
+        assert!(matches!(
+            Record::decode(&unknown_format, 3840, 2160, NV12),
+            Err(VideoError::Protocol(_))
+        ));
         for broken in [
             Record {
                 objects: 0,
@@ -298,14 +334,38 @@ mod tests {
                 ..record()
             },
         ] {
-            assert!(Record::decode(&broken.encode(), 3840, 2160).is_err());
+            assert!(Record::decode(&broken.encode(), 3840, 2160, NV12).is_err());
         }
         let mut outside = record();
         outside.planes[1].object = 1;
-        assert!(Record::decode(&outside.encode(), 3840, 2160).is_err());
+        assert!(Record::decode(&outside.encode(), 3840, 2160, NV12).is_err());
         let mut narrow = record();
         narrow.planes[0].pitch = 3839;
-        assert!(Record::decode(&narrow.encode(), 3840, 2160).is_err());
+        assert!(Record::decode(&narrow.encode(), 3840, 2160, NV12).is_err());
+    }
+
+    #[test]
+    fn p010_records_need_two_bytes_per_sample_and_the_expected_format() {
+        const P010: Yuv420Format = Yuv420Format::P010;
+        let mut p010 = record();
+        p010.format = P010;
+        for plane in &mut p010.planes {
+            plane.pitch = 2 * 3840;
+        }
+        let bytes = p010.encode();
+        assert_eq!(Record::decode(&bytes, 3840, 2160, P010).unwrap(), p010);
+        // A P010 frame where the owner expects NV12 (and back) is a format change.
+        assert!(matches!(
+            Record::decode(&bytes, 3840, 2160, Yuv420Format::Nv12),
+            Err(VideoError::Unsupported(_))
+        ));
+        assert!(matches!(
+            Record::decode(&record().encode(), 3840, 2160, P010),
+            Err(VideoError::Unsupported(_))
+        ));
+        let mut narrow = p010;
+        narrow.planes[1].pitch = 2 * 3840 - 1;
+        assert!(Record::decode(&narrow.encode(), 3840, 2160, P010).is_err());
     }
 
     #[test]

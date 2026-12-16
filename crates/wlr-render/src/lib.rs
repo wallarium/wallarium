@@ -14,7 +14,7 @@ mod camera_shake_tests;
 #[cfg(target_os = "linux")]
 mod dmabuf;
 #[cfg(target_os = "linux")]
-pub use dmabuf::{CopyOutcome, DmabufBgra, DmabufNv12, DmabufPlane, WEB_GPU_SLOTS, WebGpuSlots};
+pub use dmabuf::{CopyOutcome, DmabufBgra, DmabufPlane, DmabufYuv420, WEB_GPU_SLOTS, WebGpuSlots};
 mod effect_cache;
 mod frame;
 mod gpu_budget;

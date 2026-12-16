@@ -3,9 +3,9 @@
 //! The choice is a pure function of what the process knows before spawning
 //! anything: the host setting, whether this build has the VA-API shim, the render
 //! node, whether the renderer can import dmabufs, and whether the stream is in the
-//! profile the GPU conversion is proven for. Runtime failures of the hardware
-//! decoder (codec refused by the driver, import failure, a fault mid-stream) are
-//! separate reasons recorded when the decoder falls back to the CPU.
+//! zero-copy codec profile list. Runtime failures of the hardware decoder (codec
+//! refused by the driver, import failure, a fault mid-stream) are separate
+//! reasons recorded when the decoder falls back to the CPU.
 
 use std::fmt;
 
@@ -76,7 +76,7 @@ pub enum CpuReason {
     NoRenderNode,
     /// The renderer cannot import dmabufs.
     NoDmabufImport,
-    /// The stream is outside the profile the GPU conversion is proven for.
+    /// The stream is outside the zero-copy codec profile list.
     Profile,
     /// The driver did not offer hardware decoding for this codec or profile.
     CodecUnsupported,
@@ -144,8 +144,8 @@ impl fmt::Display for DecodePath {
 pub const BUILT_WITH_VAAPI: bool = cfg!(all(target_os = "linux", wlr_video_vaapi));
 
 /// Chooses the starting decoder. `eligible` is the stream's membership in the
-/// strict NV12 profile (H.264 4:2:0 8-bit progressive, BT.709 limited, square
-/// pixels, no rotation); `built` is [`BUILT_WITH_VAAPI`] outside tests.
+/// zero-copy profile (H.264 8-bit, HEVC Main/Main 10 or AV1 Main as NV12/P010
+/// 4:2:0, progressive, any admitted SDR colour, square pixels, no rotation); `built` is [`BUILT_WITH_VAAPI`] outside tests.
 pub fn select(environment: &HwdecEnvironment, eligible: bool, built: bool) -> DecodePath {
     if environment.setting == HwdecSetting::Off {
         return DecodePath::Cpu(CpuReason::Setting);

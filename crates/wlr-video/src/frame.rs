@@ -121,9 +121,10 @@ pub struct DmabufPlane {
     pub pitch: u32,
 }
 
-/// An NV12 frame decoded by VA-API and still in GPU memory (decision
-/// `video/vaapi-decode`): luma plane `R8`, chroma plane interleaved `RG8` at half
-/// extent, both with [`Self::modifier`]. The geometry contract is the one of
+/// A 4:2:0 frame decoded by VA-API and still in GPU memory (decision
+/// `video/vaapi-decode`): a luma plane and an interleaved Cb,Cr plane at half
+/// extent, both with [`Self::modifier`] — `R8`/`RG8` for NV12, `R16`/`RG16` with
+/// the samples in the high bits for P010. The geometry contract is the one of
 /// [`VideoYuv420Frame`]; [`Self::color`] is the stream's resolved color. Dropping
 /// the frame returns its surface to the decoder, so a renderer keeps it until the
 /// GPU finished reading the planes.
@@ -139,6 +140,8 @@ pub struct VideoDmabufFrame {
     pub source_pts: i64,
     /// Actual output duration.
     pub duration: Duration,
+    /// Sample layout and bit depth of both planes.
+    pub format: Yuv420Format,
     /// Resolved color interpretation of the stream.
     pub color: ResolvedYuvColor,
     /// DRM format modifier of every object.

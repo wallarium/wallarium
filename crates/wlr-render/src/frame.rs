@@ -518,15 +518,16 @@ impl FrameRenderer {
         Ok(())
     }
 
-    /// Imports and converts a completed DRM PRIME NV12 frame. The lease in
-    /// `keep` is released after the GPU has finished sampling both planes.
+    /// Imports and converts a completed DRM PRIME NV12 or P010 frame. The lease
+    /// in `keep` is released after the GPU has finished sampling both planes.
     ///
     /// # Errors
     /// Returns a layout, Vulkan import or GPU preparation error before replacing
-    /// the current publication, or an exhausted publication counter.
+    /// the current publication, or an exhausted publication counter. P010 on a
+    /// device without 16-bit normalized textures is an import error.
     ///
     /// # Safety
-    /// The planes must be initialized DMA-BUFs with the exact NV12 layouts
+    /// The planes must be initialized DMA-BUFs with the exact 4:2:0 layouts
     /// exported by the producer. The producer must have finished writing and
     /// must keep both planes valid and read-only for Vulkan until `keep` drops.
     /// The producer and renderer must support read-only interop through the
@@ -536,20 +537,23 @@ impl FrameRenderer {
         unsafe_code,
         reason = "passes the producer's DMA-BUF lease to the Vulkan boundary"
     )]
-    pub unsafe fn upload_nv12_dmabuf(
+    pub unsafe fn upload_yuv420_dmabuf(
         &mut self,
         gpu: &Gpu,
-        frame: crate::DmabufNv12<'_>,
+        frame: crate::DmabufYuv420<'_>,
         keep: Box<dyn Send>,
     ) -> Result<(), RenderError> {
         // SAFETY: The caller supplied the producer's completed planes and
         // retains their surface through the lease passed to this method.
         let pair = unsafe { self.dmabuf.import_pair(gpu, frame)? };
-        self.ensure_yuv420(gpu, frame.color, Yuv420Format::Nv12)?;
+        self.ensure_yuv420(gpu, frame.color, frame.format)?;
         let input = self.yuv420.as_ref().expect("prepared 4:2:0 pipeline");
-        let bind = self.dmabuf.bind(pair, &input.layout, |y, uv| {
-            crate::preparation::checked(gpu, "NV12 DMA-BUF bind", || Ok(input.bind(gpu, y, uv)))
-        })?;
+        let bind =
+            self.dmabuf.bind(pair, &input.layout, |y, uv| {
+                crate::preparation::checked(gpu, "YUV 4:2:0 DMA-BUF bind", || {
+                    Ok(input.bind(gpu, y, uv))
+                })
+            })?;
         // Every fallible import stage precedes the write to the RGBA intermediate,
         // so a rejected frame leaves a previous publication available to compose.
         self.ensure_input(gpu, frame.extent, PixelFormat::Rgba8)?;
@@ -981,13 +985,7 @@ impl CpuYuv420Planes {
         format: Yuv420Format,
         input: &Yuv420Input,
     ) -> Result<Self, RenderError> {
-        let (luma, chroma) = match format {
-            Yuv420Format::Nv12 => (wgpu::TextureFormat::R8Unorm, wgpu::TextureFormat::Rg8Unorm),
-            Yuv420Format::P010 => (
-                wgpu::TextureFormat::R16Unorm,
-                wgpu::TextureFormat::Rg16Unorm,
-            ),
-        };
+        let [luma, chroma] = crate::yuv420::plane_formats(format);
         // 16-bit normalized formats need not be renderable: upload-only planes.
         let y = ImageTarget::upload_only(gpu, size[0], size[1], luma)?;
         let uv = ImageTarget::upload_only(gpu, size[0] / 2, size[1] / 2, chroma)?;

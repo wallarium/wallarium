@@ -1,4 +1,4 @@
-//! Vulkan DMA-BUF imports for NV12 video and LINEAR Web frames.
+//! Vulkan DMA-BUF imports for NV12/P010 video and LINEAR Web frames.
 #![allow(
     unsafe_code,
     reason = "raw Vulkan capability queries and DMA-BUF import"
@@ -17,6 +17,7 @@ use std::{
 
 use ash::vk;
 use wgpu::hal::api::Vulkan;
+use wlr_content::Yuv420Format;
 
 use crate::{Gpu, RenderError};
 
@@ -90,14 +91,17 @@ pub struct DmabufPlane<'a> {
     pub pitch: u32,
 }
 
-/// An even-sized NV12 frame with separate luma and interleaved chroma layouts.
+/// An even-sized 4:2:0 frame with separate luma and interleaved chroma layouts:
+/// NV12 (8-bit samples) or P010 (10-bit samples in the high bits of 16-bit words).
 #[derive(Debug, Clone, Copy)]
-pub struct DmabufNv12<'a> {
+pub struct DmabufYuv420<'a> {
     /// Luma extent in pixels.
     pub extent: [u32; 2],
+    /// Sample layout of both planes.
+    pub format: Yuv420Format,
     /// DRM format modifier shared by both planes.
     pub modifier: u64,
-    /// Luma, then interleaved CbCr.
+    /// Luma, then interleaved CbCr (Cb in the first sample of each pair).
     pub planes: [DmabufPlane<'a>; 2],
     /// Colour interpretation of the samples.
     pub color: wlr_content::Yuv420Color,
@@ -105,7 +109,7 @@ pub struct DmabufNv12<'a> {
 
 const CACHE_ENTRIES: usize = 24;
 const BIND_CACHE_ENTRIES: usize = CACHE_ENTRIES / 2;
-// A full NV12 surface ring revisits each plane within CACHE_ENTRIES / 2 frames.
+// A full 4:2:0 surface ring revisits each plane within CACHE_ENTRIES / 2 frames.
 const STALE_FRAMES: usize = 2 * CACHE_ENTRIES;
 const MAX_PENDING: usize = 2;
 const GPU_WAIT: Duration = Duration::from_millis(250);
@@ -150,7 +154,7 @@ struct PairBind<B> {
 }
 
 #[derive(Debug)]
-struct Nv12Bind {
+struct Yuv420Bind {
     group: wgpu::BindGroup,
     layout: wgpu::BindGroupLayout,
 }
@@ -278,25 +282,32 @@ impl<P, B> ImportCache<P, B> {
     }
 }
 
+/// One imported plane of a 4:2:0 frame of the given sample layout.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PlaneFormat {
-    Y,
-    Uv,
+    Luma(Yuv420Format),
+    Chroma(Yuv420Format),
 }
 
 impl PlaneFormat {
+    /// The sampled texture format (shared with CPU uploads) and its Vulkan twin.
     fn formats(self) -> (wgpu::TextureFormat, vk::Format) {
-        match self {
-            Self::Y => (wgpu::TextureFormat::R8Unorm, vk::Format::R8_UNORM),
-            Self::Uv => (wgpu::TextureFormat::Rg8Unorm, vk::Format::R8G8_UNORM),
-        }
+        let (format, index, vulkan) = match self {
+            Self::Luma(format @ Yuv420Format::Nv12) => (format, 0, vk::Format::R8_UNORM),
+            Self::Chroma(format @ Yuv420Format::Nv12) => (format, 1, vk::Format::R8G8_UNORM),
+            Self::Luma(format @ Yuv420Format::P010) => (format, 0, vk::Format::R16_UNORM),
+            Self::Chroma(format @ Yuv420Format::P010) => (format, 1, vk::Format::R16G16_UNORM),
+        };
+        (crate::yuv420::plane_formats(format)[index], vulkan)
     }
 
     fn bytes_per_pixel(self) -> u32 {
-        match self {
-            Self::Y => 1,
-            Self::Uv => 2,
-        }
+        let (Self::Luma(format) | Self::Chroma(format)) = self;
+        let samples = match self {
+            Self::Luma(_) => 1,
+            Self::Chroma(_) => 2,
+        };
+        samples * format.sample_bytes() as u32
     }
 }
 
@@ -343,7 +354,7 @@ impl fmt::Debug for SurfaceHold {
 pub(super) struct DmabufInput {
     device: wgpu::Device,
     extent: [u32; 2],
-    imports: ImportCache<ImportedPlane<wgpu::TextureView>, Nv12Bind>,
+    imports: ImportCache<ImportedPlane<wgpu::TextureView>, Yuv420Bind>,
     support: VecDeque<ModifierSupport>,
     pending: Vec<Arc<SurfaceHold>>,
 }
@@ -386,16 +397,22 @@ impl DmabufInput {
     ///
     /// # Safety
     /// The frame must satisfy the DMA-BUF layout and synchronization contract of
-    /// [`crate::FrameRenderer::upload_nv12_dmabuf`].
+    /// [`crate::FrameRenderer::upload_yuv420_dmabuf`].
     pub(super) unsafe fn import_pair(
         &mut self,
         gpu: &Gpu,
-        frame: DmabufNv12<'_>,
+        frame: DmabufYuv420<'_>,
     ) -> Result<ImportedPair, RenderError> {
         self.poll();
         if !gpu.dmabuf_import() || self.device != gpu.device {
             return Err(RenderError::Input(
                 "DMA-BUF import requires the renderer's Vulkan device".into(),
+            ));
+        }
+        if frame.format == Yuv420Format::P010 && !gpu.yuv420_p010() {
+            return Err(RenderError::Input(
+                "P010 DMA-BUF import requires 16-bit normalized textures, which this GPU lacks"
+                    .into(),
             ));
         }
         if self.pending.len() == MAX_PENDING {
@@ -424,7 +441,7 @@ impl DmabufInput {
             .into_iter()
             .any(|side| side == 0 || side > limit || side % 2 != 0)
         {
-            return Err(RenderError::Input("invalid NV12 DMA-BUF extent".into()));
+            return Err(RenderError::Input("invalid 4:2:0 DMA-BUF extent".into()));
         }
         if self.extent != frame.extent {
             self.clear_imports();
@@ -432,18 +449,22 @@ impl DmabufInput {
         }
 
         let [y, uv] = frame.planes;
-        let y_key = plane_key(y, frame.modifier, frame.extent, PlaneFormat::Y)?;
-        let uv_key = plane_key(uv, frame.modifier, [width / 2, height / 2], PlaneFormat::Uv)?;
+        let (luma, chroma) = (
+            PlaneFormat::Luma(frame.format),
+            PlaneFormat::Chroma(frame.format),
+        );
+        let y_key = plane_key(y, frame.modifier, frame.extent, luma)?;
+        let uv_key = plane_key(uv, frame.modifier, [width / 2, height / 2], chroma)?;
         for key in [&y_key, &uv_key] {
             self.check_support(gpu, key)?;
         }
 
         self.imports.import_frame(y_key, uv_key, |key| {
             let fd = match key.plane {
-                PlaneFormat::Y => y.fd,
-                PlaneFormat::Uv => uv.fd,
+                PlaneFormat::Luma(_) => y.fd,
+                PlaneFormat::Chroma(_) => uv.fd,
             };
-            crate::preparation::checked(gpu, "NV12 DMA-BUF plane", || {
+            crate::preparation::checked(gpu, "YUV 4:2:0 DMA-BUF plane", || {
                 // SAFETY: The caller supplies the producer's exact layout and surface lease.
                 // This image description passed the single-plane import query.
                 let ImportedPlane { image, _fd } = unsafe { import_texture(gpu, fd, key)? };
@@ -469,7 +490,7 @@ impl DmabufInput {
             pair,
             |bind| &bind.layout == layout,
             |y, uv| {
-                Ok(Nv12Bind {
+                Ok(Yuv420Bind {
                     group: create(&y.image, &uv.image)?,
                     layout: layout.clone(),
                 })
@@ -519,7 +540,7 @@ impl DmabufInput {
     ) {
         use std::os::fd::AsFd;
 
-        let fd = rustix::fs::memfd_create("NV12 cache fixture", rustix::fs::MemfdFlags::CLOEXEC)
+        let fd = rustix::fs::memfd_create("4:2:0 cache fixture", rustix::fs::MemfdFlags::CLOEXEC)
             .unwrap();
         rustix::fs::ftruncate(&fd, 6).unwrap();
         let y = DmabufPlane {
@@ -531,8 +552,8 @@ impl DmabufInput {
         let pair = self
             .imports
             .import_frame(
-                plane_key(y, 0, [2, 2], PlaneFormat::Y).unwrap(),
-                plane_key(uv, 0, [1, 1], PlaneFormat::Uv).unwrap(),
+                plane_key(y, 0, [2, 2], PlaneFormat::Luma(Yuv420Format::Nv12)).unwrap(),
+                plane_key(uv, 0, [1, 1], PlaneFormat::Chroma(Yuv420Format::Nv12)).unwrap(),
                 |key| {
                     let [width, height] = key.extent;
                     Ok(ImportedPlane {
@@ -748,6 +769,9 @@ unsafe fn import_texture(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const Y: PlaneFormat = PlaneFormat::Luma(Yuv420Format::Nv12);
+    const UV: PlaneFormat = PlaneFormat::Chroma(Yuv420Format::Nv12);
     use std::{cell::Cell, sync::atomic::AtomicUsize};
 
     struct Lease(Arc<AtomicUsize>);
@@ -845,12 +869,33 @@ mod tests {
 
     fn import_pair(cache: &mut ImportCache<(), TestBind<'_>>, surface: usize) -> ImportedPair {
         cache
-            .import_frame(
-                key(surface, PlaneFormat::Y),
-                key(surface, PlaneFormat::Uv),
-                |_| Ok(()),
-            )
+            .import_frame(key(surface, Y), key(surface, UV), |_| Ok(()))
             .unwrap()
+    }
+
+    #[test]
+    fn p010_planes_import_as_16_bit_unorm_with_two_bytes_per_sample() {
+        use Yuv420Format::{Nv12, P010};
+        for (plane, texture, vulkan, bytes) in [
+            (Y, wgpu::TextureFormat::R8Unorm, vk::Format::R8_UNORM, 1),
+            (UV, wgpu::TextureFormat::Rg8Unorm, vk::Format::R8G8_UNORM, 2),
+            (
+                PlaneFormat::Luma(P010),
+                wgpu::TextureFormat::R16Unorm,
+                vk::Format::R16_UNORM,
+                2,
+            ),
+            (
+                PlaneFormat::Chroma(P010),
+                wgpu::TextureFormat::Rg16Unorm,
+                vk::Format::R16G16_UNORM,
+                4,
+            ),
+        ] {
+            assert_eq!(plane.formats(), (texture, vulkan), "{plane:?}");
+            assert_eq!(plane.bytes_per_pixel(), bytes, "{plane:?}");
+        }
+        assert_eq!(Y, PlaneFormat::Luma(Nv12));
     }
 
     #[test]
@@ -926,14 +971,14 @@ mod tests {
     fn bindings_distinguish_pairs_with_shared_y_plane() {
         let counts = BindCounts::default();
         let mut cache = ImportCache::new();
-        let y = import_plane(&mut cache, 0, PlaneFormat::Y);
+        let y = import_plane(&mut cache, 0, Y);
         let pair_a = ImportedPair {
             y,
-            uv: import_plane(&mut cache, 0, PlaneFormat::Uv),
+            uv: import_plane(&mut cache, 0, UV),
         };
         let pair_b = ImportedPair {
             y,
-            uv: import_plane(&mut cache, 1, PlaneFormat::Uv),
+            uv: import_plane(&mut cache, 1, UV),
         };
 
         let serial_a = counts.bind(&mut cache, pair_a, 0);
@@ -949,19 +994,19 @@ mod tests {
 
         // Keep both planes of B recent so UV0 is the first plane evicted.
         for surface in 2..CACHE_ENTRIES {
-            import_plane(&mut cache, 0, PlaneFormat::Y);
-            import_plane(&mut cache, 1, PlaneFormat::Uv);
-            import_plane(&mut cache, surface, PlaneFormat::Y);
+            import_plane(&mut cache, 0, Y);
+            import_plane(&mut cache, 1, UV);
+            import_plane(&mut cache, surface, Y);
         }
         assert_eq!(counts.dropped.get(), 1, "evicting UV0 drops binding A");
 
         let surviving_pair = ImportedPair {
-            y: import_plane(&mut cache, 0, PlaneFormat::Y),
-            uv: import_plane(&mut cache, 1, PlaneFormat::Uv),
+            y: import_plane(&mut cache, 0, Y),
+            uv: import_plane(&mut cache, 1, UV),
         };
         assert_eq!(surviving_pair, pair_b, "B keeps its Y and UV import IDs");
         assert_ne!(
-            import_plane(&mut cache, 0, PlaneFormat::Uv),
+            import_plane(&mut cache, 0, UV),
             pair_a.uv,
             "UV0 was evicted"
         );
@@ -976,10 +1021,7 @@ mod tests {
 
     #[test]
     fn evicting_either_plane_drops_binding_and_reimport_rebinds() {
-        for (evicted, kept) in [
-            (PlaneFormat::Y, PlaneFormat::Uv),
-            (PlaneFormat::Uv, PlaneFormat::Y),
-        ] {
+        for (evicted, kept) in [(Y, UV), (UV, Y)] {
             let counts = BindCounts::default();
             let mut cache = ImportCache::new();
             let pair = import_pair(&mut cache, 0);
@@ -987,22 +1029,19 @@ mod tests {
             import_plane(&mut cache, 0, kept);
 
             for surface in 1..CACHE_ENTRIES {
-                import_plane(&mut cache, surface, PlaneFormat::Y);
+                import_plane(&mut cache, surface, Y);
             }
             assert_eq!(counts.dropped.get(), 1, "evicted {evicted:?}");
 
             // Keep the surviving plane recent while the other is imported again.
             import_plane(&mut cache, 0, kept);
             let reimported = import_pair(&mut cache, 0);
-            match evicted {
-                PlaneFormat::Y => {
-                    assert_ne!(reimported.y, pair.y);
-                    assert_eq!(reimported.uv, pair.uv);
-                }
-                PlaneFormat::Uv => {
-                    assert_eq!(reimported.y, pair.y);
-                    assert_ne!(reimported.uv, pair.uv);
-                }
+            if evicted == Y {
+                assert_ne!(reimported.y, pair.y);
+                assert_eq!(reimported.uv, pair.uv);
+            } else {
+                assert_eq!(reimported.y, pair.y);
+                assert_ne!(reimported.uv, pair.uv);
             }
             assert_eq!(counts.bind(&mut cache, reimported, 0), 2);
         }

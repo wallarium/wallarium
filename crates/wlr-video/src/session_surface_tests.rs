@@ -42,6 +42,7 @@ fn video_pass(seek: Option<i64>, hardware: bool, max_held: Option<usize>) -> cra
                 height: HEIGHT,
                 modifier: 0,
                 objects: 1,
+                format: crate::Yuv420Format::Nv12,
                 planes: [0, WIDTH * HEIGHT].map(|offset| PlaneRecord {
                     object: 0,
                     offset,

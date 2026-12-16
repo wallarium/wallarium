@@ -110,6 +110,7 @@ fn run(arguments: &Arguments) -> Result<(), Exit> {
             height,
             modifier: frame.modifier(),
             objects: u8::try_from(objects.len()).map_err(|_| Exit::Layout)?,
+            format: frame.format().map_err(Exit::from)?,
             planes: [plane(0), plane(1)],
         }
         .encode();

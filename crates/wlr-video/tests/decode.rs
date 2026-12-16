@@ -381,8 +381,8 @@ fn bt709_and_bt601_limited_gray_convert_to_full_srgb() {
     }
 }
 
-/// VA-API admission under the 4:2:0 output: only the strict zero-copy profile
-/// reaches the helper. Compiled where `select` gets as far as the profile check
+/// VA-API admission under the 4:2:0 output: only the zero-copy codec profiles
+/// (H.264 8-bit, HEVC Main/Main 10, AV1 Main) reach the helper. Compiled where `select` gets as far as the profile check
 /// (Linux build with VA-API); the setting and the import capability are fixed
 /// by the test, and the render node and helper are checked only after the profile.
 #[cfg(all(target_os = "linux", wlr_video_vaapi))]
@@ -439,16 +439,31 @@ mod zero_copy_profile {
     }
 
     #[test]
-    fn zero_copy_policy_keeps_streams_outside_the_strict_profile_on_cpu_yuv420() {
+    fn zero_copy_policy_keeps_codec_profiles_outside_the_list_on_cpu_yuv420() {
         let dir = tempfile::tempdir().expect("fixture directory");
         for (name, encode_args, format) in [
             (
-                "h264-bt601-full.mp4",
+                "h264-high10.mp4",
                 &[
                     "-vf",
-                    "setparams=range=pc:color_primaries=smpte170m:color_trc=smpte170m:colorspace=smpte170m",
+                    "format=yuv420p10le,setparams=range=tv:color_primaries=bt709:color_trc=bt709:colorspace=bt709",
                     "-c:v",
                     "libx264",
+                    "-pix_fmt",
+                    "yuv420p10le",
+                ][..],
+                Yuv420Format::P010,
+            ),
+            // VP9 through VA-API is not bit-exact on every driver.
+            (
+                "vp9-profile0.webm",
+                &[
+                    "-vf",
+                    "setparams=range=tv:color_primaries=bt709:color_trc=bt709:colorspace=bt709",
+                    "-c:v",
+                    "libvpx-vp9",
+                    "-profile:v",
+                    "0",
                     "-pix_fmt",
                     "yuv420p",
                 ][..],
@@ -492,23 +507,40 @@ mod zero_copy_profile {
             assert_eq!(frame.format, format, "{name}");
         }
 
-        // Control: the same environment does admit the strict profile past the
-        // profile check, so the reason above is the stream, not the host.
-        let strict = encode(
-            dir.path(),
-            "h264-bt709-limited.mp4",
-            &[
-                "-vf",
-                "setparams=range=tv:color_primaries=bt709:color_trc=bt709:colorspace=bt709",
-                "-c:v",
-                "libx264",
-                "-pix_fmt",
-                "yuv420p",
-            ],
-        );
-        let mut decoder = open(&strict);
-        let path = decoder.decode_path().clone();
-        decoder.stop().expect("stop decoder");
-        assert_ne!(path, DecodePath::Cpu(CpuReason::Profile));
+        // Control: the same environment admits listed profiles in any admitted
+        // SDR colour past the profile check, so the reason above is the stream,
+        // not the host.
+        for (name, encode_args) in [
+            (
+                "h264-bt601-full.mp4",
+                &[
+                    "-vf",
+                    "setparams=range=pc:color_primaries=smpte170m:color_trc=smpte170m:colorspace=smpte170m",
+                    "-c:v",
+                    "libx264",
+                    "-pix_fmt",
+                    "yuv420p",
+                ][..],
+            ),
+            (
+                "hevc-main10.mkv",
+                &[
+                    "-vf",
+                    "format=yuv420p10le,setparams=range=tv:color_primaries=bt709:color_trc=bt709:colorspace=bt709",
+                    "-c:v",
+                    "libx265",
+                    "-x265-params",
+                    "log-level=error",
+                    "-pix_fmt",
+                    "yuv420p10le",
+                ][..],
+            ),
+        ] {
+            let listed = encode(dir.path(), name, encode_args);
+            let mut decoder = open(&listed);
+            let path = decoder.decode_path().clone();
+            decoder.stop().expect("stop decoder");
+            assert_ne!(path, DecodePath::Cpu(CpuReason::Profile), "{name}");
+        }
     }
 }

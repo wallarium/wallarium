@@ -9,6 +9,18 @@
 use bytemuck::{Pod, Zeroable};
 use wlr_content::{Yuv420Color, Yuv420Format, YuvMatrix, YuvPrimaries, YuvRange, YuvTransfer};
 
+/// Texture formats of the luma and the interleaved chroma plane of `format`, as
+/// the shader samples them (CPU uploads and DMA-BUF imports alike).
+pub(crate) const fn plane_formats(format: Yuv420Format) -> [wgpu::TextureFormat; 2] {
+    match format {
+        Yuv420Format::Nv12 => [wgpu::TextureFormat::R8Unorm, wgpu::TextureFormat::Rg8Unorm],
+        Yuv420Format::P010 => [
+            wgpu::TextureFormat::R16Unorm,
+            wgpu::TextureFormat::Rg16Unorm,
+        ],
+    }
+}
+
 /// Uniform block of `yuv420.wgsl`; field order and types match its `Params`.
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Pod, Zeroable)]

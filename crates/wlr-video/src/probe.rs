@@ -477,17 +477,18 @@ pub(crate) fn probe_output_candidate(
     control: &crate::PrepareCancel,
     p010: bool,
 ) -> Result<OutputCandidate, VideoError> {
-    // Only the explicit output opt-in requests chroma location. Container identity
-    // is also requested for the bounded VP9-alpha admission profile.
+    // Only the explicit output opt-in requests chroma location and the codec
+    // profile (zero-copy admission). Container identity is also requested for the
+    // bounded VP9-alpha admission profile.
     let output = capture(
         file,
         control,
-        "stream=start_time,duration,nb_frames,codec_name,width,height,pix_fmt,sample_aspect_ratio,field_order,chroma_location,color_space,color_range,color_transfer,color_primaries:stream_tags=rotate,alpha_mode,ALPHA_MODE:stream_side_data=rotation,side_data_type,displaymatrix:format=format_name,duration",
+        "stream=start_time,duration,nb_frames,codec_name,profile,width,height,pix_fmt,sample_aspect_ratio,field_order,chroma_location,color_space,color_range,color_transfer,color_primaries:stream_tags=rotate,alpha_mode,ALPHA_MODE:stream_side_data=rotation,side_data_type,displaymatrix:format=format_name,duration",
     )?;
     let info = parse(&output)?;
     let raw: Value = serde_json::from_slice(&output)?;
     let hardware = hardware_candidate(&raw, &info);
-    let zero_copy = zero_copy_candidate(&raw, &info);
+    let zero_copy = zero_copy_candidate(&raw, &info, p010);
     let output = match (yuv420_candidate(&raw, &info, p010), info.resolved_yuv) {
         (Some(format), Some(color)) => crate::frame::DecodeOutput::Yuv420 { format, color },
         _ => crate::frame::DecodeOutput::Rgba,
@@ -529,12 +530,32 @@ fn yuv420_candidate(
     eligible.then_some(format)
 }
 
-/// The strict profile of the VA-API zero-copy helper: 8-bit H.264 in BT.709
-/// limited range, otherwise the same 4:2:0 conditions as the software output.
-fn zero_copy_candidate(raw: &Value, info: &VideoInfo) -> bool {
-    hardware_candidate(raw, info)
-        && yuv420_candidate(raw, info, false) == Some(crate::frame::Yuv420Format::Nv12)
-        && info.resolved_yuv == Some(ResolvedYuvColor::BT709_LIMITED)
+/// The profile of the VA-API zero-copy helper: a closed list of codec profiles
+/// and bit depths whose frames VA-API exports as NV12 or P010, under the same
+/// 4:2:0 conditions (and any admitted SDR color) as the software output. 10-bit
+/// streams qualify only when the consumer takes P010 (`p010`). Whether the
+/// driver decodes the profile is the helper's answer (`codec-unsupported`).
+/// VP9 is not listed: through nvidia-vaapi-driver its inter frames differ from
+/// the reference decoder, and the driver is unknown before the helper runs
+/// (decision `video/vaapi-zero-copy-yuv420`).
+fn zero_copy_candidate(raw: &Value, info: &VideoInfo, p010: bool) -> bool {
+    use crate::frame::Yuv420Format::{Nv12, P010};
+    let stream = &raw["streams"][0];
+    let Some(format) = yuv420_candidate(raw, info, p010) else {
+        return false;
+    };
+    let profile = stream["profile"].as_str();
+    match stream["codec_name"].as_str() {
+        Some("h264") => {
+            format == Nv12 && matches!(profile, Some("High" | "Main" | "Constrained Baseline"))
+        }
+        Some("hevc") => matches!(
+            (profile, format),
+            (Some("Main"), Nv12) | (Some("Main 10"), P010)
+        ),
+        Some("av1") => profile == Some("Main"),
+        _ => false,
+    }
 }
 
 fn hardware_candidate(raw: &Value, info: &VideoInfo) -> bool {
@@ -956,7 +977,7 @@ mod tests {
     const OLD_HD_FILTER: &str = "colorspace=ispace=bt709:itrc=bt709:iprimaries=bt709:irange=tv:all=bt709:trc=srgb:range=pc:format=yuv444p,scale=in_color_matrix=bt709:in_range=full:out_range=full,format=rgba,lut=a=255";
 
     fn nv12_hd_facts() -> Value {
-        serde_json::json!({"streams":[{"codec_name":"h264","width":64,"height":578,"pix_fmt":"yuv420p","field_order":"progressive","sample_aspect_ratio":"1:1","chroma_location":"left","color_space":null,"color_transfer":null,"color_primaries":null,"color_range":null}]})
+        serde_json::json!({"streams":[{"codec_name":"h264","profile":"High","width":64,"height":578,"pix_fmt":"yuv420p","field_order":"progressive","sample_aspect_ratio":"1:1","chroma_location":"left","color_space":null,"color_transfer":null,"color_primaries":null,"color_range":null}]})
     }
 
     #[test]
@@ -988,7 +1009,7 @@ mod tests {
             assert_eq!(raw, before);
             assert_eq!(info.filter, OLD_HD_FILTER);
             assert_eq!(info.color_assumptions, assumptions);
-            assert!(zero_copy_candidate(&raw, &info));
+            assert!(zero_copy_candidate(&raw, &info, true));
         }
         let mut raw = nv12_hd_facts();
         for key in keys {
@@ -996,7 +1017,7 @@ mod tests {
         }
         let info = admit(&raw).unwrap();
         assert_eq!(info.filter, OLD_HD_FILTER);
-        assert!(zero_copy_candidate(&raw, &info));
+        assert!(zero_copy_candidate(&raw, &info, true));
         for (key, value) in [
             ("color_space", "bt709"),
             ("color_transfer", "bt709"),
@@ -1008,14 +1029,15 @@ mod tests {
         let info = admit(&raw).unwrap();
         assert_eq!(info.filter, OLD_HD_FILTER);
         assert!(info.color_assumptions.is_empty());
-        assert!(zero_copy_candidate(&raw, &info));
+        assert!(zero_copy_candidate(&raw, &info, true));
         let mut sd = nv12_hd_facts();
         sd["streams"][0]["height"] = 576.into();
         let info = admit(&sd).unwrap();
         assert!(info.filter.starts_with(
             "colorspace=ispace=smpte170m:itrc=smpte170m:iprimaries=smpte170m:irange=tv:"
         ));
-        assert!(!zero_copy_candidate(&sd, &info));
+        // The renderer converts any admitted SDR colour, so BT.601 stays zero-copy.
+        assert!(zero_copy_candidate(&sd, &info, true));
     }
 
     #[test]
@@ -1036,7 +1058,7 @@ mod tests {
             assert_eq!(info.filter, baseline.filter);
             assert_eq!((info.width, info.height), (baseline.width, baseline.height));
             assert_eq!(info.color_assumptions, baseline.color_assumptions);
-            assert!(zero_copy_candidate(&raw, &info));
+            assert!(zero_copy_candidate(&raw, &info, true));
         }
         let mut raw = nv12_hd_facts();
         raw["streams"][0]
@@ -1047,7 +1069,7 @@ mod tests {
         let info = admit(&raw).unwrap();
         assert_eq!(raw, before);
         assert_eq!(info.filter, OLD_HD_FILTER);
-        assert!(zero_copy_candidate(&raw, &info));
+        assert!(zero_copy_candidate(&raw, &info, true));
     }
 
     #[test]
@@ -1064,7 +1086,7 @@ mod tests {
             assert_eq!(raw, before);
             assert_eq!((info.width, info.height), (width, 578));
             assert_eq!(info.filter, format!("{OLD_HD_FILTER}{suffix}"));
-            assert!(!zero_copy_candidate(&raw, &info));
+            assert!(!zero_copy_candidate(&raw, &info, true));
         }
         for invalid in [
             serde_json::json!(false),
@@ -1093,16 +1115,24 @@ mod tests {
             ("pix_fmt", serde_json::json!("bgra")),
             ("side_data_list", serde_json::json!([{"rotation":180}])),
             ("tags", serde_json::json!({"rotate":"90"})),
-            ("color_space", serde_json::json!("smpte170m")),
-            ("color_transfer", serde_json::json!("iec61966-2-1")),
-            ("color_primaries", serde_json::json!("smpte170m")),
-            ("color_range", serde_json::json!("pc")),
         ] {
             let mut raw = nv12_hd_facts();
             raw["streams"][0][key] = value;
             if let Ok(info) = admit(&raw) {
-                assert!(!zero_copy_candidate(&raw, &info), "{key}");
+                assert!(!zero_copy_candidate(&raw, &info, true), "{key}");
             }
+        }
+        // Admitted SDR colours other than BT.709 limited keep the zero-copy path.
+        for (key, value) in [
+            ("color_space", "smpte170m"),
+            ("color_transfer", "iec61966-2-1"),
+            ("color_primaries", "smpte170m"),
+            ("color_range", "pc"),
+        ] {
+            let mut raw = nv12_hd_facts();
+            raw["streams"][0][key] = value.into();
+            let info = admit(&raw).unwrap();
+            assert!(zero_copy_candidate(&raw, &info, true), "{key}={value}");
         }
         for key in [
             "color_space",
@@ -1136,7 +1166,7 @@ mod tests {
     use super::*;
 
     fn main10_bt2020_facts() -> Value {
-        serde_json::json!({"streams":[{"codec_name":"hevc","width":64,"height":64,"pix_fmt":"yuv420p10le","field_order":"progressive","sample_aspect_ratio":"1:1","chroma_location":"left","color_space":"bt2020nc","color_transfer":"bt2020-10","color_primaries":"bt2020","color_range":"tv"}]})
+        serde_json::json!({"streams":[{"codec_name":"hevc","profile":"Main 10","width":64,"height":64,"pix_fmt":"yuv420p10le","field_order":"progressive","sample_aspect_ratio":"1:1","chroma_location":"left","color_space":"bt2020nc","color_transfer":"bt2020-10","color_primaries":"bt2020","color_range":"tv"}]})
     }
 
     const BT2020_LIMITED_10: ResolvedYuvColor = ResolvedYuvColor {
@@ -1161,7 +1191,9 @@ mod tests {
             Some(crate::frame::Yuv420Format::P010)
         );
         assert_eq!(yuv420_candidate(&raw, &info, false), None);
-        assert!(!zero_copy_candidate(&raw, &info));
+        // HEVC Main 10 in BT.2020 SDR is zero-copy P010, but only for a P010 consumer.
+        assert!(zero_copy_candidate(&raw, &info, true));
+        assert!(!zero_copy_candidate(&raw, &info, false));
 
         let mut semiplanar = raw.clone();
         semiplanar["streams"][0]["pix_fmt"] = "p010le".into();
@@ -1256,7 +1288,7 @@ mod tests {
             );
         }
         assert!(!hardware_candidate(&vp9, &info));
-        assert!(!zero_copy_candidate(&vp9, &info));
+        assert!(!zero_copy_candidate(&vp9, &info, true));
 
         let mut full = vp9.clone();
         full["streams"][0]["pix_fmt"] = "yuvj420p".into();
@@ -1316,7 +1348,7 @@ mod tests {
                 assert_eq!(info.libvpx_alpha_decoder(), None);
                 assert_eq!(info.encoder_time_base(), "demux");
                 assert!(!hardware_candidate(&raw, &info));
-                assert!(!zero_copy_candidate(&raw, &info));
+                assert!(!zero_copy_candidate(&raw, &info, true));
             }
         }
     }
@@ -1388,7 +1420,7 @@ mod tests {
                 info.configure_input_decoder(&mut command);
                 assert_eq!(command.get_args().count(), 0);
                 assert!(!hardware_candidate(&raw, &info));
-                assert!(!zero_copy_candidate(&raw, &info));
+                assert!(!zero_copy_candidate(&raw, &info, true));
             }
             let info = admit(&yuva_alpha_facts(opaque)).unwrap();
             assert_eq!(info.alpha, VideoAlphaMode::Opaque);
@@ -1469,7 +1501,7 @@ mod tests {
                 ]
             );
             assert!(!hardware_candidate(&raw, &info));
-            assert!(!zero_copy_candidate(&raw, &info));
+            assert!(!zero_copy_candidate(&raw, &info, true));
             raw["streams"][0]["tags"] = serde_json::json!({"alpha_mode":"0"});
             let opaque = admit(&raw).unwrap();
             assert_eq!(opaque.alpha, VideoAlphaMode::Opaque);
@@ -1789,7 +1821,7 @@ mod tests {
             );
             assert_eq!(info.encoder_time_base(), "demux");
             assert!(!hardware_candidate(&raw, &info));
-            assert!(!zero_copy_candidate(&raw, &info));
+            assert!(!zero_copy_candidate(&raw, &info, true));
             for (key, value) in [
                 ("color_range", "pc"),
                 ("color_space", "gbr"),
@@ -1867,7 +1899,7 @@ mod tests {
                     )
                 );
                 assert!(!hardware_candidate(&raw, &info));
-                assert!(!zero_copy_candidate(&raw, &info));
+                assert!(!zero_copy_candidate(&raw, &info, true));
             }
         }
     }
@@ -1912,7 +1944,7 @@ mod tests {
             assert_eq!(info.alpha, VideoAlphaMode::Opaque);
             assert_eq!(info.encoder_time_base(), "demux");
             assert!(!hardware_candidate(&raw, &info));
-            assert!(!zero_copy_candidate(&raw, &info));
+            assert!(!zero_copy_candidate(&raw, &info, true));
             raw["streams"][0]["color_range"] = "pc".into();
             let info = admit(&raw).unwrap();
             assert_eq!(
@@ -1982,7 +2014,7 @@ mod tests {
                 assert_eq!(info.encoder_time_base(), "demux");
                 assert_eq!(info.decode_filter(None), info.filter);
                 assert!(!hardware_candidate(&raw, &info));
-                assert!(!zero_copy_candidate(&raw, &info));
+                assert!(!zero_copy_candidate(&raw, &info, true));
             }
             for range in ["tv", "pc"] {
                 let raw = serde_json::json!({"streams":[{"width":64,"height":8,"codec_name":"h264","pix_fmt":pixel,"field_order":"progressive","sample_aspect_ratio":"2:1","chroma_location":"left","color_space":"bt709","color_transfer":"bt709","color_primaries":"bt709","color_range":range}]});
@@ -1997,7 +2029,7 @@ mod tests {
                 );
                 assert_eq!(info.encoder_time_base(), "demux");
                 assert!(!hardware_candidate(&raw, &info));
-                assert!(!zero_copy_candidate(&raw, &info));
+                assert!(!zero_copy_candidate(&raw, &info, true));
             }
         }
     }
@@ -2114,7 +2146,7 @@ mod tests {
                     )
                 );
                 assert!(!hardware_candidate(&raw, &info));
-                assert!(!zero_copy_candidate(&raw, &info));
+                assert!(!zero_copy_candidate(&raw, &info, true));
             }
         }
     }
@@ -2536,6 +2568,64 @@ mod tests {
                 "color_assumptions":prior["color_assumptions"]}),
                 "accepted policy compatibility {id}"
             );
+        }
+    }
+
+    #[test]
+    fn zero_copy_admits_the_closed_codec_profile_list_at_its_bit_depths() {
+        let facts = |codec: &str, profile: Option<&str>, pix_fmt: &str| {
+            let mut raw = nv12_hd_facts();
+            let stream = &mut raw["streams"][0];
+            stream["codec_name"] = codec.into();
+            stream["profile"] = profile.map_or(Value::Null, Value::from);
+            stream["pix_fmt"] = pix_fmt.into();
+            raw
+        };
+        let admitted = |raw: &Value, p010: bool| {
+            let info = admit(raw).unwrap();
+            zero_copy_candidate(raw, &info, p010)
+        };
+        for (codec, profile, pix_fmt) in [
+            ("h264", "High", "yuv420p"),
+            ("h264", "Main", "yuv420p"),
+            ("h264", "Constrained Baseline", "yuv420p"),
+            ("h264", "High", "yuvj420p"),
+            ("hevc", "Main", "yuv420p"),
+            ("av1", "Main", "yuv420p"),
+        ] {
+            let raw = facts(codec, Some(profile), pix_fmt);
+            for p010 in [false, true] {
+                assert!(admitted(&raw, p010), "{codec} {profile} {pix_fmt}");
+            }
+        }
+        // 10-bit profiles: P010 frames, so only for a consumer that takes P010.
+        for (codec, profile) in [("hevc", "Main 10"), ("av1", "Main")] {
+            let raw = facts(codec, Some(profile), "yuv420p10le");
+            assert!(admitted(&raw, true), "{codec} {profile}");
+            assert!(!admitted(&raw, false), "{codec} {profile} without P010");
+        }
+        for (codec, profile, pix_fmt) in [
+            ("h264", Some("High 10"), "yuv420p10le"),
+            ("h264", Some("Baseline"), "yuv420p"),
+            ("h264", None, "yuv420p"),
+            ("hevc", Some("Main 10"), "yuv420p"),
+            ("hevc", Some("Main"), "yuv420p10le"),
+            ("hevc", Some("Rext"), "yuv420p"),
+            ("vp9", Some("Profile 0"), "yuv420p"),
+            ("vp9", Some("Profile 2"), "yuv420p10le"),
+            ("av1", Some("High"), "yuv420p"),
+            ("av1", None, "yuv420p10le"),
+            ("mpeg2video", Some("Main"), "yuv420p"),
+            ("vp8", Some("0"), "yuv420p"),
+            ("hevc", Some("Main 10"), "yuv420p12le"),
+        ] {
+            let raw = facts(codec, profile, pix_fmt);
+            if let Ok(info) = admit(&raw) {
+                assert!(
+                    !zero_copy_candidate(&raw, &info, true),
+                    "{codec} {profile:?} {pix_fmt}"
+                );
+            }
         }
     }
 }

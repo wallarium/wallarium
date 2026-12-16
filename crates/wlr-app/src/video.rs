@@ -704,7 +704,10 @@ impl PresentedVideoFrame {
                 wlr_video::Yuv420Format::Nv12 => "yuv420-8",
                 wlr_video::Yuv420Format::P010 => "yuv420-10",
             },
-            Self::Dmabuf(_) => "dmabuf-nv12",
+            Self::Dmabuf(frame) => match frame.format {
+                wlr_video::Yuv420Format::Nv12 => "dmabuf-nv12",
+                wlr_video::Yuv420Format::P010 => "dmabuf-p010",
+            },
         }
     }
 
@@ -791,7 +794,7 @@ fn upload_dmabuf(
     frame: wlr_video::VideoDmabufFrame,
 ) -> Result<(), wlr_render::RenderError> {
     use std::sync::Arc;
-    use wlr_render::{DmabufNv12, DmabufPlane, RenderError};
+    use wlr_render::{DmabufPlane, DmabufYuv420, RenderError};
 
     // The local reference borrows fds during import; the renderer takes a
     // reference to the same lease so the VA surface outlives the GPU pass.
@@ -807,8 +810,9 @@ fn upload_dmabuf(
             pitch: layout.pitch,
         })
     };
-    let view = DmabufNv12 {
+    let view = DmabufYuv420 {
         extent: [frame.width, frame.height],
+        format: yuv420_format(frame.format),
         modifier: frame.modifier,
         planes: [plane(0)?, plane(1)?],
         color: yuv420_color(frame.color),
@@ -816,7 +820,7 @@ fn upload_dmabuf(
     // SAFETY: These are the unmodified layouts exported by the VA-API helper
     // after av_hwframe_map synchronizes decode. The same frame owns the Release
     // guard until Vulkan has completed read-only sampling on the rendering GPU.
-    unsafe { renderer.upload_nv12_dmabuf(gpu, view, Box::new(Arc::clone(&frame))) }
+    unsafe { renderer.upload_yuv420_dmabuf(gpu, view, Box::new(Arc::clone(&frame))) }
 }
 /// Where eligible video is converted to packed RGB. `Gpu` (default) asks the decoder
 /// for 4:2:0 planes (NV12, or P010 when the GPU samples 16-bit planes) and converts
@@ -1412,16 +1416,21 @@ fn yuv420_color(color: wlr_video::ResolvedYuvColor) -> wlr_content::Yuv420Color 
     }
 }
 
+/// The renderer's sample layout for a decoded 4:2:0 format.
+fn yuv420_format(format: wlr_video::Yuv420Format) -> wlr_content::Yuv420Format {
+    match format {
+        wlr_video::Yuv420Format::Nv12 => wlr_content::Yuv420Format::Nv12,
+        wlr_video::Yuv420Format::P010 => wlr_content::Yuv420Format::P010,
+    }
+}
+
 /// Borrow both validated planes without copying or treating YUV as encoded RGB.
 /// This is used only by callers explicitly selecting the GPU-color output mode.
 pub fn yuv420_view(
     frame: &wlr_video::VideoYuv420Frame,
 ) -> Result<wlr_content::CpuYuv420FrameView<'_>> {
     frame.validate()?;
-    let format = match frame.format {
-        wlr_video::Yuv420Format::Nv12 => wlr_content::Yuv420Format::Nv12,
-        wlr_video::Yuv420Format::P010 => wlr_content::Yuv420Format::P010,
-    };
+    let format = yuv420_format(frame.format);
     let row = frame.width as usize * format.sample_bytes();
     let (y, uv) = frame.bytes.split_at(row * frame.height as usize);
     Ok(wlr_content::CpuYuv420FrameView {

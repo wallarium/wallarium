@@ -19,6 +19,7 @@
 #include <libavformat/avformat.h>
 #include <libavutil/hwcontext.h>
 #include <libavutil/hwcontext_drm.h>
+#include <libavutil/pixfmt.h>
 #include <libavutil/log.h>
 #include <libavutil/mem.h>
 
@@ -27,6 +28,12 @@
 /* DRM fourcc codes (drm_fourcc.h), without a libdrm build dependency. */
 #define WLR_FOURCC(a, b, c, d) \
     ((uint32_t)(a) | ((uint32_t)(b) << 8) | ((uint32_t)(c) << 16) | ((uint32_t)(d) << 24))
+
+/* Frame formats shared with hw/ffi.rs (`HwFormat`). */
+enum {
+    WLR_HW_NV12 = 0,
+    WLR_HW_P010 = 1,
+};
 
 /* Result codes shared with hw/ffi.rs. */
 enum {
@@ -56,7 +63,7 @@ typedef struct {
     uint64_t modifier;
     int32_t nb_objects;
     int32_t fds[WLR_HW_MAX_OBJECTS]; /* borrowed: valid until release */
-    uint32_t fourcc[2];             /* Y (R8), UV (GR88) */
+    uint32_t format;                /* WLR_HW_NV12 | WLR_HW_P010 */
     int32_t plane_object[2];
     uint32_t plane_offset[2];
     uint32_t plane_pitch[2];
@@ -91,6 +98,28 @@ static enum AVPixelFormat pick_vaapi(AVCodecContext *codec, const enum AVPixelFo
     }
     /* No software fallback inside the helper: the owner decodes on the CPU path. */
     return AV_PIX_FMT_NONE;
+}
+
+/*
+ * The first registered decoder of `id` that decodes through a VA-API device
+ * context. The default decoder of a codec need not be one (AV1: libdav1d before
+ * the native decoder), so asking avcodec_find_decoder would refuse codecs the
+ * driver offers.
+ */
+static const AVCodec *vaapi_decoder(enum AVCodecID id) {
+    void *iterator = NULL;
+    const AVCodec *codec;
+    while ((codec = av_codec_iterate(&iterator))) {
+        if (codec->id != id || !av_codec_is_decoder(codec)) continue;
+        for (int i = 0;; i++) {
+            const AVCodecHWConfig *config = avcodec_get_hw_config(codec, i);
+            if (!config) break;
+            if (config->device_type == AV_HWDEVICE_TYPE_VAAPI &&
+                (config->methods & AV_CODEC_HW_CONFIG_METHOD_HW_DEVICE_CTX))
+                return codec;
+        }
+    }
+    return NULL;
 }
 
 static void release_all(WlrHwDecoder *self) {
@@ -148,8 +177,8 @@ int wlr_hw_open(const char *path, const char *formats, const char *render_node,
         }
     }
     if (!stream) goto input;
-    const AVCodec *decoder = avcodec_find_decoder(stream->codecpar->codec_id);
-    if (!decoder) goto input;
+    const AVCodec *decoder = vaapi_decoder(stream->codecpar->codec_id);
+    if (!decoder) goto codec;
     for (unsigned i = 0; i < self->format->nb_streams; i++)
         if (self->format->streams[i] != stream) self->format->streams[i]->discard = AVDISCARD_ALL;
     if (av_hwdevice_ctx_create(&self->device, AV_HWDEVICE_TYPE_VAAPI, render_node, NULL, 0) < 0) {
@@ -205,6 +234,44 @@ static Held *free_slot(WlrHwDecoder *self) {
     return NULL;
 }
 
+/*
+ * The frame format of a DRM PRIME descriptor whose surface holds `sw` samples:
+ * one two-plane layer (NV12 / P010) or a luma layer plus an interleaved chroma
+ * layer, no auxiliary planes; -1 for anything else. Every accepted chroma label
+ * carries Cb in its first sample and Cr in its second: iHD labels the layer
+ * GR88 / GR1616, nvidia-vaapi-driver RG88 / RG1616 for the same Cb,Cr bytes,
+ * which the VA-API DMA-BUF parity test (wlr-app tests/video_dmabuf.rs) pins
+ * against the CPU decoder.
+ */
+static int layout_format(const AVDRMFrameDescriptor *desc, enum AVPixelFormat sw) {
+    uint32_t single, luma, chroma_gr, chroma_rg;
+    int format;
+    switch (sw) {
+    case AV_PIX_FMT_NV12:
+        single = WLR_FOURCC('N', 'V', '1', '2');
+        luma = WLR_FOURCC('R', '8', ' ', ' ');
+        chroma_gr = WLR_FOURCC('G', 'R', '8', '8');
+        chroma_rg = WLR_FOURCC('R', 'G', '8', '8');
+        format = WLR_HW_NV12;
+        break;
+    case AV_PIX_FMT_P010:
+        single = WLR_FOURCC('P', '0', '1', '0');
+        luma = WLR_FOURCC('R', '1', '6', ' ');
+        chroma_gr = WLR_FOURCC('G', 'R', '3', '2');
+        chroma_rg = WLR_FOURCC('R', 'G', '3', '2');
+        format = WLR_HW_P010;
+        break;
+    default:
+        return -1;
+    }
+    const AVDRMLayerDescriptor *layers = desc->layers;
+    if (desc->nb_layers == 1 && layers[0].format == single && layers[0].nb_planes == 2) return format;
+    if (desc->nb_layers == 2 && layers[0].nb_planes == 1 && layers[1].nb_planes == 1 &&
+        layers[0].format == luma && (layers[1].format == chroma_gr || layers[1].format == chroma_rg))
+        return format;
+    return -1;
+}
+
 static int publish(WlrHwDecoder *self, WlrHwFrame *out) {
     AVFrame *frame = self->frame;
     if (frame->format != AV_PIX_FMT_VAAPI) {
@@ -238,7 +305,6 @@ static int publish(WlrHwDecoder *self, WlrHwFrame *out) {
     for (int l = 0; l < desc->nb_layers; l++)
         for (int p = 0; p < desc->layers[l].nb_planes; p++) {
             if (planes < 2) {
-                out->fourcc[planes] = desc->layers[l].format;
                 out->plane_object[planes] = desc->layers[l].planes[p].object_index;
                 out->plane_offset[planes] = (uint32_t)desc->layers[l].planes[p].offset;
                 out->plane_pitch[planes] = (uint32_t)desc->layers[l].planes[p].pitch;
@@ -251,16 +317,15 @@ static int publish(WlrHwDecoder *self, WlrHwFrame *out) {
     int same_modifier = 1;
     for (int i = 1; i < desc->nb_objects; i++)
         same_modifier &= desc->objects[i].format_modifier == desc->objects[0].format_modifier;
-    /* Exactly NV12 as two planes (one layer NV12 or R8 + GR88); no aux planes. */
-    int nv12 = planes == 2 &&
-               ((desc->nb_layers == 1 && desc->layers[0].format == WLR_FOURCC('N', 'V', '1', '2')) ||
-                (desc->nb_layers == 2 && desc->layers[0].format == WLR_FOURCC('R', '8', ' ', ' ') &&
-                 desc->layers[1].format == WLR_FOURCC('G', 'R', '8', '8')));
-    if (!nv12 || desc->nb_objects < 1 || desc->nb_objects > WLR_HW_MAX_OBJECTS || !same_modifier) {
+    /* A VAAPI frame always carries its frames context; its sw_format names the samples. */
+    const AVHWFramesContext *frames = (const AVHWFramesContext *)hw->hw_frames_ctx->data;
+    int format = planes == 2 ? layout_format(desc, frames->sw_format) : -1;
+    if (format < 0 || desc->nb_objects < 1 || desc->nb_objects > WLR_HW_MAX_OBJECTS || !same_modifier) {
         av_frame_free(&drm);
         av_frame_free(&hw);
         return WLR_HW_ERR_LAYOUT;
     }
+    out->format = (uint32_t)format;
     out->nb_objects = desc->nb_objects;
     out->modifier = desc->objects[0].format_modifier;
     for (int i = 0; i < desc->nb_objects; i++) out->fds[i] = desc->objects[i].fd;

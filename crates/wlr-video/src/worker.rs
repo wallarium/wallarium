@@ -236,7 +236,7 @@ pub enum VideoBackend {
     Software,
     /// Explicit VAAPI initialization and hardware-frame download path.
     Vaapi,
-    /// The VA-API helper delivers dmabuf-backed NV12 frames.
+    /// The VA-API helper delivers dmabuf-backed NV12/P010 frames.
     VaapiDmabuf,
 }
 
@@ -443,7 +443,7 @@ impl VideoDecoder {
     /// Explicit GPU-conversion preference, independent of decode backend. Ineligible
     /// metadata selects RGBA before spawning; eligible software/fallback retains 4:2:0.
     /// The returned event always declares its actual format.
-    /// Zero-copy decoding can resume as software NV12 after a helper failure.
+    /// Zero-copy decoding can resume as software NV12/P010 after a helper failure.
     /// # Errors
     /// Same probe, resource, cancellation and retirement contract as existing opens.
     pub fn open_with_output(
@@ -1013,6 +1013,7 @@ impl VideoDecoder {
             pts: frame.pts,
             source_pts: frame.source_pts,
             duration: frame.duration,
+            format: crate::Yuv420Format::Nv12,
             color: crate::ResolvedYuvColor::BT709_LIMITED,
             modifier: 0,
             planes: [plane; 2],
@@ -1298,8 +1299,11 @@ fn spawn(
         })?)
 }
 
-// Bound every hardware attempt and leave time for CPU retry during preparation.
-const HARDWARE_FIRST_FRAME: Duration = Duration::from_secs(1);
+// Bound every hardware attempt and leave time for CPU retry during preparation
+// (three of the five budget seconds). nvidia-vaapi-driver creates a CUDA context
+// on open: 0.25-0.5 s warm and up to 1.3 s on the first open after idle, which
+// one second did not cover (decision `video/vaapi-zero-copy-yuv420`).
+const HARDWARE_FIRST_FRAME: Duration = Duration::from_secs(2);
 /// Wait before the first VAAPI retry after a startup timeout; a failed retry doubles it.
 const VAAPI_RETRY_FIRST: Duration = Duration::from_secs(30);
 const VAAPI_RETRY_MAX: Duration = Duration::from_secs(600);

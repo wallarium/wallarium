@@ -10,12 +10,17 @@ use std::marker::PhantomData;
 use std::os::fd::{BorrowedFd, RawFd};
 use std::path::Path;
 
+use crate::frame::Yuv420Format;
+
 /// Shim result codes (`enum` at the top of `shim.c`).
 const OK: i32 = 0;
 const EOF: i32 = 1;
 const ERR_DEVICE: i32 = -2;
 const ERR_CODEC: i32 = -3;
 const ERR_LAYOUT: i32 = -6;
+/// Shim frame formats (`WLR_HW_NV12`, `WLR_HW_P010` in `shim.c`).
+const FORMAT_NV12: u32 = 0;
+const FORMAT_P010: u32 = 1;
 
 #[repr(C)]
 struct WlrHwInfo {
@@ -36,7 +41,7 @@ struct WlrHwFrame {
     modifier: u64,
     nb_objects: i32,
     fds: [i32; 4],
-    fourcc: [u32; 2],
+    format: u32,
     plane_object: [i32; 2],
     plane_offset: [u32; 2],
     plane_pitch: [u32; 2],
@@ -70,7 +75,7 @@ pub(crate) enum ShimError {
     Device,
     /// The driver did not offer VA-API decoding for this codec/profile.
     Codec,
-    /// The exported frame is not two NV12 planes without auxiliary planes.
+    /// The exported frame is not two NV12 or P010 planes without auxiliary planes.
     Layout,
     /// Input, decoding, mapping or limits.
     Other(i32),
@@ -119,6 +124,14 @@ impl HeldFrame<'_> {
     }
     pub(crate) fn modifier(&self) -> u64 {
         self.raw.modifier
+    }
+    /// Sample layout of both planes, as the shim classified the descriptor.
+    pub(crate) fn format(&self) -> Result<Yuv420Format, ShimError> {
+        match self.raw.format {
+            FORMAT_NV12 => Ok(Yuv420Format::Nv12),
+            FORMAT_P010 => Ok(Yuv420Format::P010),
+            _ => Err(ShimError::Layout),
+        }
     }
     /// Plane `index` (0 luma, 1 chroma): object index, offset, pitch.
     pub(crate) fn plane(&self, index: usize) -> (u8, u32, u32) {
