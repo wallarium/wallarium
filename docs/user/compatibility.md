@@ -97,8 +97,8 @@ Very large scenes can exceed the engine's memory budget for decoded textures and
 - The Wallpaper Engine web API: properties, audio visualizer data, pause notifications, mouse
   input.
 - No network access: pages load only their own files.
-- Each monitor runs its own browser; frame rate is lower than in Wallpaper Engine (about 20
-  frames/s for a light page), and WebGL-heavy pages can drop to a few frames per second.
+- Each monitor runs its own browser. A page gets a new frame only when its picture changes, up to
+  the frame limit; pages with heavy canvas or WebGL effects can drop to a few frames per second.
 - Unity WebGL builds are accepted as web wallpapers but have not been confirmed on a live desktop.
 - Needs the CEF runtime: see [install](install.md#web-wallpapers-the-cef-runtime).
 

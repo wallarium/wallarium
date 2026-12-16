@@ -70,8 +70,9 @@ the picker, the tray and the service must come from the same release.
 - **Errors naming `/bin`, `/lib` or `/sbin`.** The sandbox needs a merged-`/usr` system.
 - **The page stays black for a few seconds.** Many web wallpapers load slowly on first start; this is
   the page loading, not a crash.
-- **Low frame rate.** Expected for now: web wallpapers reach about 20 frames/s, and WebGL-heavy pages
-  far less. See [Known limitations](../../README.md#known-limitations).
+- **Low frame rate.** A web wallpaper gets a new frame only when its picture changes, so a page that
+  animates for part of every second shows fewer frames than the limit; that is expected. Pages with
+  heavy canvas or WebGL effects can be far slower. See [Known limitations](../../README.md#known-limitations).
 - **A weather or news wallpaper shows nothing.** Network access is off for web wallpapers.
 
 ## Video problems

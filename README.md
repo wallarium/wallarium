@@ -207,8 +207,8 @@ Pick the one that suits your desktop; the numbers above should help.
 
 ## Known limitations
 
-- **Web wallpapers are experimental.** They reach about 20 frames/s instead of 30, WebGL-heavy pages
-  can be very slow, and each monitor runs its own browser, so two monitors cost twice as much.
+- **Web wallpapers are experimental.** Pages with heavy canvas or WebGL effects can be very slow,
+  and each monitor runs its own browser, so two monitors cost twice as much.
 - **Not every scene works.** Some particle operators, shader features, 3D-tilted layers, 3D models
   and video textures inside scenes are still missing, and camera zoom is ignored.
   If the engine detects an unsupported feature during the scene load check, the picker marks the
