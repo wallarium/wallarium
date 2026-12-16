@@ -4,7 +4,7 @@ use super::*;
 use crate::manager_runtime::tests::Fixture;
 #[cfg(target_os = "linux")]
 use crate::manager_runtime::tests::{
-    accept_offer, apply_request, dispatch_request, outputs, run_accepted,
+    accept_offer, apply_request, dispatch_request, outputs, revision_wait_unobserved, run_accepted,
 };
 #[cfg(target_os = "linux")]
 use wlr_control::protocol::Request;
@@ -275,7 +275,7 @@ fn launch_with_scope_admits_on_exec_then_confirm_failure_retires_pinned_child() 
     let scopes = fixture.root.join("scopes");
     fs::create_dir(&scopes).unwrap();
     let mut registered = generation("A", 1);
-    registered.scope = Some(stand_in_child_scope(&scopes, "worker-1"));
+    registered.scope = Some(stand_in_child_scope(&scopes, "worker-1", true));
     let procs = scopes.join("worker-1/cgroup.procs");
     fs::write(&procs, "").unwrap();
     let ticket = registered.ticket;
@@ -348,7 +348,7 @@ fn linux_scope_tree_helper() {
         delegation: cgroup::ServiceDelegation::fixture(directory.try_clone().unwrap(), directory),
         epoch: "appointed-linux-fixture".into(),
     };
-    let nested = capability.create(303).unwrap();
+    let nested = capability.create_scope(303, true).unwrap();
     let mut command = Command::new("/bin/sleep");
     command
         .arg("60")
@@ -447,8 +447,8 @@ fn linux_scope_root_exit_nested_descendant_and_independent_candidate() {
     let capability = Capability::probe().expect("operator must qualify an isolated delegated unit");
     let mut fixture = KernelFixture {
         scopes: vec![
-            capability.create(301).unwrap(),
-            capability.create(302).unwrap(),
+            capability.create_scope(301, true).unwrap(),
+            capability.create_scope(302, true).unwrap(),
         ],
         roots: Vec::new(),
     };
@@ -772,48 +772,8 @@ fn unscoped_nonzero_exit_during_quiesce_certifies_with_clean_receipt() {
 }
 
 #[cfg(target_os = "linux")]
-fn revision_wait_unobserved(worker: &mut Worker) {
-    // This is still our unreaped Child: its reserved PID cannot be reused.
-    // A second wait-only pidfd makes the exit race deterministic WITHOUT reaping
-    // or updating Worker.exit before the production retirement path consumes it.
-    let pid = rustix::process::Pid::from_raw(worker.owned.id() as i32).unwrap();
-    let ready = rustix::process::pidfd_open(pid, rustix::process::PidfdFlags::empty()).unwrap();
-    let mut events = [rustix::event::PollFd::new(
-        &ready,
-        rustix::event::PollFlags::IN,
-    )];
-    assert_eq!(
-        rustix::event::poll(
-            &mut events,
-            Some(&rustix::event::Timespec {
-                tv_sec: 2,
-                tv_nsec: 0
-            })
-        )
-        .unwrap(),
-        1
-    );
-    assert!(
-        worker.exit.is_none(),
-        "controller has not observed the actual wait yet"
-    );
-}
-
-#[cfg(target_os = "linux")]
-fn web_assignment(fixture: &Fixture) -> Assignment {
-    let assignment = fixture.assignment("A");
-    fs::write(
-        assignment.project.join("project.json"),
-        br#"{"type":"web","file":"index.html"}"#,
-    )
-    .unwrap();
-    fs::write(assignment.project.join("index.html"), b"<html></html>").unwrap();
-    assignment
-}
-
-#[cfg(target_os = "linux")]
 fn showing_web(fixture: &mut Fixture, scoped: bool) -> (Assignment, Ticket, UnixStream) {
-    let assignment = web_assignment(fixture);
+    let assignment = fixture.web_assignment("A");
     fixture.install(vec![assignment.clone()]);
     fixture.server.enabled.insert("A".into());
     fixture.server.state.outputs.get_mut("A").unwrap().running = true;
@@ -822,11 +782,12 @@ fn showing_web(fixture: &mut Fixture, scoped: bool) -> (Assignment, Ticket, Unix
     }
     let (worker, peer) = fixture.failing_worker("A");
     let ticket = worker.ticket;
-    fixture.server.recovery.test_hold_web_generation(
-        "A",
-        ticket,
-        scoped.then_some(fixture.root.as_path()),
-    );
+    fixture
+        .server
+        .recovery
+        .test_launch_generation(&assignment, ticket, &fixture.root)
+        .unwrap();
+    assert_eq!(fixture.server.recovery.proves_extinction(ticket), scoped);
     fixture.server.active.insert("A".into(), worker);
     (assignment, ticket, peer)
 }
@@ -881,7 +842,8 @@ fn web_crash_with_empty_browser_scope_enters_restart_backoff() {
     let server = &mut fixture.server;
     server
         .recovery
-        .test_hold_web_generation("A", fresh.ticket, Some(&fixture.root));
+        .test_launch_generation(&assignment, fresh.ticket, &fixture.root)
+        .unwrap();
     assert!(!server.recovery.fenced(fresh.ticket));
     server.active.insert("A".into(), fresh);
     server.persist(None, true).unwrap();
@@ -1040,65 +1002,82 @@ fn unscoped_web_crash_during_quiesce_marks_shutdown_unclean() {
     assert!(!server.recovery.unfinished());
 }
 
-/// Browser scope attachment is optional with no delegation. A held browser
-/// scope exposes its group name and leaves child admission to the root pidfd.
+/// Decision `web/browser-scope-at-registration`: a Web generation holds no
+/// scope without delegation; with it, registration makes a browser scope
+/// beside the worker root, whose removal proves the browser's end. A Scene
+/// generation's scope still holds its root.
 #[cfg(target_os = "linux")]
 #[test]
-fn attach_browser_scope_leaves_worker_root_unfenced() {
+fn independent_web_registration_holds_a_browser_scope_and_leaves_the_root_unfenced() {
     let fixture = Fixture::new();
-    let assignment = web_assignment(&fixture);
-    let ticket = Ticket {
-        request: 17,
+    let assignment = fixture.web_assignment("A");
+    let scene = fixture.scene_assignment("B");
+    let ticket = |request| Ticket {
+        request,
         connection: 0,
     };
     let mut recovery = Recovery::default();
-    recovery.register(&assignment, ticket).unwrap();
-    assert!(recovery.generations[&ticket.request].web);
-    assert_eq!(recovery.attach_browser_scope(ticket).unwrap(), None);
-    assert!(recovery.generations[&ticket.request].scope.is_none());
+    recovery.register(&assignment, ticket(17)).unwrap();
+    assert!(recovery.generations[&17].web);
+    assert!(recovery.generations[&17].scope.is_none());
+    assert_eq!(recovery.hold(ticket(17)), Hold::None);
+    assert!(!recovery.proves_extinction(ticket(17)));
 
     recovery.test_capability(&fixture.root);
-    let name = "web-17-0011223344556677";
-    let attached = recovery
-        .attach_browser_scope_with(ticket, |_, request| {
-            assert_eq!(request, ticket.request);
-            let mut scope = stand_in_child_scope(&fixture.root, name);
-            scope.holds_root = false;
-            Ok(scope)
-        })
+    let name = "web-18-0011223344556677";
+    recovery
+        .register_role(
+            &assignment,
+            ticket(18),
+            Role::Ordinary,
+            |_, request, holds_root| {
+                assert_eq!(request, 18);
+                assert!(!holds_root);
+                assert_eq!(scope_name(request, holds_root), "web-18");
+                Ok(stand_in_child_scope(&fixture.root, name, holds_root))
+            },
+        )
         .unwrap();
-    assert_eq!(attached.as_deref(), Some(name));
-    let scope = recovery.generations[&ticket.request]
-        .scope
-        .as_ref()
-        .unwrap();
+    let scope = recovery.generations[&18].scope.as_ref().unwrap();
     assert!(!scope.holds_root);
     assert_eq!(scope.identity()["holds_root"], false);
-    assert!(!recovery.fenced(ticket));
+    assert!(!recovery.fenced(ticket(18)));
+    assert!(recovery.proves_extinction(ticket(18)));
+    assert_eq!(recovery.hold(ticket(18)), Hold::Browser(name.into()));
+
+    recovery
+        .register_role(
+            &scene,
+            ticket(19),
+            Role::Ordinary,
+            stand_in_create(&fixture.root),
+        )
+        .unwrap();
+    assert!(fixture.root.join("worker-19").is_dir());
+    assert!(recovery.fenced(ticket(19)));
+    assert_eq!(recovery.hold(ticket(19)), Hold::Root);
 }
 
-/// A failed browser scope create withdraws the capability and aborts launch
-/// before a root or a browser can be authorized.
+/// A failed browser scope create at registration withdraws the capability
+/// and refuses the generation before a root or a browser can be authorized.
 #[cfg(target_os = "linux")]
 #[test]
-fn attach_browser_scope_create_error_withdraws_capability() {
+fn web_browser_scope_create_error_withdraws_capability() {
     let fixture = Fixture::new();
-    let assignment = web_assignment(&fixture);
+    let assignment = fixture.web_assignment("A");
     let ticket = Ticket {
         request: 17,
         connection: 0,
     };
     let mut recovery = Recovery::default();
     recovery.test_capability(&fixture.root);
-    recovery.register(&assignment, ticket).unwrap();
-    let error = recovery.attach_browser_scope(ticket).unwrap_err();
+    let error = recovery.register(&assignment, ticket).unwrap_err();
     assert!(recovery.capability.is_none());
     assert_eq!(
         recovery.unavailable.as_deref(),
         Some(bounded(&error).as_str())
     );
-    assert!(recovery.generations[&ticket.request].scope.is_none());
-    assert!(!recovery.generations[&ticket.request].root_created);
+    assert!(!recovery.has_generation(ticket.request));
 }
 
 /// A browser child can enter its group from pre_exec after the manager read
@@ -1222,9 +1201,9 @@ fn deferred_apply_after_compositor_loss_is_launched() {
 #[test]
 fn quiesce_kills_an_orphaned_browser_without_escalation() {
     let mut fixture = Fixture::new();
-    let web_project = web_assignment(&fixture);
+    let web_project = fixture.web_assignment("A");
     let scene_project = fixture.scene_assignment("B");
-    fixture.install(vec![web_project, scene_project]);
+    fixture.install(vec![web_project.clone(), scene_project]);
     fixture.server.recovery.test_capability(&fixture.root);
     let web = Ticket {
         request: 41,
@@ -1239,7 +1218,8 @@ fn quiesce_kills_an_orphaned_browser_without_escalation() {
     let server = &mut fixture.server;
     server
         .recovery
-        .test_hold_web_generation("A", web, Some(&fixture.root));
+        .test_launch_generation(&web_project, web, &fixture.root)
+        .unwrap();
     server
         .recovery
         .test_hold_removable_generation("B", scene, &fixture.root);
@@ -1730,7 +1710,7 @@ impl GroupPair {
         let intent = recovery.intents[GROUP_KEY];
         let mut running = generation(GROUP_KEY, RUNNING.request);
         running.intent = intent;
-        running.scope = Some(stand_in_child_scope(&scopes, "worker-900"));
+        running.scope = Some(stand_in_child_scope(&scopes, "worker-900", true));
         running.launch_pending = false;
         running.authorized = true;
         running.root_created = true;
@@ -1789,6 +1769,93 @@ fn killed() -> Value {
 #[cfg(target_os = "linux")]
 fn exited_zero() -> Value {
     json!({"kind":"exit-code","code":0})
+}
+
+/// The running generation of a Web group `@shared:desk`, registered through
+/// [`Recovery::register_group`] on stand-in scopes and launched.
+#[cfg(target_os = "linux")]
+fn running_web_group() -> GroupPair {
+    let mut fixture = Fixture::new();
+    let scopes = fixture.root.join("scopes");
+    fs::create_dir(&scopes).unwrap();
+    let mut owner = fixture.web_assignment("A");
+    owner.output = GROUP_KEY.into();
+    let recovery = &mut fixture.server.recovery;
+    recovery.test_capability(&scopes);
+    recovery.change_intent(GROUP_KEY).unwrap();
+    recovery
+        .register_group_with(&owner, RUNNING, stand_in_create(&scopes))
+        .unwrap();
+    recovery.test_launched(RUNNING);
+    GroupPair {
+        fixture,
+        scopes,
+        owner,
+    }
+}
+
+/// Decision `web/browser-scope-at-registration`: a Web group generation holds
+/// a browser scope from registration, its root outside; after close and the
+/// root's reap only the removal of the empty subtree proves the browser's
+/// end, and a late member nested in it holds that proof back.
+#[cfg(target_os = "linux")]
+#[test]
+fn web_group_generation_holds_browser_scope_and_proves_extinction() {
+    let mut pair = running_web_group();
+    let browser = pair.scopes.join(format!("web-{}", RUNNING.request));
+    let late = browser.join("wlr-web-0123456789abcdef0123456789abcdef.scope");
+    let recovery = pair.recovery();
+    assert_eq!(
+        recovery.hold(RUNNING),
+        Hold::Browser(format!("web-{}", RUNNING.request))
+    );
+    assert!(!recovery.fenced(RUNNING));
+    assert!(recovery.proves_extinction(RUNNING));
+    assert!(browser.is_dir());
+
+    fs::create_dir(&late).unwrap();
+    fs::write(late.join("cgroup.events"), "populated 1\n").unwrap();
+    recovery.close(RUNNING, "test retirement", Instant::now());
+    pair.reaped(RUNNING.request, None, killed());
+    let generation = pair
+        .recovery()
+        .generations
+        .get_mut(&RUNNING.request)
+        .unwrap();
+    assert!(!generation.scope.as_mut().unwrap().settle_empty().unwrap());
+    assert!(generation.extinct().unwrap().is_none());
+    assert!(browser.exists());
+
+    fs::remove_dir_all(&late).unwrap();
+    assert!(generation.scope.as_mut().unwrap().settle_empty().unwrap());
+    let proof = generation.extinct().unwrap().expect("browser end proven");
+    assert_eq!(proof.request, RUNNING.request);
+    assert_eq!(proof.identity["holds_root"], false);
+    assert!(!generation.unconfirmed_web());
+    assert!(!browser.exists());
+}
+
+/// A make-before-break candidate of a running Web group holds its own
+/// browser scope, not the running generation's.
+#[cfg(target_os = "linux")]
+#[test]
+fn web_group_candidate_holds_its_own_browser_scope() {
+    let mut pair = running_web_group();
+    pair.register().unwrap();
+    let scopes = pair.scopes.clone();
+    let recovery = pair.recovery();
+    assert_eq!(
+        recovery.hold(CANDIDATE),
+        Hold::Browser(format!("web-{}", CANDIDATE.request))
+    );
+    assert_ne!(recovery.hold(CANDIDATE), recovery.hold(RUNNING));
+    assert!(!recovery.fenced(CANDIDATE));
+    assert!(recovery.proves_extinction(CANDIDATE));
+    assert!(scopes.join(format!("web-{}", CANDIDATE.request)).is_dir());
+    assert_eq!(
+        recovery.generations[&CANDIDATE.request].role,
+        Role::Candidate
+    );
 }
 
 #[cfg(target_os = "linux")]
@@ -2144,7 +2211,7 @@ fn admission_refuses_a_scope_name_that_no_longer_names_the_held_group() {
     let scopes = fixture.root.join("scopes");
     fs::create_dir(&scopes).unwrap();
     let mut registered = generation("A", 1);
-    registered.scope = Some(stand_in_child_scope(&scopes, "worker-1"));
+    registered.scope = Some(stand_in_child_scope(&scopes, "worker-1", true));
     let procs = scopes.join("worker-1/cgroup.procs");
     fs::write(&procs, "").unwrap();
     let ticket = registered.ticket;

@@ -31,18 +31,15 @@ impl Capability {
         let epoch = random.iter().map(|byte| format!("{byte:02x}")).collect();
         Ok(Self { delegation, epoch })
     }
-    fn create(&self, request: u64) -> Result<Scope> {
-        self.create_scope(request, true)
-    }
-
+    /// The scope of generation `request`: one that holds the worker root, or
+    /// a browser scope beside it (decision `web/browser-scope-at-registration`).
     fn create_scope(&self, request: u64, holds_root: bool) -> Result<Scope> {
         let mut random = [0; 8];
         File::open("/dev/urandom")?.read_exact(&mut random)?;
         let nonce: String = random.iter().map(|byte| format!("{byte:02x}")).collect();
-        let prefix = if holds_root { "worker" } else { "web" };
         let group = cgroup::Group::create(
             &self.delegation,
-            &format!("{prefix}-{request}-{nonce}"),
+            &format!("{}-{nonce}", scope_name(request, holds_root)),
             &cgroup::GroupLimits::default(),
         )?;
         Ok(Scope {
@@ -51,6 +48,13 @@ impl Capability {
             holds_root,
         })
     }
+}
+
+/// The name of generation `request`'s scope before its nonce: `worker-` for a
+/// scope that holds the root, `web-` for a browser scope.
+fn scope_name(request: u64, holds_root: bool) -> String {
+    let prefix = if holds_root { "worker" } else { "web" };
+    format!("{prefix}-{request}")
 }
 
 /// What one generation's scope holds ([`Recovery::hold`]).
@@ -724,17 +728,20 @@ impl Recovery {
         })
     }
     pub(super) fn register(&mut self, assignment: &Assignment, ticket: Ticket) -> Result<()> {
-        self.register_role(assignment, ticket, Role::Ordinary, Capability::create)
+        self.register_role(assignment, ticket, Role::Ordinary, Capability::create_scope)
     }
-    /// Registers a generation of `assignment.output` in `role`; `create`
-    /// makes its held scope in the delegated service root (production:
-    /// [`Capability::create`]; CPU tests: a stand-in directory).
+    /// Registers a generation of `assignment.output` in `role`; with the
+    /// capability, `create` makes its held scope in the delegated service
+    /// root: one that holds the root of a Scene or Video worker, a browser
+    /// scope beside the root of a Web worker (decision
+    /// `web/browser-scope-at-registration`; production:
+    /// [`Capability::create_scope`]; CPU tests: a stand-in directory).
     fn register_role(
         &mut self,
         assignment: &Assignment,
         ticket: Ticket,
         role: Role,
-        create: impl FnOnce(&Capability, u64) -> Result<Scope>,
+        create: impl FnOnce(&Capability, u64, bool) -> Result<Scope>,
     ) -> Result<()> {
         // Every worker needs a registered generation before spawn
         // (decision `manager/sigterm-exit-reflects-cleanup`).
@@ -754,27 +761,20 @@ impl Recovery {
         let resolved =
             crate::project_selection::resolve(&assignment.project, &assignment.dependencies)?;
         let kind = resolved.project().kind();
-        let eligible = matches!(
-            kind,
-            wlr_content::ProjectKind::Scene | wlr_content::ProjectKind::Video
-        );
+        let web = kind == wlr_content::ProjectKind::Web;
         // Capability/create precedes prepare_controller_audio and every spawn.
-        let scope = if eligible {
-            match self
-                .capability
-                .as_ref()
-                .map(|capability| create(capability, ticket.request))
-                .transpose()
-            {
-                Ok(scope) => scope,
-                Err(error) => {
-                    self.unavailable = Some(bounded(&error));
-                    self.capability = None;
-                    return Err(error);
-                }
+        let scope = match self
+            .capability
+            .as_ref()
+            .map(|capability| create(capability, ticket.request, !web))
+            .transpose()
+        {
+            Ok(scope) => scope,
+            Err(error) => {
+                self.unavailable = Some(bounded(&error));
+                self.capability = None;
+                return Err(error);
             }
-        } else {
-            None
         };
         let intent = self.intents.get(&assignment.output).copied().unwrap_or(0);
         self.generations.insert(
@@ -784,7 +784,7 @@ impl Recovery {
                 ticket,
                 intent,
                 role,
-                web: kind == wlr_content::ProjectKind::Web,
+                web,
                 scope,
                 partial: None,
                 launch_pending: true,
@@ -804,48 +804,17 @@ impl Recovery {
         );
         Ok(())
     }
-    /// Holds the browser subtree of a Web launch admitted by the service epoch
-    /// (decision `web/browser-scope-in-generation`). The root remains in the
-    /// manager subgroup.
-    pub(super) fn attach_browser_scope(&mut self, ticket: Ticket) -> Result<Option<String>> {
-        self.attach_browser_scope_with(ticket, |capability, request| {
-            capability.create_scope(request, false)
-        })
-    }
-
-    fn attach_browser_scope_with(
-        &mut self,
-        ticket: Ticket,
-        create: impl FnOnce(&Capability, u64) -> Result<Scope>,
-    ) -> Result<Option<String>> {
-        let generation = self
-            .generations
-            .get_mut(&ticket.request)
-            .context("register generation before attaching browser scope")?;
-        ensure!(
-            generation.web && generation.launch_pending && generation.scope.is_none(),
-            "browser scope requires a pending Web launch without a scope"
-        );
-        let Some(capability) = &self.capability else {
-            return Ok(None);
-        };
-        match create(capability, ticket.request) {
-            Ok(scope) => {
-                let name = scope.group.name().to_owned();
-                generation.scope = Some(scope);
-                Ok(Some(name))
-            }
-            Err(error) => {
-                self.unavailable = Some(bounded(&error));
-                self.capability = None;
-                Err(error)
-            }
-        }
-    }
-
     pub(super) fn register_group(&mut self, assignment: &Assignment, ticket: Ticket) -> Result<()> {
+        self.register_group_with(assignment, ticket, Capability::create_scope)
+    }
+    fn register_group_with(
+        &mut self,
+        assignment: &Assignment,
+        ticket: Ticket,
+        create: impl FnOnce(&Capability, u64, bool) -> Result<Scope>,
+    ) -> Result<()> {
         self.require_group_capability()?;
-        self.register(assignment, ticket)?;
+        self.register_role(assignment, ticket, Role::Ordinary, create)?;
         self.require_held_scope(ticket)
     }
     /// A Shared generation without a held scope never reaches audio,
@@ -858,7 +827,7 @@ impl Recovery {
         if generation.scope.is_none() {
             generation.close("shared launch has no held generation scope", Instant::now());
             bail!(
-                "shared launch requires an actual held Scene generation scope before audio/bootstrap/child"
+                "shared launch requires an actual held generation scope before audio/bootstrap/child"
             );
         }
         Ok(())
@@ -1006,28 +975,25 @@ impl Recovery {
     /// The generation holds a manager scope whose extinction can be proven:
     /// a root scope or a browser scope.
     pub(super) fn proves_extinction(&self, ticket: Ticket) -> bool {
-        self.generations
-            .get(&ticket.request)
-            .is_some_and(|generation| generation.scope.is_some())
+        self.scope(ticket).is_some()
     }
     /// What the generation's scope holds: the worker root, the browser
     /// subtree of a Web launch with the scope's name, or nothing.
     pub(super) fn hold(&self, ticket: Ticket) -> Hold {
-        match self
-            .generations
-            .get(&ticket.request)
-            .and_then(|generation| generation.scope.as_ref())
-        {
+        match self.scope(ticket) {
             None => Hold::None,
             Some(scope) if scope.holds_root => Hold::Root,
             Some(scope) => Hold::Browser(scope.group.name().to_owned()),
         }
     }
+    /// The generation's scope holds its worker root.
     pub(super) fn fenced(&self, ticket: Ticket) -> bool {
+        self.scope(ticket).is_some_and(|scope| scope.holds_root)
+    }
+    fn scope(&self, ticket: Ticket) -> Option<&Scope> {
         self.generations
             .get(&ticket.request)
             .and_then(|generation| generation.scope.as_ref())
-            .is_some_and(|scope| scope.holds_root)
     }
     /// Also while a group switch is in progress (a candidate or superseded
     /// generation is held): that is not a settled quiesce.
@@ -1085,13 +1051,13 @@ impl Recovery {
         assignment: &Assignment,
         ticket: Ticket,
     ) -> Result<()> {
-        self.register_group_candidate_with(assignment, ticket, Capability::create)
+        self.register_group_candidate_with(assignment, ticket, Capability::create_scope)
     }
     fn register_group_candidate_with(
         &mut self,
         assignment: &Assignment,
         ticket: Ticket,
-        create: impl FnOnce(&Capability, u64) -> Result<Scope>,
+        create: impl FnOnce(&Capability, u64, bool) -> Result<Scope>,
     ) -> Result<()> {
         self.require_group_capability()?;
         let key = assignment.output.as_str();
@@ -1131,9 +1097,7 @@ impl Recovery {
         ticket: Ticket,
         parent: &Path,
     ) -> Result<()> {
-        self.register_group_candidate_with(assignment, ticket, |_, request| {
-            Ok(stand_in_child_scope(parent, &format!("worker-{request}")))
-        })
+        self.register_group_candidate_with(assignment, ticket, stand_in_create(parent))
     }
     /// The candidate generation `request` takes its group over when the
     /// old generation starts retiring (`RetiringOld`): the candidate becomes
@@ -2283,7 +2247,7 @@ impl Recovery {
     /// under its current intent, holding a stand-in scope (not kernel proof).
     #[cfg(all(test, target_os = "linux"))]
     pub(super) fn test_hold_generation(&mut self, output: &str, ticket: Ticket, root: &Path) {
-        self.test_hold_worker(output, ticket, Some(stand_in_scope(root)), false);
+        self.test_hold_worker(output, ticket, Some(stand_in_scope(root)));
     }
     /// CPU test input only: [`Self::test_hold_generation`] with a removable
     /// stand-in scope `parent/worker-<request>`: its retirement is proven and
@@ -2295,28 +2259,27 @@ impl Recovery {
         ticket: Ticket,
         parent: &Path,
     ) {
-        let scope = stand_in_child_scope(parent, &format!("worker-{}", ticket.request));
-        self.test_hold_worker(output, ticket, Some(scope), false);
+        let scope = stand_in_child_scope(parent, &scope_name(ticket.request, true), true);
+        self.test_hold_worker(output, ticket, Some(scope));
     }
-    /// CPU test input for a Web worker with its own or no held browser scope.
+    /// CPU test input only: a generation of `assignment` registered like
+    /// [`Self::register`] and launched. With the capability its scope is a
+    /// stand-in directory `parent/<worker|web>-<request>` of its kind.
     #[cfg(all(test, target_os = "linux"))]
-    pub(super) fn test_hold_web_generation(
+    pub(super) fn test_launch_generation(
         &mut self,
-        output: &str,
+        assignment: &Assignment,
         ticket: Ticket,
-        parent: Option<&Path>,
-    ) {
-        let scope = parent.map(|parent| {
-            let mut scope = stand_in_child_scope(parent, &format!("web-{}", ticket.request));
-            scope.holds_root = false;
-            scope
-        });
-        self.test_hold_worker(output, ticket, scope, true);
+        parent: &Path,
+    ) -> Result<()> {
+        self.register_role(assignment, ticket, Role::Ordinary, stand_in_create(parent))?;
+        self.test_launched(ticket);
+        Ok(())
     }
     /// Records a launched CPU worker whose child must be reaped without a scope.
     #[cfg(test)]
     pub(super) fn test_hold_unfenced_generation(&mut self, output: &str, ticket: Ticket) {
-        self.test_hold_worker(output, ticket, None, false);
+        self.test_hold_worker(output, ticket, None);
     }
     /// CPU test input only: a make-before-break candidate registered and
     /// launched next to the running generation of `assignment.output`.
@@ -2328,12 +2291,17 @@ impl Recovery {
         parent: &Path,
     ) -> Result<()> {
         self.test_register_group_candidate(assignment, ticket, parent)?;
+        self.test_launched(ticket);
+        Ok(())
+    }
+    /// The registered generation `ticket` spawned its root and finished launch.
+    #[cfg(all(test, target_os = "linux"))]
+    fn test_launched(&mut self, ticket: Ticket) {
         self.generations
             .get_mut(&ticket.request)
-            .expect("registered candidate")
+            .expect("registered generation")
             .root_created = true;
         self.launch_finished(ticket);
-        Ok(())
     }
     /// CPU test input only: generation `request` is no longer held.
     #[cfg(all(test, target_os = "linux"))]
@@ -2341,7 +2309,7 @@ impl Recovery {
         self.generations.remove(&request);
     }
     #[cfg(test)]
-    fn test_hold_worker(&mut self, output: &str, ticket: Ticket, scope: Option<Scope>, web: bool) {
+    fn test_hold_worker(&mut self, output: &str, ticket: Ticket, scope: Option<Scope>) {
         let intent = self.intents.get(output).copied().unwrap_or(0);
         self.generations.insert(
             ticket.request,
@@ -2350,7 +2318,7 @@ impl Recovery {
                 ticket,
                 intent,
                 role: Role::Ordinary,
-                web,
+                web: false,
                 scope,
                 partial: None,
                 launch_pending: false,
@@ -2484,7 +2452,7 @@ fn stand_in_scope(root: &Path) -> Scope {
 /// `cgroup.events`; it is removed like a kernel scope (not kernel proof),
 /// together with the interface files it wrote itself.
 #[cfg(all(test, target_os = "linux"))]
-fn stand_in_child_scope(parent: &Path, name: &str) -> Scope {
+fn stand_in_child_scope(parent: &Path, name: &str, holds_root: bool) -> Scope {
     let path = parent.join(name);
     fs::create_dir(&path).expect("test scope directory");
     fs::write(path.join("cgroup.events"), b"populated 0\n").expect("test scope events");
@@ -2493,7 +2461,21 @@ fn stand_in_child_scope(parent: &Path, name: &str) -> Scope {
         group: cgroup::Group::fixture(File::open(parent).expect("test scope parent"), name)
             .expect("test scope directory"),
         epoch: "CPU test removable scope".into(),
-        holds_root: true,
+        holds_root,
+    }
+}
+
+/// CPU test input only: the `create` of a registration
+/// ([`Capability::create_scope`]) making the stand-in scope
+/// `parent/<worker|web>-<request>` instead of a kernel cgroup.
+#[cfg(all(test, target_os = "linux"))]
+fn stand_in_create(parent: &Path) -> impl FnOnce(&Capability, u64, bool) -> Result<Scope> + '_ {
+    move |_, request, holds_root| {
+        Ok(stand_in_child_scope(
+            parent,
+            &scope_name(request, holds_root),
+            holds_root,
+        ))
     }
 }
 

@@ -254,6 +254,17 @@ impl Fixture {
         .assignments
         .remove(0)
     }
+    /// A Web project assigned to `output`.
+    pub(super) fn web_assignment(&self, output: &str) -> Assignment {
+        let assignment = self.assignment(output);
+        fs::write(
+            assignment.project.join("project.json"),
+            br#"{"type":"web","file":"index.html"}"#,
+        )
+        .unwrap();
+        fs::write(assignment.project.join("index.html"), b"<html></html>").unwrap();
+        assignment
+    }
     /// A Scene the topology planner can inspect without starting a renderer.
     pub(super) fn scene_assignment(&self, output: &str) -> Assignment {
         let assignment = self.assignment(output);
@@ -652,6 +663,34 @@ fn signal_interrupted_worker_wire_still_certifies_clean_quiesce() {
         serde_json::from_slice(&fixture.server.store.read().unwrap().unwrap()).unwrap();
     assert_eq!(actual["runtime_active"], false);
     assert_eq!(actual["revision"], saved["revision"].as_u64().unwrap() + 1);
+}
+
+#[cfg(target_os = "linux")]
+pub(super) fn revision_wait_unobserved(worker: &mut Worker) {
+    // This is still our unreaped Child: its reserved PID cannot be reused.
+    // A second wait-only pidfd makes the exit race deterministic WITHOUT reaping
+    // or updating Worker.exit before the production retirement path consumes it.
+    let pid = rustix::process::Pid::from_raw(worker.owned.id() as i32).unwrap();
+    let ready = rustix::process::pidfd_open(pid, rustix::process::PidfdFlags::empty()).unwrap();
+    let mut events = [rustix::event::PollFd::new(
+        &ready,
+        rustix::event::PollFlags::IN,
+    )];
+    assert_eq!(
+        rustix::event::poll(
+            &mut events,
+            Some(&rustix::event::Timespec {
+                tv_sec: 2,
+                tv_nsec: 0
+            })
+        )
+        .unwrap(),
+        1
+    );
+    assert!(
+        worker.exit.is_none(),
+        "controller has not observed the actual wait yet"
+    );
 }
 
 fn assert_killed(worker: &Worker) {
@@ -3778,13 +3817,7 @@ fn poll_worker_end(fixture: &mut Fixture, recovery_first: bool, empty_scope: Opt
 fn uncovered_unfenced_launch_requires_durable_epoch_invalidation_before_spawn() {
     for fail_sync in [false, true] {
         let mut fixture = Fixture::new();
-        let web = fixture.assignment("A");
-        fs::write(
-            web.project.join("project.json"),
-            br#"{"type":"web","file":"index.html"}"#,
-        )
-        .unwrap();
-        fs::write(web.project.join("index.html"), b"<html></html>").unwrap();
+        let web = fixture.web_assignment("A");
         fixture.install(vec![web.clone()]);
         let server = &mut fixture.server;
         server.service_epoch = Some(
@@ -8890,13 +8923,16 @@ fn destructive_web_candidate_failure_arms_the_retry_only_with_a_browser_scope() 
         let old = fixture.scene_assignment(OUTPUT);
         let next = Assignment {
             output: OUTPUT.into(),
-            ..fixture.scene_assignment("candidate")
+            ..fixture.web_assignment("candidate")
         };
         fixture.install(vec![old.clone()]);
         let (mut active, mut active_peer) = fixture.cpu_worker(OUTPUT);
         let (mut candidate, mut candidate_peer) = fixture.cpu_worker(OUTPUT);
         let server = &mut fixture.server;
-        server.recovery.test_capability(&fixture.root);
+        // Without delegation the Web candidate is registered without a scope.
+        if scoped {
+            server.recovery.test_capability(&fixture.root);
+        }
         active.ticket = prepare_independent_ticket(server, old);
         active.sequence = active.ticket.connection;
         server
@@ -8912,16 +8948,15 @@ fn destructive_web_candidate_failure_arms_the_retry_only_with_a_browser_scope() 
         server.enabled.insert(OUTPUT.into());
         server.desired.insert(OUTPUT.into(), next.clone());
 
-        candidate.ticket = prepare_independent_ticket(server, next);
+        candidate.ticket = prepare_independent_ticket(server, next.clone());
         candidate.stage = Stage::Prepared;
         candidate.sequence = candidate.ticket.connection;
         let request = candidate.ticket.request;
         let sequence = candidate.sequence;
-        server.recovery.test_hold_web_generation(
-            OUTPUT,
-            candidate.ticket,
-            scoped.then_some(fixture.root.as_path()),
-        );
+        server
+            .recovery
+            .test_launch_generation(&next, candidate.ticket, &fixture.root)
+            .unwrap();
         assert!(!server.recovery.fenced(candidate.ticket));
         assert_eq!(server.recovery.proves_extinction(candidate.ticket), scoped);
         server.candidates.insert(OUTPUT.into(), candidate);
@@ -8956,6 +8991,79 @@ fn destructive_web_candidate_failure_arms_the_retry_only_with_a_browser_scope() 
             "scoped={scoped}"
         );
     }
+}
+
+/// Decision `web/browser-scope-at-registration`: under a delegated service
+/// whose epoch no longer covers it, an Independent Web generation still holds
+/// its browser scope from registration and launches beneath it; after an
+/// unclean exit the removed empty scope proves the browser's end, so the
+/// output enters the restart backoff instead of waiting for `recover`.
+#[cfg(target_os = "linux")]
+#[test]
+fn independent_web_without_epoch_coverage_restarts_after_an_unclean_exit() {
+    use crate::manager::containment::WebContainment;
+    let mut fixture = Fixture::new();
+    let web = fixture.web_assignment("A");
+    let unresolved = Assignment {
+        project: fixture.root.join("missing-project"),
+        ..fixture.assignment("B")
+    };
+    fixture.install(vec![web.clone()]);
+    let bootstrap = |assignment: &Assignment| {
+        let config = Config {
+            assignments: vec![assignment.clone()],
+        };
+        json!({"config":serde_json::from_slice::<Value>(&config.encode().unwrap()).unwrap()})
+    };
+    let server = &mut fixture.server;
+    server.enabled.insert("A".into());
+    server.state.outputs.get_mut("A").unwrap().running = true;
+    server.recovery.test_capability(&fixture.root);
+    let mut epoch =
+        service_recovery::synthetic_bootstrap(&server.store, &server.directory, 100).unwrap();
+    // An earlier launch the epoch could not contain ended its coverage.
+    assert!(matches!(
+        epoch
+            .admit(&server.store, &unresolved, &bootstrap(&unresolved), false)
+            .unwrap(),
+        service_recovery::Admission::Unsupported
+    ));
+    assert_eq!(epoch.status()["coverage"], "unsupported-backend");
+    server.service_epoch = Some(epoch);
+
+    let (worker, _peer) = fixture.failing_worker("A");
+    let ticket = worker.ticket;
+    let scope = fixture.root.join(format!("web-{}", ticket.request));
+    let server = &mut fixture.server;
+    server
+        .recovery
+        .test_launch_generation(&web, ticket, &fixture.root)
+        .unwrap();
+    assert!(!server.recovery.fenced(ticket));
+    assert_eq!(
+        server
+            .launch_containment(&web, ticket, &bootstrap(&web))
+            .unwrap(),
+        Containment::Web(WebContainment::Beneath(format!("web-{}", ticket.request)))
+    );
+    server.active.insert("A".into(), worker);
+
+    let worker = server.active.get_mut("A").unwrap();
+    worker.owned.request_stop().unwrap();
+    revision_wait_unobserved(worker);
+    server.poll().unwrap();
+    assert!(!server.recovery.has_generation(ticket.request));
+    assert!(!scope.exists());
+    assert!(!server.recovery.shutdown_unclean());
+    assert!(server.restart_deadline(Instant::now()).is_some());
+    let episode = server.recovery.episode("A").unwrap();
+    assert!(episode.retry_pending() && !episode.awaits_recover());
+    let status = server.recovery.status();
+    assert_eq!(status["episodes"][0]["phase"], "backoff");
+    assert_eq!(
+        status["episodes"][0]["history"][0]["scope"]["holds_root"],
+        false
+    );
 }
 
 #[cfg(target_os = "linux")]
@@ -9996,6 +10104,21 @@ fn containment_keeps_every_reachable_bootstrap_combination() {
             Containment::Web(WebContainment::Beneath(scope.into())),
             vec![Web],
         ),
+        // Held since registration, with or without the epoch's coverage.
+        (
+            "Web beneath its browser scope without epoch",
+            Hold::Browser(scope.into()),
+            None,
+            Containment::Web(WebContainment::Beneath(scope.into())),
+            vec![Web],
+        ),
+        (
+            "Web beneath its browser scope, epoch ended",
+            Hold::Browser(scope.into()),
+            Some(Admission::Unsupported),
+            Containment::Web(WebContainment::Beneath(scope.into())),
+            vec![Web],
+        ),
     ];
     for (case, hold, admission, expected, permitted) in table {
         let containment = containment_of(hold.clone(), admission).unwrap();
@@ -10005,7 +10128,7 @@ fn containment_keeps_every_reachable_bootstrap_combination() {
             Some(Admission::Contained(kind)) => Some(kind),
             _ => None,
         };
-        let web = matches!(admission, Some(Admission::Web));
+        let web = matches!(admission, Some(Admission::Web)) || matches!(hold, Hold::Browser(_));
         for kind in [Scene, Video, Web] {
             let permits = containment.permits(kind).is_ok();
             assert_eq!(permits, permitted.contains(&kind), "{case}: {kind:?}");
@@ -10024,8 +10147,6 @@ fn containment_keeps_every_reachable_bootstrap_combination() {
     }
     for (hold, admission) in [
         (Hold::Root, Some(Admission::Web)),
-        (Hold::Browser(scope.into()), None),
-        (Hold::Browser(scope.into()), Some(Admission::Unsupported)),
         (
             Hold::Browser(scope.into()),
             Some(Admission::Contained(Scene)),

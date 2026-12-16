@@ -814,37 +814,38 @@ fn run_worker_launch(
 }
 
 /// The launch's [`Containment`] from what its generation scope holds and how
-/// the service epoch admitted it; every reachable pair has one value.
+/// the service epoch admitted it; every reachable pair has one value. A
+/// browser scope holds its Web launch whatever the epoch's coverage (decision
+/// `web/browser-scope-at-registration`).
 fn containment_of(
     hold: owned_scope::Hold,
     admission: Option<service_recovery::Admission>,
 ) -> Result<Containment> {
     use crate::manager::containment::{NativeKind, WebContainment};
+    use owned_scope::Hold;
     use service_recovery::Admission;
-    let (admitted, web) =
-        match admission {
-            Some(Admission::Contained(kind)) => (
-                Some(NativeKind::of(kind).with_context(|| {
-                    format!("service epoch admitted an uncontained kind {kind:?}")
-                })?),
-                false,
-            ),
-            Some(Admission::Web) => (None, true),
-            Some(Admission::Unsupported) | None => (None, false),
-        };
-    match (hold, web) {
-        (owned_scope::Hold::None, false) if admitted.is_none() => Ok(Containment::Open),
-        (owned_scope::Hold::None, false) => Containment::native(false, admitted),
-        (owned_scope::Hold::Root, false) => Containment::native(true, admitted),
-        (owned_scope::Hold::None, true) => Ok(Containment::Web(WebContainment::Service)),
-        (owned_scope::Hold::Browser(scope), true) => {
+    let contained = |kind| {
+        NativeKind::of(kind)
+            .with_context(|| format!("service epoch admitted an uncontained kind {kind:?}"))
+    };
+    match (hold, admission) {
+        (Hold::Browser(scope), None | Some(Admission::Web | Admission::Unsupported)) => {
             Ok(Containment::Web(WebContainment::Beneath(scope)))
         }
-        (owned_scope::Hold::Root, true) => {
+        (Hold::Browser(_), Some(Admission::Contained(kind))) => {
+            bail!("a browser scope holds a Web launch, not a contained {kind:?} launch")
+        }
+        (Hold::Root, Some(Admission::Web)) => {
             bail!("a Web launch cannot hold its worker root in the generation scope")
         }
-        (owned_scope::Hold::Browser(_), false) => {
-            bail!("a browser scope requires the epoch's Web admission")
+        (Hold::None, Some(Admission::Web)) => Ok(Containment::Web(WebContainment::Service)),
+        (Hold::None, None | Some(Admission::Unsupported)) => Ok(Containment::Open),
+        (Hold::None, Some(Admission::Contained(kind))) => {
+            Containment::native(false, Some(contained(kind)?))
+        }
+        (Hold::Root, None | Some(Admission::Unsupported)) => Containment::native(true, None),
+        (Hold::Root, Some(Admission::Contained(kind))) => {
+            Containment::native(true, Some(contained(kind)?))
         }
     }
 }
@@ -5135,21 +5136,16 @@ impl Server {
             .transpose()
     }
 
-    /// What holds this launch (decision `manager/launch-containment-one-value`): the generation's
-    /// scope and the service epoch's admission, with the browser scope of
-    /// an admitted Web launch.
+    /// What holds this launch (decision `manager/launch-containment-one-value`): the scope its
+    /// generation holds since registration and the service epoch's admission.
     fn launch_containment(
         &mut self,
         assignment: &Assignment,
         ticket: Ticket,
         message: &Value,
     ) -> Result<Containment> {
-        let root_scoped = self.recovery.hold(ticket) == owned_scope::Hold::Root;
+        let root_scoped = self.recovery.fenced(ticket);
         let admission = self.admit_service_launch(assignment, message, root_scoped)?;
-        if matches!(admission, Some(service_recovery::Admission::Web)) {
-            // Its name reaches the bootstrap through `hold` below.
-            self.recovery.attach_browser_scope(ticket)?;
-        }
         containment_of(self.recovery.hold(ticket), admission)
     }
 
