@@ -706,7 +706,7 @@ impl FrameSender {
             }
             _ => return Err(WebError::Limit("invalid frame publication pixels")),
         };
-        if header.kind != 1 {
+        if header.kind != crate::cef_ipc::Kind::Frame {
             return Err(WebError::Limit("invalid frame publication"));
         }
         // Reserve BEFORE creation: Preparing, unsent, in-flight and host partial-copy
@@ -1017,16 +1017,22 @@ impl FrameChannel {
     pub(crate) fn unread(&self) -> bool {
         !self.closed && io::ioctl_fionread(&self.socket).is_ok_and(|bytes| bytes > 0)
     }
-    /// Reads the ready records into the inboxes of the `open` views. A record
-    /// for an issued view that is no longer open (numbered up to `issued`) is
-    /// dropped with its memfd: the helper wrote it before it learned of the
-    /// closing. A record for a view never issued is a protocol violation, as
-    /// is a view inbox overflowing its credits.
-    pub(crate) fn drain(
+    /// Reads the ready records into the inboxes of the `open` views (at most
+    /// [`crate::cef_ipc::MAX_VIEWS`]). A record for an issued view that is no
+    /// longer open (numbered up to `issued`) is dropped with its memfd: the
+    /// helper wrote it before it learned of the closing. A record for a view
+    /// never issued is a protocol violation, as is a view inbox overflowing
+    /// its credits.
+    pub(crate) fn drain<'a>(
         &mut self,
-        open: &mut [&mut FrameReceiver],
+        open: impl IntoIterator<Item = &'a mut FrameReceiver>,
         issued: CefViewId,
     ) -> Result<(), WebError> {
+        let mut receivers: [Option<&mut FrameReceiver>; crate::cef_ipc::MAX_VIEWS] =
+            Default::default();
+        for (slot, receiver) in receivers.iter_mut().zip(open) {
+            *slot = Some(receiver);
+        }
         for _ in 0..DRAIN_PACKETS {
             if self.closed {
                 break;
@@ -1045,7 +1051,11 @@ impl FrameChannel {
             if view > issued {
                 return Err(WebError::Limit("frame record for an unissued view"));
             }
-            if let Some(receiver) = open.iter_mut().find(|receiver| receiver.view == view) {
+            if let Some(receiver) = receivers
+                .iter_mut()
+                .flatten()
+                .find(|receiver| receiver.view == view)
+            {
                 receiver.inbox.push(record)?;
             }
         }
@@ -1261,6 +1271,10 @@ impl FrameReceiver {
             self.flush_ack(channel)?;
         }
         Ok(())
+    }
+    /// The consumer holds a paint of this view it has not returned.
+    pub(crate) fn lends_paint(&self) -> bool {
+        self.lent.is_some()
     }
     /// A record of this view waits in its inbox or a paint is being copied.
     /// Records of other views and records the channel has not read yet do not count.
@@ -1703,7 +1717,7 @@ impl OneViewReceiver {
     }
     pub(crate) fn drain(&mut self) -> Result<(), WebError> {
         let issued = self.receiver.view;
-        self.channel.drain(&mut [&mut self.receiver], issued)
+        self.channel.drain([&mut self.receiver], issued)
     }
     pub(crate) fn poll(
         &mut self,
@@ -2447,7 +2461,7 @@ mod tests {
             let baseline = count();
             let file = test_file(4, SEALS);
             assert!(send(&helper, &notice().encode(false), Some(&file)).unwrap());
-            channel.drain(&mut [&mut open], second_view()).unwrap();
+            channel.drain([&mut open], second_view()).unwrap();
             assert!(open.inbox.is_empty());
             drop(file);
             assert_eq!(count(), baseline, "closed-view memfd leaked");
@@ -2457,7 +2471,7 @@ mod tests {
                 ..notice()
             };
             assert!(send(&helper, &unissued.encode(false), Some(&file)).unwrap());
-            assert!(channel.drain(&mut [&mut open], second_view()).is_err());
+            assert!(channel.drain([&mut open], second_view()).is_err());
             drop(file);
             assert_eq!(count(), baseline, "unissued-view memfd leaked");
             let file = test_file(4, SEALS);
@@ -2472,7 +2486,7 @@ mod tests {
             }
             drop(file);
             assert!(matches!(
-                channel.drain(&mut [&mut open], second_view()),
+                channel.drain([&mut open], second_view()),
                 Err(WebError::Limit("frame credit exceeded"))
             ));
             drop(open); // The two accepted frames close with their inbox.
@@ -2483,14 +2497,13 @@ mod tests {
 
     fn header(width: u32, height: u32, sequence: u64, generation: u64) -> Header {
         Header {
-            kind: 1,
+            kind: crate::cef_ipc::Kind::Frame,
             generation,
             sequence,
             nanos: sequence,
             width,
             height,
             payload: frame_bytes(width, height).unwrap() as u32,
-            view: None,
         }
     }
     fn publish(sender: &mut OneViewSender, h: Header, value: u8) {
@@ -3886,7 +3899,7 @@ mod tests {
         }
         fn drain(&mut self) -> Result<(), WebError> {
             let [first, second] = &mut self.receivers;
-            self.channel.drain(&mut [first, second], second_view())
+            self.channel.drain([first, second], second_view())
         }
         fn publish(&mut self, view: usize, h: Header, value: u8) {
             self.senders[view]
@@ -4090,7 +4103,7 @@ mod tests {
             .encode(),
             &[],
         );
-        channel.drain(&mut [&mut open], second_view()).unwrap();
+        channel.drain([&mut open], second_view()).unwrap();
         assert_eq!(open.inbox.records.len(), 1, "only view 2's record is kept");
         assert!(!channel.unread());
 
@@ -4100,7 +4113,7 @@ mod tests {
         };
         raw_packet(&helper, &unissued.encode(), &[]);
         assert!(matches!(
-            channel.drain(&mut [&mut open], second_view()),
+            channel.drain([&mut open], second_view()),
             Err(WebError::Limit("frame record for an unissued view"))
         ));
     }

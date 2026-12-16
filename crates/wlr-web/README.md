@@ -14,13 +14,23 @@ asset access. A bounded HTTP server serves the project only inside the private n
 namespace; no host HTTP port is opened. The first delivered frame follows the authored
 main-document load, including legitimately black documents.
 
-A `CefInstance` owns the helper process tree and its one browser page. Process-wide
-operations (`poll_audio`, user properties, media, spectrum, recovery, `stop`) are
-`CefInstance` methods; the page is reached through borrowed handles: `view()` returns
-a `CefView` for observed page state (`generation`, `document_state`, `activation_state`,
-`pointer_target`, `paint_update_waiting`, `browser_activity`) and `view_mut()` returns a
-`CefViewMut` for page actions (`poll_frame`, `recycle_paint`, `resize`, `resize_viewport`,
-`request_browser_activity`, `inject_pointer`, `cancel_pointer`).
+A `CefInstance` owns the helper process tree and the browser pages of one wallpaper, its
+views. The launch opens `CefViewId::FIRST`; `create_view(viewport)` opens another page of
+the same project on the CPU frame path (at most five views hold places, a closed view's
+place frees once its browser is gone) and returns its number, never reused in the
+instance; `close_view(id)` closes one, never the last, and only after its held paint
+was returned. Process-wide operations (`poll_audio`, user properties, media, spectrum,
+recovery, `stop`) are `CefInstance` methods; property and media updates reach every view,
+spectrum levels are shared by all views, and only the first view is heard. A page is
+reached by number through borrowed handles: `view(id)` returns a `CefView` for observed
+page state (`generation`, `document_state`, `activation_state`, `pointer_target`,
+`paint_update_waiting`, `browser_activity`, `user_property_state`) and `view_mut(id)`
+returns a `CefViewMut` for page actions (`poll_frame`, `recycle_paint`, `resize`,
+`resize_viewport`, `request_browser_activity`, `inject_pointer`, `cancel_pointer`); both
+are `None` for a view that is not open, and `view_ids()` lists the open ones. Servicing
+any view files the statuses and frames of every view, so each view's waiting state is
+current whichever is polled next. Recovery recreates the instance with one view,
+`CefViewId::FIRST`.
 
 `poll_frame()` returns `Pending`, an owned `OwnedPaint`, or `Stopped`. Each frame is
 opaque, top-left, tightly packed BGRA8 with sRGB RGB, a monotonic sequence, viewport
@@ -61,7 +71,7 @@ other malformed bool values fail. General host keys/imported file URIs and direc
 callbacks remain outside this phase. Nonempty file/directory values are Unsupported.
 NoListener permits readiness0, retains FULL and retries at250/500/1000/2000ms coarse
 backoff for delayed authored attachment. Only synchronous callback completion is
-Applied; not Promise/async side effects or paint. `user_property_state()` is a cached
+Applied; not Promise/async side effects or paint. A view's `user_property_state()` is a cached
 independent ACK observation and cannot open paint Ready. The per-document paint
 property axis stays0 until Applied, resets0 only for a strictly newer document, and
 is monotonic within one document. A matching new Pending/P/Q FULL establishes the

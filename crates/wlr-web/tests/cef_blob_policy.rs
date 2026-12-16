@@ -27,7 +27,8 @@ fn blob_script_chain_completes_while_data_remote_eval_and_function_are_csp_block
             session.diagnostics()
         );
         match session
-            .view_mut()
+            .view_mut(wlr_web::CefViewId::FIRST)
+            .unwrap()
             .poll_frame()
             .expect("actual CEF paint stream")
         {
@@ -43,7 +44,8 @@ fn blob_script_chain_completes_while_data_remote_eval_and_function_are_csp_block
                     .iter()
                     .all(|pixel| *pixel == [67, 157, 19, 255]);
                 session
-                    .view_mut()
+                    .view_mut(wlr_web::CefViewId::FIRST)
+                    .unwrap()
                     .recycle_paint(frame)
                     .expect("return bounded paint lease");
                 if complete {
@@ -59,7 +61,11 @@ fn blob_script_chain_completes_while_data_remote_eval_and_function_are_csp_block
     }
     session.stop().expect("normal owned helper stop");
     assert!(matches!(
-        session.view_mut().poll_frame().unwrap(),
+        session
+            .view_mut(wlr_web::CefViewId::FIRST)
+            .unwrap()
+            .poll_frame()
+            .unwrap(),
         CefPoll::Stopped
     ));
 }

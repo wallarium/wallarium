@@ -512,14 +512,13 @@ pub(crate) fn bootstrap() -> Result<(), WebError> {
     // The ready header is written only after reading actual kernel limits. No CEF
     // library, browser code or project asset is loaded in this trusted bootstrap.
     let ready = Header {
-        kind: 2,
+        kind: crate::cef_ipc::Kind::ScopeReady,
         generation: 1,
         sequence: u64::from(std::process::id()),
         nanos: 0,
         width: 0,
         height: 0,
         payload: 0,
-        view: None,
     }
     .encode();
     {

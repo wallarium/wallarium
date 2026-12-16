@@ -68,14 +68,13 @@ impl PcmSender {
                     (block.samples.len() / 2 - *offset).min(crate::PCM_CHUNK_FRAMES);
                 let payload = self.packet_frames * 8;
                 let header = Header {
-                    kind: 4,
+                    kind: crate::cef_ipc::Kind::Pcm,
                     generation: self.generation,
                     sequence: self.sequence,
                     nanos: crate::audio::pcm_nanos(self.frames)?,
                     width: 48000,
                     height: self.packet_frames as u32,
                     payload: payload as u32,
-                    view: None,
                 };
                 self.wire.extend_from_slice(&header.encode());
                 for sample in &block.samples[*offset * 2..(*offset + self.packet_frames) * 2] {

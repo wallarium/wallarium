@@ -119,16 +119,21 @@ fn authored(session: &mut CefInstance, revision: u64, after: u64, flag: bool) ->
             session.diagnostics()
         );
         match session
-            .view_mut()
+            .view_mut(wlr_web::CefViewId::FIRST)
+            .unwrap()
             .poll_frame()
             .expect("live import session")
         {
             CefPoll::Frame(frame) => {
-                let current = matches!(session.view().document_state(),CefDocumentState::Ready{identity,through_sequence} if frame.source_identity()==Some(identity)&&frame.sequence>=through_sequence&&identity.property_revision().get()==revision);
+                let current = matches!(session.view(wlr_web::CefViewId::FIRST).unwrap().document_state(),CefDocumentState::Ready{identity,through_sequence} if frame.source_identity()==Some(identity)&&frame.sequence>=through_sequence&&identity.property_revision().get()==revision);
                 if current && frame.sequence > after && matches(&frame, flag) {
                     return frame;
                 }
-                session.view_mut().recycle_paint(frame).unwrap();
+                session
+                    .view_mut(wlr_web::CefViewId::FIRST)
+                    .unwrap()
+                    .recycle_paint(frame)
+                    .unwrap();
             }
             CefPoll::Pending => std::thread::sleep(Duration::from_millis(1)),
             CefPoll::Stopped => panic!("stopped before imported image"),
@@ -179,7 +184,11 @@ fn resolved_png_callback_url_and_bool_update_retain_authored_pixels() {
     let initial = authored(&mut session, 1, 0, true);
     gpu_equal(&gpu, &mut renderer, &initial);
     let sequence = initial.sequence;
-    session.view_mut().recycle_paint(initial).unwrap();
+    session
+        .view_mut(wlr_web::CefViewId::FIRST)
+        .unwrap()
+        .recycle_paint(initial)
+        .unwrap();
     let updated = fixture.resolved(false);
     assert_eq!(
         session
@@ -190,7 +199,11 @@ fn resolved_png_callback_url_and_bool_update_retain_authored_pixels() {
     );
     let changed = authored(&mut session, 2, sequence, false);
     gpu_equal(&gpu, &mut renderer, &changed);
-    session.view_mut().recycle_paint(changed).unwrap();
+    session
+        .view_mut(wlr_web::CefViewId::FIRST)
+        .unwrap()
+        .recycle_paint(changed)
+        .unwrap();
     session.stop().unwrap();
     session.stop().unwrap();
     println!(
@@ -213,11 +226,16 @@ fn uniform_ready_revision(
             "plain prototype readiness: {}",
             session.diagnostics()
         );
-        match session.view_mut().poll_frame().expect("plain source") {
+        match session
+            .view_mut(wlr_web::CefViewId::FIRST)
+            .unwrap()
+            .poll_frame()
+            .expect("plain source")
+        {
             CefPoll::Frame(frame) => {
                 assert_eq!((frame.width, frame.height, frame.stride), (128, 96, 512));
                 assert_eq!(frame.pixels.len(), 128 * 96 * 4);
-                let ready = matches!(session.view().document_state(),CefDocumentState::Ready{identity,through_sequence} if frame.source_identity()==Some(identity)&&frame.sequence>=through_sequence&&identity.property_revision().get()==revision);
+                let ready = matches!(session.view(wlr_web::CefViewId::FIRST).unwrap().document_state(),CefDocumentState::Ready{identity,through_sequence} if frame.source_identity()==Some(identity)&&frame.sequence>=through_sequence&&identity.property_revision().get()==revision);
                 if ready
                     && frame
                         .pixels
@@ -228,7 +246,11 @@ fn uniform_ready_revision(
                 {
                     return frame;
                 }
-                session.view_mut().recycle_paint(frame).unwrap();
+                session
+                    .view_mut(wlr_web::CefViewId::FIRST)
+                    .unwrap()
+                    .recycle_paint(frame)
+                    .unwrap();
             }
             CefPoll::Pending => std::thread::sleep(Duration::from_millis(1)),
             CefPoll::Stopped => panic!("plain source stopped"),
@@ -252,7 +274,11 @@ fn exact_file_prefix_image_aliases_load_and_plain_descriptor_stays_native() {
     .unwrap();
     let frame = uniform_ready(&mut plain, [11, 39, 71, 255]);
     gpu_equal(&gpu, &mut renderer, &frame);
-    plain.view_mut().recycle_paint(frame).unwrap();
+    plain
+        .view_mut(wlr_web::CefViewId::FIRST)
+        .unwrap()
+        .recycle_paint(frame)
+        .unwrap();
     plain.stop().unwrap();
     plain.stop().unwrap();
     let resolved = fixture.resolved(true);
@@ -269,7 +295,11 @@ fn exact_file_prefix_image_aliases_load_and_plain_descriptor_stays_native() {
     let initial = authored(&mut session, 1, 0, true);
     gpu_equal(&gpu, &mut renderer, &initial);
     let sequence = initial.sequence;
-    session.view_mut().recycle_paint(initial).unwrap();
+    session
+        .view_mut(wlr_web::CefViewId::FIRST)
+        .unwrap()
+        .recycle_paint(initial)
+        .unwrap();
     let updated = fixture.resolved(false);
     assert_eq!(
         session
@@ -280,7 +310,11 @@ fn exact_file_prefix_image_aliases_load_and_plain_descriptor_stays_native() {
     );
     let changed = authored(&mut session, 2, sequence, false);
     gpu_equal(&gpu, &mut renderer, &changed);
-    session.view_mut().recycle_paint(changed).unwrap();
+    session
+        .view_mut(wlr_web::CefViewId::FIRST)
+        .unwrap()
+        .recycle_paint(changed)
+        .unwrap();
     session.stop().unwrap();
     session.stop().unwrap();
     println!(
@@ -336,14 +370,23 @@ fn jpeg_authored(session: &mut CefInstance, flag: bool, after_document: u64) -> 
             "JPEG authored full-frame/reload: {}",
             session.diagnostics()
         );
-        match session.view_mut().poll_frame().unwrap() {
+        match session
+            .view_mut(wlr_web::CefViewId::FIRST)
+            .unwrap()
+            .poll_frame()
+            .unwrap()
+        {
             CefPoll::Frame(frame) => {
-                let ready = matches!(session.view().document_state(),CefDocumentState::Ready{identity,through_sequence}
+                let ready = matches!(session.view(wlr_web::CefViewId::FIRST).unwrap().document_state(),CefDocumentState::Ready{identity,through_sequence}
                     if frame.source_identity()==Some(identity)&&frame.sequence>=through_sequence&&identity.document_revision().get()>after_document);
                 if ready && jpeg_matches(&frame, flag) {
                     return frame;
                 }
-                session.view_mut().recycle_paint(frame).unwrap();
+                session
+                    .view_mut(wlr_web::CefViewId::FIRST)
+                    .unwrap()
+                    .recycle_paint(frame)
+                    .unwrap();
             }
             CefPoll::Pending => std::thread::sleep(Duration::from_millis(1)),
             CefPoll::Stopped => panic!("JPEG helper stopped before authored pixels"),
@@ -369,13 +412,21 @@ fn resolved_jpeg_pattern_pixels_literal_marker_and_actual_same_origin_reload() {
     .unwrap();
     let initial = jpeg_authored(&mut session, true, 0);
     let document = initial.source_identity().unwrap().document_revision().get();
-    session.view_mut().recycle_paint(initial).unwrap();
+    session
+        .view_mut(wlr_web::CefViewId::FIRST)
+        .unwrap()
+        .recycle_paint(initial)
+        .unwrap();
     let updated = fixture.resolved_image(false, "files/selected.jpeg");
     session
         .update_user_properties(updated.properties())
         .unwrap();
     let reloaded = jpeg_authored(&mut session, false, document);
-    session.view_mut().recycle_paint(reloaded).unwrap();
+    session
+        .view_mut(wlr_web::CefViewId::FIRST)
+        .unwrap()
+        .recycle_paint(reloaded)
+        .unwrap();
     session.stop().unwrap();
 }
 
@@ -398,7 +449,11 @@ fn exact_imported_image_set_attribute_aliases_preserve_native_dom_semantics() {
     .unwrap();
     let frame = uniform_ready(&mut plain, [11, 39, 71, 255]);
     gpu_equal(&gpu, &mut renderer, &frame);
-    plain.view_mut().recycle_paint(frame).unwrap();
+    plain
+        .view_mut(wlr_web::CefViewId::FIRST)
+        .unwrap()
+        .recycle_paint(frame)
+        .unwrap();
     plain.stop().unwrap();
     plain.stop().unwrap();
     let resolved = fixture.resolved(true);
@@ -412,7 +467,11 @@ fn exact_imported_image_set_attribute_aliases_preserve_native_dom_semantics() {
     let initial = authored(&mut session, 1, 0, true);
     gpu_equal(&gpu, &mut renderer, &initial);
     let sequence = initial.sequence;
-    session.view_mut().recycle_paint(initial).unwrap();
+    session
+        .view_mut(wlr_web::CefViewId::FIRST)
+        .unwrap()
+        .recycle_paint(initial)
+        .unwrap();
     let updated = fixture.resolved(false);
     assert_eq!(
         session
@@ -423,7 +482,11 @@ fn exact_imported_image_set_attribute_aliases_preserve_native_dom_semantics() {
     );
     let changed = authored(&mut session, 2, sequence, false);
     gpu_equal(&gpu, &mut renderer, &changed);
-    session.view_mut().recycle_paint(changed).unwrap();
+    session
+        .view_mut(wlr_web::CefViewId::FIRST)
+        .unwrap()
+        .recycle_paint(changed)
+        .unwrap();
     session.stop().unwrap();
     session.stop().unwrap();
     println!(
@@ -477,7 +540,11 @@ fn same_origin_fetch_and_xhr_deliver_json_and_deny_foreign_connect() {
     // This is transport/HTML proof, never audible playback or browser seek proof.
     let frame = uniform_ready_revision(&mut session, [231, 101, 17, 255], 1);
     gpu_equal(&gpu, &mut renderer, &frame);
-    session.view_mut().recycle_paint(frame).unwrap();
+    session
+        .view_mut(wlr_web::CefViewId::FIRST)
+        .unwrap()
+        .recycle_paint(frame)
+        .unwrap();
     session.stop().unwrap();
     session.stop().unwrap();
 }

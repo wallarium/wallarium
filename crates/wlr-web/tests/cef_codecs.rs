@@ -96,14 +96,16 @@ fn decoded_stereo(entry: &str, codec: &str) {
             samples.extend_from_slice(&block.samples[..remaining.min(block.samples.len())]);
         }
         if let CefPoll::Frame(frame) = session
-            .view_mut()
+            .view_mut(wlr_web::CefViewId::FIRST)
+            .unwrap()
             .poll_frame()
             .expect("paint alongside codec PCM")
         {
             assert_eq!((frame.width, frame.height), (128, 128));
             paints += 1;
             session
-                .view_mut()
+                .view_mut(wlr_web::CefViewId::FIRST)
+                .unwrap()
                 .recycle_paint(frame)
                 .expect("return immutable canvas");
         }

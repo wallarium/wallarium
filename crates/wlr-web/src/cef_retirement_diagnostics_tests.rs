@@ -169,8 +169,12 @@ fn old_record_does_not_identify_new_failed_owner_and_unpainted_owner_keeps_conte
     let old_identity = old.identity();
     let mut new = owner("new still retained");
     new.instance.epoch = 7;
-    new.view.generation = 19;
-    let new_identity = new.view().document_state().identity();
+    new.views.open[0].generation = 19;
+    let new_identity = new
+        .view(crate::CefViewId::FIRST)
+        .unwrap()
+        .document_state()
+        .identity();
     let mut retired = RetirementDiagnostics::default();
     retired.push(old);
     let mut handle = CefRecovery {
@@ -206,7 +210,7 @@ fn old_record_does_not_identify_new_failed_owner_and_unpainted_owner_keeps_conte
     // Separate unpainted startup/cancel owner must retain explicit session context.
     let mut unpainted = owner("no copied paint");
     unpainted.instance.epoch = 3;
-    unpainted.view.generation = 11;
+    unpainted.views.open[0].generation = 11;
     let instance = unpainted.instance.id;
     let mut pending = work(unpainted);
     pending.run(&AtomicBool::new(true));

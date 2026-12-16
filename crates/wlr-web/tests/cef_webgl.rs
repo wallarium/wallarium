@@ -279,7 +279,8 @@ fn observe(
     let mut first = None;
     while Instant::now() < deadline {
         match session
-            .view_mut()
+            .view_mut(wlr_web::CefViewId::FIRST)
+            .unwrap()
             .poll_frame()
             .map_err(|error| format!("CEF poll: {error}; {}", session.diagnostics()))?
         {
@@ -292,7 +293,10 @@ fn observe(
                             WIDTH as u32,
                             HEIGHT as u32,
                             WIDTH * 4,
-                            session.view().generation(),
+                            session
+                                .view(wlr_web::CefViewId::FIRST)
+                                .unwrap()
+                                .generation(),
                         )
                     {
                         return Err("wrong native physical geometry/stride/generation".into());
@@ -330,7 +334,8 @@ fn observe(
                     }
                 })();
                 let recycled = session
-                    .view_mut()
+                    .view_mut(wlr_web::CefViewId::FIRST)
+                    .unwrap()
                     .recycle_paint(frame)
                     .map_err(|error| format!("return immutable lease: {error}"));
                 recycled?;

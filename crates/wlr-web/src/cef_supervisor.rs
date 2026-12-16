@@ -88,20 +88,19 @@ impl Record {
             }
         };
         Header {
-            kind: 7,
+            kind: crate::cef_ipc::Kind::Supervisor,
             generation: u64::from(self.pid),
             sequence: VERSION | phase | (cause_bits(self.cause) << 6),
             nanos: self.deadline,
             width: 0,
             height: 0,
             payload: 0,
-            view: None,
         }
     }
     fn decode(header: Header) -> Result<Self, WebError> {
         let bits = header.sequence;
         let pid = u32::try_from(header.generation).map_err(|_| invalid())?;
-        if header.kind != 7
+        if header.kind != crate::cef_ipc::Kind::Supervisor
             || pid == 0
             || bits & !MASK != 0
             || bits & 15 != VERSION

@@ -34,7 +34,8 @@ fn spaces_unicode_and_literal_percent_resources_execute_in_their_exact_namespace
                 session.diagnostics()
             );
             match session
-                .view_mut()
+                .view_mut(wlr_web::CefViewId::FIRST)
+                .unwrap()
                 .poll_frame()
                 .expect("rooted URL execution")
             {
@@ -46,7 +47,13 @@ fn spaces_unicode_and_literal_percent_resources_execute_in_their_exact_namespace
         assert_eq!([frame.width, frame.height], [128, 96]);
         assert_eq!(frame.stride, 128 * 4);
         assert_eq!(frame.pixels.len(), 128 * 96 * 4);
-        assert_eq!(frame.generation, session.view().generation());
+        assert_eq!(
+            frame.generation,
+            session
+                .view(wlr_web::CefViewId::FIRST)
+                .unwrap()
+                .generation()
+        );
         assert!(frame.sequence > sequence);
         sequence = frame.sequence;
         assert!(
@@ -82,7 +89,11 @@ fn spaces_unicode_and_literal_percent_resources_execute_in_their_exact_namespace
                 .all(|pixel| *pixel == [19, 79, 157, 255])
         );
         println!("URL namespace {phase} seq={sequence} literal15scripts + exactGPU PASS");
-        session.view_mut().recycle_paint(frame).unwrap();
+        session
+            .view_mut(wlr_web::CefViewId::FIRST)
+            .unwrap()
+            .recycle_paint(frame)
+            .unwrap();
     }
     session.stop().expect("bounded URL test retirement");
 }

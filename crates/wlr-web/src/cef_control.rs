@@ -1,43 +1,150 @@
-//! Fixed latest-unsent priority controls, never a general command queue.
+//! Host controls that must reach the helper before any other message: view
+//! lifecycle commands in their order, then the latest unsent state of each view
+//! and of the instance.
 use crate::{
-    WebError, audio::SPECTRUM_CONTROL_BYTES, cef_activity::CONTROL_BYTES as ACTIVITY_BYTES,
-    cef_ipc::VIEWPORT_BYTES,
+    CefViewId, WebError,
+    audio::SPECTRUM_CONTROL_BYTES,
+    cef_activity::CONTROL_BYTES as ACTIVITY_BYTES,
+    cef_ipc::{CLOSE_VIEW_BYTES, CREATE_VIEW_BYTES, MAX_VIEWS, VIEWPORT_BYTES},
 };
+use std::collections::VecDeque;
 use std::fs::File;
 use std::io::{ErrorKind, Write};
-#[derive(Debug, Default)]
-pub(crate) struct Priority {
+
+/// A `WLVC` or `WLVX`, sent in the order the host issued them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Lifecycle {
+    Create([u8; CREATE_VIEW_BYTES]),
+    Close([u8; CLOSE_VIEW_BYTES]),
+}
+impl Lifecycle {
+    fn bytes(&self) -> &[u8] {
+        match self {
+            Self::Create(bytes) => bytes,
+            Self::Close(bytes) => bytes,
+        }
+    }
+}
+
+/// The latest unsent viewport and activity of one view.
+#[derive(Debug)]
+struct ViewSlots {
+    view: CefViewId,
     viewport: Option<[u8; VIEWPORT_BYTES]>,
     activity: Option<[u8; ACTIVITY_BYTES]>,
+}
+
+/// Unsent lifecycle commands (each view is created and closed at most once, and
+/// at most [`MAX_VIEWS`] views hold places, so at most `2 × MAX_VIEWS` wait), the
+/// slots of each open view and the instance's spectrum state.
+#[derive(Debug)]
+pub(crate) struct Priority {
+    lifecycle: VecDeque<Lifecycle>,
+    views: Vec<ViewSlots>,
     spectrum: Option<[u8; SPECTRUM_CONTROL_BYTES]>,
 }
-impl Priority {
-    pub fn activity(&mut self, message: [u8; ACTIVITY_BYTES]) {
-        self.activity = Some(message);
+impl Default for Priority {
+    fn default() -> Self {
+        Self {
+            lifecycle: VecDeque::with_capacity(2 * MAX_VIEWS),
+            views: Vec::with_capacity(MAX_VIEWS),
+            spectrum: None,
+        }
     }
-    pub fn viewport(&mut self, message: [u8; VIEWPORT_BYTES]) {
-        self.viewport = Some(message);
+}
+impl Priority {
+    /// Queues the `WLVC` of a new view; its later controls wait behind it.
+    pub fn create(&mut self, message: [u8; CREATE_VIEW_BYTES]) -> Result<(), WebError> {
+        self.lifecycle(Lifecycle::Create(message))
+    }
+    /// Drops the unsent slots of `view` and queues its `WLVX`.
+    pub fn close(
+        &mut self,
+        view: CefViewId,
+        message: [u8; CLOSE_VIEW_BYTES],
+    ) -> Result<(), WebError> {
+        self.lifecycle(Lifecycle::Close(message))?;
+        self.views.retain(|slots| slots.view != view);
+        Ok(())
+    }
+    fn lifecycle(&mut self, command: Lifecycle) -> Result<(), WebError> {
+        if self.lifecycle.len() == 2 * MAX_VIEWS {
+            return Err(WebError::Limit(
+                "unsent CEF view lifecycle commands exceed the view limit",
+            ));
+        }
+        self.lifecycle.push_back(command);
+        Ok(())
+    }
+    pub fn activity(
+        &mut self,
+        view: CefViewId,
+        message: [u8; ACTIVITY_BYTES],
+    ) -> Result<(), WebError> {
+        self.slots(view)?.activity = Some(message);
+        Ok(())
+    }
+    pub fn viewport(
+        &mut self,
+        view: CefViewId,
+        message: [u8; VIEWPORT_BYTES],
+    ) -> Result<(), WebError> {
+        self.slots(view)?.viewport = Some(message);
+        Ok(())
     }
     pub fn spectrum(&mut self, message: [u8; SPECTRUM_CONTROL_BYTES]) {
         self.spectrum = Some(message);
     }
+    fn slots(&mut self, view: CefViewId) -> Result<&mut ViewSlots, WebError> {
+        let at = match self.views.iter().position(|slots| slots.view == view) {
+            Some(at) => at,
+            None if self.views.len() == MAX_VIEWS => {
+                return Err(WebError::Limit(
+                    "CEF controls for more views than the view limit",
+                ));
+            }
+            None => {
+                self.views.push(ViewSlots {
+                    view,
+                    viewport: None,
+                    activity: None,
+                });
+                self.views.len() - 1
+            }
+        };
+        Ok(&mut self.views[at])
+    }
     pub fn pending(&self) -> bool {
-        self.activity.is_some() || self.viewport.is_some() || self.spectrum.is_some()
+        !self.lifecycle.is_empty()
+            || self
+                .views
+                .iter()
+                .any(|slots| slots.activity.is_some() || slots.viewport.is_some())
+            || self.spectrum.is_some()
     }
     /// False retains exact required controls after kernel backpressure/signals.
-    /// A sample/property packet must not overtake these pending state controls.
+    /// A sample/property packet must not overtake these pending state controls,
+    /// and no control of a view overtakes the lifecycle command before it.
     pub fn flush(&mut self, pipe: &mut File) -> Result<bool, WebError> {
-        if let Some(activity) = &self.activity {
-            if !atomic(pipe, activity)? {
+        while let Some(command) = self.lifecycle.front() {
+            if !atomic(pipe, command.bytes())? {
                 return Ok(false);
             }
-            self.activity = None;
+            self.lifecycle.pop_front();
         }
-        if let Some(viewport) = &self.viewport {
-            if !atomic(pipe, viewport)? {
-                return Ok(false);
+        for slots in &mut self.views {
+            if let Some(activity) = &slots.activity {
+                if !atomic(pipe, activity)? {
+                    return Ok(false);
+                }
+                slots.activity = None;
             }
-            self.viewport = None;
+            if let Some(viewport) = &slots.viewport {
+                if !atomic(pipe, viewport)? {
+                    return Ok(false);
+                }
+                slots.viewport = None;
+            }
         }
         if let Some(spectrum) = &self.spectrum {
             if !atomic(pipe, spectrum)? {
@@ -109,10 +216,10 @@ mod tests {
             false,
         );
         let mut controls = Priority::default();
-        controls.viewport(old);
+        controls.viewport(crate::CefViewId::FIRST, old).unwrap();
         controls.spectrum(pause);
         assert!(!controls.flush(&mut writer).unwrap());
-        controls.viewport(latest);
+        controls.viewport(crate::CefViewId::FIRST, latest).unwrap();
         controls.spectrum(running);
         assert!(controls.pending());
         assert!(!controls.flush(&mut writer).unwrap());
@@ -157,5 +264,73 @@ mod tests {
             &output[VIEWPORT_BYTES + SPECTRUM_CONTROL_BYTES..],
             &property
         );
+    }
+
+    fn nonblocking_pipe() -> (File, File) {
+        let (reader, writer) = std::io::pipe().unwrap();
+        let reader = File::from(OwnedFd::from(reader));
+        let writer = File::from(OwnedFd::from(writer));
+        for file in [&reader, &writer] {
+            let flags = rustix::fs::fcntl_getfl(file).unwrap();
+            rustix::fs::fcntl_setfl(file, flags | rustix::fs::OFlags::NONBLOCK).unwrap();
+        }
+        (reader, writer)
+    }
+
+    fn read_all(reader: &mut File) -> Vec<u8> {
+        let mut output = Vec::new();
+        let mut data = [0; 4096];
+        loop {
+            match reader.read(&mut data) {
+                Ok(n) if n > 0 => output.extend_from_slice(&data[..n]),
+                Err(error) if error.kind() == ErrorKind::WouldBlock => break,
+                other => panic!("read {other:?}"),
+            }
+        }
+        output
+    }
+
+    /// A view's `WLVC` reaches the helper before its first `WLVP`, even when the
+    /// viewport slot was filled first; a closed view's unsent slots never leave.
+    #[test]
+    fn lifecycle_commands_flush_before_view_slots() {
+        let (mut reader, mut writer) = nonblocking_pipe();
+        let first = crate::CefViewId::FIRST;
+        let second = first.next().unwrap();
+        let third = second.next().unwrap();
+        let viewport = crate::CefViewport::new([256, 160], 180).unwrap();
+        let resize_first = crate::cef_ipc::viewport_control(first, viewport, 2);
+        let create = |view| {
+            crate::cef_ipc::CreateView {
+                view,
+                viewport,
+                generation: 1,
+                properties: 0,
+                startup_deadline: Duration::from_secs(1),
+            }
+            .encode()
+        };
+        let mut controls = Priority::default();
+        controls.viewport(first, resize_first).unwrap();
+        controls.create(create(second)).unwrap();
+        let resize_second = crate::cef_ipc::viewport_control(second, viewport, 2);
+        controls.viewport(second, resize_second).unwrap();
+        controls.create(create(third)).unwrap();
+        controls
+            .viewport(third, crate::cef_ipc::viewport_control(third, viewport, 2))
+            .unwrap();
+        let close_third = crate::cef_ipc::close_view(third);
+        controls.close(third, close_third).unwrap();
+        assert!(controls.flush(&mut writer).unwrap());
+        assert!(!controls.pending());
+        let expected = [
+            &create(second)[..],
+            &create(third),
+            &close_third,
+            &resize_first,
+            &resize_second,
+        ]
+        .concat();
+        assert_eq!(read_all(&mut reader), expected);
     }
 }

@@ -26,7 +26,6 @@ pub(crate) const PATH_ARG: &str = "--wlr-frame-path=gpu";
 pub(crate) const FD_ARG: &str = "--wlr-gpu-frame-fd=";
 pub(crate) const WAYLAND_DIR: &str = "/tmp/wlr-wayland";
 pub(crate) const WAYLAND_SOCKET: &str = "/tmp/wlr-wayland/wayland-0";
-pub(crate) const FAULT_STATUS: u16 = 9;
 pub(crate) const FAILURE_EXIT_CODE: u8 = 86;
 pub(crate) const PROTOCOL_EXIT_CODE: u8 = 1;
 pub(crate) const FAILURE_PREFIX: &str = "DMA-BUF path failed: ";

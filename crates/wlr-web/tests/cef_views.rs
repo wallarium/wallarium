@@ -1,0 +1,446 @@
+//! Several browser views of one CEF instance on the CPU frame path: each view
+//! paints its own extent, resizes, pauses and closes without disturbing the
+//! others, and the instance retires them all at once.
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+use wlr_content::PropertySnapshot;
+use wlr_web::{
+    CefBrowserActivity, CefBrowserActivityStatus, CefConfig, CefDocumentState, CefInstance,
+    CefLifetime, CefPoll, CefUserPropertyState, CefViewId, CefViewport, OwnedPaint, PaintDamage,
+    WebAssets,
+};
+
+fn fixtures() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/web")
+}
+fn config() -> CefConfig {
+    CefConfig::new(
+        Path::new(env!("CARGO_BIN_EXE_wlr-cef-helper")),
+        &PathBuf::from(
+            std::env::var_os("WLR_CEF_RUNTIME")
+                .expect("set WLR_CEF_RUNTIME to the exact installed CEF135 runtime directory"),
+        ),
+    )
+    .unwrap()
+    .with_lifetime(CefLifetime::Bounded(Duration::from_secs(60)))
+    .unwrap()
+}
+/// The continuously animated first-party page: it paints on every animation
+/// frame, and its bottom anchors are fixed red, green, blue and white quarters.
+fn animated(viewport: CefViewport) -> CefInstance {
+    CefInstance::launch_project_scaled(
+        &config(),
+        WebAssets::open(&fixtures().join("cadence/animation"), "index.html").unwrap(),
+        viewport,
+    )
+    .unwrap()
+}
+fn first_viewport() -> CefViewport {
+    CefViewport::new([320, 200], 120).unwrap()
+}
+fn second_viewport() -> CefViewport {
+    CefViewport::new([256, 160], 180).unwrap()
+}
+
+/// The next paint of `view`, servicing the whole instance while it waits.
+fn frame(session: &mut CefInstance, view: CefViewId, until: Instant) -> OwnedPaint {
+    loop {
+        assert!(
+            Instant::now() < until,
+            "bounded paint of view {}: {}",
+            view.get(),
+            session.diagnostics()
+        );
+        match session
+            .view_mut(view)
+            .expect("open view")
+            .poll_frame()
+            .expect("owned CEF stream")
+        {
+            CefPoll::Frame(frame) => return frame,
+            CefPoll::Pending => std::thread::sleep(Duration::from_millis(2)),
+            CefPoll::Stopped => panic!("unexpected stop before a paint of view {}", view.get()),
+        }
+    }
+}
+fn recycle(session: &mut CefInstance, view: CefViewId, paint: OwnedPaint) {
+    session
+        .view_mut(view)
+        .expect("open view")
+        .recycle_paint(paint)
+        .expect("return canvas");
+}
+/// The authored anchors of the animation page, in BGRA, at the extent the
+/// paint was made for.
+fn assert_anchors(paint: &OwnedPaint, physical: [u32; 2]) {
+    assert_eq!([paint.width, paint.height], physical);
+    assert_eq!(paint.stride, physical[0] as usize * 4);
+    assert_eq!(paint.pixels.len(), paint.stride * paint.height as usize);
+    let y = paint.height as usize * 85 / 100;
+    for (quarter, bgra) in [
+        [0, 0, 255, 255],
+        [0, 255, 0, 255],
+        [255, 0, 0, 255],
+        [255, 255, 255, 255],
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let x = paint.width as usize * (2 * quarter + 1) / 8;
+        let at = y * paint.stride + x * 4;
+        assert_eq!(
+            paint.pixels[at..at + 4],
+            bgra,
+            "anchor {quarter} of a {physical:?} paint"
+        );
+    }
+}
+/// Descendant processes of this test process: the instance's process tree.
+fn descendants() -> Vec<u32> {
+    let parents: Vec<(u32, u32)> = std::fs::read_dir("/proc")
+        .unwrap()
+        .filter_map(|entry| entry.ok()?.file_name().to_str()?.parse::<u32>().ok())
+        .filter_map(|pid| {
+            let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+            let parent = stat
+                .rsplit_once(')')?
+                .1
+                .split_whitespace()
+                .nth(1)?
+                .parse()
+                .ok()?;
+            Some((pid, parent))
+        })
+        .collect();
+    let mut tree = vec![std::process::id()];
+    let mut at = 0;
+    while at < tree.len() {
+        let parent = tree[at];
+        tree.extend(
+            parents
+                .iter()
+                .filter(|(_, of)| *of == parent)
+                .map(|(pid, _)| *pid),
+        );
+        at += 1;
+    }
+    tree.remove(0);
+    tree
+}
+fn running(pid: u32) -> bool {
+    std::fs::read_to_string(format!("/proc/{pid}/stat")).is_ok_and(|stat| {
+        stat.rsplit_once(')')
+            .and_then(|(_, rest)| rest.split_whitespace().next())
+            .is_some_and(|state| state != "Z")
+    })
+}
+
+#[test]
+#[ignore = "requires exact installed CEF135 runtime and sandbox, explicit WLR_CEF_RUNTIME"]
+fn two_views_paint_their_own_extents() {
+    let mut session = animated(first_viewport());
+    let until = Instant::now() + Duration::from_secs(15);
+    let first = frame(&mut session, CefViewId::FIRST, until);
+    let second_id = session.create_view(second_viewport()).unwrap();
+    assert_eq!(second_id, CefViewId::FIRST.next().unwrap());
+    assert_eq!(
+        session.view_ids().collect::<Vec<_>>(),
+        [CefViewId::FIRST, second_id]
+    );
+    let second = frame(&mut session, second_id, until);
+    for (paint, view, viewport) in [
+        (&first, CefViewId::FIRST, first_viewport()),
+        (&second, second_id, second_viewport()),
+    ] {
+        assert_anchors(paint, viewport.physical_size());
+        let identity = paint.source_identity().expect("owned provenance");
+        assert_eq!(identity.view(), view);
+        assert_eq!(
+            identity.viewport_generation(),
+            session.view(view).unwrap().generation()
+        );
+    }
+    assert_eq!(second.width, 384, "1.5 device scale of 256 CSS pixels");
+    recycle(&mut session, CefViewId::FIRST, first);
+    recycle(&mut session, second_id, second);
+    session.stop().unwrap();
+}
+
+#[test]
+#[ignore = "requires exact installed CEF135 runtime and sandbox, explicit WLR_CEF_RUNTIME"]
+fn resize_view_keeps_the_other_stream() {
+    let mut session = animated(first_viewport());
+    let until = Instant::now() + Duration::from_secs(15);
+    let first = frame(&mut session, CefViewId::FIRST, until);
+    let first_generation = first.generation;
+    recycle(&mut session, CefViewId::FIRST, first);
+    let second = session.create_view(second_viewport()).unwrap();
+    let paint = frame(&mut session, second, until);
+    let old_generation = paint.generation;
+    recycle(&mut session, second, paint);
+    let resized = CefViewport::new([200, 120], 120).unwrap();
+    session
+        .view_mut(second)
+        .unwrap()
+        .resize_viewport(resized)
+        .unwrap();
+    let new_generation = session.view(second).unwrap().generation();
+    assert!(new_generation > old_generation);
+    let paint = loop {
+        let paint = frame(&mut session, second, until);
+        if paint.generation == new_generation {
+            break paint;
+        }
+        recycle(&mut session, second, paint);
+    };
+    assert_anchors(&paint, resized.physical_size());
+    assert_eq!(
+        paint.damage(),
+        PaintDamage::Full,
+        "a new generation starts from a full paint"
+    );
+    recycle(&mut session, second, paint);
+    for _ in 0..3 {
+        let paint = frame(&mut session, CefViewId::FIRST, until);
+        assert_eq!(paint.generation, first_generation);
+        assert_anchors(&paint, first_viewport().physical_size());
+        recycle(&mut session, CefViewId::FIRST, paint);
+    }
+    assert_eq!(
+        session.view(CefViewId::FIRST).unwrap().generation(),
+        first_generation
+    );
+    session.stop().unwrap();
+}
+
+#[test]
+#[ignore = "requires exact installed CEF135 runtime and sandbox, explicit WLR_CEF_RUNTIME"]
+fn close_view_keeps_instance() {
+    let mut session = animated(first_viewport());
+    let until = Instant::now() + Duration::from_secs(20);
+    let paint = frame(&mut session, CefViewId::FIRST, until);
+    recycle(&mut session, CefViewId::FIRST, paint);
+    let second = session.create_view(second_viewport()).unwrap();
+    let paint = frame(&mut session, second, until);
+    recycle(&mut session, second, paint);
+    session.close_view(second).unwrap();
+    assert!(session.view(second).is_none());
+    assert_eq!(session.view_ids().collect::<Vec<_>>(), [CefViewId::FIRST]);
+    let watched = Instant::now();
+    let mut last = 0;
+    let mut paints = 0;
+    while watched.elapsed() < Duration::from_millis(1500) {
+        let paint = frame(&mut session, CefViewId::FIRST, until);
+        assert!(paint.sequence > last);
+        last = paint.sequence;
+        paints += 1;
+        recycle(&mut session, CefViewId::FIRST, paint);
+    }
+    assert!(paints > 10, "the first view keeps painting: {paints}");
+    assert_eq!(session.recovery_reason(), None);
+    let third = session.create_view(second_viewport()).unwrap();
+    assert_eq!(third.get(), 3, "closed numbers are not reused");
+    let paint = frame(&mut session, third, until);
+    assert_anchors(&paint, second_viewport().physical_size());
+    assert_eq!(paint.source_identity().unwrap().view(), third);
+    recycle(&mut session, third, paint);
+    session.stop().unwrap();
+}
+
+#[test]
+#[ignore = "requires exact installed CEF135 runtime and sandbox, explicit WLR_CEF_RUNTIME"]
+fn paused_view_does_not_stall_the_other() {
+    let mut session = animated(first_viewport());
+    let until = Instant::now() + Duration::from_secs(20);
+    let paint = frame(&mut session, CefViewId::FIRST, until);
+    recycle(&mut session, CefViewId::FIRST, paint);
+    let second = session.create_view(second_viewport()).unwrap();
+    let paint = frame(&mut session, second, until);
+    recycle(&mut session, second, paint);
+    session
+        .view_mut(second)
+        .unwrap()
+        .request_browser_activity(CefBrowserActivity::Paused)
+        .unwrap();
+    while session.view(second).unwrap().browser_activity().unwrap()
+        != CefBrowserActivityStatus::Paused
+    {
+        let paint = frame(&mut session, CefViewId::FIRST, until);
+        recycle(&mut session, CefViewId::FIRST, paint);
+    }
+    let watched = Instant::now();
+    let mut paints = 0;
+    while watched.elapsed() < Duration::from_secs(1) {
+        let paint = frame(&mut session, CefViewId::FIRST, until);
+        paints += 1;
+        recycle(&mut session, CefViewId::FIRST, paint);
+        assert!(matches!(
+            session.view_mut(second).unwrap().poll_frame().unwrap(),
+            CefPoll::Pending
+        ));
+    }
+    assert!(paints > 10, "the active view keeps painting: {paints}");
+    session
+        .view_mut(second)
+        .unwrap()
+        .request_browser_activity(CefBrowserActivity::Active)
+        .unwrap();
+    let paint = frame(&mut session, second, until);
+    assert_anchors(&paint, second_viewport().physical_size());
+    assert_eq!(
+        session.view(second).unwrap().browser_activity().unwrap(),
+        CefBrowserActivityStatus::Active
+    );
+    recycle(&mut session, second, paint);
+    assert_eq!(session.recovery_reason(), None);
+    session.stop().unwrap();
+}
+
+fn properties_root() -> PathBuf {
+    fixtures().join("user-properties")
+}
+/// The `phase` property set to `value` over the authored defaults.
+fn phase(directory: &Path, value: u64) -> PropertySnapshot {
+    std::fs::write(
+        directory.join("project.json"),
+        serde_json::to_vec(&serde_json::json!({"dependency":"base","preset":{"phase":value}}))
+            .unwrap(),
+    )
+    .unwrap();
+    wlr_content::resolve_project(
+        directory,
+        &BTreeMap::from([("base".into(), properties_root())]),
+    )
+    .unwrap()
+    .properties()
+    .clone()
+}
+/// The first paint of `view` whose document is Ready with property `revision`
+/// applied, after `after`.
+fn ready(session: &mut CefInstance, view: CefViewId, revision: u64, after: u64) -> OwnedPaint {
+    let until = Instant::now() + Duration::from_secs(10);
+    loop {
+        let paint = frame(session, view, until);
+        let identity = paint.source_identity().expect("owned provenance");
+        if let CefDocumentState::Ready {
+            identity: current,
+            through_sequence,
+        } = session.view(view).unwrap().document_state()
+            && current == identity
+            && identity.property_revision().get() == revision
+            && paint.sequence >= through_sequence
+            && paint.sequence > after
+        {
+            return paint;
+        }
+        recycle(session, view, paint);
+    }
+}
+fn literal(paint: &OwnedPaint, physical: [u32; 2], bgra: [u8; 4]) {
+    assert_eq!([paint.width, paint.height], physical);
+    assert!(
+        paint
+            .pixels
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .all(|pixel| *pixel == bgra),
+        "authored opaque BGRA {bgra:?}"
+    );
+}
+
+#[test]
+#[ignore = "requires exact installed CEF135 runtime and sandbox, explicit WLR_CEF_RUNTIME"]
+fn property_update_reaches_every_view() {
+    let directory =
+        std::env::temp_dir().join(format!("wlr-views-properties-{}", std::process::id()));
+    std::fs::create_dir_all(&directory).unwrap();
+    let config = config()
+        .with_user_properties(
+            &wlr_content::load_project(&properties_root())
+                .unwrap()
+                .property_snapshot()
+                .unwrap(),
+        )
+        .unwrap();
+    let first_viewport = CefViewport::new([128, 96], 120).unwrap();
+    let second_viewport = CefViewport::new([96, 64], 120).unwrap();
+    let mut session = CefInstance::launch_project_scaled(
+        &config,
+        WebAssets::open(&properties_root(), "index.html").unwrap(),
+        first_viewport,
+    )
+    .unwrap();
+    // The page paints only when a property changes it: each view's first
+    // applied paint is the one to wait for.
+    let mut after = BTreeMap::new();
+    let paint = ready(&mut session, CefViewId::FIRST, 1, 0);
+    literal(&paint, first_viewport.physical_size(), [0, 0, 255, 255]);
+    after.insert(CefViewId::FIRST, paint.sequence);
+    recycle(&mut session, CefViewId::FIRST, paint);
+    let second = session.create_view(second_viewport).unwrap();
+    let paint = ready(&mut session, second, 1, 0);
+    literal(&paint, second_viewport.physical_size(), [0, 0, 255, 255]);
+    after.insert(second, paint.sequence);
+    recycle(&mut session, second, paint);
+    let views = [
+        (CefViewId::FIRST, first_viewport),
+        (second, second_viewport),
+    ];
+    assert_eq!(
+        session
+            .update_user_properties(&phase(&directory, 2))
+            .unwrap()
+            .get(),
+        2
+    );
+    for (view, viewport) in views {
+        let paint = ready(&mut session, view, 2, after[&view]);
+        literal(&paint, viewport.physical_size(), [0, 255, 0, 255]);
+        recycle(&mut session, view, paint);
+        let until = Instant::now() + Duration::from_secs(3);
+        while !matches!(
+            session.view(view).unwrap().user_property_state(),
+            CefUserPropertyState::Applied { revision, .. } if revision.get() == 2
+        ) {
+            assert!(
+                Instant::now() < until,
+                "property ACK of view {}",
+                view.get()
+            );
+            if let CefPoll::Frame(paint) = session.view_mut(view).unwrap().poll_frame().unwrap() {
+                recycle(&mut session, view, paint);
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+    session.stop().unwrap();
+    let _ = std::fs::remove_dir_all(&directory);
+}
+
+#[test]
+#[ignore = "requires exact installed CEF135 runtime and sandbox, explicit WLR_CEF_RUNTIME"]
+fn stop_with_two_views_retires_cleanly() {
+    let mut session = animated(first_viewport());
+    let until = Instant::now() + Duration::from_secs(15);
+    let paint = frame(&mut session, CefViewId::FIRST, until);
+    recycle(&mut session, CefViewId::FIRST, paint);
+    let second = session.create_view(second_viewport()).unwrap();
+    let paint = frame(&mut session, second, until);
+    recycle(&mut session, second, paint);
+    let tree = descendants();
+    assert!(!tree.is_empty(), "the instance runs a process tree");
+    session.stop().unwrap();
+    let until = Instant::now() + Duration::from_secs(2);
+    while tree.iter().any(|pid| running(*pid)) {
+        assert!(
+            Instant::now() < until,
+            "instance processes outlived stop: {:?}",
+            tree.iter().filter(|pid| running(**pid)).collect::<Vec<_>>()
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    session.stop().unwrap();
+}

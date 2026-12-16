@@ -763,7 +763,7 @@ mod pipe_tests {
             false,
         );
         let mut priority = crate::cef_control::Priority::default();
-        priority.viewport(view);
+        priority.viewport(CefViewId::FIRST, view).unwrap();
         priority.spectrum(spectrum);
         assert!(priority.flush(&mut write).unwrap());
         q.flush(CefViewId::FIRST, &mut write).unwrap();

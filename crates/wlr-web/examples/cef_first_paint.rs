@@ -2,7 +2,7 @@
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-use wlr_web::{CefConfig, CefInstance, CefPoll, Viewport, WebAssets};
+use wlr_web::{CefConfig, CefInstance, CefPoll, CefViewId, Viewport, WebAssets, WebError};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
@@ -20,7 +20,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut green = false;
     let mut count = 0;
     while Instant::now() < deadline {
-        match session.view_mut().poll_frame()? {
+        match session
+            .view_mut(CefViewId::FIRST)
+            .ok_or(WebError::Stopped)?
+            .poll_frame()?
+        {
             CefPoll::Pending => std::thread::sleep(Duration::from_millis(2)),
             CefPoll::Stopped => return Err("unexpected stop before real paints".into()),
             CefPoll::Frame(frame) => {
@@ -58,7 +62,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         image::ImageFormat::Png,
                     )?;
                 }
-                session.view_mut().recycle_paint(frame)?;
+                session
+                    .view_mut(CefViewId::FIRST)
+                    .ok_or(WebError::Stopped)?
+                    .recycle_paint(frame)?;
                 if red && green {
                     break;
                 }

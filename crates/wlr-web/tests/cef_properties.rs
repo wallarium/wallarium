@@ -101,7 +101,8 @@ fn ready_document(
             session.diagnostics()
         );
         match session
-            .view_mut()
+            .view_mut(wlr_web::CefViewId::FIRST)
+            .unwrap()
             .poll_frame()
             .expect("bounded property session")
         {
@@ -129,7 +130,10 @@ fn ready_document(
                 if let CefDocumentState::Ready {
                     identity: current,
                     through_sequence,
-                } = session.view().document_state()
+                } = session
+                    .view(wlr_web::CefViewId::FIRST)
+                    .unwrap()
+                    .document_state()
                     && current == identity
                     && identity.property_revision().get() == property
                     && frame.sequence >= through_sequence
@@ -138,7 +142,11 @@ fn ready_document(
                 {
                     return frame;
                 }
-                session.view_mut().recycle_paint(frame).unwrap();
+                session
+                    .view_mut(wlr_web::CefViewId::FIRST)
+                    .unwrap()
+                    .recycle_paint(frame)
+                    .unwrap();
             }
             CefPoll::Pending => std::thread::sleep(Duration::from_millis(1)),
             CefPoll::Stopped => panic!("stopped before property readiness"),
@@ -199,7 +207,7 @@ fn initial_changed_only_and_real_navigation_full_replay_preserve_literal_data() 
     // Host/controller service remains live while the previous immutable canvas is
     // held; its provenance/pixels cannot be retagged as the new desired revision.
     let until = Instant::now() + Duration::from_secs(3);
-    while !matches!(session.user_property_state(),CefUserPropertyState::Applied{revision,..} if revision.get()==2)
+    while !matches!(session.view(wlr_web::CefViewId::FIRST).unwrap().user_property_state(),CefUserPropertyState::Applied{revision,..} if revision.get()==2)
     {
         assert!(
             Instant::now() < until,
@@ -207,20 +215,32 @@ fn initial_changed_only_and_real_navigation_full_replay_preserve_literal_data() 
             session.diagnostics()
         );
         assert!(matches!(
-            session.view_mut().poll_frame().unwrap(),
+            session
+                .view_mut(wlr_web::CefViewId::FIRST)
+                .unwrap()
+                .poll_frame()
+                .unwrap(),
             CefPoll::Pending
         ));
         literal(&a, [0, 0, 255, 255]);
         assert_eq!(a.source_identity(), Some(aid));
         std::thread::sleep(Duration::from_millis(1));
     }
-    session.view_mut().recycle_paint(a).unwrap();
+    session
+        .view_mut(wlr_web::CefViewId::FIRST)
+        .unwrap()
+        .recycle_paint(a)
+        .unwrap();
     let b = ready(&mut session, 2, seq);
     literal(&b, [0, 255, 0, 255]);
     gpu_equal(&gpu, &mut renderer, &b);
     let bid = b.source_identity().unwrap();
     let seq = b.sequence;
-    session.view_mut().recycle_paint(b).unwrap();
+    session
+        .view_mut(wlr_web::CefViewId::FIRST)
+        .unwrap()
+        .recycle_paint(b)
+        .unwrap();
     assert_eq!(
         session
             .update_user_properties(&preset.values(serde_json::json!({"phase":2,"navigate":true})))
@@ -241,7 +261,11 @@ fn initial_changed_only_and_real_navigation_full_replay_preserve_literal_data() 
         c.source_identity().unwrap().document_revision().get() > bid.document_revision().get(),
         "actual authored location/context replacement"
     );
-    session.view_mut().recycle_paint(c).unwrap();
+    session
+        .view_mut(wlr_web::CefViewId::FIRST)
+        .unwrap()
+        .recycle_paint(c)
+        .unwrap();
     session.stop().unwrap();
     session.stop().unwrap();
     println!(
@@ -264,11 +288,15 @@ fn no_listener_then_causal_authored_install_retries_full_before_applied_paint() 
     let identity = zero.source_identity().unwrap();
     let seq = zero.sequence;
     let deadline = Instant::now() + Duration::from_secs(3);
-    while !matches!(session.user_property_state(),CefUserPropertyState::NoListener{desired,..} if desired.get()==1)
+    while !matches!(session.view(wlr_web::CefViewId::FIRST).unwrap().user_property_state(),CefUserPropertyState::NoListener{desired,..} if desired.get()==1)
     {
         assert!(Instant::now() < deadline);
         assert!(matches!(
-            session.view_mut().poll_frame().unwrap(),
+            session
+                .view_mut(wlr_web::CefViewId::FIRST)
+                .unwrap()
+                .poll_frame()
+                .unwrap(),
             CefPoll::Pending
         ));
         std::thread::sleep(Duration::from_millis(1));
@@ -279,7 +307,7 @@ fn no_listener_then_causal_authored_install_retries_full_before_applied_paint() 
     bands[0] = 0.75;
     let until = Instant::now() + Duration::from_secs(4);
     let mut last = Instant::now() - Duration::from_secs(1);
-    while !matches!(session.user_property_state(),CefUserPropertyState::Applied{revision,..} if revision.get()==1)
+    while !matches!(session.view(wlr_web::CefViewId::FIRST).unwrap().user_property_state(),CefUserPropertyState::Applied{revision,..} if revision.get()==1)
     {
         assert!(
             Instant::now() < until,
@@ -291,14 +319,22 @@ fn no_listener_then_causal_authored_install_retries_full_before_applied_paint() 
             last = Instant::now();
         }
         assert!(matches!(
-            session.view_mut().poll_frame().unwrap(),
+            session
+                .view_mut(wlr_web::CefViewId::FIRST)
+                .unwrap()
+                .poll_frame()
+                .unwrap(),
             CefPoll::Pending
         ));
         literal(&zero, [0, 0, 0, 255]);
         assert_eq!(zero.source_identity(), Some(identity));
         std::thread::sleep(Duration::from_millis(1));
     }
-    session.view_mut().recycle_paint(zero).unwrap();
+    session
+        .view_mut(wlr_web::CefViewId::FIRST)
+        .unwrap()
+        .recycle_paint(zero)
+        .unwrap();
     let applied = ready(&mut session, 1, seq);
     literal(&applied, [157, 79, 19, 255]);
     gpu_equal(&gpu, &mut renderer, &applied);
@@ -307,7 +343,11 @@ fn no_listener_then_causal_authored_install_retries_full_before_applied_paint() 
         identity.document_revision(),
         "property does not invent navigation"
     );
-    session.view_mut().recycle_paint(applied).unwrap();
+    session
+        .view_mut(wlr_web::CefViewId::FIRST)
+        .unwrap()
+        .recycle_paint(applied)
+        .unwrap();
     session.stop().unwrap();
     println!(
         "PROPERTY NoListener Ready0 -> real authored install -> Applied1/QReady1 exact GPU PASS"
@@ -323,11 +363,19 @@ fn exception(entry: &str) {
             "explicit property exception: {}",
             session.diagnostics()
         );
-        match session.view_mut().poll_frame() {
+        match session
+            .view_mut(wlr_web::CefViewId::FIRST)
+            .unwrap()
+            .poll_frame()
+        {
             Err(error) => break error,
             Ok(CefPoll::Pending) => std::thread::sleep(Duration::from_millis(1)),
             Ok(CefPoll::Frame(frame)) => {
-                session.view_mut().recycle_paint(frame).unwrap();
+                session
+                    .view_mut(wlr_web::CefViewId::FIRST)
+                    .unwrap()
+                    .recycle_paint(frame)
+                    .unwrap();
                 panic!("failed listener must not publish initial property Ready");
             }
             Ok(CefPoll::Stopped) => panic!("silent stop is not property exception evidence"),
@@ -370,7 +418,11 @@ fn user_layer_value_reaches_the_page_listener_as_a_change_event() {
     let a = ready_document(&mut session, 1, 0, 0, InitialPolicy::DeclaredListener);
     literal(&a, [0, 0, 255, 255]);
     let seq = a.sequence;
-    session.view_mut().recycle_paint(a).unwrap();
+    session
+        .view_mut(wlr_web::CefViewId::FIRST)
+        .unwrap()
+        .recycle_paint(a)
+        .unwrap();
     // The engine's user layer (assignment values / --set), not a preset project.
     let mut resolved = wlr_content::resolve_project(&root(), &BTreeMap::new()).unwrap();
     resolved
@@ -393,7 +445,11 @@ fn user_layer_value_reaches_the_page_listener_as_a_change_event() {
     // The listener paints green only for a second call carrying exactly {phase: 2}.
     let b = ready(&mut session, 2, seq);
     literal(&b, [0, 255, 0, 255]);
-    session.view_mut().recycle_paint(b).unwrap();
+    session
+        .view_mut(wlr_web::CefViewId::FIRST)
+        .unwrap()
+        .recycle_paint(b)
+        .unwrap();
     session.stop().unwrap();
     println!("PROPERTY user-layer phase=2 delivered as a changed-only event PASS");
 }

@@ -3,7 +3,9 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 use wlr_content::{AlphaMode, ColorSpace, CpuFrameView, PixelFormat};
 use wlr_render::{FrameRenderer, Gpu};
-use wlr_web::{AudioState, CefConfig, CefInstance, CefPoll, Viewport, WebAssets};
+use wlr_web::{
+    AudioState, CefConfig, CefInstance, CefPoll, CefViewId, Viewport, WebAssets, WebError,
+};
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
     if args.len() >= 7 {
@@ -33,7 +35,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         };
         let levels = if phase == 1 { [1.0; 128] } else { [0.0; 128] };
         session.submit_spectrum(&levels, 1, Instant::now())?;
-        match session.view_mut().poll_frame()? {
+        match session
+            .view_mut(CefViewId::FIRST)
+            .ok_or(WebError::Stopped)?
+            .poll_frame()?
+        {
             CefPoll::Frame(frame)
                 if !saved[phase] && elapsed > Duration::from_secs([2, 5, 10][phase]) =>
             {
@@ -77,9 +83,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     levels[0], frame.sequence, frame.timestamp
                 );
                 saved[phase] = true;
-                session.view_mut().recycle_paint(frame)?;
+                session
+                    .view_mut(CefViewId::FIRST)
+                    .ok_or(WebError::Stopped)?
+                    .recycle_paint(frame)?;
             }
-            CefPoll::Frame(frame) => session.view_mut().recycle_paint(frame)?,
+            CefPoll::Frame(frame) => session
+                .view_mut(CefViewId::FIRST)
+                .ok_or(WebError::Stopped)?
+                .recycle_paint(frame)?,
             CefPoll::Stopped => return Err("unexpected CEF stop".into()),
             _ => std::thread::sleep(Duration::from_millis(2)),
         }
@@ -189,7 +201,11 @@ fn monitor_probe(args: &[std::ffi::OsString]) -> Result<(), Box<dyn std::error::
         {
             session.submit_spectrum(&bands, snapshot.generation, captured)?;
         }
-        match session.view_mut().poll_frame()? {
+        match session
+            .view_mut(CefViewId::FIRST)
+            .ok_or(WebError::Stopped)?
+            .poll_frame()?
+        {
             CefPoll::Frame(frame) => {
                 let start = *started.get_or_insert_with(|| {println!("MONITOR_READY:15s trial; baseline0..3s; moderate tone3..9s; silence9..15s; derived={derived}");Instant::now()});
                 let elapsed = start.elapsed();
@@ -287,7 +303,10 @@ fn monitor_probe(args: &[std::ffi::OsString]) -> Result<(), Box<dyn std::error::
                     );
                     saved[phase] = true;
                 }
-                session.view_mut().recycle_paint(frame)?;
+                session
+                    .view_mut(CefViewId::FIRST)
+                    .ok_or(WebError::Stopped)?
+                    .recycle_paint(frame)?;
                 if elapsed > Duration::from_secs(15) {
                     break;
                 }

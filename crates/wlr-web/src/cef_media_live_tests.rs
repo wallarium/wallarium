@@ -42,7 +42,12 @@ fn renderer_registers_all_media_listeners_and_decodes_the_cover() {
             "media listener fixture: {}",
             session.diagnostics()
         );
-        match session.view_mut().poll_frame().unwrap() {
+        match session
+            .view_mut(crate::CefViewId::FIRST)
+            .unwrap()
+            .poll_frame()
+            .unwrap()
+        {
             CefPoll::Frame(frame) => {
                 let passed = frame
                     .pixels
@@ -50,7 +55,11 @@ fn renderer_registers_all_media_listeners_and_decodes_the_cover() {
                     .0
                     .iter()
                     .all(|pixel| *pixel == [0, 255, 0, 255]);
-                session.view_mut().recycle_paint(frame).unwrap();
+                session
+                    .view_mut(crate::CefViewId::FIRST)
+                    .unwrap()
+                    .recycle_paint(frame)
+                    .unwrap();
                 if passed {
                     break;
                 }

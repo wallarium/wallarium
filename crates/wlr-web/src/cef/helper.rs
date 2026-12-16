@@ -419,14 +419,13 @@ impl GpuCapture {
 fn fail_gpu_path(output: &File, fault: CopyFault) -> ! {
     let exit_code = if let Some(sequence) = fault.encode() {
         let status = Header {
-            kind: cef_gpu_frames::FAULT_STATUS,
+            kind: crate::cef_ipc::Kind::GpuFault,
             generation: 0,
             sequence,
             nanos: 0,
             width: 0,
             height: 0,
             payload: 0,
-            view: None,
         }
         .encode();
         // fd4 is nonblocking. One atomic write can be dropped if the pipe is full.
@@ -1598,7 +1597,7 @@ unsafe extern "C" fn capture_result(
                 let sequence = view.sequence.fetch_add(1, Ordering::Relaxed) + 1;
                 let paint = Paint {
                     header: Header {
-                        kind: 1,
+                        kind: crate::cef_ipc::Kind::Frame,
                         generation: request.generation,
                         sequence,
                         nanos: view
@@ -1610,7 +1609,6 @@ unsafe extern "C" fn capture_result(
                         width,
                         height,
                         payload: bytes.len() as u32,
-                        view: None,
                     },
                     pixels: Pixels::Cpu(bytes),
                     revision: request.revision,
@@ -2044,14 +2042,13 @@ fn accept_paint(
     let force_cutoff = view.force_full.load(Ordering::Acquire);
     let sequence = view.sequence.load(Ordering::Relaxed) + 1;
     let mut header = Header {
-        kind: 1,
+        kind: crate::cef_ipc::Kind::Frame,
         generation: view.generation.load(Ordering::Acquire),
         sequence,
         nanos: 0,
         width,
         height,
         payload: 0,
-        view: None,
     };
     let Some((pixels, damage)) = fill(&mut pool, held, header) else {
         return;
@@ -4088,7 +4085,7 @@ unsafe fn activation_result(
     }
     let paint = Paint {
         header: Header {
-            kind: 1,
+            kind: crate::cef_ipc::Kind::Frame,
             generation: request.view.generation,
             sequence,
             nanos: view
@@ -4100,7 +4097,6 @@ unsafe fn activation_result(
             width: extent[0],
             height: extent[1],
             payload: bytes.len() as u32,
-            view: None,
         },
         pixels: Pixels::Cpu(bytes),
         force_cutoff: view.force_full.load(Ordering::Acquire),
@@ -4969,14 +4965,13 @@ impl ViewLoop {
                     Ok(epoch) => {
                         let floor = view.sequence.load(Ordering::Acquire);
                         self.activity_reply = Some(Header {
-                            kind: 8,
+                            kind: crate::cef_ipc::Kind::Activity(view.id),
                             generation: epoch,
                             sequence: ticket.serial,
                             nanos: floor,
                             width: 0,
                             height: u32::from(ticket.paused),
                             payload: 0,
-                            view: Some(view.id),
                         });
                         if !ticket.paused {
                             let mut spectrum = view
@@ -5087,7 +5082,7 @@ impl ViewLoop {
             && self.property_status_sent != Some((ticket, outcome))
         {
             let header = Header {
-                kind: 6,
+                kind: crate::cef_ipc::Kind::Properties(view.id),
                 generation: ticket.document,
                 sequence: ticket.revision,
                 nanos: if outcome == crate::cef_property_state::Outcome::Applied {
@@ -5098,7 +5093,6 @@ impl ViewLoop {
                 width: 0,
                 height: 0,
                 payload: 0,
-                view: Some(view.id),
             }
             .encode();
             match status.write(&header) {
@@ -5560,14 +5554,13 @@ fn send_heartbeat(status: &mut File, last: &mut Instant, fault: &LoopFault<'_>) 
         return;
     }
     let header = Header {
-        kind: 3,
+        kind: crate::cef_ipc::Kind::Heartbeat,
         generation: 1,
         sequence: 0,
         nanos: 0,
         width: 0,
         height: 0,
         payload: 0,
-        view: None,
     }
     .encode();
     match status.write(&header) {
@@ -6391,14 +6384,13 @@ mod tests {
         sender
             .begin_view_damage(
                 Header {
-                    kind: 1,
+                    kind: crate::cef_ipc::Kind::Frame,
                     generation: 1,
                     sequence: 1,
                     nanos: 0,
                     width: 1,
                     height: 1,
                     payload: 0,
-                    view: None,
                 },
                 Pixels::Gpu(GpuPaint {
                     slot: leased_slot,
@@ -6828,14 +6820,13 @@ mod tests {
         let mut pool = view.pool.lock().unwrap();
         let paint = |sequence, force_cutoff| Paint {
             header: Header {
-                kind: 1,
+                kind: crate::cef_ipc::Kind::Frame,
                 generation: 1,
                 sequence,
                 nanos: 0,
                 width: 1,
                 height: 1,
                 payload: 4,
-                view: None,
             },
             pixels: Pixels::Cpu(vec![0; 4]),
             force_cutoff,
@@ -7420,14 +7411,13 @@ mod tests {
         };
         view.pool.lock().unwrap().pending = Some(Paint {
             header: Header {
-                kind: 1,
+                kind: crate::cef_ipc::Kind::Frame,
                 generation: 1,
                 sequence: 6,
                 nanos: 77,
                 width: 1,
                 height: 1,
                 payload: 4,
-                view: None,
             },
             pixels: Pixels::Cpu(vec![1, 2, 3, 255]),
             force_cutoff: 1,
@@ -7488,14 +7478,13 @@ mod tests {
         }
         let paint = Paint {
             header: Header {
-                kind: 1,
+                kind: crate::cef_ipc::Kind::Frame,
                 generation: 1,
                 sequence: 4,
                 nanos: 77,
                 width: 1,
                 height: 1,
                 payload: 4,
-                view: None,
             },
             pixels: Pixels::Cpu(vec![1, 2, 3, 255]),
             force_cutoff: 1,

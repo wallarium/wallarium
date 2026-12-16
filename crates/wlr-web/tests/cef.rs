@@ -68,7 +68,12 @@ fn timed_project() -> wlr_web::WebAssets {
 fn frame(session: &mut CefInstance, until: Instant) -> wlr_web::OwnedPaint {
     loop {
         assert!(Instant::now() < until, "bounded CEF paint wait");
-        match session.view_mut().poll_frame().expect("owned CEF stream") {
+        match session
+            .view_mut(wlr_web::CefViewId::FIRST)
+            .unwrap()
+            .poll_frame()
+            .expect("owned CEF stream")
+        {
             CefPoll::Frame(frame) => return frame,
             CefPoll::Pending => std::thread::sleep(Duration::from_millis(2)),
             CefPoll::Stopped => panic!("unexpected stop before frame"),
@@ -112,12 +117,14 @@ fn real_onpaint_temporal_frame_resize_and_clean_restart() {
         red |= sample == [40, 30, 220, 255];
         green |= red && sample == [60, 210, 20, 255];
         session
-            .view_mut()
+            .view_mut(wlr_web::CefViewId::FIRST)
+            .unwrap()
             .recycle_paint(paint)
             .expect("return canvas");
     }
     session
-        .view_mut()
+        .view_mut(wlr_web::CefViewId::FIRST)
+        .unwrap()
         .resize(Viewport::new(160, 90).expect("resize viewport"))
         .expect("request resize");
     let resized = frame(&mut session, until);
@@ -135,7 +142,8 @@ fn real_onpaint_temporal_frame_resize_and_clean_restart() {
         &[60, 210, 20, 255]
     );
     session
-        .view_mut()
+        .view_mut(wlr_web::CefViewId::FIRST)
+        .unwrap()
         .recycle_paint(resized)
         .expect("return canvas");
     session
@@ -143,7 +151,10 @@ fn real_onpaint_temporal_frame_resize_and_clean_restart() {
         .expect("CEF closes browser, shutdown releases roots, helper exits zero");
     session.stop().expect("repeat stop");
     assert!(matches!(
-        session.view_mut().poll_frame(),
+        session
+            .view_mut(wlr_web::CefViewId::FIRST)
+            .unwrap()
+            .poll_frame(),
         Ok(CefPoll::Stopped)
     ));
     let mut recovered = CefInstance::launch_project(
@@ -154,7 +165,8 @@ fn real_onpaint_temporal_frame_resize_and_clean_restart() {
     .expect("fresh helper");
     let paint = frame(&mut recovered, Instant::now() + Duration::from_secs(8));
     recovered
-        .view_mut()
+        .view_mut(wlr_web::CefViewId::FIRST)
+        .unwrap()
         .recycle_paint(paint)
         .expect("return canvas");
     recovered.stop().expect("recovered close");
@@ -200,7 +212,8 @@ fn capped_project_root_survives_original_path_replacement() {
         red |= sample == [40, 30, 220, 255];
         green |= red && sample == [60, 210, 20, 255];
         session
-            .view_mut()
+            .view_mut(wlr_web::CefViewId::FIRST)
+            .unwrap()
             .recycle_paint(paint)
             .expect("return immutable canvas");
     }

@@ -87,7 +87,12 @@ fn frame(session: &mut CefInstance, until: Instant) -> wlr_web::OwnedPaint {
             Instant::now() < until,
             "page never turned green after checking network, host files and window.open"
         );
-        match session.view_mut().poll_frame().expect("owned CEF stream") {
+        match session
+            .view_mut(wlr_web::CefViewId::FIRST)
+            .unwrap()
+            .poll_frame()
+            .expect("owned CEF stream")
+        {
             CefPoll::Frame(frame) => return frame,
             CefPoll::Pending => std::thread::sleep(Duration::from_millis(2)),
             CefPoll::Stopped => panic!("unexpected stop before frame"),
@@ -146,7 +151,8 @@ fn network_host_files_and_popup_access_are_denied() {
         let offset = (paint.width as usize + 1) * 4;
         let green = paint.pixels[offset..offset + 4] == [60, 210, 20, 255];
         session
-            .view_mut()
+            .view_mut(wlr_web::CefViewId::FIRST)
+            .unwrap()
             .recycle_paint(paint)
             .expect("return canvas");
         if green {

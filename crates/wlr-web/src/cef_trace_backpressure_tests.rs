@@ -41,9 +41,13 @@ fn held_stderr_child() {
     owner.instance.output = stream_file(output);
     let (receiver, _live_frame_writer) = crate::cef_frames::pair().unwrap();
     owner.instance.frames = Some(crate::cef_frames::FrameChannel::new(receiver));
-    owner.view.frames = Some(crate::cef_frames::FrameReceiver::new(0));
+    owner.views.open[0].frames = Some(crate::cef_frames::FrameReceiver::new(0));
     // Force the actual pread reporting branch without a five-second sleep.
-    owner.view.frames.as_mut().unwrap().force_host_report();
+    owner.views.open[0]
+        .frames
+        .as_mut()
+        .unwrap()
+        .force_host_report();
     owner.instance.heartbeat_sent = Instant::now() - Duration::from_secs(1);
     // libtest runs this function on a worker, not necessarily the process leader.
     let thread = std::fs::read_link("/proc/thread-self").unwrap();
@@ -70,10 +74,9 @@ fn held_stderr_child() {
     let mut heartbeats = 0;
     let mut heartbeat_bytes = Vec::new();
     while began.elapsed() < Duration::from_millis(650) {
-        owner.instance.health(&mut owner.view).unwrap();
+        owner.instance.health(&mut owner.views).unwrap();
         assert!(
-            owner
-                .view
+            owner.views.open[0]
                 .frames
                 .as_mut()
                 .unwrap()

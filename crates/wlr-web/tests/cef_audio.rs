@@ -29,14 +29,16 @@ fn await_frame(
                 .expect("fresh bounded host spectrum");
         }
         match session
-            .view_mut()
+            .view_mut(wlr_web::CefViewId::FIRST)
+            .unwrap()
             .poll_frame()
             .expect("CEF native renderer stream")
         {
             CefPoll::Frame(frame) => {
                 let matched = matches(&frame);
                 session
-                    .view_mut()
+                    .view_mut(wlr_web::CefViewId::FIRST)
+                    .unwrap()
                     .recycle_paint(frame)
                     .expect("return immutable canvas");
                 if matched {
@@ -252,14 +254,16 @@ fn html_local_wav_produces_contiguous_normalized_stereo_pcm_through_cef() {
         }
         // The shared decoder must preserve paints while the PCM consumer drains it.
         if let CefPoll::Frame(frame) = session
-            .view_mut()
+            .view_mut(wlr_web::CefViewId::FIRST)
+            .unwrap()
             .poll_frame()
             .expect("paint alongside PCM")
         {
             assert_eq!((frame.width, frame.height), (1280, 720));
             paints += 1;
             session
-                .view_mut()
+                .view_mut(wlr_web::CefViewId::FIRST)
+                .unwrap()
                 .recycle_paint(frame)
                 .expect("return immutable canvas");
         }

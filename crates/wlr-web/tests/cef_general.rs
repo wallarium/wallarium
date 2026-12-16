@@ -54,7 +54,12 @@ fn initial_black_ready(session: &mut CefInstance, property: u64) -> OwnedPaint {
             "initial General black P/Q: {}",
             session.diagnostics()
         );
-        match session.view_mut().poll_frame().unwrap() {
+        match session
+            .view_mut(wlr_web::CefViewId::FIRST)
+            .unwrap()
+            .poll_frame()
+            .unwrap()
+        {
             CefPoll::Frame(frame) => {
                 assert!(
                     literal(&frame, [0, 0, 0, 255]),
@@ -69,13 +74,20 @@ fn initial_black_ready(session: &mut CefInstance, property: u64) -> OwnedPaint {
                 if let CefDocumentState::Ready {
                     identity: current,
                     through_sequence,
-                } = session.view().document_state()
+                } = session
+                    .view(wlr_web::CefViewId::FIRST)
+                    .unwrap()
+                    .document_state()
                     && current == identity
                     && frame.sequence >= through_sequence
                 {
                     return frame;
                 }
-                session.view_mut().recycle_paint(frame).unwrap();
+                session
+                    .view_mut(wlr_web::CefViewId::FIRST)
+                    .unwrap()
+                    .recycle_paint(frame)
+                    .unwrap();
             }
             CefPoll::Pending => std::thread::sleep(Duration::from_millis(1)),
             CefPoll::Stopped => panic!("stopped before initial black Ready"),
@@ -101,28 +113,47 @@ fn await_color(
         );
         if let Some(ready) = observed_ready {
             assert_eq!(
-                session.view().document_state(),
+                session
+                    .view(wlr_web::CefViewId::FIRST)
+                    .unwrap()
+                    .document_state(),
                 ready,
                 "General must not reset Ready between polls"
             );
         }
         if let Some(user) = observed_user {
             assert_eq!(
-                session.user_property_state(),
+                session
+                    .view(wlr_web::CefViewId::FIRST)
+                    .unwrap()
+                    .user_property_state(),
                 user,
                 "General must not mutate user callback state"
             );
         }
-        let poll = session.view_mut().poll_frame().unwrap();
+        let poll = session
+            .view_mut(wlr_web::CefViewId::FIRST)
+            .unwrap()
+            .poll_frame()
+            .unwrap();
         if let Some(ready) = observed_ready {
             assert_eq!(
-                session.view().document_state(),
+                session
+                    .view(wlr_web::CefViewId::FIRST)
+                    .unwrap()
+                    .document_state(),
                 ready,
                 "General must not hide a transient Pending inside color filtering"
             );
         }
         if let Some(user) = observed_user {
-            assert_eq!(session.user_property_state(), user);
+            assert_eq!(
+                session
+                    .view(wlr_web::CefViewId::FIRST)
+                    .unwrap()
+                    .user_property_state(),
+                user
+            );
         }
         match poll {
             CefPoll::Frame(frame) => {
@@ -135,17 +166,34 @@ fn await_color(
                 if let CefDocumentState::Ready {
                     identity: current,
                     through_sequence,
-                } = session.view().document_state()
+                } = session
+                    .view(wlr_web::CefViewId::FIRST)
+                    .unwrap()
+                    .document_state()
                     && identity == current
                     && frame.sequence >= through_sequence
                     && identity.document_revision().get() > document_after
                 {
-                    observed_ready = Some(session.view().document_state());
-                    match session.user_property_state() {
+                    observed_ready = Some(
+                        session
+                            .view(wlr_web::CefViewId::FIRST)
+                            .unwrap()
+                            .document_state(),
+                    );
+                    match session
+                        .view(wlr_web::CefViewId::FIRST)
+                        .unwrap()
+                        .user_property_state()
+                    {
                         CefUserPropertyState::Applied { revision, .. }
                             if revision.get() == property =>
                         {
-                            observed_user = Some(session.user_property_state())
+                            observed_user = Some(
+                                session
+                                    .view(wlr_web::CefViewId::FIRST)
+                                    .unwrap()
+                                    .user_property_state(),
+                            )
                         }
                         CefUserPropertyState::Unconfigured if property == 0 => {
                             observed_user = Some(CefUserPropertyState::Unconfigured)
@@ -156,7 +204,11 @@ fn await_color(
                         return frame;
                     }
                 }
-                session.view_mut().recycle_paint(frame).unwrap();
+                session
+                    .view_mut(wlr_web::CefViewId::FIRST)
+                    .unwrap()
+                    .recycle_paint(frame)
+                    .unwrap();
             }
             CefPoll::Pending => std::thread::sleep(Duration::from_millis(1)),
             CefPoll::Stopped => panic!("silent General stop"),
@@ -208,9 +260,16 @@ fn direct_configured_fps_bounds_and_actual_new_context_replay() {
         let black = initial_black_ready(&mut session, property);
         let black_identity = black.source_identity();
         let black_sequence = black.sequence;
-        let initial_ready = session.view().document_state();
+        let initial_ready = session
+            .view(wlr_web::CefViewId::FIRST)
+            .unwrap()
+            .document_state();
         gpu_equal(&gpu, &mut renderer, &black);
-        session.view_mut().recycle_paint(black).unwrap();
+        session
+            .view_mut(wlr_web::CefViewId::FIRST)
+            .unwrap()
+            .recycle_paint(black)
+            .unwrap();
         let a = await_color(
             &mut session,
             if fps == 1 {
@@ -231,7 +290,11 @@ fn direct_configured_fps_bounds_and_actual_new_context_replay() {
         gpu_equal(&gpu, &mut renderer, &a);
         let identity = a.source_identity().unwrap();
         let sequence = a.sequence;
-        session.view_mut().recycle_paint(a).unwrap();
+        session
+            .view_mut(wlr_web::CefViewId::FIRST)
+            .unwrap()
+            .recycle_paint(a)
+            .unwrap();
         signal(&mut session);
         let b = await_color(
             &mut session,
@@ -242,7 +305,11 @@ fn direct_configured_fps_bounds_and_actual_new_context_replay() {
             None,
         );
         gpu_equal(&gpu, &mut renderer, &b);
-        session.view_mut().recycle_paint(b).unwrap();
+        session
+            .view_mut(wlr_web::CefViewId::FIRST)
+            .unwrap()
+            .recycle_paint(b)
+            .unwrap();
         session.stop().unwrap();
         session.stop().unwrap();
         println!(
@@ -259,7 +326,10 @@ fn causal_late_general_listener_preserves_ready_and_user_revision_zero() {
     let black = await_color(&mut session, [0, 0, 0, 255], 0, 0, 0, None);
     let identity = black.source_identity();
     let sequence = black.sequence;
-    let ready = session.view().document_state();
+    let ready = session
+        .view(wlr_web::CefViewId::FIRST)
+        .unwrap()
+        .document_state();
     let deadline = Instant::now() + Duration::from_secs(3);
     while !session
         .diagnostics()
@@ -268,23 +338,38 @@ fn causal_late_general_listener_preserves_ready_and_user_revision_zero() {
     {
         assert!(Instant::now() < deadline, "{}", session.diagnostics());
         assert!(matches!(
-            session.view_mut().poll_frame().unwrap(),
+            session
+                .view_mut(wlr_web::CefViewId::FIRST)
+                .unwrap()
+                .poll_frame()
+                .unwrap(),
             CefPoll::Pending
         ));
         assert!(literal(&black, [0, 0, 0, 255]));
         std::thread::sleep(Duration::from_millis(1));
     }
     signal(&mut session);
-    session.view_mut().recycle_paint(black).unwrap();
+    session
+        .view_mut(wlr_web::CefViewId::FIRST)
+        .unwrap()
+        .recycle_paint(black)
+        .unwrap();
     let blue = await_color(&mut session, [255, 0, 0, 255], sequence, 0, 0, Some(ready));
     assert_eq!(blue.source_identity(), identity);
     assert_eq!(
-        session.view().document_state(),
+        session
+            .view(wlr_web::CefViewId::FIRST)
+            .unwrap()
+            .document_state(),
         ready,
         "General ACK never resets or opens Ready"
     );
     gpu_equal(&gpu, &mut renderer, &blue);
-    session.view_mut().recycle_paint(blue).unwrap();
+    session
+        .view_mut(wlr_web::CefViewId::FIRST)
+        .unwrap()
+        .recycle_paint(blue)
+        .unwrap();
     session.stop().unwrap();
     println!(
         "GENERAL actual NoListener -> authored assignment -> bounded retry literal/GPU; unchanged Ready/user0 PASS"
@@ -298,9 +383,17 @@ fn getter_and_callback_exceptions_are_explicit_general_faults() {
         let deadline = Instant::now() + Duration::from_secs(10);
         let fault = loop {
             assert!(Instant::now() < deadline, "{}", session.diagnostics());
-            match session.view_mut().poll_frame() {
+            match session
+                .view_mut(wlr_web::CefViewId::FIRST)
+                .unwrap()
+                .poll_frame()
+            {
                 Err(error) => break error,
-                Ok(CefPoll::Frame(frame)) => session.view_mut().recycle_paint(frame).unwrap(),
+                Ok(CefPoll::Frame(frame)) => session
+                    .view_mut(wlr_web::CefViewId::FIRST)
+                    .unwrap()
+                    .recycle_paint(frame)
+                    .unwrap(),
                 Ok(CefPoll::Pending) => std::thread::sleep(Duration::from_millis(1)),
                 Ok(CefPoll::Stopped) => panic!("silent stop is not an exception"),
             }

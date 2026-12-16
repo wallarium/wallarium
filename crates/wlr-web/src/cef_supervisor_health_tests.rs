@@ -7,7 +7,7 @@ use std::os::unix::net::UnixStream;
 struct Peer {
     owner: CefInstance,
     status: Option<UnixStream>,
-    _control: Option<UnixStream>,
+    control: Option<UnixStream>,
     frame: Option<File>,
     time: Instant,
     mono: u64,
@@ -76,7 +76,7 @@ impl Peer {
         owner.instance.input = Some(stream_file(control));
         let (reader, frame) = crate::cef_frames::pair().unwrap();
         owner.instance.frames = Some(crate::cef_frames::FrameChannel::new(reader));
-        owner.view.frames = Some(crate::cef_frames::FrameReceiver::new(0));
+        owner.views.open[0].frames = Some(crate::cef_frames::FrameReceiver::new(0));
         owner.instance.oom_events = Some(counters(b"oom 0\noom_kill 0\n"));
         owner.instance.pids_events = Some(counters(b"max 0\n"));
         owner.instance.supervisor.bind(pid);
@@ -86,7 +86,7 @@ impl Peer {
         Self {
             owner,
             status: Some(status),
-            _control: Some(sink),
+            control: Some(sink),
             frame: Some(frame),
             time,
             mono: 100_000_000_000,
@@ -102,14 +102,13 @@ impl Peer {
     }
     fn closing(&self, deadline: u64, cause: u64) -> Header {
         Header {
-            kind: 7,
+            kind: crate::cef_ipc::Kind::Supervisor,
             generation: u64::from(self.pid),
             sequence: 2 | (1 << 4) | (cause << 6),
             nanos: deadline,
             width: 0,
             height: 0,
             payload: 0,
-            view: None,
         }
     }
     fn final_record(
@@ -121,7 +120,7 @@ impl Peer {
         count_bits: [u64; 3],
     ) -> Header {
         Header {
-            kind: 7,
+            kind: crate::cef_ipc::Kind::Supervisor,
             generation: u64::from(self.pid),
             sequence: 2
                 | (2 << 4)
@@ -135,7 +134,6 @@ impl Peer {
             width: 0,
             height: 0,
             payload: 0,
-            view: None,
         }
     }
     fn kill_wrapper(&mut self) {
@@ -143,28 +141,26 @@ impl Peer {
         wrapper.kill().unwrap();
         wrapper.wait().unwrap();
     }
-    fn former_terminal(code: u64) -> Header {
-        Header {
-            kind: 5,
-            generation: 1,
+    /// The terminal status (kind 5) of an earlier protocol, which no kind
+    /// of this one can express.
+    fn former_terminal(code: u64) -> [u8; HEADER_BYTES] {
+        let mut bytes = Header {
             sequence: code,
-            nanos: 0,
-            width: 0,
-            height: 0,
-            payload: 0,
-            view: None,
+            ..Self::heartbeat()
         }
+        .encode();
+        bytes[10..12].copy_from_slice(&5u16.to_le_bytes());
+        bytes
     }
     fn heartbeat() -> Header {
         Header {
-            kind: 3,
+            kind: crate::cef_ipc::Kind::Heartbeat,
             generation: 1,
             sequence: 0,
             nanos: 0,
             width: 0,
             height: 0,
             payload: 0,
-            view: None,
         }
     }
     fn health(&mut self, millis: u64) -> Result<(), WebError> {
@@ -172,11 +168,11 @@ impl Peer {
         let mono = self.mono + millis * 1_000_000;
         self.owner
             .instance
-            .health_with_clock(&mut self.owner.view, || (time, mono))
+            .health_with_clock(&mut self.owner.views, || (time, mono))
             .map_err(|error| self.owner.instance.classify_terminal_error(error))
     }
     fn close_control(&mut self) {
-        close(self._control.take());
+        close(self.control.take());
     }
     fn pcm_pipe(&mut self) -> UnixStream {
         let (writer, reader) = UnixStream::pair().unwrap();
@@ -190,7 +186,8 @@ impl Peer {
             self.owner.poll_audio().map(|data| data.is_none())
         } else {
             self.owner
-                .view_mut()
+                .view_mut(crate::CefViewId::FIRST)
+                .unwrap()
                 .poll_frame()
                 .map(|data| matches!(data, CefPoll::Pending))
         }
@@ -244,14 +241,13 @@ fn fatal_final_in_the_last_status_read_suppresses_queued_ready() {
     sender
         .begin_view_damage(
             Header {
-                kind: 1,
+                kind: crate::cef_ipc::Kind::Frame,
                 generation: 1,
                 sequence: 1,
                 nanos: 0,
                 width: 1,
                 height: 1,
                 payload: 4,
-                view: None,
             },
             crate::cef_frames::Pixels::Cpu(vec![0, 0, 0, 255]),
             crate::cef_damage::Damage::Full,
@@ -271,11 +267,25 @@ fn fatal_final_in_the_last_status_read_suppresses_queued_ready() {
     }
     peer.send(peer.final_record(0, 7, false, 1, [1; 3]));
 
-    assert!(peer.owner.view_mut().poll_frame().is_err());
+    assert!(
+        peer.owner
+            .view_mut(crate::CefViewId::FIRST)
+            .unwrap()
+            .poll_frame()
+            .is_err()
+    );
     assert_eq!(peer.owner.instance.supervisor.final_reason(), Some(None));
-    assert!(peer.owner.view().paint_update_waiting());
+    assert!(
+        peer.owner
+            .view(crate::CefViewId::FIRST)
+            .unwrap()
+            .paint_update_waiting()
+    );
     assert!(matches!(
-        peer.owner.view().document_state(),
+        peer.owner
+            .view(crate::CefViewId::FIRST)
+            .unwrap()
+            .document_state(),
         crate::CefDocumentState::Pending(_)
     ));
     assert_eq!(peer.owner.recovery_reason(), None);
@@ -288,10 +298,14 @@ fn fatal_final_in_the_last_status_read_suppresses_queued_ready() {
 fn former_kind5_terminal_status_is_invalid_and_grants_no_recovery() {
     for code in [134, 137, 139] {
         let mut peer = Peer::new();
-        peer.send(Peer::former_terminal(code));
+        peer.status
+            .as_mut()
+            .unwrap()
+            .write_all(&Peer::former_terminal(code))
+            .unwrap();
         let health = peer.health(0);
         assert!(
-            matches!(health, Err(WebError::Limit("invalid CEF status channel"))),
+            matches!(&health, Err(WebError::Browser(message)) if message == "invalid CEF IPC message kind or control payload"),
             "{health:?}"
         );
         assert_eq!(peer.owner.recovery_reason(), None);
@@ -368,14 +382,13 @@ fn systemd_final_after_reap_can_supply_counts_before_verified_ready() {
         wrapper.wait().unwrap();
 
         peer.send(Header {
-            kind: 2,
+            kind: crate::cef_ipc::Kind::ScopeReady,
             generation: 1,
             sequence: u64::from(peer.pid),
             nanos: 0,
             width: 0,
             height: 0,
             payload: 0,
-            view: None,
         });
         peer.send(Peer::heartbeat());
         peer.send(peer.final_record(0, 8, true, if exhausted { 15 } else { 9 }, counts));
@@ -688,7 +701,7 @@ fn fresh_record_clock_accepts_closing_created_after_initial_poll_sample() {
     let mono = peer.mono;
     peer.owner
         .instance
-        .health_with_clock(&mut peer.owner.view, || {
+        .health_with_clock(&mut peer.owner.views, || {
             calls += 1;
             let offset = if calls == 1 { 0 } else { 1 };
             (
@@ -776,11 +789,21 @@ fn unknown_bare_status_and_frame_eof_keep_the_original_200ms_failure() {
     let mut peer = Peer::new();
     close(peer.frame.take());
     assert!(matches!(
-        peer.owner.view_mut().poll_frame().unwrap(),
+        peer.owner
+            .view_mut(crate::CefViewId::FIRST)
+            .unwrap()
+            .poll_frame()
+            .unwrap(),
         CefPoll::Pending
     ));
     peer.owner.instance.disconnected_since = Some(Instant::now() - Duration::from_millis(201));
-    assert!(peer.owner.view_mut().poll_frame().is_err());
+    assert!(
+        peer.owner
+            .view_mut(crate::CefViewId::FIRST)
+            .unwrap()
+            .poll_frame()
+            .is_err()
+    );
     assert_eq!(peer.owner.recovery_reason(), None);
     peer.retire();
 }
@@ -792,11 +815,21 @@ fn frame_eof_uses_valid_closing_then_final_without_new_wait_window() {
     close(peer.frame.take());
     peer.owner.instance.disconnected_since = Some(Instant::now() - Duration::from_millis(201));
     assert!(matches!(
-        peer.owner.view_mut().poll_frame().unwrap(),
+        peer.owner
+            .view_mut(crate::CefViewId::FIRST)
+            .unwrap()
+            .poll_frame()
+            .unwrap(),
         CefPoll::Pending
     ));
     peer.send(peer.final_record(kernel + 2_000_000_000, 3, true, 9, [1; 3]));
-    assert!(peer.owner.view_mut().poll_frame().is_err());
+    assert!(
+        peer.owner
+            .view_mut(crate::CefViewId::FIRST)
+            .unwrap()
+            .poll_frame()
+            .is_err()
+    );
     assert_eq!(
         peer.owner.recovery_reason(),
         Some(CefRecoveryReason::TransportDisconnected)
@@ -828,7 +861,11 @@ fn deadline_user_stop_and_forged_stderr_cannot_resurrect() {
     close(peer.owner.instance.child.as_mut().unwrap().stdin.take());
     peer.owner.stop().unwrap();
     assert!(matches!(
-        peer.owner.view_mut().poll_frame().unwrap(),
+        peer.owner
+            .view_mut(crate::CefViewId::FIRST)
+            .unwrap()
+            .poll_frame()
+            .unwrap(),
         CefPoll::Stopped
     ));
     assert_eq!(peer.owner.recovery_reason(), None);
@@ -861,14 +898,24 @@ fn pending_real_priority_does_not_preempt_buffered_final_on_closed_control() {
     peer.owner
         .instance
         .priority
-        .viewport(cef_ipc::viewport_control(
-            peer.owner.view.id,
-            peer.owner.view.viewport,
-            2,
-        ));
+        .viewport(
+            crate::CefViewId::FIRST,
+            cef_ipc::viewport_control(
+                crate::CefViewId::FIRST,
+                peer.owner.views.open[0].viewport,
+                2,
+            ),
+        )
+        .unwrap();
     peer.close_control();
     peer.send(peer.final_record(0, 7, false, 0, [1; 3]));
-    assert!(peer.owner.view_mut().poll_frame().is_err());
+    assert!(
+        peer.owner
+            .view_mut(crate::CefViewId::FIRST)
+            .unwrap()
+            .poll_frame()
+            .is_err()
+    );
     assert_eq!(
         peer.owner.recovery_reason(),
         Some(CefRecoveryReason::TransportDisconnected)
@@ -886,9 +933,13 @@ fn actual_setters_retain_requests_on_broken_pipe_before_final_classification() {
         peer.close_control();
         if resize {
             let viewport = CefViewport::new([2, 2], 120).unwrap();
-            peer.owner.view_mut().resize_viewport(viewport).unwrap();
-            assert_eq!(peer.owner.view.viewport, viewport);
-            assert_eq!(peer.owner.view.generation, 2);
+            peer.owner
+                .view_mut(crate::CefViewId::FIRST)
+                .unwrap()
+                .resize_viewport(viewport)
+                .unwrap();
+            assert_eq!(peer.owner.views.open[0].viewport, viewport);
+            assert_eq!(peer.owner.views.open[0].generation, 2);
         } else {
             peer.owner
                 .set_spectrum_state(crate::AudioState::Running, 7)
@@ -904,7 +955,13 @@ fn actual_setters_retain_requests_on_broken_pipe_before_final_classification() {
         assert!(peer.owner.instance.terminal.is_none());
         assert_eq!(peer.owner.recovery_reason(), None);
         peer.send(peer.final_record(0, 7, false, 0, [1; 3]));
-        assert!(peer.owner.view_mut().poll_frame().is_err());
+        assert!(
+            peer.owner
+                .view_mut(crate::CefViewId::FIRST)
+                .unwrap()
+                .poll_frame()
+                .is_err()
+        );
         assert_eq!(
             peer.owner.recovery_reason(),
             Some(CefRecoveryReason::TransportDisconnected)
@@ -933,7 +990,13 @@ fn command_broken_pipe_without_final_is_bounded_and_other_write_error_is_fatal()
     assert!(peer.owner.instance.terminal.is_some());
     assert_eq!(peer.owner.recovery_reason(), None);
     peer.send(peer.final_record(0, 7, false, 0, [1; 3]));
-    assert!(peer.owner.view_mut().poll_frame().is_err());
+    assert!(
+        peer.owner
+            .view_mut(crate::CefViewId::FIRST)
+            .unwrap()
+            .poll_frame()
+            .is_err()
+    );
     assert_eq!(peer.owner.recovery_reason(), None);
     peer.retire();
 }
@@ -959,17 +1022,27 @@ fn valid_closing_skips_pending_outgoing_and_direct_sample_failure_has_no_retry_t
     peer.owner
         .instance
         .priority
-        .viewport(cef_ipc::viewport_control(
-            peer.owner.view.id,
-            peer.owner.view.viewport,
-            2,
-        ));
+        .viewport(
+            crate::CefViewId::FIRST,
+            cef_ipc::viewport_control(
+                crate::CefViewId::FIRST,
+                peer.owner.views.open[0].viewport,
+                2,
+            ),
+        )
+        .unwrap();
     peer.close_control();
     peer.send(peer.closing(kernel + 2_000_000_000, 3));
     assert!(peer.poll_pending(false).unwrap());
     assert!(peer.owner.instance.terminal.is_none() && peer.owner.instance.priority.pending());
     peer.send(peer.final_record(kernel + 2_000_000_000, 3, true, 9, [1; 3]));
-    assert!(peer.owner.view_mut().poll_frame().is_err());
+    assert!(
+        peer.owner
+            .view_mut(crate::CefViewId::FIRST)
+            .unwrap()
+            .poll_frame()
+            .is_err()
+    );
     assert_eq!(
         peer.owner.recovery_reason(),
         Some(CefRecoveryReason::TransportDisconnected)
@@ -978,14 +1051,13 @@ fn valid_closing_skips_pending_outgoing_and_direct_sample_failure_has_no_retry_t
 }
 fn pcm_header() -> Header {
     Header {
-        kind: 4,
+        kind: crate::cef_ipc::Kind::Pcm,
         generation: 1,
         sequence: 0,
         nanos: 0,
         width: 48000,
         height: 1,
         payload: 8,
-        view: None,
     }
 }
 #[test]
@@ -1112,7 +1184,7 @@ fn fill_actual_pcm_fifo(peer: &mut Peer, writer: &mut UnixStream) {
         writer.write_all(&header.encode()).unwrap();
         for _ in 0..50 {
             writer.write_all(&[0; 512]).unwrap();
-            assert!(peer.owner.instance.drain_pcm(&peer.owner.view).unwrap());
+            assert!(peer.owner.instance.drain_pcm(&peer.owner.views).unwrap());
         }
     }
     assert_eq!(peer.owner.instance.pcm_generation, 1);
@@ -1178,7 +1250,7 @@ fn actual_new_pcm_generation_resets_full_fifo_before_approved_final() {
         header.generation = 2;
         writer.write_all(&header.encode()).unwrap();
         writer.write_all(&[0; 8]).unwrap();
-        assert!(peer.owner.instance.drain_pcm(&peer.owner.view).unwrap());
+        assert!(peer.owner.instance.drain_pcm(&peer.owner.views).unwrap());
         assert_eq!(peer.owner.instance.pcm_generation, 2);
         assert_eq!(peer.owner.instance.pcm_frames, 1);
         assert_eq!(peer.owner.instance.pcm_received_frames, 1);
@@ -1285,28 +1357,581 @@ fn deferred_final_rejects_late_completed_pcm_in_frame_and_audio_poll() {
 /// never gave out is a protocol violation, not an answer for the only view.
 #[test]
 fn status_for_an_unknown_view_is_rejected() {
-    for kind in [6, 8] {
+    for kind in [cef_ipc::Kind::Properties, cef_ipc::Kind::Activity] {
         let mut peer = Peer::new();
-        let foreign = peer.owner.view.id.next().unwrap();
-        peer.send(Header {
-            kind,
-            generation: 1,
-            sequence: 1,
-            nanos: if kind == 6 { 1 } else { 0 },
-            width: 0,
-            height: 0,
-            payload: 0,
-            view: Some(foreign),
-        });
+        let foreign = peer.owner.views.open[0].id.next().unwrap();
+        peer.send(view_status(kind(foreign)));
         let health = peer.health(0);
         assert!(
             matches!(
                 health,
                 Err(WebError::Limit("CEF status for an unknown view"))
             ),
-            "kind {kind}: {health:?}"
+            "{health:?}"
         );
         assert_eq!(peer.owner.recovery_reason(), None);
         peer.retire();
     }
+}
+
+fn second_view() -> crate::CefViewId {
+    crate::CefViewId::FIRST.next().unwrap()
+}
+fn small_viewport() -> CefViewport {
+    CefViewport::new([256, 160], 180).unwrap()
+}
+fn view_status(kind: cef_ipc::Kind) -> Header {
+    match kind {
+        cef_ipc::Kind::ViewClosed(view) => cef_ipc::view_closed_status(view),
+        _ => Header {
+            kind,
+            generation: 1,
+            sequence: 1,
+            nanos: if matches!(kind, cef_ipc::Kind::Properties(_)) {
+                1
+            } else {
+                0
+            },
+            width: 0,
+            height: 0,
+            payload: 0,
+        },
+    }
+}
+/// The answer to the `serial`th activity request of `view`.
+fn activity_reply(view: crate::CefViewId, serial: u64, paused: bool, pcm_epoch: u64) -> Header {
+    Header {
+        kind: crate::cef_ipc::Kind::Activity(view),
+        generation: pcm_epoch,
+        sequence: serial,
+        nanos: 0,
+        width: 0,
+        height: u32::from(paused),
+        payload: 0,
+    }
+}
+impl Peer {
+    /// Every control byte the host wrote so far.
+    fn written(&mut self) -> Vec<u8> {
+        let control = self.control.as_mut().unwrap();
+        control.set_nonblocking(true).unwrap();
+        let mut output = Vec::new();
+        let mut data = [0; 4096];
+        loop {
+            match control.read(&mut data) {
+                Ok(n) if n > 0 => output.extend_from_slice(&data[..n]),
+                Err(error) if error.kind() == ErrorKind::WouldBlock => break,
+                other => panic!("control read {other:?}"),
+            }
+        }
+        output
+    }
+    /// Fills the control socket with heartbeats until the kernel refuses more;
+    /// returns how many bytes it took.
+    fn fill_control(&mut self) -> usize {
+        let input = self.owner.instance.input.as_mut().unwrap();
+        let mut filled = 0;
+        loop {
+            match input.write(&cef_ipc::heartbeat()) {
+                Ok(count) => filled += count,
+                Err(error) if error.kind() == ErrorKind::WouldBlock => return filled,
+                Err(error) => panic!("filling control: {error}"),
+            }
+        }
+    }
+}
+/// Finds the `len` bytes starting with `magic` that name `view`, after `from`.
+fn message_at(bytes: &[u8], from: usize, magic: &[u8; 4], view: crate::CefViewId) -> Option<usize> {
+    (from..bytes.len().saturating_sub(7)).find(|&at| {
+        &bytes[at..at + 4] == magic && bytes[at + 4..at + 8] == view.get().to_le_bytes()
+    })
+}
+
+/// Under backpressure a new view's `WLVC` and its first `WLVP` wait together;
+/// once the helper reads again, creation reaches it first.
+#[test]
+fn create_view_writes_its_id_before_its_viewport() {
+    let mut peer = Peer::new();
+    let filled = peer.fill_control();
+    let created = peer.owner.create_view(small_viewport()).unwrap();
+    assert_eq!(created, second_view());
+    assert_eq!(
+        peer.owner.view_ids().collect::<Vec<_>>(),
+        [crate::CefViewId::FIRST, created]
+    );
+    let resized = CefViewport::new([320, 200], 120).unwrap();
+    peer.owner
+        .view_mut(created)
+        .unwrap()
+        .resize_viewport(resized)
+        .unwrap();
+    assert!(peer.owner.instance.priority.pending());
+    let mut written = peer.written();
+    assert_eq!(written.len(), filled, "nothing beyond the backlog yet");
+    peer.health(0).unwrap();
+    written.extend(peer.written());
+    let create = message_at(&written, filled, b"WLVC", created).expect("WLVC sent");
+    let viewport = message_at(&written, filled, b"WLVP", created).expect("WLVP sent");
+    assert_eq!(
+        create, filled,
+        "creation is the first control after the backlog"
+    );
+    assert!(create < viewport);
+    let decoded = cef_ipc::CreateView::decode(&written[create..])
+        .unwrap()
+        .unwrap();
+    assert_eq!(decoded.view, created);
+    assert_eq!(decoded.viewport, small_viewport());
+    assert_eq!(
+        decoded.generation,
+        peer.owner.views.open[1].generation - 1,
+        "the resize advanced the generation WLVC started from"
+    );
+    assert!(decoded.startup_deadline > Duration::ZERO);
+    assert_eq!(
+        peer.owner.view(created).unwrap().generation(),
+        decoded.generation + 1
+    );
+    peer.retire();
+}
+
+#[test]
+fn create_view_refuses_on_the_gpu_frame_path() {
+    struct Sink;
+    impl crate::GpuFrameSink for Sink {
+        fn copy_in(&self, _: usize, _: crate::GpuFrame<'_>) -> Result<(), crate::GpuFrameError> {
+            Ok(())
+        }
+    }
+    let mut peer = Peer::new();
+    let (host, _helper) = crate::cef_frames::pair().unwrap();
+    let slots = Arc::new(Mutex::new(cef_gpu_frames::SlotTable::new(1, [2, 2])));
+    peer.owner.instance.gpu_worker = Some(CopyWorker::start(host, Arc::new(Sink), slots).unwrap());
+    let before = peer.owner.views.ids.clone();
+    assert!(matches!(
+        peer.owner.create_view(small_viewport()),
+        Err(WebError::Limit(
+            "additional browser views need the CPU frame path"
+        ))
+    ));
+    assert_eq!(peer.owner.views.ids, before);
+    assert_eq!(peer.owner.views.open.len(), 1);
+    assert!(!peer.owner.instance.priority.pending());
+    assert!(peer.written().is_empty());
+    peer.owner.instance.gpu_worker.take();
+    peer.retire();
+}
+
+/// Open and closing views hold places: a closed view's place is free only after
+/// the helper reports its browser gone, and a refusal writes nothing.
+#[test]
+fn create_view_beyond_max_views_is_refused_without_writing() {
+    let mut peer = Peer::new();
+    let mut created = Vec::new();
+    for _ in 1..cef_ipc::MAX_VIEWS {
+        created.push(peer.owner.create_view(small_viewport()).unwrap());
+    }
+    assert_eq!(peer.owner.view_ids().count(), cef_ipc::MAX_VIEWS);
+    peer.written();
+    let refused = |peer: &mut Peer| {
+        let before = peer.owner.views.ids.clone();
+        assert!(matches!(
+            peer.owner.create_view(small_viewport()),
+            Err(WebError::Limit("browser view limit reached"))
+        ));
+        assert_eq!(peer.owner.views.ids, before);
+        assert!(!peer.owner.instance.priority.pending());
+        assert!(peer.written().is_empty());
+    };
+    refused(&mut peer);
+    let closed = created[0];
+    peer.owner.close_view(closed).unwrap();
+    assert!(peer.owner.view(closed).is_none());
+    assert_eq!(peer.owner.view_ids().count(), cef_ipc::MAX_VIEWS - 1);
+    peer.written();
+    refused(&mut peer);
+    peer.send(view_status(cef_ipc::Kind::ViewClosed(closed)));
+    peer.health(0).unwrap();
+    assert_eq!(
+        peer.owner.views.ids.state(closed),
+        cef_ipc::ViewState::Closed
+    );
+    let next = peer.owner.create_view(small_viewport()).unwrap();
+    assert_eq!(
+        next.get(),
+        cef_ipc::MAX_VIEWS as u32 + 1,
+        "numbers are not reused"
+    );
+    peer.retire();
+}
+
+#[test]
+fn close_of_the_last_view_is_refused() {
+    let mut peer = Peer::new();
+    assert!(matches!(
+        peer.owner.close_view(crate::CefViewId::FIRST),
+        Err(WebError::Limit("the last view closes with its instance"))
+    ));
+    assert!(matches!(
+        peer.owner.close_view(second_view()),
+        Err(WebError::Limit("unknown CEF view"))
+    ));
+    let created = peer.owner.create_view(small_viewport()).unwrap();
+    peer.owner.close_view(created).unwrap();
+    assert!(matches!(
+        peer.owner.close_view(created),
+        Err(WebError::Limit("unknown CEF view"))
+    ));
+    assert!(matches!(
+        peer.owner.close_view(crate::CefViewId::FIRST),
+        Err(WebError::Limit("the last view closes with its instance"))
+    ));
+    assert_eq!(
+        peer.owner.view_ids().collect::<Vec<_>>(),
+        [crate::CefViewId::FIRST]
+    );
+    assert!(peer.owner.instance.terminal.is_none());
+    peer.retire();
+}
+
+/// A view closed with its controls still queued sends neither its viewport nor
+/// its activity; its creation and closing still reach the helper in order.
+#[test]
+fn close_view_drops_its_unsent_controls() {
+    let mut peer = Peer::new();
+    let filled = peer.fill_control();
+    let created = peer.owner.create_view(small_viewport()).unwrap();
+    let mut view = peer.owner.view_mut(created).unwrap();
+    view.resize_viewport(CefViewport::new([320, 200], 120).unwrap())
+        .unwrap();
+    view.request_browser_activity(crate::CefBrowserActivity::Paused)
+        .unwrap();
+    peer.owner
+        .view_mut(crate::CefViewId::FIRST)
+        .unwrap()
+        .resize_viewport(CefViewport::new([64, 64], 120).unwrap())
+        .unwrap();
+    peer.owner.close_view(created).unwrap();
+    let mut written = peer.written();
+    peer.health(0).unwrap();
+    written.extend(peer.written());
+    let create = message_at(&written, filled, b"WLVC", created).expect("WLVC sent");
+    let close = message_at(&written, filled, b"WLVX", created).expect("WLVX sent");
+    assert_eq!(close, create + cef_ipc::CREATE_VIEW_BYTES);
+    assert_eq!(
+        cef_ipc::closed_view(&written[close..]).unwrap(),
+        Some(created)
+    );
+    assert!(message_at(&written, filled, b"WLVP", created).is_none());
+    assert!(message_at(&written, filled, b"WLBA", created).is_none());
+    assert!(
+        message_at(&written, filled, b"WLVP", crate::CefViewId::FIRST).is_some(),
+        "the other view's controls still go"
+    );
+    assert!(!peer.owner.instance.priority.pending());
+    peer.retire();
+}
+
+/// A paint the caller holds belongs to the view's frame queue; the view closes
+/// only after it came back.
+#[test]
+fn close_of_a_view_holding_its_paint_is_refused() {
+    let mut peer = Peer::new();
+    let created = peer
+        .owner
+        .create_view(CefViewport::new([1, 1], 120).unwrap())
+        .unwrap();
+    let mut sender = crate::cef_frames::OneViewSender {
+        channel: crate::cef_frames::PublishChannel::new(peer.frame.take().unwrap()),
+        sender: crate::cef_frames::FrameSender::new(created, 0),
+    };
+    let generation = peer.owner.view(created).unwrap().generation();
+    sender
+        .begin_view_damage(
+            Header {
+                kind: crate::cef_ipc::Kind::Frame,
+                generation,
+                sequence: 1,
+                nanos: 0,
+                width: 1,
+                height: 1,
+                payload: 4,
+            },
+            crate::cef_frames::Pixels::Cpu(vec![0, 0, 0, 255]),
+            crate::cef_damage::Damage::Full,
+            1,
+            0,
+            true,
+        )
+        .unwrap();
+    let until = Instant::now() + Duration::from_secs(2);
+    let paint = loop {
+        assert!(Instant::now() < until, "bounded paint delivery");
+        sender.tick().unwrap();
+        if let CefPoll::Frame(paint) = peer.owner.view_mut(created).unwrap().poll_frame().unwrap() {
+            break paint;
+        }
+    };
+    assert!(matches!(
+        peer.owner.close_view(created),
+        Err(WebError::Limit("return the view's paint before closing it"))
+    ));
+    assert!(peer.owner.view(created).is_some());
+    peer.owner
+        .view_mut(created)
+        .unwrap()
+        .recycle_paint(paint)
+        .unwrap();
+    peer.owner.close_view(created).unwrap();
+    peer.retire();
+}
+
+/// Statuses the helper wrote before it learned of a closing are dropped; the
+/// closing finishes only by its own report; a view never issued is a fault.
+#[test]
+fn status_of_a_closed_view_is_dropped_and_of_an_unissued_view_rejected() {
+    let mut peer = Peer::new();
+    let created = peer.owner.create_view(small_viewport()).unwrap();
+    peer.owner.close_view(created).unwrap();
+    assert_eq!(
+        peer.owner.views.ids.state(created),
+        cef_ipc::ViewState::Closing
+    );
+    peer.send(view_status(cef_ipc::Kind::Activity(created)));
+    peer.send(view_status(cef_ipc::Kind::Properties(created)));
+    peer.health(0).unwrap();
+    peer.send(view_status(cef_ipc::Kind::ViewClosed(created)));
+    peer.send(view_status(cef_ipc::Kind::Activity(created)));
+    peer.health(0).unwrap();
+    assert_eq!(
+        peer.owner.views.ids.state(created),
+        cef_ipc::ViewState::Closed
+    );
+    assert!(peer.owner.instance.terminal.is_none());
+    let unissued = created.next().unwrap();
+    peer.send(view_status(cef_ipc::Kind::Activity(unissued)));
+    assert!(matches!(
+        peer.health(0),
+        Err(WebError::Limit("CEF status for an unknown view"))
+    ));
+    peer.retire();
+
+    // A second report for a view already closed is a protocol violation.
+    let mut peer = Peer::new();
+    let created = peer.owner.create_view(small_viewport()).unwrap();
+    peer.owner.close_view(created).unwrap();
+    peer.send(view_status(cef_ipc::Kind::ViewClosed(created)));
+    peer.send(view_status(cef_ipc::Kind::ViewClosed(created)));
+    assert!(peer.health(0).is_err());
+    peer.retire();
+}
+
+/// Only the launch view is heard: a created view answers activity with PCM
+/// epoch 0 and never moves the instance's PCM epoch.
+#[test]
+fn created_view_reply_with_a_pcm_epoch_is_rejected() {
+    let mut peer = Peer::new();
+    let created = peer.owner.create_view(small_viewport()).unwrap();
+    let pcm_generation = peer.owner.instance.pcm_generation;
+    peer.owner
+        .view_mut(created)
+        .unwrap()
+        .request_browser_activity(crate::CefBrowserActivity::Paused)
+        .unwrap();
+    peer.send(activity_reply(created, 1, true, 0));
+    peer.health(0).unwrap();
+    assert_eq!(
+        peer.owner
+            .view(created)
+            .unwrap()
+            .browser_activity()
+            .unwrap(),
+        crate::CefBrowserActivityStatus::Paused
+    );
+    assert_eq!(peer.owner.instance.pcm_generation, pcm_generation);
+    peer.owner
+        .view_mut(created)
+        .unwrap()
+        .request_browser_activity(crate::CefBrowserActivity::Active)
+        .unwrap();
+    peer.send(activity_reply(created, 2, false, pcm_generation + 7));
+    assert!(matches!(
+        peer.health(0),
+        Err(WebError::Limit(
+            "created CEF view answered activity with a PCM epoch"
+        ))
+    ));
+    assert_eq!(peer.owner.instance.pcm_generation, pcm_generation);
+    peer.retire();
+}
+
+/// The PCM the instance holds is the launch view's: pausing a created view
+/// leaves it, pausing the launch view clears it.
+#[test]
+fn pause_of_a_created_view_keeps_the_heard_pcm() {
+    let mut peer = Peer::new();
+    let mut writer = peer.pcm_pipe();
+    writer.write_all(&pcm_header().encode()).unwrap();
+    writer.write_all(&[0; 8]).unwrap();
+    assert!(peer.owner.instance.drain_pcm(&peer.owner.views).unwrap());
+    assert_eq!(
+        (
+            peer.owner.instance.pcm.len(),
+            peer.owner.instance.pcm_frames
+        ),
+        (1, 1)
+    );
+    let created = peer.owner.create_view(small_viewport()).unwrap();
+    peer.owner
+        .view_mut(created)
+        .unwrap()
+        .request_browser_activity(crate::CefBrowserActivity::Paused)
+        .unwrap();
+    assert_eq!(
+        (
+            peer.owner.instance.pcm.len(),
+            peer.owner.instance.pcm_frames
+        ),
+        (1, 1),
+        "a created view is not heard"
+    );
+    peer.owner
+        .view_mut(crate::CefViewId::FIRST)
+        .unwrap()
+        .request_browser_activity(crate::CefBrowserActivity::Paused)
+        .unwrap();
+    assert_eq!(
+        (
+            peer.owner.instance.pcm.len(),
+            peer.owner.instance.pcm_frames
+        ),
+        (0, 0)
+    );
+    peer.retire();
+}
+
+/// One spectrum reaches every open view: it goes only while some view is
+/// active and no active view refuses the capture.
+#[test]
+fn spectrum_goes_only_while_every_active_view_takes_it() {
+    let mut peer = Peer::new();
+    let created = peer.owner.create_view(small_viewport()).unwrap();
+    peer.owner
+        .set_spectrum_state(crate::AudioState::Running, 1)
+        .unwrap();
+    let levels = [0.5; 128];
+    let captured = Instant::now();
+    // Pausing and resuming the created view sets its floor past the capture.
+    for (serial, paused) in [(1, true), (2, false)] {
+        let activity = if paused {
+            crate::CefBrowserActivity::Paused
+        } else {
+            crate::CefBrowserActivity::Active
+        };
+        peer.owner
+            .view_mut(created)
+            .unwrap()
+            .request_browser_activity(activity)
+            .unwrap();
+        peer.send(activity_reply(created, serial, paused, 0));
+        peer.health(0).unwrap();
+    }
+    assert_eq!(
+        peer.owner
+            .view(created)
+            .unwrap()
+            .browser_activity()
+            .unwrap(),
+        crate::CefBrowserActivityStatus::Active
+    );
+    peer.written();
+    assert!(!peer.owner.submit_spectrum(&levels, 1, captured).unwrap());
+    assert!(
+        peer.written().is_empty(),
+        "a refused spectrum writes nothing"
+    );
+    peer.owner
+        .view_mut(created)
+        .unwrap()
+        .request_browser_activity(crate::CefBrowserActivity::Paused)
+        .unwrap();
+    peer.send(activity_reply(created, 3, true, 0));
+    peer.health(0).unwrap();
+    peer.written();
+    assert!(peer.owner.submit_spectrum(&levels, 1, captured).unwrap());
+    let written = peer.written();
+    assert!(written.windows(4).any(|magic| magic == b"WLAS"));
+    peer.owner
+        .view_mut(crate::CefViewId::FIRST)
+        .unwrap()
+        .request_browser_activity(crate::CefBrowserActivity::Paused)
+        .unwrap();
+    peer.send(activity_reply(crate::CefViewId::FIRST, 1, true, 0));
+    peer.health(0).unwrap();
+    peer.written();
+    assert!(
+        !peer
+            .owner
+            .submit_spectrum(&levels, 1, Instant::now())
+            .unwrap(),
+        "no active view takes a spectrum"
+    );
+    assert!(peer.written().is_empty());
+    peer.retire();
+}
+
+/// A created view starts from the instance's current properties and media
+/// snapshot, delivered to it only after its `WLVC`.
+#[test]
+fn created_view_receives_properties_and_media_after_its_creation() {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let project = std::env::temp_dir().join(format!(
+        "wlr-view-properties-{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    ));
+    std::fs::create_dir_all(&project).unwrap();
+    std::fs::write(
+        project.join("project.json"),
+        br#"{"type":"web","file":"index.html","general":{"properties":{"a":{"type":"bool","value":true}}}}"#,
+    )
+    .unwrap();
+    let snapshot = wlr_content::load_project(&project)
+        .unwrap()
+        .property_snapshot()
+        .unwrap();
+    std::fs::remove_dir_all(&project).unwrap();
+    let mut peer = Peer::new();
+    peer.owner.instance.properties = Some(RetainedProperties {
+        revision: 1,
+        snapshot: Arc::new(
+            crate::cef_properties::UserProperties::from_snapshot(&snapshot).unwrap(),
+        ),
+    });
+    let filled = peer.fill_control();
+    peer.owner
+        .update_media_snapshot(crate::CefMediaSnapshot::default())
+        .unwrap();
+    let created = peer.owner.create_view(small_viewport()).unwrap();
+    let mut written = peer.written();
+    for _ in 0..8 {
+        peer.health(0).unwrap();
+        written.extend(peer.written());
+    }
+    let create = message_at(&written, filled, b"WLVC", created).expect("WLVC sent");
+    let properties = message_at(&written, 0, b"WLPR", created).expect("properties sent");
+    let media = message_at(&written, 0, b"WLMD", created).expect("media sent");
+    assert!(
+        create < properties && create < media,
+        "{create} {properties} {media}"
+    );
+    assert_eq!(
+        cef_ipc::CreateView::decode(&written[create..])
+            .unwrap()
+            .unwrap()
+            .properties,
+        1,
+        "the page starts from the current revision"
+    );
+    peer.retire();
 }

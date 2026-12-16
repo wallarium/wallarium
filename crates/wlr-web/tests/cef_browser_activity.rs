@@ -93,13 +93,18 @@ struct Seen {
 }
 fn service(session: &mut CefInstance, seen: &mut Seen) {
     match session
-        .view_mut()
+        .view_mut(wlr_web::CefViewId::FIRST)
+        .unwrap()
         .poll_frame()
         .expect("live native activity session")
     {
         CefPoll::Frame(frame) => {
             assert_ne!(
-                session.view().browser_activity().unwrap(),
+                session
+                    .view(wlr_web::CefViewId::FIRST)
+                    .unwrap()
+                    .browser_activity()
+                    .unwrap(),
                 Status::Paused,
                 "no returned frame after public applied pause"
             );
@@ -123,7 +128,11 @@ fn service(session: &mut CefInstance, seen: &mut Seen) {
                     .all(|p| p == &[0, 0, 255, 255]),
                 "authored lifecycle assertion failed"
             );
-            session.view_mut().recycle_paint(frame).unwrap();
+            session
+                .view_mut(wlr_web::CefViewId::FIRST)
+                .unwrap()
+                .recycle_paint(frame)
+                .unwrap();
         }
         CefPoll::Pending => {}
         CefPoll::Stopped => panic!("unexpected stopped session"),
@@ -133,7 +142,11 @@ fn service(session: &mut CefInstance, seen: &mut Seen) {
             break;
         };
         assert_ne!(
-            session.view().browser_activity().unwrap(),
+            session
+                .view(wlr_web::CefViewId::FIRST)
+                .unwrap()
+                .browser_activity()
+                .unwrap(),
             Status::Paused,
             "no returned PCM after public applied pause"
         );
@@ -170,15 +183,21 @@ fn per_browser_native_pause_resume_fences_authored_work_and_fresh_pcm() {
     let (mut sa, mut sb) = (Seen::default(), Seen::default());
     // Real App ordering: request before the first poll/readiness with configured
     // revision1 properties. Bootstrap may run while output remains gated.
-    b.view_mut()
+    b.view_mut(wlr_web::CefViewId::FIRST)
+        .unwrap()
         .request_browser_activity(Activity::Paused)
         .unwrap();
     until(&mut b, &mut sb, &mut a, &mut sa, |b, _, _| {
-        b.view().browser_activity().unwrap() == Status::Paused
+        b.view(wlr_web::CefViewId::FIRST)
+            .unwrap()
+            .browser_activity()
+            .unwrap()
+            == Status::Paused
     });
     assert_eq!(sb.paints, 0, "early pause never exposed bootstrap output");
     assert_eq!(sb.pcm_packets, 0, "early pause never exposed bootstrap PCM");
-    b.view_mut()
+    b.view_mut(wlr_web::CefViewId::FIRST)
+        .unwrap()
         .request_browser_activity(Activity::Active)
         .unwrap();
     until(&mut a, &mut sa, &mut b, &mut sb, |_, a, b| {
@@ -188,11 +207,16 @@ fn per_browser_native_pause_resume_fences_authored_work_and_fresh_pcm() {
     assert_eq!(identity.unwrap().property_revision().get(), 1);
     assert_eq!(sb.identity.unwrap().property_revision().get(), 1);
     let old_epoch = sa.pcm_epoch;
-    a.view_mut()
+    a.view_mut(wlr_web::CefViewId::FIRST)
+        .unwrap()
         .request_browser_activity(Activity::Paused)
         .unwrap();
     until(&mut a, &mut sa, &mut b, &mut sb, |a, _, _| {
-        a.view().browser_activity().unwrap() == Status::Paused
+        a.view(wlr_web::CefViewId::FIRST)
+            .unwrap()
+            .browser_activity()
+            .unwrap()
+            == Status::Paused
     });
     let stopped_sequence = sa.sequence;
     let stopped_pcm_packets = sa.pcm_packets;
@@ -222,11 +246,18 @@ fn per_browser_native_pause_resume_fences_authored_work_and_fresh_pcm() {
         "independent browser continues"
     );
     sa.nonzero = false;
-    a.view_mut()
+    a.view_mut(wlr_web::CefViewId::FIRST)
+        .unwrap()
         .request_browser_activity(Activity::Active)
         .unwrap();
     until(&mut a, &mut sa, &mut b, &mut sb, |a, s, _| {
-        a.view().browser_activity().unwrap() == Status::Active && s.green && s.nonzero
+        a.view(wlr_web::CefViewId::FIRST)
+            .unwrap()
+            .browser_activity()
+            .unwrap()
+            == Status::Active
+            && s.green
+            && s.nonzero
     });
     assert_eq!(
         sa.identity, identity,
@@ -239,28 +270,46 @@ fn per_browser_native_pause_resume_fences_authored_work_and_fresh_pcm() {
     // Opposite request while the native pause transaction is still in flight
     // must complete both ordered targets, never leave a frozen Active browser.
     sa.green = false;
-    a.view_mut()
+    a.view_mut(wlr_web::CefViewId::FIRST)
+        .unwrap()
         .request_browser_activity(Activity::Paused)
         .unwrap();
-    a.view_mut()
+    a.view_mut(wlr_web::CefViewId::FIRST)
+        .unwrap()
         .request_browser_activity(Activity::Active)
         .unwrap();
     until(&mut a, &mut sa, &mut b, &mut sb, |a, s, _| {
-        a.view().browser_activity().unwrap() == Status::Active && s.green
+        a.view(wlr_web::CefViewId::FIRST)
+            .unwrap()
+            .browser_activity()
+            .unwrap()
+            == Status::Active
+            && s.green
     });
     assert_eq!(sa.identity, identity);
-    b.view_mut()
+    b.view_mut(wlr_web::CefViewId::FIRST)
+        .unwrap()
         .request_browser_activity(Activity::Paused)
         .unwrap();
     until(&mut b, &mut sb, &mut a, &mut sa, |b, _, _| {
-        b.view().browser_activity().unwrap() == Status::Paused
+        b.view(wlr_web::CefViewId::FIRST)
+            .unwrap()
+            .browser_activity()
+            .unwrap()
+            == Status::Paused
     });
     b.stop().unwrap(); // stop from an applied native pause, no implicit resume
-    a.view_mut()
+    a.view_mut(wlr_web::CefViewId::FIRST)
+        .unwrap()
         .request_browser_activity(Activity::Paused)
         .unwrap();
     a.stop().unwrap(); // stop while transition is pending
 
-    assert!(a.view().browser_activity().is_err());
+    assert!(
+        a.view(wlr_web::CefViewId::FIRST)
+            .unwrap()
+            .browser_activity()
+            .is_err()
+    );
     assert!(a.poll_audio().is_err());
 }

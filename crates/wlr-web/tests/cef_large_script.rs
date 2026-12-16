@@ -85,16 +85,21 @@ fn large_valid_script_final_statement_paints_literal_pixels_and_stops() {
             session.diagnostics()
         );
         match session
-            .view_mut()
+            .view_mut(wlr_web::CefViewId::FIRST)
+            .unwrap()
             .poll_frame()
             .expect("large script provider")
         {
             CefPoll::Frame(frame) => {
-                let current = matches!(session.view().document_state(),CefDocumentState::Ready{identity,through_sequence} if frame.source_identity()==Some(identity)&&frame.sequence>=through_sequence);
+                let current = matches!(session.view(wlr_web::CefViewId::FIRST).unwrap().document_state(),CefDocumentState::Ready{identity,through_sequence} if frame.source_identity()==Some(identity)&&frame.sequence>=through_sequence);
                 if current && literal(&frame) {
                     break frame;
                 }
-                session.view_mut().recycle_paint(frame).unwrap();
+                session
+                    .view_mut(wlr_web::CefViewId::FIRST)
+                    .unwrap()
+                    .recycle_paint(frame)
+                    .unwrap();
             }
             CefPoll::Pending => std::thread::sleep(Duration::from_millis(1)),
             CefPoll::Stopped => panic!("stopped before final statement"),
@@ -124,7 +129,11 @@ fn large_valid_script_final_statement_paints_literal_pixels_and_stops() {
             .all(|pixel| *pixel == [23, 109, 223, 255])
     );
     let sequence = frame.sequence;
-    session.view_mut().recycle_paint(frame).unwrap();
+    session
+        .view_mut(wlr_web::CefViewId::FIRST)
+        .unwrap()
+        .recycle_paint(frame)
+        .unwrap();
     session.stop().expect("normal large-script CEF retirement");
     session.stop().expect("idempotent retirement");
     println!(

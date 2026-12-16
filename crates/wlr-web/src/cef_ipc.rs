@@ -255,25 +255,89 @@ impl PaintPixels {
     }
 }
 
+/// What a header carries; a view status carries the view it answers for, and
+/// no other kind can name one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Kind {
+    /// 1: a BGRA paint.
+    Frame,
+    /// 2: the supervisor's resource scope is ready.
+    ScopeReady,
+    /// 3: helper UI heartbeat.
+    Heartbeat,
+    /// 4: a block of stereo PCM.
+    Pcm,
+    /// 6: a view's user-property acknowledgement.
+    Properties(CefViewId),
+    /// 7: a supervisor Closing or Final record.
+    Supervisor,
+    /// 8: a view's applied activity.
+    Activity(CefViewId),
+    /// 9: the GPU frame copy failed.
+    #[cfg(target_os = "linux")]
+    GpuFault,
+    /// 10: the browser of a view the host closed is gone; its place is free.
+    ViewClosed(CefViewId),
+}
+impl Kind {
+    /// The wire number of this kind.
+    pub fn code(self) -> u16 {
+        match self {
+            Self::Frame => 1,
+            Self::ScopeReady => 2,
+            Self::Heartbeat => 3,
+            Self::Pcm => 4,
+            Self::Properties(_) => 6,
+            Self::Supervisor => 7,
+            Self::Activity(_) => 8,
+            #[cfg(target_os = "linux")]
+            Self::GpuFault => 9,
+            Self::ViewClosed(_) => 10,
+        }
+    }
+    /// The view a view status answers for.
+    pub fn view(self) -> Option<CefViewId> {
+        match self {
+            Self::Properties(view) | Self::Activity(view) | Self::ViewClosed(view) => Some(view),
+            _ => None,
+        }
+    }
+    /// Reads the kind numbered `code` with the view field `view` (bytes 56..60):
+    /// `None` for a number no kind has or a view status without its view.
+    fn decode(code: u16, view: u32) -> Option<Self> {
+        let addressed = || CefViewId::from_wire(view);
+        Some(match code {
+            1 => Self::Frame,
+            2 => Self::ScopeReady,
+            3 => Self::Heartbeat,
+            4 => Self::Pcm,
+            6 => Self::Properties(addressed()?),
+            7 => Self::Supervisor,
+            8 => Self::Activity(addressed()?),
+            #[cfg(target_os = "linux")]
+            9 => Self::GpuFault,
+            10 => Self::ViewClosed(addressed()?),
+            _ => return None,
+        })
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Header {
-    pub kind: u16,
+    pub kind: Kind,
     pub generation: u64,
     pub sequence: u64,
     pub nanos: u64,
     pub width: u32,
     pub height: u32,
     pub payload: u32,
-    /// The view a property (6), activity (8) or view-closed status names; no other
-    /// status has one.
-    pub view: Option<CefViewId>,
 }
 impl Header {
     pub fn encode(self) -> [u8; HEADER_BYTES] {
         let mut data = [0; HEADER_BYTES];
         data[..8].copy_from_slice(&MAGIC);
         data[8..10].copy_from_slice(&VERSION.to_le_bytes());
-        data[10..12].copy_from_slice(&self.kind.to_le_bytes());
+        data[10..12].copy_from_slice(&self.kind.code().to_le_bytes());
         data[12..16].copy_from_slice(&(HEADER_BYTES as u32).to_le_bytes());
         data[16..24].copy_from_slice(&self.generation.to_le_bytes());
         data[24..32].copy_from_slice(&self.sequence.to_le_bytes());
@@ -282,15 +346,21 @@ impl Header {
         data[44..48].copy_from_slice(&self.height.to_le_bytes());
         data[48..52].copy_from_slice(&(self.width * 4).to_le_bytes());
         data[52..56].copy_from_slice(&self.payload.to_le_bytes());
-        if self.kind == 1 {
-            data[56..60].copy_from_slice(&1u32.to_le_bytes()); // BGRA8
-            data[60..64].copy_from_slice(&0u32.to_le_bytes()); // opaque
-        } else if self.kind == 4 {
-            data[48..52].copy_from_slice(&8u32.to_le_bytes()); // stereo frame bytes
-            data[56..60].copy_from_slice(&2u32.to_le_bytes()); // f32 little-endian
-            data[60..64].copy_from_slice(&2u32.to_le_bytes()); // two channels
-        } else if let Some(view) = self.view {
-            data[56..60].copy_from_slice(&view.get().to_le_bytes());
+        match self.kind {
+            Kind::Frame => {
+                data[56..60].copy_from_slice(&1u32.to_le_bytes()); // BGRA8
+                data[60..64].copy_from_slice(&0u32.to_le_bytes()); // opaque
+            }
+            Kind::Pcm => {
+                data[48..52].copy_from_slice(&8u32.to_le_bytes()); // stereo frame bytes
+                data[56..60].copy_from_slice(&2u32.to_le_bytes()); // f32 little-endian
+                data[60..64].copy_from_slice(&2u32.to_le_bytes()); // two channels
+            }
+            kind => {
+                if let Some(view) = kind.view() {
+                    data[56..60].copy_from_slice(&view.get().to_le_bytes());
+                }
+            }
         }
         data
     }
@@ -315,7 +385,9 @@ impl Header {
                 "invalid CEF IPC magic/version/header length".into(),
             ));
         }
-        let kind = u16_at(10);
+        let invalid =
+            || WebError::Browser("invalid CEF IPC message kind or control payload".into());
+        let kind = Kind::decode(u16_at(10), u32_at(56)).ok_or_else(invalid)?;
         let header = Self {
             kind,
             generation: u64_at(16),
@@ -324,17 +396,9 @@ impl Header {
             width: u32_at(40),
             height: u32_at(44),
             payload: u32_at(52),
-            view: match kind {
-                6 | 8 | VIEW_CLOSED_STATUS => {
-                    Some(CefViewId::from_wire(u32_at(56)).ok_or_else(|| {
-                        WebError::Browser("CEF view status without a view".into())
-                    })?)
-                }
-                _ => None,
-            },
         };
         match header.kind {
-            1 => {
+            Kind::Frame => {
                 let expected = frame_bytes(header.width, header.height)?;
                 if u32_at(48) != header.width * 4
                     || header.payload as usize != expected
@@ -346,27 +410,30 @@ impl Header {
                     ));
                 }
             }
-            4 if header.width == 48000
-                && (1..=4096).contains(&header.height)
-                && header.payload == header.height * 8
-                && u32_at(48) == 8
-                && u32_at(56) == 2
-                && u32_at(60) == 2 => {}
-            8 if header.payload == 0
-                && header.width == 0
-                && header.height <= 1
-                && header.sequence != 0
-                && u32_at(48) == 0
-                && u32_at(60) == 0 => {}
-            6 if header.payload == 0
-                && header.width == 0
-                && header.height == 0
-                && header.generation != 0
-                && header.sequence != 0
-                && matches!(header.nanos, 1 | 2)
-                && u32_at(48) == 0
-                && u32_at(60) == 0 => {}
-            VIEW_CLOSED_STATUS
+            Kind::Pcm
+                if header.width == 48000
+                    && (1..=4096).contains(&header.height)
+                    && header.payload == header.height * 8
+                    && u32_at(48) == 8
+                    && u32_at(56) == 2
+                    && u32_at(60) == 2 => {}
+            Kind::Activity(_)
+                if header.payload == 0
+                    && header.width == 0
+                    && header.height <= 1
+                    && header.sequence != 0
+                    && u32_at(48) == 0
+                    && u32_at(60) == 0 => {}
+            Kind::Properties(_)
+                if header.payload == 0
+                    && header.width == 0
+                    && header.height == 0
+                    && header.generation != 0
+                    && header.sequence != 0
+                    && matches!(header.nanos, 1 | 2)
+                    && u32_at(48) == 0
+                    && u32_at(60) == 0 => {}
+            Kind::ViewClosed(_)
                 if header.payload == 0
                     && header.width == 0
                     && header.height == 0
@@ -375,16 +442,17 @@ impl Header {
                     && header.nanos == 0
                     && u32_at(48) == 0
                     && u32_at(60) == 0 => {}
-            7 if header.payload == 0
-                && header.width == 0
-                && header.height == 0
-                && header.generation != 0
-                && header.generation <= u64::from(u32::MAX)
-                && u32_at(48) == 0
-                && u32_at(56) == 0
-                && u32_at(60) == 0 => {}
+            Kind::Supervisor
+                if header.payload == 0
+                    && header.width == 0
+                    && header.height == 0
+                    && header.generation != 0
+                    && header.generation <= u64::from(u32::MAX)
+                    && u32_at(48) == 0
+                    && u32_at(56) == 0
+                    && u32_at(60) == 0 => {}
             #[cfg(target_os = "linux")]
-            crate::cef_gpu_frames::FAULT_STATUS
+            Kind::GpuFault
                 if header.payload == 0
                     && header.width == 0
                     && header.height == 0
@@ -394,16 +462,12 @@ impl Header {
                     && u32_at(56) == 0
                     && u32_at(60) == 0
                     && crate::cef_gpu_frames::CopyFault::decode(header.sequence).is_some() => {}
-            2 | 3 | 5
+            Kind::ScopeReady | Kind::Heartbeat
                 if header.payload == 0
                     && header.width == 0
                     && header.height == 0
                     && u32_at(56) == 0 => {}
-            _ => {
-                return Err(WebError::Browser(
-                    "invalid CEF IPC message kind or control payload".into(),
-                ));
-            }
+            _ => return Err(invalid()),
         }
         Ok(header)
     }
@@ -546,13 +610,6 @@ pub(crate) struct CreateView {
     pub startup_deadline: Duration,
 }
 impl CreateView {
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "the host sends view lifecycle controls in the next change"
-        )
-    )]
     pub fn encode(self) -> [u8; CREATE_VIEW_BYTES] {
         let mut data = [0; CREATE_VIEW_BYTES];
         data[..4].copy_from_slice(b"WLVC");
@@ -593,13 +650,6 @@ impl CreateView {
 }
 
 /// `WLVX`: the host closes a view of the instance.
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "the host sends view lifecycle controls in the next change"
-    )
-)]
 pub(crate) fn close_view(view: CefViewId) -> [u8; CLOSE_VIEW_BYTES] {
     let mut data = [0; CLOSE_VIEW_BYTES];
     data[..4].copy_from_slice(b"WLVX");
@@ -620,20 +670,16 @@ pub(crate) fn closed_view(control: &[u8]) -> Result<Option<CefViewId>, WebError>
     view_at(data).map(Some)
 }
 
-/// Status kind: the browser of a view the host closed has closed; its place is free.
-pub(crate) const VIEW_CLOSED_STATUS: u16 = 10;
-
 /// The status that a view closed by `WLVX` has released its place.
 pub(crate) fn view_closed_status(view: CefViewId) -> Header {
     Header {
-        kind: VIEW_CLOSED_STATUS,
+        kind: Kind::ViewClosed(view),
         generation: 0,
         sequence: 0,
         nanos: 0,
         width: 0,
         height: 0,
         payload: 0,
-        view: Some(view),
     }
 }
 
@@ -690,13 +736,18 @@ impl ViewIds {
         }
     }
 
+    /// Open and closing views hold all [`MAX_VIEWS`] places.
+    pub fn full(&self) -> bool {
+        self.open.len() + self.closing.len() >= MAX_VIEWS
+    }
+
     /// Issues `view`, which must be the number after the last issued one, while open and
     /// closing views hold fewer than [`MAX_VIEWS`] places.
     pub fn create(&mut self, view: CefViewId) -> Result<(), WebError> {
         if view != self.last.next()? {
             return Err(WebError::Limit("CEF view created out of order"));
         }
-        if self.open.len() + self.closing.len() >= MAX_VIEWS {
+        if self.full() {
             return Err(WebError::Limit(
                 "CEF instance already holds its maximum views",
             ));
@@ -773,14 +824,13 @@ mod tests {
     #[test]
     fn malformed_frames_fail_before_payload_allocation() {
         let valid = Header {
-            kind: 1,
+            kind: Kind::Frame,
             generation: 3,
             sequence: 7,
             nanos: 123,
             width: 128,
             height: 96,
             payload: 128 * 96 * 4,
-            view: None,
         }
         .encode();
         assert_eq!(Header::decode(&valid).expect("valid header").sequence, 7);
@@ -797,14 +847,13 @@ mod tests {
     #[test]
     fn pcm_header_rejects_wrong_rate_channels_format_and_oversized_blocks() {
         let valid = Header {
-            kind: 4,
+            kind: Kind::Pcm,
             generation: 1,
             sequence: 0,
             nanos: 0,
             width: 48000,
             height: 1024,
             payload: 8192,
-            view: None,
         }
         .encode();
         assert_eq!(
@@ -820,14 +869,13 @@ mod tests {
             );
         }
         let oversized = Header {
-            kind: 4,
+            kind: Kind::Pcm,
             generation: 1,
             sequence: 0,
             nanos: 0,
             width: 48000,
             height: 4097,
             payload: 4097 * 8,
-            view: None,
         }
         .encode();
         assert!(
@@ -857,7 +905,13 @@ mod tests {
             buttons: 0,
         }
         .encode(view);
-        let project = std::env::temp_dir().join(format!("wlr-ipc-view-{}", std::process::id()));
+        // Tests run in parallel threads of one process: each call owns its directory.
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let project = std::env::temp_dir().join(format!(
+            "wlr-ipc-view-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
         std::fs::create_dir_all(&project).unwrap();
         std::fs::write(
             project.join("project.json"),
@@ -946,36 +1000,49 @@ mod tests {
 
     #[test]
     fn status_header_requires_view_only_for_property_and_activity() {
-        let status = |kind, view| Header {
+        let status = |kind| Header {
             kind,
             generation: 1,
             sequence: 1,
-            nanos: if kind == 6 { 1 } else { 0 },
+            nanos: if matches!(kind, Kind::Properties(_)) {
+                1
+            } else {
+                0
+            },
             width: 0,
             height: 0,
             payload: 0,
-            view,
         };
         let second = CefViewId::FIRST.next().unwrap();
-        for kind in [6, 8] {
-            let addressed = status(kind, Some(second));
+        for kind in [Kind::Properties(second), Kind::Activity(second)] {
+            let addressed = status(kind);
             assert_eq!(Header::decode(&addressed.encode()).unwrap(), addressed);
+            let mut unaddressed = addressed.encode();
+            unaddressed[56..60].fill(0);
             assert!(
-                Header::decode(&status(kind, None).encode()).is_err(),
-                "kind {kind} needs the view it answers"
+                Header::decode(&unaddressed).is_err(),
+                "{kind:?} needs the view it answers"
             );
         }
-        for kind in [2, 3, 5] {
-            let instance = status(kind, None);
+        let closed = view_closed_status(second);
+        assert_eq!(Header::decode(&closed.encode()).unwrap(), closed);
+        for kind in [Kind::ScopeReady, Kind::Heartbeat] {
+            let instance = status(kind);
             assert_eq!(Header::decode(&instance.encode()).unwrap(), instance);
             let mut addressed = instance.encode();
             addressed[56..60].copy_from_slice(&1u32.to_le_bytes());
             assert!(
                 Header::decode(&addressed).is_err(),
-                "kind {kind} belongs to the instance"
+                "{kind:?} belongs to the instance"
             );
         }
-        let mut old = status(8, Some(CefViewId::FIRST)).encode();
+        let mut retired = status(Kind::Heartbeat).encode();
+        retired[10..12].copy_from_slice(&5u16.to_le_bytes());
+        assert!(
+            Header::decode(&retired).is_err(),
+            "kind 5 is no status of this protocol"
+        );
+        let mut old = status(Kind::Activity(CefViewId::FIRST)).encode();
         old[7] = 1;
         old[8..10].copy_from_slice(&1u16.to_le_bytes());
         assert!(
