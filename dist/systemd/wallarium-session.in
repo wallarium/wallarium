@@ -26,6 +26,9 @@ case "${1:-start}" in
       exit 1
     fi
     mkdir -p -m 0700 -- "$state"
+    # The manager creates only the last component of the intent directory; on a clean account
+    # ~/.local/state does not exist yet.
+    mkdir -p -m 0700 -- "$intent"
     exec "$engine" manager serve --state-dir "$state" --intent-dir "$intent" ;;
   stop) exec "$engine" manager quiesce --state-dir "$state" ;;
   start)

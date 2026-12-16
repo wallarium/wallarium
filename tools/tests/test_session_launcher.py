@@ -63,12 +63,15 @@ class SessionLauncher(unittest.TestCase):
         runtime = self.dir / "runtime"
         runtime.mkdir(mode=0o700)
         state = runtime / "wallarium/store"
+        # A clean HOME: no ~/.local/state yet; the manager opens the intent directory's parent.
+        intent = self.dir / ".local/state/wallarium"
+        self.assertFalse(intent.parent.exists())
         result, lines = self.run_launcher("serve", XDG_RUNTIME_DIR=str(runtime))
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(lines, [
-            f"engine manager serve --state-dir {state} --intent-dir {self.dir}/.local/state/wallarium DISPLAY=",
+            f"engine manager serve --state-dir {state} --intent-dir {intent} DISPLAY=",
         ])
-        for directory in (state, state.parent):
+        for directory in (state, state.parent, intent):
             self.assertEqual(directory.stat().st_mode & 0o777, 0o700)
         self.assertNotIn("boot_id", self.launcher.read_text())
 

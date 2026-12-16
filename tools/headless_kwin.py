@@ -18,8 +18,13 @@ import subprocess
 import time
 
 XDG_DIRS = ("XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME", "XDG_STATE_HOME")
-# Variables that would point a client at the live desktop or the live manager.
-LIVE_ENDPOINTS = ("WAYLAND_DISPLAY", "DISPLAY", "NIRI_SOCKET", "WLR_CONTROL_SOCKET")
+# Variables that would point a client at the live desktop or the live manager: display and
+# compositor sockets, the desktop identity the manager picks a layout source by
+# (`desktop/environment.rs`: KDE means KWin over the session bus) and the session bus itself
+# (without it the bus is `$XDG_RUNTIME_DIR/bus`, which is private here).
+LIVE_ENDPOINTS = ("WAYLAND_DISPLAY", "WAYLAND_SOCKET", "DISPLAY", "NIRI_SOCKET", "SWAYSOCK",
+                  "HYPRLAND_INSTANCE_SIGNATURE", "XDG_CURRENT_DESKTOP", "KDE_SESSION_VERSION",
+                  "DBUS_SESSION_BUS_ADDRESS", "WLR_CONTROL_SOCKET")
 
 
 def start(temp, tag, *, outputs=2, width=640, height=360):
