@@ -1,3 +1,5 @@
+mod support;
+
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 use wlr_web::{AudioState, CefConfig, CefInstance, CefPoll, Viewport, WebAssets};
@@ -149,55 +151,11 @@ fn registered_renderer_listener_has_stereo_order_freshness_pause_and_generations
     );
 }
 
-struct TemporaryRoot(PathBuf);
-impl Drop for TemporaryRoot {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
-}
-fn wav_tones() -> Vec<u8> {
-    let frames = 48000u32;
-    let bytes = frames * 4;
-    let mut wav = Vec::with_capacity(bytes as usize + 44);
-    wav.extend_from_slice(b"RIFF");
-    wav.extend_from_slice(&(bytes + 36).to_le_bytes());
-    wav.extend_from_slice(b"WAVEfmt ");
-    wav.extend_from_slice(&16u32.to_le_bytes());
-    wav.extend_from_slice(&1u16.to_le_bytes());
-    wav.extend_from_slice(&2u16.to_le_bytes());
-    wav.extend_from_slice(&48000u32.to_le_bytes());
-    wav.extend_from_slice(&192000u32.to_le_bytes());
-    wav.extend_from_slice(&4u16.to_le_bytes());
-    wav.extend_from_slice(&16u16.to_le_bytes());
-    wav.extend_from_slice(b"data");
-    wav.extend_from_slice(&bytes.to_le_bytes());
-    for index in 0..frames {
-        for frequency in [440.0, 1760.0] {
-            let sample = (0.25
-                * (std::f64::consts::TAU * frequency * f64::from(index) / 48000.0).sin()
-                * f64::from(i16::MAX))
-            .round() as i16;
-            wav.extend_from_slice(&sample.to_le_bytes());
-        }
-    }
-    wav
-}
-
 #[test]
 #[ignore = "requires exact CEF135/local audio capture, user scope and sandbox; explicit WLR_CEF_RUNTIME"]
 fn html_local_wav_produces_contiguous_normalized_stereo_pcm_through_cef() {
-    let temporary =
-        std::env::temp_dir().join(format!("wlr-cef-local-audio-{}", std::process::id()));
-    std::fs::create_dir(&temporary).expect("private authored audio root");
-    let _root_cleanup = TemporaryRoot(temporary.clone());
-    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/web/audio-playback");
-    for name in ["index.html", "main.js"] {
-        std::fs::copy(fixture.join(name), temporary.join(name))
-            .expect("copy authored media fixture");
-    }
-    std::fs::write(temporary.join("tone.wav"), wav_tones())
-        .expect("write tiny authored stereo WAV");
-    let assets = WebAssets::open(&temporary, "index.html").expect("rooted local audio fixture");
+    let root = support::audio_playback("wlr-cef-local-audio");
+    let assets = WebAssets::open(root.path(), "index.html").expect("rooted local audio fixture");
     let mut session = CefInstance::launch_project(
         &config().with_local_audio(),
         assets,
@@ -302,21 +260,13 @@ fn html_local_wav_produces_contiguous_normalized_stereo_pcm_through_cef() {
     );
     session.stop().expect("clean audio callbacks/CEF barrier");
     assert!(session.poll_audio().is_err(), "no late PCM after stop");
-    std::fs::remove_dir_all(temporary).expect("cleanup authored media root");
 }
 
 #[test]
 #[ignore = "requires exact CEF135/local audio capture, user scope and sandbox; explicit WLR_CEF_RUNTIME"]
 fn stalled_pcm_reader_fails_explicitly_and_stop_rejects_late_audio() {
-    let path = std::env::temp_dir().join(format!("wlr-cef-slow-pcm-{}", std::process::id()));
-    std::fs::create_dir(&path).expect("private stalled-reader fixture");
-    let root = TemporaryRoot(path);
-    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/web/audio-playback");
-    for name in ["index.html", "main.js"] {
-        std::fs::copy(fixture.join(name), root.0.join(name)).expect("copy authored media fixture");
-    }
-    std::fs::write(root.0.join("tone.wav"), wav_tones()).expect("write authored WAV");
-    let assets = WebAssets::open(&root.0, "index.html").expect("rooted assets");
+    let root = support::audio_playback("wlr-cef-slow-pcm");
+    let assets = WebAssets::open(root.path(), "index.html").expect("rooted assets");
     let mut session = CefInstance::launch_project(
         &config().with_local_audio(),
         assets,

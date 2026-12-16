@@ -21,7 +21,9 @@ place frees once its browser is gone) and returns its number, never reused in th
 instance; `close_view(id)` closes one, never the last, and only after its held paint
 was returned. Process-wide operations (`poll_audio`, user properties, media, spectrum,
 recovery, `stop`) are `CefInstance` methods; property and media updates reach every view,
-spectrum levels are shared by all views, and only the first view is heard. A page is
+spectrum levels are shared by all views, and one view is heard: the first after launch
+and recovery; closing the heard view first moves the sound to the open view numbered
+lowest, and `poll_audio` then continues with a new PCM generation. A page is
 reached by number through borrowed handles: `view(id)` returns a `CefView` for observed
 page state (`generation`, `document_state`, `activation_state`, `pointer_target`,
 `paint_update_waiting`, `browser_activity`, `user_property_state`) and `view_mut(id)`

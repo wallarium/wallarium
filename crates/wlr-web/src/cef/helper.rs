@@ -8,7 +8,7 @@ use std::ptr;
 use std::sync::atomic::{
     AtomicBool, AtomicI32, AtomicPtr, AtomicU32, AtomicU64, AtomicUsize, Ordering,
 };
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
 use rustix::fs::OFlags;
@@ -455,17 +455,20 @@ struct Process {
     audio: Audio,
 }
 
-/// The process PCM channel with its epoch, position and fault accounting.
+/// The process PCM channel with its epoch, position, sounding view and fault accounting.
 #[derive(Debug)]
 struct Audio {
     mailbox: crate::cef_pcm::PcmMailbox,
     // Lock order: edge -> PcmMailbox producer. No native calls or I/O while held.
-    // Couples gate observation, source position, mailbox epoch and frame commit.
+    // Couples gate observation, source position, mailbox epoch, sounding view and
+    // frame commit.
     edge: Mutex<()>,
     generation: AtomicU64,
     frames: AtomicU64,
     packet_frames: AtomicI32,
-    active: AtomicBool,
+    /// Number of the one view whose PCM enters the channel; only the turn changes it,
+    /// under `edge`.
+    sounding: AtomicU32,
     fault: AtomicU32,
     /// Finite samples clamped into [-1, 1]; reported, never a fault.
     clamped: AtomicU64,
@@ -516,6 +519,9 @@ struct View {
     pool: Mutex<Pool>,
     spectrum: Mutex<SpectrumBridge>,
     audio_handler: AtomicPtr<cef_audio_handler_t>,
+    /// This browser's audio stream started and has not stopped; changed under
+    /// `Audio::edge`.
+    audio_stream: AtomicBool,
     #[cfg(debug_assertions)]
     readiness_fault: ReadinessFault,
 }
@@ -570,12 +576,6 @@ impl ReadinessFault {
 }
 
 impl View {
-    /// Only the first view is heard until sound can move between views: it alone has
-    /// the audio handler, and its activity transitions own the PCM epoch.
-    fn audible(&self) -> bool {
-        self.id == crate::CefViewId::FIRST
-    }
-
     fn resize_view(&self, viewport: crate::CefViewport, generation: u64) {
         let [width, height] = viewport.css_size();
         self.width.store(width, Ordering::Release);
@@ -620,11 +620,52 @@ impl View {
 }
 
 impl Audio {
-    fn reset_epoch(&self) -> Result<u64, WebError> {
-        let _edge = self
-            .edge
+    /// The channel of a process whose first view sounds, starting after epoch `seed`.
+    fn new(seed: u64) -> Self {
+        Self {
+            mailbox: crate::cef_pcm::PcmMailbox::new(),
+            edge: Mutex::new(()),
+            generation: AtomicU64::new(seed),
+            frames: AtomicU64::new(0),
+            packet_frames: AtomicI32::new(0),
+            sounding: AtomicU32::new(crate::CefViewId::FIRST.get()),
+            fault: AtomicU32::new(0),
+            clamped: AtomicU64::new(0),
+        }
+    }
+
+    fn lock_edge(&self) -> Result<MutexGuard<'_, ()>, WebError> {
+        self.edge
             .lock()
-            .map_err(|_| WebError::Limit("CEF audio edge poisoned"))?;
+            .map_err(|_| WebError::Limit("CEF audio edge poisoned"))
+    }
+
+    /// Whether `view` is the one whose PCM enters the channel.
+    fn sounds(&self, view: crate::CefViewId) -> bool {
+        self.sounding.load(Ordering::Acquire) == view.get()
+    }
+
+    fn reset_epoch(&self) -> Result<u64, WebError> {
+        let edge = self.lock_edge()?;
+        self.next_epoch(&edge)
+    }
+
+    /// `WLSV`: under the edge, drops the PCM the sender holds, starts a new epoch and
+    /// makes `view` the sounding one. Returns the epoch its PCM starts.
+    fn move_to(
+        &self,
+        view: crate::CefViewId,
+        pcm: &mut crate::cef_pcm_wire::PcmSender,
+    ) -> Result<u64, WebError> {
+        let edge = self.lock_edge()?;
+        pcm.clear(&self.mailbox)?;
+        let epoch = self.next_epoch(&edge)?;
+        self.sounding.store(view.get(), Ordering::Release);
+        Ok(epoch)
+    }
+
+    /// Starts the next epoch; the caller holds `edge`.
+    fn next_epoch(&self, _edge: &MutexGuard<'_, ()>) -> Result<u64, WebError> {
         let previous = self
             .generation
             .try_update(Ordering::AcqRel, Ordering::Acquire, |value| {
@@ -2225,11 +2266,18 @@ unsafe extern "C" fn audio_started(
                 view.process.audio.fail(PcmFault::UnsupportedStream);
                 return;
             }
-            if view.process.audio.reset_epoch().is_err() {
-                view.process.audio.fail(PcmFault::StreamStart);
+            let audio = &view.process.audio;
+            let Ok(edge) = audio.lock_edge() else {
+                audio.fail(PcmFault::StreamStart);
+                return;
+            };
+            // Only the sounding view's stream starts an epoch; another view's stream
+            // is followed so a later `WLSV` hears it at once.
+            if audio.sounds(view.id) && audio.next_epoch(&edge).is_err() {
+                audio.fail(PcmFault::StreamStart);
                 return;
             }
-            view.process.audio.active.store(true, Ordering::Release);
+            view.audio_stream.store(true, Ordering::Release);
         }
     });
 }
@@ -2253,10 +2301,11 @@ unsafe extern "C" fn audio_packet(
             };
             if view.process.stopping.load(Ordering::Acquire)
                 || !view.activity_gate.load(Ordering::Acquire)
+                || !view.process.audio.sounds(view.id)
             {
                 return;
             }
-            if !view.process.audio.active.load(Ordering::Acquire)
+            if !view.audio_stream.load(Ordering::Acquire)
                 || frames <= 0
                 || frames > 4096
                 || data.is_null()
@@ -2314,7 +2363,7 @@ unsafe extern "C" fn audio_stopped(this: *mut cef_audio_handler_t, browser: *mut
                 view.process.audio.fail(PcmFault::Transfer);
                 return;
             };
-            view.process.audio.active.store(false, Ordering::Release);
+            view.audio_stream.store(false, Ordering::Release);
         }
     });
 }
@@ -2329,6 +2378,17 @@ unsafe extern "C" fn audio_error(
         unsafe {
             let _browser = Ref::owned(browser);
             let view = &(*this.cast::<Object<cef_audio_handler_t>>()).view;
+            // CEF ends the capture of a browser it destroys with this error, after
+            // OnBeforeClose: the stream ends with its view, as with Stopped. A view
+            // the host closes while the instance goes on may be the one that played.
+            if view.closed.load(Ordering::Acquire) {
+                let Ok(_edge) = view.process.audio.edge.lock() else {
+                    view.process.audio.fail(PcmFault::Transfer);
+                    return;
+                };
+                view.audio_stream.store(false, Ordering::Release);
+                return;
+            }
             view.process.audio.fail(PcmFault::NativeError);
         }
     });
@@ -2765,16 +2825,7 @@ fn run_cef(arguments: &[String], abi_only: bool, browser_process: bool) -> Resul
         free_string: api.cef_string_userfree_utf16_free,
         stopping: AtomicBool::new(false),
         started: Instant::now(),
-        audio: Audio {
-            mailbox: crate::cef_pcm::PcmMailbox::new(),
-            edge: Mutex::new(()),
-            generation: AtomicU64::new(seed),
-            frames: AtomicU64::new(0),
-            packet_frames: AtomicI32::new(0),
-            active: AtomicBool::new(false),
-            fault: AtomicU32::new(0),
-            clamped: AtomicU64::new(0),
-        },
+        audio: Audio::new(seed),
     });
     let mut views = Views::new(template);
     if arguments
@@ -2983,6 +3034,7 @@ fn build_view(
         }),
         spectrum: Mutex::new(bridge),
         audio_handler: AtomicPtr::new(ptr::null_mut()),
+        audio_stream: AtomicBool::new(false),
         #[cfg(debug_assertions)]
         readiness_fault: ReadinessFault::new(template.readiness_fault),
     }))
@@ -3005,10 +3057,11 @@ fn offer_spectrum<'a>(
 }
 
 impl PageTemplate {
-    /// The handler roots of `view`. Only the first view is audible: created views get
-    /// no audio handler.
+    /// The handler roots of `view`. With local audio every view has the audio handler:
+    /// CEF asks for it only when a stream starts, so a view sound moves to later must
+    /// have it from the start.
     fn roots(&self, view: &Arc<View>) -> ViewRoots {
-        ViewRoots::new(view, self.accelerated, self.local_audio && view.audible())
+        ViewRoots::new(view, self.accelerated, self.local_audio)
     }
 }
 
@@ -3024,8 +3077,36 @@ struct ClosingView {
     since: Instant,
 }
 
+/// The turn's end of the heard view's PCM: the sender that drains the process mailbox
+/// into the PCM pipe, and the status of the last `WLSV` not yet written. Statuses keep
+/// the order of the decisions they report: no activity status is written before that
+/// status, and no further `WLSV` is handled until it is.
+struct Sound {
+    sender: crate::cef_pcm_wire::PcmSender,
+    moved: Option<Header>,
+}
+
+impl Sound {
+    /// Writes the pending sound-moved status; a full pipe retries next turn.
+    fn send_moved(&mut self, status: &mut File, fault: &mut LoopFault<'_>) {
+        let Some(header) = self.moved else {
+            return;
+        };
+        match status.write(&header.encode()) {
+            Ok(64) => self.moved = None,
+            Err(error)
+                if matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted) => {}
+            _ => {
+                self.moved = None;
+                fault.replace(WebError::Limit("sound moved status channel failed"));
+            }
+        }
+    }
+}
+
 /// Every view of the instance across turns: open pages, browsers being closed, roots
-/// CEF may still reference, and what a new view is built from.
+/// CEF may still reference, what a new view is built from and the sound of the heard
+/// one.
 struct Views {
     ids: cef_ipc::ViewIds,
     template: PageTemplate,
@@ -3037,6 +3118,7 @@ struct Views {
     retiring: Vec<ViewRoots>,
     /// Views the host closed whose browser is gone, not yet reported to the host.
     released: Vec<crate::CefViewId>,
+    sound: Sound,
 }
 
 impl Views {
@@ -3049,6 +3131,29 @@ impl Views {
             closing: Vec::with_capacity(cef_ipc::MAX_VIEWS),
             retiring: Vec::with_capacity(cef_ipc::MAX_VIEWS),
             released: Vec::with_capacity(cef_ipc::MAX_VIEWS),
+            sound: Sound {
+                sender: crate::cef_pcm_wire::PcmSender::new(),
+                moved: None,
+            },
+        }
+    }
+
+    /// A status written before a `WLSV`'s must not follow it: the activity statuses
+    /// already decided, and the previous sound move's.
+    fn sound_move_waits(&self) -> bool {
+        self.sound.moved.is_some() || self.pages().any(|page| page.activity_reply.is_some())
+    }
+
+    /// Writes the pending sound-moved status, then advances each page's activity and
+    /// page state; activity statuses wait while that status does.
+    fn advance_pages(&mut self, api: &CefApi, status: &mut File, fault: &mut LoopFault<'_>) {
+        let Self { open, sound, .. } = self;
+        sound.send_moved(status, fault);
+        let held = sound.moved.is_some();
+        for open in open.iter_mut() {
+            open.page
+                .advance_activity(api, &mut sound.sender, status, held, fault);
+            open.page.tick_page(api, fault);
         }
     }
 
@@ -4464,8 +4569,6 @@ struct ViewLoop {
     activity_release_sent: bool,
     initial_ready: Option<Instant>,
     close_requested: bool,
-    /// A created view is silenced once CEF has created its browser.
-    mute_pending: bool,
     /// A media update completed by this turn's controls, applied at the end of the turn.
     media_update: Option<crate::cef_media_wire::Encoded>,
     pointer: crate::cef_pointer::Native,
@@ -4551,7 +4654,6 @@ impl ViewLoop {
             activity_release_sent: false,
             initial_ready: None,
             close_requested: false,
-            mute_pending: !view.audible(),
             media_update: None,
             pointer: crate::cef_pointer::Native::default(),
             media_chunks: crate::cef_media_wire::Assembly::default(),
@@ -4980,14 +5082,16 @@ impl ViewLoop {
         ControlStep::Next(cef_ipc::VIEWPORT_BYTES)
     }
 
-    /// Advances the activity handshake. A completed transition of the audible view clears
+    /// Advances the activity handshake. A completed transition of the sounding view clears
     /// the process PCM sender and starts a new PCM epoch before its status is written to
-    /// `status`; any other view reports epoch 0.
+    /// `status`; any other view reports epoch 0. `held` keeps the status unwritten while
+    /// an earlier sound-moved status is.
     fn advance_activity(
         &mut self,
         api: &CefApi,
         pcm: &mut crate::cef_pcm_wire::PcmSender,
         status: &mut File,
+        held: bool,
         fault: &mut LoopFault<'_>,
     ) {
         let view = &*self.view;
@@ -5045,7 +5149,9 @@ impl ViewLoop {
                 }
             }
         }
-        if let Some(reply) = self.activity_reply {
+        if let Some(reply) = self.activity_reply
+            && !held
+        {
             match status.write(&reply.encode()) {
                 Ok(64) => {
                     self.activity_reply = None;
@@ -5098,23 +5204,6 @@ impl ViewLoop {
         if let Err(error) = tick_spectrum(api, view) {
             fault.replace(error);
         }
-    }
-
-    /// Silences a created view once its browser exists: only the first view is heard.
-    fn mute(&mut self) {
-        if !self.mute_pending || self.view.browser.load(Ordering::Acquire).is_null() {
-            return;
-        }
-        with_host(&self.view, |host| {
-            // SAFETY: live retained browser host on its CEF UI thread; muting is a
-            // notification without ownership transfer.
-            unsafe {
-                if let Some(mute) = (*host).set_audio_muted {
-                    mute(host, 1);
-                }
-            }
-        });
-        self.mute_pending = false;
     }
 
     /// Writes a changed property outcome to `status`; a full pipe retries next turn.
@@ -5344,11 +5433,11 @@ fn check_pcm(audio: &Audio, report: &mut (u64, Option<Instant>), fault: &mut Loo
     }
 }
 
-/// The PCM epoch a completed activity transition reports. The audible first view clears
-/// the process PCM sender and starts a new epoch; a created view reports epoch 0 and
-/// leaves the process audio untouched.
+/// The PCM epoch a completed activity transition reports. The sounding view clears the
+/// process PCM sender and starts a new epoch; any other view reports epoch 0 and leaves
+/// the process audio untouched.
 fn activity_epoch(view: &View, pcm: &mut crate::cef_pcm_wire::PcmSender) -> Result<u64, WebError> {
-    if !view.audible() {
+    if !view.process.audio.sounds(view.id) {
         return Ok(0);
     }
     pcm.clear(&view.process.audio.mailbox)
@@ -5413,6 +5502,29 @@ fn admit_close(
     };
     ids.close(view)?;
     server.forget(view);
+    Ok(Some(view))
+}
+
+/// `WLSV`: admits the move of the sound to an open view that does not sound yet, in an
+/// instance with local audio.
+fn admit_sound_move(
+    ids: &cef_ipc::ViewIds,
+    local_audio: bool,
+    audio: &Audio,
+    control: &[u8],
+) -> Result<Option<crate::CefViewId>, WebError> {
+    let Some(view) = cef_ipc::sounding_view(control)? else {
+        return Ok(None);
+    };
+    if !local_audio {
+        return Err(WebError::Limit("CEF sound move without local audio"));
+    }
+    if ids.state(view) != cef_ipc::ViewState::Open {
+        return Err(WebError::Limit("CEF sound move to a view that is not open"));
+    }
+    if audio.sounds(view) {
+        return Err(WebError::Limit("CEF sound move to the sounding view"));
+    }
     Ok(Some(view))
 }
 
@@ -5540,6 +5652,33 @@ fn route_control(
                         views.begin_close(view, fault);
                         ControlStep::Next(cef_ipc::CLOSE_VIEW_BYTES)
                     }
+                    Err(error) => reject(error, fault),
+                }
+            }
+            Addressed::Instance(InstanceControl::SoundView) if views.sound_move_waits() => {
+                ControlStep::Wait
+            }
+            Addressed::Instance(InstanceControl::SoundView) => {
+                match admit_sound_move(
+                    &views.ids,
+                    views.template.local_audio,
+                    &process.audio,
+                    control_bytes,
+                ) {
+                    Ok(None) => ControlStep::Wait,
+                    Ok(Some(_)) if process.stopping.load(Ordering::Acquire) => {
+                        ControlStep::Next(cef_ipc::SOUND_VIEW_BYTES)
+                    }
+                    Ok(Some(view)) => match process.audio.move_to(view, &mut views.sound.sender) {
+                        Ok(epoch) => {
+                            views.sound.moved = Some(cef_ipc::sound_moved_status(view, epoch));
+                            ControlStep::Next(cef_ipc::SOUND_VIEW_BYTES)
+                        }
+                        Err(error) => {
+                            fault.replace(error);
+                            ControlStep::Halt(cef_ipc::SOUND_VIEW_BYTES)
+                        }
+                    },
                     Err(error) => reject(error, fault),
                 }
             }
@@ -5695,7 +5834,6 @@ fn run_process(
     let mut control_bytes = Vec::with_capacity(crate::audio::SPECTRUM_CONTROL_BYTES * 16);
     // A renderer termination status not yet written: the stop it raised waits for it.
     let mut terminated: Option<Header> = None;
-    let mut sending_audio = crate::cef_pcm_wire::PcmSender::new();
     let started = Instant::now();
     let deadline = lifetime.map(|duration| started + duration);
     let mut last_control = started;
@@ -5749,7 +5887,6 @@ fn run_process(
             }
             page.request_full_repaint();
             page.report_geometry();
-            page.mute();
         }
         check_pcm(&process.audio, &mut clamp_report, &mut fault);
         for page in views.pages() {
@@ -5781,10 +5918,7 @@ fn run_process(
                 page.finish_media_poll(media_sampled);
             }
         }
-        for page in views.pages_mut() {
-            page.advance_activity(api, &mut sending_audio, output, &mut fault);
-            page.tick_page(api, &mut fault);
-        }
+        views.advance_pages(api, output, &mut fault);
         if deadline.is_some_and(|deadline| Instant::now() >= deadline)
             || last_control.elapsed() > Duration::from_secs(5)
         {
@@ -5797,7 +5931,7 @@ fn run_process(
         send_renderer_terminated(output, &mut terminated, &mut fault);
         if process.stopping.load(Ordering::Acquire) {
             views.close_all(&mut fault);
-            if sending_audio.clear(&process.audio.mailbox).is_err() {
+            if views.sound.sender.clear(&process.audio.mailbox).is_err() {
                 process.audio.fail(PcmFault::Recycle);
             }
             phases.finish(UiPhase::Control, &mut phase);
@@ -5808,7 +5942,7 @@ fn run_process(
             }
             phases.finish(UiPhase::Control, &mut phase);
             if let Some(output) = pcm_output.as_mut()
-                && let Err(error) = sending_audio.tick(&process.audio.mailbox, output)
+                && let Err(error) = views.sound.sender.tick(&process.audio.mailbox, output)
             {
                 fault.replace(error);
             }
@@ -6251,16 +6385,7 @@ mod tests {
             free_string: unused_string_free,
             stopping: AtomicBool::new(false),
             started: Instant::now(),
-            audio: Audio {
-                mailbox: crate::cef_pcm::PcmMailbox::new(),
-                edge: Mutex::new(()),
-                generation: AtomicU64::new(0),
-                frames: AtomicU64::new(0),
-                packet_frames: AtomicI32::new(0),
-                active: AtomicBool::new(false),
-                fault: AtomicU32::new(0),
-                clamped: AtomicU64::new(0),
-            },
+            audio: Audio::new(0),
         })
     }
 
@@ -6318,6 +6443,7 @@ mod tests {
             }),
             spectrum: Mutex::new(SpectrumBridge::new(AudioTest::default())),
             audio_handler: AtomicPtr::new(ptr::null_mut()),
+            audio_stream: AtomicBool::new(false),
             #[cfg(debug_assertions)]
             readiness_fault: ReadinessFault::new(ReadinessFaultKind::None),
         })
@@ -6716,7 +6842,7 @@ mod tests {
     fn finite_pcm_sample_outside_unit_range_is_clamped_without_fault() {
         let view = state();
         view.process.audio.reset_epoch().unwrap();
-        view.process.audio.active.store(true, Ordering::Release);
+        view.audio_stream.store(true, Ordering::Release);
         // SAFETY: CEF POD handler has nullable callbacks; only its live size/root
         // and View are consulted by the directly invoked callback below.
         let mut handler: cef_audio_handler_t = unsafe { mem::zeroed() };
@@ -7259,10 +7385,39 @@ mod tests {
         );
     }
 
+    /// Feeds `left`/`right` to the audio packet callback of `view`, as CEF does.
+    fn feed_packet(view: &Arc<View>, left: &[f32], right: &[f32]) {
+        // SAFETY: CEF POD handler has nullable callbacks; only its live size/root
+        // and View are consulted by the directly invoked callback below.
+        let mut handler: cef_audio_handler_t = unsafe { mem::zeroed() };
+        handler.base.size = mem::size_of::<cef_audio_handler_t>();
+        let object = object(handler, Arc::clone(view));
+        let mut channels = [left.as_ptr(), right.as_ptr()];
+        // SAFETY: local handler root and two borrowed channels of `left.len()` frames
+        // remain live; null browser transfers no reference, as Ref allows.
+        unsafe {
+            audio_packet(
+                object.cast(),
+                ptr::null_mut(),
+                channels.as_mut_ptr(),
+                left.len() as i32,
+                0,
+            );
+            drop(Box::from_raw(object));
+        }
+    }
+
     #[test]
-    fn only_the_first_view_is_audible() {
+    fn only_the_sounding_view_feeds_pcm() {
         use crate::CefViewId;
         let process = process_state(None);
+        let silent = template(false).roots(
+            &build_view(&process, &template(false), params(CefViewId::FIRST), None).unwrap(),
+        );
+        // SAFETY: the client root is alive while `silent` owns its reference.
+        let handler = unsafe { (*silent.client).api.get_audio_handler };
+        assert!(handler.is_none(), "without local audio no view has it");
+        assert!(silent.try_release().is_none());
         let template = template(true);
         let first = build_view(&process, &template, params(CefViewId::FIRST), None).unwrap();
         let second = build_view(
@@ -7272,22 +7427,183 @@ mod tests {
             None,
         )
         .unwrap();
+        for view in [&first, &second] {
+            let roots = template.roots(view);
+            // SAFETY: the client root is alive while `roots` owns its reference.
+            let handler = unsafe { (*roots.client).api.get_audio_handler };
+            assert!(handler.is_some(), "{:?} has the audio handler", view.id);
+            assert!(roots.try_release().is_none());
+        }
+
         let mut pcm = crate::cef_pcm_wire::PcmSender::new();
         assert_eq!(activity_epoch(&second, &mut pcm).unwrap(), 0);
         assert_eq!(
             process.audio.generation.load(Ordering::Acquire),
             0,
-            "a created view's activity leaves the process PCM epoch alone"
+            "a view that does not sound leaves the process PCM epoch alone"
         );
         assert_eq!(activity_epoch(&first, &mut pcm).unwrap(), 1);
-        assert_eq!(process.audio.generation.load(Ordering::Acquire), 1);
-        for (view, audible) in [(&first, true), (&second, false)] {
-            let roots = template.roots(view);
-            // SAFETY: the client root is alive while `roots` owns its reference.
-            let handler = unsafe { (*roots.client).api.get_audio_handler };
-            assert_eq!(handler.is_some(), audible, "{:?}", view.id);
-            assert!(roots.try_release().is_none());
+        for view in [&first, &second] {
+            view.audio_stream.store(true, Ordering::Release);
         }
+        feed_packet(&second, &[0.5; 4], &[0.5; 4]);
+        assert_eq!(process.audio.frames.load(Ordering::Acquire), 0);
+        assert!(process.audio.mailbox.pop().unwrap().is_none());
+        assert_eq!(
+            process.audio.fault.load(Ordering::Acquire),
+            0,
+            "a packet of a view that does not sound is no fault"
+        );
+        feed_packet(&first, &[0.25; 4], &[0.25; 4]);
+        assert_eq!(process.audio.frames.load(Ordering::Acquire), 4);
+        let block = process.audio.mailbox.pop().unwrap().unwrap();
+        assert_eq!((block.generation, block.samples.len()), (1, 8));
+        process.audio.mailbox.recycle(block).unwrap();
+        assert_eq!(process.audio.fault.load(Ordering::Acquire), 0);
+
+        // CEF ends the stream of a browser it destroyed with an error: the closed
+        // view's stream ends; an error of an open view is a fault.
+        let stream_error = |view: &Arc<View>| {
+            // SAFETY: CEF POD handler has nullable callbacks; only its live size/root
+            // and View are consulted by the directly invoked callback below.
+            let mut handler: cef_audio_handler_t = unsafe { mem::zeroed() };
+            handler.base.size = mem::size_of::<cef_audio_handler_t>();
+            let object = object(handler, Arc::clone(view));
+            // SAFETY: local handler root; null browser and message transfer nothing.
+            unsafe {
+                audio_error(object.cast(), ptr::null_mut(), ptr::null());
+                drop(Box::from_raw(object));
+            }
+        };
+        first.closed.store(true, Ordering::Release);
+        stream_error(&first);
+        assert!(!first.audio_stream.load(Ordering::Acquire));
+        assert_eq!(process.audio.fault.load(Ordering::Acquire), 0);
+        stream_error(&second);
+        assert_eq!(
+            process.audio.fault.load(Ordering::Acquire),
+            PcmFault::NativeError.code()
+        );
+    }
+
+    /// A pipe that never takes a byte.
+    struct FullPipe;
+    impl Write for FullPipe {
+        fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+            Err(ErrorKind::WouldBlock.into())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn sound_move_clears_pcm_and_starts_a_new_epoch_under_the_audio_edge() {
+        let process = process_state(None);
+        let second = crate::CefViewId::FIRST.next().unwrap();
+        let audio = &process.audio;
+        let old = audio.reset_epoch().unwrap();
+        audio
+            .mailbox
+            .push_planar(&[0.5; 2], &[0.5; 2], Duration::ZERO, old)
+            .unwrap();
+        audio.frames.store(2, Ordering::Release);
+        let mut pcm = crate::cef_pcm_wire::PcmSender::new();
+        pcm.tick(&audio.mailbox, &mut FullPipe).unwrap();
+
+        let edge = audio.edge.lock().unwrap();
+        let moving = Arc::clone(&process);
+        let mover = std::thread::spawn(move || {
+            let epoch = moving.audio.move_to(second, &mut pcm);
+            (epoch, pcm)
+        });
+        std::thread::sleep(Duration::from_millis(50));
+        assert!(
+            audio.sounds(crate::CefViewId::FIRST)
+                && audio.generation.load(Ordering::Acquire) == old
+                && audio.frames.load(Ordering::Acquire) == 2,
+            "the move waits for the audio edge"
+        );
+        drop(edge);
+        let (epoch, mut pcm) = mover.join().unwrap();
+        let epoch = epoch.unwrap();
+        assert_eq!(epoch, old + 1);
+        assert!(audio.sounds(second) && !audio.sounds(crate::CefViewId::FIRST));
+        assert_eq!(audio.frames.load(Ordering::Acquire), 0);
+        // The block the sender held went back to the pool: the new epoch has every
+        // buffer of it.
+        for packet in 0..16u64 {
+            audio
+                .mailbox
+                .push_planar(
+                    &[0.25; 2],
+                    &[0.25; 2],
+                    crate::audio::pcm_timestamp(packet * 2),
+                    epoch,
+                )
+                .unwrap_or_else(|fault| panic!("packet {packet}: {fault:?}"));
+        }
+        let mut written = Vec::new();
+        pcm.tick(&audio.mailbox, &mut written).unwrap();
+        let first = crate::cef_ipc::Header::decode(written[..64].try_into().unwrap()).unwrap();
+        assert_eq!(
+            (first.generation, first.sequence, first.nanos),
+            (epoch, 0, 0),
+            "the sender starts the new epoch from its beginning"
+        );
+    }
+
+    #[test]
+    fn sound_move_to_a_closing_sounding_or_unissued_view_is_a_protocol_violation() {
+        use crate::{CefViewId, cef_ipc::sound_view};
+        let process = process_state(None);
+        let first = CefViewId::FIRST;
+        let second = first.next().unwrap();
+        let third = second.next().unwrap();
+        let fourth = third.next().unwrap();
+        let mut ids = cef_ipc::ViewIds::launched();
+        ids.create(second).unwrap();
+        ids.create(third).unwrap();
+        ids.close(third).unwrap();
+        let admit = |ids: &cef_ipc::ViewIds, view, local_audio| {
+            admit_sound_move(ids, local_audio, &process.audio, &sound_view(view))
+        };
+        assert_eq!(admit(&ids, second, true).unwrap(), Some(second));
+        assert_eq!(
+            admit_sound_move(&ids, true, &process.audio, &sound_view(second)[..7]).unwrap(),
+            None,
+            "a partial control waits for the rest"
+        );
+        assert!(
+            admit(&ids, first, true).is_err(),
+            "the first view already sounds"
+        );
+        assert!(
+            admit(&ids, third, true).is_err(),
+            "a closing view cannot sound"
+        );
+        assert!(
+            admit(&ids, fourth, true).is_err(),
+            "an unissued view cannot sound"
+        );
+        assert!(
+            admit(&ids, second, false).is_err(),
+            "no sound without local audio"
+        );
+        ids.released(third).unwrap();
+        assert!(
+            admit(&ids, third, true).is_err(),
+            "a closed view cannot sound"
+        );
+        process
+            .audio
+            .move_to(second, &mut crate::cef_pcm_wire::PcmSender::new())
+            .unwrap();
+        assert!(
+            admit(&ids, second, true).is_err(),
+            "the second view sounds now"
+        );
+        assert_eq!(admit(&ids, first, true).unwrap(), Some(first));
     }
 
     #[test]

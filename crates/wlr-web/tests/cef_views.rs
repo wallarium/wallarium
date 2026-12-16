@@ -1,6 +1,8 @@
 //! Several browser views of one CEF instance on the CPU frame path: each view
 //! paints its own extent, resizes, pauses and closes without disturbing the
 //! others, and the instance retires them all at once.
+mod support;
+
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -549,5 +551,169 @@ fn rapid_close_and_create_at_the_view_limit_keeps_the_instance() {
         let paint = frame(&mut session, view, until);
         recycle(&mut session, view, paint);
     }
+    session.stop().unwrap();
+}
+
+/// The host PCM stream as a consumer sees it: chunks numbered without gaps, and
+/// within one epoch a sample timeline without gaps from zero.
+struct PcmStream {
+    sequence: u64,
+    generation: Option<u64>,
+    frames: u64,
+}
+impl PcmStream {
+    /// Takes `block`; a later epoch than the current one only while `new_epoch`.
+    fn take(&mut self, block: &wlr_web::OwnedPcm, new_epoch: bool) {
+        assert_eq!(
+            block.sequence,
+            self.sequence + 1,
+            "no hidden dropped chunks"
+        );
+        self.sequence = block.sequence;
+        assert!(
+            block
+                .samples
+                .iter()
+                .all(|sample| sample.is_finite() && (-1.0..=1.0).contains(sample)),
+            "finite normalized PCM"
+        );
+        if self.generation != Some(block.generation) {
+            assert!(
+                self.generation.is_none_or(|old| block.generation > old) && new_epoch,
+                "epoch {} after {:?}",
+                block.generation,
+                self.generation
+            );
+            self.generation = Some(block.generation);
+            self.frames = 0;
+        }
+        let expected = Duration::from_nanos(self.frames * 1_000_000_000 / 48000);
+        assert!(
+            block.timestamp.abs_diff(expected) <= Duration::from_nanos(1),
+            "sample timeline {:?} vs {expected:?}",
+            block.timestamp
+        );
+        self.frames += block.samples.len() as u64 / 2;
+    }
+}
+
+/// Takes and returns the pending paint of every open view.
+fn service_paints(session: &mut CefInstance) {
+    for id in session.view_ids().collect::<Vec<_>>() {
+        if let CefPoll::Frame(paint) = session
+            .view_mut(id)
+            .expect("open view")
+            .poll_frame()
+            .expect("paint alongside PCM")
+        {
+            recycle(session, id, paint);
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires exact CEF135/local audio capture, user scope and sandbox; explicit WLR_CEF_RUNTIME"]
+fn closing_the_sounding_view_moves_sound_to_the_next_view() {
+    let root = support::audio_playback("wlr-cef-views-sound");
+    let mut session = CefInstance::launch_project_scaled(
+        &config().with_local_audio(),
+        WebAssets::open(root.path(), "index.html").unwrap(),
+        first_viewport(),
+    )
+    .unwrap();
+    // A view is created once the instance runs, as every consumer does.
+    let paint = frame(
+        &mut session,
+        CefViewId::FIRST,
+        Instant::now() + Duration::from_secs(15),
+    );
+    recycle(&mut session, CefViewId::FIRST, paint);
+    let second = session.create_view(second_viewport()).unwrap();
+    let mut stream = PcmStream {
+        sequence: 0,
+        generation: None,
+        frames: 0,
+    };
+    // Two open views play the same page: one stream of one epoch is heard.
+    let until = Instant::now() + Duration::from_secs(15);
+    let mut heard = 0;
+    while heard < 48000 {
+        assert!(
+            Instant::now() < until,
+            "PCM of two open views: {}",
+            session.diagnostics()
+        );
+        while let Some(block) = session.poll_audio().expect("bounded CEF PCM") {
+            let first = stream.generation.is_none();
+            stream.take(&block, first);
+            heard += block.samples.len() / 2;
+        }
+        service_paints(&mut session);
+        std::thread::sleep(Duration::from_millis(8));
+    }
+    let old = stream.generation.unwrap();
+
+    session.close_view(CefViewId::FIRST).unwrap();
+    let moved = Instant::now();
+    let mut loud = 0;
+    while stream.generation == Some(old) || loud < 4800 {
+        assert!(
+            moved.elapsed() < Duration::from_secs(5),
+            "sound of the next view: epoch {:?}, {loud} loud frames: {}",
+            stream.generation,
+            session.diagnostics()
+        );
+        while let Some(block) = session.poll_audio().expect("bounded CEF PCM") {
+            stream.take(&block, true);
+            if stream.generation != Some(old) {
+                loud += block
+                    .samples
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .filter(|frame| frame.iter().any(|sample| sample.abs() > 0.01))
+                    .count();
+            }
+        }
+        service_paints(&mut session);
+        std::thread::sleep(Duration::from_millis(8));
+    }
+    println!(
+        "sound moved from epoch {old} to {:?} after {:?}",
+        stream.generation,
+        moved.elapsed()
+    );
+    // The page is still: the view that now sounds paints a resize.
+    let resized = CefViewport::new([200, 120], 120).unwrap();
+    session
+        .view_mut(second)
+        .unwrap()
+        .resize_viewport(resized)
+        .unwrap();
+    let generation = session.view(second).unwrap().generation();
+    let until = Instant::now() + Duration::from_secs(5);
+    loop {
+        assert!(
+            Instant::now() < until,
+            "resize paint: {}",
+            session.diagnostics()
+        );
+        while session.poll_audio().expect("bounded CEF PCM").is_some() {}
+        match session.view_mut(second).unwrap().poll_frame().unwrap() {
+            CefPoll::Frame(paint) => {
+                let current = paint.generation == generation;
+                let extent = [paint.width, paint.height];
+                recycle(&mut session, second, paint);
+                if current {
+                    assert_eq!(extent, resized.physical_size());
+                    break;
+                }
+            }
+            CefPoll::Pending => std::thread::sleep(Duration::from_millis(8)),
+            CefPoll::Stopped => panic!("stopped before the resize paint"),
+        }
+    }
+    assert_eq!(session.view_ids().collect::<Vec<_>>(), [second]);
+    assert_eq!(session.recovery_reason(), None);
     session.stop().unwrap();
 }

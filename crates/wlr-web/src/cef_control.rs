@@ -5,26 +5,32 @@ use crate::{
     CefViewId, WebError,
     audio::SPECTRUM_CONTROL_BYTES,
     cef_activity::CONTROL_BYTES as ACTIVITY_BYTES,
-    cef_ipc::{CLOSE_VIEW_BYTES, CREATE_VIEW_BYTES, MAX_VIEWS, VIEWPORT_BYTES},
+    cef_ipc::{CLOSE_VIEW_BYTES, CREATE_VIEW_BYTES, MAX_VIEWS, SOUND_VIEW_BYTES, VIEWPORT_BYTES},
 };
 use std::collections::VecDeque;
 use std::fs::File;
 use std::io::{ErrorKind, Write};
 
-/// A `WLVC` or `WLVX`, sent in the order the host issued them.
+/// A `WLVC`, `WLSV` or `WLVX`, sent in the order the host issued them.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Lifecycle {
     Create([u8; CREATE_VIEW_BYTES]),
+    Sound([u8; SOUND_VIEW_BYTES]),
     Close([u8; CLOSE_VIEW_BYTES]),
 }
 impl Lifecycle {
     fn bytes(&self) -> &[u8] {
         match self {
             Self::Create(bytes) => bytes,
+            Self::Sound(bytes) => bytes,
             Self::Close(bytes) => bytes,
         }
     }
 }
+
+/// Unsent lifecycle commands at most: each view holding a place is created once and
+/// closed once, and its close may first move the sound away from it.
+const LIFECYCLE_COMMANDS: usize = 3 * MAX_VIEWS;
 
 /// The latest unsent viewport and activity of one view.
 #[derive(Debug)]
@@ -34,9 +40,10 @@ struct ViewSlots {
     activity: Option<[u8; ACTIVITY_BYTES]>,
 }
 
-/// Unsent lifecycle commands (each view is created and closed at most once, and
-/// at most [`MAX_VIEWS`] views hold places, so at most `2 × MAX_VIEWS` wait), the
-/// slots of each open view and the instance's spectrum state.
+/// Unsent lifecycle commands (each view is created and closed at most once, its
+/// close preceded by at most one `WLSV`, and at most [`MAX_VIEWS`] views hold
+/// places, so at most [`LIFECYCLE_COMMANDS`] wait), the slots of each open view and
+/// the instance's spectrum state.
 #[derive(Debug)]
 pub(crate) struct Priority {
     lifecycle: VecDeque<Lifecycle>,
@@ -46,7 +53,7 @@ pub(crate) struct Priority {
 impl Default for Priority {
     fn default() -> Self {
         Self {
-            lifecycle: VecDeque::with_capacity(2 * MAX_VIEWS),
+            lifecycle: VecDeque::with_capacity(LIFECYCLE_COMMANDS),
             views: Vec::with_capacity(MAX_VIEWS),
             spectrum: None,
         }
@@ -55,25 +62,30 @@ impl Default for Priority {
 impl Priority {
     /// Queues the `WLVC` of a new view; its later controls wait behind it.
     pub fn create(&mut self, message: [u8; CREATE_VIEW_BYTES]) -> Result<(), WebError> {
-        self.lifecycle(Lifecycle::Create(message))
+        self.room(1)?;
+        self.lifecycle.push_back(Lifecycle::Create(message));
+        Ok(())
     }
-    /// Drops the unsent slots of `view` and queues its `WLVX`.
+    /// Drops the unsent slots of `view` and queues its `WLVX`, after the `WLSV`
+    /// `sound` that moves the sound away from it; both or neither are queued.
     pub fn close(
         &mut self,
         view: CefViewId,
+        sound: Option<[u8; SOUND_VIEW_BYTES]>,
         message: [u8; CLOSE_VIEW_BYTES],
     ) -> Result<(), WebError> {
-        self.lifecycle(Lifecycle::Close(message))?;
+        self.room(1 + usize::from(sound.is_some()))?;
+        self.lifecycle.extend(sound.map(Lifecycle::Sound));
+        self.lifecycle.push_back(Lifecycle::Close(message));
         self.views.retain(|slots| slots.view != view);
         Ok(())
     }
-    fn lifecycle(&mut self, command: Lifecycle) -> Result<(), WebError> {
-        if self.lifecycle.len() == 2 * MAX_VIEWS {
+    fn room(&self, commands: usize) -> Result<(), WebError> {
+        if self.lifecycle.len() + commands > LIFECYCLE_COMMANDS {
             return Err(WebError::Limit(
                 "unsent CEF view lifecycle commands exceed the view limit",
             ));
         }
-        self.lifecycle.push_back(command);
         Ok(())
     }
     pub fn activity(
@@ -320,7 +332,7 @@ mod tests {
             .viewport(third, crate::cef_ipc::viewport_control(third, viewport, 2))
             .unwrap();
         let close_third = crate::cef_ipc::close_view(third);
-        controls.close(third, close_third).unwrap();
+        controls.close(third, None, close_third).unwrap();
         assert!(controls.flush(&mut writer).unwrap());
         assert!(!controls.pending());
         let expected = [
@@ -332,5 +344,69 @@ mod tests {
         ]
         .concat();
         assert_eq!(read_all(&mut reader), expected);
+    }
+
+    /// A `WLSV` keeps its place among `WLVC` and `WLVX`: it goes right before the
+    /// close it was queued with, after the commands queued earlier, and before every
+    /// view slot; a full queue takes neither command of a close.
+    #[test]
+    fn sound_move_keeps_its_order_with_lifecycle_commands() {
+        let (mut reader, mut writer) = nonblocking_pipe();
+        let first = crate::CefViewId::FIRST;
+        let second = first.next().unwrap();
+        let third = second.next().unwrap();
+        let viewport = crate::CefViewport::new([256, 160], 180).unwrap();
+        let create = |view| {
+            crate::cef_ipc::CreateView {
+                view,
+                viewport,
+                generation: 1,
+                properties: 0,
+                startup_deadline: Duration::from_secs(1),
+            }
+            .encode()
+        };
+        let mut controls = Priority::default();
+        controls.create(create(second)).unwrap();
+        let resize_second = crate::cef_ipc::viewport_control(second, viewport, 2);
+        controls.viewport(second, resize_second).unwrap();
+        let sound_second = crate::cef_ipc::sound_view(second);
+        let close_first = crate::cef_ipc::close_view(first);
+        controls
+            .close(first, Some(sound_second), close_first)
+            .unwrap();
+        controls.create(create(third)).unwrap();
+        let sound_third = crate::cef_ipc::sound_view(third);
+        let close_second = crate::cef_ipc::close_view(second);
+        controls
+            .close(second, Some(sound_third), close_second)
+            .unwrap();
+        assert!(controls.flush(&mut writer).unwrap());
+        let expected = [
+            &create(second)[..],
+            &sound_second,
+            &close_first,
+            &create(third),
+            &sound_third,
+            &close_second,
+        ]
+        .concat();
+        assert_eq!(
+            read_all(&mut reader),
+            expected,
+            "a closed view's slots never leave"
+        );
+
+        let mut full = Priority::default();
+        for _ in 0..LIFECYCLE_COMMANDS - 1 {
+            full.create(create(second)).unwrap();
+        }
+        assert!(
+            full.close(first, Some(sound_second), close_first).is_err(),
+            "no room for both commands"
+        );
+        assert_eq!(full.lifecycle.len(), LIFECYCLE_COMMANDS - 1);
+        full.close(first, None, close_first).unwrap();
+        assert!(full.create(create(third)).is_err());
     }
 }

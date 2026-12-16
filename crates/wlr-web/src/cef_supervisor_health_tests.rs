@@ -1882,7 +1882,7 @@ fn created_view_reply_with_a_pcm_epoch_is_rejected() {
     assert!(matches!(
         peer.health(0),
         Err(WebError::Limit(
-            "created CEF view answered activity with a PCM epoch"
+            "CEF view that does not sound answered activity with a PCM epoch"
         ))
     ));
     assert_eq!(peer.owner.instance.pcm_generation, pcm_generation);
@@ -2171,5 +2171,225 @@ fn renderer_terminated_status_of_an_unissued_view_is_rejected() {
         "{health:?}"
     );
     assert_eq!(peer.owner.recovery_reason(), None);
+    peer.retire();
+}
+
+/// One stereo PCM frame of epoch `generation`, numbered `sequence` within it.
+fn pcm_frame(writer: &mut UnixStream, generation: u64, sequence: u64, sample: f32) {
+    let header = Header {
+        generation,
+        sequence,
+        nanos: crate::audio::pcm_nanos(sequence).unwrap(),
+        ..pcm_header()
+    };
+    writer.write_all(&header.encode()).unwrap();
+    for _ in 0..2 {
+        writer.write_all(&sample.to_le_bytes()).unwrap();
+    }
+}
+
+/// Closing the heard view first hands the sound to the open view numbered
+/// lowest, then closes; the next close of the view just selected moves it on
+/// before its own confirmation arrives. A view that is not heard, or an instance
+/// without local audio, closes without `WLSV`.
+#[test]
+fn close_of_the_sounding_view_moves_sound_before_closing() {
+    let mut peer = Peer::scoped();
+    let _pcm = peer.pcm_pipe();
+    let first = crate::CefViewId::FIRST;
+    let second = peer.owner.create_view(small_viewport()).unwrap();
+    let third = peer.owner.create_view(small_viewport()).unwrap();
+    let fourth = peer.owner.create_view(small_viewport()).unwrap();
+    peer.written();
+    peer.owner.close_view(third).unwrap();
+    let written = peer.written();
+    assert!(message_at(&written, 0, b"WLVX", third).is_some());
+    assert!(
+        !written.windows(4).any(|magic| magic == b"WLSV"),
+        "a view that is not heard closes without moving the sound"
+    );
+    peer.owner.close_view(first).unwrap();
+    let written = peer.written();
+    let sound = message_at(&written, 0, b"WLSV", second).expect("WLSV 2 sent");
+    let close = message_at(&written, 0, b"WLVX", first).expect("WLVX 1 sent");
+    assert_eq!(
+        sound + cef_ipc::SOUND_VIEW_BYTES,
+        close,
+        "WLSV 2 before WLVX 1"
+    );
+    assert_eq!(
+        cef_ipc::sounding_view(&written[sound..]).unwrap(),
+        Some(second)
+    );
+    peer.owner.close_view(second).unwrap();
+    let written = peer.written();
+    let sound = message_at(&written, 0, b"WLSV", fourth).expect("WLSV 4 sent");
+    let close = message_at(&written, 0, b"WLVX", second).expect("WLVX 2 sent");
+    assert_eq!(sound + cef_ipc::SOUND_VIEW_BYTES, close);
+    assert_eq!(peer.owner.views.sound.selected(), fourth);
+    assert_eq!(
+        peer.owner.views.sound.confirmed, first,
+        "only the helper's status moves what is heard"
+    );
+    peer.retire();
+
+    let mut silent = Peer::scoped();
+    let second = silent.owner.create_view(small_viewport()).unwrap();
+    silent.written();
+    silent.owner.close_view(first).unwrap();
+    let written = silent.written();
+    assert!(message_at(&written, 0, b"WLVX", first).is_some());
+    assert!(
+        !written.windows(4).any(|magic| magic == b"WLSV"),
+        "no sound to move without local audio"
+    );
+    assert_eq!(silent.owner.views.sound.selected(), first);
+    assert!(silent.owner.view(second).is_some());
+    silent.retire();
+}
+
+/// The status that the selected view sounds starts its epoch: its PCM passes the
+/// gate while it is active, whatever the formerly heard view does, and the former
+/// view's activity reply may no longer carry an epoch.
+#[test]
+fn sound_moved_status_switches_the_pcm_gate_and_epoch() {
+    let mut peer = Peer::scoped();
+    let mut writer = peer.pcm_pipe();
+    let first = crate::CefViewId::FIRST;
+    let second = peer.owner.create_view(small_viewport()).unwrap();
+    // A selection without a close, as a later consumer of `WLSV` sends it.
+    peer.owner.views.sound.select(second);
+    // The pipes are independent: the new epoch's PCM may be read before the
+    // status that names its view, and waits for it.
+    pcm_frame(&mut writer, 2, 0, 0.5);
+    assert!(peer.owner.poll_audio().unwrap().is_none());
+    peer.send(cef_ipc::sound_moved_status(second, 2));
+    peer.health(0).unwrap();
+    assert_eq!(peer.owner.views.sound.confirmed, second);
+    assert_eq!(peer.owner.instance.pcm_generation, 2);
+    peer.owner
+        .view_mut(first)
+        .unwrap()
+        .request_browser_activity(crate::CefBrowserActivity::Paused)
+        .unwrap();
+    let pcm = peer
+        .owner
+        .poll_audio()
+        .unwrap()
+        .expect("the heard view's PCM");
+    assert_eq!(
+        (pcm.generation, pcm.timestamp, pcm.samples.as_slice()),
+        (2, Duration::ZERO, &[0.5, 0.5][..]),
+        "the epoch starts whole"
+    );
+    pcm_frame(&mut writer, 2, 1, 0.25);
+    peer.owner
+        .view_mut(second)
+        .unwrap()
+        .request_browser_activity(crate::CefBrowserActivity::Paused)
+        .unwrap();
+    assert!(
+        peer.owner.poll_audio().unwrap().is_none(),
+        "the heard view's pause closes the gate"
+    );
+    peer.send(activity_reply(first, 1, true, 3));
+    assert!(matches!(
+        peer.health(0),
+        Err(WebError::Limit(
+            "CEF view that does not sound answered activity with a PCM epoch"
+        ))
+    ));
+    peer.retire();
+}
+
+/// The helper confirms `WLSV`s in the order they were sent, a closing view's
+/// included; a status for a view the host did not select, or without local
+/// audio, fails the instance.
+#[test]
+fn sound_moved_status_for_an_unselected_view_is_rejected() {
+    let mut silent = Peer::scoped();
+    let second = silent.owner.create_view(small_viewport()).unwrap();
+    silent.send(cef_ipc::sound_moved_status(second, 2));
+    assert!(matches!(
+        silent.health(0),
+        Err(WebError::Limit("CEF sound moved without local audio"))
+    ));
+    silent.retire();
+
+    let mut peer = Peer::scoped();
+    let _pcm = peer.pcm_pipe();
+    let second = peer.owner.create_view(small_viewport()).unwrap();
+    let third = peer.owner.create_view(small_viewport()).unwrap();
+    peer.owner.close_view(crate::CefViewId::FIRST).unwrap();
+    peer.owner.close_view(second).unwrap();
+    peer.send(cef_ipc::sound_moved_status(second, 2));
+    peer.send(cef_ipc::sound_moved_status(third, 3));
+    peer.health(0).unwrap();
+    assert_eq!(peer.owner.views.sound.confirmed, third);
+    assert_eq!(peer.owner.instance.pcm_generation, 3);
+    peer.send(cef_ipc::sound_moved_status(third, 4));
+    assert!(matches!(
+        peer.health(0),
+        Err(WebError::Limit(
+            "CEF sound moved to a view the host did not select"
+        ))
+    ));
+    peer.retire();
+
+    let mut peer = Peer::scoped();
+    let _pcm = peer.pcm_pipe();
+    let second = peer.owner.create_view(small_viewport()).unwrap();
+    peer.send(cef_ipc::sound_moved_status(second, 2));
+    assert!(matches!(
+        peer.health(0),
+        Err(WebError::Limit(
+            "CEF sound moved to a view the host did not select"
+        ))
+    ));
+    peer.retire();
+}
+
+/// The selected view is the one of the last `WLSV` sent, else the confirmed one.
+#[test]
+fn selected_sound_view_is_the_last_sent_else_the_confirmed() {
+    let first = crate::CefViewId::FIRST;
+    let second = second_view();
+    let third = second.next().unwrap();
+    let mut sound = Sound::launched();
+    assert_eq!(sound.selected(), first);
+    sound.select(second);
+    sound.select(third);
+    assert_eq!((sound.selected(), sound.confirmed), (third, first));
+    sound.confirm(second).unwrap();
+    assert_eq!((sound.selected(), sound.confirmed), (third, second));
+    sound.confirm(third).unwrap();
+    assert_eq!((sound.selected(), sound.confirmed), (third, third));
+}
+
+/// A new epoch's PCM waits for its sound move only while statuses can still
+/// come: after the helper's Final it drains, and a recoverable end stays one.
+#[test]
+fn unconfirmed_sound_move_releases_pcm_once_final_is_observed() {
+    let mut peer = Peer::scoped();
+    let mut writer = peer.pcm_pipe();
+    let second = peer.owner.create_view(small_viewport()).unwrap();
+    peer.owner.close_view(crate::CefViewId::FIRST).unwrap();
+    assert_eq!(peer.owner.views.sound.moving.len(), 1);
+    pcm_frame(&mut writer, 2, 0, 0.5);
+    assert!(peer.owner.poll_audio().unwrap().is_none());
+    assert!(
+        peer.owner.instance.pcm_header.is_some(),
+        "held for the status"
+    );
+    peer.send(cef_ipc::renderer_terminated_status(
+        second,
+        cef_ipc::RendererTermination::Killed,
+    ));
+    peer.send(peer.final_record(0, 7, false, 0, [1; 3]));
+    assert!(peer.health(0).is_err());
+    assert_eq!(
+        peer.owner.recovery_reason(),
+        Some(CefRecoveryReason::RendererTerminated)
+    );
     peer.retire();
 }

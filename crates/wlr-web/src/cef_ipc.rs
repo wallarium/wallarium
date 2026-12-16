@@ -21,6 +21,8 @@ pub(crate) const VIEW_ADDRESS_END: usize = 8;
 pub(crate) const CREATE_VIEW_BYTES: usize = 48;
 /// `WLVX`: signature, view, version, zero.
 pub(crate) const CLOSE_VIEW_BYTES: usize = 16;
+/// `WLSV`: signature, view.
+pub(crate) const SOUND_VIEW_BYTES: usize = 8;
 /// Views one instance holds at once (decision `web/browser-scope-limits-follow-views`).
 pub(crate) const MAX_VIEWS: usize = 5;
 pub(crate) const MAX_WIDTH: u32 = 8192;
@@ -281,6 +283,9 @@ pub(crate) enum Kind {
     /// 11: the renderer process of a view ended as CEF reports it (code in bytes
     /// 32..40); the helper stops cleanly.
     RendererTerminated(CefViewId, RendererTermination),
+    /// 12: the view selected by `WLSV` sounds now; its PCM starts the epoch in
+    /// `generation`.
+    SoundMoved(CefViewId),
 }
 impl Kind {
     /// The wire number of this kind.
@@ -297,6 +302,7 @@ impl Kind {
             Self::GpuFault => 9,
             Self::ViewClosed(_) => 10,
             Self::RendererTerminated(..) => 11,
+            Self::SoundMoved(_) => 12,
         }
     }
     /// The view a view status answers for.
@@ -305,7 +311,8 @@ impl Kind {
             Self::Properties(view)
             | Self::Activity(view)
             | Self::ViewClosed(view)
-            | Self::RendererTerminated(view, _) => Some(view),
+            | Self::RendererTerminated(view, _)
+            | Self::SoundMoved(view) => Some(view),
             _ => None,
         }
     }
@@ -326,6 +333,7 @@ impl Kind {
             9 => Self::GpuFault,
             10 => Self::ViewClosed(addressed()?),
             11 => Self::RendererTerminated(addressed()?, RendererTermination::from_code(nanos)?),
+            12 => Self::SoundMoved(addressed()?),
             _ => return None,
         })
     }
@@ -454,6 +462,15 @@ impl Header {
                     && header.nanos == 0
                     && u32_at(48) == 0
                     && u32_at(60) == 0 => {}
+            Kind::SoundMoved(_)
+                if header.payload == 0
+                    && header.width == 0
+                    && header.height == 0
+                    && header.generation != 0
+                    && header.sequence == 0
+                    && header.nanos == 0
+                    && u32_at(48) == 0
+                    && u32_at(60) == 0 => {}
             Kind::RendererTerminated(..)
                 if header.payload == 0
                     && header.width == 0
@@ -547,6 +564,8 @@ pub(crate) enum InstanceControl {
     CreateView,
     /// `WLVX`: close the view numbered in the body.
     CloseView,
+    /// `WLSV`: the view numbered in the body sounds from now on.
+    SoundView,
 }
 
 #[cfg(target_os = "linux")]
@@ -586,6 +605,7 @@ pub(crate) fn route(control: &[u8]) -> Result<Option<Route>, WebError> {
         b"WLST" => return Ok(Some(Route::Instance(InstanceControl::Stop))),
         b"WLVC" => return Ok(Some(Route::Instance(InstanceControl::CreateView))),
         b"WLVX" => return Ok(Some(Route::Instance(InstanceControl::CloseView))),
+        b"WLSV" => return Ok(Some(Route::Instance(InstanceControl::SoundView))),
         b"WLVP" => ViewControl::Viewport,
         b"WLBA" => ViewControl::Activity,
         b"WLPT" => ViewControl::Pointer,
@@ -701,6 +721,39 @@ pub(crate) fn view_closed_status(view: CefViewId) -> Header {
     Header {
         kind: Kind::ViewClosed(view),
         generation: 0,
+        sequence: 0,
+        nanos: 0,
+        width: 0,
+        height: 0,
+        payload: 0,
+    }
+}
+
+/// `WLSV`: the host moves the sound of the instance to `view`.
+pub(crate) fn sound_view(view: CefViewId) -> [u8; SOUND_VIEW_BYTES] {
+    let mut data = [0; SOUND_VIEW_BYTES];
+    data[..4].copy_from_slice(b"WLSV");
+    put_view(&mut data, view);
+    data
+}
+
+/// Reads the view a `WLSV` at the head of `control` moves the sound to; `None` until
+/// all of it has arrived.
+pub(crate) fn sounding_view(control: &[u8]) -> Result<Option<CefViewId>, WebError> {
+    let Some(data) = control.first_chunk::<SOUND_VIEW_BYTES>() else {
+        return Ok(None);
+    };
+    if &data[..4] != b"WLSV" {
+        return Err(WebError::Limit("invalid CEF sound view control"));
+    }
+    view_at(data).map(Some)
+}
+
+/// The status that `view` sounds now and its PCM starts `epoch`.
+pub(crate) fn sound_moved_status(view: CefViewId, epoch: u64) -> Header {
+    Header {
+        kind: Kind::SoundMoved(view),
+        generation: epoch,
         sequence: 0,
         nanos: 0,
         width: 0,
@@ -1310,6 +1363,50 @@ mod tests {
     }
 
     #[cfg(target_os = "linux")]
+    #[test]
+    fn sound_view_control_and_status_roundtrip_and_reject_malformed() {
+        let second = CefViewId::FIRST.next().unwrap();
+        let control = sound_view(second);
+        assert_eq!(
+            route(&control[..4]).unwrap(),
+            Some(Route::Instance(InstanceControl::SoundView)),
+            "the number is in the body: the signature alone routes it"
+        );
+        assert_eq!(sounding_view(&control).unwrap(), Some(second));
+        assert_eq!(
+            sounding_view(&control[..SOUND_VIEW_BYTES - 1]).unwrap(),
+            None
+        );
+        let mut trailing = control.to_vec();
+        trailing.extend_from_slice(&heartbeat());
+        assert_eq!(sounding_view(&trailing).unwrap(), Some(second));
+        let mut no_view = control;
+        no_view[4..8].fill(0);
+        assert!(sounding_view(&no_view).is_err(), "view 0 is no view");
+        assert!(sounding_view(&close_view(second)[..SOUND_VIEW_BYTES]).is_err());
+
+        let status = sound_moved_status(second, 7);
+        assert_eq!(status.kind.code(), 12);
+        assert_eq!(Header::decode(&status.encode()).unwrap(), status);
+        let mut anonymous = status.encode();
+        anonymous[56..60].fill(0);
+        assert!(
+            Header::decode(&anonymous).is_err(),
+            "the status names its view"
+        );
+        let mut no_epoch = status.encode();
+        no_epoch[16..24].fill(0);
+        assert!(
+            Header::decode(&no_epoch).is_err(),
+            "a sound move always starts an epoch"
+        );
+        for at in [24, 32, 40, 44, 48, 52, 60] {
+            let mut invalid = status.encode();
+            invalid[at] = 1;
+            assert!(Header::decode(&invalid).is_err(), "field at {at}");
+        }
+    }
+
     #[test]
     fn stop_control_is_its_own_message() {
         let stop = stop();

@@ -647,15 +647,59 @@ struct View {
 struct Views {
     ids: cef_ipc::ViewIds,
     open: Vec<View>,
+    sound: Sound,
 }
+
+/// Which view of the instance is heard (decision `web/sound-moves-between-views`).
+/// Only `WLSV` changes it, and only with local audio; without it the first view's
+/// activity keeps the PCM epoch as the helper's does.
+#[derive(Debug)]
+struct Sound {
+    /// Views of the `WLSV`s sent and not confirmed yet, oldest first: the helper
+    /// confirms them in this order.
+    moving: VecDeque<crate::CefViewId>,
+    /// The view the helper last reported sounding: the PCM gate, the PCM queue's
+    /// pause clearing and the activity reply's epoch follow it.
+    confirmed: crate::CefViewId,
+}
+impl Sound {
+    fn launched() -> Self {
+        Self {
+            moving: VecDeque::with_capacity(cef_ipc::MAX_VIEWS),
+            confirmed: crate::CefViewId::FIRST,
+        }
+    }
+    /// The view of the last `WLSV` sent, else the confirmed one; always open while
+    /// the instance has local audio, since closing it first moves the sound away.
+    fn selected(&self) -> crate::CefViewId {
+        self.moving.back().copied().unwrap_or(self.confirmed)
+    }
+    /// A `WLSV` of `view` is queued.
+    fn select(&mut self, view: crate::CefViewId) {
+        self.moving.push_back(view);
+    }
+    /// The helper reports `view` sounding: it answers the oldest unconfirmed `WLSV`.
+    fn confirm(&mut self, view: crate::CefViewId) -> Result<(), WebError> {
+        if self.moving.front() != Some(&view) {
+            return Err(WebError::Limit(
+                "CEF sound moved to a view the host did not select",
+            ));
+        }
+        self.moving.pop_front();
+        self.confirmed = view;
+        Ok(())
+    }
+}
+
 impl Views {
-    /// The views of a launched instance: `first` alone.
+    /// The views of a launched instance: `first` alone, and heard.
     fn launched(first: View) -> Self {
         let mut open = Vec::with_capacity(cef_ipc::MAX_VIEWS);
         open.push(first);
         Self {
             ids: cef_ipc::ViewIds::launched(),
             open,
+            sound: Sound::launched(),
         }
     }
     fn position(&self, id: crate::CefViewId) -> Option<usize> {
@@ -672,11 +716,12 @@ impl Views {
     fn first_mut(&mut self) -> &mut View {
         &mut self.open[0]
     }
-    /// The view whose page is heard: the launch view while it is open.
+    /// The view whose page is heard: the one the helper confirmed sounding, while
+    /// it is open.
     fn audible(&self) -> Option<&View> {
         self.open
-            .first()
-            .filter(|view| view.id == crate::CefViewId::FIRST)
+            .iter()
+            .find(|view| view.id == self.sound.confirmed)
     }
     fn iter(&self) -> std::slice::Iter<'_, View> {
         self.open.iter()
@@ -1429,7 +1474,25 @@ impl CefInstance {
         {
             return Err(WebError::Limit("return the view's paint before closing it"));
         }
-        instance.priority.close(view, cef_ipc::close_view(view))?;
+        // The heard view hands the sound to the open view numbered lowest first.
+        let sound = (instance.local_audio && views.sound.selected() == view)
+            .then(|| {
+                views
+                    .open
+                    .iter()
+                    .map(|open| open.id)
+                    .filter(|id| *id != view)
+                    .min()
+            })
+            .flatten();
+        instance.priority.close(
+            view,
+            sound.map(cef_ipc::sound_view),
+            cef_ipc::close_view(view),
+        )?;
+        if let Some(next) = sound {
+            views.sound.select(next);
+        }
         // Dropping the view closes its frame queue and the memfds in it.
         drop(views.close(view)?);
         instance.flush_priority(views)?;
@@ -2036,6 +2099,7 @@ impl CefViewMut<'_> {
             views,
             at,
         } = self;
+        let heard = views.sound.confirmed;
         let view = &mut views.open[*at];
         view.activity.request(activity);
         instance.spectrum_sent = None;
@@ -2047,7 +2111,7 @@ impl CefViewMut<'_> {
                 return Err(error);
             }
             // Only the heard page's pause silences the instance's PCM.
-            if view.id == crate::CefViewId::FIRST {
+            if view.id == heard {
                 instance.pcm.clear();
                 instance.pcm_frames = 0;
             }
@@ -2797,10 +2861,12 @@ impl Instance {
                     return Err(WebError::Limit("CEF status for an unknown view"));
                 }
                 // A closed view's renderer may have ended before its browser closed.
+                // A sound move answers the `WLSV` the host sent, whichever view
+                // has closed since.
                 Some(_)
                     if matches!(
                         header.kind,
-                        Kind::ViewClosed(_) | Kind::RendererTerminated(..)
+                        Kind::ViewClosed(_) | Kind::RendererTerminated(..) | Kind::SoundMoved(_)
                     ) =>
                 {
                     None
@@ -2818,6 +2884,7 @@ impl Instance {
                 | Kind::Properties(_)
                 | Kind::Activity(_)
                 | Kind::ViewClosed(_)
+                | Kind::SoundMoved(_)
                 | Kind::GpuFault
                     if !self.caps_verified && reaped => {}
                 Kind::Heartbeat if self.caps_verified => self.heartbeat = Some(now),
@@ -2835,9 +2902,11 @@ impl Instance {
                     // still has to attest the outcome and resource counters.
                     self.disconnected_since.get_or_insert(now);
                 }
-                Kind::Activity(_) if self.caps_verified => {
+                Kind::Activity(id) if self.caps_verified => {
+                    let heard = views.sound.confirmed == id;
                     self.accept_activity(
                         &mut views.open[addressed?],
+                        heard,
                         crate::cef_activity::Reply {
                             serial: header.sequence,
                             paused: header.height == 1,
@@ -2871,6 +2940,15 @@ impl Instance {
                         Some((header.generation, header.sequence, header.nanos == 1));
                 }
                 Kind::ViewClosed(view) if self.caps_verified => views.ids.released(view)?,
+                Kind::SoundMoved(view) if self.caps_verified => {
+                    if !self.local_audio {
+                        return Err(WebError::Limit("CEF sound moved without local audio"));
+                    }
+                    views.sound.confirm(view)?;
+                    // Status and PCM use independent pipes: never rewind an epoch
+                    // already consumed.
+                    self.observe_pcm_epoch(header.generation);
+                }
                 Kind::RendererTerminated(view, termination) if self.caps_verified => {
                     if self.renderer_terminated.is_some()
                         || self.supervisor.final_reason().is_some()
@@ -3257,17 +3335,17 @@ impl Instance {
             .receive_frame(view)?
             .map_or(CefPoll::Pending, CefPoll::Frame))
     }
+    /// `heard`: the helper last reported `view` sounding; only its reply carries a
+    /// PCM epoch.
     fn accept_activity(
         &mut self,
         view: &mut View,
+        heard: bool,
         reply: crate::cef_activity::Reply,
     ) -> Result<(), WebError> {
-        // Only the heard page answers with a PCM epoch: a view the host created
-        // has no audio handler.
-        let audible = view.id == crate::CefViewId::FIRST;
-        if !audible && reply.pcm_epoch != 0 {
+        if !heard && reply.pcm_epoch != 0 {
             return Err(WebError::Limit(
-                "created CEF view answered activity with a PCM epoch",
+                "CEF view that does not sound answered activity with a PCM epoch",
             ));
         }
         view.activity.acknowledge(reply)?;
@@ -3275,7 +3353,7 @@ impl Instance {
         // frame channel has not delivered the barrier to the host yet.
         let now = Instant::now();
         view.activity_clock_from.get_or_insert(now);
-        if audible {
+        if heard {
             self.pcm.clear();
             self.pcm_frames = 0;
             // Status and PCM use independent pipes. Never rewind a new epoch already
@@ -3393,6 +3471,19 @@ impl Instance {
             let header = self
                 .pcm_header
                 .ok_or(WebError::Limit("missing PCM header"))?;
+            // While a `WLSV` is unconfirmed a newer epoch may be the moved sound's.
+            // The PCM and status channels are independent, so its packets can
+            // overtake the status that names its view: they wait for that status
+            // while the helper's statuses can still come. Once the helper is
+            // disconnected or its Final observed no status follows, and the PCM
+            // drains under the view last confirmed.
+            if header.generation > self.pcm_generation
+                && !views.sound.moving.is_empty()
+                && self.disconnected_since.is_none()
+                && self.supervisor.final_reason().is_none()
+            {
+                return Ok(true);
+            }
             let remaining = header.payload as usize - self.pcm_payload.len();
             let mut bytes = [0; 32768];
             match self
@@ -5939,6 +6030,7 @@ mod activity_pcm_tests {
             .instance
             .accept_activity(
                 owner.views.first_mut(),
+                true,
                 crate::cef_activity::Reply {
                     serial: 1,
                     paused: true,
@@ -6007,6 +6099,7 @@ mod activity_pcm_tests {
             .instance
             .accept_activity(
                 owner.views.first_mut(),
+                true,
                 crate::cef_activity::Reply {
                     serial: 1,
                     paused: true,
