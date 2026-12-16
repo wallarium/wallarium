@@ -32,7 +32,8 @@ pub(crate) const MEMORY_MAX_ACCELERATED: u64 = 1792 * 1024 * 1024;
 /// Aggregate task cap of one browser scope.
 pub(crate) const PIDS_MAX: u32 = 128;
 
-/// Resource limits for a single CEF launch, selected by its frame path.
+/// Resource limits for a single CEF launch: `Accelerated` whenever the browser
+/// composites on the GPU (either hardware profile), `Software` for the CPU profile.
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum ScopeProfile {
     Software,

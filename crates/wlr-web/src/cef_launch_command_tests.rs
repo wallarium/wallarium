@@ -130,13 +130,14 @@ struct Expected<'a> {
     gpu: Vec<String>,
     flags: &'a [&'a str],
     accelerated: bool,
+    gpu_composited: bool,
     session_ms: &'a str,
     local_audio: bool,
 }
 impl Expected<'_> {
     fn argv(self) -> Vec<String> {
         let mut argv = Vec::new();
-        let (memory_max, scope_profile_arg) = if self.accelerated {
+        let (memory_max, scope_profile_arg) = if self.gpu_composited {
             ("1879048192", "--wlr-scope-profile=accelerated")
         } else {
             ("1073741824", "--wlr-scope-profile=software")
@@ -387,6 +388,7 @@ fn software_profile_launch_argv_is_the_fixed_sandbox_profile() {
             gpu: Vec::new(),
             flags: &CPU_FLAGS,
             accelerated: false,
+            gpu_composited: false,
             session_ms: "20000",
             local_audio: false,
         }
@@ -411,6 +413,7 @@ fn hardware_profile_launch_argv_is_the_fixed_sandbox_profile() {
             gpu: segment(|command| hardware.mount(command)),
             flags: &HARDWARE_FLAGS,
             accelerated: false,
+            gpu_composited: true,
             session_ms: "0",
             local_audio: true,
         }
@@ -441,6 +444,7 @@ fn hardware_launch_with_sink_adds_wayland_and_the_second_socket() {
             gpu: segment(|command| hardware.mount(command)),
             flags: &ACCELERATED_FLAGS,
             accelerated: true,
+            gpu_composited: true,
             session_ms: "0",
             local_audio: false,
         }

@@ -984,7 +984,10 @@ impl CefSession {
         writers: LaunchWriters,
     ) -> Result<LaunchCommand, WebError> {
         let accelerated = writers.gpu.is_some();
-        let scope_profile = if accelerated {
+        // Both hardware profiles composite on the GPU, so their composition and
+        // capture buffers are charged to the scope (decision
+        // `web/shm-frames-gpu-compositing`); only the CPU profile composites in software.
+        let scope_profile = if accelerated || config.hardware.is_some() {
             ScopeProfile::Accelerated
         } else {
             ScopeProfile::Software
