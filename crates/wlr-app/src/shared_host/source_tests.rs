@@ -103,11 +103,12 @@ fn recompose_after_resize_updates_pointer_fit() {
         (2, resized, FrameTiming::Reuse, 1),
     ] {
         let geometry = cursor_geometry(revision, size);
-        core.surface_input(0, Some(SurfaceInputEvent::Geometry(geometry)));
+        core.surface_input(0, Some(SurfaceInputEvent::Geometry(geometry)))
+            .unwrap();
         let output = pointer_test_output(&gpu, size, format);
         let identity = (1, revision);
         let receipt = compose_pointer_frame(&mut core, &gpu, &output, identity, frame);
-        core.presented(0, receipt, identity, Instant::now())
+        core.presented(0, receipt, identity, Instant::now(), true)
             .unwrap();
         for (ordinal, kind) in [
             (1, SurfacePointerKind::LeftDown { position }),
@@ -121,7 +122,8 @@ fn recompose_after_resize_updates_pointer_fit() {
                     left_pressed: ordinal == 1,
                     kind,
                 })),
-            );
+            )
+            .unwrap();
         }
         let GroupProducer::Scene(producer) = core.producer.as_mut().unwrap() else {
             panic!("expected a scene producer");
@@ -151,12 +153,14 @@ fn skipped_composition_keeps_presented_pointer_geometry() {
     core.install(format, Some(GroupProducer::Scene(Box::new(producer))), None)
         .unwrap();
     let geometry = cursor_geometry(1, SIZE);
-    core.surface_input(0, Some(SurfaceInputEvent::Geometry(geometry)));
+    core.surface_input(0, Some(SurfaceInputEvent::Geometry(geometry)))
+        .unwrap();
 
     let identity = (1, 1);
     let output = pointer_test_output(&gpu, SIZE, format);
     let first = compose_pointer_frame(&mut core, &gpu, &output, identity, FrameTiming::default());
-    core.presented(0, first, identity, Instant::now()).unwrap();
+    core.presented(0, first, identity, Instant::now(), true)
+        .unwrap();
 
     // Move the two hit quads so the same click lands on a different layer.
     let GroupProducer::Scene(producer) = core.producer.as_mut().unwrap() else {
@@ -188,7 +192,8 @@ fn skipped_composition_keeps_presented_pointer_geometry() {
                     left_pressed,
                     kind,
                 })),
-            );
+            )
+            .unwrap();
         }
         let GroupProducer::Scene(producer) = core.producer.as_mut().unwrap() else {
             panic!("expected a scene producer");
@@ -201,9 +206,11 @@ fn skipped_composition_keeps_presented_pointer_geometry() {
     };
 
     assert_eq!(click_layers(&mut core, 1), [0], "after a skipped present");
-    core.presented(0, first, identity, Instant::now()).unwrap();
+    core.presented(0, first, identity, Instant::now(), true)
+        .unwrap();
     assert_eq!(click_layers(&mut core, 3), [0], "after an older receipt");
-    core.presented(0, second, identity, Instant::now()).unwrap();
+    core.presented(0, second, identity, Instant::now(), true)
+        .unwrap();
     assert_eq!(
         click_layers(&mut core, 5),
         [1],
@@ -1390,6 +1397,11 @@ mod gpu {
         let member = Member::new(index, control, None, None, StopToken::default()).expect("member");
         let mut presenter = SharedOutputPresenter::attach(Join {
             member,
+            surface: wlr_platform::SurfaceSize {
+                physical: PhysicalSize { width, height },
+                css_size: SIZE,
+                scale120: 120,
+            },
             source: Arc::clone(source),
             sink,
             gpu: Arc::clone(gpu),
@@ -2256,6 +2268,7 @@ mod gpu {
             budget.reserve(0, SIZE).expect("single output reservation");
             let mut presenter = SharedOutputPresenter::attach(Join {
                 member,
+                surface: binding.size,
                 source: Arc::clone(&source),
                 sink,
                 gpu: Arc::clone(&gpu),
@@ -2362,7 +2375,7 @@ mod gpu {
         core.slot(0).active = true;
         for event in pointer_to_corner(SIZE) {
             ordinary.surface_input(event);
-            core.surface_input(0, Some(event));
+            core.surface_input(0, Some(event)).unwrap();
         }
         let mut moved = false;
         for millis in [0, 100, 250, 500, 1_000] {
@@ -2936,7 +2949,8 @@ mod gpu {
             crate::shared_host::producer::GroupProducer::Scene(producer) => {
                 producer.update_interval(crate::scene_producer::AudioClock::Local, reduced)
             }
-            crate::shared_host::producer::GroupProducer::Video(_) => unreachable!("scene"),
+            crate::shared_host::producer::GroupProducer::Video(_)
+            | crate::shared_host::producer::GroupProducer::Web(_) => unreachable!("scene"),
         };
         eprintln!(
             "G1: shared step {step:?} ({:.1}/s), independent step {independent:?} ({:.1}/s)",
@@ -3167,6 +3181,7 @@ mod video_gpu {
             management: Some(control.clone()),
             clock: ClockPolicy {
                 hold_until_audio: true,
+                reports_rate: true,
             },
             ..source_setup(vec![60])
         });

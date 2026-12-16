@@ -1,19 +1,22 @@
 //! Explicit Shared scene group: one source, state computed once, shown on one
-//! to four outputs.
+//! to four outputs. An independent output is the same host with one output.
 //!
 //! Each output is a participant: its own Platform thread acquires, composes
-//! from the shared source under its lock and presents inline, as `WebPresenter`
-//! does on its own surface. There is no source thread, no frame channel and no
-//! polling. Outputs join and leave without restarting the group; a lost or
-//! reconnected surface keeps its participant. A driver present can still
-//! serialize this device internally; this is application-level scheduling,
-//! not a guarantee about driver or compositor progress.
+//! from the shared source under its lock and presents inline. There is no
+//! source thread, no frame channel and no polling. Outputs join and leave
+//! without restarting the group; a lost or reconnected surface keeps its
+//! participant. A driver present can still serialize this device internally;
+//! this is application-level scheduling, not a guarantee about driver or
+//! compositor progress.
 pub(crate) use producer::GroupStart;
 use std::{
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
 pub(crate) use video::VideoStart;
+#[cfg(test)]
+pub(crate) use web::tests::retire_managed_browser;
+pub(crate) use web::{WebCompletion, WebStart, upload_web_paint};
 use wlr_platform::{OutputMode, StopToken};
 use wlr_render::{Gpu, RenderError};
 
@@ -27,6 +30,7 @@ mod producer;
 pub(crate) mod single;
 mod source;
 mod video;
+mod web;
 use clock::SourceClock;
 use logic::Budget;
 

@@ -12,7 +12,7 @@
 //! a slot, and the last participant to leave retires the source. The scene is
 //! installed by the first surface that admits it, so a group never migrates or
 //! restarts its source when outputs come and go.
-use super::producer::GroupProducer;
+use super::producer::{Cleanup, GroupProducer};
 use super::{
     Completion, SourceClock, Summary, Totals, add_count, invalid,
     logic::{Budget, Progress, Receipt},
@@ -552,11 +552,12 @@ impl SourceCore {
     pub(super) fn service_due(&self, now: Instant) -> bool {
         self.service.due(now)
     }
-    /// The media generation of a Video source (`None` for a Scene).
-    pub(super) fn media_generation(&self) -> Option<u64> {
+    /// The source generation an independent output prepares for
+    /// ([`GroupProducer::source_generation`]).
+    pub(super) fn source_generation(&self) -> Option<u64> {
         self.producer
             .as_ref()
-            .and_then(GroupProducer::media_generation)
+            .and_then(GroupProducer::source_generation)
     }
 
     pub(super) fn continuous(&self) -> bool {
@@ -1160,15 +1161,18 @@ impl SourceCore {
     /// An actual native present is a fact even when its publication is stale:
     /// scripts and the native counter always see it. Only the matching latest
     /// receipt clears the member's demand. Returns whether it did.
+    /// `accepted`: the manager took it as the first present of the current
+    /// submission identity (always for an unmanaged or group output).
     pub(super) fn presented(
         &mut self,
         index: usize,
         receipt: Receipt,
         (lifetime, generation): (u64, u64),
         at: Instant,
+        accepted: bool,
     ) -> Result<bool, RenderError> {
         if let Some(producer) = self.producer.as_mut() {
-            producer.presented(receipt.publication);
+            producer.presented(receipt.publication, accepted);
         }
         if let Err(error) = add_count(&mut self.totals.native_presented[index], 1) {
             return Err(self.fail(error));
@@ -1197,18 +1201,56 @@ impl SourceCore {
 
     /// Surface-local pointer input of output `index` (`None`: input stopped,
     /// the held sample is dropped). Only the one output of a source of one
-    /// drives the camera; other input is ignored.
+    /// drives the camera or the page; other input is ignored.
     pub(super) fn surface_input(
         &mut self,
         index: usize,
         event: Option<wlr_platform::SurfaceInputEvent>,
-    ) {
+    ) -> Result<(), RenderError> {
         if index == 0
             && self.camera_output()
             && let Some(producer) = self.producer.as_mut()
         {
-            producer.surface_input(event);
+            let result = producer.surface_input(event);
+            return result.map_err(|error| self.fail(error));
         }
+        Ok(())
+    }
+
+    /// Output `index` attached or resized its surface to `size`. A source of
+    /// one output follows it (a Web page's viewport); a readiness edge then
+    /// asks every output for a new composition, as a service does.
+    pub(super) fn surface_size(
+        &mut self,
+        index: usize,
+        size: wlr_platform::SurfaceSize,
+    ) -> Result<(), RenderError> {
+        let result = self.surface_size_inner(index, size);
+        result.map_err(|error| self.fail(error))
+    }
+    fn surface_size_inner(
+        &mut self,
+        index: usize,
+        size: wlr_platform::SurfaceSize,
+    ) -> Result<(), RenderError> {
+        if index != 0 || !self.camera_output() {
+            return Ok(());
+        }
+        let Some(producer) = self.producer.as_mut() else {
+            return Ok(());
+        };
+        if !producer.surface_size(size)? {
+            return Ok(());
+        }
+        let ready = producer.prepared_for_activation();
+        if ready != self.ready {
+            self.ready = ready;
+            self.changed = true;
+            for slot in &mut self.slots {
+                slot.progress.invalidate()?;
+            }
+        }
+        Ok(())
     }
 
     /// The source identity and upload count a measured independent output
@@ -1255,7 +1297,7 @@ impl SourceCore {
         }
         let cleanup = producer.as_mut().map_or(Ok(()), GroupProducer::shutdown);
         let source_cleanup_confirmed =
-            cleanup.is_ok() && !(self.format.is_some() && producer.is_none());
+            Cleanup::retired(&cleanup) && !(self.format.is_some() && producer.is_none());
         if let Some(group) = &self.control {
             group.source_retired(source_cleanup_confirmed);
             if let Some(control) = &self.management
@@ -1274,10 +1316,11 @@ impl SourceCore {
                 .and_then(GroupProducer::source_upload_count),
         };
         let result = match (failure, cleanup) {
-            (None, result) => result,
+            (None, result) => result.map_err(|cleanup| cleanup.error),
             (Some(primary), Ok(())) => Err(primary),
             (Some(primary), Err(cleanup)) => Err(RenderError::Initialization(format!(
-                "{primary}; source cleanup: {cleanup}"
+                "{primary}; source cleanup: {}",
+                cleanup.error
             ))),
         };
         Completion {

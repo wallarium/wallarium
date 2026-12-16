@@ -394,7 +394,7 @@ fn unmanaged_member_has_no_fence_and_repaints_once_per_geometry() {
     assert!(!member.take_repaint(), "one-shot request");
     let frame = lane(&member, 1);
     assert_eq!(member.freeze(frame), Some(None));
-    member.presented(frame, true, None).expect("ack");
+    presented(&mut member, frame, true, None).expect("ack");
     assert!(!member.frame_pending(), "static content acknowledged");
     member.continuous = true;
     assert!(member.frame_pending(), "continuous scenes always present");
@@ -420,13 +420,25 @@ fn stale_ack_is_a_present_but_does_not_clear_demand() {
     let mut member = Member::new(0, None, None, None, StopToken::default()).expect("member");
     member.ready = true;
     let frame = lane(&member, 1);
-    member.presented(frame, false, None).expect("stale ack");
+    presented(&mut member, frame, false, None).expect("stale ack");
     assert!(
         member.frame_pending(),
         "only the current receipt clears demand"
     );
-    member.presented(frame, true, None).expect("current ack");
+    presented(&mut member, frame, true, None).expect("current ack");
     assert!(!member.frame_pending());
+}
+
+/// Both steps after a native present, in `SharedOutputPresenter::present`
+/// order: the manager report, then the acknowledgement of the receipt.
+pub(super) fn presented(
+    member: &mut Member,
+    lane: LaneSample,
+    current: bool,
+    frozen: Option<FrozenFrame>,
+) -> Result<(), RenderError> {
+    member.report_present(frozen)?;
+    member.acknowledge_present(lane, current)
 }
 
 fn present(member: &mut Member, revision: u64) -> FrameContext {
@@ -435,9 +447,7 @@ fn present(member: &mut Member, revision: u64) -> FrameContext {
     let FrozenFrame::Group(sent) = frozen else {
         panic!("expected a group frame");
     };
-    member
-        .presented(frame, true, Some(frozen))
-        .expect("present");
+    presented(member, frame, true, Some(frozen)).expect("present");
     sent.context
 }
 
@@ -1114,7 +1124,7 @@ fn two_managed_members_keep_separate_protocol_state() {
         for revision in [1, 2] {
             let lane = lane(member, revision);
             let context = member.freeze(lane).expect("allowed");
-            member.presented(lane, true, context).expect("presented");
+            presented(member, lane, true, context).expect("presented");
         }
     }
     assert_eq!(
@@ -1282,7 +1292,7 @@ fn buffer_commits(member: &mut Member, attempts: u64) -> usize {
             continue;
         };
         commits += 1;
-        member.presented(frame, true, context).expect("present");
+        presented(member, frame, true, context).expect("present");
     }
     commits
 }

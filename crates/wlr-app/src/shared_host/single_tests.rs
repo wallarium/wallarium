@@ -290,7 +290,7 @@ impl Single {
             Step::Update { ready, generation } => {
                 member.observe_policy();
                 member.ready = ready && !member.fenced && !member.retired;
-                member.media_generation = generation;
+                member.source_generation = generation;
                 outcome(member.prepare(self.size))
             }
             Step::Resize(size) => {
@@ -312,7 +312,7 @@ impl Single {
                 let lane = self.lane();
                 let member = &mut self.member;
                 match member.freeze(lane) {
-                    Some(context) => outcome(member.presented(lane, true, context)),
+                    Some(context) => outcome(super::tests::presented(member, lane, true, context)),
                     None => Outcome::Failed,
                 }
             }
@@ -755,7 +755,7 @@ fn single_submission_identity_requests_one_frame_per_identity() {
     };
     command(&control, Manager::Activate, None);
     let context = member.freeze(lane).expect("allowed");
-    member.presented(lane, true, context).expect("presented");
+    super::tests::presented(&mut member, lane, true, context).expect("presented");
     assert!(!member.frame_pending(), "current content shown");
     assert!(!member.take_repaint(), "same identity");
     command(&control, Manager::Confirm, None);
@@ -783,18 +783,7 @@ fn single_confirmation_is_not_a_group_message() {
     );
     assert!(!heard);
     assert!(
-        member
-            .presented(
-                LaneSample {
-                    lifetime: 1,
-                    generation: 1,
-                    demand: 0,
-                    publication: [1, 1]
-                },
-                true,
-                None
-            )
-            .is_err(),
+        member.report_present(None).is_err(),
         "a first present needs a frozen submission"
     );
     assert_eq!(
@@ -952,4 +941,57 @@ fn single_pointer_input_follows_the_window_presenter_policy() {
     let request = member.take_withdrawal().expect("withdrawal request");
     member.fence(request).expect("fenced");
     assert_eq!(member.pointer_event(event), None, "fenced surface");
+}
+
+/// The manager's answer to a first present reaches the source: a submission
+/// identity frozen before a new configure sequence is not accepted; the
+/// current one, prepared and activated, is.
+#[test]
+fn single_first_present_acceptance_reaches_the_source() {
+    let (mut member, control, _events) = single(false);
+    member.ready = true;
+    member.source_generation = Some(1);
+    member.prepare([8, 4]).expect("prepared");
+    command(&control, Manager::Activate, None);
+    let lane = LaneSample {
+        lifetime: member.lifetime,
+        generation: member.generation,
+        demand: member.demand,
+        publication: [1, 1],
+    };
+    let stale = member.freeze(lane).expect("allowed");
+    // The source changed before the present: a new configure sequence.
+    member.source_generation = Some(2);
+    member.prepare([8, 4]).expect("prepared again");
+    assert!(
+        !member.report_present(stale).expect("reported"),
+        "an identity of the previous sequence"
+    );
+    command(&control, Manager::Activate, None);
+    let current = member.freeze(lane).expect("allowed");
+    assert!(member.report_present(current).expect("reported"));
+}
+
+/// An independent output reports its X11 desktop profile to the manager
+/// status; an unmanaged output has no one to tell.
+#[test]
+fn single_desktop_stacking_reaches_the_worker_status() {
+    let stacking = wlr_platform::DesktopStacking {
+        manager: Some(wlr_platform::DesktopManager::Xfdesktop),
+        rule: wlr_platform::StackingRule::AboveManager,
+        held: true,
+        budget_spent: false,
+    };
+    Member::new(0, None, None, None, StopToken::default())
+        .expect("unmanaged member")
+        .desktop_stacking_changed(stacking);
+    let (member, _control, events) = single(false);
+    member.desktop_stacking_changed(stacking);
+    let reports: Vec<Value> = events
+        .try_iter()
+        .filter(|event| event["event"] == "desktop-stacking")
+        .collect();
+    assert_eq!(reports.len(), 1);
+    assert_eq!(reports[0]["manager"], "xfdesktop");
+    assert_eq!(reports[0]["rule"], "above-manager");
 }

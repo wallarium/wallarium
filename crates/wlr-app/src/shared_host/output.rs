@@ -71,9 +71,10 @@ pub(super) struct Member {
     pub(super) ready: bool,
     pub(super) continuous: bool,
     pub(super) demand: u64,
-    /// The source's media generation (a Video's audio master; `None` for a
-    /// Scene): an independent worker prepares again when it changes.
-    pub(super) media_generation: Option<u64>,
+    /// The source generation (a Video's media generation, a managed Web
+    /// page's publication generation; `None` for a Scene): an independent
+    /// worker prepares again when it changes.
+    pub(super) source_generation: Option<u64>,
     /// This output's observed presentation interval (service backstop).
     pub(super) interval: Duration,
     /// (generation, demand) of the last current ACK.
@@ -125,7 +126,7 @@ impl Member {
             ready: false,
             continuous: false,
             demand: 0,
-            media_generation: None,
+            source_generation: None,
             interval: Duration::ZERO,
             submitted: None,
             repaint: true,
@@ -298,6 +299,17 @@ impl Member {
         }
     }
 
+    /// Passes the X11 desktop profile of this output's background to the
+    /// manager status.
+    pub(super) fn desktop_stacking_changed(&self, stacking: wlr_platform::DesktopStacking) {
+        if let Some(control) = &self.control
+            && let Err(error) = control.desktop_stacking(stacking)
+        {
+            // Status only: presentation does not depend on the report.
+            eprintln!("desktop stacking not reported: {error:#}");
+        }
+    }
+
     pub(super) fn take_withdrawal(&mut self) -> Option<wlr_platform::VisualWithdrawalRequest> {
         self.control
             .as_ref()
@@ -385,7 +397,7 @@ impl Member {
             return Ok(());
         }
         control
-            .observe_source(self.media_generation)
+            .observe_source(self.source_generation)
             .map_err(|error| invalid(&format!("member configure: {error:#}")))?;
         if !self.ready || !control.needs_preparation() {
             return Ok(());
@@ -419,45 +431,58 @@ impl Member {
         control.freeze(lane).ok().map(Some)
     }
 
-    /// After this thread's actual native present of `lane`. `current` says
-    /// whether the source accepted it as the latest receipt; the present is a
-    /// fact either way.
-    pub(super) fn presented(
+    /// Reports this thread's actual native present of the `frozen` frame to
+    /// the manager, first of the two steps after a present. Returns whether
+    /// the manager accepted it as the first present of the current
+    /// submission identity; an unmanaged or group present is accepted (the
+    /// group manager decides on its own).
+    pub(super) fn report_present(
         &mut self,
-        lane: LaneSample,
-        current: bool,
         frozen: Option<FrozenFrame>,
-    ) -> Result<(), RenderError> {
+    ) -> Result<bool, RenderError> {
         if self.control.is_some() && frozen.is_none() {
             return Err(invalid(
                 "managed native present without a frozen submission",
             ));
         }
-        if current {
-            self.submitted = Some((lane.generation, lane.demand));
-        } else {
-            self.count(|counts| &mut counts.stale_acks);
-        }
+        let (Some(control), Some(frozen)) = (&self.control, frozen) else {
+            return Ok(true);
+        };
         // П5: the projection (snapshot, clone, classify) runs only for the
         // first present of a frame context; the manager deduplicates the rest.
         // An independent worker reports every present: its control decides
         // whether it is the first of the submission identity.
-        if let (Some(control), Some(frozen)) = (&self.control, frozen) {
-            let context = match frozen {
-                FrozenFrame::Group(sent) => {
-                    control
-                        .record_submission(sent)
-                        .map_err(|error| invalid(&format!("member submission: {error:#}")))?;
-                    Some(sent.context)
-                }
-                FrozenFrame::Single(_) => None,
-            };
-            if context.is_none() || self.reported != context {
+        let context = match frozen {
+            FrozenFrame::Group(sent) => {
                 control
-                    .first_present(frozen, self.management.as_ref())
-                    .map_err(|error| invalid(&format!("member native receipt: {error:#}")))?;
-                self.reported = context;
+                    .record_submission(sent)
+                    .map_err(|error| invalid(&format!("member submission: {error:#}")))?;
+                Some(sent.context)
             }
+            FrozenFrame::Single(_) => None,
+        };
+        if context.is_some() && self.reported == context {
+            return Ok(true);
+        }
+        let accepted = control
+            .first_present(frozen, self.management.as_ref())
+            .map_err(|error| invalid(&format!("member native receipt: {error:#}")))?;
+        self.reported = context;
+        Ok(accepted)
+    }
+
+    /// The second step after a present of `lane`, once the source saw it:
+    /// `current` says whether the source accepted it as the latest receipt;
+    /// the present is a fact either way.
+    pub(super) fn acknowledge_present(
+        &mut self,
+        lane: LaneSample,
+        current: bool,
+    ) -> Result<(), RenderError> {
+        if current {
+            self.submitted = Some((lane.generation, lane.demand));
+        } else {
+            self.count(|counts| &mut counts.stale_acks);
         }
         self.confirm()?;
         Ok(())
@@ -527,7 +552,7 @@ fn exchange(core: &mut SourceCore, member: &mut Member) {
     member.ready = core.ready() && !member.fenced && !member.retired;
     member.continuous = core.continuous();
     member.demand = core.demand(member.index);
-    member.media_generation = core.media_generation();
+    member.source_generation = core.source_generation();
     member.interval = core.interval(member.index);
     let active = member.active() && member.presentation_allowed();
     let candidate = member.bootstrap_candidate();
@@ -667,6 +692,8 @@ pub(super) struct SharedOutputPresenter {
 
 pub(super) struct Join {
     pub(super) member: Member,
+    /// Size of the surface this lifetime starts with.
+    pub(super) surface: SurfaceSize,
     pub(super) source: Arc<SharedSource>,
     pub(super) sink: crate::output_sink::OutputSink,
     pub(super) gpu: Arc<Gpu>,
@@ -684,6 +711,7 @@ impl SharedOutputPresenter {
     pub(super) fn attach(join: Join) -> Result<Self, RenderError> {
         let Join {
             member,
+            surface,
             source,
             sink,
             gpu,
@@ -769,8 +797,13 @@ impl SharedOutputPresenter {
         }
         let attached = {
             let mut core = presenter.source.lock();
-            exchange(&mut core, &mut presenter.member);
-            core.sync_pause(Instant::now())
+            // A no-op for the first surface, whose size prepared the source;
+            // a returning surface of another size gets its own viewport.
+            core.surface_size(presenter.member.index, surface)
+                .and_then(|()| {
+                    exchange(&mut core, &mut presenter.member);
+                    core.sync_pause(Instant::now())
+                })
         };
         if let Err(error) = attached {
             presenter.final_retirement();
@@ -961,6 +994,7 @@ impl Presenter for SharedOutputPresenter {
         }
         let mut core = self.source.lock();
         core.slot(self.member.index).cadence.interrupt();
+        core.surface_size(self.member.index, surface)?;
         exchange(&mut core, &mut self.member);
         drop(core);
         if changed {
@@ -979,10 +1013,10 @@ impl Presenter for SharedOutputPresenter {
         self.surface_state == SurfaceState::Lost || self.member.take_repaint()
     }
     fn surface_input(&mut self, event: wlr_platform::SurfaceInputEvent) -> Result<(), RenderError> {
-        if let Some(event) = self.member.pointer_event(event) {
-            self.source.lock().surface_input(self.member.index, event);
+        match self.member.pointer_event(event) {
+            Some(event) => self.source.lock().surface_input(self.member.index, event),
+            None => Ok(()),
         }
-        Ok(())
     }
     fn presentation_cap(&self) -> Option<u32> {
         let cap = self.member.desktop_cap();
@@ -994,6 +1028,9 @@ impl Presenter for SharedOutputPresenter {
     }
     fn frame_stats_changed(&mut self, stats: wlr_platform::FrameStats) {
         self.member.frame_stats_changed(stats);
+    }
+    fn desktop_stacking_changed(&mut self, stacking: wlr_platform::DesktopStacking) {
+        self.member.desktop_stacking_changed(stacking);
     }
     fn update_interval(&self) -> Duration {
         let signals = self.source.signals();
@@ -1253,13 +1290,15 @@ impl Presenter for SharedOutputPresenter {
         if is_scene {
             wlr_content::load_trace::first_present(completed);
         }
+        let accepted = self.member.report_present(frozen)?;
         let current = {
             let mut core = self.source.lock();
-            let current = core.presented(self.member.index, receipt, identity, completed)?;
+            let current =
+                core.presented(self.member.index, receipt, identity, completed, accepted)?;
             exchange(&mut core, &mut self.member);
             current
         };
-        self.member.presented(lane, current, frozen)?;
+        self.member.acknowledge_present(lane, current)?;
         self.held_ready = held_ready;
         self.native_completion = Some(completed);
         Ok(PresentOutcome::Presented)

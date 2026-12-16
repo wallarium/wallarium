@@ -1,0 +1,746 @@
+use super::*;
+
+type Identity = [u64; 5];
+type TestPublisher = Publisher<u32, Identity, u64>;
+
+fn receipt(
+    identity: Identity,
+    sequence: u64,
+    capture: Option<u64>,
+) -> PublicationReceipt<Identity, u64> {
+    PublicationReceipt {
+        identity,
+        sequence,
+        capture,
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn gpu_paint_selection_requires_the_leased_slot() {
+    assert!(
+        gpu_paint_texture(None, |_| panic!("CPU paint has no GPU lease"))
+            .unwrap()
+            .is_none()
+    );
+    let slot = wlr_web::GpuSlot {
+        index: 3,
+        extent: [2, 1],
+    };
+    assert!(matches!(
+        gpu_paint_texture(Some(slot), |index| {
+            assert_eq!(index, 3);
+            None
+        }),
+        Err(RenderError::Input(_))
+    ));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "requires an offscreen Vulkan adapter"]
+fn gpu_paint_publishes_the_canvas_used_by_capture() {
+    let Ok(gpu) = Gpu::new(Gpu::instance(), None) else {
+        eprintln!("skipped Web GPU capture test: no offscreen Vulkan device");
+        return;
+    };
+    let mut renderer = FrameRenderer::new(&gpu, wgpu::TextureFormat::Rgba8Unorm).unwrap();
+    let size = wgpu::Extent3d {
+        width: 1,
+        height: 1,
+        depth_or_array_layers: 1,
+    };
+    let texture = gpu.device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("synthetic Web GPU slot"),
+        size,
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Bgra8Unorm,
+        usage: wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::COPY_SRC,
+        view_formats: &[],
+    });
+    gpu.queue.write_texture(
+        texture.as_image_copy(),
+        &[57, 31, 17, 255],
+        wgpu::TexelCopyBufferLayout {
+            offset: 0,
+            bytes_per_row: Some(4),
+            rows_per_image: Some(1),
+        },
+        size,
+    );
+    let slot = wlr_web::GpuSlot {
+        index: 3,
+        extent: [1, 1],
+    };
+    assert!(renderer.publication().is_none());
+    let bytes = upload_paint(
+        &mut renderer,
+        &gpu,
+        || panic!("GPU paint must bypass the CPU upload"),
+        None,
+        Some(slot),
+        |index| {
+            assert_eq!(index, slot.index);
+            Some((texture, slot.extent))
+        },
+    )
+    .unwrap();
+    assert_eq!(bytes, 4);
+    assert!(renderer.publication().is_some());
+    assert_eq!(
+        renderer.capture(&gpu, slot.extent).unwrap(),
+        [17, 31, 57, 255]
+    );
+
+    let paint = wlr_web::OwnedPaint {
+        width: 1,
+        height: 1,
+        stride: 4,
+        pixels: vec![15, 32, 60, 255].into(),
+        timestamp: Duration::ZERO,
+        sequence: 2,
+        generation: 1,
+    };
+    let bytes = upload_paint(
+        &mut renderer,
+        &gpu,
+        || crate::web::view(&paint),
+        None,
+        paint.gpu_slot(),
+        |_| panic!("CPU paint must bypass the GPU slot lookup"),
+    )
+    .unwrap();
+    assert_eq!(bytes, 4);
+    assert_eq!(
+        renderer.capture(&gpu, slot.extent).unwrap(),
+        [60, 32, 15, 255]
+    );
+}
+
+#[test]
+fn duplicate_viewport_configure_preserves_capture_before_and_after_first_submit() {
+    let identity = [1_u64, 2, 3, 4, 5];
+    let capture = PagePublication::Capture {
+        identity,
+        sequence: 9,
+        receipt: 700_u64,
+    };
+    let document = Some((identity, 5));
+    let captured = receipt(identity, 9, Some(700));
+    let mut publisher = TestPublisher::default();
+    publisher.uploaded(Some(captured));
+    publisher.surface_resized(false);
+    assert!(publication_ready(
+        publisher.publication(document, capture),
+        publisher.uploaded
+    ));
+    publisher.presented(true, Some(captured), true);
+    assert_eq!(publisher.activated(), Some(700));
+    publisher.surface_resized(false);
+    assert!(publication_ready(
+        publisher.publication(document, capture),
+        Some(receipt(identity, 100, None))
+    ));
+    assert_eq!(publisher.uploaded.unwrap().sequence, 9);
+    assert_eq!(publisher.activated(), Some(700));
+    publisher.surface_resized(true);
+    assert!(publisher.uploaded.is_none() && publisher.activated().is_none());
+}
+
+#[test]
+fn rejected_paint_preserves_valid_upload_and_allows_the_next_matching_upload() {
+    let a = [1_u64, 2, 3, 4, 5];
+    let b = [1_u64, 2, 3, 4, 0];
+    let witness: PagePublication<_, u64> = PagePublication::Ordinary {
+        identity: a,
+        through_sequence: 9,
+    };
+    let mut publisher = TestPublisher::default();
+    publisher.uploaded(Some(receipt(a, 10, None)));
+    let mut rejected = Some(receipt(b, 100, None));
+    let mut recycled = 0;
+    assert!(!publication_ready(witness, rejected));
+    reject_ineligible_paint(witness, &mut publisher.uploaded, || {
+        assert!(rejected.take().is_some());
+        recycled += 1;
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(recycled, 1);
+    assert!(
+        publisher.ready(witness, None),
+        "the valid upload keeps the source presentable"
+    );
+    let matching = receipt(a, 101, None);
+    assert!(publication_ready(witness, Some(matching)));
+    publisher.uploaded(Some(matching));
+    assert!(publisher.ready(witness, None));
+    assert_eq!(publisher.uploaded.unwrap().sequence, 101);
+}
+
+#[test]
+fn activation_capture_requires_exact_receipt_and_sequence_until_first_submit() {
+    let identity = [1_u64, 2, 3, 4, 5];
+    let capture = PagePublication::Capture {
+        identity,
+        sequence: 9,
+        receipt: 700_u64,
+    };
+    let paint = |sequence, receipt| {
+        Some(PublicationReceipt {
+            identity,
+            sequence,
+            capture: receipt,
+        })
+    };
+    assert!(!publication_ready(
+        PagePublication::Pending,
+        paint(9, Some(700))
+    ));
+    assert!(!publication_ready(capture, None));
+    assert!(!publication_ready(capture, paint(100, Some(700))));
+    assert!(!publication_ready(capture, paint(9, Some(701))));
+    assert!(!publication_ready(capture, paint(9, None)));
+    assert!(publication_ready(capture, paint(9, Some(700))));
+    let after_submit = current_publication(Some((identity, 5)), capture, Some(700));
+    assert!(publication_ready(after_submit, paint(100, None)));
+    let new_capture = PagePublication::Capture {
+        identity,
+        sequence: 101,
+        receipt: 701,
+    };
+    let reprepare = current_publication(Some((identity, 5)), new_capture, Some(700));
+    assert!(!publication_ready(reprepare, paint(100, None)));
+    assert!(publication_ready(reprepare, paint(101, Some(701))));
+}
+
+#[test]
+fn qualifying_upload_is_pinned_through_first_submission_then_ordinary_stream_resumes() {
+    let identity = [1_u64, 2, 3, 4, 5];
+    let activation = PagePublication::Capture {
+        identity,
+        sequence: 9,
+        receipt: 700_u64,
+    };
+    let document = Some((identity, 5));
+    let captured = receipt(identity, 9, Some(700));
+    let mut publisher = TestPublisher::default();
+    let before = publisher.publication(document, activation);
+    publisher.uploaded(Some(captured));
+    let ordinary = Some(receipt(identity, 100, None));
+    let mut recycled = 0;
+    assert!(!publication_ready(before, ordinary));
+    reject_ineligible_paint(before, &mut publisher.uploaded, || {
+        recycled += 1;
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(recycled, 1);
+    assert_eq!(publisher.uploaded.unwrap().sequence, 9);
+    assert!(publisher.ready(before, None));
+    assert_eq!(publisher.uploaded.unwrap().capture, Some(700));
+    publisher.presented(true, Some(captured), true);
+    let after = publisher.publication(document, activation);
+    assert!(publication_ready(after, ordinary));
+    assert!(!publication_ready(
+        current_publication(None, activation, publisher.activated()),
+        ordinary
+    ));
+    assert!(!publication_ready(
+        current_publication(Some(([9; 5], 5)), activation, publisher.activated()),
+        ordinary
+    ));
+}
+
+#[test]
+fn presentation_admission_compares_every_identity_component_before_sequence() {
+    let identity = [1_u64, 2, 3, 4, 5];
+    let fields = ["instance", "helper epoch", "viewport", "document", "user"];
+    for (index, field) in fields.iter().enumerate() {
+        let mut stale = identity;
+        stale[index] += 1;
+        assert!(
+            !publication_ready(
+                PagePublication::Ordinary {
+                    identity,
+                    through_sequence: 9
+                },
+                Some(PublicationReceipt {
+                    identity: stale,
+                    sequence: u64::MAX,
+                    capture: None::<u64>,
+                }),
+            ),
+            "a different {field} must not acquire the current publication identity",
+        );
+    }
+}
+
+/// The capture pin is released only by a present the manager accepted, of
+/// the canvas holding exactly the current capture.
+#[test]
+fn activation_is_recorded_only_for_an_accepted_present_of_the_capture_upload() {
+    let identity = [1_u64, 2, 3, 4, 5];
+    let captured = receipt(identity, 9, Some(700));
+    let mut publisher = TestPublisher::default();
+    publisher.uploaded(Some(captured));
+    publisher.presented(false, Some(captured), true);
+    assert_eq!(publisher.activated(), None, "the manager did not accept it");
+    publisher.presented(true, Some(captured), false);
+    assert_eq!(publisher.activated(), None, "an older canvas was presented");
+    publisher.presented(true, None, true);
+    assert_eq!(publisher.activated(), None, "no capture to release");
+    publisher.uploaded(Some(receipt(identity, 100, None)));
+    publisher.presented(true, Some(captured), true);
+    assert_eq!(
+        publisher.activated(),
+        None,
+        "the canvas holds another paint"
+    );
+    publisher.uploaded(Some(receipt(identity, 9, Some(701))));
+    publisher.presented(true, Some(captured), true);
+    assert_eq!(publisher.activated(), None, "another capture receipt");
+    publisher.uploaded(Some(captured));
+    publisher.presented(true, Some(captured), true);
+    assert_eq!(publisher.activated(), Some(700));
+}
+
+/// A new source identity and a desktop resume each start a new generation
+/// (a new configure sequence); a pause and a repeated identity do not.
+#[test]
+fn source_generation_advances_on_identity_change_and_desktop_resume() {
+    let identity = [1_u64, 2, 3, 4, 5];
+    let captured = receipt(identity, 9, Some(700));
+    let mut publisher = TestPublisher::default();
+    let initial = publisher.generation();
+    assert!(publisher.observe(1), "the first identity is a change");
+    let first = publisher.generation();
+    assert_ne!(first, initial);
+    assert!(!publisher.observe(1));
+    assert_eq!(publisher.generation(), first);
+
+    publisher.uploaded(Some(captured));
+    publisher.presented(true, Some(captured), true);
+    assert!(publisher.observe(2));
+    let navigated = publisher.generation();
+    assert_ne!(navigated, first);
+    assert!(publisher.uploaded.is_none() && publisher.activated().is_none());
+
+    publisher.uploaded(Some(captured));
+    publisher.presented(true, Some(captured), true);
+    publisher.desktop_toggled(true);
+    assert_eq!(publisher.generation(), navigated, "a pause keeps it");
+    assert!(
+        publisher.uploaded.is_none(),
+        "no stale upload after a pause"
+    );
+    publisher.desktop_toggled(false);
+    assert_ne!(publisher.generation(), navigated);
+    assert!(publisher.uploaded.is_none());
+    assert_eq!(
+        publisher.activated(),
+        Some(700),
+        "the capture stays released"
+    );
+}
+
+/// A physical-only resize keeps the canvas presentable; a new page viewport
+/// empties it until a paint of that viewport is uploaded.
+#[test]
+fn viewport_change_empties_the_canvas_claim_but_physical_resize_keeps_it() {
+    let identity = [1_u64, 2, 3, 4, 5];
+    let publication: PagePublication<_, u64> = PagePublication::Ordinary {
+        identity,
+        through_sequence: 9,
+    };
+    let mut publisher = TestPublisher::default();
+    publisher.uploaded(Some(receipt(identity, 10, None)));
+    publisher.surface_resized(false);
+    assert!(publisher.ready(publication, None));
+    publisher.surface_resized(true);
+    assert!(!publisher.ready(publication, None));
+    assert!(
+        publisher.ready(publication, Some(receipt(identity, 11, None))),
+        "a staged paint of the current publication makes it ready again"
+    );
+}
+
+/// The canvas provenance labels every present of the paint (measurement): a
+/// later document does not relabel an earlier upload, in either admission.
+/// A managed source drops the claim on a new identity instead of taking the
+/// new document's label; only the next upload labels the canvas again.
+#[test]
+fn uploaded_future_source_does_not_relabel_previous_submission() {
+    let old = [1_u64, 2, 3, 4, 5];
+    let new = [1_u64, 2, 3, 5, 5];
+    let mut ordinary = Admission::<u32, Identity, u64>::new(false);
+    assert_eq!(ordinary.canvas(), None, "nothing uploaded yet");
+    ordinary.uploaded(Some(receipt(old, 9, None)));
+    assert_eq!(ordinary.canvas().map(|canvas| canvas.identity), Some(old));
+    ordinary.uploaded(Some(receipt(new, 1, None)));
+    assert_eq!(ordinary.canvas().map(|canvas| canvas.identity), Some(new));
+
+    let mut publisher = Box::<Publisher<u32, Identity, u64>>::default();
+    publisher.observe(1);
+    let mut managed = Admission::Managed(publisher);
+    managed.uploaded(Some(receipt(old, 9, None)));
+    // The browser reports the new document before its first paint is uploaded.
+    assert_eq!(managed.canvas().map(|canvas| canvas.identity), Some(old));
+    if let Admission::Managed(publisher) = &mut managed {
+        publisher.observe(2);
+    }
+    assert_eq!(
+        managed.canvas(),
+        None,
+        "a new identity is never the old label"
+    );
+    managed.uploaded(Some(receipt(new, 1, None)));
+    assert_eq!(managed.canvas().map(|canvas| canvas.identity), Some(new));
+}
+
+/// The canvas claim of both admissions follows the same pause and viewport
+/// rules: a pause edge and a new viewport empty it, a physical-only resize
+/// keeps it.
+#[test]
+fn canvas_claim_follows_pause_and_viewport_in_both_admissions() {
+    let identity = [1_u64, 2, 3, 4, 5];
+    for managed in [false, true] {
+        let mut admission = Admission::<u32, Identity, u64>::new(managed);
+        admission.uploaded(Some(receipt(identity, 9, None)));
+        admission.surface_resized(false);
+        assert!(admission.canvas().is_some(), "physical-only resize");
+        admission.surface_resized(true);
+        assert!(admission.canvas().is_none(), "new viewport");
+        admission.uploaded(Some(receipt(identity, 10, None)));
+        admission.desktop_toggled(true);
+        assert!(admission.canvas().is_none(), "pause edge");
+    }
+}
+
+/// Retires the browser of a managed Web source as an independent worker
+/// does at the end of its run, without the source canvas: the surface
+/// lifetime ends first (`OutputControl::final_retirement`, `retiring`,
+/// `unbound`), then the browser stops as `WebProducer::shutdown` stops it
+/// ([`retire_browser`]) and the run reports an unconfirmed retirement
+/// (`group::independent_source_retired`). Returns the source result.
+pub(crate) fn retire_managed_browser(
+    playback: &mut crate::web::WebPlayback,
+    control: &crate::manager::WorkerControl,
+) -> anyhow::Result<()> {
+    retire_surface(control);
+    let cleanup = retire_browser(playback, None);
+    super::super::group::independent_source_retired(control, Cleanup::retired(&cleanup));
+    cleanup.map_err(|cleanup| cleanup.error.into())
+}
+
+fn retire_surface(control: &crate::manager::WorkerControl) {
+    use super::super::single::{OutputControl, SingleControl};
+    let output = OutputControl::Single(SingleControl::new(control.clone(), false));
+    output.final_retirement();
+    output.retiring();
+    output.unbound(true).expect("surface lifetime retired");
+}
+
+/// The whole independent retirement through the source core: the last
+/// participant leaves (`SharedSource::leave` → `SourceCore::finish` →
+/// `WebProducer::shutdown`). A browser stopped by memory exhaustion still
+/// confirmed its retirement, so the receipt stays clean.
+#[test]
+#[ignore = "requires an offscreen Vulkan adapter"]
+fn source_core_retires_an_exhausted_browser_cleanly() {
+    use super::super::{
+        group,
+        producer::GroupProducer,
+        single::ClockPolicy,
+        source::{SharedSource, SourceCore, SourceSetup, SourceSignals},
+    };
+    const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
+    let (control, events) = crate::manager::WorkerControl::for_test(crate::manager::Ticket {
+        request: 1,
+        connection: 0,
+    });
+    let mut playback = crate::web::memory_exhausted_playback_for_test();
+    playback.report_analysis(&control);
+    control.factory_enter().expect("source preparing");
+    assert_eq!(
+        events.try_recv().expect("entry")["event"],
+        "preparing-source"
+    );
+    let gpu = Gpu::new(Gpu::instance(), None).expect("Vulkan adapter for the source canvas");
+    let renderer = FrameRenderer::new(&gpu, FORMAT).expect("source canvas renderer");
+    let source = SharedSource::new(SourceCore::new(SourceSetup {
+        started: Instant::now(),
+        mode: crate::presentation::Mode::Source,
+        management: Some(control.clone()),
+        control: None,
+        properties: None,
+        measurement: None,
+        caps: vec![60],
+        signals: Arc::new(SourceSignals::default()),
+        rate: wlr_control::protocol::PlaybackRate::NORMAL,
+        clock: ClockPolicy {
+            hold_until_audio: true,
+            reports_rate: false,
+        },
+    }));
+    source.join(0).expect("the one participant");
+    let producer = WebProducer::new(renderer, playback, true, None);
+    source
+        .lock()
+        .install(FORMAT, Some(GroupProducer::Web(Box::new(producer))), None)
+        .expect("install the Web source");
+    retire_surface(&control);
+    let left = source.leave(0);
+    let completion = source
+        .take_completion()
+        .expect("the last participant retired");
+    assert!(left.is_err() && completion.cleanup_clean);
+    group::independent_source_retired(&control, completion.cleanup_clean);
+    control
+        .finish(&completion.result.map_err(Into::into))
+        .expect("worker retired");
+    let receipt = events.try_recv().expect("retired receipt");
+    assert_eq!(receipt["event"], "retired");
+    assert_eq!(receipt["clean"], true);
+    assert_eq!(receipt["ok"], false);
+    assert_eq!(receipt["exhausted"], "memory");
+}
+
+#[cfg(all(feature = "bench", target_os = "linux"))]
+mod single_host {
+    use crate::manager::{Ticket, WorkerControl};
+    use crate::output_sink::Backend;
+    use crate::shared_host::{GroupStart, WebStart, output::LastPresented, single};
+    use serde_json::{Value, json};
+    use std::{
+        sync::Arc,
+        time::{Duration, Instant},
+    };
+    use wlr_platform::sim::{SimConfig, SimDisplay};
+    use wlr_platform::{FpsMode, OutputMode, PhysicalSize, PointerPolicy, StopReason};
+    use wlr_render::Gpu;
+
+    const SIZE: [u32; 2] = [320, 180];
+
+    /// RGBA rows of the presented image.
+    fn readback(gpu: &Gpu, texture: &wgpu::Texture) -> Vec<u8> {
+        let [width, height] = [texture.width(), texture.height()];
+        let stride = (width * 4).div_ceil(256) * 256;
+        let buffer = gpu.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("web-single-host-readback"),
+            size: u64::from(stride) * u64::from(height),
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        let mut encoder = gpu.device.create_command_encoder(&Default::default());
+        encoder.copy_texture_to_buffer(
+            texture.as_image_copy(),
+            wgpu::TexelCopyBufferInfo {
+                buffer: &buffer,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(stride),
+                    rows_per_image: Some(height),
+                },
+            },
+            wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+        );
+        gpu.queue.submit([encoder.finish()]);
+        let (sender, mapped) = std::sync::mpsc::sync_channel(1);
+        buffer
+            .slice(..)
+            .map_async(wgpu::MapMode::Read, move |result| {
+                let _ = sender.send(result);
+            });
+        gpu.device
+            .poll(wgpu::PollType::Wait {
+                submission_index: None,
+                timeout: Some(Duration::from_secs(20)),
+            })
+            .expect("GPU idle");
+        mapped
+            .recv_timeout(Duration::from_secs(1))
+            .expect("mapped")
+            .expect("map");
+        let bgra = matches!(
+            texture.format(),
+            wgpu::TextureFormat::Bgra8Unorm | wgpu::TextureFormat::Bgra8UnormSrgb
+        );
+        let bytes = buffer.slice(..).get_mapped_range().expect("range");
+        bytes
+            .chunks(stride as usize)
+            .flat_map(|row| row[..width as usize * 4].chunks(4))
+            .flat_map(|pixel| {
+                if bgra {
+                    [pixel[2], pixel[1], pixel[0], pixel[3]]
+                } else {
+                    [pixel[0], pixel[1], pixel[2], pixel[3]]
+                }
+            })
+            .collect()
+    }
+
+    fn pixel(rgba: &[u8], x: u32, y: u32) -> [u8; 3] {
+        let at = ((y * SIZE[0] + x) * 4) as usize;
+        [rgba[at], rgba[at + 1], rgba[at + 2]]
+    }
+
+    fn near(actual: [u8; 3], expected: [u8; 3]) -> bool {
+        actual
+            .iter()
+            .zip(expected)
+            .all(|(actual, expected)| actual.abs_diff(expected) <= 2)
+    }
+
+    /// A managed Web page goes through the single-output Shared host:
+    /// prepared at the surface size, activated, first present submitted at
+    /// the prepared sequence, and the authored pixels reach the output.
+    #[test]
+    #[ignore = "requires WLR_CEF_HELPER/WLR_CEF_RUNTIME and a Vulkan adapter"]
+    fn managed_web_presents_authored_pixels_through_the_single_host() {
+        let helper = std::env::var_os("WLR_CEF_HELPER").expect("WLR_CEF_HELPER required");
+        let runtime = std::env::var_os("WLR_CEF_RUNTIME").expect("WLR_CEF_RUNTIME required");
+        let project =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/web/readiness");
+        let audio = crate::audio::AudioOptions {
+            volume: 0,
+            ..Default::default()
+        };
+        let policy = crate::web::WebAudioPolicy::new(&audio, "background", 0);
+        let config = policy.configure(
+            crate::web::CefConfig::new(
+                std::path::Path::new(&helper),
+                std::path::Path::new(&runtime),
+            )
+            .expect("CEF configuration")
+            .with_timeout(Duration::from_secs(15))
+            .expect("CEF timeout"),
+        );
+        let (control, events) = WorkerControl::for_test(Ticket {
+            request: 7,
+            connection: 3,
+        });
+        let stop = control.stop_token();
+        let start = GroupStart::Web(Box::new(WebStart {
+            config,
+            frame_path: crate::web::WebFramePath::default(),
+            project: &project,
+            entry: "static.html",
+            group: None,
+            policy,
+            completion: None,
+            management: Some(&control),
+            stop: &stop,
+        }));
+        let [width, height] = SIZE;
+        let display = SimDisplay::new(SimConfig {
+            refresh_hz: 60.0,
+            jitter: Duration::ZERO,
+            acquire_delay: Duration::ZERO,
+            idle_callback: None,
+            callback_jitter: Duration::ZERO,
+            size: PhysicalSize { width, height },
+        });
+        let timeout = Duration::from_secs(30);
+        let (output, mut setup) = single::setup(
+            &start,
+            OutputMode::Background {
+                output: "sim-web".into(),
+            },
+            single::Options {
+                duration: Some(timeout),
+                member: single::MemberOptions {
+                    pointer_policy: PointerPolicy::Passthrough,
+                    fps_mode: FpsMode::Cap,
+                    max_fps: 60,
+                },
+                mode: crate::presentation::Mode::Source,
+                properties: None,
+                rate: wlr_control::protocol::PlaybackRate::NORMAL,
+            },
+            single::Adapter::first_surface(None),
+            Backend::Sim(Arc::clone(&display)),
+        );
+        let last = LastPresented::default();
+        setup.last_presented = Some(Arc::clone(&last));
+        let test_manager = control.clone();
+        let manager = std::thread::spawn(move || {
+            let deadline = Instant::now() + timeout;
+            let mut seen: Vec<Value> = Vec::new();
+            let mut prepared = None;
+            while let Ok(event) =
+                events.recv_timeout(deadline.saturating_duration_since(Instant::now()))
+            {
+                match event["event"].as_str() {
+                    Some("prepared") => {
+                        assert!(
+                            seen.iter().any(|seen| seen["event"] == "preparing-source"),
+                            "factory entry must precede preparation"
+                        );
+                        test_manager
+                            .command_for_test(
+                                &json!({"command":"activate", "sequence":event["sequence"]}),
+                            )
+                            .expect("activate this prepared surface");
+                        prepared = Some(event.clone());
+                    }
+                    Some("first-present-submitted") => {
+                        test_manager
+                            .command_for_test(&json!({"command":"stop"}))
+                            .expect("stop after the first native submission");
+                        seen.push(event.clone());
+                        return (prepared, Some(event), seen, events);
+                    }
+                    _ => {}
+                }
+                seen.push(event);
+            }
+            test_manager.stop_token().stop();
+            (prepared, None, seen, events)
+        });
+        let report = single::run_on(start, output, setup, None);
+        let (prepared, presented, mut seen, events) = manager.join().expect("test manager");
+        seen.extend(events.try_iter());
+        let report = report.expect("independent Web run");
+        let prepared = prepared.expect("single worker prepared receipt");
+        assert_eq!(prepared["width"], width);
+        assert_eq!(prepared["height"], height);
+        assert_eq!(prepared["rgba_bytes"], width * height * 4);
+        assert_eq!(
+            presented.expect("first-present-submitted")["sequence"],
+            prepared["sequence"]
+        );
+        assert!(
+            seen.iter().all(|event| event["event"] != "playback-rate"),
+            "a Web source has no media clock to report"
+        );
+        assert_eq!(report.reason, StopReason::Requested);
+        assert!(report.frames_presented > 0);
+        let (gpu, texture) = last
+            .lock()
+            .expect("last frame")
+            .take()
+            .expect("presented image");
+        let rgba = readback(&gpu, &texture);
+        if let Some(path) = std::env::var_os("WLR_WEB_PRODUCER_FRAME") {
+            crate::save_png(std::path::Path::new(&path), &rgba, SIZE).expect("frame PNG");
+        }
+        let center = pixel(&rgba, width / 2, height / 2);
+        assert!(near(center, [19, 79, 157]), "background {center:?}");
+        for (x, y, expected) in [
+            (2, 2, [255, 0, 0]),
+            (width - 3, 2, [0, 255, 0]),
+            (2, height - 3, [0, 0, 255]),
+            (width - 3, height - 3, [255, 255, 0]),
+        ] {
+            let actual = pixel(&rgba, x, y);
+            assert!(near(actual, expected), "corner ({x}, {y}) {actual:?}");
+        }
+    }
+}

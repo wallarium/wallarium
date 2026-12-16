@@ -87,14 +87,6 @@ mod web;
 mod web_gpu_frames;
 #[cfg(target_os = "linux")]
 mod web_pcm;
-#[cfg_attr(
-    not(target_os = "linux"),
-    allow(
-        dead_code,
-        reason = "measured presentation is Linux-only (decision `platform/measured-runs-wayland-only`)"
-    )
-)]
-mod web_presenter;
 #[cfg(target_os = "linux")]
 mod web_properties;
 use anyhow::{Context, Result, bail};
@@ -790,7 +782,7 @@ fn run_wallpaper_group(
                     wlr_render::FrameRenderer::new(&gpu, wgpu::TextureFormat::Rgba8Unorm)?;
                 let paint = playback.settled_frame(web::capture_settle(time)?)?;
                 let uploaded =
-                    web_presenter::upload_web_paint(&mut renderer, &gpu, &playback, &paint, None);
+                    shared_host::upload_web_paint(&mut renderer, &gpu, &playback, &paint, None);
                 let recycled = playback.recycle_paint(paint);
                 uploaded?;
                 recycled?;
@@ -816,66 +808,44 @@ fn run_wallpaper_group(
         } else {
             Some(termination::install(&mut options.stop)?)
         };
-        let pointer_stop = options.stop.clone();
         let diagnostic_export = std::env::var_os("WLR_WEB_TRACE").is_some_and(|value| value != "0");
-        let (completed, completions) = std::sync::mpsc::sync_channel(2);
+        let (completed, completions) = std::sync::mpsc::sync_channel(1);
         let diagnostic_lost = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
-        let mut factory_count = 0u64;
-        let mut last_factory_viewport = None;
+        let web_stop = options.stop;
+        let start = shared_host::GroupStart::Web(Box::new(shared_host::WebStart {
+            config,
+            frame_path: web_frame_path,
+            project,
+            entry: metadata.file(),
+            group: web_group.as_ref().map(audio::GroupPolicy::client),
+            policy,
+            completion: diagnostic_export.then(|| {
+                shared_host::WebCompletion::new(completed, std::sync::Arc::clone(&diagnostic_lost))
+            }),
+            management: management.as_ref(),
+            stop: &web_stop,
+        }));
         let mut measurement = measurement::Run::from_env(options.max_fps);
-        let report = measurement.run(options, |target, size| {
-            factory_count = factory_count.saturating_add(1);
-            if let Some(control) = &management {
-                control
-                    .factory_enter()
-                    .map_err(|error| wlr_render::RenderError::Initialization(error.to_string()))?;
-            }
-            let viewport = web::surface_viewport(size)
-                .map_err(|error| wlr_render::RenderError::Input(error.to_string()))?;
-            last_factory_viewport = Some((size, viewport));
-            let assets = web::WebAssets::open(project, metadata.file())
-                .map_err(|error| wlr_render::RenderError::Input(error.to_string()))?;
-            // Enforced project launch precedes GPU initialization, never the trusted-fixture API.
-            let mut playback =
-                web::WebPlayback::launch_presented(&config, &web_frame_path, assets, viewport)
-                    .map_err(|error| wlr_render::RenderError::Initialization(error.to_string()))?;
-            if let Some(group) = &web_group {
-                playback.attach_group(group.client());
-            }
-            if let Some(control) = &management {
-                playback.report_analysis(control);
-            }
-            if let Err(error) = policy.attach(&mut playback) {
-                let cleanup = playback.stop();
-                return web::finish(Err(error), cleanup).map_err(|error| {
-                    wlr_platform::FactoryError::Fatal(wlr_render::RenderError::Initialization(
-                        format!("{error:#}"),
-                    ))
-                });
-            }
-            if diagnostic_export {
-                playback.sample_diagnostic_start();
-            }
-            let presenter = web_presenter::WebPresenter::new(target, size, Box::new(playback))?
-                .with_pointer_policy(pointer_policy, &pointer_stop)
-                .with_presentation(presentation_mode, fps)
-                .with_properties(live_properties::LiveProperties::new(
+        let report = shared_host::single::run_single(
+            start,
+            options.mode,
+            shared_host::single::Options {
+                duration: options.duration,
+                member: shared_host::single::MemberOptions {
+                    pointer_policy: options.pointer_policy,
+                    fps_mode: options.fps_mode,
+                    max_fps: options.max_fps,
+                },
+                mode: presentation_mode,
+                properties: Some(live_properties::LiveProperties::new(
                     resolved.properties().clone(),
                     None,
-                ));
-            let presenter = if diagnostic_export {
-                presenter
-                    .with_web_completion(completed.clone(), std::sync::Arc::clone(&diagnostic_lost))
-            } else {
-                presenter
-            };
-            if let Some(control) = &management {
-                presenter.managed(control.clone())
-            } else {
-                Ok(presenter)
-            }
-        });
-        // run has returned: its native target/presenter scopes have been dropped.
+                )),
+                rate: wlr_control::protocol::PlaybackRate::NORMAL,
+            },
+            &mut measurement,
+        );
+        // The run has returned: its surfaces and the browser have retired.
         // No serialization or diagnostic write occurs in native health/present.
         let measurement_packet = measurement.finish();
         let exported = if diagnostic_export {
@@ -884,13 +854,11 @@ fn run_wallpaper_group(
                 .map(web::WebRetiredPacket::into_json)
                 .collect();
             let lost = diagnostic_lost.load(std::sync::atomic::Ordering::Acquire);
-            let missing = factory_count.saturating_sub(packets.len() as u64);
             let value = serde_json::json!({"schema":1,"event":"web-completion",
                     "status":"UNVERIFIED_DIAGNOSTICS_REQUIRE_EXTERNAL_BINDING_AND_VALID_ENDPOINTS",
-                    "outer_run_ok":report.is_ok(),"factory_count":factory_count,"packet_count":packets.len(),
-                    "missing_or_overflow_packets":missing,"handoff_losses":lost,
-                    "completion_handoff_complete":factory_count!=0 && missing==0 && lost==0 && report.is_ok(),
-                    "sample_start_boundary":"factory after policy attach before GPU presenter; partial metric fields remain UNKNOWN",
+                    "outer_run_ok":report.is_ok(),"packet_count":packets.len(),"handoff_losses":lost,
+                    "completion_handoff_complete":packets.len()==1 && lost==0 && report.is_ok(),
+                    "sample_start_boundary":"source preparation after policy attach",
                     "packets":packets,"native_measurement":measurement_packet});
             measurement::emit(value)
         } else {
@@ -901,10 +869,7 @@ fn run_wallpaper_group(
             }
             Ok(())
         };
-        let report = web::finish(report.map_err(Into::into), exported)?;
-        if let Some((size, viewport)) = last_factory_viewport {
-            web::report_scaled_viewport(size, viewport);
-        }
+        let report = web::finish(report, exported)?;
         println!(
             "web presentation ended: {:?}; {} frames in {:.3}s",
             report.reason,

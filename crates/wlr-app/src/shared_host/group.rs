@@ -328,7 +328,7 @@ impl<'start> Group<'start> {
         let (sink, caps, gpu) = self.adapter.sink(target)?;
         let physical = [size.physical.width, size.physical.height];
         validate_size(physical)?;
-        let format = self.admit(&gpu, index, &caps.formats, physical)?;
+        let format = self.admit(&gpu, index, &caps.formats, size)?;
         let config = wgpu::SurfaceConfiguration {
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
             format,
@@ -365,6 +365,7 @@ impl<'start> Group<'start> {
         .with_pointer(self.surface_pointer.clone(), pointer_unavailable);
         SharedOutputPresenter::attach(Join {
             member,
+            surface: size,
             source: Arc::clone(&self.source),
             sink,
             gpu,
@@ -377,18 +378,20 @@ impl<'start> Group<'start> {
         })
     }
 
-    /// Admits a surface with `formats` and physical `size`. The first admitted
-    /// surface chooses the encoded format and installs the scene; a later one
-    /// must support that format. A surface that fails admission fails only its
-    /// own output; a scene that fails to prepare fails the group. The scene is
-    /// prepared on `gpu`, the adapter this surface was admitted on.
+    /// Admits a surface with `formats` and `surface` size. The first admitted
+    /// surface chooses the encoded format and installs the source; a later
+    /// one must support that format. A surface that fails admission fails
+    /// only its own output; a source that fails to prepare fails the group.
+    /// The source is prepared on `gpu`, the adapter this surface was admitted
+    /// on, for this surface's size.
     fn admit(
         &self,
-        gpu: &Gpu,
+        gpu: &Arc<Gpu>,
         index: usize,
         formats: &[wgpu::TextureFormat],
-        size: [u32; 2],
+        surface: wlr_platform::SurfaceSize,
     ) -> Result<wgpu::TextureFormat, RenderError> {
+        let size = [surface.physical.width, surface.physical.height];
         let mut core = self.source.lock();
         core.check()?;
         let reserve = || {
@@ -419,18 +422,19 @@ impl<'start> Group<'start> {
             .expect("scene start poisoned")
             .take()
             .ok_or_else(|| invalid("shared scene start already consumed"))?;
-        let (producer, failure) = match GroupProducer::prepare(gpu, format, start, reserved_bytes) {
-            Ok((producer, bytes)) => {
-                let failure = self
-                    .budget
-                    .lock()
-                    .expect("GPU reservation poisoned")
-                    .scene(bytes)
-                    .err();
-                (Some(producer), failure)
-            }
-            Err(error) => (None, Some(error)),
-        };
+        let (producer, failure) =
+            match GroupProducer::prepare(gpu, format, start, reserved_bytes, surface) {
+                Ok((producer, bytes)) => {
+                    let failure = self
+                        .budget
+                        .lock()
+                        .expect("GPU reservation poisoned")
+                        .scene(bytes)
+                        .err();
+                    (Some(producer), failure)
+                }
+                Err(error) => (None, Some(error)),
+            };
         core.install(format, producer, failure)?;
         Ok(format)
     }
@@ -719,18 +723,27 @@ pub(super) fn run(
     if let Some(control) = group.control.group() {
         control.native_finished(clean);
     }
-    if independent
-        && !source_clean
-        && let Some(control) = &group.source_control
-        && let Err(error) =
-            control.cleanup_unconfirmed("independent source retirement was not confirmed")
-    {
-        eprintln!("independent source retirement notification: {error:#}");
+    if independent && let Some(control) = &group.source_control {
+        independent_source_retired(control, source_clean);
     }
     if let Some(measurement) = measurement {
         measurement.finish(result.is_ok());
     }
     result.map(|()| report)
+}
+
+/// The source of an independent worker retired: a retirement that was not
+/// confirmed (`source_clean` false) makes the worker's final receipt unclean.
+pub(super) fn independent_source_retired(
+    control: &crate::manager::WorkerControl,
+    source_clean: bool,
+) {
+    if !source_clean
+        && let Err(error) =
+            control.cleanup_unconfirmed("independent source retirement was not confirmed")
+    {
+        eprintln!("independent source retirement notification: {error:#}");
+    }
 }
 
 /// Surface-local pointer input moves the camera of one output; a group of

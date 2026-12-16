@@ -1,7 +1,7 @@
 //! Structural counters of the synthetic loop, without a GPU.
 //!
 //! The synchronous fake presenter acquires, draws and presents inline on the
-//! loop thread, like `WebPresenter` and a single-output Shared host. Its counts
+//! loop thread, like a single-output Shared host. Its counts
 //! are the expectations a Shared presenter must meet. Timing uses the real
 //! clock, so the bounds carry small tolerances.
 use super::*;

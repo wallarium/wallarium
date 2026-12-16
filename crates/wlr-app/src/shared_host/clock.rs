@@ -96,8 +96,10 @@ impl SourceClock {
     /// at once without hosted sound, else once the sound is detached (decision
     /// `protocol/playback-rate-executed`: until then the actor reports the
     /// audible rate; after the detach nobody else does).
+    /// A clock that does not drive the picture ([`ClockPolicy::reports_rate`])
+    /// never reports.
     pub(super) fn report_rate(&mut self, control: &WorkerControl) {
-        if self.rate_reported || control.controller_audio() {
+        if !self.policy.reports_rate || self.rate_reported || control.controller_audio() {
             return;
         }
         self.rate_reported = true;

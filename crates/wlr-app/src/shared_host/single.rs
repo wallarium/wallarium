@@ -1,13 +1,13 @@
-//! Independent Scene and Video use the Shared host with one output and the
-//! independent worker's manager protocol.
+//! Independent Scene, Video and Web use the Shared host with one output and
+//! the independent worker's manager protocol.
 //!
 //! [`OutputControl`] is the manager protocol a
 //! [`super::output::SharedOutputPresenter`] member speaks: the group control
 //! of its member index, or the independent worker's own control. Concrete
 //! enum, not a trait (decision `shared/offscreen-bench-output-sink`).
 //! The `Group` variant addresses outputs by group index. The `Single` variant
-//! speaks the independent Scene/Video protocol through the shared [`worker`]
-//! functions (decision `shared/single-output-worker-protocol`).
+//! speaks the independent worker protocol through the [`worker`] functions
+//! (decision `shared/single-output-worker-protocol`).
 #[cfg(all(test, target_os = "linux"))]
 pub(crate) use super::output::StaticGroupMember;
 use super::{
@@ -47,8 +47,8 @@ pub(super) enum FrozenFrame {
     Single((u64, u64)),
 }
 
-/// The independent Scene/Video worker's protocol for one surface lifetime
-/// (decision `shared/single-output-worker-protocol`).
+/// The independent worker's protocol for one surface lifetime (decision
+/// `shared/single-output-worker-protocol`).
 pub(crate) struct SingleControl {
     control: WorkerControl,
     /// The source is a Scene on a fence-capable surface
@@ -103,8 +103,8 @@ impl SingleControl {
             .map(drop)
     }
 
-    fn observe_source(&self, media_generation: Option<u64>) -> Result<()> {
-        let changed = worker::source_changed(&mut self.state().source, media_generation);
+    fn observe_source(&self, source_generation: Option<u64>) -> Result<()> {
+        let changed = worker::source_changed(&mut self.state().source, source_generation);
         if changed {
             self.geometry_changed(None)?;
         }
@@ -192,6 +192,15 @@ impl OutputControl {
         }
     }
 
+    /// The X11 desktop profile of this output's background (status only).
+    /// The group protocol carries no desktop profile, so `Group` does nothing.
+    pub(crate) fn desktop_stacking(&self, stacking: wlr_platform::DesktopStacking) -> Result<()> {
+        match self {
+            Self::Group { .. } => Ok(()),
+            Self::Single(single) => single.control.desktop_stacking(stacking),
+        }
+    }
+
     /// A new configure sequence of the surface: at attach (`None`) and after
     /// an actual size change (`Some`). The group protocol has no such step
     /// (the member's surface generation carries it), so `Group` does nothing,
@@ -204,14 +213,15 @@ impl OutputControl {
         }
     }
 
-    /// The source identity the next preparation is for (`None`: a Scene, or
-    /// a Video's media generation). A change, the first observation
-    /// included, starts a new configure sequence for an independent worker;
-    /// a group source announces its own preparation.
-    pub(crate) fn observe_source(&self, media_generation: Option<u64>) -> Result<()> {
+    /// The source identity the next preparation is for (`None`: a Scene;
+    /// a Video's media generation or a Web page's publication generation).
+    /// A change, the first observation included, starts a new configure
+    /// sequence for an independent worker; a group source announces its own
+    /// preparation.
+    pub(crate) fn observe_source(&self, source_generation: Option<u64>) -> Result<()> {
         match self {
             Self::Group { .. } => Ok(()),
-            Self::Single(single) => single.observe_source(media_generation),
+            Self::Single(single) => single.observe_source(source_generation),
         }
     }
 
@@ -340,18 +350,20 @@ impl OutputControl {
 
     /// Projects this thread's native present of `lane` onto the member
     /// address as its first present; `source` hears the confirmation. A
-    /// single output reports its frozen submission identity.
+    /// single output reports its frozen submission identity and returns
+    /// whether the manager accepted it as the first present of the current
+    /// identity; a group present is accepted (the group manager decides).
     pub(super) fn first_present(
         &self,
         frozen: FrozenFrame,
         source: Option<&WorkerControl>,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         let (control, index, lane) = match (self, frozen) {
             (Self::Group { control, index }, FrozenFrame::Group(sent)) => {
                 (control, index, sent.lane)
             }
             (Self::Single(single), FrozenFrame::Single(sent)) => {
-                return single.control.first_present_submitted(sent).map(drop);
+                return single.control.first_present_submitted(sent);
             }
             _ => unreachable!("submission identity must match the output that froze it"),
         };
@@ -370,7 +382,8 @@ impl OutputControl {
         {
             source.shared_presented(sent.context.confirmation);
         }
-        control.present_message(message)
+        control.present_message(message)?;
+        Ok(true)
     }
 
     /// Confirms the current sent frame `(lifetime, generation, demand)` once
@@ -391,9 +404,9 @@ impl OutputControl {
     }
 }
 
-/// The manager protocol of an independent worker's output, shared by
-/// `WebPresenter` (Web) and [`OutputControl::Single`] (Scene/Video).
-pub(crate) mod worker {
+/// The manager protocol of an independent worker's output, spoken by
+/// [`OutputControl::Single`].
+pub(super) mod worker {
     use crate::manager::WorkerControl;
 
     /// Whether a managed output offers the no-late-attach withdrawal fence.
@@ -443,10 +456,10 @@ pub(crate) mod worker {
         Ok(withdrawal_fence(scene_fence_capable))
     }
 
-    /// Whether `current` differs from the identity last `seen` (the first
-    /// observation included); records it.
-    pub(crate) fn source_changed<I: PartialEq>(seen: &mut Option<I>, current: I) -> bool {
-        if seen.as_ref() == Some(&current) {
+    /// Whether the source generation `current` differs from the one last
+    /// `seen` (the first observation included); records it.
+    pub(crate) fn source_changed(seen: &mut Option<Option<u64>>, current: Option<u64>) -> bool {
+        if *seen == Some(current) {
             return false;
         }
         *seen = Some(current);
@@ -498,16 +511,21 @@ pub(crate) struct ClockPolicy {
     /// (`audio_allowed`), then run it from the first allowed sample, as a
     /// managed independent Scene or Video starts. A group never holds.
     pub(crate) hold_until_audio: bool,
+    /// The picture runs on this clock, so the manager hears its rate
+    /// (`playback-rate`). A Web page runs on the browser's own time.
+    pub(crate) reports_rate: bool,
 }
 
 impl ClockPolicy {
     pub(crate) const GROUP: Self = Self {
         hold_until_audio: false,
+        reports_rate: true,
     };
 
-    fn independent(managed: bool) -> Self {
+    fn independent(managed: bool, media_clock: bool) -> Self {
         Self {
             hold_until_audio: managed,
+            reports_rate: media_clock,
         }
     }
 }
@@ -662,7 +680,7 @@ pub(super) fn setup(
             control: group::Control::Independent,
             properties: options.properties,
             rate: options.rate,
-            clock: ClockPolicy::independent(start.management().is_some()),
+            clock: ClockPolicy::independent(start.management().is_some(), start.media_clock()),
             surface_pointer: surface_pointer(options.member.pointer_policy, start.stop()),
             #[cfg(all(test, feature = "bench"))]
             last_presented: None,
@@ -726,11 +744,13 @@ mod tests {
         assert_eq!(
             ClockPolicy::GROUP,
             ClockPolicy {
-                hold_until_audio: false
+                hold_until_audio: false,
+                reports_rate: true,
             }
         );
-        assert_eq!(ClockPolicy::independent(false), ClockPolicy::GROUP);
-        assert!(ClockPolicy::independent(true).hold_until_audio);
+        assert_eq!(ClockPolicy::independent(false, true), ClockPolicy::GROUP);
+        assert!(ClockPolicy::independent(true, true).hold_until_audio);
+        assert!(!ClockPolicy::independent(true, false).reports_rate);
     }
 
     #[test]

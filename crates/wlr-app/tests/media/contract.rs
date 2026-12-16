@@ -660,10 +660,10 @@ fn rejected_ticks_retry_from_the_latest_received_update() {
 
 #[cfg(target_os = "linux")]
 #[test]
-fn recreated_web_presenter_starts_with_latest_playing() {
+fn recreated_browser_media_starts_with_latest_playing() {
     use crate::{
         manager::{MediaBootstrap, Ticket, WorkerConnection, WorkerControl},
-        web_presenter::WebMedia,
+        web::WebMedia,
     };
     use std::{
         io::{BufRead, BufReader, Write},

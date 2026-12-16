@@ -4,7 +4,7 @@
 //! no Web). [`validate_request`] refuses every Web command first; the session
 //! types are uninhabited (`enum {}`), so the rest of the Web path type-checks
 //! but can never run (decision `platform/macos-web-unsupported-module`). Keep the signatures in step with
-//! `web.rs`; only the pure helpers ([`finish`], [`view`]) have bodies, the same
+//! `web.rs`; only the pure helpers ([`finish`], [`view`], [`retirement_confirmed`]) have bodies, the same
 //! as there.
 use anyhow::Result;
 use std::{path::Path, sync::Arc, time::Duration};
@@ -34,8 +34,8 @@ pub(crate) struct WebPlayback(Never);
 #[derive(Debug)]
 pub(crate) struct WebRetiredPacket(Never);
 
-/// Startup audio policy of a Web session.
-pub(crate) struct WebAudioPolicy;
+/// Startup audio policy of a Web session; borrows the audio options there.
+pub(crate) struct WebAudioPolicy<'a>(std::marker::PhantomData<&'a ()>);
 
 fn unsupported() -> anyhow::Error {
     anyhow::anyhow!(
@@ -151,14 +151,14 @@ impl WebAssets {
     }
 }
 
-impl WebAudioPolicy {
+impl<'a> WebAudioPolicy<'a> {
     pub(crate) fn new(
-        options: &crate::audio::AudioOptions,
+        options: &'a crate::audio::AudioOptions,
         command: &str,
         effective_volume: u8,
     ) -> Self {
         let _ = (options, command, effective_volume);
-        Self
+        Self(std::marker::PhantomData)
     }
     pub(crate) fn configure(&self, config: CefConfig) -> CefConfig {
         match config.0 {}
@@ -237,17 +237,19 @@ impl WebPlayback {
         let _ = (frame, bytes, work);
         match self.0 {}
     }
-    pub(crate) fn record_present_timing(&mut self, acquire: Duration, whole: Duration) {
-        let _ = (acquire, whole);
-        match self.0 {}
-    }
     pub(crate) fn has_frame(&self) -> bool {
         match self.0 {}
     }
-    pub(crate) fn document_state(&self) -> Option<wlr_web::CefDocumentState> {
+    pub(crate) fn staged_receipt(
+        &self,
+    ) -> Option<(
+        wlr_web::CefFrameIdentity,
+        u64,
+        Option<wlr_web::CefActivationReceipt>,
+    )> {
         match self.0 {}
     }
-    pub(crate) fn measurement_source_identity(&self) -> Option<wlr_web::CefFrameIdentity> {
+    pub(crate) fn document_state(&self) -> Option<wlr_web::CefDocumentState> {
         match self.0 {}
     }
     pub(crate) fn activation_state(&self) -> Option<wlr_web::CefActivationState> {
@@ -277,18 +279,22 @@ impl WebPlayback {
     pub(crate) fn stop(&mut self) -> Result<()> {
         match self.0 {}
     }
-    pub(crate) fn stop_native(
-        &mut self,
-        control: Option<&crate::manager::WorkerControl>,
-    ) -> Result<()> {
-        let _ = control;
-        match self.0 {}
-    }
 }
 
 impl WebRetiredPacket {
     pub(crate) fn into_json(self) -> serde_json::Value {
         match self.0 {}
+    }
+}
+
+/// The same retirement rule as in `web.rs`.
+pub(crate) fn retirement_confirmed(result: &Result<()>) -> bool {
+    match result {
+        Ok(()) => true,
+        Err(error) => matches!(
+            error.downcast_ref::<wlr_web::WebError>(),
+            Some(wlr_web::WebError::MemoryExhausted)
+        ),
     }
 }
 

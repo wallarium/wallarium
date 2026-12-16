@@ -503,9 +503,7 @@ struct WebTrace {
     upload_gaps: TimingBins,
     upload_source_gaps: TimingBins,
     staged_age: TimingBins,
-    acquire_work: TimingBins,
     upload_work: TimingBins,
-    present_work: TimingBins,
 }
 impl WebTrace {
     fn new(now: Instant) -> Self {
@@ -544,9 +542,7 @@ impl WebTrace {
             upload_gaps: TimingBins::default(),
             upload_source_gaps: TimingBins::default(),
             staged_age: TimingBins::default(),
-            acquire_work: TimingBins::default(),
             upload_work: TimingBins::default(),
-            present_work: TimingBins::default(),
         }
     }
     fn accepted(&mut self, frame: &OwnedPaint, unread: bool, now: Instant) {
@@ -656,16 +652,14 @@ impl WebTrace {
             self.resizes
         );
         let timing = format!(
-            "web-timing elapsed_ms={} upper_ms=[1,2,4,8,16,25,34,50,100] last_bin=gt100_short_gap_excluded_possible_authored_quiet arrival={:?} source_pts={:?} upload={:?} upload_source_pts={:?} accepted_to_upload={:?} acquire_work={:?} upload_work={:?} whole_present_work={:?}",
+            "web-timing elapsed_ms={} upper_ms=[1,2,4,8,16,25,34,50,100] last_bin=gt100_short_gap_excluded_possible_authored_quiet arrival={:?} source_pts={:?} upload={:?} upload_source_pts={:?} accepted_to_upload={:?} upload_work={:?}",
             now.duration_since(self.started).as_millis(),
             self.arrival_gaps,
             self.source_gaps,
             self.upload_gaps,
             self.upload_source_gaps,
             self.staged_age,
-            self.acquire_work,
-            self.upload_work,
-            self.present_work
+            self.upload_work
         );
         format!("{summary}\n{timing}")
     }
@@ -804,7 +798,81 @@ pub struct WebPlayback {
 
 struct ManagedPlayback {
     control: crate::manager::WorkerControl,
-    media: crate::web_presenter::WebMedia,
+    media: WebMedia,
+}
+
+/// Samples manager media on the managed Web update path. The renderer compares
+/// complete snapshots, so replacing an unsent update cannot lose a part change.
+#[derive(Default)]
+pub(crate) struct WebMedia {
+    seen: u64,
+    delivery: crate::media::Delivery,
+    cover: Option<u64>,
+    snapshot: wlr_web::CefMediaSnapshot,
+}
+
+impl WebMedia {
+    pub(crate) fn sample(
+        &mut self,
+        control: &crate::manager::WorkerControl,
+        now: std::time::Instant,
+    ) -> Option<wlr_web::CefMediaSnapshot> {
+        use crate::media::{Event, Playback};
+        use wlr_web::{CefMediaPlayback, CefMediaProperties, CefMediaThumbnail};
+
+        let received = control.web_media_since(self.seen);
+        let changed = received.is_some();
+        if let Some(received) = received {
+            self.seen = received.update.revision;
+            let state = &received.update.snapshot;
+            self.snapshot.enabled = true;
+            self.snapshot.playback = match state.playback {
+                Playback::Stopped => CefMediaPlayback::Stopped,
+                Playback::Playing => CefMediaPlayback::Playing,
+                Playback::Paused => CefMediaPlayback::Paused,
+            };
+            let p = &state.properties;
+            self.snapshot.properties = CefMediaProperties {
+                title: p.title.clone(),
+                artist: p.artist.clone(),
+                sub_title: p.sub_title.clone(),
+                album_title: p.album_title.clone(),
+                album_artist: p.album_artist.clone(),
+                genres: p.genres.clone(),
+                content_type: p.content_type.clone(),
+            };
+            let cover = received.thumbnail.as_ref().zip(received.update.thumbnail);
+            let id = cover.map(|(image, _)| image.id);
+            if self.cover != id {
+                self.cover = id;
+                self.snapshot.thumbnail = cover
+                    .map_or_else(CefMediaThumbnail::default, |(image, palette)| {
+                        CefMediaThumbnail::from_png(&image.png, palette.colors)
+                    });
+            }
+            if state.timeline.is_none() {
+                self.snapshot.position = 0.0;
+                self.snapshot.duration = 0.0;
+            }
+            self.delivery.receive(received);
+        }
+        // Delivery extrapolates from the worker's anchor at each send sample,
+        // including one-second playback ticks and immediate seek/state changes.
+        let pending = self.delivery.pending(now);
+        let timeline = pending.events().iter().find_map(|event| match event {
+            Event::Timeline { position, duration } => Some((*position, *duration)),
+            _ => None,
+        });
+        let timeline_changed = timeline.is_some_and(|(position, duration)| {
+            (position, duration) != (self.snapshot.position, self.snapshot.duration)
+        });
+        if let Some((position, duration)) = timeline {
+            self.snapshot.position = position;
+            self.snapshot.duration = duration;
+        }
+        pending.commit();
+        (changed || timeline_changed).then(|| self.snapshot.clone())
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -1162,12 +1230,6 @@ impl WebPlayback {
             trace.uploaded(frame, bytes, work, Instant::now());
         }
     }
-    pub fn record_present_timing(&mut self, acquire: Duration, whole: Duration) {
-        if let Some(trace) = &mut self.trace {
-            trace.acquire_work.observe(acquire);
-            trace.present_work.observe(whole);
-        }
-    }
     fn update_inner(&mut self, admission: PaintAdmission) -> Result<()> {
         if let Some(failure) = &self.cleanup_failure {
             bail!("CEF cleanup: {failure}");
@@ -1447,23 +1509,28 @@ impl WebPlayback {
     pub fn has_frame(&self) -> bool {
         self.staged.is_some()
     }
+    /// Provenance of the staged paint (source identity, sequence, activation
+    /// capture) without taking it; `None` without a leased staged paint.
+    pub(crate) fn staged_receipt(
+        &self,
+    ) -> Option<(
+        wlr_web::CefFrameIdentity,
+        u64,
+        Option<wlr_web::CefActivationReceipt>,
+    )> {
+        let paint = self.staged.as_ref()?;
+        Some((
+            paint.source_identity()?,
+            paint.sequence,
+            paint.activation_receipt(),
+        ))
+    }
     /// Observed document publication; no fabricated identity during recovery.
     pub fn document_state(&self) -> Option<wlr_web::CefDocumentState> {
         if self.recovery_requested || self.cleanup_failure.is_some() {
             return None;
         }
         self.session.as_ref().map(CefSession::document_state)
-    }
-    /// Cached last observed host-ready publication identity for measurement.
-    /// Pending/recovery/cleanup/no-session states have no measurement identity.
-    /// This getter performs no I/O and does not certify pixel validity, remote
-    /// OnPaint/pwrite progress or native display submission. Actual upload identity
-    /// must still come from the successfully uploaded paint's source_identity().
-    pub fn measurement_source_identity(&self) -> Option<wlr_web::CefFrameIdentity> {
-        match self.document_state() {
-            Some(wlr_web::CefDocumentState::Ready { identity, .. }) => Some(identity),
-            _ => None,
-        }
     }
     /// One-time capture-after-dispatch receipt; cached, with no getter I/O.
     pub fn activation_state(&self) -> Option<wlr_web::CefActivationState> {
@@ -1634,9 +1701,9 @@ impl WebPlayback {
         self.take_frame()
             .context("settled web capture has a staged paint")
     }
-    fn stop_browser(&mut self, control: Option<&crate::manager::WorkerControl>) -> Result<()> {
+    fn stop_browser(&mut self) -> Result<()> {
         // Report exhaustion before combining cleanup errors for diagnostics.
-        let control = control.or_else(|| self.management.as_ref().map(|managed| &managed.control));
+        let control = self.management.as_ref().map(|managed| &managed.control);
         let transfer = if self.session.is_some() && self.recovery.is_none() {
             match CefRecovery::stop(&mut self.session) {
                 Ok(recovery) => {
@@ -1777,33 +1844,9 @@ impl WebPlayback {
         self.retired_packet.take().map(|packet| *packet)
     }
 
-    pub(crate) fn stop_native(
-        &mut self,
-        control: Option<&crate::manager::WorkerControl>,
-    ) -> Result<()> {
-        if let Some(control) = control {
-            control.native_retiring();
-        }
-        let result = self.stop_with_control(control);
-        if let Some(control) = control {
-            let clean = match &result {
-                Ok(()) => true,
-                // A standalone OOM comes from confirmed browser retirement.
-                Err(error) => matches!(
-                    error.downcast_ref::<wlr_web::WebError>(),
-                    Some(wlr_web::WebError::MemoryExhausted)
-                ),
-            };
-            control.native_retired(clean)?;
-        }
-        result
-    }
-
+    /// Stops the browser and everything fed by it. A managed playback
+    /// reports memory exhaustion to its manager ([`Self::report_analysis`]).
     pub fn stop(&mut self) -> Result<()> {
-        self.stop_with_control(None)
-    }
-
-    fn stop_with_control(&mut self, control: Option<&crate::manager::WorkerControl>) -> Result<()> {
         let pointer = self.cancel_surface_pointer();
         let canvas = self.discard_staged();
         let monitor = self.monitor.take().map_or(Ok(()), |mut monitor| {
@@ -1812,7 +1855,7 @@ impl WebPlayback {
         let pcm = self.pcm.take().map_or(Ok(()), |mut pcm| {
             pcm.stop().context("stopping browser PCM playback")
         });
-        let browser = self.stop_browser(control).context("stopping CEF session");
+        let browser = self.stop_browser().context("stopping CEF session");
         let result = finish(
             pointer,
             finish(canvas, finish(finish(monitor, pcm), browser)),
@@ -1845,6 +1888,18 @@ impl WebPlayback {
             }));
         }
         result
+    }
+}
+
+/// Whether a failed browser stop still confirmed the browser's retirement:
+/// memory exhaustion is reported by the confirmed retirement itself.
+pub fn retirement_confirmed(result: &anyhow::Result<()>) -> bool {
+    match result {
+        Ok(()) => true,
+        Err(error) => matches!(
+            error.downcast_ref::<wlr_web::WebError>(),
+            Some(wlr_web::WebError::MemoryExhausted)
+        ),
     }
 }
 
@@ -2068,6 +2123,17 @@ mod tests {
     }
 
     #[test]
+    fn only_a_failure_of_memory_exhaustion_confirms_the_browser_retirement() {
+        assert!(retirement_confirmed(&Ok(())));
+        assert!(retirement_confirmed(&Err(
+            wlr_web::WebError::MemoryExhausted.into()
+        )));
+        assert!(!retirement_confirmed(&Err(anyhow::anyhow!(
+            "CEF cleanup: unconfirmed retirement"
+        ))));
+    }
+
+    #[test]
     fn memory_exhaustion_receipt_reflects_cleanup_result() {
         for clean in [true, false] {
             let mut playback = memory_exhausted_playback_for_test();
@@ -2081,8 +2147,11 @@ mod tests {
             control.factory_enter().unwrap();
             events.try_recv().unwrap();
 
-            let result = playback.stop_native(Some(&control));
+            let result = crate::shared_host::retire_managed_browser(&mut playback, &control);
             assert!(result.is_err());
+            if !clean {
+                assert_eq!(events.try_recv().unwrap()["event"], "cleanup-unconfirmed");
+            }
             control.finish(&result).unwrap();
             let receipt = events.try_recv().unwrap();
             assert_eq!(receipt["event"], "retired");
@@ -2099,11 +2168,13 @@ mod tests {
             request: 1,
             connection: 0,
         });
+        playback.report_analysis(&control);
         control.factory_enter().unwrap();
         events.try_recv().unwrap();
 
-        let result = playback.stop_native(Some(&control));
+        let result = crate::shared_host::retire_managed_browser(&mut playback, &control);
         let error = result.as_ref().expect_err("scope retirement failed");
+        assert_eq!(events.try_recv().unwrap()["event"], "cleanup-unconfirmed");
         assert!(format!("{error:#}").contains("fixture scope stop unavailable"));
         control.finish(&result).unwrap();
         let receipt = events.try_recv().unwrap();

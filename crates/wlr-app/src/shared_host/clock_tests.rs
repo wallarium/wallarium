@@ -26,6 +26,7 @@ fn media_sample(position: Duration, projected_position: Duration) -> MediaTime {
 
 const HELD: ClockPolicy = ClockPolicy {
     hold_until_audio: true,
+    reports_rate: true,
 };
 
 fn control() -> (
@@ -223,6 +224,23 @@ fn a_detached_group_sound_hands_the_rate_report_to_the_own_clock() {
     assert_eq!(event["rate"], 150);
     clock.visual(Some(&control), Instant::now());
     assert!(events.try_recv().is_err(), "reported once");
+}
+
+/// A clock that does not drive the picture (a Web page runs on the
+/// browser's time) reports no rate, neither at startup nor from a sample.
+#[test]
+fn a_clock_without_the_picture_reports_no_rate() {
+    let (control, events) = control();
+    let policy = ClockPolicy {
+        hold_until_audio: true,
+        reports_rate: false,
+    };
+    let mut clock = SourceClock::new(Instant::now(), policy);
+    clock.report_rate(&control);
+    clock.visual(Some(&control), Instant::now());
+    clock.set_rate(Instant::now(), rate(150));
+    clock.report_rate(&control);
+    assert!(events.try_recv().is_err(), "no playback-rate event");
 }
 
 #[test]

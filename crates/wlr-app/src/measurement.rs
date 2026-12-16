@@ -357,26 +357,6 @@ impl Run {
             },
         }
     }
-    pub(crate) fn run(
-        &mut self,
-        options: RunOptions,
-        mut factory: impl FnMut(
-            Arc<NativeTarget>,
-            SurfaceSize,
-        ) -> std::result::Result<
-            crate::web_presenter::WebPresenter,
-            FactoryError<wlr_render::RenderError>,
-        >,
-    ) -> std::result::Result<RunReport, PlatformError> {
-        self.run_with_clock(options, |target, size, clock| {
-            let presenter = factory(target, size)?;
-            Ok(match clock {
-                Some(clock) => presenter.with_measurement(clock),
-                None => presenter,
-            })
-        })
-    }
-
     /// Supplies the active observer's clock to each native surface factory.
     pub(crate) fn run_with_clock<P: Presenter>(
         &mut self,

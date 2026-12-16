@@ -9,7 +9,7 @@
 set -eu
 engine='@ENGINE@'
 intent="$HOME/.local/state/wallarium"
-unset WLR_PRESENT_TRACE WLR_SCENE_AUDIO_TRACE
+unset WLR_SCENE_AUDIO_TRACE
 case "${1:-start}" in
   serve|stop)
     case "${XDG_RUNTIME_DIR:-}" in

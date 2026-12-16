@@ -289,15 +289,6 @@ impl SinkFrame {
         }
     }
 
-    /// Records when the production now in this frame was made (bench only).
-    #[inline(always)]
-    pub(crate) fn produced_now(&mut self) {
-        #[cfg(feature = "bench")]
-        if let Self::Offscreen(frame) = self {
-            frame.produced_at = Some(Instant::now());
-        }
-    }
-
     /// Records the production time carried by another stamp (bench only).
     #[inline(always)]
     pub(crate) fn set_produced_at(&mut self, at: std::time::Instant) {

@@ -4956,17 +4956,12 @@ fn web_stop_reports_clean_memory_exhaustion_to_manager() {
 
         let mut playback = crate::web::memory_exhausted_playback_for_test();
         playback.report_analysis(&control);
-        let result = playback.stop_native(Some(&control));
-        assert!(matches!(
-            result
-                .as_ref()
-                .unwrap_err()
-                .downcast_ref::<wlr_web::WebError>(),
-            Some(wlr_web::WebError::MemoryExhausted)
-        ));
-        control
-            .finish(&result.map_err(|error| anyhow::anyhow!("web shutdown: {error}")))
-            .unwrap();
+        let result = crate::shared_host::retire_managed_browser(&mut playback, &control);
+        let error = result
+            .as_ref()
+            .expect_err("memory exhaustion fails the source");
+        assert!(format!("{error:#}").contains("web shutdown"), "{error:#}");
+        control.finish(&result).unwrap();
         let receipt = events.try_recv().unwrap();
         assert_eq!(receipt["event"], "retired");
         assert_eq!(receipt["clean"], true);
