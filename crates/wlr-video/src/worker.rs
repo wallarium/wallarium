@@ -14,7 +14,7 @@ use std::{
 
 use crate::{
     CpuReason, DecodePath, DecodePoll, Decoder, HwdecEnvironment, HwdecSetting, LoopPeriod,
-    VideoError, VideoInfo, VideoOutput, buffer::FramePool, hw, probe, tools,
+    VideoError, VideoInfo, VideoOutput, buffer::FramePool, frame::DecodeOutput, hw, probe, tools,
 };
 
 /// Read-ahead is bounded by both frame count and bytes, even for 4K source frames.
@@ -220,7 +220,7 @@ pub enum VideoDecodePolicy {
     /// Try bounded VAAPI startup for proven H264 8-bit 4:2:0 progressive input,
     /// then retire it before at most one software attempt. No midstream fallback.
     HardwarePreferred,
-    /// Use the VA-API helper for eligible NV12 output and recover with CPU decoding.
+    /// Use the VA-API helper for zero-copy eligible 4:2:0 output and recover with CPU decoding.
     ZeroCopy {
         /// The host's hardware decode setting.
         setting: HwdecSetting,
@@ -333,7 +333,7 @@ pub struct VideoDecoder {
     /// Source timestamp corresponding to presentation zero in this DMA-BUF pass.
     dmabuf_origin: Option<i128>,
     renderer_fallback: RendererFallback,
-    output: VideoOutput,
+    output: DecodeOutput,
     queue: Arc<Queue>,
     /// Frame storage recycled across workers, so loop restarts and seeks reuse it.
     pool: Arc<FramePool>,
@@ -383,7 +383,7 @@ impl VideoDecoder {
         video.info.width = width;
         video.info.height = height;
         video.decode_path = DecodePath::Vaapi("test-render-node".into());
-        video.output = VideoOutput::Nv12Bt709Limited;
+        video.output = DecodeOutput::NV12_BT709_LIMITED;
         video.test_producer = Some(producer);
         video.halted = false;
         let (queue, worker) = video.spawn_pass(None, None, None, None)?;
@@ -429,7 +429,7 @@ impl VideoDecoder {
     /// only the remaining preparation budget. Cleanup failure prohibits retry.
     /// Hardware first-frame acceptance has a one-second deadline on every pass.
     /// Later passes run outside the preparation budget.
-    /// Use an NV12 output preference to enable the zero-copy policy.
+    /// Use a 4:2:0 output preference to enable the zero-copy policy.
     /// # Errors
     /// Probe, cancellation, limits and worker creation failures.
     pub fn open_cancellable_with_policy(
@@ -440,8 +440,8 @@ impl VideoDecoder {
         Self::open_cancellable_with_output(input, control, policy, VideoOutput::RgbaSrgb)
     }
 
-    /// Explicit GPU-conversion preference, independent of decode backend. Unknown
-    /// metadata selects RGBA before spawning; eligible software/fallback retains NV12.
+    /// Explicit GPU-conversion preference, independent of decode backend. Ineligible
+    /// metadata selects RGBA before spawning; eligible software/fallback retains 4:2:0.
     /// The returned event always declares its actual format.
     /// Zero-copy decoding can resume as software NV12 after a helper failure.
     /// # Errors
@@ -465,33 +465,33 @@ impl VideoDecoder {
     ) -> Result<Self, VideoError> {
         control.check()?;
         probe::local_file(&input)?;
-        let (info, hardware_candidate, output) = if requested == VideoOutput::Nv12Bt709Limited {
-            let (info, hardware, eligible) = probe::probe_output_candidate(&input, control)?;
-            (
-                info,
-                hardware,
-                if eligible {
-                    requested
-                } else {
-                    VideoOutput::RgbaSrgb
-                },
-            )
-        } else {
-            let (info, hardware_candidate) = match policy {
-                VideoDecodePolicy::Software | VideoDecodePolicy::ZeroCopy { .. } => {
-                    (probe::probe(&input, control)?, false)
-                }
-                VideoDecodePolicy::HardwarePreferred => {
-                    probe::probe_hardware_candidate(&input, control)?
-                }
-            };
-            (info, hardware_candidate, VideoOutput::RgbaSrgb)
+        let (info, hardware_candidate, output, zero_copy_candidate) = match requested {
+            VideoOutput::Yuv420 { p010 } => {
+                let candidate = probe::probe_output_candidate(&input, control, p010)?;
+                (
+                    candidate.info,
+                    candidate.hardware,
+                    candidate.output,
+                    candidate.zero_copy,
+                )
+            }
+            VideoOutput::RgbaSrgb => {
+                let (info, hardware_candidate) = match policy {
+                    VideoDecodePolicy::Software | VideoDecodePolicy::ZeroCopy { .. } => {
+                        (probe::probe(&input, control)?, false)
+                    }
+                    VideoDecodePolicy::HardwarePreferred => {
+                        probe::probe_hardware_candidate(&input, control)?
+                    }
+                };
+                (info, hardware_candidate, DecodeOutput::Rgba, false)
+            }
         };
         let decode_path = match policy {
             VideoDecodePolicy::Software => DecodePath::Cpu(CpuReason::Setting),
             VideoDecodePolicy::HardwarePreferred if hardware_candidate => DecodePath::VaapiDownload,
             VideoDecodePolicy::HardwarePreferred => DecodePath::Cpu(CpuReason::Profile),
-            VideoDecodePolicy::ZeroCopy { .. } if requested != VideoOutput::Nv12Bt709Limited => {
+            VideoDecodePolicy::ZeroCopy { .. } if requested == VideoOutput::RgbaSrgb => {
                 DecodePath::Cpu(CpuReason::Profile)
             }
             VideoDecodePolicy::ZeroCopy {
@@ -503,7 +503,7 @@ impl VideoDecoder {
                     render_node: tools::vaapi_render_node(),
                     dmabuf_import,
                 },
-                output == VideoOutput::Nv12Bt709Limited,
+                zero_copy_candidate,
                 hw::path::BUILT_WITH_VAAPI,
             )
             .require_helper(tools::hwdec_helper().is_some()),
@@ -713,7 +713,7 @@ impl VideoDecoder {
     fn track(&mut self, poll: &DecodePoll) -> Result<(), VideoError> {
         let timing = match poll {
             DecodePoll::Frame(frame) => Some((frame.pts, frame.duration)),
-            DecodePoll::Nv12Frame(frame) => Some((frame.pts, frame.duration)),
+            DecodePoll::Yuv420Frame(frame) => Some((frame.pts, frame.duration)),
             DecodePoll::DmabufFrame(frame) => {
                 self.dmabuf_origin
                     .get_or_insert_with(|| presentation_origin(frame.source_pts, frame.pts));
@@ -1013,6 +1013,7 @@ impl VideoDecoder {
             pts: frame.pts,
             source_pts: frame.source_pts,
             duration: frame.duration,
+            color: crate::ResolvedYuvColor::BT709_LIMITED,
             modifier: 0,
             planes: [plane; 2],
             objects: Vec::new(),
@@ -1253,7 +1254,7 @@ impl Drop for Standby {
 fn spawn(
     job: DecodeJob,
     queue: Arc<Queue>,
-    output: VideoOutput,
+    output: DecodeOutput,
     pool: Arc<FramePool>,
 ) -> Result<JoinHandle<Result<(), VideoError>>, VideoError> {
     let trace_enabled =
@@ -1602,7 +1603,7 @@ fn run_owned_decode(
                     let eof = matches!(frame, DecodePoll::Eof);
                     let timing = match &mut frame {
                         DecodePoll::Frame(frame) => Some((frame.source_pts, &mut frame.pts)),
-                        DecodePoll::Nv12Frame(frame) => Some((frame.source_pts, &mut frame.pts)),
+                        DecodePoll::Yuv420Frame(frame) => Some((frame.source_pts, &mut frame.pts)),
                         DecodePoll::DmabufFrame(frame) => Some((frame.source_pts, &mut frame.pts)),
                         DecodePoll::Pending | DecodePoll::Eof => None,
                     };
@@ -2191,7 +2192,7 @@ mod retirement_tests {
             vaapi_retry: Arc::default(),
             dmabuf_origin: None,
             renderer_fallback: RendererFallback::Available,
-            output: VideoOutput::RgbaSrgb,
+            output: DecodeOutput::Rgba,
             queue: Arc::new(Queue::default()),
             pool: Arc::default(),
             worker: None,
@@ -3202,7 +3203,7 @@ mod loop_tests {
     fn shown(event: &DecodePoll) -> Shown {
         let (pts, source, bytes): (Duration, i64, &[u8]) = match event {
             DecodePoll::Frame(frame) => (frame.pts, frame.source_pts, &frame.rgba),
-            DecodePoll::Nv12Frame(frame) => (frame.pts, frame.source_pts, &frame.bytes),
+            DecodePoll::Yuv420Frame(frame) => (frame.pts, frame.source_pts, &frame.bytes),
             DecodePoll::DmabufFrame(_) => panic!("CPU test received dmabuf"),
             _ => unreachable!("only frames are presented"),
         };
@@ -3279,7 +3280,7 @@ mod loop_tests {
                         };
                         let (pts, duration) = match &event {
                             DecodePoll::Frame(frame) => (frame.pts, frame.duration),
-                            DecodePoll::Nv12Frame(frame) => (frame.pts, frame.duration),
+                            DecodePoll::Yuv420Frame(frame) => (frame.pts, frame.duration),
                             DecodePoll::DmabufFrame(frame) => (frame.pts, frame.duration),
                             _ => unreachable!("only frames are kept"),
                         };
@@ -3367,7 +3368,7 @@ mod loop_tests {
             let mut frames = 0;
             while frames < 3 {
                 match decoder.poll_frame().unwrap() {
-                    DecodePoll::Frame(_) | DecodePoll::Nv12Frame(_) => frames += 1,
+                    DecodePoll::Frame(_) | DecodePoll::Yuv420Frame(_) => frames += 1,
                     DecodePoll::DmabufFrame(_) => panic!("CPU test received dmabuf"),
                     DecodePoll::Pending => {
                         assert!(Instant::now() < deadline, "decoder stalled");
@@ -3394,7 +3395,7 @@ mod loop_tests {
 
     #[test]
     fn nv12_loop_boundaries_never_hold_the_last_frame_for_a_slow_decoder_start() {
-        boundaries_have_no_freeze(VideoOutput::Nv12Bt709Limited);
+        boundaries_have_no_freeze(VideoOutput::Yuv420 { p010: false });
     }
 
     /// A seek keeps the standby or starts one, so the boundary after it is seamless

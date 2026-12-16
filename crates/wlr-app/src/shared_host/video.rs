@@ -16,7 +16,8 @@ use wlr_render::{
 pub(crate) struct VideoStart<'source> {
     /// The verified video entry of the project.
     pub input: std::fs::File,
-    /// Preferred decoder output; streams outside the NV12 profile stay RGBA.
+    /// Preferred decoder output, narrowed to what the group's GPU converts;
+    /// streams outside the 4:2:0 profile stay RGBA.
     pub output: wlr_video::VideoOutput,
     /// The group's single sound: playback options and its playback group.
     /// `None` plays silently (volume 0, or the manager hosts no Video audio).
@@ -73,6 +74,7 @@ impl VideoProducer {
             ..
         } = start;
         renderer.set_placement(placement);
+        let output = crate::video::renderable_output(output, gpu);
         let playback = match sound {
             Some((options, group)) => LiveVideoPlayback::new_grouped(input, options, group, output),
             None => LiveVideoPlayback::new_with_output(input, None, output),

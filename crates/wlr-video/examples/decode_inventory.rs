@@ -125,9 +125,9 @@ fn prefix(
                 }
                 match decoder.poll_frame()? {
                     DecodePoll::Frame(frame) => break frame,
-                    DecodePoll::Nv12Frame(_) => {
+                    DecodePoll::Yuv420Frame(_) => {
                         return Err(VideoError::Protocol(
-                            "RGBA-only evidence mode received NV12",
+                            "RGBA-only evidence mode received YUV 4:2:0",
                         ));
                     }
                     DecodePoll::DmabufFrame(_) => {
@@ -183,9 +183,9 @@ fn prefix(
                         eof = true;
                         break;
                     }
-                    DecodePoll::Nv12Frame(_) => {
+                    DecodePoll::Yuv420Frame(_) => {
                         return Err(VideoError::Protocol(
-                            "RGBA-only evidence mode received NV12",
+                            "RGBA-only evidence mode received YUV 4:2:0",
                         ));
                     }
                     DecodePoll::DmabufFrame(_) => {
@@ -330,9 +330,9 @@ fn cycles(
                     poll_mark,
                 );
                 let frame = match polled? {
-                    DecodePoll::Nv12Frame(_) => {
+                    DecodePoll::Yuv420Frame(_) => {
                         return Err(VideoError::Protocol(
-                            "RGBA-only evidence mode received NV12",
+                            "RGBA-only evidence mode received YUV 4:2:0",
                         ));
                     }
                     DecodePoll::DmabufFrame(_) => {
@@ -565,9 +565,9 @@ fn pixel_fixture(input: File, output: &Path, timeout: Duration, kind: PixelFixtu
                     return Err(VideoError::Timeout("alpha fixture"));
                 }
                 match decoder.poll_frame()? {
-                    DecodePoll::Nv12Frame(_) => {
+                    DecodePoll::Yuv420Frame(_) => {
                         return Err(VideoError::Protocol(
-                            "RGBA-only evidence mode received NV12",
+                            "RGBA-only evidence mode received YUV 4:2:0",
                         ));
                     }
                     DecodePoll::DmabufFrame(_) => {

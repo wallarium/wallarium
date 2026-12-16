@@ -78,7 +78,7 @@ fn next(decoder: &mut VideoDecoder) -> Option<VideoFrame> {
         match decoder.poll_frame().unwrap() {
             DecodePoll::Frame(frame) => return Some(frame),
             DecodePoll::Eof => return None,
-            DecodePoll::Nv12Frame(_) => panic!("RGBA-only test received NV12"),
+            DecodePoll::Yuv420Frame(_) => panic!("RGBA-only test received YUV 4:2:0"),
             DecodePoll::DmabufFrame(_) => panic!("RGBA-only test received dmabuf"),
             DecodePoll::Pending => thread::sleep(Duration::from_millis(1)),
         }

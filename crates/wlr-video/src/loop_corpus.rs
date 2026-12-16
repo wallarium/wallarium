@@ -23,7 +23,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use crate::{DecodePoll, Decoder, LoopPeriod, VideoError, VideoOutput, buffer::FramePool, probe};
+use crate::{DecodeOutput, DecodePoll, Decoder, LoopPeriod, VideoError, buffer::FramePool, probe};
 
 /// Repeats after the first loop that the looping pass must map back.
 const REPEATS: usize = 3;
@@ -41,7 +41,7 @@ fn open(
         None,
         hardware,
         false,
-        VideoOutput::RgbaSrgb,
+        DecodeOutput::Rgba,
         Arc::new(FramePool::default()),
         looping,
     )
@@ -54,7 +54,7 @@ fn next(decoder: &mut Decoder) -> Result<Option<Duration>, VideoError> {
             DecodePoll::Pending => decoder.wait_readiness(None)?,
             DecodePoll::Eof => return Ok(None),
             DecodePoll::Frame(frame) => return Ok(Some(frame.pts)),
-            DecodePoll::Nv12Frame(frame) => return Ok(Some(frame.pts)),
+            DecodePoll::Yuv420Frame(frame) => return Ok(Some(frame.pts)),
             DecodePoll::DmabufFrame(frame) => return Ok(Some(frame.pts)),
         }
     }

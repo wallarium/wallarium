@@ -47,22 +47,116 @@ pub enum VideoAlphaMode {
     Straight,
 }
 
+/// Closed color vocabulary: every admitted value and its canonical FFmpeg token.
+/// Tokens come only from these tables, never from probe output.
+trait ColorToken: Copy + PartialEq + 'static {
+    fn token(self) -> &'static str;
+}
+
+impl ColorToken for &'static str {
+    fn token(self) -> &'static str {
+        self
+    }
+}
+
+macro_rules! color_vocabulary {
+    ($(#[$meta:meta])* $name:ident { $($(#[$variant_meta:meta])* $variant:ident => $token:literal,)+ }) => {
+        $(#[$meta])*
+        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+        pub enum $name {
+            $($(#[$variant_meta])* $variant,)+
+        }
+        impl $name {
+            const ALL: &'static [Self] = &[$(Self::$variant,)+];
+        }
+        impl ColorToken for $name {
+            fn token(self) -> &'static str {
+                match self {
+                    $(Self::$variant => $token,)+
+                }
+            }
+        }
+    };
+}
+
+color_vocabulary! {
+    /// Y'CbCr matrix of an admitted SDR source.
+    YuvMatrix {
+        /// ITU-R BT.709.
+        Bt709 => "bt709",
+        /// SMPTE 170M (BT.601 coefficients).
+        Smpte170m => "smpte170m",
+        /// ITU-R BT.470 System B/G (BT.601 coefficients).
+        Bt470bg => "bt470bg",
+        /// ITU-R BT.2020 non-constant luminance.
+        Bt2020Ncl => "bt2020nc",
+    }
+}
+
+color_vocabulary! {
+    /// SDR transfer characteristics of an admitted source.
+    YuvTransfer {
+        /// ITU-R BT.709.
+        Bt709 => "bt709",
+        /// SMPTE 170M.
+        Smpte170m => "smpte170m",
+        /// ITU-R BT.470 System B/G: a pure 2.8 gamma.
+        Gamma28 => "bt470bg",
+        /// IEC 61966-2-1 sRGB.
+        Srgb => "iec61966-2-1",
+        /// ITU-R BT.2020 for 10-bit systems.
+        Bt2020_10 => "bt2020-10",
+        /// ITU-R BT.2020 for 12-bit systems.
+        Bt2020_12 => "bt2020-12",
+    }
+}
+
+color_vocabulary! {
+    /// Colour primaries of an admitted source; all share the D65 white point.
+    YuvPrimaries {
+        /// ITU-R BT.709.
+        Bt709 => "bt709",
+        /// SMPTE 170M.
+        Smpte170m => "smpte170m",
+        /// ITU-R BT.470 System B/G.
+        Bt470bg => "bt470bg",
+        /// ITU-R BT.2020.
+        Bt2020 => "bt2020",
+    }
+}
+
+color_vocabulary! {
+    /// Code range of an admitted source.
+    YuvRange {
+        /// Studio swing (`tv`).
+        Limited => "tv",
+        /// Every code is a level (`pc`).
+        Full => "pc",
+    }
+}
+
 /// Effective SDR YUV source interpretation, resolved once during admission.
-/// Fields contain only canonical tokens returned by the closed color allowlists.
+/// Untagged fields take the documented defaults; the CPU graph and the GPU
+/// conversion both follow exactly these four values.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct ResolvedYuvColor {
-    matrix: &'static str,
-    transfer: &'static str,
-    primaries: &'static str,
-    range: &'static str,
+pub struct ResolvedYuvColor {
+    /// Y'CbCr matrix.
+    pub matrix: YuvMatrix,
+    /// Transfer characteristics.
+    pub transfer: YuvTransfer,
+    /// Colour primaries.
+    pub primaries: YuvPrimaries,
+    /// Code range.
+    pub range: YuvRange,
 }
 
 impl ResolvedYuvColor {
-    const BT709_LIMITED: Self = Self {
-        matrix: "bt709",
-        transfer: "bt709",
-        primaries: "bt709",
-        range: "tv",
+    /// BT.709 matrix, transfer and primaries in limited range.
+    pub const BT709_LIMITED: Self = Self {
+        matrix: YuvMatrix::Bt709,
+        transfer: YuvTransfer::Bt709,
+        primaries: YuvPrimaries::Bt709,
+        range: YuvRange::Limited,
     };
 
     fn resolve(
@@ -72,11 +166,14 @@ impl ResolvedYuvColor {
         assumptions: &mut Vec<&'static str>,
     ) -> Result<Self, VideoError> {
         let hd = height > 576;
-        let default = if hd { "bt709" } else { "smpte170m" };
         let matrix = chosen(
             token(stream, "color_space"),
-            default,
-            &["bt709", "smpte170m", "bt470bg"],
+            if hd {
+                YuvMatrix::Bt709
+            } else {
+                YuvMatrix::Smpte170m
+            },
+            YuvMatrix::ALL,
             if hd {
                 "untagged HD matrix assumed BT.709"
             } else {
@@ -86,29 +183,44 @@ impl ResolvedYuvColor {
         )?;
         let transfer = chosen(
             token(stream, "color_transfer"),
-            default,
-            &["bt709", "smpte170m", "bt470bg", "iec61966-2-1"],
+            if hd {
+                YuvTransfer::Bt709
+            } else {
+                YuvTransfer::Smpte170m
+            },
+            YuvTransfer::ALL,
             "untagged YUV transfer assumed BT.709/BT.601 SDR",
             assumptions,
         )?;
         let primaries = chosen(
             token(stream, "color_primaries"),
-            default,
-            &["bt709", "smpte170m", "bt470bg"],
+            if hd {
+                YuvPrimaries::Bt709
+            } else {
+                YuvPrimaries::Smpte170m
+            },
+            YuvPrimaries::ALL,
             "untagged YUV primaries assumed BT.709/BT.601 by height",
             assumptions,
         )?;
         let range = chosen(
             token(stream, "color_range"),
             if pixel_format.starts_with("yuvj") {
-                "pc"
+                YuvRange::Full
             } else {
-                "tv"
+                YuvRange::Limited
             },
-            &["pc", "tv"],
+            YuvRange::ALL,
             "untagged YUV range assumed limited (full for yuvj)",
             assumptions,
         )?;
+        // BT.2020 is admitted only as a whole: its matrix without its primaries
+        // (or the reverse) is a mistagged or unknown source, not a defaultable one.
+        if (matrix == YuvMatrix::Bt2020Ncl) != (primaries == YuvPrimaries::Bt2020) {
+            return Err(VideoError::Unsupported(
+                "BT.2020 matrix and primaries must be tagged together",
+            ));
+        }
         Ok(Self {
             matrix,
             transfer,
@@ -118,12 +230,12 @@ impl ResolvedYuvColor {
     }
 
     fn cpu_filter(self) -> String {
-        let Self {
-            matrix,
-            transfer,
-            primaries,
-            range,
-        } = self;
+        let (matrix, transfer, primaries, range) = (
+            self.matrix.token(),
+            self.transfer.token(),
+            self.primaries.token(),
+            self.range.token(),
+        );
         format!(
             "colorspace=ispace={matrix}:itrc={transfer}:iprimaries={primaries}:irange={range}:all=bt709:trc=srgb:range=pc:format=yuv444p,scale=in_color_matrix=bt709:in_range=full:out_range=full,format=rgba"
         )
@@ -348,10 +460,23 @@ fn probe_output(file: &File, control: &crate::PrepareCancel) -> Result<Vec<u8>, 
     )
 }
 
+/// What one probe admits for an explicit 4:2:0 output preference.
+#[derive(Debug)]
+pub(crate) struct OutputCandidate {
+    pub(crate) info: VideoInfo,
+    /// The stream may be decoded by VA-API at all (download or zero-copy).
+    pub(crate) hardware: bool,
+    /// The decoder output for this stream: 4:2:0 planes, or RGBA when ineligible.
+    pub(crate) output: crate::frame::DecodeOutput,
+    /// The stream is in the strict zero-copy profile of the VA-API helper.
+    pub(crate) zero_copy: bool,
+}
+
 pub(crate) fn probe_output_candidate(
     file: &File,
     control: &crate::PrepareCancel,
-) -> Result<(VideoInfo, bool, bool), VideoError> {
+    p010: bool,
+) -> Result<OutputCandidate, VideoError> {
     // Only the explicit output opt-in requests chroma location. Container identity
     // is also requested for the bounded VP9-alpha admission profile.
     let output = capture(
@@ -362,22 +487,54 @@ pub(crate) fn probe_output_candidate(
     let info = parse(&output)?;
     let raw: Value = serde_json::from_slice(&output)?;
     let hardware = hardware_candidate(&raw, &info);
-    let nv12 = nv12_candidate(&raw, &info);
-    Ok((info, hardware, nv12))
+    let zero_copy = zero_copy_candidate(&raw, &info);
+    let output = match (yuv420_candidate(&raw, &info, p010), info.resolved_yuv) {
+        (Some(format), Some(color)) => crate::frame::DecodeOutput::Yuv420 { format, color },
+        _ => crate::frame::DecodeOutput::Rgba,
+    };
+    Ok(OutputCandidate {
+        info,
+        hardware,
+        output,
+        zero_copy,
+    })
 }
 
-fn nv12_candidate(raw: &Value, info: &VideoInfo) -> bool {
+/// The 4:2:0 layout the decoder emits for this stream, or `None` when it stays
+/// on the RGBA path: an opaque, explicitly progressive 8- or 10-bit 4:2:0 source
+/// with left chroma siting, square pixels, no transform and an admitted SDR color.
+/// 10-bit sources qualify only when the consumer takes P010 (`p010`).
+fn yuv420_candidate(
+    raw: &Value,
+    info: &VideoInfo,
+    p010: bool,
+) -> Option<crate::frame::Yuv420Format> {
     let stream = &raw["streams"][0];
-    hardware_candidate(raw, info)
+    let format = match stream["pix_fmt"].as_str()? {
+        "yuv420p" | "yuvj420p" => crate::frame::Yuv420Format::Nv12,
+        "yuv420p10le" | "p010le" if p010 => crate::frame::Yuv420Format::P010,
+        _ => return None,
+    };
+    let eligible = info.alpha == VideoAlphaMode::Opaque
+        && stream["field_order"].as_str() == Some("progressive")
         && info.sample_aspect == crate::geometry::SampleAspect::Identity
         && stream["chroma_location"].as_str() == Some("left")
-        && info.resolved_yuv == Some(ResolvedYuvColor::BT709_LIMITED)
+        && info.resolved_yuv.is_some()
         && stream["tags"]["rotate"].is_null()
         && (stream["side_data_list"].is_null()
             || stream["side_data_list"]
                 .as_array()
                 .is_some_and(Vec::is_empty))
-        && crate::frame::nv12_bytes(info.width, info.height).is_ok()
+        && format.frame_bytes(info.width, info.height).is_ok();
+    eligible.then_some(format)
+}
+
+/// The strict profile of the VA-API zero-copy helper: 8-bit H.264 in BT.709
+/// limited range, otherwise the same 4:2:0 conditions as the software output.
+fn zero_copy_candidate(raw: &Value, info: &VideoInfo) -> bool {
+    hardware_candidate(raw, info)
+        && yuv420_candidate(raw, info, false) == Some(crate::frame::Yuv420Format::Nv12)
+        && info.resolved_yuv == Some(ResolvedYuvColor::BT709_LIMITED)
 }
 
 fn hardware_candidate(raw: &Value, info: &VideoInfo) -> bool {
@@ -450,20 +607,20 @@ fn token<'a>(stream: &'a Value, key: &str) -> &'a str {
     stream[key].as_str().unwrap_or("unknown")
 }
 
-fn chosen(
+fn chosen<T: ColorToken>(
     value: &str,
-    default: &'static str,
-    allowed: &[&'static str],
+    default: T,
+    allowed: &[T],
     assumption: &'static str,
     assumptions: &mut Vec<&'static str>,
-) -> Result<&'static str, VideoError> {
+) -> Result<T, VideoError> {
     if matches!(value, "unknown" | "unspecified" | "reserved") {
         assumptions.push(assumption);
         Ok(default)
     } else if let Some(canonical) = allowed
         .iter()
         .copied()
-        .find(|candidate| *candidate == value)
+        .find(|candidate| candidate.token() == value)
     {
         Ok(canonical)
     } else {
@@ -831,7 +988,7 @@ mod tests {
             assert_eq!(raw, before);
             assert_eq!(info.filter, OLD_HD_FILTER);
             assert_eq!(info.color_assumptions, assumptions);
-            assert!(nv12_candidate(&raw, &info));
+            assert!(zero_copy_candidate(&raw, &info));
         }
         let mut raw = nv12_hd_facts();
         for key in keys {
@@ -839,7 +996,7 @@ mod tests {
         }
         let info = admit(&raw).unwrap();
         assert_eq!(info.filter, OLD_HD_FILTER);
-        assert!(nv12_candidate(&raw, &info));
+        assert!(zero_copy_candidate(&raw, &info));
         for (key, value) in [
             ("color_space", "bt709"),
             ("color_transfer", "bt709"),
@@ -851,14 +1008,14 @@ mod tests {
         let info = admit(&raw).unwrap();
         assert_eq!(info.filter, OLD_HD_FILTER);
         assert!(info.color_assumptions.is_empty());
-        assert!(nv12_candidate(&raw, &info));
+        assert!(zero_copy_candidate(&raw, &info));
         let mut sd = nv12_hd_facts();
         sd["streams"][0]["height"] = 576.into();
         let info = admit(&sd).unwrap();
         assert!(info.filter.starts_with(
             "colorspace=ispace=smpte170m:itrc=smpte170m:iprimaries=smpte170m:irange=tv:"
         ));
-        assert!(!nv12_candidate(&sd, &info));
+        assert!(!zero_copy_candidate(&sd, &info));
     }
 
     #[test]
@@ -879,7 +1036,7 @@ mod tests {
             assert_eq!(info.filter, baseline.filter);
             assert_eq!((info.width, info.height), (baseline.width, baseline.height));
             assert_eq!(info.color_assumptions, baseline.color_assumptions);
-            assert!(nv12_candidate(&raw, &info));
+            assert!(zero_copy_candidate(&raw, &info));
         }
         let mut raw = nv12_hd_facts();
         raw["streams"][0]
@@ -890,7 +1047,7 @@ mod tests {
         let info = admit(&raw).unwrap();
         assert_eq!(raw, before);
         assert_eq!(info.filter, OLD_HD_FILTER);
-        assert!(nv12_candidate(&raw, &info));
+        assert!(zero_copy_candidate(&raw, &info));
     }
 
     #[test]
@@ -907,7 +1064,7 @@ mod tests {
             assert_eq!(raw, before);
             assert_eq!((info.width, info.height), (width, 578));
             assert_eq!(info.filter, format!("{OLD_HD_FILTER}{suffix}"));
-            assert!(!nv12_candidate(&raw, &info));
+            assert!(!zero_copy_candidate(&raw, &info));
         }
         for invalid in [
             serde_json::json!(false),
@@ -944,7 +1101,7 @@ mod tests {
             let mut raw = nv12_hd_facts();
             raw["streams"][0][key] = value;
             if let Ok(info) = admit(&raw) {
-                assert!(!nv12_candidate(&raw, &info), "{key}");
+                assert!(!zero_copy_candidate(&raw, &info), "{key}");
             }
         }
         for key in [
@@ -978,6 +1135,156 @@ mod tests {
 
     use super::*;
 
+    fn main10_bt2020_facts() -> Value {
+        serde_json::json!({"streams":[{"codec_name":"hevc","width":64,"height":64,"pix_fmt":"yuv420p10le","field_order":"progressive","sample_aspect_ratio":"1:1","chroma_location":"left","color_space":"bt2020nc","color_transfer":"bt2020-10","color_primaries":"bt2020","color_range":"tv"}]})
+    }
+
+    const BT2020_LIMITED_10: ResolvedYuvColor = ResolvedYuvColor {
+        matrix: YuvMatrix::Bt2020Ncl,
+        transfer: YuvTransfer::Bt2020_10,
+        primaries: YuvPrimaries::Bt2020,
+        range: YuvRange::Limited,
+    };
+
+    #[test]
+    fn bt2020_sdr_10bit_is_admitted_with_typed_color_and_one_cpu_graph() {
+        let raw = main10_bt2020_facts();
+        let info = admit(&raw).unwrap();
+        assert_eq!(info.resolved_yuv, Some(BT2020_LIMITED_10));
+        assert!(info.color_assumptions.is_empty());
+        assert_eq!(
+            info.filter,
+            "colorspace=ispace=bt2020nc:itrc=bt2020-10:iprimaries=bt2020:irange=tv:all=bt709:trc=srgb:range=pc:format=yuv444p,scale=in_color_matrix=bt709:in_range=full:out_range=full,format=rgba,lut=a=255"
+        );
+        assert_eq!(
+            yuv420_candidate(&raw, &info, true),
+            Some(crate::frame::Yuv420Format::P010)
+        );
+        assert_eq!(yuv420_candidate(&raw, &info, false), None);
+        assert!(!zero_copy_candidate(&raw, &info));
+
+        let mut semiplanar = raw.clone();
+        semiplanar["streams"][0]["pix_fmt"] = "p010le".into();
+        semiplanar["streams"][0]["color_transfer"] = "bt2020-12".into();
+        semiplanar["streams"][0]["color_range"] = "pc".into();
+        let info = admit(&semiplanar).unwrap();
+        assert_eq!(
+            info.resolved_yuv,
+            Some(ResolvedYuvColor {
+                transfer: YuvTransfer::Bt2020_12,
+                range: YuvRange::Full,
+                ..BT2020_LIMITED_10
+            })
+        );
+        assert!(info.filter.starts_with(
+            "format=yuv420p10le,colorspace=ispace=bt2020nc:itrc=bt2020-12:iprimaries=bt2020:irange=pc:"
+        ));
+        assert_eq!(
+            yuv420_candidate(&semiplanar, &info, true),
+            Some(crate::frame::Yuv420Format::P010)
+        );
+    }
+
+    #[test]
+    fn bt2020_unpaired_matrix_or_primaries_and_hdr_metadata_are_refused() {
+        for (key, value) in [
+            ("color_primaries", Value::Null),
+            ("color_primaries", serde_json::json!("bt709")),
+            ("color_space", Value::Null),
+            ("color_space", serde_json::json!("bt709")),
+        ] {
+            let mut raw = main10_bt2020_facts();
+            raw["streams"][0][key] = value;
+            assert!(
+                matches!(
+                    admit(&raw),
+                    Err(VideoError::Unsupported(
+                        "BT.2020 matrix and primaries must be tagged together"
+                    ))
+                ),
+                "{key}"
+            );
+        }
+        for (key, value) in [
+            ("color_space", "bt2020c"),
+            ("color_transfer", "smpte2084"),
+            ("color_transfer", "arib-std-b67"),
+            ("color_transfer", "smpte428"),
+            ("color_primaries", "smpte432"),
+        ] {
+            let mut raw = main10_bt2020_facts();
+            raw["streams"][0][key] = value.into();
+            assert!(
+                matches!(
+                    admit(&raw),
+                    Err(VideoError::Unsupported(
+                        "HDR, wide gamut or unsupported source color metadata"
+                    ))
+                ),
+                "{key}={value}"
+            );
+        }
+    }
+
+    #[test]
+    fn yuv420_candidate_takes_any_admitted_sdr_420_and_refuses_12bit_422_interlaced() {
+        let mut vp9 = main10_bt2020_facts();
+        for (key, value) in [
+            ("codec_name", "vp9"),
+            ("pix_fmt", "yuv420p"),
+            ("color_space", "smpte170m"),
+            ("color_transfer", "smpte170m"),
+            ("color_primaries", "bt470bg"),
+            ("color_range", "pc"),
+        ] {
+            vp9["streams"][0][key] = value.into();
+        }
+        let info = admit(&vp9).unwrap();
+        assert_eq!(
+            info.resolved_yuv,
+            Some(ResolvedYuvColor {
+                matrix: YuvMatrix::Smpte170m,
+                transfer: YuvTransfer::Smpte170m,
+                primaries: YuvPrimaries::Bt470bg,
+                range: YuvRange::Full,
+            })
+        );
+        for p010 in [false, true] {
+            assert_eq!(
+                yuv420_candidate(&vp9, &info, p010),
+                Some(crate::frame::Yuv420Format::Nv12)
+            );
+        }
+        assert!(!hardware_candidate(&vp9, &info));
+        assert!(!zero_copy_candidate(&vp9, &info));
+
+        let mut full = vp9.clone();
+        full["streams"][0]["pix_fmt"] = "yuvj420p".into();
+        full["streams"][0]["color_range"] = Value::Null;
+        let info = admit(&full).unwrap();
+        assert_eq!(info.resolved_yuv.unwrap().range, YuvRange::Full);
+        assert_eq!(
+            yuv420_candidate(&full, &info, false),
+            Some(crate::frame::Yuv420Format::Nv12)
+        );
+
+        for (key, value) in [
+            ("pix_fmt", "yuv420p12le"),
+            ("pix_fmt", "p012le"),
+            ("pix_fmt", "yuv422p10le"),
+            ("pix_fmt", "yuv422p"),
+            ("pix_fmt", "yuv444p10le"),
+            ("field_order", "tt"),
+            ("field_order", "unknown"),
+            ("chroma_location", "center"),
+        ] {
+            let mut raw = main10_bt2020_facts();
+            raw["streams"][0][key] = value.into();
+            let info = admit(&raw).unwrap();
+            assert_eq!(yuv420_candidate(&raw, &info, true), None, "{key}={value}");
+        }
+    }
+
     fn vp9_alpha_facts() -> Value {
         serde_json::json!({"format":{"format_name":"matroska,webm"},"streams":[{
             "width":64,"height":64,"codec_name":"vp9","pix_fmt":"yuv420p",
@@ -1009,7 +1316,7 @@ mod tests {
                 assert_eq!(info.libvpx_alpha_decoder(), None);
                 assert_eq!(info.encoder_time_base(), "demux");
                 assert!(!hardware_candidate(&raw, &info));
-                assert!(!nv12_candidate(&raw, &info));
+                assert!(!zero_copy_candidate(&raw, &info));
             }
         }
     }
@@ -1081,7 +1388,7 @@ mod tests {
                 info.configure_input_decoder(&mut command);
                 assert_eq!(command.get_args().count(), 0);
                 assert!(!hardware_candidate(&raw, &info));
-                assert!(!nv12_candidate(&raw, &info));
+                assert!(!zero_copy_candidate(&raw, &info));
             }
             let info = admit(&yuva_alpha_facts(opaque)).unwrap();
             assert_eq!(info.alpha, VideoAlphaMode::Opaque);
@@ -1162,7 +1469,7 @@ mod tests {
                 ]
             );
             assert!(!hardware_candidate(&raw, &info));
-            assert!(!nv12_candidate(&raw, &info));
+            assert!(!zero_copy_candidate(&raw, &info));
             raw["streams"][0]["tags"] = serde_json::json!({"alpha_mode":"0"});
             let opaque = admit(&raw).unwrap();
             assert_eq!(opaque.alpha, VideoAlphaMode::Opaque);
@@ -1482,7 +1789,7 @@ mod tests {
             );
             assert_eq!(info.encoder_time_base(), "demux");
             assert!(!hardware_candidate(&raw, &info));
-            assert!(!nv12_candidate(&raw, &info));
+            assert!(!zero_copy_candidate(&raw, &info));
             for (key, value) in [
                 ("color_range", "pc"),
                 ("color_space", "gbr"),
@@ -1560,7 +1867,7 @@ mod tests {
                     )
                 );
                 assert!(!hardware_candidate(&raw, &info));
-                assert!(!nv12_candidate(&raw, &info));
+                assert!(!zero_copy_candidate(&raw, &info));
             }
         }
     }
@@ -1605,7 +1912,7 @@ mod tests {
             assert_eq!(info.alpha, VideoAlphaMode::Opaque);
             assert_eq!(info.encoder_time_base(), "demux");
             assert!(!hardware_candidate(&raw, &info));
-            assert!(!nv12_candidate(&raw, &info));
+            assert!(!zero_copy_candidate(&raw, &info));
             raw["streams"][0]["color_range"] = "pc".into();
             let info = admit(&raw).unwrap();
             assert_eq!(
@@ -1675,7 +1982,7 @@ mod tests {
                 assert_eq!(info.encoder_time_base(), "demux");
                 assert_eq!(info.decode_filter(None), info.filter);
                 assert!(!hardware_candidate(&raw, &info));
-                assert!(!nv12_candidate(&raw, &info));
+                assert!(!zero_copy_candidate(&raw, &info));
             }
             for range in ["tv", "pc"] {
                 let raw = serde_json::json!({"streams":[{"width":64,"height":8,"codec_name":"h264","pix_fmt":pixel,"field_order":"progressive","sample_aspect_ratio":"2:1","chroma_location":"left","color_space":"bt709","color_transfer":"bt709","color_primaries":"bt709","color_range":range}]});
@@ -1690,7 +1997,7 @@ mod tests {
                 );
                 assert_eq!(info.encoder_time_base(), "demux");
                 assert!(!hardware_candidate(&raw, &info));
-                assert!(!nv12_candidate(&raw, &info));
+                assert!(!zero_copy_candidate(&raw, &info));
             }
         }
     }
@@ -1807,7 +2114,7 @@ mod tests {
                     )
                 );
                 assert!(!hardware_candidate(&raw, &info));
-                assert!(!nv12_candidate(&raw, &info));
+                assert!(!zero_copy_candidate(&raw, &info));
             }
         }
     }

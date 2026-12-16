@@ -429,7 +429,7 @@ pub(crate) fn run(args: &CellArgs) -> Result<Value> {
             }),
             None => crate::shared_host::GroupStart::Video(crate::shared_host::VideoStart {
                 input: open_video()?,
-                output: wlr_video::VideoOutput::Nv12Bt709Limited,
+                output: wlr_video::VideoOutput::Yuv420 { p010: true },
                 sound: None,
                 management: None,
                 stop: &stop,

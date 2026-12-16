@@ -96,7 +96,7 @@ impl Counters {
             Ok(crate::DecodePoll::Pending) => &mut self.pending_zero,
             Ok(
                 crate::DecodePoll::Frame(_)
-                | crate::DecodePoll::Nv12Frame(_)
+                | crate::DecodePoll::Yuv420Frame(_)
                 | crate::DecodePoll::DmabufFrame(_),
             ) => &mut self.frames,
             Ok(crate::DecodePoll::Eof) => &mut self.eof,

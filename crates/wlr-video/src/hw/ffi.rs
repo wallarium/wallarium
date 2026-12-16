@@ -261,7 +261,7 @@ mod tests {
 
     fn two_color_tracks() -> File {
         // FFmpeg 9 output options leave lavfi primaries and transfer unspecified.
-        // The probe treats untagged SD as BT.601, which falls outside the NV12 profile.
+        // The probe treats untagged SD as BT.601, which falls outside the zero-copy profile.
         let clip = File::from(memfd_create("wlr-video-two-tracks", MemfdFlags::CLOEXEC).unwrap());
         let encoded = Command::new("/usr/bin/ffmpeg")
             .args([
@@ -340,13 +340,13 @@ mod tests {
         let mut cpu = VideoDecoder::open_with_output(
             clip,
             VideoDecodePolicy::Software,
-            VideoOutput::Nv12Bt709Limited,
+            VideoOutput::Yuv420 { p010: false },
         )
         .unwrap();
         let deadline = Instant::now() + Duration::from_secs(5);
         let frame = loop {
             match cpu.poll_frame().unwrap() {
-                DecodePoll::Nv12Frame(frame) => break frame,
+                DecodePoll::Yuv420Frame(frame) => break frame,
                 DecodePoll::Pending if Instant::now() < deadline => {
                     thread::sleep(Duration::from_millis(2));
                 }

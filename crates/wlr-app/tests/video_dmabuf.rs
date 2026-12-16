@@ -78,7 +78,7 @@ fn vaapi_dmabuf_matches_cpu_nv12() -> Result<()> {
             setting: HwdecSetting::Auto,
             dmabuf_import: gpu.dmabuf_import(),
         },
-        VideoOutput::Nv12Bt709Limited,
+        VideoOutput::Yuv420 { p010: false },
     )?;
     assert!(
         matches!(hw.decode_path(), DecodePath::Vaapi(_)),
@@ -88,7 +88,7 @@ fn vaapi_dmabuf_matches_cpu_nv12() -> Result<()> {
     let mut cpu = VideoDecoder::open_with_output(
         File::open(&clip)?,
         VideoDecodePolicy::Software,
-        VideoOutput::Nv12Bt709Limited,
+        VideoOutput::Yuv420 { p010: false },
     )?;
     let mut imported = FrameRenderer::new(&gpu, wgpu::TextureFormat::Rgba8Unorm)?;
     let mut uploaded = FrameRenderer::new(&gpu, wgpu::TextureFormat::Rgba8Unorm)?;
@@ -96,7 +96,7 @@ fn vaapi_dmabuf_matches_cpu_nv12() -> Result<()> {
         let DecodePoll::DmabufFrame(frame) = next_frame(&mut hw)? else {
             bail!("frame {index}: decoder used {:?}", hw.backend_status());
         };
-        let DecodePoll::Nv12Frame(reference) = next_frame(&mut cpu)? else {
+        let DecodePoll::Yuv420Frame(reference) = next_frame(&mut cpu)? else {
             bail!("frame {index}: missing CPU NV12 reference");
         };
         assert_eq!(
@@ -109,6 +109,9 @@ fn vaapi_dmabuf_matches_cpu_nv12() -> Result<()> {
         );
         assert_eq!([frame.width, frame.height], EXTENT);
         assert_eq!([reference.width, reference.height], EXTENT);
+        assert_eq!(frame.color, wlr_video::ResolvedYuvColor::BT709_LIMITED);
+        assert_eq!(reference.color, frame.color);
+        assert_eq!(reference.format, wlr_video::Yuv420Format::Nv12);
 
         let frame = Arc::new(frame);
         let plane = |i: usize| {

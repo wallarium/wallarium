@@ -669,7 +669,7 @@ fn run_wallpaper_group(
         &command,
         metadata.kind() == wlr_content::ProjectKind::Video,
     ) {
-        wlr_video::VideoOutput::Nv12Bt709Limited
+        wlr_video::VideoOutput::Yuv420 { p010: true }
     } else {
         wlr_video::VideoOutput::RgbaSrgb
     };
@@ -1457,7 +1457,7 @@ fn run_wallpaper_group(
     } else {
         let mut video = video::VideoPlayback::new_with_output(
             wlr_content::open_project_file(project, metadata.file())?,
-            video_output,
+            video::renderable_output(video_output, &gpu),
             wlr_video::VideoDecodePolicy::Software,
         )?;
         let result = (|| -> Result<_> {

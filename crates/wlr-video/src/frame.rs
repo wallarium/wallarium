@@ -1,7 +1,7 @@
-//! Narrow owned NV12 output; never confused with packed encoded-sRGB pixels.
+//! Narrow owned 4:2:0 output; never confused with packed encoded-sRGB pixels.
 use std::time::Duration;
 
-use crate::{FrameBuffer, VideoError};
+use crate::{FrameBuffer, ResolvedYuvColor, VideoError};
 
 /// Explicit output request. Existing constructors always use `RgbaSrgb`.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -9,21 +9,96 @@ pub enum VideoOutput {
     /// Existing complete CPU SDR conversion, square-pixel RGBA8.
     #[default]
     RgbaSrgb,
-    /// Opt-in GPU-conversion input, only for explicitly proven BT.709 limited 420.
-    /// Ineligible metadata selects the existing RGBA path before worker creation.
-    Nv12Bt709Limited,
+    /// Opt-in GPU-conversion input: 8-bit 4:2:0 sources as NV12 and, when the
+    /// consumer takes P010 (`p010`), 10-bit ones as P010, in any admitted SDR
+    /// color. Ineligible streams select the existing RGBA path before worker
+    /// creation.
+    Yuv420 {
+        /// The consumer converts 10-bit P010 frames; otherwise 10-bit stays RGBA.
+        p010: bool,
+    },
 }
 
-/// Owned top-left, even-extent, tightly packed NV12 bytes. No RGB conversion occurred.
-/// Y occupies width*height bytes; interleaved U/V follows with width-byte rows.
-/// The color contract is BT.709 matrix/primaries/transfer, limited range,
-/// opaque progressive source, identity SAR/rotation and left chroma location.
+/// Output the decoder actually produces for one stream, fixed at open.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DecodeOutput {
+    /// Packed encoded-sRGB RGBA8 after the CPU color graph.
+    Rgba,
+    /// Unconverted 4:2:0 planes in the stream's resolved color.
+    Yuv420 {
+        format: Yuv420Format,
+        color: ResolvedYuvColor,
+    },
+}
+
+#[cfg(test)]
+impl DecodeOutput {
+    /// The strict zero-copy profile: 8-bit BT.709 limited.
+    pub(crate) const NV12_BT709_LIMITED: Self = Self::Yuv420 {
+        format: Yuv420Format::Nv12,
+        color: ResolvedYuvColor::BT709_LIMITED,
+    };
+}
+
+/// Memory layout of a [`VideoYuv420Frame`]: a luma plane, then one interleaved
+/// Cb/Cr plane at half width and half height. The layout fixes the bit depth.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Yuv420Format {
+    /// 8-bit samples, one byte each (FFmpeg `nv12`).
+    Nv12,
+    /// 10-bit samples in the high bits of little-endian 16-bit words (FFmpeg `p010le`).
+    P010,
+}
+
+impl Yuv420Format {
+    /// FFmpeg pixel format name of the raw output.
+    pub(crate) const fn ffmpeg_name(self) -> &'static str {
+        match self {
+            Self::Nv12 => "nv12",
+            Self::P010 => "p010le",
+        }
+    }
+
+    /// Stored bytes of each sample.
+    pub const fn sample_bytes(self) -> usize {
+        match self {
+            Self::Nv12 => 1,
+            Self::P010 => 2,
+        }
+    }
+
+    /// Exact payload of one tightly packed frame: luma plus half-height chroma.
+    pub(crate) fn frame_bytes(self, width: u32, height: u32) -> Result<usize, VideoError> {
+        let pixels = u64::from(width) * u64::from(height);
+        if width == 0
+            || height == 0
+            || !width.is_multiple_of(2)
+            || !height.is_multiple_of(2)
+            || width > 8192
+            || height > 8192
+            || pixels > crate::probe::MAX_PIXELS
+        {
+            return Err(VideoError::Limit("YUV 4:2:0 even extent / pixel budget"));
+        }
+        usize::try_from((pixels + pixels / 2) * self.sample_bytes() as u64)
+            .map_err(|_| VideoError::Limit("YUV 4:2:0 byte count"))
+    }
+}
+
+/// Owned top-left, even-extent, tightly packed 4:2:0 planes. No RGB conversion
+/// occurred. Y occupies width*height samples; interleaved Cb/Cr follows with
+/// width samples per row. The source is opaque and progressive with identity
+/// SAR/rotation and left chroma location; [`Self::color`] is its resolved SDR color.
 #[derive(Debug)]
-pub struct VideoNv12Frame {
+pub struct VideoYuv420Frame {
     /// One retained allocation containing both planes, without per-plane clones.
     /// Dropping the frame recycles the storage into its decoder.
     pub bytes: FrameBuffer,
-    /// Even coded width, also the square-pixel display width in this first profile.
+    /// Sample layout and bit depth.
+    pub format: Yuv420Format,
+    /// Resolved color interpretation of the stream.
+    pub color: ResolvedYuvColor,
+    /// Even coded width, also the square-pixel display width.
     pub width: u32,
     /// Even coded height.
     pub height: u32,
@@ -48,9 +123,10 @@ pub struct DmabufPlane {
 
 /// An NV12 frame decoded by VA-API and still in GPU memory (decision
 /// `video/vaapi-decode`): luma plane `R8`, chroma plane interleaved `RG8` at half
-/// extent, both with [`Self::modifier`]. The color contract is the one of
-/// [`VideoNv12Frame`]. Dropping the frame returns its surface to the decoder, so
-/// a renderer keeps it until the GPU finished reading the planes.
+/// extent, both with [`Self::modifier`]. The geometry contract is the one of
+/// [`VideoYuv420Frame`]; [`Self::color`] is the stream's resolved color. Dropping
+/// the frame returns its surface to the decoder, so a renderer keeps it until the
+/// GPU finished reading the planes.
 #[derive(Debug)]
 pub struct VideoDmabufFrame {
     /// Even coded width.
@@ -63,6 +139,8 @@ pub struct VideoDmabufFrame {
     pub source_pts: i64,
     /// Actual output duration.
     pub duration: Duration,
+    /// Resolved color interpretation of the stream.
+    pub color: ResolvedYuvColor,
     /// DRM format modifier of every object.
     pub modifier: u64,
     /// Luma, then chroma.
@@ -92,7 +170,7 @@ impl VideoDmabufFrame {
 #[derive(Debug)]
 pub enum MediaFrame {
     Rgba(crate::VideoFrame),
-    Nv12(VideoNv12Frame),
+    Yuv420(VideoYuv420Frame),
     Dmabuf(VideoDmabufFrame),
 }
 
@@ -107,14 +185,14 @@ impl MediaFrame {
     pub fn pts(&self) -> Duration {
         match self {
             Self::Rgba(frame) => frame.pts,
-            Self::Nv12(frame) => frame.pts,
+            Self::Yuv420(frame) => frame.pts,
             Self::Dmabuf(frame) => frame.pts,
         }
     }
     pub(crate) fn set_pts(&mut self, pts: Duration) {
         match self {
             Self::Rgba(frame) => frame.pts = pts,
-            Self::Nv12(frame) => frame.pts = pts,
+            Self::Yuv420(frame) => frame.pts = pts,
             Self::Dmabuf(frame) => frame.pts = pts,
         }
     }
@@ -122,14 +200,14 @@ impl MediaFrame {
     pub fn source_pts(&self) -> i64 {
         match self {
             Self::Rgba(frame) => frame.source_pts,
-            Self::Nv12(frame) => frame.source_pts,
+            Self::Yuv420(frame) => frame.source_pts,
             Self::Dmabuf(frame) => frame.source_pts,
         }
     }
     pub fn duration(&self) -> Duration {
         match self {
             Self::Rgba(frame) => frame.duration,
-            Self::Nv12(frame) => frame.duration,
+            Self::Yuv420(frame) => frame.duration,
             Self::Dmabuf(frame) => frame.duration,
         }
     }
@@ -139,7 +217,7 @@ impl MediaFrame {
     pub fn byte_len(&self) -> usize {
         match self {
             Self::Rgba(frame) => frame.rgba.len(),
-            Self::Nv12(frame) => frame.bytes.len(),
+            Self::Yuv420(frame) => frame.bytes.len(),
             Self::Dmabuf(frame) => frame.width as usize * frame.height as usize * 4,
         }
     }
@@ -147,7 +225,7 @@ impl MediaFrame {
     pub(crate) fn from_poll(event: crate::DecodePoll) -> Result<Self, FrameUnavailable> {
         match event {
             crate::DecodePoll::Frame(frame) => Ok(Self::Rgba(frame)),
-            crate::DecodePoll::Nv12Frame(frame) => Ok(Self::Nv12(frame)),
+            crate::DecodePoll::Yuv420Frame(frame) => Ok(Self::Yuv420(frame)),
             crate::DecodePoll::DmabufFrame(frame) => Ok(Self::Dmabuf(frame)),
             crate::DecodePoll::Pending => Err(FrameUnavailable::Pending),
             crate::DecodePoll::Eof => Err(FrameUnavailable::Eof),
@@ -155,28 +233,13 @@ impl MediaFrame {
     }
 }
 
-pub(crate) fn nv12_bytes(width: u32, height: u32) -> Result<usize, VideoError> {
-    let pixels = u64::from(width) * u64::from(height);
-    if width == 0
-        || height == 0
-        || !width.is_multiple_of(2)
-        || !height.is_multiple_of(2)
-        || width > 8192
-        || height > 8192
-        || pixels > crate::probe::MAX_PIXELS
-    {
-        return Err(VideoError::Limit("NV12 even extent / pixel budget"));
-    }
-    usize::try_from(pixels + pixels / 2).map_err(|_| VideoError::Limit("NV12 byte count"))
-}
-
-impl VideoNv12Frame {
+impl VideoYuv420Frame {
     /// Validate both complete planes before exposing or uploading their contents.
     /// # Errors
     /// Rejects odd/zero/excessive extents and truncated or extra payload bytes.
     pub fn validate(&self) -> Result<(), VideoError> {
-        if self.bytes.len() != nv12_bytes(self.width, self.height)? {
-            return Err(VideoError::Protocol("NV12 payload length"));
+        if self.bytes.len() != self.format.frame_bytes(self.width, self.height)? {
+            return Err(VideoError::Protocol("YUV 4:2:0 payload length"));
         }
         Ok(())
     }
@@ -217,25 +280,36 @@ pub(crate) fn payload_adler32(bytes: &[u8]) -> u32 {
 mod tests {
     use super::*;
     #[test]
-    fn nv12_payload_shape_is_exact_and_bounded() {
+    fn yuv420_payload_shape_is_exact_and_bounded_per_format() {
         assert_eq!(VideoOutput::default(), VideoOutput::RgbaSrgb);
-        let mut frame = VideoNv12Frame {
-            bytes: vec![128; 12].into(),
-            width: 4,
-            height: 2,
-            pts: Duration::ZERO,
-            source_pts: -20,
-            duration: Duration::from_millis(20),
-        };
-        frame.validate().unwrap();
-        frame.bytes = vec![128; 11].into();
-        assert!(frame.validate().is_err());
-        frame.bytes = vec![128; 13].into();
-        assert!(frame.validate().is_err());
-        for (w, h) in [(0, 2), (3, 2), (4, 3), (8192, 8192)] {
-            assert!(nv12_bytes(w, h).is_err());
+        for (format, bytes) in [(Yuv420Format::Nv12, 12), (Yuv420Format::P010, 24)] {
+            let mut frame = VideoYuv420Frame {
+                bytes: vec![128; bytes].into(),
+                format,
+                color: ResolvedYuvColor::BT709_LIMITED,
+                width: 4,
+                height: 2,
+                pts: Duration::ZERO,
+                source_pts: -20,
+                duration: Duration::from_millis(20),
+            };
+            frame.validate().unwrap();
+            frame.bytes = vec![128; bytes - 1].into();
+            assert!(frame.validate().is_err());
+            frame.bytes = vec![128; bytes + 1].into();
+            assert!(frame.validate().is_err());
+            for (w, h) in [(0, 2), (3, 2), (4, 3), (8192, 8192)] {
+                assert!(format.frame_bytes(w, h).is_err());
+            }
         }
-        assert_eq!(nv12_bytes(3840, 2160).unwrap(), 12_441_600);
+        assert_eq!(
+            Yuv420Format::Nv12.frame_bytes(3840, 2160).unwrap(),
+            12_441_600
+        );
+        assert_eq!(
+            Yuv420Format::P010.frame_bytes(3840, 2160).unwrap(),
+            24_883_200
+        );
     }
 
     #[test]

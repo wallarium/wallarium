@@ -42,11 +42,17 @@ pub use audio::{
 };
 pub use buffer::FrameBuffer;
 use buffer::FramePool;
-pub use frame::{DmabufPlane, MediaFrame, VideoDmabufFrame, VideoNv12Frame, VideoOutput};
+use frame::DecodeOutput;
+pub use frame::{
+    DmabufPlane, MediaFrame, VideoDmabufFrame, VideoOutput, VideoYuv420Frame, Yuv420Format,
+};
 use framecrc::FrameCrc;
 pub use hw::path::{CpuReason, DecodePath, HwdecEnvironment, HwdecSetting};
 pub use prepare::PrepareCancel;
-pub use probe::{VideoAlphaMode, VideoInfo, VideoMetadata, inspect_metadata};
+pub use probe::{
+    ResolvedYuvColor, VideoAlphaMode, VideoInfo, VideoMetadata, YuvMatrix, YuvPrimaries, YuvRange,
+    YuvTransfer, inspect_metadata,
+};
 use process::{Process, read_available};
 pub use recovery::AudioRecoverySnapshot;
 #[cfg(feature = "test-support")]
@@ -137,8 +143,8 @@ pub enum DecodePoll {
     Pending,
     /// Next frame in source presentation order.
     Frame(VideoFrame),
-    /// Explicit opt-in unconverted NV12 frame; never packed sRGB pixels.
-    Nv12Frame(VideoNv12Frame),
+    /// Explicit opt-in unconverted NV12/P010 frame; never packed sRGB pixels.
+    Yuv420Frame(VideoYuv420Frame),
     /// Explicit opt-in VA-API NV12 frame backed by dmabuf objects.
     DmabufFrame(VideoDmabufFrame),
     /// Decoder completed or was explicitly stopped.
@@ -162,7 +168,7 @@ pub(crate) struct LoopPeriod {
 struct Decoder {
     input: File,
     info: VideoInfo,
-    output: VideoOutput,
+    output: DecodeOutput,
     process: Option<Process>,
     seek: Option<i64>,
     metadata: FrameCrc,
@@ -170,7 +176,7 @@ struct Decoder {
     pixels: Vec<u8>,
     pool: Arc<FramePool>,
     filled: usize,
-    /// Frames published by this process, for sampled NV12 payload verification.
+    /// Frames published by this process, for sampled 4:2:0 payload verification.
     published: u64,
     first_pts: Option<i64>,
     last_pts: Option<Duration>,
@@ -299,7 +305,7 @@ impl Decoder {
         seek: Option<i64>,
         hardware: bool,
         zero_copy: bool,
-        output: VideoOutput,
+        output: DecodeOutput,
         pool: Arc<FramePool>,
         looping: Option<LoopPeriod>,
     ) -> Result<Self, VideoError> {
@@ -328,7 +334,7 @@ impl Decoder {
         seek: Option<i64>,
         hardware: bool,
         max_held: Option<usize>,
-        output: VideoOutput,
+        output: DecodeOutput,
         pool: Arc<FramePool>,
         looping: Option<LoopPeriod>,
     ) -> Result<Self, VideoError> {
@@ -368,17 +374,17 @@ impl Decoder {
             return hw::protocol::RECORD_BYTES;
         }
         match self.output {
-            VideoOutput::RgbaSrgb => self.info.width as usize * self.info.height as usize * 4,
-            VideoOutput::Nv12Bt709Limited => {
-                frame::nv12_bytes(self.info.width, self.info.height).expect("validated NV12 extent")
-            }
+            DecodeOutput::Rgba => self.info.width as usize * self.info.height as usize * 4,
+            DecodeOutput::Yuv420 { format, .. } => format
+                .frame_bytes(self.info.width, self.info.height)
+                .expect("probe validated the 4:2:0 extent"),
         }
     }
 
     fn build_command(
         info: &VideoInfo,
         seek: Option<i64>,
-        output: VideoOutput,
+        output: DecodeOutput,
         hardware: bool,
         looping: bool,
     ) -> Result<Command, VideoError> {
@@ -423,10 +429,12 @@ impl Decoder {
             }
         }
         let filter = match output {
-            VideoOutput::RgbaSrgb => info.decode_filter(seek),
-            VideoOutput::Nv12Bt709Limited => seek
-                .map(|pts| format!("trim=start={:.9},format=nv12", pts as f64 / 1e9))
-                .unwrap_or_else(|| "format=nv12".into()),
+            DecodeOutput::Rgba => info.decode_filter(seek),
+            DecodeOutput::Yuv420 { format, .. } => {
+                let format = format.ffmpeg_name();
+                seek.map(|pts| format!("trim=start={:.9},format={format}", pts as f64 / 1e9))
+                    .unwrap_or_else(|| format!("format={format}"))
+            }
         };
         let filter = if hardware {
             let mut device = std::ffi::OsString::from("vaapi=wehw:");
@@ -440,8 +448,8 @@ impl Decoder {
                 "vaapi",
             ]);
             match output {
-                VideoOutput::RgbaSrgb => format!("hwdownload,format=nv12,format=yuv420p,{filter}"),
-                VideoOutput::Nv12Bt709Limited => format!("hwdownload,{filter}"),
+                DecodeOutput::Rgba => format!("hwdownload,format=nv12,format=yuv420p,{filter}"),
+                DecodeOutput::Yuv420 { .. } => format!("hwdownload,{filter}"),
             }
         } else {
             filter
@@ -709,11 +717,11 @@ impl Decoder {
                 && let Some(packet) = self.metadata.pop()
             {
                 if self.hw.is_none()
-                    && self.output == VideoOutput::Nv12Bt709Limited
+                    && matches!(self.output, DecodeOutput::Yuv420 { .. })
                     && frame::verify_payload(self.published)
                     && packet.checksum != Some(frame::payload_adler32(&self.pixels))
                 {
-                    return Err(VideoError::Protocol("NV12 framecrc checksum mismatch"));
+                    return Err(VideoError::Protocol("YUV 4:2:0 framecrc checksum mismatch"));
                 }
                 #[cfg(target_os = "linux")]
                 let hw_record = if let Some(link) = self.hw.as_mut() {
@@ -776,6 +784,15 @@ impl Decoder {
                 self.published += 1;
                 #[cfg(target_os = "linux")]
                 if let Some((record, objects)) = hw_record {
+                    let DecodeOutput::Yuv420 {
+                        format: frame::Yuv420Format::Nv12,
+                        color,
+                    } = self.output
+                    else {
+                        return Err(VideoError::Protocol(
+                            "hardware frame outside the NV12 output",
+                        ));
+                    };
                     let link = self
                         .hw
                         .as_ref()
@@ -786,6 +803,7 @@ impl Decoder {
                         pts,
                         source_pts,
                         duration,
+                        color,
                         modifier: record.modifier,
                         planes: record.planes.map(|plane| DmabufPlane {
                             object: usize::from(plane.object),
@@ -797,9 +815,11 @@ impl Decoder {
                     }));
                 }
                 let pixels = FrameBuffer::pooled(std::mem::take(&mut self.pixels), &self.pool);
-                if self.output == VideoOutput::Nv12Bt709Limited {
-                    return Ok(DecodePoll::Nv12Frame(VideoNv12Frame {
+                if let DecodeOutput::Yuv420 { format, color } = self.output {
+                    return Ok(DecodePoll::Yuv420Frame(VideoYuv420Frame {
                         bytes: pixels,
+                        format,
+                        color,
                         width: self.info.width,
                         height: self.info.height,
                         pts,
@@ -1053,7 +1073,7 @@ pub(crate) mod tests {
             packets: None,
         };
         let command =
-            Decoder::build_command(&info, None, VideoOutput::Nv12Bt709Limited, true, false);
+            Decoder::build_command(&info, None, DecodeOutput::NV12_BT709_LIMITED, true, false);
         match tools::vaapi_node() {
             Ok(node) => {
                 let arguments: Vec<_> =
@@ -1091,7 +1111,7 @@ pub(crate) mod tests {
             packets: None,
         };
         let arguments = |info: &VideoInfo, seek| {
-            let command = Decoder::build_command(info, seek, VideoOutput::RgbaSrgb, false, false)
+            let command = Decoder::build_command(info, seek, DecodeOutput::Rgba, false, false)
                 .expect("software command needs only the trusted ffmpeg");
             assert_eq!(command.get_program(), tools::ffmpeg().unwrap());
             command
@@ -1285,7 +1305,7 @@ pub(crate) mod tests {
         )
         .unwrap();
         Decoder {
-            output: VideoOutput::RgbaSrgb,
+            output: DecodeOutput::Rgba,
             input,
             info: VideoInfo {
                 alpha: VideoAlphaMode::Opaque,
@@ -1328,7 +1348,7 @@ pub(crate) mod tests {
     #[cfg(target_os = "linux")]
     pub(crate) fn controlled_hw(script: &str, max_held: usize) -> Decoder {
         let mut decoder = controlled(script);
-        decoder.output = VideoOutput::Nv12Bt709Limited;
+        decoder.output = DecodeOutput::NV12_BT709_LIMITED;
         decoder.hw =
             Some(HwLink::new(&decoder.process.as_ref().unwrap().stdout, max_held).unwrap());
         decoder
@@ -1411,7 +1431,7 @@ pub(crate) mod tests {
             let mut decoder = controlled(&format!("import os;os.write(2,{metadata:?}.encode())"));
             let (owner, helper) = UnixStream::pair().unwrap();
             decoder.hw = Some(HwLink::new(&owner, MAX_HELD_LIMIT).unwrap());
-            decoder.output = VideoOutput::Nv12Bt709Limited;
+            decoder.output = DecodeOutput::NV12_BT709_LIMITED;
             decoder.process.as_mut().unwrap().stdout = owner;
             (decoder, helper)
         }
@@ -1795,12 +1815,13 @@ for frame_id in (7, 9):
                 "{}",
                 String::from_utf8_lossy(&encoded.stderr)
             );
-            let (info, hardware, nv12) =
-                probe::probe_output_candidate(&clip, &PrepareCancel::new()).unwrap();
+            let candidate =
+                probe::probe_output_candidate(&clip, &PrepareCancel::new(), false).unwrap();
             assert!(
-                hardware && nv12,
+                candidate.hardware && candidate.zero_copy,
                 "fixture must qualify for VA-API zero-copy"
             );
+            let info = candidate.info;
 
             let (_, max_held) = worker::queue_limits(info.width, info.height, true, None);
             let mut decoder = Decoder::start_with_output(
@@ -1809,7 +1830,7 @@ for frame_id in (7, 9):
                 None,
                 true,
                 max_held,
-                VideoOutput::Nv12Bt709Limited,
+                candidate.output,
                 Arc::default(),
                 None,
             )
@@ -2342,11 +2363,11 @@ os.write(1,b''.join(bytes([i % 251])*6 for i in range(n)))
             count = interval + 2
         );
         let mut decoder = controlled(&script);
-        decoder.output = VideoOutput::Nv12Bt709Limited;
+        decoder.output = DecodeOutput::NV12_BT709_LIMITED;
         let pid = decoder.process.as_ref().unwrap().child.id();
         let mut published = 0_u64;
         let result = drain(&mut decoder, |event| {
-            let DecodePoll::Nv12Frame(frame) = event else {
+            let DecodePoll::Yuv420Frame(frame) = event else {
                 panic!("NV12 controlled decoder published {event:?}");
             };
             assert_eq!(frame.bytes, [(published % 251) as u8; 6]);
@@ -2356,7 +2377,7 @@ os.write(1,b''.join(bytes([i % 251])*6 for i in range(n)))
         assert_reaped(pid);
         assert!(matches!(
             result,
-            Err(VideoError::Protocol("NV12 framecrc checksum mismatch"))
+            Err(VideoError::Protocol("YUV 4:2:0 framecrc checksum mismatch"))
         ));
         assert_eq!(
             published, interval,
@@ -2379,7 +2400,7 @@ os.write(1,p+p)
                 corrupt = if corrupt { "True" } else { "False" }
             );
             let mut decoder = controlled(&script);
-            decoder.output = VideoOutput::Nv12Bt709Limited;
+            decoder.output = DecodeOutput::NV12_BT709_LIMITED;
             decoder.info.width = 4;
             decoder.info.height = 2;
             let pid = decoder.process.as_ref().unwrap().child.id();
@@ -2387,7 +2408,7 @@ os.write(1,p+p)
             let mut frames = Vec::new();
             let result = loop {
                 match decoder.poll_frame() {
-                    Ok(DecodePoll::Nv12Frame(frame)) => frames.push(frame),
+                    Ok(DecodePoll::Yuv420Frame(frame)) => frames.push(frame),
                     Ok(DecodePoll::Pending) => thread::sleep(Duration::from_millis(1)),
                     Ok(DecodePoll::Eof) => break Ok(()),
                     Ok(DecodePoll::Frame(_) | DecodePoll::DmabufFrame(_)) => {
@@ -2405,7 +2426,7 @@ os.write(1,p+p)
             if corrupt {
                 assert!(matches!(
                     result,
-                    Err(VideoError::Protocol("NV12 framecrc checksum mismatch"))
+                    Err(VideoError::Protocol("YUV 4:2:0 framecrc checksum mismatch"))
                 ));
             } else {
                 result.unwrap();

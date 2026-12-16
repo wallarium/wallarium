@@ -105,7 +105,7 @@ fn real_resample_source_offset_eof_restart_stop() {
                 frames += 1;
             }
             DecodePoll::Eof => break,
-            DecodePoll::Nv12Frame(_) => panic!("RGBA-only test received NV12"),
+            DecodePoll::Yuv420Frame(_) => panic!("RGBA-only test received YUV 4:2:0"),
             DecodePoll::DmabufFrame(_) => panic!("RGBA-only test received dmabuf"),
             DecodePoll::Pending => thread::sleep(Duration::from_millis(1)),
         }
@@ -513,7 +513,7 @@ fn absolute_video_seek_preserves_nonzero_source_pts() {
     let frame = loop {
         match decoder.poll_frame().unwrap() {
             DecodePoll::Frame(frame) => break frame,
-            DecodePoll::Nv12Frame(_) => panic!("RGBA-only test received NV12"),
+            DecodePoll::Yuv420Frame(_) => panic!("RGBA-only test received YUV 4:2:0"),
             DecodePoll::DmabufFrame(_) => panic!("RGBA-only test received dmabuf"),
             DecodePoll::Pending => thread::yield_now(),
             DecodePoll::Eof => panic!("missing seek frame"),
@@ -573,7 +573,7 @@ fn nv12_audio_master_keeps_rgba_clock_and_drift_bounds() {
             .unwrap()
             .success()
     );
-    for output in [VideoOutput::RgbaSrgb, VideoOutput::Nv12Bt709Limited] {
+    for output in [VideoOutput::RgbaSrgb, VideoOutput::Yuv420 { p010: false }] {
         let VideoAudioOpen::Session(mut session) = VideoAudioSession::open_with_output(
             File::open(&path).unwrap(),
             wlr_audio::PlaybackOptions {
@@ -592,8 +592,8 @@ fn nv12_audio_master_keeps_rgba_clock_and_drift_bounds() {
         while session.completed_loops() < 3 {
             if let Some(frame) = session.tick_output().unwrap() {
                 assert_eq!(
-                    matches!(frame, MediaFrame::Nv12(_)),
-                    output == VideoOutput::Nv12Bt709Limited,
+                    matches!(frame, MediaFrame::Yuv420(_)),
+                    output == VideoOutput::Yuv420 { p010: false },
                     "{output:?}: frame format follows the decoder output"
                 );
                 let clock = session

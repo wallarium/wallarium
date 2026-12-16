@@ -399,7 +399,7 @@ impl VideoAudioSession {
         Self::prepare_cancellable_with_output(input, control, VideoOutput::RgbaSrgb)
     }
     /// `prepare_cancellable` with an explicit video output preference. The decoder
-    /// keeps RGBA for streams outside the NV12 profile; frames declare their format.
+    /// keeps RGBA for streams outside the 4:2:0 profile; frames declare their format.
     /// # Errors
     /// Same as `prepare_cancellable`.
     pub fn prepare_cancellable_with_output(
@@ -958,14 +958,14 @@ impl VideoAudioSession {
     /// `None` means retain the last frame. A missing audio clock never advances video
     /// using wall time. Explicit audio failure is returned for host fallback policy.
     /// # Errors
-    /// Decoder failure, invalid timestamps or failed real playback stream; an NV12
-    /// publication from a session prepared with NV12 output.
+    /// Decoder failure, invalid timestamps or failed real playback stream; a 4:2:0
+    /// publication from a session prepared with 4:2:0 output.
     pub fn tick(&mut self) -> Result<Option<VideoFrame>, VideoAudioError> {
         match self.tick_output()? {
             None => Ok(None),
             Some(MediaFrame::Rgba(frame)) => Ok(Some(frame)),
-            Some(MediaFrame::Nv12(_)) => {
-                Err(VideoError::Protocol("RGBA-only consumer received NV12").into())
+            Some(MediaFrame::Yuv420(_)) => {
+                Err(VideoError::Protocol("RGBA-only consumer received YUV 4:2:0").into())
             }
             Some(MediaFrame::Dmabuf(_)) => {
                 Err(VideoError::Protocol("RGBA-only consumer received dmabuf").into())
@@ -1702,8 +1702,8 @@ mod tests {
             .expect("fixture has audio")
         };
         let mut rgba = prepare(VideoOutput::RgbaSrgb);
-        let mut nv12 = prepare(VideoOutput::Nv12Bt709Limited);
-        let (Some(MediaFrame::Rgba(a)), Some(MediaFrame::Nv12(b))) =
+        let mut nv12 = prepare(VideoOutput::Yuv420 { p010: false });
+        let (Some(MediaFrame::Rgba(a)), Some(MediaFrame::Yuv420(b))) =
             (&rgba.first_frame, &nv12.first_frame)
         else {
             panic!("each preparation keeps its decoder's actual output");

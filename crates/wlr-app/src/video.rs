@@ -46,8 +46,19 @@ pub(crate) fn enable_hw_decode(gpu: &wlr_render::Gpu) {
     });
 }
 
+/// The decoder output this renderer converts: a 4:2:0 request keeps 10-bit
+/// P010 only when the GPU samples 16-bit planes, otherwise 10-bit stays RGBA.
+pub fn renderable_output(requested: VideoOutput, gpu: &wlr_render::Gpu) -> VideoOutput {
+    match requested {
+        VideoOutput::Yuv420 { p010 } => VideoOutput::Yuv420 {
+            p010: p010 && gpu.yuv420_p010(),
+        },
+        VideoOutput::RgbaSrgb => VideoOutput::RgbaSrgb,
+    }
+}
+
 fn live_decode_policy(output: VideoOutput) -> VideoDecodePolicy {
-    if output != VideoOutput::Nv12Bt709Limited {
+    if output == VideoOutput::RgbaSrgb {
         return VideoDecodePolicy::Software;
     }
     let Some(dmabuf_import) = HW_DECODE.get().copied().flatten() else {
@@ -63,8 +74,8 @@ fn live_decode_policy(output: VideoOutput) -> VideoDecodePolicy {
     }
 }
 
-/// Silent and audio-master routes publish packed RGBA, CPU NV12 or DMA-BUF NV12
-/// according to the decoder's output.
+/// Silent and audio-master routes publish packed RGBA, CPU NV12/P010 or DMA-BUF
+/// NV12 according to the decoder's output.
 pub enum LiveVideoPlayback {
     Silent(Box<VideoPlayback>),
     Grouped(Box<GroupedVideoPlayback>),
@@ -139,7 +150,7 @@ impl LiveVideoPlayback {
     pub fn new(input: File, options: Option<wlr_audio::PlaybackOptions>) -> Result<Self> {
         Self::new_with_output(input, options, wlr_video::VideoOutput::RgbaSrgb)
     }
-    /// `output` is a preference: streams outside the NV12 profile stay RGBA on every route.
+    /// `output` is a preference: streams outside the 4:2:0 profile stay RGBA on every route.
     pub fn new_with_output(
         input: File,
         options: Option<wlr_audio::PlaybackOptions>,
@@ -217,7 +228,7 @@ impl LiveVideoPlayback {
             rate: wlr_control::protocol::PlaybackRate::NORMAL,
         })))
     }
-    /// RGBA-only consumers (tests); an NV12 publication is an explicit error.
+    /// RGBA-only consumers (tests); a 4:2:0 publication is an explicit error.
     #[cfg(test)]
     pub fn poll(&mut self, elapsed: Duration) -> Result<Option<VideoFrame>> {
         self.poll_output(elapsed, None)?
@@ -673,14 +684,14 @@ impl Schedule {
 /// One owned publication; plane storage never masquerades as packed RGB.
 pub enum PresentedVideoFrame {
     Rgba(VideoFrame),
-    Nv12(wlr_video::VideoNv12Frame),
+    Yuv420(wlr_video::VideoYuv420Frame),
     Dmabuf(wlr_video::VideoDmabufFrame),
 }
 impl From<wlr_video::MediaFrame> for PresentedVideoFrame {
     fn from(frame: wlr_video::MediaFrame) -> Self {
         match frame {
             wlr_video::MediaFrame::Rgba(frame) => Self::Rgba(frame),
-            wlr_video::MediaFrame::Nv12(frame) => Self::Nv12(frame),
+            wlr_video::MediaFrame::Yuv420(frame) => Self::Yuv420(frame),
             wlr_video::MediaFrame::Dmabuf(frame) => Self::Dmabuf(frame),
         }
     }
@@ -688,16 +699,19 @@ impl From<wlr_video::MediaFrame> for PresentedVideoFrame {
 impl PresentedVideoFrame {
     pub fn output_label(&self) -> &'static str {
         match self {
-            Self::Rgba(_) => "rgba-cpu",
-            Self::Nv12(_) => "nv12-gpu-conversion",
-            Self::Dmabuf(_) => "nv12-dmabuf",
+            Self::Rgba(_) => "rgba",
+            Self::Yuv420(frame) => match frame.format {
+                wlr_video::Yuv420Format::Nv12 => "yuv420-8",
+                wlr_video::Yuv420Format::P010 => "yuv420-10",
+            },
+            Self::Dmabuf(_) => "dmabuf-nv12",
         }
     }
 
     fn from_event(event: DecodePoll) -> Result<Self> {
         match event {
             DecodePoll::Frame(frame) => Ok(Self::Rgba(frame)),
-            DecodePoll::Nv12Frame(frame) => Ok(Self::Nv12(frame)),
+            DecodePoll::Yuv420Frame(frame) => Ok(Self::Yuv420(frame)),
             DecodePoll::DmabufFrame(frame) => Ok(Self::Dmabuf(frame)),
             _ => bail!("expected complete Video publication"),
         }
@@ -705,7 +719,7 @@ impl PresentedVideoFrame {
     pub fn into_event(self) -> DecodePoll {
         match self {
             Self::Rgba(frame) => DecodePoll::Frame(frame),
-            Self::Nv12(frame) => DecodePoll::Nv12Frame(frame),
+            Self::Yuv420(frame) => DecodePoll::Yuv420Frame(frame),
             Self::Dmabuf(frame) => DecodePoll::DmabufFrame(frame),
         }
     }
@@ -713,34 +727,34 @@ impl PresentedVideoFrame {
     fn into_rgba(self) -> Result<VideoFrame> {
         match self {
             Self::Rgba(frame) => Ok(frame),
-            Self::Nv12(_) | Self::Dmabuf(_) => bail!("RGBA-only consumer received NV12"),
+            Self::Yuv420(_) | Self::Dmabuf(_) => bail!("RGBA-only consumer received YUV 4:2:0"),
         }
     }
     pub fn pts(&self) -> Duration {
         match self {
             Self::Rgba(f) => f.pts,
-            Self::Nv12(f) => f.pts,
+            Self::Yuv420(f) => f.pts,
             Self::Dmabuf(f) => f.pts,
         }
     }
     pub fn duration(&self) -> Duration {
         match self {
             Self::Rgba(f) => f.duration,
-            Self::Nv12(f) => f.duration,
+            Self::Yuv420(f) => f.duration,
             Self::Dmabuf(f) => f.duration,
         }
     }
     pub fn source_pts(&self) -> i64 {
         match self {
             Self::Rgba(f) => f.source_pts,
-            Self::Nv12(f) => f.source_pts,
+            Self::Yuv420(f) => f.source_pts,
             Self::Dmabuf(f) => f.source_pts,
         }
     }
     pub fn extent(&self) -> [u32; 2] {
         match self {
             Self::Rgba(f) => [f.width, f.height],
-            Self::Nv12(f) => [f.width, f.height],
+            Self::Yuv420(f) => [f.width, f.height],
             Self::Dmabuf(f) => [f.width, f.height],
         }
     }
@@ -751,8 +765,8 @@ impl PresentedVideoFrame {
     ) -> std::result::Result<(), wlr_render::RenderError> {
         match self {
             Self::Rgba(f) => renderer.upload(gpu, view(&f)),
-            Self::Nv12(f) => {
-                let view = nv12_view(&f)
+            Self::Yuv420(f) => {
+                let view = yuv420_view(&f)
                     .map_err(|error| wlr_render::RenderError::Input(error.to_string()))?;
                 renderer.upload_yuv420(gpu, view)
             }
@@ -797,7 +811,7 @@ fn upload_dmabuf(
         extent: [frame.width, frame.height],
         modifier: frame.modifier,
         planes: [plane(0)?, plane(1)?],
-        color: wlr_content::Yuv420Color::BT709_LIMITED,
+        color: yuv420_color(frame.color),
     };
     // SAFETY: These are the unmodified layouts exported by the VA-API helper
     // after av_hwframe_map synchronizes decode. The same frame owns the Release
@@ -805,8 +819,9 @@ fn upload_dmabuf(
     unsafe { renderer.upload_nv12_dmabuf(gpu, view, Box::new(Arc::clone(&frame))) }
 }
 /// Where eligible video is converted to packed RGB. `Gpu` (default) asks the decoder
-/// for NV12 and converts in a shader; the decoder itself keeps CPU RGBA for any stream
-/// outside the strict BT.709 limited 4:2:0 profile, and the actual output is logged.
+/// for 4:2:0 planes (NV12, or P010 when the GPU samples 16-bit planes) and converts
+/// in a shader; the decoder itself keeps CPU RGBA for any stream outside the 8/10-bit
+/// SDR 4:2:0 profile, and the actual output is logged.
 /// `Cpu` always converts on the CPU (FFmpeg colorspace/swscale).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum VideoColor {
@@ -828,7 +843,7 @@ impl VideoColor {
             Self::Cpu => "cpu",
         }
     }
-    /// The commands whose Video playback has an NV12-capable route.
+    /// The commands whose Video playback has a 4:2:0-capable route.
     pub fn applies_to(command: &str) -> bool {
         matches!(
             command,
@@ -837,7 +852,7 @@ impl VideoColor {
     }
 }
 
-/// Whether this run requests NV12 output, with or without the audio-master clock.
+/// Whether this run requests 4:2:0 output, with or without the audio-master clock.
 pub fn gpu_color_mode(color: VideoColor, command: &str, is_video: bool) -> bool {
     color == VideoColor::Gpu && is_video && VideoColor::applies_to(command)
 }
@@ -933,7 +948,7 @@ impl VideoPlayback {
             match self.decoder.poll_frame()? {
                 DecodePoll::Pending => break,
                 event @ (DecodePoll::Frame(_)
-                | DecodePoll::Nv12Frame(_)
+                | DecodePoll::Yuv420Frame(_)
                 | DecodePoll::DmabufFrame(_)) => {
                     let frame = PresentedVideoFrame::from_event(event)?;
                     wlr_platform::bench::count(wlr_platform::bench::Counter::VideoFramesDecoded);
@@ -996,7 +1011,7 @@ impl VideoPlayback {
         loop {
             match self.decoder.poll_frame()? {
                 DecodePoll::Pending => std::thread::sleep(Duration::from_millis(2)),
-                event @ (DecodePoll::Frame(_) | DecodePoll::Nv12Frame(_)) => {
+                event @ (DecodePoll::Frame(_) | DecodePoll::Yuv420Frame(_)) => {
                     let frame = PresentedVideoFrame::from_event(event)?;
                     if frame.pts() > time {
                         return selected.context("no video frame at requested time");
@@ -1274,8 +1289,8 @@ mod measurements {
         let mut last_pts = Duration::ZERO;
         loop {
             match decoder.poll_frame().unwrap() {
-                DecodePoll::Nv12Frame(_) | DecodePoll::DmabufFrame(_) => {
-                    panic!("RGBA-only test received NV12")
+                DecodePoll::Yuv420Frame(_) | DecodePoll::DmabufFrame(_) => {
+                    panic!("RGBA-only test received YUV 4:2:0")
                 }
                 DecodePoll::Pending => {
                     pending += 1;
@@ -1366,23 +1381,59 @@ mod measurements {
 #[path = "video_audio_tests.rs"]
 mod audio_tests;
 
+/// The renderer's colour contract for a decoded stream: the one mapping from the
+/// decoder's colour vocabulary to the renderer's.
+fn yuv420_color(color: wlr_video::ResolvedYuvColor) -> wlr_content::Yuv420Color {
+    use wlr_content::{YuvMatrix, YuvPrimaries, YuvRange, YuvTransfer};
+    wlr_content::Yuv420Color {
+        matrix: match color.matrix {
+            wlr_video::YuvMatrix::Bt709 => YuvMatrix::Bt709,
+            wlr_video::YuvMatrix::Smpte170m | wlr_video::YuvMatrix::Bt470bg => YuvMatrix::Bt601,
+            wlr_video::YuvMatrix::Bt2020Ncl => YuvMatrix::Bt2020Ncl,
+        },
+        range: match color.range {
+            wlr_video::YuvRange::Limited => YuvRange::Limited,
+            wlr_video::YuvRange::Full => YuvRange::Full,
+        },
+        transfer: match color.transfer {
+            wlr_video::YuvTransfer::Bt709 => YuvTransfer::Bt709,
+            wlr_video::YuvTransfer::Smpte170m => YuvTransfer::Smpte170m,
+            wlr_video::YuvTransfer::Gamma28 => YuvTransfer::Gamma28,
+            wlr_video::YuvTransfer::Srgb => YuvTransfer::Srgb,
+            wlr_video::YuvTransfer::Bt2020_10 => YuvTransfer::Bt2020_10,
+            wlr_video::YuvTransfer::Bt2020_12 => YuvTransfer::Bt2020_12,
+        },
+        primaries: match color.primaries {
+            wlr_video::YuvPrimaries::Bt709 => YuvPrimaries::Bt709,
+            wlr_video::YuvPrimaries::Smpte170m => YuvPrimaries::Smpte170m,
+            wlr_video::YuvPrimaries::Bt470bg => YuvPrimaries::Bt470bg,
+            wlr_video::YuvPrimaries::Bt2020 => YuvPrimaries::Bt2020,
+        },
+    }
+}
+
 /// Borrow both validated planes without copying or treating YUV as encoded RGB.
 /// This is used only by callers explicitly selecting the GPU-color output mode.
-/// The decoder emits NV12 only for BT.709 limited-range sources.
-pub fn nv12_view(frame: &wlr_video::VideoNv12Frame) -> Result<wlr_content::CpuYuv420FrameView<'_>> {
+pub fn yuv420_view(
+    frame: &wlr_video::VideoYuv420Frame,
+) -> Result<wlr_content::CpuYuv420FrameView<'_>> {
     frame.validate()?;
-    let y_len = usize::try_from(u64::from(frame.width) * u64::from(frame.height))?;
-    let (y, uv) = frame.bytes.split_at(y_len);
+    let format = match frame.format {
+        wlr_video::Yuv420Format::Nv12 => wlr_content::Yuv420Format::Nv12,
+        wlr_video::Yuv420Format::P010 => wlr_content::Yuv420Format::P010,
+    };
+    let row = frame.width as usize * format.sample_bytes();
+    let (y, uv) = frame.bytes.split_at(row * frame.height as usize);
     Ok(wlr_content::CpuYuv420FrameView {
         y,
         uv,
         width: frame.width,
         height: frame.height,
-        y_stride: frame.width as usize,
-        uv_stride: frame.width as usize,
+        y_stride: row,
+        uv_stride: row,
         timestamp: frame.pts,
-        format: wlr_content::Yuv420Format::Nv12,
-        color: wlr_content::Yuv420Color::BT709_LIMITED,
+        format,
+        color: yuv420_color(frame.color),
     })
 }
 
@@ -1395,7 +1446,7 @@ pub fn upload_decoded_frame(
 ) -> Result<bool> {
     match event {
         DecodePoll::Frame(frame) => renderer.upload(gpu, view(frame))?,
-        DecodePoll::Nv12Frame(frame) => renderer.upload_yuv420(gpu, nv12_view(frame)?)?,
+        DecodePoll::Yuv420Frame(frame) => renderer.upload_yuv420(gpu, yuv420_view(frame)?)?,
         DecodePoll::DmabufFrame(_) => bail!("capture received a hardware video frame"),
         DecodePoll::Pending | DecodePoll::Eof => return Ok(false),
     }
@@ -1450,8 +1501,10 @@ mod gpu_color_proof {
     fn gpu_color_publication_moves_planes_without_relabeling() {
         let bytes = vec![17; 6];
         let address = bytes.as_ptr();
-        let event = DecodePoll::Nv12Frame(wlr_video::VideoNv12Frame {
+        let event = DecodePoll::Yuv420Frame(wlr_video::VideoYuv420Frame {
             bytes: bytes.into(),
+            format: wlr_video::Yuv420Format::Nv12,
+            color: wlr_video::ResolvedYuvColor::BT709_LIMITED,
             width: 2,
             height: 2,
             pts: Duration::from_millis(20),
@@ -1462,11 +1515,11 @@ mod gpu_color_proof {
         assert_eq!(frame.pts(), Duration::from_millis(20));
         assert_eq!(frame.source_pts(), -10_000_000);
         let event = frame.into_event();
-        let DecodePoll::Nv12Frame(frame) = event else {
+        let DecodePoll::Yuv420Frame(frame) = event else {
             panic!("wrong publication format")
         };
         assert_eq!(frame.bytes.as_ptr(), address);
-        assert!(PresentedVideoFrame::Nv12(frame).into_rgba().is_err());
+        assert!(PresentedVideoFrame::Yuv420(frame).into_rgba().is_err());
         assert!(PresentedVideoFrame::from_event(DecodePoll::Eof).is_err());
     }
     fn collect(decoder: &mut VideoDecoder) -> Result<Vec<DecodePoll>> {
@@ -1604,7 +1657,7 @@ mod gpu_color_proof {
         let gpu = wlr_render::Gpu::new(wlr_render::Gpu::instance(), None)?;
         let mut renderer = wlr_render::FrameRenderer::new(&gpu, wgpu::TextureFormat::Rgba8Unorm)?;
         for output in [
-            wlr_video::VideoOutput::Nv12Bt709Limited,
+            wlr_video::VideoOutput::Yuv420 { p010: false },
             wlr_video::VideoOutput::RgbaSrgb,
         ] {
             let mut decoder = VideoDecoder::open_with_output(
@@ -1625,8 +1678,8 @@ mod gpu_color_proof {
                     for (index, event) in frames.iter().enumerate() {
                         let authored = if cycle == 2 { 1 } else { index };
                         let (pts, source, duration) = match event {
-                            DecodePoll::Nv12Frame(frame) => {
-                                assert_eq!(output, wlr_video::VideoOutput::Nv12Bt709Limited);
+                            DecodePoll::Yuv420Frame(frame) => {
+                                assert_eq!(output, wlr_video::VideoOutput::Yuv420 { p010: false });
                                 frame.validate()?;
                                 assert_eq!(frame.bytes.len(), 6144);
                                 assert_eq!(
@@ -1678,7 +1731,7 @@ mod gpu_color_proof {
         let mut live = LiveVideoPlayback::new_with_output(
             File::open(&path)?,
             None,
-            wlr_video::VideoOutput::Nv12Bt709Limited,
+            wlr_video::VideoOutput::Yuv420 { p010: false },
         )?;
         let result = (|| -> Result<()> {
             let deadline = Instant::now() + Duration::from_secs(5);
@@ -1687,7 +1740,7 @@ mod gpu_color_proof {
                 if let Some(frame) =
                     live.poll_output(Duration::from_millis(count * 20), renderer.publication())?
                 {
-                    assert!(matches!(&frame, PresentedVideoFrame::Nv12(_)));
+                    assert!(matches!(&frame, PresentedVideoFrame::Yuv420(_)));
                     assert!(live.upload_frame(frame, &mut renderer, &gpu)?);
                     check_rgb(&renderer.capture(&gpu, [64, 64])?, count as usize);
                     count += 1;

@@ -31,9 +31,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         break;
                     }
                 }
-                DecodePoll::Nv12Frame(_) => {
+                DecodePoll::Yuv420Frame(_) => {
                     return Err(wlr_video::VideoError::Protocol(
-                        "RGBA-only evidence mode received NV12",
+                        "RGBA-only evidence mode received YUV 4:2:0",
                     )
                     .into());
                 }
