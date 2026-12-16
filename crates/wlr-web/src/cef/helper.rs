@@ -2751,25 +2751,27 @@ fn run_cef(arguments: &[String], abi_only: bool, browser_process: bool) -> Resul
         }
     }
     diagnostic(format_args!("CEF135: initialize returned {initialized}"));
-    let outcome = run_browser(
-        api,
-        &view,
-        roots.client(),
-        BrowserPipes {
-            input: &mut input,
-            paint: &mut output,
-            audio: pcm_output.as_mut(),
-            frames: {
-                let mut sender = crate::cef_frames::FrameSender::new(frame_output, epoch);
-                sender.trace(process.transfer_trace);
-                sender
-            },
-        },
-        lifetime,
-        frame_rate,
-        &mut asset_server,
-    );
-    // SAFETY: browser close is completed by run_browser before successful return;
+    let frames = {
+        let mut sender = crate::cef_frames::FrameSender::new(frame_output, epoch);
+        sender.trace(process.transfer_trace);
+        sender
+    };
+    let outcome = ViewLoop::create_browser(api, &view, roots.client(), frame_rate, frames)
+        .and_then(|page| {
+            run_process(
+                api,
+                &process,
+                page,
+                ProcessPipes {
+                    control: &mut input,
+                    status: &mut output,
+                    audio: pcm_output.as_mut(),
+                },
+                lifetime,
+                &mut asset_server,
+            )
+        });
+    // SAFETY: browser close is completed by run_process before successful return;
     // all view roots/View/Library stay alive throughout shutdown. This executes
     // on the original initialization thread, and no later CEF function is called.
     unsafe {
@@ -3954,338 +3956,367 @@ fn tick_spectrum(api: &CefApi, view: &View) -> Result<(), WebError> {
     Ok(())
 }
 
-struct BrowserPipes<'a> {
-    input: &'a mut File,
-    paint: &'a mut File,
-    audio: Option<&'a mut File>,
+/// The pending error of the helper loop and the stop it raises. Each site keeps its own
+/// precedence: `replace` overwrites an earlier error, `keep` preserves the first one.
+struct LoopFault<'a> {
+    stopping: &'a AtomicBool,
+    error: Option<WebError>,
+}
+
+impl LoopFault<'_> {
+    fn stop(&self) {
+        self.stopping.store(true, Ordering::Release);
+    }
+    fn replace(&mut self, error: WebError) {
+        self.error = Some(error);
+        self.stop();
+    }
+    fn keep(&mut self, error: WebError) {
+        self.error.get_or_insert(error);
+        self.stop();
+    }
+}
+
+/// What the fd3 parser does with its buffer after a view handled the message at its head.
+enum ControlStep {
+    /// The message is incomplete: keep the bytes until the next read.
+    Wait,
+    /// Drop this many bytes and parse the next message.
+    Next(usize),
+    /// Drop this many bytes and stop parsing for this turn.
+    Halt(usize),
+    /// Discard the whole buffer and stop parsing for this turn.
+    Reject,
+}
+
+/// Loop state of one browser page: its frame channel, control assemblers, pointer, activity
+/// handshake and readiness bookkeeping. It reads no control pipe and owns no status pipe.
+struct ViewLoop<'a> {
+    view: &'a View,
+    observer_registration: Option<Ref<cef_registration_t>>,
+    readiness_revision: u64,
+    last_damage_request: u64,
+    last_geometry: Option<(u64, bool, u64)>,
+    geometry_reports: u32,
+    property_status_sent: Option<(
+        crate::cef_property_state::Ticket,
+        crate::cef_property_state::Outcome,
+    )>,
+    activity_input: Option<PendingActivity>,
+    activity_serial: u64,
+    activity_reply: Option<Header>,
+    activity_release_sent: bool,
+    initial_ready: Option<Instant>,
+    close_requested: bool,
+    /// A media update completed by this turn's controls, applied at the end of the turn.
+    media_update: Option<crate::cef_media_wire::Encoded>,
+    pointer: crate::cef_pointer::Native,
+    media_chunks: crate::cef_media_wire::Assembly,
+    property_chunks: crate::cef_property_wire::Assembly,
     frames: crate::cef_frames::FrameSender,
 }
 
-fn run_browser(
-    api: &CefApi,
-    view: &View,
-    client: *mut cef_client_t,
-    pipes: BrowserPipes<'_>,
-    lifetime: Option<Duration>,
-    frame_rate: WindowlessFrameRate,
-    asset_server: &mut AssetServer,
-) -> Result<(), WebError> {
-    let BrowserPipes {
-        input,
-        paint: output,
-        audio: mut pcm_output,
-        mut frames,
-    } = pipes;
-    // SAFETY: generated C POD window/browser settings have documented zero defaults.
-    let mut window: cef_window_info_t = unsafe { mem::zeroed() };
-    window.size = mem::size_of::<cef_window_info_t>();
-    window.windowless_rendering_enabled = 1;
-    window.shared_texture_enabled = i32::from(view.process.gpu_capture.is_some());
-    window.runtime_style = 2;
-    // SAFETY: generated C POD with size initialized immediately.
-    let mut browser_settings: cef_browser_settings_t = unsafe { mem::zeroed() };
-    browser_settings.size = mem::size_of::<cef_browser_settings_t>();
-    let WindowlessFrameRate {
-        configured,
-        effective,
-    } = frame_rate;
-    browser_settings.windowless_frame_rate = effective as i32;
-    if effective == configured {
-        diagnostic(format_args!("CEF135 windowless_frame_rate={effective}"));
-    } else {
+impl<'a> ViewLoop<'a> {
+    fn create_browser(
+        api: &CefApi,
+        view: &'a View,
+        client: *mut cef_client_t,
+        frame_rate: WindowlessFrameRate,
+        frames: crate::cef_frames::FrameSender,
+    ) -> Result<Self, WebError> {
+        // SAFETY: generated C POD window/browser settings have documented zero defaults.
+        let mut window: cef_window_info_t = unsafe { mem::zeroed() };
+        window.size = mem::size_of::<cef_window_info_t>();
+        window.windowless_rendering_enabled = 1;
+        window.shared_texture_enabled = i32::from(view.process.gpu_capture.is_some());
+        window.runtime_style = 2;
+        // SAFETY: generated C POD with size initialized immediately.
+        let mut browser_settings: cef_browser_settings_t = unsafe { mem::zeroed() };
+        browser_settings.size = mem::size_of::<cef_browser_settings_t>();
+        let WindowlessFrameRate {
+            configured,
+            effective,
+        } = frame_rate;
+        browser_settings.windowless_frame_rate = effective as i32;
+        if effective == configured {
+            diagnostic(format_args!("CEF135 windowless_frame_rate={effective}"));
+        } else {
+            diagnostic(format_args!(
+                "CEF135 windowless_frame_rate={effective} configured={configured}"
+            ));
+        }
+        browser_settings.background_color = 0xff000000;
+        let url = &view.target_url;
+        let (_url_backing, url) = text(url);
+        // SAFETY: verified generated API, initialized main thread, live stable retained
+        // client root. CEF copies window/settings/url during this async creation call.
+        // SAFETY: preserve the Rust client root while transferring an additional CAPI argument reference.
+        unsafe {
+            add_ref::<cef_client_t>(client.cast());
+        }
+        // SAFETY: initialized UI thread, verified ABI/PODs and the retained transferred client reference above.
+        if unsafe {
+            (api.cef_browser_host_create_browser)(
+                &window,
+                client,
+                &url,
+                &browser_settings,
+                ptr::null_mut(),
+                ptr::null_mut(),
+            )
+        } == 0
+        {
+            if let Some(capture) = &view.process.gpu_capture {
+                capture.fail(CopyFault::Startup);
+            }
+            return Err(WebError::Browser("CEF browser creation refused".into()));
+        }
         diagnostic(format_args!(
-            "CEF135 windowless_frame_rate={effective} configured={configured}"
+            "CEF135: browser creation accepted, pumping UI loop"
+        ));
+        Ok(Self {
+            view,
+            observer_registration: None,
+            readiness_revision: view
+                .readiness
+                .lock()
+                .unwrap_or_else(|_| std::process::abort())
+                .revision(),
+            last_damage_request: view.force_full.load(Ordering::Acquire),
+            last_geometry: None,
+            geometry_reports: 0,
+            property_status_sent: None,
+            activity_input: None,
+            activity_serial: 0,
+            activity_reply: None,
+            activity_release_sent: false,
+            initial_ready: None,
+            close_requested: false,
+            media_update: None,
+            pointer: crate::cef_pointer::Native::default(),
+            media_chunks: crate::cef_media_wire::Assembly::default(),
+            property_chunks: crate::cef_property_wire::Assembly::default(),
+            frames,
+        })
+    }
+
+    fn report_transfer(&self) {
+        let view = self.view;
+        let m = {
+            let pool = view.pool.lock().unwrap_or_else(|_| std::process::abort());
+            pool.metrics
+        };
+        diagnostic(format_args!(
+            "CEF-transfer side=OnPaint elapsed_ns={} callbacks={} lock_drop={} no_buffer={} snapshots={} rect_area_sum={} bbox_area={} canvas_area={} invalid_damage={} full_copy_bytes={} full_copy_ns={} pending_replacements={} forced_full={}",
+            view.process.started.elapsed().as_nanos(),
+            view.paint_callbacks.load(Ordering::Relaxed),
+            view.paint_lock_drop.load(Ordering::Relaxed),
+            view.paint_no_buffer.load(Ordering::Relaxed),
+            m.snapshots,
+            m.rect_area_sum,
+            m.bbox_area,
+            m.canvas_area,
+            m.invalid_damage,
+            m.copy_bytes,
+            m.copy_ns,
+            m.pending_replacements,
+            m.forced_full
         ));
     }
-    browser_settings.background_color = 0xff000000;
-    let url = &view.target_url;
-    let (_url_backing, url) = text(url);
-    // SAFETY: verified generated API, initialized main thread, live stable retained
-    // client root. CEF copies window/settings/url during this async creation call.
-    // SAFETY: preserve the Rust client root while transferring an additional CAPI argument reference.
-    unsafe {
-        add_ref::<cef_client_t>(client.cast());
+
+    fn watch_document(&self, server: &mut AssetServer) {
+        let navigation = self
+            .view
+            .navigation
+            .lock()
+            .unwrap_or_else(|_| std::process::abort());
+        server.watch_document(navigation.revision(), Some(navigation.url()));
     }
-    // SAFETY: initialized UI thread, verified ABI/PODs and the retained transferred client reference above.
-    if unsafe {
-        (api.cef_browser_host_create_browser)(
-            &window,
-            client,
-            &url,
-            &browser_settings,
-            ptr::null_mut(),
-            ptr::null_mut(),
-        )
-    } == 0
-    {
-        if let Some(capture) = &view.process.gpu_capture {
-            capture.fail(CopyFault::Startup);
-        }
-        return Err(WebError::Browser("CEF browser creation refused".into()));
+
+    fn accept_document_response(&self, response: crate::cef_http::DocumentResponse) {
+        *self
+            .view
+            .document_response
+            .lock()
+            .unwrap_or_else(|_| std::process::abort()) = Some(response);
     }
-    diagnostic(format_args!(
-        "CEF135: browser creation accepted, pumping UI loop"
-    ));
-    let mut property_chunks = crate::cef_property_wire::Assembly::default();
-    let mut media_chunks = crate::cef_media_wire::Assembly::default();
-    let mut pointer = crate::cef_pointer::Native::default();
-    let mut control_bytes = Vec::with_capacity(crate::audio::SPECTRUM_CONTROL_BYTES * 16);
-    let mut sending_audio = crate::cef_pcm_wire::PcmSender::new();
-    let started = Instant::now();
-    let deadline = lifetime.map(|duration| started + duration);
-    let mut last_control = started;
-    let mut last_heartbeat = started;
-    let mut property_status_sent = None;
-    let mut activity_input = None;
-    let mut initial_ready = None;
-    let mut activity_serial = 0u64;
-    let mut activity_reply: Option<Header> = None;
-    let mut activity_release_sent = false;
-    let mut last_transfer_report = started;
-    let mut phases = UiPhases::new(view.process.transfer_trace, view.process.started);
-    let mut last_damage_request = view.force_full.load(Ordering::Acquire);
-    let mut close_started = None;
-    let mut last_geometry = None;
-    let mut geometry_reports = 0;
-    // Clamped PCM is reported at most every 10 s, never as a fault.
-    let mut clamp_report: (u64, Option<Instant>) = (0, None);
-    let mut close_requested = false;
-    let mut fault = None;
-    let mut observer_registration: Option<Ref<cef_registration_t>> = None;
-    let mut readiness_revision = view
-        .readiness
-        .lock()
-        .unwrap_or_else(|_| std::process::abort())
-        .revision();
-    loop {
-        let mut phase = phases.start();
-        let turn_started = phase;
-        if view.process.transfer_trace && last_transfer_report.elapsed() >= Duration::from_secs(5) {
-            if let Some(capture) = &view.process.gpu_capture {
-                diagnostic(format_args!(
-                    "CEF accelerated paint rejected={}",
-                    capture.rejected.load(Ordering::Relaxed)
-                ));
-            }
-            let m = {
-                let pool = view.pool.lock().unwrap_or_else(|_| std::process::abort());
-                pool.metrics
-            };
-            diagnostic(format_args!(
-                "CEF-transfer side=OnPaint elapsed_ns={} callbacks={} lock_drop={} no_buffer={} snapshots={} rect_area_sum={} bbox_area={} canvas_area={} invalid_damage={} full_copy_bytes={} full_copy_ns={} pending_replacements={} forced_full={}",
-                view.process.started.elapsed().as_nanos(),
-                view.paint_callbacks.load(Ordering::Relaxed),
-                view.paint_lock_drop.load(Ordering::Relaxed),
-                view.paint_no_buffer.load(Ordering::Relaxed),
-                m.snapshots,
-                m.rect_area_sum,
-                m.bbox_area,
-                m.canvas_area,
-                m.invalid_damage,
-                m.copy_bytes,
-                m.copy_ns,
-                m.pending_replacements,
-                m.forced_full
-            ));
-            if let Some(now) = phase {
-                phases.report(now, diagnostic);
-            }
-            last_transfer_report = Instant::now();
-        }
-        phases.finish(UiPhase::Report, &mut phase);
-        {
-            let server = &mut *asset_server;
-            let navigation = view
-                .navigation
-                .lock()
-                .unwrap_or_else(|_| std::process::abort());
-            server.watch_document(navigation.revision(), Some(navigation.url()));
-            drop(navigation);
-            if let Err(error) = server.tick() {
-                fault = Some(error);
-                view.process.stopping.store(true, Ordering::Release);
-            }
-            if let Some(response) = server.take_document_response() {
-                *view
-                    .document_response
-                    .lock()
-                    .unwrap_or_else(|_| std::process::abort()) = Some(response);
-            }
-        }
-        phases.finish(UiPhase::Asset, &mut phase);
-        // SAFETY: called on CEF initialization/main UI thread while runtime is live.
-        unsafe {
-            (api.cef_do_message_loop_work)();
-        }
-        phases.finish(UiPhase::Pump, &mut phase);
+
+    fn apply_readiness_revision(&mut self, fault: &mut LoopFault<'_>) {
+        let view = self.view;
         let revision = view
             .readiness
             .lock()
             .unwrap_or_else(|_| std::process::abort())
             .revision();
-        if revision != readiness_revision {
-            readiness_revision = revision;
-            view.activation
-                .lock()
-                .unwrap_or_else(|_| std::process::abort())
-                .cancel_view(view.process.started.elapsed());
-            frames.discard_unpublished();
-            let document = view.document_revision.load(Ordering::Acquire);
-            if document != 0
-                && let Err(error) = frames.document_pending(
-                    view.generation.load(Ordering::Acquire),
-                    document,
-                    view.property_revision.load(Ordering::Acquire),
-                )
-            {
-                fault = Some(error);
-                view.process.stopping.store(true, Ordering::Release);
-            }
+        if revision == self.readiness_revision {
+            return;
         }
-        if !view.process.stopping.load(Ordering::Acquire) {
-            if observer_registration.is_none() && !view.browser.load(Ordering::Acquire).is_null() {
-                with_host(view, |host| {
-                    // SAFETY: exact generated API13500 method, UI-thread live host.
-                    // Observer argument transfers an additional ref; the root stays
-                    // alive through shutdown. Returned registration is owned +1.
-                    unsafe {
-                        if let Some(add) = (*host).add_dev_tools_message_observer {
-                            let observer = view.observer.load(Ordering::Acquire);
-                            add_ref::<cef_dev_tools_message_observer_t>(observer.cast());
-                            observer_registration = Ref::owned(add(host, observer));
-                        }
-                    }
-                });
-                if view.process.transfer_trace && observer_registration.is_some() {
-                    // Log.enable includes stored entries, covering early startup
-                    // errors before registration. Runtime enables subsequent errors.
-                    // Share the capture allocator: CEF may remap reused/negative IDs.
-                    for (domain, method) in ["Log.enable", "Runtime.enable"].into_iter().enumerate()
-                    {
-                        let id = view
-                            .readiness
-                            .lock()
-                            .unwrap_or_else(|_| std::process::abort())
-                            .reserve_id();
-                        let Some(id) = id else {
-                            break;
-                        };
-                        view.startup_diagnostic
-                            .lock()
-                            .unwrap_or_else(|_| std::process::abort())
-                            .enabling(domain, id);
-                        let message = format!("{{\"id\":{id},\"method\":\"{method}\"}}");
-                        let mut sent = false;
-                        with_host(view, |host| {
-                            // SAFETY: live UI-thread host and borrowed message bytes.
-                            unsafe {
-                                sent = (*host).send_dev_tools_message.is_some_and(|send| {
-                                    send(host, message.as_ptr().cast(), message.len()) != 0
-                                });
-                            }
-                        });
-                        diagnostic(format_args!(
-                            "CEF startup diagnostic enable method={method} id={id} sent={sent}"
-                        ));
+        self.readiness_revision = revision;
+        view.activation
+            .lock()
+            .unwrap_or_else(|_| std::process::abort())
+            .cancel_view(view.process.started.elapsed());
+        self.frames.discard_unpublished();
+        let document = view.document_revision.load(Ordering::Acquire);
+        if document != 0
+            && let Err(error) = self.frames.document_pending(
+                view.generation.load(Ordering::Acquire),
+                document,
+                view.property_revision.load(Ordering::Acquire),
+            )
+        {
+            fault.replace(error);
+        }
+    }
+
+    fn tick_readiness(&mut self, fault: &mut LoopFault<'_>) {
+        let view = self.view;
+        if self.observer_registration.is_none() && !view.browser.load(Ordering::Acquire).is_null() {
+            let mut registration = None;
+            with_host(view, |host| {
+                // SAFETY: exact generated API13500 method, UI-thread live host.
+                // Observer argument transfers an additional ref; the root stays
+                // alive through shutdown. Returned registration is owned +1.
+                unsafe {
+                    if let Some(add) = (*host).add_dev_tools_message_observer {
+                        let observer = view.observer.load(Ordering::Acquire);
+                        add_ref::<cef_dev_tools_message_observer_t>(observer.cast());
+                        registration = Ref::owned(add(host, observer));
                     }
                 }
-                if observer_registration.is_none() {
-                    view.readiness
+            });
+            self.observer_registration = registration;
+            if view.process.transfer_trace && self.observer_registration.is_some() {
+                // Log.enable includes stored entries, covering early startup
+                // errors before registration. Runtime enables subsequent errors.
+                // Share the capture allocator: CEF may remap reused/negative IDs.
+                for (domain, method) in ["Log.enable", "Runtime.enable"].into_iter().enumerate() {
+                    let id = view
+                        .readiness
                         .lock()
                         .unwrap_or_else(|_| std::process::abort())
-                        .fail("CEF DevTools observer registration failed");
-                }
-            }
-            if view.process.transfer_trace {
-                let startup_report = view
-                    .startup_diagnostic
-                    .lock()
-                    .unwrap_or_else(|_| std::process::abort())
-                    .report();
-                if let Some(report) = startup_report {
-                    diagnostic(format_args!("{report}"));
-                }
-            }
-            let request = {
-                let free_buffers = view
-                    .pool
-                    .lock()
-                    .unwrap_or_else(|_| std::process::abort())
-                    .free
-                    .len();
-                let (activity_engaged, paused) = {
-                    let activity = view
-                        .activity
+                        .reserve_id();
+                    let Some(id) = id else {
+                        break;
+                    };
+                    view.startup_diagnostic
                         .lock()
-                        .unwrap_or_else(|_| std::process::abort());
-                    (activity.engaged(), activity.paused())
-                };
-                let mut ready = view
-                    .readiness
+                        .unwrap_or_else(|_| std::process::abort())
+                        .enabling(domain, id);
+                    let message = format!("{{\"id\":{id},\"method\":\"{method}\"}}");
+                    let mut sent = false;
+                    with_host(view, |host| {
+                        // SAFETY: live UI-thread host and borrowed message bytes.
+                        unsafe {
+                            sent = (*host).send_dev_tools_message.is_some_and(|send| {
+                                send(host, message.as_ptr().cast(), message.len()) != 0
+                            });
+                        }
+                    });
+                    diagnostic(format_args!(
+                        "CEF startup diagnostic enable method={method} id={id} sent={sent}"
+                    ));
+                }
+            }
+            if self.observer_registration.is_none() {
+                view.readiness
+                    .lock()
+                    .unwrap_or_else(|_| std::process::abort())
+                    .fail("CEF DevTools observer registration failed");
+            }
+        }
+        if view.process.transfer_trace {
+            let startup_report = view
+                .startup_diagnostic
+                .lock()
+                .unwrap_or_else(|_| std::process::abort())
+                .report();
+            if let Some(report) = startup_report {
+                diagnostic(format_args!("{report}"));
+            }
+        }
+        let request = {
+            let free_buffers = view
+                .pool
+                .lock()
+                .unwrap_or_else(|_| std::process::abort())
+                .free
+                .len();
+            let (activity_engaged, paused) = {
+                let activity = view
+                    .activity
                     .lock()
                     .unwrap_or_else(|_| std::process::abort());
-                let now = super::readiness::now();
-                let properties_ready = view
-                    .properties
-                    .lock()
-                    .unwrap_or_else(|_| std::process::abort())
-                    .capture_ready();
-                ready.tick(Tick {
-                    paused,
-                    activity_engaged,
-                    properties_ready,
-                    now,
-                    paint_floor: view.sequence.load(Ordering::Acquire),
-                    free_buffers,
-                })
+                (activity.engaged(), activity.paused())
             };
-            if let Some(request) = request {
-                #[cfg(debug_assertions)]
-                if request.capture == Capture::Seed {
-                    let _ = view.readiness_fault.old_id.compare_exchange(
-                        0,
-                        request.id,
-                        Ordering::AcqRel,
-                        Ordering::Acquire,
-                    );
-                }
-                diagnostic(format_args!(
-                    "CEF startup capture={:?} id={} revision={} generation={} presentation_feedback=unavailable",
-                    request.capture, request.id, request.revision, request.generation
-                ));
-                let message = format!(
-                    "{{\"id\":{},\"method\":\"Page.captureScreenshot\",\"params\":{{\"format\":\"png\",\"fromSurface\":true}}}}",
-                    request.id
-                );
-                let mut sent = false;
-                with_host(view, |host| {
-                    // SAFETY: generated UI-thread host copies this bounded UTF8
-                    // message during the call; no pointer/reference escapes it.
-                    unsafe {
-                        if let Some(send) = (*host).send_dev_tools_message {
-                            sent = send(host, message.as_ptr().cast(), message.len()) != 0;
-                        }
-                    }
-                });
-                if !sent {
-                    view.readiness
-                        .lock()
-                        .unwrap_or_else(|_| std::process::abort())
-                        .fail("CEF startup capture request refused");
-                }
-            }
-            let readiness_fault = view
+            let mut ready = view
                 .readiness
                 .lock()
+                .unwrap_or_else(|_| std::process::abort());
+            let now = super::readiness::now();
+            let properties_ready = view
+                .properties
+                .lock()
                 .unwrap_or_else(|_| std::process::abort())
-                .terminal_fault();
-            if let Some(readiness_fault) = readiness_fault {
-                fault = Some(WebError::Limit(readiness_fault.reason()));
-                view.process.stopping.store(true, Ordering::Release);
+                .capture_ready();
+            ready.tick(Tick {
+                paused,
+                activity_engaged,
+                properties_ready,
+                now,
+                paint_floor: view.sequence.load(Ordering::Acquire),
+                free_buffers,
+            })
+        };
+        if let Some(request) = request {
+            #[cfg(debug_assertions)]
+            if request.capture == Capture::Seed {
+                let _ = view.readiness_fault.old_id.compare_exchange(
+                    0,
+                    request.id,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                );
+            }
+            diagnostic(format_args!(
+                "CEF startup capture={:?} id={} revision={} generation={} presentation_feedback=unavailable",
+                request.capture, request.id, request.revision, request.generation
+            ));
+            let message = format!(
+                "{{\"id\":{},\"method\":\"Page.captureScreenshot\",\"params\":{{\"format\":\"png\",\"fromSurface\":true}}}}",
+                request.id
+            );
+            let mut sent = false;
+            with_host(view, |host| {
+                // SAFETY: generated UI-thread host copies this bounded UTF8
+                // message during the call; no pointer/reference escapes it.
+                unsafe {
+                    if let Some(send) = (*host).send_dev_tools_message {
+                        sent = send(host, message.as_ptr().cast(), message.len()) != 0;
+                    }
+                }
+            });
+            if !sent {
+                view.readiness
+                    .lock()
+                    .unwrap_or_else(|_| std::process::abort())
+                    .fail("CEF startup capture request refused");
             }
         }
+        let readiness_fault = view
+            .readiness
+            .lock()
+            .unwrap_or_else(|_| std::process::abort())
+            .terminal_fault();
+        if let Some(readiness_fault) = readiness_fault {
+            fault.replace(WebError::Limit(readiness_fault.reason()));
+        }
+    }
+
+    fn request_full_repaint(&mut self) {
+        let view = self.view;
         let requested = view.force_full.load(Ordering::Acquire);
-        if requested != last_damage_request
+        if requested != self.last_damage_request
             && !view.property_fence.load(Ordering::Acquire)
             && !view.process.stopping.load(Ordering::Acquire)
             && (view.document_ready.load(Ordering::Acquire)
@@ -4295,7 +4326,7 @@ fn run_browser(
                     .unwrap_or_else(|_| std::process::abort())
                     .waiting_for_draw())
         {
-            last_damage_request = requested;
+            self.last_damage_request = requested;
             with_host(view, |host| {
                 // SAFETY: UI thread live host; request a fresh full snapshot after a
                 // skipped callback even if the authored page is now static.
@@ -4306,346 +4337,277 @@ fn run_browser(
                 }
             });
         }
+    }
+
+    fn report_geometry(&mut self) {
+        let view = self.view;
         let geometry = (
             view.paint_extent.load(Ordering::Acquire),
             view.document_ready.load(Ordering::Acquire),
             view.generation.load(Ordering::Acquire),
         );
-        if geometry.0 != 0 && last_geometry != Some(geometry) {
-            last_geometry = Some(geometry);
-            if geometry_reports < 16 {
-                geometry_reports += 1;
-                let css = [
-                    view.width.load(Ordering::Acquire),
-                    view.height.load(Ordering::Acquire),
-                ];
-                let scale = view.scale120.load(Ordering::Acquire);
-                let actual = [(geometry.0 >> 32) as u32, geometry.0 as u32];
-                let expected = crate::CefViewport::new(css, scale).map(|view| view.physical_size());
-                diagnostic(format_args!(
-                    "CEF geometry elapsed={:?} CSS={css:?} scale120={scale} actualOnPaint={actual:?} expected={expected:?} document_ready={} generation={} copied_sequence={}",
-                    view.process.started.elapsed(),
-                    geometry.1,
-                    geometry.2,
-                    view.sequence.load(Ordering::Acquire)
-                ));
-            }
+        if geometry.0 == 0 || self.last_geometry == Some(geometry) {
+            return;
         }
-        let clamped = view.process.audio.clamped.load(Ordering::Relaxed);
-        if clamped > clamp_report.0
-            && clamp_report
-                .1
-                .is_none_or(|at| at.elapsed() >= Duration::from_secs(10))
-        {
+        self.last_geometry = Some(geometry);
+        if self.geometry_reports < 16 {
+            self.geometry_reports += 1;
+            let css = [
+                view.width.load(Ordering::Acquire),
+                view.height.load(Ordering::Acquire),
+            ];
+            let scale = view.scale120.load(Ordering::Acquire);
+            let actual = [(geometry.0 >> 32) as u32, geometry.0 as u32];
+            let expected = crate::CefViewport::new(css, scale).map(|view| view.physical_size());
             diagnostic(format_args!(
-                "CEF PCM clamped finite samples into [-1,1] total={clamped} stream_generation={}",
-                view.process.audio.generation.load(Ordering::Acquire)
+                "CEF geometry elapsed={:?} CSS={css:?} scale120={scale} actualOnPaint={actual:?} expected={expected:?} document_ready={} generation={} copied_sequence={}",
+                view.process.started.elapsed(),
+                geometry.1,
+                geometry.2,
+                view.sequence.load(Ordering::Acquire)
             ));
-            clamp_report = (clamped, Some(Instant::now()));
         }
-        let audio_fault = view.process.audio.fault.load(Ordering::Acquire);
-        if audio_fault != 0 {
-            let reason = PcmFault::from_code(audio_fault)
-                .map_or("CEF PCM invalid fault code", PcmFault::message);
-            diagnostic(format_args!(
-                "CEF PCM first fault code={audio_fault} stream_generation={} captured_frames={} callback_frames={}",
-                view.process.audio.generation.load(Ordering::Acquire),
-                view.process.audio.frames.load(Ordering::Acquire),
-                view.process.audio.packet_frames.load(Ordering::Acquire)
-            ));
-            fault = Some(WebError::Limit(reason));
-            view.process.stopping.store(true, Ordering::Release);
-        }
-        if let Err(error) = property_chunks.check_deadline(view.process.started.elapsed()) {
-            fault.get_or_insert(error);
-            view.process.stopping.store(true, Ordering::Release);
-        }
-        // Sample before the pipe read so time spent reading cannot expire a partial:
-        // `Assembly` judges expiry by this instant (contract test
-        // `media_poll_finish_expires_by_the_sampled_instant`). Keep this order here;
-        // no test covers it.
-        let mut media_poll = media_chunks.poll(Instant::now());
-        let mut complete_media = None;
-        let mut chunk = [0; crate::audio::SPECTRUM_CONTROL_BYTES * 16];
-        let remaining = chunk.len().saturating_sub(control_bytes.len());
-        match input.read(&mut chunk[..remaining]) {
-            Ok(0) if remaining != 0 => view.process.stopping.store(true, Ordering::Release),
-            Ok(count) => {
-                last_control = Instant::now();
-                control_bytes.extend_from_slice(&chunk[..count]);
-            }
-            Err(error) if error.kind() == ErrorKind::WouldBlock => {}
-            Err(error) => {
-                fault = Some(WebError::Io(error));
-                view.process.stopping.store(true, Ordering::Release);
-            }
-        }
-        if control_bytes.len() > crate::audio::SPECTRUM_CONTROL_BYTES * 16 {
-            fault = Some(WebError::Limit("CEF control buffer budget"));
-            view.process.stopping.store(true, Ordering::Release);
-        }
-        let mut control_drained = control_bytes.len() < chunk.len();
-        let mut pointer_count = 0;
-        if !view.process.stopping.load(Ordering::Acquire)
-            && let Err(error) = reconcile_pointer(view, &mut pointer)
-        {
-            fault.get_or_insert(error);
-            view.process.stopping.store(true, Ordering::Release);
-        }
-        while control_bytes.len() >= 4 {
-            if &control_bytes[..4] == b"WLBA" {
-                if control_bytes.len() < 24 {
-                    break;
-                }
-                let serial = u64::from_le_bytes(
-                    control_bytes[8..16]
-                        .try_into()
-                        .expect("fixed activity control"),
-                );
-                let paused = u64::from_le_bytes(
-                    control_bytes[16..24]
-                        .try_into()
-                        .expect("fixed activity control"),
-                );
-                if control_bytes[4..8] != 1u32.to_le_bytes()
-                    || !matches!(paused, 0 | 1)
-                    || serial != activity_serial.checked_add(1).unwrap_or(0)
-                    || serial == 0
-                    || activity_input.is_some()
-                {
-                    fault = Some(WebError::Limit("invalid browser activity control"));
-                    view.process.stopping.store(true, Ordering::Release);
-                    break;
-                }
-                activity_serial = serial;
-                activity_input = Some(PendingActivity {
-                    serial,
-                    paused: paused == 1,
-                    received: Instant::now(),
-                });
-                begin_activity_quiescence(view);
-                control_bytes.drain(..24);
-                continue;
-            }
-            if &control_bytes[..4] == b"WLPT" {
-                if control_bytes.len() < crate::cef_pointer::BYTES {
-                    break;
-                }
-                if pointer_count == crate::cef_pointer::TURN {
-                    control_drained = false;
-                    break;
-                }
-                let record =
-                    crate::cef_pointer::Record::decode(&control_bytes[..crate::cef_pointer::BYTES]);
-                control_bytes.drain(..crate::cef_pointer::BYTES);
-                pointer_count += 1;
-                if let Err(error) =
-                    record.and_then(|record| receive_pointer(view, &mut pointer, record))
-                {
-                    fault.get_or_insert(error);
-                    view.process.stopping.store(true, Ordering::Release);
-                    break;
-                }
-                continue;
-            }
-            if &control_bytes[..4] == b"WLPR" {
-                match property_chunks.push(&control_bytes, view.process.started.elapsed()) {
-                    Ok(Some(chunk)) => {
-                        control_bytes.drain(..chunk.consumed);
-                        if let Some((revision, bytes)) = chunk.complete
-                            && let Err(error) = view
-                                .properties
-                                .lock()
-                                .unwrap_or_else(|_| std::process::abort())
-                                .accept(revision, &bytes)
-                        {
-                            fault = Some(error);
-                            view.process.stopping.store(true, Ordering::Release);
-                            break;
-                        }
-                        continue;
-                    }
-                    Ok(None) => break,
-                    Err(error) => {
-                        fault = Some(error);
-                        view.process.stopping.store(true, Ordering::Release);
-                        control_bytes.clear();
-                        break;
-                    }
-                }
-            }
-            if &control_bytes[..4] == crate::cef_media_wire::MAGIC {
-                match media_poll.push(&control_bytes) {
-                    Ok(Some((consumed, complete))) => {
-                        control_bytes.drain(..consumed);
-                        if let Some(update) = complete {
-                            complete_media = Some(update);
-                        }
-                        continue;
-                    }
-                    Ok(None) => break,
-                    Err(error) => {
-                        fault = Some(error);
-                        view.process.stopping.store(true, Ordering::Release);
-                        break;
-                    }
-                }
-            }
-            if &control_bytes[..4] == b"WLHB" {
-                if control_bytes.len() < 24 {
-                    break;
-                }
-                if control_bytes[4..20] != [0; 16] || control_bytes[20..24] != 1u32.to_le_bytes() {
-                    fault = Some(WebError::Limit("invalid host heartbeat"));
-                    view.process.stopping.store(true, Ordering::Release);
-                    control_bytes.clear();
-                    break;
-                }
-                control_bytes.drain(..24);
-                continue;
-            }
-            if &control_bytes[..4] == b"WLVP" {
-                if control_bytes.len() < 32 {
-                    break;
-                }
-                let data = &control_bytes[..32];
-                let u32_at =
-                    |at| u32::from_le_bytes([data[at], data[at + 1], data[at + 2], data[at + 3]]);
-                let extent = [u32_at(4), u32_at(8)];
-                let scale = u32_at(24);
-                let Some(viewport) = crate::CefViewport::new(extent, scale)
-                    .ok()
-                    .filter(|_| u32_at(20) == 1 && u32_at(28) == 0)
-                else {
-                    fault = Some(WebError::Limit("invalid scaled CEF viewport control"));
-                    view.process.stopping.store(true, Ordering::Release);
-                    control_bytes.clear();
-                    break;
-                };
-                let mut generation = [0; 8];
-                generation.copy_from_slice(&data[12..20]);
-                view.resize_view(viewport, u64::from_le_bytes(generation));
-                frames.discard_unpublished();
-                with_host(view, |host| {
-                    // SAFETY: live retained browser host on its CEF UI thread; screen
-                    // info/resize are notifications, no pointer ownership transfer.
-                    unsafe {
-                        if let Some(call) = (*host).notify_screen_info_changed {
-                            call(host);
-                        }
-                        if let Some(call) = (*host).was_resized {
-                            call(host);
-                        }
-                    }
-                });
-                control_bytes.drain(..32);
-                continue;
-            }
+    }
 
-            if &control_bytes[..4] == b"WLAS" {
-                if control_bytes.len() < crate::audio::SPECTRUM_CONTROL_BYTES {
-                    break;
-                }
-                let data = &control_bytes[..crate::audio::SPECTRUM_CONTROL_BYTES];
-                let generation = u64::from_le_bytes(
-                    data[8..16]
-                        .try_into()
-                        .unwrap_or_else(|_| std::process::abort()),
-                );
-                let deadline = u64::from_le_bytes(
-                    data[16..24]
-                        .try_into()
-                        .unwrap_or_else(|_| std::process::abort()),
-                );
-                let flags = u32::from_le_bytes(
-                    data[24..28]
-                        .try_into()
-                        .unwrap_or_else(|_| std::process::abort()),
-                );
-                let mut levels = [0.0; 128];
-                for (level, bytes) in levels.iter_mut().zip(data[28..].as_chunks::<4>().0.iter()) {
-                    *level = f32::from_le_bytes(*bytes);
-                }
-                if data[4..8] != 1u32.to_le_bytes()
-                    || flags > 3
-                    || flags == 2
-                    || levels
-                        .iter()
-                        .any(|value| !value.is_finite() || *value < 0.0)
-                    || deadline > crate::audio::monotonic_nanos().saturating_add(250_000_000)
-                {
-                    fault = Some(WebError::Limit("invalid spectrum control"));
-                    view.process.stopping.store(true, Ordering::Release);
-                    control_bytes.clear();
-                    break;
-                }
-                let mut bridge = view
-                    .spectrum
-                    .lock()
-                    .unwrap_or_else(|_| std::process::abort());
-                if generation >= bridge.generation {
-                    bridge.generation = generation;
-                    bridge.levels = levels;
-                    bridge.deadline = deadline;
-                    bridge.available = flags == 3 && deadline > crate::audio::monotonic_nanos();
-                    bridge.dirty = true;
-                }
-                control_bytes.drain(..crate::audio::SPECTRUM_CONTROL_BYTES);
-                continue;
-            }
-            if control_bytes.len() < CONTROL_BYTES {
-                break;
-            }
-            let data = &control_bytes[..CONTROL_BYTES];
-            if &data[..4] != b"WLCC" || data[20..24] != 1u32.to_le_bytes() {
-                fault = Some(WebError::Browser("invalid CEF control header".into()));
-                view.process.stopping.store(true, Ordering::Release);
-                control_bytes.clear();
-                break;
-            }
-            let read_u32 = |offset| {
-                u32::from_le_bytes([
-                    data[offset],
-                    data[offset + 1],
-                    data[offset + 2],
-                    data[offset + 3],
-                ])
-            };
-            let width = read_u32(4);
-            let height = read_u32(8);
-            let mut generation = [0; 8];
-            generation.copy_from_slice(&data[12..20]);
-            if width == 0 && height == 0 {
-                view.process.stopping.store(true, Ordering::Release);
-            } else if let Ok(viewport) = cef_ipc::frame_bytes(width, height).and_then(|_| {
-                crate::CefViewport::new([width, height], view.scale120.load(Ordering::Acquire))
-            }) {
-                view.resize_view(viewport, u64::from_le_bytes(generation));
-                frames.discard_unpublished();
-                with_host(view, |host| {
-                    // SAFETY: UI thread, a retained host returned by the live browser.
-                    unsafe {
-                        if let Some(resize) = (*host).was_resized {
-                            resize(host);
-                        }
-                    }
-                });
-            } else {
-                fault = Some(WebError::Limit("invalid CEF resize extent"));
-                view.process.stopping.store(true, Ordering::Release);
-            }
-            control_bytes.drain(..CONTROL_BYTES);
-        }
-        if control_drained {
-            media_poll.finish();
-        }
-        if !view.process.stopping.load(Ordering::Acquire)
-            && let Err(error) = tick_activity(api, view, &mut activity_input, initial_ready)
+    fn check_property_deadline(&self, fault: &mut LoopFault<'_>) {
+        if let Err(error) = self
+            .property_chunks
+            .check_deadline(self.view.process.started.elapsed())
         {
-            fault = Some(error);
-            view.process.stopping.store(true, Ordering::Release);
+            fault.keep(error);
         }
-        if activity_reply.is_none() && !view.process.stopping.load(Ordering::Acquire) {
+    }
+
+    fn reconcile_pointer(&mut self, fault: &mut LoopFault<'_>) {
+        if let Err(error) = reconcile_pointer(self.view, &mut self.pointer) {
+            fault.keep(error);
+        }
+    }
+
+    /// `WLBA`: the next browser activity (pause/resume) request.
+    fn activity_control(&mut self, control: &[u8], fault: &mut LoopFault<'_>) -> ControlStep {
+        if control.len() < 24 {
+            return ControlStep::Wait;
+        }
+        let serial = u64::from_le_bytes(control[8..16].try_into().expect("fixed activity control"));
+        let paused =
+            u64::from_le_bytes(control[16..24].try_into().expect("fixed activity control"));
+        if control[4..8] != 1u32.to_le_bytes()
+            || !matches!(paused, 0 | 1)
+            || serial != self.activity_serial.checked_add(1).unwrap_or(0)
+            || serial == 0
+            || self.activity_input.is_some()
+        {
+            fault.replace(WebError::Limit("invalid browser activity control"));
+            return ControlStep::Halt(0);
+        }
+        self.activity_serial = serial;
+        self.activity_input = Some(PendingActivity {
+            serial,
+            paused: paused == 1,
+            received: Instant::now(),
+        });
+        begin_activity_quiescence(self.view);
+        ControlStep::Next(24)
+    }
+
+    /// `WLPT`: one complete pointer record.
+    fn pointer_control(&mut self, record: &[u8], fault: &mut LoopFault<'_>) -> ControlStep {
+        if let Err(error) = crate::cef_pointer::Record::decode(record)
+            .and_then(|record| receive_pointer(self.view, &mut self.pointer, record))
+        {
+            fault.keep(error);
+            return ControlStep::Halt(record.len());
+        }
+        ControlStep::Next(record.len())
+    }
+
+    /// `WLPR`: a user property chunk.
+    fn property_control(&mut self, control: &[u8], fault: &mut LoopFault<'_>) -> ControlStep {
+        let view = self.view;
+        match self
+            .property_chunks
+            .push(control, view.process.started.elapsed())
+        {
+            Ok(Some(chunk)) => {
+                if let Some((revision, bytes)) = chunk.complete
+                    && let Err(error) = view
+                        .properties
+                        .lock()
+                        .unwrap_or_else(|_| std::process::abort())
+                        .accept(revision, &bytes)
+                {
+                    fault.replace(error);
+                    return ControlStep::Halt(chunk.consumed);
+                }
+                ControlStep::Next(chunk.consumed)
+            }
+            Ok(None) => ControlStep::Wait,
+            Err(error) => {
+                fault.replace(error);
+                ControlStep::Reject
+            }
+        }
+    }
+
+    /// A media chunk, judged by the instant sampled before this turn's pipe read.
+    fn media_control(
+        &mut self,
+        control: &[u8],
+        sampled: Instant,
+        fault: &mut LoopFault<'_>,
+    ) -> ControlStep {
+        match self.media_chunks.poll(sampled).push(control) {
+            Ok(Some((consumed, complete))) => {
+                if let Some(update) = complete {
+                    self.media_update = Some(update);
+                }
+                ControlStep::Next(consumed)
+            }
+            Ok(None) => ControlStep::Wait,
+            Err(error) => {
+                fault.replace(error);
+                ControlStep::Halt(0)
+            }
+        }
+    }
+
+    /// Expires partial media chunks once every available control was parsed.
+    fn finish_media_poll(&mut self, sampled: Instant) {
+        self.media_chunks.poll(sampled).finish();
+    }
+
+    /// `WLVP`: a scaled viewport.
+    fn viewport_control(&mut self, control: &[u8], fault: &mut LoopFault<'_>) -> ControlStep {
+        if control.len() < 32 {
+            return ControlStep::Wait;
+        }
+        let data = &control[..32];
+        let u32_at = |at| u32::from_le_bytes([data[at], data[at + 1], data[at + 2], data[at + 3]]);
+        let extent = [u32_at(4), u32_at(8)];
+        let scale = u32_at(24);
+        let Some(viewport) = crate::CefViewport::new(extent, scale)
+            .ok()
+            .filter(|_| u32_at(20) == 1 && u32_at(28) == 0)
+        else {
+            fault.replace(WebError::Limit("invalid scaled CEF viewport control"));
+            return ControlStep::Reject;
+        };
+        let mut generation = [0; 8];
+        generation.copy_from_slice(&data[12..20]);
+        self.view
+            .resize_view(viewport, u64::from_le_bytes(generation));
+        self.frames.discard_unpublished();
+        with_host(self.view, |host| {
+            // SAFETY: live retained browser host on its CEF UI thread; screen
+            // info/resize are notifications, no pointer ownership transfer.
+            unsafe {
+                if let Some(call) = (*host).notify_screen_info_changed {
+                    call(host);
+                }
+                if let Some(call) = (*host).was_resized {
+                    call(host);
+                }
+            }
+        });
+        ControlStep::Next(32)
+    }
+
+    /// `WLAS`: audio spectrum levels.
+    fn spectrum_control(&self, control: &[u8], fault: &mut LoopFault<'_>) -> ControlStep {
+        if control.len() < crate::audio::SPECTRUM_CONTROL_BYTES {
+            return ControlStep::Wait;
+        }
+        let data = &control[..crate::audio::SPECTRUM_CONTROL_BYTES];
+        let generation = u64::from_le_bytes(
+            data[8..16]
+                .try_into()
+                .unwrap_or_else(|_| std::process::abort()),
+        );
+        let deadline = u64::from_le_bytes(
+            data[16..24]
+                .try_into()
+                .unwrap_or_else(|_| std::process::abort()),
+        );
+        let flags = u32::from_le_bytes(
+            data[24..28]
+                .try_into()
+                .unwrap_or_else(|_| std::process::abort()),
+        );
+        let mut levels = [0.0; 128];
+        for (level, bytes) in levels.iter_mut().zip(data[28..].as_chunks::<4>().0.iter()) {
+            *level = f32::from_le_bytes(*bytes);
+        }
+        if data[4..8] != 1u32.to_le_bytes()
+            || flags > 3
+            || flags == 2
+            || levels
+                .iter()
+                .any(|value| !value.is_finite() || *value < 0.0)
+            || deadline > crate::audio::monotonic_nanos().saturating_add(250_000_000)
+        {
+            fault.replace(WebError::Limit("invalid spectrum control"));
+            return ControlStep::Reject;
+        }
+        let mut bridge = self
+            .view
+            .spectrum
+            .lock()
+            .unwrap_or_else(|_| std::process::abort());
+        if generation >= bridge.generation {
+            bridge.generation = generation;
+            bridge.levels = levels;
+            bridge.deadline = deadline;
+            bridge.available = flags == 3 && deadline > crate::audio::monotonic_nanos();
+            bridge.dirty = true;
+        }
+        ControlStep::Next(crate::audio::SPECTRUM_CONTROL_BYTES)
+    }
+
+    /// A non-zero `WLCC` extent: resize at the current scale.
+    fn resize_control(
+        &mut self,
+        width: u32,
+        height: u32,
+        generation: u64,
+        fault: &mut LoopFault<'_>,
+    ) {
+        let view = self.view;
+        if let Ok(viewport) = cef_ipc::frame_bytes(width, height).and_then(|_| {
+            crate::CefViewport::new([width, height], view.scale120.load(Ordering::Acquire))
+        }) {
+            view.resize_view(viewport, generation);
+            self.frames.discard_unpublished();
+            with_host(view, |host| {
+                // SAFETY: UI thread, a retained host returned by the live browser.
+                unsafe {
+                    if let Some(resize) = (*host).was_resized {
+                        resize(host);
+                    }
+                }
+            });
+        } else {
+            fault.replace(WebError::Limit("invalid CEF resize extent"));
+        }
+    }
+
+    /// Advances the activity handshake. A completed transition clears the process PCM
+    /// sender and starts a new PCM epoch before its status is written to `status`.
+    fn advance_activity(
+        &mut self,
+        api: &CefApi,
+        pcm: &mut crate::cef_pcm_wire::PcmSender,
+        status: &mut File,
+        fault: &mut LoopFault<'_>,
+    ) {
+        let view = self.view;
+        if !view.process.stopping.load(Ordering::Acquire)
+            && let Err(error) =
+                tick_activity(api, view, &mut self.activity_input, self.initial_ready)
+        {
+            fault.replace(error);
+        }
+        if self.activity_reply.is_none() && !view.process.stopping.load(Ordering::Acquire) {
             let done = view
                 .activity
                 .lock()
@@ -4653,17 +4615,17 @@ fn run_browser(
                 .done();
             if let Some(ticket) = done {
                 clear_pending_paints(view);
-                frames.discard_unpublished();
+                self.frames.discard_unpublished();
                 // Cleanup must succeed before changing epochs or publishing an
                 // applied ACK. A FIFO/recycle fault leaves the gate closed.
                 // Capture copy+position commit and reset share the audio edge.
-                let prepared = sending_audio
+                let prepared = pcm
                     .clear(&view.process.audio.mailbox)
                     .and_then(|()| view.process.audio.reset_epoch());
                 match prepared {
                     Ok(epoch) => {
                         let floor = view.sequence.load(Ordering::Acquire);
-                        activity_reply = Some(Header {
+                        self.activity_reply = Some(Header {
                             kind: 8,
                             generation: epoch,
                             sequence: ticket.serial,
@@ -4692,17 +4654,14 @@ fn run_browser(
                             });
                         }
                     }
-                    Err(error) => {
-                        fault = Some(error);
-                        view.process.stopping.store(true, Ordering::Release);
-                    }
+                    Err(error) => fault.replace(error),
                 }
             }
         }
-        if let Some(reply) = activity_reply {
-            match output.write(&reply.encode()) {
+        if let Some(reply) = self.activity_reply {
+            match status.write(&reply.encode()) {
                 Ok(64) => {
-                    activity_reply = None;
+                    self.activity_reply = None;
                     view.activity
                         .lock()
                         .unwrap_or_else(|_| std::process::abort())
@@ -4710,23 +4669,23 @@ fn run_browser(
                 }
                 Err(error)
                     if matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted) => {}
-                _ => {
-                    fault = Some(WebError::Limit("browser activity status channel failed"));
-                    view.process.stopping.store(true, Ordering::Release);
-                }
+                _ => fault.replace(WebError::Limit("browser activity status channel failed")),
             }
         }
+    }
+
+    /// Properties, general settings, activation capture and spectrum of the page.
+    fn tick_page(&mut self, api: &CefApi, fault: &mut LoopFault<'_>) {
+        let view = self.view;
         if !view.process.stopping.load(Ordering::Acquire)
             && let Err(error) = tick_properties(api, view)
         {
-            fault = Some(error);
-            view.process.stopping.store(true, Ordering::Release);
+            fault.replace(error);
         }
         if !view.process.stopping.load(Ordering::Acquire)
             && let Err(error) = tick_general(api, view)
         {
-            fault = Some(error);
-            view.process.stopping.store(true, Ordering::Release);
+            fault.replace(error);
         }
         if view
             .activity
@@ -4745,20 +4704,18 @@ fn run_browser(
                 .lock()
                 .unwrap_or_else(|_| std::process::abort())
                 .engaged()
-            && let Err(error) = tick_activation(api, view, &mut frames)
+            && let Err(error) = tick_activation(api, view, &mut self.frames)
         {
-            fault = Some(error);
-            view.process.stopping.store(true, Ordering::Release);
+            fault.replace(error);
         }
         if let Err(error) = tick_spectrum(api, view) {
-            fault = Some(error);
-            view.process.stopping.store(true, Ordering::Release);
+            fault.replace(error);
         }
-        if deadline.is_some_and(|deadline| Instant::now() >= deadline)
-            || last_control.elapsed() > Duration::from_secs(5)
-        {
-            view.process.stopping.store(true, Ordering::Release);
-        }
+    }
+
+    /// Writes a changed property outcome to `status`; a full pipe retries next turn.
+    fn send_property_status(&mut self, status: &mut File, fault: &mut LoopFault<'_>) {
+        let view = self.view;
         let observed = view
             .properties
             .lock()
@@ -4766,7 +4723,7 @@ fn run_browser(
             .observed();
         if !view.process.stopping.load(Ordering::Acquire)
             && let Some((ticket, outcome)) = observed
-            && property_status_sent != Some((ticket, outcome))
+            && self.property_status_sent != Some((ticket, outcome))
         {
             let header = Header {
                 kind: 6,
@@ -4782,182 +4739,165 @@ fn run_browser(
                 payload: 0,
             }
             .encode();
-            match output.write(&header) {
-                Ok(64) => property_status_sent = Some((ticket, outcome)),
+            match status.write(&header) {
+                Ok(64) => self.property_status_sent = Some((ticket, outcome)),
                 Err(error)
                     if matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted) => {}
-                _ => {
-                    fault = Some(WebError::Limit("property status channel failed"));
-                    view.process.stopping.store(true, Ordering::Release);
-                }
+                _ => fault.replace(WebError::Limit("property status channel failed")),
             }
         }
-        if last_heartbeat.elapsed() >= Duration::from_secs(1) {
-            let status = Header {
-                kind: 3,
-                generation: 1,
-                sequence: 0,
-                nanos: 0,
-                width: 0,
-                height: 0,
-                payload: 0,
-            }
-            .encode();
-            match output.write(&status) {
-                Ok(64) => last_heartbeat = Instant::now(),
-                Err(e) if e.kind() == ErrorKind::WouldBlock => {}
-                _ => view.process.stopping.store(true, Ordering::Release),
-            }
-        }
-        if view.process.stopping.load(Ordering::Acquire) {
-            if !activity_release_sent {
-                activity_release_sent = true;
-                if let Some(id) = view
-                    .readiness
-                    .lock()
-                    .unwrap_or_else(|_| std::process::abort())
-                    .reserve_id()
-                    && let Some(message) = view
-                        .activity
-                        .lock()
-                        .unwrap_or_else(|_| std::process::abort())
-                        .release_command(id)
-                {
-                    send_activity_command(view, &message);
-                }
-            }
-            view.document_ready.store(false, Ordering::Release);
-            view.properties
-                .lock()
-                .unwrap_or_else(|_| std::process::abort())
-                .stop();
-            view.general
-                .lock()
-                .unwrap_or_else(|_| std::process::abort())
-                .stop();
-            view.readiness
-                .lock()
-                .unwrap_or_else(|_| std::process::abort())
-                .stop();
-            view.activation
-                .lock()
-                .unwrap_or_else(|_| std::process::abort())
-                .stop();
-            close_started.get_or_insert_with(Instant::now);
-            if sending_audio.clear(&view.process.audio.mailbox).is_err() {
-                view.process.audio.fail(PcmFault::Recycle);
-            }
-            if !close_requested && !view.browser.load(Ordering::Acquire).is_null() {
-                if pointer.cancel()
-                    && let Err(error) = pointer_capture_lost(view)
-                {
-                    fault.get_or_insert(error);
-                }
-                with_host(view, |host| {
-                    // SAFETY: UI thread live host, close while the message pump runs.
-                    unsafe {
-                        if let Some(close) = (*host).close_browser {
-                            close(host, 1);
-                        }
-                    }
-                });
-                close_requested = true;
-            }
-            phases.finish(UiPhase::Control, &mut phase);
-            if view.closed.load(Ordering::Acquire) {
-                break;
-            }
-            // A broken creation/close must never lead to shutdown with live browsers.
-            if close_started.is_some_and(|since| since.elapsed() > Duration::from_secs(2)) {
-                abort_with_diagnostics(super::diagnostic::DRAIN_TIMEOUT);
-            }
-        } else {
-            #[cfg(debug_assertions)]
-            readiness_fault_tick(view);
-            phases.finish(UiPhase::Control, &mut phase);
-            if let Some(output) = pcm_output.as_mut()
-                && let Err(error) = sending_audio.tick(&view.process.audio.mailbox, output)
-            {
-                fault = Some(error);
-                view.process.stopping.store(true, Ordering::Release);
-            }
-            phases.finish(UiPhase::Audio, &mut phase);
-            {
-                let sender = &mut frames;
-                if let Err(error) = sender.tick() {
-                    fault = Some(error);
-                    view.process.stopping.store(true, Ordering::Release);
-                }
-                if let Some(sequence) = sender.published_sequence()
-                    && let Some(cutoff) = startup_published(view, sequence)
-                {
-                    initial_ready.get_or_insert_with(Instant::now);
-                    last_damage_request = cutoff;
-                }
-                if let Some(sequence) = sender.published_sequence()
-                    && let Err(error) = activation_published(view, sequence)
-                {
-                    fault = Some(error);
-                    view.process.stopping.store(true, Ordering::Release);
-                }
-                while let Some(pixels) = sender.take_recycled() {
-                    view.pool
-                        .lock()
-                        .unwrap_or_else(|_| std::process::abort())
-                        .recycle(pixels);
-                }
-                // ACK service runs even without a new OnPaint, so a final static
-                // pending frame is published as soon as one of the two credits returns.
-                if sender.has_credit() {
-                    let prepared = {
-                        let mut pool = view.pool.lock().unwrap_or_else(|_| std::process::abort());
-                        pool.take_publication()
-                    };
-                    if let Some((paint, damage)) = prepared {
-                        let result = if paint.activation == 0 {
-                            sender.begin_view_damage(
-                                paint.header,
-                                paint.pixels,
-                                damage,
-                                paint.document,
-                                paint.properties,
-                                paint.ready_barrier,
-                            )
-                        } else if let Pixels::Cpu(bytes) = paint.pixels {
-                            sender.begin_activation(
-                                paint.header,
-                                bytes,
-                                paint.document,
-                                paint.properties,
-                                paint.activation,
-                            )
-                        } else {
-                            Err(WebError::Limit("activation requires CPU capture pixels"))
-                        };
-                        if let Err(error) = result {
-                            fault = Some(error);
-                            view.process.stopping.store(true, Ordering::Release);
-                        }
-                    }
-                }
-            }
-            phases.finish(UiPhase::Publication, &mut phase);
-        }
-        if !view.process.stopping.load(Ordering::Acquire) {
-            if let Some(update) = complete_media {
-                view.media
-                    .lock()
-                    .unwrap_or_else(|_| std::process::abort())
-                    .accept(update);
-            }
-            tick_media(api, view);
-        }
-        std::thread::sleep(Duration::from_millis(1));
-        phases.finish(UiPhase::Sleep, &mut phase);
-        phases.turn(turn_started, phase);
     }
-    if view.process.transfer_trace {
-        let mut first = view
+
+    /// Releases page activity once and stops every page sub-state.
+    fn stop(&mut self) {
+        let view = self.view;
+        if !self.activity_release_sent {
+            self.activity_release_sent = true;
+            if let Some(id) = view
+                .readiness
+                .lock()
+                .unwrap_or_else(|_| std::process::abort())
+                .reserve_id()
+                && let Some(message) = view
+                    .activity
+                    .lock()
+                    .unwrap_or_else(|_| std::process::abort())
+                    .release_command(id)
+            {
+                send_activity_command(view, &message);
+            }
+        }
+        view.document_ready.store(false, Ordering::Release);
+        view.properties
+            .lock()
+            .unwrap_or_else(|_| std::process::abort())
+            .stop();
+        view.general
+            .lock()
+            .unwrap_or_else(|_| std::process::abort())
+            .stop();
+        view.readiness
+            .lock()
+            .unwrap_or_else(|_| std::process::abort())
+            .stop();
+        view.activation
+            .lock()
+            .unwrap_or_else(|_| std::process::abort())
+            .stop();
+    }
+
+    /// Cancels the pointer and asks CEF once to close the live browser.
+    fn close_browser(&mut self, fault: &mut LoopFault<'_>) {
+        let view = self.view;
+        if self.close_requested || view.browser.load(Ordering::Acquire).is_null() {
+            return;
+        }
+        if self.pointer.cancel()
+            && let Err(error) = pointer_capture_lost(view)
+        {
+            fault.keep(error);
+        }
+        with_host(view, |host| {
+            // SAFETY: UI thread live host, close while the message pump runs.
+            unsafe {
+                if let Some(close) = (*host).close_browser {
+                    close(host, 1);
+                }
+            }
+        });
+        self.close_requested = true;
+    }
+
+    /// CEF reported `before_close`: the browser is gone.
+    fn closed(&self) -> bool {
+        self.view.closed.load(Ordering::Acquire)
+    }
+
+    /// Services frame credits, records startup and activation publication, recycles
+    /// returned buffers and begins the next prepared publication.
+    fn publish(&mut self, fault: &mut LoopFault<'_>) {
+        let view = self.view;
+        let sender = &mut self.frames;
+        if let Err(error) = sender.tick() {
+            fault.replace(error);
+        }
+        if let Some(sequence) = sender.published_sequence()
+            && let Some(cutoff) = startup_published(view, sequence)
+        {
+            self.initial_ready.get_or_insert_with(Instant::now);
+            self.last_damage_request = cutoff;
+        }
+        if let Some(sequence) = sender.published_sequence()
+            && let Err(error) = activation_published(view, sequence)
+        {
+            fault.replace(error);
+        }
+        while let Some(pixels) = sender.take_recycled() {
+            view.pool
+                .lock()
+                .unwrap_or_else(|_| std::process::abort())
+                .recycle(pixels);
+        }
+        // ACK service runs even without a new OnPaint, so a final static
+        // pending frame is published as soon as one of the two credits returns.
+        if sender.has_credit() {
+            let prepared = {
+                let mut pool = view.pool.lock().unwrap_or_else(|_| std::process::abort());
+                pool.take_publication()
+            };
+            if let Some((paint, damage)) = prepared {
+                let result = if paint.activation == 0 {
+                    sender.begin_view_damage(
+                        paint.header,
+                        paint.pixels,
+                        damage,
+                        paint.document,
+                        paint.properties,
+                        paint.ready_barrier,
+                    )
+                } else if let Pixels::Cpu(bytes) = paint.pixels {
+                    sender.begin_activation(
+                        paint.header,
+                        bytes,
+                        paint.document,
+                        paint.properties,
+                        paint.activation,
+                    )
+                } else {
+                    Err(WebError::Limit("activation requires CPU capture pixels"))
+                };
+                if let Err(error) = result {
+                    fault.replace(error);
+                }
+            }
+        }
+    }
+
+    /// Applies this turn's completed media update and ticks the page media state.
+    fn tick_media(&mut self, api: &CefApi) {
+        let update = self.media_update.take();
+        if self.view.process.stopping.load(Ordering::Acquire) {
+            return;
+        }
+        if let Some(update) = update {
+            self.view
+                .media
+                .lock()
+                .unwrap_or_else(|_| std::process::abort())
+                .accept(update);
+        }
+        tick_media(api, self.view);
+    }
+
+    /// Fires the injected readiness test fault once the page is ready.
+    #[cfg(debug_assertions)]
+    fn inject_readiness_fault(&self) {
+        readiness_fault_tick(self.view);
+    }
+
+    fn report_startup_summary(&self) {
+        let mut first = self
+            .view
             .startup_diagnostic
             .lock()
             .unwrap_or_else(|_| std::process::abort());
@@ -4966,10 +4906,298 @@ fn run_browser(
         }
         diagnostic(format_args!("{}", first.summary()));
     }
-    if let Some(error) = fault {
-        Err(error)
-    } else {
-        Ok(())
+}
+
+/// Reports clamped PCM at most every 10 s and turns the first PCM fault into a stop.
+fn check_pcm(audio: &Audio, report: &mut (u64, Option<Instant>), fault: &mut LoopFault<'_>) {
+    let clamped = audio.clamped.load(Ordering::Relaxed);
+    if clamped > report.0
+        && report
+            .1
+            .is_none_or(|at| at.elapsed() >= Duration::from_secs(10))
+    {
+        diagnostic(format_args!(
+            "CEF PCM clamped finite samples into [-1,1] total={clamped} stream_generation={}",
+            audio.generation.load(Ordering::Acquire)
+        ));
+        *report = (clamped, Some(Instant::now()));
+    }
+    let audio_fault = audio.fault.load(Ordering::Acquire);
+    if audio_fault != 0 {
+        let reason = PcmFault::from_code(audio_fault)
+            .map_or("CEF PCM invalid fault code", PcmFault::message);
+        diagnostic(format_args!(
+            "CEF PCM first fault code={audio_fault} stream_generation={} captured_frames={} callback_frames={}",
+            audio.generation.load(Ordering::Acquire),
+            audio.frames.load(Ordering::Acquire),
+            audio.packet_frames.load(Ordering::Acquire)
+        ));
+        fault.replace(WebError::Limit(reason));
+    }
+}
+
+/// Parses buffered fd3 control: process messages are handled here, page messages go to
+/// the view. Returns true when parsing stopped at the per-turn pointer record limit.
+fn route_control(
+    control_bytes: &mut Vec<u8>,
+    view: &mut ViewLoop<'_>,
+    media_sampled: Instant,
+    fault: &mut LoopFault<'_>,
+) -> bool {
+    let mut pointer_count = 0;
+    while control_bytes.len() >= 4 {
+        let step = match &control_bytes[..4] {
+            b"WLBA" => view.activity_control(control_bytes, fault),
+            b"WLPT" => {
+                if control_bytes.len() < crate::cef_pointer::BYTES {
+                    break;
+                }
+                if pointer_count == crate::cef_pointer::TURN {
+                    return true;
+                }
+                pointer_count += 1;
+                view.pointer_control(&control_bytes[..crate::cef_pointer::BYTES], fault)
+            }
+            b"WLPR" => view.property_control(control_bytes, fault),
+            magic if magic == crate::cef_media_wire::MAGIC => {
+                view.media_control(control_bytes, media_sampled, fault)
+            }
+            b"WLHB" => {
+                if control_bytes.len() < 24 {
+                    break;
+                }
+                if control_bytes[4..20] != [0; 16] || control_bytes[20..24] != 1u32.to_le_bytes() {
+                    fault.replace(WebError::Limit("invalid host heartbeat"));
+                    ControlStep::Reject
+                } else {
+                    ControlStep::Next(24)
+                }
+            }
+            b"WLVP" => view.viewport_control(control_bytes, fault),
+            b"WLAS" => view.spectrum_control(control_bytes, fault),
+            _ => {
+                if control_bytes.len() < CONTROL_BYTES {
+                    break;
+                }
+                let data = &control_bytes[..CONTROL_BYTES];
+                if &data[..4] != b"WLCC" || data[20..24] != 1u32.to_le_bytes() {
+                    fault.replace(WebError::Browser("invalid CEF control header".into()));
+                    ControlStep::Reject
+                } else {
+                    let read_u32 = |offset| {
+                        u32::from_le_bytes([
+                            data[offset],
+                            data[offset + 1],
+                            data[offset + 2],
+                            data[offset + 3],
+                        ])
+                    };
+                    let width = read_u32(4);
+                    let height = read_u32(8);
+                    let mut generation = [0; 8];
+                    generation.copy_from_slice(&data[12..20]);
+                    if width == 0 && height == 0 {
+                        fault.stop();
+                    } else {
+                        view.resize_control(width, height, u64::from_le_bytes(generation), fault);
+                    }
+                    ControlStep::Next(CONTROL_BYTES)
+                }
+            }
+        };
+        match step {
+            ControlStep::Wait => break,
+            ControlStep::Next(consumed) => {
+                control_bytes.drain(..consumed);
+            }
+            ControlStep::Halt(consumed) => {
+                control_bytes.drain(..consumed);
+                break;
+            }
+            ControlStep::Reject => {
+                control_bytes.clear();
+                break;
+            }
+        }
+    }
+    false
+}
+
+/// Writes the liveness status once a second. A full pipe retries next turn; a broken one
+/// stops the process.
+fn send_heartbeat(status: &mut File, last: &mut Instant, fault: &LoopFault<'_>) {
+    if last.elapsed() < Duration::from_secs(1) {
+        return;
+    }
+    let header = Header {
+        kind: 3,
+        generation: 1,
+        sequence: 0,
+        nanos: 0,
+        width: 0,
+        height: 0,
+        payload: 0,
+    }
+    .encode();
+    match status.write(&header) {
+        Ok(64) => *last = Instant::now(),
+        Err(e) if e.kind() == ErrorKind::WouldBlock => {}
+        _ => fault.stop(),
+    }
+}
+
+/// The process ends of the helper channels: fd3 control input, fd4 status output and the
+/// optional PCM pipe.
+struct ProcessPipes<'a> {
+    control: &'a mut File,
+    status: &'a mut File,
+    audio: Option<&'a mut File>,
+}
+
+/// Runs the helper UI loop: pumps CEF, reads and routes control, sends PCM and heartbeats,
+/// and drives the view through each turn until its browser has closed after a stop.
+fn run_process(
+    api: &CefApi,
+    process: &Process,
+    mut view: ViewLoop<'_>,
+    pipes: ProcessPipes<'_>,
+    lifetime: Option<Duration>,
+    asset_server: &mut AssetServer,
+) -> Result<(), WebError> {
+    let ProcessPipes {
+        control: input,
+        status: output,
+        audio: mut pcm_output,
+    } = pipes;
+    let mut fault = LoopFault {
+        stopping: &process.stopping,
+        error: None,
+    };
+    let mut control_bytes = Vec::with_capacity(crate::audio::SPECTRUM_CONTROL_BYTES * 16);
+    let mut sending_audio = crate::cef_pcm_wire::PcmSender::new();
+    let started = Instant::now();
+    let deadline = lifetime.map(|duration| started + duration);
+    let mut last_control = started;
+    let mut last_heartbeat = started;
+    let mut last_transfer_report = started;
+    let mut phases = UiPhases::new(process.transfer_trace, process.started);
+    let mut close_started = None;
+    // Clamped PCM is reported at most every 10 s, never as a fault.
+    let mut clamp_report: (u64, Option<Instant>) = (0, None);
+    loop {
+        let mut phase = phases.start();
+        let turn_started = phase;
+        if process.transfer_trace && last_transfer_report.elapsed() >= Duration::from_secs(5) {
+            if let Some(capture) = &process.gpu_capture {
+                diagnostic(format_args!(
+                    "CEF accelerated paint rejected={}",
+                    capture.rejected.load(Ordering::Relaxed)
+                ));
+            }
+            view.report_transfer();
+            if let Some(now) = phase {
+                phases.report(now, diagnostic);
+            }
+            last_transfer_report = Instant::now();
+        }
+        phases.finish(UiPhase::Report, &mut phase);
+        view.watch_document(asset_server);
+        if let Err(error) = asset_server.tick() {
+            fault.replace(error);
+        }
+        if let Some(response) = asset_server.take_document_response() {
+            view.accept_document_response(response);
+        }
+        phases.finish(UiPhase::Asset, &mut phase);
+        // SAFETY: called on CEF initialization/main UI thread while runtime is live.
+        unsafe {
+            (api.cef_do_message_loop_work)();
+        }
+        phases.finish(UiPhase::Pump, &mut phase);
+        view.apply_readiness_revision(&mut fault);
+        if !process.stopping.load(Ordering::Acquire) {
+            view.tick_readiness(&mut fault);
+        }
+        view.request_full_repaint();
+        view.report_geometry();
+        check_pcm(&process.audio, &mut clamp_report, &mut fault);
+        view.check_property_deadline(&mut fault);
+        // Sample before the pipe read so time spent reading cannot expire a partial:
+        // `Assembly` judges expiry by this instant (contract test
+        // `media_poll_finish_expires_by_the_sampled_instant`). Keep this order here;
+        // no test covers it.
+        let media_sampled = Instant::now();
+        let mut chunk = [0; crate::audio::SPECTRUM_CONTROL_BYTES * 16];
+        let remaining = chunk.len().saturating_sub(control_bytes.len());
+        match input.read(&mut chunk[..remaining]) {
+            Ok(0) if remaining != 0 => fault.stop(),
+            Ok(count) => {
+                last_control = Instant::now();
+                control_bytes.extend_from_slice(&chunk[..count]);
+            }
+            Err(error) if error.kind() == ErrorKind::WouldBlock => {}
+            Err(error) => fault.replace(WebError::Io(error)),
+        }
+        if control_bytes.len() > crate::audio::SPECTRUM_CONTROL_BYTES * 16 {
+            fault.replace(WebError::Limit("CEF control buffer budget"));
+        }
+        let control_drained = control_bytes.len() < chunk.len();
+        if !process.stopping.load(Ordering::Acquire) {
+            view.reconcile_pointer(&mut fault);
+        }
+        let pointer_limited =
+            route_control(&mut control_bytes, &mut view, media_sampled, &mut fault);
+        if control_drained && !pointer_limited {
+            view.finish_media_poll(media_sampled);
+        }
+        view.advance_activity(api, &mut sending_audio, output, &mut fault);
+        view.tick_page(api, &mut fault);
+        if deadline.is_some_and(|deadline| Instant::now() >= deadline)
+            || last_control.elapsed() > Duration::from_secs(5)
+        {
+            fault.stop();
+        }
+        view.send_property_status(output, &mut fault);
+        send_heartbeat(output, &mut last_heartbeat, &fault);
+        if process.stopping.load(Ordering::Acquire) {
+            view.stop();
+            close_started.get_or_insert_with(Instant::now);
+            if sending_audio.clear(&process.audio.mailbox).is_err() {
+                process.audio.fail(PcmFault::Recycle);
+            }
+            view.close_browser(&mut fault);
+            phases.finish(UiPhase::Control, &mut phase);
+            if view.closed() {
+                break;
+            }
+            // A broken creation/close must never lead to shutdown with live browsers.
+            if close_started.is_some_and(|since| since.elapsed() > Duration::from_secs(2)) {
+                abort_with_diagnostics(super::diagnostic::DRAIN_TIMEOUT);
+            }
+        } else {
+            #[cfg(debug_assertions)]
+            view.inject_readiness_fault();
+            phases.finish(UiPhase::Control, &mut phase);
+            if let Some(output) = pcm_output.as_mut()
+                && let Err(error) = sending_audio.tick(&process.audio.mailbox, output)
+            {
+                fault.replace(error);
+            }
+            phases.finish(UiPhase::Audio, &mut phase);
+            view.publish(&mut fault);
+            phases.finish(UiPhase::Publication, &mut phase);
+        }
+        view.tick_media(api);
+        std::thread::sleep(Duration::from_millis(1));
+        phases.finish(UiPhase::Sleep, &mut phase);
+        phases.turn(turn_started, phase);
+    }
+    if process.transfer_trace {
+        view.report_startup_summary();
+    }
+    match fault.error {
+        Some(error) => Err(error),
+        None => Ok(()),
     }
 }
 
