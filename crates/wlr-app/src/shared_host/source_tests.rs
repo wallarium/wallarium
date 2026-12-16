@@ -17,6 +17,13 @@ fn core(caps: Vec<u32>) -> SourceCore {
     SourceCore::new(source_setup(caps))
 }
 
+/// The one canvas of a Scene or Video source.
+fn sole(core: &SourceCore) -> &crate::shared_host::canvas::Canvas {
+    core.canvases
+        .get(CanvasId::SOLE)
+        .expect("the sole canvas is open")
+}
+
 fn source_setup(caps: Vec<u32>) -> SourceSetup {
     SourceSetup {
         started: Instant::now(),
@@ -564,7 +571,10 @@ fn paused_fast_member_does_not_drive_live_service() {
 fn fastest_interval_counts_only_active_outputs() {
     let mut core = core(vec![60, 144]);
     let start = Instant::now();
-    assert_eq!(core.fastest_interval(start), None);
+    assert_eq!(
+        fastest_interval(&core.slots, |_| Some(CanvasId::SOLE), CanvasId::SOLE, start),
+        None
+    );
     for (index, period) in [(0, 16_667), (1, 7_000)] {
         let slot = core.slot(index);
         slot.attached = true;
@@ -575,25 +585,30 @@ fn fastest_interval_counts_only_active_outputs() {
     let now = start + Duration::from_micros(17_000);
     core.slot(0).active = true;
     assert_eq!(
-        core.fastest_interval(now),
+        fastest_interval(&core.slots, |_| Some(CanvasId::SOLE), CanvasId::SOLE, now),
         Some(Duration::from_micros(16_667))
     );
     core.slot(1).active = true;
     assert_eq!(
-        core.fastest_interval(now),
+        fastest_interval(&core.slots, |_| Some(CanvasId::SOLE), CanvasId::SOLE, now),
         Some(Duration::from_micros(7_000))
     );
     // A paused or fenced output is not "the fastest".
     core.slot(1).active = false;
     assert_eq!(
-        core.fastest_interval(now),
+        fastest_interval(&core.slots, |_| Some(CanvasId::SOLE), CanvasId::SOLE, now),
         Some(Duration::from_micros(16_667))
     );
     // Neither is a blocked one: no present for three of its intervals.
     core.slot(1).active = true;
     let blocked = start + Duration::from_micros(7_000 + 3 * 7_000 + 1);
     assert_eq!(
-        core.fastest_interval(blocked),
+        fastest_interval(
+            &core.slots,
+            |_| Some(CanvasId::SOLE),
+            CanvasId::SOLE,
+            blocked
+        ),
         Some(Duration::from_micros(16_667))
     );
 }
@@ -942,18 +957,50 @@ fn a_queued_property_change_wakes_the_group_participants() {
     assert!(!signals.take_stale(0), "uninstalled");
 }
 
+/// The reuse window of a canvas follows the fastest active output composing
+/// that canvas, not a faster output of another canvas.
+#[test]
+fn reuse_counts_the_fastest_output_of_the_same_canvas() {
+    let first = CanvasId::SOLE;
+    let second = first.next().expect("second canvas");
+    let third = second.next().expect("third canvas");
+    let slot = |fps: u32, active: bool| {
+        let mut slot = Slot::new(Duration::from_secs(1) / fps);
+        slot.active = active;
+        slot
+    };
+    // A fast output on the first canvas, a slow one and an idle fast one on the second.
+    let slots = [slot(60, true), slot(30, true), slot(144, false)];
+    let canvas_of = |index: usize| [Some(first), Some(second), Some(second)][index];
+    let now = Instant::now();
+    let fastest = |canvas| fastest_interval(&slots, canvas_of, canvas, now);
+    assert_eq!(fastest(first), Some(Duration::from_secs(1) / 60));
+    assert_eq!(fastest(second), Some(Duration::from_secs(1) / 30));
+    assert_eq!(fastest(third), None, "nobody composes the third canvas");
+    let age = Duration::from_millis(10);
+    assert!(!reuse_publication(age, fastest(first), false, false));
+    assert!(
+        reuse_publication(age, fastest(second), false, false),
+        "the 60 Hz output of the first canvas does not shorten the second's window"
+    );
+    assert!(!reuse_publication(age, fastest(third), false, false));
+}
+
 /// A change applied in place makes every output compose a new production of
 /// a static source; the other outputs are woken to show it.
 #[test]
 fn an_applied_property_change_repaints_every_output() {
     let mut core = core(vec![60, 60]);
+    core.canvases
+        .sync(&CanvasSet::sole(), |_| Some(CanvasId::SOLE))
+        .expect("the source's one picture");
     let before = [core.demand(0), core.demand(1)];
     core.property_changed(0).expect("counted");
     assert_eq!(
         [core.demand(0), core.demand(1)],
         [before[0] + 1, before[1] + 1]
     );
-    assert!(core.changed, "a static source must produce again");
+    assert!(sole(&core).changed, "a static source must produce again");
     assert!(!core.signals.take_stale(0), "the applying output saw it");
     assert!(core.signals.take_stale(1), "the other output is woken");
 }
@@ -1486,8 +1533,7 @@ mod gpu {
         let stats = display.stats().since(&before);
         assert_eq!(stats.presents, 1);
         assert_eq!(stats.production_age.count, 1);
-        let produced = source
-            .lock()
+        let produced = sole(&source.lock())
             .current
             .as_ref()
             .expect("production")
@@ -2501,10 +2547,10 @@ mod gpu {
         for (prefix_compositions, producer) in [(0, producer(&gpu, &path)), (1, snapshot_producer)]
         {
             let mut core = gpu_core(producer, vec![60, 60]);
-            core.produce(&gpu, Instant::now(), Duration::ZERO, None)
+            core.produce(&gpu, Instant::now(), Duration::ZERO, None, 0)
                 .expect("produce the shared frame");
             assert_eq!(compositions(&core), prefix_compositions);
-            let publication = core.current.as_ref().unwrap().publication;
+            let publication = sole(&core).current.as_ref().unwrap().publication;
 
             for (index, target) in [output(&gpu), output(&gpu)].iter().enumerate() {
                 let before = compositions(&core);
@@ -2604,9 +2650,12 @@ mod gpu {
             );
             assert_eq!(core.service.last, Some(now));
             let time = core.frame_time(now, commit_at, index).expect("frame time");
-            core.produce(&gpu, now, time.elapsed, None)
+            core.produce(&gpu, now, time.elapsed, None, index)
                 .expect("produce independently of service");
-            assert_eq!(core.current.as_ref().expect("production").elapsed, expected);
+            assert_eq!(
+                sole(&core).current.as_ref().expect("production").elapsed,
+                expected
+            );
         }
     }
 
@@ -2702,7 +2751,7 @@ mod gpu {
         .expect("compose the held frame")
         .expect("production");
         assert_eq!(core.source_time_reads - reads, 1);
-        let render_time = core.current.as_ref().expect("production").elapsed;
+        let render_time = sole(&core).current.as_ref().expect("production").elapsed;
         assert_eq!(render_time, update_sample + 20 * MS);
         assert_eq!(core.last_service_elapsed, Some(render_time));
 
@@ -2757,7 +2806,7 @@ mod gpu {
                     u64::from(update.is_none()),
                     "reuse a recent service at the same sample"
                 );
-                let render_time = core.current.as_ref().expect("production").elapsed;
+                let render_time = sole(&core).current.as_ref().expect("production").elapsed;
                 assert_eq!(render_time, expected);
                 assert_eq!(core.last_service_elapsed, Some(render_time));
             }
@@ -2810,7 +2859,7 @@ mod gpu {
         }
         let start = core.service.next();
         let time = core.frame_time(start, None, 0).expect("first frame time");
-        core.produce(&gpu, start, time.elapsed, None)
+        core.produce(&gpu, start, time.elapsed, None, 0)
             .expect("anchor the stateful producer clock");
         let updated = start + 100 * MS;
         core.service(updated, None, 0).expect("routine service");
@@ -2818,9 +2867,9 @@ mod gpu {
         let time = core
             .frame_time(previous, None, 0)
             .expect("previous frame time");
-        core.produce(&gpu, previous, time.elapsed, None)
+        core.produce(&gpu, previous, time.elapsed, None, 0)
             .expect("unserviced real-time production with two outputs");
-        let last_render = core.current.as_ref().expect("production").elapsed;
+        let last_render = sole(&core).current.as_ref().expect("production").elapsed;
         let Some(GroupProducer::Scene(producer)) = core.producer.as_mut() else {
             panic!("expected a scene");
         };
@@ -2846,10 +2895,10 @@ mod gpu {
             .service_before_frame(time, interval, 0, None)
             .expect("frame service after the second output leaves");
         assert!(serviced);
-        core.produce(&gpu, frame_now, time.elapsed, None)
+        core.produce(&gpu, frame_now, time.elapsed, None, 0)
             .expect("production with one output");
         assert_eq!(
-            core.current.as_ref().expect("production").elapsed,
+            sole(&core).current.as_ref().expect("production").elapsed,
             last_render
         );
         assert_eq!(core.last_service_elapsed, Some(last_render));
@@ -3231,7 +3280,7 @@ mod video_gpu {
             panic!("video producer not installed");
         };
         video.reject_staged_import_for_test();
-        member.ready = core.ready();
+        member.ready = core.ready(0);
         member.prepare(size).expect("first prepared receipt");
         let sequence = control.submission_identity().0;
         control
@@ -3245,10 +3294,10 @@ mod video_gpu {
                 .is_none()
         );
         assert_eq!(shown(&core), None);
-        assert!(!core.ready());
+        assert!(!core.ready(0));
 
         stage_at_zero(&mut core);
-        member.ready = core.ready();
+        member.ready = core.ready(0);
         member.prepare(size).expect("preparation remains valid");
         assert!(
             core.compose(0, &gpu, &output, identity, FrameTiming::default(), None)

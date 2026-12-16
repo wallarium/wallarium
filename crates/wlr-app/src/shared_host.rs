@@ -20,6 +20,7 @@ pub(crate) use web::{WebCompletion, WebStart, upload_web_paint};
 use wlr_platform::{OutputMode, StopToken};
 use wlr_render::{Gpu, RenderError};
 
+mod canvas;
 pub(crate) mod clock;
 mod group;
 mod logic;
@@ -427,8 +428,10 @@ fn validate_common_outputs(outputs: &[OutputSpec]) -> Result<(), RenderError> {
     Ok(())
 }
 
-fn source_should_pause(requested: bool, ready: bool, bootstrap_candidate: bool) -> bool {
-    requested && (ready || !bootstrap_candidate)
+/// Whether the source pauses: on request, unless it still owes a first
+/// picture: `waiting`, a bootstrap candidate's canvas is not ready yet.
+fn source_should_pause(requested: bool, waiting: bool) -> bool {
+    requested && !waiting
 }
 
 fn sync_source_activity(
@@ -616,20 +619,52 @@ mod tests {
     #[test]
     fn desktop_pause_keeps_bootstrap_until_the_source_is_ready() {
         assert!(
-            !source_should_pause(true, false, true),
+            !source_should_pause(true, true),
             "unready live unpaused candidate must bootstrap"
         );
         assert!(
-            source_should_pause(true, true, true),
-            "first ready ends bootstrap exception"
+            source_should_pause(true, false),
+            "first ready ends bootstrap exception; zero consumers or explicitly paused \
+             candidates do not start ongoing work"
         );
         assert!(
-            source_should_pause(true, false, false),
-            "zero consumers or explicitly paused candidates do not start ongoing work"
-        );
-        assert!(
-            !source_should_pause(false, true, true),
+            !source_should_pause(false, false),
             "an active sibling keeps the source running"
         );
+    }
+
+    #[test]
+    fn pause_waits_for_every_bootstrapping_slot_canvas() {
+        use canvas::{CanvasId, CanvasSet, Canvases};
+        let first = CanvasId::SOLE;
+        let second = first.next().expect("second canvas");
+        let mut open = CanvasSet::sole();
+        open.insert(second).expect("two canvases");
+        let mut canvases = Canvases::new(3);
+        canvases
+            .sync(&open, |slot| [Some(first), Some(second), None][slot])
+            .expect("open canvases");
+        // Slots 0 and 1 bootstrap; slot 2 has no picture and is paused.
+        let bootstrapping = [true, true, false];
+        let waiting = |canvases: &Canvases| {
+            bootstrapping
+                .iter()
+                .enumerate()
+                .any(|(slot, bootstrap)| *bootstrap && !canvases.ready(slot))
+        };
+        assert!(!source_should_pause(true, waiting(&canvases)));
+        canvases.set_ready(first, true);
+        assert!(
+            !source_should_pause(true, waiting(&canvases)),
+            "a ready canvas does not end the bootstrap of a slot on another"
+        );
+        canvases.set_ready(second, true);
+        assert!(
+            source_should_pause(true, waiting(&canvases)),
+            "every bootstrapping slot's canvas is ready"
+        );
+        canvases.set_ready(first, false);
+        assert!(!source_should_pause(true, waiting(&canvases)));
+        assert!(!source_should_pause(false, waiting(&canvases)));
     }
 }

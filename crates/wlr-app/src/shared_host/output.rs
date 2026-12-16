@@ -549,10 +549,10 @@ fn commit_frame(
 
 /// Copies member facts into its slot and source facts into the member.
 fn exchange(core: &mut SourceCore, member: &mut Member) {
-    member.ready = core.ready() && !member.fenced && !member.retired;
+    member.ready = core.ready(member.index) && !member.fenced && !member.retired;
     member.continuous = core.continuous();
     member.demand = core.demand(member.index);
-    member.source_generation = core.source_generation();
+    member.source_generation = core.source_generation(member.index);
     member.interval = core.interval(member.index);
     let active = member.active() && member.presentation_allowed();
     let candidate = member.bootstrap_candidate();
@@ -881,7 +881,11 @@ impl SharedOutputPresenter {
         let source = probe
             .renderer_generation()
             .ok_or(wlr_platform::measurement::Fault::GenerationOverflow)
-            .and_then(|renderer| self.source.lock().measurement_source(renderer))
+            .and_then(|renderer| {
+                self.source
+                    .lock()
+                    .measurement_source(renderer, self.member.index)
+            })
             .map(|(source, _)| source);
         probe.observed(source);
         self.probe = Some(probe);
@@ -901,9 +905,9 @@ impl Presenter for SharedOutputPresenter {
             .probe
             .as_ref()
             .ok_or(wlr_platform::measurement::Fault::CaptureFailed)?;
-        let source = &self.source;
+        let (source, index) = (&self.source, self.member.index);
         probe.endpoint(native, |renderer| {
-            source.lock().measurement_source(renderer)
+            source.lock().measurement_source(renderer, index)
         })
     }
     fn measurement_submission(&self) -> Option<wlr_platform::MeasurementSubmission> {
@@ -1191,7 +1195,7 @@ impl Presenter for SharedOutputPresenter {
                     serviced,
                 }
             };
-            if !core.ready() || core.paused() || !self.member.active() {
+            if !core.ready(self.member.index) || core.paused() || !self.member.active() {
                 None
             } else {
                 let composed = core.compose(
@@ -1210,7 +1214,7 @@ impl Presenter for SharedOutputPresenter {
                     let source = probe
                         .renderer_generation()
                         .ok_or(wlr_platform::measurement::Fault::GenerationOverflow)
-                        .and_then(|renderer| core.measurement_source(renderer))
+                        .and_then(|renderer| core.measurement_source(renderer, self.member.index))
                         .map(|(source, _)| source);
                     probe.observed(source);
                 }

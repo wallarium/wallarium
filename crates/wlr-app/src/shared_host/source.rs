@@ -12,6 +12,7 @@
 //! a slot, and the last participant to leave retires the source. The scene is
 //! installed by the first surface that admits it, so a group never migrates or
 //! restarts its source when outputs come and go.
+use super::canvas::{CanvasId, CanvasSet, Canvases, Current};
 use super::producer::{Cleanup, GroupProducer};
 use super::{
     Completion, SourceClock, Summary, Totals, add_count, invalid,
@@ -244,6 +245,50 @@ pub(super) fn service_owner(
         .unwrap_or(fastest)
 }
 
+/// The fastest active output among the participants composing `canvas`
+/// (`canvas_of`): only they can reuse its publication ([`reuse_publication`]).
+pub(super) fn fastest_interval(
+    slots: &[Slot],
+    canvas_of: impl Fn(usize) -> Option<CanvasId>,
+    canvas: CanvasId,
+    now: Instant,
+) -> Option<Duration> {
+    slots
+        .iter()
+        .enumerate()
+        .filter(|(index, slot)| slot.active && canvas_of(*index) == Some(canvas))
+        .filter_map(|(_, slot)| slot.cadence.current(now))
+        .min()
+}
+
+/// Follows the producer's open canvases and the canvas of each participant;
+/// a participant that left the canvas it composed owes a new present.
+fn follow_canvases(
+    producer: &GroupProducer,
+    canvases: &mut Canvases,
+    slots: &mut [Slot],
+) -> Result<(), RenderError> {
+    for index in canvases.sync(&producer.canvases(), |slot| producer.canvas(slot))? {
+        slots[index].progress.invalidate()?;
+    }
+    Ok(())
+}
+
+/// Reads the readiness of every open canvas; returns the canvases whose
+/// readiness changed.
+fn follow_readiness(
+    producer: &GroupProducer,
+    canvases: &mut Canvases,
+) -> Result<CanvasSet, RenderError> {
+    let mut changed = CanvasSet::default();
+    for canvas in producer.canvases().iter() {
+        if canvases.set_ready(canvas, producer.prepared_for_activation(canvas)) {
+            changed.insert(canvas)?;
+        }
+    }
+    Ok(changed)
+}
+
 /// The group pause request: the policy's, or no surface attached at all
 /// (nothing shows the source; it resumes without a time jump).
 pub(super) fn pause_requested(policy: bool, slots: &[Slot]) -> bool {
@@ -274,18 +319,6 @@ impl Slot {
             active: false,
         }
     }
-}
-
-struct Current {
-    publication: Publication,
-    #[cfg(all(test, feature = "bench"))]
-    elapsed: Duration,
-    /// When the production started (the bench's production-age stamp).
-    produced_at: Instant,
-    /// When it became composable. The reuse window counts from here: an
-    /// output that waited for the lock while another produced gets the
-    /// freshest publication there is, whatever the production cost.
-    ready_at: Instant,
 }
 
 /// Result of a composition: what the receipt and bench stamp need.
@@ -340,9 +373,9 @@ pub(super) struct SourceCore {
     last_service_elapsed: Option<Duration>,
     /// Furthest sampled scene time.
     last_scene_elapsed: Duration,
-    ready: bool,
-    current: Option<Current>,
-    changed: bool,
+    /// Publication, readiness and change of each picture the participants
+    /// compose (decision `shared/source-canvases`).
+    canvases: Canvases,
     /// Participant whose frame serviced the source last ([`service_owner`]).
     servicer: Option<usize>,
     slots: Vec<Slot>,
@@ -390,9 +423,7 @@ impl SourceCore {
             service: ServiceClock::new(now),
             last_service_elapsed: None,
             last_scene_elapsed: Duration::ZERO,
-            ready: false,
-            current: None,
-            changed: false,
+            canvases: Canvases::new(setup.caps.len()),
             servicer: None,
             slots: setup
                 .caps
@@ -440,10 +471,16 @@ impl SourceCore {
         if let Some(control) = &self.management {
             self.clock.report_rate(control);
         }
-        match failure {
-            Some(error) => Err(self.fail(error)),
-            None => Ok(()),
+        if let Some(error) = failure {
+            return Err(self.fail(error));
         }
+        // The canvases open before the first service: a measured output
+        // names its canvas's source identity before its first frame.
+        let result = match &self.producer {
+            Some(producer) => follow_canvases(producer, &mut self.canvases, &mut self.slots),
+            None => Ok(()),
+        };
+        result.map_err(|error| self.fail(error))
     }
 
     /// Format of the installed scene; `None` until the first surface admits one.
@@ -543,8 +580,9 @@ impl SourceCore {
     pub(super) fn slot(&mut self, index: usize) -> &mut Slot {
         &mut self.slots[index]
     }
-    pub(super) fn ready(&self) -> bool {
-        self.ready
+    /// Whether participant `index` has a picture to show: its canvas is ready.
+    pub(super) fn ready(&self, index: usize) -> bool {
+        self.canvases.ready(index)
     }
     pub(super) fn paused(&self) -> bool {
         self.clock.paused()
@@ -552,12 +590,11 @@ impl SourceCore {
     pub(super) fn service_due(&self, now: Instant) -> bool {
         self.service.due(now)
     }
-    /// The source generation an independent output prepares for
-    /// ([`GroupProducer::source_generation`]).
-    pub(super) fn source_generation(&self) -> Option<u64> {
-        self.producer
-            .as_ref()
-            .and_then(GroupProducer::source_generation)
+    /// The source generation the independent output `index` prepares for
+    /// ([`GroupProducer::source_generation`] of its canvas).
+    pub(super) fn source_generation(&self, index: usize) -> Option<u64> {
+        let canvas = self.canvases.of(index)?;
+        self.producer.as_ref()?.source_generation(canvas)
     }
 
     pub(super) fn continuous(&self) -> bool {
@@ -649,14 +686,6 @@ impl SourceCore {
         }
     }
 
-    fn fastest_interval(&self, now: Instant) -> Option<Duration> {
-        self.slots
-            .iter()
-            .filter(|slot| slot.active)
-            .filter_map(|slot| slot.cadence.current(now))
-            .min()
-    }
-
     /// The participant whose Platform loop wakes for the routine service
     /// deadline (`SharedOutputPresenter::source_service_deadline`; the others
     /// wake one own frame later as a backstop): see [`service_owner`].
@@ -694,11 +723,12 @@ impl SourceCore {
                 .is_some_and(crate::manager::WorkerControl::desktop_paused),
         };
         let requested = pause_requested(policy, &self.slots);
-        let pause = source_should_pause(
-            requested,
-            self.ready,
-            self.slots.iter().any(|slot| slot.bootstrap_candidate),
-        );
+        let waiting = self
+            .slots
+            .iter()
+            .enumerate()
+            .any(|(index, slot)| slot.bootstrap_candidate && !self.canvases.ready(index));
+        let pause = source_should_pause(requested, waiting);
         let activity_changed = sync_source_activity(
             producer,
             &mut self.clock,
@@ -718,7 +748,9 @@ impl SourceCore {
             self.service.restart(now);
             self.last_service_elapsed = None;
             self.publish_service();
-            self.current = None;
+            for canvas in self.canvases.iter_mut() {
+                canvas.current = None;
+            }
             for slot in &mut self.slots {
                 slot.cadence.interrupt();
             }
@@ -786,27 +818,23 @@ impl SourceCore {
             run.end_stage(measurement::SourceStage::Update, timing);
         }
         let mut changed = updated?;
+        follow_canvases(producer, &mut self.canvases, &mut self.slots)?;
         self.last_service_elapsed = Some(elapsed);
         producer.report_missing_audio(self.management.as_ref());
         add_count(&mut self.totals.services, 1)?;
         wlr_platform::bench::count(wlr_platform::bench::Counter::SourceServices);
         let audio = Self::audio_clock(self.management.as_ref());
         let interval = producer.update_interval(audio, cap, frame_interval);
-        let ready = producer.prepared_for_activation();
+        let ready_changed = follow_readiness(producer, &mut self.canvases)?;
         self.service.serviced(now, interval);
         self.publish_service();
-        let ready_changed = ready != self.ready;
-        changed |= ready_changed;
-        self.ready = ready;
-        if ready {
-            self.announce_prepared()?;
+        for canvas in ready_changed.iter() {
+            changed.insert(canvas)?;
         }
-        if changed {
-            self.changed = true;
-            for slot in &mut self.slots {
-                slot.progress.invalidate()?;
-            }
-            if wakes_others(ready_changed, changed, self.continuous()) {
+        self.announce_prepared()?;
+        if !changed.is_empty() {
+            self.canvases_changed(&changed)?;
+            if wakes_others(!ready_changed.is_empty(), true, self.continuous()) {
                 self.signals.notify(Some(by));
             }
         }
@@ -855,24 +883,40 @@ impl SourceCore {
     /// A change applied in place: every output composes a new production,
     /// and a static source wakes the others to show it.
     fn property_changed(&mut self, by: usize) -> Result<(), RenderError> {
-        self.changed = true;
-        for slot in &mut self.slots {
-            slot.progress.invalidate()?;
+        let mut all = CanvasSet::default();
+        for canvas in self.canvases.ids() {
+            all.insert(canvas)?;
         }
+        self.canvases_changed(&all)?;
         if wakes_others(false, true, self.continuous()) {
             self.signals.notify(Some(by));
         }
         Ok(())
     }
 
-    /// Tells the manager that every attached member's binding has a ready
-    /// source. Idempotent per binding; a rebound surface is announced again.
+    /// `canvases` changed: each composes a new production, and only its
+    /// participants owe a new present.
+    fn canvases_changed(&mut self, canvases: &CanvasSet) -> Result<(), RenderError> {
+        for canvas in canvases.iter() {
+            if let Some(canvas) = self.canvases.get_mut(canvas) {
+                canvas.changed = true;
+            }
+        }
+        for index in self.canvases.slots_of(canvases) {
+            self.slots[index].progress.invalidate()?;
+        }
+        Ok(())
+    }
+
+    /// Tells the manager that every attached member whose canvas is ready
+    /// has a ready source. Idempotent per binding; a rebound surface is
+    /// announced again.
     pub(super) fn announce_prepared(&self) -> Result<(), RenderError> {
-        let Some(control) = self.control.as_ref().filter(|_| self.ready) else {
+        let Some(control) = self.control.as_ref() else {
             return Ok(());
         };
         for (index, slot) in self.slots.iter().enumerate() {
-            if slot.attached {
+            if slot.attached && self.canvases.ready(index) {
                 control
                     .prepared(index)
                     .map_err(|error| invalid(&format!("member prepared: {error:#}")))?;
@@ -950,10 +994,17 @@ impl SourceCore {
         (lifetime, generation): (u64, u64),
         now: Instant,
     ) -> bool {
-        self.current.as_ref().is_some_and(|current| {
+        let Some((id, canvas)) = self
+            .canvases
+            .of(index)
+            .and_then(|id| Some((id, self.canvases.get(id)?)))
+        else {
+            return false;
+        };
+        canvas.current.as_ref().is_some_and(|current| {
             reuse_publication(
                 now.saturating_duration_since(current.ready_at),
-                self.fastest_interval(now),
+                fastest_interval(&self.slots, |slot| self.canvases.of(slot), id, now),
                 !self.slots[index].progress.composition_pending(
                     lifetime,
                     generation,
@@ -962,7 +1013,7 @@ impl SourceCore {
                 // A continuous source changes with every service; the age
                 // bound already limits how old a reused frame is, so a
                 // service between two frames must not force a production.
-                self.changed && !self.continuous(),
+                canvas.changed && !self.continuous(),
             )
         })
     }
@@ -1008,9 +1059,12 @@ impl SourceCore {
             .camera_output()
             .then(|| [output.width(), output.height()]);
         if let Some(elapsed) = elapsed {
-            self.produce(gpu, Instant::now(), elapsed, pointer_output)?;
+            self.produce(gpu, Instant::now(), elapsed, pointer_output, index)?;
         }
-        let Some(current) = self.current.as_ref() else {
+        let Some((canvas, current)) = self.canvases.of(index).and_then(|id| {
+            let current = self.canvases.get(id)?.current.as_ref()?;
+            Some((id, current))
+        }) else {
             return Ok(None);
         };
         let (publication, produced_at) = (current.publication, current.produced_at);
@@ -1036,7 +1090,7 @@ impl SourceCore {
         self.signals.holding(Holding::Compose);
         #[cfg(feature = "bench")]
         let started = Instant::now();
-        let composed = producer.compose_current(gpu, output, publication, pointer_output);
+        let composed = producer.compose_current(gpu, output, publication, pointer_output, canvas);
         #[cfg(feature = "bench")]
         wlr_platform::bench::add(
             wlr_platform::bench::Counter::CompositionNanos,
@@ -1077,18 +1131,23 @@ impl SourceCore {
         }))
     }
 
-    /// `camera`: the size of the output whose pointer drives the camera
-    /// ([`Self::camera_output`]).
+    /// Produces the canvas participant `index` composes. `camera`: the size
+    /// of the output whose pointer drives the camera ([`Self::camera_output`]).
     fn produce(
         &mut self,
         gpu: &Gpu,
         produced_at: Instant,
         elapsed: Duration,
         camera: Option<[u32; 2]>,
+        index: usize,
     ) -> Result<(), RenderError> {
         if self.producer.is_none() {
             return Err(invalid("no shared source was admitted"));
         }
+        let id = self
+            .canvases
+            .of(index)
+            .ok_or_else(|| invalid("a shared participant without a canvas cannot produce"))?;
         let epoch = u64::try_from(
             SystemTime::now()
                 .duration_since(UNIX_EPOCH)
@@ -1110,11 +1169,16 @@ impl SourceCore {
             .as_ref()
             .zip(producer.scene())
             .map(|(run, scene)| run.begin_stage(measurement::Source::capture(scene)));
-        self.current = None;
+        let canvas = self
+            .canvases
+            .get_mut(id)
+            .expect("a participant's canvas is open (`Canvases::sync`)");
+        canvas.current = None;
         self.signals.holding(Holding::Produce);
         #[cfg(feature = "bench")]
         let started = Instant::now();
-        let production = producer.produce(gpu, elapsed, epoch, camera, self.gpu_budget.as_deref());
+        let production =
+            producer.produce(gpu, elapsed, epoch, camera, self.gpu_budget.as_deref(), id);
         #[cfg(feature = "bench")]
         wlr_platform::bench::add(
             wlr_platform::bench::Counter::ProductionNanos,
@@ -1127,7 +1191,7 @@ impl SourceCore {
         let Some(production) = production? else {
             // The first hardware frame was rejected. Keep servicing the source
             // while its CPU replacement warms up and leave the output untouched.
-            self.ready = false;
+            canvas.ready = false;
             return Ok(());
         };
         let publication = production.publication;
@@ -1141,14 +1205,14 @@ impl SourceCore {
             &mut self.totals.particle_snapshots,
             statistics.particle_snapshots,
         )?;
-        self.current = Some(Current {
+        canvas.current = Some(Current {
             publication,
             #[cfg(all(test, feature = "bench"))]
             elapsed,
             produced_at,
             ready_at: Instant::now(),
         });
-        self.changed = false;
+        canvas.changed = false;
         if let (Some(run), Some(scene)) = (
             self.measurement.as_mut(),
             self.producer.as_ref().and_then(GroupProducer::scene),
@@ -1219,7 +1283,8 @@ impl SourceCore {
 
     /// Output `index` attached or resized its surface to `size`. A source of
     /// one output follows it (a Web page's viewport); a readiness edge then
-    /// asks every output for a new composition, as a service does.
+    /// asks the outputs composing that canvas for a new composition, as a
+    /// service does.
     pub(super) fn surface_size(
         &mut self,
         index: usize,
@@ -1242,28 +1307,26 @@ impl SourceCore {
         if !producer.surface_size(size)? {
             return Ok(());
         }
-        let ready = producer.prepared_for_activation();
-        if ready != self.ready {
-            self.ready = ready;
-            self.changed = true;
-            for slot in &mut self.slots {
-                slot.progress.invalidate()?;
-            }
-        }
-        Ok(())
+        follow_canvases(producer, &mut self.canvases, &mut self.slots)?;
+        let ready_changed = follow_readiness(producer, &mut self.canvases)?;
+        self.canvases_changed(&ready_changed)
     }
 
-    /// The source identity and upload count a measured independent output
-    /// claims under renderer generation `renderer` (one-presenter step 3e).
+    /// The source identity and upload count the measured independent output
+    /// `index` claims for its canvas under renderer generation `renderer`
+    /// (one-presenter step 3e).
     pub(super) fn measurement_source(
         &self,
         renderer: u64,
+        index: usize,
     ) -> Result<(wlr_platform::measurement::SourceIdentity, u64), wlr_platform::measurement::Fault>
     {
+        use wlr_platform::measurement::Fault;
+        let canvas = self.canvases.of(index).ok_or(Fault::CaptureFailed)?;
         self.producer
             .as_ref()
-            .ok_or(wlr_platform::measurement::Fault::CaptureFailed)?
-            .measurement_source(renderer)
+            .ok_or(Fault::CaptureFailed)?
+            .measurement_source(renderer, canvas)
     }
 
     fn member_lost(&mut self, index: usize) {
