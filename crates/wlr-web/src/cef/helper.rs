@@ -2360,9 +2360,11 @@ fn run_cef(arguments: &[String], abi_only: bool, browser_process: bool) -> Resul
     let accelerated =
         browser_process && arguments.iter().any(|arg| arg == cef_gpu_frames::PATH_ARG);
     if let Some(identity) = identity.filter(|_| browser_process) {
-        // Both hardware profiles composite on the GPU; they differ in how frames
-        // reach the host (decision `web/shm-frames-gpu-compositing`).
-        let frames = crate::cef_gpu::BrowserProfile::select(accelerated, true).frames_label();
+        // A verified hardware identity: both hardware profiles composite on the
+        // GPU and differ in how frames reach the host (decision
+        // `web/shm-frames-gpu-compositing`).
+        let hardware = true;
+        let frames = crate::cef_gpu::BrowserProfile::select(accelerated, hardware).frames_label();
         diagnostic(format_args!(
             "CEF hardware policy verified backend=angle-vulkan software_rasterizer=disabled compositing=gpu frames={frames} {}",
             identity.label()

@@ -116,7 +116,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn contained_scope_limits_follow_the_frame_path() {
+    fn contained_scope_limits_follow_composition() {
         assert_eq!(
             Scope::limits(ScopeProfile::SoftwareComposited).memory_max,
             Some(1_073_741_824)
