@@ -29,7 +29,7 @@ impl Fixture {
         fs::write(root.join("source.bin"), bytes).unwrap();
         Self(directory)
     }
-    fn source(&self) -> wlr_content::OwnedAudioRange {
+    fn source(&self) -> wlr_content::OwnedMediaRange {
         wlr_content::load_scene_sounds(self.0.path(), None)
             .unwrap()
             .remove(0)

@@ -109,10 +109,10 @@ impl Assets {
         Ok(None)
     }
 
-    /// Strict variant of [`Self::audio_range_optional`]: absence is an error.
+    /// Strict variant of [`Self::media_range_optional`]: absence is an error.
     #[cfg(test)]
-    pub fn audio_range(&self, name: &str) -> Result<OwnedAudioRange, ContentError> {
-        self.audio_range_optional(name)?.ok_or_else(|| {
+    pub fn media_range(&self, name: &str) -> Result<OwnedMediaRange, ContentError> {
+        self.media_range_optional(name)?.ok_or_else(|| {
             invalid(
                 name,
                 "asset not found in project, package, or shared assets",
@@ -120,17 +120,17 @@ impl Assets {
         })
     }
 
-    /// Resolve an encoded sound source without reading or allocating its payload.
+    /// Resolve an encoded media source without reading or allocating its payload.
     ///
     /// `None` when absent from every authorized source. Path, length and I/O
     /// failures remain errors.
-    pub fn audio_range_optional(
+    pub fn media_range_optional(
         &self,
         name: &str,
-    ) -> Result<Option<OwnedAudioRange>, ContentError> {
+    ) -> Result<Option<OwnedMediaRange>, ContentError> {
         validate_name(name)?;
-        if let Some(file) = open_file(&self.root, name, AUDIO_SOURCE_BYTES as usize)? {
-            return OwnedAudioRange::whole_file(file, name).map(Some);
+        if let Some(file) = open_file(&self.root, name, MEDIA_SOURCE_BYTES as usize)? {
+            return OwnedMediaRange::whole_file(file, name).map(Some);
         }
         if let Some((package, range)) = self
             .packages
@@ -138,7 +138,7 @@ impl Assets {
             .find_map(|package| package.entries.get(name).map(|range| (package, range)))
         {
             let len = range.end - range.start;
-            check_audio_length(name, len)?;
+            check_media_length(name, len)?;
             // The duplicate owns only a capability to the already indexed inode.
             // It outlives Assets; positional reads never share a mutable cursor.
             let file = package
@@ -148,12 +148,12 @@ impl Assets {
                     asset: name.into(),
                     source,
                 })?;
-            return OwnedAudioRange::new(file, range.start, len, package.stamp, name).map(Some);
+            return OwnedMediaRange::new(file, range.start, len, package.stamp, name).map(Some);
         }
         if let Some(root) = &self.shared
-            && let Some(file) = open_file(root, name, AUDIO_SOURCE_BYTES as usize)?
+            && let Some(file) = open_file(root, name, MEDIA_SOURCE_BYTES as usize)?
         {
-            return OwnedAudioRange::whole_file(file, name).map(Some);
+            return OwnedMediaRange::whole_file(file, name).map(Some);
         }
         Ok(None)
     }
@@ -233,20 +233,20 @@ pub(crate) fn parse_json(bytes: &[u8], name: &str) -> Result<serde_json::Value, 
     serde_json::from_slice(bytes).map_err(|error| invalid(name, format!("JSON: {error}")))
 }
 
-const AUDIO_SOURCE_BYTES: u64 = 128 << 20;
+const MEDIA_SOURCE_BYTES: u64 = 128 << 20;
 
 /// Package files mounted from the project root, in lookup order. A project
 /// ships its assets packed when any of them exists.
 pub const PACKAGE_NAMES: [&str; 2] = ["scene.pkg", "gifscene.pkg"];
 
-/// An owned, bounded encoded Scene sound source resolved from the asset namespace.
+/// An owned, bounded encoded media source resolved from the asset namespace.
 ///
 /// The file and absolute range stay private. Relative reads never expose another
 /// package entry. Resolution and duplication copy no payload. Metadata checks
 /// detect ordinary changes, not an atomic snapshot of a concurrently mutable inode.
 /// Callers apply cancellation/deadline checks around reads and retain ownership
 /// until any in-flight filesystem operation has actually completed.
-pub struct OwnedAudioRange {
+pub struct OwnedMediaRange {
     file: File,
     start: u64,
     len: u64,
@@ -254,17 +254,17 @@ pub struct OwnedAudioRange {
     name: String,
 }
 
-impl std::fmt::Debug for OwnedAudioRange {
+impl std::fmt::Debug for OwnedMediaRange {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter
-            .debug_struct("OwnedAudioRange")
+            .debug_struct("OwnedMediaRange")
             .field("name", &self.name)
             .field("len", &self.len)
             .finish_non_exhaustive()
     }
 }
 
-impl OwnedAudioRange {
+impl OwnedMediaRange {
     fn whole_file(file: File, name: &str) -> Result<Self, ContentError> {
         let stamp = PackageStamp::read_named(&file, name)?;
         Self::new(file, 0, stamp.len, stamp, name)
@@ -277,12 +277,12 @@ impl OwnedAudioRange {
         stamp: PackageStamp,
         name: &str,
     ) -> Result<Self, ContentError> {
-        check_audio_length(name, len)?;
+        check_media_length(name, len)?;
         let end = start
             .checked_add(len)
-            .ok_or_else(|| invalid(name, "audio range overflow"))?;
+            .ok_or_else(|| invalid(name, "media range overflow"))?;
         if end > stamp.len {
-            return Err(invalid(name, "audio range extends beyond file"));
+            return Err(invalid(name, "media range extends beyond file"));
         }
         let source = Self {
             file,
@@ -315,14 +315,14 @@ impl OwnedAudioRange {
     /// or an observed source change. Io preserves an underlying filesystem failure.
     pub fn read_at(&self, relative_offset: u64, buffer: &mut [u8]) -> Result<usize, ContentError> {
         if relative_offset > self.len {
-            return Err(invalid(&self.name, "audio offset exceeds range"));
+            return Err(invalid(&self.name, "media offset exceeds range"));
         }
         self.verify_unchanged()?;
         let count = (self.len - relative_offset).min(buffer.len() as u64) as usize;
         let offset = self
             .start
             .checked_add(relative_offset)
-            .ok_or_else(|| invalid(&self.name, "audio offset overflow"))?;
+            .ok_or_else(|| invalid(&self.name, "media offset overflow"))?;
         if count == 0 {
             return Ok(0);
         }
@@ -338,7 +338,7 @@ impl OwnedAudioRange {
             }
         };
         if read == 0 {
-            return Err(invalid(&self.name, "truncated audio source"));
+            return Err(invalid(&self.name, "truncated media source"));
         }
         self.verify_unchanged()?;
         Ok(read)
@@ -349,7 +349,7 @@ impl OwnedAudioRange {
     /// Invalid for an observed source change; Io for a metadata syscall failure.
     pub fn verify_unchanged(&self) -> Result<(), ContentError> {
         if PackageStamp::read_named(&self.file, &self.name)? != self.stamp {
-            return Err(invalid(&self.name, "audio source changed after resolution"));
+            return Err(invalid(&self.name, "media source changed after resolution"));
         }
         Ok(())
     }
@@ -361,18 +361,42 @@ impl OwnedAudioRange {
     /// # Errors
     /// Invalid for an observed source change; Io if metadata or FD duplication fails.
     pub fn try_duplicate(&self) -> Result<Self, ContentError> {
+        self.subrange(0, self.len)
+    }
+
+    /// Duplicate the owned FD capability onto a byte window inside this range.
+    ///
+    /// `relative_offset` and `len` are relative to this range; the result reads only
+    /// that window, keeps this range's change detection and copies no encoded bytes.
+    /// # Errors
+    /// Invalid for overflow, a window beyond this range or an observed source change;
+    /// Io if metadata or FD duplication fails.
+    pub fn subrange(&self, relative_offset: u64, len: u64) -> Result<Self, ContentError> {
+        let end = relative_offset
+            .checked_add(len)
+            .ok_or_else(|| invalid(&self.name, "media subrange overflow"))?;
+        if end > self.len {
+            return Err(invalid(&self.name, "media subrange extends beyond range"));
+        }
         self.verify_unchanged()?;
         let file = self.file.try_clone().map_err(|source| ContentError::Io {
             asset: self.name.to_owned(),
             source,
         })?;
-        Self::new(file, self.start, self.len, self.stamp, &self.name)
+        // `start + self.len` was admitted against the file length, so the window start fits.
+        Self::new(
+            file,
+            self.start + relative_offset,
+            len,
+            self.stamp,
+            &self.name,
+        )
     }
 }
 
-fn check_audio_length(name: &str, len: u64) -> Result<(), ContentError> {
-    if len > AUDIO_SOURCE_BYTES {
-        return Err(invalid(name, "encoded audio source exceeds 128 MiB"));
+fn check_media_length(name: &str, len: u64) -> Result<(), ContentError> {
+    if len > MEDIA_SOURCE_BYTES {
+        return Err(invalid(name, "encoded media source exceeds 128 MiB"));
     }
     Ok(())
 }
@@ -729,5 +753,5 @@ fn read_exact_at(
 mod tests;
 
 #[cfg(test)]
-#[path = "assets_audio_range_tests.rs"]
-mod audio_range_tests;
+#[path = "assets_media_range_tests.rs"]
+mod media_range_tests;

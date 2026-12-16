@@ -4,7 +4,6 @@ mod bench;
 #[cfg(feature = "bench")]
 #[global_allocator]
 static ALLOCATOR: bench::alloc::CountingAlloc = bench::alloc::CountingAlloc;
-mod audio_snapshot;
 mod capture_script;
 mod capture_text;
 mod config;
@@ -32,6 +31,7 @@ mod manager_visual;
 )]
 mod measurement;
 mod media;
+mod media_snapshot;
 #[cfg(target_os = "linux")]
 mod media_source;
 #[cfg(not(target_os = "linux"))]

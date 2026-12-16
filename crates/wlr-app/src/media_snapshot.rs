@@ -1,4 +1,4 @@
-//! Bounded encoded Scene audio snapshots owned by the preparation worker.
+//! Bounded encoded Scene media snapshots owned by the preparation worker.
 //!
 //! These unlinked files provide an application ownership boundary, not a seal
 //! against another process running as the same UID. Disk files may still use the
@@ -20,7 +20,7 @@ use rustix::{
     io::Errno,
     process::{Resource, getrlimit, getuid},
 };
-use wlr_content::OwnedAudioRange;
+use wlr_content::OwnedMediaRange;
 use wlr_video::PrepareCancel;
 
 const SOURCE_BYTES: u64 = 128 << 20;
@@ -34,14 +34,14 @@ static NEXT_NAME: AtomicU64 = AtomicU64::new(0);
 /// Keep this value inside the existing preparation worker until that worker
 /// finishes. Returned files independently own their unlinked snapshot inodes.
 #[derive(Debug)]
-pub(crate) struct AudioSnapshotBatch {
+pub(crate) struct MediaSnapshotBatch {
     directory: File,
     lengths: [u64; MAX_SOURCES],
     count: usize,
     next: Option<usize>,
 }
 
-impl AudioSnapshotBatch {
+impl MediaSnapshotBatch {
     /// Reserve the complete logical batch before any snapshot file is created.
     /// No available-space preflight substitutes for checked writes and cleanup.
     pub(crate) fn open(lengths: &[u64], control: &PrepareCancel) -> Result<Self> {
@@ -61,7 +61,7 @@ impl AudioSnapshotBatch {
     /// Error poisons the batch; callers must fail the preparation batch.
     pub(crate) fn snapshot(
         &mut self,
-        source: &OwnedAudioRange,
+        source: &OwnedMediaRange,
         control: &PrepareCancel,
     ) -> Result<File> {
         self.snapshot_inner(source, control, |_| Ok(()))
@@ -69,23 +69,23 @@ impl AudioSnapshotBatch {
 
     fn snapshot_inner(
         &mut self,
-        source: &OwnedAudioRange,
+        source: &OwnedMediaRange,
         control: &PrepareCancel,
         after_chunk: impl FnMut(u64) -> Result<()>,
     ) -> Result<File> {
         let next = self
             .next
             .take()
-            .context("audio snapshot batch already failed")?;
+            .context("media snapshot batch already failed")?;
         control.check()?;
         ensure!(
             next < self.count,
-            "audio snapshot batch reservation exhausted"
+            "media snapshot batch reservation exhausted"
         );
         let length = self.lengths[next];
         ensure!(
             source.len() == length,
-            "audio snapshot reservation length changed"
+            "media snapshot reservation length changed"
         );
         check_fsize(length, getrlimit(Resource::Fsize).current)?;
         source.verify_unchanged()?;
@@ -105,20 +105,20 @@ impl AudioSnapshotBatch {
 fn reserve(lengths: &[u64], soft_fsize: Option<u64>) -> Result<[u64; MAX_SOURCES]> {
     ensure!(
         lengths.len() <= MAX_SOURCES,
-        "audio snapshot batch exceeds eight sources"
+        "media snapshot batch exceeds eight sources"
     );
     let mut total = 0u64;
     let mut reserved = [0; MAX_SOURCES];
     for (index, &length) in lengths.iter().enumerate() {
         ensure!(
             length <= SOURCE_BYTES,
-            "audio snapshot source exceeds 128 MiB"
+            "media snapshot source exceeds 128 MiB"
         );
         check_fsize(length, soft_fsize)?;
         total = total
             .checked_add(length)
-            .context("audio snapshot batch length overflow")?;
-        ensure!(total <= BATCH_BYTES, "audio snapshot batch exceeds 256 MiB");
+            .context("media snapshot batch length overflow")?;
+        ensure!(total <= BATCH_BYTES, "media snapshot batch exceeds 256 MiB");
         reserved[index] = length;
     }
     Ok(reserved)
@@ -128,7 +128,7 @@ fn check_fsize(length: u64, soft_fsize: Option<u64>) -> Result<()> {
     if let Some(soft) = soft_fsize {
         ensure!(
             length <= soft,
-            "audio snapshot exceeds inherited RLIMIT_FSIZE soft limit"
+            "media snapshot exceeds inherited RLIMIT_FSIZE soft limit"
         );
     }
     Ok(())
@@ -138,19 +138,19 @@ fn default_spool_path() -> Result<PathBuf> {
     let base = match std::env::var_os("XDG_CACHE_HOME") {
         Some(value) if !value.is_empty() => PathBuf::from(value),
         _ => PathBuf::from(
-            std::env::var_os("HOME").context("audio snapshots require HOME or XDG_CACHE_HOME")?,
+            std::env::var_os("HOME").context("media snapshots require HOME or XDG_CACHE_HOME")?,
         )
         .join(".cache"),
     };
     ensure!(
         base.is_absolute(),
-        "audio snapshot cache path must be absolute"
+        "media snapshot cache path must be absolute"
     );
-    Ok(base.join("wallarium/audio-snapshots"))
+    Ok(base.join("wallarium/media-snapshots"))
 }
 
 fn open_spool(path: &Path) -> Result<File> {
-    ensure!(path.is_absolute(), "audio snapshot spool must be absolute");
+    ensure!(path.is_absolute(), "media snapshot spool must be absolute");
     // Walk each component through a pinned parent, refusing symlinks anywhere.
     // Missing cache directories are private; existing ancestors are not chmodded.
     let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
@@ -160,40 +160,40 @@ fn open_spool(path: &Path) -> Result<File> {
         let Component::Normal(name) = component else {
             ensure!(
                 component == Component::RootDir,
-                "audio snapshot spool contains non-normal components"
+                "media snapshot spool contains non-normal components"
             );
             continue;
         };
         components += 1;
-        ensure!(components <= 128, "audio snapshot spool path is too deep");
+        ensure!(components <= 128, "media snapshot spool path is too deep");
         match rustix::fs::mkdirat(&parent, name, Mode::RUSR | Mode::WUSR | Mode::XUSR) {
             Ok(()) | Err(Errno::EXIST) => {}
-            Err(error) => return Err(error).context("creating audio snapshot spool directory"),
+            Err(error) => return Err(error).context("creating media snapshot spool directory"),
         }
         parent = File::from(
             rustix::fs::openat(&parent, name, flags, Mode::empty())
-                .context("opening audio snapshot spool without symlinks")?,
+                .context("opening media snapshot spool without symlinks")?,
         );
     }
     ensure!(
         components > 0,
-        "audio snapshot spool requires a private directory"
+        "media snapshot spool requires a private directory"
     );
     let metadata = parent.metadata()?;
     ensure!(
         metadata.is_dir() && metadata.uid() == getuid().as_raw(),
-        "audio snapshot spool must belong to current UID"
+        "media snapshot spool must belong to current UID"
     );
     ensure!(
         metadata.mode() & 0o7777 == 0o700,
-        "audio snapshot spool must have mode 0700"
+        "media snapshot spool must have mode 0700"
     );
     let filesystem = rustix::fs::fstatfs(&parent)?;
     // Linux filesystem magic is a 32-bit value even when statfs stores a long.
     let magic = filesystem.f_type as u32;
     ensure!(
         magic != 0x0102_1994 && magic != 0x8584_58f6,
-        "audio snapshot spool refuses tmpfs and ramfs"
+        "media snapshot spool refuses tmpfs and ramfs"
     );
     Ok(parent)
 }
@@ -231,17 +231,17 @@ impl AnonymousFile {
         for metadata in [&original, &handoff] {
             ensure!(
                 metadata.is_file() && metadata.nlink() == 0 && metadata.len() == expected_len,
-                "audio snapshot length or anonymous inode changed"
+                "media snapshot length or anonymous inode changed"
             );
         }
         ensure_same_inode(&original, &handoff)?;
         ensure!(
             rustix::fs::fcntl_getfl(&readonly)? & OFlags::ACCMODE == OFlags::RDONLY,
-            "audio snapshot read-only descriptor retained write access"
+            "media snapshot read-only descriptor retained write access"
         );
         ensure!(
             rustix::fs::tell(&readonly)? == 0,
-            "audio snapshot read-only descriptor is not at offset zero"
+            "media snapshot read-only descriptor is not at offset zero"
         );
         drop(writable);
         Ok(readonly)
@@ -251,7 +251,7 @@ impl AnonymousFile {
 fn ensure_same_inode(writable: &Metadata, readonly: &Metadata) -> Result<()> {
     ensure!(
         writable.dev() == readonly.dev() && writable.ino() == readonly.ino(),
-        "audio snapshot read-only descriptor identity mismatch"
+        "media snapshot read-only descriptor identity mismatch"
     );
     Ok(())
 }
@@ -271,7 +271,7 @@ fn anonymous_file(directory: &File) -> Result<AnonymousFile> {
     ) {
         Ok(fd) => Ok(AnonymousFile::Tmpfile(fd.into())),
         Err(Errno::OPNOTSUPP | Errno::INVAL | Errno::ISDIR) => exclusive_unlinked_file(directory),
-        Err(error) => Err(error).context("creating anonymous audio snapshot"),
+        Err(error) => Err(error).context("creating anonymous media snapshot"),
     }
 }
 
@@ -297,7 +297,7 @@ fn open_readonly_at(directory: &File, name: &str) -> Result<File> {
         OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
         Mode::empty(),
     )
-    .context("opening exclusive audio snapshot read-only")?;
+    .context("opening exclusive media snapshot read-only")?;
     Ok(readonly.into())
 }
 
@@ -308,7 +308,7 @@ fn exclusive_unlinked_with(
 ) -> Result<AnonymousFile> {
     for _ in 0..32 {
         let name = format!(
-            ".audio-{}-{}",
+            ".media-{}-{}",
             std::process::id(),
             NEXT_NAME.fetch_add(1, Ordering::Relaxed)
         );
@@ -320,12 +320,12 @@ fn exclusive_unlinked_with(
         ) {
             Ok(fd) => fd,
             Err(Errno::EXIST) => continue,
-            Err(error) => return Err(error).context("creating exclusive audio snapshot"),
+            Err(error) => return Err(error).context("creating exclusive media snapshot"),
         };
         let writable = File::from(fd);
         let readonly = open_readonly(directory, &name).and_then(|readonly| {
             ensure_same_inode(&writable.metadata()?, &readonly.metadata()?)?;
-            unlink(&name).context("unlinking audio snapshot failed")?;
+            unlink(&name).context("unlinking media snapshot failed")?;
             Ok(readonly)
         });
         return match readonly {
@@ -337,17 +337,17 @@ fn exclusive_unlinked_with(
                 match rustix::fs::unlinkat(directory, name.as_str(), AtFlags::empty()) {
                     Ok(()) | Err(Errno::NOENT) => Err(error),
                     Err(cleanup) => Err(error).with_context(|| {
-                        format!("cleaning up audio snapshot {name} failed ({cleanup})")
+                        format!("cleaning up media snapshot {name} failed ({cleanup})")
                     }),
                 }
             }
         };
     }
-    bail!("audio snapshot exclusive-name attempts exhausted")
+    bail!("media snapshot exclusive-name attempts exhausted")
 }
 
 fn copy_range(
-    source: &OwnedAudioRange,
+    source: &OwnedMediaRange,
     writable: &mut File,
     control: &PrepareCancel,
     mut after_chunk: impl FnMut(u64) -> Result<()>,
@@ -361,7 +361,7 @@ fn copy_range(
         control.check()?;
         ensure!(
             read > 0 && read <= remaining,
-            "audio snapshot source returned unexpected EOF or length"
+            "media snapshot source returned unexpected EOF or length"
         );
         let mut written = 0;
         while written < read {
@@ -369,10 +369,10 @@ fn copy_range(
             let result = writable.write(&buffer[written..read]);
             control.check()?;
             match result {
-                Ok(0) => bail!("audio snapshot write returned zero"),
+                Ok(0) => bail!("media snapshot write returned zero"),
                 Ok(count) => written += count,
                 Err(error) if error.kind() == ErrorKind::Interrupted => continue,
-                Err(error) => return Err(error).context("writing audio snapshot"),
+                Err(error) => return Err(error).context("writing media snapshot"),
             }
         }
         offset += u64::try_from(read)?;
@@ -396,7 +396,7 @@ fn reopen_readonly(writable: &File) -> Result<File> {
         OFlags::RDONLY | OFlags::CLOEXEC,
         Mode::empty(),
     )
-    .context("reopening anonymous audio snapshot read-only")?;
+    .context("reopening anonymous media snapshot read-only")?;
     Ok(readonly.into())
 }
 
@@ -407,5 +407,5 @@ thread_local! {
 }
 
 #[cfg(test)]
-#[path = "audio_snapshot_tests.rs"]
+#[path = "media_snapshot_tests.rs"]
 mod tests;

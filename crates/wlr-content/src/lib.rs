@@ -61,7 +61,7 @@ pub use particle_atlas::{
 pub use texture_animation::{AtlasFrame, AtlasMetadata, TimingSource};
 pub use warning::{ContentWarning, collect_warnings, warn as report_warning};
 
-pub use assets::{OwnedAudioRange, PACKAGE_NAMES};
+pub use assets::{OwnedMediaRange, PACKAGE_NAMES};
 pub use frame::{
     AlphaMode, ColorSpace, CpuFrameView, CpuYuv420FrameView, PixelFormat, Yuv420Color,
     Yuv420Format, YuvMatrix, YuvPrimaries, YuvRange, YuvTransfer,
@@ -1376,7 +1376,7 @@ pub struct SceneSoundAsset {
     ///
     /// The selected scene admits at most 256 MiB across eight ranges, including
     /// start-silent sounds. No raw archive descriptor or payload clone is exposed.
-    pub source: OwnedAudioRange,
+    pub source: OwnedMediaRange,
 }
 /// A visible sound object the scene sound player plays from load,
 /// independently owned from its visual layers. Its model is a

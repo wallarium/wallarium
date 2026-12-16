@@ -4599,7 +4599,7 @@ fn sound(
         // Resolve an owned descriptor/range without reading encoded payload.
         // Include start-silent and deferred sources in admission: a playback
         // actor may start them later (decision `audio/deferred-layer-silent-warning`).
-        let Some(source) = sound_step(cancel, path, || assets.audio_range_optional(path))? else {
+        let Some(source) = sound_step(cancel, path, || assets.media_range_optional(path))? else {
             // Wallpaper Engine shows the scene without the missing track. The
             // path is still validated; malformed or oversized sources stay errors.
             crate::warning::warn(path, "sound asset not found; the sound is skipped");

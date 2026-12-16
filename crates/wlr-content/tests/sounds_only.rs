@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use serde_json::{Value, json};
 use wlr_content::{
-    ContentError, Limits, OwnedAudioRange, SoundDeferral, SoundLayer, SoundPlaybackMode,
+    ContentError, Limits, OwnedMediaRange, SoundDeferral, SoundLayer, SoundPlaybackMode,
     load_project, load_scene_sound_layers_from_project, load_scene_sounds,
     load_scene_sounds_from_project, resolve_project,
 };
@@ -68,7 +68,7 @@ fn package(name: &str, payload: &[u8]) -> Vec<u8> {
 }
 
 // Tiny fixture payloads only: large sparse controls below never materialize a Vec.
-fn tiny_payload(source: &OwnedAudioRange) -> Vec<u8> {
+fn tiny_payload(source: &OwnedMediaRange) -> Vec<u8> {
     assert!(source.len() <= 64 << 10);
     source.verify_unchanged().unwrap();
     let mut bytes = vec![0; usize::try_from(source.len()).unwrap()];
@@ -370,7 +370,7 @@ fn audio_scene(fixture: &Fixture, mut objects: Value) {
     );
 }
 
-fn assert_sparse_edges(source: &OwnedAudioRange, len: u64) {
+fn assert_sparse_edges(source: &OwnedMediaRange, len: u64) {
     assert_eq!(source.len(), len);
     assert!(!source.is_empty());
     let mut byte = [0];

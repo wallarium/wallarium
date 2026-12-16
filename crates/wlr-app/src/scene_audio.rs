@@ -530,7 +530,7 @@ impl Drop for SceneSounds {
 }
 
 pub(crate) struct SnapshotSource {
-    pub source: wlr_content::OwnedAudioRange,
+    pub source: wlr_content::OwnedMediaRange,
     pub looping: bool,
     pub volume: f32,
     pub random: Option<wlr_video::RandomTrack>,
@@ -582,7 +582,7 @@ pub(crate) fn snapshot_inputs(
         );
     }
     let lengths: Vec<_> = sources.iter().map(|source| source.source.len()).collect();
-    let mut batch = crate::audio_snapshot::AudioSnapshotBatch::open(&lengths, control)?;
+    let mut batch = crate::media_snapshot::MediaSnapshotBatch::open(&lengths, control)?;
     let mut inputs = Vec::with_capacity(sources.len());
     for source in sources {
         inputs.push(wlr_video::SceneSoundInput {

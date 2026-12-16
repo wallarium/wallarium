@@ -523,7 +523,7 @@ fn gifscene_package_is_mounted_after_scene_package() {
         assets.read_with_origin("gifscene.json").unwrap(),
         (b"{}".to_vec(), "package")
     );
-    assert_eq!(assets.audio_range("gifscene.json").unwrap().len(), 2);
+    assert_eq!(assets.media_range("gifscene.json").unwrap().len(), 2);
 
     temp.write("scene.pkg", &package(&[("x", 0, 1), ("y", 1, 1)], &[1, 2]));
     temp.write(

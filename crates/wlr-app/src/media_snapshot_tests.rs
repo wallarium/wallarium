@@ -16,7 +16,7 @@ impl Fixture {
         std::fs::create_dir_all(&parent).unwrap();
         let parent = parent.canonicalize().unwrap();
         let root = parent.join(format!(
-            "audio-snapshot-test-{}-{}",
+            "media-snapshot-test-{}-{}",
             std::process::id(),
             NEXT_NAME.fetch_add(1, Ordering::Relaxed)
         ));
@@ -37,18 +37,18 @@ impl Fixture {
         Self { root }
     }
 
-    fn source(&self, bytes: &[u8]) -> OwnedAudioRange {
+    fn source(&self, bytes: &[u8]) -> OwnedMediaRange {
         std::fs::write(self.root.join("tone.bin"), bytes).unwrap();
         self.load_source()
     }
 
-    fn load_source(&self) -> OwnedAudioRange {
+    fn load_source(&self) -> OwnedMediaRange {
         let mut sounds = wlr_content::load_scene_sounds(&self.root, None).unwrap();
         sounds.remove(0).assets.remove(0).source
     }
 
-    fn batch(&self, lengths: &[u64]) -> AudioSnapshotBatch {
-        AudioSnapshotBatch {
+    fn batch(&self, lengths: &[u64]) -> MediaSnapshotBatch {
+        MediaSnapshotBatch {
             directory: open_spool(&self.root.join("spool")).unwrap(),
             lengths: reserve(lengths, getrlimit(Resource::Fsize).current).unwrap(),
             count: lengths.len(),
@@ -88,7 +88,7 @@ fn reservation_checks_all_lengths_before_payload_work() {
 fn package_snapshot_exposes_only_selected_slice_readonly_at_zero() {
     let fixture = Fixture::new();
     let (batch, mut file) = package_snapshot(&fixture);
-    assert_readonly_audio_slice(&mut file);
+    assert_readonly_media_slice(&mut file);
     #[cfg(target_os = "linux")]
     assert_only_readonly_descriptors(&file);
     drop(batch);
@@ -103,7 +103,7 @@ fn named_package_snapshot_exposes_selected_slice_without_proc() {
 
     let fixture = Fixture::new();
     let (_batch, mut file) = package_snapshot(&fixture);
-    assert_readonly_audio_slice(&mut file);
+    assert_readonly_media_slice(&mut file);
 }
 
 #[cfg(target_os = "linux")]
@@ -130,7 +130,7 @@ impl Drop for NamedSnapshotWithoutProc {
     }
 }
 
-fn package_snapshot(fixture: &Fixture) -> (AudioSnapshotBatch, File) {
+fn package_snapshot(fixture: &Fixture) -> (MediaSnapshotBatch, File) {
     let mut package = Vec::new();
     package.extend_from_slice(&8u32.to_le_bytes());
     package.extend_from_slice(b"PKGV0003");
@@ -150,7 +150,7 @@ fn package_snapshot(fixture: &Fixture) -> (AudioSnapshotBatch, File) {
     (batch, file)
 }
 
-fn assert_readonly_audio_slice(file: &mut File) {
+fn assert_readonly_media_slice(file: &mut File) {
     let metadata = file.metadata().unwrap();
     assert!(metadata.is_file());
     assert_eq!(metadata.len(), 5);
@@ -213,7 +213,7 @@ fn exclusive_fallback_unlinks_and_refuses_failed_unlink_with_cleanup() {
     assert!(
         error
             .to_string()
-            .contains("unlinking audio snapshot failed")
+            .contains("unlinking media snapshot failed")
     );
     fixture.empty_spool();
 }
@@ -366,7 +366,7 @@ fn spool_refuses_symlinks_and_nonprivate_mode_and_pins_original_inode() {
 fn tmpfs_spool_is_explicitly_refused_when_host_has_shm() {
     // The Linux test host must provide /dev/shm. Do not silently skip the control.
     let path = Path::new("/dev/shm").join(format!(
-        "wlr-audio-snapshot-{}-{}",
+        "wlr-media-snapshot-{}-{}",
         std::process::id(),
         NEXT_NAME.fetch_add(1, Ordering::Relaxed)
     ));
@@ -381,7 +381,7 @@ fn tmpfs_spool_is_explicitly_refused_when_host_has_shm() {
 
 #[test]
 fn inherited_fsize_zero_is_refused_before_snapshot_creation() {
-    const CHILD: &str = "WLR_AUDIO_SNAPSHOT_FSIZE_CHILD";
+    const CHILD: &str = "WLR_MEDIA_SNAPSHOT_FSIZE_CHILD";
     if std::env::var_os(CHILD).is_some() {
         // This branch runs in an exact-owned test subprocess, never the parent.
         rustix::process::setrlimit(
@@ -393,14 +393,14 @@ fn inherited_fsize_zero_is_refused_before_snapshot_creation() {
         )
         .unwrap();
         assert_eq!(getrlimit(Resource::Fsize).current, Some(0));
-        let error = AudioSnapshotBatch::open(&[1], &PrepareCancel::new()).unwrap_err();
+        let error = MediaSnapshotBatch::open(&[1], &PrepareCancel::new()).unwrap_err();
         assert!(error.to_string().contains("RLIMIT_FSIZE"));
         return;
     }
     let status = std::process::Command::new(std::env::current_exe().unwrap())
         .args([
             "--exact",
-            "audio_snapshot::tests::inherited_fsize_zero_is_refused_before_snapshot_creation",
+            "media_snapshot::tests::inherited_fsize_zero_is_refused_before_snapshot_creation",
             "--nocapture",
         ])
         .env(CHILD, "1")

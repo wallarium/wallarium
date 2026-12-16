@@ -10,7 +10,7 @@ struct Temp(PathBuf);
 impl Temp {
     fn new() -> Self {
         let path = std::env::temp_dir().join(format!(
-            "wlr-content-audio-range-{}-{}",
+            "wlr-content-media-range-{}-{}",
             std::process::id(),
             NEXT_TEMP.fetch_add(1, Ordering::Relaxed)
         ));
@@ -50,7 +50,7 @@ fn package(entries: &[(&str, u32, u32)], payload: &[u8]) -> Vec<u8> {
     bytes
 }
 
-fn read_all(source: &OwnedAudioRange) -> Vec<u8> {
+fn read_all(source: &OwnedMediaRange) -> Vec<u8> {
     let mut bytes = Vec::new();
     let mut block = [0; 2];
     loop {
@@ -68,7 +68,7 @@ fn range_relative_reads_hide_prefix_suffix_and_keep_cursor_unchanged() {
     let project = Temp::new();
     project.write("scene.pkg", &package(&[("sound", 3, 4)], b"BADtoneSUFFIX"));
     let assets = project.assets(None);
-    let source = assets.audio_range("sound").unwrap();
+    let source = assets.media_range("sound").unwrap();
     assert_eq!(source.len(), 4);
     assert!(!source.is_empty());
     assert_eq!(read_all(&source), b"tone");
@@ -79,7 +79,7 @@ fn range_relative_reads_hide_prefix_suffix_and_keep_cursor_unchanged() {
     assert_eq!(source.read_at(1, &mut []).unwrap(), 0);
     for offset in [5, u64::MAX] {
         assert!(
-            matches!(source.read_at(offset, &mut bytes), Err(ContentError::Invalid { reason, .. }) if reason == "audio offset exceeds range")
+            matches!(source.read_at(offset, &mut bytes), Err(ContentError::Invalid { reason, .. }) if reason == "media offset exceeds range")
         );
         assert_eq!(&bytes[2..], &[0xa5; 5]);
     }
@@ -92,7 +92,92 @@ fn range_relative_reads_hide_prefix_suffix_and_keep_cursor_unchanged() {
 }
 
 #[test]
-fn sparse_large_audio_resolves_without_payload_read_and_generic_budget_stays_strict() {
+fn media_subrange_reads_exactly_its_window_and_nests() {
+    let project = Temp::new();
+    project.write(
+        "scene.pkg",
+        &package(&[("video", 3, 10)], b"BADheaderMP4!SUFFIX"),
+    );
+    let assets = project.assets(None);
+    let source = assets.media_range("video").unwrap();
+    assert_eq!(read_all(&source), b"headerMP4!");
+    let window = source.subrange(6, 3).unwrap();
+    assert_eq!(window.len(), 3);
+    assert_eq!(read_all(&window), b"MP4");
+    let mut bytes = [0xa5; 4];
+    assert_eq!(window.read_at(1, &mut bytes).unwrap(), 2);
+    assert_eq!(bytes, [b'P', b'4', 0xa5, 0xa5]);
+    assert!(window.read_at(4, &mut bytes).is_err());
+    assert_eq!(read_all(&window.subrange(1, 1).unwrap()), b"P");
+    assert_ne!(
+        std::os::fd::AsRawFd::as_raw_fd(&source.file),
+        std::os::fd::AsRawFd::as_raw_fd(&window.file)
+    );
+    let empty = source.subrange(10, 0).unwrap();
+    assert!(empty.is_empty());
+    assert_eq!(empty.read_at(0, &mut bytes).unwrap(), 0);
+    assert_eq!(read_all(&source.subrange(0, 10).unwrap()), b"headerMP4!");
+    drop(assets);
+    drop(source);
+    assert_eq!(read_all(&window), b"MP4");
+}
+
+#[test]
+fn media_subrange_rejects_overflow_and_window_beyond_range() {
+    let project = Temp::new();
+    project.write("scene.pkg", &package(&[("video", 2, 4)], b"xxdataxx"));
+    let source = project.assets(None).media_range("video").unwrap();
+    for (offset, len, expected) in [
+        (u64::MAX, 1, "media subrange overflow"),
+        (1, u64::MAX, "media subrange overflow"),
+        (5, 0, "media subrange extends beyond range"),
+        (2, 3, "media subrange extends beyond range"),
+        (0, 5, "media subrange extends beyond range"),
+    ] {
+        assert!(
+            matches!(source.subrange(offset, len), Err(ContentError::Invalid { reason, .. }) if reason == expected),
+            "{offset}+{len}"
+        );
+    }
+}
+
+#[test]
+fn media_subrange_detects_file_change_after_creation() {
+    for change in ["truncate", "grow", "overwrite"] {
+        let project = Temp::new();
+        let bytes = package(&[("video", 0, 8)], b"original");
+        project.write("scene.pkg", &bytes);
+        let source = project.assets(None).media_range("video").unwrap();
+        let window = source.subrange(2, 4).unwrap();
+        let writer = std::fs::OpenOptions::new()
+            .write(true)
+            .open(project.0.join("scene.pkg"))
+            .unwrap();
+        match change {
+            "truncate" => writer.set_len(bytes.len() as u64 - 1).unwrap(),
+            "grow" => writer.set_len(bytes.len() as u64 + 1).unwrap(),
+            "overwrite" => {
+                writer.write_all_at(b"!", bytes.len() as u64 - 3).unwrap();
+                writer
+                    .set_times(
+                        std::fs::FileTimes::new().set_modified(
+                            std::time::UNIX_EPOCH + std::time::Duration::from_secs(1),
+                        ),
+                    )
+                    .unwrap();
+            }
+            _ => unreachable!(),
+        }
+        assert!(
+            matches!(window.read_at(0, &mut [0; 4]), Err(ContentError::Invalid { reason, .. }) if reason == "media source changed after resolution"),
+            "{change}"
+        );
+        assert!(window.subrange(0, 1).is_err(), "{change}");
+    }
+}
+
+#[test]
+fn sparse_large_media_resolves_without_payload_read_and_generic_budget_stays_strict() {
     let project = Temp::new();
     let audio_len = 96u32 << 20;
     let index = package(&[("sound", 0, audio_len)], &[]);
@@ -104,7 +189,7 @@ fn sparse_large_audio_resolves_without_payload_read_and_generic_budget_stays_str
     writer.write_all_at(b"R", total - 1).unwrap();
     assert!(writer.metadata().unwrap().blocks() * 512 < 1 << 20);
     let assets = project.assets(None);
-    let source = assets.audio_range("sound").unwrap();
+    let source = assets.media_range("sound").unwrap();
     assert_eq!(source.len(), u64::from(audio_len));
     let mut cursor = &source.file;
     assert_eq!(
@@ -126,7 +211,7 @@ fn sparse_large_audio_resolves_without_payload_read_and_generic_budget_stays_str
 #[test]
 fn source_cap_is_exact_for_loose_and_package_sources_without_payload_loading() {
     for origin in ["project", "package", "shared"] {
-        for len in [AUDIO_SOURCE_BYTES, AUDIO_SOURCE_BYTES + 1] {
+        for len in [MEDIA_SOURCE_BYTES, MEDIA_SOURCE_BYTES + 1] {
             let project = Temp::new();
             let shared = Temp::new();
             match origin {
@@ -150,11 +235,11 @@ fn source_cap_is_exact_for_loose_and_package_sources_without_payload_loading() {
                 _ => unreachable!(),
             }
             let assets = project.assets(Some(&shared));
-            if len == AUDIO_SOURCE_BYTES {
-                assert_eq!(assets.audio_range("sound").unwrap().len(), len, "{origin}");
+            if len == MEDIA_SOURCE_BYTES {
+                assert_eq!(assets.media_range("sound").unwrap().len(), len, "{origin}");
             } else {
                 assert!(
-                    matches!(assets.audio_range("sound"), Err(ContentError::Invalid { asset, .. }) if asset == "sound"),
+                    matches!(assets.media_range("sound"), Err(ContentError::Invalid { asset, .. }) if asset == "sound"),
                     "{origin}"
                 );
             }
@@ -167,13 +252,13 @@ fn relative_range_construction_rejects_overflow_and_beyond_file() {
     let project = Temp::new();
     project.write("sound", b"1234");
     for (start, len, expected) in [
-        (u64::MAX, 1, "audio range overflow"),
-        (3, 2, "audio range extends beyond file"),
+        (u64::MAX, 1, "media range overflow"),
+        (3, 2, "media range extends beyond file"),
     ] {
         let file = File::open(project.0.join("sound")).unwrap();
         let stamp = PackageStamp::read_named(&file, "sound").unwrap();
         assert!(
-            matches!(OwnedAudioRange::new(file, start, len, stamp, "sound"), Err(ContentError::Invalid { reason, .. }) if reason == expected)
+            matches!(OwnedMediaRange::new(file, start, len, stamp, "sound"), Err(ContentError::Invalid { reason, .. }) if reason == expected)
         );
     }
     project.write(
@@ -184,7 +269,7 @@ fn relative_range_construction_rejects_overflow_and_beyond_file() {
 }
 
 #[test]
-fn audio_priority_is_project_package_shared_and_errors_never_fall_through() {
+fn media_priority_is_project_package_shared_and_errors_never_fall_through() {
     let project = Temp::new();
     let shared = Temp::new();
     project.write("sound", b"project");
@@ -192,38 +277,38 @@ fn audio_priority_is_project_package_shared_and_errors_never_fall_through() {
     shared.write("sound", b"shared");
     shared.write("only-shared", b"fallback");
     let assets = project.assets(Some(&shared));
-    assert_eq!(read_all(&assets.audio_range("sound").unwrap()), b"project");
+    assert_eq!(read_all(&assets.media_range("sound").unwrap()), b"project");
     std::fs::remove_file(project.0.join("sound")).unwrap();
-    assert_eq!(read_all(&assets.audio_range("sound").unwrap()), b"package");
+    assert_eq!(read_all(&assets.media_range("sound").unwrap()), b"package");
     assert_eq!(
-        read_all(&assets.audio_range("only-shared").unwrap()),
+        read_all(&assets.media_range("only-shared").unwrap()),
         b"fallback"
     );
     File::create(project.0.join("sound"))
         .unwrap()
-        .set_len(AUDIO_SOURCE_BYTES + 1)
+        .set_len(MEDIA_SOURCE_BYTES + 1)
         .unwrap();
     assert!(
-        assets.audio_range("sound").is_err(),
+        assets.media_range("sound").is_err(),
         "oversize project does not fall through"
     );
     std::fs::remove_file(project.0.join("sound")).unwrap();
     // A declared oversize package entry must also outrank a small shared file.
-    let index = package(&[("sound", 0, (AUDIO_SOURCE_BYTES + 1) as u32)], &[]);
+    let index = package(&[("sound", 0, (MEDIA_SOURCE_BYTES + 1) as u32)], &[]);
     let mut writer = File::create(project.0.join("scene.pkg")).unwrap();
     writer.write_all(&index).unwrap();
     writer
-        .set_len(index.len() as u64 + AUDIO_SOURCE_BYTES + 1)
+        .set_len(index.len() as u64 + MEDIA_SOURCE_BYTES + 1)
         .unwrap();
     let assets = project.assets(Some(&shared));
     assert!(
-        assets.audio_range("sound").is_err(),
+        assets.media_range("sound").is_err(),
         "oversize package does not fall through"
     );
 }
 
 #[test]
-fn audio_resolution_preserves_namespace_and_secure_open_refusals() {
+fn media_resolution_preserves_namespace_and_secure_open_refusals() {
     let project = Temp::new();
     let outside = Temp::new();
     outside.write("sound", b"outside");
@@ -231,26 +316,26 @@ fn audio_resolution_preserves_namespace_and_secure_open_refusals() {
     std::os::unix::fs::symlink(outside.0.join("sound"), project.0.join("sound")).unwrap();
     let assets = project.assets(Some(&outside));
     assert!(
-        assets.audio_range("sound").is_err(),
+        assets.media_range("sound").is_err(),
         "symlink does not fall through"
     );
     for name in ["../sound", "/sound", "a\\sound", "a/../sound"] {
         assert!(
-            matches!(assets.audio_range(name), Err(ContentError::Invalid { reason, .. }) if reason == "expected a bounded relative asset path without traversal")
+            matches!(assets.media_range(name), Err(ContentError::Invalid { reason, .. }) if reason == "expected a bounded relative asset path without traversal")
         );
     }
     project.write("not-directory", b"x");
     assert!(matches!(
-        assets.audio_range("not-directory/sound"),
+        assets.media_range("not-directory/sound"),
         Err(ContentError::Io { .. })
     ));
     std::fs::create_dir(project.0.join("directory")).unwrap();
     assert!(matches!(
-        assets.audio_range("directory"),
+        assets.media_range("directory"),
         Err(ContentError::Invalid { .. })
     ));
     assert!(
-        matches!(assets.audio_range("missing"), Err(ContentError::Invalid { reason, .. }) if reason == "asset not found in project, package, or shared assets")
+        matches!(assets.media_range("missing"), Err(ContentError::Invalid { reason, .. }) if reason == "asset not found in project, package, or shared assets")
     );
 }
 
@@ -275,7 +360,7 @@ fn owned_range_survives_assets_drop_path_replacement_and_explicit_duplication() 
             _ => unreachable!(),
         };
         let assets = project.assets(Some(&shared));
-        let source = assets.audio_range("sound").unwrap();
+        let source = assets.media_range("sound").unwrap();
         let duplicate = source.try_duplicate().unwrap();
         assert_ne!(
             std::os::fd::AsRawFd::as_raw_fd(&source.file),
@@ -295,7 +380,7 @@ fn owned_range_survives_assets_drop_path_replacement_and_explicit_duplication() 
         assert_eq!(read_all(&source), b"original", "{origin}");
         drop(source);
         assert_eq!(read_all(&duplicate), b"original", "{origin}");
-        let fresh = project.assets(Some(&shared)).audio_range("sound").unwrap();
+        let fresh = project.assets(Some(&shared)).media_range("sound").unwrap();
         assert_eq!(read_all(&fresh), b"replaced", "{origin}");
     }
 }
@@ -317,7 +402,7 @@ fn source_mutation_refuses_verify_read_duplicate_and_stale_package_resolution() 
             };
             project.write(name, &bytes);
             let assets = project.assets(None);
-            let source = assets.audio_range("sound").unwrap();
+            let source = assets.media_range("sound").unwrap();
             let writer = std::fs::OpenOptions::new()
                 .write(true)
                 .open(project.0.join(name))
@@ -340,7 +425,7 @@ fn source_mutation_refuses_verify_read_duplicate_and_stale_package_resolution() 
             assert!(source.try_duplicate().is_err(), "{origin}/{change}");
             if origin == "package" {
                 assert!(
-                    assets.audio_range("sound").is_err(),
+                    assets.media_range("sound").is_err(),
                     "stale package index/{change}"
                 );
             }
@@ -365,13 +450,13 @@ fn empty_range_has_validated_eof_and_generic_json_stays_bounded() {
         },
     )
     .unwrap();
-    let source = assets.audio_range("empty").unwrap();
+    let source = assets.media_range("empty").unwrap();
     assert!(source.is_empty());
     assert_eq!(source.len(), 0);
     assert_eq!(source.read_at(0, &mut [0; 2]).unwrap(), 0);
     assert!(source.read_at(1, &mut []).is_err());
     assert_eq!(
-        read_all(&assets.audio_range("json").unwrap()),
+        read_all(&assets.media_range("json").unwrap()),
         br#"{"x":10}"#
     );
     assert!(assets.read("json").is_err());
