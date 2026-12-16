@@ -45,6 +45,18 @@ impl Transfer {
         self.offset == self.bytes.bytes().len()
     }
 }
+/// Declared length of the chunk at the head of `input`, once its header has arrived.
+/// A length that prevents framing is a protocol error.
+pub(crate) fn packet_bytes(input: &[u8]) -> Result<Option<usize>, WebError> {
+    let Some(header) = input.first_chunk::<HEADER>() else {
+        return Ok(None);
+    };
+    let size = u32::from_le_bytes(header[28..32].try_into().expect("fixed header")) as usize;
+    if &header[..4] != b"WLPR" || !(1..=PAYLOAD).contains(&size) {
+        return Err(WebError::Limit("invalid user property chunk envelope"));
+    }
+    Ok(Some(HEADER + size))
+}
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct Chunk {
     pub consumed: usize,
@@ -66,9 +78,9 @@ impl Assembly {
         now: std::time::Duration,
     ) -> Result<Option<Chunk>, WebError> {
         self.check_deadline(now)?;
-        if input.len() < HEADER {
+        let Some(packet) = packet_bytes(input)? else {
             return Ok(None);
-        }
+        };
         let word = |offset| {
             u32::from_le_bytes(
                 input[offset..offset + 4]
@@ -79,22 +91,19 @@ impl Assembly {
         let revision = u64::from_le_bytes(input[12..20].try_into().expect("checked header"));
         let total = word(20) as usize;
         let offset = word(24) as usize;
-        let size = word(28) as usize;
-        if &input[..4] != b"WLPR"
-            || word(8) != 2
+        let size = packet - HEADER;
+        if word(8) != 2
             || word(32) != 0
             || revision == 0
             || revision <= self.complete
             || total == 0
             || total > MAX_BYTES
-            || size == 0
-            || size > PAYLOAD
             || offset.checked_add(size).is_none_or(|end| end > total)
         {
             return Err(WebError::Limit("invalid user property chunk envelope"));
         }
         self.since.get_or_insert(now);
-        if input.len() < HEADER + size {
+        if input.len() < packet {
             return Ok(None);
         }
         if self.bytes.is_empty() {
@@ -117,7 +126,7 @@ impl Assembly {
             None
         };
         Ok(Some(Chunk {
-            consumed: HEADER + size,
+            consumed: packet,
             complete: result,
         }))
     }

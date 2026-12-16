@@ -1,10 +1,12 @@
 use super::*;
 
-fn server() -> AssetServer {
+const VIEW: CefViewId = CefViewId::FIRST;
+
+pub(super) fn server() -> AssetServer {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/web/timed");
     AssetServer::at_root(&root, "index.html", false).unwrap()
 }
-fn request(server: &AssetServer, target: &str, metadata: &str) -> TcpStream {
+pub(super) fn request(server: &AssetServer, target: &str, metadata: &str) -> TcpStream {
     request_method(server, target, metadata, "GET")
 }
 fn request_method(server: &AssetServer, target: &str, metadata: &str, method: &str) -> TcpStream {
@@ -28,7 +30,7 @@ fn request_method(server: &AssetServer, target: &str, metadata: &str, method: &s
     client.set_nonblocking(true).unwrap();
     client
 }
-fn drain(server: &mut AssetServer, mut client: TcpStream) -> Vec<u8> {
+pub(super) fn drain(server: &mut AssetServer, mut client: TcpStream) -> Vec<u8> {
     let until = Instant::now() + Duration::from_secs(2);
     let mut result = Vec::new();
     loop {
@@ -51,7 +53,7 @@ fn drain(server: &mut AssetServer, mut client: TcpStream) -> Vec<u8> {
 fn classified(request: &str) -> bool {
     document_request(request, "localhost")
 }
-const DOCUMENT: &str = "Sec-Fetch-Dest: document\r\nSec-Fetch-Mode: navigate\r\n";
+pub(super) const DOCUMENT: &str = "Sec-Fetch-Dest: document\r\nSec-Fetch-Mode: navigate\r\n";
 #[test]
 fn actual_current_main_header_status_is_known_but_same_url_subresources_are_not() {
     let mut server = server();
@@ -63,11 +65,11 @@ fn actual_current_main_header_status_is_known_but_same_url_subresources_are_not(
         "Sec-Fetch-Dest: iframe\r\nSec-Fetch-Mode: navigate\r\n",
         "Sec-Fetch-Dest: document\r\nSec-Fetch-Mode: navigate\r\nsEc-FeTcH-dEsT: document\r\n",
     ] {
-        server.watch_document(7, Some(&url));
+        server.watch_document(VIEW, 7, Some(&url)).unwrap();
         let client = request(&server, "/missing.html", metadata);
         assert!(drain(&mut server, client).starts_with(b"HTTP/1.1 404 Not Found\r\n"));
         assert!(
-            server.document_response().is_none(),
+            server.document_response(VIEW).is_none(),
             "unidentified request cannot donate HTTP status"
         );
     }
@@ -78,24 +80,24 @@ fn actual_current_main_header_status_is_known_but_same_url_subresources_are_not(
     );
     drain(&mut server, client);
     let response = server
-        .document_response()
+        .document_response(VIEW)
         .expect("actual completed current main response header");
     assert_eq!(response.failure_status(7, &url), Some(404));
     assert_eq!(response.failure_status(6, &url), None);
     assert_eq!(response.failure_status(7, server.url()), None);
-    server.watch_document(8, Some(&url));
-    assert!(server.document_response().is_none());
+    server.watch_document(VIEW, 8, Some(&url)).unwrap();
+    assert!(server.document_response(VIEW).is_none());
 }
 #[test]
 fn old_accepted_connection_cannot_supply_same_url_new_navigation_status() {
     let mut server = server();
     let url = server.url.replace("index.html", "missing.html");
-    server.watch_document(1, Some(&url));
+    server.watch_document(VIEW, 1, Some(&url)).unwrap();
     let mut client = TcpStream::connect(server.listener.local_addr().unwrap()).unwrap();
     server.tick().unwrap();
     assert_eq!(server.connections.len(), 1);
-    assert_eq!(server.connections[0].document.as_ref().unwrap().revision, 1);
-    server.watch_document(2, Some(&url));
+    assert_eq!(server.connections[0].documents[0].1.revision, 1);
+    server.watch_document(VIEW, 2, Some(&url)).unwrap();
     client
         .write_all(
             format!(
@@ -107,11 +109,14 @@ fn old_accepted_connection_cannot_supply_same_url_new_navigation_status() {
         .unwrap();
     client.set_nonblocking(true).unwrap();
     assert!(drain(&mut server, client).starts_with(b"HTTP/1.1 404"));
-    assert!(server.document_response().is_none());
+    assert!(server.document_response(VIEW).is_none());
     let client = request(&server, "/missing.html", DOCUMENT);
     drain(&mut server, client);
     assert_eq!(
-        server.document_response().unwrap().failure_status(2, &url),
+        server
+            .document_response(VIEW)
+            .unwrap()
+            .failure_status(2, &url),
         Some(404)
     );
 }
@@ -119,26 +124,25 @@ fn old_accepted_connection_cannot_supply_same_url_new_navigation_status() {
 fn incomplete_request_and_partial_response_header_cannot_record_status() {
     let mut server = server();
     let url = server.url.replace("index.html", "missing.html");
-    server.watch_document(3, Some(&url));
+    server.watch_document(VIEW, 3, Some(&url)).unwrap();
     let mut client = TcpStream::connect(server.listener.local_addr().unwrap()).unwrap();
     client.write_all(b"GET /missing.html HTTP/1.1\r\n").unwrap();
     server.tick().unwrap();
-    assert!(server.document_response().is_none());
-    let watch = server.document.clone();
+    assert!(server.document_response(VIEW).is_none());
     let connection = &mut server.connections[0];
     connection.response = Some((b"HTTP/1.1 404 Not Found\r\n\r\n".to_vec(), Vec::new(), 0));
     connection.response_status = Some(404);
     let header_len = connection.response.as_ref().unwrap().0.len();
     for offset in [0, header_len - 1] {
         connection.response.as_mut().unwrap().2 = offset;
-        connection.record_completed_header(watch.as_ref(), &mut server.document_response);
-        assert!(server.document_response.is_none());
+        connection.record_completed_header(&mut server.documents);
+        assert!(server.documents[0].response.is_none());
     }
     connection.response.as_mut().unwrap().2 = header_len;
-    connection.record_completed_header(watch.as_ref(), &mut server.document_response);
+    connection.record_completed_header(&mut server.documents);
     assert_eq!(
-        server
-            .document_response
+        server.documents[0]
+            .response
             .as_ref()
             .unwrap()
             .failure_status(3, &url),
@@ -158,16 +162,16 @@ fn duplicate_mode_or_missing_metadata_fails_closed_and_known_success_is_not_http
     }
     let mut server = server();
     let url = server.url.clone();
-    server.watch_document(4, Some(&url));
+    server.watch_document(VIEW, 4, Some(&url)).unwrap();
     let client = request(&server, "/index.html", DOCUMENT);
     drain(&mut server, client);
-    let response = server.document_response().unwrap();
+    let response = server.document_response(VIEW).unwrap();
     assert_eq!(response.status, 200);
     assert_eq!(response.failure_status(4, &url), None);
-    server.watch_document(4, Some(&url));
-    assert_eq!(server.take_document_response().unwrap().status, 200);
+    server.watch_document(VIEW, 4, Some(&url)).unwrap();
+    assert_eq!(server.take_document_response(VIEW).unwrap().status, 200);
     assert!(
-        server.take_document_response().is_none(),
+        server.take_document_response(VIEW).is_none(),
         "new evidence moves once rather than cloning every UI tick"
     );
 }
@@ -189,17 +193,14 @@ fn metadata_after_first_header_or_folded_header_never_authenticates_document() {
 fn query_is_exact_http_target_fragment_is_only_navigation_context() {
     let mut server = server();
     let url = server.url.replace("index.html", "missing.html?v=1#section");
-    server.watch_document(8, Some(&url));
-    assert_eq!(
-        server.document.as_ref().unwrap().target,
-        "/missing.html?v=1"
-    );
+    server.watch_document(VIEW, 8, Some(&url)).unwrap();
+    assert_eq!(server.documents[0].watch.target, "/missing.html?v=1");
     let client = request(&server, "/missing.html?v=2", DOCUMENT);
     drain(&mut server, client);
-    assert!(server.document_response().is_none());
+    assert!(server.document_response(VIEW).is_none());
     let client = request(&server, "/missing.html?v=1", DOCUMENT);
     drain(&mut server, client);
-    let response = server.document_response().unwrap();
+    let response = server.document_response(VIEW).unwrap();
     assert_eq!(response.failure_status(8, &url), Some(404));
     assert_eq!(
         response.failure_status(8, &url.replace("#section", "")),
@@ -231,7 +232,7 @@ fn wrong_missing_or_duplicate_host_cannot_donate_same_path_document_response() {
     let mut server = server();
     let url = server.url.replace("index.html", "missing.html");
     let authority = server.listener.local_addr().unwrap();
-    server.watch_document(9, Some(&url));
+    server.watch_document(VIEW, 9, Some(&url)).unwrap();
     for host in [
         String::new(),
         "Host: localhost\r\n".into(),
@@ -244,12 +245,15 @@ fn wrong_missing_or_duplicate_host_cannot_donate_same_path_document_response() {
             .unwrap();
         client.set_nonblocking(true).unwrap();
         assert!(drain(&mut server, client).starts_with(b"HTTP/1.1 404"));
-        assert!(server.document_response().is_none());
+        assert!(server.document_response(VIEW).is_none());
     }
     let client = request(&server, "/missing.html", DOCUMENT);
     drain(&mut server, client);
     assert_eq!(
-        server.document_response().unwrap().failure_status(9, &url),
+        server
+            .document_response(VIEW)
+            .unwrap()
+            .failure_status(9, &url),
         Some(404)
     );
 }
@@ -290,19 +294,19 @@ fn head_does_not_publish_document_response() {
     let mut server = server();
     for (revision, path, expected) in [(41, "/index.html", 200), (42, "/missing.html", 404)] {
         let url = server.url.replace("index.html", &path[1..]);
-        server.watch_document(revision, Some(&url));
+        server.watch_document(VIEW, revision, Some(&url)).unwrap();
         let client = request_method(&server, path, DOCUMENT, "HEAD");
         let response = drain(&mut server, client);
         assert!(response.starts_with(format!("HTTP/1.1 {expected}").as_bytes()));
         assert!(response.ends_with(b"\r\n\r\n"));
         assert!(
-            server.document_response().is_none(),
+            server.document_response(VIEW).is_none(),
             "HEAD cannot donate navigation status"
         );
         let client = request(&server, path, DOCUMENT);
         drain(&mut server, client);
         let observed = server
-            .document_response()
+            .document_response(VIEW)
             .expect("actual GET navigation status");
         assert_eq!(observed.revision, revision);
         assert_eq!(observed.status, expected);

@@ -43,8 +43,39 @@ struct SpectrumBridge {
     release_reported: bool,
     test_old_page: Option<(i32, i32)>,
     test_replayed: bool,
+    /// Trusted test handles of this view's bridge, from launch arguments.
+    test_delay: i32,
+    test_sequence: u64,
+    test_reload: bool,
 }
+
+/// Trusted audio scheduling test handles every view's spectrum bridge starts with.
+#[derive(Clone, Copy, Debug, Default)]
+struct AudioTest {
+    delay: i32,
+    reload: bool,
+}
+
+/// `WLAS` levels; the instance keeps the latest for views created after them.
+#[derive(Clone, Copy, Debug)]
+struct SpectrumLevels {
+    generation: u64,
+    levels: [f32; 128],
+    deadline: u64,
+    available: bool,
+}
+
 impl SpectrumBridge {
+    /// Takes `levels` unless the bridge already holds a newer generation.
+    fn offer(&mut self, levels: &SpectrumLevels) {
+        if levels.generation >= self.generation {
+            self.generation = levels.generation;
+            self.levels = levels.levels;
+            self.deadline = levels.deadline;
+            self.available = levels.available;
+            self.dirty = true;
+        }
+    }
     fn release_page(&mut self, page: (i32, i32)) -> bool {
         if self.page != Some(page) {
             return false;
@@ -74,7 +105,7 @@ impl SpectrumBridge {
         self.inflight = None;
         true
     }
-    fn new() -> Self {
+    fn new(test: AudioTest) -> Self {
         Self {
             levels: [0.0; 128],
             generation: 0,
@@ -89,6 +120,9 @@ impl SpectrumBridge {
             release_reported: false,
             test_old_page: None,
             test_replayed: false,
+            test_delay: test.delay,
+            test_sequence: 0,
+            test_reload: test.reload,
         }
     }
 }
@@ -170,6 +204,13 @@ struct Pool {
     force_transferred: u64,
 }
 impl Pool {
+    /// Frees every buffer of a view whose browser has closed.
+    fn release(&mut self) {
+        self.free = Vec::new();
+        self.pending = None;
+        self.held = None;
+    }
+
     fn paint_target(&mut self, held: bool) -> &mut Option<Paint> {
         if held {
             &mut self.held
@@ -429,14 +470,13 @@ struct Audio {
     fault: AtomicU32,
     /// Finite samples clamped into [-1, 1]; reported, never a fault.
     clamped: AtomicU64,
-    test_delay: AtomicI32,
-    test_sequence: AtomicU64,
-    test_reload: bool,
 }
 
 /// One browser with its document, geometry, frame pool and CEF handler roots.
 #[derive(Debug)]
 struct View {
+    /// Number the host addresses this page by.
+    id: crate::CefViewId,
     process: Arc<Process>,
     width: AtomicU32,
     height: AtomicU32,
@@ -496,7 +536,7 @@ struct ReadinessFault {
     withheld: AtomicBool,
 }
 #[cfg(debug_assertions)]
-impl ReadinessFault {
+impl ReadinessFaultKind {
     fn parse(arguments: &[String]) -> Result<Self, WebError> {
         let kind = match arguments
             .iter()
@@ -512,16 +552,28 @@ impl ReadinessFault {
         if kind != ReadinessFaultKind::None {
             diagnostic(format_args!("CEF TEST readiness debug_fault={kind:?}"));
         }
-        Ok(Self {
+        Ok(kind)
+    }
+}
+#[cfg(debug_assertions)]
+impl ReadinessFault {
+    fn new(kind: ReadinessFaultKind) -> Self {
+        Self {
             kind,
             old_id: AtomicI32::new(0),
             fired: AtomicBool::new(false),
             withheld: AtomicBool::new(false),
-        })
+        }
     }
 }
 
 impl View {
+    /// Only the first view is heard until sound can move between views: it alone has
+    /// the audio handler, and its activity transitions own the PCM epoch.
+    fn audible(&self) -> bool {
+        self.id == crate::CefViewId::FIRST
+    }
+
     fn resize_view(&self, viewport: crate::CefViewport, generation: u64) {
         let [width, height] = viewport.css_size();
         self.width.store(width, Ordering::Release);
@@ -657,7 +709,7 @@ fn base<T>() -> cef_base_ref_counted_t {
 ///
 /// Each root starts with one Rust-owned reference held here; every client getter
 /// transfers one more reference to CEF. The `View -> AtomicPtr<Object> -> Arc<View>`
-/// cycle is broken only by `ShutdownRoots::release`.
+/// cycle is broken only by `ReleasableRoots::release`.
 struct ViewRoots {
     client: *mut Object<cef_client_t>,
     render: *mut Object<cef_render_handler_t>,
@@ -669,7 +721,9 @@ struct ViewRoots {
 }
 
 impl ViewRoots {
-    fn new(view: &Arc<View>, accelerated: bool, local_audio: bool) -> Self {
+    /// `audio` installs the audio handler: CEF then hands this browser's sound to the
+    /// process PCM channel instead of playing it.
+    fn new(view: &Arc<View>, accelerated: bool, audio: bool) -> Self {
         // SAFETY: CEF C structs consist solely of integers, raw pointers and nullable C
         // function pointers; all-zero is the documented default, size is then initialized.
         let mut render: cef_render_handler_t = unsafe { mem::zeroed() };
@@ -710,7 +764,7 @@ impl ViewRoots {
         client.get_life_span_handler = Some(get_life);
         client.get_load_handler = Some(get_load);
         client.get_request_handler = Some(get_request);
-        if local_audio {
+        if audio {
             client.get_audio_handler = Some(get_audio);
         }
         client.on_process_message_received = Some(renderer_message);
@@ -750,20 +804,21 @@ impl ViewRoots {
         self.client.cast()
     }
 
-    /// Fails closed unless each root holds exactly its own reference, then hands
-    /// the roots over for release.
+    /// Reference counts of the seven roots, ours included, the client's first.
     ///
-    /// # Safety
-    /// Call only on the initialization thread after `cef_shutdown` returned, so a
-    /// count of one proves that CEF holds no reference to the root.
-    unsafe fn check_after_shutdown(self) -> ShutdownRoots {
+    /// The order matters: CEF obtains new handler references only through the client's
+    /// getters (the observer reference is one our code passed for a live browser). The client count is read first,
+    /// with acquire ordering; if it is one, CEF holds no client and can obtain no new
+    /// handler reference after that read, so handler counts of one read afterwards are
+    /// final. Reading a handler before the client could miss a reference taken through
+    /// the client in between.
+    fn counts(&self) -> [usize; 7] {
         // SAFETY: inspect our immutable stable Rust roots, without foreign calls. Each
-        // stays allocated while this owner holds its reference. After CEF shutdown
-        // foreign references must be gone; otherwise fail closed/abort instead of
-        // freeing potentially referenced memory or unloading native code.
-        let counts = unsafe {
+        // stays allocated while this owner holds its reference.
+        let client = unsafe { (*self.client).refs.load(Ordering::Acquire) };
+        // SAFETY: as above, read strictly after the client count.
+        let handlers = unsafe {
             [
-                (*self.client).refs.load(Ordering::Acquire),
                 (*self.life).refs.load(Ordering::Acquire),
                 (*self.render).refs.load(Ordering::Acquire),
                 (*self.load).refs.load(Ordering::Acquire),
@@ -772,27 +827,68 @@ impl ViewRoots {
                 (*self.request).refs.load(Ordering::Acquire),
             ]
         };
-        if counts != [1, 1, 1, 1, 1, 1, 1] {
+        [
+            client,
+            handlers[0],
+            handlers[1],
+            handlers[2],
+            handlers[3],
+            handlers[4],
+            handlers[5],
+        ]
+    }
+
+    /// Releases the roots of a closed browser once CEF holds no reference to any of
+    /// them; otherwise gives them back to wait for a later turn.
+    fn try_release(self) -> Option<Self> {
+        if self.counts() != [1; 7] {
+            return Some(self);
+        }
+        // SAFETY: a count of one is this owner's own reference. CEF reaches a root only
+        // through a pointer it obtained as a counted reference (client getter return,
+        // create_browser argument, observer registration); new handler references come
+        // only from the client's getters or from our own code. `counts` reads the client first: a client
+        // count of one means CEF can take no new handler reference afterwards, so the
+        // handler counts of one read after it are final and CEF holds no pointer to any
+        // root. Our own code takes new references only for a live browser, and this
+        // view's browser has closed. Release on this UI thread races with nothing.
+        ReleasableRoots(self).release();
+        None
+    }
+
+    /// Fails closed unless each root holds exactly its own reference, then hands
+    /// the roots over for release.
+    ///
+    /// # Safety
+    /// Call only on the initialization thread after `cef_shutdown` returned, so a
+    /// count of one proves that CEF holds no reference to the root.
+    unsafe fn check_after_shutdown(self) -> ReleasableRoots {
+        // After CEF shutdown foreign references must be gone; otherwise fail
+        // closed/abort instead of freeing potentially referenced memory or unloading
+        // native code.
+        let counts = self.counts();
+        if counts != [1; 7] {
             diagnostic(format_args!(
                 "CEF retained handler references after shutdown: {counts:?}"
             ));
             abort_with_diagnostics(super::diagnostic::DRAIN_TIMEOUT);
         }
-        ShutdownRoots(self)
+        ReleasableRoots(self)
     }
 }
 
 /// View roots that CEF no longer references, produced only by
-/// `ViewRoots::check_after_shutdown`.
-struct ShutdownRoots(ViewRoots);
+/// `ViewRoots::check_after_shutdown` and `ViewRoots::try_release`.
+struct ReleasableRoots(ViewRoots);
 
-impl ShutdownRoots {
+impl ReleasableRoots {
     /// Drops the last reference of each root, and with it the roots' hold on the view.
     fn release(self) {
         let roots = self.0;
         // SAFETY: remove the last seven Rust-owned references. These are our Rust-only
-        // release callbacks/destructors, not CEF calls. This value exists only after
-        // cef_shutdown returned and every count was one, so no foreign references remain.
+        // release callbacks/destructors, not CEF calls. This value exists only once
+        // every count was one with CEF unable to take a new reference (after
+        // cef_shutdown, or for a closed browser), so no foreign references remain.
         unsafe {
             release::<cef_client_t>(roots.client.cast());
             release::<cef_life_span_handler_t>(roots.life.cast());
@@ -940,7 +1036,7 @@ fn navigation_started(view: &View) {
         .spectrum
         .lock()
         .unwrap_or_else(|_| std::process::abort());
-    if view.process.audio.test_reload && bridge.page.is_some() {
+    if bridge.test_reload && bridge.page.is_some() {
         bridge.test_old_page = bridge.page;
     }
     bridge.page = None;
@@ -949,7 +1045,10 @@ fn navigation_started(view: &View) {
     bridge.deadline = 0;
     bridge.dirty = true;
     drop(bridge);
-    diagnostic(format_args!("CEF navigation intent revision={revision}"));
+    diagnostic(format_args!(
+        "CEF navigation intent revision={revision} view={}",
+        view.id.get()
+    ));
 }
 
 unsafe extern "C" fn before_browse(
@@ -2047,7 +2146,7 @@ unsafe extern "C" fn before_close(this: *mut cef_life_span_handler_t, browser: *
                 }
             }
         }
-        diagnostic(format_args!("CEF135: OnBeforeClose"));
+        diagnostic(format_args!("CEF135: OnBeforeClose view={}", view.id.get()));
         view.closed.store(true, Ordering::Release);
     });
 }
@@ -2304,6 +2403,7 @@ fn frame_socket(
     Ok(Some(file))
 }
 
+#[derive(Clone, Copy, Debug)]
 struct WindowlessFrameRate {
     configured: u32,
     effective: u32,
@@ -2599,7 +2699,42 @@ fn run_cef(arguments: &[String], abi_only: bool, browser_process: bool) -> Resul
     if lifetime.is_none() {
         asset_server.continuous();
     }
-    let target_url = asset_server.url().to_owned();
+    let mut audio_test = AudioTest {
+        delay: 0,
+        reload: arguments.iter().any(|arg| arg == "--wlr-audio-test-reload"),
+    };
+    if let Some(delay) = arguments
+        .iter()
+        .find_map(|argument| argument.strip_prefix("--wlr-audio-test-delay="))
+    {
+        let delay = delay
+            .parse::<i32>()
+            .map_err(|_| WebError::Limit("invalid trusted audio scheduling test"))?;
+        if i64::from(delay).abs() > 500 {
+            return Err(WebError::Limit("audio scheduling test delay exceeds500ms"));
+        }
+        audio_test.delay = delay;
+    }
+    if arguments.iter().any(|arg| arg == "--wlr-audio-test-no-ack") {
+        audio_test.delay = 501;
+    }
+    let template = PageTemplate {
+        target_url: asset_server.url().to_owned(),
+        frame_rate,
+        accelerated,
+        local_audio,
+        epoch,
+        audio_test,
+        #[cfg(debug_assertions)]
+        readiness_fault: ReadinessFaultKind::parse(arguments)?,
+    };
+    let first = ViewParams {
+        id: crate::CefViewId::FIRST,
+        viewport,
+        generation: seed | 1,
+        properties: initial_properties,
+        startup_deadline,
+    };
     let process = Arc::new(Process {
         gpu_capture,
         wayland,
@@ -2616,85 +2751,9 @@ fn run_cef(arguments: &[String], abi_only: bool, browser_process: bool) -> Resul
             active: AtomicBool::new(false),
             fault: AtomicU32::new(0),
             clamped: AtomicU64::new(0),
-            test_delay: AtomicI32::new(0),
-            test_sequence: AtomicU64::new(0),
-            test_reload: arguments.iter().any(|arg| arg == "--wlr-audio-test-reload"),
         },
     });
-    let view = Arc::new(View {
-        process: Arc::clone(&process),
-        width: AtomicU32::new(width),
-        height: AtomicU32::new(height),
-        scale120: AtomicU32::new(scale120),
-        generation: AtomicU64::new(seed | 1),
-        sequence: AtomicU64::new(0),
-        paint_extent: AtomicU64::new(0),
-        paint_callbacks: AtomicU64::new(0),
-        paint_lock_drop: AtomicU64::new(0),
-        paint_no_buffer: AtomicU64::new(0),
-        force_full: AtomicU64::new(1),
-        browser: AtomicPtr::new(ptr::null_mut()),
-        render: AtomicPtr::new(ptr::null_mut()),
-        life: AtomicPtr::new(ptr::null_mut()),
-        load: AtomicPtr::new(ptr::null_mut()),
-        request: AtomicPtr::new(ptr::null_mut()),
-        observer: AtomicPtr::new(ptr::null_mut()),
-        startup_diagnostic: Mutex::new(super::startup_diagnostic::FirstError::new()),
-        readiness: Mutex::new(Readiness::new(seed | 1, startup_deadline, accelerated)),
-        startup_cutoff: AtomicU64::new(0),
-        document_ready: AtomicBool::new(false),
-        document_revision: AtomicU64::new(0),
-        property_revision: AtomicU64::new(0),
-        property_fence: AtomicBool::new(false),
-        properties: Mutex::new(crate::cef_property_state::Properties::new(
-            initial_properties,
-        )),
-        general: Mutex::new(crate::cef_general::General::new(frame_rate.effective)?),
-        media: Mutex::default(),
-        activation: Mutex::new(super::activation::ActivationCapture::new()),
-        activity: Mutex::new(crate::cef::activity::Activity::default()),
-        activity_gate: AtomicBool::new(true),
-        navigation: Mutex::new(Navigation::new(&target_url, true)),
-        target_url,
-        document_response: Mutex::new(None),
-        closed: AtomicBool::new(false),
-        pool: Mutex::new(Pool {
-            free: (0..3)
-                .map(|_| Vec::with_capacity(MAX_FRAME_BYTES))
-                .collect(),
-            gpu_free: if accelerated {
-                (0..cef_gpu_frames::SLOTS).rev().collect()
-            } else {
-                Vec::new()
-            },
-            gpu_extent: None,
-            pending: None,
-            held: None,
-            metrics: crate::cef_metrics::PaintMetrics::default(),
-            damage: crate::cef_damage::Damage::Full,
-            force_transferred: 0,
-        }),
-        spectrum: Mutex::new(SpectrumBridge::new()),
-        audio_handler: AtomicPtr::new(ptr::null_mut()),
-        #[cfg(debug_assertions)]
-        readiness_fault: ReadinessFault::parse(arguments)?,
-    });
-    if let Some(delay) = arguments
-        .iter()
-        .find_map(|argument| argument.strip_prefix("--wlr-audio-test-delay="))
-    {
-        let delay = delay
-            .parse::<i32>()
-            .map_err(|_| WebError::Limit("invalid trusted audio scheduling test"))?;
-        if i64::from(delay).abs() > 500 {
-            return Err(WebError::Limit("audio scheduling test delay exceeds500ms"));
-        }
-        process.audio.test_delay.store(delay, Ordering::Release);
-    }
-    if arguments.iter().any(|arg| arg == "--wlr-audio-test-no-ack") {
-        process.audio.test_delay.store(501, Ordering::Release);
-    }
-    let roots = ViewRoots::new(&view, accelerated, local_audio);
+    let mut views = Views::new(template);
     if arguments
         .iter()
         .any(|arg| arg == "--wlr-startup-test-delay")
@@ -2755,24 +2814,11 @@ fn run_cef(arguments: &[String], abi_only: bool, browser_process: bool) -> Resul
     }
     diagnostic(format_args!("CEF135: initialize returned {initialized}"));
     let frame_channel = crate::cef_frames::PublishChannel::new(frame_output);
-    let frames = {
-        let mut sender = crate::cef_frames::FrameSender::new(crate::CefViewId::FIRST, epoch);
-        sender.trace(process.transfer_trace);
-        sender
-    };
-    let outcome = ViewLoop::create_browser(
-        api,
-        crate::CefViewId::FIRST,
-        &view,
-        roots.client(),
-        frame_rate,
-        frames,
-    )
-    .and_then(|page| {
+    let outcome = views.open(api, &process, first).and_then(|()| {
         run_process(
             api,
             &process,
-            page,
+            &mut views,
             ProcessPipes {
                 control: &mut input,
                 status: &mut output,
@@ -2783,21 +2829,382 @@ fn run_cef(arguments: &[String], abi_only: bool, browser_process: bool) -> Resul
             &mut asset_server,
         )
     });
-    // SAFETY: browser close is completed by run_process before successful return;
-    // all view roots/View/Library stay alive throughout shutdown. This executes
-    // on the original initialization thread, and no later CEF function is called.
+    // run_process returns only once every browser has closed; the loop state of the
+    // views, which owns CEF references, is gone before shutdown.
+    let retired = views.into_retired();
+    // SAFETY: every browser closed before this point; all view roots/View/Library
+    // stay alive throughout shutdown. This executes on the original initialization
+    // thread, and no later CEF function is called.
     unsafe {
         (api.cef_shutdown)();
     }
-    // SAFETY: cef_shutdown has just returned on this initialization thread.
-    let roots = unsafe { roots.check_after_shutdown() };
+    let roots: Vec<_> = retired
+        .into_iter()
+        // SAFETY: cef_shutdown has just returned on this initialization thread.
+        .map(|roots| unsafe { roots.check_after_shutdown() })
+        .collect();
     lifetime_guard.armed = false;
-    diagnostic(format_args!(
-        "CEF135: stopped after {} accepted paints",
-        view.sequence.load(Ordering::Acquire)
-    ));
-    roots.release();
+    roots.into_iter().for_each(ReleasableRoots::release);
     outcome
+}
+
+/// Process parameters every view of the instance is built from.
+#[derive(Debug)]
+struct PageTemplate {
+    target_url: String,
+    frame_rate: WindowlessFrameRate,
+    accelerated: bool,
+    local_audio: bool,
+    epoch: u64,
+    audio_test: AudioTest,
+    #[cfg(debug_assertions)]
+    readiness_fault: ReadinessFaultKind,
+}
+
+/// Parameters of one view: launch arguments for the first, `WLVC` for the others.
+#[derive(Clone, Copy, Debug)]
+struct ViewParams {
+    id: crate::CefViewId,
+    viewport: crate::CefViewport,
+    generation: u64,
+    properties: u64,
+    /// Readiness deadline on the `readiness::now` clock, always set by the host.
+    startup_deadline: Duration,
+}
+
+impl ViewParams {
+    /// A view the host created, with the first-paint deadline the host set.
+    fn created(create: cef_ipc::CreateView) -> Self {
+        Self {
+            id: create.view,
+            viewport: create.viewport,
+            generation: create.generation,
+            properties: create.properties,
+            startup_deadline: create.startup_deadline,
+        }
+    }
+}
+
+/// Builds the state of one view, the same way for the first and every created view.
+fn build_view(
+    process: &Arc<Process>,
+    template: &PageTemplate,
+    params: ViewParams,
+    spectrum: Option<&SpectrumLevels>,
+) -> Result<Arc<View>, WebError> {
+    let [width, height] = params.viewport.css_size();
+    let mut bridge = SpectrumBridge::new(template.audio_test);
+    if let Some(levels) = spectrum {
+        bridge.offer(levels);
+    }
+    Ok(Arc::new(View {
+        id: params.id,
+        process: Arc::clone(process),
+        width: AtomicU32::new(width),
+        height: AtomicU32::new(height),
+        scale120: AtomicU32::new(params.viewport.scale120()),
+        generation: AtomicU64::new(params.generation),
+        sequence: AtomicU64::new(0),
+        paint_extent: AtomicU64::new(0),
+        paint_callbacks: AtomicU64::new(0),
+        paint_lock_drop: AtomicU64::new(0),
+        paint_no_buffer: AtomicU64::new(0),
+        force_full: AtomicU64::new(1),
+        browser: AtomicPtr::new(ptr::null_mut()),
+        render: AtomicPtr::new(ptr::null_mut()),
+        life: AtomicPtr::new(ptr::null_mut()),
+        load: AtomicPtr::new(ptr::null_mut()),
+        request: AtomicPtr::new(ptr::null_mut()),
+        observer: AtomicPtr::new(ptr::null_mut()),
+        startup_diagnostic: Mutex::new(super::startup_diagnostic::FirstError::new()),
+        readiness: Mutex::new(Readiness::new(
+            params.generation,
+            params.startup_deadline,
+            template.accelerated,
+        )),
+        startup_cutoff: AtomicU64::new(0),
+        document_ready: AtomicBool::new(false),
+        document_revision: AtomicU64::new(0),
+        property_revision: AtomicU64::new(0),
+        property_fence: AtomicBool::new(false),
+        properties: Mutex::new(crate::cef_property_state::Properties::new(
+            params.properties,
+        )),
+        general: Mutex::new(crate::cef_general::General::new(
+            template.frame_rate.effective,
+        )?),
+        media: Mutex::default(),
+        activation: Mutex::new(super::activation::ActivationCapture::new()),
+        activity: Mutex::new(crate::cef::activity::Activity::default()),
+        activity_gate: AtomicBool::new(true),
+        navigation: Mutex::new(Navigation::new(&template.target_url, true)),
+        target_url: template.target_url.clone(),
+        document_response: Mutex::new(None),
+        closed: AtomicBool::new(false),
+        pool: Mutex::new(Pool {
+            free: (0..3)
+                .map(|_| Vec::with_capacity(MAX_FRAME_BYTES))
+                .collect(),
+            gpu_free: if template.accelerated {
+                (0..cef_gpu_frames::SLOTS).rev().collect()
+            } else {
+                Vec::new()
+            },
+            gpu_extent: None,
+            pending: None,
+            held: None,
+            metrics: crate::cef_metrics::PaintMetrics::default(),
+            damage: crate::cef_damage::Damage::Full,
+            force_transferred: 0,
+        }),
+        spectrum: Mutex::new(bridge),
+        audio_handler: AtomicPtr::new(ptr::null_mut()),
+        #[cfg(debug_assertions)]
+        readiness_fault: ReadinessFault::new(template.readiness_fault),
+    }))
+}
+
+/// Gives `levels` to the spectrum bridge of each of `views` and keeps them as the
+/// instance's latest.
+fn offer_spectrum<'a>(
+    latest: &mut Option<SpectrumLevels>,
+    views: impl IntoIterator<Item = &'a View>,
+    levels: SpectrumLevels,
+) {
+    for view in views {
+        view.spectrum
+            .lock()
+            .unwrap_or_else(|_| std::process::abort())
+            .offer(&levels);
+    }
+    *latest = Some(levels);
+}
+
+impl PageTemplate {
+    /// The handler roots of `view`. Only the first view is audible: created views get
+    /// no audio handler.
+    fn roots(&self, view: &Arc<View>) -> ViewRoots {
+        ViewRoots::new(view, self.accelerated, self.local_audio && view.audible())
+    }
+}
+
+/// A view in the turn: its loop state and the handler roots its browser uses.
+struct OpenView {
+    page: ViewLoop,
+    roots: ViewRoots,
+}
+
+/// A view whose browser was asked to close at `since`.
+struct ClosingView {
+    view: OpenView,
+    since: Instant,
+}
+
+/// Every view of the instance across turns: open pages, browsers being closed, roots
+/// CEF may still reference, and what a new view is built from.
+struct Views {
+    ids: cef_ipc::ViewIds,
+    template: PageTemplate,
+    /// Latest `WLAS` levels, which a view created later starts from.
+    spectrum: Option<SpectrumLevels>,
+    open: Vec<OpenView>,
+    closing: Vec<ClosingView>,
+    /// Roots of closed views until CEF drops its last reference to them.
+    retiring: Vec<ViewRoots>,
+    /// Views the host closed whose browser is gone, not yet reported to the host.
+    released: Vec<crate::CefViewId>,
+}
+
+impl Views {
+    fn new(template: PageTemplate) -> Self {
+        Self {
+            ids: cef_ipc::ViewIds::launched(),
+            template,
+            spectrum: None,
+            open: Vec::with_capacity(cef_ipc::MAX_VIEWS),
+            closing: Vec::with_capacity(cef_ipc::MAX_VIEWS),
+            retiring: Vec::with_capacity(cef_ipc::MAX_VIEWS),
+            released: Vec::with_capacity(cef_ipc::MAX_VIEWS),
+        }
+    }
+
+    /// Builds the view `params` names and asks CEF for its browser.
+    fn open(
+        &mut self,
+        api: &CefApi,
+        process: &Arc<Process>,
+        params: ViewParams,
+    ) -> Result<(), WebError> {
+        let view = build_view(process, &self.template, params, self.spectrum.as_ref())?;
+        let roots = self.template.roots(&view);
+        let mut frames = crate::cef_frames::FrameSender::new(view.id, self.template.epoch);
+        frames.trace(process.transfer_trace);
+        match ViewLoop::create_browser(api, &view, roots.client(), self.template.frame_rate, frames)
+        {
+            Ok(page) => {
+                self.open.push(OpenView { page, roots });
+                Ok(())
+            }
+            Err(error) => {
+                self.retiring.push(roots);
+                Err(error)
+            }
+        }
+    }
+
+    fn pages(&self) -> impl Iterator<Item = &ViewLoop> {
+        self.open.iter().map(|open| &open.page)
+    }
+
+    fn pages_mut(&mut self) -> impl Iterator<Item = &mut ViewLoop> {
+        self.open.iter_mut().map(|open| &mut open.page)
+    }
+
+    fn page_mut(&mut self, id: crate::CefViewId) -> Option<&mut ViewLoop> {
+        self.pages_mut().find(|page| page.view.id == id)
+    }
+
+    /// Gives `levels` to the spectrum bridge of every open view and keeps them for views
+    /// created later.
+    fn deliver_spectrum(&mut self, levels: SpectrumLevels) {
+        offer_spectrum(
+            &mut self.spectrum,
+            self.open.iter().map(|open| &*open.page.view),
+            levels,
+        );
+    }
+
+    /// Stops the page of `id` and asks CEF to close its browser.
+    fn begin_close(&mut self, id: crate::CefViewId, fault: &mut LoopFault<'_>) {
+        if let Some(index) = self.open.iter().position(|open| open.page.view.id == id) {
+            let view = self.open.remove(index);
+            self.close(view, fault);
+        }
+    }
+
+    /// The instance stops: every open view closes.
+    fn close_all(&mut self, fault: &mut LoopFault<'_>) {
+        while let Some(view) = self.open.pop() {
+            self.close(view, fault);
+        }
+    }
+
+    fn close(&mut self, mut view: OpenView, fault: &mut LoopFault<'_>) {
+        view.page.stop();
+        view.page.close_browser(fault);
+        self.closing.push(ClosingView {
+            view,
+            since: Instant::now(),
+        });
+    }
+
+    /// Retires each view whose browser reported `before_close`: its sender and buffers
+    /// go, its roots wait for CEF's last reference, and a view the host closed releases
+    /// its place, which the host learns from a view-closed status. A browser not closed
+    /// within 2 s aborts: CEF must never shut down with a live browser.
+    fn progress_close(&mut self, fault: &mut LoopFault<'_>) {
+        let mut index = 0;
+        while index < self.closing.len() {
+            let closing = &mut self.closing[index];
+            closing.view.page.close_browser(fault);
+            if !closing.view.page.closed() {
+                if closing.since.elapsed() > Duration::from_secs(2) {
+                    abort_with_diagnostics(super::diagnostic::DRAIN_TIMEOUT);
+                }
+                index += 1;
+                continue;
+            }
+            let OpenView { page, roots } = self.closing.swap_remove(index).view;
+            let view = &page.view;
+            if view.process.transfer_trace {
+                page.report_startup_summary();
+            }
+            diagnostic(format_args!(
+                "CEF135: stopped after {} accepted paints view={}",
+                view.sequence.load(Ordering::Acquire),
+                view.id.get()
+            ));
+            if self.ids.state(view.id) == cef_ipc::ViewState::Closing {
+                match self.ids.released(view.id) {
+                    Ok(()) => self.released.push(view.id),
+                    Err(error) => fault.replace(error),
+                }
+            }
+            view.pool
+                .lock()
+                .unwrap_or_else(|_| std::process::abort())
+                .release();
+            drop(page);
+            self.retiring.push(roots);
+        }
+    }
+
+    /// Retires closed browsers, reports released places and frees unreferenced roots.
+    fn service_closing(&mut self, status: &mut File, fault: &mut LoopFault<'_>) {
+        self.progress_close(fault);
+        self.send_released(status, fault);
+        self.release_retired();
+    }
+
+    /// Releases the roots CEF no longer references.
+    fn release_retired(&mut self) {
+        if !self.retiring.is_empty() {
+            self.retiring = mem::take(&mut self.retiring)
+                .into_iter()
+                .filter_map(ViewRoots::try_release)
+                .collect();
+        }
+    }
+
+    /// Writes the view-closed statuses the host has not received yet, in order; a full
+    /// pipe retries next turn.
+    fn send_released(&mut self, status: &mut File, fault: &mut LoopFault<'_>) {
+        while let Some(&view) = self.released.first() {
+            match status.write(&cef_ipc::view_closed_status(view).encode()) {
+                Ok(64) => {
+                    self.released.remove(0);
+                }
+                Err(error)
+                    if matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted) =>
+                {
+                    break;
+                }
+                _ => {
+                    fault.replace(WebError::Limit("view closed status channel failed"));
+                    break;
+                }
+            }
+        }
+    }
+
+    /// No view is open or closing: the instance may shut CEF down.
+    fn closed(&self) -> bool {
+        self.open.is_empty() && self.closing.is_empty()
+    }
+
+    /// Gives each open view's sender the frame ACKs addressed to it.
+    fn dispatch_acks(
+        &mut self,
+        channel: &crate::cef_frames::PublishChannel,
+    ) -> Result<(), WebError> {
+        let last = self.ids.last();
+        let mut senders: Vec<_> = self
+            .open
+            .iter_mut()
+            .map(|open| &mut open.page.frames)
+            .collect();
+        channel.dispatch_acks(&mut senders, last)
+    }
+
+    /// The roots left for the check after `cef_shutdown`. A view still open or closing
+    /// here would shut CEF down with a live browser: abort instead.
+    fn into_retired(self) -> Vec<ViewRoots> {
+        if !self.closed() {
+            diagnostic(format_args!("CEF135: shutdown with a live browser"));
+            abort_with_diagnostics(super::diagnostic::DRAIN_TIMEOUT);
+        }
+        self.retiring
+    }
 }
 
 unsafe extern "C" fn renderer_message(
@@ -2986,14 +3393,12 @@ unsafe extern "C" fn renderer_message(
                 .spectrum
                 .lock()
                 .unwrap_or_else(|_| std::process::abort());
-            let observed_old_ticket = if kind == 2
-                && view.process.audio.test_reload
-                && bridge.test_old_page == Some(page)
-            {
-                bridge.inflight
-            } else {
-                None
-            };
+            let observed_old_ticket =
+                if kind == 2 && bridge.test_reload && bridge.test_old_page == Some(page) {
+                    bridge.inflight
+                } else {
+                    None
+                };
             if view.process.transfer_trace && (3..=9).contains(&kind) {
                 let sequence = u64::from(get(list.ptr(), 5) as u32)
                     | (u64::from(get(list.ptr(), 6) as u32) << 32);
@@ -3068,10 +3473,7 @@ unsafe extern "C" fn renderer_message(
                             .context_replaced(super::readiness::now());
                         clear_pending_paints(view);
                     }
-                    if view.process.audio.test_reload
-                        && bridge.page.is_some()
-                        && bridge.page != Some(page)
-                    {
+                    if bridge.test_reload && bridge.page.is_some() && bridge.page != Some(page) {
                         bridge.test_old_page = bridge.page;
                     }
                     view.properties
@@ -3111,7 +3513,7 @@ unsafe extern "C" fn renderer_message(
                     page,
                     sequence,
                     view.process.transfer_trace.then(Instant::now),
-                ) && sequence == view.process.audio.test_sequence.load(Ordering::Acquire)
+                ) && sequence == bridge.test_sequence
                     && sequence != 0
                 {
                     diagnostic(format_args!(
@@ -3850,15 +4252,12 @@ fn tick_spectrum(api: &CefApi, view: &View) -> Result<(), WebError> {
             .checked_add(1)
             .ok_or(WebError::Limit("spectrum serial exhausted"))?;
         let delay = if bridge.available {
-            view.process.audio.test_delay.swap(0, Ordering::AcqRel)
+            mem::take(&mut bridge.test_delay)
         } else {
             0
         };
         if delay != 0 {
-            view.process
-                .audio
-                .test_sequence
-                .store(bridge.serial, Ordering::Release);
+            bridge.test_sequence = bridge.serial;
         }
         let outgoing = (
             page,
@@ -3868,7 +4267,7 @@ fn tick_spectrum(api: &CefApi, view: &View) -> Result<(), WebError> {
             bridge.levels,
             bridge.deadline,
             delay,
-            if view.process.audio.test_reload && !bridge.test_replayed {
+            if bridge.test_reload && !bridge.test_replayed {
                 let old = bridge.test_old_page;
                 bridge.test_replayed = old.is_some();
                 old
@@ -4002,12 +4401,10 @@ enum ControlStep {
     Reject,
 }
 
-/// Loop state of one browser page: its frame channel, control assemblers, pointer, activity
+/// Loop state of one browser page: its frame sender, control assemblers, pointer, activity
 /// handshake and readiness bookkeeping. It reads no control pipe and owns no status pipe.
-struct ViewLoop<'a> {
-    /// Number the host addresses this page by.
-    id: crate::CefViewId,
-    view: &'a View,
+struct ViewLoop {
+    view: Arc<View>,
     observer_registration: Option<Ref<cef_registration_t>>,
     readiness_revision: u64,
     last_damage_request: u64,
@@ -4023,6 +4420,8 @@ struct ViewLoop<'a> {
     activity_release_sent: bool,
     initial_ready: Option<Instant>,
     close_requested: bool,
+    /// A created view is silenced once CEF has created its browser.
+    mute_pending: bool,
     /// A media update completed by this turn's controls, applied at the end of the turn.
     media_update: Option<crate::cef_media_wire::Encoded>,
     pointer: crate::cef_pointer::Native,
@@ -4031,11 +4430,10 @@ struct ViewLoop<'a> {
     frames: crate::cef_frames::FrameSender,
 }
 
-impl<'a> ViewLoop<'a> {
+impl ViewLoop {
     fn create_browser(
         api: &CefApi,
-        id: crate::CefViewId,
-        view: &'a View,
+        view: &Arc<View>,
         client: *mut cef_client_t,
         frame_rate: WindowlessFrameRate,
         frames: crate::cef_frames::FrameSender,
@@ -4088,11 +4486,11 @@ impl<'a> ViewLoop<'a> {
             return Err(WebError::Browser("CEF browser creation refused".into()));
         }
         diagnostic(format_args!(
-            "CEF135: browser creation accepted, pumping UI loop"
+            "CEF135: browser creation accepted, pumping UI loop view={}",
+            view.id.get()
         ));
         Ok(Self {
-            id,
-            view,
+            view: Arc::clone(view),
             observer_registration: None,
             readiness_revision: view
                 .readiness
@@ -4109,6 +4507,7 @@ impl<'a> ViewLoop<'a> {
             activity_release_sent: false,
             initial_ready: None,
             close_requested: false,
+            mute_pending: !view.audible(),
             media_update: None,
             pointer: crate::cef_pointer::Native::default(),
             media_chunks: crate::cef_media_wire::Assembly::default(),
@@ -4118,13 +4517,13 @@ impl<'a> ViewLoop<'a> {
     }
 
     fn report_transfer(&self) {
-        let view = self.view;
+        let view = &*self.view;
         let m = {
             let pool = view.pool.lock().unwrap_or_else(|_| std::process::abort());
             pool.metrics
         };
         diagnostic(format_args!(
-            "CEF-transfer side=OnPaint elapsed_ns={} callbacks={} lock_drop={} no_buffer={} snapshots={} rect_area_sum={} bbox_area={} canvas_area={} invalid_damage={} full_copy_bytes={} full_copy_ns={} pending_replacements={} forced_full={}",
+            "CEF-transfer side=OnPaint elapsed_ns={} callbacks={} lock_drop={} no_buffer={} snapshots={} rect_area_sum={} bbox_area={} canvas_area={} invalid_damage={} full_copy_bytes={} full_copy_ns={} pending_replacements={} forced_full={} view={}",
             view.process.started.elapsed().as_nanos(),
             view.paint_callbacks.load(Ordering::Relaxed),
             view.paint_lock_drop.load(Ordering::Relaxed),
@@ -4137,17 +4536,18 @@ impl<'a> ViewLoop<'a> {
             m.copy_bytes,
             m.copy_ns,
             m.pending_replacements,
-            m.forced_full
+            m.forced_full,
+            view.id.get()
         ));
     }
 
-    fn watch_document(&self, server: &mut AssetServer) {
+    fn watch_document(&self, server: &mut AssetServer) -> Result<(), WebError> {
         let navigation = self
             .view
             .navigation
             .lock()
             .unwrap_or_else(|_| std::process::abort());
-        server.watch_document(navigation.revision(), Some(navigation.url()));
+        server.watch_document(self.view.id, navigation.revision(), Some(navigation.url()))
     }
 
     fn accept_document_response(&self, response: crate::cef_http::DocumentResponse) {
@@ -4159,7 +4559,7 @@ impl<'a> ViewLoop<'a> {
     }
 
     fn apply_readiness_revision(&mut self, fault: &mut LoopFault<'_>) {
-        let view = self.view;
+        let view = &*self.view;
         let revision = view
             .readiness
             .lock()
@@ -4187,7 +4587,7 @@ impl<'a> ViewLoop<'a> {
     }
 
     fn tick_readiness(&mut self, fault: &mut LoopFault<'_>) {
-        let view = self.view;
+        let view = &*self.view;
         if self.observer_registration.is_none() && !view.browser.load(Ordering::Acquire).is_null() {
             let mut registration = None;
             with_host(view, |host| {
@@ -4296,8 +4696,12 @@ impl<'a> ViewLoop<'a> {
                 );
             }
             diagnostic(format_args!(
-                "CEF startup capture={:?} id={} revision={} generation={} presentation_feedback=unavailable",
-                request.capture, request.id, request.revision, request.generation
+                "CEF startup capture={:?} id={} revision={} generation={} presentation_feedback=unavailable view={}",
+                request.capture,
+                request.id,
+                request.revision,
+                request.generation,
+                view.id.get()
             ));
             let message = format!(
                 "{{\"id\":{},\"method\":\"Page.captureScreenshot\",\"params\":{{\"format\":\"png\",\"fromSurface\":true}}}}",
@@ -4331,7 +4735,7 @@ impl<'a> ViewLoop<'a> {
     }
 
     fn request_full_repaint(&mut self) {
-        let view = self.view;
+        let view = &*self.view;
         let requested = view.force_full.load(Ordering::Acquire);
         if requested != self.last_damage_request
             && !view.property_fence.load(Ordering::Acquire)
@@ -4357,7 +4761,7 @@ impl<'a> ViewLoop<'a> {
     }
 
     fn report_geometry(&mut self) {
-        let view = self.view;
+        let view = &*self.view;
         let geometry = (
             view.paint_extent.load(Ordering::Acquire),
             view.document_ready.load(Ordering::Acquire),
@@ -4377,11 +4781,12 @@ impl<'a> ViewLoop<'a> {
             let actual = [(geometry.0 >> 32) as u32, geometry.0 as u32];
             let expected = crate::CefViewport::new(css, scale).map(|view| view.physical_size());
             diagnostic(format_args!(
-                "CEF geometry elapsed={:?} CSS={css:?} scale120={scale} actualOnPaint={actual:?} expected={expected:?} document_ready={} generation={} copied_sequence={}",
+                "CEF geometry elapsed={:?} CSS={css:?} scale120={scale} actualOnPaint={actual:?} expected={expected:?} document_ready={} generation={} copied_sequence={} view={}",
                 view.process.started.elapsed(),
                 geometry.1,
                 geometry.2,
-                view.sequence.load(Ordering::Acquire)
+                view.sequence.load(Ordering::Acquire),
+                view.id.get()
             ));
         }
     }
@@ -4396,7 +4801,7 @@ impl<'a> ViewLoop<'a> {
     }
 
     fn reconcile_pointer(&mut self, fault: &mut LoopFault<'_>) {
-        if let Err(error) = reconcile_pointer(self.view, &mut self.pointer) {
+        if let Err(error) = reconcile_pointer(&self.view, &mut self.pointer) {
             fault.keep(error);
         }
     }
@@ -4425,14 +4830,14 @@ impl<'a> ViewLoop<'a> {
             paused: paused == 1,
             received: Instant::now(),
         });
-        begin_activity_quiescence(self.view);
+        begin_activity_quiescence(&self.view);
         ControlStep::Next(crate::cef_activity::CONTROL_BYTES)
     }
 
     /// `WLPT`: one complete pointer record.
     fn pointer_control(&mut self, record: &[u8], fault: &mut LoopFault<'_>) -> ControlStep {
         if let Err(error) = crate::cef_pointer::Record::decode(record)
-            .and_then(|record| receive_pointer(self.view, &mut self.pointer, record))
+            .and_then(|record| receive_pointer(&self.view, &mut self.pointer, record))
         {
             fault.keep(error);
             return ControlStep::Halt(record.len());
@@ -4442,7 +4847,7 @@ impl<'a> ViewLoop<'a> {
 
     /// `WLPR`: a user property chunk.
     fn property_control(&mut self, control: &[u8], fault: &mut LoopFault<'_>) -> ControlStep {
-        let view = self.view;
+        let view = &*self.view;
         match self
             .property_chunks
             .push(control, view.process.started.elapsed())
@@ -4516,7 +4921,7 @@ impl<'a> ViewLoop<'a> {
         self.view
             .resize_view(viewport, u64::from_le_bytes(generation));
         self.frames.discard_unpublished();
-        with_host(self.view, |host| {
+        with_host(&self.view, |host| {
             // SAFETY: live retained browser host on its CEF UI thread; screen
             // info/resize are notifications, no pointer ownership transfer.
             unsafe {
@@ -4531,59 +4936,9 @@ impl<'a> ViewLoop<'a> {
         ControlStep::Next(cef_ipc::VIEWPORT_BYTES)
     }
 
-    /// `WLAS`: audio spectrum levels.
-    fn spectrum_control(&self, control: &[u8], fault: &mut LoopFault<'_>) -> ControlStep {
-        if control.len() < crate::audio::SPECTRUM_CONTROL_BYTES {
-            return ControlStep::Wait;
-        }
-        let data = &control[..crate::audio::SPECTRUM_CONTROL_BYTES];
-        let generation = u64::from_le_bytes(
-            data[8..16]
-                .try_into()
-                .unwrap_or_else(|_| std::process::abort()),
-        );
-        let deadline = u64::from_le_bytes(
-            data[16..24]
-                .try_into()
-                .unwrap_or_else(|_| std::process::abort()),
-        );
-        let flags = u32::from_le_bytes(
-            data[24..28]
-                .try_into()
-                .unwrap_or_else(|_| std::process::abort()),
-        );
-        let mut levels = [0.0; 128];
-        for (level, bytes) in levels.iter_mut().zip(data[28..].as_chunks::<4>().0.iter()) {
-            *level = f32::from_le_bytes(*bytes);
-        }
-        if data[4..8] != 1u32.to_le_bytes()
-            || flags > 3
-            || flags == 2
-            || levels
-                .iter()
-                .any(|value| !value.is_finite() || *value < 0.0)
-            || deadline > crate::audio::monotonic_nanos().saturating_add(250_000_000)
-        {
-            fault.replace(WebError::Limit("invalid spectrum control"));
-            return ControlStep::Reject;
-        }
-        let mut bridge = self
-            .view
-            .spectrum
-            .lock()
-            .unwrap_or_else(|_| std::process::abort());
-        if generation >= bridge.generation {
-            bridge.generation = generation;
-            bridge.levels = levels;
-            bridge.deadline = deadline;
-            bridge.available = flags == 3 && deadline > crate::audio::monotonic_nanos();
-            bridge.dirty = true;
-        }
-        ControlStep::Next(crate::audio::SPECTRUM_CONTROL_BYTES)
-    }
-
-    /// Advances the activity handshake. A completed transition clears the process PCM
-    /// sender and starts a new PCM epoch before its status is written to `status`.
+    /// Advances the activity handshake. A completed transition of the audible view clears
+    /// the process PCM sender and starts a new PCM epoch before its status is written to
+    /// `status`; any other view reports epoch 0.
     fn advance_activity(
         &mut self,
         api: &CefApi,
@@ -4591,7 +4946,7 @@ impl<'a> ViewLoop<'a> {
         status: &mut File,
         fault: &mut LoopFault<'_>,
     ) {
-        let view = self.view;
+        let view = &*self.view;
         if !view.process.stopping.load(Ordering::Acquire)
             && let Err(error) =
                 tick_activity(api, view, &mut self.activity_input, self.initial_ready)
@@ -4610,10 +4965,7 @@ impl<'a> ViewLoop<'a> {
                 // Cleanup must succeed before changing epochs or publishing an
                 // applied ACK. A FIFO/recycle fault leaves the gate closed.
                 // Capture copy+position commit and reset share the audio edge.
-                let prepared = pcm
-                    .clear(&view.process.audio.mailbox)
-                    .and_then(|()| view.process.audio.reset_epoch());
-                match prepared {
+                match activity_epoch(view, pcm) {
                     Ok(epoch) => {
                         let floor = view.sequence.load(Ordering::Acquire);
                         self.activity_reply = Some(Header {
@@ -4624,7 +4976,7 @@ impl<'a> ViewLoop<'a> {
                             width: 0,
                             height: u32::from(ticket.paused),
                             payload: 0,
-                            view: Some(self.id),
+                            view: Some(view.id),
                         });
                         if !ticket.paused {
                             let mut spectrum = view
@@ -4668,7 +5020,7 @@ impl<'a> ViewLoop<'a> {
 
     /// Properties, general settings, activation capture and spectrum of the page.
     fn tick_page(&mut self, api: &CefApi, fault: &mut LoopFault<'_>) {
-        let view = self.view;
+        let view = &*self.view;
         if !view.process.stopping.load(Ordering::Acquire)
             && let Err(error) = tick_properties(api, view)
         {
@@ -4705,9 +5057,26 @@ impl<'a> ViewLoop<'a> {
         }
     }
 
+    /// Silences a created view once its browser exists: only the first view is heard.
+    fn mute(&mut self) {
+        if !self.mute_pending || self.view.browser.load(Ordering::Acquire).is_null() {
+            return;
+        }
+        with_host(&self.view, |host| {
+            // SAFETY: live retained browser host on its CEF UI thread; muting is a
+            // notification without ownership transfer.
+            unsafe {
+                if let Some(mute) = (*host).set_audio_muted {
+                    mute(host, 1);
+                }
+            }
+        });
+        self.mute_pending = false;
+    }
+
     /// Writes a changed property outcome to `status`; a full pipe retries next turn.
     fn send_property_status(&mut self, status: &mut File, fault: &mut LoopFault<'_>) {
-        let view = self.view;
+        let view = &*self.view;
         let observed = view
             .properties
             .lock()
@@ -4729,7 +5098,7 @@ impl<'a> ViewLoop<'a> {
                 width: 0,
                 height: 0,
                 payload: 0,
-                view: Some(self.id),
+                view: Some(view.id),
             }
             .encode();
             match status.write(&header) {
@@ -4743,7 +5112,7 @@ impl<'a> ViewLoop<'a> {
 
     /// Releases page activity once and stops every page sub-state.
     fn stop(&mut self) {
-        let view = self.view;
+        let view = &*self.view;
         if !self.activity_release_sent {
             self.activity_release_sent = true;
             if let Some(id) = view
@@ -4781,7 +5150,7 @@ impl<'a> ViewLoop<'a> {
 
     /// Cancels the pointer and asks CEF once to close the live browser.
     fn close_browser(&mut self, fault: &mut LoopFault<'_>) {
-        let view = self.view;
+        let view = &*self.view;
         if self.close_requested || view.browser.load(Ordering::Acquire).is_null() {
             return;
         }
@@ -4809,7 +5178,7 @@ impl<'a> ViewLoop<'a> {
     /// Services frame credits, records startup and activation publication, recycles
     /// returned buffers and begins the next prepared publication.
     fn publish(&mut self, channel: &crate::cef_frames::PublishChannel, fault: &mut LoopFault<'_>) {
-        let view = self.view;
+        let view = &*self.view;
         let sender = &mut self.frames;
         if let Err(error) = sender.tick(channel) {
             fault.replace(error);
@@ -4879,13 +5248,13 @@ impl<'a> ViewLoop<'a> {
                 .unwrap_or_else(|_| std::process::abort())
                 .accept(update);
         }
-        tick_media(api, self.view);
+        tick_media(api, &self.view);
     }
 
     /// Fires the injected readiness test fault once the page is ready.
     #[cfg(debug_assertions)]
     fn inject_readiness_fault(&self) {
-        readiness_fault_tick(self.view);
+        readiness_fault_tick(&self.view);
     }
 
     fn report_startup_summary(&self) {
@@ -4897,7 +5266,11 @@ impl<'a> ViewLoop<'a> {
         if let Some(report) = first.report() {
             diagnostic(format_args!("{report}"));
         }
-        diagnostic(format_args!("{}", first.summary()));
+        diagnostic(format_args!(
+            "{} view={}",
+            first.summary(),
+            self.view.id.get()
+        ));
     }
 }
 
@@ -4929,15 +5302,106 @@ fn check_pcm(audio: &Audio, report: &mut (u64, Option<Instant>), fault: &mut Loo
     }
 }
 
-/// Routes the control at the head of `control` to the instance or to the view `own`;
-/// a control for any other view number is a protocol violation.
-fn addressed(own: crate::CefViewId, control: &[u8]) -> Result<Option<Route>, WebError> {
-    match cef_ipc::route(control)? {
-        Some(Route::View(id, _)) if id != own => {
-            Err(WebError::Limit("CEF control for an unknown view"))
-        }
-        route => Ok(route),
+/// The PCM epoch a completed activity transition reports. The audible first view clears
+/// the process PCM sender and starts a new epoch; a created view reports epoch 0 and
+/// leaves the process audio untouched.
+fn activity_epoch(view: &View, pcm: &mut crate::cef_pcm_wire::PcmSender) -> Result<u64, WebError> {
+    if !view.audible() {
+        return Ok(0);
     }
+    pcm.clear(&view.process.audio.mailbox)
+        .and_then(|()| view.process.audio.reset_epoch())
+}
+
+/// The addressee of the control at the head of the helper's buffer, judged by the
+/// instance's view numbers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Addressed {
+    Instance(InstanceControl),
+    View(crate::CefViewId, ViewControl),
+    /// A whole message of this length for a view closing or closed: dropped.
+    Skip(usize),
+}
+
+/// Reads the addressee of the control at the head of `control`. A message for a closing
+/// or closed view is skipped whole by its own length; one for a view never issued is a protocol
+/// violation. `None` means the message has not fully arrived.
+fn address(ids: &cef_ipc::ViewIds, control: &[u8]) -> Result<Option<Addressed>, WebError> {
+    Ok(match cef_ipc::route(control)? {
+        None => None,
+        Some(Route::Instance(control)) => Some(Addressed::Instance(control)),
+        Some(Route::View(id, kind)) => match ids.state(id) {
+            cef_ipc::ViewState::Open => Some(Addressed::View(id, kind)),
+            cef_ipc::ViewState::Closing | cef_ipc::ViewState::Closed => {
+                cef_ipc::view_message_bytes(control, kind)?.map(Addressed::Skip)
+            }
+            cef_ipc::ViewState::Unissued => {
+                return Err(WebError::Limit("CEF control for an unissued view"));
+            }
+        },
+    })
+}
+
+/// `WLVC`: admits the view the host creates. Only the next number is accepted, while
+/// fewer than `MAX_VIEWS` are open; an instance on the GPU frame path holds one view.
+fn admit_create(
+    ids: &mut cef_ipc::ViewIds,
+    control: &[u8],
+    gpu_frames: bool,
+) -> Result<Option<cef_ipc::CreateView>, WebError> {
+    let Some(create) = cef_ipc::CreateView::decode(control)? else {
+        return Ok(None);
+    };
+    if gpu_frames {
+        return Err(WebError::Limit("CEF view creation on the GPU frame path"));
+    }
+    ids.create(create.view)?;
+    Ok(Some(create))
+}
+
+/// `WLVX`: admits the close of an open view other than the last one. The view stops
+/// watching its document at once; it keeps its place until its browser is gone.
+fn admit_close(
+    ids: &mut cef_ipc::ViewIds,
+    server: &mut AssetServer,
+    control: &[u8],
+) -> Result<Option<crate::CefViewId>, WebError> {
+    let Some(view) = cef_ipc::closed_view(control)? else {
+        return Ok(None);
+    };
+    ids.close(view)?;
+    server.forget(view);
+    Ok(Some(view))
+}
+
+/// `WLAS`: audio spectrum levels for every view; `None` until all of it has arrived.
+fn spectrum_levels(control: &[u8]) -> Result<Option<SpectrumLevels>, WebError> {
+    let Some(data) = control.first_chunk::<{ crate::audio::SPECTRUM_CONTROL_BYTES }>() else {
+        return Ok(None);
+    };
+    let generation = u64::from_le_bytes(data[8..16].try_into().expect("fixed spectrum control"));
+    let deadline = u64::from_le_bytes(data[16..24].try_into().expect("fixed spectrum control"));
+    let flags = u32::from_le_bytes(data[24..28].try_into().expect("fixed spectrum control"));
+    let mut levels = [0.0; 128];
+    for (level, bytes) in levels.iter_mut().zip(data[28..].as_chunks::<4>().0.iter()) {
+        *level = f32::from_le_bytes(*bytes);
+    }
+    if data[4..8] != 1u32.to_le_bytes()
+        || flags > 3
+        || flags == 2
+        || levels
+            .iter()
+            .any(|value| !value.is_finite() || *value < 0.0)
+        || deadline > crate::audio::monotonic_nanos().saturating_add(250_000_000)
+    {
+        return Err(WebError::Limit("invalid spectrum control"));
+    }
+    Ok(Some(SpectrumLevels {
+        generation,
+        levels,
+        deadline,
+        available: flags == 3 && deadline > crate::audio::monotonic_nanos(),
+    }))
 }
 
 /// `WLHB`/`WLST`: a fixed instance control that must equal `expected` exactly.
@@ -4956,19 +5420,28 @@ fn instance_control(
     }
 }
 
+/// A protocol violation of a control: the rest of the buffer is discarded.
+fn reject(error: WebError, fault: &mut LoopFault<'_>) -> ControlStep {
+    fault.replace(error);
+    ControlStep::Reject
+}
+
 /// Parses buffered fd3 control: instance messages are handled here, view messages go to
 /// the view they address. Returns true when parsing stopped at the per-turn pointer
 /// record limit.
 fn route_control(
+    api: &CefApi,
+    process: &Arc<Process>,
     control_bytes: &mut Vec<u8>,
-    view: &mut ViewLoop<'_>,
+    views: &mut Views,
+    server: &mut AssetServer,
     media_sampled: Instant,
     fault: &mut LoopFault<'_>,
 ) -> bool {
     let mut pointer_count = 0;
     loop {
-        let route = match addressed(view.id, control_bytes) {
-            Ok(Some(route)) => route,
+        let addressed = match address(&views.ids, control_bytes) {
+            Ok(Some(addressed)) => addressed,
             Ok(None) => break,
             Err(error) => {
                 fault.replace(error);
@@ -4976,36 +5449,91 @@ fn route_control(
                 break;
             }
         };
-        let step = match route {
-            Route::Instance(InstanceControl::Heartbeat) => {
+        let step = match addressed {
+            Addressed::Skip(bytes) => ControlStep::Next(bytes),
+            Addressed::Instance(InstanceControl::Heartbeat) => {
                 instance_control(control_bytes, cef_ipc::heartbeat(), fault)
             }
-            Route::Instance(InstanceControl::Stop) => {
+            Addressed::Instance(InstanceControl::Stop) => {
                 let step = instance_control(control_bytes, cef_ipc::stop(), fault);
                 if matches!(step, ControlStep::Next(_)) {
                     fault.stop();
                 }
                 step
             }
-            Route::Instance(InstanceControl::Spectrum) => {
-                view.spectrum_control(control_bytes, fault)
-            }
-            Route::View(_, ViewControl::Activity) => view.activity_control(control_bytes, fault),
-            Route::View(_, ViewControl::Pointer) => {
-                if control_bytes.len() < crate::cef_pointer::BYTES {
-                    break;
+            Addressed::Instance(InstanceControl::Spectrum) => {
+                match spectrum_levels(control_bytes) {
+                    Ok(None) => ControlStep::Wait,
+                    Ok(Some(levels)) => {
+                        views.deliver_spectrum(levels);
+                        ControlStep::Next(crate::audio::SPECTRUM_CONTROL_BYTES)
+                    }
+                    Err(error) => reject(error, fault),
                 }
-                if pointer_count == crate::cef_pointer::TURN {
-                    return true;
+            }
+            Addressed::Instance(InstanceControl::CreateView) => {
+                match admit_create(&mut views.ids, control_bytes, process.gpu_capture.is_some()) {
+                    Ok(None) => ControlStep::Wait,
+                    // A view created while the instance stops is never opened: it is
+                    // open in name only and closes with the instance.
+                    Ok(Some(_)) if process.stopping.load(Ordering::Acquire) => {
+                        ControlStep::Next(cef_ipc::CREATE_VIEW_BYTES)
+                    }
+                    Ok(Some(create)) => {
+                        match views.open(api, process, ViewParams::created(create)) {
+                            Ok(()) => ControlStep::Next(cef_ipc::CREATE_VIEW_BYTES),
+                            Err(error) => {
+                                fault.replace(error);
+                                ControlStep::Halt(cef_ipc::CREATE_VIEW_BYTES)
+                            }
+                        }
+                    }
+                    Err(error) => reject(error, fault),
                 }
-                pointer_count += 1;
-                view.pointer_control(&control_bytes[..crate::cef_pointer::BYTES], fault)
             }
-            Route::View(_, ViewControl::Properties) => view.property_control(control_bytes, fault),
-            Route::View(_, ViewControl::Media) => {
-                view.media_control(control_bytes, media_sampled, fault)
+            Addressed::Instance(InstanceControl::CloseView) => {
+                match admit_close(&mut views.ids, server, control_bytes) {
+                    Ok(None) => ControlStep::Wait,
+                    Ok(Some(view)) => {
+                        views.begin_close(view, fault);
+                        ControlStep::Next(cef_ipc::CLOSE_VIEW_BYTES)
+                    }
+                    Err(error) => reject(error, fault),
+                }
             }
-            Route::View(_, ViewControl::Viewport) => view.viewport_control(control_bytes, fault),
+            Addressed::View(id, kind) => {
+                let Some(view) = views.page_mut(id) else {
+                    // Open in name only: closing with the instance. Dropped whole.
+                    match cef_ipc::view_message_bytes(control_bytes, kind) {
+                        Ok(Some(bytes)) => {
+                            control_bytes.drain(..bytes);
+                            continue;
+                        }
+                        Ok(None) => break,
+                        Err(error) => {
+                            fault.replace(error);
+                            control_bytes.clear();
+                            break;
+                        }
+                    }
+                };
+                match kind {
+                    ViewControl::Activity => view.activity_control(control_bytes, fault),
+                    ViewControl::Pointer => {
+                        if control_bytes.len() < crate::cef_pointer::BYTES {
+                            break;
+                        }
+                        if pointer_count == crate::cef_pointer::TURN {
+                            return true;
+                        }
+                        pointer_count += 1;
+                        view.pointer_control(&control_bytes[..crate::cef_pointer::BYTES], fault)
+                    }
+                    ViewControl::Properties => view.property_control(control_bytes, fault),
+                    ViewControl::Media => view.media_control(control_bytes, media_sampled, fault),
+                    ViewControl::Viewport => view.viewport_control(control_bytes, fault),
+                }
+            }
         };
         match step {
             ControlStep::Wait => break,
@@ -5058,12 +5586,57 @@ struct ProcessPipes<'a> {
     frames: &'a crate::cef_frames::PublishChannel,
 }
 
+/// Watches each open view's navigation, serves the asset origin and hands each view
+/// the evidence of its document response.
+fn serve_assets(views: &Views, server: &mut AssetServer, fault: &mut LoopFault<'_>) {
+    for page in views.pages() {
+        if let Err(error) = page.watch_document(server) {
+            fault.replace(error);
+        }
+    }
+    if let Err(error) = server.tick() {
+        fault.replace(error);
+    }
+    for page in views.pages() {
+        if let Some(response) = server.take_document_response(page.view.id) {
+            page.accept_document_response(response);
+        }
+    }
+}
+
+/// Appends what fd3 holds to the bounded control buffer. Returns true when the read
+/// left room, so no control is still waiting in the pipe.
+fn read_control(
+    input: &mut File,
+    control_bytes: &mut Vec<u8>,
+    last_control: &mut Instant,
+    fault: &mut LoopFault<'_>,
+) -> bool {
+    let mut chunk = [0; crate::audio::SPECTRUM_CONTROL_BYTES * 16];
+    let remaining = chunk.len().saturating_sub(control_bytes.len());
+    match input.read(&mut chunk[..remaining]) {
+        Ok(0) if remaining != 0 => fault.stop(),
+        Ok(count) => {
+            *last_control = Instant::now();
+            control_bytes.extend_from_slice(&chunk[..count]);
+        }
+        Err(error) if error.kind() == ErrorKind::WouldBlock => {}
+        Err(error) => fault.replace(WebError::Io(error)),
+    }
+    if control_bytes.len() > crate::audio::SPECTRUM_CONTROL_BYTES * 16 {
+        fault.replace(WebError::Limit("CEF control buffer budget"));
+    }
+    control_bytes.len() < chunk.len()
+}
+
 /// Runs the helper UI loop: pumps CEF, reads and routes control, sends PCM and heartbeats,
-/// and drives the view through each turn until its browser has closed after a stop.
+/// and drives every open view through each turn. Process steps (pump, control, PCM,
+/// heartbeat, asset server, frame ACKs) run once a turn, page steps once per open view.
+/// The loop ends after a stop once every browser has closed.
 fn run_process(
     api: &CefApi,
-    process: &Process,
-    mut view: ViewLoop<'_>,
+    process: &Arc<Process>,
+    views: &mut Views,
     pipes: ProcessPipes<'_>,
     lifetime: Option<Duration>,
     asset_server: &mut AssetServer,
@@ -5086,7 +5659,6 @@ fn run_process(
     let mut last_heartbeat = started;
     let mut last_transfer_report = started;
     let mut phases = UiPhases::new(process.transfer_trace, process.started);
-    let mut close_started = None;
     // Clamped PCM is reported at most every 10 s, never as a fault.
     let mut clamp_report: (u64, Option<Instant>) = (0, None);
     loop {
@@ -5099,89 +5671,85 @@ fn run_process(
                     capture.rejected.load(Ordering::Relaxed)
                 ));
             }
-            view.report_transfer();
+            for page in views.pages() {
+                page.report_transfer();
+            }
             if let Some(now) = phase {
                 phases.report(now, diagnostic);
             }
             last_transfer_report = Instant::now();
         }
         phases.finish(UiPhase::Report, &mut phase);
-        view.watch_document(asset_server);
-        if let Err(error) = asset_server.tick() {
-            fault.replace(error);
-        }
-        if let Some(response) = asset_server.take_document_response() {
-            view.accept_document_response(response);
-        }
+        serve_assets(views, asset_server, &mut fault);
         phases.finish(UiPhase::Asset, &mut phase);
         // SAFETY: called on CEF initialization/main UI thread while runtime is live.
         unsafe {
             (api.cef_do_message_loop_work)();
         }
         phases.finish(UiPhase::Pump, &mut phase);
-        view.apply_readiness_revision(&mut fault);
-        if !process.stopping.load(Ordering::Acquire) {
-            view.tick_readiness(&mut fault);
+        for page in views.pages_mut() {
+            page.apply_readiness_revision(&mut fault);
+            if !process.stopping.load(Ordering::Acquire) {
+                page.tick_readiness(&mut fault);
+            }
+            page.request_full_repaint();
+            page.report_geometry();
+            page.mute();
         }
-        view.request_full_repaint();
-        view.report_geometry();
         check_pcm(&process.audio, &mut clamp_report, &mut fault);
-        view.check_property_deadline(&mut fault);
+        for page in views.pages() {
+            page.check_property_deadline(&mut fault);
+        }
         // Sample before the pipe read so time spent reading cannot expire a partial:
         // `Assembly` judges expiry by this instant (contract test
         // `media_poll_finish_expires_by_the_sampled_instant`). Keep this order here;
         // no test covers it.
         let media_sampled = Instant::now();
-        let mut chunk = [0; crate::audio::SPECTRUM_CONTROL_BYTES * 16];
-        let remaining = chunk.len().saturating_sub(control_bytes.len());
-        match input.read(&mut chunk[..remaining]) {
-            Ok(0) if remaining != 0 => fault.stop(),
-            Ok(count) => {
-                last_control = Instant::now();
-                control_bytes.extend_from_slice(&chunk[..count]);
-            }
-            Err(error) if error.kind() == ErrorKind::WouldBlock => {}
-            Err(error) => fault.replace(WebError::Io(error)),
-        }
-        if control_bytes.len() > crate::audio::SPECTRUM_CONTROL_BYTES * 16 {
-            fault.replace(WebError::Limit("CEF control buffer budget"));
-        }
-        let control_drained = control_bytes.len() < chunk.len();
+        let control_drained =
+            read_control(input, &mut control_bytes, &mut last_control, &mut fault);
         if !process.stopping.load(Ordering::Acquire) {
-            view.reconcile_pointer(&mut fault);
+            for page in views.pages_mut() {
+                page.reconcile_pointer(&mut fault);
+            }
         }
-        let pointer_limited =
-            route_control(&mut control_bytes, &mut view, media_sampled, &mut fault);
+        let pointer_limited = route_control(
+            api,
+            process,
+            &mut control_bytes,
+            views,
+            asset_server,
+            media_sampled,
+            &mut fault,
+        );
         if control_drained && !pointer_limited {
-            view.finish_media_poll(media_sampled);
+            for page in views.pages_mut() {
+                page.finish_media_poll(media_sampled);
+            }
         }
-        view.advance_activity(api, &mut sending_audio, output, &mut fault);
-        view.tick_page(api, &mut fault);
+        for page in views.pages_mut() {
+            page.advance_activity(api, &mut sending_audio, output, &mut fault);
+            page.tick_page(api, &mut fault);
+        }
         if deadline.is_some_and(|deadline| Instant::now() >= deadline)
             || last_control.elapsed() > Duration::from_secs(5)
         {
             fault.stop();
         }
-        view.send_property_status(output, &mut fault);
+        for page in views.pages_mut() {
+            page.send_property_status(output, &mut fault);
+        }
         send_heartbeat(output, &mut last_heartbeat, &fault);
         if process.stopping.load(Ordering::Acquire) {
-            view.stop();
-            close_started.get_or_insert_with(Instant::now);
+            views.close_all(&mut fault);
             if sending_audio.clear(&process.audio.mailbox).is_err() {
                 process.audio.fail(PcmFault::Recycle);
             }
-            view.close_browser(&mut fault);
             phases.finish(UiPhase::Control, &mut phase);
-            if view.closed() {
-                break;
-            }
-            // A broken creation/close must never lead to shutdown with live browsers.
-            if close_started.is_some_and(|since| since.elapsed() > Duration::from_secs(2)) {
-                abort_with_diagnostics(super::diagnostic::DRAIN_TIMEOUT);
-            }
         } else {
             #[cfg(debug_assertions)]
-            view.inject_readiness_fault();
+            for page in views.pages() {
+                page.inject_readiness_fault();
+            }
             phases.finish(UiPhase::Control, &mut phase);
             if let Some(output) = pcm_output.as_mut()
                 && let Err(error) = sending_audio.tick(&process.audio.mailbox, output)
@@ -5189,22 +5757,26 @@ fn run_process(
                 fault.replace(error);
             }
             phases.finish(UiPhase::Audio, &mut phase);
-            // The single open view is also the last issued one.
             // A violated ACK stops publication on this turn: the cause stays the fault.
-            if let Err(error) = frames.dispatch_acks(&mut [&mut view.frames], view.id) {
+            if let Err(error) = views.dispatch_acks(frames) {
                 fault.replace(error);
             } else {
-                view.publish(frames, &mut fault);
+                for page in views.pages_mut() {
+                    page.publish(frames, &mut fault);
+                }
             }
             phases.finish(UiPhase::Publication, &mut phase);
         }
-        view.tick_media(api);
+        views.service_closing(output, &mut fault);
+        if process.stopping.load(Ordering::Acquire) && views.closed() {
+            break;
+        }
+        for page in views.pages_mut() {
+            page.tick_media(api);
+        }
         std::thread::sleep(Duration::from_millis(1));
         phases.finish(UiPhase::Sleep, &mut phase);
         phases.turn(turn_started, phase);
-    }
-    if process.transfer_trace {
-        view.report_startup_summary();
     }
     match fault.error {
         Some(error) => Err(error),
@@ -5351,24 +5923,26 @@ fn with_host(view: &View, work: impl FnOnce(*mut cef_browser_host_t)) {
 mod tests {
     #[test]
     fn view_control_rejects_unknown_view() {
+        use super::Addressed;
         use crate::{CefViewId, cef_ipc};
+        let ids = cef_ipc::ViewIds::launched();
         let own = CefViewId::FIRST;
         let other = own.next().unwrap();
         let viewport = crate::CefViewport::new([64, 48], 120).unwrap();
         assert_eq!(
-            super::addressed(own, &cef_ipc::viewport_control(own, viewport, 2)).unwrap(),
-            Some(cef_ipc::Route::View(own, cef_ipc::ViewControl::Viewport))
+            super::address(&ids, &cef_ipc::viewport_control(own, viewport, 2)).unwrap(),
+            Some(Addressed::View(own, cef_ipc::ViewControl::Viewport))
         );
         assert!(
-            super::addressed(own, &cef_ipc::viewport_control(other, viewport, 2)).is_err(),
+            super::address(&ids, &cef_ipc::viewport_control(other, viewport, 2)).is_err(),
             "a control for a view the helper does not hold is never applied to its page"
         );
         assert_eq!(
-            super::addressed(own, &cef_ipc::stop()).unwrap(),
-            Some(cef_ipc::Route::Instance(cef_ipc::InstanceControl::Stop)),
+            super::address(&ids, &cef_ipc::stop()).unwrap(),
+            Some(Addressed::Instance(cef_ipc::InstanceControl::Stop)),
             "instance controls carry no view"
         );
-        assert_eq!(super::addressed(own, b"WLVP\x02\0").unwrap(), None);
+        assert_eq!(super::address(&ids, b"WLVP\x02\0").unwrap(), None);
     }
     #[test]
     fn helper_caps_windowless_frame_rate() {
@@ -5426,7 +6000,7 @@ mod tests {
             );
         }
         let now = Instant::now();
-        let mut bridge = SpectrumBridge::new();
+        let mut bridge = SpectrumBridge::new(AudioTest::default());
         bridge.page = Some(header.page);
         bridge.inflight = Some((1, now));
         bridge.trace = Some(SpectrumTrace::new(header.page, 1, 4, now));
@@ -5469,7 +6043,7 @@ mod tests {
     fn audio_context_release_retires_only_the_exact_current_target() {
         let now = Instant::now();
         let page = (2, 1);
-        let mut bridge = SpectrumBridge::new();
+        let mut bridge = SpectrumBridge::new(AudioTest::default());
         bridge.page = Some(page);
         bridge.serial = 11;
         bridge.inflight = Some((11, now));
@@ -5513,7 +6087,7 @@ mod tests {
     fn audio_ticket_trace_is_bounded_exact_and_never_settles_audio() {
         let start = Instant::now();
         let page = (7, 321);
-        let mut bridge = SpectrumBridge::new();
+        let mut bridge = SpectrumBridge::new(AudioTest::default());
         bridge.page = Some(page);
         bridge.inflight = Some((99, start));
         bridge.trace = Some(SpectrumTrace::new(page, 99, 0, start));
@@ -5611,15 +6185,13 @@ mod tests {
                 active: AtomicBool::new(false),
                 fault: AtomicU32::new(0),
                 clamped: AtomicU64::new(0),
-                test_delay: AtomicI32::new(0),
-                test_sequence: AtomicU64::new(0),
-                test_reload: false,
             },
         })
     }
 
     fn view_state(process: Arc<Process>) -> Arc<View> {
         Arc::new(View {
+            id: crate::CefViewId::FIRST,
             process,
             width: AtomicU32::new(1),
             height: AtomicU32::new(1),
@@ -5668,10 +6240,10 @@ mod tests {
                 damage: crate::cef_damage::Damage::Full,
                 force_transferred: 0,
             }),
-            spectrum: Mutex::new(SpectrumBridge::new()),
+            spectrum: Mutex::new(SpectrumBridge::new(AudioTest::default())),
             audio_handler: AtomicPtr::new(ptr::null_mut()),
             #[cfg(debug_assertions)]
-            readiness_fault: ReadinessFault::parse(&[]).unwrap(),
+            readiness_fault: ReadinessFault::new(ReadinessFaultKind::None),
         })
     }
 
@@ -6334,6 +6906,347 @@ mod tests {
             "the destroyed view releases its process state"
         );
     }
+    fn template(local_audio: bool) -> PageTemplate {
+        PageTemplate {
+            target_url: "http://127.0.0.1:1/index.html".into(),
+            frame_rate: WindowlessFrameRate {
+                configured: 30,
+                effective: 30,
+            },
+            accelerated: false,
+            local_audio,
+            epoch: 0,
+            audio_test: AudioTest::default(),
+            #[cfg(debug_assertions)]
+            readiness_fault: ReadinessFaultKind::None,
+        }
+    }
+
+    fn creation(id: crate::CefViewId) -> crate::cef_ipc::CreateView {
+        crate::cef_ipc::CreateView {
+            view: id,
+            viewport: crate::CefViewport::new([64, 48], 120).unwrap(),
+            generation: 1,
+            properties: 0,
+            startup_deadline: crate::CEF_FIRST_PAINT_BUDGET,
+        }
+    }
+
+    fn params(id: crate::CefViewId) -> ViewParams {
+        ViewParams::created(creation(id))
+    }
+
+    fn create_view(id: crate::CefViewId) -> [u8; crate::cef_ipc::CREATE_VIEW_BYTES] {
+        creation(id).encode()
+    }
+
+    fn asset_server() -> AssetServer {
+        let root =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/web/timed");
+        AssetServer::at_root(&root, "index.html", false).unwrap()
+    }
+
+    #[test]
+    fn created_view_starts_with_the_host_deadline() {
+        let mut creation = creation(crate::CefViewId::FIRST.next().unwrap());
+        creation.startup_deadline = Duration::from_nanos(987_654_321);
+        assert_eq!(
+            ViewParams::created(creation).startup_deadline,
+            Duration::from_nanos(987_654_321),
+            "the host owns every view's first-paint deadline"
+        );
+    }
+
+    #[test]
+    fn closing_view_forgets_its_document_and_frees_its_place_once_released() {
+        let mut ids = crate::cef_ipc::ViewIds::launched();
+        let mut server = asset_server();
+        let url = server.url().to_owned();
+        let mut view = crate::CefViewId::FIRST;
+        server.watch_document(view, 1, Some(&url)).unwrap();
+        for _ in 1..crate::cef_ipc::MAX_VIEWS {
+            view = view.next().unwrap();
+            admit_create(&mut ids, &create_view(view), false).unwrap();
+            server.watch_document(view, 1, Some(&url)).unwrap();
+        }
+        let closed = crate::CefViewId::FIRST.next().unwrap();
+        admit_close(&mut ids, &mut server, &crate::cef_ipc::close_view(closed)).unwrap();
+        let next = view.next().unwrap();
+        assert!(
+            admit_create(&mut ids, &create_view(next), false).is_err(),
+            "a closing view holds its place until its browser is gone"
+        );
+        ids.released(closed).unwrap();
+        admit_create(&mut ids, &create_view(next), false).unwrap();
+        server
+            .watch_document(next, 1, Some(&url))
+            .expect("the closed view's watch is gone, so the next view can watch");
+    }
+
+    #[test]
+    fn create_view_requires_the_next_view_id() {
+        use crate::CefViewId;
+        let second = CefViewId::FIRST.next().unwrap();
+        let third = second.next().unwrap();
+        let mut ids = crate::cef_ipc::ViewIds::launched();
+        for wrong in [third, CefViewId::FIRST] {
+            assert!(matches!(
+                admit_create(&mut ids, &create_view(wrong), false),
+                Err(WebError::Limit(_))
+            ));
+        }
+        assert_eq!(
+            admit_create(&mut ids, &create_view(second)[..39], false).unwrap(),
+            None,
+            "a partial creation waits for the rest"
+        );
+        assert_eq!(
+            admit_create(&mut ids, &create_view(second), false)
+                .unwrap()
+                .map(|create| create.view),
+            Some(second)
+        );
+        assert!(
+            admit_create(&mut ids, &create_view(second), false).is_err(),
+            "a number is issued once"
+        );
+        let mut gpu = crate::cef_ipc::ViewIds::launched();
+        assert!(
+            admit_create(&mut gpu, &create_view(second), true).is_err(),
+            "the GPU frame path holds one view"
+        );
+        assert_eq!(gpu.state(second), crate::cef_ipc::ViewState::Unissued);
+    }
+
+    #[test]
+    fn create_view_beyond_max_views_is_a_protocol_fault() {
+        let mut ids = crate::cef_ipc::ViewIds::launched();
+        let mut view = crate::CefViewId::FIRST;
+        for _ in 1..crate::cef_ipc::MAX_VIEWS {
+            view = view.next().unwrap();
+            assert!(admit_create(&mut ids, &create_view(view), false).is_ok());
+        }
+        let beyond = view.next().unwrap();
+        assert!(matches!(
+            admit_create(&mut ids, &create_view(beyond), false),
+            Err(WebError::Limit(_))
+        ));
+        assert_eq!(ids.state(beyond), crate::cef_ipc::ViewState::Unissued);
+        admit_close(
+            &mut ids,
+            &mut asset_server(),
+            &crate::cef_ipc::close_view(view),
+        )
+        .unwrap();
+        ids.released(view).unwrap();
+        assert_eq!(
+            admit_create(&mut ids, &create_view(beyond), false)
+                .unwrap()
+                .map(|create| create.view),
+            Some(beyond),
+            "a closed view frees its place for the next number"
+        );
+    }
+
+    #[test]
+    fn close_of_the_last_view_is_a_protocol_fault() {
+        use crate::{CefViewId, cef_ipc::close_view};
+        let first = CefViewId::FIRST;
+        let second = first.next().unwrap();
+        let mut ids = crate::cef_ipc::ViewIds::launched();
+        let server = &mut asset_server();
+        assert!(matches!(
+            admit_close(&mut ids, server, &close_view(first)),
+            Err(WebError::Limit(_))
+        ));
+        admit_create(&mut ids, &create_view(second), false).unwrap();
+        assert_eq!(
+            admit_close(&mut ids, server, &close_view(first)[..15]).unwrap(),
+            None
+        );
+        assert_eq!(
+            admit_close(&mut ids, server, &close_view(first)).unwrap(),
+            Some(first)
+        );
+        for invalid in [second, first, second.next().unwrap()] {
+            assert!(
+                admit_close(&mut ids, server, &close_view(invalid)).is_err(),
+                "{invalid:?}: last open, closing or unissued"
+            );
+        }
+        assert_eq!(ids.state(second), crate::cef_ipc::ViewState::Open);
+    }
+
+    #[test]
+    fn control_for_a_closed_view_is_skipped_whole() {
+        use crate::{CefViewId, cef_ipc};
+        let first = CefViewId::FIRST;
+        let second = first.next().unwrap();
+        let mut ids = cef_ipc::ViewIds::launched();
+        admit_create(&mut ids, &create_view(second), false).unwrap();
+        admit_close(&mut ids, &mut asset_server(), &cef_ipc::close_view(first)).unwrap();
+        let addressed = |signature: &[u8; 4], length: usize, view: CefViewId| {
+            let mut message = vec![0; length];
+            message[..4].copy_from_slice(signature);
+            cef_ipc::put_view(&mut message, view);
+            message
+        };
+        // A property update split in two chunks, each framed by its own size.
+        let property_chunk = |size: usize| {
+            let mut chunk = addressed(b"WLPR", crate::cef_property_wire::HEADER + size, first);
+            chunk[28..32].copy_from_slice(&(size as u32).to_le_bytes());
+            chunk
+        };
+        let mut media = addressed(b"WLMD", 28 + 17, first);
+        media[24..28].copy_from_slice(&17u32.to_le_bytes());
+        let viewport = crate::CefViewport::new([64, 48], 120).unwrap();
+        let closed = [
+            cef_ipc::viewport_control(first, viewport, 2).to_vec(),
+            property_chunk(crate::cef_property_wire::PAYLOAD),
+            property_chunk(9),
+            media,
+            addressed(b"WLBA", crate::cef_activity::CONTROL_BYTES, first),
+            addressed(b"WLPT", crate::cef_pointer::BYTES, first),
+        ];
+        let mut control: Vec<u8> = closed.concat();
+        control.extend_from_slice(&cef_ipc::viewport_control(second, viewport, 3));
+        for message in &closed {
+            assert_eq!(
+                address(&ids, &control[..message.len() - 1]).unwrap(),
+                None,
+                "a partial message of a closed view waits for the rest"
+            );
+            assert_eq!(
+                address(&ids, &control).unwrap(),
+                Some(Addressed::Skip(message.len()))
+            );
+            control.drain(..message.len());
+        }
+        assert_eq!(
+            address(&ids, &control).unwrap(),
+            Some(Addressed::View(second, cef_ipc::ViewControl::Viewport)),
+            "the open view's message after the skipped ones is intact"
+        );
+        ids.released(first).unwrap();
+        let late = cef_ipc::viewport_control(first, viewport, 4);
+        assert_eq!(
+            address(&ids, &late).unwrap(),
+            Some(Addressed::Skip(late.len())),
+            "after its browser is gone the view's late messages are still dropped"
+        );
+        let unissued = cef_ipc::viewport_control(second.next().unwrap(), viewport, 3);
+        assert!(matches!(address(&ids, &unissued), Err(WebError::Limit(_))));
+    }
+
+    #[test]
+    fn spectrum_reaches_every_open_view_and_seeds_a_new_one() {
+        use crate::CefViewId;
+        let process = process_state(None);
+        let template = template(false);
+        let second = CefViewId::FIRST.next().unwrap();
+        let open = [CefViewId::FIRST, second]
+            .map(|id| build_view(&process, &template, params(id), None).unwrap());
+        let mut levels = [0.0; 128];
+        levels[3] = 0.5;
+        let control = crate::audio::spectrum_control(
+            &levels,
+            7,
+            Duration::from_nanos(crate::audio::monotonic_nanos() + 200_000_000),
+            crate::AudioState::Running,
+            true,
+        );
+        assert_eq!(spectrum_levels(&control[..27]).unwrap().map(|_| ()), None);
+        let delivered = spectrum_levels(&control).unwrap().unwrap();
+        assert!(delivered.available);
+        let mut latest = None;
+        offer_spectrum(&mut latest, open.iter().map(|view| &**view), delivered);
+        for view in &open {
+            let bridge = view.spectrum.lock().unwrap();
+            assert_eq!(
+                (bridge.generation, bridge.levels),
+                (7, levels),
+                "{:?}",
+                view.id
+            );
+            assert!(bridge.dirty);
+        }
+        let third = build_view(
+            &process,
+            &template,
+            params(second.next().unwrap()),
+            latest.as_ref(),
+        )
+        .unwrap();
+        let bridge = third.spectrum.lock().unwrap();
+        assert_eq!(
+            (bridge.generation, bridge.levels, bridge.available),
+            (7, levels, delivered.available),
+            "a view created later starts from the latest levels"
+        );
+    }
+
+    #[test]
+    fn only_the_first_view_is_audible() {
+        use crate::CefViewId;
+        let process = process_state(None);
+        let template = template(true);
+        let first = build_view(&process, &template, params(CefViewId::FIRST), None).unwrap();
+        let second = build_view(
+            &process,
+            &template,
+            params(CefViewId::FIRST.next().unwrap()),
+            None,
+        )
+        .unwrap();
+        let mut pcm = crate::cef_pcm_wire::PcmSender::new();
+        assert_eq!(activity_epoch(&second, &mut pcm).unwrap(), 0);
+        assert_eq!(
+            process.audio.generation.load(Ordering::Acquire),
+            0,
+            "a created view's activity leaves the process PCM epoch alone"
+        );
+        assert_eq!(activity_epoch(&first, &mut pcm).unwrap(), 1);
+        assert_eq!(process.audio.generation.load(Ordering::Acquire), 1);
+        for (view, audible) in [(&first, true), (&second, false)] {
+            let roots = template.roots(view);
+            // SAFETY: the client root is alive while `roots` owns its reference.
+            let handler = unsafe { (*roots.client).api.get_audio_handler };
+            assert_eq!(handler.is_some(), audible, "{:?}", view.id);
+            assert!(roots.try_release().is_none());
+        }
+    }
+
+    #[test]
+    fn retired_roots_release_once_cef_holds_no_reference() {
+        let process = process_state(None);
+        let view = build_view(
+            &process,
+            &template(false),
+            params(crate::CefViewId::FIRST),
+            None,
+        )
+        .unwrap();
+        let weak = Arc::downgrade(&view);
+        let roots = template(false).roots(&view);
+        drop(view);
+        let life = roots.life.cast::<cef_base_ref_counted_t>();
+        // SAFETY: the root is alive while `roots` owns its reference; this stands for
+        // the reference CEF keeps until it destroys a closed browser.
+        unsafe { add_ref::<cef_life_span_handler_t>(life) };
+        let roots = roots
+            .try_release()
+            .expect("a root CEF still references stays");
+        assert!(weak.upgrade().is_some(), "the roots keep the view alive");
+        // SAFETY: drops exactly the reference added above; `roots` keeps its own.
+        assert_eq!(unsafe { release::<cef_life_span_handler_t>(life) }, 0);
+        assert!(roots.try_release().is_none());
+        assert!(
+            weak.upgrade().is_none(),
+            "released roots destroy the view state exactly once"
+        );
+        drop(process);
+    }
+
     #[test]
     fn pending_pause_before_first_paint_keeps_the_startup_capture_deadline() {
         let view = state();

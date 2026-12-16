@@ -26,9 +26,66 @@ struct Registration {
     general_document: u64,
     media: MediaListeners<Ref<cef_v8_value_t>>,
 }
+/// The live main-frame context of each browser this renderer process hosts, keyed by
+/// `cef_browser_t::get_identifier`. Chromium may place several views of one instance
+/// (one origin) in one renderer process; each browser keeps its own registration, at
+/// most `MAX_VIEWS` of them.
+struct Registrations(Vec<(i32, Registration)>);
 thread_local! {
-    static REGISTRATION: RefCell<Option<Registration>> = const { RefCell::new(None) };
+    static REGISTRATIONS: RefCell<Registrations> =
+        const { RefCell::new(Registrations(Vec::new())) };
     static CONTEXT_SEQUENCE: RefCell<i32> = const { RefCell::new(0) };
+}
+
+/// # Safety
+/// `browser` is null or a live CEF browser borrowed for this renderer-thread call.
+unsafe fn browser_id(browser: *mut cef_browser_t) -> Option<i32> {
+    if browser.is_null() {
+        return None;
+    }
+    // SAFETY: caller guarantees a live generated browser; get_identifier reads a
+    // scalar and transfers no reference.
+    unsafe { (*browser).get_identifier.map(|call| call(browser)) }
+}
+
+/// Runs `work` on the registration of `browser`, if that browser has one. `work` must
+/// not run authored script: it only reads, updates or retains registration state.
+fn with_registration<T>(browser: i32, work: impl FnOnce(Option<&mut Registration>) -> T) -> T {
+    REGISTRATIONS.with(|state| {
+        let mut state = state.borrow_mut();
+        work(
+            state
+                .0
+                .iter_mut()
+                .find(|(id, _)| *id == browser)
+                .map(|(_, registration)| registration),
+        )
+    })
+}
+
+/// A new main-frame context replaces the registration of its browser only.
+///
+/// At most `MAX_VIEWS` browsers have a registration. The helper keeps a closed view's
+/// place until CEF reported `OnBeforeClose` for its browser, and only then may the host
+/// create the next view: by then the browser process has destroyed the old frame and
+/// sent its teardown to this renderer over the same ordered IPC channel that later
+/// carries the next browser's navigation, so the old context is released (or the old
+/// browser destroyed) before the next browser's context is created here. A browser
+/// beyond the limit therefore means a broken invariant: abort.
+fn register_context(browser: i32, registration: Registration) {
+    let replaced = REGISTRATIONS.with(|state| {
+        let mut state = state.borrow_mut();
+        if let Some((_, current)) = state.0.iter_mut().find(|(id, _)| *id == browser) {
+            return Some(mem::replace(current, registration));
+        }
+        if state.0.len() >= crate::cef_ipc::MAX_VIEWS {
+            std::process::abort();
+        }
+        state.0.push((browser, registration));
+        None
+    });
+    // V8 handles of the replaced context are released outside the registry borrow.
+    drop(replaced);
 }
 
 #[repr(C)]
@@ -110,6 +167,7 @@ impl<'a> Renderer<'a> {
         render.base = base::<cef_render_process_handler_t>();
         render.on_context_created = Some(context_created);
         render.on_context_released = Some(context_released);
+        render.on_browser_destroyed = Some(browser_destroyed);
         render.on_process_message_received = Some(message_received);
         handler.base = base::<cef_v8_handler_t>();
         handler.execute = Some(register);
@@ -157,7 +215,7 @@ impl Drop for Renderer<'_> {
             if (*self.app).references.load(Ordering::Acquire) != 1
                 || (*self.render).references.load(Ordering::Acquire) != 1
                 || (*self.handler).references.load(Ordering::Acquire) != 1
-                || REGISTRATION.with(|state| state.borrow().is_some())
+                || REGISTRATIONS.with(|state| !state.borrow().0.is_empty())
             {
                 std::process::abort();
             }
@@ -190,6 +248,9 @@ unsafe extern "C" fn context_created(
             let _browser_owner = Ref::owned(browser);
             let _frame_owner = Ref::owned(frame);
             let Some(context_ref) = Ref::owned(context) else {
+                return;
+            };
+            let Some(browser) = browser_id(browser) else {
                 return;
             };
             if frame.is_null()
@@ -240,8 +301,9 @@ unsafe extern "C" fn context_created(
             // runs here, before registering a context for property invocation.
             let import_bridge_ready = super::import_image::install(api, &context_ref).is_ok();
             let activity_witness = super::activity_v8::install(&context_ref).ok();
-            REGISTRATION.with(|state| {
-                *state.borrow_mut() = Some(Registration {
+            register_context(
+                browser,
+                Registration {
                     activity_witness,
                     context: context_ref,
                     listener: None,
@@ -254,8 +316,8 @@ unsafe extern "C" fn context_created(
                     general_applied: None,
                     general_document: 0,
                     media: MediaListeners::default(),
-                })
-            });
+                },
+            );
             send(
                 api,
                 frame,
@@ -284,42 +346,70 @@ unsafe extern "C" fn context_released(
         // retained V8 state is cleared before these callback references leave scope.
         let (_browser_owner, _frame_owner, _context_owner) =
             unsafe { (Ref::owned(browser), Ref::owned(frame), Ref::owned(context)) };
-        REGISTRATION.with(|state| {
-            let matches = state.borrow().as_ref().is_some_and(|registration| {
-                // SAFETY: callback-borrowed context and our retained context are both
-                // live on this renderer thread; is_same does not require context entry.
-                unsafe {
-                    registration.context.is_same.is_some_and(|call| {
-                        call(
-                            registration.context.ptr(),
-                            Ref::borrowed(context)
-                                .unwrap_or_else(|| std::process::abort())
-                                .transfer(),
-                        ) != 0
-                    })
-                }
-            });
-            if matches {
-                let old = state.borrow_mut().take().expect("matched context");
-                let context_id = old.context_id;
-                drop(old);
-                // SAFETY: callback retains frame and handler/API through this
-                // renderer-thread call; no V8 reference or RefCell borrow escapes.
-                unsafe {
-                    if !frame.is_null() && (*frame).is_main.is_some_and(|call| call(frame) != 0) {
-                        let api = &*(*this.cast::<Root<cef_render_process_handler_t>>()).api;
-                        let _ = super::general_ipc::send(
-                            api,
-                            frame,
-                            super::general_ipc::Message::Released {
-                                context: context_id,
-                                process: std::process::id() as i32,
-                            },
-                        );
+        // SAFETY: the callback reference above keeps the browser live for this call.
+        let Some(browser) = (unsafe { browser_id(browser) }) else {
+            return;
+        };
+        // Only the registration of this browser is released, and only for its context.
+        let released = REGISTRATIONS.with(|state| {
+            let mut state = state.borrow_mut();
+            let index = state.0.iter().position(|(id, registration)| {
+                *id == browser
+                    // SAFETY: callback-borrowed context and our retained context are
+                    // both live on this renderer thread; is_same needs no entry.
+                    && unsafe {
+                        registration.context.is_same.is_some_and(|call| {
+                            call(
+                                registration.context.ptr(),
+                                Ref::borrowed(context)
+                                    .unwrap_or_else(|| std::process::abort())
+                                    .transfer(),
+                            ) != 0
+                        })
                     }
+            })?;
+            Some(state.0.swap_remove(index).1)
+        });
+        if let Some(old) = released {
+            let context_id = old.context_id;
+            drop(old);
+            // SAFETY: callback retains frame and handler/API through this
+            // renderer-thread call; no V8 reference or RefCell borrow escapes.
+            unsafe {
+                if !frame.is_null() && (*frame).is_main.is_some_and(|call| call(frame) != 0) {
+                    let api = &*(*this.cast::<Root<cef_render_process_handler_t>>()).api;
+                    let _ = super::general_ipc::send(
+                        api,
+                        frame,
+                        super::general_ipc::Message::Released {
+                            context: context_id,
+                            process: std::process::id() as i32,
+                        },
+                    );
                 }
             }
+        }
+    });
+}
+unsafe extern "C" fn browser_destroyed(
+    _: *mut cef_render_process_handler_t,
+    browser: *mut cef_browser_t,
+) {
+    callback(|| {
+        // SAFETY: CEF transfers one browser reference to this renderer-thread callback.
+        let _browser_owner = unsafe { Ref::owned(browser) };
+        // SAFETY: the callback reference above keeps the browser live for this call.
+        let Some(browser) = (unsafe { browser_id(browser) }) else {
+            return;
+        };
+        // A destroyed browser whose context release never came keeps no registration.
+        let removed = REGISTRATIONS.with(|state| {
+            let mut state = state.borrow_mut();
+            let index = state.0.iter().position(|(id, _)| *id == browser)?;
+            Some(state.0.swap_remove(index).1)
         });
+        // V8 handles are released outside the registry borrow.
+        drop(removed);
     });
 }
 unsafe extern "C" fn register(
@@ -363,10 +453,17 @@ unsafe extern "C" fn register(
             let Some(current) = Ref::owned((api.cef_v8_context_get_current_context)()) else {
                 return 1;
             };
+            // The handler has no browser argument: the entered context names it.
+            let Some(browser) = current
+                .get_browser
+                .and_then(|call| Ref::owned(call(current.ptr())))
+                .and_then(|browser| browser_id(browser.ptr()))
+            else {
+                return 1;
+            };
             if let Some(kind) = super::media_v8::registration_kind(name) {
-                let immediate = REGISTRATION.with(|state| {
-                    let mut state = state.borrow_mut();
-                    let registration = state.as_mut()?;
+                let immediate = with_registration(browser, |registration| {
+                    let registration = registration?;
                     if registration.context.is_same?(
                         registration.context.ptr(),
                         current.retained().transfer(),
@@ -381,9 +478,8 @@ unsafe extern "C" fn register(
                 }
                 return 1;
             }
-            REGISTRATION.with(|state| {
-                let mut state = state.borrow_mut();
-                if let Some(registration) = state.as_mut()
+            with_registration(browser, |registration| {
+                if let Some(registration) = registration
                     && registration.listener.is_none()
                     && registration.context.is_same.is_some_and(|call| {
                         call(registration.context.ptr(), current.retained().transfer()) != 0
@@ -661,12 +757,9 @@ pub(super) fn audio_early_reject(
     (requested_pid != observed_pid).then_some(5)
 }
 
-fn deliver_media(api: &CefApi, ticket: MediaTicket, snapshot: MediaSnapshot) {
-    let changed = REGISTRATION.with(|state| {
-        let mut state = state.borrow_mut();
-        let current = state
-            .as_mut()
-            .filter(|current| current.context_id == ticket.context)?;
+fn deliver_media(api: &CefApi, browser: i32, ticket: MediaTicket, snapshot: MediaSnapshot) {
+    let changed = with_registration(browser, |current| {
+        let current = current.filter(|current| current.context_id == ticket.context)?;
         current.media.accept(snapshot)
     });
     let Some(changed) = changed else { return };
@@ -674,11 +767,8 @@ fn deliver_media(api: &CefApi, ticket: MediaTicket, snapshot: MediaSnapshot) {
         if !changed {
             continue;
         }
-        let target = REGISTRATION.with(|state| {
-            let mut state = state.borrow_mut();
-            let current = state
-                .as_mut()
-                .filter(|current| current.context_id == ticket.context)?;
+        let target = with_registration(browser, |current| {
+            let current = current.filter(|current| current.context_id == ticket.context)?;
             let (listener, snapshot) = current.media.next(kind, ticket.revision)?;
             Some((current.context.retained(), listener.retained(), snapshot))
         });
@@ -708,12 +798,15 @@ unsafe extern "C" fn message_received(
             if source != 0 || message.is_null() || frame.is_null() {
                 return 0;
             }
+            let Some(browser) = browser_id(browser) else {
+                return 0;
+            };
             let api = &*(*this.cast::<Root<cef_render_process_handler_t>>()).api;
             if let Some(super::media_ipc::Message::State(ticket, snapshot)) =
                 super::media_ipc::decode(api.cef_string_userfree_utf16_free, message, true)
             {
                 if (*frame).is_main.is_some_and(|call| call(frame) != 0) {
-                    deliver_media(api, ticket, snapshot);
+                    deliver_media(api, browser, ticket, snapshot);
                     let _ = super::media_ipc::send(api, frame, ticket, None);
                 }
                 return 1;
@@ -725,9 +818,8 @@ unsafe extern "C" fn message_received(
                     {
                         return 1;
                     }
-                    let target = REGISTRATION.with(|state| {
-                        let current = state.borrow();
-                        let current = current.as_ref()?;
+                    let target = with_registration(browser, |current| {
+                        let current = current?;
                         if current.context_id != ticket.context
                             || ticket.document < current.property_document
                             || ticket.document < current.general_document
@@ -769,9 +861,8 @@ unsafe extern "C" fn message_received(
                     {
                         return 1;
                     }
-                    let target = REGISTRATION.with(|state| {
-                        let state = state.borrow();
-                        let current = state.as_ref()?;
+                    let target = with_registration(browser, |current| {
+                        let current = current?;
                         if current.context_id != ticket.context
                             || ticket.document < current.general_document
                             || ticket.document < current.property_document
@@ -792,9 +883,8 @@ unsafe extern "C" fn message_received(
                         super::property_v8::apply_general(api, &context, ticket.fps)
                     };
                     // Authored getters/callback may synchronously replace context.
-                    let current = REGISTRATION.with(|state| {
-                        let mut state = state.borrow_mut();
-                        let Some(current) = state.as_mut() else {
+                    let current = with_registration(browser, |current| {
+                        let Some(current) = current else {
                             return false;
                         };
                         if current.context_id != ticket.context {
@@ -826,9 +916,8 @@ unsafe extern "C" fn message_received(
                     {
                         return 1;
                     }
-                    let target = REGISTRATION.with(|state| {
-                        let state = state.borrow();
-                        let current = state.as_ref()?;
+                    let target = with_registration(browser, |current| {
+                        let current = current?;
                         if current.context_id != property.ticket.context
                             || property.ticket.document < current.property_document
                             || property.ticket.revision < current.property_applied
@@ -856,9 +945,8 @@ unsafe extern "C" fn message_received(
                     };
                     // A callback/getter may reenter and dispose/replace this context.
                     // Never acknowledge it as application to the replacement.
-                    let still_current = REGISTRATION.with(|state| {
-                        let mut state = state.borrow_mut();
-                        let Some(current) = state.as_mut() else {
+                    let still_current = with_registration(browser, |current| {
+                        let Some(current) = current else {
                             return false;
                         };
                         if current.context_id != property.ticket.context {
@@ -1002,9 +1090,8 @@ unsafe extern "C" fn message_received(
                 }
             };
             stage(3, SendOutcome::Called);
-            let delivery = REGISTRATION.with(|state| {
-                let mut state = state.borrow_mut();
-                let registration = state.as_mut()?;
+            let delivery = with_registration(browser, |registration| {
+                let registration = registration?;
                 if registration.context_id != context_id
                     || generation < registration.generation
                     || sequence <= registration.last_sequence

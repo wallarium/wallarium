@@ -16,6 +16,13 @@ pub(crate) const INSTANCE_CONTROL_BYTES: usize = 24;
 pub(crate) const VIEWPORT_BYTES: usize = 36;
 /// Messages addressing one view carry its number right after the signature.
 pub(crate) const VIEW_ADDRESS_END: usize = 8;
+/// `WLVC`: signature, view, CSS extent, scale, version, generation, property revision,
+/// startup deadline.
+pub(crate) const CREATE_VIEW_BYTES: usize = 48;
+/// `WLVX`: signature, view, version, zero.
+pub(crate) const CLOSE_VIEW_BYTES: usize = 16;
+/// Views one instance holds at once (decision `web/browser-scope-limits-follow-views`).
+pub(crate) const MAX_VIEWS: usize = 5;
 pub(crate) const MAX_WIDTH: u32 = 8192;
 pub(crate) const MAX_HEIGHT: u32 = 8192;
 pub(crate) const MAX_FRAME_BYTES: usize = 16 * 1024 * 1024 * 4;
@@ -257,7 +264,8 @@ pub(crate) struct Header {
     pub width: u32,
     pub height: u32,
     pub payload: u32,
-    /// The view a property (6) or activity (8) status answers; no other status has one.
+    /// The view a property (6), activity (8) or view-closed status names; no other
+    /// status has one.
     pub view: Option<CefViewId>,
 }
 impl Header {
@@ -317,9 +325,11 @@ impl Header {
             height: u32_at(44),
             payload: u32_at(52),
             view: match kind {
-                6 | 8 => Some(CefViewId::from_wire(u32_at(56)).ok_or_else(|| {
-                    WebError::Browser("CEF property or activity status without a view".into())
-                })?),
+                6 | 8 | VIEW_CLOSED_STATUS => {
+                    Some(CefViewId::from_wire(u32_at(56)).ok_or_else(|| {
+                        WebError::Browser("CEF view status without a view".into())
+                    })?)
+                }
                 _ => None,
             },
         };
@@ -356,6 +366,15 @@ impl Header {
                 && matches!(header.nanos, 1 | 2)
                 && u32_at(48) == 0
                 && u32_at(60) == 0 => {}
+            VIEW_CLOSED_STATUS
+                if header.payload == 0
+                    && header.width == 0
+                    && header.height == 0
+                    && header.generation == 0
+                    && header.sequence == 0
+                    && header.nanos == 0
+                    && u32_at(48) == 0
+                    && u32_at(60) == 0 => {}
             7 if header.payload == 0
                 && header.width == 0
                 && header.height == 0
@@ -438,6 +457,10 @@ pub(crate) enum InstanceControl {
     Spectrum,
     /// `WLST`: stop the instance.
     Stop,
+    /// `WLVC`: open the view numbered in the body.
+    CreateView,
+    /// `WLVX`: close the view numbered in the body.
+    CloseView,
 }
 
 /// A host control that concerns one view.
@@ -472,6 +495,8 @@ pub(crate) fn route(control: &[u8]) -> Result<Option<Route>, WebError> {
         b"WLHB" => return Ok(Some(Route::Instance(InstanceControl::Heartbeat))),
         b"WLAS" => return Ok(Some(Route::Instance(InstanceControl::Spectrum))),
         b"WLST" => return Ok(Some(Route::Instance(InstanceControl::Stop))),
+        b"WLVC" => return Ok(Some(Route::Instance(InstanceControl::CreateView))),
+        b"WLVX" => return Ok(Some(Route::Instance(InstanceControl::CloseView))),
         b"WLVP" => ViewControl::Viewport,
         b"WLBA" => ViewControl::Activity,
         b"WLPT" => ViewControl::Pointer,
@@ -483,6 +508,230 @@ pub(crate) fn route(control: &[u8]) -> Result<Option<Route>, WebError> {
         return Ok(None);
     }
     Ok(Some(Route::View(view_at(control)?, message)))
+}
+
+/// Length of the whole view message of kind `kind` at the head of `control`; `None`
+/// until all of it has arrived. A view the helper no longer holds is skipped by it.
+pub(crate) fn view_message_bytes(
+    control: &[u8],
+    kind: ViewControl,
+) -> Result<Option<usize>, WebError> {
+    let bytes = match kind {
+        ViewControl::Viewport => VIEWPORT_BYTES,
+        ViewControl::Activity => crate::cef_activity::CONTROL_BYTES,
+        ViewControl::Pointer => crate::cef_pointer::BYTES,
+        ViewControl::Properties => match crate::cef_property_wire::packet_bytes(control)? {
+            Some(bytes) => bytes,
+            None => return Ok(None),
+        },
+        ViewControl::Media => match crate::cef_media_wire::packet_bytes(control)? {
+            Some(bytes) => bytes,
+            None => return Ok(None),
+        },
+    };
+    Ok((control.len() >= bytes).then_some(bytes))
+}
+
+/// `WLVC`: the host adds a view to the instance.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct CreateView {
+    pub view: CefViewId,
+    pub viewport: crate::CefViewport,
+    /// Viewport generation the page starts with.
+    pub generation: u64,
+    /// Property revision the page starts with.
+    pub properties: u64,
+    /// First-paint deadline on `CLOCK_MONOTONIC`, set by the host as for the first view's
+    /// launch argument.
+    pub startup_deadline: Duration,
+}
+impl CreateView {
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "the host sends view lifecycle controls in the next change"
+        )
+    )]
+    pub fn encode(self) -> [u8; CREATE_VIEW_BYTES] {
+        let mut data = [0; CREATE_VIEW_BYTES];
+        data[..4].copy_from_slice(b"WLVC");
+        put_view(&mut data, self.view);
+        data[8..12].copy_from_slice(&self.viewport.css_size()[0].to_le_bytes());
+        data[12..16].copy_from_slice(&self.viewport.css_size()[1].to_le_bytes());
+        data[16..20].copy_from_slice(&self.viewport.scale120().to_le_bytes());
+        data[20..24].copy_from_slice(&1u32.to_le_bytes());
+        data[24..32].copy_from_slice(&self.generation.to_le_bytes());
+        data[32..40].copy_from_slice(&self.properties.to_le_bytes());
+        data[40..48].copy_from_slice(&(self.startup_deadline.as_nanos() as u64).to_le_bytes());
+        data
+    }
+
+    /// Reads the `WLVC` at the head of `control`; `None` until all of it has arrived.
+    pub fn decode(control: &[u8]) -> Result<Option<Self>, WebError> {
+        let Some(data) = control.first_chunk::<CREATE_VIEW_BYTES>() else {
+            return Ok(None);
+        };
+        let u32_at =
+            |at: usize| u32::from_le_bytes([data[at], data[at + 1], data[at + 2], data[at + 3]]);
+        let u64_at = |at: usize| {
+            u64::from_le_bytes(data[at..at + 8].try_into().expect("fixed view creation"))
+        };
+        if &data[..4] != b"WLVC" || u32_at(20) != 1 || u64_at(40) == 0 {
+            return Err(WebError::Limit("invalid CEF view creation control"));
+        }
+        let viewport = crate::CefViewport::new([u32_at(8), u32_at(12)], u32_at(16))
+            .map_err(|_| WebError::Limit("invalid CEF view creation viewport"))?;
+        Ok(Some(Self {
+            view: view_at(data)?,
+            viewport,
+            generation: u64_at(24),
+            properties: u64_at(32),
+            startup_deadline: Duration::from_nanos(u64_at(40)),
+        }))
+    }
+}
+
+/// `WLVX`: the host closes a view of the instance.
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "the host sends view lifecycle controls in the next change"
+    )
+)]
+pub(crate) fn close_view(view: CefViewId) -> [u8; CLOSE_VIEW_BYTES] {
+    let mut data = [0; CLOSE_VIEW_BYTES];
+    data[..4].copy_from_slice(b"WLVX");
+    put_view(&mut data, view);
+    data[8..12].copy_from_slice(&1u32.to_le_bytes());
+    data
+}
+
+/// Reads the view a `WLVX` at the head of `control` closes; `None` until all of it
+/// has arrived.
+pub(crate) fn closed_view(control: &[u8]) -> Result<Option<CefViewId>, WebError> {
+    let Some(data) = control.first_chunk::<CLOSE_VIEW_BYTES>() else {
+        return Ok(None);
+    };
+    if &data[..4] != b"WLVX" || data[8..12] != 1u32.to_le_bytes() || data[12..] != [0; 4] {
+        return Err(WebError::Limit("invalid CEF view close control"));
+    }
+    view_at(data).map(Some)
+}
+
+/// Status kind: the browser of a view the host closed has closed; its place is free.
+pub(crate) const VIEW_CLOSED_STATUS: u16 = 10;
+
+/// The status that a view closed by `WLVX` has released its place.
+pub(crate) fn view_closed_status(view: CefViewId) -> Header {
+    Header {
+        kind: VIEW_CLOSED_STATUS,
+        generation: 0,
+        sequence: 0,
+        nanos: 0,
+        width: 0,
+        height: 0,
+        payload: 0,
+        view: Some(view),
+    }
+}
+
+/// What a view number names in an instance.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ViewState {
+    Open,
+    /// Closed by `WLVX`, its browser not yet gone: messages for it are dropped and it
+    /// still holds its place.
+    Closing,
+    /// Issued and closed since: its late messages are dropped.
+    Closed,
+    /// Never issued: a message for it is a protocol violation.
+    Unissued,
+}
+
+/// The view numbers of one instance: the last one issued, the open ones and those
+/// closing. Numbers are issued in order from [`CefViewId::FIRST`] and never reused; at
+/// least one view is open, and open plus closing views are at most [`MAX_VIEWS`]: a
+/// closing view keeps its place until its browser is gone, so no more browsers than
+/// that ever live at once.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ViewIds {
+    last: CefViewId,
+    open: Vec<CefViewId>,
+    closing: Vec<CefViewId>,
+}
+impl ViewIds {
+    /// The ids of a launched instance: its first view is open.
+    pub fn launched() -> Self {
+        let mut open = Vec::with_capacity(MAX_VIEWS);
+        open.push(CefViewId::FIRST);
+        Self {
+            last: CefViewId::FIRST,
+            open,
+            closing: Vec::with_capacity(MAX_VIEWS),
+        }
+    }
+
+    /// The highest number issued so far.
+    pub fn last(&self) -> CefViewId {
+        self.last
+    }
+
+    pub fn state(&self, view: CefViewId) -> ViewState {
+        if self.open.contains(&view) {
+            ViewState::Open
+        } else if self.closing.contains(&view) {
+            ViewState::Closing
+        } else if view <= self.last {
+            ViewState::Closed
+        } else {
+            ViewState::Unissued
+        }
+    }
+
+    /// Issues `view`, which must be the number after the last issued one, while open and
+    /// closing views hold fewer than [`MAX_VIEWS`] places.
+    pub fn create(&mut self, view: CefViewId) -> Result<(), WebError> {
+        if view != self.last.next()? {
+            return Err(WebError::Limit("CEF view created out of order"));
+        }
+        if self.open.len() + self.closing.len() >= MAX_VIEWS {
+            return Err(WebError::Limit(
+                "CEF instance already holds its maximum views",
+            ));
+        }
+        self.last = view;
+        self.open.push(view);
+        Ok(())
+    }
+
+    /// Starts closing the open `view`; the last open view closes only with the instance.
+    pub fn close(&mut self, view: CefViewId) -> Result<(), WebError> {
+        match self.state(view) {
+            ViewState::Unissued => Err(WebError::Limit("CEF close of an unissued view")),
+            ViewState::Closing | ViewState::Closed => {
+                Err(WebError::Limit("CEF close of a closed view"))
+            }
+            ViewState::Open if self.open.len() == 1 => {
+                Err(WebError::Limit("CEF close of the last open view"))
+            }
+            ViewState::Open => {
+                self.open.retain(|open| *open != view);
+                self.closing.push(view);
+                Ok(())
+            }
+        }
+    }
+
+    /// The browser of the closing `view` is gone: its place is free.
+    pub fn released(&mut self, view: CefViewId) -> Result<(), WebError> {
+        if self.state(view) != ViewState::Closing {
+            return Err(WebError::Limit("CEF release of a view that is not closing"));
+        }
+        self.closing.retain(|closing| *closing != view);
+        Ok(())
+    }
 }
 
 pub(crate) fn viewport_control(
@@ -733,6 +982,137 @@ mod tests {
             Header::decode(&old).is_err(),
             "no previous protocol version"
         );
+    }
+
+    #[test]
+    fn view_lifecycle_controls_round_trip() {
+        let second = CefViewId::FIRST.next().unwrap();
+        let create = CreateView {
+            view: second,
+            viewport: crate::CefViewport::new([640, 360], 180).unwrap(),
+            generation: (3 << 32) | 7,
+            properties: 9,
+            startup_deadline: Duration::from_nanos(123_456_789),
+        };
+        let encoded = create.encode();
+        assert_eq!(
+            route(&encoded[..4]).unwrap(),
+            Some(Route::Instance(InstanceControl::CreateView)),
+            "the number is in the body: the signature alone routes it"
+        );
+        assert_eq!(CreateView::decode(&encoded).unwrap(), Some(create));
+        assert_eq!(
+            CreateView::decode(&encoded[..CREATE_VIEW_BYTES - 1]).unwrap(),
+            None
+        );
+        let mut trailing = encoded.to_vec();
+        trailing.extend_from_slice(&heartbeat());
+        assert_eq!(CreateView::decode(&trailing).unwrap(), Some(create));
+        for (range, value) in [(4..8, 0u32), (8..12, 0), (16..20, 0), (20..24, 2)] {
+            let mut invalid = encoded;
+            invalid[range.clone()].copy_from_slice(&value.to_le_bytes());
+            assert!(CreateView::decode(&invalid).is_err(), "field {range:?}");
+        }
+        let mut no_deadline = encoded;
+        no_deadline[40..48].fill(0);
+        assert!(
+            CreateView::decode(&no_deadline).is_err(),
+            "a view always has a first-paint deadline"
+        );
+
+        let close = close_view(second);
+        assert_eq!(
+            route(&close[..4]).unwrap(),
+            Some(Route::Instance(InstanceControl::CloseView))
+        );
+        assert_eq!(closed_view(&close).unwrap(), Some(second));
+        assert_eq!(closed_view(&close[..CLOSE_VIEW_BYTES - 1]).unwrap(), None);
+        for (at, value) in [(4, 0u8), (8, 2), (12, 1)] {
+            let mut invalid = close;
+            invalid[at..at + 4].fill(0);
+            invalid[at] = value;
+            assert!(closed_view(&invalid).is_err(), "field at {at}");
+        }
+    }
+
+    #[test]
+    fn view_ids_issue_in_order_and_remember_closed_ids() {
+        let first = CefViewId::FIRST;
+        let second = first.next().unwrap();
+        let third = second.next().unwrap();
+        let mut ids = ViewIds::launched();
+        assert_eq!(ids.last(), first);
+        assert_eq!(ids.state(first), ViewState::Open);
+        assert_eq!(ids.state(second), ViewState::Unissued);
+        assert!(ids.create(third).is_err(), "a number is never skipped");
+        assert!(ids.create(first).is_err(), "a number is never reissued");
+        ids.create(second).unwrap();
+        assert_eq!((ids.last(), ids.state(second)), (second, ViewState::Open));
+        assert!(ids.close(third).is_err(), "an unissued view cannot close");
+        ids.close(first).unwrap();
+        assert_eq!(ids.state(first), ViewState::Closing);
+        assert!(
+            ids.close(first).is_err(),
+            "a closing view cannot close again"
+        );
+        assert!(
+            ids.released(second).is_err(),
+            "only a closing view is released"
+        );
+        ids.released(first).unwrap();
+        assert_eq!(ids.state(first), ViewState::Closed);
+        assert!(
+            ids.close(first).is_err(),
+            "a closed view cannot close again"
+        );
+        assert!(ids.released(first).is_err(), "a place is released once");
+        assert!(
+            ids.close(second).is_err(),
+            "the last open view closes with the instance"
+        );
+        assert!(
+            ids.create(first).is_err(),
+            "a closed number is never reissued"
+        );
+        ids.create(third).unwrap();
+        assert_eq!(ids.state(third), ViewState::Open);
+        let mut next = third;
+        for _ in 2..MAX_VIEWS {
+            next = next.next().unwrap();
+            ids.create(next).unwrap();
+        }
+        let beyond = next.next().unwrap();
+        assert!(ids.create(beyond).is_err(), "at most MAX_VIEWS are open");
+        assert_eq!(ids.state(beyond), ViewState::Unissued);
+        ids.close(next).unwrap();
+        assert!(
+            ids.create(beyond).is_err(),
+            "a closing view keeps its place until its browser is gone"
+        );
+        ids.released(next).unwrap();
+        assert!(
+            ids.create(next).is_err(),
+            "release frees a place, not the number"
+        );
+        ids.create(beyond).unwrap();
+    }
+
+    #[test]
+    fn view_closed_status_names_the_view() {
+        let second = CefViewId::FIRST.next().unwrap();
+        let status = view_closed_status(second);
+        assert_eq!(Header::decode(&status.encode()).unwrap(), status);
+        let mut anonymous = status.encode();
+        anonymous[56..60].fill(0);
+        assert!(
+            Header::decode(&anonymous).is_err(),
+            "the status names its view"
+        );
+        for at in [16, 24, 32, 40, 44, 48, 52, 60] {
+            let mut invalid = status.encode();
+            invalid[at] = 1;
+            assert!(Header::decode(&invalid).is_err(), "field at {at}");
+        }
     }
 
     #[test]

@@ -148,6 +148,19 @@ impl Poll<'_> {
     }
 }
 
+/// Declared length of the packet at the head of `input`, once its header has arrived.
+/// A length that prevents framing is a protocol error.
+pub(crate) fn packet_bytes(input: &[u8]) -> Result<Option<usize>, WebError> {
+    let Some(header) = input.first_chunk::<HEADER>() else {
+        return Ok(None);
+    };
+    let size = u32::from_le_bytes(header[24..28].try_into().expect("fixed header")) as usize;
+    if header[..4] != *MAGIC || !(1..=DATA).contains(&size) {
+        return Err(WebError::Limit("invalid media packet framing"));
+    }
+    Ok(Some(HEADER + size))
+}
+
 struct Partial {
     bytes: Vec<u8>,
     total: usize,
@@ -177,9 +190,9 @@ impl Assembly {
         input: &[u8],
         now: Instant,
     ) -> Result<Option<(usize, Option<Encoded>)>, WebError> {
-        if input.len() < HEADER {
+        let Some(consumed) = packet_bytes(input)? else {
             return Ok(None);
-        }
+        };
         let revision = u64::from_le_bytes(input[8..16].try_into().expect("checked header"));
         let word = |offset| {
             u32::from_le_bytes(
@@ -188,11 +201,7 @@ impl Assembly {
                     .expect("checked header"),
             ) as usize
         };
-        let (total, offset, size) = (word(16), word(20), word(24));
-        if &input[..4] != MAGIC || !(1..=DATA).contains(&size) {
-            return Err(WebError::Limit("invalid media packet framing"));
-        }
-        let consumed = HEADER + size;
+        let (total, offset, size) = (word(16), word(20), consumed - HEADER);
         if input.len() < consumed {
             return Ok(None);
         }
