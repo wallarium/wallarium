@@ -61,6 +61,7 @@ mod scene_script;
 mod scene_script_host;
 mod scene_script_live;
 mod scene_sound_control;
+mod scene_video;
 mod shader_host;
 mod shared_host;
 // The user service manager behind one API: systemd on Linux, Unsupported
@@ -1389,8 +1390,14 @@ fn run_wallpaper_group(
             capture_bytes,
         )?;
         renderer.set_placement(placement);
-        let mut scripts = factory.launch(&mut scene, management.as_ref(), &worker_stop)?;
+        let mut videos =
+            scene_video::SceneVideos::open(&scene, &renderer, wlr_video::PrepareCancel::new())?;
+        let mut scripts = match factory.launch(&mut scene, management.as_ref(), &worker_stop) {
+            Ok(scripts) => scripts,
+            Err(primary) => return web::finish(Err(primary), videos.stop()),
+        };
         let result = (|| -> Result<_> {
+            videos.capture(&mut renderer, &gpu, Duration::from_secs_f64(time))?;
             if let Some(scripts) = &mut scripts {
                 scripts.prepare_capture(&mut renderer)?;
             }
@@ -1418,7 +1425,7 @@ fn run_wallpaper_group(
         let cleanup = scripts
             .as_mut()
             .map_or(Ok(()), scene_script_host::Session::stop_and_retire);
-        web::finish(result, cleanup)?
+        web::finish(web::finish(result, cleanup), videos.stop())?
     } else {
         let mut video = video::VideoPlayback::new_with_output(
             wlr_content::open_project_file(project, metadata.file())?,

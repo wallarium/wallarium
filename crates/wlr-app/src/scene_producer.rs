@@ -105,6 +105,8 @@ pub(crate) struct SceneProducer {
     /// Sends the analysis state of `monitor` to the manager (decision `audio/analysis-enabled-by-default`).
     analysis: crate::audio::AnalysisReporter,
     sounds: Option<Box<crate::scene_audio::SceneSounds>>,
+    /// Decoders of the scene's video textures; empty without any.
+    videos: crate::scene_video::SceneVideos,
     scripts: Option<Box<crate::scene_script_host::Session>>,
     /// Whole-scene live SceneScript, leased from the factory.
     live: Option<crate::scene_script_host::LiveLease>,
@@ -183,9 +185,20 @@ impl SceneProducer {
             .map_err(|error| RenderError::Initialization(error.to_string()))?
             .flatten();
         // Keep the existing transactional startup order: no script owner exists
-        // until every fallible GPU/audio preparation has completed.
-        let scripts = match scripts.launch(scene, management, stop) {
-            Ok(scripts) => scripts,
+        // until every fallible GPU/audio/video preparation has completed.
+        let started = crate::scene_video::SceneVideos::open(
+            scene,
+            &renderer,
+            wlr_video::PrepareCancel::new(),
+        )
+        .and_then(|mut videos| match scripts.launch(scene, management, stop) {
+            Ok(scripts) => Ok((videos, scripts)),
+            Err(primary) => {
+                crate::web::finish(Err(primary.context("script factory")), videos.stop())
+            }
+        });
+        let (videos, scripts) = match started {
+            Ok(started) => started,
             Err(primary) => {
                 let monitor_result = monitor
                     .as_mut()
@@ -196,7 +209,7 @@ impl SceneProducer {
                     sounds.finish_shutdown(cleanup.is_err());
                 }
                 return Err(RenderError::Initialization(format!(
-                    "script factory: {primary:#}; audio cleanup: {cleanup:?}"
+                    "{primary:#}; audio cleanup: {cleanup:?}"
                 )));
             }
         };
@@ -216,6 +229,7 @@ impl SceneProducer {
             held_monitor,
             analysis: crate::audio::AnalysisReporter::new(management),
             sounds: sounds.map(Box::new),
+            videos,
             scripts: scripts.map(Box::new),
             live,
             media_control,
@@ -236,6 +250,7 @@ impl SceneProducer {
         if let Some(live) = &mut self.live {
             live.get().set_playback_rate(rate);
         }
+        self.videos.set_playback_rate(rate);
     }
 
     /// Changes intentional activity without changing source, script or audio ownership.
@@ -291,12 +306,15 @@ impl SceneProducer {
             .as_deref()
             .is_none_or(crate::scene_script_host::Session::ready)
     }
+    /// Scripts are ready, sounds prepared and every video texture has a frame:
+    /// the first shown frame is complete.
     pub(crate) fn prepared_for_activation(&self) -> bool {
         self.ready()
             && self
                 .sounds
                 .as_ref()
                 .is_none_or(|sounds| sounds.prepared_for_activation())
+            && self.videos.ready()
     }
     pub(crate) fn source_upload_count(&self) -> Option<u64> {
         self.renderer.source_upload_count()
@@ -389,6 +407,11 @@ impl SceneProducer {
         }
         let active = activity != Activity::Paused && !self.desktop_paused;
         self.open_held_monitor();
+        // First video frames arrive before activation, paused or not, anchored
+        // at the media time the next production starts from.
+        self.videos
+            .service(scene_media_time_now(self.clock.as_ref(), elapsed))
+            .map_err(|error| RenderError::Input(format!("{error:#}")))?;
         if let Some(scripts) = &mut self.scripts {
             scripts
                 .update(&mut self.renderer, active)
@@ -524,6 +547,7 @@ impl SceneProducer {
     ) -> Result<(), RenderError> {
         let time = self.media_time(elapsed);
         self.commit_live(gpu, 0);
+        self.update_videos(gpu, time)?;
         let output_size = [output.width(), output.height()];
         self.drive_pointer_and_camera(time, Some(output_size))?;
         self.renderer.render(gpu, output, time, epoch)?;
@@ -552,6 +576,7 @@ impl SceneProducer {
         camera: Option<[u32; 2]>,
     ) -> Result<Production, RenderError> {
         let time = self.media_time(elapsed);
+        self.update_videos(gpu, time)?;
         self.drive_pointer_and_camera(time, camera)?;
         let publication = self.renderer.produce(gpu, time)?;
         if let Some(output_size) = camera {
@@ -568,6 +593,14 @@ impl SceneProducer {
                 .production_statistics()
                 .expect("the production just made current has statistics"),
         })
+    }
+
+    /// Writes each video texture's frame of active scene `time`; a decoder
+    /// failure fails the production like any other source failure.
+    fn update_videos(&mut self, gpu: &Gpu, time: Duration) -> Result<(), RenderError> {
+        self.videos
+            .update(&mut self.renderer, gpu, time)
+            .map_err(|error| RenderError::Input(format!("{error:#}")))
     }
 
     fn pointer_frame(&mut self, publication: Publication, output_size: [u32; 2]) -> PointerFrame {
@@ -698,19 +731,19 @@ impl SceneProducer {
             .as_mut()
             .map_or(Ok(()), |monitor| monitor.stop());
         let sound_result = self.sounds.as_mut().map_or(Ok(()), |sounds| sounds.stop());
+        let video_result = self.videos.stop();
         let script_result = self
             .scripts
             .as_deref_mut()
             .map_or(Ok(()), crate::scene_script_host::Session::stop_and_retire);
         let result = crate::web::finish(
-            script_result,
+            crate::web::finish(script_result, video_result),
             crate::web::finish(monitor_result, sound_result),
         );
         if let Some(sounds) = &mut self.sounds {
             sounds.finish_shutdown(result.is_err());
         }
-        result
-            .map_err(|error| RenderError::Initialization(format!("scene audio shutdown: {error}")))
+        result.map_err(|error| RenderError::Initialization(format!("scene shutdown: {error:#}")))
     }
 }
 
@@ -810,6 +843,12 @@ pub(crate) fn scene_media_time(
     clock
         .as_mut()
         .map_or(elapsed, |clock| clock.sample(elapsed))
+}
+
+/// Media time of the last sample without sampling: the local active clock
+/// holds still between productions; a hosted clock is `elapsed` itself.
+fn scene_media_time_now(clock: Option<&ActiveSceneClock>, elapsed: Duration) -> Duration {
+    clock.map_or(elapsed, |clock| clock.active)
 }
 
 pub(crate) fn live_scene_clock(
