@@ -35,6 +35,8 @@ impl Reads {
         match texture {
             PassTexture::Asset(_) | PassTexture::SharedAsset(_) => {}
             PassTexture::Raw(source) => self.dynamic |= source.frame_count() != 1,
+            // The host replaces a video's frame between productions.
+            PassTexture::Video(_) => self.dynamic = true,
             PassTexture::SceneSnapshot(_) | PassTexture::LocalHistory { .. } => {
                 self.dynamic = true;
             }

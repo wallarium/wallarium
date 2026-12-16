@@ -71,8 +71,8 @@ fn gif_upload_selection_uses_active_time_exact_boundaries_pause_seek_repeat_and_
         4,
         "one GPU canvas, all three CPU frames retained"
     );
-    let mut first = TimedSource::new(&source);
-    let mut second = TimedSource::new(&source);
+    let mut first = RetainedFrames::new(&source);
+    let mut second = RetainedFrames::new(&source);
     let mut uploads = Vec::new();
     for (millis, changed, rgba) in [
         (0, false, [255, 0, 0, 255]),
@@ -115,17 +115,24 @@ fn gif_upload_selection_uses_active_time_exact_boundaries_pause_seek_repeat_and_
 fn script_clock_pins_the_frame_until_released_to_the_scene_clock() {
     // Decision `scene/get-texture-animation`: a detached ITextureAnimation position replaces the scene
     // time for frame selection; None follows the scene clock again.
-    let mut source = TimedSource::new(&animated(true));
-    source.set_clock(Some(Duration::from_millis(150)));
+    fn retained(timed: &mut TimedSource) -> &mut RetainedFrames {
+        match timed {
+            TimedSource::Retained(frames) => frames,
+            TimedSource::Video(_) => unreachable!("built from retained frames"),
+        }
+    }
+    let mut timed = TimedSource::new(&animated(true));
+    timed.set_clock(Some(Duration::from_millis(150))).unwrap();
     for scene in [0, 320, 999] {
+        let source = retained(&mut timed);
         source.upload_if_changed(Duration::from_millis(scene), |frame| {
             assert_eq!(frame.rgba, [0, 255, 0, 255], "pinned at scene ms={scene}");
         });
         assert_eq!(source.uploaded, 1);
     }
-    source.set_clock(None);
+    timed.set_clock(None).unwrap();
     assert!(
-        source.upload_if_changed(Duration::from_millis(320), |frame| {
+        retained(&mut timed).upload_if_changed(Duration::from_millis(320), |frame| {
             assert_eq!(frame.rgba, [0, 0, 255, 255]);
         })
     );
@@ -133,7 +140,7 @@ fn script_clock_pins_the_frame_until_released_to_the_scene_clock() {
 
 #[test]
 fn finite_gif_holds_final_canvas_and_static_sources_never_upload_again() {
-    let mut source = TimedSource::new(&animated(false));
+    let mut source = RetainedFrames::new(&animated(false));
     let mut writes = 0;
     assert!(
         source.upload_if_changed(Duration::from_millis(350), |frame| {
@@ -149,7 +156,7 @@ fn finite_gif_holds_final_canvas_and_static_sources_never_upload_again() {
         frame.rgba,
         [255, 0, 0, 255]
     )));
-    let mut source = TimedSource::new(&still(1, 1, vec![19, 37, 83, 255]));
+    let mut source = RetainedFrames::new(&still(1, 1, vec![19, 37, 83, 255]));
     assert!(!source.is_animated());
     for time in [Duration::ZERO, Duration::MAX, Duration::from_secs(1)] {
         assert!(!source.upload_if_changed(time, |_| panic!("static source reupload")));
@@ -233,7 +240,7 @@ fn source_upload_counter_is_checked_sticky_and_noop_selection_does_not_submit() 
     use std::sync::atomic::{AtomicBool, AtomicU64};
     let counter = crate::SourceUploadCounter::default();
     assert_eq!(counter.snapshot(), Some(0));
-    let mut source = TimedSource::new(&animated(true));
+    let mut source = RetainedFrames::new(&animated(true));
     // Initial source upload is counted by ImageTarget::write_source; this
     // callback is a driver-free injection at the changed-frame boundary.
     counter.record();

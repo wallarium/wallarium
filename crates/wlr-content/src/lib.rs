@@ -54,11 +54,16 @@ mod text;
 mod texture;
 mod texture_animation;
 mod unity;
+mod video_texture;
 mod warning;
 pub use particle_atlas::{
     AtlasId, ParticleAtlasFormat, ParticleTexture, PreparedAtlas, PreparedStaticTexture,
 };
 pub use texture_animation::{AtlasFrame, AtlasMetadata, TimingSource};
+pub use video_texture::{
+    MAX_SCENE_VIDEO_TEXTURES, SCENE_VIDEO_BYTES, SceneVideoTexture, VideoTextureBinding,
+    VideoTextureId,
+};
 pub use warning::{ContentWarning, collect_warnings, warn as report_warning};
 
 pub use assets::{OwnedMediaRange, PACKAGE_NAMES};
@@ -382,6 +387,9 @@ pub enum ImageSource {
     /// Local raw-RGBA base target; authored builtins supply object color and final
     /// compositing uses identity color with the image's deferred base blend.
     AuthoredBase(Box<AuthoredPass>),
+    /// One-mip canvas of the binding's logical extent whose frames the host
+    /// decodes from the scene video out of process and hands to the renderer.
+    Video(VideoTextureBinding),
 }
 
 impl ImageSource {
@@ -392,6 +400,7 @@ impl ImageSource {
             Self::TextureWithInfo { image, .. } => [image.width, image.height],
             Self::Raw(source) => source.extent(),
             Self::AuthoredBase(pass) => pass.output_extent,
+            Self::Video(binding) => binding.extent(),
         }
     }
 
@@ -399,7 +408,10 @@ impl ImageSource {
     pub fn as_texture(&self) -> Option<&DecodedImage> {
         match self {
             Self::Texture(texture) => Some(texture),
-            Self::TextureWithInfo { .. } | Self::Raw(_) | Self::AuthoredBase(_) => None,
+            Self::TextureWithInfo { .. }
+            | Self::Raw(_)
+            | Self::AuthoredBase(_)
+            | Self::Video(_) => None,
         }
     }
 }
@@ -482,6 +494,29 @@ impl Scene {
                     _ => None,
                 }))
         })
+    }
+
+    /// The distinct video textures the images bind, as image sources or
+    /// authored pass textures, in ascending id order.
+    pub fn video_textures(&self) -> Vec<Arc<SceneVideoTexture>> {
+        let sources = self.images.iter().filter_map(|image| match &image.source {
+            ImageSource::Video(binding) => Some(binding),
+            _ => None,
+        });
+        let passes = self
+            .authored_passes()
+            .flat_map(|pass| pass.textures.values())
+            .filter_map(|texture| match texture {
+                PassTexture::Video(binding) => Some(binding),
+                _ => None,
+            });
+        sources
+            .chain(passes)
+            .map(|binding| (binding.id(), &binding.texture))
+            .collect::<std::collections::BTreeMap<_, _>>()
+            .into_values()
+            .cloned()
+            .collect()
     }
 
     /// Whether a prepared material can display the given media thumbnail.

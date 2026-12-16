@@ -162,7 +162,7 @@ pub(super) fn source_level<'a>(
     match source {
         ImageSource::Texture(image) => rgba_source_level(image, copy),
         ImageSource::TextureWithInfo { image, .. } => Ok(material_level(image)),
-        ImageSource::Raw(_) | ImageSource::AuthoredBase(_) => {
+        ImageSource::Raw(_) | ImageSource::AuthoredBase(_) | ImageSource::Video(_) => {
             Err(input("source copy requires an immutable texture"))
         }
     }
@@ -369,10 +369,11 @@ pub(super) fn initial_copy(image: &SceneImage) -> Result<Option<&SourceCopy>, Re
     let identity = identity_source(image);
     let logical_extent = match &image.source {
         ImageSource::Raw(source) => Some(source.extent()),
+        ImageSource::Video(binding) => Some(binding.extent()),
         _ => identity.map(|copy| copy.info.logical),
     };
     let has_base = match &image.source {
-        ImageSource::Texture(_) | ImageSource::Raw(_) => false,
+        ImageSource::Texture(_) | ImageSource::Raw(_) | ImageSource::Video(_) => false,
         ImageSource::TextureWithInfo { copy, .. } => {
             if identity.is_none() {
                 first = Some(copy);
@@ -818,7 +819,10 @@ pub(super) fn reserve(pass: &AuthoredPass, bc: bool) -> Result<u64, RenderError>
                 }
                 rgba_bytes(*extent)?;
             }
-            PassTexture::Asset(_) | PassTexture::SharedAsset(_) | PassTexture::Raw(_)
+            PassTexture::Asset(_)
+            | PassTexture::SharedAsset(_)
+            | PassTexture::Raw(_)
+            | PassTexture::Video(_)
                 if matches!(
                     pass.context,
                     PassContext::Effect | PassContext::LocalEffect(_)
@@ -833,6 +837,9 @@ pub(super) fn reserve(pass: &AuthoredPass, bc: bool) -> Result<u64, RenderError>
                 add(&mut bytes, material_bytes(texture, bc)?)?;
             }
             PassTexture::Raw(source) => add(&mut bytes, timed_image::reservation(source)?)?,
+            PassTexture::Video(binding) => {
+                add(&mut bytes, timed_image::video_reservation(binding)?)?;
+            }
         }
     }
     if pass
@@ -1056,7 +1063,7 @@ fn upload_level_bytes<'a>(
     Ok(target)
 }
 
-fn extent(size: [u32; 2]) -> wgpu::Extent3d {
+pub(super) fn extent(size: [u32; 2]) -> wgpu::Extent3d {
     wgpu::Extent3d {
         width: size[0],
         height: size[1],
@@ -1593,6 +1600,12 @@ impl PreparedPass {
                         timed_images.insert(slot, timed_image::TimedSource::new(source));
                         source.sampling()
                     }
+                    PassTexture::Video(binding) => {
+                        // The host fills the canvas; the first production refuses until it has.
+                        textures.insert(slot, new_target(gpu, binding.extent())?);
+                        timed_images.insert(slot, timed_image::TimedSource::video(binding));
+                        binding.sampling
+                    }
                     PassTexture::SceneSnapshot(read) => read.sampling,
                     PassTexture::LayerOutput(read) => read.sampling,
                     PassTexture::CurrentImage(sampling)
@@ -1702,7 +1715,8 @@ impl PreparedPass {
                             }
                             PassTexture::Asset(_)
                             | PassTexture::SharedAsset(_)
-                            | PassTexture::Raw(_) => &textures[&slot],
+                            | PassTexture::Raw(_)
+                            | PassTexture::Video(_) => &textures[&slot],
                         };
                         let local_target = match texture {
                             // A LayerOutput belongs to another draw. Its revision
@@ -1710,7 +1724,8 @@ impl PreparedPass {
                             PassTexture::LayerOutput(_)
                             | PassTexture::Asset(_)
                             | PassTexture::SharedAsset(_)
-                            | PassTexture::Raw(_) => None,
+                            | PassTexture::Raw(_)
+                            | PassTexture::Video(_) => None,
                             _ => Some(
                                 targets
                                     .iter()
@@ -1752,6 +1767,7 @@ impl PreparedPass {
                                     "asset"
                                 }
                                 Some(PassTexture::Raw(_)) => "raw",
+                                Some(PassTexture::Video(_)) => "video",
                                 None => "missing",
                             };
                             let texture = bound_textures.remove(&slot).ok_or_else(|| {
@@ -2287,17 +2303,45 @@ impl PreparedPass {
 
     /// Pins the slot-zero (albedo) animation to a script-owned position;
     /// false when that slot holds no timed image.
-    pub(super) fn set_albedo_clock(&mut self, clock: Option<std::time::Duration>) -> bool {
-        self.timed_images
-            .get_mut(&0)
-            .map(|source| source.set_clock(clock))
-            .is_some()
+    /// # Errors
+    /// A slot-zero video, which has no script-owned position.
+    pub(super) fn set_albedo_clock(
+        &mut self,
+        clock: Option<std::time::Duration>,
+    ) -> Result<bool, RenderError> {
+        match self.timed_images.get_mut(&0) {
+            Some(source) => source.set_clock(clock).map(|()| true),
+            None => Ok(false),
+        }
     }
 
     pub(super) fn update_images(&mut self, gpu: &Gpu, time: std::time::Duration) {
         for (slot, source) in &mut self.timed_images {
             source.update(gpu, &self._textures[slot], time);
         }
+    }
+
+    /// Timed sources of this pass's textures, retained or host-fed video.
+    pub(super) fn timed_images(&self) -> impl Iterator<Item = &timed_image::TimedSource> {
+        self.timed_images.values()
+    }
+
+    /// Writes a host frame into every texture of this pass showing video `id`;
+    /// returns how many it wrote.
+    /// # Errors
+    /// A frame whose extent differs from the video's.
+    pub(super) fn write_video_frame(
+        &mut self,
+        gpu: &Gpu,
+        id: wlr_content::VideoTextureId,
+        frame: wlr_content::CpuFrameView<'_>,
+    ) -> Result<usize, RenderError> {
+        let mut written = 0;
+        for (slot, source) in &mut self.timed_images {
+            written +=
+                usize::from(source.write_video_frame(gpu, &self._textures[slot], id, frame)?);
+        }
+        Ok(written)
     }
 
     #[expect(

@@ -80,10 +80,22 @@ pub(crate) fn decode_animated_source(
     Ok(RawImageSource::new(image, sampling))
 }
 
+/// Identity of a material TEX: path, the source that served it and its digest.
+fn material_key(path: &str, origin: &'static str, bytes: &[u8]) -> MaterialKey {
+    use sha2::{Digest, Sha256};
+    (path.to_owned(), origin, Sha256::digest(bytes).into())
+}
+
+/// Every TEX a scene load prepared, shared by the native and authored image
+/// paths. Hidden-layer transactions snapshot and restore it whole.
 #[derive(Clone, Default)]
 pub(crate) struct MaterialRegistry {
     resources: BTreeMap<MaterialKey, crate::PreparedMaterialTexture>,
     animated: BTreeMap<MaterialKey, RawImageSource>,
+    /// Distinct scene videos; an entry's id is its registration ordinal.
+    videos: BTreeMap<MaterialKey, Arc<crate::SceneVideoTexture>>,
+    /// Encoded MP4 bytes across `videos`.
+    video_bytes: u64,
 }
 impl MaterialRegistry {
     /// Resolves one material slot. A spritesheet TEX in slot zero becomes timed
@@ -97,13 +109,18 @@ impl MaterialRegistry {
         budget: &mut usize,
         options: &SceneLoadOptions<'_>,
     ) -> Result<PassTexture, ContentError> {
-        use sha2::{Digest, Sha256};
         super::input::validate_path(name).map_err(|error| invalid(name, error.to_string()))?;
         let path = crate::texture::asset_path(name);
         check_preparation(options, &path)?;
         let (bytes, origin) = assets.read_with_origin(&path)?;
         check_preparation(options, &path)?;
-        let key = (path.clone(), origin, Sha256::digest(&bytes).into());
+        // Other slots reach the pixel decoder, which refuses a video TEX.
+        if slot == 0
+            && crate::texture::video::video_payload(&bytes, &path, assets.limits)?.is_some()
+        {
+            return self.video(assets, &path).map(PassTexture::Video);
+        }
+        let key = material_key(&path, origin, &bytes);
         if slot == 0 && crate::texture::is_animated(&bytes) {
             return self.load_animated(assets, &bytes, key, budget, options);
         }
@@ -130,6 +147,63 @@ impl MaterialRegistry {
         self.resources.insert(key, texture.clone());
         *budget = charged;
         Ok(PassTexture::SharedAsset(texture))
+    }
+
+    /// Registers the MP4 stream of a video TEX once per scene and binds it.
+    ///
+    /// The TEX is resolved as one media range first and its bytes are read and
+    /// validated through that range, so the stream window handed to the host
+    /// is a window of the very file that was validated.
+    /// # Errors
+    /// A TEX that is no longer a valid video, more than
+    /// [`crate::MAX_SCENE_VIDEO_TEXTURES`] distinct videos, more than
+    /// [`crate::SCENE_VIDEO_BYTES`] of MP4 in all, or a source that changed
+    /// or disappeared after dispatch.
+    pub(crate) fn video(
+        &mut self,
+        assets: &Assets,
+        path: &str,
+    ) -> Result<crate::VideoTextureBinding, ContentError> {
+        let (file, origin) = assets
+            .media_range_with_origin(path)?
+            .ok_or_else(|| invalid(path, "video texture disappeared after it was read"))?;
+        let bytes = file.read_all(assets.limits.asset_bytes)?;
+        let payload = crate::texture::video::video_payload(&bytes, path, assets.limits)?
+            .ok_or_else(|| invalid(path, "video texture changed after it was read"))?;
+        let key = material_key(path, origin, &bytes);
+        let binding = |texture: &Arc<crate::SceneVideoTexture>| crate::VideoTextureBinding {
+            texture: Arc::clone(texture),
+            sampling: payload.sampling,
+        };
+        if let Some(texture) = self.videos.get(&key) {
+            return Ok(binding(texture));
+        }
+        if self.videos.len() >= crate::MAX_SCENE_VIDEO_TEXTURES {
+            return Err(unsupported(
+                path,
+                format!(
+                    "more than {} video textures in a scene",
+                    crate::MAX_SCENE_VIDEO_TEXTURES
+                ),
+            ));
+        }
+        let len = payload.len as u64;
+        let total = self
+            .video_bytes
+            .checked_add(len)
+            .filter(|total| *total <= crate::SCENE_VIDEO_BYTES)
+            .ok_or_else(|| invalid(path, "scene encoded video exceeds 256 MiB budget"))?;
+        let id = u32::try_from(self.videos.len()).expect("at most four videos are registered");
+        let texture = Arc::new(crate::SceneVideoTexture {
+            id: crate::VideoTextureId(id),
+            name: path.to_owned(),
+            source: file.subrange(payload.offset as u64, len)?,
+            extent: payload.logical,
+            storage: payload.storage,
+        });
+        self.videos.insert(key, Arc::clone(&texture));
+        self.video_bytes = total;
+        Ok(binding(&texture))
     }
 
     fn load_animated(
@@ -725,6 +799,7 @@ fn sampling_policies(
                 let storage = raw_storage(source, asset)?;
                 (storage, 1, source.sampling())
             }
+            Some(PassTexture::Video(video)) => (video.extent(), 1, video.sampling),
             None => {
                 return Err(invalid(
                     asset,
@@ -798,7 +873,12 @@ fn raw_resolution(name: &str, textures: &BTreeMap<u32, PassTexture>) -> bool {
         .and_then(|name| name.strip_suffix("Resolution"))
         .filter(|slot| slot.len() == 1 && slot.bytes().all(|byte| byte.is_ascii_digit()))
         .and_then(|slot| slot.parse::<u32>().ok())
-        .is_some_and(|slot| matches!(textures.get(&slot), Some(PassTexture::Raw(_))))
+        .is_some_and(|slot| {
+            matches!(
+                textures.get(&slot),
+                Some(PassTexture::Raw(_) | PassTexture::Video(_))
+            )
+        })
 }
 
 #[cfg(test)]
@@ -995,7 +1075,7 @@ fn uniforms_lit(
                 }
                 continue;
             }
-            // New Raw resources have no placeholder TEX dimensions. Only their
+            // New Raw and Video canvases have no placeholder TEX dimensions. Only their
             // resolution builtin overrides authored defaults in legacy Effects;
             // every TEX/current/color/clock precedence remains unchanged.
             let raw_resolution = raw_resolution(&field.name, textures);
@@ -1141,6 +1221,8 @@ fn uniforms_lit(
                             let canvas = raw_storage(source, asset)?;
                             (canvas, canvas)
                         }
+                        // The host frame fills a canvas of the logical extent.
+                        Some(PassTexture::Video(video)) => (video.extent(), video.extent()),
                         // The frontend fixed the GL default zero for the slot of a
                         // combo-inert sampler; that value is packed as authored.
                         None if field.value.is_some() => continue,
@@ -1669,10 +1751,15 @@ fn geometry(
                 "effect cannot replace preceding target slot zero with raw pixels",
             ));
         }
+        (PassContext::Effect | PassContext::LocalEffect(_), Some(PassTexture::Video(_))) => {
+            return Err(unsupported(asset, crate::texture::VIDEO_SLOT_ZERO_ONLY));
+        }
         (PassContext::Base, Some(PassTexture::Raw(source))) => {
             raw_storage(source, asset)?;
             [1.0, 1.0]
         }
+        // The canvas is the logical extent, sampled over full UV.
+        (PassContext::Base, Some(PassTexture::Video(_))) => [1.0, 1.0],
         (
             PassContext::Base,
             Some(resource @ (PassTexture::Asset(_) | PassTexture::SharedAsset(_))),

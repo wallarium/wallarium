@@ -308,6 +308,9 @@ fn rick_roi(scene: &Scene) -> Result<Vec<Roi>> {
         wlr_content::ImageSource::AuthoredBase(_) => {
             anyhow::bail!("authored pulse ROI requires the original decoded texture fixture")
         }
+        wlr_content::ImageSource::Video(_) => {
+            anyhow::bail!("video pulse ROI has no decoded texture fixture")
+        }
     };
     let mut masks = Vec::new();
     for (index, effect) in image.effects.iter().enumerate() {

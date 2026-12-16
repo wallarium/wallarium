@@ -128,9 +128,19 @@ impl Assets {
         &self,
         name: &str,
     ) -> Result<Option<OwnedMediaRange>, ContentError> {
+        self.media_range_with_origin(name)
+            .map(|found| found.map(|(range, _)| range))
+    }
+
+    /// [`Self::media_range_optional`] with the source that served the range,
+    /// named as [`Self::read_with_origin`] names it.
+    pub(crate) fn media_range_with_origin(
+        &self,
+        name: &str,
+    ) -> Result<Option<(OwnedMediaRange, &'static str)>, ContentError> {
         validate_name(name)?;
         if let Some(file) = open_file(&self.root, name, MEDIA_SOURCE_BYTES as usize)? {
-            return OwnedMediaRange::whole_file(file, name).map(Some);
+            return OwnedMediaRange::whole_file(file, name).map(|range| Some((range, "project")));
         }
         if let Some((package, range)) = self
             .packages
@@ -148,12 +158,13 @@ impl Assets {
                     asset: name.into(),
                     source,
                 })?;
-            return OwnedMediaRange::new(file, range.start, len, package.stamp, name).map(Some);
+            return OwnedMediaRange::new(file, range.start, len, package.stamp, name)
+                .map(|range| Some((range, "package")));
         }
         if let Some(root) = &self.shared
             && let Some(file) = open_file(root, name, MEDIA_SOURCE_BYTES as usize)?
         {
-            return OwnedMediaRange::whole_file(file, name).map(Some);
+            return OwnedMediaRange::whole_file(file, name).map(|range| Some((range, "shared")));
         }
         Ok(None)
     }
@@ -342,6 +353,24 @@ impl OwnedMediaRange {
         }
         self.verify_unchanged()?;
         Ok(read)
+    }
+
+    /// Reads the whole range into memory through this range's change detection,
+    /// so the bytes and every later window of it come from the same admitted file.
+    /// # Errors
+    /// Invalid for a range longer than `limit` or an observed source change; Io
+    /// preserves an underlying filesystem failure.
+    pub(crate) fn read_all(&self, limit: usize) -> Result<Vec<u8>, ContentError> {
+        let len = usize::try_from(self.len)
+            .ok()
+            .filter(|len| *len <= limit)
+            .ok_or_else(|| invalid(&self.name, "media source exceeds byte limit"))?;
+        let mut bytes = vec![0; len];
+        let mut filled = 0;
+        while filled < len {
+            filled += self.read_at(filled as u64, &mut bytes[filled..])?;
+        }
+        Ok(bytes)
     }
 
     /// Verify the admitted length/mtime against the same retained file descriptor.

@@ -873,6 +873,8 @@ fn proven_static_scene(scene: &wlr_content::Scene, renderer: &SceneRenderer) -> 
                 ImageSource::Raw(source) => {
                     source.frame_count() == 1 && renderer.static_image_chain(index)
                 }
+                // Host playback replaces the frames.
+                ImageSource::Video(_) => false,
             }
         })
 }

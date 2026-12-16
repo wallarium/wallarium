@@ -280,6 +280,9 @@ pub enum PassTexture {
     SharedAsset(PreparedMaterialTexture),
     /// Named imported canvas: one mip, storage=logical, explicit binding sampling.
     Raw(RawImageSource),
+    /// Slot-zero scene video: one-mip canvas of the binding extent whose frames
+    /// the host supplies.
+    Video(crate::VideoTextureBinding),
 }
 
 #[derive(Debug, Clone, PartialEq)]

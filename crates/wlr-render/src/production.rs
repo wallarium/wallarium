@@ -109,8 +109,11 @@ impl SceneRenderer {
     /// queue-ordering contract.
     ///
     /// # Errors
-    /// Rejects formats outside encoded RGBA/BGRA8 UNORM, backward time for scenes
-    /// with history, publication overflow and particle work-budget errors.
+    /// Rejects formats outside encoded RGBA/BGRA8 UNORM, a shown video texture
+    /// that has not yet received a frame through
+    /// [`set_video_frame`](Self::set_video_frame) ("video texture N has no
+    /// frame"), backward time for scenes with history, publication overflow and
+    /// particle work-budget errors.
     pub fn produce(&mut self, gpu: &Gpu, time: Duration) -> Result<Publication, RenderError> {
         self.production = None;
         if !matches!(
@@ -121,6 +124,7 @@ impl SceneRenderer {
                 "scene production requires encoded RGBA/BGRA8 UNORM output".into(),
             ));
         }
+        self.check_video_frames()?;
         self.sample_layer_animations(gpu, time);
         self.work.refresh(
             &self.images,

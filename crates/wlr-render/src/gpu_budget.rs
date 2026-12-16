@@ -497,6 +497,8 @@ fn pass(
             }
         } else if let PassTexture::Raw(source) = resource {
             add(&mut costs.uploads, authored::rgba_bytes(source.extent())?)?;
+        } else if let PassTexture::Video(binding) = resource {
+            add(&mut costs.uploads, authored::rgba_bytes(binding.extent())?)?;
         }
     }
     Ok(())
@@ -560,6 +562,10 @@ pub(super) fn report_prepared<'a>(
             ImageSource::Raw(source) => {
                 add(&mut costs.uploads, authored::rgba_bytes(source.extent())?)?;
                 (source.extent(), false)
+            }
+            ImageSource::Video(binding) => {
+                add(&mut costs.uploads, authored::rgba_bytes(binding.extent())?)?;
+                (binding.extent(), false)
             }
             ImageSource::AuthoredBase(base) => {
                 pass(base, &mut costs, storage, &mut shared, &mut repeated_shared)?;

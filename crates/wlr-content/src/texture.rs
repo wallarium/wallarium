@@ -6,6 +6,8 @@ pub(super) mod bc;
 mod gif;
 #[path = "texture_prefetch.rs"]
 pub(crate) mod prefetch;
+#[path = "texture_video.rs"]
+pub(crate) mod video;
 
 pub(crate) use gif::{decode_animated_texture, spritesheet_frame_seconds};
 
@@ -105,7 +107,8 @@ fn crop_to_logical(image: DecodedImage, logical: [u32; 2]) -> DecodedImage {
 }
 
 /// Reads only the validated TEX header and returns its logical (original
-/// image) extent, the size upstream gives a quad without one.
+/// image) extent, the size upstream gives a quad without one. A video TEX
+/// answers with the logical extent of its validated MP4 layout.
 /// # Errors
 /// Rejects oversized input and malformed or unsupported headers.
 pub(crate) fn logical_extent(
@@ -113,8 +116,8 @@ pub(crate) fn logical_extent(
     asset: &str,
     limits: Limits,
 ) -> Result<[u32; 2], ContentError> {
-    if data.len() > limits.asset_bytes {
-        return Err(invalid(asset, "texture exceeds byte limit"));
+    if let Some(video) = video::video_payload(data, asset, limits)? {
+        return Ok(video.logical);
     }
     let mut reader = Reader::new(data, asset);
     let (header, _) =
@@ -139,7 +142,7 @@ const FLAG_CLAMP_UVS: u32 = 2;
 /// Spritesheet pages with a trailing TEXS frame table (upstream `IsGif`).
 const FLAG_IS_GIF: u32 = 4;
 /// MP4 payload in mip zero (upstream `TextureFlags_Video`).
-const FLAG_VIDEO: u32 = 32;
+pub(crate) const FLAG_VIDEO: u32 = 32;
 const FLAG_ALPHA_PRIORITY: u32 = 524_288;
 /// Editor import flag of a component-packed mask (decision `scene/tex-editor-flag-rgba8888`): seen only on
 /// a four-channel RGBA8888 PBR mask (`PBRMASKS`, 2311315748). Like alpha
@@ -181,21 +184,26 @@ impl Header {
     }
 
     fn sampling(&self) -> crate::TextureSampling {
-        let filter = if self.flags & FLAG_NO_INTERPOLATION != 0 {
-            crate::TextureFilter::Nearest
+        sampling(self.flags)
+    }
+}
+
+/// Sampler policy of the TEX flag bits.
+pub(crate) fn sampling(flags: u32) -> crate::TextureSampling {
+    let filter = if flags & FLAG_NO_INTERPOLATION != 0 {
+        crate::TextureFilter::Nearest
+    } else {
+        crate::TextureFilter::Linear
+    };
+    crate::TextureSampling {
+        address: if flags & FLAG_CLAMP_UVS != 0 {
+            crate::TextureAddress::ClampToEdge
         } else {
-            crate::TextureFilter::Linear
-        };
-        crate::TextureSampling {
-            address: if self.flags & FLAG_CLAMP_UVS != 0 {
-                crate::TextureAddress::ClampToEdge
-            } else {
-                crate::TextureAddress::Repeat
-            },
-            mag: filter,
-            min: filter,
-            mip: filter,
-        }
+            crate::TextureAddress::Repeat
+        },
+        mag: filter,
+        min: filter,
+        mip: filter,
     }
 }
 
@@ -240,7 +248,7 @@ pub fn read_texture_storage(
 }
 
 /// The part of the fixed TEX header that determines dimensions and channel layout.
-fn read_storage_fields(
+pub(crate) fn read_storage_fields(
     reader: &mut Reader<'_>,
     asset: &str,
     limits: Limits,
@@ -259,6 +267,66 @@ fn read_storage_fields(
         storage,
         logical,
     })
+}
+
+/// Refusal of a video TEX anywhere its pixels would have to be decoded.
+pub(crate) const VIDEO_SLOT_ZERO_ONLY: &str =
+    "video texture is supported only as an image material's slot 0";
+
+/// Image-container fields that follow the fixed TEX header.
+pub(crate) struct Container {
+    /// Effective mip-table layout 1..=3. A TEXB0004 uses the TEXB0003 layout
+    /// exactly as upstream `TextureParser::parseContainer` does.
+    pub(crate) version: u8,
+    pub(crate) images: u32,
+    /// FreeImage id of embedded mips, `u32::MAX` for raw pixel payloads.
+    pub(crate) embedded: u32,
+    /// TEXB0004 marks an MP4 payload (marker 1 or FreeImage `FIF_MP4`).
+    pub(crate) video: bool,
+}
+
+/// Reads the reserved word, the `TEXBxxxx` container magic, the image count
+/// and the container's FreeImage fields that follow [`read_storage_fields`].
+pub(crate) fn read_container(
+    reader: &mut Reader<'_>,
+    asset: &str,
+) -> Result<Container, ContentError> {
+    reader.u32()?;
+    let container = reader.take(9)?;
+    let images = reader.u32()?;
+    let (version, embedded, video) = match container {
+        b"TEXB0001\0" => (1, u32::MAX, false),
+        b"TEXB0002\0" => (2, u32::MAX, false),
+        b"TEXB0003\0" => (3, reader.u32()?, false),
+        b"TEXB0004\0" => {
+            let embedded = reader.u32()?;
+            let mp4 = match reader.u32()? {
+                0 => false,
+                1 => true,
+                other => {
+                    return Err(invalid(asset, format!("TEXB0004 video marker {other}")));
+                }
+            };
+            (3, embedded, mp4 || embedded == FIF_MP4)
+        }
+        _ => {
+            return Err(unsupported(
+                asset,
+                "TEX image container (expected TEXB0001..0004)",
+            ));
+        }
+    };
+    Ok(Container {
+        version,
+        images,
+        embedded,
+        video,
+    })
+}
+
+/// Whether the header flags or the container declare an MP4 payload.
+pub(crate) fn is_video(flags: u32, container: &Container) -> bool {
+    container.video || flags & FLAG_VIDEO != 0
 }
 
 /// Reads `TEXV0005`/`TEXI0001`/`TEXBxxxx` through the image count and the
@@ -307,37 +375,16 @@ fn read_header_with_layout(
     if texels == TexelLayout::Rgba8 {
         rgba_len(logical[0], logical[1], asset, limits)?;
     }
-    reader.u32()?;
-    let container = reader.take(9)?;
-    let images = reader.u32()?;
-    let (version, embedded) = match container {
-        b"TEXB0001\0" => (1, u32::MAX),
-        b"TEXB0002\0" => (2, u32::MAX),
-        b"TEXB0003\0" => (3, reader.u32()?),
-        b"TEXB0004\0" => {
-            let embedded = reader.u32()?;
-            let mp4 = match reader.u32()? {
-                0 => false,
-                1 => true,
-                other => {
-                    return Err(invalid(asset, format!("TEXB0004 video marker {other}")));
-                }
-            };
-            if mp4 || embedded == FIF_MP4 {
-                return Err(unsupported(asset, "video texture (MP4 in TEXB0004)"));
-            }
-            (3, embedded)
-        }
-        _ => {
-            return Err(unsupported(
-                asset,
-                "TEX image container (expected TEXB0001..0004)",
-            ));
-        }
-    };
-    if flags & FLAG_VIDEO != 0 {
-        return Err(unsupported(asset, "video texture (MP4 in TEX)"));
+    let container = read_container(reader, asset)?;
+    if is_video(flags, &container) {
+        return Err(unsupported(asset, VIDEO_SLOT_ZERO_ONLY));
     }
+    let Container {
+        version,
+        images,
+        embedded,
+        ..
+    } = container;
     if embedded != u32::MAX && embedded != 13 && embedded != 2 {
         return Err(unsupported(
             asset,
@@ -551,13 +598,9 @@ fn decode_with(
     if !all_mips && embedded == u32::MAX {
         pixel_len(storage_width, storage_height, asset, limits, texels)?;
     }
-    let allowed = FLAG_NO_INTERPOLATION
-        | FLAG_CLAMP_UVS
-        | FLAG_ALPHA_PRIORITY
-        | if format == 0 { FLAG_COMPONENT_MASK } else { 0 }
-        | if gif_first_page { FLAG_IS_GIF } else { 0 };
-    if all_mips && flags & !allowed != 0 {
-        return Err(unsupported(asset, format!("TEX sampler/resource flags {flags:#x}")).into());
+    if all_mips {
+        let resource = if gif_first_page { FLAG_IS_GIF } else { 0 };
+        check_sampler_flags(flags, format, resource, asset)?;
     }
     let mip_count = read_mip_count(&mut reader, asset)?;
     let mut mips = Vec::new();
@@ -661,6 +704,28 @@ fn decode_with(
         },
         mips,
     })
+}
+
+/// Refuses flag bits beyond the sampler/import options and the `resource`
+/// bits (spritesheet, video) that the caller's container profile admits.
+pub(crate) fn check_sampler_flags(
+    flags: u32,
+    format: u32,
+    resource: u32,
+    asset: &str,
+) -> Result<(), ContentError> {
+    let allowed = FLAG_NO_INTERPOLATION
+        | FLAG_CLAMP_UVS
+        | FLAG_ALPHA_PRIORITY
+        | if format == 0 { FLAG_COMPONENT_MASK } else { 0 }
+        | resource;
+    if flags & !allowed != 0 {
+        return Err(unsupported(
+            asset,
+            format!("TEX sampler/resource flags {flags:#x}"),
+        ));
+    }
+    Ok(())
 }
 
 fn read_mip_count(reader: &mut Reader<'_>, asset: &str) -> Result<u32, ContentError> {
@@ -1429,8 +1494,10 @@ mod tests {
         for (embedded, mp4) in [(u32::MAX, 1), (13, 1), (FIF_MP4, 0)] {
             let error = decode_texture(&texb4(embedded, mp4, &[0; 8]), "v.tex", Limits::default())
                 .unwrap_err();
-            assert!(matches!(error, ContentError::Unsupported { .. }), "{error}");
-            assert!(error.to_string().contains("video texture"));
+            assert!(
+                matches!(&error, ContentError::Unsupported { feature, .. } if feature == VIDEO_SLOT_ZERO_ONLY),
+                "{error}"
+            );
         }
         let error =
             decode_texture(&texb4(u32::MAX, 2, &[0; 8]), "v.tex", Limits::default()).unwrap_err();
@@ -1441,7 +1508,7 @@ mod tests {
             decode_texture(&video, "v.tex", Limits::default())
                 .unwrap_err()
                 .to_string()
-                .contains("video texture (MP4 in TEX)")
+                .contains(VIDEO_SLOT_ZERO_ONLY)
         );
     }
 

@@ -42,11 +42,13 @@ fn ingress(image: &SceneImage) -> Version {
                         .sampling
                 }
                 Some(PassTexture::Raw(source)) => source.sampling(),
+                Some(PassTexture::Video(binding)) => binding.sampling,
                 Some(PassTexture::SceneSnapshot(read)) => read.sampling,
                 _ => linear(TextureAddress::ClampToEdge),
             },
         ),
         ImageSource::Raw(source) => (source.extent(), source.sampling()),
+        ImageSource::Video(binding) => (binding.extent(), binding.sampling),
         ImageSource::Texture(_) | ImageSource::TextureWithInfo { .. } => match copy_info(image) {
             Some(info) => (info.logical, info.sampling),
             None => (image.source.extent(), linear(TextureAddress::ClampToEdge)),
@@ -67,7 +69,7 @@ fn output_sampling(image: &SceneImage) -> Result<TextureSampling, RenderError> {
             _ => None,
         },
         ImageSource::Texture(_) | ImageSource::TextureWithInfo { .. } => copy_info(image),
-        ImageSource::Raw(_) => None,
+        ImageSource::Raw(_) | ImageSource::Video(_) => None,
     };
     if info.is_some_and(|info| info.flags & 8 != 0 && info.flags & 2 == 0) {
         return Err(input("local FBO ClampToBorder flag8 is unsupported"));
@@ -248,6 +250,7 @@ pub(super) fn validate(image: &SceneImage) -> Result<(), RenderError> {
                         PassTexture::Asset(_)
                         | PassTexture::SharedAsset(_)
                         | PassTexture::Raw(_)
+                        | PassTexture::Video(_)
                         | PassTexture::LayerOutput(_) => {}
                     }
                 }

@@ -1661,6 +1661,7 @@ impl ImageObject<'_> {
                             .sampling
                     }
                     Some(crate::PassTexture::Raw(source)) => source.sampling(),
+                    Some(crate::PassTexture::Video(video)) => video.sampling,
                     Some(
                         crate::PassTexture::CurrentImage(_)
                         | crate::PassTexture::LocalTarget { .. }
@@ -1713,7 +1714,22 @@ impl ImageObject<'_> {
                     crate::shader::input::TextureBinding::Asset(tex_name) => {
                         let path = crate::texture::asset_path(tex_name);
                         let bytes = assets.read(&path)?;
-                        if crate::texture::is_animated(&bytes) {
+                        if crate::texture::video::video_payload(&bytes, &path, assets.limits)?
+                            .is_some()
+                        {
+                            // A video presents host-decoded frames like timed
+                            // frames; the quad takes the TEX logical size.
+                            let video = imports.materials().video(assets, &path)?;
+                            let extent = video.extent();
+                            let sampling = video.sampling;
+                            (
+                                crate::ImageSource::Video(video),
+                                [extent[0] as f32, extent[1] as f32],
+                                base_blend,
+                                Some(extent),
+                                Some(sampling),
+                            )
+                        } else if crate::texture::is_animated(&bytes) {
                             // A spritesheet presents timed frames exactly like an
                             // imported animated image; the quad keeps its authored size.
                             let image = crate::shader::pass::decode_animated_source(
@@ -1787,12 +1803,15 @@ impl ImageObject<'_> {
                         .info
                         .sampling
                 }
+                // The binding carries the TEX flags already read.
+                Some(crate::PassTexture::Video(video)) => video.sampling,
                 _ => no_flags_sampling,
             },
             crate::ImageSource::TextureWithInfo { copy, .. } => copy.info.sampling,
             crate::ImageSource::Texture(_) => authored_source
                 .as_ref()
                 .map_or(no_flags_sampling, |source| source.info.sampling),
+            crate::ImageSource::Video(video) => video.sampling,
             crate::ImageSource::Raw(_) => no_flags_sampling,
         };
         let mut origin = vector(
@@ -1835,7 +1854,8 @@ impl ImageObject<'_> {
                 base_builtins: match &source {
                     crate::ImageSource::Texture(_)
                     | crate::ImageSource::TextureWithInfo { .. }
-                    | crate::ImageSource::Raw(_) => None,
+                    | crate::ImageSource::Raw(_)
+                    | crate::ImageSource::Video(_) => None,
                     crate::ImageSource::AuthoredBase(_) => Some(object_builtins),
                 },
                 local_target_sampling,

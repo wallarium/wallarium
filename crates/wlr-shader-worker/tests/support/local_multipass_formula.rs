@@ -672,6 +672,7 @@ fn verify_scene(case: &Case, scene: &Scene) -> Result<(), String> {
                     return Err("unexpected persistent history resource".into());
                 }
                 PassTexture::Raw(_) => return Err("unexpected imported resource".into()),
+                PassTexture::Video(_) => return Err("unexpected video resource".into()),
                 PassTexture::LayerOutput(_) => return Err("unexpected cross-layer read".into()),
             }
         }

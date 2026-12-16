@@ -162,7 +162,7 @@ pub use frame::FrameRenderer;
 pub use gpu_timing::ENV as GPU_PASS_TIMING_ENV;
 pub use placement::{Fit, Placement};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     ops::{Index, IndexMut, Range},
     sync::{
         Arc,
@@ -789,6 +789,37 @@ impl ImageTarget {
     ) {
         let (bytes_per_row, rows_per_image, copy_extent) =
             authored::upload_copy_layout(upload_layout, size);
+        self.write_source_rows(
+            gpu,
+            level,
+            pixels,
+            bytes_per_row,
+            rows_per_image,
+            copy_extent,
+        );
+    }
+    /// Writes a validated host frame of this target's extent, honoring its row
+    /// stride; `Queue::write_texture` reads the borrowed rows without a copy here.
+    fn write_source_frame(&self, gpu: &Gpu, frame: wlr_content::CpuFrameView<'_>) {
+        let stride = u32::try_from(frame.stride).expect("a validated frame stride fits u32");
+        self.write_source_rows(
+            gpu,
+            0,
+            frame.pixels,
+            stride,
+            frame.height,
+            authored::extent([frame.width, frame.height]),
+        );
+    }
+    fn write_source_rows(
+        &self,
+        gpu: &Gpu,
+        level: u32,
+        pixels: &[u8],
+        bytes_per_row: u32,
+        rows_per_image: u32,
+        copy_extent: wgpu::Extent3d,
+    ) {
         gpu.queue.write_texture(
             wgpu::TexelCopyTextureInfo {
                 texture: &self.texture,
@@ -1608,6 +1639,9 @@ fn image_reservation(
         wlr_content::ImageSource::Raw(source) => {
             (timed_image::reservation(source)?, source.extent())
         }
+        wlr_content::ImageSource::Video(binding) => {
+            (timed_image::video_reservation(binding)?, binding.extent())
+        }
         wlr_content::ImageSource::AuthoredBase(pass) => {
             (material_storage.reserve(pass)?, pass.output_extent)
         }
@@ -1883,9 +1917,15 @@ impl ImagePreparation<'_> {
             wlr_content::ImageSource::Raw(source) => {
                 Some(authored::new_sampler(gpu, source.sampling())?)
             }
+            wlr_content::ImageSource::Video(binding) => {
+                Some(authored::new_sampler(gpu, binding.sampling)?)
+            }
             wlr_content::ImageSource::AuthoredBase(pass) => match pass.textures.get(&0) {
                 Some(wlr_content::PassTexture::Raw(source)) => {
                     Some(authored::new_sampler(gpu, source.sampling())?)
+                }
+                Some(wlr_content::PassTexture::Video(binding)) => {
+                    Some(authored::new_sampler(gpu, binding.sampling)?)
                 }
                 Some(wlr_content::PassTexture::SceneSnapshot(read)) => {
                     Some(authored::new_sampler(gpu, read.sampling)?)
@@ -1915,6 +1955,14 @@ impl ImagePreparation<'_> {
                 targets.push(authored::upload_raw(gpu, source)?);
                 let index = targets.len() - 1;
                 timed_images.push((index, timed_image::TimedSource::new(source)));
+                timed = Some(timed_images.len() - 1);
+                index
+            }
+            wlr_content::ImageSource::Video(binding) => {
+                // The host fills the canvas; the first production refuses until it has.
+                targets.push(authored::new_target(gpu, binding.extent())?);
+                let index = targets.len() - 1;
+                timed_images.push((index, timed_image::TimedSource::video(binding)));
                 timed = Some(timed_images.len() - 1);
                 index
             }
@@ -2486,9 +2534,14 @@ impl ImagePreparation<'_> {
             && !consumed
             && !(parallax && image.parallax_depth != [0.; 2]))
             .then(|| {
-                // Texture sources sample with linear-clamp; a raw source keeps its own address.
-                let wraps = matches!(&image.source, wlr_content::ImageSource::Raw(source)
-                if source.sampling().address != wlr_content::TextureAddress::ClampToEdge);
+                // Texture sources sample with linear-clamp; raw and video sources keep their own address.
+                let address = match &image.source {
+                    wlr_content::ImageSource::Raw(source) => Some(source.sampling().address),
+                    wlr_content::ImageSource::Video(binding) => Some(binding.sampling.address),
+                    _ => None,
+                };
+                let wraps = address
+                    .is_some_and(|address| address != wlr_content::TextureAddress::ClampToEdge);
                 visible_crop::ImagePlan::new(
                     image,
                     &passes,
@@ -3247,6 +3300,90 @@ impl SceneRenderer {
             )
     }
 
+    /// Every prepared timed source: native image sources and authored pass textures.
+    fn timed_sources(&self) -> impl Iterator<Item = &timed_image::TimedSource> {
+        self.timed_images.iter().map(|(_, source)| source).chain(
+            self.images
+                .iter()
+                .flat_map(|image| &image.passes)
+                .filter_map(|pass| match pass {
+                    PreparedPass::Authored(pass) => Some(pass),
+                    PreparedPass::Copy { .. } | PreparedPass::Native(_) => None,
+                })
+                .flat_map(|pass| pass.timed_images()),
+        )
+    }
+
+    /// The scene videos whose frames this renderer shows, in ascending id order.
+    /// The host feeds each through [`Self::set_video_frame`] before the first production.
+    pub fn video_textures(&self) -> Vec<wlr_content::VideoTextureId> {
+        self.timed_sources()
+            .filter_map(timed_image::TimedSource::video_id)
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect()
+    }
+
+    /// Writes one host-decoded frame of scene video `id` into every target that
+    /// shows it; the frame is uploaded from the borrowed rows, never retained.
+    ///
+    /// # Errors
+    /// `RenderError::Input` for an id this renderer does not show, a malformed
+    /// frame, a frame whose extent differs from the video's logical extent, or
+    /// a frame that is not encoded sRGB RGBA8 with straight or opaque alpha
+    /// (the layout of `VideoOutput::RgbaSrgb` decoder frames). Nothing is
+    /// written then.
+    pub fn set_video_frame(
+        &mut self,
+        gpu: &Gpu,
+        id: wlr_content::VideoTextureId,
+        frame: wlr_content::CpuFrameView<'_>,
+    ) -> Result<(), RenderError> {
+        frame
+            .validate()
+            .map_err(|error| RenderError::Input(error.to_string()))?;
+        // Scene image targets hold straight-alpha encoded RGBA, like decoded TEX pixels.
+        if frame.format != wlr_content::PixelFormat::Rgba8
+            || frame.color != wlr_content::ColorSpace::Srgb
+            || frame.alpha == wlr_content::AlphaMode::Premultiplied
+        {
+            return Err(RenderError::Input(format!(
+                "video texture {id} frame is {:?} {:?} {:?}, not straight sRGB RGBA8",
+                frame.format, frame.alpha, frame.color
+            )));
+        }
+        let mut written = 0;
+        for (target, source) in &mut self.timed_images {
+            written +=
+                usize::from(source.write_video_frame(gpu, &self.targets[*target], id, frame)?);
+        }
+        for pass in self.images.iter_mut().flat_map(|image| &mut image.passes) {
+            if let PreparedPass::Authored(pass) = pass {
+                written += pass.write_video_frame(gpu, id, frame)?;
+            }
+        }
+        if written == 0 {
+            return Err(RenderError::Input(format!(
+                "video texture {id} is not shown by this renderer"
+            )));
+        }
+        Ok(())
+    }
+
+    /// Refuses a production while a shown video has not received its first
+    /// frame: an empty canvas is never presented.
+    fn check_video_frames(&self) -> Result<(), RenderError> {
+        match self
+            .timed_sources()
+            .find_map(timed_image::TimedSource::missing_frame)
+        {
+            Some(id) => Err(RenderError::Input(format!(
+                "video texture {id} has no frame"
+            ))),
+            None => Ok(()),
+        }
+    }
+
     /// Reports whether an image's prepared source and full pass chain are static.
     ///
     /// Includes earlier layers read through LayerOutput. Setters can still change
@@ -3638,8 +3775,9 @@ impl SceneRenderer {
     /// effect on the next production.
     ///
     /// # Errors
-    /// An image index out of range, or an image without a timed albedo
-    /// (sprite sheet or GIF) source. Nothing is changed then.
+    /// An image index out of range, an image without a timed albedo
+    /// (sprite sheet or GIF) source, or a video albedo, whose playback the
+    /// host owns. Nothing is changed then.
     pub fn set_texture_animation(
         &mut self,
         image: usize,
@@ -3650,11 +3788,10 @@ impl SceneRenderer {
             .get_mut(image)
             .ok_or_else(|| RenderError::Input("texture animation image out of range".into()))?;
         if let Some(index) = draw.timed {
-            self.timed_images[index].1.set_clock(clock);
-            return Ok(());
+            return self.timed_images[index].1.set_clock(clock);
         }
         if let Some(PreparedPass::Authored(base)) = draw.passes.first_mut()
-            && base.set_albedo_clock(clock)
+            && base.set_albedo_clock(clock)?
         {
             return Ok(());
         }

@@ -311,6 +311,10 @@ impl<'resolved> TextureImports<'resolved> {
         }
     }
 
+    pub(super) fn materials(&mut self) -> &mut crate::shader::pass::MaterialRegistry {
+        &mut self.materials
+    }
+
     pub(super) fn begin_image(&mut self) -> crate::shader::pass::MaterialRegistry {
         self.new_imports = Some(Vec::new());
         // Staging copies the registry entries while sharing their decoded pixels.
