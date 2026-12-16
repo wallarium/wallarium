@@ -1,10 +1,15 @@
 //! Managed browser containment beneath the current delegated service, and the
 //! membership check of a transient systemd scope. The cgroup mechanics live in
 //! `wlr_process::cgroup`; this keeps the browser's scope-name policy, its
-//! limits, and the stop deadline.
-use crate::{WebError, sandbox::ScopeProfile};
+//! limits, their rewrite and usage reads, and the stop deadline.
+use crate::{
+    WebError,
+    cef_scope_limits::{ScopeLimits, Usage, ViewCount},
+    sandbox::ScopeProfile,
+};
 use std::{
     fs::File,
+    io::Read,
     process::Command,
     time::{Duration, Instant},
 };
@@ -53,13 +58,29 @@ impl Scope {
         })?;
         Ok(Self { group, events })
     }
+    /// The limits a contained browser group is created with: those of one view.
     fn limits(scope_profile: ScopeProfile) -> GroupLimits {
+        let limits = scope_profile.limits(ViewCount::ONE);
         GroupLimits {
-            memory_max: Some(scope_profile.memory_max()),
+            memory_max: Some(limits.memory_max),
             swap_max: Some(0),
-            pids_max: Some(crate::sandbox::PIDS_MAX),
+            pids_max: Some(limits.pids_max),
             oom_group: true,
         }
+    }
+    /// Rewrites `memory.max` and `pids.max` of the group; swap and OOM policy stay.
+    pub(crate) fn apply(&self, limits: ScopeLimits) -> Result<(), WebError> {
+        self.group
+            .update_limits(&GroupLimits {
+                memory_max: Some(limits.memory_max),
+                pids_max: Some(limits.pids_max),
+                ..GroupLimits::default()
+            })
+            .map_err(unavailable)
+    }
+    /// The group's current memory and task counts.
+    pub(crate) fn usage(&self) -> Result<Usage, WebError> {
+        usage(&self.group)
     }
     pub(crate) fn command(&self, command: &mut Command) -> Result<(), WebError> {
         self.group.admit_on_exec(command).map_err(unavailable)
@@ -89,11 +110,41 @@ impl Scope {
 /// systemd scope `unit` (exact name, not a suffix) and opens its resource
 /// event counters.
 pub(crate) fn verify_systemd_scope(pid: u32, unit: &str) -> Result<(File, File), WebError> {
-    let group = Group::of_member(pid, unit).map_err(|error| match error {
+    open_events(&systemd_group(pid, unit)?)
+}
+
+/// The current memory and task counts of the transient systemd scope `unit`
+/// whose direct member is the supervisor `pid`.
+pub(crate) fn systemd_scope_usage(pid: u32, unit: &str) -> Result<Usage, WebError> {
+    usage(&systemd_group(pid, unit)?)
+}
+
+/// The transient systemd scope `unit` whose direct member is the supervisor `pid`.
+fn systemd_group(pid: u32, unit: &str) -> Result<Group, WebError> {
+    Group::of_member(pid, unit).map_err(|error| match error {
         CgroupError::Membership => WebError::Limit("supervisor cgroup identity mismatch"),
         other => unavailable(other),
-    })?;
-    open_events(&group)
+    })
+}
+
+fn usage(group: &Group) -> Result<Usage, WebError> {
+    Ok(Usage {
+        memory_current: counter(group, "memory.current")?,
+        pids_current: counter(group, "pids.current")?,
+    })
+}
+
+/// One decimal counter interface file of `group`.
+fn counter<T: std::str::FromStr>(group: &Group, name: &str) -> Result<T, WebError> {
+    let mut text = String::new();
+    group
+        .open_read(name)
+        .map_err(unavailable)?
+        .take(32)
+        .read_to_string(&mut text)?;
+    text.trim_end()
+        .parse()
+        .map_err(|_| WebError::IsolationUnavailable(format!("malformed browser scope {name}")))
 }
 
 fn open_events(group: &Group) -> Result<(File, File), WebError> {
@@ -101,6 +152,19 @@ fn open_events(group: &Group) -> Result<(File, File), WebError> {
         group.open_read("memory.events").map_err(unavailable)?,
         group.open_read("pids.events").map_err(unavailable)?,
     ))
+}
+
+#[cfg(test)]
+impl Scope {
+    /// A scope over the plain directory `name` under `parent`, standing in for
+    /// a contained group with the interface files a test wrote into it, and
+    /// the given resource event counters.
+    pub(crate) fn fixture(parent: File, name: &str, events: (File, File)) -> Self {
+        Self {
+            group: Group::fixture(parent, name).expect("fixture browser group"),
+            events,
+        }
+    }
 }
 
 impl Drop for Scope {
@@ -117,14 +181,25 @@ mod tests {
 
     #[test]
     fn contained_scope_limits_follow_composition() {
-        assert_eq!(
-            Scope::limits(ScopeProfile::SoftwareComposited).memory_max,
-            Some(1_073_741_824)
-        );
-        assert_eq!(
-            Scope::limits(ScopeProfile::GpuComposited).memory_max,
-            Some(1_879_048_192)
-        );
+        for (profile, memory_max) in [
+            (ScopeProfile::SoftwareComposited, 1_073_741_824),
+            (ScopeProfile::GpuComposited, 1_879_048_192),
+        ] {
+            assert_eq!(
+                Scope::limits(profile),
+                GroupLimits {
+                    memory_max: Some(memory_max),
+                    swap_max: Some(0),
+                    pids_max: Some(128),
+                    oom_group: true,
+                }
+            );
+            assert_eq!(
+                profile.limits(ViewCount::ONE).memory_max,
+                memory_max,
+                "a contained group starts with the limits of one view"
+            );
+        }
     }
 
     /// An optional generation parent leaves the browser leaf-name check in place.

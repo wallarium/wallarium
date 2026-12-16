@@ -150,15 +150,19 @@ is unchanged.
 ## Isolation and bounds
 
 Project launches require `systemd-run --user --scope`, cgroup v2, and bubblewrap. Before
-loading CEF or project content, the trusted bootstrap verifies actual kernel limits:
-aggregate memory1GiB, swap zero, and128tasks. The scope stops on OOM. Bounded trials
+loading CEF or project content, the trusted bootstrap verifies actual kernel limits of
+one view: aggregate memory1GiB (1.75GiB when the browser composites on the GPU), swap
+zero, and128tasks. Each further view of the instance raises them by 768MiB (1.5GiB) and
+64 tasks before the browser learns of it; after a view closes they drop back once usage
+is under them. An instance holds at most five views. The scope stops on OOM. Bounded trials
 have a manager lifetime backstop; continuous mode retains independent startup,
 host/UI heartbeat and shutdown watchdogs. Missing enforcement fails closed. The browser sandbox
 remains enabled; no sandbox-disabling or web-security-disabling flags are used.
 
 Bubblewrap exposes read-only `/usr`, public font configuration, the selected trusted
-CEF runtime, helper, and project root. It supplies private `/proc`, devices, a 128 MiB
-`/tmp`, and a 16 MiB `/home`; the namespace root is read-only. No host home, display,
+CEF runtime, helper, and project root. It supplies private `/proc`, devices, a `/tmp`
+sized for the scope's memory limit at five views (its pages count against that limit), and
+a 16 MiB `/home`; the namespace root is read-only. No host home, display,
 session sockets, or host network is mounted. The runtime directory is trusted and must
 not contain personal files. A browser namespace is additional confinement, not a claim
 that this old external Chromium runtime safely supports every hostile page.

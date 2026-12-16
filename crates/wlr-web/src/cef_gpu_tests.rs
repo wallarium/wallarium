@@ -791,6 +791,7 @@ fn accelerated_browser_entry_requires_exact_wayland_profile_and_path_switch() {
 
 #[test]
 fn browser_profile_selects_flags_scope_and_frames() {
+    use crate::cef_scope_limits::ViewCount;
     use crate::sandbox::ScopeProfile;
     for (dmabuf_frames, hardware, profile, flags, scope, memory_max, arg, frames) in [
         (
@@ -839,7 +840,11 @@ fn browser_profile_selects_flags_scope_and_frames() {
         assert_eq!(selected, profile, "{case}");
         assert_eq!(selected.flags(), flags, "{case}");
         assert_eq!(selected.scope(), scope, "{case}");
-        assert_eq!(selected.scope().memory_max(), memory_max, "{case}");
+        assert_eq!(
+            selected.scope().limits(ViewCount::ONE).memory_max,
+            memory_max,
+            "{case}"
+        );
         assert_eq!(selected.scope().bootstrap_arg(), arg, "{case}");
         assert_eq!(ScopeProfile::from_bootstrap_arg(arg), Some(scope), "{case}");
         assert_eq!(selected.frames_label(), frames, "{case}");

@@ -205,6 +205,41 @@ fn limits_are_written_to_the_held_group() {
     }
 }
 
+/// A held group's limits change in place: unset fields keep their files.
+#[test]
+fn update_limits_rewrites_only_the_given_limits_of_a_held_group() {
+    let scratch = Scratch::new("update-limits");
+    std::fs::create_dir(scratch.0.join("g")).expect("group directory");
+    for (name, value) in [
+        ("memory.max", "1073741824"),
+        ("memory.swap.max", "0"),
+        ("pids.max", "128"),
+        ("memory.oom.group", "1"),
+    ] {
+        std::fs::write(scratch.0.join("g").join(name), value).expect("fake interface");
+    }
+    let group = Group::pin(scratch.open(), "g").expect("group");
+    group
+        .update_limits(&GroupLimits {
+            memory_max: Some(1_879_048_192),
+            pids_max: Some(192),
+            ..GroupLimits::default()
+        })
+        .expect("update limits");
+    for (name, value) in [
+        ("memory.max", "1879048192"),
+        ("memory.swap.max", "0"),
+        ("pids.max", "192"),
+        ("memory.oom.group", "1"),
+    ] {
+        assert_eq!(
+            std::fs::read_to_string(scratch.0.join("g").join(name)).expect("read back"),
+            value,
+            "{name}"
+        );
+    }
+}
+
 /// A nested browser group receives the delegated controllers and its limits.
 #[test]
 fn create_child_enables_controllers_and_applies_limits() {

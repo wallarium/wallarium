@@ -3,7 +3,10 @@
 //! `Delegate=yes`, `DelegateSubgroup=manager` user unit; it never runs in a
 //! plain test session (it is `#[ignore]` and needs the probe's state dir).
 use super::Scope;
-use crate::sandbox::ScopeProfile;
+use crate::{
+    cef_scope_limits::{ScopeLimits, ViewCount},
+    sandbox::ScopeProfile,
+};
 use rustix::{
     event::{PollFd, PollFlags},
     process::{Pid, PidfdFlags},
@@ -19,6 +22,22 @@ use std::{
 fn read(path: impl AsRef<Path>) -> String {
     let path = path.as_ref();
     std::fs::read_to_string(path).unwrap_or_else(|error| panic!("read {}: {error}", path.display()))
+}
+
+/// The probe unit's service and its own membership beneath it.
+fn probe_service() -> (String, String) {
+    let own = unified(&read("/proc/self/cgroup"));
+    let service = Path::new(&own)
+        .parent()
+        .expect("service parent")
+        .to_str()
+        .expect("UTF-8 service path")
+        .to_owned();
+    assert!(
+        own.ends_with("/manager") && service.ends_with(".service"),
+        "{own}"
+    );
+    (service, own)
 }
 
 fn unified(membership: &str) -> String {
@@ -43,17 +62,7 @@ exec /bin/sleep 300"#;
 fn live_contained_scope_admits_before_exec_kills_the_subtree_and_removes_the_group() {
     let state = std::env::var("WLR_WEB_CONTAINED_PROBE_STATE").expect("probe state directory");
     let state = Path::new(&state);
-    let own = unified(&read("/proc/self/cgroup"));
-    let service = Path::new(&own)
-        .parent()
-        .expect("service parent")
-        .to_str()
-        .expect("UTF-8 service path")
-        .to_owned();
-    assert!(
-        own.ends_with("/manager") && service.ends_with(".service"),
-        "{own}"
-    );
+    let (service, own) = probe_service();
 
     let unit = crate::sandbox::new_unit().expect("browser scope name");
     let mut scope = Scope::create(&unit, ScopeProfile::SoftwareComposited, None)
@@ -67,9 +76,10 @@ fn live_contained_scope_admits_before_exec_kills_the_subtree_and_removes_the_gro
         "pids.max": read(directory.join("pids.max")).trim(),
         "memory.oom.group": read(directory.join("memory.oom.group")).trim(),
     });
-    assert_eq!(limits["memory.max"], crate::sandbox::MEMORY_MAX.to_string());
+    let one = ScopeProfile::SoftwareComposited.limits(ViewCount::ONE);
+    assert_eq!(limits["memory.max"], one.memory_max.to_string());
     assert_eq!(limits["memory.swap.max"], "0");
-    assert_eq!(limits["pids.max"], crate::sandbox::PIDS_MAX.to_string());
+    assert_eq!(limits["pids.max"], one.pids_max.to_string());
     assert_eq!(limits["memory.oom.group"], "1");
 
     let mut command = Command::new("/bin/sh");
@@ -166,6 +176,51 @@ fn live_contained_scope_admits_before_exec_kills_the_subtree_and_removes_the_gro
             "stop_ms": stop_ms,
             "group_removed": !directory.exists(),
             "service_dirs_after": service_dirs,
+        })
+    );
+}
+
+/// The kernel files of a held contained group follow rewritten view limits;
+/// swap and OOM policy stay as created.
+#[test]
+#[ignore = "ENV-only: run inside a delegated user unit by tools/web_contained_probe.py"]
+fn live_contained_scope_rewrites_view_limits() {
+    let (service, _) = probe_service();
+    let profile = ScopeProfile::GpuComposited;
+    let unit = crate::sandbox::new_unit().expect("browser scope name");
+    let mut scope = Scope::create(&unit, profile, None).expect("create contained scope");
+    let directory = Path::new("/sys/fs/cgroup")
+        .join(service.trim_start_matches('/'))
+        .join(&unit);
+    let written = || ScopeLimits {
+        memory_max: read(directory.join("memory.max"))
+            .trim()
+            .parse()
+            .expect("memory.max"),
+        pids_max: read(directory.join("pids.max"))
+            .trim()
+            .parse()
+            .expect("pids.max"),
+    };
+    let one = profile.limits(ViewCount::ONE);
+    assert_eq!(written(), one);
+    let three = profile.limits(ViewCount::new(3).expect("three views"));
+    scope.apply(three).expect("raise to three views");
+    assert_eq!(written(), three);
+    let usage = scope.usage().expect("usage of the empty group");
+    assert_eq!(usage.pids_current, 0, "{usage:?}");
+    scope.apply(one).expect("lower to one view");
+    assert_eq!(written(), one);
+    assert_eq!(read(directory.join("memory.swap.max")).trim(), "0");
+    assert_eq!(read(directory.join("memory.oom.group")).trim(), "1");
+    scope.stop().expect("remove the group");
+    assert!(!directory.exists(), "group directory left behind");
+    println!(
+        "WLR_WEB_CONTAINED_PROBE {}",
+        serde_json::json!({
+            "group": format!("{service}/{unit}"),
+            "one": [one.memory_max, one.pids_max],
+            "three": [three.memory_max, three.pids_max],
         })
     );
 }

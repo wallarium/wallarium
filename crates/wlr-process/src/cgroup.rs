@@ -604,6 +604,16 @@ impl Group {
         self.confirm_member(pid)
     }
 
+    /// Rewrites the limits of this held group: writes only the fields `limits`
+    /// sets, through the same writes as at creation, and enables no
+    /// controllers (the ones a limit needs were enabled when it was created).
+    ///
+    /// # Errors
+    /// I/O, including a limit whose controller the group does not have.
+    pub fn update_limits(&self, limits: &GroupLimits) -> Result<(), CgroupError> {
+        limits.apply(&self.directory)
+    }
+
     /// Every process listed in this group and in its descendant groups
     /// (`cgroup.procs`, recursively), each group read through a held no-follow
     /// descriptor. A threaded group is refused: its `cgroup.procs` does not

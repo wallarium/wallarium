@@ -38,6 +38,8 @@ wlr-render.workspace = true
 wgpu.workspace = true
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]
+# Contained browser scopes over stand-in group directories in host tests.
+wlr-process = { workspace = true, features = ["test-support"] }
 wayland-client = "=0.31.14"
 wayland-protocols = { version = "=0.32.13", features = ["client"] }
 

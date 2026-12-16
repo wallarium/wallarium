@@ -32,6 +32,7 @@ use crate::cef_caps::{self, ResourceCounts};
 use crate::cef_gpu::BrowserProfile;
 use crate::cef_gpu_frames::{self, CopyWorker, GpuFrameSink};
 use crate::cef_ipc::{self, HEADER_BYTES, Header, Kind, OwnedPaint};
+use crate::cef_scope_limits::{Budget, ScopeLimits, Usage, ViewCount};
 use crate::sandbox;
 use crate::{
     CEF_FIRST_PAINT_BUDGET, CEF_STARTUP_DEADLINE_ARG, CefLifetime, CefViewport, Viewport,
@@ -590,6 +591,8 @@ struct Instance {
     error_bytes: usize,
     error_rate: Option<crate::cef_rate::FixedWindow>,
     contained_scope: Option<crate::cef_contained::Scope>,
+    /// The limits applied to the scope and the pending lower after a view closed.
+    scope_budget: Budget,
     caps_verified: bool,
     oom_events: Option<File>,
     pids_events: Option<File>,
@@ -658,6 +661,10 @@ impl Views {
     fn position(&self, id: crate::CefViewId) -> Option<usize> {
         self.open.iter().position(|view| view.id == id)
     }
+    /// How many views are open.
+    fn count(&self) -> Result<ViewCount, WebError> {
+        ViewCount::new(self.open.len()).ok_or(WebError::Limit("CEF instance view count"))
+    }
     /// The earliest open view: the one a recreated instance continues.
     fn first(&self) -> &View {
         &self.open[0]
@@ -707,6 +714,7 @@ struct LaunchCommand {
     command: Command,
     scope: Option<String>,
     contained_scope: Option<crate::cef_contained::Scope>,
+    scope_profile: sandbox::ScopeProfile,
 }
 struct LaunchWriters {
     frame: File,
@@ -974,6 +982,7 @@ impl CefInstance {
             mut command,
             scope,
             contained_scope,
+            scope_profile,
         } = Self::launch_command(
             config,
             mount,
@@ -1064,6 +1073,7 @@ impl CefInstance {
                     None
                 },
                 contained_scope,
+                scope_budget: Budget::new(scope_profile),
                 caps_verified: false,
                 oom_events: None,
                 pids_events: None,
@@ -1102,11 +1112,12 @@ impl CefInstance {
         let accelerated = writers.gpu.is_some();
         let profile = BrowserProfile::select(accelerated, config.hardware.is_some());
         let scope_profile = profile.scope();
-        // --disable-dev-shm-usage puts Chromium shared memory in /tmp. The scope's
-        // cgroup MemoryMax already accounts for tmpfs pages, so a smaller tmpfs
-        // can cause a renderer OOM before the scope reaches its memory limit.
-        // See decision `web/cef-tmp-tmpfs-matches-memory-max`.
-        let mut command = sandbox::bwrap(&config.tools.sandbox.bwrap, scope_profile.memory_max());
+        // --disable-dev-shm-usage puts Chromium shared memory in /tmp. tmpfs pages
+        // are charged to the scope's memory.max, which grows with the open views
+        // while a mounted tmpfs cannot; a tmpfs below the limit would fail a
+        // renderer before the scope reaches it, so /tmp is sized for the most views.
+        // See decision `web/browser-scope-limits-follow-views`.
+        let mut command = sandbox::bwrap(&config.tools.sandbox.bwrap, scope_profile.tmp_bytes());
         let runtime_files = if let Some(hardware) = &config.hardware {
             hardware.mount_runtime(&mut command, &config.runtime)?
         } else {
@@ -1295,6 +1306,7 @@ impl CefInstance {
             command,
             scope,
             contained_scope,
+            scope_profile,
         })
     }
 
@@ -1333,8 +1345,10 @@ impl CefInstance {
     /// Without touching the helper: `Stopped` for a stopped or failed instance,
     /// `Limit` on the GPU frame path, while the most views an instance holds
     /// take every place (a closed view's place is free once its browser is
-    /// gone) or for a viewport beyond the paint budget. A failed control write
-    /// stops the instance.
+    /// gone) or for a viewport beyond the paint budget; the error of writing
+    /// the browser scope's limits raised for one more view, which happens
+    /// before the helper learns of it. A failed control write stops the
+    /// instance.
     pub fn create_view(&mut self, viewport: CefViewport) -> Result<crate::CefViewId, WebError> {
         let Self { instance, views } = self;
         if instance.child.is_none() || instance.terminal.is_some() || instance.input.is_none() {
@@ -1349,6 +1363,7 @@ impl CefInstance {
             return Err(WebError::Limit("browser view limit reached"));
         }
         cef_ipc::frame_bytes(viewport.physical_size()[0], viewport.physical_size()[1])?;
+        let raised = instance.scope_budget.raise(views.open.len() + 1)?;
         let id = views.ids.last().next()?;
         let deadline_ns =
             crate::audio::monotonic_nanos() + CEF_FIRST_PAINT_BUDGET.as_nanos() as u64;
@@ -1370,6 +1385,15 @@ impl CefInstance {
                 .map_or(0, |properties| properties.revision),
             startup_deadline: Duration::from_nanos(deadline_ns),
         };
+        if let Some(limits) = raised {
+            // A failed write may still have changed some limit in the kernel (one
+            // file written, or systemctl killed after the manager applied it), so
+            // the raise counts as applied either way: the pending lower rewrites
+            // both limits to the open views' target.
+            let written = instance.apply_scope_limits(limits);
+            instance.scope_budget.applied(limits);
+            written?;
+        }
         views.create(view)?;
         instance.priority.create(create.encode())?;
         instance.flush_priority(views)?;
@@ -1379,7 +1403,8 @@ impl CefInstance {
     /// Closes the open view `view`; the instance and its other views go on. Its
     /// unsent controls are dropped and its late frames and statuses discarded.
     /// The place it held is free for [`CefInstance::create_view`] once the
-    /// helper reports its browser gone.
+    /// helper reports its browser gone. The browser scope's limits drop to
+    /// those of the remaining views once its usage is under them.
     ///
     /// # Errors
     /// Without changing anything: `Stopped` for a stopped or failed instance,
@@ -2227,6 +2252,61 @@ impl Instance {
         self.rooted
             .as_ref()
             .and_then(|rooted| rooted.scope.as_deref())
+    }
+    /// Writes `limits` to the owned scope: the contained group directly, a
+    /// systemd scope through its user manager.
+    fn apply_scope_limits(&self, limits: ScopeLimits) -> Result<(), WebError> {
+        if let Some(scope) = &self.contained_scope {
+            return scope.apply(limits);
+        }
+        match (&self.rooted, self.scope()) {
+            (Some(rooted), Some(unit)) => {
+                sandbox::set_scope_limits(&rooted.recipe.config.tools.systemctl, unit, limits)
+            }
+            _ => Err(WebError::IsolationUnavailable(
+                "no owned browser scope to limit".into(),
+            )),
+        }
+    }
+    /// The owned scope's current memory and task counts.
+    fn scope_usage(&self) -> Result<Usage, WebError> {
+        if let Some(scope) = &self.contained_scope {
+            return scope.usage();
+        }
+        match (&self.child, self.scope()) {
+            (Some(child), Some(unit)) => {
+                crate::cef_contained::systemd_scope_usage(child.id(), unit)
+            }
+            _ => Err(WebError::IsolationUnavailable(
+                "no owned browser scope to read".into(),
+            )),
+        }
+    }
+    /// Writes a pending lower of the scope's limits, at most once a second,
+    /// each limit once its usage is under the open views' target. The scope
+    /// is the instance's isolation: failing to read or write it is terminal.
+    fn lower_scope_limits(&mut self, views: &Views, now: Instant) -> Result<(), WebError> {
+        let open = views.count()?;
+        if !self.scope_budget.due_lower(open, now) {
+            return Ok(());
+        }
+        let lowered = self.scope_usage().and_then(|usage| {
+            let Some(limits) = self.scope_budget.lower(open, usage) else {
+                return Ok(None);
+            };
+            self.apply_scope_limits(limits).map(|()| Some(limits))
+        });
+        match lowered {
+            Ok(Some(limits)) => {
+                self.scope_budget.applied(limits);
+                Ok(())
+            }
+            Ok(None) => Ok(()),
+            Err(error @ WebError::IsolationUnavailable(_)) => Err(error),
+            Err(error) => Err(WebError::IsolationUnavailable(format!(
+                "browser scope limits: {error}"
+            ))),
+        }
     }
     /// Appends one host-side line under the same 64 KiB bound as helper stderr.
     fn retain_diagnostic(&mut self, line: &str) {
@@ -3084,6 +3164,7 @@ impl Instance {
         if self.disconnected_since.is_some() {
             return Ok(());
         }
+        self.lower_scope_limits(views, now)?;
         self.service_media(views, now)?;
         if self.disconnected_since.is_some() {
             return Ok(());
@@ -4985,6 +5066,7 @@ impl CefInstance {
                 error_bytes: 0,
                 error_rate: None,
                 contained_scope: None,
+                scope_budget: Budget::new(sandbox::ScopeProfile::SoftwareComposited),
                 caps_verified: true,
                 oom_events: None,
                 pids_events: None,

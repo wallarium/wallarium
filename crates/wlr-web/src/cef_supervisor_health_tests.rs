@@ -6,6 +6,8 @@ use std::os::unix::net::UnixStream;
 
 struct Peer {
     owner: CefInstance,
+    /// The stand-in directory of the owner's contained scope, removed after it.
+    scope: Option<StandInScope>,
     status: Option<UnixStream>,
     control: Option<UnixStream>,
     frame: Option<File>,
@@ -85,6 +87,7 @@ impl Peer {
         owner.instance.heartbeat_sent = time;
         Self {
             owner,
+            scope: None,
             status: Some(status),
             control: Some(sink),
             frame: Some(frame),
@@ -1410,7 +1413,58 @@ fn activity_reply(view: crate::CefViewId, serial: u64, paused: bool, pcm_epoch: 
         payload: 0,
     }
 }
+/// A plain directory with a group `g` in it whose limit and usage files stand in
+/// for a contained browser scope's.
+struct StandInScope(PathBuf);
+impl StandInScope {
+    fn file(&self, name: &str) -> PathBuf {
+        self.0.join("g").join(name)
+    }
+    fn read(&self, name: &str) -> String {
+        std::fs::read_to_string(self.file(name)).unwrap()
+    }
+    /// Kernel interface files are written without truncation: a value replaces
+    /// the whole stand-in file here.
+    fn write(&self, name: &str, value: &str) {
+        std::fs::write(self.file(name), value).unwrap();
+    }
+}
+impl Drop for StandInScope {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
 impl Peer {
+    /// A peer whose instance owns a contained scope over a [`StandInScope`],
+    /// as every launched instance owns one: views raise and lower its limits.
+    fn scoped() -> Self {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let mut peer = Self::new();
+        let scope = StandInScope(std::env::temp_dir().join(format!(
+            "wlr-web-peer-scope-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        )));
+        std::fs::create_dir_all(scope.file("")).unwrap();
+        let one = sandbox::ScopeProfile::SoftwareComposited
+            .limits(crate::cef_scope_limits::ViewCount::ONE);
+        scope.write("memory.max", &one.memory_max.to_string());
+        scope.write("pids.max", &one.pids_max.to_string());
+        scope.write("memory.current", "0\n");
+        scope.write("pids.current", "0\n");
+        peer.owner.instance.contained_scope = Some(crate::cef_contained::Scope::fixture(
+            File::open(&scope.0).unwrap(),
+            "g",
+            (counters(b"oom 0\noom_kill 0\n"), counters(b"max 0\n")),
+        ));
+        peer.scope = Some(scope);
+        peer
+    }
+    /// The limits written to the stand-in scope.
+    fn scope_limits(&self) -> (String, String) {
+        let scope = self.scope.as_ref().unwrap();
+        (scope.read("memory.max"), scope.read("pids.max"))
+    }
     /// Every control byte the host wrote so far.
     fn written(&mut self) -> Vec<u8> {
         let control = self.control.as_mut().unwrap();
@@ -1451,7 +1505,7 @@ fn message_at(bytes: &[u8], from: usize, magic: &[u8; 4], view: crate::CefViewId
 /// once the helper reads again, creation reaches it first.
 #[test]
 fn create_view_writes_its_id_before_its_viewport() {
-    let mut peer = Peer::new();
+    let mut peer = Peer::scoped();
     let filled = peer.fill_control();
     let created = peer.owner.create_view(small_viewport()).unwrap();
     assert_eq!(created, second_view());
@@ -1495,6 +1549,76 @@ fn create_view_writes_its_id_before_its_viewport() {
     peer.retire();
 }
 
+/// The scope's limits are raised for a new view before its `WLVC` is queued;
+/// after the view closed they drop back only once usage is under them, and a
+/// pending lower is checked at most once a second.
+#[test]
+fn view_limits_rise_before_creation_and_drop_under_usage_after_close() {
+    let mut peer = Peer::scoped();
+    let (one, two) = (
+        ("1073741824".to_owned(), "128".to_owned()),
+        ("1879048192".to_owned(), "192".to_owned()),
+    );
+    assert_eq!(peer.scope_limits(), one);
+    let created = peer.owner.create_view(small_viewport()).unwrap();
+    assert_eq!(peer.scope_limits(), two);
+    let written = peer.written();
+    assert!(message_at(&written, 0, b"WLVC", created).is_some());
+    peer.owner.close_view(created).unwrap();
+    assert_eq!(peer.scope_limits(), two, "closing writes nothing");
+    let scope = peer.scope.as_ref().unwrap();
+    scope.write("memory.current", "1073741825\n");
+    scope.write("pids.current", "100\n");
+    peer.health(0).unwrap();
+    assert_eq!(
+        peer.scope_limits(),
+        ("1879048192".to_owned(), "128".to_owned()),
+        "tasks drop under their usage, memory stays above it"
+    );
+    let scope = peer.scope.as_ref().unwrap();
+    scope.write("memory.current", "1073741824\n");
+    peer.health(999).unwrap();
+    assert_eq!(peer.scope_limits().0, "1879048192", "checked once a second");
+    peer.health(1000).unwrap();
+    assert_eq!(peer.scope_limits(), one);
+    peer.retire();
+}
+
+/// A raise that cannot be written refuses the view before the helper learns
+/// of it; a lower that cannot be read fails the instance.
+#[test]
+fn scope_limit_failures_refuse_the_view_or_fail_the_instance() {
+    let mut peer = Peer::scoped();
+    let before = peer.owner.views.ids.clone();
+    let scope = peer.scope.as_ref().unwrap();
+    std::fs::remove_file(scope.file("memory.max")).unwrap();
+    assert!(matches!(
+        peer.owner.create_view(small_viewport()),
+        Err(WebError::Io(_) | WebError::IsolationUnavailable(_))
+    ));
+    assert_eq!(peer.owner.views.ids, before);
+    assert!(!peer.owner.instance.priority.pending());
+    assert!(peer.written().is_empty());
+    // The failed raise may have reached the kernel in part: the pending lower
+    // writes the limits of the open view again.
+    let scope = peer.scope.as_ref().unwrap();
+    scope.write("memory.max", "1879048192");
+    scope.write("pids.max", "192");
+    peer.health(0).unwrap();
+    assert_eq!(
+        peer.scope_limits(),
+        ("1073741824".to_owned(), "128".to_owned())
+    );
+    let created = peer.owner.create_view(small_viewport()).unwrap();
+    peer.owner.close_view(created).unwrap();
+    std::fs::remove_file(peer.scope.as_ref().unwrap().file("pids.current")).unwrap();
+    assert!(matches!(
+        peer.health(1000),
+        Err(WebError::IsolationUnavailable(reason)) if reason.contains("browser scope limits")
+    ));
+    peer.retire();
+}
+
 #[test]
 fn create_view_refuses_on_the_gpu_frame_path() {
     struct Sink;
@@ -1503,7 +1627,7 @@ fn create_view_refuses_on_the_gpu_frame_path() {
             Ok(())
         }
     }
-    let mut peer = Peer::new();
+    let mut peer = Peer::scoped();
     let (host, _helper) = crate::cef_frames::pair().unwrap();
     let slots = Arc::new(Mutex::new(cef_gpu_frames::SlotTable::new(1, [2, 2])));
     peer.owner.instance.gpu_worker = Some(CopyWorker::start(host, Arc::new(Sink), slots).unwrap());
@@ -1526,7 +1650,7 @@ fn create_view_refuses_on_the_gpu_frame_path() {
 /// the helper reports its browser gone, and a refusal writes nothing.
 #[test]
 fn create_view_beyond_max_views_is_refused_without_writing() {
-    let mut peer = Peer::new();
+    let mut peer = Peer::scoped();
     let mut created = Vec::new();
     for _ in 1..cef_ipc::MAX_VIEWS {
         created.push(peer.owner.create_view(small_viewport()).unwrap());
@@ -1567,7 +1691,7 @@ fn create_view_beyond_max_views_is_refused_without_writing() {
 
 #[test]
 fn close_of_the_last_view_is_refused() {
-    let mut peer = Peer::new();
+    let mut peer = Peer::scoped();
     assert!(matches!(
         peer.owner.close_view(crate::CefViewId::FIRST),
         Err(WebError::Limit("the last view closes with its instance"))
@@ -1598,7 +1722,7 @@ fn close_of_the_last_view_is_refused() {
 /// its activity; its creation and closing still reach the helper in order.
 #[test]
 fn close_view_drops_its_unsent_controls() {
-    let mut peer = Peer::new();
+    let mut peer = Peer::scoped();
     let filled = peer.fill_control();
     let created = peer.owner.create_view(small_viewport()).unwrap();
     let mut view = peer.owner.view_mut(created).unwrap();
@@ -1636,7 +1760,7 @@ fn close_view_drops_its_unsent_controls() {
 /// only after it came back.
 #[test]
 fn close_of_a_view_holding_its_paint_is_refused() {
-    let mut peer = Peer::new();
+    let mut peer = Peer::scoped();
     let created = peer
         .owner
         .create_view(CefViewport::new([1, 1], 120).unwrap())
@@ -1690,7 +1814,7 @@ fn close_of_a_view_holding_its_paint_is_refused() {
 /// closing finishes only by its own report; a view never issued is a fault.
 #[test]
 fn status_of_a_closed_view_is_dropped_and_of_an_unissued_view_rejected() {
-    let mut peer = Peer::new();
+    let mut peer = Peer::scoped();
     let created = peer.owner.create_view(small_viewport()).unwrap();
     peer.owner.close_view(created).unwrap();
     assert_eq!(
@@ -1717,7 +1841,7 @@ fn status_of_a_closed_view_is_dropped_and_of_an_unissued_view_rejected() {
     peer.retire();
 
     // A second report for a view already closed is a protocol violation.
-    let mut peer = Peer::new();
+    let mut peer = Peer::scoped();
     let created = peer.owner.create_view(small_viewport()).unwrap();
     peer.owner.close_view(created).unwrap();
     peer.send(view_status(cef_ipc::Kind::ViewClosed(created)));
@@ -1730,7 +1854,7 @@ fn status_of_a_closed_view_is_dropped_and_of_an_unissued_view_rejected() {
 /// epoch 0 and never moves the instance's PCM epoch.
 #[test]
 fn created_view_reply_with_a_pcm_epoch_is_rejected() {
-    let mut peer = Peer::new();
+    let mut peer = Peer::scoped();
     let created = peer.owner.create_view(small_viewport()).unwrap();
     let pcm_generation = peer.owner.instance.pcm_generation;
     peer.owner
@@ -1769,7 +1893,7 @@ fn created_view_reply_with_a_pcm_epoch_is_rejected() {
 /// leaves it, pausing the launch view clears it.
 #[test]
 fn pause_of_a_created_view_keeps_the_heard_pcm() {
-    let mut peer = Peer::new();
+    let mut peer = Peer::scoped();
     let mut writer = peer.pcm_pipe();
     writer.write_all(&pcm_header().encode()).unwrap();
     writer.write_all(&[0; 8]).unwrap();
@@ -1814,7 +1938,7 @@ fn pause_of_a_created_view_keeps_the_heard_pcm() {
 /// active and no active view refuses the capture.
 #[test]
 fn spectrum_goes_only_while_every_active_view_takes_it() {
-    let mut peer = Peer::new();
+    let mut peer = Peer::scoped();
     let created = peer.owner.create_view(small_viewport()).unwrap();
     peer.owner
         .set_spectrum_state(crate::AudioState::Running, 1)
@@ -1901,7 +2025,7 @@ fn created_view_receives_properties_and_media_after_its_creation() {
         .property_snapshot()
         .unwrap();
     std::fs::remove_dir_all(&project).unwrap();
-    let mut peer = Peer::new();
+    let mut peer = Peer::scoped();
     peer.owner.instance.properties = Some(RetainedProperties {
         revision: 1,
         snapshot: Arc::new(
@@ -1948,7 +2072,7 @@ fn renderer_terminated_status_recovers_with_its_reason() {
         cef_ipc::ViewState::Closing,
         cef_ipc::ViewState::Closed,
     ] {
-        let mut peer = Peer::new();
+        let mut peer = Peer::scoped();
         let view = if state == cef_ipc::ViewState::Open {
             crate::CefViewId::FIRST
         } else {
@@ -1979,7 +2103,7 @@ fn renderer_terminated_status_recovers_with_its_reason() {
         peer.retire();
     }
 
-    let mut peer = Peer::new();
+    let mut peer = Peer::scoped();
     peer.send(terminated(crate::CefViewId::FIRST));
     peer.health(0).unwrap();
     peer.send(peer.final_record(0, 7, false, 139, [1; 3]));
@@ -1991,7 +2115,7 @@ fn renderer_terminated_status_recovers_with_its_reason() {
     );
     peer.retire();
 
-    let mut peer = Peer::new();
+    let mut peer = Peer::scoped();
     peer.send(terminated(crate::CefViewId::FIRST));
     peer.send(terminated(crate::CefViewId::FIRST));
     assert!(matches!(
@@ -2004,7 +2128,7 @@ fn renderer_terminated_status_recovers_with_its_reason() {
         "the helper reports once"
     );
     peer.retire();
-    let mut peer = Peer::new();
+    let mut peer = Peer::scoped();
     peer.send(peer.final_record(0, 7, false, 0, [1; 3]));
     peer.send(terminated(crate::CefViewId::FIRST));
     assert!(matches!(
@@ -2019,7 +2143,7 @@ fn renderer_terminated_status_recovers_with_its_reason() {
 /// scope is not verified, is a protocol violation, never recovery.
 #[test]
 fn renderer_terminated_status_of_an_unissued_view_is_rejected() {
-    let mut peer = Peer::new();
+    let mut peer = Peer::scoped();
     peer.send(cef_ipc::renderer_terminated_status(
         second_view(),
         cef_ipc::RendererTermination::Crashed,
@@ -2035,7 +2159,7 @@ fn renderer_terminated_status_of_an_unissued_view_is_rejected() {
     assert_eq!(peer.owner.recovery_reason(), None);
     peer.retire();
 
-    let mut peer = Peer::new();
+    let mut peer = Peer::scoped();
     peer.owner.instance.caps_verified = false;
     peer.send(cef_ipc::renderer_terminated_status(
         crate::CefViewId::FIRST,

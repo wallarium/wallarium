@@ -7,7 +7,8 @@ use std::time::{Duration, Instant};
 
 use crate::WebError;
 use crate::cef_ipc::Header;
-use crate::sandbox::{PIDS_MAX, ScopeProfile};
+use crate::cef_scope_limits::ViewCount;
+use crate::sandbox::ScopeProfile;
 
 #[path = "cef_supervisor.rs"]
 pub(crate) mod supervisor;
@@ -440,14 +441,17 @@ fn report_identity(line: &[u8]) -> Option<(u32, &'static str)> {
     }
 }
 
+/// The scope holds the limits of one view: an instance always launches with one,
+/// later views raise them from the host.
 fn verify_scope_limits(
     scope_profile: ScopeProfile,
     mut read_limit: impl FnMut(&str) -> std::io::Result<String>,
 ) -> Result<(), WebError> {
+    let limits = scope_profile.limits(ViewCount::ONE);
     for (name, expected) in [
-        ("memory.max", scope_profile.memory_max().to_string()),
+        ("memory.max", limits.memory_max.to_string()),
         ("memory.swap.max", "0".to_owned()),
-        ("pids.max", PIDS_MAX.to_string()),
+        ("pids.max", limits.pids_max.to_string()),
     ] {
         if read_limit(name)?.trim() != expected {
             return Err(WebError::IsolationUnavailable(format!(
@@ -933,6 +937,10 @@ mod classification_tests {
                     .to_owned())
                 })
             };
+            assert_eq!(
+                format!("{}\n", scope_profile.limits(ViewCount::ONE).memory_max),
+                matching
+            );
             assert!(check(matching).is_ok(), "{scope_profile:?}: {matching}");
             assert!(
                 matches!(check(other), Err(WebError::IsolationUnavailable(ref reason))

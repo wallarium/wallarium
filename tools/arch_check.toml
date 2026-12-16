@@ -104,7 +104,7 @@ debt = "web-cef-launch-supervised"
 [[exception]]
 check = "spawn"
 path = "crates/wlr-web/src/sandbox.rs"
-reason = "The sandbox runs systemctl directly to stop the owned scope and clear failed state."
+reason = "The sandbox runs systemctl directly to stop the owned scope, clear its failed state and rewrite its limits."
 debt = "web-cef-launch-supervised"
 
 [[exception]]
@@ -383,9 +383,9 @@ count = 2
 [[exception]]
 check = "sleep"
 path = "crates/wlr-web/src/sandbox.rs"
-reason = "Browser scope shutdown polls both the stop command and the cleanup command."
+reason = "Every bounded systemctl command (stop, reset-failed, set-property) is polled until its deadline."
 debt = "web-poll-sleep"
-count = 2
+count = 1
 
 [[exception]]
 check = "cfg-test"

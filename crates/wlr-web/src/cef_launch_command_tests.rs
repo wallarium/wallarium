@@ -137,10 +137,11 @@ struct Expected<'a> {
 impl Expected<'_> {
     fn argv(self) -> Vec<String> {
         let mut argv = Vec::new();
-        let (memory_max, scope_profile_arg) = if self.gpu_composited {
-            ("1879048192", "--wlr-scope-profile=gpu")
+        // The scope starts with the limits of one view; /tmp is sized for all views.
+        let (memory_max, tmp_bytes, scope_profile_arg) = if self.gpu_composited {
+            ("1879048192", "8321499136", "--wlr-scope-profile=gpu")
         } else {
-            ("1073741824", "--wlr-scope-profile=software")
+            ("1073741824", "4294967296", "--wlr-scope-profile=software")
         };
         {
             argv.extend(strings(&[
@@ -197,7 +198,7 @@ impl Expected<'_> {
             "--dev",
             "/dev",
             "--size",
-            memory_max,
+            tmp_bytes,
             "--tmpfs",
             "/tmp",
             "--size",
@@ -341,33 +342,75 @@ fn launch_with_sockets(config: &CefConfig, runtime: &Runtime, accelerated: bool)
     normalized(&launch.command)
 }
 
-fn assert_scope_memory(argv: &[String], memory_max: &str, scope_profile_arg: &str) {
-    let property = format!("MemoryMax={memory_max}");
+/// The systemd scope starts with the limits of one view of `profile`, the
+/// sandbox `/tmp` is sized for the most views and the bootstrap checks `profile`.
+fn assert_scope_memory(argv: &[String], profile: crate::sandbox::ScopeProfile) {
+    let limits = profile.limits(crate::cef_scope_limits::ViewCount::ONE);
+    for property in [
+        format!("MemoryMax={}", limits.memory_max),
+        format!("TasksMax={}", limits.pids_max),
+    ] {
+        assert!(
+            argv.windows(2).any(|args| args
+                .iter()
+                .map(String::as_str)
+                .eq(["-p", property.as_str()])),
+            "expected systemd property {property}: {argv:?}"
+        );
+    }
+    let tmp_bytes = profile.tmp_bytes().to_string();
     assert!(
-        argv.windows(2).any(|args| args
-            .iter()
-            .map(String::as_str)
-            .eq(["-p", property.as_str()])),
-        "expected systemd property {property}: {argv:?}"
-    );
-    assert!(
-        argv.windows(4).any(|args| args
-            .iter()
-            .map(String::as_str)
-            .eq(["--size", memory_max, "--tmpfs", "/tmp"])),
-        "expected /tmp tmpfs size {memory_max}: {argv:?}"
+        argv.windows(4)
+            .any(|args| args.iter().map(String::as_str).eq([
+                "--size",
+                tmp_bytes.as_str(),
+                "--tmpfs",
+                "/tmp"
+            ])),
+        "expected /tmp tmpfs size {tmp_bytes}: {argv:?}"
     );
     assert!(
         argv.windows(5)
             .any(|args| args.iter().map(String::as_str).eq([
                 "--caps-bootstrap",
                 "<unit>",
-                scope_profile_arg,
+                profile.bootstrap_arg(),
                 "--systemd-scope",
                 "/test/bwrap"
             ])),
-        "expected bootstrap argument {scope_profile_arg}: {argv:?}"
+        "expected bootstrap argument {}: {argv:?}",
+        profile.bootstrap_arg()
     );
+}
+
+/// `/tmp` is mounted once for the largest memory limit the scope can get; the
+/// scope itself starts with the limits of one view.
+#[test]
+fn launch_tmpfs_is_sized_for_the_view_ceiling() {
+    let runtime = Runtime::new();
+    let config = config(&runtime, CefLifetime::Continuous, false);
+    let cpu = launch(&config, &runtime);
+    let config = config.with_gpu_frames(Arc::new(Sink));
+    let gpu = config
+        .launch_frame_path(true, |sink| {
+            Ok(launch_with_sockets(&config, &runtime, sink.is_some()))
+        })
+        .unwrap();
+    for (argv, memory_max, tmp_bytes) in [
+        (&cpu, "MemoryMax=1073741824", "4294967296"),
+        (&gpu, "MemoryMax=1879048192", "8321499136"),
+    ] {
+        let after = |flag: &str| {
+            argv.windows(2)
+                .filter(|pair| pair[0] == flag)
+                .map(|pair| pair[1].as_str())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(after("--size"), [tmp_bytes, "16777216"], "{argv:?}");
+        let properties = after("-p");
+        assert!(properties.contains(&memory_max), "{properties:?}");
+        assert!(properties.contains(&"TasksMax=128"), "{properties:?}");
+    }
 }
 
 #[test]
@@ -513,8 +556,8 @@ fn acceleration_switches_and_socket_handoff_are_applied_in_bwrap_argv() {
             Ok(launch_with_sockets(&config, &runtime, sink.is_some()))
         })
         .unwrap();
-    assert_scope_memory(&cpu, "1073741824", "--wlr-scope-profile=software");
-    assert_scope_memory(&gpu, "1879048192", "--wlr-scope-profile=gpu");
+    assert_scope_memory(&cpu, crate::sandbox::ScopeProfile::SoftwareComposited);
+    assert_scope_memory(&gpu, crate::sandbox::ScopeProfile::GpuComposited);
     for (args, flags) in [
         (&cpu, CPU_FLAGS.as_slice()),
         (&gpu, ACCELERATED_FLAGS.as_slice()),
@@ -2626,7 +2669,7 @@ fn fourth_status_final_after_the_first_paint_budget_selects_cpu() {
             Ok(launch_with_sockets(&config, &runtime, sink.is_some()))
         })
         .unwrap();
-    assert_scope_memory(&args, "1073741824", "--wlr-scope-profile=software");
+    assert_scope_memory(&args, crate::sandbox::ScopeProfile::SoftwareComposited);
     assert!(args.iter().any(|arg| {
         arg.split_ascii_whitespace()
             .any(|flag| flag == "--disable-gpu-compositing")

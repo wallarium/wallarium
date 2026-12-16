@@ -21,20 +21,11 @@ use rustix::io::FdFlags;
 
 use crate::WebError;
 use crate::cef_contained::Scope;
-
-/// Aggregate memory cap of a software-composited (CPU profile) browser scope.
-pub(crate) const MEMORY_MAX: u64 = 1024 * 1024 * 1024;
-/// Aggregate memory cap when the browser composites on the GPU (either hardware
-/// profile), so its GPU composition and capture buffers are charged to the scope.
-/// Sakura at 2880×1800 and 60 fps holds 600–715 MiB of anon + shmem and peaks at
-/// up to 1160 MiB during the startup captures; 1.75 GiB leaves at least 30% headroom
-/// over that peak (decisions `web/cef-dmabuf-frame-path`, `web/shm-frames-gpu-compositing`).
-pub(crate) const MEMORY_MAX_GPU_COMPOSITED: u64 = 1792 * 1024 * 1024;
-/// Aggregate task cap of one browser scope.
-pub(crate) const PIDS_MAX: u32 = 128;
+use crate::cef_scope_limits::{ScopeLimits, ViewCount};
 
 /// Resource limits for a single CEF launch, named by where the browser composites:
 /// `GpuComposited` for either hardware profile, `SoftwareComposited` for the CPU profile.
+/// Its limits per number of views are in [`crate::cef_scope_limits`].
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum ScopeProfile {
     SoftwareComposited,
@@ -44,13 +35,6 @@ pub(crate) enum ScopeProfile {
 impl ScopeProfile {
     const SOFTWARE_ARG: &str = "--wlr-scope-profile=software";
     const GPU_ARG: &str = "--wlr-scope-profile=gpu";
-
-    pub(crate) fn memory_max(self) -> u64 {
-        match self {
-            Self::SoftwareComposited => MEMORY_MAX,
-            Self::GpuComposited => MEMORY_MAX_GPU_COMPOSITED,
-        }
-    }
 
     pub(crate) fn bootstrap_arg(self) -> &'static str {
         match self {
@@ -268,6 +252,7 @@ pub(crate) fn confine(
     scope_profile: ScopeProfile,
 ) -> Result<Confined, WebError> {
     let unit = new_unit()?;
+    let limits = scope_profile.limits(ViewCount::ONE);
     if let ScopeLocation::Contained(parent) = location {
         let scope = Scope::create(&unit, scope_profile, parent)?;
         let mut command = contained_command(helper, &bwrap, &unit, scope_profile, root)?;
@@ -285,9 +270,9 @@ pub(crate) fn confine(
         .args(["--user", "--scope", "--quiet", "--collect", "--unit"])
         .arg(&unit)
         .arg("-p")
-        .arg(format!("MemoryMax={}", scope_profile.memory_max()))
+        .arg(format!("MemoryMax={}", limits.memory_max))
         .args(["-p", "MemorySwapMax=0", "-p"])
-        .arg(format!("TasksMax={PIDS_MAX}"))
+        .arg(format!("TasksMax={}", limits.pids_max))
         .args([
             "-p",
             "OOMPolicy=stop",
@@ -371,31 +356,37 @@ fn user_bus(command: &mut Command) -> Result<(), WebError> {
     Ok(())
 }
 
-/// Stops a user-manager scope within 2.5 seconds and resets its failed state
-/// within one more; an already absent unit counts as stopped.
-pub(crate) fn stop_scope(
+/// Runs `systemctl --user <arguments>` and waits for it until `limit`; past
+/// that it is killed and reaped. Returns its exit success, or `None` when it
+/// was killed, and its stderr (at most 8 KiB) when `diagnose` asks for it.
+fn systemctl_within(
     systemctl: &crate::cef_tools::ScopeTool,
-    unit: &str,
-) -> Result<(), WebError> {
-    let systemctl = systemctl.path()?;
-    let mut command = Command::new(systemctl);
+    arguments: &[&str],
+    limit: Duration,
+    diagnose: bool,
+) -> Result<Option<(bool, String)>, WebError> {
+    let mut command = Command::new(systemctl.path()?);
     command
-        .args(["--user", "stop", unit])
+        .arg("--user")
+        .args(arguments)
+        .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::piped());
+        .stderr(if diagnose {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        });
     user_bus(&mut command)?;
     let mut child = command.spawn()?;
-    let until = Instant::now() + Duration::from_millis(2500);
+    let until = Instant::now() + limit;
     let status = loop {
         if let Some(status) = child.try_wait()? {
             break status;
         }
         if Instant::now() >= until {
-            let _ = child.kill();
+            child.kill()?;
             child.wait()?;
-            return Err(WebError::IsolationUnavailable(
-                "owned browser scope stop timed out".into(),
-            ));
+            return Ok(None);
         }
         std::thread::sleep(Duration::from_millis(5));
     };
@@ -403,33 +394,69 @@ pub(crate) fn stop_scope(
     if let Some(stderr) = child.stderr.take() {
         stderr.take(8192).read_to_string(&mut diagnostic)?;
     }
-    if !status.success() && !diagnostic.contains("not loaded") && !diagnostic.contains("not found")
-    {
-        return Err(WebError::IsolationUnavailable(format!(
-            "owned browser scope stop failed: {diagnostic}"
-        )));
-    }
-    let mut reset = Command::new(systemctl);
-    reset
-        .args(["--user", "reset-failed", unit])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
-    user_bus(&mut reset)?;
-    let mut child = reset.spawn()?;
-    let until = Instant::now() + Duration::from_secs(1);
-    loop {
-        if child.try_wait()?.is_some() {
-            break;
+    Ok(Some((status.success(), diagnostic)))
+}
+
+/// Stops a user-manager scope within 2.5 seconds and resets its failed state
+/// within one more; an already absent unit counts as stopped.
+pub(crate) fn stop_scope(
+    systemctl: &crate::cef_tools::ScopeTool,
+    unit: &str,
+) -> Result<(), WebError> {
+    match systemctl_within(
+        systemctl,
+        &["stop", unit],
+        Duration::from_millis(2500),
+        true,
+    )? {
+        None => {
+            return Err(WebError::IsolationUnavailable(
+                "owned browser scope stop timed out".into(),
+            ));
         }
-        if Instant::now() >= until {
-            let _ = child.kill();
-            child.wait()?;
-            break;
+        Some((false, diagnostic))
+            if !diagnostic.contains("not loaded") && !diagnostic.contains("not found") =>
+        {
+            return Err(WebError::IsolationUnavailable(format!(
+                "owned browser scope stop failed: {diagnostic}"
+            )));
         }
-        std::thread::sleep(Duration::from_millis(5));
+        Some(_) => {}
     }
+    // The unit is stopped; a failed state it keeps only lingers in the user
+    // manager's list, so the reset is best effort within its bound.
+    systemctl_within(
+        systemctl,
+        &["reset-failed", unit],
+        Duration::from_secs(1),
+        false,
+    )?;
     Ok(())
+}
+
+/// Rewrites `MemoryMax` and `TasksMax` of the running user-manager scope `unit`
+/// for this runtime only, within 2.5 seconds.
+pub(crate) fn set_scope_limits(
+    systemctl: &crate::cef_tools::ScopeTool,
+    unit: &str,
+    limits: ScopeLimits,
+) -> Result<(), WebError> {
+    let memory = format!("MemoryMax={}", limits.memory_max);
+    let tasks = format!("TasksMax={}", limits.pids_max);
+    match systemctl_within(
+        systemctl,
+        &["set-property", "--runtime", unit, &memory, &tasks],
+        Duration::from_millis(2500),
+        true,
+    )? {
+        Some((true, _)) => Ok(()),
+        Some((false, diagnostic)) => Err(WebError::IsolationUnavailable(format!(
+            "browser scope limits update failed: {diagnostic}"
+        ))),
+        None => Err(WebError::IsolationUnavailable(
+            "browser scope limits update timed out".into(),
+        )),
+    }
 }
 
 #[cfg(test)]
@@ -448,7 +475,10 @@ mod tests {
         let error = confine(
             &tools,
             Path::new("/test/wlr-cef-helper"),
-            bwrap(Path::new("/test/bwrap"), MEMORY_MAX),
+            bwrap(
+                Path::new("/test/bwrap"),
+                ScopeProfile::SoftwareComposited.tmp_bytes(),
+            ),
             root,
             None,
             ScopeLocation::Systemd,
@@ -570,7 +600,7 @@ mod tests {
             .expect("executable fixture helper");
         let mut bwrap = bwrap(
             Path::new("/test/bwrap"),
-            ScopeProfile::GpuComposited.memory_max(),
+            ScopeProfile::GpuComposited.tmp_bytes(),
         );
         bwrap.args(["--ro-bind-fd", &fd.to_string(), "/assets"]);
         seal(&mut bwrap, &[HOME, PATH]);
@@ -600,7 +630,7 @@ mod tests {
             "--wlr-scope-profile=gpu",
             "/test/bwrap",
         ];
-        expected.extend(profile("1879048192"));
+        expected.extend(profile("8321499136"));
         expected.extend([
             "--ro-bind-fd",
             &fd,

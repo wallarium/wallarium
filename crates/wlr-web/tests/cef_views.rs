@@ -444,3 +444,110 @@ fn stop_with_two_views_retires_cleanly() {
     }
     session.stop().unwrap();
 }
+
+/// `memory.max` and `pids.max` of the browser scope the instance's process
+/// tree runs in, read from the kernel files of its cgroup.
+fn scope_limits() -> (u64, u32) {
+    let tree = descendants();
+    let group = tree
+        .iter()
+        .find_map(|pid| {
+            let membership = std::fs::read_to_string(format!("/proc/{pid}/cgroup")).ok()?;
+            let path = membership
+                .lines()
+                .find_map(|line| line.strip_prefix("0::"))?
+                .to_owned();
+            let leaf = path.rsplit('/').next()?;
+            (leaf.starts_with("wlr-web-") && leaf.ends_with(".scope")).then_some(path)
+        })
+        .unwrap_or_else(|| panic!("no browser scope among {tree:?}"));
+    let directory = Path::new("/sys/fs/cgroup").join(group.trim_start_matches('/'));
+    let read = |name: &str| {
+        std::fs::read_to_string(directory.join(name))
+            .unwrap_or_else(|error| panic!("{name} of {}: {error}", directory.display()))
+            .trim()
+            .to_owned()
+    };
+    (
+        read("memory.max").parse().unwrap(),
+        read("pids.max").parse().unwrap(),
+    )
+}
+
+/// The scope of a software-composited instance holds 256 MiB and 64 tasks plus
+/// 768 MiB and 64 tasks per open view: raised before a view is created, lowered
+/// after it closed once the scope's usage is under the lower limits.
+#[test]
+#[ignore = "requires exact installed CEF135 runtime and sandbox, explicit WLR_CEF_RUNTIME"]
+fn native_second_view_raises_scope_limits_and_closing_it_lowers_them() {
+    const ONE_VIEW: (u64, u32) = (1_073_741_824, 128);
+    const TWO_VIEWS: (u64, u32) = (1_879_048_192, 192);
+    let mut session = animated(first_viewport());
+    let until = Instant::now() + Duration::from_secs(40);
+    let paint = frame(&mut session, CefViewId::FIRST, until);
+    recycle(&mut session, CefViewId::FIRST, paint);
+    assert_eq!(scope_limits(), ONE_VIEW);
+    let second = session.create_view(second_viewport()).unwrap();
+    assert_eq!(scope_limits(), TWO_VIEWS, "raised before the view exists");
+    let paint = frame(&mut session, second, until);
+    recycle(&mut session, second, paint);
+    assert_eq!(scope_limits(), TWO_VIEWS);
+    session.close_view(second).unwrap();
+    let lowered = Instant::now() + Duration::from_secs(10);
+    while scope_limits() != ONE_VIEW {
+        assert!(
+            Instant::now() < lowered,
+            "limits of one view within 10 s of the close: {:?}",
+            scope_limits()
+        );
+        let paint = frame(&mut session, CefViewId::FIRST, until);
+        recycle(&mut session, CefViewId::FIRST, paint);
+    }
+    assert_eq!(session.recovery_reason(), None);
+    session.stop().unwrap();
+}
+
+/// At the view limit, a closed view's place frees only once its browser is
+/// gone: closing and creating in quick turns never exceeds the limit, and the
+/// instance and its other views go on.
+#[test]
+#[ignore = "requires exact installed CEF135 runtime and sandbox, explicit WLR_CEF_RUNTIME"]
+fn rapid_close_and_create_at_the_view_limit_keeps_the_instance() {
+    let small = CefViewport::new([96, 64], 120).unwrap();
+    let mut session = animated(small);
+    let until = Instant::now() + Duration::from_secs(60);
+    let paint = frame(&mut session, CefViewId::FIRST, until);
+    recycle(&mut session, CefViewId::FIRST, paint);
+    while session.view_ids().count() < 5 {
+        session.create_view(small).unwrap();
+    }
+    assert!(session.create_view(small).is_err(), "five views at most");
+    for _ in 0..8 {
+        let oldest = session
+            .view_ids()
+            .find(|view| *view != CefViewId::FIRST)
+            .unwrap();
+        session.close_view(oldest).unwrap();
+        let created = loop {
+            assert!(Instant::now() < until, "a closed place frees");
+            match session.create_view(small) {
+                Ok(created) => break created,
+                Err(wlr_web::WebError::Limit("browser view limit reached")) => {
+                    let paint = frame(&mut session, CefViewId::FIRST, until);
+                    recycle(&mut session, CefViewId::FIRST, paint);
+                }
+                Err(error) => panic!("create at the limit: {error}"),
+            }
+        };
+        assert_eq!(session.view_ids().count(), 5);
+        let paint = frame(&mut session, created, until);
+        assert_anchors(&paint, small.physical_size());
+        recycle(&mut session, created, paint);
+    }
+    assert_eq!(session.recovery_reason(), None);
+    for view in session.view_ids().collect::<Vec<_>>() {
+        let paint = frame(&mut session, view, until);
+        recycle(&mut session, view, paint);
+    }
+    session.stop().unwrap();
+}
