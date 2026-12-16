@@ -1,5 +1,7 @@
 //! Explicit injected pointer admission; no compositor/global input source.
-use crate::{CefDocumentState, CefFrameIdentity, CefInstanceId, DocumentRevision, WebError};
+use crate::{
+    CefDocumentState, CefFrameIdentity, CefInstanceId, CefViewId, DocumentRevision, WebError,
+};
 use std::io::{ErrorKind, Write};
 
 /// Once-Ready view/document target, independent of effective property revision.
@@ -68,7 +70,8 @@ pub enum CefPointerAdmission {
         ordinal: u64,
     },
 }
-pub(crate) const BYTES: usize = 64;
+/// `WLPT`: signature, view, version, target, ordinal, kind, position, buttons, zeros.
+pub(crate) const BYTES: usize = 68;
 pub(crate) const TURN: usize = 8;
 const CAPACITY: usize = 32;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -87,33 +90,35 @@ pub(crate) struct Record {
     pub buttons: u32,
 }
 impl Record {
-    pub fn encode(self) -> [u8; BYTES] {
+    pub fn encode(self, view: CefViewId) -> [u8; BYTES] {
         let mut bytes = [0; BYTES];
         bytes[..4].copy_from_slice(b"WLPT");
-        bytes[4..8].copy_from_slice(&1u32.to_le_bytes());
+        crate::cef_ipc::put_view(&mut bytes, view);
+        bytes[8..12].copy_from_slice(&2u32.to_le_bytes());
         for (at, value) in [
-            (8, self.target.epoch),
-            (16, self.target.generation),
-            (24, self.target.document),
-            (32, self.ordinal),
+            (12, self.target.epoch),
+            (20, self.target.generation),
+            (28, self.target.document),
+            (36, self.ordinal),
         ] {
             bytes[at..at + 8].copy_from_slice(&value.to_le_bytes());
         }
         for (at, value) in [
-            (40, self.kind),
-            (44, self.x as u32),
-            (48, self.y as u32),
-            (52, self.buttons),
+            (44, self.kind),
+            (48, self.x as u32),
+            (52, self.y as u32),
+            (56, self.buttons),
         ] {
             bytes[at..at + 4].copy_from_slice(&value.to_le_bytes());
         }
         bytes
     }
+    /// Decodes a record already routed to its view by its address.
     pub fn decode(bytes: &[u8]) -> Result<Self, WebError> {
         if bytes.len() != BYTES
             || &bytes[..4] != b"WLPT"
-            || bytes[4..8] != 1u32.to_le_bytes()
-            || bytes[56..] != [0; 8]
+            || bytes[8..12] != 2u32.to_le_bytes()
+            || bytes[60..] != [0; 8]
         {
             return Err(WebError::Limit("invalid pointer envelope"));
         }
@@ -121,15 +126,15 @@ impl Record {
         let u32_at = |i| u32::from_le_bytes(bytes[i..i + 4].try_into().expect("fixed pointer u32"));
         let result = Self {
             target: Target {
-                epoch: u64_at(8),
-                generation: u64_at(16),
-                document: u64_at(24),
+                epoch: u64_at(12),
+                generation: u64_at(20),
+                document: u64_at(28),
             },
-            ordinal: u64_at(32),
-            kind: u32_at(40),
-            x: u32_at(44) as i32,
-            y: u32_at(48) as i32,
-            buttons: u32_at(52),
+            ordinal: u64_at(36),
+            kind: u32_at(44),
+            x: u32_at(48) as i32,
+            y: u32_at(52) as i32,
+            buttons: u32_at(56),
         };
         if result.target.document == 0
             || result.target.generation == 0
@@ -307,12 +312,12 @@ impl Queue {
         self.inside = kind != 3;
         Ok(CefPointerAdmission::Queued { ordinal, coalesced })
     }
-    pub fn flush(&mut self, pipe: &mut impl Write) -> Result<(), WebError> {
+    pub fn flush(&mut self, view: CefViewId, pipe: &mut impl Write) -> Result<(), WebError> {
         for _ in 0..TURN {
             let Some(record) = self.slots[self.head] else {
                 break;
             };
-            let bytes = record.encode();
+            let bytes = record.encode(view);
             match pipe.write(&bytes) {
                 Ok(BYTES) => {
                     self.slots[self.head] = None;
@@ -424,7 +429,14 @@ impl Native {
 mod tests {
     use super::*;
     fn identity(document: u64, properties: u64) -> CefFrameIdentity {
-        CefFrameIdentity::new(CefInstanceId::fresh().unwrap(), 0, 1, document, properties)
+        CefFrameIdentity::new(
+            CefInstanceId::fresh().unwrap(),
+            CefViewId::FIRST,
+            0,
+            1,
+            document,
+            properties,
+        )
     }
     fn ready(identity: CefFrameIdentity) -> CefDocumentState {
         CefDocumentState::Ready {
@@ -461,7 +473,7 @@ mod tests {
             q.inject(target, event, [128, 96]).unwrap();
         }
         let mut bytes = Vec::new();
-        q.flush(&mut bytes).unwrap();
+        q.flush(CefViewId::FIRST, &mut bytes).unwrap();
         let r = records(&bytes);
         assert_eq!(
             r.iter()
@@ -508,7 +520,7 @@ mod tests {
         assert_eq!(q.len, 1);
         assert!(!q.down);
         let mut bytes = Vec::new();
-        q.flush(&mut bytes).unwrap();
+        q.flush(CefViewId::FIRST, &mut bytes).unwrap();
         assert_eq!(records(&bytes)[0].kind, 4);
         q.inject(target, CefPointerEvent::Move { x: 2, y: 2 }, [128, 96])
             .unwrap();
@@ -536,13 +548,13 @@ mod tests {
         q.inject(target, CefPointerEvent::LeftDown { x: 1, y: 1 }, [701, 503])
             .unwrap();
         let mut before = Vec::new();
-        q.flush(&mut before).unwrap();
+        q.flush(CefViewId::FIRST, &mut before).unwrap();
         let mut native = Native::default();
         native.observe(target.wire);
         for r in records(&before) {
             native.accept(r, target.wire, [701, 503]).unwrap();
         }
-        let property = CefFrameIdentity::new(id.instance(), 0, 1, 1, 99);
+        let property = CefFrameIdentity::new(id.instance(), CefViewId::FIRST, 0, 1, 1, 99);
         q.observe(CefDocumentState::Pending(property)).unwrap();
         assert_eq!(q.target(), Some(target));
         q.inject(
@@ -552,7 +564,7 @@ mod tests {
         )
         .unwrap();
         let mut bytes = Vec::new();
-        q.flush(&mut bytes).unwrap();
+        q.flush(CefViewId::FIRST, &mut bytes).unwrap();
         let up = native
             .accept(records(&bytes)[0], target.wire, [701, 503])
             .unwrap()
@@ -561,7 +573,7 @@ mod tests {
         q.observe(ready(property)).unwrap();
         q.inject(target, CefPointerEvent::LeftDown { x: 1, y: 1 }, [701, 503])
             .unwrap();
-        let new = CefFrameIdentity::new(id.instance(), 0, 1, 2, 0);
+        let new = CefFrameIdentity::new(id.instance(), CefViewId::FIRST, 0, 1, 2, 0);
         q.observe(CefDocumentState::Pending(new)).unwrap();
         assert_eq!(q.target(), None);
         assert_eq!(q.len, 1);
@@ -596,15 +608,18 @@ mod tests {
         q.inject(target, CefPointerEvent::Move { x: 1, y: 2 }, [128, 96])
             .unwrap();
         let mut out = Vec::new();
-        q.flush(&mut out).unwrap();
+        q.flush(CefViewId::FIRST, &mut out).unwrap();
         let record = records(&out)[0];
-        assert_eq!(Record::decode(&record.encode()).unwrap(), record);
-        for (at, value) in [(0, 0), (4, 2), (24, 0), (40, 8), (52, 2), (56, 1)] {
-            let mut bytes = record.encode();
+        assert_eq!(
+            Record::decode(&record.encode(CefViewId::FIRST)).unwrap(),
+            record
+        );
+        for (at, value) in [(0, 0), (8, 3), (28, 0), (44, 8), (56, 2), (60, 1)] {
+            let mut bytes = record.encode(CefViewId::FIRST);
             bytes[at] = value;
             assert!(Record::decode(&bytes).is_err());
         }
-        assert!(Record::decode(&out[..63]).is_err());
+        assert!(Record::decode(&out[..BYTES - 1]).is_err());
         let mut n = Native::default();
         n.observe(target.wire);
         n.accept(record, target.wire, [128, 96]).unwrap();
@@ -649,24 +664,30 @@ mod tests {
         }
         let first = q.slots[q.head];
         for kind in [ErrorKind::WouldBlock, ErrorKind::Interrupted] {
-            q.flush(&mut Writer {
-                kind,
-                partial: false,
-            })
+            q.flush(
+                CefViewId::FIRST,
+                &mut Writer {
+                    kind,
+                    partial: false,
+                },
+            )
             .unwrap();
             assert_eq!(q.slots[q.head], first);
             assert_eq!(q.len, 19);
         }
         assert!(
-            q.flush(&mut Writer {
-                kind: ErrorKind::Other,
-                partial: true
-            })
+            q.flush(
+                CefViewId::FIRST,
+                &mut Writer {
+                    kind: ErrorKind::Other,
+                    partial: true
+                }
+            )
             .is_err()
         );
         assert_eq!(q.slots[q.head], first);
         let mut out = Vec::new();
-        q.flush(&mut out).unwrap();
+        q.flush(CefViewId::FIRST, &mut out).unwrap();
         assert_eq!(out.len(), TURN * BYTES);
         assert_eq!(q.len, 11);
     }
@@ -694,7 +715,14 @@ mod pipe_tests {
             assert!(filled <= 2 * 1024 * 1024);
         }
         println!("POINTER_CPU nonblocking_pipe_filled4096_bytes={filled} no_capacity_change=true");
-        let id = CefFrameIdentity::new(CefInstanceId::fresh().unwrap(), 0, 1, 1, 0);
+        let id = CefFrameIdentity::new(
+            CefInstanceId::fresh().unwrap(),
+            CefViewId::FIRST,
+            0,
+            1,
+            1,
+            0,
+        );
         let target = CefPointerTarget::from_frame(id);
         let mut q = Queue::default();
         q.observe(CefDocumentState::Ready {
@@ -710,7 +738,7 @@ mod pipe_tests {
             q.inject(target, CefPointerEvent::LeftUp { x: 1, y: 1 }, [128, 96])
                 .unwrap();
         }
-        q.flush(&mut write).unwrap();
+        q.flush(CefViewId::FIRST, &mut write).unwrap();
         assert_eq!(q.len, 13);
         let mut buf = [0; 4096];
         let mut consumed = 0;
@@ -722,8 +750,11 @@ mod pipe_tests {
             }
         }
         assert_eq!(consumed, filled);
-        let view =
-            crate::cef_ipc::viewport_control(crate::CefViewport::new([128, 96], 120).unwrap(), 2);
+        let view = crate::cef_ipc::viewport_control(
+            CefViewId::FIRST,
+            crate::CefViewport::new([128, 96], 120).unwrap(),
+            2,
+        );
         let spectrum = crate::audio::spectrum_control(
             &[0.; 128],
             1,
@@ -735,7 +766,7 @@ mod pipe_tests {
         priority.viewport(view);
         priority.spectrum(spectrum);
         assert!(priority.flush(&mut write).unwrap());
-        q.flush(&mut write).unwrap();
+        q.flush(CefViewId::FIRST, &mut write).unwrap();
         assert_eq!(q.len, 5);
         let mut bytes = Vec::new();
         loop {
@@ -745,10 +776,19 @@ mod pipe_tests {
                 other => panic!("read {other:?}"),
             }
         }
-        assert_eq!(&bytes[..32], &view);
-        assert_eq!(&bytes[32..572], &spectrum);
-        assert_eq!(bytes.len(), 572 + TURN * BYTES);
-        for (index, packet) in bytes[572..].as_chunks::<BYTES>().0.iter().enumerate() {
+        let priority_end = crate::cef_ipc::VIEWPORT_BYTES + crate::audio::SPECTRUM_CONTROL_BYTES;
+        assert_eq!(&bytes[..crate::cef_ipc::VIEWPORT_BYTES], &view);
+        assert_eq!(
+            &bytes[crate::cef_ipc::VIEWPORT_BYTES..priority_end],
+            &spectrum
+        );
+        assert_eq!(bytes.len(), priority_end + TURN * BYTES);
+        for (index, packet) in bytes[priority_end..]
+            .as_chunks::<BYTES>()
+            .0
+            .iter()
+            .enumerate()
+        {
             assert_eq!(Record::decode(packet).unwrap().ordinal, index as u64 + 1);
         }
     }
@@ -799,7 +839,14 @@ mod cancellation_tests {
     }
     #[test]
     fn outside_unpressed_hover_cancels_and_cannot_arm_a_trailing_up() {
-        let id = CefFrameIdentity::new(CefInstanceId::fresh().unwrap(), 0, 1, 1, 0);
+        let id = CefFrameIdentity::new(
+            CefInstanceId::fresh().unwrap(),
+            CefViewId::FIRST,
+            0,
+            1,
+            1,
+            0,
+        );
         let target = CefPointerTarget::from_frame(id);
         let mut q = Queue::default();
         q.observe(CefDocumentState::Ready {

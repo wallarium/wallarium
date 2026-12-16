@@ -519,6 +519,7 @@ pub(crate) fn bootstrap() -> Result<(), WebError> {
         width: 0,
         height: 0,
         payload: 0,
+        view: None,
     }
     .encode();
     {

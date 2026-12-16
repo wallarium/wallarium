@@ -1,18 +1,21 @@
 //! Fixed latest-unsent priority controls, never a general command queue.
-use crate::{WebError, audio::SPECTRUM_CONTROL_BYTES};
+use crate::{
+    WebError, audio::SPECTRUM_CONTROL_BYTES, cef_activity::CONTROL_BYTES as ACTIVITY_BYTES,
+    cef_ipc::VIEWPORT_BYTES,
+};
 use std::fs::File;
 use std::io::{ErrorKind, Write};
 #[derive(Debug, Default)]
 pub(crate) struct Priority {
-    viewport: Option<[u8; 32]>,
-    activity: Option<[u8; 24]>,
+    viewport: Option<[u8; VIEWPORT_BYTES]>,
+    activity: Option<[u8; ACTIVITY_BYTES]>,
     spectrum: Option<[u8; SPECTRUM_CONTROL_BYTES]>,
 }
 impl Priority {
-    pub fn activity(&mut self, message: [u8; 24]) {
+    pub fn activity(&mut self, message: [u8; ACTIVITY_BYTES]) {
         self.activity = Some(message);
     }
-    pub fn viewport(&mut self, message: [u8; 32]) {
+    pub fn viewport(&mut self, message: [u8; VIEWPORT_BYTES]) {
         self.viewport = Some(message);
     }
     pub fn spectrum(&mut self, message: [u8; SPECTRUM_CONTROL_BYTES]) {
@@ -74,10 +77,11 @@ mod tests {
         // pipe. No helper is launched; capacity is discovered by WouldBlock.
         let mut property = [0u8; crate::cef_property_wire::PACKET];
         property[..4].copy_from_slice(b"WLPR");
-        property[4..8].copy_from_slice(&1u32.to_le_bytes());
-        property[8..16].copy_from_slice(&1u64.to_le_bytes());
-        property[16..20].copy_from_slice(&(crate::cef_property_wire::PAYLOAD as u32).to_le_bytes());
-        property[24..28].copy_from_slice(&(crate::cef_property_wire::PAYLOAD as u32).to_le_bytes());
+        crate::cef_ipc::put_view(&mut property, crate::CefViewId::FIRST);
+        property[8..12].copy_from_slice(&2u32.to_le_bytes());
+        property[12..20].copy_from_slice(&1u64.to_le_bytes());
+        property[20..24].copy_from_slice(&(crate::cef_property_wire::PAYLOAD as u32).to_le_bytes());
+        property[28..32].copy_from_slice(&(crate::cef_property_wire::PAYLOAD as u32).to_le_bytes());
         property[crate::cef_property_wire::HEADER..].fill(b' ');
         property[crate::cef_property_wire::HEADER..crate::cef_property_wire::HEADER + 2]
             .copy_from_slice(b"{}");
@@ -88,8 +92,8 @@ mod tests {
         }
         assert!(filled >= property.len());
         let view = crate::CefViewport::new([321, 211], 150).unwrap();
-        let old = crate::cef_ipc::viewport_control(view, 2);
-        let latest = crate::cef_ipc::viewport_control(view, 3);
+        let old = crate::cef_ipc::viewport_control(crate::CefViewId::FIRST, view, 2);
+        let latest = crate::cef_ipc::viewport_control(crate::CefViewId::FIRST, view, 3);
         let pause = crate::audio::spectrum_control(
             &[0.0; 128],
             7,
@@ -144,8 +148,14 @@ mod tests {
                 other => panic!("read {other:?}"),
             }
         }
-        assert_eq!(&output[..32], &latest);
-        assert_eq!(&output[32..32 + SPECTRUM_CONTROL_BYTES], &running);
-        assert_eq!(&output[32 + SPECTRUM_CONTROL_BYTES..], &property);
+        assert_eq!(&output[..VIEWPORT_BYTES], &latest);
+        assert_eq!(
+            &output[VIEWPORT_BYTES..VIEWPORT_BYTES + SPECTRUM_CONTROL_BYTES],
+            &running
+        );
+        assert_eq!(
+            &output[VIEWPORT_BYTES + SPECTRUM_CONTROL_BYTES..],
+            &property
+        );
     }
 }

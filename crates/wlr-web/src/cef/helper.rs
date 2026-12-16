@@ -23,7 +23,7 @@ use crate::cef_damage::Damage;
 use crate::cef_frames::{GpuPaint, Pixels};
 use crate::cef_gpu_frames::{self, CopyFault, CopyOutcome, RejectReason, Request};
 use crate::cef_http::AssetServer;
-use crate::cef_ipc::{self, CONTROL_BYTES, Header, MAX_FRAME_BYTES};
+use crate::cef_ipc::{self, Header, InstanceControl, MAX_FRAME_BYTES, Route, ViewControl};
 use crate::cef_metrics::{UiPhase, UiPhases};
 use crate::cef_pcm::PcmFault;
 use crate::cef_wayland::WaylandStub;
@@ -385,6 +385,7 @@ fn fail_gpu_path(output: &File, fault: CopyFault) -> ! {
             width: 0,
             height: 0,
             payload: 0,
+            view: None,
         }
         .encode();
         // fd4 is nonblocking. One atomic write can be dropped if the pipe is full.
@@ -1510,6 +1511,7 @@ unsafe extern "C" fn capture_result(
                         width,
                         height,
                         payload: bytes.len() as u32,
+                        view: None,
                     },
                     pixels: Pixels::Cpu(bytes),
                     revision: request.revision,
@@ -1950,6 +1952,7 @@ fn accept_paint(
         width,
         height,
         payload: 0,
+        view: None,
     };
     let Some((pixels, damage)) = fill(&mut pool, held, header) else {
         return;
@@ -2756,21 +2759,28 @@ fn run_cef(arguments: &[String], abi_only: bool, browser_process: bool) -> Resul
         sender.trace(process.transfer_trace);
         sender
     };
-    let outcome = ViewLoop::create_browser(api, &view, roots.client(), frame_rate, frames)
-        .and_then(|page| {
-            run_process(
-                api,
-                &process,
-                page,
-                ProcessPipes {
-                    control: &mut input,
-                    status: &mut output,
-                    audio: pcm_output.as_mut(),
-                },
-                lifetime,
-                &mut asset_server,
-            )
-        });
+    let outcome = ViewLoop::create_browser(
+        api,
+        crate::CefViewId::FIRST,
+        &view,
+        roots.client(),
+        frame_rate,
+        frames,
+    )
+    .and_then(|page| {
+        run_process(
+            api,
+            &process,
+            page,
+            ProcessPipes {
+                control: &mut input,
+                status: &mut output,
+                audio: pcm_output.as_mut(),
+            },
+            lifetime,
+            &mut asset_server,
+        )
+    });
     // SAFETY: browser close is completed by run_process before successful return;
     // all view roots/View/Library stay alive throughout shutdown. This executes
     // on the original initialization thread, and no later CEF function is called.
@@ -3686,6 +3696,7 @@ unsafe fn activation_result(
             width: extent[0],
             height: extent[1],
             payload: bytes.len() as u32,
+            view: None,
         },
         pixels: Pixels::Cpu(bytes),
         force_cutoff: view.force_full.load(Ordering::Acquire),
@@ -3992,6 +4003,8 @@ enum ControlStep {
 /// Loop state of one browser page: its frame channel, control assemblers, pointer, activity
 /// handshake and readiness bookkeeping. It reads no control pipe and owns no status pipe.
 struct ViewLoop<'a> {
+    /// Number the host addresses this page by.
+    id: crate::CefViewId,
     view: &'a View,
     observer_registration: Option<Ref<cef_registration_t>>,
     readiness_revision: u64,
@@ -4019,6 +4032,7 @@ struct ViewLoop<'a> {
 impl<'a> ViewLoop<'a> {
     fn create_browser(
         api: &CefApi,
+        id: crate::CefViewId,
         view: &'a View,
         client: *mut cef_client_t,
         frame_rate: WindowlessFrameRate,
@@ -4075,6 +4089,7 @@ impl<'a> ViewLoop<'a> {
             "CEF135: browser creation accepted, pumping UI loop"
         ));
         Ok(Self {
+            id,
             view,
             observer_registration: None,
             readiness_revision: view
@@ -4386,13 +4401,14 @@ impl<'a> ViewLoop<'a> {
 
     /// `WLBA`: the next browser activity (pause/resume) request.
     fn activity_control(&mut self, control: &[u8], fault: &mut LoopFault<'_>) -> ControlStep {
-        if control.len() < 24 {
+        if control.len() < crate::cef_activity::CONTROL_BYTES {
             return ControlStep::Wait;
         }
-        let serial = u64::from_le_bytes(control[8..16].try_into().expect("fixed activity control"));
+        let serial =
+            u64::from_le_bytes(control[12..20].try_into().expect("fixed activity control"));
         let paused =
-            u64::from_le_bytes(control[16..24].try_into().expect("fixed activity control"));
-        if control[4..8] != 1u32.to_le_bytes()
+            u64::from_le_bytes(control[20..28].try_into().expect("fixed activity control"));
+        if control[8..12] != 2u32.to_le_bytes()
             || !matches!(paused, 0 | 1)
             || serial != self.activity_serial.checked_add(1).unwrap_or(0)
             || serial == 0
@@ -4408,7 +4424,7 @@ impl<'a> ViewLoop<'a> {
             received: Instant::now(),
         });
         begin_activity_quiescence(self.view);
-        ControlStep::Next(24)
+        ControlStep::Next(crate::cef_activity::CONTROL_BYTES)
     }
 
     /// `WLPT`: one complete pointer record.
@@ -4479,22 +4495,22 @@ impl<'a> ViewLoop<'a> {
 
     /// `WLVP`: a scaled viewport.
     fn viewport_control(&mut self, control: &[u8], fault: &mut LoopFault<'_>) -> ControlStep {
-        if control.len() < 32 {
+        if control.len() < cef_ipc::VIEWPORT_BYTES {
             return ControlStep::Wait;
         }
-        let data = &control[..32];
+        let data = &control[..cef_ipc::VIEWPORT_BYTES];
         let u32_at = |at| u32::from_le_bytes([data[at], data[at + 1], data[at + 2], data[at + 3]]);
-        let extent = [u32_at(4), u32_at(8)];
-        let scale = u32_at(24);
+        let extent = [u32_at(8), u32_at(12)];
+        let scale = u32_at(28);
         let Some(viewport) = crate::CefViewport::new(extent, scale)
             .ok()
-            .filter(|_| u32_at(20) == 1 && u32_at(28) == 0)
+            .filter(|_| u32_at(24) == 2 && u32_at(32) == 0)
         else {
             fault.replace(WebError::Limit("invalid scaled CEF viewport control"));
             return ControlStep::Reject;
         };
         let mut generation = [0; 8];
-        generation.copy_from_slice(&data[12..20]);
+        generation.copy_from_slice(&data[16..24]);
         self.view
             .resize_view(viewport, u64::from_le_bytes(generation));
         self.frames.discard_unpublished();
@@ -4510,7 +4526,7 @@ impl<'a> ViewLoop<'a> {
                 }
             }
         });
-        ControlStep::Next(32)
+        ControlStep::Next(cef_ipc::VIEWPORT_BYTES)
     }
 
     /// `WLAS`: audio spectrum levels.
@@ -4564,33 +4580,6 @@ impl<'a> ViewLoop<'a> {
         ControlStep::Next(crate::audio::SPECTRUM_CONTROL_BYTES)
     }
 
-    /// A non-zero `WLCC` extent: resize at the current scale.
-    fn resize_control(
-        &mut self,
-        width: u32,
-        height: u32,
-        generation: u64,
-        fault: &mut LoopFault<'_>,
-    ) {
-        let view = self.view;
-        if let Ok(viewport) = cef_ipc::frame_bytes(width, height).and_then(|_| {
-            crate::CefViewport::new([width, height], view.scale120.load(Ordering::Acquire))
-        }) {
-            view.resize_view(viewport, generation);
-            self.frames.discard_unpublished();
-            with_host(view, |host| {
-                // SAFETY: UI thread, a retained host returned by the live browser.
-                unsafe {
-                    if let Some(resize) = (*host).was_resized {
-                        resize(host);
-                    }
-                }
-            });
-        } else {
-            fault.replace(WebError::Limit("invalid CEF resize extent"));
-        }
-    }
-
     /// Advances the activity handshake. A completed transition clears the process PCM
     /// sender and starts a new PCM epoch before its status is written to `status`.
     fn advance_activity(
@@ -4633,6 +4622,7 @@ impl<'a> ViewLoop<'a> {
                             width: 0,
                             height: u32::from(ticket.paused),
                             payload: 0,
+                            view: Some(self.id),
                         });
                         if !ticket.paused {
                             let mut spectrum = view
@@ -4737,6 +4727,7 @@ impl<'a> ViewLoop<'a> {
                 width: 0,
                 height: 0,
                 payload: 0,
+                view: Some(self.id),
             }
             .encode();
             match status.write(&header) {
@@ -4936,8 +4927,36 @@ fn check_pcm(audio: &Audio, report: &mut (u64, Option<Instant>), fault: &mut Loo
     }
 }
 
-/// Parses buffered fd3 control: process messages are handled here, page messages go to
-/// the view. Returns true when parsing stopped at the per-turn pointer record limit.
+/// Routes the control at the head of `control` to the instance or to the view `own`;
+/// a control for any other view number is a protocol violation.
+fn addressed(own: crate::CefViewId, control: &[u8]) -> Result<Option<Route>, WebError> {
+    match cef_ipc::route(control)? {
+        Some(Route::View(id, _)) if id != own => {
+            Err(WebError::Limit("CEF control for an unknown view"))
+        }
+        route => Ok(route),
+    }
+}
+
+/// `WLHB`/`WLST`: a fixed instance control that must equal `expected` exactly.
+fn instance_control(
+    control: &[u8],
+    expected: [u8; cef_ipc::INSTANCE_CONTROL_BYTES],
+    fault: &mut LoopFault<'_>,
+) -> ControlStep {
+    match control.get(..expected.len()) {
+        None => ControlStep::Wait,
+        Some(message) if message == expected => ControlStep::Next(expected.len()),
+        Some(_) => {
+            fault.replace(WebError::Limit("invalid CEF instance control"));
+            ControlStep::Reject
+        }
+    }
+}
+
+/// Parses buffered fd3 control: instance messages are handled here, view messages go to
+/// the view they address. Returns true when parsing stopped at the per-turn pointer
+/// record limit.
 fn route_control(
     control_bytes: &mut Vec<u8>,
     view: &mut ViewLoop<'_>,
@@ -4945,10 +4964,32 @@ fn route_control(
     fault: &mut LoopFault<'_>,
 ) -> bool {
     let mut pointer_count = 0;
-    while control_bytes.len() >= 4 {
-        let step = match &control_bytes[..4] {
-            b"WLBA" => view.activity_control(control_bytes, fault),
-            b"WLPT" => {
+    loop {
+        let route = match addressed(view.id, control_bytes) {
+            Ok(Some(route)) => route,
+            Ok(None) => break,
+            Err(error) => {
+                fault.replace(error);
+                control_bytes.clear();
+                break;
+            }
+        };
+        let step = match route {
+            Route::Instance(InstanceControl::Heartbeat) => {
+                instance_control(control_bytes, cef_ipc::heartbeat(), fault)
+            }
+            Route::Instance(InstanceControl::Stop) => {
+                let step = instance_control(control_bytes, cef_ipc::stop(), fault);
+                if matches!(step, ControlStep::Next(_)) {
+                    fault.stop();
+                }
+                step
+            }
+            Route::Instance(InstanceControl::Spectrum) => {
+                view.spectrum_control(control_bytes, fault)
+            }
+            Route::View(_, ViewControl::Activity) => view.activity_control(control_bytes, fault),
+            Route::View(_, ViewControl::Pointer) => {
                 if control_bytes.len() < crate::cef_pointer::BYTES {
                     break;
                 }
@@ -4958,52 +4999,11 @@ fn route_control(
                 pointer_count += 1;
                 view.pointer_control(&control_bytes[..crate::cef_pointer::BYTES], fault)
             }
-            b"WLPR" => view.property_control(control_bytes, fault),
-            magic if magic == crate::cef_media_wire::MAGIC => {
+            Route::View(_, ViewControl::Properties) => view.property_control(control_bytes, fault),
+            Route::View(_, ViewControl::Media) => {
                 view.media_control(control_bytes, media_sampled, fault)
             }
-            b"WLHB" => {
-                if control_bytes.len() < 24 {
-                    break;
-                }
-                if control_bytes[4..20] != [0; 16] || control_bytes[20..24] != 1u32.to_le_bytes() {
-                    fault.replace(WebError::Limit("invalid host heartbeat"));
-                    ControlStep::Reject
-                } else {
-                    ControlStep::Next(24)
-                }
-            }
-            b"WLVP" => view.viewport_control(control_bytes, fault),
-            b"WLAS" => view.spectrum_control(control_bytes, fault),
-            _ => {
-                if control_bytes.len() < CONTROL_BYTES {
-                    break;
-                }
-                let data = &control_bytes[..CONTROL_BYTES];
-                if &data[..4] != b"WLCC" || data[20..24] != 1u32.to_le_bytes() {
-                    fault.replace(WebError::Browser("invalid CEF control header".into()));
-                    ControlStep::Reject
-                } else {
-                    let read_u32 = |offset| {
-                        u32::from_le_bytes([
-                            data[offset],
-                            data[offset + 1],
-                            data[offset + 2],
-                            data[offset + 3],
-                        ])
-                    };
-                    let width = read_u32(4);
-                    let height = read_u32(8);
-                    let mut generation = [0; 8];
-                    generation.copy_from_slice(&data[12..20]);
-                    if width == 0 && height == 0 {
-                        fault.stop();
-                    } else {
-                        view.resize_control(width, height, u64::from_le_bytes(generation), fault);
-                    }
-                    ControlStep::Next(CONTROL_BYTES)
-                }
-            }
+            Route::View(_, ViewControl::Viewport) => view.viewport_control(control_bytes, fault),
         };
         match step {
             ControlStep::Wait => break,
@@ -5037,6 +5037,7 @@ fn send_heartbeat(status: &mut File, last: &mut Instant, fault: &LoopFault<'_>) 
         width: 0,
         height: 0,
         payload: 0,
+        view: None,
     }
     .encode();
     match status.write(&header) {
@@ -5338,6 +5339,27 @@ fn with_host(view: &View, work: impl FnOnce(*mut cef_browser_host_t)) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn view_control_rejects_unknown_view() {
+        use crate::{CefViewId, cef_ipc};
+        let own = CefViewId::FIRST;
+        let other = own.next().unwrap();
+        let viewport = crate::CefViewport::new([64, 48], 120).unwrap();
+        assert_eq!(
+            super::addressed(own, &cef_ipc::viewport_control(own, viewport, 2)).unwrap(),
+            Some(cef_ipc::Route::View(own, cef_ipc::ViewControl::Viewport))
+        );
+        assert!(
+            super::addressed(own, &cef_ipc::viewport_control(other, viewport, 2)).is_err(),
+            "a control for a view the helper does not hold is never applied to its page"
+        );
+        assert_eq!(
+            super::addressed(own, &cef_ipc::stop()).unwrap(),
+            Some(cef_ipc::Route::Instance(cef_ipc::InstanceControl::Stop)),
+            "instance controls carry no view"
+        );
+        assert_eq!(super::addressed(own, b"WLVP\x02\0").unwrap(), None);
+    }
     #[test]
     fn helper_caps_windowless_frame_rate() {
         let cases = [(240, 60), (120, 60), (61, 60), (60, 60), (30, 30), (1, 1)];
@@ -5794,6 +5816,7 @@ mod tests {
                     width: 1,
                     height: 1,
                     payload: 0,
+                    view: None,
                 },
                 Pixels::Gpu(GpuPaint {
                     slot: leased_slot,
@@ -6230,6 +6253,7 @@ mod tests {
                 width: 1,
                 height: 1,
                 payload: 4,
+                view: None,
             },
             pixels: Pixels::Cpu(vec![0; 4]),
             force_cutoff,
@@ -6480,6 +6504,7 @@ mod tests {
                 width: 1,
                 height: 1,
                 payload: 4,
+                view: None,
             },
             pixels: Pixels::Cpu(vec![1, 2, 3, 255]),
             force_cutoff: 1,
@@ -6547,6 +6572,7 @@ mod tests {
                 width: 1,
                 height: 1,
                 payload: 4,
+                view: None,
             },
             pixels: Pixels::Cpu(vec![1, 2, 3, 255]),
             force_cutoff: 1,

@@ -132,11 +132,11 @@ fn real_host_packets_are_atomic_and_reconstruct_large_immutable_snapshot() {
     let mut packet = [0; crate::cef_property_wire::PACKET];
     let mut count = 0;
     loop {
-        let size = transfer.packet(&mut packet);
+        let size = transfer.packet(crate::CefViewId::FIRST, &mut packet);
         assert!(size <= 4096);
         let original = packet;
         // WouldBlock/Interrupted caller leaves transfer unchanged; retry is exact.
-        assert_eq!(transfer.packet(&mut packet), size);
+        assert_eq!(transfer.packet(crate::CefViewId::FIRST, &mut packet), size);
         assert_eq!(packet, original);
         let chunk = assembly
             .push(&packet[..size], Duration::ZERO)

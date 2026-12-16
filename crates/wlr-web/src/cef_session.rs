@@ -599,6 +599,8 @@ struct Instance {
 /// and the property and media transfers bound to its document.
 #[derive(Debug)]
 struct View {
+    /// Number the helper knows this page by.
+    id: crate::CefViewId,
     generation: u64,
     viewport: CefViewport,
     frames: Option<crate::cef_frames::FrameReceiver>,
@@ -853,8 +855,13 @@ impl CefInstance {
             CefLifetime::Continuous => None,
         };
         let (host, helper) = crate::cef_frames::pair()?;
-        let mut receiver =
-            crate::cef_frames::FrameReceiver::with_identity(host, epoch, instance, seed | 1);
+        let mut receiver = crate::cef_frames::FrameReceiver::with_identity(
+            host,
+            epoch,
+            instance,
+            crate::CefViewId::FIRST,
+            seed | 1,
+        );
         let (gpu_worker, gpu_writer) = if let Some(sink) = sink {
             let slots = Arc::new(Mutex::new(cef_gpu_frames::SlotTable::new(
                 seed | 1,
@@ -988,6 +995,7 @@ impl CefInstance {
                 priority: crate::cef_control::Priority::default(),
             },
             view: View {
+                id: crate::CefViewId::FIRST,
                 generation: seed | 1,
                 viewport,
                 frames: Some(receiver),
@@ -1520,7 +1528,7 @@ impl CefInstance {
         instance.open_systemd_events();
         let has_owner = instance.child.is_some() || instance.scope().is_some();
         if let Some(input) = instance.input.as_mut() {
-            let _ = input.write_all(&cef_ipc::control(0, 0, view.generation));
+            let _ = input.write_all(&cef_ipc::stop());
         }
         instance.input.take();
         let mut operational = None;
@@ -1905,9 +1913,11 @@ impl CefViewMut<'_> {
         if let Some(frames) = &mut self.view.frames {
             frames.resize_gpu(generation, viewport.physical_size());
         }
-        self.instance
-            .priority
-            .viewport(cef_ipc::viewport_control(viewport, generation));
+        self.instance.priority.viewport(cef_ipc::viewport_control(
+            self.view.id,
+            viewport,
+            generation,
+        ));
         self.instance.flush_priority(self.view)?;
         self.view.generation = generation;
         self.view.viewport = viewport;
@@ -1948,6 +1958,7 @@ impl Instance {
             || {
                 crate::CefDocumentState::Pending(crate::CefFrameIdentity::new(
                     self.id,
+                    view.id,
                     self.epoch,
                     view.generation,
                     0,
@@ -2258,7 +2269,10 @@ impl Instance {
         let elapsed = view
             .activity_clock_from
             .map_or(Duration::ZERO, |ready| now.saturating_duration_since(ready));
-        if let Some(control) = view.activity.control(self.started + elapsed)? {
+        if let Some(control) = view
+            .activity
+            .pending_control(view.id, self.started + elapsed)?
+        {
             self.priority.activity(control);
         }
         Ok(())
@@ -2270,7 +2284,7 @@ impl Instance {
         }
         if let Err(error) = view
             .pointer
-            .flush(self.input.as_mut().ok_or(WebError::Stopped)?)
+            .flush(view.id, self.input.as_mut().ok_or(WebError::Stopped)?)
         {
             if matches!(&error, WebError::Io(io) if io.kind() == ErrorKind::BrokenPipe) {
                 self.disconnected_since.get_or_insert_with(Instant::now);
@@ -2287,7 +2301,7 @@ impl Instance {
             let Some(transfer) = view.property_transfer.as_mut() else {
                 break;
             };
-            let size = transfer.packet(&mut packet);
+            let size = transfer.packet(view.id, &mut packet);
             match self
                 .input
                 .as_mut()
@@ -2337,7 +2351,7 @@ impl Instance {
         // Send at most one small packet into an empty pipe. This reserves
         // space for the next urgent control even on a one-page Linux pipe.
         let idle = rustix::io::ioctl_fionread(&*input).is_ok_and(|bytes| bytes == 0);
-        match view.media.try_write(now, idle, input) {
+        match view.media.try_write(view.id, now, idle, input) {
             Err(WebError::Io(error)) if error.kind() == ErrorKind::BrokenPipe => {
                 self.disconnected_since.get_or_insert(now);
                 Ok(())
@@ -2438,6 +2452,9 @@ impl Instance {
             let header = Header::decode(&bytes)?;
             if retiring && !matches!(header.kind, 2 | 7) {
                 continue;
+            }
+            if header.view.is_some_and(|addressed| addressed != view.id) {
+                return Err(WebError::Limit("CEF status for an unknown view"));
             }
             match header.kind {
                 2 if !self.caps_verified => {
@@ -2741,8 +2758,7 @@ impl Instance {
         }
         if exited.is_none() && now.duration_since(self.heartbeat_sent) >= Duration::from_millis(500)
         {
-            let mut message = cef_ipc::control(0, 0, 0);
-            message[..4].copy_from_slice(b"WLHB");
+            let message = cef_ipc::heartbeat();
             match self
                 .input
                 .as_mut()
@@ -4433,6 +4449,7 @@ impl CefInstance {
                 priority: crate::cef_control::Priority::default(),
             },
             view: View {
+                id: crate::CefViewId::FIRST,
                 generation: 1,
                 viewport: CefViewport::new([1, 1], 120).expect("1x1 at 120 Hz is a valid viewport"),
                 frames: None,
@@ -5318,7 +5335,11 @@ mod activity_pcm_tests {
             .view
             .activity
             .request(crate::CefBrowserActivity::Paused);
-        owner.view.activity.control(Instant::now()).unwrap();
+        owner
+            .view
+            .activity
+            .pending_control(owner.view.id, Instant::now())
+            .unwrap();
         let packet = |sequence, nanos| Header {
             kind: 4,
             generation: 9,
@@ -5327,6 +5348,7 @@ mod activity_pcm_tests {
             width: 48000,
             height: 2,
             payload: 16,
+            view: None,
         };
         owner.instance.pcm_payload = vec![0; 16];
         owner

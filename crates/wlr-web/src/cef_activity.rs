@@ -1,5 +1,5 @@
 //! Session-local browser activity tickets, independent of presentation and FFT state.
-use crate::WebError;
+use crate::{CefViewId, WebError};
 use std::time::{Duration, Instant};
 
 /// Requested lifecycle of one isolated CEF browser, never a global engine switch.
@@ -22,6 +22,8 @@ pub enum CefBrowserActivityStatus {
     /// Active is requested but its fresh-output fence has not completed.
     Resuming,
 }
+/// `WLBA`: signature, view, version, serial, paused flag.
+pub(crate) const CONTROL_BYTES: usize = 28;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Reply {
     pub serial: u64,
@@ -81,7 +83,11 @@ impl Host {
     pub fn active(&self) -> bool {
         self.status() == CefBrowserActivityStatus::Active
     }
-    pub fn control(&mut self, now: Instant) -> Result<Option<[u8; 24]>, WebError> {
+    pub fn pending_control(
+        &mut self,
+        view: CefViewId,
+        now: Instant,
+    ) -> Result<Option<[u8; CONTROL_BYTES]>, WebError> {
         if self.inflight.is_some_and(|(_, _, sent)| {
             now.saturating_duration_since(sent) >= Duration::from_secs(5)
         }) {
@@ -97,11 +103,12 @@ impl Host {
             .checked_add(1)
             .ok_or(WebError::Limit("browser activity serial exhausted"))?;
         self.inflight = Some((self.next, self.desired, now));
-        let mut bytes = [0; 24];
+        let mut bytes = [0; CONTROL_BYTES];
         bytes[..4].copy_from_slice(b"WLBA");
-        bytes[4..8].copy_from_slice(&1u32.to_le_bytes());
-        bytes[8..16].copy_from_slice(&self.next.to_le_bytes());
-        bytes[16..24]
+        crate::cef_ipc::put_view(&mut bytes, view);
+        bytes[8..12].copy_from_slice(&2u32.to_le_bytes());
+        bytes[12..20].copy_from_slice(&self.next.to_le_bytes());
+        bytes[20..28]
             .copy_from_slice(&u64::from(self.desired == CefBrowserActivity::Paused).to_le_bytes());
         Ok(Some(bytes))
     }
@@ -133,7 +140,7 @@ mod tests {
         let mut host = Host::default();
         assert!(host.accepts_spectrum_capture(now));
         host.request_at(CefBrowserActivity::Paused, now + Duration::from_millis(1));
-        host.control(now).unwrap();
+        host.pending_control(CefViewId::FIRST, now).unwrap();
         host.acknowledge(Reply {
             serial: 1,
             paused: true,
@@ -142,7 +149,7 @@ mod tests {
         })
         .unwrap();
         host.request_at(CefBrowserActivity::Active, now + Duration::from_millis(2));
-        host.control(now).unwrap();
+        host.pending_control(CefViewId::FIRST, now).unwrap();
         host.acknowledge(Reply {
             serial: 2,
             paused: false,
@@ -167,10 +174,20 @@ mod tests {
         let mut state = Host::default();
         state.request(CefBrowserActivity::Paused);
         assert!(!state.active());
-        assert!(state.control(now).unwrap().is_some());
+        assert!(
+            state
+                .pending_control(CefViewId::FIRST, now)
+                .unwrap()
+                .is_some()
+        );
         state.request(CefBrowserActivity::Active);
         assert_eq!(state.status(), CefBrowserActivityStatus::Resuming);
-        assert!(state.control(now).unwrap().is_none());
+        assert!(
+            state
+                .pending_control(CefViewId::FIRST, now)
+                .unwrap()
+                .is_none()
+        );
         assert!(
             state
                 .acknowledge(Reply {
@@ -190,11 +207,20 @@ mod tests {
             })
             .unwrap();
         assert!(!state.active());
-        assert!(state.control(now).unwrap().is_some());
+        assert!(
+            state
+                .pending_control(CefViewId::FIRST, now)
+                .unwrap()
+                .is_some()
+        );
         let mut timeout = Host::default();
         timeout.request(CefBrowserActivity::Paused);
-        timeout.control(now).unwrap();
-        assert!(timeout.control(now + Duration::from_secs(5)).is_err());
+        timeout.pending_control(CefViewId::FIRST, now).unwrap();
+        assert!(
+            timeout
+                .pending_control(CefViewId::FIRST, now + Duration::from_secs(5))
+                .is_err()
+        );
         assert_eq!(timeout.status(), CefBrowserActivityStatus::Pausing);
         state
             .acknowledge(Reply {

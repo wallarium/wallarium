@@ -108,6 +108,7 @@ impl Peer {
             width: 0,
             height: 0,
             payload: 0,
+            view: None,
         }
     }
     fn final_record(
@@ -133,6 +134,7 @@ impl Peer {
             width: 0,
             height: 0,
             payload: 0,
+            view: None,
         }
     }
     fn kill_wrapper(&mut self) {
@@ -149,6 +151,7 @@ impl Peer {
             width: 0,
             height: 0,
             payload: 0,
+            view: None,
         }
     }
     fn heartbeat() -> Header {
@@ -160,6 +163,7 @@ impl Peer {
             width: 0,
             height: 0,
             payload: 0,
+            view: None,
         }
     }
     fn health(&mut self, millis: u64) -> Result<(), WebError> {
@@ -246,6 +250,7 @@ fn fatal_final_in_the_last_status_read_suppresses_queued_ready() {
                 width: 1,
                 height: 1,
                 payload: 4,
+                view: None,
             },
             crate::cef_frames::Pixels::Cpu(vec![0, 0, 0, 255]),
             crate::cef_damage::Damage::Full,
@@ -369,6 +374,7 @@ fn systemd_final_after_reap_can_supply_counts_before_verified_ready() {
             width: 0,
             height: 0,
             payload: 0,
+            view: None,
         });
         peer.send(Peer::heartbeat());
         peer.send(peer.final_record(0, 8, true, if exhausted { 15 } else { 9 }, counts));
@@ -854,7 +860,11 @@ fn pending_real_priority_does_not_preempt_buffered_final_on_closed_control() {
     peer.owner
         .instance
         .priority
-        .viewport(cef_ipc::viewport_control(peer.owner.view.viewport, 2));
+        .viewport(cef_ipc::viewport_control(
+            peer.owner.view.id,
+            peer.owner.view.viewport,
+            2,
+        ));
     peer.close_control();
     peer.send(peer.final_record(0, 7, false, 0, [1; 3]));
     assert!(peer.owner.view_mut().poll_frame().is_err());
@@ -948,7 +958,11 @@ fn valid_closing_skips_pending_outgoing_and_direct_sample_failure_has_no_retry_t
     peer.owner
         .instance
         .priority
-        .viewport(cef_ipc::viewport_control(peer.owner.view.viewport, 2));
+        .viewport(cef_ipc::viewport_control(
+            peer.owner.view.id,
+            peer.owner.view.viewport,
+            2,
+        ));
     peer.close_control();
     peer.send(peer.closing(kernel + 2_000_000_000, 3));
     assert!(peer.poll_pending(false).unwrap());
@@ -970,6 +984,7 @@ fn pcm_header() -> Header {
         width: 48000,
         height: 1,
         payload: 8,
+        view: None,
     }
 }
 #[test]
@@ -1263,5 +1278,34 @@ fn deferred_final_rejects_late_completed_pcm_in_frame_and_audio_poll() {
             assert!(peer.owner.instance.terminal.is_some());
             peer.retire();
         }
+    }
+}
+/// A property or activity status names the view it answers; a number the host
+/// never gave out is a protocol violation, not an answer for the only view.
+#[test]
+fn status_for_an_unknown_view_is_rejected() {
+    for kind in [6, 8] {
+        let mut peer = Peer::new();
+        let foreign = peer.owner.view.id.next().unwrap();
+        peer.send(Header {
+            kind,
+            generation: 1,
+            sequence: 1,
+            nanos: if kind == 6 { 1 } else { 0 },
+            width: 0,
+            height: 0,
+            payload: 0,
+            view: Some(foreign),
+        });
+        let health = peer.health(0);
+        assert!(
+            matches!(
+                health,
+                Err(WebError::Limit("CEF status for an unknown view"))
+            ),
+            "kind {kind}: {health:?}"
+        );
+        assert_eq!(peer.owner.recovery_reason(), None);
+        peer.retire();
     }
 }

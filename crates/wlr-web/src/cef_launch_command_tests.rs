@@ -606,6 +606,7 @@ fn gpu_fault_status_requires_an_approved_final_to_select_cpu() {
                         width: 0,
                         height: 0,
                         payload: 0,
+                        view: None,
                     }
                     .encode(),
                 )
@@ -639,6 +640,7 @@ fn gpu_fault_status_requires_an_approved_final_to_select_cpu() {
                             width: 0,
                             height: 0,
                             payload: 0,
+                            view: None,
                         }
                         .encode(),
                     )
@@ -690,8 +692,13 @@ fn gpu_owner(
     });
     let slots = Arc::new(Mutex::new(cef_gpu_frames::SlotTable::new(1, [1, 1])));
     let (host, frame_peer) = crate::cef_frames::pair().unwrap();
-    let mut receiver =
-        crate::cef_frames::FrameReceiver::with_identity(host, 0, owner.instance.id, 1);
+    let mut receiver = crate::cef_frames::FrameReceiver::with_identity(
+        host,
+        0,
+        owner.instance.id,
+        owner.view.id,
+        1,
+    );
     receiver.allow_gpu(Arc::clone(&slots));
     owner.view.frames = Some(receiver);
     let (host, copy_peer) = crate::cef_frames::pair().unwrap();
@@ -717,6 +724,7 @@ fn status_heartbeat() -> Header {
         width: 0,
         height: 0,
         payload: 0,
+        view: None,
     }
 }
 
@@ -736,6 +744,7 @@ fn child_exit_final(pid: u32, code: u64, pids_bits: u64) -> Header {
         width: 0,
         height: 0,
         payload: 0,
+        view: None,
     }
 }
 
@@ -1018,6 +1027,7 @@ fn queue_startup_paints(
                     width: 1,
                     height: 1,
                     payload: 4,
+                    view: None,
                 },
                 crate::cef_frames::Pixels::Cpu(vec![0, 0, 0, 255]),
                 crate::cef_damage::Damage::Full,
@@ -1073,6 +1083,7 @@ fn queued_gpu_frame_at_the_startup_deadline_keeps_acceleration_after_cpu_seed() 
         width: 1,
         height: 1,
         payload: 4,
+        view: None,
     };
     sender.begin(seed_header, vec![0x7f; 4]).unwrap();
     send_paint(&mut sender, seed_header.sequence);
@@ -1160,6 +1171,7 @@ fn first_frame_queued_at_the_accelerated_deadline_survives_audio_polling() {
                 width,
                 height,
                 payload: size as u32,
+                view: None,
             },
             vec![0x7f; size],
         )
@@ -1265,6 +1277,7 @@ fn accelerated_startup_timeout_after_delivering_cpu_capture_keeps_the_session() 
             width: 1,
             height: 1,
             payload: 4,
+            view: None,
         };
         sender.begin(paint, vec![0, 0, 0, 255]).unwrap();
         for _ in 0..4 {
@@ -1310,6 +1323,7 @@ fn first_paint_received_while_paused_keeps_the_session_past_startup_deadline() {
                 host,
                 owner.epoch(),
                 owner.instance.id,
+                owner.view.id,
                 owner.view.generation,
             ));
             (owner, frame_peer, None)
@@ -1338,6 +1352,7 @@ fn first_paint_received_while_paused_keeps_the_session_past_startup_deadline() {
                 width: 1,
                 height: 1,
                 payload: 4,
+                view: None,
             };
             sender.begin(paint, vec![0, 0, 0, 255]).unwrap();
             send_paint(&mut sender, sequence);
@@ -1433,6 +1448,7 @@ fn activity_ack(serial: u64, paused: bool) -> [u8; HEADER_BYTES] {
         width: 0,
         height: u32::from(paused),
         payload: 0,
+        view: Some(crate::CefViewId::FIRST),
     }
     .encode()
 }
@@ -1477,6 +1493,7 @@ fn first_gpu_paint_while_pausing_prevents_startup_timeout_and_cpu_fallback() {
                     width: 1,
                     height: 1,
                     payload: 0,
+                    view: None,
                 },
                 Pixels::Gpu(GpuPaint {
                     slot: request.slot,
@@ -1543,6 +1560,7 @@ fn pausing_cpu_owner(
         host,
         owner.epoch(),
         owner.instance.id,
+        owner.view.id,
         owner.view.generation,
     ));
     owner.instance.first_paint = first_paint;
@@ -1587,6 +1605,7 @@ fn first_ready_frame_starts_the_activity_ack_clock() {
         width: 1,
         height: 1,
         payload: 4,
+        view: None,
     };
     sender
         .begin_view_damage(
@@ -1708,6 +1727,7 @@ fn resumed_startup_owner(
             host,
             owner.epoch(),
             owner.instance.id,
+            owner.view.id,
             owner.view.generation,
         ));
         (owner, frame_peer, None)
@@ -1734,6 +1754,7 @@ fn resumed_startup_owner(
             width: 0,
             height: u32::from(paused),
             payload: 0,
+            view: Some(crate::CefViewId::FIRST),
         }
         .encode()
     };
@@ -1790,6 +1811,7 @@ fn first_paint_can_arrive_after_a_pause_beyond_the_startup_deadline() {
             width: 1,
             height: 1,
             payload: 4,
+            view: None,
         };
         sender.begin(paint, vec![0, 0, 0, 255]).unwrap();
         let until = Instant::now() + Duration::from_secs(1);
@@ -2048,6 +2070,7 @@ fn frame_peer_close_after_ready_waits_for_final_before_selecting_cpu() {
                     width: 1,
                     height: 1,
                     payload: 0,
+                    view: None,
                 },
                 Pixels::Gpu(GpuPaint {
                     slot: request.slot,
@@ -2245,6 +2268,7 @@ fn sink_import_refusal_reports_the_sink_error_without_an_authorizing_final() {
                 width: 0,
                 height: 0,
                 payload: 0,
+                view: None,
             }
             .encode(),
         )

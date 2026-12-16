@@ -7,14 +7,20 @@ use std::{
     time::Duration,
 };
 
-use crate::WebError;
+use crate::{CefViewId, WebError};
 
 pub(crate) const HEADER_BYTES: usize = 64;
-pub(crate) const CONTROL_BYTES: usize = 24;
+/// `WLHB` and `WLST`: signature, version 1, zeros. They address the instance.
+pub(crate) const INSTANCE_CONTROL_BYTES: usize = 24;
+/// `WLVP`: signature, view, CSS extent, generation, version, scale, zero.
+pub(crate) const VIEWPORT_BYTES: usize = 36;
+/// Messages addressing one view carry its number right after the signature.
+pub(crate) const VIEW_ADDRESS_END: usize = 8;
 pub(crate) const MAX_WIDTH: u32 = 8192;
 pub(crate) const MAX_HEIGHT: u32 = 8192;
 pub(crate) const MAX_FRAME_BYTES: usize = 16 * 1024 * 1024 * 4;
-const MAGIC: [u8; 8] = *b"WLCEF\0\0\x01";
+const MAGIC: [u8; 8] = *b"WLCEF\0\0\x02";
+const VERSION: u16 = 2;
 
 /// A CEF paint copied into host-owned top-left BGRA8 bytes or a GPU slot.
 /// RGB is encoded sRGB; this initial profile uses an opaque background and alpha.
@@ -251,12 +257,14 @@ pub(crate) struct Header {
     pub width: u32,
     pub height: u32,
     pub payload: u32,
+    /// The view a property (6) or activity (8) status answers; no other status has one.
+    pub view: Option<CefViewId>,
 }
 impl Header {
     pub fn encode(self) -> [u8; HEADER_BYTES] {
         let mut data = [0; HEADER_BYTES];
         data[..8].copy_from_slice(&MAGIC);
-        data[8..10].copy_from_slice(&1u16.to_le_bytes());
+        data[8..10].copy_from_slice(&VERSION.to_le_bytes());
         data[10..12].copy_from_slice(&self.kind.to_le_bytes());
         data[12..16].copy_from_slice(&(HEADER_BYTES as u32).to_le_bytes());
         data[16..24].copy_from_slice(&self.generation.to_le_bytes());
@@ -273,6 +281,8 @@ impl Header {
             data[48..52].copy_from_slice(&8u32.to_le_bytes()); // stereo frame bytes
             data[56..60].copy_from_slice(&2u32.to_le_bytes()); // f32 little-endian
             data[60..64].copy_from_slice(&2u32.to_le_bytes()); // two channels
+        } else if let Some(view) = self.view {
+            data[56..60].copy_from_slice(&view.get().to_le_bytes());
         }
         data
     }
@@ -292,19 +302,26 @@ impl Header {
             value.copy_from_slice(&data[offset..offset + 8]);
             u64::from_le_bytes(value)
         };
-        if data[..8] != MAGIC || u16_at(8) != 1 || u32_at(12) != HEADER_BYTES as u32 {
+        if data[..8] != MAGIC || u16_at(8) != VERSION || u32_at(12) != HEADER_BYTES as u32 {
             return Err(WebError::Browser(
                 "invalid CEF IPC magic/version/header length".into(),
             ));
         }
+        let kind = u16_at(10);
         let header = Self {
-            kind: u16_at(10),
+            kind,
             generation: u64_at(16),
             sequence: u64_at(24),
             nanos: u64_at(32),
             width: u32_at(40),
             height: u32_at(44),
             payload: u32_at(52),
+            view: match kind {
+                6 | 8 => Some(CefViewId::from_wire(u32_at(56)).ok_or_else(|| {
+                    WebError::Browser("CEF property or activity status without a view".into())
+                })?),
+                _ => None,
+            },
         };
         match header.kind {
             1 => {
@@ -330,7 +347,6 @@ impl Header {
                 && header.height <= 1
                 && header.sequence != 0
                 && u32_at(48) == 0
-                && u32_at(56) == 0
                 && u32_at(60) == 0 => {}
             6 if header.payload == 0
                 && header.width == 0
@@ -339,7 +355,6 @@ impl Header {
                 && header.sequence != 0
                 && matches!(header.nanos, 1 | 2)
                 && u32_at(48) == 0
-                && u32_at(56) == 0
                 && u32_at(60) == 0 => {}
             7 if header.payload == 0
                 && header.width == 0
@@ -360,7 +375,11 @@ impl Header {
                     && u32_at(56) == 0
                     && u32_at(60) == 0
                     && crate::cef_gpu_frames::CopyFault::decode(header.sequence).is_some() => {}
-            2 | 3 | 5 if header.payload == 0 && header.width == 0 && header.height == 0 => {}
+            2 | 3 | 5
+                if header.payload == 0
+                    && header.width == 0
+                    && header.height == 0
+                    && u32_at(56) == 0 => {}
             _ => {
                 return Err(WebError::Browser(
                     "invalid CEF IPC message kind or control payload".into(),
@@ -385,25 +404,107 @@ pub(crate) fn frame_bytes(width: u32, height: u32) -> Result<usize, WebError> {
     Ok(width as usize * height as usize * 4)
 }
 
-pub(crate) fn viewport_control(viewport: crate::CefViewport, generation: u64) -> [u8; 32] {
-    let mut data = [0; 32];
+/// Writes the number of the addressed view right after the signature.
+pub(crate) fn put_view(message: &mut [u8], view: CefViewId) {
+    message[4..VIEW_ADDRESS_END].copy_from_slice(&view.get().to_le_bytes());
+}
+
+/// Reads the number of the addressed view of a message at least
+/// [`VIEW_ADDRESS_END`] bytes long.
+pub(crate) fn view_at(message: &[u8]) -> Result<CefViewId, WebError> {
+    let mut value = [0; 4];
+    value.copy_from_slice(&message[4..VIEW_ADDRESS_END]);
+    CefViewId::from_wire(u32::from_le_bytes(value))
+        .ok_or(WebError::Limit("CEF control addresses view 0"))
+}
+
+/// A host control that concerns the whole instance.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum InstanceControl {
+    /// `WLHB`: host liveness.
+    Heartbeat,
+    /// `WLAS`: audio spectrum levels shared by every view.
+    Spectrum,
+    /// `WLST`: stop the instance.
+    Stop,
+}
+
+/// A host control that concerns one view.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ViewControl {
+    /// `WLVP`: scaled viewport.
+    Viewport,
+    /// `WLBA`: browser activity request.
+    Activity,
+    /// `WLPT`: pointer record.
+    Pointer,
+    /// `WLPR`: user property chunk.
+    Properties,
+    /// `WLMD`: media chunk.
+    Media,
+}
+
+/// The addressee of the control at the head of the helper's buffer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Route {
+    Instance(InstanceControl),
+    View(CefViewId, ViewControl),
+}
+
+/// Reads the addressee of the control at the head of `control`. `None` means the
+/// signature or the view number has not fully arrived yet.
+pub(crate) fn route(control: &[u8]) -> Result<Option<Route>, WebError> {
+    let Some(magic) = control.first_chunk::<4>() else {
+        return Ok(None);
+    };
+    let message = match magic {
+        b"WLHB" => return Ok(Some(Route::Instance(InstanceControl::Heartbeat))),
+        b"WLAS" => return Ok(Some(Route::Instance(InstanceControl::Spectrum))),
+        b"WLST" => return Ok(Some(Route::Instance(InstanceControl::Stop))),
+        b"WLVP" => ViewControl::Viewport,
+        b"WLBA" => ViewControl::Activity,
+        b"WLPT" => ViewControl::Pointer,
+        b"WLPR" => ViewControl::Properties,
+        magic if magic == crate::cef_media_wire::MAGIC => ViewControl::Media,
+        _ => return Err(WebError::Browser("invalid CEF control header".into())),
+    };
+    if control.len() < VIEW_ADDRESS_END {
+        return Ok(None);
+    }
+    Ok(Some(Route::View(view_at(control)?, message)))
+}
+
+pub(crate) fn viewport_control(
+    view: CefViewId,
+    viewport: crate::CefViewport,
+    generation: u64,
+) -> [u8; VIEWPORT_BYTES] {
+    let mut data = [0; VIEWPORT_BYTES];
     data[..4].copy_from_slice(b"WLVP");
-    data[4..8].copy_from_slice(&viewport.css_size()[0].to_le_bytes());
-    data[8..12].copy_from_slice(&viewport.css_size()[1].to_le_bytes());
-    data[12..20].copy_from_slice(&generation.to_le_bytes());
-    data[20..24].copy_from_slice(&1u32.to_le_bytes());
-    data[24..28].copy_from_slice(&viewport.scale120().to_le_bytes());
+    put_view(&mut data, view);
+    data[8..12].copy_from_slice(&viewport.css_size()[0].to_le_bytes());
+    data[12..16].copy_from_slice(&viewport.css_size()[1].to_le_bytes());
+    data[16..24].copy_from_slice(&generation.to_le_bytes());
+    data[24..28].copy_from_slice(&2u32.to_le_bytes());
+    data[28..32].copy_from_slice(&viewport.scale120().to_le_bytes());
     data
 }
 
-pub(crate) fn control(width: u32, height: u32, generation: u64) -> [u8; CONTROL_BYTES] {
-    let mut data = [0; CONTROL_BYTES];
-    data[..4].copy_from_slice(b"WLCC");
-    data[4..8].copy_from_slice(&width.to_le_bytes());
-    data[8..12].copy_from_slice(&height.to_le_bytes());
-    data[12..20].copy_from_slice(&generation.to_le_bytes());
-    data[20..24].copy_from_slice(&1u32.to_le_bytes());
+fn instance_control(magic: &[u8; 4]) -> [u8; INSTANCE_CONTROL_BYTES] {
+    let mut data = [0; INSTANCE_CONTROL_BYTES];
+    data[..4].copy_from_slice(magic);
+    data[4..8].copy_from_slice(&1u32.to_le_bytes());
     data
+}
+
+/// `WLHB`: the host is alive.
+pub(crate) fn heartbeat() -> [u8; INSTANCE_CONTROL_BYTES] {
+    instance_control(b"WLHB")
+}
+
+/// `WLST`: stop the instance and every view in it.
+pub(crate) fn stop() -> [u8; INSTANCE_CONTROL_BYTES] {
+    instance_control(b"WLST")
 }
 
 #[cfg(test)]
@@ -419,6 +520,7 @@ mod tests {
             width: 128,
             height: 96,
             payload: 128 * 96 * 4,
+            view: None,
         }
         .encode();
         assert_eq!(Header::decode(&valid).expect("valid header").sequence, 7);
@@ -442,6 +544,7 @@ mod tests {
             width: 48000,
             height: 1024,
             payload: 8192,
+            view: None,
         }
         .encode();
         assert_eq!(
@@ -464,11 +567,173 @@ mod tests {
             width: 48000,
             height: 4097,
             payload: 4097 * 8,
+            view: None,
         }
         .encode();
         assert!(
             Header::decode(&oversized).is_err(),
             "CEF callback block cap enforced before allocation"
+        );
+    }
+
+    fn every_view_message(view: CefViewId) -> Vec<(ViewControl, Vec<u8>)> {
+        let viewport = crate::CefViewport::new([320, 200], 120).unwrap();
+        let mut activity = crate::cef_activity::Host::default();
+        activity.request(crate::CefBrowserActivity::Paused);
+        let activity = activity
+            .pending_control(view, std::time::Instant::now())
+            .unwrap()
+            .unwrap();
+        let pointer = crate::cef_pointer::Record {
+            target: crate::cef_pointer::Target {
+                epoch: 0,
+                generation: 1,
+                document: 1,
+            },
+            ordinal: 1,
+            kind: 0,
+            x: 1,
+            y: 1,
+            buttons: 0,
+        }
+        .encode(view);
+        let project = std::env::temp_dir().join(format!("wlr-ipc-view-{}", std::process::id()));
+        std::fs::create_dir_all(&project).unwrap();
+        std::fs::write(
+            project.join("project.json"),
+            br#"{"type":"web","file":"index.html","general":{"properties":{"a":{"type":"bool","value":true}}}}"#,
+        )
+        .unwrap();
+        let snapshot = wlr_content::load_project(&project)
+            .unwrap()
+            .property_snapshot()
+            .unwrap();
+        std::fs::remove_dir_all(&project).unwrap();
+        let properties = std::sync::Arc::new(
+            crate::cef_properties::UserProperties::from_snapshot(&snapshot).unwrap(),
+        );
+        let mut property = [0; crate::cef_property_wire::PACKET];
+        let size =
+            crate::cef_property_wire::Transfer::new(1, properties).packet(view, &mut property);
+        let mut media = crate::cef_media_wire::Sender::default();
+        media.offer(crate::CefMediaSnapshot::default()).unwrap();
+        let mut media_packet = Vec::new();
+        media
+            .try_write(view, std::time::Instant::now(), true, &mut media_packet)
+            .unwrap();
+        vec![
+            (
+                ViewControl::Viewport,
+                viewport_control(view, viewport, 2).to_vec(),
+            ),
+            (ViewControl::Activity, activity.to_vec()),
+            (ViewControl::Pointer, pointer.to_vec()),
+            (ViewControl::Properties, property[..size].to_vec()),
+            (ViewControl::Media, media_packet),
+        ]
+    }
+
+    #[test]
+    fn view_address_round_trips_in_every_view_message() {
+        for view in [CefViewId::FIRST, CefViewId::FIRST.next().unwrap()] {
+            for (control, message) in every_view_message(view) {
+                assert_eq!(
+                    route(&message).unwrap(),
+                    Some(Route::View(view, control)),
+                    "{control:?}"
+                );
+                assert_eq!(
+                    route(&message[..VIEW_ADDRESS_END - 1]).unwrap(),
+                    None,
+                    "{control:?}: a partial address waits for the rest"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn view_address_rejects_zero_view() {
+        for (control, mut message) in every_view_message(CefViewId::FIRST) {
+            message[4..VIEW_ADDRESS_END].fill(0);
+            assert!(route(&message).is_err(), "{control:?}");
+        }
+    }
+
+    #[test]
+    fn instance_messages_carry_no_view() {
+        let spectrum = crate::audio::spectrum_control(
+            &[0.0; 128],
+            1,
+            Duration::ZERO,
+            crate::AudioState::Running,
+            false,
+        );
+        for (control, message) in [
+            (InstanceControl::Heartbeat, heartbeat().as_slice()),
+            (InstanceControl::Stop, stop().as_slice()),
+            (InstanceControl::Spectrum, spectrum.as_slice()),
+        ] {
+            assert_eq!(
+                route(&message[..4]).unwrap(),
+                Some(Route::Instance(control)),
+                "the signature alone addresses the instance"
+            );
+        }
+        assert_eq!(&heartbeat()[..4], b"WLHB");
+        assert_eq!(heartbeat()[8..], [0; INSTANCE_CONTROL_BYTES - 8]);
+        assert!(route(b"WLZZ").is_err(), "no other control exists");
+    }
+
+    #[test]
+    fn status_header_requires_view_only_for_property_and_activity() {
+        let status = |kind, view| Header {
+            kind,
+            generation: 1,
+            sequence: 1,
+            nanos: if kind == 6 { 1 } else { 0 },
+            width: 0,
+            height: 0,
+            payload: 0,
+            view,
+        };
+        let second = CefViewId::FIRST.next().unwrap();
+        for kind in [6, 8] {
+            let addressed = status(kind, Some(second));
+            assert_eq!(Header::decode(&addressed.encode()).unwrap(), addressed);
+            assert!(
+                Header::decode(&status(kind, None).encode()).is_err(),
+                "kind {kind} needs the view it answers"
+            );
+        }
+        for kind in [2, 3, 5] {
+            let instance = status(kind, None);
+            assert_eq!(Header::decode(&instance.encode()).unwrap(), instance);
+            let mut addressed = instance.encode();
+            addressed[56..60].copy_from_slice(&1u32.to_le_bytes());
+            assert!(
+                Header::decode(&addressed).is_err(),
+                "kind {kind} belongs to the instance"
+            );
+        }
+        let mut old = status(8, Some(CefViewId::FIRST)).encode();
+        old[7] = 1;
+        old[8..10].copy_from_slice(&1u16.to_le_bytes());
+        assert!(
+            Header::decode(&old).is_err(),
+            "no previous protocol version"
+        );
+    }
+
+    #[test]
+    fn stop_control_is_its_own_message() {
+        let stop = stop();
+        assert_eq!(&stop[..4], b"WLST");
+        assert_eq!(stop[4..8], 1u32.to_le_bytes());
+        assert_eq!(stop[8..], [0; INSTANCE_CONTROL_BYTES - 8]);
+        assert_ne!(stop, heartbeat());
+        assert_eq!(
+            route(&stop).unwrap(),
+            Some(Route::Instance(InstanceControl::Stop))
         );
     }
 }

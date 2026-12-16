@@ -5,12 +5,13 @@ use std::{
 };
 
 use crate::{
-    WebError,
+    CefViewId, WebError,
     cef_media::{CefMediaSnapshot, MAX_BYTES},
 };
 
 pub(crate) const MAGIC: &[u8; 4] = b"WLMD";
-const HEADER: usize = 24;
+/// Signature, view, revision, total, offset, size.
+const HEADER: usize = 28;
 /// A packet written to an empty Linux pipe leaves at least half of PIPE_BUF
 /// available for small priority controls, including pause and stop.
 const PACKET: usize = 2048;
@@ -75,6 +76,7 @@ impl Sender {
     /// first packet of the newest available snapshot.
     pub fn try_write(
         &mut self,
+        view: CefViewId,
         now: Instant,
         idle: bool,
         pipe: &mut impl Write,
@@ -98,10 +100,11 @@ impl Sender {
         let size = body.len().min(DATA);
         let mut packet = [0; PACKET];
         packet[..4].copy_from_slice(MAGIC);
-        packet[4..12].copy_from_slice(&encoded.revision.to_le_bytes());
-        packet[12..16].copy_from_slice(&(encoded.bytes.len() as u32).to_le_bytes());
-        packet[16..20].copy_from_slice(&(active.offset as u32).to_le_bytes());
-        packet[20..24].copy_from_slice(&(size as u32).to_le_bytes());
+        crate::cef_ipc::put_view(&mut packet, view);
+        packet[8..16].copy_from_slice(&encoded.revision.to_le_bytes());
+        packet[16..20].copy_from_slice(&(encoded.bytes.len() as u32).to_le_bytes());
+        packet[20..24].copy_from_slice(&(active.offset as u32).to_le_bytes());
+        packet[24..28].copy_from_slice(&(size as u32).to_le_bytes());
         packet[HEADER..HEADER + size].copy_from_slice(&body[..size]);
         let count = HEADER + size;
         match pipe.write(&packet[..count]) {
@@ -177,7 +180,7 @@ impl Assembly {
         if input.len() < HEADER {
             return Ok(None);
         }
-        let revision = u64::from_le_bytes(input[4..12].try_into().expect("checked header"));
+        let revision = u64::from_le_bytes(input[8..16].try_into().expect("checked header"));
         let word = |offset| {
             u32::from_le_bytes(
                 input[offset..offset + 4]
@@ -185,7 +188,7 @@ impl Assembly {
                     .expect("checked header"),
             ) as usize
         };
-        let (total, offset, size) = (word(12), word(16), word(20));
+        let (total, offset, size) = (word(16), word(20), word(24));
         if &input[..4] != MAGIC || !(1..=DATA).contains(&size) {
             return Err(WebError::Limit("invalid media packet framing"));
         }

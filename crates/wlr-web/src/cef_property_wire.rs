@@ -1,7 +1,8 @@
 //! Private bounded host-control chunks. Each complete packet fits Linux PIPE_BUF.
-use crate::{WebError, cef_properties::MAX_BYTES};
+use crate::{CefViewId, WebError, cef_properties::MAX_BYTES};
 
-pub(crate) const HEADER: usize = 32;
+/// Signature, view, version, revision, total, offset, size, zero.
+pub(crate) const HEADER: usize = 36;
 pub(crate) const PACKET: usize = 4096;
 pub(crate) const PAYLOAD: usize = PACKET - HEADER;
 
@@ -25,16 +26,17 @@ impl Transfer {
     pub fn revision(&self) -> u64 {
         self.revision
     }
-    pub fn packet(&self, output: &mut [u8; PACKET]) -> usize {
+    pub fn packet(&self, view: CefViewId, output: &mut [u8; PACKET]) -> usize {
         let bytes = self.bytes.bytes();
         let size = (bytes.len() - self.offset).min(PAYLOAD);
         output.fill(0);
         output[..4].copy_from_slice(b"WLPR");
-        output[4..8].copy_from_slice(&1u32.to_le_bytes());
-        output[8..16].copy_from_slice(&self.revision.to_le_bytes());
-        output[16..20].copy_from_slice(&(bytes.len() as u32).to_le_bytes());
-        output[20..24].copy_from_slice(&(self.offset as u32).to_le_bytes());
-        output[24..28].copy_from_slice(&(size as u32).to_le_bytes());
+        crate::cef_ipc::put_view(output, view);
+        output[8..12].copy_from_slice(&2u32.to_le_bytes());
+        output[12..20].copy_from_slice(&self.revision.to_le_bytes());
+        output[20..24].copy_from_slice(&(bytes.len() as u32).to_le_bytes());
+        output[24..28].copy_from_slice(&(self.offset as u32).to_le_bytes());
+        output[28..32].copy_from_slice(&(size as u32).to_le_bytes());
         output[HEADER..HEADER + size].copy_from_slice(&bytes[self.offset..self.offset + size]);
         HEADER + size
     }
@@ -74,13 +76,13 @@ impl Assembly {
                     .expect("checked header"),
             )
         };
-        let revision = u64::from_le_bytes(input[8..16].try_into().expect("checked header"));
-        let total = word(16) as usize;
-        let offset = word(20) as usize;
-        let size = word(24) as usize;
+        let revision = u64::from_le_bytes(input[12..20].try_into().expect("checked header"));
+        let total = word(20) as usize;
+        let offset = word(24) as usize;
+        let size = word(28) as usize;
         if &input[..4] != b"WLPR"
-            || word(4) != 1
-            || word(28) != 0
+            || word(8) != 2
+            || word(32) != 0
             || revision == 0
             || revision <= self.complete
             || total == 0
@@ -136,9 +138,10 @@ mod tests {
     fn packet(rev: u64, total: usize, offset: usize, data: &[u8]) -> Vec<u8> {
         let mut out = vec![0; HEADER + data.len()];
         out[..4].copy_from_slice(b"WLPR");
-        out[4..8].copy_from_slice(&1u32.to_le_bytes());
-        out[8..16].copy_from_slice(&rev.to_le_bytes());
-        for (pos, value) in [(16, total), (20, offset), (24, data.len())] {
+        crate::cef_ipc::put_view(&mut out, CefViewId::FIRST);
+        out[8..12].copy_from_slice(&2u32.to_le_bytes());
+        out[12..20].copy_from_slice(&rev.to_le_bytes());
+        for (pos, value) in [(20, total), (24, offset), (28, data.len())] {
             out[pos..pos + 4].copy_from_slice(&(value as u32).to_le_bytes());
         }
         out[HEADER..].copy_from_slice(data);
@@ -207,7 +210,7 @@ mod tests {
             );
         }
         let mut invalid = packet(1, 2, 0, b"{}");
-        invalid[31] = 1;
+        invalid[HEADER - 1] = 1;
         assert!(
             Assembly::default()
                 .push(&invalid, std::time::Duration::ZERO)

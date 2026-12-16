@@ -95,6 +95,7 @@ impl Record {
             width: 0,
             height: 0,
             payload: 0,
+            view: None,
         }
     }
     fn decode(header: Header) -> Result<Self, WebError> {

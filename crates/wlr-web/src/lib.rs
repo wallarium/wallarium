@@ -34,8 +34,8 @@ mod cef_frames;
 mod cef_general;
 mod cef_identity;
 pub use cef_identity::{
-    CefDocumentState, CefFrameIdentity, CefInstanceId, CefUserPropertyState, DocumentRevision,
-    PropertyRevision,
+    CefDocumentState, CefFrameIdentity, CefInstanceId, CefUserPropertyState, CefViewId,
+    DocumentRevision, PropertyRevision,
 };
 #[cfg(target_os = "linux")]
 mod cef_imports;

@@ -75,6 +75,7 @@ impl PcmSender {
                     width: 48000,
                     height: self.packet_frames as u32,
                     payload: payload as u32,
+                    view: None,
                 };
                 self.wire.extend_from_slice(&header.encode());
                 for sample in &block.samples[*offset * 2..(*offset + self.packet_frames) * 2] {

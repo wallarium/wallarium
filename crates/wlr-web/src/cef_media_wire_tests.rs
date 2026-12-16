@@ -26,7 +26,9 @@ fn packet(sender: &mut Sender) -> Vec<u8> {
 
 fn packet_at(sender: &mut Sender, now: Instant) -> Vec<u8> {
     let mut packet = Vec::new();
-    sender.try_write(now, true, &mut packet).unwrap();
+    sender
+        .try_write(CefViewId::FIRST, now, true, &mut packet)
+        .unwrap();
     packet
 }
 
@@ -47,11 +49,12 @@ fn interleaved_property_and_media_packets_apply_only_when_complete() {
     let property_packet = |offset: u32, payload: &[u8]| {
         let mut bytes = vec![0; property::HEADER];
         bytes[..4].copy_from_slice(b"WLPR");
-        bytes[4..8].copy_from_slice(&1u32.to_le_bytes());
-        bytes[8..16].copy_from_slice(&27u64.to_le_bytes());
-        bytes[16..20].copy_from_slice(&6u32.to_le_bytes());
-        bytes[20..24].copy_from_slice(&offset.to_le_bytes());
-        bytes[24..28].copy_from_slice(&(payload.len() as u32).to_le_bytes());
+        crate::cef_ipc::put_view(&mut bytes, CefViewId::FIRST);
+        bytes[8..12].copy_from_slice(&2u32.to_le_bytes());
+        bytes[12..20].copy_from_slice(&27u64.to_le_bytes());
+        bytes[20..24].copy_from_slice(&6u32.to_le_bytes());
+        bytes[24..28].copy_from_slice(&offset.to_le_bytes());
+        bytes[28..32].copy_from_slice(&(payload.len() as u32).to_le_bytes());
         bytes.extend_from_slice(payload);
         bytes
     };
@@ -287,7 +290,7 @@ fn replacement_keeps_started_transfer_and_only_newest_unsent_revision() {
     sender.offer(snapshot(false)).unwrap();
     sender.offer(snapshot(true)).unwrap();
     let first = packet_at(&mut sender, now);
-    assert_eq!(first[4..12], 2_u64.to_le_bytes());
+    assert_eq!(first[8..16], 2_u64.to_le_bytes());
     assert!(push_packet(&mut media, &first, now).is_none());
 
     sender.offer(snapshot(true)).unwrap();
@@ -297,7 +300,7 @@ fn replacement_keeps_started_transfer_and_only_newest_unsent_revision() {
         loop {
             assert!(sender.pending(), "revision {revision} is still pending");
             let packet = packet_at(&mut sender, now);
-            assert_eq!(packet[4..12], revision.to_le_bytes());
+            assert_eq!(packet[8..16], revision.to_le_bytes());
             let update = push_packet(&mut media, &packet, now);
             if revision == 2 {
                 stale_packets.push(packet);
@@ -352,12 +355,18 @@ fn busy_pipe_preserves_started_transfer_behind_control() {
         error: Some(ErrorKind::WouldBlock),
         ..Default::default()
     };
-    sender.try_write(now, false, &mut writer).unwrap();
+    sender
+        .try_write(CefViewId::FIRST, now, false, &mut writer)
+        .unwrap();
     assert_eq!(writer.calls, 0, "nonempty pipe gets no media writes");
-    sender.try_write(now, true, &mut writer).unwrap();
+    sender
+        .try_write(CefViewId::FIRST, now, true, &mut writer)
+        .unwrap();
     assert_eq!(writer.calls, 1, "WouldBlock returns after a single write");
     writer.error = Some(ErrorKind::Interrupted);
-    sender.try_write(now, true, &mut writer).unwrap();
+    sender
+        .try_write(CefViewId::FIRST, now, true, &mut writer)
+        .unwrap();
     assert_eq!(writer.calls, 2, "Interrupted returns after a single write");
     assert!(writer.bytes.is_empty());
 
@@ -367,12 +376,14 @@ fn busy_pipe_preserves_started_transfer_behind_control() {
     let pause = b"WLBA";
     writer.write_all(pause).unwrap();
     while sender.pending() {
-        sender.try_write(now, true, &mut writer).unwrap();
+        sender
+            .try_write(CefViewId::FIRST, now, true, &mut writer)
+            .unwrap();
     }
     assert_eq!(&writer.bytes[..pause.len()], pause);
     let continuation = &writer.bytes[pause.len()..];
-    assert_eq!(continuation[4..12], 1_u64.to_le_bytes());
-    assert_eq!(continuation[16..20], (DATA as u32).to_le_bytes());
+    assert_eq!(continuation[8..16], 1_u64.to_le_bytes());
+    assert_eq!(continuation[20..24], (DATA as u32).to_le_bytes());
     let mut media = Assembly::default();
     assert!(push_packet(&mut media, &first, now).is_none());
     let mut completed = Vec::new();
@@ -401,11 +412,21 @@ fn partial_timeout_starts_the_newest_waiting_snapshot_from_its_first_packet() {
         ..Default::default()
     };
     sender
-        .try_write(now + Duration::from_millis(500), true, &mut blocked)
+        .try_write(
+            CefViewId::FIRST,
+            now + Duration::from_millis(500),
+            true,
+            &mut blocked,
+        )
         .unwrap();
     blocked.error = Some(ErrorKind::Interrupted);
     sender
-        .try_write(now + Duration::from_secs(1), true, &mut blocked)
+        .try_write(
+            CefViewId::FIRST,
+            now + Duration::from_secs(1),
+            true,
+            &mut blocked,
+        )
         .unwrap();
 
     let deadline = now + PARTIAL_TIMEOUT;
@@ -413,8 +434,8 @@ fn partial_timeout_starts_the_newest_waiting_snapshot_from_its_first_packet() {
     // The receiver expires only after the deadline, before reading the packet.
     let resumed = deadline + Duration::from_millis(1);
     media.expire(resumed);
-    assert_eq!(first[4..12], 2_u64.to_le_bytes());
-    assert_eq!(first[16..20], 0_u32.to_le_bytes());
+    assert_eq!(first[8..16], 2_u64.to_le_bytes());
+    assert_eq!(first[20..24], 0_u32.to_le_bytes());
     assert!(push_packet(&mut media, &first, resumed).is_none());
     let mut completed = Vec::new();
     while sender.pending() {

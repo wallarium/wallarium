@@ -1,6 +1,9 @@
 //! Host identity is observed protocol state, never a fabricated CEF document ID.
 use crate::WebError;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::{
+    num::NonZeroU32,
+    sync::atomic::{AtomicU64, Ordering},
+};
 
 /// Process-local identity of one browser instance; retained across helper recovery.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -20,6 +23,32 @@ impl CefInstanceId {
     /// Returns the diagnostic process-local counter; do not hash an identity into it.
     pub fn get(self) -> u64 {
         self.0
+    }
+}
+/// Number of one browser view within its instance. The first view is
+/// [`CefViewId::FIRST`]; numbers are assigned in order and never reused.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct CefViewId(NonZeroU32);
+impl CefViewId {
+    /// The view created by launching the instance.
+    pub const FIRST: Self = Self(NonZeroU32::MIN);
+    /// Wire value, never zero.
+    pub fn get(self) -> u32 {
+        self.0.get()
+    }
+    /// Number of the view created after this one.
+    ///
+    /// # Errors
+    /// `WebError::Limit` once the number space of the instance is exhausted.
+    pub fn next(self) -> Result<Self, WebError> {
+        self.0
+            .checked_add(1)
+            .map(Self)
+            .ok_or(WebError::Limit("CEF view number exhausted"))
+    }
+    /// Wire number; zero is not a view.
+    pub(crate) fn from_wire(value: u32) -> Option<Self> {
+        NonZeroU32::new(value).map(Self)
     }
 }
 /// Helper-observed main navigation/context association, independent of viewport.
@@ -98,6 +127,7 @@ impl CefUserPropertyState {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CefFrameIdentity {
     instance: CefInstanceId,
+    view: CefViewId,
     epoch: u64,
     generation: u64,
     document: DocumentRevision,
@@ -106,6 +136,7 @@ pub struct CefFrameIdentity {
 impl CefFrameIdentity {
     pub(crate) fn new(
         instance: CefInstanceId,
+        view: CefViewId,
         epoch: u64,
         generation: u64,
         document: u64,
@@ -113,6 +144,7 @@ impl CefFrameIdentity {
     ) -> Self {
         Self {
             instance,
+            view,
             epoch,
             generation,
             document: DocumentRevision(document),
@@ -122,6 +154,10 @@ impl CefFrameIdentity {
     /// Returns the browser instance, distinct even for two fresh epoch0 launches.
     pub fn instance(self) -> CefInstanceId {
         self.instance
+    }
+    /// Returns the view of the instance that painted these pixels.
+    pub fn view(self) -> CefViewId {
+        self.view
     }
     /// Returns the helper recovery epoch within this browser instance.
     pub fn transport_epoch(self) -> u64 {
@@ -181,6 +217,7 @@ impl ObservedDocument {
     pub(crate) fn pending(&mut self, identity: CefFrameIdentity) -> Result<(), WebError> {
         let old = self.state.identity();
         if identity.instance != old.instance
+            || identity.view != old.view
             || identity.epoch != old.epoch
             || identity.generation < old.generation
             || identity.document.0 < old.document.0
@@ -227,8 +264,8 @@ mod tests {
         let a = CefInstanceId::allocate(&counter).unwrap();
         let b = CefInstanceId::allocate(&counter).unwrap();
         assert_ne!(
-            CefFrameIdentity::new(a, 0, 1, 1, 0),
-            CefFrameIdentity::new(b, 0, 1, 1, 0)
+            CefFrameIdentity::new(a, CefViewId::FIRST, 0, 1, 1, 0),
+            CefFrameIdentity::new(b, CefViewId::FIRST, 0, 1, 1, 0)
         );
         let exhausted = AtomicU64::new(u64::MAX);
         assert!(CefInstanceId::allocate(&exhausted).is_err());
@@ -275,15 +312,19 @@ mod tests {
     #[test]
     fn new_document_can_be_unapplied_then_apply_same_host_revision() {
         let instance = CefInstanceId::fresh().unwrap();
-        let a = CefFrameIdentity::new(instance, 0, 1, 1, 1);
-        let b0 = CefFrameIdentity::new(instance, 0, 1, 2, 0);
-        let b1 = CefFrameIdentity::new(instance, 0, 1, 2, 1);
+        let a = CefFrameIdentity::new(instance, CefViewId::FIRST, 0, 1, 1, 1);
+        let b0 = CefFrameIdentity::new(instance, CefViewId::FIRST, 0, 1, 2, 0);
+        let b1 = CefFrameIdentity::new(instance, CefViewId::FIRST, 0, 1, 2, 1);
         let mut observed = ObservedDocument::new(a);
         observed.copied(a, 1, true).unwrap();
         observed.pending(b0).unwrap();
         assert!(
             observed
-                .copied(CefFrameIdentity::new(instance, 0, 1, 1, 99), 2, true)
+                .copied(
+                    CefFrameIdentity::new(instance, CefViewId::FIRST, 0, 1, 1, 99),
+                    2,
+                    true
+                )
                 .is_err()
         );
         observed.copied(b0, 3, true).unwrap();
@@ -304,8 +345,15 @@ mod tests {
     #[test]
     fn pending_and_exact_copy_barrier_keep_view_document_and_properties_distinct() {
         let instance = CefInstanceId::fresh().unwrap();
-        let first = CefFrameIdentity::new(instance, 0, 1, 1, 0);
-        let mut state = ObservedDocument::new(CefFrameIdentity::new(instance, 0, 1, 0, 0));
+        let first = CefFrameIdentity::new(instance, CefViewId::FIRST, 0, 1, 1, 0);
+        let mut state = ObservedDocument::new(CefFrameIdentity::new(
+            instance,
+            CefViewId::FIRST,
+            0,
+            1,
+            0,
+            0,
+        ));
         state.pending(first).unwrap();
         state.copied(first, 1, false).unwrap();
         assert_eq!(state.state(), CefDocumentState::Pending(first));
@@ -321,12 +369,12 @@ mod tests {
         state.pending(resized).unwrap();
         assert_eq!(resized.document_revision(), first.document_revision());
         assert!(state.copied(first, 3, true).is_err());
-        let replacement = CefFrameIdentity::new(instance, 0, 2, 2, 0);
+        let replacement = CefFrameIdentity::new(instance, CefViewId::FIRST, 0, 2, 2, 0);
         state.pending(replacement).unwrap();
         assert!(state.pending(resized).is_err());
         state.copied(replacement, 4, true).unwrap();
         assert!(state.copied(replacement, 5, true).is_err());
-        let configured = CefFrameIdentity::new(instance, 0, 2, 2, 1);
+        let configured = CefFrameIdentity::new(instance, CefViewId::FIRST, 0, 2, 2, 1);
         state.pending(configured).unwrap();
         assert_eq!(
             configured.document_revision(),

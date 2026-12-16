@@ -1,7 +1,7 @@
 //! CPU memfd and GPU slot publication with exactly two ACK-tracked credits.
 //! No mapping or borrowed cross-process pixel memory enters Rust references.
 use crate::{
-    CefDocumentState, CefFrameIdentity, CefInstanceId, WebError,
+    CefDocumentState, CefFrameIdentity, CefInstanceId, CefViewId, WebError,
     cef_damage::{Damage, Rect},
     cef_gpu_frames::{SlotFrame, SlotTable},
     cef_ipc::{CanvasId, Header, OwnedPaint, PaintPixels, PaintStorage, frame_bytes},
@@ -914,26 +914,35 @@ pub(crate) struct FrameReceiver {
     lease_state: Arc<AtomicU8>,
     metrics: crate::cef_metrics::IoMetrics,
     instance: CefInstanceId,
+    view: CefViewId,
     document: crate::cef_identity::ObservedDocument,
     activation: crate::cef_activation::ObservedActivation,
 }
 impl FrameReceiver {
     #[cfg(test)]
     pub(crate) fn new(socket: File, epoch: u64) -> Self {
-        Self::with_identity(socket, epoch, CefInstanceId::fresh().unwrap(), 1)
+        Self::with_identity(
+            socket,
+            epoch,
+            CefInstanceId::fresh().unwrap(),
+            CefViewId::FIRST,
+            1,
+        )
     }
     pub(crate) fn with_identity(
         socket: File,
         epoch: u64,
         instance: CefInstanceId,
+        view: CefViewId,
         generation: u64,
     ) -> Self {
         Self {
             socket,
             epoch,
             instance,
+            view,
             document: crate::cef_identity::ObservedDocument::new(CefFrameIdentity::new(
-                instance, epoch, generation, 0, 0,
+                instance, view, epoch, generation, 0, 0,
             )),
             activation: crate::cef_activation::ObservedActivation::new(),
             last_serial: 0,
@@ -1100,6 +1109,7 @@ impl FrameReceiver {
                     }
                     self.document.pending(CefFrameIdentity::new(
                         self.instance,
+                        self.view,
                         pending.epoch,
                         pending.generation,
                         pending.document,
@@ -1117,6 +1127,7 @@ impl FrameReceiver {
                     self.activation.pending(
                         CefFrameIdentity::new(
                             self.instance,
+                            self.view,
                             pending.view.epoch,
                             pending.view.generation,
                             pending.view.document,
@@ -1175,6 +1186,7 @@ impl FrameReceiver {
                 }
                 let identity = CefFrameIdentity::new(
                     self.instance,
+                    self.view,
                     notice.epoch,
                     notice.generation,
                     notice.document,
@@ -1327,6 +1339,7 @@ impl FrameReceiver {
         };
         let identity = CefFrameIdentity::new(
             self.instance,
+            self.view,
             n.epoch,
             n.generation,
             n.document,
@@ -1705,7 +1718,7 @@ mod tests {
     fn future_generation_gpu_notice_does_not_consume_a_copy_token_or_ack() {
         let (host, helper) = pair().unwrap();
         let instance = CefInstanceId::fresh().unwrap();
-        let mut receiver = FrameReceiver::with_identity(host, 0, instance, 0);
+        let mut receiver = FrameReceiver::with_identity(host, 0, instance, CefViewId::FIRST, 0);
         let mut slots = SlotTable::new(1, [1, 1]);
         slots.record_fixture_copy(0, [1, 1]);
         let slots = Arc::new(Mutex::new(slots));
@@ -2096,6 +2109,7 @@ mod tests {
             width,
             height,
             payload: frame_bytes(width, height).unwrap() as u32,
+            view: None,
         }
     }
     fn publish(sender: &mut FrameSender, h: Header, value: u8) {
@@ -2782,7 +2796,7 @@ mod tests {
     fn exact_catchup_copy_opens_ready_for_the_same_static_frame_and_old_lease_keeps_identity() {
         let (host, helper) = pair().unwrap();
         let instance = CefInstanceId::fresh().unwrap();
-        let mut receiver = FrameReceiver::with_identity(host, 0, instance, 1);
+        let mut receiver = FrameReceiver::with_identity(host, 0, instance, CefViewId::FIRST, 1);
         let mut sender = FrameSender::new(helper, 0);
         publish_document(&mut sender, 1, 1, 1, false, 31);
         let mut p = complete(&mut receiver, 1, [2, 2]);
@@ -2845,7 +2859,7 @@ mod tests {
         );
         receiver.recycle(q).unwrap();
         assert!(receiver.poll(1, [2, 2]).unwrap().is_none());
-        let next = CefFrameIdentity::new(instance, 0, 1, 2, 0);
+        let next = CefFrameIdentity::new(instance, CefViewId::FIRST, 0, 1, 2, 0);
         assert_eq!(receiver.document_state(), CefDocumentState::Pending(next));
         publish_document(&mut sender, 3, 1, 2, true, 157);
         let next_frame = complete(&mut receiver, 1, [2, 2]);
@@ -2864,7 +2878,7 @@ mod tests {
     fn discarded_old_viewport_catchup_never_opens_ready_for_new_viewport() {
         let (host, helper) = pair().unwrap();
         let instance = CefInstanceId::fresh().unwrap();
-        let mut receiver = FrameReceiver::with_identity(host, 0, instance, 1);
+        let mut receiver = FrameReceiver::with_identity(host, 0, instance, CefViewId::FIRST, 1);
         let mut sender = FrameSender::new(helper, 0);
         publish_document(&mut sender, 1, 1, 1, true, 31);
         assert!(receiver.poll(2, [2, 2]).unwrap().is_none());
@@ -2922,7 +2936,7 @@ mod tests {
         assert!(DocumentPending::decode(bytes).is_err());
         let (host, helper) = pair().unwrap();
         let instance = CefInstanceId::fresh().unwrap();
-        let mut receiver = FrameReceiver::with_identity(host, 0, instance, 1);
+        let mut receiver = FrameReceiver::with_identity(host, 0, instance, CefViewId::FIRST, 1);
         assert!(send(&helper, &notice().encode(false), Some(&file)).unwrap());
         assert!(
             matches!(
@@ -2966,7 +2980,7 @@ mod tests {
     fn late_old_document_notice_after_pending_is_rejected_before_canvas_mutation() {
         let (host, helper) = pair().unwrap();
         let instance = CefInstanceId::fresh().unwrap();
-        let mut receiver = FrameReceiver::with_identity(host, 0, instance, 1);
+        let mut receiver = FrameReceiver::with_identity(host, 0, instance, CefViewId::FIRST, 1);
         let mut sender = FrameSender::new(helper, 0);
         publish_document(&mut sender, 1, 1, 1, true, 31);
         let old = complete(&mut receiver, 1, [2, 2]);
@@ -2996,7 +3010,14 @@ mod tests {
         assert_eq!(receiver.canvas.as_deref(), Some([31; 16].as_slice()));
         assert_eq!(
             receiver.document_state(),
-            CefDocumentState::Pending(CefFrameIdentity::new(instance, 0, 1, 2, 0))
+            CefDocumentState::Pending(CefFrameIdentity::new(
+                instance,
+                CefViewId::FIRST,
+                0,
+                1,
+                2,
+                0
+            ))
         );
     }
     fn publish_ready_header(sender: &mut FrameSender, h: Header, color: u8) {
@@ -3042,7 +3063,7 @@ mod tests {
     fn large_catchup_barrier_stays_pending_until_its_exact_full_copy_finishes() {
         let (host, helper) = pair().unwrap();
         let instance = CefInstanceId::fresh().unwrap();
-        let mut receiver = FrameReceiver::with_identity(host, 0, instance, 1);
+        let mut receiver = FrameReceiver::with_identity(host, 0, instance, CefViewId::FIRST, 1);
         let mut sender = FrameSender::new(helper, 0);
         publish_ready_header(&mut sender, header(2048, 1024, 1, 1), 79);
         await_large_partial_q(&mut receiver);
@@ -3056,7 +3077,7 @@ mod tests {
                 && copy.offset <= WORK_BYTES
                 && copy.offset < copy.notice.bytes as usize
         );
-        let identity = CefFrameIdentity::new(instance, 0, 1, 1, 0);
+        let identity = CefFrameIdentity::new(instance, CefViewId::FIRST, 0, 1, 1, 0);
         assert_eq!(
             receiver.document_state(),
             CefDocumentState::Pending(identity)
@@ -3091,7 +3112,7 @@ mod tests {
     fn resize_cancels_partial_ready_catchup_without_promoting_its_old_viewport() {
         let (host, helper) = pair().unwrap();
         let instance = CefInstanceId::fresh().unwrap();
-        let mut receiver = FrameReceiver::with_identity(host, 0, instance, 1);
+        let mut receiver = FrameReceiver::with_identity(host, 0, instance, CefViewId::FIRST, 1);
         let mut sender = FrameSender::new(helper, 0);
         publish_ready_header(&mut sender, header(2048, 1024, 1, 1), 31);
         await_large_partial_q(&mut receiver);
@@ -3106,7 +3127,7 @@ mod tests {
         assert!(sender.slots.iter().all(|slot| matches!(slot, Slot::Free)));
         publish_document(&mut sender, 2, 2, 1, true, 157);
         let q = complete(&mut receiver, 2, [2, 2]);
-        let identity = CefFrameIdentity::new(instance, 0, 2, 1, 0);
+        let identity = CefFrameIdentity::new(instance, CefViewId::FIRST, 0, 2, 1, 0);
         assert_eq!(q.source_identity(), Some(identity));
         assert!(q.pixels.iter().all(|byte| *byte == 157));
         assert_eq!(
