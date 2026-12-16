@@ -372,9 +372,23 @@ fn zoomed_scene_shows_central_window() {
         pixel(&wide, [640, 400], 160, 100)
     );
     assert_ne!(pixel(&zoomed, size, 0, 0), pixel(&unzoomed, size, 0, 0));
-    // A contain margin of the unzoomed scene shows the scene once zoomed.
+    // Contain keeps its black margins of the same size; the camera window
+    // between them is the central window, as on a same-aspect output.
     let frame = placed(&gpu, &zoomed_scene, fit(Fit::Contain), WIDE);
-    assert_ne!(pixel(&frame, WIDE, 10, 90), BLACK, "zoom fills the margin");
+    assert_fill(&frame, WIDE, [0, 0, 66, 180], BLACK, "zoomed left bar");
+    assert_fill(&frame, WIDE, [354, 0, 420, 180], BLACK, "zoomed right bar");
+    let inner = placed(&gpu, &zoomed_scene, Placement::default(), [288, 180]);
+    let mut worst = 0u8;
+    for y in 0..180 {
+        for x in 0..288 {
+            let a = pixel(&frame, WIDE, 66 + x, y);
+            let b = pixel(&inner, [288, 180], x, y);
+            for channel in 0..4 {
+                worst = worst.max(a[channel].abs_diff(b[channel]));
+            }
+        }
+    }
+    assert!(worst <= 2, "zoomed contain content differs by {worst}");
 }
 
 /// One white eight-unit particle in the middle of a dark 320x200 scene.
@@ -431,6 +445,26 @@ fn zoomed_bloom_and_particles_follow_zoom() {
         assert_ne!(pixel(&unzoomed, size, 166, 100), white, "bloom={bloom}");
         assert_eq!(pixel(&zoomed, size, 166, 100), white, "bloom={bloom}");
         assert_ne!(pixel(&zoomed, size, 170, 100), white, "bloom={bloom}");
+        // Contain margins stay black over the zoomed scene and the bloom present.
+        let mut renderer = SceneRenderer::new(&gpu, &zoomed_scene, wgpu::TextureFormat::Rgba8Unorm)
+            .expect("scene");
+        renderer.set_placement(fit(Fit::Contain));
+        let frame = rendered(&gpu, &mut renderer, WIDE, time);
+        assert_fill(
+            &frame,
+            WIDE,
+            [0, 0, 66, 180],
+            BLACK,
+            "bloom={bloom} left bar",
+        );
+        assert_fill(
+            &frame,
+            WIDE,
+            [354, 0, 420, 180],
+            BLACK,
+            "bloom={bloom} right bar",
+        );
+        assert_ne!(pixel(&frame, WIDE, 67, 90), BLACK, "bloom={bloom} scene");
     }
 }
 

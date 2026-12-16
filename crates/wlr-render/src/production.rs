@@ -323,7 +323,7 @@ impl SceneRenderer {
         // their uploaded uniforms and inputs, so the redraw equals the
         // production's own draws wherever both wrote.
         let size = [output.width(), output.height()];
-        let output_transform = self.output_transform(size);
+        let on_output = self.on_output(size);
         self.crop_outputs.touch(size, self.layer_revision);
         let shown = visible_crop::output_region(
             self.scene_size,
@@ -402,7 +402,7 @@ impl SceneRenderer {
             let placed = if self.bloom.is_some() {
                 Transform::IDENTITY
             } else {
-                output_transform
+                on_output.transform()
             };
             if let Some(snapshot) = &self.snapshot {
                 let mut params = snapshot.present.params;
@@ -502,19 +502,6 @@ impl SceneRenderer {
                     }
                 }
             }
-            // Layers may spill past the scene edges into contain margins.
-            if self.bloom.is_none() {
-                let margin_span = timing.as_deref_mut().and_then(|timing| {
-                    if placed.content_pixels(size) == [0, 0, size[0], size[1]] {
-                        return None;
-                    }
-                    timing.open(&mut encoder, "margins")
-                });
-                self.margins.paint(&mut encoder, view, placed, size);
-                if let Some(timing) = timing.as_deref() {
-                    timing.close(&mut encoder, margin_span);
-                }
-            }
         }
         if let Some(bloom) = &self.bloom {
             if process_bloom {
@@ -524,9 +511,23 @@ impl SceneRenderer {
                 gpu,
                 &mut encoder,
                 view,
-                output_transform,
+                on_output.transform(),
                 timing.as_deref_mut(),
             )?;
+        }
+        // Layers may spill past the scene edges, and the zoomed scene past the
+        // camera window, into contain margins: they are painted over.
+        if compose || self.bloom.is_some() {
+            let margin_span = timing.as_deref_mut().and_then(|timing| {
+                if on_output.content_pixels() == [0, 0, size[0], size[1]] {
+                    return None;
+                }
+                timing.open(&mut encoder, "margins")
+            });
+            self.margins.paint(&mut encoder, view, on_output);
+            if let Some(timing) = timing.as_deref() {
+                timing.close(&mut encoder, margin_span);
+            }
         }
         // Do not batch outputs behind one submit: writes to shared uniform buffers
         // must be flushed before the next output installs its own placement/camera.

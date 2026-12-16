@@ -240,38 +240,47 @@ fn zoom(value: f32) -> CameraZoom {
     CameraZoom::new(value).expect("zoom in 1..=16")
 }
 
-/// The camera zoom multiplies the placement's scale and keeps its offset: the
+/// The camera zoom multiplies the window's scale and keeps its offset: the
 /// scene centre (clip origin of the content) stays where the placement put it.
 #[test]
 fn zoom_scales_transform_about_scene_centre() {
     let wide = [420, 180];
     let centered = Placement::default().transform(SCENE, wide);
-    let zoomed = centered.zoomed(zoom(2.));
+    let zoomed = Placement::default().scene(SCENE, wide, zoom(2.));
+    let transform = zoomed.transform();
     assert_eq!(
-        zoomed.scale,
+        transform.scale,
         [centered.scale[0] * 2., centered.scale[1] * 2.]
     );
-    assert_eq!(zoomed.offset.map(f32::to_bits), [0; 2]);
-    assert!(zoomed.margins(wide).is_empty());
+    assert_eq!(transform.offset.map(f32::to_bits), [0; 2]);
+    assert!(zoomed.margins().is_empty());
     // Position 0 on a 9:16 output: the placement's offset is kept, so the
     // zoomed scene's centre sits where the unzoomed scene's centre sat and
     // its left edge leaves the output.
     let narrow = [144, 256];
     let left = cover([0., 0.5]).transform(SCENE, narrow);
-    let zoomed = left.zoomed(zoom(2.));
-    assert_eq!(zoomed.offset, left.offset);
-    assert_eq!(zoomed.scale, [left.scale[0] * 2., left.scale[1] * 2.]);
-    assert!(f64::from(zoomed.offset[0] - zoomed.scale[0]) < -1.);
+    let zoomed = cover([0., 0.5]).scene(SCENE, narrow, zoom(2.));
+    let transform = zoomed.transform();
+    assert_eq!(transform.offset, left.offset);
+    assert_eq!(transform.scale, [left.scale[0] * 2., left.scale[1] * 2.]);
+    assert!(f64::from(transform.offset[0] - transform.scale[0]) < -1.);
     // Pointer at the output point that shows the scene centre stays on it.
     let centre_on_output = [0.5 + f64::from(left.uv_shift()[0]), 0.5];
     let mapped = zoomed
         .surface_to_content(centre_on_output)
         .expect("on the scene");
     assert!((mapped[0] - 0.5).abs() < 1e-6 && (mapped[1] - 0.5).abs() < 1e-6);
+    // The pointer mapping inverts the drawn transform.
+    for surface in [[0.1, 0.2], [0.9, 0.6]] {
+        let scene = zoomed.surface_to_content(surface).expect("on the scene");
+        let drawn = transform.surface_to_content(surface).expect("on the scene");
+        assert!((scene[0] - drawn[0]).abs() < 1e-6 && (scene[1] - drawn[1]).abs() < 1e-6);
+    }
 }
 
 /// The output shows the central `1 / zoom` window of the scene: the surface
-/// corners map onto that window, and a contain margin is filled by the scene.
+/// corners map onto that window. Contain keeps its margins: they stay black
+/// and a pointer there is not on the scene.
 #[test]
 fn zoom_maps_surface_to_inner_content_window() {
     let same = [160, 100];
@@ -281,27 +290,27 @@ fn zoom_maps_surface_to_inner_content_window() {
     assert_eq!(at([0.5, 0.5]), Some([0.5, 0.5]));
     let quarter = at([0.25, 0.75]).expect("on the scene");
     assert!((quarter[0] - 0.375).abs() < 1e-9 && (quarter[1] - 0.625).abs() < 1e-9);
-    // Contain 21:9 at zoom 2: column 30 was a margin, now it shows the scene.
+    // Contain 21:9 at zoom 2: the 66 px bars stay, column 30 is still a margin.
     let wide = [420, 180];
+    let contained = contain().scene(SCENE, wide, zoom(2.));
+    assert_eq!(contained.content_pixels(), [66, 0, 354, 180]);
     assert_eq!(
-        contain().surface_to_content_uv([30. / 420., 0.5], SCENE, wide, CameraZoom::ONE),
+        contained.margins(),
+        vec![[0, 0, 66, 180], [354, 0, 66, 180]]
+    );
+    assert_eq!(
+        contain().surface_to_content_uv([30. / 420., 0.5], SCENE, wide, zoom(2.)),
         None
     );
-    assert!(
-        contain()
-            .surface_to_content_uv([30. / 420., 0.5], SCENE, wide, zoom(2.))
-            .is_some()
-    );
-    assert!(
-        contain()
-            .transform(SCENE, wide)
-            .zoomed(zoom(2.))
-            .margins(wide)
-            .is_empty()
-    );
+    // The window's left edge is the camera window's left edge.
+    let edge = contain()
+        .surface_to_content_uv([66. / 420., 0.5], SCENE, wide, zoom(2.))
+        .expect("on the scene");
+    assert!((edge[0] - 0.25).abs() < 1e-6 && (edge[1] - 0.5).abs() < 1e-6);
 }
 
-/// Zoom one changes no bit of any transform, pointer mapping or visible region.
+/// Zoom one changes no bit of any transform, margin, pointer mapping or
+/// visible region.
 #[test]
 fn zoom_one_is_bit_identical() {
     let placements = [
@@ -314,12 +323,13 @@ fn zoom_one_is_bit_identical() {
     for placement in placements {
         for output in [[160, 100], [420, 180], [144, 256], [97, 61], SCENE] {
             let transform = placement.transform(SCENE, output);
-            let zoomed = transform.zoomed(CameraZoom::ONE);
+            let scene = placement.scene(SCENE, output, CameraZoom::ONE);
             assert_eq!(
-                zoomed.uniform().map(f32::to_bits),
+                scene.transform().uniform().map(f32::to_bits),
                 transform.uniform().map(f32::to_bits),
                 "{placement:?} {output:?}"
             );
+            assert_eq!(scene.margins(), transform.margins(output));
             for surface in [[0., 0.], [0.3, 0.7], [1., 1.], [30. / 420., 0.5]] {
                 assert_eq!(
                     placement
@@ -338,10 +348,24 @@ fn zoom_one_is_bit_identical() {
         [left.x0, left.y0, left.x1, left.y1].map(f64::to_bits),
         [0., 0., 112.5, 200.].map(f64::to_bits)
     );
+    // Contain and stretch show the whole scene, exactly, on any output.
+    for scene in [SCENE, [1600, 900], [3440, 1440]] {
+        for output in [[1366, 768], [420, 180], [144, 256], [97, 61], [2880, 1800]] {
+            for placement in [contain(), stretch()] {
+                let whole = output_region(scene, output, placement, CameraZoom::ONE);
+                assert_eq!(
+                    [whole.x0, whole.y0, whole.x1, whole.y1].map(f64::to_bits),
+                    [0., 0., f64::from(scene[0]), f64::from(scene[1])].map(f64::to_bits),
+                    "{placement:?} {scene:?} on {output:?}"
+                );
+            }
+        }
+    }
 }
 
-/// The visible region under zoom is the placement's window inside the
-/// camera's central window, in scene units (Y up).
+/// The visible region under zoom is the placement's window region contracted
+/// toward the scene centre, in scene units (Y up); contain shows exactly the
+/// camera window.
 #[test]
 fn zoom_narrows_the_visible_region_to_the_camera_window() {
     let whole = output_region(SCENE, [160, 100], Placement::default(), zoom(2.));
@@ -349,17 +373,20 @@ fn zoom_narrows_the_visible_region_to_the_camera_window() {
         [whole.x0, whole.y0, whole.x1, whole.y1],
         [80., 50., 240., 150.]
     );
-    // Contain 21:9 at zoom 4: the view with its side margins is 466.7 units
-    // wide, a quarter of it is visible; the height is the camera window.
-    let contained = output_region(SCENE, [420, 180], contain(), zoom(4.));
-    let half = 420. / (180. / 200.) / 8.;
-    assert!((contained.x0 - (160. - half)).abs() < 1e-9);
-    assert!((contained.x1 - (160. + half)).abs() < 1e-9);
-    assert_eq!([contained.y0, contained.y1], [75., 125.]);
-    // Contain at zoom 1.2 keeps margins on X: the whole scene width is visible.
-    let margins = output_region(SCENE, [420, 180], contain(), zoom(1.2));
-    assert_eq!([margins.x0, margins.x1], [0., 320.]);
-    // Cover 9:16 at position 0: the left 112.5 units of the zoomed view are
+    for zoom in [zoom(4.), zoom(1.2)] {
+        let contained = output_region(SCENE, [420, 180], contain(), zoom);
+        let [hw, hh] = [160. / f64::from(zoom.get()), 100. / f64::from(zoom.get())];
+        let expected = [160. - hw, 100. - hh, 160. + hw, 100. + hh];
+        let actual = [contained.x0, contained.y0, contained.x1, contained.y1];
+        assert!(
+            actual
+                .iter()
+                .zip(expected)
+                .all(|(actual, expected)| (actual - expected).abs() < 1e-9),
+            "{zoom:?}: {actual:?}"
+        );
+    }
+    // Cover 9:16 at position 0: the left 112.5 units of the camera window are
     // the units 80..136.25 of the scene.
     let left = output_region(SCENE, [144, 256], cover([0., 0.5]), zoom(2.));
     assert_eq!([left.x0, left.x1], [80., 136.25]);

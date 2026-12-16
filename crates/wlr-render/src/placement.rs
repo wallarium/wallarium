@@ -7,10 +7,14 @@
 //! transform onto a target of the content's own size is the identity for any
 //! placement, so intermediate scene-sized compositions never move.
 //!
-//! The scene's camera zoom (decision `scene/camera-zoom-scene-centre`) is one
-//! more link on top of the placement, [`Transform::zoomed`]: the scene renderer
-//! applies it on every output path. Scene-sized intermediate compositions
-//! (bloom, snapshot prefixes) never receive it; they use [`Transform::IDENTITY`].
+//! A scene on an output is a [`ScenePlacement`] (decision
+//! `scene/camera-zoom-scene-centre`): the placement puts the camera window —
+//! the central `1 / zoom` of the scene, stretched to the scene's size — on the
+//! output, and the scene is zoomed inside that window. Its transform, margins,
+//! pointer mapping and visible region all come from that one type; the
+//! scene renderer takes every output path from it. Scene-sized intermediate
+//! compositions (bloom, snapshot prefixes) are neither placed nor zoomed; they
+//! use [`Transform::IDENTITY`].
 use wlr_content::CameraZoom;
 
 use crate::RenderError;
@@ -118,9 +122,40 @@ impl Placement {
         {
             return None;
         }
-        self.transform(content_size, output_size)
-            .zoomed(zoom)
+        self.scene(content_size, output_size, zoom)
             .surface_to_content(surface_uv)
+    }
+
+    /// A scene of `content` pixels with camera `zoom` on an output of `output` pixels.
+    pub(crate) fn scene(
+        self,
+        content: [u32; 2],
+        output: [u32; 2],
+        zoom: CameraZoom,
+    ) -> ScenePlacement {
+        ScenePlacement {
+            placement: self,
+            content,
+            output,
+            zoom,
+        }
+    }
+
+    /// Content rectangle `[x0, y0, x1, y1]` (content units, Y up) an output
+    /// shows: the cover crop window at its position, the whole content under
+    /// contain and stretch. The same window as [`Self::transform`], kept in
+    /// f64 so the visible crop's rectangles stay exact.
+    fn window_region(self, content: [u32; 2], output: [u32; 2]) -> [f64; 4] {
+        let [cw, ch] = content.map(f64::from);
+        if self.fit != Fit::Cover {
+            return [0., 0., cw, ch];
+        }
+        let [ow, oh] = output.map(f64::from);
+        let scale = (ow / cw).max(oh / ch);
+        // Position Y is top-down, the content Y up: 0 shows the content's top.
+        let (x0, x1) = window(cw, ow / scale, self.position[0]);
+        let (y0, y1) = window(ch, oh / scale, 1. - self.position[1]);
+        [x0, y0, x1, y1]
     }
 
     /// Clip-space transform of `content` pixels onto `output` pixels.
@@ -174,6 +209,17 @@ impl Placement {
     }
 }
 
+/// `[start, end)` of a window of `shown` units at `position` along `whole`;
+/// the centered window keeps its original (bit-exact) form.
+fn window(whole: f64, shown: f64, position: f64) -> (f64, f64) {
+    if position == 0.5 {
+        ((whole - shown) * 0.5, (whole + shown) * 0.5)
+    } else {
+        let start = (whole - shown) * position;
+        (start, start + shown)
+    }
+}
+
 /// Uniform fit that shows the whole content (the counterpart of `cover_scale`).
 fn contain_scale(content: [u32; 2], output: [u32; 2]) -> [f32; 2] {
     let scale = (output[0] as f32 / content[0] as f32).min(output[1] as f32 / content[1] as f32);
@@ -196,16 +242,6 @@ impl Transform {
         scale: [1.0, 1.0],
         offset: [0.0, 0.0],
     };
-
-    /// The placement of a scene whose camera shows the central `1 / zoom`
-    /// window of it: the scale grows, the offset stays. The only place the
-    /// camera zoom enters a transform; one keeps the transform bit for bit.
-    pub(crate) fn zoomed(self, zoom: CameraZoom) -> Self {
-        Self {
-            scale: self.scale.map(|scale| scale * zoom.get()),
-            offset: self.offset,
-        }
-    }
 
     /// `v[10]` of `scene.wgsl`.
     pub(crate) fn uniform(self) -> [f32; 4] {
@@ -271,6 +307,73 @@ impl Transform {
             content[axis] = value.clamp(0.0, 1.0);
         }
         Some(content)
+    }
+}
+
+/// A scene on an output: the placement puts the camera window on the output,
+/// the scene is zoomed about its centre inside it. Zoom one is the placement
+/// alone, bit for bit.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct ScenePlacement {
+    placement: Placement,
+    content: [u32; 2],
+    output: [u32; 2],
+    zoom: CameraZoom,
+}
+
+impl ScenePlacement {
+    /// The camera window on the output: the unzoomed placement. Outside it
+    /// are the contain margins.
+    fn window(self) -> Transform {
+        self.placement.transform(self.content, self.output)
+    }
+
+    /// The scene drawn on the output: the window's scale grows by the zoom,
+    /// its centre stays.
+    pub(crate) fn transform(self) -> Transform {
+        let window = self.window();
+        Transform {
+            scale: window.scale.map(|scale| scale * self.zoom.get()),
+            offset: window.offset,
+        }
+    }
+
+    /// Output pixels `[x0, y0, x1, y1]` whose centers lie in the camera window.
+    pub(crate) fn content_pixels(self) -> [u32; 4] {
+        self.window().content_pixels(self.output)
+    }
+
+    /// Scissor rectangles of the contain margins outside the camera window;
+    /// whatever the zoomed scene drew there is painted over.
+    pub(crate) fn margins(self) -> Vec<[u32; 4]> {
+        self.window().margins(self.output)
+    }
+
+    /// Top-left normalized surface point to top-left normalized scene point;
+    /// `None` in a contain margin.
+    pub(crate) fn surface_to_content(self, surface: [f64; 2]) -> Option<[f64; 2]> {
+        let window = self.window().surface_to_content(surface)?;
+        Some(window.map(|value| self.unzoomed(value, 0.5)))
+    }
+
+    /// Scene rectangle `[x0, y0, x1, y1]` (scene units, Y up) the output shows:
+    /// the window region of the placement, contracted toward the scene centre.
+    pub(crate) fn visible_region(self) -> [f64; 4] {
+        let [sw, sh] = self.content.map(f64::from);
+        let [x0, y0, x1, y1] = self.placement.window_region(self.content, self.output);
+        [
+            self.unzoomed(x0, sw * 0.5),
+            self.unzoomed(y0, sh * 0.5),
+            self.unzoomed(x1, sw * 0.5),
+            self.unzoomed(y1, sh * 0.5),
+        ]
+    }
+
+    /// A camera-window coordinate as a scene coordinate: `centre + (value -
+    /// centre) / zoom`, written so that zoom one returns `value` exactly.
+    fn unzoomed(self, value: f64, centre: f64) -> f64 {
+        let zoom = f64::from(self.zoom.get());
+        value / zoom + centre * (1.0 - 1.0 / zoom)
     }
 }
 

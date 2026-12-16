@@ -3280,12 +3280,10 @@ impl SceneRenderer {
                     .map_err(|error| RenderError::Input(format!("camera: {error}")))?;
                 // A point in a contain margin is not on the scene: no event,
                 // the held sample and the pointer stay as they were.
-                let Some(scene) = self.output_placement.surface_to_content_uv(
-                    surface.components(),
-                    self.scene_size,
-                    output_size,
-                    self.camera_zoom,
-                ) else {
+                let Some(scene) = self
+                    .on_output(output_size)
+                    .surface_to_content(surface.components())
+                else {
                     return Ok(());
                 };
                 Some(
@@ -3321,12 +3319,12 @@ impl SceneRenderer {
         self.camera_zoom
     }
 
-    /// The scene on an output of `output` pixels: the user's placement after
-    /// the scene's camera zoom. Every output path of the scene takes it from here.
-    fn output_transform(&self, output: [u32; 2]) -> placement::Transform {
+    /// The scene on an output of `output` pixels: the user's placement of the
+    /// camera window, the scene zoomed inside it. Every output path of the
+    /// scene takes its transform, margins and pointer mapping from here.
+    fn on_output(&self, output: [u32; 2]) -> placement::ScenePlacement {
         self.output_placement
-            .transform(self.scene_size, output)
-            .zoomed(self.camera_zoom)
+            .scene(self.scene_size, output, self.camera_zoom)
     }
 
     /// Supplies the target production interval for adaptive particle solving.

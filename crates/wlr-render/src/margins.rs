@@ -1,10 +1,11 @@
 //! Black margins of a contain placement on an output.
 //!
 //! The scene composes into the whole output as before (its layers may spill
-//! past the scene edges); this pass then paints the output pixels outside the
-//! scene opaque black through scissor rectangles. A pipeline without bindings
+//! past the scene edges, a zoomed scene past the camera window); this pass then
+//! paints the output pixels outside the camera window opaque black through
+//! scissor rectangles, after the bloom present too. A pipeline without bindings
 //! whose fragment is a constant: nothing to upload per frame.
-use crate::{Gpu, placement::Transform};
+use crate::{Gpu, placement::ScenePlacement};
 
 const SHADER: &str = "
 @vertex fn vertex(@builtin(vertex_index) id: u32) -> @builtin(position) vec4<f32> {
@@ -36,16 +37,15 @@ impl Margins {
         Self { pipeline }
     }
 
-    /// Paints the output outside the placed scene black; no pass when the
-    /// scene covers the output.
+    /// Paints the output outside the camera window black; no pass when the
+    /// window covers the output.
     pub(crate) fn paint(
         &self,
         encoder: &mut wgpu::CommandEncoder,
         view: &wgpu::TextureView,
-        placement: Transform,
-        output: [u32; 2],
+        scene: ScenePlacement,
     ) {
-        let rects = placement.margins(output);
+        let rects = scene.margins();
         if rects.is_empty() {
             return;
         }
