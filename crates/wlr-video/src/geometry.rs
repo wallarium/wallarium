@@ -1,7 +1,7 @@
 //! Bounded square-pixel geometry from rational SAR and canonical display rotations.
 use crate::{
     VideoError,
-    probe::{MAX_PIXELS, VideoAlphaMode},
+    probe::{CONTENT_LIGHT_LEVEL, DISPLAY_MATRIX, MASTERING_DISPLAY, MAX_PIXELS, VideoAlphaMode},
 };
 use serde_json::Value;
 
@@ -145,8 +145,12 @@ pub(crate) fn geometry(
     {
         let side = side.as_array().ok_or_else(unsupported)?;
         for item in side {
-            if item["side_data_type"].as_str() != Some("Display Matrix") || rotation.is_some() {
-                return Err(unsupported());
+            match item["side_data_type"].as_str() {
+                // Static HDR metadata does not transform the picture; the colour
+                // resolution reads its peaks.
+                Some(MASTERING_DISPLAY | CONTENT_LIGHT_LEVEL) => continue,
+                Some(DISPLAY_MATRIX) if rotation.is_none() => {}
+                _ => return Err(unsupported()),
             }
             let actual = matrix(&item["displaymatrix"])?;
             if let Some(reported) = item.get("rotation").filter(|value| !value.is_null())
@@ -296,11 +300,36 @@ mod tests {
         assert!(opaque_geometry(&json!({"sample_aspect_ratio":"2:1"}), 8192, 1024).is_err());
         assert!(
             opaque_geometry(
-                &json!({"side_data_list":[{"side_data_type":"Mastering display metadata"}]}),
+                &json!({"side_data_list":[{"side_data_type":"Spherical Mapping"}]}),
                 8,
                 4
             )
             .is_err()
         );
+    }
+    #[test]
+    fn static_hdr_metadata_is_not_a_transform() {
+        let mut source = json!({"side_data_list":[
+            {"side_data_type":"Content light level metadata","max_content":1000},
+            {"side_data_type":"Mastering display metadata","max_luminance":"4000/1"},
+        ]});
+        let plain = opaque_geometry(&source, 8, 4).unwrap();
+        assert_eq!(
+            (plain.width, plain.height, plain.has_rotation),
+            (8, 4, false)
+        );
+        assert!(plain.suffix.is_empty());
+        source["side_data_list"]
+            .as_array_mut()
+            .unwrap()
+            .extend(side(CCW, 90)["side_data_list"].as_array().unwrap().clone());
+        let rotated = opaque_geometry(&source, 8, 4).unwrap();
+        assert_eq!((rotated.width, rotated.height), (4, 8));
+        // A second display matrix stays contradictory metadata.
+        source["side_data_list"]
+            .as_array_mut()
+            .unwrap()
+            .extend(side(CCW, 90)["side_data_list"].as_array().unwrap().clone());
+        assert!(opaque_geometry(&source, 8, 4).is_err());
     }
 }

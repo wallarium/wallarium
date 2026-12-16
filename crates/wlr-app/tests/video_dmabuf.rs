@@ -1,6 +1,6 @@
 //! VA-API frames imported as DMA-BUFs convert to the same pixels as the CPU
-//! decoder's planes uploaded to the GPU: H.264 NV12, HEVC Main 10 and AV1 Main
-//! 10-bit P010. The chroma byte order of every driver label the helper
+//! decoder's planes uploaded to the GPU: H.264 NV12, HEVC Main 10 (BT.2020 SDR
+//! and PQ, tone mapped) and AV1 Main 10-bit P010. The chroma byte order of every driver label the helper
 //! accepts (`RG88`/`RG1616` of nvidia-vaapi-driver, `GR88`/`GR1616` of iHD) is
 //! pinned here: a swapped Cb/Cr would miss the bound by far.
 #![cfg(target_os = "linux")]
@@ -41,7 +41,7 @@ struct Clip {
 const BT709_LIMITED: (ResolvedYuvColor, Yuv420Color) =
     (ResolvedYuvColor::BT709_LIMITED, Yuv420Color::BT709_LIMITED);
 
-fn clips() -> [Clip; 3] {
+fn clips() -> [Clip; 4] {
     [
         Clip {
             file: "h264-bt709.mp4",
@@ -70,17 +70,42 @@ fn clips() -> [Clip; 3] {
             ],
             format: Yuv420Format::P010,
             color: (
-                ResolvedYuvColor {
+                ResolvedYuvColor::Sdr {
                     matrix: wlr_video::YuvMatrix::Bt2020Ncl,
                     transfer: wlr_video::YuvTransfer::Bt2020_10,
                     primaries: wlr_video::YuvPrimaries::Bt2020,
                     range: wlr_video::YuvRange::Limited,
                 },
-                Yuv420Color {
+                Yuv420Color::Sdr {
                     matrix: YuvMatrix::Bt2020Ncl,
                     transfer: YuvTransfer::Bt2020_10,
                     primaries: YuvPrimaries::Bt2020,
                     range: YuvRange::Limited,
+                },
+            ),
+        },
+        Clip {
+            file: "hevc-main10-pq.mkv",
+            encode: &[
+                "-vf",
+                "format=yuv420p10le,setparams=range=tv:color_primaries=bt2020:color_trc=smpte2084:colorspace=bt2020nc",
+                "-c:v",
+                "libx265",
+                "-x265-params",
+                "log-level=error",
+                "-pix_fmt",
+                "yuv420p10le",
+            ],
+            format: Yuv420Format::P010,
+            // No static metadata: the default 1000 cd/m² peak.
+            color: (
+                ResolvedYuvColor::Pq {
+                    range: wlr_video::YuvRange::Limited,
+                    source_peak: 1000,
+                },
+                Yuv420Color::Pq {
+                    range: YuvRange::Limited,
+                    source_peak: 1000,
                 },
             ),
         },

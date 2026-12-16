@@ -6,6 +6,11 @@
 //! `yuv2yuv_passthrough`) never applies (FFmpeg n9.1 libavfilter/vf_colorspace.c:587-593).
 //! The output side (BT.709 full-range 8-bit `rgb2yuv` and the sRGB delinearisation)
 //! is the same for every source and stays in the shader.
+//!
+//! HDR sources (BT.2100 PQ and HLG) have no CPU graph: the shader tone maps them
+//! in float by ITU-R BT.2390 to the BT.2408 reference white and encodes sRGB
+//! (decision `video/hdr-tone-mapping-bt2390`); this module supplies their
+//! Y'CbCr coefficients, source peak and gamut matrix.
 use bytemuck::{Pod, Zeroable};
 use wlr_content::{Yuv420Color, Yuv420Format, YuvMatrix, YuvPrimaries, YuvRange, YuvTransfer};
 
@@ -58,7 +63,27 @@ pub(crate) struct Yuv420Params {
     pub(crate) inv_delta: f32,
     /// `lrgb2lrgb_coeffs` rows, 14-bit fixed point (identity for equal primaries).
     pub(crate) lrgb2lrgb: [i32; 9],
+    /// 0 for SDR (the integer chain above); [`HDR_PQ`] or [`HDR_HLG`] for the float tone mapping.
+    pub(crate) hdr: u32,
+    /// Codes per unit of the luma and chroma samples after their offsets.
+    pub(crate) y_range: f32,
+    pub(crate) uv_range: f32,
+    /// BT.2020 NCL Y'CbCr to R'G'B': Cr into R, Cb and Cr into G, Cb into B.
+    pub(crate) ycc: [f32; 4],
+    /// Peak display light of the source, 1 = 10000 cd/m².
+    pub(crate) source_peak: f32,
+    /// Linear BT.2020 to BT.709 RGB rows.
+    pub(crate) gamut: [f32; 9],
 }
+
+/// `Yuv420Params::hdr` of a PQ source.
+const HDR_PQ: u32 = 1;
+/// `Yuv420Params::hdr` of an HLG source.
+const HDR_HLG: u32 = 2;
+/// Nominal peak display luminance of HLG, cd/m² (ITU-R BT.2100-2 Table 5, `L_W`).
+const HLG_PEAK: f64 = 1000.;
+/// Absolute luminance of PQ code 1.0, cd/m² (SMPTE ST 2084).
+const PQ_MAX: f64 = 10000.;
 
 /// Parameters for converting `format` samples interpreted by `color`.
 pub(crate) fn params(color: Yuv420Color, format: Yuv420Format) -> Yuv420Params {
@@ -68,25 +93,47 @@ pub(crate) fn params(color: Yuv420Color, format: Yuv420Format) -> Yuv420Params {
         // P010 keeps the sample in the high bits of a 16-bit word.
         Yuv420Format::P010 => (65535., 16 - depth),
     };
-    let YuvToRgb {
-        coefficients: c,
-        offset,
-    } = yuv2rgb(color.matrix, color.range, depth);
-    let input = transfer(color.transfer);
+    let codes = range_codes(color.range(), depth);
+    let common = Yuv420Params {
+        y_offset: codes.offset,
+        uv_offset: 128 << (depth - 8),
+        code_max,
+        code_shift,
+        ..Yuv420Params::zeroed()
+    };
+    match color {
+        Yuv420Color::Sdr {
+            matrix,
+            range,
+            transfer: trc,
+            primaries,
+        } => sdr(common, matrix, range, trc, primaries, depth),
+        Yuv420Color::Pq { source_peak, .. } => hdr(common, codes, HDR_PQ, f64::from(source_peak)),
+        Yuv420Color::Hlg { .. } => hdr(common, codes, HDR_HLG, HLG_PEAK),
+    }
+}
+
+/// The integer chain of `vf_colorspace` for an SDR source.
+fn sdr(
+    common: Yuv420Params,
+    matrix: YuvMatrix,
+    range: YuvRange,
+    trc: YuvTransfer,
+    primaries: YuvPrimaries,
+    depth: u32,
+) -> Yuv420Params {
+    let c = yuv2rgb(matrix, range, depth);
+    let input = transfer(trc);
     // FFmpeg n9.1 libavfilter/vf_colorspace.c:555-556: both lookup tables are
     // skipped when the primaries and the transfer characteristics equal the output's.
-    let linearize = color.primaries != YuvPrimaries::Bt709 || input != SRGB;
+    let linearize = primaries != YuvPrimaries::Bt709 || input != SRGB;
     Yuv420Params {
         cy: c[0][0],
         crv: c[0][2],
         cgu: c[1][1],
         cgv: c[1][2],
         cbu: c[2][1],
-        y_offset: offset,
-        uv_offset: 128 << (depth - 8),
         shift: depth - 1,
-        code_max,
-        code_shift,
         linearize: u32::from(linearize),
         alpha: input.alpha as f32,
         toe: (input.beta * input.delta) as f32,
@@ -96,10 +143,33 @@ pub(crate) fn params(color: Yuv420Color, format: Yuv420Format) -> Yuv420Params {
         } else {
             (1. / input.delta) as f32
         },
-        lrgb2lrgb: lrgb2lrgb(color.primaries)
+        lrgb2lrgb: lrgb2lrgb(primaries)
             .as_flattened()
             .try_into()
             .expect("3x3 matrix"),
+        ..common
+    }
+}
+
+/// The float tone mapping of a BT.2100 source whose display light peaks at
+/// `peak` cd/m².
+fn hdr(common: Yuv420Params, codes: RangeCodes, mode: u32, peak: f64) -> Yuv420Params {
+    let ycc = invert(&rgb2yuv(YuvMatrix::Bt2020Ncl));
+    Yuv420Params {
+        hdr: mode,
+        y_range: codes.y_range as f32,
+        uv_range: codes.uv_range as f32,
+        // Rows R, G, B; columns Y, Cb, Cr (`rgb2yuv` rows Y, U, V).
+        ycc: [ycc[0][2], ycc[1][1], ycc[1][2], ycc[2][1]].map(|value| value as f32),
+        source_peak: (peak / PQ_MAX) as f32,
+        gamut: rgb2rgb(YuvPrimaries::Bt2020)
+            .as_flattened()
+            .iter()
+            .map(|value| *value as f32)
+            .collect::<Vec<_>>()
+            .try_into()
+            .expect("3x3 matrix"),
+        ..common
     }
 }
 
@@ -255,33 +325,55 @@ fn lrint(value: f64) -> i32 {
     value.round_ties_even() as i32
 }
 
-struct YuvToRgb {
-    coefficients: [[i32; 3]; 3],
+/// Luma black code and the code spans of luma and chroma: `get_range_off`,
+/// FFmpeg n9.1 libavfilter/vf_colorspace.c:385-413.
+#[derive(Debug, Clone, Copy)]
+struct RangeCodes {
     offset: i32,
+    y_range: i32,
+    uv_range: i32,
 }
 
-/// `yuv2rgb_coeffs` and `yuv_offset[0]`: `get_range_off` (FFmpeg n9.1
-/// libavfilter/vf_colorspace.c:385-413) and vf_colorspace.c:595-620.
-fn yuv2rgb(matrix: YuvMatrix, range: YuvRange, depth: u32) -> YuvToRgb {
-    let (offset, y_range, uv_range) = match range {
-        YuvRange::Limited => (16 << (depth - 8), 219 << (depth - 8), 224 << (depth - 8)),
+fn range_codes(range: YuvRange, depth: u32) -> RangeCodes {
+    match range {
+        YuvRange::Limited => RangeCodes {
+            offset: 16 << (depth - 8),
+            y_range: 219 << (depth - 8),
+            uv_range: 224 << (depth - 8),
+        },
         YuvRange::Full => {
             let full = (256 << (depth - 8)) - 1;
-            (0, full, full)
+            RangeCodes {
+                offset: 0,
+                y_range: full,
+                uv_range: full,
+            }
         }
-    };
+    }
+}
+
+/// `yuv2rgb_coeffs`, FFmpeg n9.1 libavfilter/vf_colorspace.c:595-620.
+fn yuv2rgb(matrix: YuvMatrix, range: YuvRange, depth: u32) -> [[i32; 3]; 3] {
+    let codes = range_codes(range, depth);
     let inverse = invert(&rgb2yuv(matrix));
     let bits = f64::from(1 << (depth - 1));
-    let coefficients = std::array::from_fn(|n| {
+    std::array::from_fn(|n| {
         std::array::from_fn(|m| {
-            let in_range = if m == 0 { y_range } else { uv_range };
+            let in_range = if m == 0 {
+                codes.y_range
+            } else {
+                codes.uv_range
+            };
             lrint(28672. * bits * inverse[n][m] / f64::from(in_range))
         })
-    });
-    YuvToRgb {
-        coefficients,
-        offset,
-    }
+    })
+}
+
+/// Linear RGB of `primaries` to linear BT.709 RGB (`rgb2rgb`, FFmpeg n9.1
+/// libavfilter/vf_colorspace.c:495-508).
+fn rgb2rgb(primaries: YuvPrimaries) -> Matrix {
+    let xyz2rgb = invert(&rgb2xyz(YuvPrimaries::Bt709));
+    multiply(&rgb2xyz(primaries), &xyz2rgb)
 }
 
 /// `lrgb2lrgb_coeffs` to the BT.709 output primaries, FFmpeg n9.1
@@ -291,9 +383,7 @@ fn lrgb2lrgb(primaries: YuvPrimaries) -> [[i32; 3]; 3] {
     if primaries == YuvPrimaries::Bt709 {
         return [[16384, 0, 0], [0, 16384, 0], [0, 0, 16384]];
     }
-    let xyz2rgb = invert(&rgb2xyz(YuvPrimaries::Bt709));
-    let rgb2rgb = multiply(&rgb2xyz(primaries), &xyz2rgb);
-    rgb2rgb.map(|row| row.map(|value| lrint(16384.0 * value)))
+    rgb2rgb(primaries).map(|row| row.map(|value| lrint(16384.0 * value)))
 }
 
 #[cfg(test)]
@@ -306,7 +396,7 @@ mod tests {
         transfer: YuvTransfer,
         primaries: YuvPrimaries,
     ) -> Yuv420Color {
-        Yuv420Color {
+        Yuv420Color::Sdr {
             matrix,
             range,
             transfer,
@@ -419,10 +509,12 @@ mod tests {
             YuvPrimaries::Bt709,
         );
         assert_eq!(params(srgb, Yuv420Format::Nv12).linearize, 0);
-        let wide = Yuv420Color {
-            primaries: YuvPrimaries::Bt2020,
-            ..srgb
-        };
+        let wide = color(
+            YuvMatrix::Bt709,
+            YuvRange::Limited,
+            YuvTransfer::Srgb,
+            YuvPrimaries::Bt2020,
+        );
         assert_eq!(params(wide, Yuv420Format::Nv12).linearize, 1);
     }
 
@@ -439,6 +531,62 @@ mod tests {
         );
         assert_eq!((params.alpha, params.toe, params.inv_delta), (1., 0., 0.));
         assert_eq!(params.inv_gamma, 2.8);
+    }
+
+    #[test]
+    fn hdr_selects_the_float_branch_with_bt2020_ncl_and_the_source_peak() {
+        let close = |actual: &[f32], expected: &[f32]| {
+            for (a, e) in actual.iter().zip(expected) {
+                assert!((a - e).abs() < 1e-4, "{actual:?} != {expected:?}");
+            }
+        };
+        let pq = params(
+            Yuv420Color::Pq {
+                range: YuvRange::Limited,
+                source_peak: 4000,
+            },
+            Yuv420Format::P010,
+        );
+        assert_eq!(pq.hdr, HDR_PQ);
+        assert_eq!((pq.y_offset, pq.uv_offset), (64, 512));
+        assert_eq!((pq.y_range, pq.uv_range), (876., 896.));
+        assert_eq!((pq.code_max, pq.code_shift), (65535., 6));
+        assert_eq!(pq.source_peak, 0.4);
+        // BT.2020 NCL inverse (ITU-R BT.2020-2 Table 4): R = Y' + 2(1 - Kr) Cr,
+        // B = Y' + 2(1 - Kb) Cb, G from Y' = Kr R + Kg G + Kb B.
+        let (kr, kb) = (0.2627_f32, 0.0593_f32);
+        let kg = 1. - kr - kb;
+        close(
+            &pq.ycc,
+            &[
+                2. * (1. - kr),
+                -2. * kb * (1. - kb) / kg,
+                -2. * kr * (1. - kr) / kg,
+                2. * (1. - kb),
+            ],
+        );
+        // Linear BT.2020 to BT.709 (ITU-R BT.2087-0, section 2).
+        close(
+            &pq.gamut,
+            &[
+                1.6605, -0.5876, -0.0728, -0.1246, 1.1329, -0.0083, -0.0182, -0.1006, 1.1187,
+            ],
+        );
+        assert_eq!(pq.linearize, 0);
+
+        let hlg = params(
+            Yuv420Color::Hlg {
+                range: YuvRange::Full,
+            },
+            Yuv420Format::P010,
+        );
+        assert_eq!(hlg.hdr, HDR_HLG);
+        assert_eq!((hlg.y_offset, hlg.y_range, hlg.uv_range), (0, 1023., 1023.));
+        assert_eq!(hlg.source_peak, 0.1);
+        assert_eq!(
+            params(Yuv420Color::BT709_LIMITED, Yuv420Format::P010).hdr,
+            0
+        );
     }
 
     #[test]

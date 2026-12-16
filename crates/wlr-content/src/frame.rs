@@ -198,26 +198,51 @@ pub enum YuvPrimaries {
     Bt2020,
 }
 
-/// Resolved colour interpretation of a 4:2:0 frame.
+/// Resolved colour interpretation of a 4:2:0 frame. The HDR transfers of
+/// ITU-R BT.2100 come only with its BT.2020 non-constant-luminance matrix and
+/// BT.2020 primaries, so they carry neither.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Yuv420Color {
-    /// Y'CbCr matrix.
-    pub matrix: YuvMatrix,
-    /// Code range.
-    pub range: YuvRange,
-    /// Transfer characteristics.
-    pub transfer: YuvTransfer,
-    /// Colour primaries.
-    pub primaries: YuvPrimaries,
+pub enum Yuv420Color {
+    /// SDR: any admitted matrix, transfer and primaries.
+    Sdr {
+        /// Y'CbCr matrix.
+        matrix: YuvMatrix,
+        /// Code range.
+        range: YuvRange,
+        /// Transfer characteristics.
+        transfer: YuvTransfer,
+        /// Colour primaries.
+        primaries: YuvPrimaries,
+    },
+    /// BT.2100 PQ (SMPTE ST 2084).
+    Pq {
+        /// Code range.
+        range: YuvRange,
+        /// Static peak luminance of the content in cd/m², the start of the tone
+        /// curve; at or below the 203 cd/m² reference white the curve is the identity.
+        source_peak: u16,
+    },
+    /// BT.2100 HLG (ARIB STD-B67), displayed at its 1000 cd/m² nominal peak.
+    Hlg {
+        /// Code range.
+        range: YuvRange,
+    },
 }
 impl Yuv420Color {
     /// BT.709 matrix, transfer and primaries in limited range.
-    pub const BT709_LIMITED: Self = Self {
+    pub const BT709_LIMITED: Self = Self::Sdr {
         matrix: YuvMatrix::Bt709,
         range: YuvRange::Limited,
         transfer: YuvTransfer::Bt709,
         primaries: YuvPrimaries::Bt709,
     };
+
+    /// Code range of the samples.
+    pub const fn range(self) -> YuvRange {
+        match self {
+            Self::Sdr { range, .. } | Self::Pq { range, .. } | Self::Hlg { range } => range,
+        }
+    }
 }
 
 /// Borrowed two-plane 4:2:0 frame. Values are Y'CbCr, NOT encoded sRGB. The

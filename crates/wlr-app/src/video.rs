@@ -1388,30 +1388,49 @@ mod audio_tests;
 /// The renderer's colour contract for a decoded stream: the one mapping from the
 /// decoder's colour vocabulary to the renderer's.
 fn yuv420_color(color: wlr_video::ResolvedYuvColor) -> wlr_content::Yuv420Color {
-    use wlr_content::{YuvMatrix, YuvPrimaries, YuvRange, YuvTransfer};
-    wlr_content::Yuv420Color {
-        matrix: match color.matrix {
-            wlr_video::YuvMatrix::Bt709 => YuvMatrix::Bt709,
-            wlr_video::YuvMatrix::Smpte170m | wlr_video::YuvMatrix::Bt470bg => YuvMatrix::Bt601,
-            wlr_video::YuvMatrix::Bt2020Ncl => YuvMatrix::Bt2020Ncl,
+    use wlr_content::{Yuv420Color, YuvMatrix, YuvPrimaries, YuvRange, YuvTransfer};
+    use wlr_video::ResolvedYuvColor;
+    let range = |range| match range {
+        wlr_video::YuvRange::Limited => YuvRange::Limited,
+        wlr_video::YuvRange::Full => YuvRange::Full,
+    };
+    match color {
+        ResolvedYuvColor::Sdr {
+            matrix,
+            transfer,
+            primaries,
+            range: code_range,
+        } => Yuv420Color::Sdr {
+            matrix: match matrix {
+                wlr_video::YuvMatrix::Bt709 => YuvMatrix::Bt709,
+                wlr_video::YuvMatrix::Smpte170m | wlr_video::YuvMatrix::Bt470bg => YuvMatrix::Bt601,
+                wlr_video::YuvMatrix::Bt2020Ncl => YuvMatrix::Bt2020Ncl,
+            },
+            range: range(code_range),
+            transfer: match transfer {
+                wlr_video::YuvTransfer::Bt709 => YuvTransfer::Bt709,
+                wlr_video::YuvTransfer::Smpte170m => YuvTransfer::Smpte170m,
+                wlr_video::YuvTransfer::Gamma28 => YuvTransfer::Gamma28,
+                wlr_video::YuvTransfer::Srgb => YuvTransfer::Srgb,
+                wlr_video::YuvTransfer::Bt2020_10 => YuvTransfer::Bt2020_10,
+                wlr_video::YuvTransfer::Bt2020_12 => YuvTransfer::Bt2020_12,
+            },
+            primaries: match primaries {
+                wlr_video::YuvPrimaries::Bt709 => YuvPrimaries::Bt709,
+                wlr_video::YuvPrimaries::Smpte170m => YuvPrimaries::Smpte170m,
+                wlr_video::YuvPrimaries::Bt470bg => YuvPrimaries::Bt470bg,
+                wlr_video::YuvPrimaries::Bt2020 => YuvPrimaries::Bt2020,
+            },
         },
-        range: match color.range {
-            wlr_video::YuvRange::Limited => YuvRange::Limited,
-            wlr_video::YuvRange::Full => YuvRange::Full,
+        ResolvedYuvColor::Pq {
+            range: code_range,
+            source_peak,
+        } => Yuv420Color::Pq {
+            range: range(code_range),
+            source_peak,
         },
-        transfer: match color.transfer {
-            wlr_video::YuvTransfer::Bt709 => YuvTransfer::Bt709,
-            wlr_video::YuvTransfer::Smpte170m => YuvTransfer::Smpte170m,
-            wlr_video::YuvTransfer::Gamma28 => YuvTransfer::Gamma28,
-            wlr_video::YuvTransfer::Srgb => YuvTransfer::Srgb,
-            wlr_video::YuvTransfer::Bt2020_10 => YuvTransfer::Bt2020_10,
-            wlr_video::YuvTransfer::Bt2020_12 => YuvTransfer::Bt2020_12,
-        },
-        primaries: match color.primaries {
-            wlr_video::YuvPrimaries::Bt709 => YuvPrimaries::Bt709,
-            wlr_video::YuvPrimaries::Smpte170m => YuvPrimaries::Smpte170m,
-            wlr_video::YuvPrimaries::Bt470bg => YuvPrimaries::Bt470bg,
-            wlr_video::YuvPrimaries::Bt2020 => YuvPrimaries::Bt2020,
+        ResolvedYuvColor::Hlg { range: code_range } => Yuv420Color::Hlg {
+            range: range(code_range),
         },
     }
 }

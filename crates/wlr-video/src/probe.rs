@@ -135,24 +135,47 @@ color_vocabulary! {
     }
 }
 
-/// Effective SDR YUV source interpretation, resolved once during admission.
-/// Untagged fields take the documented defaults; the CPU graph and the GPU
-/// conversion both follow exactly these four values.
+/// Effective YUV source interpretation, resolved once during admission.
+/// Untagged SDR fields take the documented defaults; the CPU graph and the GPU
+/// conversion both follow exactly these values. The HDR transfers of ITU-R
+/// BT.2100 come only with its BT.2020 NCL matrix and BT.2020 primaries, so they
+/// carry neither, and they have no CPU graph.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct ResolvedYuvColor {
-    /// Y'CbCr matrix.
-    pub matrix: YuvMatrix,
-    /// Transfer characteristics.
-    pub transfer: YuvTransfer,
-    /// Colour primaries.
-    pub primaries: YuvPrimaries,
-    /// Code range.
-    pub range: YuvRange,
+pub enum ResolvedYuvColor {
+    /// SDR: any admitted matrix, transfer and primaries.
+    Sdr {
+        /// Y'CbCr matrix.
+        matrix: YuvMatrix,
+        /// Transfer characteristics.
+        transfer: YuvTransfer,
+        /// Colour primaries.
+        primaries: YuvPrimaries,
+        /// Code range.
+        range: YuvRange,
+    },
+    /// BT.2100 PQ (`smpte2084`).
+    Pq {
+        /// Code range.
+        range: YuvRange,
+        /// Static peak of the content in cd/m², 100..=10000: MaxCLL, else the
+        /// mastering display peak, else 1000.
+        source_peak: u16,
+    },
+    /// BT.2100 HLG (`arib-std-b67`).
+    Hlg {
+        /// Code range.
+        range: YuvRange,
+    },
 }
+
+/// Bounds of the PQ source peak, cd/m²: the SDR reference range up to the PQ maximum.
+const PQ_PEAK: std::ops::RangeInclusive<u16> = 100..=10000;
+/// PQ source peak when neither content light level nor mastering metadata states one.
+const PQ_DEFAULT_PEAK: u64 = 1000;
 
 impl ResolvedYuvColor {
     /// BT.709 matrix, transfer and primaries in limited range.
-    pub const BT709_LIMITED: Self = Self {
+    pub const BT709_LIMITED: Self = Self::Sdr {
         matrix: YuvMatrix::Bt709,
         transfer: YuvTransfer::Bt709,
         primaries: YuvPrimaries::Bt709,
@@ -181,17 +204,26 @@ impl ResolvedYuvColor {
             },
             assumptions,
         )?;
-        let transfer = chosen(
+        // The BT.2100 transfers select HDR; every other transfer stays in the SDR vocabulary.
+        let hdr = matches!(
             token(stream, "color_transfer"),
-            if hd {
-                YuvTransfer::Bt709
-            } else {
-                YuvTransfer::Smpte170m
-            },
-            YuvTransfer::ALL,
-            "untagged YUV transfer assumed BT.709/BT.601 SDR",
-            assumptions,
-        )?;
+            "smpte2084" | "arib-std-b67"
+        );
+        let transfer = if hdr {
+            None
+        } else {
+            Some(chosen(
+                token(stream, "color_transfer"),
+                if hd {
+                    YuvTransfer::Bt709
+                } else {
+                    YuvTransfer::Smpte170m
+                },
+                YuvTransfer::ALL,
+                "untagged YUV transfer assumed BT.709/BT.601 SDR",
+                assumptions,
+            )?)
+        };
         let primaries = chosen(
             token(stream, "color_primaries"),
             if hd {
@@ -221,28 +253,110 @@ impl ResolvedYuvColor {
                 "BT.2020 matrix and primaries must be tagged together",
             ));
         }
-        Ok(Self {
+        if let Some(transfer) = transfer {
+            return Ok(Self::Sdr {
+                matrix,
+                transfer,
+                primaries,
+                range,
+            });
+        }
+        if matrix != YuvMatrix::Bt2020Ncl {
+            return Err(VideoError::Unsupported(
+                "HDR transfer requires the BT.2020 NCL matrix and BT.2020 primaries",
+            ));
+        }
+        if !matches!(pixel_format, "yuv420p10le" | "p010le")
+            || token(stream, "field_order") != "progressive"
+        {
+            return Err(VideoError::Unsupported(
+                "HDR video must be progressive 10-bit 4:2:0",
+            ));
+        }
+        Ok(match token(stream, "color_transfer") {
+            "smpte2084" => Self::Pq {
+                range,
+                source_peak: pq_peak(stream)?,
+            },
+            _ => Self::Hlg { range },
+        })
+    }
+
+    /// The CPU RGBA graph of an SDR source; HDR has none.
+    fn cpu_filter(self) -> Option<String> {
+        let Self::Sdr {
             matrix,
             transfer,
             primaries,
             range,
-        })
-    }
-
-    fn cpu_filter(self) -> String {
+        } = self
+        else {
+            return None;
+        };
         let (matrix, transfer, primaries, range) = (
-            self.matrix.token(),
-            self.transfer.token(),
-            self.primaries.token(),
-            self.range.token(),
+            matrix.token(),
+            transfer.token(),
+            primaries.token(),
+            range.token(),
         );
-        format!(
+        Some(format!(
             "colorspace=ispace={matrix}:itrc={transfer}:iprimaries={primaries}:irange={range}:all=bt709:trc=srgb:range=pc:format=yuv444p,scale=in_color_matrix=bt709:in_range=full:out_range=full,format=rgba"
-        )
+        ))
     }
 }
 
-/// Validated, fixed-extent SDR video information, independent of GPU resources.
+/// The PQ source peak in cd/m² from the stream's static HDR metadata (side data
+/// admitted by `geometry`): MaxCLL when positive, else the mastering display
+/// peak when positive, else [`PQ_DEFAULT_PEAK`]; bounded to [`PQ_PEAK`].
+fn pq_peak(stream: &Value) -> Result<u16, VideoError> {
+    let malformed = || VideoError::Protocol("HDR static metadata value");
+    let mut content = None;
+    let mut mastering = None;
+    for item in stream["side_data_list"].as_array().into_iter().flatten() {
+        match item["side_data_type"].as_str() {
+            Some(CONTENT_LIGHT_LEVEL) => {
+                // ffprobe prints MaxCLL as an integer.
+                content = match &item["max_content"] {
+                    Value::Null => None,
+                    value => Some(value.as_u64().ok_or_else(malformed)?),
+                };
+            }
+            Some(MASTERING_DISPLAY) => {
+                // ffprobe prints the mastering peak as a rational, e.g. "4000/1".
+                mastering = match &item["max_luminance"] {
+                    Value::Null => None,
+                    value => {
+                        let (numerator, denominator) = value
+                            .as_str()
+                            .and_then(|text| text.split_once('/'))
+                            .and_then(|(n, d)| {
+                                Some((n.parse::<u64>().ok()?, d.parse::<u64>().ok()?))
+                            })
+                            .filter(|(_, d)| (1..=1 << 32).contains(d))
+                            .ok_or_else(malformed)?;
+                        Some(numerator.saturating_add(denominator / 2) / denominator)
+                    }
+                };
+            }
+            _ => {}
+        }
+    }
+    let peak = [content, mastering]
+        .into_iter()
+        .flatten()
+        .find(|peak| *peak > 0)
+        .unwrap_or(PQ_DEFAULT_PEAK);
+    let bounded = peak.clamp(u64::from(*PQ_PEAK.start()), u64::from(*PQ_PEAK.end()));
+    Ok(u16::try_from(bounded).expect("bounded by PQ_PEAK"))
+}
+
+/// Side data type of the display transform.
+pub(crate) const DISPLAY_MATRIX: &str = "Display Matrix";
+/// Side data types of static HDR metadata, admitted alongside the display matrix.
+pub(crate) const CONTENT_LIGHT_LEVEL: &str = "Content light level metadata";
+pub(crate) const MASTERING_DISPLAY: &str = "Mastering display metadata";
+
+/// Validated, fixed-extent video information, independent of GPU resources.
 #[derive(Debug, Clone)]
 pub struct VideoInfo {
     /// Validated output alpha association, fixed for this decoder.
@@ -263,7 +377,9 @@ pub struct VideoInfo {
     pub color_assumptions: Vec<&'static str>,
     pub(crate) resolved_yuv: Option<ResolvedYuvColor>,
     pub(crate) sample_aspect: crate::geometry::SampleAspect,
-    pub(crate) filter: String,
+    /// The CPU graph to RGBA, or `None` for HDR sources: they decode only as
+    /// P010 for the GPU tone mapping ([`Self::rgba_filter`]).
+    pub(crate) filter: Option<String>,
     pub(crate) deinterlace: Deinterlace,
     /// Packet count of the stream header (`nb_frames`, MP4/MOV only): FFmpeg's
     /// loop shift follows packets, so a pass that decodes fewer frames than this
@@ -291,7 +407,15 @@ impl VideoInfo {
         }
     }
 
-    pub(crate) fn decode_filter(&self, seek: Option<i64>) -> String {
+    /// The CPU graph to RGBA; HDR sources have none and are refused here.
+    pub(crate) fn rgba_filter(&self) -> Result<&str, VideoError> {
+        self.filter.as_deref().ok_or(VideoError::Unsupported(
+            "HDR video needs the GPU colour conversion",
+        ))
+    }
+
+    pub(crate) fn decode_filter(&self, seek: Option<i64>) -> Result<String, VideoError> {
+        let filter = self.rgba_filter()?;
         let trim = seek
             .map(|pts| format!("trim=start={:.9},", pts as f64 / 1e9))
             .unwrap_or_default();
@@ -302,7 +426,7 @@ impl VideoInfo {
         };
         // For interlaced seeks the decoder's preroll must reach bwdif before
         // trimming, so the first retained field has preceding temporal history.
-        format!("{deinterlace}{trim}{}", self.filter)
+        Ok(format!("{deinterlace}{trim}{filter}"))
     }
 
     pub(crate) fn encoder_time_base(&self) -> &'static str {
@@ -351,7 +475,8 @@ impl VideoMetadata {
         let (a, b) = (rate("avg_frame_rate")?, rate("r_frame_rate")?);
         (u128::from(a.0) * u128::from(b.1) != u128::from(b.0) * u128::from(a.1)).then_some(true)
     }
-    /// Apply the existing container and 8-bit SDR decoder admission policy.
+    /// Apply the existing container and RGBA decoder admission policy: HDR,
+    /// which only the GPU conversion takes, is refused.
     ///
     /// # Errors
     /// Unsupported container/color/transform/aspect and bounded extent errors remain explicit.
@@ -373,7 +498,7 @@ impl VideoMetadata {
                 "video container outside current whitelist",
             ));
         }
-        admit(&self.raw)
+        rgba(admit(&self.raw)?)
     }
 }
 
@@ -436,7 +561,13 @@ fn capture(
 }
 
 pub(crate) fn probe(file: &File, control: &crate::PrepareCancel) -> Result<VideoInfo, VideoError> {
-    parse(&probe_output(file, control)?)
+    rgba(parse(&probe_output(file, control)?)?)
+}
+
+/// `info` for the RGBA output, which HDR sources do not have.
+fn rgba(info: VideoInfo) -> Result<VideoInfo, VideoError> {
+    info.rgba_filter()?;
+    Ok(info)
 }
 
 pub(crate) fn probe_hardware_candidate(
@@ -444,7 +575,7 @@ pub(crate) fn probe_hardware_candidate(
     control: &crate::PrepareCancel,
 ) -> Result<(VideoInfo, bool), VideoError> {
     let output = probe_output(file, control)?;
-    let info = parse(&output)?;
+    let info = rgba(parse(&output)?)?;
     let raw: Value = serde_json::from_slice(&output)?;
     let eligible = hardware_candidate(&raw, &info);
     Ok((info, eligible))
@@ -452,13 +583,19 @@ pub(crate) fn probe_hardware_candidate(
 
 fn probe_output(file: &File, control: &crate::PrepareCancel) -> Result<Vec<u8>, VideoError> {
     // Production requests only its original color/timing facts plus the explicit
-    // geometry fields needed to validate canonical display transforms.
+    // geometry fields needed to validate canonical display transforms and the
+    // static HDR peaks.
     capture(
         file,
         control,
-        "stream=start_time,duration,nb_frames,codec_name,width,height,pix_fmt,sample_aspect_ratio,field_order,color_space,color_range,color_transfer,color_primaries:stream_tags=rotate,alpha_mode,ALPHA_MODE:stream_side_data=rotation,side_data_type,displaymatrix:format=format_name,duration",
+        &format!(
+            "stream=start_time,duration,nb_frames,codec_name,width,height,pix_fmt,sample_aspect_ratio,field_order,color_space,color_range,color_transfer,color_primaries:stream_tags=rotate,alpha_mode,ALPHA_MODE:stream_side_data={DECODE_SIDE_FIELDS}:format=format_name,duration"
+        ),
     )
 }
+
+/// Side data facts of the decoding probes: display transform and static HDR peaks.
+const DECODE_SIDE_FIELDS: &str = "rotation,side_data_type,displaymatrix,max_luminance,max_content";
 
 /// What one probe admits for an explicit 4:2:0 output preference.
 #[derive(Debug)]
@@ -483,15 +620,30 @@ pub(crate) fn probe_output_candidate(
     let output = capture(
         file,
         control,
-        "stream=start_time,duration,nb_frames,codec_name,profile,width,height,pix_fmt,sample_aspect_ratio,field_order,chroma_location,color_space,color_range,color_transfer,color_primaries:stream_tags=rotate,alpha_mode,ALPHA_MODE:stream_side_data=rotation,side_data_type,displaymatrix:format=format_name,duration",
+        &format!(
+            "stream=start_time,duration,nb_frames,codec_name,profile,width,height,pix_fmt,sample_aspect_ratio,field_order,chroma_location,color_space,color_range,color_transfer,color_primaries:stream_tags=rotate,alpha_mode,ALPHA_MODE:stream_side_data={DECODE_SIDE_FIELDS}:format=format_name,duration"
+        ),
     )?;
     let info = parse(&output)?;
     let raw: Value = serde_json::from_slice(&output)?;
-    let hardware = hardware_candidate(&raw, &info);
-    let zero_copy = zero_copy_candidate(&raw, &info, p010);
-    let output = match (yuv420_candidate(&raw, &info, p010), info.resolved_yuv) {
+    output_candidate(&raw, info, p010)
+}
+
+/// The output of an admitted stream for a 4:2:0 request: HDR without a 4:2:0
+/// output (no P010 consumer, or geometry the GPU path does not take) is refused.
+fn output_candidate(
+    raw: &Value,
+    info: VideoInfo,
+    p010: bool,
+) -> Result<OutputCandidate, VideoError> {
+    let hardware = hardware_candidate(raw, &info);
+    let zero_copy = zero_copy_candidate(raw, &info, p010);
+    let output = match (yuv420_candidate(raw, &info, p010), info.resolved_yuv) {
         (Some(format), Some(color)) => crate::frame::DecodeOutput::Yuv420 { format, color },
-        _ => crate::frame::DecodeOutput::Rgba,
+        _ => {
+            info.rgba_filter()?;
+            crate::frame::DecodeOutput::Rgba
+        }
     };
     Ok(OutputCandidate {
         info,
@@ -503,8 +655,9 @@ pub(crate) fn probe_output_candidate(
 
 /// The 4:2:0 layout the decoder emits for this stream, or `None` when it stays
 /// on the RGBA path: an opaque, explicitly progressive 8- or 10-bit 4:2:0 source
-/// with left chroma siting, square pixels, no transform and an admitted SDR color.
-/// 10-bit sources qualify only when the consumer takes P010 (`p010`).
+/// with left chroma siting, square pixels, no display matrix or rotation and an
+/// admitted color (static HDR metadata is no transform). 10-bit sources qualify
+/// only when the consumer takes P010 (`p010`).
 fn yuv420_candidate(
     raw: &Value,
     info: &VideoInfo,
@@ -522,10 +675,10 @@ fn yuv420_candidate(
         && stream["chroma_location"].as_str() == Some("left")
         && info.resolved_yuv.is_some()
         && stream["tags"]["rotate"].is_null()
-        && (stream["side_data_list"].is_null()
-            || stream["side_data_list"]
-                .as_array()
-                .is_some_and(Vec::is_empty))
+        && stream["side_data_list"].as_array().is_none_or(|side| {
+            side.iter()
+                .all(|item| item["side_data_type"].as_str() != Some(DISPLAY_MATRIX))
+        })
         && format.frame_bytes(info.width, info.height).is_ok();
     eligible.then_some(format)
 }
@@ -892,7 +1045,7 @@ fn admit(json: &Value) -> Result<VideoInfo, VideoError> {
                 "untagged RGB primaries assumed BT.709/sRGB",
                 &mut assumptions,
             )?;
-            if high_depth_rgb {
+            Some(if high_depth_rgb {
                 "scale=w=iw:h=ih:in_range=full:out_range=full:flags=bilinear+accurate_rnd+bitexact,format=rgba,lut=a=255".to_owned()
             } else {
                 match alpha {
@@ -900,7 +1053,7 @@ fn admit(json: &Value) -> Result<VideoInfo, VideoError> {
                     VideoAlphaMode::Straight => "format=rgba",
                 }
                 .to_owned()
-            }
+            })
         }
         "yuv420p" | "yuv422p" | "yuv444p" | "yuvj420p" | "yuvj422p" | "yuvj444p" | "nv12"
         | "yuv420p10le" | "yuv422p10le" | "yuv444p10le" | "yuv420p12le" | "yuv422p12le"
@@ -911,27 +1064,29 @@ fn admit(json: &Value) -> Result<VideoInfo, VideoError> {
             }
             let resolved =
                 ResolvedYuvColor::resolve(stream, height, pixel_format, &mut assumptions)?;
-            let color = match semiplanar_color {
-                // Closed same-depth layout unpack, before any existing8bit color output.
-                Some(planar) => format!("format={planar},{}", resolved.cpu_filter()),
-                None => resolved.cpu_filter(),
-            };
             resolved_yuv = Some(resolved);
-            if let Some((opaque_format, alpha_filter)) = planar_alpha_color {
-                // Source A must be extracted before stripping it in the color branch.
-                format!(
-                    "split=2[yuvacolor][yuvasourcealpha];[yuvasourcealpha]alphaextract{alpha_filter}[yuvaalpha];[yuvacolor]format={opaque_format},{color}[yuvargb];[yuvargb][yuvaalpha]alphamerge,format=rgba"
-                )
-            } else if vpx_alpha {
-                // Extract directly from source: inserting a format that manufactures A
-                // here would turn a marker-only file into a false opaque-alpha success.
-                // FFmpeg 946fcce... vf_extractplanes.c / vf_alphamerge.c.
-                format!(
-                    "split=2[vp9color][vp9sourcealpha];[vp9sourcealpha]alphaextract[vp9alpha];[vp9color]format=yuv420p,{color}[vp9rgb];[vp9rgb][vp9alpha]alphamerge,format=rgba"
-                )
-            } else {
-                color + ",lut=a=255"
-            }
+            resolved.cpu_filter().map(|cpu| {
+                let color = match semiplanar_color {
+                    // Closed same-depth layout unpack, before any existing8bit color output.
+                    Some(planar) => format!("format={planar},{cpu}"),
+                    None => cpu,
+                };
+                if let Some((opaque_format, alpha_filter)) = planar_alpha_color {
+                    // Source A must be extracted before stripping it in the color branch.
+                    format!(
+                        "split=2[yuvacolor][yuvasourcealpha];[yuvasourcealpha]alphaextract{alpha_filter}[yuvaalpha];[yuvacolor]format={opaque_format},{color}[yuvargb];[yuvargb][yuvaalpha]alphamerge,format=rgba"
+                    )
+                } else if vpx_alpha {
+                    // Extract directly from source: inserting a format that manufactures A
+                    // here would turn a marker-only file into a false opaque-alpha success.
+                    // FFmpeg 946fcce... vf_extractplanes.c / vf_alphamerge.c.
+                    format!(
+                        "split=2[vp9color][vp9sourcealpha];[vp9sourcealpha]alphaextract[vp9alpha];[vp9color]format=yuv420p,{color}[vp9rgb];[vp9rgb][vp9alpha]alphamerge,format=rgba"
+                    )
+                } else {
+                    color + ",lut=a=255"
+                }
+            })
         }
         _ => {
             return Err(VideoError::Unsupported(
@@ -963,7 +1118,7 @@ fn admit(json: &Value) -> Result<VideoInfo, VideoError> {
             .filter(|v| v.is_finite() && *v > 0. && *v < 604800.)
             .map(Duration::from_secs_f64),
         color_assumptions: assumptions,
-        filter: filter + &geometry.suffix,
+        filter: filter.map(|filter| filter + &geometry.suffix),
         deinterlace,
         packets: stream["nb_frames"]
             .as_str()
@@ -1007,7 +1162,7 @@ mod tests {
             let before = raw.clone();
             let info = admit(&raw).unwrap();
             assert_eq!(raw, before);
-            assert_eq!(info.filter, OLD_HD_FILTER);
+            assert_eq!(info.rgba_filter().unwrap(), OLD_HD_FILTER);
             assert_eq!(info.color_assumptions, assumptions);
             assert!(zero_copy_candidate(&raw, &info, true));
         }
@@ -1016,7 +1171,7 @@ mod tests {
             raw["streams"][0].as_object_mut().unwrap().remove(key);
         }
         let info = admit(&raw).unwrap();
-        assert_eq!(info.filter, OLD_HD_FILTER);
+        assert_eq!(info.rgba_filter().unwrap(), OLD_HD_FILTER);
         assert!(zero_copy_candidate(&raw, &info, true));
         for (key, value) in [
             ("color_space", "bt709"),
@@ -1027,13 +1182,13 @@ mod tests {
             raw["streams"][0][key] = value.into();
         }
         let info = admit(&raw).unwrap();
-        assert_eq!(info.filter, OLD_HD_FILTER);
+        assert_eq!(info.rgba_filter().unwrap(), OLD_HD_FILTER);
         assert!(info.color_assumptions.is_empty());
         assert!(zero_copy_candidate(&raw, &info, true));
         let mut sd = nv12_hd_facts();
         sd["streams"][0]["height"] = 576.into();
         let info = admit(&sd).unwrap();
-        assert!(info.filter.starts_with(
+        assert!(info.rgba_filter().unwrap().starts_with(
             "colorspace=ispace=smpte170m:itrc=smpte170m:iprimaries=smpte170m:irange=tv:"
         ));
         // The renderer converts any admitted SDR colour, so BT.601 stays zero-copy.
@@ -1055,7 +1210,7 @@ mod tests {
             let before = raw.clone();
             let info = admit(&raw).unwrap();
             assert_eq!(raw, before);
-            assert_eq!(info.filter, baseline.filter);
+            assert_eq!(info.rgba_filter().unwrap(), baseline.rgba_filter().unwrap());
             assert_eq!((info.width, info.height), (baseline.width, baseline.height));
             assert_eq!(info.color_assumptions, baseline.color_assumptions);
             assert!(zero_copy_candidate(&raw, &info, true));
@@ -1068,7 +1223,7 @@ mod tests {
         let before = raw.clone();
         let info = admit(&raw).unwrap();
         assert_eq!(raw, before);
-        assert_eq!(info.filter, OLD_HD_FILTER);
+        assert_eq!(info.rgba_filter().unwrap(), OLD_HD_FILTER);
         assert!(zero_copy_candidate(&raw, &info, true));
     }
 
@@ -1085,7 +1240,10 @@ mod tests {
             let info = admit(&raw).unwrap();
             assert_eq!(raw, before);
             assert_eq!((info.width, info.height), (width, 578));
-            assert_eq!(info.filter, format!("{OLD_HD_FILTER}{suffix}"));
+            assert_eq!(
+                info.rgba_filter().unwrap(),
+                format!("{OLD_HD_FILTER}{suffix}")
+            );
             assert!(!zero_copy_candidate(&raw, &info, true));
         }
         for invalid in [
@@ -1169,7 +1327,7 @@ mod tests {
         serde_json::json!({"streams":[{"codec_name":"hevc","profile":"Main 10","width":64,"height":64,"pix_fmt":"yuv420p10le","field_order":"progressive","sample_aspect_ratio":"1:1","chroma_location":"left","color_space":"bt2020nc","color_transfer":"bt2020-10","color_primaries":"bt2020","color_range":"tv"}]})
     }
 
-    const BT2020_LIMITED_10: ResolvedYuvColor = ResolvedYuvColor {
+    const BT2020_LIMITED_10: ResolvedYuvColor = ResolvedYuvColor::Sdr {
         matrix: YuvMatrix::Bt2020Ncl,
         transfer: YuvTransfer::Bt2020_10,
         primaries: YuvPrimaries::Bt2020,
@@ -1183,7 +1341,7 @@ mod tests {
         assert_eq!(info.resolved_yuv, Some(BT2020_LIMITED_10));
         assert!(info.color_assumptions.is_empty());
         assert_eq!(
-            info.filter,
+            info.rgba_filter().unwrap(),
             "colorspace=ispace=bt2020nc:itrc=bt2020-10:iprimaries=bt2020:irange=tv:all=bt709:trc=srgb:range=pc:format=yuv444p,scale=in_color_matrix=bt709:in_range=full:out_range=full,format=rgba,lut=a=255"
         );
         assert_eq!(
@@ -1202,13 +1360,14 @@ mod tests {
         let info = admit(&semiplanar).unwrap();
         assert_eq!(
             info.resolved_yuv,
-            Some(ResolvedYuvColor {
+            Some(ResolvedYuvColor::Sdr {
+                matrix: YuvMatrix::Bt2020Ncl,
                 transfer: YuvTransfer::Bt2020_12,
+                primaries: YuvPrimaries::Bt2020,
                 range: YuvRange::Full,
-                ..BT2020_LIMITED_10
             })
         );
-        assert!(info.filter.starts_with(
+        assert!(info.rgba_filter().unwrap().starts_with(
             "format=yuv420p10le,colorspace=ispace=bt2020nc:itrc=bt2020-12:iprimaries=bt2020:irange=pc:"
         ));
         assert_eq!(
@@ -1218,7 +1377,7 @@ mod tests {
     }
 
     #[test]
-    fn bt2020_unpaired_matrix_or_primaries_and_hdr_metadata_are_refused() {
+    fn bt2020_unpaired_matrix_or_primaries_and_other_metadata_are_refused() {
         for (key, value) in [
             ("color_primaries", Value::Null),
             ("color_primaries", serde_json::json!("bt709")),
@@ -1239,8 +1398,6 @@ mod tests {
         }
         for (key, value) in [
             ("color_space", "bt2020c"),
-            ("color_transfer", "smpte2084"),
-            ("color_transfer", "arib-std-b67"),
             ("color_transfer", "smpte428"),
             ("color_primaries", "smpte432"),
         ] {
@@ -1255,6 +1412,191 @@ mod tests {
                 ),
                 "{key}={value}"
             );
+        }
+    }
+
+    fn pq_facts(side: Value) -> Value {
+        let mut raw = main10_bt2020_facts();
+        raw["streams"][0]["color_transfer"] = "smpte2084".into();
+        raw["streams"][0]["side_data_list"] = side;
+        raw
+    }
+
+    const HDR_NEEDS_GPU: &str = "HDR video needs the GPU colour conversion";
+
+    #[test]
+    fn pq_and_hlg_are_admitted_only_for_the_p010_output() {
+        let raw = pq_facts(serde_json::json!([
+            {"side_data_type":"Content light level metadata","max_content":4000,"max_average":400},
+            {"side_data_type":"Mastering display metadata","max_luminance":"1000/1","min_luminance":"1/200"},
+        ]));
+        let info = admit(&raw).unwrap();
+        let pq = ResolvedYuvColor::Pq {
+            range: YuvRange::Limited,
+            source_peak: 4000,
+        };
+        assert_eq!(info.resolved_yuv, Some(pq));
+        assert!(info.color_assumptions.is_empty());
+        // No CPU graph: the RGBA output refuses with the reason, not a silent SDR picture.
+        assert!(matches!(
+            info.rgba_filter(),
+            Err(VideoError::Unsupported(HDR_NEEDS_GPU))
+        ));
+        assert!(matches!(
+            rgba(admit(&raw).unwrap()),
+            Err(VideoError::Unsupported(HDR_NEEDS_GPU))
+        ));
+        let candidate = output_candidate(&raw, admit(&raw).unwrap(), true).unwrap();
+        assert_eq!(
+            candidate.output,
+            crate::frame::DecodeOutput::Yuv420 {
+                format: crate::frame::Yuv420Format::P010,
+                color: pq
+            }
+        );
+        // HEVC Main 10 PQ takes the existing zero-copy P010 path.
+        assert!(candidate.zero_copy);
+        assert!(matches!(
+            output_candidate(&raw, admit(&raw).unwrap(), false),
+            Err(VideoError::Unsupported(HDR_NEEDS_GPU))
+        ));
+        // A display transform keeps HDR off the GPU path, so it is refused too.
+        let mut rotated = raw.clone();
+        rotated["streams"][0]["tags"] = serde_json::json!({"rotate":"90"});
+        assert!(matches!(
+            output_candidate(&rotated, admit(&rotated).unwrap(), true),
+            Err(VideoError::Unsupported(HDR_NEEDS_GPU))
+        ));
+
+        let mut hlg = main10_bt2020_facts();
+        hlg["streams"][0]["color_transfer"] = "arib-std-b67".into();
+        hlg["streams"][0]["color_range"] = "pc".into();
+        hlg["streams"][0]["pix_fmt"] = "p010le".into();
+        let info = admit(&hlg).unwrap();
+        let color = ResolvedYuvColor::Hlg {
+            range: YuvRange::Full,
+        };
+        assert_eq!(info.resolved_yuv, Some(color));
+        assert!(info.rgba_filter().is_err());
+        assert_eq!(
+            output_candidate(&hlg, info, true).unwrap().output,
+            crate::frame::DecodeOutput::Yuv420 {
+                format: crate::frame::Yuv420Format::P010,
+                color
+            }
+        );
+    }
+
+    #[test]
+    fn pq_peak_is_maxcll_then_mastering_then_1000_within_100_to_10000() {
+        let content = |value: Value| serde_json::json!({"side_data_type":"Content light level metadata","max_content":value});
+        let mastering = |value: &str| serde_json::json!({"side_data_type":"Mastering display metadata","max_luminance":value});
+        for (side, peak) in [
+            (serde_json::json!(null), 1000),
+            (serde_json::json!([]), 1000),
+            (serde_json::json!([content(1000.into())]), 1000),
+            (
+                serde_json::json!([content(0.into()), mastering("4000/1")]),
+                4000,
+            ),
+            (
+                serde_json::json!([mastering("40000000/10000"), content(Value::Null)]),
+                4000,
+            ),
+            (serde_json::json!([mastering("10005/10")]), 1001),
+            (serde_json::json!([mastering("0/1")]), 1000),
+            (serde_json::json!([content(50.into())]), 100),
+            (serde_json::json!([content(65535.into())]), 10000),
+            (
+                serde_json::json!([mastering("20000/1"), content(600.into())]),
+                600,
+            ),
+        ] {
+            let info = admit(&pq_facts(side.clone())).unwrap();
+            assert_eq!(
+                info.resolved_yuv,
+                Some(ResolvedYuvColor::Pq {
+                    range: YuvRange::Limited,
+                    source_peak: peak
+                }),
+                "{side}"
+            );
+        }
+        for side in [
+            serde_json::json!([content("1000".into())]),
+            serde_json::json!([content((-1).into())]),
+            serde_json::json!([mastering("1000")]),
+            serde_json::json!([mastering("1000/0")]),
+            serde_json::json!([{"side_data_type":"Mastering display metadata","max_luminance":1000}]),
+        ] {
+            assert!(
+                matches!(admit(&pq_facts(side.clone())), Err(VideoError::Protocol(_))),
+                "{side}"
+            );
+        }
+        // Other side data remains a refusal.
+        assert!(matches!(
+            admit(&pq_facts(
+                serde_json::json!([{"side_data_type":"Spherical Mapping"}])
+            )),
+            Err(VideoError::Unsupported(
+                "video display transform or side data"
+            ))
+        ));
+    }
+
+    #[test]
+    fn hdr_needs_the_bt2020_pair_and_progressive_10bit_420() {
+        for transfer in ["smpte2084", "arib-std-b67"] {
+            let hdr = |key: &str, value: Value| {
+                let mut raw = main10_bt2020_facts();
+                raw["streams"][0]["color_transfer"] = transfer.into();
+                raw["streams"][0][key] = value;
+                admit(&raw)
+            };
+            let mut bt709 = main10_bt2020_facts();
+            bt709["streams"][0]["color_transfer"] = transfer.into();
+            bt709["streams"][0]["color_space"] = "bt709".into();
+            bt709["streams"][0]["color_primaries"] = "bt709".into();
+            assert!(
+                matches!(
+                    admit(&bt709),
+                    Err(VideoError::Unsupported(
+                        "HDR transfer requires the BT.2020 NCL matrix and BT.2020 primaries"
+                    ))
+                ),
+                "{transfer}"
+            );
+            for (key, value) in [("color_space", "bt709"), ("color_primaries", "bt709")] {
+                assert!(
+                    matches!(
+                        hdr(key, value.into()),
+                        Err(VideoError::Unsupported(
+                            "BT.2020 matrix and primaries must be tagged together"
+                        ))
+                    ),
+                    "{transfer} {key}={value}"
+                );
+            }
+            for (key, value) in [
+                ("pix_fmt", serde_json::json!("yuv420p")),
+                ("pix_fmt", serde_json::json!("yuv420p12le")),
+                ("pix_fmt", serde_json::json!("yuv422p10le")),
+                ("pix_fmt", serde_json::json!("yuv444p10le")),
+                ("field_order", serde_json::json!("tt")),
+                ("field_order", serde_json::json!("unknown")),
+                ("field_order", Value::Null),
+            ] {
+                assert!(
+                    matches!(
+                        hdr(key, value.clone()),
+                        Err(VideoError::Unsupported(
+                            "HDR video must be progressive 10-bit 4:2:0"
+                        ))
+                    ),
+                    "{transfer} {key}={value}"
+                );
+            }
         }
     }
 
@@ -1274,7 +1616,7 @@ mod tests {
         let info = admit(&vp9).unwrap();
         assert_eq!(
             info.resolved_yuv,
-            Some(ResolvedYuvColor {
+            Some(ResolvedYuvColor::Sdr {
                 matrix: YuvMatrix::Smpte170m,
                 transfer: YuvTransfer::Smpte170m,
                 primaries: YuvPrimaries::Bt470bg,
@@ -1294,7 +1636,13 @@ mod tests {
         full["streams"][0]["pix_fmt"] = "yuvj420p".into();
         full["streams"][0]["color_range"] = Value::Null;
         let info = admit(&full).unwrap();
-        assert_eq!(info.resolved_yuv.unwrap().range, YuvRange::Full);
+        assert!(matches!(
+            info.resolved_yuv,
+            Some(ResolvedYuvColor::Sdr {
+                range: YuvRange::Full,
+                ..
+            })
+        ));
         assert_eq!(
             yuv420_candidate(&full, &info, false),
             Some(crate::frame::Yuv420Format::Nv12)
@@ -1340,7 +1688,7 @@ mod tests {
                 let info = admit(&raw).unwrap();
                 assert_eq!(info.alpha, VideoAlphaMode::Straight);
                 assert_eq!(
-                    info.filter,
+                    info.rgba_filter().unwrap(),
                     format!(
                         "split=2[yuvacolor][yuvasourcealpha];[yuvasourcealpha]alphaextract,scale=w=iw:h=ih:in_range=full:out_range=full:flags=bilinear+accurate_rnd+bitexact,format=gray[yuvaalpha];[yuvacolor]format={opaque},colorspace=ispace=bt709:itrc=bt709:iprimaries=bt709:irange=tv:all=bt709:trc=srgb:range=pc:format=yuv444p,scale=in_color_matrix=bt709:in_range=full:out_range=full,format=rgba[yuvargb];[yuvargb][yuvaalpha]alphamerge,format=rgba"
                     )
@@ -1410,7 +1758,7 @@ mod tests {
                 let info = admit(&raw).unwrap();
                 assert_eq!(info.alpha, VideoAlphaMode::Straight);
                 assert_eq!(
-                    info.filter,
+                    info.rgba_filter().unwrap(),
                     format!(
                         "split=2[yuvacolor][yuvasourcealpha];[yuvasourcealpha]alphaextract[yuvaalpha];[yuvacolor]format={opaque},colorspace=ispace=bt709:itrc=bt709:iprimaries=bt709:irange=tv:all=bt709:trc=srgb:range=pc:format=yuv444p,scale=in_color_matrix=bt709:in_range=full:out_range=full,format=rgba[yuvargb];[yuvargb][yuvaalpha]alphamerge,format=rgba"
                     )
@@ -1424,7 +1772,7 @@ mod tests {
             }
             let info = admit(&yuva_alpha_facts(opaque)).unwrap();
             assert_eq!(info.alpha, VideoAlphaMode::Opaque);
-            assert_eq!(info.filter, OLD_HD_FILTER);
+            assert_eq!(info.rgba_filter().unwrap(), OLD_HD_FILTER);
         }
     }
 
@@ -1479,12 +1827,13 @@ mod tests {
             let info = admit(&raw).unwrap();
             assert_eq!(info.alpha, VideoAlphaMode::Straight);
             let vp9 = admit(&vp9_alpha_facts()).unwrap();
-            assert_eq!(info.filter, vp9.filter); // Exact proven VP9 graph unchanged.
+            assert_eq!(info.rgba_filter().unwrap(), vp9.rgba_filter().unwrap()); // Exact proven VP9 graph unchanged.
             assert!(
-                info.filter
+                info.rgba_filter()
+                    .unwrap()
                     .starts_with("split=2[vp9color][vp9sourcealpha];[vp9sourcealpha]alphaextract")
             );
-            assert!(!info.filter.contains("lut=a=255"));
+            assert!(!info.rgba_filter().unwrap().contains("lut=a=255"));
             let mut command = Command::new("/usr/bin/ffmpeg");
             info.configure_input_decoder(&mut command);
             command.args(["-i", crate::ffmpeg_input::stdin_path().unwrap()]);
@@ -1507,7 +1856,7 @@ mod tests {
             assert_eq!(opaque.alpha, VideoAlphaMode::Opaque);
             assert_eq!(opaque.libvpx_alpha_decoder(), None);
             assert_eq!(
-                opaque.filter,
+                opaque.rgba_filter().unwrap(),
                 "colorspace=ispace=bt709:itrc=iec61966-2-1:iprimaries=bt709:irange=tv:all=bt709:trc=srgb:range=pc:format=yuv444p,scale=in_color_matrix=bt709:in_range=full:out_range=full,format=rgba,lut=a=255"
             );
         }
@@ -1559,7 +1908,7 @@ mod tests {
             raw["streams"][0]["tags"] = serde_json::json!({(key):"1"});
             let info = admit(&raw).unwrap();
             assert_eq!(info.alpha, VideoAlphaMode::Straight);
-            let graph = info.decode_filter(None);
+            let graph = info.decode_filter(None).unwrap();
             assert!(
                 graph.starts_with("split=2[vp9color][vp9sourcealpha];[vp9sourcealpha]alphaextract")
             );
@@ -1586,7 +1935,7 @@ mod tests {
         let info = admit(&opaque).unwrap();
         assert_eq!(info.alpha, VideoAlphaMode::Opaque);
         assert_eq!(
-            info.filter,
+            info.rgba_filter().unwrap(),
             "colorspace=ispace=bt709:itrc=iec61966-2-1:iprimaries=bt709:irange=tv:all=bt709:trc=srgb:range=pc:format=yuv444p,scale=in_color_matrix=bt709:in_range=full:out_range=full,format=rgba,lut=a=255"
         );
         let mut command = Command::new("/usr/bin/ffmpeg");
@@ -1603,16 +1952,21 @@ mod tests {
             let info = admit(&raw).unwrap();
             assert_eq!((info.width, info.height), (width, 64));
             assert_eq!(info.alpha, VideoAlphaMode::Straight);
-            assert!(info.filter.starts_with(&identity.filter));
             assert!(
-                info.filter
+                info.rgba_filter()
+                    .unwrap()
+                    .starts_with(identity.rgba_filter().unwrap())
+            );
+            assert!(
+                info.rgba_filter()
+                    .unwrap()
                     .contains("format=gbrap16le,premultiply=inplace=1:planes=7")
             );
-            assert!(info.filter.contains("flags=bilinear+accurate_rnd+bitexact,format=gbrap16le,unpremultiply=inplace=1:planes=7,format=rgba,setsar=1"));
+            assert!(info.rgba_filter().unwrap().contains("flags=bilinear+accurate_rnd+bitexact,format=gbrap16le,unpremultiply=inplace=1:planes=7,format=rgba,setsar=1"));
             assert_eq!(info.libvpx_alpha_decoder(), Some("libvpx-vp9"));
             assert!(
-                info.filter.find("alphaextract").unwrap()
-                    < info.filter.find("premultiply=").unwrap()
+                info.rgba_filter().unwrap().find("alphaextract").unwrap()
+                    < info.rgba_filter().unwrap().find("premultiply=").unwrap()
             );
         }
     }
@@ -1695,11 +2049,11 @@ mod tests {
             .unwrap();
             let info = parse(&raw).unwrap();
             assert_eq!(info.alpha, VideoAlphaMode::Straight);
-            assert_eq!(info.decode_filter(None), "format=rgba");
+            assert_eq!(info.decode_filter(None).unwrap(), "format=rgba");
         }
         let info = parse(br#"{"streams":[{"width":8,"height":4,"pix_fmt":"rgb24"}]}"#).unwrap();
         assert_eq!(info.alpha, VideoAlphaMode::Opaque);
-        assert_eq!(info.decode_filter(None), "format=rgba,lut=a=255");
+        assert_eq!(info.decode_filter(None).unwrap(), "format=rgba,lut=a=255");
     }
     #[test]
     fn alpha_unproven_marker_and_malformed_facts_fail_before_decode() {
@@ -1758,7 +2112,7 @@ mod tests {
                 assert_eq!(info.alpha, VideoAlphaMode::Straight);
                 assert_eq!((info.width, info.height), (width, 4));
                 assert_eq!(
-                    info.filter,
+                    info.rgba_filter().unwrap(),
                     format!(
                         "format=rgba,format=gbrap16le,premultiply=inplace=1:planes=7,scale=w={width}:h=4:flags=bilinear+accurate_rnd+bitexact,format=gbrap16le,unpremultiply=inplace=1:planes=7,format=rgba,setsar=1"
                     )
@@ -1773,7 +2127,7 @@ mod tests {
             assert_eq!(info.alpha, VideoAlphaMode::Straight);
             assert_eq!((info.width, info.height), (4, 8));
             assert_eq!(
-                info.decode_filter(None),
+                info.decode_filter(None).unwrap(),
                 "format=rgba,transpose=cclock,setsar=1"
             );
         }
@@ -1782,6 +2136,7 @@ mod tests {
         assert_eq!(info.alpha, VideoAlphaMode::Opaque);
         assert!(
             info.decode_filter(None)
+                .unwrap()
                 .contains("scale=w=16:h=4:flags=bicubic")
         );
         // VP9 alpha admits explicit SAR since 3721556 (typed geometry, see
@@ -1792,7 +2147,7 @@ mod tests {
             vp9["streams"][0]["sample_aspect_ratio"] = sar.into();
             let info = admit(&vp9).unwrap();
             assert_eq!(info.alpha, VideoAlphaMode::Straight);
-            assert!(info.filter.starts_with("split=2[vp9color]"));
+            assert!(info.rgba_filter().unwrap().starts_with("split=2[vp9color]"));
         }
         vp9["streams"][0]["sample_aspect_ratio"] = "unknown".into();
         assert!(matches!(admit(&vp9), Err(VideoError::Unsupported(_))));
@@ -1807,7 +2162,7 @@ mod tests {
             assert_eq!(raw, before);
             assert_eq!(info.alpha, VideoAlphaMode::Opaque);
             assert_eq!(
-                info.filter,
+                info.rgba_filter().unwrap(),
                 "scale=w=iw:h=ih:in_range=full:out_range=full:flags=bilinear+accurate_rnd+bitexact,format=rgba,lut=a=255"
             );
             assert_eq!(
@@ -1834,14 +2189,14 @@ mod tests {
             let info = admit(&raw).unwrap();
             assert!(info.color_assumptions.is_empty());
             assert_eq!(
-                info.decode_filter(Some(100_000_000)),
+                info.decode_filter(Some(100_000_000)).unwrap(),
                 "trim=start=0.100000000,scale=w=iw:h=ih:in_range=full:out_range=full:flags=bilinear+accurate_rnd+bitexact,format=rgba,lut=a=255,scale=w=128:h=32:flags=bicubic,setsar=1"
             );
         }
         let info =
             admit(&serde_json::json!({"streams":[{"width":64,"height":32,"pix_fmt":"gbrp"}]}))
                 .unwrap();
-        assert_eq!(info.filter, "format=rgba,lut=a=255");
+        assert_eq!(info.rgba_filter().unwrap(), "format=rgba,lut=a=255");
     }
 
     #[test]
@@ -1893,7 +2248,7 @@ mod tests {
                 assert_eq!(info.alpha, VideoAlphaMode::Opaque);
                 assert_eq!(info.encoder_time_base(), "filter");
                 assert_eq!(
-                    info.decode_filter(Some(140_000_000)),
+                    info.decode_filter(Some(140_000_000)).unwrap(),
                     format!(
                         "bwdif=mode=send_field:parity={parity}:deint=all,trim=start=0.140000000,{OLD_HD_FILTER},scale=w=128:h=8:flags=bicubic,setsar=1"
                     )
@@ -1931,7 +2286,10 @@ mod tests {
             let before = raw.clone();
             let info = admit(&raw).unwrap();
             assert_eq!(raw, before);
-            assert_eq!(info.filter, format!("format={planar},{OLD_HD_FILTER}"));
+            assert_eq!(
+                info.rgba_filter().unwrap(),
+                format!("format={planar},{OLD_HD_FILTER}")
+            );
             assert_eq!(
                 info.color_assumptions,
                 vec![
@@ -1948,7 +2306,7 @@ mod tests {
             raw["streams"][0]["color_range"] = "pc".into();
             let info = admit(&raw).unwrap();
             assert_eq!(
-                info.filter,
+                info.rgba_filter().unwrap(),
                 format!(
                     "format={planar},colorspace=ispace=bt709:itrc=bt709:iprimaries=bt709:irange=pc:all=bt709:trc=srgb:range=pc:format=yuv444p,scale=in_color_matrix=bt709:in_range=full:out_range=full,format=rgba,lut=a=255"
                 )
@@ -1996,7 +2354,7 @@ mod tests {
                 let raw = serde_json::json!({"streams":[{"width":64,"height":height,"pix_fmt":pixel,"field_order":"progressive"}]});
                 let info = admit(&raw).unwrap();
                 assert_eq!(
-                    info.filter,
+                    info.rgba_filter().unwrap(),
                     format!(
                         "colorspace=ispace={matrix}:itrc={matrix}:iprimaries={matrix}:irange=tv:all=bt709:trc=srgb:range=pc:format=yuv444p,scale=in_color_matrix=bt709:in_range=full:out_range=full,format=rgba,lut=a=255"
                     )
@@ -2012,7 +2370,10 @@ mod tests {
                 );
                 assert_eq!(info.alpha, VideoAlphaMode::Opaque);
                 assert_eq!(info.encoder_time_base(), "demux");
-                assert_eq!(info.decode_filter(None), info.filter);
+                assert_eq!(
+                    info.decode_filter(None).unwrap(),
+                    info.rgba_filter().unwrap()
+                );
                 assert!(!hardware_candidate(&raw, &info));
                 assert!(!zero_copy_candidate(&raw, &info, true));
             }
@@ -2022,7 +2383,7 @@ mod tests {
                 assert_eq!((info.width, info.height), (128, 8));
                 assert!(info.color_assumptions.is_empty());
                 assert_eq!(
-                    info.decode_filter(Some(100_000_000)),
+                    info.decode_filter(Some(100_000_000)).unwrap(),
                     format!(
                         "trim=start=0.100000000,colorspace=ispace=bt709:itrc=bt709:iprimaries=bt709:irange={range}:all=bt709:trc=srgb:range=pc:format=yuv444p,scale=in_color_matrix=bt709:in_range=full:out_range=full,format=rgba,lut=a=255,scale=w=128:h=8:flags=bicubic,setsar=1"
                     )
@@ -2081,7 +2442,7 @@ mod tests {
                 let raw=serde_json::to_vec(&serde_json::json!({"streams":[{"width":64,"height":height,"pix_fmt":"yuv420p"}]})).unwrap();
                 let eight = parse(&raw).unwrap();
                 assert_eq!(ten.alpha, VideoAlphaMode::Opaque);
-                assert_eq!(ten.filter, eight.filter);
+                assert_eq!(ten.rgba_filter().unwrap(), eight.rgba_filter().unwrap());
                 assert_eq!(ten.color_assumptions, eight.color_assumptions);
                 assert_eq!(ten.encoder_time_base(), "demux");
             }
@@ -2134,13 +2495,13 @@ mod tests {
                 assert_eq!(info.encoder_time_base(), "filter");
                 assert_eq!((info.width, info.height), (128, 8));
                 assert_eq!(
-                    info.decode_filter(Some(140_000_000)),
+                    info.decode_filter(Some(140_000_000)).unwrap(),
                     format!(
                         "bwdif=mode=send_field:parity={parity}:deint=all,trim=start=0.140000000,{OLD_HD_FILTER},scale=w=128:h=8:flags=bicubic,setsar=1"
                     )
                 );
                 assert_eq!(
-                    info.decode_filter(None),
+                    info.decode_filter(None).unwrap(),
                     format!(
                         "bwdif=mode=send_field:parity={parity}:deint=all,{OLD_HD_FILTER},scale=w=128:h=8:flags=bicubic,setsar=1"
                     )
@@ -2299,7 +2660,7 @@ mod tests {
     fn color_metadata_is_checked_before_conversion() {
         let info = parse(&source(r#""color_space":"bt709","color_transfer":"bt709","color_primaries":"bt709","color_range":"tv""#)).unwrap();
         assert!(info.color_assumptions.is_empty());
-        assert!(info.filter.contains("trc=srgb"));
+        assert!(info.rgba_filter().unwrap().contains("trc=srgb"));
         assert!(parse(&source(r#""color_transfer":"smpte2084""#)).is_err());
         assert_eq!(
             parse(&source(r#""sample_aspect_ratio":"4:3""#))
@@ -2332,10 +2693,10 @@ mod tests {
             assert_eq!(info.deinterlace, mode);
             assert_eq!(info.encoder_time_base(), "filter");
             assert_eq!(
-                info.decode_filter(Some(120_000_000)),
+                info.decode_filter(Some(120_000_000)).unwrap(),
                 format!(
                     "bwdif=mode=send_field:parity={parity}:deint=all,trim=start=0.120000000,{}",
-                    info.filter
+                    info.rgba_filter().unwrap()
                 )
             );
         }
@@ -2353,10 +2714,13 @@ mod tests {
             let info = parse(&raw).unwrap();
             assert_eq!(info.deinterlace, Deinterlace::Progressive);
             assert_eq!(info.encoder_time_base(), "demux");
-            assert_eq!(info.decode_filter(None), info.filter);
             assert_eq!(
-                info.decode_filter(Some(120_000_000)),
-                format!("trim=start=0.120000000,{}", info.filter)
+                info.decode_filter(None).unwrap(),
+                info.rgba_filter().unwrap()
+            );
+            assert_eq!(
+                info.decode_filter(Some(120_000_000)).unwrap(),
+                format!("trim=start=0.120000000,{}", info.rgba_filter().unwrap())
             );
         }
         for malformed in ["7", "{}", "[]", "true"] {
@@ -2453,9 +2817,9 @@ mod tests {
             ] {
                 let facts = constructed_color_facts(height, "yuvj444p", fields);
                 let info = facts.admit_sdr().expect("constructed 8-bit SDR admitted");
-                assert!(info.filter.starts_with(&format!(
+                assert!(info.rgba_filter().unwrap().starts_with(&format!(
                     "colorspace=ispace={standard}:itrc={standard}:iprimaries={standard}:irange=pc:"
-                )), "source height {height}: {}", info.filter);
+                )), "source height {height}: {}", info.rgba_filter().unwrap());
                 assert_eq!(
                     info.color_assumptions,
                     [
@@ -2514,13 +2878,13 @@ mod tests {
         let limited = constructed_color_facts(576, "yuv444p", None)
             .admit_sdr()
             .expect("constructed ordinary YUV admitted");
-        assert!(limited.filter.contains(":irange=tv:"));
+        assert!(limited.rgba_filter().unwrap().contains(":irange=tv:"));
         let mut facts = constructed_color_facts(576, "yuvj444p", None);
         facts.raw["streams"][0]["color_range"] = serde_json::json!("tv");
         let overridden = facts
             .admit_sdr()
             .expect("explicit limited range overrides legacy format");
-        assert!(overridden.filter.contains(":irange=tv:"));
+        assert!(overridden.rgba_filter().unwrap().contains(":irange=tv:"));
         assert_eq!(overridden.color_assumptions.len(), 3);
         assert!(
             !overridden

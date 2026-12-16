@@ -201,7 +201,7 @@ fn row(id: &str, path: &str) -> String {
     let interlaced = info.deinterlace != probe::Deinterlace::Progressive;
     info.width = 16;
     info.height = 16;
-    info.filter = "scale=16:16:flags=neighbor,setsar=1,format=rgba".into();
+    info.filter = Some("scale=16:16:flags=neighbor,setsar=1,format=rgba".into());
     let (mut hardware, mut decode) = (candidate, if candidate { "vaapi" } else { "cpu" });
     let first = match first_pass(path, &info, hardware) {
         Ok(first) => first,

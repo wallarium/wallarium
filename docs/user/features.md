@@ -67,7 +67,7 @@ the exact limits are in [Details](#details).
 - [x] Video
   - [x] Hardware decoding (VA-API)
   - [x] Transparent video
-  - [ ] HDR
+  - [x] HDR *(tone mapped to SDR)*
 - [x] Web *(experimental)*
   - [x] Wallpaper Engine web API
   - [x] Mouse input
@@ -250,10 +250,13 @@ Children:
 ### Video
 
 - [x] MP4, MKV, WebM, MOV, AVI; H.264, HEVC, VP8, VP9, AV1 and others; looping; sound
-- [x] Correct colour (BT.709 and SDR 10-bit sources) and aspect ratio, rotated video, interlaced video
+- [x] Correct colour (BT.601, BT.709 and BT.2020 SDR, 8 and 10 bit on the GPU, 12 bit on the CPU) and
+  aspect ratio, rotated video, interlaced video
 - [x] Transparent video (VP8 and VP9 with alpha)
 - [x] Hardware decoding through VA-API with a software fallback
-- [ ] HDR (PQ, HLG), wide-gamut (BT.2020) and 12-bit or higher sources (refused with the reason)
+- [x] HDR (PQ, HLG) shown on an SDR display with tone mapping (10-bit, through the GPU colour
+  conversion; with CPU colour conversion it is refused with the reason)
+- [ ] HDR output to an HDR display
 
 ### Web
 

@@ -78,7 +78,7 @@ fn rows() -> Vec<Row> {
         trc,
         primaries,
         range,
-        color: Yuv420Color {
+        color: Yuv420Color::Sdr {
             matrix: color.0,
             range: color.1,
             transfer: color.2,

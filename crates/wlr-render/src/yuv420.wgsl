@@ -1,7 +1,8 @@
 // Explicit 4:2:0 Y'CbCr -> encoded sRGB. No automatic sRGB texture transfer.
-// Repeats the integer pipeline of FFmpeg n9.1 vf_colorspace for the CPU graph
+// SDR repeats the integer pipeline of FFmpeg n9.1 vf_colorspace for the CPU graph
 // `colorspace=...:all=bt709:trc=srgb:range=pc:format=yuv444p,scale=...,format=rgba`;
-// the source-dependent constants come from `yuv420.rs`.
+// HDR (BT.2100 PQ, HLG) is tone mapped in float by ITU-R BT.2390 (`hdr` below).
+// The source-dependent constants come from `yuv420.rs`.
 struct Params {
     // yuv2rgb_coeffs (libavfilter/colorspacedsp_template.c:54-128).
     cy: i32, crv: i32, cgu: i32, cgv: i32, cbu: i32,
@@ -16,6 +17,18 @@ struct Params {
     m00: i32, m01: i32, m02: i32,
     m10: i32, m11: i32, m12: i32,
     m20: i32, m21: i32, m22: i32,
+    // 0: SDR above; 1: PQ; 2: HLG.
+    hdr: u32,
+    // Codes per unit of luma and chroma after y_offset / uv_offset.
+    y_range: f32, uv_range: f32,
+    // BT.2020 NCL Y'CbCr -> R'G'B'.
+    ycc_crv: f32, ycc_cgu: f32, ycc_cgv: f32, ycc_cbu: f32,
+    // Peak display light of the source, 1 = 10000 cd/m2.
+    source_peak: f32,
+    // Linear BT.2020 -> BT.709 rows.
+    g00: f32, g01: f32, g02: f32,
+    g10: f32, g11: f32, g12: f32,
+    g20: f32, g21: f32, g22: f32,
 }
 @group(0) @binding(0) var luma: texture_2d<f32>;
 @group(0) @binding(1) var chroma: texture_2d<f32>;
@@ -34,6 +47,75 @@ fn srgb(v:f32) -> f32 {
     if v <= -0.0031308 { return -1.055*pow(-v,1./2.4)+0.055; }
     if v < 0.0031308 { return v*12.92; }
     return 1.055*pow(v,1./2.4)-0.055;
+}
+// SMPTE ST 2084:2014 (ITU-R BT.2100-2 Table 4) constants.
+const PQ_M1: f32 = 2610. / 16384.;
+const PQ_M2: f32 = 2523. / 4096. * 128.;
+const PQ_C1: f32 = 3424. / 4096.;
+const PQ_C2: f32 = 2413. / 4096. * 32.;
+const PQ_C3: f32 = 2392. / 4096. * 32.;
+// PQ EOTF: non-linear signal -> display light, 1 = 10000 cd/m2.
+fn pq_eotf(e:f32) -> f32 {
+    let p=pow(e,1./PQ_M2);
+    return pow(max(p-PQ_C1,0.)/(PQ_C2-PQ_C3*p),1./PQ_M1);
+}
+// Inverse PQ EOTF: display light (1 = 10000 cd/m2) -> non-linear signal.
+fn pq_inverse(y:f32) -> f32 {
+    let p=pow(y,PQ_M1);
+    return pow((PQ_C1+PQ_C2*p)/(1.+PQ_C3*p),PQ_M2);
+}
+// HLG inverse OETF, ITU-R BT.2100-2 Table 5: non-linear signal -> scene light in [0, 1].
+const HLG_A: f32 = 0.17883277;
+const HLG_B: f32 = 0.28466892;
+const HLG_C: f32 = 0.55991073;
+fn hlg_inverse_oetf(e:f32) -> f32 {
+    if e <= 0.5 { return e*e/3.; }
+    return (exp((e-HLG_C)/HLG_A)+HLG_B)/12.;
+}
+// HLG OOTF at the nominal peak L_W = source_peak = 1000 cd/m2 (BT.2100-2 Table 5,
+// L_B = 0): F_D = L_W * Y_S^(gamma - 1) * E with its gamma 1.2 and BT.2020 luminance Y_S.
+const HLG_GAMMA: f32 = 1.2;
+fn hlg_ootf(scene:vec3<f32>) -> vec3<f32> {
+    let ys=dot(vec3(0.2627,0.6780,0.0593),scene);
+    if ys <= 0. { return vec3(0.); }
+    return params.source_peak*pow(ys,HLG_GAMMA-1.)*scene;
+}
+// BT.2408 reference white, the SDR 1.0: 203 cd/m2.
+const SDR_WHITE: f32 = 0.0203;
+// ITU-R BT.2390-11 section 5.4 EETF from [0, source_peak] to [0, SDR_WHITE] on
+// display light, evaluated in the PQ domain. Black is the zero signal on both
+// sides (no black lift); light above the source peak is clipped to it.
+fn eetf(y:f32) -> f32 {
+    let source=pq_inverse(params.source_peak);
+    let e1=min(pq_inverse(y)/source,1.);
+    let max_lum=pq_inverse(SDR_WHITE)/source;
+    let ks=1.5*max_lum-0.5;
+    if e1 < ks { return pq_eotf(e1*source); }
+    let t=(e1-ks)/(1.-ks); let t2=t*t; let t3=t2*t;
+    let e2=(2.*t3-3.*t2+1.)*ks+(t3-2.*t2+t)*(1.-ks)+(-2.*t3+3.*t2)*max_lum;
+    return pq_eotf(e2*source);
+}
+// BT.2100 Y'CbCr (offsets removed) -> encoded sRGB in [0, 1]: EOTF (PQ) or
+// inverse OETF and OOTF (HLG), the EETF on max(R, G, B) scaling all three
+// channels, SDR white to 1, BT.2020 -> BT.709 with a [0, 1] clip, sRGB.
+fn hdr(y:f32, cb:f32, cr:f32) -> vec3<f32> {
+    let encoded=clamp(vec3(y+params.ycc_crv*cr, y+params.ycc_cgu*cb+params.ycc_cgv*cr,
+        y+params.ycc_cbu*cb),vec3(0.),vec3(1.));
+    var light: vec3<f32>;
+    if params.hdr == 1u {
+        light=vec3(pq_eotf(encoded.r),pq_eotf(encoded.g),pq_eotf(encoded.b));
+    } else {
+        light=hlg_ootf(vec3(hlg_inverse_oetf(encoded.r),hlg_inverse_oetf(encoded.g),
+            hlg_inverse_oetf(encoded.b)));
+    }
+    let peak=max(light.r,max(light.g,light.b));
+    if peak <= 0. { return vec3(0.); }
+    let sdr=light*(eetf(peak)/(peak*SDR_WHITE));
+    let bt709=clamp(vec3(
+        params.g00*sdr.r+params.g01*sdr.g+params.g02*sdr.b,
+        params.g10*sdr.r+params.g11*sdr.g+params.g12*sdr.b,
+        params.g20*sdr.r+params.g21*sdr.g+params.g22*sdr.b),vec3(0.),vec3(1.));
+    return vec3(srgb(bt709.r),srgb(bt709.g),srgb(bt709.b));
 }
 fn roundEven(v:f32) -> f32 {
     let lo=floor(v); let frac=v-lo;
@@ -57,6 +139,10 @@ fn quantize(v:vec3<f32>) -> vec3<i32> {
     // Pinned colorspacedsp 420 input shares each U/V across its 2x2 luma block.
     let uv=(vec2<i32>(round(textureLoad(chroma,at/2,0).rg*params.code_max))>>vec2(params.code_shift))
         -vec2(params.uv_offset);
+    if params.hdr != 0u {
+        let c=vec2<f32>(uv)/params.uv_range;
+        return vec4(hdr(f32(y)/params.y_range,c.x,c.y),1.);
+    }
     let rnd=1<<(params.shift-1u);
     var rgb=clamp(vec3((y*params.cy+uv.y*params.crv+rnd)>>params.shift,
         (y*params.cy+uv.x*params.cgu+uv.y*params.cgv+rnd)>>params.shift,

@@ -85,9 +85,11 @@ Very large scenes can exceed the engine's memory budget for decoded textures and
 
 - The containers and codecs found on the Workshop (MP4, MKV, WebM, MOV, AVI; H.264, HEVC, VP8,
   VP9, AV1 and others), looping, sound, correct colour and aspect ratio, transparent video.
-- Hardware decoding through VA-API (H.264 frames go straight to the GPU without a copy); the CPU
-  takes over seamlessly when the GPU cannot decode the stream.
-- HDR and high-bit-depth video are limited; an unsupported format is refused with its name.
+- Hardware decoding through VA-API: H.264, HEVC and AV1 in 8 and 10 bit go straight to the GPU
+  without a copy; VP9 and other codecs are decoded on the CPU, which also takes over seamlessly
+  when the GPU cannot decode the stream.
+- HDR video (PQ, HLG) is shown on SDR displays with tone mapping; 10-bit video is converted on the
+  GPU, 12-bit SDR video on the CPU; an unsupported format is refused with its name.
 - A video that stalls or breaks mid-play keeps its last good frame on screen while the service
   restarts it.
 

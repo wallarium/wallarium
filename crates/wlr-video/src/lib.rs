@@ -429,7 +429,7 @@ impl Decoder {
             }
         }
         let filter = match output {
-            DecodeOutput::Rgba => info.decode_filter(seek),
+            DecodeOutput::Rgba => info.decode_filter(seek)?,
             DecodeOutput::Yuv420 { format, .. } => {
                 let format = format.ffmpeg_name();
                 seek.map(|pts| format!("trim=start={:.9},format={format}", pts as f64 / 1e9))
@@ -1066,7 +1066,7 @@ pub(crate) mod tests {
             color_assumptions: Vec::new(),
             resolved_yuv: None,
             sample_aspect: crate::geometry::SampleAspect::Identity,
-            filter: "format=rgba".into(),
+            filter: Some("format=rgba".into()),
             deinterlace: probe::Deinterlace::Progressive,
             packets: None,
         };
@@ -1104,7 +1104,7 @@ pub(crate) mod tests {
             color_assumptions: Vec::new(),
             resolved_yuv: None,
             sample_aspect: crate::geometry::SampleAspect::Identity,
-            filter: "split=2[c][a];[a]alphaextract[alpha];[c]format=rgba[rgb];[rgb][alpha]alphamerge,format=rgba".into(),
+            filter: Some("split=2[c][a];[a]alphaextract[alpha];[c]format=rgba[rgb];[rgb][alpha]alphamerge,format=rgba".into()),
             deinterlace: probe::Deinterlace::Progressive,
             packets: None,
         };
@@ -1164,7 +1164,7 @@ pub(crate) mod tests {
                 let actual = arguments(&info, Some(target));
                 let mut expected = baseline.clone(); // Small owned expected argv, never media/PCM.
                 let filter = expected.iter().position(|arg| arg == "-vf").unwrap() + 1;
-                expected[filter] = format!("{trim}{}", info.filter);
+                expected[filter] = format!("{trim}{}", info.filter.as_deref().unwrap());
                 if let Some(preroll) = native_seek {
                     let input = expected.iter().position(|arg| arg == "-c:v").unwrap();
                     expected.splice(input..input, ["-ss".to_owned(), preroll.to_owned()]);
@@ -1190,7 +1190,8 @@ pub(crate) mod tests {
             let actual = arguments(&info, Some(2_100_000_000));
             let mut expected = unseeked;
             let filter = expected.iter().position(|arg| arg == "-vf").unwrap() + 1;
-            expected[filter] = format!("trim=start=2.100000000,{}", info.filter);
+            expected[filter] =
+                format!("trim=start=2.100000000,{}", info.filter.as_deref().unwrap());
             let input = expected.iter().position(|arg| arg == "-i").unwrap();
             expected.splice(input..input, ["-ss".to_owned(), "0.100000000".to_owned()]);
             assert_eq!(actual, expected, "unrelated codec={codec}, alpha={alpha:?}");
@@ -1316,7 +1317,7 @@ pub(crate) mod tests {
                 color_assumptions: Vec::new(),
                 resolved_yuv: None,
                 sample_aspect: crate::geometry::SampleAspect::Identity,
-                filter: String::new(),
+                filter: Some(String::new()),
                 deinterlace: probe::Deinterlace::Progressive,
                 packets: None,
             },

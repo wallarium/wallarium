@@ -1,5 +1,6 @@
 //! 10-bit and wide-gamut SDR video reaches the GPU conversion as NV12/P010 and
-//! matches the CPU RGBA path within the parity bound of the conversion.
+//! matches the CPU RGBA path within the parity bound of the conversion; HDR
+//! video reaches it as P010 with its PQ peak or HLG, and nothing else takes it.
 
 use std::{
     path::Path,
@@ -8,8 +9,8 @@ use std::{
 };
 
 use wlr_video::{
-    DecodePoll, ResolvedYuvColor, VideoDecodePolicy, VideoDecoder, VideoOutput, Yuv420Format,
-    YuvMatrix, YuvPrimaries, YuvRange, YuvTransfer,
+    DecodePoll, ResolvedYuvColor, VideoDecodePolicy, VideoDecoder, VideoError, VideoOutput,
+    Yuv420Format, YuvMatrix, YuvPrimaries, YuvRange, YuvTransfer,
 };
 
 const EXTENT: (u32, u32) = (256, 144);
@@ -39,7 +40,7 @@ fn clips() -> [Clip; 3] {
                 "yuv420p10le",
             ],
             format: Yuv420Format::P010,
-            color: ResolvedYuvColor {
+            color: ResolvedYuvColor::Sdr {
                 matrix: YuvMatrix::Bt2020Ncl,
                 transfer: YuvTransfer::Bt2020_10,
                 primaries: YuvPrimaries::Bt2020,
@@ -72,7 +73,7 @@ fn clips() -> [Clip; 3] {
                 "yuv420p",
             ],
             format: Yuv420Format::Nv12,
-            color: ResolvedYuvColor {
+            color: ResolvedYuvColor::Sdr {
                 matrix: YuvMatrix::Smpte170m,
                 transfer: YuvTransfer::Smpte170m,
                 primaries: YuvPrimaries::Smpte170m,
@@ -224,5 +225,161 @@ fn yuv420_gpu_matches_rgba_cpu_for_10bit_and_wide_sdr() {
             );
             assert!(max <= 2, "{} t={time}: max channel delta {max}", clip.file);
         }
+    }
+}
+
+/// Runs the trusted FFmpeg with `args` after the common quiet options.
+fn ffmpeg(args: &[&std::ffi::OsStr]) {
+    let result = Command::new(wlr_video::trusted_ffmpeg().expect("trusted ffmpeg"))
+        .args(["-nostdin", "-hide_banner", "-loglevel", "error"])
+        .args(args)
+        .output()
+        .expect("ffmpeg");
+    assert!(
+        result.status.success(),
+        "{args:?}: {}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+}
+
+/// A `testsrc2` HEVC Main 10 clip with `transfer`, BT.2020 and `hdr` x265
+/// parameters. libx265 writes the static metadata as SEI only, so a second
+/// encode of the decoded SEI frames carries it into the container as stream
+/// side data, where the probe reads it.
+fn encode_hdr(path: &Path, transfer: &str, hdr: &str) {
+    let sei = path.with_extension("hevc");
+    let params = format!(
+        "colorprim=bt2020:transfer={transfer}:colormatrix=bt2020nc:range=limited:chromaloc=0{hdr}:log-level=error"
+    );
+    let tags = format!(
+        "format=rgb24,lutrgb=r=val*0.7:g=val*0.7:b=val*0.7,setparams=range=tv:color_primaries=bt2020:color_trc={transfer}:colorspace=bt2020nc,format=yuv420p10le"
+    );
+    let os = |text: &str| std::ffi::OsString::from(text);
+    ffmpeg(&[
+        &os("-f"),
+        &os("lavfi"),
+        &os("-i"),
+        &os("testsrc2=size=256x144:rate=30"),
+        &os("-frames:v"),
+        &os("3"),
+        &os("-vf"),
+        &os(&tags),
+        &os("-c:v"),
+        &os("libx265"),
+        &os("-x265-params"),
+        &os(&params),
+        &os("-y"),
+        sei.as_os_str(),
+    ]);
+    ffmpeg(&[
+        &os("-i"),
+        sei.as_os_str(),
+        &os("-c:v"),
+        &os("libx265"),
+        &os("-x265-params"),
+        &os(&params),
+        &os("-chroma_sample_location"),
+        &os("left"),
+        &os("-threads"),
+        &os("1"),
+        &os("-y"),
+        path.as_os_str(),
+    ]);
+}
+
+#[test]
+#[ignore = "requires Vulkan with 16-bit normalized textures and FFmpeg with libx265"]
+fn hdr_video_takes_only_the_gpu_conversion() {
+    let gpu = wlr_render::Gpu::new(wlr_render::Gpu::instance(), None).expect("Vulkan adapter");
+    assert!(
+        gpu.yuv420_p010(),
+        "the GPU lacks 16-bit normalized textures"
+    );
+    drop(gpu);
+    let dir = tempfile::Builder::new()
+        .prefix("wlr-video-hdr-")
+        .tempdir_in(env!("CARGO_TARGET_TMPDIR"))
+        .expect("fixture directory");
+    let runtime = dir.path().join("runtime");
+    std::fs::create_dir_all(runtime.join("state")).expect("runtime directory");
+    for (file, transfer, hdr, color) in [
+        (
+            "hevc-pq-4000.mkv",
+            "smpte2084",
+            ":hdr10=1:max-cll=4000,400:master-display=G(13250,34500)B(7500,3000)R(34000,16000)WP(15635,16450)L(10000000,50)",
+            ResolvedYuvColor::Pq {
+                range: YuvRange::Limited,
+                source_peak: 4000,
+            },
+        ),
+        (
+            "hevc-hlg.mkv",
+            "arib-std-b67",
+            "",
+            ResolvedYuvColor::Hlg {
+                range: YuvRange::Limited,
+            },
+        ),
+    ] {
+        let project = dir.path().join(file.replace('.', "-"));
+        std::fs::create_dir(&project).expect("project directory");
+        let path = project.join(file);
+        encode_hdr(&path, transfer, hdr);
+        std::fs::write(
+            project.join("project.json"),
+            format!(r#"{{"type":"Video","file":"{file}"}}"#),
+        )
+        .expect("project.json");
+
+        for frame in first_frames(&path, VideoOutput::Yuv420 { p010: true }) {
+            let DecodePoll::Yuv420Frame(frame) = frame else {
+                panic!("{file}: expected P010 planes, got {frame:?}");
+            };
+            frame.validate().expect("complete planes");
+            assert_eq!((frame.format, frame.color), (Yuv420Format::P010, color));
+        }
+        // No silent SDR picture: the RGBA output and a consumer without P010 refuse.
+        for output in [VideoOutput::RgbaSrgb, VideoOutput::Yuv420 { p010: false }] {
+            let refusal = VideoDecoder::open_with_output(
+                std::fs::File::open(&path).expect("clip"),
+                VideoDecodePolicy::Software,
+                output,
+            )
+            .map(|_| ())
+            .expect_err("HDR without the GPU conversion");
+            assert!(
+                matches!(
+                    refusal,
+                    VideoError::Unsupported("HDR video needs the GPU colour conversion")
+                ),
+                "{file} {output:?}: {refusal}"
+            );
+        }
+
+        let (pixels, label) = capture(&project, &runtime, "0", "gpu");
+        assert_eq!(label, "yuv420-10", "{file}");
+        assert!(
+            pixels
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .any(|pixel| pixel[..3] != [0; 3]),
+            "{file}: a picture, not black"
+        );
+        let refused = Command::new(env!("CARGO_BIN_EXE_wallarium"))
+            .env("XDG_RUNTIME_DIR", &runtime)
+            .env("XDG_STATE_HOME", runtime.join("state"))
+            .arg("capture")
+            .arg(&project)
+            .args(["--time", "0", "--video-color", "cpu", "--output"])
+            .arg(project.join("cpu.png"))
+            .output()
+            .expect("wallarium capture");
+        let stderr = String::from_utf8_lossy(&refused.stderr);
+        assert!(!refused.status.success(), "{file}: CPU capture of HDR");
+        assert!(
+            stderr.contains("HDR video needs the GPU colour conversion"),
+            "{file}: {stderr}"
+        );
     }
 }
