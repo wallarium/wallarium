@@ -915,8 +915,12 @@ mod classification_tests {
     #[test]
     fn scope_limit_check_requires_memory_max_for_the_launched_profile() {
         for (scope_profile, matching, other) in [
-            (ScopeProfile::Software, "1073741824\n", "1879048192\n"),
-            (ScopeProfile::Accelerated, "1879048192\n", "1073741824\n"),
+            (
+                ScopeProfile::SoftwareComposited,
+                "1073741824\n",
+                "1879048192\n",
+            ),
+            (ScopeProfile::GpuComposited, "1879048192\n", "1073741824\n"),
         ] {
             let check = |memory_max: &str| {
                 verify_scope_limits(scope_profile, |name| {

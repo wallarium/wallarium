@@ -118,11 +118,11 @@ mod tests {
     #[test]
     fn contained_scope_limits_follow_the_frame_path() {
         assert_eq!(
-            Scope::limits(ScopeProfile::Software).memory_max,
+            Scope::limits(ScopeProfile::SoftwareComposited).memory_max,
             Some(1_073_741_824)
         );
         assert_eq!(
-            Scope::limits(ScopeProfile::Accelerated).memory_max,
+            Scope::limits(ScopeProfile::GpuComposited).memory_max,
             Some(1_879_048_192)
         );
     }
@@ -139,7 +139,7 @@ mod tests {
                 "wlr-web-0123456789abcdef0123456789abcdeg.scope",
             ] {
                 assert!(
-                    matches!(Scope::create(name, ScopeProfile::Software, parent), Err(WebError::IsolationUnavailable(ref m)) if m == "invalid exclusive browser scope name"),
+                    matches!(Scope::create(name, ScopeProfile::SoftwareComposited, parent), Err(WebError::IsolationUnavailable(ref m)) if m == "invalid exclusive browser scope name"),
                     "{name}"
                 );
             }

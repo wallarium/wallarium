@@ -42,6 +42,58 @@ pub(crate) const CPU_FLAGS: [&str; 5] = [
     "--use-angle=swiftshader",
 ];
 
+/// The one browser launch profile, chosen from whether the DMA-BUF frame path is
+/// configured and whether a hardware render node is admitted. Its launch flags,
+/// scope limits and frame transport all derive from this single selection.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum BrowserProfile {
+    /// Software WebGL and composition; frames through shared memory.
+    Cpu,
+    /// GPU raster and composition; frames through shared memory.
+    GpuSharedMemory,
+    /// GPU raster and composition; frames exported as DMA-BUF.
+    GpuDmabuf,
+}
+
+impl BrowserProfile {
+    /// The DMA-BUF frame path implies a hardware node and wins over shared memory.
+    pub(crate) fn select(dmabuf_frames: bool, hardware: bool) -> Self {
+        if dmabuf_frames {
+            Self::GpuDmabuf
+        } else if hardware {
+            Self::GpuSharedMemory
+        } else {
+            Self::Cpu
+        }
+    }
+
+    pub(crate) fn flags(self) -> &'static [&'static str] {
+        match self {
+            Self::Cpu => &CPU_FLAGS,
+            Self::GpuSharedMemory => &HARDWARE_FLAGS,
+            Self::GpuDmabuf => &ACCELERATED_FLAGS,
+        }
+    }
+
+    /// Both hardware profiles composite on the GPU, so their composition and
+    /// capture buffers are charged to the scope (decision
+    /// `web/shm-frames-gpu-compositing`); only the CPU profile composites in software.
+    pub(crate) fn scope(self) -> crate::sandbox::ScopeProfile {
+        match self {
+            Self::Cpu => crate::sandbox::ScopeProfile::SoftwareComposited,
+            Self::GpuSharedMemory | Self::GpuDmabuf => crate::sandbox::ScopeProfile::GpuComposited,
+        }
+    }
+
+    /// How frames reach the host, as named in the helper policy diagnostic.
+    pub(crate) fn frames_label(self) -> &'static str {
+        match self {
+            Self::Cpu | Self::GpuSharedMemory => "shared-memory",
+            Self::GpuDmabuf => "dmabuf",
+        }
+    }
+}
+
 fn unavailable(reason: &str) -> WebError {
     WebError::IsolationUnavailable(format!("hardware WebGL: {reason}"))
 }
@@ -1026,11 +1078,7 @@ fn validate_entry(
     let path = crate::cef_gpu_frames::PATH_ARG;
     let accelerated = arguments.iter().any(|arg| arg == path);
     if !subprocess {
-        let flags: &[&str] = match (expected.is_some(), accelerated) {
-            (true, true) => &ACCELERATED_FLAGS,
-            (true, false) => &HARDWARE_FLAGS,
-            (false, _) => &CPU_FLAGS,
-        };
+        let flags = BrowserProfile::select(accelerated, expected.is_some()).flags();
         let is_profile_flag = |arg: &str| {
             let name = arg.split('=').next().unwrap_or(arg);
             [

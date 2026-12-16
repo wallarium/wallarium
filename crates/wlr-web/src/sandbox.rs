@@ -22,46 +22,47 @@ use rustix::io::FdFlags;
 use crate::WebError;
 use crate::cef_contained::Scope;
 
-/// Aggregate memory cap of a software-frame browser scope.
+/// Aggregate memory cap of a software-composited (CPU profile) browser scope.
 pub(crate) const MEMORY_MAX: u64 = 1024 * 1024 * 1024;
-/// Aggregate memory cap when GPU composition and capture GEM buffers are charged to the scope.
+/// Aggregate memory cap when the browser composites on the GPU (either hardware
+/// profile), so its GPU composition and capture buffers are charged to the scope.
 /// Sakura at 2880×1800 and 60 fps holds 600–715 MiB of anon + shmem and peaks at
 /// up to 1160 MiB during the startup captures; 1.75 GiB leaves at least 30% headroom
-/// over that peak (decision `web/cef-dmabuf-frame-path`).
-pub(crate) const MEMORY_MAX_ACCELERATED: u64 = 1792 * 1024 * 1024;
+/// over that peak (decisions `web/cef-dmabuf-frame-path`, `web/shm-frames-gpu-compositing`).
+pub(crate) const MEMORY_MAX_GPU_COMPOSITED: u64 = 1792 * 1024 * 1024;
 /// Aggregate task cap of one browser scope.
 pub(crate) const PIDS_MAX: u32 = 128;
 
-/// Resource limits for a single CEF launch: `Accelerated` whenever the browser
-/// composites on the GPU (either hardware profile), `Software` for the CPU profile.
-#[derive(Clone, Copy, Debug)]
+/// Resource limits for a single CEF launch, named by where the browser composites:
+/// `GpuComposited` for either hardware profile, `SoftwareComposited` for the CPU profile.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum ScopeProfile {
-    Software,
-    Accelerated,
+    SoftwareComposited,
+    GpuComposited,
 }
 
 impl ScopeProfile {
     const SOFTWARE_ARG: &str = "--wlr-scope-profile=software";
-    const ACCELERATED_ARG: &str = "--wlr-scope-profile=accelerated";
+    const GPU_ARG: &str = "--wlr-scope-profile=gpu";
 
     pub(crate) fn memory_max(self) -> u64 {
         match self {
-            Self::Software => MEMORY_MAX,
-            Self::Accelerated => MEMORY_MAX_ACCELERATED,
+            Self::SoftwareComposited => MEMORY_MAX,
+            Self::GpuComposited => MEMORY_MAX_GPU_COMPOSITED,
         }
     }
 
-    fn bootstrap_arg(self) -> &'static str {
+    pub(crate) fn bootstrap_arg(self) -> &'static str {
         match self {
-            Self::Software => Self::SOFTWARE_ARG,
-            Self::Accelerated => Self::ACCELERATED_ARG,
+            Self::SoftwareComposited => Self::SOFTWARE_ARG,
+            Self::GpuComposited => Self::GPU_ARG,
         }
     }
 
     pub(crate) fn from_bootstrap_arg(arg: &str) -> Option<Self> {
         match arg {
-            Self::SOFTWARE_ARG => Some(Self::Software),
-            Self::ACCELERATED_ARG => Some(Self::Accelerated),
+            Self::SOFTWARE_ARG => Some(Self::SoftwareComposited),
+            Self::GPU_ARG => Some(Self::GpuComposited),
             _ => None,
         }
     }
@@ -451,7 +452,7 @@ mod tests {
             root,
             None,
             ScopeLocation::Systemd,
-            ScopeProfile::Software,
+            ScopeProfile::SoftwareComposited,
         )
         .err()
         .expect("scoped path needs systemd-run");
@@ -569,14 +570,15 @@ mod tests {
             .expect("executable fixture helper");
         let mut bwrap = bwrap(
             Path::new("/test/bwrap"),
-            ScopeProfile::Accelerated.memory_max(),
+            ScopeProfile::GpuComposited.memory_max(),
         );
         bwrap.args(["--ro-bind-fd", &fd.to_string(), "/assets"]);
         seal(&mut bwrap, &[HOME, PATH]);
         bwrap.args(["/usr/test/sh", "-c", "exec /app/wlr-cef-helper", "wlr-cef"]);
         let unit = "wlr-web-0123456789abcdef0123456789abcdef.scope";
-        let mut command = contained_command(&helper, &bwrap, unit, ScopeProfile::Accelerated, root)
-            .expect("contained command");
+        let mut command =
+            contained_command(&helper, &bwrap, unit, ScopeProfile::GpuComposited, root)
+                .expect("contained command");
 
         let mut argv = vec![
             command
@@ -595,7 +597,7 @@ mod tests {
             helper.to_str().expect("UTF-8 fixture path"),
             "--caps-bootstrap",
             unit,
-            "--wlr-scope-profile=accelerated",
+            "--wlr-scope-profile=gpu",
             "/test/bwrap",
         ];
         expected.extend(profile("1879048192"));

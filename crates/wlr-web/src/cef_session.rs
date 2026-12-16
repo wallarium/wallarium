@@ -29,9 +29,10 @@ mod trace_backpressure_tests;
 use rustix::fs::OFlags;
 
 use crate::cef_caps::{self, ResourceCounts};
+use crate::cef_gpu::BrowserProfile;
 use crate::cef_gpu_frames::{self, CopyWorker, GpuFrameSink};
 use crate::cef_ipc::{self, HEADER_BYTES, Header, OwnedPaint};
-use crate::sandbox::{self, ScopeProfile};
+use crate::sandbox;
 use crate::{
     CEF_FIRST_PAINT_BUDGET, CEF_STARTUP_DEADLINE_ARG, CefLifetime, CefViewport, Viewport,
     WebAssets, WebError,
@@ -984,14 +985,8 @@ impl CefSession {
         writers: LaunchWriters,
     ) -> Result<LaunchCommand, WebError> {
         let accelerated = writers.gpu.is_some();
-        // Both hardware profiles composite on the GPU, so their composition and
-        // capture buffers are charged to the scope (decision
-        // `web/shm-frames-gpu-compositing`); only the CPU profile composites in software.
-        let scope_profile = if accelerated || config.hardware.is_some() {
-            ScopeProfile::Accelerated
-        } else {
-            ScopeProfile::Software
-        };
+        let profile = BrowserProfile::select(accelerated, config.hardware.is_some());
+        let scope_profile = profile.scope();
         // --disable-dev-shm-usage puts Chromium shared memory in /tmp. The scope's
         // cgroup MemoryMax already accounts for tmpfs pages, so a smaller tmpfs
         // can cause a renderer OOM before the scope reaches its memory limit.
@@ -1087,13 +1082,7 @@ impl CefSession {
             );
         }
         // Only fixed trusted switch arrays vary; no authored input enters shell text.
-        let gpu_flags = if accelerated {
-            crate::cef_gpu::ACCELERATED_FLAGS.as_slice()
-        } else if config.hardware.is_some() {
-            crate::cef_gpu::HARDWARE_FLAGS.as_slice()
-        } else {
-            crate::cef_gpu::CPU_FLAGS.as_slice()
-        };
+        let gpu_flags = profile.flags();
         let launch = format!(
             "ulimit -c 0 && exec /app/wlr-cef-helper {} --no-first-run --no-default-browser-check --disable-background-networking --disable-component-update --disable-extensions --disable-dev-shm-usage --lang=en-US \"$@\" 3<&0 4>&1 0</dev/null 1>/dev/null",
             gpu_flags.join(" ")

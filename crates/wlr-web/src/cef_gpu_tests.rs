@@ -788,3 +788,60 @@ fn accelerated_browser_entry_requires_exact_wayland_profile_and_path_switch() {
     assert!(validate_entry(&accelerated, None, Some(SOFTWARE_ICD)).is_err());
     assert!(validate(vec!["--type=gpu-process".into(), path.into()]).is_ok());
 }
+
+#[test]
+fn browser_profile_selects_flags_scope_and_frames() {
+    use crate::sandbox::ScopeProfile;
+    for (dmabuf_frames, hardware, profile, flags, scope, memory_max, arg, frames) in [
+        (
+            false,
+            false,
+            BrowserProfile::Cpu,
+            CPU_FLAGS.as_slice(),
+            ScopeProfile::SoftwareComposited,
+            1024 * 1024 * 1024,
+            "--wlr-scope-profile=software",
+            "shared-memory",
+        ),
+        (
+            false,
+            true,
+            BrowserProfile::GpuSharedMemory,
+            HARDWARE_FLAGS.as_slice(),
+            ScopeProfile::GpuComposited,
+            1792 * 1024 * 1024,
+            "--wlr-scope-profile=gpu",
+            "shared-memory",
+        ),
+        (
+            true,
+            false,
+            BrowserProfile::GpuDmabuf,
+            ACCELERATED_FLAGS.as_slice(),
+            ScopeProfile::GpuComposited,
+            1792 * 1024 * 1024,
+            "--wlr-scope-profile=gpu",
+            "dmabuf",
+        ),
+        (
+            true,
+            true,
+            BrowserProfile::GpuDmabuf,
+            ACCELERATED_FLAGS.as_slice(),
+            ScopeProfile::GpuComposited,
+            1792 * 1024 * 1024,
+            "--wlr-scope-profile=gpu",
+            "dmabuf",
+        ),
+    ] {
+        let selected = BrowserProfile::select(dmabuf_frames, hardware);
+        let case = format!("dmabuf_frames={dmabuf_frames} hardware={hardware}");
+        assert_eq!(selected, profile, "{case}");
+        assert_eq!(selected.flags(), flags, "{case}");
+        assert_eq!(selected.scope(), scope, "{case}");
+        assert_eq!(selected.scope().memory_max(), memory_max, "{case}");
+        assert_eq!(selected.scope().bootstrap_arg(), arg, "{case}");
+        assert_eq!(ScopeProfile::from_bootstrap_arg(arg), Some(scope), "{case}");
+        assert_eq!(selected.frames_label(), frames, "{case}");
+    }
+}

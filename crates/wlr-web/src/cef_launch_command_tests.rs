@@ -138,7 +138,7 @@ impl Expected<'_> {
     fn argv(self) -> Vec<String> {
         let mut argv = Vec::new();
         let (memory_max, scope_profile_arg) = if self.gpu_composited {
-            ("1879048192", "--wlr-scope-profile=accelerated")
+            ("1879048192", "--wlr-scope-profile=gpu")
         } else {
             ("1073741824", "--wlr-scope-profile=software")
         };
@@ -514,7 +514,7 @@ fn acceleration_switches_and_socket_handoff_are_applied_in_bwrap_argv() {
         })
         .unwrap();
     assert_scope_memory(&cpu, "1073741824", "--wlr-scope-profile=software");
-    assert_scope_memory(&gpu, "1879048192", "--wlr-scope-profile=accelerated");
+    assert_scope_memory(&gpu, "1879048192", "--wlr-scope-profile=gpu");
     for (args, flags) in [
         (&cpu, CPU_FLAGS.as_slice()),
         (&gpu, ACCELERATED_FLAGS.as_slice()),

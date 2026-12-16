@@ -2362,11 +2362,7 @@ fn run_cef(arguments: &[String], abi_only: bool, browser_process: bool) -> Resul
     if let Some(identity) = identity.filter(|_| browser_process) {
         // Both hardware profiles composite on the GPU; they differ in how frames
         // reach the host (decision `web/shm-frames-gpu-compositing`).
-        let frames = if accelerated {
-            "dmabuf"
-        } else {
-            "shared-memory"
-        };
+        let frames = crate::cef_gpu::BrowserProfile::select(accelerated, true).frames_label();
         diagnostic(format_args!(
             "CEF hardware policy verified backend=angle-vulkan software_rasterizer=disabled compositing=gpu frames={frames} {}",
             identity.label()
