@@ -218,8 +218,9 @@ Children:
 - [x] Puppet mesh and skeleton
 - [x] Skeletal animation: several animation layers with rate and blend, loop, mirror and
   play-once clips
-- [ ] Attachments (ignored)
-- [ ] Bone simulation (physics) (ignored: bones follow only their animation)
+- [ ] Attachments (the scene is shown as partially supported)
+- [ ] Bone simulation (physics) and inverse kinematics (bones follow only their animation; the
+  scene is shown as partially supported)
 - [ ] Shape (morph) animations
 - [ ] Interactive puppets
 - [ ] Puppets on composition layers and on perspective layers

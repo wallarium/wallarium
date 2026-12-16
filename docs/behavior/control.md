@@ -686,10 +686,13 @@ manager сохраняет настройки устойчивой запись�
   и побочных эффектов. Офлайн-форма `wallarium inspect --json PROJECT`
   печатает в stdout тот же объект, что `result` ответа, без поля `type`.
 - `kind`: `scene` | `video` | `web` | `application` | `unsupported`.
-- `verdict` бывает `supported` или `unsupported` с `code` и `reason`. Для Scene
-  вердикт даёт загрузка сцены на CPU в отдельном короткоживущем процессе с
-  ограничениями. Manager разрешает проект, читает свойства и определяет
-  `capabilities`. `partial` пока не выдаётся.
+- `verdict` бывает `supported`, `partial` с `reasons` (список строк) или
+  `unsupported` с `code` и `reason`. Для Scene вердикт даёт загрузка сцены на CPU
+  в отдельном короткоживущем процессе с ограничениями. Manager разрешает проект,
+  читает свойства и определяет `capabilities`. `partial` получает Scene, которая
+  загрузилась, но содержит пропущенную возможность — то, что движок не
+  воспроизводит (симуляция и обратная кинематика костей puppet, вложения puppet):
+  одна причина на возможность и модель, в порядке слоёв сцены.
 - `properties` — типизированные схемы свойств в порядке проекта (`order`, затем
   имя): `name`, `kind` (`bool`, `slider`, `color`, `combo`, `textinput`, `file`,
   `directory`, `scenetexture`, `text`, `group`, `untyped` или `{"unknown":ИМЯ}`),

@@ -68,6 +68,9 @@ impl Models {
                             .checked_add(model.retained_bytes())
                             .filter(|charged| *charged <= limit)
                             .ok_or_else(|| invalid(path, "scene puppet budget exceeded"))?;
+                        for skipped in model.skipped() {
+                            crate::warning::warn(path, skipped.to_string());
+                        }
                         Some(Arc::new(model))
                     }
                     PuppetParse::NoSkeleton => {
@@ -142,7 +145,7 @@ mod tests {
     use serde_json::json;
 
     use super::*;
-    use crate::puppet::tests::Mdl;
+    use crate::puppet::writer::Mdl;
 
     static NEXT: AtomicU64 = AtomicU64::new(0);
 

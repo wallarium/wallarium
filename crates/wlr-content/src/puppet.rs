@@ -11,7 +11,10 @@
 
 use std::sync::Arc;
 
-use crate::{ContentError, invalid};
+use serde::Deserialize;
+use serde::de::IgnoredAny;
+
+use crate::{ContentError, SkippedFeature, invalid};
 
 /// Vertex indices are 16-bit in the file.
 const MAX_VERTICES: usize = 1 << 16;
@@ -79,6 +82,8 @@ pub struct PuppetModel {
     triangles: Vec<[u16; 3]>,
     bones: Vec<Bone>,
     animations: Vec<PuppetAnimation>,
+    /// Authored features the engine does not play (decision `scene/puppet-simulation-partial`).
+    skipped: Vec<SkippedFeature>,
     /// Retained bytes charged to the scene budget, excluding allocator overhead.
     retained_bytes: usize,
 }
@@ -181,8 +186,14 @@ impl PuppetModel {
     pub fn animation_index(&self, id: i32) -> Option<usize> {
         self.animations.iter().position(|clip| clip.id == id)
     }
-    /// Retained vertex, index, bone and clip bytes (struct sizes, no allocator
-    /// overhead); what a scene charges to its decoded-bytes budget.
+    /// Bone simulation, inverse kinematics and attachments the file authors but
+    /// the engine does not play, in that order.
+    pub fn skipped(&self) -> &[SkippedFeature] {
+        &self.skipped
+    }
+    /// Retained vertex, index, bone, clip and skipped-feature bytes (struct
+    /// sizes, no allocator overhead); what a scene charges to its decoded-bytes
+    /// budget.
     pub fn retained_bytes(&self) -> usize {
         self.retained_bytes
     }
@@ -813,6 +824,8 @@ pub(crate) fn parse_puppet_within(
     charge.add(bone_count, size_of::<Bone>())?;
     let mut bones = Vec::with_capacity(bone_count);
     let mut rest_world: Vec<Affine> = Vec::with_capacity(bone_count);
+    let mut simulated = Vec::new();
+    let mut kinematic = Vec::new();
     for index in 0..bone_count {
         r.string()?; // name
         r.i32()?;
@@ -828,7 +841,18 @@ pub(crate) fn parse_puppet_within(
         for value in &mut m {
             *value = r.f32()?;
         }
-        r.string()?; // simulation settings (JSON)
+        let settings = BoneSimulation::parse(r.string()?)
+            .map_err(|error| r.invalid(format!("bone {index} simulation settings: {error}")))?;
+        // `bone_count` is at most `MAX_BONES`, so every index fits.
+        let bone = u16::try_from(index).expect("bone indices are below MAX_BONES");
+        if settings.simulates() {
+            charge.add(1, size_of::<u16>())?;
+            simulated.push(bone);
+        }
+        if settings.ik == Some(true) {
+            charge.add(1, size_of::<u16>())?;
+            kinematic.push(bone);
+        }
         let rest = Affine {
             c: [
                 [m[0], m[1], m[2]],
@@ -874,14 +898,49 @@ pub(crate) fn parse_puppet_within(
         }
         r.at = skeleton_end;
     }
-    let animations = parse_animations(&mut r, alternative, bones.len(), &mut charge)?;
+    let (animations, attachments) =
+        parse_animations(&mut r, alternative, bones.len(), &mut charge)?;
+    let skipped = skipped_features(simulated, kinematic, attachments, &mut charge)?;
     Ok(PuppetParse::Model(PuppetModel {
         vertices,
         triangles,
         bones,
         animations,
+        skipped,
         retained_bytes: charge.used,
     }))
+}
+
+/// Skipped-feature records of one model, each charged with its puppet name
+/// (decision `scene/puppet-simulation-partial`).
+fn skipped_features(
+    simulated: Vec<u16>,
+    kinematic: Vec<u16>,
+    attachments: usize,
+    charge: &mut Charge<'_>,
+) -> Result<Vec<SkippedFeature>, ContentError> {
+    let asset = charge.asset;
+    let mut features = Vec::new();
+    if !simulated.is_empty() {
+        features.push(SkippedFeature::PuppetBoneSimulation {
+            puppet: asset.to_owned(),
+            bones: simulated,
+        });
+    }
+    if !kinematic.is_empty() {
+        features.push(SkippedFeature::PuppetInverseKinematics {
+            puppet: asset.to_owned(),
+            bones: kinematic,
+        });
+    }
+    if attachments > 0 {
+        features.push(SkippedFeature::PuppetAttachments {
+            puppet: asset.to_owned(),
+            count: attachments,
+        });
+    }
+    charge.add(features.len(), size_of::<SkippedFeature>() + asset.len())?;
+    Ok(features)
 }
 
 fn skip_mesh_trailer(
@@ -963,16 +1022,18 @@ fn skip_mesh_trailer(
     Ok(())
 }
 
+/// Clips and the number of `MDAT` attachments before them.
 fn parse_animations(
     r: &mut Reader<'_>,
     alternative: bool,
     bone_count: usize,
     charge: &mut Charge<'_>,
-) -> Result<Vec<PuppetAnimation>, ContentError> {
+) -> Result<(Vec<PuppetAnimation>, usize), ContentError> {
     // Optional MDAT attachment sections and padding precede MDLA.
+    let mut attachments = 0usize;
     let version = loop {
         if r.remaining() == 0 {
-            return Ok(Vec::new());
+            return Ok((Vec::new(), attachments));
         }
         let text = r.string()?;
         let Some((kind, version)) = split_tag(text) else {
@@ -990,13 +1051,15 @@ fn parse_animations(
                     r.string()?;
                     r.take(MDAT_ATTACHMENT_BYTES)?;
                 }
+                // Each attachment takes at least 67 bytes of the file, so the sum cannot overflow.
+                attachments += count;
             }
             b"MDLA" => break version,
             _ => {}
         }
     };
     if version == 0 {
-        return Ok(Vec::new());
+        return Ok((Vec::new(), attachments));
     }
     r.u32()?; // end offset
     let count = r.u32()? as usize;
@@ -1099,7 +1162,40 @@ fn parse_animations(
             tracks,
         });
     }
-    Ok(animations)
+    Ok((animations, attachments))
+}
+
+/// The keys of a bone's simulation settings that decide whether the bone is
+/// simulated (decision `scene/puppet-simulation-partial`); other keys are ignored.
+#[derive(Deserialize)]
+struct BoneSimulation {
+    /// Simulation strength; `null` or absent disables the simulation.
+    s: Option<IgnoredAny>,
+    /// Rotation is simulated.
+    r: Option<bool>,
+    /// Translation is simulated.
+    t: Option<bool>,
+    /// The bone is solved by inverse kinematics.
+    ik: Option<bool>,
+}
+
+impl BoneSimulation {
+    /// An empty string carries no settings.
+    fn parse(text: &[u8]) -> Result<Self, serde_json::Error> {
+        if text.is_empty() {
+            return Ok(Self {
+                s: None,
+                r: None,
+                t: None,
+                ik: None,
+            });
+        }
+        serde_json::from_slice(text)
+    }
+
+    fn simulates(&self) -> bool {
+        self.s.is_some() && (self.r == Some(true) || self.t == Some(true))
+    }
 }
 
 /// `XXXX0000` section tag: four ASCII letters and a decimal version.
@@ -1196,6 +1292,10 @@ impl<'a> Reader<'a> {
     }
 }
 
+#[cfg(any(test, feature = "test-support"))]
+#[path = "puppet_writer.rs"]
+pub mod writer;
+
 #[cfg(test)]
 #[path = "puppet_tests.rs"]
-pub(crate) mod tests;
+mod tests;

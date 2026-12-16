@@ -30,6 +30,8 @@ pub use scene_property_live::{
 };
 mod property;
 mod puppet;
+#[cfg(feature = "test-support")]
+pub use puppet::writer as test_support;
 pub use puppet::{
     ImagePuppet, PlayMode, PoseScratch, PuppetAnimation, PuppetLayer, PuppetModel, PuppetParse,
     PuppetVertex, parse_puppet,
@@ -43,6 +45,8 @@ pub use scene_script::{
     SceneScriptPlan, mentions_cursor,
 };
 mod scene_text;
+mod skipped;
+pub use skipped::SkippedFeature;
 mod sound_layer;
 pub use scene_text::{SceneFontAliases, SceneTextPlan, SceneTextProgram, SceneTextProperty};
 pub mod shader;

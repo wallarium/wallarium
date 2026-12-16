@@ -5,6 +5,10 @@ license.workspace = true
 edition.workspace = true
 publish.workspace = true
 
+[features]
+# Synthetic MDL puppet writer for tests of crates that load scenes. Never enabled in production.
+test-support = []
+
 [dependencies]
 ab_glyph_rasterizer.workspace = true
 harfrust.workspace = true

@@ -256,6 +256,8 @@ pub(crate) fn load(
 }
 
 /// Returns the CPU load verdict for Scene and a supported verdict for other resolved kinds.
+/// A loaded scene with skipped features is `partial`, one reason per feature
+/// (decision `scene/puppet-simulation-partial`).
 ///
 /// # Errors
 ///
@@ -270,9 +272,20 @@ pub(crate) fn verdict(
         return Ok(Verdict::Supported {});
     }
     match load(resolved, assets, shader_worker, stop) {
-        Ok(Some(_)) => Ok(Verdict::Supported {}),
+        Ok(Some(admitted)) => Ok(loaded(&admitted.scene)),
         Ok(None) => bail!("scene admission cancelled"),
         Err(error) => refusal(error),
+    }
+}
+
+fn loaded(scene: &Scene) -> Verdict {
+    let skipped = scene.skipped_features();
+    if skipped.is_empty() {
+        Verdict::Supported {}
+    } else {
+        Verdict::Partial {
+            reasons: skipped.iter().map(ToString::to_string).collect(),
+        }
     }
 }
 
@@ -298,7 +311,87 @@ fn refusal(error: anyhow::Error) -> Result<Verdict> {
 
 #[cfg(test)]
 mod tests {
-    use super::{BTreeMap, ContentError, OsString, Path, arguments, refusal};
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    use wlr_content::test_support::Mdl;
+    use wlr_control::protocol::Verdict;
+    use wlr_platform::StopToken;
+
+    use super::{BTreeMap, ContentError, OsString, Path, arguments, refusal, verdict};
+
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+
+    /// A scene project with one puppet image layer, removed on drop. The
+    /// material and shader come from the layered-anchors fixture as assets.
+    struct PuppetScene(PathBuf);
+
+    impl PuppetScene {
+        fn new(mdl: &Mdl) -> Self {
+            let root = std::env::temp_dir().join(format!(
+                "wlr-scene-admission-{}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            ));
+            std::fs::create_dir_all(root.join("models")).unwrap();
+            std::fs::write(
+                root.join("project.json"),
+                br#"{"type":"scene","file":"scene.json"}"#,
+            )
+            .unwrap();
+            std::fs::write(
+                root.join("scene.json"),
+                br#"{"general":{"orthogonalprojection":{"width":8,"height":8}},
+                    "objects":[{"image":"models/rig.json","origin":"4 4 0","size":"8 8"},
+                               {"image":"models/rig.json","origin":"2 2 0","size":"4 4"}]}"#,
+            )
+            .unwrap();
+            std::fs::write(
+                root.join("models/rig.json"),
+                br#"{"material":"materials/blue.json","puppet":"models/rig.mdl"}"#,
+            )
+            .unwrap();
+            std::fs::write(root.join("models/rig.mdl"), mdl.bytes()).unwrap();
+            Self(root)
+        }
+
+        fn verdict(&self) -> Verdict {
+            let resolved = crate::project_selection::resolve(&self.0, &BTreeMap::new()).unwrap();
+            let assets =
+                Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/scenes/layered-anchors");
+            verdict(&resolved, Some(&assets), None, &StopToken::default()).unwrap()
+        }
+    }
+
+    impl Drop for PuppetScene {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn verdict_is_partial_for_simulated_bone() {
+        let mdl = Mdl::two_bones()
+            .with_clip("loop")
+            .with_simulation(1, r#"{"a":null,"s":0,"r":true,"t":false}"#);
+        assert_eq!(
+            PuppetScene::new(&mdl).verdict(),
+            Verdict::Partial {
+                reasons: vec![
+                    "puppet bone simulation is not played (models/rig.mdl, bone 1)".into()
+                ],
+            },
+            "one model on two layers is one reason"
+        );
+    }
+
+    #[test]
+    fn verdict_is_supported_without_skipped_features() {
+        let mdl = Mdl::two_bones()
+            .with_clip("loop")
+            .with_simulation(1, r#"{"a":null,"s":null,"r":true}"#);
+        assert_eq!(PuppetScene::new(&mdl).verdict(), Verdict::Supported {});
+    }
 
     #[test]
     fn arguments_carry_project_dependencies_assets_and_shader_worker() {

@@ -67,10 +67,14 @@ Refused (the reason names the feature):
 - animated PNG and WebP images;
 - scripts attached directly to an object (the old style).
 
+Shown as partially supported (the picker names what is not played):
+
+- puppet attachments, bone simulation (physics) and inverse kinematics: bones follow only their
+  animation.
+
 Ignored without a refusal (the scene plays, but differs from Wallpaper Engine):
 
 - camera zoom;
-- puppet attachments and bone simulation (physics);
 - the HDR bloom settings (the standard bloom is used);
 - a particle emitter placed on a control point that follows the mouse emits from its own origin.
 

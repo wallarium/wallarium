@@ -1,241 +1,7 @@
+use super::writer::{Clip, Mdl, key, translation};
 use super::*;
 
-/// Position, bone indices, weights, UV.
-type RawVertex = ([f32; 3], [u32; 4], [f32; 4], [f32; 2]);
-/// Translation, Euler angles, scale.
-type RawKey = ([f32; 3], [f32; 3], [f32; 3]);
-
-/// Synthetic MDL writer covering the layouts observed in the wild.
-pub(crate) struct Mdl {
-    version: u32,
-    flag: i32,
-    alternative: bool,
-    vertices: Vec<RawVertex>,
-    triangles: Vec<[u16; 3]>,
-    second_positions: bool,
-    /// (id, start, count) in indices. Defaults to one range for the whole mesh.
-    ranges: Option<Vec<(u32, u32, u32)>>,
-    /// (parent, column-major 4x4)
-    bones: Vec<(u32, [f32; 16])>,
-    skeleton_version: u32,
-    mdat: bool,
-    animation_version: u32,
-    animations: Vec<Clip>,
-}
-
-struct Clip {
-    id: i32,
-    mode: &'static str,
-    fps: f32,
-    length: i32,
-    /// Per bone: keys of (translation, euler, scale).
-    tracks: Vec<Vec<RawKey>>,
-}
-
-fn translation(x: f32, y: f32) -> [f32; 16] {
-    let mut m = [0.0; 16];
-    m[0] = 1.0;
-    m[5] = 1.0;
-    m[10] = 1.0;
-    m[15] = 1.0;
-    m[12] = x;
-    m[13] = y;
-    m
-}
-
-fn key(x: f32, y: f32, angle: f32) -> RawKey {
-    ([x, y, 0.0], [0.0, 0.0, angle], [1.0; 3])
-}
-
 impl Mdl {
-    /// Two bones: root at (0,0) and a child at (10,0). Vertex 0 follows the
-    /// root, vertex 1 the child, vertex 2 is split between both.
-    pub(crate) fn two_bones() -> Self {
-        Self {
-            version: 16,
-            flag: 0x0180_0009,
-            alternative: false,
-            vertices: vec![
-                (
-                    [0.0, 0.0, 0.0],
-                    [0, 0, 0, 0],
-                    [1.0, 0.0, 0.0, 0.0],
-                    [0.5, 0.5],
-                ),
-                (
-                    [10.0, 0.0, 0.0],
-                    [1, 0, 0, 0],
-                    [1.0, 0.0, 0.0, 0.0],
-                    [1.0, 0.5],
-                ),
-                (
-                    [5.0, 2.0, 0.0],
-                    [0, 1, 0, 0],
-                    [0.5, 0.5, 0.0, 0.0],
-                    [0.75, 0.4],
-                ),
-            ],
-            triangles: vec![[0, 1, 2]],
-            second_positions: true,
-            ranges: None,
-            bones: vec![
-                (u32::MAX, translation(0.0, 0.0)),
-                (0, translation(10.0, 0.0)),
-            ],
-            skeleton_version: 1,
-            mdat: false,
-            animation_version: 1,
-            animations: Vec::new(),
-        }
-    }
-
-    /// Clip 7 moves the child from (10,0) to (10,20) over 2 frames at 1 fps,
-    /// with a closing key back at the start.
-    pub(crate) fn with_clip(mut self, mode: &'static str) -> Self {
-        self.animations.push(Clip {
-            id: 7,
-            mode,
-            fps: 1.0,
-            length: 2,
-            tracks: vec![
-                vec![key(0.0, 0.0, 0.0); 3],
-                vec![
-                    key(10.0, 0.0, 0.0),
-                    key(10.0, 20.0, 0.0),
-                    key(10.0, 0.0, 0.0),
-                ],
-            ],
-        });
-        self
-    }
-
-    pub(crate) fn bytes(&self) -> Vec<u8> {
-        let mut b = Vec::new();
-        let string = |b: &mut Vec<u8>, s: &str| {
-            b.extend_from_slice(s.as_bytes());
-            b.push(0);
-        };
-        string(&mut b, &format!("MDLV{:04}", self.version));
-        b.extend_from_slice(&self.flag.to_le_bytes());
-        b.extend_from_slice(&1i32.to_le_bytes());
-        b.extend_from_slice(&1i32.to_le_bytes());
-        string(&mut b, "materials/x.json");
-        b.extend_from_slice(&0u32.to_le_bytes());
-        let stride = if self.alternative { 80 } else { 52 };
-        if self.alternative {
-            b.extend_from_slice(&0u32.to_le_bytes());
-            b.extend_from_slice(&5u32.to_le_bytes());
-            b.extend_from_slice(&0x0180_000Fu32.to_le_bytes());
-        }
-        b.extend_from_slice(&((self.vertices.len() * stride) as u32).to_le_bytes());
-        for (p, i, w, uv) in &self.vertices {
-            p.iter().for_each(|v| b.extend_from_slice(&v.to_le_bytes()));
-            if self.alternative {
-                b.extend_from_slice(&[0xAB; 28]);
-            }
-            i.iter().for_each(|v| b.extend_from_slice(&v.to_le_bytes()));
-            w.iter().for_each(|v| b.extend_from_slice(&v.to_le_bytes()));
-            uv.iter()
-                .for_each(|v| b.extend_from_slice(&v.to_le_bytes()));
-        }
-        b.extend_from_slice(&((self.triangles.len() * 6) as u32).to_le_bytes());
-        self.triangles
-            .iter()
-            .flatten()
-            .for_each(|v| b.extend_from_slice(&v.to_le_bytes()));
-        if self.version >= 23 {
-            self.write_mesh_trailer(&mut b);
-        }
-        string(&mut b, &format!("MDLS{:04}", self.skeleton_version));
-        let end_at = b.len();
-        b.extend_from_slice(&0u32.to_le_bytes());
-        b.extend_from_slice(&(self.bones.len() as u16).to_le_bytes());
-        b.extend_from_slice(&0u16.to_le_bytes());
-        for (parent, m) in &self.bones {
-            string(&mut b, "");
-            b.extend_from_slice(&1i32.to_le_bytes());
-            b.extend_from_slice(&parent.to_le_bytes());
-            b.extend_from_slice(&64u32.to_le_bytes());
-            m.iter().for_each(|v| b.extend_from_slice(&v.to_le_bytes()));
-            string(&mut b, "{\"a\":null}");
-        }
-        if self.skeleton_version > 1 {
-            // Opaque version-2 blocks, skipped through the end offset.
-            b.extend_from_slice(&[0, 0, 1]);
-            b.extend_from_slice(&vec![0x5A; self.bones.len() * 64]);
-            b.extend_from_slice(&[0; 9]);
-        }
-        let end = b.len() as u32;
-        b[end_at..end_at + 4].copy_from_slice(&end.to_le_bytes());
-        if self.mdat {
-            b.extend_from_slice(&[0, 0]);
-            string(&mut b, "MDAT0001");
-            b.extend_from_slice(&0u32.to_le_bytes());
-            b.extend_from_slice(&1u16.to_le_bytes());
-            b.extend_from_slice(&0u16.to_le_bytes());
-            string(&mut b, "attachment");
-            b.extend_from_slice(&[0x11; 64]);
-        }
-        string(&mut b, &format!("MDLA{:04}", self.animation_version));
-        if self.animation_version == 0 {
-            return b;
-        }
-        b.extend_from_slice(&0u32.to_le_bytes());
-        b.extend_from_slice(&(self.animations.len() as u32).to_le_bytes());
-        for clip in &self.animations {
-            b.extend_from_slice(&[0; 8]); // zero padding before the id
-            b.extend_from_slice(&clip.id.to_le_bytes());
-            b.extend_from_slice(&0i32.to_le_bytes());
-            string(&mut b, "");
-            string(&mut b, "Clip");
-            string(&mut b, clip.mode);
-            b.extend_from_slice(&clip.fps.to_le_bytes());
-            b.extend_from_slice(&clip.length.to_le_bytes());
-            b.extend_from_slice(&0i32.to_le_bytes());
-            b.extend_from_slice(&(clip.tracks.len() as u32).to_le_bytes());
-            for track in &clip.tracks {
-                b.extend_from_slice(&0i32.to_le_bytes());
-                b.extend_from_slice(&((track.len() * 36) as u32).to_le_bytes());
-                for (t, a, s) in track {
-                    t.iter()
-                        .chain(a)
-                        .chain(s)
-                        .for_each(|v| b.extend_from_slice(&v.to_le_bytes()));
-                }
-            }
-            if self.alternative {
-                b.extend_from_slice(&[0, 0]);
-            } else if self.animation_version == 3 {
-                b.push(0);
-            } else {
-                b.extend_from_slice(&1u32.to_le_bytes());
-                b.extend_from_slice(&1.0f32.to_le_bytes());
-                string(&mut b, "{\"frame\":1,\"name\":\"event\"}");
-            }
-        }
-        b
-    }
-
-    fn write_mesh_trailer(&self, b: &mut Vec<u8>) {
-        b.push(u8::from(self.second_positions));
-        if self.second_positions {
-            b.extend_from_slice(&1u32.to_le_bytes());
-            let len = self.vertices.len() * 12;
-            b.extend_from_slice(&(len as u32).to_le_bytes());
-            b.resize(b.len() + len, 0);
-        }
-        let all_indices = [(0, 0, (self.triangles.len() * 3) as u32)];
-        let ranges = self.ranges.as_deref().unwrap_or(&all_indices);
-        b.push(1);
-        b.extend_from_slice(&((ranges.len() * 16) as u32).to_le_bytes());
-        for &(id, start, count) in ranges {
-            for value in [id, 0, start, count] {
-                b.extend_from_slice(&value.to_le_bytes());
-            }
-        }
-        b.extend_from_slice(&0u32.to_le_bytes());
-    }
-
     fn model(&self) -> Arc<PuppetModel> {
         match parse_puppet("test.mdl", &self.bytes()).expect("valid synthetic puppet") {
             PuppetParse::Model(model) => Arc::new(model),
@@ -437,6 +203,104 @@ fn rejects_inconsistent_indices_and_hierarchy() {
     let mut mdl = Mdl::two_bones();
     mdl.vertices[0].0[0] = f32::NAN;
     assert!(parse_puppet("a.mdl", &mdl.bytes()).is_err());
+}
+
+#[test]
+fn bone_simulation_is_reported() {
+    let model = Mdl::two_bones()
+        .with_clip("loop")
+        .with_simulation(0, r#"{"a":null,"s":0,"r":false,"t":true}"#)
+        .with_simulation(1, r#"{"a":null,"s":0,"r":true,"t":false,"x":[1]}"#)
+        .model();
+    assert_eq!(
+        model.skipped(),
+        &[SkippedFeature::PuppetBoneSimulation {
+            puppet: "test.mdl".into(),
+            bones: vec![0, 1],
+        }]
+    );
+    let plain = Mdl::two_bones().with_clip("loop").model();
+    assert!(
+        model.retained_bytes() > plain.retained_bytes(),
+        "the record is charged"
+    );
+    assert_eq!(model.vertices(), plain.vertices(), "the mesh is unchanged");
+}
+
+#[test]
+fn bone_without_simulation_is_not_reported() {
+    for settings in [
+        "",
+        r#"{"a":null}"#,
+        r#"{"a":null,"s":null,"r":true,"t":true}"#,
+        r#"{"s":0,"r":false,"t":false}"#,
+        r#"{"s":0,"r":null}"#,
+    ] {
+        let model = Mdl::two_bones()
+            .with_clip("loop")
+            .with_simulation(1, settings)
+            .model();
+        assert_eq!(model.skipped(), &[], "{settings}");
+    }
+}
+
+#[test]
+fn inverse_kinematics_is_reported() {
+    let model = Mdl::two_bones()
+        .with_clip("loop")
+        .with_simulation(1, r#"{"s":null,"ik":true}"#)
+        .model();
+    assert_eq!(
+        model.skipped(),
+        &[SkippedFeature::PuppetInverseKinematics {
+            puppet: "test.mdl".into(),
+            bones: vec![1],
+        }]
+    );
+}
+
+#[test]
+fn attachments_are_reported() {
+    let mut mdl = Mdl::two_bones()
+        .with_clip("loop")
+        .with_simulation(0, r#"{"s":1,"r":true,"ik":true}"#);
+    mdl.mdat = true;
+    let model = mdl.model();
+    assert_eq!(
+        model.skipped(),
+        &[
+            SkippedFeature::PuppetBoneSimulation {
+                puppet: "test.mdl".into(),
+                bones: vec![0],
+            },
+            SkippedFeature::PuppetInverseKinematics {
+                puppet: "test.mdl".into(),
+                bones: vec![0],
+            },
+            SkippedFeature::PuppetAttachments {
+                puppet: "test.mdl".into(),
+                count: 1,
+            },
+        ]
+    );
+}
+
+#[test]
+fn malformed_simulation_json_is_invalid() {
+    for settings in [r#"{"s":0,"r":"#, "not json", r#"{"s":0,"r":1}"#] {
+        let bytes = Mdl::two_bones()
+            .with_clip("loop")
+            .with_simulation(1, settings)
+            .bytes();
+        assert!(
+            matches!(
+                parse_puppet("a.mdl", &bytes),
+                Err(ContentError::Invalid { asset, reason })
+                    if asset == "a.mdl" && reason.contains("bone 1 simulation settings")
+            ),
+            "{settings}"
+        );
+    }
 }
 
 impl Mdl {

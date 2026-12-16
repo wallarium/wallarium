@@ -3,8 +3,8 @@
 //!
 //! The manager gets its verdict through [`crate::scene_admission::Launcher`].
 //! The offline commands load scenes themselves, on the CPU. Property schemas
-//! and capabilities come from static analysis. Inspection currently issues no
-//! `partial` verdicts.
+//! and capabilities come from static analysis. Both forms take the verdict
+//! from [`crate::scene_admission::verdict`].
 
 use std::{
     collections::BTreeMap,
