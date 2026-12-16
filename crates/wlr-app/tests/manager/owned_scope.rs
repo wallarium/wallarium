@@ -181,7 +181,9 @@ fn recovery_contract_actual_dispatch_guard_rejects_changed_web_kind() {
             .is_ok(),
         "explicit legacy path remains unfenced"
     );
-    control.require_contained_launch();
+    control
+        .set_containment(crate::manager::Containment::native(true, None).unwrap())
+        .unwrap();
     assert!(
         control
             .validate_project_kind(wlr_content::ProjectKind::Scene)
@@ -1263,9 +1265,11 @@ fn quiesce_kills_an_orphaned_browser_without_escalation() {
     assert!(!server.recovery.shutdown_escalated);
 }
 
-/// A browser scope requires contained Web admission and binds dispatch to Web.
+/// A browser scope exists only as the Web containment of the bootstrap and
+/// binds dispatch to Web.
 #[test]
-fn browser_scope_bootstrap_requires_contained_web_dispatch() {
+fn bootstrap_containment_permits_only_its_dispatch_kind() {
+    use crate::manager::containment::WebContainment;
     let ticket = Ticket {
         request: 1,
         connection: 0,
@@ -1274,16 +1278,21 @@ fn browser_scope_bootstrap_requires_contained_web_dispatch() {
         WorkerControl::channel(ticket, wlr_platform::StopToken::default()).unwrap();
     let scope = "web-1-0011223344556677";
     let result =
-        super::super::prepare_worker_launch(&control, &json!({"browser_scope":scope}), ticket);
+        super::super::prepare_worker_launch(&control, &json!({"web":{"beneath":scope}}), ticket);
     assert_eq!(
         result.err().unwrap().to_string(),
-        "browser scope requires contained Web launch"
+        "worker bootstrap without its containment"
     );
-    assert_eq!(control.browser_scope(), None);
+    assert_eq!(control.containment().web(), None);
 
-    // Check dispatch from the scope alone, independently of the admission flag.
-    control.set_browser_scope(scope).unwrap();
-    assert_eq!(control.browser_scope(), Some(scope));
+    let containment =
+        crate::manager::Containment::parse(&json!({"containment":{"web":{"beneath":scope}}}))
+            .unwrap();
+    control.set_containment(containment).unwrap();
+    assert_eq!(
+        control.containment().web(),
+        Some(&WebContainment::Beneath(scope.into()))
+    );
     assert!(
         control
             .validate_project_kind(wlr_content::ProjectKind::Web)

@@ -16,7 +16,7 @@ const MAX_PROCESSES: usize = 512;
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum Admission {
     /// A Scene or Video worker inside the service scope; the worker must
-    /// dispatch exactly this kind (`WorkerControl::require_service_kind`).
+    /// dispatch exactly this kind (`Containment::Native`).
     Contained(wlr_content::ProjectKind),
     Web,
     Unsupported,
@@ -811,11 +811,13 @@ impl Epoch {
         self.record["stores"] = json!([previous, next]);
         self.write(store)
     }
+    /// `root_scoped`: the launch's generation scope holds the worker root.
     pub(crate) fn admit(
         &mut self,
         store: &Store,
         assignment: &Assignment,
         message: &Value,
+        root_scoped: bool,
     ) -> Result<Admission> {
         ensure!(
             !self.blocked,
@@ -832,7 +834,7 @@ impl Epoch {
                 self.delegated()
                     && plan.groups.len() == 1
                     && plan.independent.is_empty()
-                    && message["scoped_scene_video"] == true
+                    && root_scoped
                     && message["shared_group"].as_str() == Some(plan.groups[0].id.as_str())
             }
         };

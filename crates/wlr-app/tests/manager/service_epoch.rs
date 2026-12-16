@@ -480,7 +480,15 @@ fn service_epoch_actual_scene_guard_refuses_mutated_backend_before_dispatch() {
             .is_ok(),
         "legacy mode unchanged"
     );
-    control.require_service_kind(wlr_content::ProjectKind::Scene);
+    control
+        .set_containment(
+            crate::manager::Containment::native(
+                false,
+                Some(crate::manager::containment::NativeKind::Scene),
+            )
+            .unwrap(),
+        )
+        .unwrap();
     assert!(
         control
             .validate_project_kind(wlr_content::ProjectKind::Scene)
@@ -541,8 +549,8 @@ fn service_epoch_shared_typed_admission_and_mixed_unknown_refusal() {
         }
         let parsed = RuntimeConfig::parse_plan(&serde_json::to_vec(&config).unwrap()).unwrap();
         let owner = &parsed.assignments()[0];
-        let message = json!({"config":config,"scoped_scene_video":case != "missing-fence","shared_group":if case == "wrong-group" {"other"} else {"desk"}});
-        let result = epoch.admit(&fixture.store, owner, &message);
+        let message = json!({"config":config,"shared_group":if case == "wrong-group" {"other"} else {"desk"}});
+        let result = epoch.admit(&fixture.store, owner, &message, case != "missing-fence");
         if case == "shared" {
             assert!(matches!(
                 result.unwrap(),
@@ -586,10 +594,10 @@ fn service_epoch_video_group_is_contained_and_binds_the_video_dispatch() {
         assignment["project"] = json!(source);
     }
     let parsed = RuntimeConfig::parse_plan(&serde_json::to_vec(&config).unwrap()).unwrap();
-    let message = json!({"config":config,"scoped_scene_video":true,"shared_group":"desk"});
+    let message = json!({"config":config,"shared_group":"desk"});
     assert!(matches!(
         epoch
-            .admit(&fixture.store, &parsed.assignments()[0], &message)
+            .admit(&fixture.store, &parsed.assignments()[0], &message, true)
             .unwrap(),
         Admission::Contained(wlr_content::ProjectKind::Video)
     ));
@@ -608,7 +616,15 @@ fn service_epoch_video_group_is_contained_and_binds_the_video_dispatch() {
         wlr_platform::StopToken::default(),
     )
     .unwrap();
-    control.require_service_kind(wlr_content::ProjectKind::Video);
+    control
+        .set_containment(
+            crate::manager::Containment::native(
+                false,
+                Some(crate::manager::containment::NativeKind::Video),
+            )
+            .unwrap(),
+        )
+        .unwrap();
     assert!(
         control
             .validate_project_kind(wlr_content::ProjectKind::Video)
@@ -732,6 +748,7 @@ fn service_epoch_web_requires_delegated_typed_dispatch_or_invalidates_before_leg
                 &fixture.store,
                 &parsed.assignments()[0],
                 &json!({"config":config}),
+                false,
             )
             .unwrap();
         assert_eq!(matches!(admission, Admission::Web), delegated);
@@ -763,8 +780,15 @@ fn service_epoch_web_actual_kind_guard_cannot_be_downgraded_to_scene_or_video() 
         wlr_platform::StopToken::default(),
     )
     .unwrap();
-    control.require_web_service_launch();
-    assert!(control.web_service_launch());
+    control
+        .set_containment(crate::manager::Containment::Web(
+            crate::manager::containment::WebContainment::Service,
+        ))
+        .unwrap();
+    assert_eq!(
+        control.containment().web(),
+        Some(&crate::manager::containment::WebContainment::Service)
+    );
     assert!(
         control
             .validate_project_kind(wlr_content::ProjectKind::Web)
@@ -776,13 +800,18 @@ fn service_epoch_web_actual_kind_guard_cannot_be_downgraded_to_scene_or_video() 
     ] {
         assert!(control.validate_project_kind(kind).is_err());
     }
-    control.require_contained_launch();
     assert!(
         control
-            .validate_project_kind(wlr_content::ProjectKind::Web)
+            .set_containment(crate::manager::Containment::native(true, None).unwrap())
             .is_err(),
         "conflicting permissions refuse rather than widening scope"
     );
+    for kind in [
+        wlr_content::ProjectKind::Scene,
+        wlr_content::ProjectKind::Video,
+    ] {
+        assert!(control.validate_project_kind(kind).is_err());
+    }
     drop(peer);
     let _ = wire.join().unwrap();
 }
@@ -1736,10 +1765,10 @@ fn service_epoch_two_generations_of_one_group_stay_covered_and_censused() {
     let config = shared_epoch_config(&fixture);
     let parsed = RuntimeConfig::parse_plan(&serde_json::to_vec(&config).unwrap()).unwrap();
     for request in [900, 901] {
-        let message = json!({"config":config,"scoped_scene_video":true,"shared_group":"desk","request":request});
+        let message = json!({"config":config,"shared_group":"desk","request":request});
         assert!(matches!(
             epoch
-                .admit(&fixture.store, &parsed.assignments()[0], &message)
+                .admit(&fixture.store, &parsed.assignments()[0], &message, true)
                 .unwrap(),
             Admission::Contained(wlr_content::ProjectKind::Scene)
         ));

@@ -3791,7 +3791,7 @@ impl Server {
             let configured = shared.assignments().len();
             let config = shared.encode()?;
             let member_tickets:Vec<_>=members.iter().map(|member|json!({"output":member.expected.address.output,"request":member.expected.address.ticket.request,"connection":member.expected.address.ticket.connection})).collect();
-            let message = json!({"config":serde_json::from_slice::<Value>(&config)?,"audio":sound.value(),"shared_group":specification.id,"members":member_tickets,"request":ticket.request,"connection":ticket.connection,"controller_audio":clock.is_some(),"analysis_held":candidate,"scoped_scene_video":true,"recovered_subset":specification.members.len() < configured,"audio_endpoint":clock.is_some().then_some(&token)});
+            let message = json!({"config":serde_json::from_slice::<Value>(&config)?,"audio":sound.value(),"shared_group":specification.id,"members":member_tickets,"request":ticket.request,"connection":ticket.connection,"controller_audio":clock.is_some(),"analysis_held":candidate,"recovered_subset":specification.members.len() < configured,"audio_endpoint":clock.is_some().then_some(&token)});
             let worker = self.launch_worker(&owner, ticket, &token, message, receiver)?;
             let fit =
                 candidate.then(|| super::group_fit::FitMonitor::new(self.memory_roots.clone()));

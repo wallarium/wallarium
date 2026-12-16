@@ -728,18 +728,15 @@ fn run_wallpaper_group(
         ))?
         .with_frame_rate(fps)?
         .with_timezone(&timezone)?;
-        let config = if let Some(parent) = management
+        let config = match management
             .as_ref()
-            .and_then(|control| control.browser_scope())
+            .and_then(|control| control.containment().web())
         {
-            config.with_contained_service_beneath(parent)?
-        } else if management
-            .as_ref()
-            .is_some_and(|control| control.web_service_launch())
-        {
-            config.with_contained_service()
-        } else {
-            config
+            Some(manager::containment::WebContainment::Beneath(parent)) => {
+                config.with_contained_service_beneath(parent)?
+            }
+            Some(manager::containment::WebContainment::Service) => config.with_contained_service(),
+            None => config,
         };
         let config = match web_renderer {
             config::WebRendererPolicy::Hardware => web::hardware_or_software(config)?,

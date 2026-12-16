@@ -490,7 +490,8 @@ fn member_stop_during_media_discovery_keeps_peer_alive() {
             &mut group.worker,
             None,
             json!({
-                "config":config,"audio":{},"shared_group":"desk","scoped_scene_video":true,
+                "config":config,"audio":{},"shared_group":"desk",
+                "containment":{"native":{"root_scoped":true,"admitted":null}},
                 "members":members
             }),
         )
@@ -2622,10 +2623,10 @@ fn shared_execstop_quiesce_refuses_eof_after_a_buffered_status_report() {
     assert!(worker.closed);
 }
 
-/// The bootstrap of a Shared group root as `spawn_group` builds it, with
-/// or without the held generation scope (`scoped_scene_video`).
+/// The bootstrap of a Shared group root as `spawn_group` builds it before
+/// its containment.
 #[cfg(target_os = "linux")]
-fn group_root_bootstrap(server: &Server, scoped: bool) -> Value {
+fn group_root_bootstrap(server: &Server) -> Value {
     let shared = server
         .shared_desired
         .as_ref()
@@ -2633,7 +2634,7 @@ fn group_root_bootstrap(server: &Server, scoped: bool) -> Value {
         .group_only("desk")
         .unwrap();
     json!({"config":serde_json::from_slice::<Value>(&shared.encode().unwrap()).unwrap(),
-        "shared_group":"desk","scoped_scene_video":scoped})
+        "shared_group":"desk"})
 }
 
 /// Live bug (decision `shared/epoch-covers-video`): a Video group under the service epoch ended its
@@ -2651,10 +2652,18 @@ fn shared_execstop_video_group_keeps_coverage_and_quiesces_clean() {
     let root = send_clean_root_receipts(&mut fixture);
     let saved = accept_shared_quiesce(&mut fixture);
     let server = &mut fixture.base.server;
-    let mut bootstrap = group_root_bootstrap(server, true);
-    server.admit_service_launch(&owner, &mut bootstrap).unwrap();
-    assert_eq!(bootstrap["service_contained_kind"], "video");
-    assert_eq!(bootstrap["service_contained_web"], false);
+    let bootstrap = group_root_bootstrap(server);
+    let admission = server
+        .admit_service_launch(&owner, &bootstrap, true)
+        .unwrap();
+    assert_eq!(
+        super::super::containment_of(super::super::owned_scope::Hold::Root, admission).unwrap(),
+        crate::manager::Containment::native(
+            true,
+            Some(crate::manager::containment::NativeKind::Video)
+        )
+        .unwrap()
+    );
     let epoch = server.service_epoch.as_ref().unwrap();
     assert_eq!(epoch.status()["automatic_supported"], true);
     epoch
@@ -2700,9 +2709,14 @@ fn shared_execstop_uncontained_group_launch_refuses_with_a_code() {
     let owner = fixture.group.as_ref().unwrap().owner.clone();
     accept_shared_quiesce(&mut fixture);
     let server = &mut fixture.base.server;
-    let mut bootstrap = group_root_bootstrap(server, false);
-    server.admit_service_launch(&owner, &mut bootstrap).unwrap();
-    assert_eq!(bootstrap["service_contained_kind"], Value::Null);
+    let bootstrap = group_root_bootstrap(server);
+    let admission = server
+        .admit_service_launch(&owner, &bootstrap, false)
+        .unwrap();
+    assert_eq!(
+        super::super::containment_of(super::super::owned_scope::Hold::None, admission).unwrap(),
+        crate::manager::Containment::Open
+    );
     let epoch = server.service_epoch.as_ref().unwrap();
     let status = epoch.status();
     assert_eq!(status["automatic_supported"], false);

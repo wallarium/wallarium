@@ -53,6 +53,14 @@ impl Capability {
     }
 }
 
+/// What one generation's scope holds ([`Recovery::hold`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum Hold {
+    None,
+    Root,
+    Browser(String),
+}
+
 /// One generation's exclusive group under the delegated service.
 struct Scope {
     group: cgroup::Group,
@@ -1001,6 +1009,19 @@ impl Recovery {
         self.generations
             .get(&ticket.request)
             .is_some_and(|generation| generation.scope.is_some())
+    }
+    /// What the generation's scope holds: the worker root, the browser
+    /// subtree of a Web launch with the scope's name, or nothing.
+    pub(super) fn hold(&self, ticket: Ticket) -> Hold {
+        match self
+            .generations
+            .get(&ticket.request)
+            .and_then(|generation| generation.scope.as_ref())
+        {
+            None => Hold::None,
+            Some(scope) if scope.holds_root => Hold::Root,
+            Some(scope) => Hold::Browser(scope.group.name().to_owned()),
+        }
     }
     pub(super) fn fenced(&self, ticket: Ticket) -> bool {
         self.generations

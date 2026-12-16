@@ -32,8 +32,9 @@ use crate::{
     },
     managed_audio::Output as AudioOutput,
     manager::{
-        ForceKillOutcome, Manager, MediaBootstrap, OwnedProcess, RenderReceipt, ResourceLimit,
-        Ticket, WORKER_COMMAND_BYTES, WorkerConnection, WorkerControl, WorkerFailureCause,
+        Containment, ForceKillOutcome, Manager, MediaBootstrap, OwnedProcess, RenderReceipt,
+        ResourceLimit, Ticket, WORKER_COMMAND_BYTES, WorkerConnection, WorkerControl,
+        WorkerFailureCause,
     },
     media, media_source,
 };
@@ -812,6 +813,42 @@ fn run_worker_launch(
     )
 }
 
+/// The launch's [`Containment`] from what its generation scope holds and how
+/// the service epoch admitted it; every reachable pair has one value.
+fn containment_of(
+    hold: owned_scope::Hold,
+    admission: Option<service_recovery::Admission>,
+) -> Result<Containment> {
+    use crate::manager::containment::{NativeKind, WebContainment};
+    use service_recovery::Admission;
+    let (admitted, web) =
+        match admission {
+            Some(Admission::Contained(kind)) => (
+                Some(NativeKind::of(kind).with_context(|| {
+                    format!("service epoch admitted an uncontained kind {kind:?}")
+                })?),
+                false,
+            ),
+            Some(Admission::Web) => (None, true),
+            Some(Admission::Unsupported) | None => (None, false),
+        };
+    match (hold, web) {
+        (owned_scope::Hold::None, false) if admitted.is_none() => Ok(Containment::Open),
+        (owned_scope::Hold::None, false) => Containment::native(false, admitted),
+        (owned_scope::Hold::Root, false) => Containment::native(true, admitted),
+        (owned_scope::Hold::None, true) => Ok(Containment::Web(WebContainment::Service)),
+        (owned_scope::Hold::Browser(scope), true) => {
+            Ok(Containment::Web(WebContainment::Beneath(scope)))
+        }
+        (owned_scope::Hold::Root, true) => {
+            bail!("a Web launch cannot hold its worker root in the generation scope")
+        }
+        (owned_scope::Hold::Browser(_), false) => {
+            bail!("a browser scope requires the epoch's Web admission")
+        }
+    }
+}
+
 struct WorkerLaunch {
     assignment: Assignment,
     /// The sound of the wallpaper (decision `audio/sound-belongs-to-wallpaper`),
@@ -830,25 +867,7 @@ fn prepare_worker_launch(
 ) -> Result<WorkerLaunch> {
     // A group candidate opens its analysis capture only after the handoff.
     control.hold_analysis(input["analysis_held"] == true);
-    if input["scoped_scene_video"].as_bool().unwrap_or(false) {
-        control.require_contained_launch();
-    }
-    if input["service_contained_web"] == true {
-        control.require_web_service_launch();
-    }
-    if let Some(scope) = input.get("browser_scope") {
-        ensure!(
-            input["service_contained_web"] == true,
-            "browser scope requires contained Web launch"
-        );
-        control.set_browser_scope(scope.as_str().context("browser scope must be a name")?)?;
-    }
-    match input["service_contained_kind"].as_str() {
-        None => {}
-        Some("scene") => control.require_service_kind(wlr_content::ProjectKind::Scene),
-        Some("video") => control.require_service_kind(wlr_content::ProjectKind::Video),
-        Some(other) => bail!("unknown service contained kind {other}"),
-    }
+    control.set_containment(crate::manager::Containment::parse(input)?)?;
     let config = RuntimeConfig::parse_plan(&serde_json::to_vec(&input["config"])?)?;
     let sound = crate::config::WallpaperAudio::parse(&input["audio"])
         .context("worker bootstrap wallpaper sound")?;
@@ -869,7 +888,7 @@ fn prepare_worker_launch(
         }
         RuntimeConfig::Shared(config) => {
             ensure!(
-                input["scoped_scene_video"] == true,
+                control.containment().root_scoped(),
                 "group worker requires owned Scene scope"
             );
             let mut plan = config.plan()?;
@@ -5081,7 +5100,6 @@ impl Server {
         let message = json!({"config":serde_json::from_slice::<Value>(&config.encode()?)?,
             "audio":sound.value(),
             "request":ticket.request,"connection":ticket.connection,"controller_audio":audio_hosted,
-            "scoped_scene_video":self.recovery.fenced(ticket),
             "audio_endpoint":audio_hosted.then_some(&token)});
         let mut worker = self.launch_worker(assignment, ticket, &token, message, audio_receiver)?;
         worker.wallpaper_audio = sound;
@@ -5102,30 +5120,37 @@ impl Server {
         kind
     }
 
-    /// The service epoch's admission of one worker launch (decision `shared/epoch-covers-video`):
-    /// marks the bootstrap with the kind the worker must dispatch, or ends
+    /// The service epoch's admission of one worker launch (decision `shared/epoch-covers-video`);
+    /// `None` without an epoch. An admission outside the service scope ends
     /// the epoch's coverage before the launch.
-    fn admit_service_launch(&mut self, assignment: &Assignment, message: &mut Value) -> Result<()> {
-        if let Some(epoch) = &mut self.service_epoch {
-            let admission = epoch.admit(&self.store, assignment, message)?;
-            message["service_contained_kind"] = match admission {
-                service_recovery::Admission::Contained(wlr_content::ProjectKind::Scene) => {
-                    json!("scene")
-                }
-                service_recovery::Admission::Contained(wlr_content::ProjectKind::Video) => {
-                    json!("video")
-                }
-                service_recovery::Admission::Contained(kind) => {
-                    bail!("service epoch admitted an uncontained kind {kind:?}")
-                }
-                service_recovery::Admission::Web | service_recovery::Admission::Unsupported => {
-                    Value::Null
-                }
-            };
-            message["service_contained_web"] =
-                json!(matches!(admission, service_recovery::Admission::Web));
+    fn admit_service_launch(
+        &mut self,
+        assignment: &Assignment,
+        message: &Value,
+        root_scoped: bool,
+    ) -> Result<Option<service_recovery::Admission>> {
+        self.service_epoch
+            .as_mut()
+            .map(|epoch| epoch.admit(&self.store, assignment, message, root_scoped))
+            .transpose()
+    }
+
+    /// What holds this launch (decision `manager/launch-containment-one-value`): the generation's
+    /// scope and the service epoch's admission, with the browser scope of
+    /// an admitted Web launch.
+    fn launch_containment(
+        &mut self,
+        assignment: &Assignment,
+        ticket: Ticket,
+        message: &Value,
+    ) -> Result<Containment> {
+        let root_scoped = self.recovery.hold(ticket) == owned_scope::Hold::Root;
+        let admission = self.admit_service_launch(assignment, message, root_scoped)?;
+        if matches!(admission, Some(service_recovery::Admission::Web)) {
+            // Its name reaches the bootstrap through `hold` below.
+            self.recovery.attach_browser_scope(ticket)?;
         }
-        Ok(())
+        containment_of(self.recovery.hold(ticket), admission)
     }
 
     /// Content can change on disk even when its assignment stays the same.
@@ -5206,12 +5231,8 @@ impl Server {
         message["desktop_muted"] = json!(muted);
         let kind = self.add_installation(assignment, &mut message);
         self.recovery.set_dispatch_kind(ticket, kind);
-        self.admit_service_launch(assignment, &mut message)?;
-        if message["service_contained_web"] == true
-            && let Some(name) = self.recovery.attach_browser_scope(ticket)?
-        {
-            message["browser_scope"] = json!(name);
-        }
+        let containment = self.launch_containment(assignment, ticket, &message)?;
+        message[crate::manager::containment::KEY] = containment.value();
         let audio_hosted = audio_receiver.is_some();
         // The caller puts the wallpaper's sound (muted for a group launched
         // without sound) into the bootstrap.

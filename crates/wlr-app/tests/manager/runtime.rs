@@ -9894,3 +9894,147 @@ fn retiring_worker_eof_is_journaled_once_across_polls() {
         "{lines:?}"
     );
 }
+
+/// Decision `manager/launch-containment-one-value`: every reachable pair of what the generation
+/// scope holds and how the service epoch admitted the launch has one
+/// containment, and the worker permits exactly the kinds the former four
+/// bootstrap flags (root fence, admitted kind, contained Web, browser scope)
+/// permitted.
+#[test]
+fn containment_keeps_every_reachable_bootstrap_combination() {
+    use crate::manager::containment::{NativeKind, WebContainment};
+    use owned_scope::Hold;
+    use service_recovery::Admission;
+    use wlr_content::ProjectKind::{Scene, Video, Web};
+    // The worker check before the containment: each flag narrowed the kinds.
+    fn former_permits(
+        fenced: bool,
+        admitted: Option<wlr_content::ProjectKind>,
+        web: bool,
+        kind: wlr_content::ProjectKind,
+    ) -> bool {
+        (!web || kind == Web)
+            && admitted.is_none_or(|admitted| admitted == kind)
+            && (!fenced || matches!(kind, Scene | Video))
+    }
+    let scope = "web-7-0011223344556677";
+    let native = |root_scoped, admitted| Containment::native(root_scoped, admitted).unwrap();
+    let open = || Containment::Open;
+    let table = [
+        // Independent Scene/Video, or Web, without scope or epoch.
+        (
+            "independent without scope or epoch",
+            Hold::None,
+            None,
+            open(),
+            vec![Scene, Video, Web],
+        ),
+        (
+            "independent, epoch ended",
+            Hold::None,
+            Some(Admission::Unsupported),
+            open(),
+            vec![Scene, Video, Web],
+        ),
+        // Independent Scene/Video with the generation scope.
+        (
+            "independent with scope",
+            Hold::Root,
+            None,
+            native(true, None),
+            vec![Scene, Video],
+        ),
+        (
+            "independent with scope, epoch ended",
+            Hold::Root,
+            Some(Admission::Unsupported),
+            native(true, None),
+            vec![Scene, Video],
+        ),
+        // Independent Scene/Video admitted by the epoch, with and without scope.
+        (
+            "admitted Scene without scope",
+            Hold::None,
+            Some(Admission::Contained(Scene)),
+            native(false, Some(NativeKind::Scene)),
+            vec![Scene],
+        ),
+        (
+            "admitted Video without scope",
+            Hold::None,
+            Some(Admission::Contained(Video)),
+            native(false, Some(NativeKind::Video)),
+            vec![Video],
+        ),
+        // Also every group root and its make-before-break candidate.
+        (
+            "admitted Scene with scope",
+            Hold::Root,
+            Some(Admission::Contained(Scene)),
+            native(true, Some(NativeKind::Scene)),
+            vec![Scene],
+        ),
+        (
+            "admitted Video with scope",
+            Hold::Root,
+            Some(Admission::Contained(Video)),
+            native(true, Some(NativeKind::Video)),
+            vec![Video],
+        ),
+        // Independent Web under the delegated service.
+        (
+            "Web under the service root",
+            Hold::None,
+            Some(Admission::Web),
+            Containment::Web(WebContainment::Service),
+            vec![Web],
+        ),
+        (
+            "Web beneath its browser scope",
+            Hold::Browser(scope.into()),
+            Some(Admission::Web),
+            Containment::Web(WebContainment::Beneath(scope.into())),
+            vec![Web],
+        ),
+    ];
+    for (case, hold, admission, expected, permitted) in table {
+        let containment = containment_of(hold.clone(), admission).unwrap();
+        assert_eq!(containment, expected, "{case}");
+        assert_eq!(containment.root_scoped(), hold == Hold::Root, "{case}");
+        let admitted = match admission {
+            Some(Admission::Contained(kind)) => Some(kind),
+            _ => None,
+        };
+        let web = matches!(admission, Some(Admission::Web));
+        for kind in [Scene, Video, Web] {
+            let permits = containment.permits(kind).is_ok();
+            assert_eq!(permits, permitted.contains(&kind), "{case}: {kind:?}");
+            assert_eq!(
+                permits,
+                former_permits(hold == Hold::Root, admitted, web, kind),
+                "{case}: {kind:?}"
+            );
+        }
+        let bootstrap = json!({crate::manager::containment::KEY: containment.value()});
+        assert_eq!(
+            Containment::parse(&bootstrap).unwrap(),
+            containment,
+            "{case}"
+        );
+    }
+    for (hold, admission) in [
+        (Hold::Root, Some(Admission::Web)),
+        (Hold::Browser(scope.into()), None),
+        (Hold::Browser(scope.into()), Some(Admission::Unsupported)),
+        (
+            Hold::Browser(scope.into()),
+            Some(Admission::Contained(Scene)),
+        ),
+        (Hold::None, Some(Admission::Contained(Web))),
+    ] {
+        assert!(
+            containment_of(hold.clone(), admission).is_err(),
+            "{hold:?} with {admission:?} is not a launch"
+        );
+    }
+}

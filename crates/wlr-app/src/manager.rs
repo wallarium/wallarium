@@ -87,6 +87,10 @@ impl std::error::Error for OutputRecoveryRequired {}
 #[path = "worker_audio_clock.rs"]
 pub(crate) mod audio_clock_reader;
 
+#[path = "manager_containment.rs"]
+pub(crate) mod containment;
+pub(crate) use containment::Containment;
+
 #[cfg_attr(
     not(test),
     expect(
@@ -1120,11 +1124,8 @@ struct WorkerState {
     finished: AtomicBool,
     exhausted: std::sync::OnceLock<ResourceLimit>,
     owned_work_started: AtomicBool,
-    contained_launch: AtomicBool,
-    /// The kind the service epoch admitted this launch as (decision `shared/epoch-covers-video`).
-    service_kind: std::sync::OnceLock<wlr_content::ProjectKind>,
-    web_service_launch: AtomicBool,
-    browser_scope: std::sync::OnceLock<String>,
+    /// What holds this launch, from the bootstrap (decision `manager/launch-containment-one-value`).
+    containment: std::sync::OnceLock<Containment>,
     desktop_mute: AtomicBool,
     /// The wallpaper's own volume (percent) and mute, set at launch and
     /// changed live by `wallpaper-sound` (decision `audio/sound-belongs-to-wallpaper`).
@@ -1621,59 +1622,23 @@ impl WorkerControl {
         Ok(())
     }
 
-    pub(crate) fn require_contained_launch(&self) {
-        self.0.contained_launch.store(true, Ordering::Release);
-    }
-
-    /// Fences the launch to the Scene or Video kind the service epoch admitted
-    /// (decision `shared/epoch-covers-video`). Set once per worker bootstrap; a second, different
-    /// kind is ignored and the first still binds the dispatch.
-    pub(crate) fn require_service_kind(&self, kind: wlr_content::ProjectKind) {
-        let _ = self.0.service_kind.set(kind);
-    }
-
-    pub(crate) fn require_web_service_launch(&self) {
-        self.0.web_service_launch.store(true, Ordering::Release);
-    }
-    pub(crate) fn web_service_launch(&self) -> bool {
-        self.0.web_service_launch.load(Ordering::Acquire)
-    }
-
-    pub(crate) fn set_browser_scope(&self, name: &str) -> Result<()> {
+    /// Binds the launch to its containment once per worker bootstrap.
+    pub(crate) fn set_containment(&self, containment: Containment) -> Result<()> {
         self.0
-            .browser_scope
-            .set(name.to_owned())
-            .map_err(|_| anyhow::anyhow!("browser scope already set"))
+            .containment
+            .set(containment)
+            .map_err(|_| anyhow::anyhow!("launch containment already set"))
     }
 
-    pub(crate) fn browser_scope(&self) -> Option<&str> {
-        self.0.browser_scope.get().map(String::as_str)
+    /// Unset before the bootstrap, like an [`Containment::Open`] launch.
+    pub(crate) fn containment(&self) -> &Containment {
+        self.0.containment.get().unwrap_or(&Containment::Open)
     }
 
     /// Must be called with the actual resolved dispatch kind before constructing
     /// any backend. Parent metadata alone cannot fence mutable project inputs.
     pub(crate) fn validate_project_kind(&self, kind: wlr_content::ProjectKind) -> Result<()> {
-        ensure!(
-            !(self.web_service_launch() || self.browser_scope().is_some())
-                || kind == wlr_content::ProjectKind::Web,
-            "contained Web permission requires actual Web dispatch"
-        );
-        ensure!(
-            self.0
-                .service_kind
-                .get()
-                .is_none_or(|admitted| *admitted == kind),
-            "service epoch permits only the admitted launch kind"
-        );
-        ensure!(
-            !self.0.contained_launch.load(Ordering::Acquire)
-                || matches!(
-                    kind,
-                    wlr_content::ProjectKind::Scene | wlr_content::ProjectKind::Video
-                ),
-            "owned scope permits only actual Scene/Video launch paths; Web/external scopes require separate ownership"
-        );
-        Ok(())
+        self.containment().permits(kind)
     }
 
     /// The token must already have its RUN-01A signal registration installed.
@@ -1777,10 +1742,7 @@ impl WorkerControl {
             finished: AtomicBool::new(false),
             exhausted: std::sync::OnceLock::new(),
             owned_work_started: AtomicBool::new(false),
-            contained_launch: AtomicBool::new(false),
-            service_kind: std::sync::OnceLock::new(),
-            web_service_launch: AtomicBool::new(false),
-            browser_scope: std::sync::OnceLock::new(),
+            containment: std::sync::OnceLock::new(),
             desktop_mute: AtomicBool::new(false),
             wallpaper_volume: std::sync::atomic::AtomicU8::new(0),
             wallpaper_mute: AtomicBool::new(false),
