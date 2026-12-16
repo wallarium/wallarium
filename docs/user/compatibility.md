@@ -31,8 +31,9 @@ The same reason appears in the service log (`journalctl --user -u wallarium.serv
 `wallarium preview` prints it in the terminal.
 
 In the latest check of the developer's library, 68 of its 70 scenes loaded and drew; the other two
-stop on a refraction normal map format and on a video texture inside the scene. Loading proves that
-nothing is refused, not that every frame matches Wallpaper Engine.
+stopped on a refraction normal map format and on a video texture inside the scene (video textures
+are supported since that check). Loading proves that nothing is refused, not that every frame
+matches Wallpaper Engine.
 
 ## Scene
 
@@ -60,7 +61,6 @@ Refused (the reason names the feature):
 - perspective layers with depth or tilted in 3D, layers rotated about the X or Y axis, shapes other
   than `quad`;
 - 3D model objects;
-- video files used as textures inside a scene;
 - volumetric lights;
 - camera zoom below 1 and animated camera zoom;
 - text in scripts other than Latin, Cyrillic, Arabic and CJK, Arabic mixed with left-to-right text,

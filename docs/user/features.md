@@ -22,7 +22,7 @@ the exact limits are in [Details](#details).
   - [x] Groups and hierarchy
   - [x] Perspective *(flat only)*
   - [x] Shape *(quad only)*
-  - [ ] Video textures inside a scene
+  - [x] Video textures inside a scene *(no sound)*
 - [x] Effects
   - [x] Built-in and authored shaders
   - [x] Mouse position with delay
@@ -106,8 +106,10 @@ How to read the list:
   (partial: a perspective layer with depth, tilted in 3D or with a lit material is refused)
 - [x] `shape` layers of type `quad` drawn by their first effect
   (partial: other shapes are refused)
-- [ ] Video files (MP4) used as textures inside a scene (refused; a hidden layer that uses one is
-  skipped)
+- [x] Video files (MP4) used as textures of image layers: the clip plays in a loop and pauses
+  together with the scene
+  (partial: the clip's own sound track is not played; a video used as a mask, an effect texture or
+  a particle texture is refused)
 - [ ] Layers tilted in 3D (rotation about the X or Y axis)
 
 #### Effects
