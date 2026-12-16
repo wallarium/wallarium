@@ -40,6 +40,11 @@ impl ViewCount {
     pub(crate) fn get(self) -> usize {
         self.0
     }
+
+    /// Every number of views an instance can hold, from one to `MAX`.
+    pub(crate) fn all() -> impl Iterator<Item = Self> {
+        (1..=MAX_VIEWS).map(Self)
+    }
 }
 
 /// `memory.max` and `pids.max` of one browser scope.
@@ -86,6 +91,18 @@ impl ScopeProfile {
     pub(crate) fn tmp_bytes(self) -> u64 {
         self.limits(ViewCount::MAX).memory_max
     }
+
+    /// Whether `memory_max` is the `memory.max` of this profile's scope at some
+    /// number of views: the values a `Budget` writes.
+    pub(crate) fn holds_memory_max(self, memory_max: u64) -> bool {
+        ViewCount::all().any(|views| self.limits(views).memory_max == memory_max)
+    }
+
+    /// Whether `pids_max` is the `pids.max` of this profile's scope at some number
+    /// of views: the values a `Budget` writes.
+    pub(crate) fn holds_pids_max(self, pids_max: u32) -> bool {
+        ViewCount::all().any(|views| self.limits(views).pids_max == pids_max)
+    }
 }
 
 /// The limits applied to one instance's scope and when a lower one may be written;
@@ -93,6 +110,12 @@ impl ScopeProfile {
 /// written before a view is created, a lower only once the scope's usage is under
 /// it, since writing a limit below usage makes the kernel reclaim and then kill the
 /// whole group, every view of the instance.
+///
+/// Each applied limit is that limit of `limits(n)` for some number of views `n`
+/// (a raise takes the larger of two such values, a lower writes the target), so
+/// the sandbox bootstrap, which may read the scope after the host raised it,
+/// checks each limit against those values (decision
+/// `web/bootstrap-checks-limits-a-view-count-can-hold`).
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Budget {
     profile: ScopeProfile,
@@ -316,6 +339,64 @@ mod tests {
         assert!(budget.due_lower(ViewCount::ONE, base + Duration::from_secs(1)));
         assert!(!budget.due_lower(ViewCount::ONE, base + Duration::from_millis(1500)));
         assert!(budget.due_lower(ViewCount::ONE, base + Duration::from_millis(2000)));
+    }
+
+    /// Every step a budget can take from `budget`: a raise for each number of
+    /// views, and a lower to each number of views with each limit's usage at its
+    /// target or above it.
+    fn steps(budget: Budget) -> Vec<Budget> {
+        let mut next = Vec::new();
+        for views in ViewCount::all() {
+            if let Some(limits) = budget.raise(views.get()).unwrap() {
+                let mut raised = budget;
+                raised.applied(limits);
+                next.push(raised);
+            }
+            let target = budget.profile.limits(views);
+            for memory_current in [target.memory_max, budget.applied.memory_max + 1] {
+                for pids_current in [target.pids_max, budget.applied.pids_max + 1] {
+                    let usage = Usage {
+                        memory_current,
+                        pids_current,
+                    };
+                    if let Some(limits) = budget.lower(views, usage) {
+                        let mut lowered = budget;
+                        lowered.applied(limits);
+                        next.push(lowered);
+                    }
+                }
+            }
+        }
+        next
+    }
+
+    /// The bootstrap check accepts every limit a budget writes, whatever raises
+    /// and lowers came before it.
+    #[test]
+    fn budget_applies_only_limits_the_bootstrap_check_holds() {
+        for profile in [
+            ScopeProfile::SoftwareComposited,
+            ScopeProfile::GpuComposited,
+        ] {
+            let mut seen = vec![Budget::new(profile).applied];
+            let mut frontier = vec![Budget::new(profile)];
+            for _ in 0..6 {
+                frontier = frontier.into_iter().flat_map(steps).collect();
+                frontier.retain(|budget| {
+                    let new = !seen.contains(&budget.applied);
+                    if new {
+                        seen.push(budget.applied);
+                    }
+                    new
+                });
+            }
+            assert!(frontier.is_empty(), "every reachable limit seen");
+            assert!(seen.len() > MAX_VIEWS, "raised and lowered apart: {seen:?}");
+            for limits in seen {
+                assert!(profile.holds_memory_max(limits.memory_max), "{limits:?}");
+                assert!(profile.holds_pids_max(limits.pids_max), "{limits:?}");
+            }
+        }
     }
 
     #[test]

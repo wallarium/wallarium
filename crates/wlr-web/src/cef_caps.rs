@@ -7,7 +7,6 @@ use std::time::{Duration, Instant};
 
 use crate::WebError;
 use crate::cef_ipc::Header;
-use crate::cef_scope_limits::ViewCount;
 use crate::sandbox::ScopeProfile;
 
 #[path = "cef_supervisor.rs"]
@@ -441,19 +440,29 @@ fn report_identity(line: &[u8]) -> Option<(u32, &'static str)> {
     }
 }
 
-/// The scope holds the limits of one view: an instance always launches with one,
-/// later views raise them from the host.
+/// The scope holds a bound on memory and tasks the instance's views can have:
+/// each of `memory.max` and `pids.max` is that limit of the profile's scope at
+/// some number of views, and swap is off. Not the limits of one view, though an
+/// instance launches with one: the host may raise the limits for a view created
+/// right after launch before this check reads them, and writes the two files
+/// one at a time (decision `web/bootstrap-checks-limits-a-view-count-can-hold`).
 fn verify_scope_limits(
     scope_profile: ScopeProfile,
     mut read_limit: impl FnMut(&str) -> std::io::Result<String>,
 ) -> Result<(), WebError> {
-    let limits = scope_profile.limits(ViewCount::ONE);
-    for (name, expected) in [
-        ("memory.max", limits.memory_max.to_string()),
-        ("memory.swap.max", "0".to_owned()),
-        ("pids.max", limits.pids_max.to_string()),
-    ] {
-        if read_limit(name)?.trim() != expected {
+    for name in ["memory.max", "memory.swap.max", "pids.max"] {
+        let value = read_limit(name)?;
+        let value = value.trim();
+        let holds = match name {
+            "memory.max" => value
+                .parse()
+                .is_ok_and(|value| scope_profile.holds_memory_max(value)),
+            "pids.max" => value
+                .parse()
+                .is_ok_and(|value| scope_profile.holds_pids_max(value)),
+            _ => value == "0",
+        };
+        if !holds {
             return Err(WebError::IsolationUnavailable(format!(
                 "browser aggregate resource limit not enforced: {name}"
             )));
@@ -737,6 +746,7 @@ mod scope_sigterm {
 #[cfg(test)]
 mod classification_tests {
     use super::*;
+    use crate::cef_scope_limits::ViewCount;
 
     #[test]
     fn scope_counts_distinguish_memory_exhaustion_from_recovery_denial() {
@@ -917,36 +927,101 @@ mod classification_tests {
     }
 
     #[test]
-    fn scope_limit_check_requires_memory_max_for_the_launched_profile() {
-        for (scope_profile, matching, other) in [
-            (
-                ScopeProfile::SoftwareComposited,
-                "1073741824\n",
-                "1879048192\n",
-            ),
-            (ScopeProfile::GpuComposited, "1879048192\n", "1073741824\n"),
+    fn scope_limit_check_rejects_limits_no_view_count_holds() {
+        const PAGE: u64 = 4096;
+        let refused = |result: Result<(), WebError>, name: &str| {
+            matches!(result, Err(WebError::IsolationUnavailable(ref reason))
+                if *reason == format!("browser aggregate resource limit not enforced: {name}"))
+        };
+        for scope_profile in [
+            ScopeProfile::SoftwareComposited,
+            ScopeProfile::GpuComposited,
         ] {
-            let check = |memory_max: &str| {
-                verify_scope_limits(scope_profile, |name| {
-                    Ok(match name {
-                        "memory.max" => memory_max,
-                        "memory.swap.max" => "0\n",
-                        "pids.max" => "128\n",
-                        _ => panic!("unexpected limit {name}"),
-                    }
-                    .to_owned())
-                })
-            };
-            assert_eq!(
-                format!("{}\n", scope_profile.limits(ViewCount::ONE).memory_max),
-                matching
+            let (one, two, max) = (
+                scope_profile.limits(ViewCount::ONE),
+                scope_profile.limits(ViewCount::new(2).unwrap()),
+                scope_profile.limits(ViewCount::MAX),
             );
-            assert!(check(matching).is_ok(), "{scope_profile:?}: {matching}");
-            assert!(
-                matches!(check(other), Err(WebError::IsolationUnavailable(ref reason))
-                    if reason == "browser aggregate resource limit not enforced: memory.max"),
-                "{scope_profile:?}: {other}"
+            let pids = format!("{}\n", one.pids_max);
+            for memory_max in [
+                "max\n".to_owned(),
+                format!("{}\n", (one.memory_max + two.memory_max) / 2),
+                format!("{}\n", max.memory_max + PAGE),
+                "\n".to_owned(),
+            ] {
+                let result = check_limits(scope_profile, &memory_max, "0\n", &pids);
+                assert!(
+                    refused(result, "memory.max"),
+                    "{scope_profile:?}: {memory_max}"
+                );
+            }
+            let memory = format!("{}\n", one.memory_max);
+            for pids_max in [
+                "max\n".to_owned(),
+                format!("{}\n", one.pids_max + 1),
+                format!("{}\n", max.pids_max + 64),
+            ] {
+                let result = check_limits(scope_profile, &memory, "0\n", &pids_max);
+                assert!(refused(result, "pids.max"), "{scope_profile:?}: {pids_max}");
+            }
+            for swap_max in ["max\n", "1\n"] {
+                let result = check_limits(scope_profile, &memory, swap_max, &pids);
+                assert!(
+                    refused(result, "memory.swap.max"),
+                    "{scope_profile:?}: {swap_max}"
+                );
+            }
+        }
+    }
+
+    /// `verify_scope_limits` over a scope holding `memory_max`, `pids_max` and no swap.
+    fn check_limits(
+        scope_profile: ScopeProfile,
+        memory_max: &str,
+        swap_max: &str,
+        pids_max: &str,
+    ) -> Result<(), WebError> {
+        verify_scope_limits(scope_profile, |name| {
+            Ok(match name {
+                "memory.max" => memory_max,
+                "memory.swap.max" => swap_max,
+                "pids.max" => pids_max,
+                _ => panic!("unexpected limit {name}"),
+            }
+            .to_owned())
+        })
+    }
+
+    /// The host raises the limits for a view created right after launch, so the
+    /// check may read them raised, or raised in one file only.
+    #[test]
+    fn scope_limit_check_accepts_limits_raised_before_it() {
+        for scope_profile in [
+            ScopeProfile::SoftwareComposited,
+            ScopeProfile::GpuComposited,
+        ] {
+            let (one, two, max) = (
+                scope_profile.limits(ViewCount::ONE),
+                scope_profile.limits(ViewCount::new(2).unwrap()),
+                scope_profile.limits(ViewCount::MAX),
             );
+            for (memory_max, pids_max) in [
+                (one.memory_max, one.pids_max),
+                (two.memory_max, one.pids_max),
+                (two.memory_max, two.pids_max),
+                (max.memory_max, max.pids_max),
+            ] {
+                let result = check_limits(
+                    scope_profile,
+                    &format!("{memory_max}\n"),
+                    "0\n",
+                    &format!("{pids_max}\n"),
+                );
+                assert!(
+                    result.is_ok(),
+                    "{scope_profile:?} {memory_max}/{pids_max}: {result:?}"
+                );
+            }
         }
     }
 
