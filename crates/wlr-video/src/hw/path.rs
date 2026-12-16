@@ -145,7 +145,8 @@ pub const BUILT_WITH_VAAPI: bool = cfg!(all(target_os = "linux", wlr_video_vaapi
 
 /// Chooses the starting decoder. `eligible` is the stream's membership in the
 /// zero-copy profile (H.264 8-bit, HEVC Main/Main 10 or AV1 Main as NV12/P010
-/// 4:2:0, progressive, any admitted SDR colour, square pixels, no rotation); `built` is [`BUILT_WITH_VAAPI`] outside tests.
+/// 4:2:0, progressive, any admitted SDR colour, square pixels, no rotation);
+/// `built` is [`BUILT_WITH_VAAPI`] outside tests.
 pub fn select(environment: &HwdecEnvironment, eligible: bool, built: bool) -> DecodePath {
     if environment.setting == HwdecSetting::Off {
         return DecodePath::Cpu(CpuReason::Setting);

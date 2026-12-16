@@ -111,19 +111,24 @@ fn content_format(format: Yuv420Format) -> wlr_content::Yuv420Format {
 #[test]
 #[ignore = "requires FFmpeg with libx264, libx265 and libsvtav1, a VA-API shim build and Vulkan DMA-BUF import"]
 fn vaapi_dmabuf_matches_cpu_yuv420() -> Result<()> {
-    // Only a missing build, render node, GPU capability or import skips the
-    // test; on a host that has them every clip must take the DMA-BUF path.
+    // Only a missing build, render node or import skips the test, and a GPU
+    // without 16-bit textures skips the P010 clips; on a host that has them
+    // every clip must take the DMA-BUF path.
     if !wlr_video::hw::path::BUILT_WITH_VAAPI {
+        eprintln!("skip: built without the VA-API shim");
         return Ok(());
     }
     let Some(node) = wlr_host_env::drm::select_render_node()? else {
+        eprintln!("skip: no DRM render node");
         return Ok(());
     };
     let pci = wlr_host_env::drm::pci_address_of_node(&node)?;
     let gpu = Gpu::new_on(Gpu::instance(), None, pci.as_deref())?;
-    if !gpu.dmabuf_import() || !gpu.yuv420_p010() {
+    if !gpu.dmabuf_import() {
+        eprintln!("skip: the Vulkan device does not import DMA-BUFs");
         return Ok(());
     }
+    let p010 = gpu.yuv420_p010();
     let info = gpu.adapter.get_info();
     let (render_node, _) =
         wlr_host_env::drm::render_node_for_gpu(&wlr_host_env::drm::GpuIdentity {
@@ -142,17 +147,24 @@ fn vaapi_dmabuf_matches_cpu_yuv420() -> Result<()> {
         .prefix("wlr-video-dmabuf-")
         .tempdir_in(env!("CARGO_TARGET_TMPDIR"))?;
     for clip in clips() {
+        if clip.format == Yuv420Format::P010 && !p010 {
+            eprintln!(
+                "skip: {}: the GPU lacks 16-bit normalized textures",
+                clip.file
+            );
+            continue;
+        }
         let path = dir.path().join(clip.file);
         encode(&path, &clip)?;
-        compare(&gpu, &path, &clip).with_context(|| clip.file)?;
+        compare(&gpu, &path, &clip, p010).with_context(|| clip.file)?;
     }
     Ok(())
 }
 
 /// Decodes the first three frames through the helper and the CPU decoder and
 /// requires the converted pixels to agree within the parity bound (2 per channel).
-fn compare(gpu: &Gpu, path: &Path, clip: &Clip) -> Result<()> {
-    let output = VideoOutput::Yuv420 { p010: true };
+fn compare(gpu: &Gpu, path: &Path, clip: &Clip, p010: bool) -> Result<()> {
+    let output = VideoOutput::Yuv420 { p010 };
     let mut hw = VideoDecoder::open_with_output(
         File::open(path)?,
         VideoDecodePolicy::ZeroCopy {

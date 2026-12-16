@@ -29,7 +29,7 @@
 #define WLR_FOURCC(a, b, c, d) \
     ((uint32_t)(a) | ((uint32_t)(b) << 8) | ((uint32_t)(c) << 16) | ((uint32_t)(d) << 24))
 
-/* Frame formats shared with hw/ffi.rs (`HwFormat`). */
+/* Frame formats shared with hw/ffi.rs (`FORMAT_NV12`, `FORMAT_P010`, read by `HeldFrame::format`). */
 enum {
     WLR_HW_NV12 = 0,
     WLR_HW_P010 = 1,

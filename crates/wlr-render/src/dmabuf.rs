@@ -769,10 +769,10 @@ unsafe fn import_texture(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::{cell::Cell, sync::atomic::AtomicUsize};
 
     const Y: PlaneFormat = PlaneFormat::Luma(Yuv420Format::Nv12);
     const UV: PlaneFormat = PlaneFormat::Chroma(Yuv420Format::Nv12);
-    use std::{cell::Cell, sync::atomic::AtomicUsize};
 
     struct Lease(Arc<AtomicUsize>);
     impl Drop for Lease {
