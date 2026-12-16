@@ -17,16 +17,16 @@ use rustix::fs::{Mode, OFlags, ResolveFlags};
 const MAX_ICD: u64 = 64 * 1024;
 pub(crate) const EXPECTED_NODE: &str = "WLR_CEF_GPU_NODE";
 const ICD_DEST: &str = "/wlr-gpu/icd.json";
-/// WebGL on the GPU through ANGLE/Vulkan; page raster and compositing in software.
-/// GPU compositing in windowless mode without shared textures reads every whole
-/// frame back to the CPU inside viz; software compositing hands over damage only
-/// (decision `web/cef-render-mode`).
-pub(crate) const HARDWARE_FLAGS: [&str; 5] = [
+/// WebGL, page raster and compositing on the GPU through ANGLE/Vulkan. Frames
+/// still reach the host through shared memory (OnPaint): this profile serves GPUs
+/// without the DMA-BUF frame path. Without GPU compositing Chromium rasterizes
+/// Canvas 2D in software on the renderer main thread (decision
+/// `web/shm-frames-gpu-compositing`).
+pub(crate) const HARDWARE_FLAGS: [&str; 4] = [
     "--ozone-platform=headless",
     "--use-gl=angle",
     "--use-angle=vulkan",
     "--disable-software-rasterizer",
-    "--disable-gpu-compositing",
 ];
 pub(crate) const ACCELERATED_FLAGS: [&str; 4] = [
     "--ozone-platform=wayland",

@@ -95,30 +95,31 @@ fn expected_identity_and_entry_coherence_are_bounded_and_fail_closed() {
         Some(identity())
     );
 }
-/// Decision `web/cef-render-mode`: the hardware profile keeps ANGLE/Vulkan for
-/// WebGL but composites in software, so OSR frames come from damage-limited
-/// software output instead of a full-frame GPU readback in the viz capturer.
+/// Decision `web/shm-frames-gpu-compositing`: the shared-memory hardware profile
+/// keeps ANGLE/Vulkan for WebGL and composites on the GPU, so Canvas 2D is not
+/// rasterized in software on the renderer main thread.
 #[test]
-fn hardware_profile_keeps_gpu_webgl_and_composites_in_software() {
+fn hardware_profile_keeps_gpu_webgl_and_composites_on_gpu() {
     let hardware = args(&HARDWARE_FLAGS);
     for required in [
         "--use-gl=angle",
         "--use-angle=vulkan",
         "--disable-software-rasterizer",
-        "--disable-gpu-compositing",
     ] {
         assert!(hardware.iter().any(|a| a == required), "{required}");
     }
-    assert!(!hardware.iter().any(|a| a == "--disable-gpu"));
+    for forbidden in ["--disable-gpu-compositing", "--disable-gpu"] {
+        assert!(!hardware.iter().any(|a| a == forbidden), "{forbidden}");
+    }
     let token = identity().encode();
     assert_eq!(
         validate_entry(&hardware, Some(&token), Some(ICD_DEST)).unwrap(),
         Some(identity())
     );
-    // Without software compositing the hardware entry is incoherent.
-    let mut composited = hardware.clone();
-    composited.retain(|a| a != "--disable-gpu-compositing");
-    assert!(validate_entry(&composited, Some(&token), Some(ICD_DEST)).is_err());
+    // Software compositing belongs to the CPU profile only.
+    let mut software_composited = hardware.clone();
+    software_composited.push("--disable-gpu-compositing".into());
+    assert!(validate_entry(&software_composited, Some(&token), Some(ICD_DEST)).is_err());
 }
 /// ELF identification bytes for this host (or the other pointer width).
 pub(super) fn elf(native: bool) -> Vec<u8> {
