@@ -1557,7 +1557,7 @@ impl Server {
             .filter(|name| {
                 pointer.is_some()
                     && self.desired.get(*name).is_some_and(|assignment| {
-                        assignment.pointer && self.assignment_takes_pointer(assignment)
+                        assignment.pointer && self.assignment_pointer_use(assignment).takes()
                     })
             })
             .cloned()

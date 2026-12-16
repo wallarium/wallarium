@@ -1,6 +1,7 @@
 //! Explicit synchronized Scene recipes, deliberately separate from runtime admission.
 //! A plan compares retained metadata/recipes, not immutable prepared asset bytes.
 use super::*;
+use crate::pointer_input::PointerUse;
 use wlr_content::{ProjectKind, ResolvedProject};
 
 /// Limits of one Shared process's member list (decision `shared/auto-topology`:
@@ -419,16 +420,16 @@ pub(crate) fn shareable(
     global_pointer: bool,
 ) -> std::result::Result<(), SharedRefusal> {
     shareable_with(assignment, source, global_pointer, || {
-        crate::pointer_input::content_takes_pointer(source, assignment.assets.as_deref())
+        crate::pointer_input::content_pointer_use(source, assignment.assets.as_deref())
     })
 }
 
-/// Checks Shared admission, calling `takes_pointer` once the imports pass validation.
+/// Checks Shared admission, calling `pointer_use` once the imports pass validation.
 pub(crate) fn shareable_with(
     assignment: &Assignment,
     source: &ResolvedProject,
     global_pointer: bool,
-    takes_pointer: impl FnOnce() -> Result<bool>,
+    pointer_use: impl FnOnce() -> Result<PointerUse>,
 ) -> std::result::Result<(), SharedRefusal> {
     grouped_imports(assignment, source).map_err(|error| {
         error
@@ -439,20 +440,27 @@ pub(crate) fn shareable_with(
                 reason: format!("{error:#}"),
             })
     })?;
-    match takes_pointer() {
-        Ok(true) if crate::pointer_input::pointer_enabled(global_pointer, assignment.pointer) => {
-            Err(SharedRefusal {
-                code: "pointer",
-                reason: "the wallpaper reads the pointer (parallax or a script reading the cursor)"
-                    .into(),
-            })
-        }
-        Ok(_) => Ok(()),
+    match pointer_use() {
+        Ok(pointer_use) => pointer_refusal(
+            pointer_use,
+            crate::pointer_input::pointer_enabled(global_pointer, assignment.pointer),
+        )
+        .map_or(Ok(()), Err),
         Err(error) => Err(SharedRefusal {
             code: "unsupported-kind",
             reason: format!("the scene cannot be read: {error}"),
         }),
     }
+}
+
+/// The refusal of a wallpaper whose pointer use keeps it out of a group while
+/// pointer input is `enabled`: only an exclusive consumer (decision
+/// `shared/web-groups`, "Pointer").
+pub(crate) fn pointer_refusal(pointer_use: PointerUse, enabled: bool) -> Option<SharedRefusal> {
+    (enabled && pointer_use.exclusive()).then(|| SharedRefusal {
+        code: "pointer",
+        reason: "the wallpaper reads the pointer (parallax or a script reading the cursor)".into(),
+    })
 }
 
 /// Whether two shareable assignments have the same effective recipe: one

@@ -2281,7 +2281,7 @@ impl Server {
                 worker.wallpaper_audio = self.wallpaper_audio_for(assignment);
                 worker.sequence = 0;
                 worker.stage = Stage::Waiting;
-                worker.takes_pointer = self.assignment_takes_pointer(assignment);
+                worker.takes_pointer = self.assignment_pointer_use(assignment).takes();
                 worker.pointer_enabled = worker.takes_pointer
                     && crate::pointer_input::pointer_enabled(
                         self.desktop.manager().pointer,
@@ -3070,7 +3070,7 @@ impl Server {
                     .filter(|name| previous.assignments.contains_key(*name))
                     .filter(|name| {
                         next.assignments.get(*name).is_some_and(|assignment| {
-                            assignment.pointer && self.assignment_takes_pointer(assignment)
+                            assignment.pointer && self.assignment_pointer_use(assignment).takes()
                         })
                     })
                     .cloned(),

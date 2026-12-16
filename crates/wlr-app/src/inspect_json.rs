@@ -158,10 +158,10 @@ fn analyse(
         .into_iter()
         .map(|schema| property_schema(resolved, schema, effective))
         .collect::<Result<_>>()?;
-    let takes_pointer = crate::pointer_input::content_takes_pointer(resolved, assets);
-    let pointer = match &takes_pointer {
-        Ok(true) => Support::Supported {},
-        Ok(false) => Support::Unsupported {
+    let pointer_use = crate::pointer_input::content_pointer_use(resolved, assets);
+    let pointer = match &pointer_use {
+        Ok(pointer_use) if pointer_use.takes() => Support::Supported {},
+        Ok(_) => Support::Unsupported {
             reason: match kind {
                 wlr_content::ProjectKind::Scene => "the scene does not read pointer input",
                 wlr_content::ProjectKind::Video => "video wallpapers do not read pointer input",
@@ -196,13 +196,12 @@ fn analyse(
             // `protocol/v2-without-groups`): the kind, and content that
             // reads the pointer.
             shared: match crate::config::shared::shared_compatibility(resolved).and_then(|()| {
-                match takes_pointer {
-                    Ok(true) => Err(crate::config::shared::SharedRefusal {
-                        code: "pointer",
-                        reason: "the wallpaper reads the pointer".into(),
-                    }),
-                    Ok(false) | Err(_) => Ok(()),
-                }
+                pointer_use
+                    .ok()
+                    .and_then(|pointer_use| {
+                        crate::config::shared::pointer_refusal(pointer_use, true)
+                    })
+                    .map_or(Ok(()), Err)
             }) {
                 Ok(()) => SharedSupport::Supported {},
                 Err(refusal) => SharedSupport::Unsupported {

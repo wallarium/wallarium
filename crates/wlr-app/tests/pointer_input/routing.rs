@@ -67,34 +67,94 @@ fn pointer_toggle_requires_both_switches() {
 }
 
 #[test]
-fn pointer_analysis_error_assumes_input_and_reports_once() {
-    for takes_pointer in [false, true] {
+fn pointer_use_of_unreadable_content_is_exclusive() {
+    for pointer_use in [
+        PointerUse::Ignores,
+        PointerUse::PerOutput,
+        PointerUse::Exclusive,
+    ] {
         assert_eq!(
-            takes_pointer_or_assume(Ok(takes_pointer), |error| panic!("{error:#}")),
-            takes_pointer
+            pointer_use_or_assume(Ok(pointer_use), |error| panic!("{error:#}")),
+            pointer_use
         );
     }
 
     let mut reported = Vec::new();
-    assert!(takes_pointer_or_assume(
-        Err(anyhow::anyhow!("unreadable scene")),
-        |error| reported.push(error.to_string()),
-    ));
+    assert_eq!(
+        pointer_use_or_assume(Err(anyhow::anyhow!("unreadable scene")), |error| {
+            reported.push(error.to_string())
+        }),
+        PointerUse::Exclusive
+    );
     assert_eq!(reported, ["unreadable scene"]);
 }
 
 #[test]
-fn pointer_toggle_worker_policy_enables_only_independent_live_consumers() {
+fn pointer_use_of_kind_needs_analysis_only_for_scene() {
+    use wlr_content::ProjectKind;
+
+    assert_eq!(
+        PointerUse::of_kind(ProjectKind::Web),
+        Some(PointerUse::PerOutput)
+    );
+    assert_eq!(
+        PointerUse::of_kind(ProjectKind::Video),
+        Some(PointerUse::Ignores)
+    );
+    assert_eq!(PointerUse::of_kind(ProjectKind::Scene), None);
+
+    for (pointer_use, takes, exclusive, grouped) in [
+        (PointerUse::Ignores, false, false, false),
+        (PointerUse::PerOutput, true, false, true),
+        (PointerUse::Exclusive, true, true, false),
+    ] {
+        assert_eq!(pointer_use.takes(), takes);
+        assert_eq!(pointer_use.exclusive(), exclusive);
+        assert_eq!(pointer_use.taken_in(false), takes);
+        assert_eq!(pointer_use.taken_in(true), grouped);
+    }
+}
+
+#[test]
+fn pointer_toggle_worker_policy_keeps_scene_groups_passthrough() {
     use PointerPolicy::{Passthrough, SurfaceLocal};
+    use PointerUse::{Exclusive, Ignores};
 
     for command in ["preview", "background"] {
-        assert_eq!(worker_policy(true, command, true, false), SurfaceLocal);
-        assert_eq!(worker_policy(false, command, true, false), Passthrough);
-        assert_eq!(worker_policy(true, command, false, false), Passthrough);
-        assert_eq!(worker_policy(true, command, true, true), Passthrough);
+        assert_eq!(worker_policy(true, command, Exclusive, false), SurfaceLocal);
+        assert_eq!(worker_policy(false, command, Exclusive, false), Passthrough);
+        assert_eq!(worker_policy(true, command, Ignores, false), Passthrough);
+        assert_eq!(worker_policy(true, command, Exclusive, true), Passthrough);
     }
     for command in ["inspect", "capture", "mirror-preview"] {
-        assert_eq!(worker_policy(true, command, true, false), Passthrough);
+        assert_eq!(worker_policy(true, command, Exclusive, false), Passthrough);
+    }
+}
+
+#[test]
+fn pointer_toggle_worker_policy_enables_web_groups() {
+    use PointerPolicy::{Passthrough, SurfaceLocal};
+    use PointerUse::PerOutput;
+
+    for command in ["preview", "background"] {
+        for grouped in [false, true] {
+            assert_eq!(
+                worker_policy(true, command, PerOutput, grouped),
+                SurfaceLocal
+            );
+            assert_eq!(
+                worker_policy(false, command, PerOutput, grouped),
+                Passthrough
+            );
+        }
+    }
+    for command in ["inspect", "capture", "mirror-preview"] {
+        for grouped in [false, true] {
+            assert_eq!(
+                worker_policy(true, command, PerOutput, grouped),
+                Passthrough
+            );
+        }
     }
 }
 

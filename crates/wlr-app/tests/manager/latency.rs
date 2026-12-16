@@ -429,7 +429,10 @@ fn cached_pointer_error_preserves_shared_refusal() {
     assert!(direct.reason.starts_with("the scene cannot be read: "));
 
     let server = &fixture.server;
-    assert!(server.assignment_takes_pointer(&assignment));
+    assert_eq!(
+        server.assignment_pointer_use(&assignment),
+        crate::pointer_input::PointerUse::Exclusive
+    );
     let facts = ProjectFacts::with_running(&server.groups).with_pointer_memo(server);
     assert_eq!(
         facts.shareable(&assignment, true),

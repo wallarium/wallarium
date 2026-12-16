@@ -255,6 +255,7 @@ impl Fixture {
         .remove(0)
     }
     /// A Web project assigned to `output`.
+    #[cfg(target_os = "linux")]
     pub(super) fn web_assignment(&self, output: &str) -> Assignment {
         let assignment = self.assignment(output);
         fs::write(
@@ -5785,7 +5786,7 @@ mod audio_withdrawal {
         candidate.pointer_enabled = true;
         let superseded_ticket = candidate.ticket;
         assert!(server.desktop.manager().pointer);
-        assert!(server.assignment_takes_pointer(&server.desired["A"]));
+        assert!(server.assignment_pointer_use(&server.desired["A"]).takes());
         server.persist(None, true).unwrap();
         server.owe_transactions(&["A".to_owned()].into());
         let superseded_revision = server.revision;
@@ -5927,7 +5928,7 @@ mod audio_withdrawal {
         let request = ticket.request;
         let sequence = candidate.sequence;
         assert!(server.desktop.manager().pointer);
-        assert!(server.assignment_takes_pointer(&server.desired["A"]));
+        assert!(server.assignment_pointer_use(&server.desired["A"]).takes());
         server.persist(None, true).unwrap();
         server.owe_transactions(&["A".to_owned()].into());
         let previous_revision = server.revision;

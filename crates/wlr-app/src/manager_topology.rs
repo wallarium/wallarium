@@ -527,10 +527,7 @@ impl TopologyFacts for ProjectFacts<'_> {
         let admission = match self.pointer_memo {
             Some(server) => shared::shareable_with(assignment, &source, global_pointer, || {
                 server.pointer_analysis(assignment, || {
-                    crate::pointer_input::content_takes_pointer(
-                        &source,
-                        assignment.assets.as_deref(),
-                    )
+                    crate::pointer_input::content_pointer_use(&source, assignment.assets.as_deref())
                 })
             }),
             None => shared::shareable(assignment, &source, global_pointer),

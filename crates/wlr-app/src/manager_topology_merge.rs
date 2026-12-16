@@ -429,7 +429,7 @@ impl Server {
                 continue;
             };
             if crate::pointer_input::pointer_enabled(settings.pointer, assignment.pointer)
-                && self.assignment_takes_pointer(assignment)
+                && self.assignment_pointer_use(assignment).exclusive()
             {
                 continue;
             }

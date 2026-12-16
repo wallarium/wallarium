@@ -1110,9 +1110,9 @@ impl PointerContent {
     }
 }
 
-fn analyze_assignment_pointer(assignment: &Assignment) -> Result<bool> {
+fn analyze_assignment_pointer(assignment: &Assignment) -> Result<crate::pointer_input::PointerUse> {
     let source = crate::project_selection::resolve_assignment(assignment)?;
-    crate::pointer_input::content_takes_pointer(&source, assignment.assets.as_deref())
+    crate::pointer_input::content_pointer_use(&source, assignment.assets.as_deref())
 }
 
 /// Whether the wallpaper of `assignment` reads the sound spectrum, by the
@@ -1217,10 +1217,8 @@ fn arguments(
     // This runs in the worker after spawn. Only known or possible pointer
     // consumers need an explicit opt-out.
     if !crate::pointer_input::pointer_enabled(global_pointer, assignment.pointer)
-        && crate::pointer_input::takes_pointer_or_assume(
-            analyze_assignment_pointer(assignment),
-            drop,
-        )
+        && crate::pointer_input::pointer_use_or_assume(analyze_assignment_pointer(assignment), drop)
+            .takes()
     {
         args.extend(["--pointer".into(), "off".into()]);
     }
@@ -2234,7 +2232,12 @@ struct Server {
     directory: PathBuf,
     engine: File,
     revision: u64,
-    pointer_analyses: RefCell<Vec<(PointerContent, Result<bool, String>)>>,
+    pointer_analyses: RefCell<
+        Vec<(
+            PointerContent,
+            Result<crate::pointer_input::PointerUse, String>,
+        )>,
+    >,
     status_reasons: RefCell<control::StatusReasons>,
     latency: latency::Tracker,
     #[cfg(test)]
@@ -5154,9 +5157,9 @@ impl Server {
         self.pointer_analyses.get_mut().clear();
     }
 
-    /// Whether the selected content uses or may use pointer input.
-    fn assignment_takes_pointer(&self, assignment: &Assignment) -> bool {
-        crate::pointer_input::takes_pointer_or_assume(
+    /// How the selected content uses or may use pointer input.
+    fn assignment_pointer_use(&self, assignment: &Assignment) -> crate::pointer_input::PointerUse {
+        crate::pointer_input::pointer_use_or_assume(
             self.pointer_analysis(assignment, || analyze_assignment_pointer(assignment)),
             drop,
         )
@@ -5166,8 +5169,8 @@ impl Server {
     fn pointer_analysis(
         &self,
         assignment: &Assignment,
-        analyze: impl FnOnce() -> Result<bool>,
-    ) -> Result<bool> {
+        analyze: impl FnOnce() -> Result<crate::pointer_input::PointerUse>,
+    ) -> Result<crate::pointer_input::PointerUse> {
         let mut analyses = self.pointer_analyses.borrow_mut();
         if let Some((_, analysis)) = analyses.iter().find(|(key, _)| key.matches(assignment)) {
             return analysis
@@ -5218,8 +5221,8 @@ impl Server {
         // Shared workers always pass input through. For independent workers,
         // remember the launch policy for reuse and candidate supersession.
         // The worker independently validates its content before exposing input.
-        let takes_pointer =
-            message.get("shared_group").is_none() && self.assignment_takes_pointer(assignment);
+        let takes_pointer = message.get("shared_group").is_none()
+            && self.assignment_pointer_use(assignment).takes();
         let pointer_enabled = takes_pointer
             && crate::pointer_input::pointer_enabled(global_pointer, assignment.pointer);
         message["pointer"] = json!(global_pointer);

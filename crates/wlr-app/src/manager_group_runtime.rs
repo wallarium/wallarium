@@ -2696,11 +2696,12 @@ impl Server {
             Some((id.clone(), index))
         })
     }
-    /// A departing Shared member cannot satisfy a separate output that needs input.
+    /// A departing Shared member cannot satisfy a separate output that needs
+    /// input for an exclusive pointer consumer.
     pub(super) fn pointer_needs_separate(&self, assignment: &Assignment) -> bool {
         crate::pointer_input::pointer_enabled(self.desktop.manager().pointer, assignment.pointer)
             && self.desired_group_of(&assignment.output).is_none()
-            && self.assignment_takes_pointer(assignment)
+            && self.assignment_pointer_use(assignment).exclusive()
     }
 
     /// A running Shared member shows the wanted assignment, including after

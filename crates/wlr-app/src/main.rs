@@ -603,17 +603,23 @@ fn run_wallpaper_group(
         !measurement || metadata.kind() == wlr_content::ProjectKind::Scene,
         "--measurement is defined for Scene mirrors"
     );
-    let takes_pointer = pointer_enabled
-        && shared.is_none()
-        && matches!(command.as_str(), "preview" | "background")
-        && pointer_input::takes_pointer_or_assume(
-            pointer_input::content_takes_pointer(&resolved, assets.as_deref()),
+    let pointer_use = if !pointer_enabled || !matches!(command.as_str(), "preview" | "background") {
+        pointer_input::PointerUse::Ignores
+    } else if shared.is_some() {
+        // A grouped Scene cannot take the pointer whatever it reads, so it is
+        // not analysed: the unknown use is the exclusive one.
+        pointer_input::PointerUse::of_kind(metadata.kind())
+            .unwrap_or(pointer_input::PointerUse::Exclusive)
+    } else {
+        pointer_input::pointer_use_or_assume(
+            pointer_input::content_pointer_use(&resolved, assets.as_deref()),
             |error| {
                 eprintln!("pointer analysis failed, keeping pointer input: {error:#}");
             },
-        );
+        )
+    };
     let pointer_policy =
-        pointer_input::worker_policy(pointer_enabled, &command, takes_pointer, shared.is_some());
+        pointer_input::worker_policy(pointer_enabled, &command, pointer_use, shared.is_some());
     anyhow::ensure!(
         capture_cursor.is_none() || metadata.kind() == wlr_content::ProjectKind::Scene,
         "--cursor requires a Scene project"

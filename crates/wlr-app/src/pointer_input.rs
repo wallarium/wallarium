@@ -11,40 +11,80 @@ pub(crate) fn pointer_enabled(global: bool, wallpaper: bool) -> bool {
     global && wallpaper
 }
 
-/// Reports whether a wallpaper uses pointer input, independently of settings.
-///
-/// # Errors
-/// The Scene or its assets cannot be read for pointer analysis.
-pub(crate) fn content_takes_pointer(
-    resolved: &wlr_content::ResolvedProject,
-    assets: Option<&Path>,
-) -> Result<bool> {
-    match resolved.project().kind() {
-        wlr_content::ProjectKind::Web => Ok(true),
-        wlr_content::ProjectKind::Scene => Ok(wlr_content::scene_reads_pointer(resolved, assets)?),
-        _ => Ok(false),
+/// How content uses pointer input, independently of settings (decision
+/// `shared/web-groups`, "Pointer").
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PointerUse {
+    /// The content never reads the pointer.
+    Ignores,
+    /// Each output's events go to that output's own view (Web).
+    PerOutput,
+    /// One consumer reads the pointer for every output it shows (Scene: one
+    /// camera and one script per group), so it needs an output of its own.
+    Exclusive,
+}
+
+impl PointerUse {
+    /// The content reads the pointer at all.
+    pub(crate) fn takes(self) -> bool {
+        self != Self::Ignores
+    }
+
+    /// The content keeps its output out of a Shared group while input is on.
+    pub(crate) fn exclusive(self) -> bool {
+        self == Self::Exclusive
+    }
+
+    /// The content reads the pointer in a process that is (or is not) grouped.
+    pub(crate) fn taken_in(self, grouped: bool) -> bool {
+        self.takes() && (!grouped || self == Self::PerOutput)
+    }
+
+    /// The use a project kind implies, or `None` when only the Scene itself tells.
+    pub(crate) fn of_kind(kind: wlr_content::ProjectKind) -> Option<Self> {
+        match kind {
+            wlr_content::ProjectKind::Web => Some(Self::PerOutput),
+            wlr_content::ProjectKind::Scene => None,
+            _ => Some(Self::Ignores),
+        }
     }
 }
 
-/// Treats unreadable content as a possible pointer consumer and reports the analysis error.
-pub(crate) fn takes_pointer_or_assume(
-    analysis: Result<bool>,
+/// Reports how a wallpaper uses pointer input, independently of settings.
+///
+/// # Errors
+/// The Scene or its assets cannot be read for pointer analysis.
+pub(crate) fn content_pointer_use(
+    resolved: &wlr_content::ResolvedProject,
+    assets: Option<&Path>,
+) -> Result<PointerUse> {
+    match PointerUse::of_kind(resolved.project().kind()) {
+        Some(pointer_use) => Ok(pointer_use),
+        None if wlr_content::scene_reads_pointer(resolved, assets)? => Ok(PointerUse::Exclusive),
+        None => Ok(PointerUse::Ignores),
+    }
+}
+
+/// Treats unreadable content as an exclusive pointer consumer and reports the analysis error.
+pub(crate) fn pointer_use_or_assume(
+    analysis: Result<PointerUse>,
     report: impl FnOnce(anyhow::Error),
-) -> bool {
+) -> PointerUse {
     analysis.unwrap_or_else(|error| {
         report(error);
-        true
+        PointerUse::Exclusive
     })
 }
 
-/// Applies pointer input only on live, independent surfaces whose wallpaper reads it.
+/// Applies pointer input only on live surfaces whose wallpaper reads it in
+/// that process: an independent consumer, or a grouped per-output one.
 pub(crate) fn worker_policy(
     enabled: bool,
     command: &str,
-    takes_pointer: bool,
+    pointer_use: PointerUse,
     grouped: bool,
 ) -> PointerPolicy {
-    if enabled && takes_pointer && !grouped && matches!(command, "preview" | "background") {
+    if enabled && pointer_use.taken_in(grouped) && matches!(command, "preview" | "background") {
         PointerPolicy::SurfaceLocal
     } else {
         PointerPolicy::Passthrough
