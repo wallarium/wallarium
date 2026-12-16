@@ -60,15 +60,27 @@ impl fmt::Display for SkippedFeature {
     }
 }
 
-/// `bone 8` or `bones 3, 8`.
+/// Bone numbers named in one reason; the rest are counted, so a reason stays
+/// short however many bones an untrusted model marks.
+const MAX_NAMED_BONES: usize = 8;
+
+/// `bone 8`, `bones 3, 8` or `bones 0, 1, …, 7 and 12 more`.
 struct BoneList<'a>(&'a [u16]);
 
 impl fmt::Display for BoneList<'_> {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter.write_str(if self.0.len() == 1 { "bone" } else { "bones" })?;
-        for (position, bone) in self.0.iter().enumerate() {
+        for (position, bone) in self.0.iter().take(MAX_NAMED_BONES).enumerate() {
             let separator = if position == 0 { " " } else { ", " };
             write!(formatter, "{separator}{bone}")?;
+        }
+        if let Some(more) = self
+            .0
+            .len()
+            .checked_sub(MAX_NAMED_BONES)
+            .filter(|&more| more > 0)
+        {
+            write!(formatter, " and {more} more")?;
         }
         Ok(())
     }
@@ -114,6 +126,14 @@ mod tests {
         assert_eq!(
             kinematics.to_string(),
             "puppet inverse kinematics is not played (a\\n.mdl, bones 3, 8)"
+        );
+        let many = SkippedFeature::PuppetBoneSimulation {
+            puppet: "a.mdl".into(),
+            bones: (0..20).collect(),
+        };
+        assert_eq!(
+            many.to_string(),
+            "puppet bone simulation is not played (a.mdl, bones 0, 1, 2, 3, 4, 5, 6, 7 and 12 more)"
         );
         let attachments = SkippedFeature::PuppetAttachments {
             puppet: "a.mdl".into(),

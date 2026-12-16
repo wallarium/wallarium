@@ -311,28 +311,20 @@ fn refusal(error: anyhow::Error) -> Result<Verdict> {
 
 #[cfg(test)]
 mod tests {
-    use std::path::PathBuf;
-    use std::sync::atomic::{AtomicU64, Ordering};
-
     use wlr_content::test_support::Mdl;
     use wlr_control::protocol::Verdict;
     use wlr_platform::StopToken;
 
     use super::{BTreeMap, ContentError, OsString, Path, arguments, refusal, verdict};
 
-    static NEXT: AtomicU64 = AtomicU64::new(0);
-
     /// A scene project with one puppet image layer, removed on drop. The
     /// material and shader come from the layered-anchors fixture as assets.
-    struct PuppetScene(PathBuf);
+    struct PuppetScene(tempfile::TempDir);
 
     impl PuppetScene {
         fn new(mdl: &Mdl) -> Self {
-            let root = std::env::temp_dir().join(format!(
-                "wlr-scene-admission-{}-{}",
-                std::process::id(),
-                NEXT.fetch_add(1, Ordering::Relaxed)
-            ));
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path();
             std::fs::create_dir_all(root.join("models")).unwrap();
             std::fs::write(
                 root.join("project.json"),
@@ -352,20 +344,15 @@ mod tests {
             )
             .unwrap();
             std::fs::write(root.join("models/rig.mdl"), mdl.bytes()).unwrap();
-            Self(root)
+            Self(dir)
         }
 
         fn verdict(&self) -> Verdict {
-            let resolved = crate::project_selection::resolve(&self.0, &BTreeMap::new()).unwrap();
+            let resolved =
+                crate::project_selection::resolve(self.0.path(), &BTreeMap::new()).unwrap();
             let assets =
                 Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/scenes/layered-anchors");
             verdict(&resolved, Some(&assets), None, &StopToken::default()).unwrap()
-        }
-    }
-
-    impl Drop for PuppetScene {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
         }
     }
 
