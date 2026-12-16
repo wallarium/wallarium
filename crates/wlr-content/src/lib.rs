@@ -58,7 +58,10 @@ pub use texture_animation::{AtlasFrame, AtlasMetadata, TimingSource};
 pub use warning::{ContentWarning, collect_warnings, warn as report_warning};
 
 pub use assets::{OwnedAudioRange, PACKAGE_NAMES};
-pub use frame::{AlphaMode, ColorSpace, CpuFrameView, CpuNv12FrameView, PixelFormat};
+pub use frame::{
+    AlphaMode, ColorSpace, CpuFrameView, CpuYuv420FrameView, PixelFormat, Yuv420Color,
+    Yuv420Format, YuvMatrix, YuvPrimaries, YuvRange, YuvTransfer,
+};
 pub use lighting::{
     LayerFrame, LayerMatrices, LightCounts, LightField, LightKind, LightUniform, SceneLight,
     SceneLighting,

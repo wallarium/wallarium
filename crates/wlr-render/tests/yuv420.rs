@@ -1,6 +1,6 @@
 //! Independent literal oracle; no second FFmpeg filter constructs expectations.
 use std::time::Duration;
-use wlr_content::CpuNv12FrameView;
+use wlr_content::{CpuYuv420FrameView, Yuv420Color, Yuv420Format};
 use wlr_render::{FrameRenderer, Gpu};
 
 const UV: [[u8; 2]; 4] = [[84, 184], [168, 72], [128, 128], [96, 160]];
@@ -41,9 +41,9 @@ fn nv12_conversion_preserves_420_edges_transfer_and_reupload() {
     for (index, luma) in [126_u8, 103].into_iter().enumerate() {
         let y = [luma; 32];
         renderer
-            .upload_nv12(
+            .upload_yuv420(
                 &gpu,
-                CpuNv12FrameView {
+                CpuYuv420FrameView {
                     y: &y,
                     uv: &uv,
                     width: 8,
@@ -51,6 +51,8 @@ fn nv12_conversion_preserves_420_edges_transfer_and_reupload() {
                     y_stride: 8,
                     uv_stride: 8,
                     timestamp: Duration::from_millis(20 * index as u64),
+                    format: Yuv420Format::Nv12,
+                    color: Yuv420Color::BT709_LIMITED,
                 },
             )
             .unwrap();
@@ -90,9 +92,9 @@ fn nv12_negative_and_out_of_gamut_keep_native_clipping_order() {
         let y = [codes[0]; 4];
         let uv = [codes[1], codes[2]];
         renderer
-            .upload_nv12(
+            .upload_yuv420(
                 &gpu,
-                CpuNv12FrameView {
+                CpuYuv420FrameView {
                     y: &y,
                     uv: &uv,
                     width: 2,
@@ -100,6 +102,8 @@ fn nv12_negative_and_out_of_gamut_keep_native_clipping_order() {
                     y_stride: 2,
                     uv_stride: 2,
                     timestamp: Duration::ZERO,
+                    format: Yuv420Format::Nv12,
+                    color: Yuv420Color::BT709_LIMITED,
                 },
             )
             .unwrap();

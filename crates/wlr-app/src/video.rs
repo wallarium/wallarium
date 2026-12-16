@@ -754,7 +754,7 @@ impl PresentedVideoFrame {
             Self::Nv12(f) => {
                 let view = nv12_view(&f)
                     .map_err(|error| wlr_render::RenderError::Input(error.to_string()))?;
-                renderer.upload_nv12(gpu, view)
+                renderer.upload_yuv420(gpu, view)
             }
             #[cfg(target_os = "linux")]
             Self::Dmabuf(frame) => upload_dmabuf(renderer, gpu, frame),
@@ -797,6 +797,7 @@ fn upload_dmabuf(
         extent: [frame.width, frame.height],
         modifier: frame.modifier,
         planes: [plane(0)?, plane(1)?],
+        color: wlr_content::Yuv420Color::BT709_LIMITED,
     };
     // SAFETY: These are the unmodified layouts exported by the VA-API helper
     // after av_hwframe_map synchronizes decode. The same frame owns the Release
@@ -1367,11 +1368,12 @@ mod audio_tests;
 
 /// Borrow both validated planes without copying or treating YUV as encoded RGB.
 /// This is used only by callers explicitly selecting the GPU-color output mode.
-pub fn nv12_view(frame: &wlr_video::VideoNv12Frame) -> Result<wlr_content::CpuNv12FrameView<'_>> {
+/// The decoder emits NV12 only for BT.709 limited-range sources.
+pub fn nv12_view(frame: &wlr_video::VideoNv12Frame) -> Result<wlr_content::CpuYuv420FrameView<'_>> {
     frame.validate()?;
     let y_len = usize::try_from(u64::from(frame.width) * u64::from(frame.height))?;
     let (y, uv) = frame.bytes.split_at(y_len);
-    Ok(wlr_content::CpuNv12FrameView {
+    Ok(wlr_content::CpuYuv420FrameView {
         y,
         uv,
         width: frame.width,
@@ -1379,6 +1381,8 @@ pub fn nv12_view(frame: &wlr_video::VideoNv12Frame) -> Result<wlr_content::CpuNv
         y_stride: frame.width as usize,
         uv_stride: frame.width as usize,
         timestamp: frame.pts,
+        format: wlr_content::Yuv420Format::Nv12,
+        color: wlr_content::Yuv420Color::BT709_LIMITED,
     })
 }
 
@@ -1391,7 +1395,7 @@ pub fn upload_decoded_frame(
 ) -> Result<bool> {
     match event {
         DecodePoll::Frame(frame) => renderer.upload(gpu, view(frame))?,
-        DecodePoll::Nv12Frame(frame) => renderer.upload_nv12(gpu, nv12_view(frame)?)?,
+        DecodePoll::Nv12Frame(frame) => renderer.upload_yuv420(gpu, nv12_view(frame)?)?,
         DecodePoll::DmabufFrame(_) => bail!("capture received a hardware video frame"),
         DecodePoll::Pending | DecodePoll::Eof => return Ok(false),
     }

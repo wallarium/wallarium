@@ -154,6 +154,7 @@ mod timed_image;
 mod visible_crop;
 #[cfg(test)]
 mod visible_crop_gpu_tests;
+mod yuv420;
 use bytemuck::{Pod, Zeroable};
 pub use camera::{CameraConfig, CameraError, CameraOffset, CameraState, SceneUv, map_surface_uv};
 pub use frame::FrameRenderer;
@@ -446,8 +447,9 @@ impl Gpu {
         )
             -> Result<Option<(wgpu::Device, wgpu::Queue)>, RenderError>,
     ) -> Result<Self, RenderError> {
-        let optional_features =
-            wgpu::Features::VULKAN_EXTERNAL_MEMORY_DMA_BUF | wgpu::Features::TEXTURE_COMPRESSION_BC;
+        let optional_features = wgpu::Features::VULKAN_EXTERNAL_MEMORY_DMA_BUF
+            | wgpu::Features::TEXTURE_COMPRESSION_BC
+            | wgpu::Features::TEXTURE_FORMAT_16BIT_NORM;
         let required_features =
             gpu_timing::requested_features(&adapter) | (adapter.features() & optional_features);
         let desc = wgpu::DeviceDescriptor {
@@ -523,6 +525,13 @@ impl Gpu {
         self.device
             .features()
             .contains(wgpu::Features::TEXTURE_COMPRESSION_BC)
+    }
+
+    /// Whether the device can sample P010 planes (16-bit normalized textures).
+    pub fn yuv420_p010(&self) -> bool {
+        self.device
+            .features()
+            .contains(wgpu::Features::TEXTURE_FORMAT_16BIT_NORM)
     }
 
     /// PCI address (`dddd:bb:dd.f`) of the adapter, when the driver reports one.
@@ -678,6 +687,42 @@ impl ImageTarget {
         height: u32,
         format: wgpu::TextureFormat,
     ) -> Result<Self, RenderError> {
+        Self::with_usage(
+            gpu,
+            width,
+            height,
+            format,
+            wgpu::TextureUsages::TEXTURE_BINDING
+                | wgpu::TextureUsages::RENDER_ATTACHMENT
+                | wgpu::TextureUsages::COPY_SRC
+                | wgpu::TextureUsages::COPY_DST,
+        )
+    }
+
+    /// A texture that is only written by uploads and sampled, for formats such
+    /// as 16-bit normalized ones that need not be renderable.
+    fn upload_only(
+        gpu: &Gpu,
+        width: u32,
+        height: u32,
+        format: wgpu::TextureFormat,
+    ) -> Result<Self, RenderError> {
+        Self::with_usage(
+            gpu,
+            width,
+            height,
+            format,
+            wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        )
+    }
+
+    fn with_usage(
+        gpu: &Gpu,
+        width: u32,
+        height: u32,
+        format: wgpu::TextureFormat,
+        usage: wgpu::TextureUsages,
+    ) -> Result<Self, RenderError> {
         if width == 0 || height == 0 || width > MAX_TEXTURE_SIDE || height > MAX_TEXTURE_SIDE {
             return Err(RenderError::Input(format!(
                 "texture extent {width}x{height} exceeds profile limits"
@@ -694,10 +739,7 @@ impl ImageTarget {
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
             format,
-            usage: wgpu::TextureUsages::TEXTURE_BINDING
-                | wgpu::TextureUsages::RENDER_ATTACHMENT
-                | wgpu::TextureUsages::COPY_SRC
-                | wgpu::TextureUsages::COPY_DST,
+            usage,
             view_formats: &[],
         });
         let view = texture.create_view(&Default::default());

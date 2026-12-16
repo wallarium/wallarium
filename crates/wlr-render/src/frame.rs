@@ -1,5 +1,7 @@
 use bytemuck::{Pod, Zeroable};
-use wlr_content::{AlphaMode, CpuFrameView, CpuNv12FrameView, PixelFormat};
+use wlr_content::{
+    AlphaMode, CpuFrameView, CpuYuv420FrameView, PixelFormat, Yuv420Color, Yuv420Format,
+};
 
 use crate::{Gpu, ImageTarget, RenderError, preparation::buffer_init, shared_scene::Publication};
 
@@ -27,8 +29,8 @@ pub struct FrameRenderer {
     sampler: wgpu::Sampler,
     input: Option<Input>,
     converted: Vec<u8>,
-    nv12: Option<Nv12Input>,
-    cpu_nv12: Option<CpuNv12Planes>,
+    yuv420: Option<Yuv420Input>,
+    cpu_yuv420: Option<CpuYuv420Planes>,
     #[cfg(target_os = "linux")]
     dmabuf: crate::dmabuf::DmabufInput,
     output_format: wgpu::TextureFormat,
@@ -125,8 +127,8 @@ impl FrameRenderer {
             sampler,
             input: None,
             converted: Vec::new(),
-            nv12: None,
-            cpu_nv12: None,
+            yuv420: None,
+            cpu_yuv420: None,
             #[cfg(target_os = "linux")]
             dmabuf: crate::dmabuf::DmabufInput::new(&gpu.device),
             output_format,
@@ -431,38 +433,51 @@ impl FrameRenderer {
         Ok(())
     }
 
-    /// Convert an explicitly tagged opaque NV12 frame into the same encoded-sRGB
+    /// Convert an explicitly tagged opaque 4:2:0 frame into the same encoded-sRGB
     /// intermediate used by packed frames, BEFORE existing crop/linear sampling.
-    /// Upload borrows end before return. Same-size textures/pipeline are reused.
+    /// Upload borrows end before return. Same-size textures/pipeline are reused;
+    /// a colour change rewrites only the conversion parameters.
     /// # Errors
-    /// Invalid planes or GPU preparation/validation failure; no implicit CPU retry.
-    pub fn upload_nv12(
+    /// Invalid planes, P010 on a device without 16-bit normalized textures, or
+    /// GPU preparation/validation failure; no implicit CPU retry.
+    pub fn upload_yuv420(
         &mut self,
         gpu: &Gpu,
-        frame: CpuNv12FrameView<'_>,
+        frame: CpuYuv420FrameView<'_>,
     ) -> Result<(), RenderError> {
-        let result = self.write_nv12(gpu, frame);
+        let result = self.write_yuv420(gpu, frame);
         self.published_cpu(result)
     }
 
-    fn write_nv12(&mut self, gpu: &Gpu, frame: CpuNv12FrameView<'_>) -> Result<(), RenderError> {
+    fn write_yuv420(
+        &mut self,
+        gpu: &Gpu,
+        frame: CpuYuv420FrameView<'_>,
+    ) -> Result<(), RenderError> {
         frame
             .validate()
             .map_err(|e| RenderError::Input(e.to_string()))?;
+        if frame.format == Yuv420Format::P010 && !gpu.yuv420_p010() {
+            return Err(RenderError::Input(
+                "P010 frames require 16-bit normalized textures, which this GPU lacks".into(),
+            ));
+        }
         let size = [frame.width, frame.height];
         self.ensure_input(gpu, size, PixelFormat::Rgba8)?;
-        self.ensure_nv12(gpu)?;
-        let input = self.nv12.as_ref().expect("prepared NV12 pipeline");
+        self.ensure_yuv420(gpu, frame.color, frame.format)?;
+        let input = self.yuv420.as_ref().expect("prepared 4:2:0 pipeline");
         if self
-            .cpu_nv12
+            .cpu_yuv420
             .as_ref()
-            .is_none_or(|planes| planes.size != size)
+            .is_none_or(|planes| planes.size != size || planes.format != frame.format)
         {
-            self.cpu_nv12 = Some(crate::preparation::checked(gpu, "NV12 conversion", || {
-                CpuNv12Planes::new(gpu, size, input)
-            })?);
+            self.cpu_yuv420 = Some(crate::preparation::checked(
+                gpu,
+                "YUV 4:2:0 conversion",
+                || CpuYuv420Planes::new(gpu, size, frame.format, input),
+            )?);
         }
-        let planes = self.cpu_nv12.as_ref().expect("prepared NV12 CPU planes");
+        let planes = self.cpu_yuv420.as_ref().expect("prepared 4:2:0 CPU planes");
         for (target, bytes, stride, w, h) in [
             (
                 &planes.y,
@@ -499,7 +514,7 @@ impl FrameRenderer {
                 },
             );
         }
-        self.convert_nv12(gpu, &planes.bind);
+        self.convert_yuv420(gpu, &planes.bind);
         Ok(())
     }
 
@@ -530,15 +545,15 @@ impl FrameRenderer {
         // SAFETY: The caller supplied the producer's completed planes and
         // retains their surface through the lease passed to this method.
         let pair = unsafe { self.dmabuf.import_pair(gpu, frame)? };
-        self.ensure_nv12(gpu)?;
-        let input = self.nv12.as_ref().expect("prepared NV12 pipeline");
+        self.ensure_yuv420(gpu, frame.color, Yuv420Format::Nv12)?;
+        let input = self.yuv420.as_ref().expect("prepared 4:2:0 pipeline");
         let bind = self.dmabuf.bind(pair, &input.layout, |y, uv| {
             crate::preparation::checked(gpu, "NV12 DMA-BUF bind", || Ok(input.bind(gpu, y, uv)))
         })?;
         // Every fallible import stage precedes the write to the RGBA intermediate,
         // so a rejected frame leaves a previous publication available to compose.
         self.ensure_input(gpu, frame.extent, PixelFormat::Rgba8)?;
-        self.convert_nv12(gpu, &bind);
+        self.convert_yuv420(gpu, &bind);
         self.dmabuf.retain(&gpu.queue, keep);
         self.published(Ok(()))
     }
@@ -549,20 +564,32 @@ impl FrameRenderer {
         self.dmabuf.poll();
     }
 
-    fn ensure_nv12(&mut self, gpu: &Gpu) -> Result<(), RenderError> {
-        if self.nv12.is_none() {
-            self.nv12 = Some(crate::preparation::checked(gpu, "NV12 conversion", || {
-                Ok(Nv12Input::new(gpu))
-            })?);
+    /// Prepares the conversion pipeline and points its parameters at `color`
+    /// and `format`; the uniform is rewritten only when they change.
+    fn ensure_yuv420(
+        &mut self,
+        gpu: &Gpu,
+        color: Yuv420Color,
+        format: Yuv420Format,
+    ) -> Result<(), RenderError> {
+        match &mut self.yuv420 {
+            Some(input) => input.select(gpu, color, format),
+            None => {
+                self.yuv420 = Some(crate::preparation::checked(
+                    gpu,
+                    "YUV 4:2:0 conversion",
+                    || Yuv420Input::new(gpu, color, format),
+                )?);
+            }
         }
         Ok(())
     }
 
-    fn convert_nv12(&self, gpu: &Gpu, bind: &wgpu::BindGroup) {
+    fn convert_yuv420(&self, gpu: &Gpu, bind: &wgpu::BindGroup) {
         let mut encoder = gpu.device.create_command_encoder(&Default::default());
         {
             let target = self.input.as_ref().expect("prepared RGBA intermediate");
-            let input = self.nv12.as_ref().expect("prepared NV12 pipeline");
+            let input = self.yuv420.as_ref().expect("prepared 4:2:0 pipeline");
             let mut pass = crate::begin_pass(
                 &mut encoder,
                 &target.target.view,
@@ -645,9 +672,11 @@ mod tests {
     fn cpu_uploads_clear_dmabuf_imports() {
         let gpu = Gpu::new(Gpu::instance(), None).expect("explicit Vulkan gate");
         let mut renderer = FrameRenderer::new(&gpu, wgpu::TextureFormat::Bgra8Unorm).unwrap();
-        renderer.ensure_nv12(&gpu).unwrap();
+        renderer
+            .ensure_yuv420(&gpu, Yuv420Color::BT709_LIMITED, Yuv420Format::Nv12)
+            .unwrap();
         let seed = |renderer: &mut FrameRenderer| {
-            let input = renderer.nv12.as_ref().unwrap();
+            let input = renderer.yuv420.as_ref().unwrap();
             renderer
                 .dmabuf
                 .seed_import_cache(&gpu, &input.layout, |y, uv| input.bind(&gpu, y, uv));
@@ -674,9 +703,9 @@ mod tests {
 
         seed(&mut renderer);
         renderer
-            .upload_nv12(
+            .upload_yuv420(
                 &gpu,
-                CpuNv12FrameView {
+                CpuYuv420FrameView {
                     y: &[16; 4],
                     uv: &[128; 2],
                     width: 2,
@@ -684,6 +713,8 @@ mod tests {
                     y_stride: 2,
                     uv_stride: 2,
                     timestamp: std::time::Duration::ZERO,
+                    format: Yuv420Format::Nv12,
+                    color: Yuv420Color::BT709_LIMITED,
                 },
             )
             .unwrap();
@@ -823,39 +854,57 @@ mod tests {
     }
 }
 
+/// The single 4:2:0 conversion pipeline and its colour parameters.
 #[derive(Debug)]
-struct Nv12Input {
+struct Yuv420Input {
     layout: wgpu::BindGroupLayout,
     pipeline: wgpu::RenderPipeline,
+    uniform: wgpu::Buffer,
+    /// The colour and format whose parameters `uniform` holds.
+    selected: (Yuv420Color, Yuv420Format),
 }
-impl Nv12Input {
-    fn new(gpu: &Gpu) -> Self {
+impl Yuv420Input {
+    fn new(gpu: &Gpu, color: Yuv420Color, format: Yuv420Format) -> Result<Self, RenderError> {
+        let plane = |binding| wgpu::BindGroupLayoutEntry {
+            binding,
+            visibility: wgpu::ShaderStages::FRAGMENT,
+            ty: wgpu::BindingType::Texture {
+                sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                view_dimension: wgpu::TextureViewDimension::D2,
+                multisampled: false,
+            },
+            count: None,
+        };
         let layout = gpu
             .device
             .create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-                label: Some("NV12 planes"),
-                entries: &[0, 1].map(|binding| wgpu::BindGroupLayoutEntry {
-                    binding,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Texture {
-                        sample_type: wgpu::TextureSampleType::Float { filterable: false },
-                        view_dimension: wgpu::TextureViewDimension::D2,
-                        multisampled: false,
+                label: Some("YUV 4:2:0 planes"),
+                entries: &[
+                    plane(0),
+                    plane(1),
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 2,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Buffer {
+                            ty: wgpu::BufferBindingType::Uniform,
+                            has_dynamic_offset: false,
+                            min_binding_size: None,
+                        },
+                        count: None,
                     },
-                    count: None,
-                }),
+                ],
             });
         let pipeline_layout = gpu
             .device
             .create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-                label: Some("NV12 conversion"),
+                label: Some("YUV 4:2:0 conversion"),
                 bind_group_layouts: &[Some(&layout)],
                 immediate_size: 0,
             });
         let shader = gpu
             .device
             .create_shader_module(wgpu::ShaderModuleDescriptor {
-                label: Some("BT709 limited NV12"),
+                label: Some("YUV 4:2:0 to encoded sRGB"),
                 source: wgpu::ShaderSource::Wgsl(include_str!("yuv420.wgsl").into()),
             });
         let pipeline = crate::pipeline(
@@ -865,12 +914,38 @@ impl Nv12Input {
             wgpu::TextureFormat::Rgba8Unorm,
             None,
         );
-        Self { layout, pipeline }
+        let uniform = buffer_init(
+            &gpu.device,
+            &wgpu::util::BufferInitDescriptor {
+                label: Some("YUV 4:2:0 colour"),
+                contents: bytemuck::bytes_of(&crate::yuv420::params(color, format)),
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            },
+        )?;
+        Ok(Self {
+            layout,
+            pipeline,
+            uniform,
+            selected: (color, format),
+        })
+    }
+
+    /// Queues new parameters before the next conversion when the colour or
+    /// format differs from the current ones.
+    fn select(&mut self, gpu: &Gpu, color: Yuv420Color, format: Yuv420Format) {
+        if self.selected != (color, format) {
+            gpu.queue.write_buffer(
+                &self.uniform,
+                0,
+                bytemuck::bytes_of(&crate::yuv420::params(color, format)),
+            );
+            self.selected = (color, format);
+        }
     }
 
     fn bind(&self, gpu: &Gpu, y: &wgpu::TextureView, uv: &wgpu::TextureView) -> wgpu::BindGroup {
         gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("NV12 planes"),
+            label: Some("YUV 4:2:0 planes"),
             layout: &self.layout,
             entries: &[
                 wgpu::BindGroupEntry {
@@ -881,24 +956,48 @@ impl Nv12Input {
                     binding: 1,
                     resource: wgpu::BindingResource::TextureView(uv),
                 },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: self.uniform.as_entire_binding(),
+                },
             ],
         })
     }
 }
 
 #[derive(Debug)]
-struct CpuNv12Planes {
+struct CpuYuv420Planes {
     size: [u32; 2],
+    format: Yuv420Format,
     y: ImageTarget,
     uv: ImageTarget,
     bind: wgpu::BindGroup,
 }
 
-impl CpuNv12Planes {
-    fn new(gpu: &Gpu, size: [u32; 2], input: &Nv12Input) -> Result<Self, RenderError> {
-        let y = ImageTarget::new(gpu, size[0], size[1], wgpu::TextureFormat::R8Unorm)?;
-        let uv = ImageTarget::new(gpu, size[0] / 2, size[1] / 2, wgpu::TextureFormat::Rg8Unorm)?;
+impl CpuYuv420Planes {
+    fn new(
+        gpu: &Gpu,
+        size: [u32; 2],
+        format: Yuv420Format,
+        input: &Yuv420Input,
+    ) -> Result<Self, RenderError> {
+        let (luma, chroma) = match format {
+            Yuv420Format::Nv12 => (wgpu::TextureFormat::R8Unorm, wgpu::TextureFormat::Rg8Unorm),
+            Yuv420Format::P010 => (
+                wgpu::TextureFormat::R16Unorm,
+                wgpu::TextureFormat::Rg16Unorm,
+            ),
+        };
+        // 16-bit normalized formats need not be renderable: upload-only planes.
+        let y = ImageTarget::upload_only(gpu, size[0], size[1], luma)?;
+        let uv = ImageTarget::upload_only(gpu, size[0] / 2, size[1] / 2, chroma)?;
         let bind = input.bind(gpu, &y.view, &uv.view);
-        Ok(Self { size, y, uv, bind })
+        Ok(Self {
+            size,
+            format,
+            y,
+            uv,
+            bind,
+        })
     }
 }

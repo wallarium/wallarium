@@ -99,6 +99,8 @@ pub struct DmabufNv12<'a> {
     pub modifier: u64,
     /// Luma, then interleaved CbCr.
     pub planes: [DmabufPlane<'a>; 2],
+    /// Colour interpretation of the samples.
+    pub color: wlr_content::Yuv420Color,
 }
 
 const CACHE_ENTRIES: usize = 24;

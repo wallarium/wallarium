@@ -13,7 +13,7 @@ use std::{
 };
 
 use anyhow::{Context, Result, bail};
-use wlr_content::CpuNv12FrameView;
+use wlr_content::{CpuYuv420FrameView, Yuv420Color, Yuv420Format};
 use wlr_render::{DmabufNv12, DmabufPlane, FrameRenderer, Gpu};
 use wlr_video::{
     DecodePath, DecodePoll, HwdecSetting, VideoDecodePolicy, VideoDecoder, VideoOutput,
@@ -123,6 +123,7 @@ fn vaapi_dmabuf_matches_cpu_nv12() -> Result<()> {
             extent: EXTENT,
             modifier: frame.modifier,
             planes: [plane(0), plane(1)],
+            color: Yuv420Color::BT709_LIMITED,
         };
         // SAFETY: These exact layouts came from the helper's synchronized
         // VA-API surface on the same GPU. Its release guard stays with the pass.
@@ -132,9 +133,9 @@ fn vaapi_dmabuf_matches_cpu_nv12() -> Result<()> {
 
         let width = reference.width as usize;
         let (y, uv) = reference.bytes.split_at(width * reference.height as usize);
-        uploaded.upload_nv12(
+        uploaded.upload_yuv420(
             &gpu,
-            CpuNv12FrameView {
+            CpuYuv420FrameView {
                 y,
                 uv,
                 width: reference.width,
@@ -142,6 +143,8 @@ fn vaapi_dmabuf_matches_cpu_nv12() -> Result<()> {
                 y_stride: width,
                 uv_stride: width,
                 timestamp: reference.pts,
+                format: Yuv420Format::Nv12,
+                color: Yuv420Color::BT709_LIMITED,
             },
         )?;
         let actual = imported.capture(&gpu, EXTENT)?;

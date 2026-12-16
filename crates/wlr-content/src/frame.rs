@@ -121,27 +121,130 @@ mod tests {
     }
 }
 
-/// Borrowed NV12 planes for the opt-in opaque BT.709 limited-range GPU profile.
-/// Values are Y'CbCr, NOT encoded sRGB. The conversion uses the source 420 block
-/// reconstruction before nonlinear transfer and before presentation filtering.
+/// Memory layout of a two-plane 4:2:0 frame: a luma plane and one interleaved
+/// Cb/Cr plane at half width and half height. The layout fixes the bit depth.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Yuv420Format {
+    /// 8-bit samples, one byte each.
+    Nv12,
+    /// 10-bit samples in the high bits of little-endian 16-bit words.
+    P010,
+}
+impl Yuv420Format {
+    /// Significant bits of each sample.
+    pub const fn bit_depth(self) -> u32 {
+        match self {
+            Self::Nv12 => 8,
+            Self::P010 => 10,
+        }
+    }
+
+    /// Stored bytes of each sample.
+    pub const fn sample_bytes(self) -> usize {
+        match self {
+            Self::Nv12 => 1,
+            Self::P010 => 2,
+        }
+    }
+}
+
+/// Y'CbCr to R'G'B' matrix of a source.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum YuvMatrix {
+    /// ITU-R BT.601 (`smpte170m` and `bt470bg` share its coefficients).
+    Bt601,
+    /// ITU-R BT.709.
+    Bt709,
+    /// ITU-R BT.2020 non-constant luminance.
+    Bt2020Ncl,
+}
+
+/// Code range of a source.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum YuvRange {
+    /// Studio swing: luma 16..235, chroma 16..240 (scaled for higher depths).
+    Limited,
+    /// Every code is a level.
+    Full,
+}
+
+/// SDR transfer characteristics of a source.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum YuvTransfer {
+    /// ITU-R BT.709.
+    Bt709,
+    /// SMPTE 170M.
+    Smpte170m,
+    /// ITU-R BT.470 System B/G, a pure 2.8 gamma (`bt470bg`).
+    Gamma28,
+    /// IEC 61966-2-1 sRGB.
+    Srgb,
+    /// ITU-R BT.2020 for 10-bit systems.
+    Bt2020_10,
+    /// ITU-R BT.2020 for 12-bit systems.
+    Bt2020_12,
+}
+
+/// Colour primaries of a source; all of them share the D65 white point.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum YuvPrimaries {
+    /// ITU-R BT.709.
+    Bt709,
+    /// SMPTE 170M.
+    Smpte170m,
+    /// ITU-R BT.470 System B/G.
+    Bt470bg,
+    /// ITU-R BT.2020.
+    Bt2020,
+}
+
+/// Resolved colour interpretation of a 4:2:0 frame.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Yuv420Color {
+    /// Y'CbCr matrix.
+    pub matrix: YuvMatrix,
+    /// Code range.
+    pub range: YuvRange,
+    /// Transfer characteristics.
+    pub transfer: YuvTransfer,
+    /// Colour primaries.
+    pub primaries: YuvPrimaries,
+}
+impl Yuv420Color {
+    /// BT.709 matrix, transfer and primaries in limited range.
+    pub const BT709_LIMITED: Self = Self {
+        matrix: YuvMatrix::Bt709,
+        range: YuvRange::Limited,
+        transfer: YuvTransfer::Bt709,
+        primaries: YuvPrimaries::Bt709,
+    };
+}
+
+/// Borrowed two-plane 4:2:0 frame. Values are Y'CbCr, NOT encoded sRGB. The
+/// conversion uses the source 420 block reconstruction before the nonlinear
+/// transfer and before presentation filtering.
 #[derive(Debug, Clone, Copy)]
-pub struct CpuNv12FrameView<'a> {
-    /// Luma bytes, top row first. Last-row padding is optional.
+pub struct CpuYuv420FrameView<'a> {
+    /// Luma samples, top row first. Last-row padding is optional.
     pub y: &'a [u8],
-    /// Interleaved Cb/Cr bytes, width bytes per visible row and height/2 rows.
+    /// Interleaved Cb/Cr samples, `width` samples per visible row and height/2 rows.
     pub uv: &'a [u8],
     /// Even visible luma width.
     pub width: u32,
     /// Even visible luma height.
     pub height: u32,
-    /// Luma row pitch.
+    /// Luma row pitch in bytes.
     pub y_stride: usize,
-    /// Chroma row pitch.
+    /// Chroma row pitch in bytes.
     pub uv_stride: usize,
     /// Source scheduler timestamp; rendering never rewrites it.
     pub timestamp: Duration,
+    /// Sample layout and bit depth.
+    pub format: Yuv420Format,
+    /// Colour interpretation.
+    pub color: Yuv420Color,
 }
-impl CpuNv12FrameView<'_> {
+impl CpuYuv420FrameView<'_> {
     /// Check the two planes independently without reading padding or allocating.
     /// # Errors
     /// Rejects malformed pitch, backing length, odd extents and the 8M-pixel cap.
@@ -154,25 +257,28 @@ impl CpuNv12FrameView<'_> {
             || self.height > 8192
             || u64::from(self.width) * u64::from(self.height) > 8_388_608
         {
-            return Err(invalid("NV12 frame", "even extent / pixel budget"));
+            return Err(invalid("YUV 4:2:0 frame", "even extent / pixel budget"));
         }
+        let sample = self.format.sample_bytes();
+        // Both planes carry `width` samples per row: luma, or Cb/Cr pairs at half width.
+        let row = self.width as usize * sample;
         let mut total = 0usize;
         for (bytes, stride, rows) in [
             (self.y, self.y_stride, self.height),
             (self.uv, self.uv_stride, self.height / 2),
         ] {
-            if stride < self.width as usize || stride > u32::MAX as usize {
-                return Err(invalid("NV12 frame", "plane stride"));
+            if stride < row || stride > u32::MAX as usize || !stride.is_multiple_of(sample) {
+                return Err(invalid("YUV 4:2:0 frame", "plane stride"));
             }
             let end = (rows as usize - 1)
                 .checked_mul(stride)
-                .and_then(|n| n.checked_add(self.width as usize))
-                .ok_or_else(|| invalid("NV12 frame", "plane arithmetic"))?;
+                .and_then(|n| n.checked_add(row))
+                .ok_or_else(|| invalid("YUV 4:2:0 frame", "plane arithmetic"))?;
             total = total
                 .checked_add(bytes.len())
-                .ok_or_else(|| invalid("NV12 frame", "byte arithmetic"))?;
+                .ok_or_else(|| invalid("YUV 4:2:0 frame", "byte arithmetic"))?;
             if bytes.len() < end || total > 32 << 20 {
-                return Err(invalid("NV12 frame", "truncated or excessive planes"));
+                return Err(invalid("YUV 4:2:0 frame", "truncated or excessive planes"));
             }
         }
         Ok(())
@@ -180,13 +286,13 @@ impl CpuNv12FrameView<'_> {
 }
 
 #[cfg(test)]
-mod nv12_tests {
+mod yuv420_tests {
     use super::*;
     #[test]
     fn nv12_view_checks_last_visible_bytes_and_independent_padding() {
         let y = [16; 11];
         let uv = [128; 4];
-        let v = CpuNv12FrameView {
+        let v = CpuYuv420FrameView {
             y: &y,
             uv: &uv,
             width: 4,
@@ -194,11 +300,46 @@ mod nv12_tests {
             y_stride: 7,
             uv_stride: 4,
             timestamp: Duration::ZERO,
+            format: Yuv420Format::Nv12,
+            color: Yuv420Color::BT709_LIMITED,
         };
         v.validate().unwrap();
-        assert!(CpuNv12FrameView { y: &y[..10], ..v }.validate().is_err());
-        assert!(CpuNv12FrameView { uv: &uv[..3], ..v }.validate().is_err());
-        assert!(CpuNv12FrameView { width: 3, ..v }.validate().is_err());
-        assert!(CpuNv12FrameView { uv_stride: 3, ..v }.validate().is_err());
+        assert!(CpuYuv420FrameView { y: &y[..10], ..v }.validate().is_err());
+        assert!(CpuYuv420FrameView { uv: &uv[..3], ..v }.validate().is_err());
+        assert!(CpuYuv420FrameView { width: 3, ..v }.validate().is_err());
+        assert!(CpuYuv420FrameView { uv_stride: 3, ..v }.validate().is_err());
+    }
+
+    #[test]
+    fn p010_view_requires_two_bytes_per_sample_and_word_aligned_pitch() {
+        // 4x2 luma: 8 bytes per row; the second row starts at the 10-byte pitch.
+        let y = [0; 18];
+        let uv = [0; 8];
+        let v = CpuYuv420FrameView {
+            y: &y,
+            uv: &uv,
+            width: 4,
+            height: 2,
+            y_stride: 10,
+            uv_stride: 8,
+            timestamp: Duration::ZERO,
+            format: Yuv420Format::P010,
+            color: Yuv420Color::BT709_LIMITED,
+        };
+        v.validate().unwrap();
+        assert_eq!(Yuv420Format::P010.bit_depth(), 10);
+        assert!(CpuYuv420FrameView { y: &y[..17], ..v }.validate().is_err());
+        assert!(CpuYuv420FrameView { uv: &uv[..7], ..v }.validate().is_err());
+        // An NV12-sized pitch holds only half of each 16-bit row.
+        assert!(CpuYuv420FrameView { y_stride: 4, ..v }.validate().is_err());
+        assert!(CpuYuv420FrameView { uv_stride: 7, ..v }.validate().is_err());
+        assert!(CpuYuv420FrameView { y_stride: 9, ..v }.validate().is_err());
+        // The same bytes read as NV12 are a valid 8-bit frame.
+        CpuYuv420FrameView {
+            format: Yuv420Format::Nv12,
+            ..v
+        }
+        .validate()
+        .unwrap();
     }
 }
