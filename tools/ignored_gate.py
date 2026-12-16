@@ -99,8 +99,7 @@ GROUPS = {g.name: g for g in (
           ("WLR_AUDIO_TEST_SINK",)),
     Group("libplacebo", False,
           "FFmpeg's libplacebo filter with a working Vulkan device; on this host every Vulkan "
-          "allocation in the ReBAR memory type fails and the filter cannot start "
-          "(card host-vulkan-rebar-memory-type-oom)"),
+          "allocation in the ReBAR memory type fails and the filter cannot start"),
     Group("desktop", False,
           "needs a live X server or Wayland compositor; the gate never touches the user's desktop"),
     Group("local-content", False,

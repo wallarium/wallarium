@@ -1597,6 +1597,11 @@ mod tests {
             );
         }
 
+        // Odd 4:2:0 extents are refused at admission, before any output choice.
+        let mut odd = raw.clone();
+        odd["streams"][0]["width"] = serde_json::json!(1919);
+        assert!(matches!(admit(&odd), Err(VideoError::Unsupported(_))));
+
         let mut hlg = main10_bt2020_facts();
         hlg["streams"][0]["color_transfer"] = "arib-std-b67".into();
         hlg["streams"][0]["color_range"] = "pc".into();

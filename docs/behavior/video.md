@@ -38,7 +38,9 @@ Video-обои — это проект с `type = video` и локальным �
   colour conversion», как и без 16-битных текстур. HDR вне условий GPU-пути
   получает отказ с названием нарушенного условия: поворот («must not be rotated»),
   non-square pixels («must have square pixels»), расположение цветности не left
-  («must have left chroma location»).
+  («must have left chroma location»), кадр сверх предела 4:2:0 по стороне или пикселям
+  («extent outside the 4:2:0 frame budget»). Нечётные размеры YUV отклоняются ещё при допуске
+  потока, для HDR и SDR одинаково.
 - BT.2020 SDR допускается, только если матрица и первичные цвета помечены BT.2020
   вместе; несогласованная пара — явный отказ.
 - Прозрачное видео (alpha-кодеки, отдельная alpha-плоскость) композитится
