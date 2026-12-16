@@ -380,3 +380,135 @@ fn bt709_and_bt601_limited_gray_convert_to_full_srgb() {
         decoder.stop().unwrap();
     }
 }
+
+/// VA-API admission under the 4:2:0 output: only the strict zero-copy profile
+/// reaches the helper. Compiled where `select` gets as far as the profile check
+/// (Linux build with VA-API); the setting and the import capability are fixed
+/// by the test, and the render node and helper are checked only after the profile.
+#[cfg(all(target_os = "linux", wlr_video_vaapi))]
+mod zero_copy_profile {
+    use std::{
+        fs::File,
+        path::{Path, PathBuf},
+        process::Command,
+        thread,
+        time::{Duration, Instant},
+    };
+
+    use wlr_video::{
+        CpuReason, DecodePath, DecodePoll, HwdecSetting, PrepareCancel, VideoDecodePolicy,
+        VideoDecoder, VideoOutput, Yuv420Format,
+    };
+
+    fn encode(dir: &Path, name: &str, encode: &[&str]) -> PathBuf {
+        let path = dir.join(name);
+        let result = Command::new("/usr/bin/ffmpeg")
+            .args([
+                "-nostdin",
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-f",
+                "lavfi",
+            ])
+            .args(["-i", "testsrc2=size=128x72:rate=30", "-frames:v", "3"])
+            .args(encode)
+            .args(["-chroma_sample_location", "left", "-threads", "1", "-y"])
+            .arg(&path)
+            .output()
+            .expect("ffmpeg fixture");
+        assert!(
+            result.status.success(),
+            "{name}: {}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        path
+    }
+
+    fn open(path: &Path) -> VideoDecoder {
+        VideoDecoder::open_cancellable_with_output(
+            File::open(path).expect("clip"),
+            &PrepareCancel::new(),
+            VideoDecodePolicy::ZeroCopy {
+                setting: HwdecSetting::Auto,
+                dmabuf_import: true,
+            },
+            VideoOutput::Yuv420 { p010: true },
+        )
+        .expect("open decoder")
+    }
+
+    #[test]
+    fn zero_copy_policy_keeps_streams_outside_the_strict_profile_on_cpu_yuv420() {
+        let dir = tempfile::tempdir().expect("fixture directory");
+        for (name, encode_args, format) in [
+            (
+                "h264-bt601-full.mp4",
+                &[
+                    "-vf",
+                    "setparams=range=pc:color_primaries=smpte170m:color_trc=smpte170m:colorspace=smpte170m",
+                    "-c:v",
+                    "libx264",
+                    "-pix_fmt",
+                    "yuv420p",
+                ][..],
+                Yuv420Format::Nv12,
+            ),
+            (
+                "vp9-profile2.webm",
+                &[
+                    "-vf",
+                    "format=yuv420p10le,setparams=range=tv:color_primaries=bt709:color_trc=bt709:colorspace=bt709",
+                    "-c:v",
+                    "libvpx-vp9",
+                    "-profile:v",
+                    "2",
+                    "-pix_fmt",
+                    "yuv420p10le",
+                ][..],
+                Yuv420Format::P010,
+            ),
+        ] {
+            let path = encode(dir.path(), name, encode_args);
+            let mut decoder = open(&path);
+            assert_eq!(
+                decoder.decode_path(),
+                &DecodePath::Cpu(CpuReason::Profile),
+                "{name}"
+            );
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let frame = loop {
+                match decoder.poll_frame().expect("decode") {
+                    DecodePoll::Pending if Instant::now() < deadline => {
+                        thread::sleep(Duration::from_millis(1));
+                    }
+                    event => break event,
+                }
+            };
+            decoder.stop().expect("stop decoder");
+            let DecodePoll::Yuv420Frame(frame) = frame else {
+                panic!("{name}: expected CPU 4:2:0 planes, got {frame:?}");
+            };
+            assert_eq!(frame.format, format, "{name}");
+        }
+
+        // Control: the same environment does admit the strict profile past the
+        // profile check, so the reason above is the stream, not the host.
+        let strict = encode(
+            dir.path(),
+            "h264-bt709-limited.mp4",
+            &[
+                "-vf",
+                "setparams=range=tv:color_primaries=bt709:color_trc=bt709:colorspace=bt709",
+                "-c:v",
+                "libx264",
+                "-pix_fmt",
+                "yuv420p",
+            ],
+        );
+        let mut decoder = open(&strict);
+        let path = decoder.decode_path().clone();
+        decoder.stop().expect("stop decoder");
+        assert_ne!(path, DecodePath::Cpu(CpuReason::Profile));
+    }
+}
