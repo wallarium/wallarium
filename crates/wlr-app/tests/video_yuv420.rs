@@ -9,8 +9,8 @@ use std::{
 };
 
 use wlr_video::{
-    DecodePoll, ResolvedYuvColor, VideoDecodePolicy, VideoDecoder, VideoError, VideoOutput,
-    Yuv420Format, YuvMatrix, YuvPrimaries, YuvRange, YuvTransfer,
+    DecodePoll, HdrYuvColor, ResolvedYuvColor, SdrYuvColor, VideoDecodePolicy, VideoDecoder,
+    VideoError, VideoOutput, Yuv420Format, YuvMatrix, YuvPrimaries, YuvRange, YuvTransfer,
 };
 
 const EXTENT: (u32, u32) = (256, 144);
@@ -40,12 +40,12 @@ fn clips() -> [Clip; 3] {
                 "yuv420p10le",
             ],
             format: Yuv420Format::P010,
-            color: ResolvedYuvColor::Sdr {
+            color: ResolvedYuvColor::Sdr(SdrYuvColor {
                 matrix: YuvMatrix::Bt2020Ncl,
                 transfer: YuvTransfer::Bt2020_10,
                 primaries: YuvPrimaries::Bt2020,
                 range: YuvRange::Limited,
-            },
+            }),
         },
         Clip {
             file: "vp9-profile2-bt709.webm",
@@ -73,12 +73,12 @@ fn clips() -> [Clip; 3] {
                 "yuv420p",
             ],
             format: Yuv420Format::Nv12,
-            color: ResolvedYuvColor::Sdr {
+            color: ResolvedYuvColor::Sdr(SdrYuvColor {
                 matrix: YuvMatrix::Smpte170m,
                 transfer: YuvTransfer::Smpte170m,
                 primaries: YuvPrimaries::Smpte170m,
                 range: YuvRange::Full,
-            },
+            }),
         },
     ]
 }
@@ -307,18 +307,18 @@ fn hdr_video_takes_only_the_gpu_conversion() {
             "hevc-pq-4000.mkv",
             "smpte2084",
             ":hdr10=1:max-cll=4000,400:master-display=G(13250,34500)B(7500,3000)R(34000,16000)WP(15635,16450)L(10000000,50)",
-            ResolvedYuvColor::Pq {
+            ResolvedYuvColor::Hdr(HdrYuvColor::Pq {
                 range: YuvRange::Limited,
                 source_peak: 4000,
-            },
+            }),
         ),
         (
             "hevc-hlg.mkv",
             "arib-std-b67",
             "",
-            ResolvedYuvColor::Hlg {
+            ResolvedYuvColor::Hdr(HdrYuvColor::Hlg {
                 range: YuvRange::Limited,
-            },
+            }),
         ),
     ] {
         let project = dir.path().join(file.replace('.', "-"));

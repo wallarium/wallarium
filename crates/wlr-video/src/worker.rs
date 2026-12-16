@@ -2184,9 +2184,10 @@ mod retirement_tests {
                 source_start_ns: None,
                 stream_duration: None,
                 color_assumptions: Vec::new(),
-                resolved_yuv: None,
                 sample_aspect: crate::geometry::SampleAspect::Identity,
-                filter: Some(String::new()),
+                conversion: crate::probe::Conversion::Rgb {
+                    filter: String::new(),
+                },
                 deinterlace: probe::Deinterlace::Progressive,
                 packets: None,
             },
@@ -2388,9 +2389,10 @@ mod backend_tests {
             source_start_ns: None,
             stream_duration: None,
             color_assumptions: Vec::new(),
-            resolved_yuv: None,
             sample_aspect: crate::geometry::SampleAspect::Identity,
-            filter: Some(String::new()),
+            conversion: crate::probe::Conversion::Rgb {
+                filter: String::new(),
+            },
             deinterlace: probe::Deinterlace::Progressive,
             packets: None,
         }

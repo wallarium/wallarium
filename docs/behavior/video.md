@@ -35,7 +35,10 @@ Video-обои — это проект с `type = video` и локальным �
   (`video-color actual_output=`: `yuv420-8`, `yuv420-10`, `dmabuf-nv12`, `dmabuf-p010`
   или `rgba`).
   `cpu` всегда использует CPU; HDR при нём — явный отказ «HDR video needs the GPU
-  colour conversion», как и без 16-битных текстур или при повороте, non-square pixels.
+  colour conversion», как и без 16-битных текстур. HDR вне условий GPU-пути
+  получает отказ с названием нарушенного условия: поворот («must not be rotated»),
+  non-square pixels («must have square pixels»), расположение цветности не left
+  («must have left chroma location»).
 - BT.2020 SDR допускается, только если матрица и первичные цвета помечены BT.2020
   вместе; несогласованная пара — явный отказ.
 - Прозрачное видео (alpha-кодеки, отдельная alpha-плоскость) композитится

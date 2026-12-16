@@ -1389,18 +1389,18 @@ mod audio_tests;
 /// decoder's colour vocabulary to the renderer's.
 fn yuv420_color(color: wlr_video::ResolvedYuvColor) -> wlr_content::Yuv420Color {
     use wlr_content::{Yuv420Color, YuvMatrix, YuvPrimaries, YuvRange, YuvTransfer};
-    use wlr_video::ResolvedYuvColor;
+    use wlr_video::{HdrYuvColor, ResolvedYuvColor, SdrYuvColor};
     let range = |range| match range {
         wlr_video::YuvRange::Limited => YuvRange::Limited,
         wlr_video::YuvRange::Full => YuvRange::Full,
     };
     match color {
-        ResolvedYuvColor::Sdr {
+        ResolvedYuvColor::Sdr(SdrYuvColor {
             matrix,
             transfer,
             primaries,
             range: code_range,
-        } => Yuv420Color::Sdr {
+        }) => Yuv420Color::Sdr {
             matrix: match matrix {
                 wlr_video::YuvMatrix::Bt709 => YuvMatrix::Bt709,
                 wlr_video::YuvMatrix::Smpte170m | wlr_video::YuvMatrix::Bt470bg => YuvMatrix::Bt601,
@@ -1422,14 +1422,14 @@ fn yuv420_color(color: wlr_video::ResolvedYuvColor) -> wlr_content::Yuv420Color 
                 wlr_video::YuvPrimaries::Bt2020 => YuvPrimaries::Bt2020,
             },
         },
-        ResolvedYuvColor::Pq {
+        ResolvedYuvColor::Hdr(HdrYuvColor::Pq {
             range: code_range,
             source_peak,
-        } => Yuv420Color::Pq {
+        }) => Yuv420Color::Pq {
             range: range(code_range),
             source_peak,
         },
-        ResolvedYuvColor::Hlg { range: code_range } => Yuv420Color::Hlg {
+        ResolvedYuvColor::Hdr(HdrYuvColor::Hlg { range: code_range }) => Yuv420Color::Hlg {
             range: range(code_range),
         },
     }

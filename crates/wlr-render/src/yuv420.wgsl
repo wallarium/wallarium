@@ -84,13 +84,15 @@ fn hlg_ootf(scene:vec3<f32>) -> vec3<f32> {
 const SDR_WHITE: f32 = 0.0203;
 // ITU-R BT.2390-11 section 5.4 EETF from [0, source_peak] to [0, SDR_WHITE] on
 // display light, evaluated in the PQ domain. Black is the zero signal on both
-// sides (no black lift); light above the source peak is clipped to it.
+// sides (no black lift); light above the source peak is clipped to it. A source
+// peak at or below SDR_WHITE puts the knee at or past the peak (ks >= 1): the
+// curve is then the identity, and the spline (0/0 at ks = 1) is never evaluated.
 fn eetf(y:f32) -> f32 {
     let source=pq_inverse(params.source_peak);
     let e1=min(pq_inverse(y)/source,1.);
     let max_lum=pq_inverse(SDR_WHITE)/source;
     let ks=1.5*max_lum-0.5;
-    if e1 < ks { return pq_eotf(e1*source); }
+    if ks >= 1. || e1 < ks { return pq_eotf(e1*source); }
     let t=(e1-ks)/(1.-ks); let t2=t*t; let t3=t2*t;
     let e2=(2.*t3-3.*t2+1.)*ks+(t3-2.*t2+t)*(1.-ks)+(-2.*t3+3.*t2)*max_lum;
     return pq_eotf(e2*source);

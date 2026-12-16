@@ -23,8 +23,8 @@ use wlr_content::{
 };
 use wlr_render::{DmabufPlane, DmabufYuv420, FrameRenderer, Gpu};
 use wlr_video::{
-    DecodePath, DecodePoll, HwdecSetting, ResolvedYuvColor, VideoDecodePolicy, VideoDecoder,
-    VideoOutput, Yuv420Format,
+    DecodePath, DecodePoll, HdrYuvColor, HwdecSetting, ResolvedYuvColor, SdrYuvColor,
+    VideoDecodePolicy, VideoDecoder, VideoOutput, Yuv420Format,
 };
 
 const EXTENT: [u32; 2] = [640, 360];
@@ -70,12 +70,12 @@ fn clips() -> [Clip; 4] {
             ],
             format: Yuv420Format::P010,
             color: (
-                ResolvedYuvColor::Sdr {
+                ResolvedYuvColor::Sdr(SdrYuvColor {
                     matrix: wlr_video::YuvMatrix::Bt2020Ncl,
                     transfer: wlr_video::YuvTransfer::Bt2020_10,
                     primaries: wlr_video::YuvPrimaries::Bt2020,
                     range: wlr_video::YuvRange::Limited,
-                },
+                }),
                 Yuv420Color::Sdr {
                     matrix: YuvMatrix::Bt2020Ncl,
                     transfer: YuvTransfer::Bt2020_10,
@@ -99,10 +99,10 @@ fn clips() -> [Clip; 4] {
             format: Yuv420Format::P010,
             // No static metadata: the default 1000 cd/m² peak.
             color: (
-                ResolvedYuvColor::Pq {
+                ResolvedYuvColor::Hdr(HdrYuvColor::Pq {
                     range: wlr_video::YuvRange::Limited,
                     source_peak: 1000,
-                },
+                }),
                 Yuv420Color::Pq {
                     range: YuvRange::Limited,
                     source_peak: 1000,

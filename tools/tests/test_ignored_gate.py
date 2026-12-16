@@ -115,6 +115,10 @@ class ClassifyTest(unittest.TestCase):
         self.cases('local-content', ['requires CEF and an isolated sink'],
                    '"WLR_CEF_CLOCK_PROJECT_ROOT"')
 
+    def test_libplacebo_group_precedes_ffmpeg(self):
+        self.cases('libplacebo', ['requires Vulkan with 16-bit normalized textures and /usr/bin/ffmpeg '
+                                  'with libx265 and libplacebo'])
+
     def test_ffmpeg_group(self):
         self.cases('ffmpeg', ['requires installed FFmpeg and Vulkan; production CLI VFR pixel oracle',
                               'needs offscreen Vulkan and ffmpeg',

@@ -97,6 +97,10 @@ GROUPS = {g.name: g for g in (
           "own PipeWire, pipewire-pulse and WirePlumber in a transient user unit; "
           "no devices or session D-Bus, tests use its socket and null sink",
           ("WLR_AUDIO_TEST_SINK",)),
+    Group("libplacebo", False,
+          "FFmpeg's libplacebo filter with a working Vulkan device; on this host every Vulkan "
+          "allocation in the ReBAR memory type fails and the filter cannot start "
+          "(card host-vulkan-rebar-memory-type-oom)"),
     Group("desktop", False,
           "needs a live X server or Wayland compositor; the gate never touches the user's desktop"),
     Group("local-content", False,
@@ -212,6 +216,8 @@ def classify(test: IgnoredTest) -> str:
     # "ENV only" with no variable named: a helper reads inputs the gate does not have.
     if re.match(r'ENV', reason):
         return "appointment"
+    if re.search(r'\blibplacebo\b', reason, re.I):
+        return "libplacebo"
     if re.search(r'\bFFmpeg\b.*\blibx264\b.*\bVA-API H\.264 decode\b', reason, re.I):
         return "vaapi"
     # Keep VA-API DMA-BUF import in the GPU group.

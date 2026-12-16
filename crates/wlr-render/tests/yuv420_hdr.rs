@@ -4,12 +4,12 @@
 //! independent f64 implementation of the published formulas in this file (ITU-R
 //! BT.2100-2, BT.2390-11 EETF, BT.2408 reference white, BT.709 primaries,
 //! IEC 61966-2-1); it shares no code with the conversion under test.
-//! `hdr_clips_match_libplacebo` compares whole `testsrc2` clips with FFmpeg's
-//! libplacebo filter, the reference renderer, by CIEDE2000 (decision
-//! `video/hdr-tone-mapping-bt2390`): on neutral clips the tone curves must agree;
-//! on colour clips the measured difference is printed, because libplacebo maps
-//! colour in IPT with a lightness-preserving gamut clip and interpolates chroma,
-//! where this conversion scales by max(R, G, B), clips RGB and replicates chroma.
+//! `hdr_clips_match_libplacebo` compares the tone curve with FFmpeg's libplacebo
+//! filter, an independent implementation, by CIEDE2000 on neutral `testsrc2`
+//! clips. Colour is not compared there: libplacebo maps colour in IPT with a
+//! lightness-preserving gamut clip and interpolates chroma, where this
+//! conversion scales by max(R, G, B), clips RGB and replicates chroma (decision
+//! `video/hdr-tone-mapping-bt2390`); colour is checked by the f64 oracle.
 use std::{path::Path, process::Command, time::Duration};
 
 use wlr_content::{CpuYuv420FrameView, Yuv420Color, Yuv420Format, YuvRange};
@@ -64,7 +64,8 @@ fn eetf(nits: f64, peak: f64) -> f64 {
     let e1 = (pq_inverse(nits) / source).min(1.);
     let max_lum = pq_inverse(SDR_WHITE) / source;
     let ks = 1.5 * max_lum - 0.5;
-    let e2 = if e1 < ks {
+    // At or below the reference white the knee is at or past the peak: identity.
+    let e2 = if ks >= 1. || e1 < ks {
         e1
     } else {
         let t = (e1 - ks) / (1. - ks);
@@ -291,6 +292,7 @@ fn oracle_follows_reference_points() {
     assert!((eetf(1000., 1000.) - SDR_WHITE).abs() < 1e-6);
     assert!((eetf(4000., 4000.) - SDR_WHITE).abs() < 1e-6);
     assert!((eetf(150., 150.) - 150.).abs() < 1e-6);
+    assert!((eetf(203., 203.) - SDR_WHITE).abs() < 1e-6);
     // Linear BT.2020 to BT.709 (ITU-R BT.2087-0 section 2).
     let m = bt2020_to_bt709();
     for (actual, expected) in m.as_flattened().iter().zip([
@@ -319,7 +321,9 @@ fn hdr_patches_match_the_f64_formulas() {
     );
     let mut renderer = FrameRenderer::new(&gpu, wgpu::TextureFormat::Rgba8Unorm).unwrap();
     let mut cases = Vec::new();
-    for peak in [1000_u16, 4000] {
+    // 203 puts the knee exactly at the peak, 150 past it: the identity with the
+    // clip at the peak.
+    for peak in [150_u16, 203, 1000, 4000] {
         cases.push((
             format!("PQ peak {peak}"),
             Signal::Pq {
@@ -394,24 +398,22 @@ fn ffmpeg(args: &[&str]) {
     );
 }
 
-/// One comparison clip: `testsrc2` (its luma alone when `neutral`) as
-/// non-linear BT.2020 R'G'B' scaled to the signal of the peak, tagged and
-/// encoded by libx265 with HDR10 SEI.
+/// One comparison clip: the luma of `testsrc2` as neutral non-linear BT.2020
+/// R'G'B' scaled to the signal of the peak, tagged and encoded by libx265 with
+/// HDR10 SEI.
 struct Clip {
     name: &'static str,
     trc: &'static str,
     /// MaxCLL and mastering peak of PQ, cd/m²; `None` for HLG.
     peak: Option<u16>,
-    neutral: bool,
     color: Yuv420Color,
 }
 
 impl Clip {
     fn encode(&self, path: &Path) {
         let scale = self.peak.map_or(1., |peak| pq_inverse(f64::from(peak)));
-        let neutral = if self.neutral { "format=gray," } else { "" };
         let filter = format!(
-            "{neutral}format=rgb24,lutrgb=r=val*{scale}:g=val*{scale}:b=val*{scale},setparams=range=tv:color_primaries=bt2020:color_trc={}:colorspace=bt2020nc,format=yuv420p10le",
+            "format=gray,format=rgb24,lutrgb=r=val*{scale}:g=val*{scale}:b=val*{scale},setparams=range=tv:color_primaries=bt2020:color_trc={}:colorspace=bt2020nc,format=yuv420p10le",
             self.trc
         );
         let mut params = format!(
@@ -623,30 +625,32 @@ fn hdr_clips_match_libplacebo() {
     let hlg = Yuv420Color::Hlg {
         range: YuvRange::Limited,
     };
-    let clips = [true, false].into_iter().flat_map(|neutral| {
-        [
-            ("pq-1000", "smpte2084", Some(1000), pq(1000)),
-            ("pq-4000", "smpte2084", Some(4000), pq(4000)),
-            ("hlg", "arib-std-b67", None, hlg),
-        ]
-        .map(|(name, trc, peak, color)| Clip {
-            name,
-            trc,
-            peak,
-            neutral,
-            color,
-        })
-    });
+    let clips = [
+        Clip {
+            name: "pq-1000",
+            trc: "smpte2084",
+            peak: Some(1000),
+            color: pq(1000),
+        },
+        Clip {
+            name: "pq-4000",
+            trc: "smpte2084",
+            peak: Some(4000),
+            color: pq(4000),
+        },
+        Clip {
+            name: "hlg",
+            trc: "arib-std-b67",
+            peak: None,
+            color: hlg,
+        },
+    ];
     let [width, height] = EXTENT;
     let pixels = width as usize * height as usize;
     let mut failures = Vec::new();
     println!("clip | median dE2000 | p99 dE2000 | max dE2000");
     for clip in clips {
-        let name = format!(
-            "{}-{}",
-            clip.name,
-            if clip.neutral { "neutral" } else { "colour" }
-        );
+        let name = clip.name;
         let path = dir.path().join(format!("{name}.mkv"));
         clip.encode(&path);
         let planes = decode(
@@ -695,13 +699,13 @@ fn hdr_clips_match_libplacebo() {
         let (median, p99) = percentiles(&mut differences);
         let max = differences.last().copied().unwrap_or(0.);
         println!("{name} | {median:.3} | {p99:.3} | {max:.3}");
-        if clip.neutral && (median > 2. || p99 > 6.) {
+        if median > 2. || p99 > 6. {
             failures.push(format!("{name}: median {median:.3}, p99 {p99:.3}"));
         }
     }
     assert!(
         failures.is_empty(),
-        "neutral clips above median 2 / p99 6:\n{}",
+        "above median 2 / p99 6:\n{}",
         failures.join("\n")
     );
 }
