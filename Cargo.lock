@@ -5818,7 +5818,7 @@ checksum = "1ebf944e87a7c253233ad6766e082e3cd714b5d03812acc24c318f549614536e"
 
 [[package]]
 name = "wlr-app"
-version = "0.0.2"
+version = "0.0.3"
 dependencies = [
  "anyhow",
  "async-channel",
@@ -5851,7 +5851,7 @@ dependencies = [
 
 [[package]]
 name = "wlr-audio"
-version = "0.0.2"
+version = "0.0.3"
 dependencies = [
  "libpulse-binding",
  "rustfft",
@@ -5861,7 +5861,7 @@ dependencies = [
 
 [[package]]
 name = "wlr-content"
-version = "0.0.2"
+version = "0.0.3"
 dependencies = [
  "ab_glyph_rasterizer",
  "harfrust 0.16.0",
@@ -5885,7 +5885,7 @@ dependencies = [
 
 [[package]]
 name = "wlr-control"
-version = "0.0.2"
+version = "0.0.3"
 dependencies = [
  "libc",
  "rustix 1.1.6",
@@ -5897,7 +5897,7 @@ dependencies = [
 
 [[package]]
 name = "wlr-cpu"
-version = "0.0.2"
+version = "0.0.3"
 dependencies = [
  "rayon",
  "rustix 1.1.6",
@@ -5905,7 +5905,7 @@ dependencies = [
 
 [[package]]
 name = "wlr-gui"
-version = "0.0.2"
+version = "0.0.3"
 dependencies = [
  "anyhow",
  "dispatch2",
@@ -5932,7 +5932,7 @@ dependencies = [
 
 [[package]]
 name = "wlr-host-env"
-version = "0.0.2"
+version = "0.0.3"
 dependencies = [
  "rustix 1.1.6",
  "serde",
@@ -5942,7 +5942,7 @@ dependencies = [
 
 [[package]]
 name = "wlr-platform"
-version = "0.0.2"
+version = "0.0.3"
 dependencies = [
  "dispatch2",
  "objc2 0.6.5",
@@ -5964,7 +5964,7 @@ dependencies = [
 
 [[package]]
 name = "wlr-process"
-version = "0.0.2"
+version = "0.0.3"
 dependencies = [
  "rustix 1.1.6",
  "thiserror 2.0.18",
@@ -5972,7 +5972,7 @@ dependencies = [
 
 [[package]]
 name = "wlr-render"
-version = "0.0.2"
+version = "0.0.3"
 dependencies = [
  "ash",
  "bytemuck",
@@ -5991,7 +5991,7 @@ dependencies = [
 
 [[package]]
 name = "wlr-script"
-version = "0.0.2"
+version = "0.0.3"
 dependencies = [
  "rquickjs",
  "rustix 1.1.6",
@@ -6005,7 +6005,7 @@ dependencies = [
 
 [[package]]
 name = "wlr-script-protocol"
-version = "0.0.2"
+version = "0.0.3"
 dependencies = [
  "serde",
  "serde_json",
@@ -6013,7 +6013,7 @@ dependencies = [
 
 [[package]]
 name = "wlr-shader-worker"
-version = "0.0.2"
+version = "0.0.3"
 dependencies = [
  "rustix 1.1.6",
  "serde",
@@ -6028,7 +6028,7 @@ dependencies = [
 
 [[package]]
 name = "wlr-video"
-version = "0.0.2"
+version = "0.0.3"
 dependencies = [
  "cc",
  "pkg-config",
@@ -6044,7 +6044,7 @@ dependencies = [
 
 [[package]]
 name = "wlr-web"
-version = "0.0.2"
+version = "0.0.3"
 dependencies = [
  "base64 0.22.1",
  "image",
