@@ -1,7 +1,9 @@
 //! A lagging or failing source of the mixed path: the others keep playing,
 //! it plays silence and then catches up its phase (decision
-//! `audio/lagging-source-silence-catch-up`). Real FFmpeg decoders; the test
-//! clock is the output (decision `audio/deterministic-regression-test-clock`).
+//! `audio/lagging-source-silence-catch-up`). Real FFmpeg decoders that are
+//! never late on the test clock, which is the output: every latency is a
+//! modelled one, so the result does not depend on the machine's load (decision
+//! `audio/deterministic-regression-test-clock`).
 use super::*;
 use std::sync::atomic::AtomicU64;
 
@@ -61,15 +63,18 @@ fn two_sources(tag: &str) -> (std::path::PathBuf, SceneSoundProducer, Arc<Atomic
     let mut producer = prepared
         .take_producer(NonZeroU64::new(1).unwrap(), 0)
         .unwrap();
+    for sound in &mut producer.sounds {
+        sound.decoder.never_late();
+    }
     let clock = Arc::new(AtomicU64::new(0));
     producer.test_clock = Some(Arc::clone(&clock));
     (root, producer, clock)
 }
 
 /// Pulls blocks as the output consumes them: a block advances the clock by
-/// its length, a Pending by 1 ms while 1 ms of wall time passes (the output
-/// keeps draining the reserve). Returns the longest run of Pending in frames;
-/// a run as long as the reserve fails the test (the output would underrun).
+/// its length, a Pending by 1 ms (the output keeps draining the reserve).
+/// Returns the longest run of Pending in frames; a run as long as the reserve
+/// fails the test (the output would underrun).
 fn play(
     producer: &mut SceneSoundProducer,
     clock: &AtomicU64,
@@ -89,8 +94,6 @@ fn play(
                 clock.fetch_add(block.samples.len() as u64 / 2, Ordering::AcqRel);
                 out.extend(block.samples);
                 run = 0;
-                // The output paces the producer: 10 ms of media per 1 ms.
-                std::thread::sleep(Duration::from_millis(1));
             }
             ScenePcmPoll::Pending => {
                 clock.fetch_add(SECOND / 1000, Ordering::AcqRel);
@@ -102,7 +105,6 @@ fn play(
                      (the output reserve is {RESERVE})",
                     out.len() / 2
                 );
-                std::thread::sleep(Duration::from_millis(1));
             }
             ScenePcmPoll::Eof => panic!("both sources outlast the test"),
         }
@@ -175,21 +177,37 @@ fn a_stalled_source_is_silent_and_then_back_in_phase() {
 }
 
 /// FFmpeg of source 0 fails once: silent at once, restarted after the retry
-/// delay at the clock position, then in phase; nothing fails.
+/// delay at the clock position, then, after a cold start, in phase; nothing
+/// fails.
 #[test]
 fn a_failed_source_restarts_in_phase() {
     let (root, mut producer, clock) = two_sources("fail");
     let mut out = Vec::new();
     play(&mut producer, &clock, &mut out, SECOND);
+    // The clock runs ahead of the media by the Pending polls of the start.
+    let failed_at = clock.load(Ordering::Acquire);
+    let lead = failed_at - out.len() as u64 / 2;
+    let retry = failed_at + SECOND;
+    // The restarted FFmpeg delivers half a second of the clock after the
+    // retry; the media it decoded meanwhile is dropped by `skip`.
+    let delivers = retry + SECOND / 2;
     producer.sounds[0].decoder.fail_polls(1);
+    producer.sounds[0]
+        .decoder
+        .delay_start_until(Arc::clone(&clock), delivers);
+    play(&mut producer, &clock, &mut out, retry - lead - 480);
+    assert!(
+        producer.health[0].retry_at.is_some(),
+        "no restart before the retry delay"
+    );
     play(&mut producer, &clock, &mut out, 5 * SECOND);
     let silent = one_run(&silent_frames(&out));
     assert!(silent.start >= SECOND - 480 && silent.start < SECOND + SECOND / 10);
-    // The retry is 1 s of the clock; a cold FFmpeg start adds media time at
-    // the paced 10x, caught up by `skip`.
+    // Dropping the backlog takes a few blocks of the clock, not wall time.
     assert!(
-        silent.end >= 2 * SECOND && silent.end < 4 * SECOND,
-        "restarted after the retry delay: {silent:?}"
+        silent.end >= delivers - lead && silent.end < delivers - lead + SECOND / 10,
+        "back once the restarted decoder delivers at {}: {silent:?}",
+        delivers - lead
     );
     producer.stop().unwrap();
     std::fs::remove_dir_all(root).unwrap();

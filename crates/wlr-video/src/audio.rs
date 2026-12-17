@@ -104,6 +104,8 @@ struct TestHooks {
     eof_hold: Option<EofHold>,
     /// Decode failures still to report, see [`AudioDecoder::fail_polls`].
     failures: u32,
+    /// See [`AudioDecoder::never_late`].
+    never_late: bool,
 }
 /// EOF reaches the owner only `delay` frames after it arrived, at `due`
 /// (models an FFmpeg that wrote everything but is slow to exit).
@@ -291,7 +293,7 @@ impl AudioDecoder {
             }
             self.delivery_not_before = None;
         }
-        match self.receiver.try_recv() {
+        match self.next_event() {
             #[cfg(test)]
             Ok(Ok(AudioPoll::Eof))
                 if self
@@ -322,6 +324,30 @@ impl AudioDecoder {
                 Err(VideoError::Protocol("audio worker exited without EOF"))
             }
         }
+    }
+    /// The worker's next event if it is already queued; under
+    /// [`Self::never_late`] the poll waits for it.
+    fn next_event(&self) -> Result<Event, TryRecvError> {
+        #[cfg(test)]
+        if self
+            .test_hooks
+            .as_deref()
+            .is_some_and(|hooks| hooks.never_late)
+        {
+            return self
+                .receiver
+                .recv()
+                .map_err(|mpsc::RecvError| TryRecvError::Disconnected);
+        }
+        self.receiver.try_recv()
+    }
+    /// Test hook: FFmpeg is never late on a test clock. A poll waits for the
+    /// worker's next event instead of reporting `Pending`, so a real start or
+    /// decode takes no clock time however loaded the machine is; latency is
+    /// only what [`Self::delay_start_until`] models. Kept across restarts.
+    #[cfg(test)]
+    pub(crate) fn never_late(&mut self) {
+        self.test_hooks.get_or_insert_default().never_late = true;
     }
     /// Test hook: withhold every block until `clock` reaches `frame`.
     #[cfg(test)]
