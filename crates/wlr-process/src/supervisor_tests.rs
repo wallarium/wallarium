@@ -28,6 +28,22 @@ fn sleeper() -> Supervised {
     .expect("spawn sleep fixture")
 }
 
+/// Reaps a fixture that exits by itself. Killing it instead would race its own
+/// exit and report the signal; the bound only stops a hung test.
+fn reap_own_exit(process: &mut Supervised) -> ExitStatus {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !process
+        .wait_exit(deadline.saturating_duration_since(Instant::now()))
+        .expect("exit watch")
+    {
+        assert!(Instant::now() < deadline, "fixture did not exit");
+    }
+    process
+        .try_reap()
+        .expect("reap")
+        .expect("exited child is reapable")
+}
+
 /// The PID is no longer our child: no zombie is left behind.
 fn assert_no_zombie(pid: Pid) {
     let result = rustix::process::waitid(
@@ -351,7 +367,7 @@ fn spawn_confines_the_child_with_its_profile_before_exec() {
     let mut text = String::new();
     std::io::Read::read_to_string(&mut process.take_stdout().expect("piped"), &mut text)
         .expect("read child report");
-    assert!(process.kill_and_reap().expect("reap").success());
+    assert!(reap_own_exit(&mut process).success());
     let row = |name: &str| {
         text.lines()
             .find(|line| line.starts_with(name))
@@ -389,7 +405,7 @@ fn child_sees_only_the_variables_its_launcher_set() {
     let mut text = String::new();
     std::io::Read::read_to_string(&mut process.take_stdout().expect("piped"), &mut text)
         .expect("read child environment");
-    assert!(process.kill_and_reap().expect("reap").success());
+    assert!(reap_own_exit(&mut process).success());
     // Names only on failure: the host environment may hold secrets.
     let names: Vec<_> = text
         .lines()
