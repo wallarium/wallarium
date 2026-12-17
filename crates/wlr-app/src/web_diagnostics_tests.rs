@@ -7,8 +7,13 @@ use std::{
     process::{Child, Command, Stdio},
 };
 
-pub(super) fn empty_playback() -> WebPlayback {
-    WebPlayback {
+/// A playback without a browser, with its one page.
+pub(super) fn empty_playback() -> (WebPlayback, WebPageId) {
+    let (pages, page) = PageSet::launched(
+        CefViewport::new([2, 2], 120).unwrap(),
+        WebPage::new(CefViewId::FIRST, 1),
+    );
+    let playback = WebPlayback {
         desktop: DesktopActivity::default(),
         diagnostics: Box::new(WebDiagnostics {
             started: Some(Instant::now()),
@@ -16,11 +21,7 @@ pub(super) fn empty_playback() -> WebPlayback {
         }),
         retired_packet: None,
         diagnostics_finalized: false,
-        pages: WebPages::new(WebPage::new(
-            CefViewId::FIRST,
-            CefViewport::new([2, 2], 120).unwrap(),
-            1,
-        )),
+        pages,
         trace: Some(WebTrace::new(Instant::now())),
         session: None,
         gpu_frames: None,
@@ -36,11 +37,12 @@ pub(super) fn empty_playback() -> WebPlayback {
         pcm: None,
         management: None,
         group: None,
-    }
+    };
+    (playback, page)
 }
 #[test]
 fn explicit_start_is_independent_and_failed_retirement_is_not_exportable() {
-    let mut playback = empty_playback();
+    let (mut playback, _page) = empty_playback();
     playback.cleanup_failure = Some("retained fixture cleanup failure".into());
     assert!(playback.take_retired_packet().is_none());
     playback.sample_diagnostic_start();
@@ -119,14 +121,14 @@ fn held_stderr_trace_child() {
     if std::env::var_os("WLR_APP_TEST_FULL_STDERR").is_none() {
         return;
     }
-    let mut playback = empty_playback();
+    let (mut playback, _page) = empty_playback();
     playback.sample_diagnostic_start();
     for _ in 0..32 {
+        let (viewport, generation) = playback.trace_viewport();
         let trace = playback.trace.as_mut().unwrap();
         trace.emitted = Instant::now() - Duration::from_secs(6);
         trace.updates = trace.updates.saturating_add(1);
-        let page = playback.pages.first_entry();
-        trace.emit(page.viewport, page.generation, false);
+        trace.emit(viewport, generation, false);
         playback
             .diagnostics
             .warning("retained warning, not a stderr write".into());
@@ -233,7 +235,7 @@ fn actual_web_trace_and_stop_capture_do_not_wait_for_full_stderr() {
 
 #[test]
 fn old_retirement_count_cannot_open_packet_for_current_failed_owner() {
-    let mut playback = empty_playback();
+    let (mut playback, _page) = empty_playback();
     playback.diagnostics.retirement_count = 1; // An older retired epoch is not this stop result.
     playback.cleanup_failure = Some("new owner retirement remains unknown".into());
     assert!(playback.stop().is_err());
@@ -251,7 +253,7 @@ fn packet_moves_are_send_and_utf8_caps_are_exact() {
 #[test]
 fn assigned_packet_moves_once_but_cannot_bypass_pending_gate() {
     // Pure private data/ownership seam, NOT an actual successful native Web stop.
-    let mut playback = empty_playback();
+    let (mut playback, _page) = empty_playback();
     let final_sample = playback.diagnostic_sample();
     playback.retired_packet = Some(Box::new(WebRetiredPacket {
         data: WebDiagnostics::default(),

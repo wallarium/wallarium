@@ -216,7 +216,7 @@ fn codec_monitor_proof(entry: &str, codec: &str) -> Result<()> {
     let mut monitor = MonitorCapture::new(MonitorTarget::MonitorSource(format!("{sink}.monitor")))?;
     let result = (|| -> Result<()> {
         let proof_started = Instant::now();
-        let mut playback = WebPlayback::launch(&config, assets, Viewport::new(128, 128)?)?;
+        let (mut playback, page) = WebPlayback::launch(&config, assets, Viewport::new(128, 128)?)?;
         let proof = (|| -> Result<()> {
             policy.attach(&mut playback)?;
             anyhow::ensure!(
@@ -232,7 +232,8 @@ fn codec_monitor_proof(entry: &str, codec: &str) -> Result<()> {
             let mut latest = monitor.snapshot(Instant::now());
             while Instant::now() < deadline {
                 playback.update()?;
-                if playback.take_frame(playback.first_page())?.is_some() {
+                if let Some(paint) = playback.take_frame(&page)? {
+                    playback.recycle_paint(paint)?;
                     paints += 1;
                 }
                 let pcm = playback

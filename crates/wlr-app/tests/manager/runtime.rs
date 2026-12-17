@@ -4988,7 +4988,7 @@ fn web_stop_reports_clean_memory_exhaustion_to_manager() {
         control.factory_enter().unwrap();
         assert_eq!(events.try_recv().unwrap()["event"], "preparing-source");
 
-        let mut playback = crate::web::memory_exhausted_playback_for_test();
+        let (mut playback, _page) = crate::web::memory_exhausted_playback_for_test();
         playback.report_analysis(&control);
         let result = crate::shared_host::retire_managed_browser(&mut playback, &control);
         let error = result

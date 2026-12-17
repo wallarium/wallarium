@@ -10,8 +10,9 @@ name = "wlr-cef-helper"
 path = "src/bin/wlr-cef-helper.rs"
 
 [features]
-# CefInstance/CefRecovery fixtures without CEF for callers' recovery tests.
-test-support = []
+# CefInstance/CefRecovery fixtures without CEF for callers' recovery tests;
+# their stand-in browser scope is a plain directory.
+test-support = ["wlr-process/test-support"]
 
 [dependencies]
 base64 = "=0.22.1"

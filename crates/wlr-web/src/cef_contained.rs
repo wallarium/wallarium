@@ -154,7 +154,7 @@ fn open_events(group: &Group) -> Result<(File, File), WebError> {
     ))
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 impl Scope {
     /// A scope over the plain directory `name` under `parent`, standing in for
     /// a contained group with the interface files a test wrote into it, and

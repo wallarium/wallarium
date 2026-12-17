@@ -227,13 +227,14 @@ impl OwnedSink {
 }
 
 struct Trial {
-    playback: Option<WebPlayback>,
+    /// The playback and its page.
+    playback: Option<(WebPlayback, WebPageId)>,
     sink: OwnedSink,
     fixture: PathBuf,
 }
 impl Trial {
     fn stop(&mut self) -> Result<()> {
-        if let Some(playback) = &mut self.playback {
+        if let Some((playback, _)) = &mut self.playback {
             playback.stop()?;
             self.playback = None;
         }
@@ -345,15 +346,16 @@ struct PaintCursor {
 }
 fn paint(
     playback: &mut WebPlayback,
+    page: &WebPageId,
     gpu: &wlr_render::Gpu,
     renderer: &mut wlr_render::FrameRenderer,
     cursor: &mut PaintCursor,
 ) -> Result<Option<Vec<u8>>> {
-    let Some(frame) = playback.take_frame(playback.first_page())? else {
+    let Some(frame) = playback.take_frame(page)? else {
         return Ok(None);
     };
     anyhow::ensure!(
-        frame.generation == playback.pages.first_entry().generation
+        frame.generation == playback.pages.get(page.number())?.bound_view()?.generation
             && frame.sequence > cursor.sequence
             && frame.timestamp >= cursor.timestamp,
         "new current-generation authored paint required"
@@ -363,7 +365,7 @@ fn paint(
         timestamp: frame.timestamp,
     };
     renderer.upload(gpu, view(&frame)?)?;
-    playback.recycle_paint(playback.first_page(), frame)?;
+    playback.recycle_paint(frame)?;
     Ok(Some(renderer.capture(gpu, [128, 128])?))
 }
 fn live(playback: &WebPlayback, wire: u64) -> Result<()> {
@@ -402,8 +404,9 @@ fn own_input(sink: &str, playback: &mut WebPlayback) -> Result<u32> {
     );
     Ok(inputs[0].index)
 }
+/// Takes the playback and its page as a pair.
 fn sustained(
-    playback: &mut WebPlayback,
+    (playback, page): (&mut WebPlayback, &WebPageId),
     gpu: &wlr_render::Gpu,
     renderer: &mut wlr_render::FrameRenderer,
     cursor: &mut PaintCursor,
@@ -422,7 +425,7 @@ fn sustained(
             .as_ref()
             .context("MONITOR owner")?
             .snapshot(Instant::now());
-        if let Some(pixels) = paint(playback, gpu, renderer, cursor)? {
+        if let Some(pixels) = paint(playback, page, gpu, renderer, cursor)? {
             let valid = positive(&snapshot, after, Instant::now())
                 && previous_monitor.is_none_or(|old| snapshot.generation > old)
                 && healthy(playback.pcm.as_ref().and_then(|pcm| pcm.native_snapshot()))
@@ -532,7 +535,7 @@ fn cold_missing_playback_route_then_monitor_loss_reconnect_reaches_authored_gpu(
         Viewport::new(128, 128)?,
     )?);
     let proof = (|| -> Result<()> {
-        let playback = trial.playback.as_mut().unwrap();
+        let (playback, page) = trial.playback.as_mut().unwrap();
         policy.attach(playback)?;
         let until = Instant::now() + Duration::from_secs(10);
         let mut cursor = PaintCursor::default();
@@ -564,7 +567,7 @@ fn cold_missing_playback_route_then_monitor_loss_reconnect_reaches_authored_gpu(
             {
                 attempted = Some((wire, terminal, native_fault, discarded));
             }
-            if let Some(pixels) = paint(playback, &gpu, &mut renderer, &mut cursor)?
+            if let Some(pixels) = paint(playback, page, &gpu, &mut renderer, &mut cursor)?
                 && black(&pixels)
             {
                 cold_black = Some(cursor);
@@ -596,7 +599,7 @@ fn cold_missing_playback_route_then_monitor_loss_reconnect_reaches_authored_gpu(
         let available = Instant::now();
         trial.sink.load(Some(playback))?;
         let first_monitor = sustained(
-            playback,
+            (playback, page),
             &gpu,
             &mut renderer,
             &mut cursor,
@@ -619,7 +622,7 @@ fn cold_missing_playback_route_then_monitor_loss_reconnect_reaches_authored_gpu(
             playback.update()?;
             live(playback, wire)?;
             let snapshot = playback.monitor.as_ref().unwrap().snapshot(Instant::now());
-            if let Some(pixels) = paint(playback, &gpu, &mut renderer, &mut cursor)?
+            if let Some(pixels) = paint(playback, page, &gpu, &mut renderer, &mut cursor)?
                 && snapshot.state == SpectrumState::Unavailable
                 && playback
                     .monitor
@@ -658,7 +661,7 @@ fn cold_missing_playback_route_then_monitor_loss_reconnect_reaches_authored_gpu(
         let recreated = Instant::now();
         trial.sink.load(Some(playback))?;
         let recovered_monitor = sustained(
-            playback,
+            (playback, page),
             &gpu,
             &mut renderer,
             &mut cursor,

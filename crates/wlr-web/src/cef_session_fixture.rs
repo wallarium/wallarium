@@ -16,9 +16,83 @@ pub struct CefHelperFixture {
     received: Vec<u8>,
     _status: UnixStream,
     _frames: File,
+    _scope: ScopeDirectory,
+}
+
+/// The plain directory standing in for the relaunched instance's contained
+/// browser scope, removed with the helper's end.
+#[derive(Debug)]
+struct ScopeDirectory(PathBuf);
+
+impl ScopeDirectory {
+    /// A directory holding the group `GROUP` with the interface files of a
+    /// scope of one view, nothing in use and no resource events.
+    fn create(epoch: u64) -> Result<Self, WebError> {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let directory = Self(std::env::temp_dir().join(format!(
+            "wlr-web-relaunched-scope-{}-{epoch}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        )));
+        let group = directory.0.join(Self::GROUP);
+        std::fs::create_dir_all(&group)?;
+        let one = sandbox::ScopeProfile::SoftwareComposited.limits(ViewCount::ONE);
+        for (name, value) in [
+            ("memory.max", format!("{}\n", one.memory_max)),
+            ("pids.max", format!("{}\n", one.pids_max)),
+            ("memory.current", "0\n".to_owned()),
+            ("pids.current", "0\n".to_owned()),
+            ("memory.events", "oom 0\noom_kill 0\n".to_owned()),
+            ("pids.events", "max 0\n".to_owned()),
+        ] {
+            std::fs::write(group.join(name), value)?;
+        }
+        Ok(directory)
+    }
+
+    const GROUP: &str = "g";
+
+    /// The contained scope over this directory, as an instance owns it.
+    fn scope(&self) -> Result<sandbox::OwnedScope, WebError> {
+        let group = self.0.join(Self::GROUP);
+        Ok(sandbox::OwnedScope::Contained(
+            crate::cef_contained::Scope::fixture(
+                File::open(&self.0)?,
+                Self::GROUP,
+                (
+                    File::open(group.join("memory.events"))?,
+                    File::open(group.join("pids.events"))?,
+                ),
+            ),
+        ))
+    }
+}
+
+impl Drop for ScopeDirectory {
+    fn drop(&mut self) {
+        // A test directory; a leftover is harmless and has nobody to report to.
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
 }
 
 impl CefHelperFixture {
+    /// Ends the stand-in helper of `instance` the way a crashed browser
+    /// ends: killed, with its channels closed. The instance then fails with a
+    /// recovery cause once it notices.
+    ///
+    /// # Errors
+    /// An instance without a running helper, or a failed kill.
+    pub fn crash(self, instance: &mut CefInstance) -> Result<(), WebError> {
+        instance
+            .instance
+            .child
+            .as_mut()
+            .ok_or(WebError::Stopped)?
+            .kill()?;
+        drop(self);
+        Ok(())
+    }
+
     /// The next viewport the host requested, `(view, viewport, generation)`,
     /// read by the helper's own decoder; earlier controls are skipped whole.
     ///
@@ -79,7 +153,8 @@ fn next_control(control: &[u8]) -> Result<Option<(Route, usize)>, WebError> {
 
 impl CefInstance {
     /// An instance relaunched at `epoch` with its first view at `viewport`,
-    /// already past its first paint and heartbeat, served by a stand-in helper.
+    /// already past its first paint and heartbeat, served by a stand-in helper
+    /// in a contained scope over a plain directory, so views can be created.
     fn relaunched_fixture(
         id: crate::CefInstanceId,
         epoch: u64,
@@ -100,6 +175,9 @@ impl CefInstance {
         instance.pcm_generation = epoch << 32;
         instance.terminal = None;
         instance.cleanup_failure = None;
+        let scope = ScopeDirectory::create(epoch)?;
+        // `inert` budgets a software-composited scope of one view, as written.
+        instance.owned_scope = Some(scope.scope()?);
 
         let (input, helper_input) = UnixStream::pair()?;
         input.set_nonblocking(true)?;
@@ -129,6 +207,7 @@ impl CefInstance {
                 received: Vec::new(),
                 _status: status,
                 _frames: helper_frames,
+                _scope: scope,
             },
         ))
     }

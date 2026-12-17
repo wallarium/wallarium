@@ -79,7 +79,7 @@ struct ManagedWebIdentity {
 }
 
 impl ManagedWebIdentity {
-    fn of(playback: &WebPlayback, page: WebPageId) -> Result<Self, RenderError> {
+    fn of(playback: &WebPlayback, page: &WebPageId) -> Result<Self, RenderError> {
         Ok(Self {
             document: playback.document_state(page).map_err(input)?,
             activation: playback.activation_state(page).map_err(input)?,
@@ -204,7 +204,7 @@ fn reject_ineligible_paint<I: Copy + PartialEq, R: Copy + PartialEq>(
 /// publication inputs ([`Publisher::publication`]).
 fn browser_publication(
     playback: &WebPlayback,
-    page: WebPageId,
+    page: &WebPageId,
 ) -> Result<(Option<(wlr_web::CefFrameIdentity, u64)>, WebPublication), RenderError> {
     let document = match playback.document_state(page).map_err(input)? {
         Some(wlr_web::CefDocumentState::Ready {
@@ -235,7 +235,7 @@ fn browser_publication(
 /// receipt.
 fn captured_receipt(
     playback: &WebPlayback,
-    page: WebPageId,
+    page: &WebPageId,
 ) -> Result<Option<WebPaintReceipt>, RenderError> {
     Ok(match playback.activation_state(page).map_err(input)? {
         Some(wlr_web::CefActivationState::Captured(receipt)) => Some(PublicationReceipt {
@@ -482,8 +482,9 @@ impl WebProducer {
         let renderer = FrameRenderer::new(gpu, format)?;
         let viewport = crate::web::surface_viewport(surface).map_err(input)?;
         let assets = crate::web::WebAssets::open(project, entry).map_err(input)?;
-        let mut playback = WebPlayback::launch_presented(&config, &frame_path, assets, viewport)
-            .map_err(initialization)?;
+        let (mut playback, page) =
+            WebPlayback::launch_presented(&config, &frame_path, assets, viewport)
+                .map_err(initialization)?;
         if let Some(group) = group {
             playback.attach_group(group);
         }
@@ -503,22 +504,24 @@ impl WebProducer {
         Ok(Self::new(
             renderer,
             playback,
+            page,
             management.is_some(),
             completion,
         ))
     }
 
-    /// A producer of a launched browser; `managed`: a worker manager admits
-    /// its paints ([`Admission`]).
+    /// A producer of a launched browser showing its `page`; `managed`: a
+    /// worker manager admits its paints ([`Admission`]).
     pub(super) fn new(
         renderer: FrameRenderer,
         playback: WebPlayback,
+        page: WebPageId,
         managed: bool,
         completion: Option<WebCompletion>,
     ) -> Self {
         Self {
             renderer,
-            page: playback.first_page(),
+            page,
             playback: Box::new(playback),
             admission: Admission::new(managed),
             pointer: SurfaceAdmission::default(),
@@ -532,7 +535,7 @@ impl WebProducer {
     /// Services the browser once. Returns whether the source changed: a new
     /// paint was staged or the publication identity moved.
     pub(super) fn update(&mut self) -> Result<bool, RenderError> {
-        let page = self.page;
+        let page = &self.page;
         let before = self.playback.staged_receipt(page).map_err(input)?;
         match &self.admission {
             Admission::Managed(publisher) => self.playback.update_managed(|updated| {
@@ -564,7 +567,7 @@ impl WebProducer {
             // Pending/older paints are expected while a new capture is being
             // published. Return the credit and keep the active canvas.
             if let Some(paint) = self.playback.take_frame(page).map_err(input)? {
-                self.playback.recycle_paint(page, paint).map_err(input)?;
+                self.playback.recycle_paint(paint).map_err(input)?;
             }
             return Ok(changed);
         }
@@ -580,7 +583,7 @@ impl WebProducer {
     }
 
     fn activation_readiness(&self) -> Result<bool, RenderError> {
-        let page = self.page;
+        let page = &self.page;
         if !self
             .playback
             .desktop_presentation_allowed(page)
@@ -610,13 +613,13 @@ impl WebProducer {
     /// present composes. `None` once no presentable upload remains (a
     /// rejected paint left no valid canvas): the source is not ready.
     pub(super) fn produce(&mut self, gpu: &Gpu) -> Result<Option<Publication>, RenderError> {
-        if let Some(paint) = self.playback.take_frame(self.page).map_err(input)? {
+        if let Some(paint) = self.playback.take_frame(&self.page).map_err(input)? {
             self.upload(gpu, paint)?;
         }
         let ready = match &self.admission {
             Admission::Ordinary { canvas } => canvas.is_some(),
             Admission::Managed(publisher) => {
-                let (document, activation) = browser_publication(&self.playback, self.page)?;
+                let (document, activation) = browser_publication(&self.playback, &self.page)?;
                 publisher.ready(publisher.publication(document, activation), None)
             }
         };
@@ -630,20 +633,30 @@ impl WebProducer {
             capture: paint.activation_receipt(),
         });
         let playback = &mut self.playback;
-        let page = self.page;
+        let page = &self.page;
         if let Admission::Managed(publisher) = &mut self.admission {
-            let (document, activation) = browser_publication(playback, page)?;
-            let publication = publisher.publication(document, activation);
+            let publication = match browser_publication(playback, page) {
+                Ok((document, activation)) => publisher.publication(document, activation),
+                Err(error) => {
+                    // The lease goes back on every path.
+                    playback.recycle_paint(paint).map_err(input)?;
+                    return Err(error);
+                }
+            };
             if !publication_ready(publication, provenance) {
                 reject_ineligible_paint(publication, &mut publisher.uploaded, || {
-                    playback.recycle_paint(page, paint).map_err(input)
+                    playback.recycle_paint(paint).map_err(input)
                 })?;
                 return Ok(());
             }
         }
         let started = Instant::now();
-        let region = playback.upload_region(page, &paint).map_err(input)?;
-        let uploaded = upload_web_paint(&mut self.renderer, gpu, playback, page, &paint, region);
+        let uploaded = playback
+            .upload_region(page, &paint)
+            .map_err(input)
+            .and_then(|region| {
+                upload_web_paint(&mut self.renderer, gpu, playback, page, &paint, region)
+            });
         let recorded = match &uploaded {
             Ok(bytes) => playback
                 .record_renderer_upload(page, &mut paint, *bytes, started.elapsed())
@@ -652,7 +665,7 @@ impl WebProducer {
         };
         // The GPU slot-to-canvas copy has been submitted before this ACK. The copy
         // worker uses the same queue, so a subsequent slot write follows that read.
-        let recycled = playback.recycle_paint(page, paint).map_err(input);
+        let recycled = playback.recycle_paint(paint).map_err(input);
         uploaded?;
         recorded?;
         recycled?;
@@ -684,7 +697,7 @@ impl WebProducer {
                 accepted,
                 // An unknown page has no capture. It cannot first appear
                 // here: the pass that presented already ran `update`.
-                captured_receipt(&self.playback, self.page).ok().flatten(),
+                captured_receipt(&self.playback, &self.page).ok().flatten(),
                 self.renderer.publication() == Some(publication),
             );
         }
@@ -697,7 +710,7 @@ impl WebProducer {
         event: Option<wlr_platform::SurfaceInputEvent>,
     ) -> Result<(), RenderError> {
         let playback = &mut self.playback;
-        let page = self.page;
+        let page = &self.page;
         let result = match event {
             None => {
                 self.pointer.withdraw();
@@ -737,7 +750,7 @@ impl WebProducer {
         let viewport = crate::web::surface_viewport(size).map_err(input)?;
         let changed = self
             .playback
-            .resize_scaled(self.page, viewport)
+            .resize_scaled(&self.page, viewport)
             .map_err(input)?;
         self.admission.surface_resized(changed);
         if changed {
@@ -835,7 +848,7 @@ pub(crate) fn upload_web_paint(
     renderer: &mut FrameRenderer,
     gpu: &Gpu,
     playback: &WebPlayback,
-    page: WebPageId,
+    page: &WebPageId,
     paint: &wlr_web::OwnedPaint,
     region: Option<[u32; 4]>,
 ) -> Result<u64, RenderError> {

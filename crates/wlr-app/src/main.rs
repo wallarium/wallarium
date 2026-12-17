@@ -766,7 +766,7 @@ fn run_wallpaper_group(
                 120,
             )?;
             let assets = web::WebAssets::open(project, metadata.file())?;
-            let mut playback =
+            let (mut playback, page) =
                 web::WebPlayback::launch_presented(&config, &web_frame_path, assets, viewport)?;
             let result = (|| -> Result<()> {
                 let render_policy = config
@@ -785,16 +785,15 @@ fn run_wallpaper_group(
                 let mut renderer =
                     wlr_render::FrameRenderer::new(&gpu, wgpu::TextureFormat::Rgba8Unorm)?;
                 let paint = playback.settled_frame(web::capture_settle(time)?)?;
-                let page = playback.first_page();
                 let uploaded = shared_host::upload_web_paint(
                     &mut renderer,
                     &gpu,
                     &playback,
-                    page,
+                    &page,
                     &paint,
                     None,
                 );
-                let recycled = playback.recycle_paint(page, paint);
+                let recycled = playback.recycle_paint(paint);
                 uploaded?;
                 recycled?;
                 let pixels = renderer.capture(&gpu, requested_size)?;

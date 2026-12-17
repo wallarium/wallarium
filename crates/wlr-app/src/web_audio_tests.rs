@@ -64,7 +64,7 @@ fn monitor_listener_proof(startup_muted: bool) -> Result<()> {
     }
 
     let assets = WebAssets::open(root, "index.html")?;
-    let mut playback = WebPlayback::launch(&config, assets, Viewport::new(128, 128)?)?;
+    let (mut playback, page) = WebPlayback::launch(&config, assets, Viewport::new(128, 128)?)?;
     let result = (|| -> Result<()> {
         policy.attach(&mut playback)?;
         anyhow::ensure!(
@@ -75,7 +75,7 @@ fn monitor_listener_proof(startup_muted: bool) -> Result<()> {
         let mut renderer = wlr_render::FrameRenderer::new(&gpu, wgpu::TextureFormat::Rgba8Unorm)?;
         let first = playback.first_frame()?;
         renderer.upload(&gpu, view(&first)?)?;
-        playback.recycle_paint(playback.first_page(), first)?;
+        playback.recycle_paint(first)?;
         let black = renderer.capture(&gpu, [128, 128])?;
         anyhow::ensure!(
             black.as_chunks::<4>().0.iter().all(|p| p[..3] == [0, 0, 0]),
@@ -186,9 +186,9 @@ fn monitor_listener_proof(startup_muted: bool) -> Result<()> {
                         startup.as_millis()
                     );
                 }
-                if let Some(frame) = playback.take_frame(playback.first_page())? {
+                if let Some(frame) = playback.take_frame(&page)? {
                     renderer.upload(&gpu, view(&frame)?)?;
-                    playback.recycle_paint(playback.first_page(), frame)?;
+                    playback.recycle_paint(frame)?;
                     let pixels = renderer.capture(&gpu, [128, 128])?;
                     let observed = Instant::now();
                     let elapsed = observed.duration_since(launched);
@@ -348,7 +348,7 @@ fn actual_authored_web_pcm_to_native_playback_to_independent_monitor() -> Result
         let mut renderer = wlr_render::FrameRenderer::new(&gpu, wgpu::TextureFormat::Rgba8Unorm)?;
         let assets = WebAssets::open(&fixture.0, "index.html")?;
         let proof_started = Instant::now();
-        let mut playback = WebPlayback::launch(&config, assets, Viewport::new(128, 128)?)?;
+        let (mut playback, page) = WebPlayback::launch(&config, assets, Viewport::new(128, 128)?)?;
         playback.attach_playback(wlr_audio::PlaybackOptions {
             sink: Some(sink.clone()),
             volume: 0.5,
@@ -408,6 +408,7 @@ fn actual_authored_web_pcm_to_native_playback_to_independent_monitor() -> Result
                     );
                     return prove_fault_isolated_from_paint(
                         &mut playback,
+                        &page,
                         &monitor,
                         &sink,
                         &gpu,
@@ -428,8 +429,42 @@ fn actual_authored_web_pcm_to_native_playback_to_independent_monitor() -> Result
     finish(result, cleanup)
 }
 
+/// The sequence and generation of a staged paint of `page` at the resized
+/// 129x128 viewport, after checking its authored pixels; `None` without one.
+fn resized_authored_paint(
+    playback: &mut WebPlayback,
+    page: &WebPageId,
+    gpu: &wlr_render::Gpu,
+    renderer: &mut wlr_render::FrameRenderer,
+) -> Result<Option<(u64, u64)>> {
+    let Some(frame) = playback.take_frame(page)? else {
+        return Ok(None);
+    };
+    let checked = (|| -> Result<Option<(u64, u64)>> {
+        if frame.width != 129
+            || frame.generation != playback.pages.get(page.number())?.bound_view()?.generation
+        {
+            return Ok(None);
+        }
+        renderer.upload(gpu, view(&frame)?)?;
+        let pixels = renderer.capture(gpu, [129, 128])?;
+        anyhow::ensure!(
+            pixels
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .all(|p| p[..3] == [18, 52, 86]),
+            "authored postfault paint differs"
+        );
+        Ok(Some((frame.sequence, frame.generation)))
+    })();
+    // The paint goes back to its view on every path.
+    finish(checked, playback.recycle_paint(frame))
+}
+
 fn prove_fault_isolated_from_paint(
     playback: &mut WebPlayback,
+    page: &WebPageId,
     monitor: &MonitorCapture,
     sink: &str,
     gpu: &wlr_render::Gpu,
@@ -500,24 +535,11 @@ fn prove_fault_isolated_from_paint(
             "operational fault unexpectedly changed authored wire generation"
         );
         if !resized {
-            playback.resize_scaled(playback.first_page(), CefViewport::new([129, 128], 120)?)?;
+            playback.resize_scaled(page, CefViewport::new([129, 128], 120)?)?;
             resized = true;
         }
-        if let Some(frame) = playback.take_frame(playback.first_page())? {
-            if frame.width == 129 && frame.generation == playback.pages.first_entry().generation {
-                renderer.upload(gpu, view(&frame)?)?;
-                let pixels = renderer.capture(gpu, [129, 128])?;
-                anyhow::ensure!(
-                    pixels
-                        .as_chunks::<4>()
-                        .0
-                        .iter()
-                        .all(|p| p[..3] == [18, 52, 86]),
-                    "authored postfault paint differs"
-                );
-                painted = Some((frame.sequence, frame.generation));
-            }
-            playback.recycle_paint(playback.first_page(), frame)?;
+        if let Some(paint) = resized_authored_paint(playback, page, gpu, renderer)? {
+            painted = Some(paint);
         }
 
         let snapshot = monitor.snapshot(Instant::now());

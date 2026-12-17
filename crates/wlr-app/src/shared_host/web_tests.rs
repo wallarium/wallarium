@@ -467,7 +467,7 @@ fn source_core_retires_an_exhausted_browser_cleanly() {
         request: 1,
         connection: 0,
     });
-    let mut playback = crate::web::memory_exhausted_playback_for_test();
+    let (mut playback, page) = crate::web::memory_exhausted_playback_for_test();
     playback.report_analysis(&control);
     control.factory_enter().expect("source preparing");
     assert_eq!(
@@ -492,7 +492,7 @@ fn source_core_retires_an_exhausted_browser_cleanly() {
         },
     }));
     source.join(0).expect("the one participant");
-    let producer = WebProducer::new(renderer, playback, true, None);
+    let producer = WebProducer::new(renderer, playback, page, true, None);
     source
         .lock()
         .install(FORMAT, Some(GroupProducer::Web(Box::new(producer))), None)
