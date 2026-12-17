@@ -1944,7 +1944,7 @@ impl Worker {
     fn command(&mut self, command: &str) -> Result<()> {
         self.command_until(command, Instant::now() + Duration::from_secs(5))
     }
-    /// Send `stop` to a worker whose channel was open when its stop began. A
+    /// Send `stop` to a worker whose channel was not seen closed before. A
     /// peer that hung up since (EPIPE/ECONNRESET: the stop signal sent just
     /// before, or its own retirement, ended it) has retired, not failed; its
     /// exit and receipts still have to prove that retirement (decisions
@@ -7372,8 +7372,9 @@ fn request_worker_stop(worker: &mut Worker, drained: Result<()>) -> Result<()> {
         worker.deadline = Some(stop_by);
     }
     let signal = worker.owned.request_stop();
-    // A worker that hung up before this stop began left on its own while it
-    // should have run: the failed write is its output's fault.
+    // A worker whose channel was already seen closed (by this stop's drain or
+    // an earlier read) left on its own while it should have run: the failed
+    // write is its output's fault.
     let command = if worker.closed {
         worker.command("stop")
     } else {
