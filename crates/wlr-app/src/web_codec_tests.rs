@@ -232,7 +232,7 @@ fn codec_monitor_proof(entry: &str, codec: &str) -> Result<()> {
             let mut latest = monitor.snapshot(Instant::now());
             while Instant::now() < deadline {
                 playback.update()?;
-                if playback.take_frame().is_some() {
+                if playback.take_frame(playback.first_page())?.is_some() {
                     paints += 1;
                 }
                 let pcm = playback

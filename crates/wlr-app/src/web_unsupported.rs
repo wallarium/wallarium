@@ -14,7 +14,7 @@ use wlr_web::{CefLifetime, CefViewport, OwnedPaint, Viewport};
 /// No value exists. Wrapped in a private field so that callers outside this
 /// module type-check the Web path as ordinary code (no unreachable-code lint
 /// in shared code); only this module can see that nothing is ever built.
-#[derive(Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Never {}
 
 /// Browser configuration; never constructed here.
@@ -29,6 +29,10 @@ pub(crate) struct WebAssets(Never);
 
 /// A running browser session; never constructed here.
 pub(crate) struct WebPlayback(Never);
+
+/// The number of a page of a browser session; never constructed here.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct WebPageId(Never);
 
 /// Diagnostics of a retired browser session; never constructed here.
 #[derive(Debug)]
@@ -179,14 +183,19 @@ impl WebPlayback {
         match config.0 {}
     }
     pub(crate) fn bind_gpu(&self, _gpu: &Arc<wlr_render::Gpu>) {}
-    pub(crate) fn surface_pointer(
-        &mut self,
-        event: wlr_platform::SurfacePointerEvent,
-    ) -> Result<()> {
-        let _ = event;
+    pub(crate) fn first_page(&self) -> WebPageId {
         match self.0 {}
     }
-    pub(crate) fn cancel_surface_pointer(&mut self) -> Result<()> {
+    pub(crate) fn surface_pointer(
+        &mut self,
+        page: WebPageId,
+        event: wlr_platform::SurfacePointerEvent,
+    ) -> Result<()> {
+        let _ = (page, event);
+        match self.0 {}
+    }
+    pub(crate) fn cancel_surface_pointer(&mut self, page: WebPageId) -> Result<()> {
+        let _ = page;
         match self.0 {}
     }
     pub(crate) fn attach_group(&mut self, group: crate::audio::GroupClient) {
@@ -205,7 +214,7 @@ impl WebPlayback {
     }
     pub(crate) fn update_managed(
         &mut self,
-        submitted: Option<wlr_web::CefActivationReceipt>,
+        submitted: impl Fn(WebPageId) -> Option<wlr_web::CefActivationReceipt>,
     ) -> Result<()> {
         let _ = submitted;
         match self.0 {}
@@ -221,49 +230,69 @@ impl WebPlayback {
         let _ = paused;
         match self.0 {}
     }
-    pub(crate) fn desktop_presentation_allowed(&self) -> bool {
+    pub(crate) fn desktop_presentation_allowed(&self, page: WebPageId) -> Result<bool> {
+        let _ = page;
         match self.0 {}
     }
-    pub(crate) fn upload_region(&mut self, frame: &OwnedPaint) -> Option<[u32; 4]> {
-        let _ = frame;
+    pub(crate) fn upload_region(
+        &mut self,
+        page: WebPageId,
+        frame: &OwnedPaint,
+    ) -> Result<Option<[u32; 4]>> {
+        let _ = (page, frame);
         match self.0 {}
     }
     pub(crate) fn record_renderer_upload(
         &mut self,
+        page: WebPageId,
         frame: &mut OwnedPaint,
         bytes: u64,
         work: Duration,
-    ) {
-        let _ = (frame, bytes, work);
+    ) -> Result<()> {
+        let _ = (page, frame, bytes, work);
         match self.0 {}
     }
-    pub(crate) fn has_frame(&self) -> bool {
+    pub(crate) fn has_frame(&self, page: WebPageId) -> Result<bool> {
+        let _ = page;
         match self.0 {}
     }
     pub(crate) fn staged_receipt(
         &self,
-    ) -> Option<(
-        wlr_web::CefFrameIdentity,
-        u64,
-        Option<wlr_web::CefActivationReceipt>,
-    )> {
+        page: WebPageId,
+    ) -> Result<
+        Option<(
+            wlr_web::CefFrameIdentity,
+            u64,
+            Option<wlr_web::CefActivationReceipt>,
+        )>,
+    > {
+        let _ = page;
         match self.0 {}
     }
-    pub(crate) fn document_state(&self) -> Option<wlr_web::CefDocumentState> {
+    pub(crate) fn document_state(
+        &self,
+        page: WebPageId,
+    ) -> Result<Option<wlr_web::CefDocumentState>> {
+        let _ = page;
         match self.0 {}
     }
-    pub(crate) fn activation_state(&self) -> Option<wlr_web::CefActivationState> {
+    pub(crate) fn activation_state(
+        &self,
+        page: WebPageId,
+    ) -> Result<Option<wlr_web::CefActivationState>> {
+        let _ = page;
         match self.0 {}
     }
-    pub(crate) fn recycle_paint(&mut self, paint: OwnedPaint) -> Result<()> {
-        let _ = paint;
+    pub(crate) fn recycle_paint(&mut self, page: WebPageId, paint: OwnedPaint) -> Result<()> {
+        let _ = (page, paint);
         match self.0 {}
     }
-    pub(crate) fn take_frame(&mut self) -> Option<OwnedPaint> {
+    pub(crate) fn take_frame(&mut self, page: WebPageId) -> Result<Option<OwnedPaint>> {
+        let _ = page;
         match self.0 {}
     }
-    pub(crate) fn resize_scaled(&mut self, viewport: CefViewport) -> Result<bool> {
-        let _ = viewport;
+    pub(crate) fn resize_scaled(&mut self, page: WebPageId, viewport: CefViewport) -> Result<bool> {
+        let _ = (page, viewport);
         match self.0 {}
     }
     pub(crate) fn settled_frame(&mut self, settle: Duration) -> Result<OwnedPaint> {

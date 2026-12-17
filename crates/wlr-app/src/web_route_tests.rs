@@ -349,11 +349,11 @@ fn paint(
     renderer: &mut wlr_render::FrameRenderer,
     cursor: &mut PaintCursor,
 ) -> Result<Option<Vec<u8>>> {
-    let Some(frame) = playback.take_frame() else {
+    let Some(frame) = playback.take_frame(playback.first_page())? else {
         return Ok(None);
     };
     anyhow::ensure!(
-        frame.generation == playback.generation
+        frame.generation == playback.pages.first_entry().generation
             && frame.sequence > cursor.sequence
             && frame.timestamp >= cursor.timestamp,
         "new current-generation authored paint required"
@@ -363,7 +363,7 @@ fn paint(
         timestamp: frame.timestamp,
     };
     renderer.upload(gpu, view(&frame)?)?;
-    playback.recycle_paint(frame)?;
+    playback.recycle_paint(playback.first_page(), frame)?;
     Ok(Some(renderer.capture(gpu, [128, 128])?))
 }
 fn live(playback: &WebPlayback, wire: u64) -> Result<()> {

@@ -75,7 +75,7 @@ fn monitor_listener_proof(startup_muted: bool) -> Result<()> {
         let mut renderer = wlr_render::FrameRenderer::new(&gpu, wgpu::TextureFormat::Rgba8Unorm)?;
         let first = playback.first_frame()?;
         renderer.upload(&gpu, view(&first)?)?;
-        playback.recycle_paint(first)?;
+        playback.recycle_paint(playback.first_page(), first)?;
         let black = renderer.capture(&gpu, [128, 128])?;
         anyhow::ensure!(
             black.as_chunks::<4>().0.iter().all(|p| p[..3] == [0, 0, 0]),
@@ -186,9 +186,9 @@ fn monitor_listener_proof(startup_muted: bool) -> Result<()> {
                         startup.as_millis()
                     );
                 }
-                if let Some(frame) = playback.take_frame() {
+                if let Some(frame) = playback.take_frame(playback.first_page())? {
                     renderer.upload(&gpu, view(&frame)?)?;
-                    playback.recycle_paint(frame)?;
+                    playback.recycle_paint(playback.first_page(), frame)?;
                     let pixels = renderer.capture(&gpu, [128, 128])?;
                     let observed = Instant::now();
                     let elapsed = observed.duration_since(launched);
@@ -500,11 +500,11 @@ fn prove_fault_isolated_from_paint(
             "operational fault unexpectedly changed authored wire generation"
         );
         if !resized {
-            playback.resize_scaled(wlr_web::CefViewport::new([129, 128], 120)?)?;
+            playback.resize_scaled(playback.first_page(), CefViewport::new([129, 128], 120)?)?;
             resized = true;
         }
-        if let Some(frame) = playback.take_frame() {
-            if frame.width == 129 && frame.generation == playback.generation {
+        if let Some(frame) = playback.take_frame(playback.first_page())? {
+            if frame.width == 129 && frame.generation == playback.pages.first_entry().generation {
                 renderer.upload(gpu, view(&frame)?)?;
                 let pixels = renderer.capture(gpu, [129, 128])?;
                 anyhow::ensure!(
@@ -517,7 +517,7 @@ fn prove_fault_isolated_from_paint(
                 );
                 painted = Some((frame.sequence, frame.generation));
             }
-            playback.recycle_paint(frame)?;
+            playback.recycle_paint(playback.first_page(), frame)?;
         }
 
         let snapshot = monitor.snapshot(Instant::now());

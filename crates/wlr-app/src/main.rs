@@ -785,9 +785,16 @@ fn run_wallpaper_group(
                 let mut renderer =
                     wlr_render::FrameRenderer::new(&gpu, wgpu::TextureFormat::Rgba8Unorm)?;
                 let paint = playback.settled_frame(web::capture_settle(time)?)?;
-                let uploaded =
-                    shared_host::upload_web_paint(&mut renderer, &gpu, &playback, &paint, None);
-                let recycled = playback.recycle_paint(paint);
+                let page = playback.first_page();
+                let uploaded = shared_host::upload_web_paint(
+                    &mut renderer,
+                    &gpu,
+                    &playback,
+                    page,
+                    &paint,
+                    None,
+                );
+                let recycled = playback.recycle_paint(page, paint);
                 uploaded?;
                 recycled?;
                 let pixels = renderer.capture(&gpu, requested_size)?;

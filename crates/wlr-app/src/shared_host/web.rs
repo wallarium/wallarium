@@ -12,7 +12,7 @@
 //! exact paint captured after the activation dispatch ([`Publisher`]).
 use super::producer::Cleanup;
 use crate::pointer_input::SurfaceAdmission;
-use crate::web::WebPlayback;
+use crate::web::{WebPageId, WebPlayback};
 use std::{
     path::Path,
     sync::{
@@ -79,11 +79,11 @@ struct ManagedWebIdentity {
 }
 
 impl ManagedWebIdentity {
-    fn of(playback: &WebPlayback) -> Self {
-        Self {
-            document: playback.document_state(),
-            activation: playback.activation_state(),
-        }
+    fn of(playback: &WebPlayback, page: WebPageId) -> Result<Self, RenderError> {
+        Ok(Self {
+            document: playback.document_state(page).map_err(input)?,
+            activation: playback.activation_state(page).map_err(input)?,
+        })
     }
 }
 
@@ -200,19 +200,20 @@ fn reject_ineligible_paint<I: Copy + PartialEq, R: Copy + PartialEq>(
     Ok(())
 }
 
-/// The document and activation state the browser reports, as publication
-/// inputs ([`Publisher::publication`]).
+/// The document and activation state the browser reports for `page`, as
+/// publication inputs ([`Publisher::publication`]).
 fn browser_publication(
     playback: &WebPlayback,
-) -> (Option<(wlr_web::CefFrameIdentity, u64)>, WebPublication) {
-    let document = match playback.document_state() {
+    page: WebPageId,
+) -> Result<(Option<(wlr_web::CefFrameIdentity, u64)>, WebPublication), RenderError> {
+    let document = match playback.document_state(page).map_err(input)? {
         Some(wlr_web::CefDocumentState::Ready {
             identity,
             through_sequence,
         }) => Some((identity, through_sequence)),
         _ => None,
     };
-    let activation = match playback.activation_state() {
+    let activation = match playback.activation_state(page).map_err(input)? {
         Some(wlr_web::CefActivationState::NoListenerReady {
             identity,
             through_sequence,
@@ -227,19 +228,23 @@ fn browser_publication(
         },
         _ => PagePublication::Pending,
     };
-    (document, activation)
+    Ok((document, activation))
 }
 
-/// The paint captured after the activation dispatch, as an upload receipt.
-fn captured_receipt(playback: &WebPlayback) -> Option<WebPaintReceipt> {
-    match playback.activation_state() {
+/// The paint of `page` captured after the activation dispatch, as an upload
+/// receipt.
+fn captured_receipt(
+    playback: &WebPlayback,
+    page: WebPageId,
+) -> Result<Option<WebPaintReceipt>, RenderError> {
+    Ok(match playback.activation_state(page).map_err(input)? {
         Some(wlr_web::CefActivationState::Captured(receipt)) => Some(PublicationReceipt {
             identity: receipt.frame_identity(),
             sequence: receipt.sequence(),
             capture: Some(receipt),
         }),
         _ => None,
-    }
+    })
 }
 
 /// Publication state of a managed Web source, without browser or GPU: what
@@ -441,6 +446,8 @@ fn web_measurement_identity(
 pub(super) struct WebProducer {
     renderer: FrameRenderer,
     playback: Box<WebPlayback>,
+    /// The page of `playback` this producer shows.
+    page: WebPageId,
     admission: WebAdmission,
     pointer: SurfaceAdmission,
     uploads: u64,
@@ -511,6 +518,7 @@ impl WebProducer {
     ) -> Self {
         Self {
             renderer,
+            page: playback.first_page(),
             playback: Box::new(playback),
             admission: Admission::new(managed),
             pointer: SurfaceAdmission::default(),
@@ -524,70 +532,91 @@ impl WebProducer {
     /// Services the browser once. Returns whether the source changed: a new
     /// paint was staged or the publication identity moved.
     pub(super) fn update(&mut self) -> Result<bool, RenderError> {
-        let before = self.playback.staged_receipt();
+        let page = self.page;
+        let before = self.playback.staged_receipt(page).map_err(input)?;
         match &self.admission {
-            Admission::Managed(publisher) => self.playback.update_managed(publisher.activated()),
+            Admission::Managed(publisher) => self.playback.update_managed(|updated| {
+                if updated == page {
+                    publisher.activated()
+                } else {
+                    None
+                }
+            }),
             Admission::Ordinary { .. } => self.playback.update(),
         }
         .map_err(input)?;
         if self.desktop_paused {
             return Ok(false);
         }
-        let staged =
-            |playback: &WebPlayback| playback.has_frame() && playback.staged_receipt() != before;
-        let Admission::Managed(publisher) = &mut self.admission else {
-            return Ok(staged(&self.playback));
+        let staged = |playback: &WebPlayback| -> Result<bool, RenderError> {
+            Ok(playback.has_frame(page).map_err(input)?
+                && playback.staged_receipt(page).map_err(input)? != before)
         };
-        let changed = publisher.observe(ManagedWebIdentity::of(&self.playback));
-        let (document, activation) = browser_publication(&self.playback);
+        let Admission::Managed(publisher) = &mut self.admission else {
+            return staged(&self.playback);
+        };
+        let changed = publisher.observe(ManagedWebIdentity::of(&self.playback, page)?);
+        let (document, activation) = browser_publication(&self.playback, page)?;
         if matches!(
             publisher.publication(document, activation),
             PagePublication::Pending
         ) {
             // Pending/older paints are expected while a new capture is being
             // published. Return the credit and keep the active canvas.
-            if let Some(paint) = self.playback.take_frame() {
-                self.playback.recycle_paint(paint).map_err(input)?;
+            if let Some(paint) = self.playback.take_frame(page).map_err(input)? {
+                self.playback.recycle_paint(page, paint).map_err(input)?;
             }
             return Ok(changed);
         }
-        Ok(changed || staged(&self.playback))
+        Ok(changed || staged(&self.playback)?)
     }
 
     /// Ready to present: the browser confirmed its activity after a resume,
     /// and the canvas or the staged paint shows the current publication.
     pub(super) fn prepared_for_activation(&self) -> bool {
-        if !self.playback.desktop_presentation_allowed() {
-            return false;
+        // An unknown page is not ready. It cannot first appear here: the same
+        // pass already ran `update`, where it failed the source.
+        self.activation_readiness().unwrap_or(false)
+    }
+
+    fn activation_readiness(&self) -> Result<bool, RenderError> {
+        let page = self.page;
+        if !self
+            .playback
+            .desktop_presentation_allowed(page)
+            .map_err(input)?
+        {
+            return Ok(false);
         }
-        match &self.admission {
-            Admission::Ordinary { canvas } => canvas.is_some() || self.playback.has_frame(),
+        Ok(match &self.admission {
+            Admission::Ordinary { canvas } => {
+                canvas.is_some() || self.playback.has_frame(page).map_err(input)?
+            }
             Admission::Managed(publisher) => {
-                let (document, activation) = browser_publication(&self.playback);
-                let staged = self
-                    .playback
-                    .staged_receipt()
-                    .map(|(identity, sequence, capture)| PublicationReceipt {
+                let (document, activation) = browser_publication(&self.playback, page)?;
+                let staged = self.playback.staged_receipt(page).map_err(input)?.map(
+                    |(identity, sequence, capture)| PublicationReceipt {
                         identity,
                         sequence,
                         capture,
-                    });
+                    },
+                );
                 publisher.ready(publisher.publication(document, activation), staged)
             }
-        }
+        })
     }
 
     /// Uploads the staged paint, if any, and returns the publication every
     /// present composes. `None` once no presentable upload remains (a
     /// rejected paint left no valid canvas): the source is not ready.
     pub(super) fn produce(&mut self, gpu: &Gpu) -> Result<Option<Publication>, RenderError> {
-        if let Some(paint) = self.playback.take_frame() {
+        if let Some(paint) = self.playback.take_frame(self.page).map_err(input)? {
             self.upload(gpu, paint)?;
         }
         let ready = match &self.admission {
             Admission::Ordinary { canvas } => canvas.is_some(),
             Admission::Managed(publisher) => {
-                let (document, activation) = browser_publication(&self.playback);
+                let (document, activation) = browser_publication(&self.playback, self.page)?;
                 publisher.ready(publisher.publication(document, activation), None)
             }
         };
@@ -601,26 +630,31 @@ impl WebProducer {
             capture: paint.activation_receipt(),
         });
         let playback = &mut self.playback;
+        let page = self.page;
         if let Admission::Managed(publisher) = &mut self.admission {
-            let (document, activation) = browser_publication(playback);
+            let (document, activation) = browser_publication(playback, page)?;
             let publication = publisher.publication(document, activation);
             if !publication_ready(publication, provenance) {
                 reject_ineligible_paint(publication, &mut publisher.uploaded, || {
-                    playback.recycle_paint(paint).map_err(input)
+                    playback.recycle_paint(page, paint).map_err(input)
                 })?;
                 return Ok(());
             }
         }
         let started = Instant::now();
-        let region = playback.upload_region(&paint);
-        let uploaded = upload_web_paint(&mut self.renderer, gpu, playback, &paint, region);
-        if let Ok(bytes) = uploaded {
-            playback.record_renderer_upload(&mut paint, bytes, started.elapsed());
-        }
+        let region = playback.upload_region(page, &paint).map_err(input)?;
+        let uploaded = upload_web_paint(&mut self.renderer, gpu, playback, page, &paint, region);
+        let recorded = match &uploaded {
+            Ok(bytes) => playback
+                .record_renderer_upload(page, &mut paint, *bytes, started.elapsed())
+                .map_err(input),
+            Err(_) => Ok(()),
+        };
         // The GPU slot-to-canvas copy has been submitted before this ACK. The copy
         // worker uses the same queue, so a subsequent slot write follows that read.
-        let recycled = playback.recycle_paint(paint).map_err(input);
+        let recycled = playback.recycle_paint(page, paint).map_err(input);
         uploaded?;
+        recorded?;
         recycled?;
         self.uploads = self.uploads.saturating_add(1);
         self.statistics.productions = self.statistics.productions.saturating_add(1);
@@ -648,7 +682,9 @@ impl WebProducer {
         if let Admission::Managed(publisher) = &mut self.admission {
             publisher.presented(
                 accepted,
-                captured_receipt(&self.playback),
+                // An unknown page has no capture. It cannot first appear
+                // here: the pass that presented already ran `update`.
+                captured_receipt(&self.playback, self.page).ok().flatten(),
                 self.renderer.publication() == Some(publication),
             );
         }
@@ -661,14 +697,15 @@ impl WebProducer {
         event: Option<wlr_platform::SurfaceInputEvent>,
     ) -> Result<(), RenderError> {
         let playback = &mut self.playback;
+        let page = self.page;
         let result = match event {
             None => {
                 self.pointer.withdraw();
-                playback.cancel_surface_pointer()
+                playback.cancel_surface_pointer(page)
             }
             Some(wlr_platform::SurfaceInputEvent::Geometry(geometry)) => {
                 if self.pointer.geometry(geometry) {
-                    playback.cancel_surface_pointer()
+                    playback.cancel_surface_pointer(page)
                 } else {
                     Ok(())
                 }
@@ -677,7 +714,7 @@ impl WebProducer {
                 if !self.pointer.accept(&event) {
                     return Ok(());
                 }
-                let result = playback.surface_pointer(event);
+                let result = playback.surface_pointer(page, event);
                 if matches!(
                     event.kind,
                     wlr_platform::SurfacePointerKind::Cancel {
@@ -698,7 +735,10 @@ impl WebProducer {
     /// A physical-only change keeps the canvas.
     pub(super) fn surface_size(&mut self, size: SurfaceSize) -> Result<bool, RenderError> {
         let viewport = crate::web::surface_viewport(size).map_err(input)?;
-        let changed = self.playback.resize_scaled(viewport).map_err(input)?;
+        let changed = self
+            .playback
+            .resize_scaled(self.page, viewport)
+            .map_err(input)?;
         self.admission.surface_resized(changed);
         if changed {
             crate::web::report_scaled_viewport(size, viewport);
@@ -789,16 +829,18 @@ fn retire_browser(
     })
 }
 
-/// Copies a leased Web paint into the renderer canvas before the caller recycles it.
+/// Copies a Web paint leased from `page` into the renderer canvas before the
+/// caller recycles it.
 pub(crate) fn upload_web_paint(
     renderer: &mut FrameRenderer,
     gpu: &Gpu,
     playback: &WebPlayback,
+    page: WebPageId,
     paint: &wlr_web::OwnedPaint,
     region: Option<[u32; 4]>,
 ) -> Result<u64, RenderError> {
     #[cfg(not(target_os = "linux"))]
-    let _ = playback;
+    let _ = (playback, page);
 
     upload_paint(
         renderer,
@@ -808,7 +850,7 @@ pub(crate) fn upload_web_paint(
         #[cfg(target_os = "linux")]
         paint.gpu_slot(),
         #[cfg(target_os = "linux")]
-        |slot| playback.gpu_slot_texture(slot),
+        |slot| playback.gpu_slot_texture(page, slot),
     )
 }
 

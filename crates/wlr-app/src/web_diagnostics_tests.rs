@@ -16,8 +16,11 @@ pub(super) fn empty_playback() -> WebPlayback {
         }),
         retired_packet: None,
         diagnostics_finalized: false,
-        pointer: crate::pointer_input::Interaction::default(),
-        pointer_target: None,
+        pages: WebPages::new(WebPage::new(
+            CefViewId::FIRST,
+            CefViewport::new([2, 2], 120).unwrap(),
+            1,
+        )),
         trace: Some(WebTrace::new(Instant::now())),
         session: None,
         gpu_frames: None,
@@ -26,10 +29,6 @@ pub(super) fn empty_playback() -> WebPlayback {
         recovery_requested: false,
         restarts: CefRestarts::default(),
         cleanup_failure: None,
-        viewport: CefViewport::new([2, 2], 120).unwrap(),
-        generation: 1,
-        staged: None,
-        uploaded: None,
         spectrum: SpectrumForwarding::default(),
         monitor: None,
         monitor_health: crate::audio::MonitorHealth::default(),
@@ -126,7 +125,8 @@ fn held_stderr_trace_child() {
         let trace = playback.trace.as_mut().unwrap();
         trace.emitted = Instant::now() - Duration::from_secs(6);
         trace.updates = trace.updates.saturating_add(1);
-        trace.emit(playback.viewport, playback.generation, false);
+        let page = playback.pages.first_entry();
+        trace.emit(page.viewport, page.generation, false);
         playback
             .diagnostics
             .warning("retained warning, not a stderr write".into());
@@ -272,45 +272,47 @@ fn desktop_policy_web_requires_matching_live_session_active_ack_and_replays_reco
     use wlr_web::{CefBrowserActivity as Request, CefBrowserActivityStatus as Status};
     let mut a = DesktopActivity::default();
     let b = DesktopActivity::default();
+    // The request page `a` last submitted.
+    let mut sent = None;
     assert_eq!(
-        a.request(1),
+        a.request(sent, 1),
         None,
         "disabled policy does not touch legacy/default transport"
     );
     a.set(true);
-    assert_eq!(a.request(1), Some(Request::Paused));
-    a.sent = Some((1, true));
+    assert_eq!(a.request(sent, 1), Some(Request::Paused));
+    sent = Some((1, true));
     assert!(
-        !a.active(1, Status::Active),
+        !a.active(sent, 1, Status::Active),
         "old active observation cannot satisfy a desired pause"
     );
-    assert!(!a.active(1, Status::Pausing));
-    assert!(!a.active(1, Status::Paused));
+    assert!(!a.active(sent, 1, Status::Pausing));
+    assert!(!a.active(sent, 1, Status::Paused));
     assert!(
-        b.active(2, Status::Active),
+        b.active(None, 2, Status::Active),
         "other browser remains independent"
     );
     a.set(false);
     assert!(
-        !a.active(1, Status::Active),
+        !a.active(sent, 1, Status::Active),
         "request has not reached this session yet"
     );
-    assert_eq!(a.request(1), Some(Request::Active));
-    a.sent = Some((1, false));
-    assert!(!a.active(1, Status::Resuming));
+    assert_eq!(a.request(sent, 1), Some(Request::Active));
+    sent = Some((1, false));
+    assert!(!a.active(sent, 1, Status::Resuming));
     assert!(
-        a.active(1, Status::Active),
+        a.active(sent, 1, Status::Active),
         "post-poll matching Active may admit the sole fresh static paint"
     );
     assert!(
-        !a.active(2, Status::Active),
+        !a.active(sent, 2, Status::Active),
         "old session cache is not an applied receipt for replacement"
     );
-    assert_eq!(a.request(2), Some(Request::Active));
+    assert_eq!(a.request(sent, 2), Some(Request::Active));
     a.set(true);
-    a.sent = Some((2, true));
+    sent = Some((2, true));
     assert_eq!(
-        a.request(3),
+        a.request(sent, 3),
         Some(Request::Paused),
         "recovered browser inherits current pause before source polling"
     );
