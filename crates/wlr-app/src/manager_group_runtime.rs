@@ -1482,15 +1482,7 @@ impl GroupWorker {
         } else {
             #[cfg(all(test, target_os = "linux"))]
             runtime_tests::observe_root_stop_write(&self.worker);
-            self.worker
-                .command_until("stop", deadline)
-                .or_else(|error| {
-                    if peer_gone(&error) {
-                        Ok(())
-                    } else {
-                        Err(error)
-                    }
-                })
+            self.worker.stop_command_until(deadline)
         };
         let result = crate::web::finish(signal, command);
         if let Err(error) = &result {

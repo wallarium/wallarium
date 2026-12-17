@@ -1944,6 +1944,21 @@ impl Worker {
     fn command(&mut self, command: &str) -> Result<()> {
         self.command_until(command, Instant::now() + Duration::from_secs(5))
     }
+    /// Send `stop` to a worker whose channel was open when its stop began. A
+    /// peer that hung up since (EPIPE/ECONNRESET: the stop signal sent just
+    /// before, or its own retirement, ended it) has retired, not failed; its
+    /// exit and receipts still have to prove that retirement (decisions
+    /// `groups/stop-self-removed-root-not-failure`,
+    /// `manager/stop-to-gone-worker-not-failure`).
+    fn stop_command_until(&mut self, deadline: Instant) -> Result<()> {
+        self.command_until("stop", deadline).or_else(|error| {
+            if group_runtime::peer_gone(&error) {
+                Ok(())
+            } else {
+                Err(error)
+            }
+        })
+    }
     fn command_until(&mut self, command: &str, deadline: Instant) -> Result<()> {
         let result = send_until(
             &mut self.stream,
@@ -7357,7 +7372,13 @@ fn request_worker_stop(worker: &mut Worker, drained: Result<()>) -> Result<()> {
         worker.deadline = Some(stop_by);
     }
     let signal = worker.owned.request_stop();
-    let command = worker.command("stop");
+    // A worker that hung up before this stop began left on its own while it
+    // should have run: the failed write is its output's fault.
+    let command = if worker.closed {
+        worker.command("stop")
+    } else {
+        worker.stop_command_until(Instant::now() + Duration::from_secs(5))
+    };
     let result = crate::web::finish(crate::web::finish(drained, signal), command);
     worker.stop_error = result.as_ref().err().map(bounded);
     result

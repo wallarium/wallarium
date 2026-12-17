@@ -1217,12 +1217,20 @@ fn stop_and_poll_errors_from_a_stale_separate_process_do_not_fail_the_new_assign
     });
     let superseded = fixture.server().rejections.owed("A").unwrap();
 
-    // Reject the Stop write while leaving the worker's receipt side usable.
-    peer.shutdown(Shutdown::Read).unwrap();
+    // The Stop fails on a receipt for another request, drained before the
+    // write; the worker's receipt side stays usable.
+    send(
+        &mut peer,
+        &json!({"event":"retired","request":ticket.request + 1,"clean":true}),
+    )
+    .unwrap();
     let revision = set_assignment_a(fixture.server(), shown.clone());
     let worker = fixture.server().candidates.get_mut("A").unwrap();
     assert_eq!(worker.stage, Stage::Retiring);
-    assert!(worker.stop_error.is_some(), "Stop could not be written");
+    assert!(
+        worker.stop_error.is_some(),
+        "Stop observed a foreign receipt"
+    );
     // A later observation fails too, before reading the clean receipt.
     send(
         &mut peer,

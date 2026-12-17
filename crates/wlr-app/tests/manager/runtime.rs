@@ -1115,6 +1115,29 @@ fn fenced_active_stop_rearms_the_grace_deadline() {
     }
 }
 
+/// The stop signal can end a worker after the stop drained its channel and
+/// before its `stop` command is written: the write then meets a peer that no
+/// longer receives. That is the worker's retirement, not a failure of the
+/// output (decision `manager/stop-to-gone-worker-not-failure`). A peer that
+/// shut its receiving side gives the stop exactly that view: an open channel
+/// when it drains, a refused write after the signal.
+#[test]
+fn stopping_a_worker_that_hangs_up_after_the_signal_retires_it_without_failure() {
+    let mut fixture = Fixture::new();
+    let (mut worker, peer) = fixture.hung_worker("A");
+    peer.shutdown(std::net::Shutdown::Read).unwrap();
+    let mut failures = OutputFailures::default();
+    stop_output_worker(&mut worker, &mut failures);
+    assert_eq!(failures.failures, BTreeMap::new());
+    assert_eq!(
+        failures.workers.get("A"),
+        Some(&BTreeSet::from([worker.ticket.request]))
+    );
+    assert_eq!(worker.stage, Stage::Retiring);
+    assert!(worker.stop_error.is_none());
+    assert!(!worker.closed);
+}
+
 fn kill_deadline(worker: &Worker) -> Instant {
     let WorkerStop::Requested { kill_at } = worker.stop else {
         panic!("worker stop must be pending");
