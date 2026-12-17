@@ -113,8 +113,16 @@ impl RecordedWorker {
         fixture
     }
 
+    /// Recycling by age is tested on its own
+    /// (`an_aged_worker_recycles_before_its_next_request`); everywhere else a
+    /// lifetime longer than any test run keeps it out of the process counts,
+    /// however slowly a loaded machine serves the requests.
     fn launcher(&self) -> ShaderWorkerLauncher<'_> {
-        ShaderWorkerLauncher::new(&self.executable)
+        self.launcher_with_lifetime(Duration::from_secs(24 * 60 * 60))
+    }
+
+    fn launcher_with_lifetime(&self, lifetime: Duration) -> ShaderWorkerLauncher<'_> {
+        ShaderWorkerLauncher::with_worker_lifetime(&self.executable, lifetime)
     }
 
     fn pids(&self) -> Vec<Pid> {
@@ -243,6 +251,25 @@ fn worker_recycles_before_the_257th_request() {
             CompileResponse::Prepared(Err(_))
         ));
     }
+    let first = recorded.pids();
+    assert_eq!(first.len(), 1);
+    assert!(matches!(
+        transact(&launcher, &request),
+        CompileResponse::Prepared(Err(_))
+    ));
+    assert_eq!(recorded.pids().len(), 2);
+    assert_reaped(&first);
+}
+
+#[test]
+fn an_aged_worker_recycles_before_its_next_request() {
+    let recorded = RecordedWorker::new(Startup::Serve);
+    let launcher = recorded.launcher_with_lifetime(Duration::ZERO);
+    let request = CompileRequest::Prepare(rejected_source());
+    assert!(matches!(
+        transact(&launcher, &request),
+        CompileResponse::Prepared(Err(_))
+    ));
     let first = recorded.pids();
     assert_eq!(first.len(), 1);
     assert!(matches!(

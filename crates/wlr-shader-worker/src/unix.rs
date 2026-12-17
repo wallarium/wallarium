@@ -335,14 +335,22 @@ struct Worker {
     recycle_at: Instant,
 }
 
+/// How long a worker serves: the compiler is single-threaded, so age bounds
+/// CPU time from above. Recycle before reusing a worker with less than one
+/// request plus a second for rounding left under its lifetime CPU cap.
+fn worker_lifetime() -> Duration {
+    Duration::from_secs(cpu_cap().saturating_sub(PROGRAM_SECONDS + 1))
+}
+
 impl Worker {
-    fn spawn(executable: &Path, slot: Slot, budget: &Budget<'_>) -> Result<Self, ShaderHostError> {
+    fn spawn(
+        executable: &Path,
+        slot: Slot,
+        lifetime: Duration,
+        budget: &Budget<'_>,
+    ) -> Result<Self, ShaderHostError> {
         budget.check().map_err(failed)?;
-        // The compiler is single-threaded, so age bounds CPU time from above.
-        // Recycle before reusing the worker with less than one request plus
-        // a second for rounding left under its lifetime cap.
-        let recycle_at =
-            Instant::now() + Duration::from_secs(cpu_cap().saturating_sub(PROGRAM_SECONDS + 1));
+        let recycle_at = Instant::now() + lifetime;
         let child = Supervised::spawn_piped(&mut command(executable), &PROFILE)
             .map_err(|value| failed(format!("shader worker spawn: {value}")))?;
         let mut worker = Self {
@@ -367,12 +375,17 @@ impl Worker {
         self.child.as_mut().expect("worker still owns its child")
     }
 
-    fn replace(mut self, executable: &Path, budget: &Budget<'_>) -> Result<Self, ShaderHostError> {
+    fn replace(
+        mut self,
+        executable: &Path,
+        lifetime: Duration,
+        budget: &Budget<'_>,
+    ) -> Result<Self, ShaderHostError> {
         let slot = self
             .slot
             .take()
             .expect("retired worker still holds its slot");
-        Self::spawn(executable, slot, budget)
+        Self::spawn(executable, slot, lifetime, budget)
     }
 
     fn exchange(
@@ -516,6 +529,8 @@ pub(crate) struct Pool {
     idle: Mutex<Idle>,
     capacity: Arc<Capacity>,
     max_workers: usize,
+    /// Age at which a worker is recycled before its next request.
+    worker_lifetime: Duration,
 }
 
 fn pool_worker_count(affinity_cpus: Option<usize>, available: usize) -> usize {
@@ -527,6 +542,12 @@ fn pool_worker_count(affinity_cpus: Option<usize>, available: usize) -> usize {
 
 impl Default for Pool {
     fn default() -> Self {
+        Self::with_worker_lifetime(worker_lifetime())
+    }
+}
+
+impl Pool {
+    pub(crate) fn with_worker_lifetime(worker_lifetime: Duration) -> Self {
         let cpus = wlr_cpu::worker_set(MAX_WORKERS).cpus;
         let available = std::thread::available_parallelism().map_or(1, |count| count.get());
         let max_workers = pool_worker_count(cpus.as_ref().map(Vec::len), available);
@@ -534,11 +555,10 @@ impl Default for Pool {
             idle: Mutex::default(),
             capacity: Arc::default(),
             max_workers,
+            worker_lifetime,
         }
     }
-}
 
-impl Pool {
     pub(crate) fn max_workers(&self) -> usize {
         self.max_workers
     }
@@ -562,7 +582,7 @@ impl Pool {
                     release_on_drop: true,
                 };
                 drop(idle);
-                return Worker::spawn(executable, slot, budget);
+                return Worker::spawn(executable, slot, self.worker_lifetime, budget);
             }
             let _wait = self
                 .capacity
@@ -611,9 +631,11 @@ impl Pool {
 
         let mut worker = self.checkout(executable, &budget)?;
         if worker.recycle() {
-            worker = worker
-                .stop("shader worker recycle")?
-                .replace(executable, &budget)?;
+            worker = worker.stop("shader worker recycle")?.replace(
+                executable,
+                self.worker_lifetime,
+                &budget,
+            )?;
         }
         // A fresh worker already gives the request its own process, exactly as
         // a one-shot child did; only a reused worker earns one fresh retry.
@@ -659,7 +681,7 @@ impl Pool {
                 );
             }
             retry = false;
-            worker = worker.replace(executable, &budget)?;
+            worker = worker.replace(executable, self.worker_lifetime, &budget)?;
         }
     }
 

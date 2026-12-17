@@ -47,6 +47,21 @@ impl<'a> ShaderWorkerLauncher<'a> {
         }
     }
 
+    /// A launcher whose workers are recycled once they are `lifetime` old
+    /// instead of at the age that bounds their CPU time, so a test decides
+    /// whether recycling by age applies, however fast the machine runs it.
+    #[cfg(all(
+        feature = "test-support",
+        any(target_os = "linux", target_os = "macos")
+    ))]
+    #[must_use]
+    pub fn with_worker_lifetime(executable: &'a Path, lifetime: std::time::Duration) -> Self {
+        Self {
+            executable,
+            pool: unix::Pool::with_worker_lifetime(lifetime),
+        }
+    }
+
     /// The exact trusted executable path this launcher spawns.
     #[must_use]
     pub fn executable(&self) -> &'a Path {
