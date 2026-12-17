@@ -1,6 +1,6 @@
 pkgbase = wallarium-bin
 	pkgdesc = Live wallpaper engine for Wayland (Wallpaper Engine scenes, video and web wallpapers), prebuilt
-	pkgver = 0.0.2
+	pkgver = 0.0.3
 	pkgrel = 1
 	url = https://github.com/wallarium/wallarium
 	install = wallarium.install
@@ -26,7 +26,7 @@ pkgbase = wallarium-bin
 	conflicts = wallarium-git
 	options = !strip
 	options = !debug
-	source = wallarium-0.0.2-x86_64-linux.tar.zst::https://github.com/wallarium/wallarium/releases/download/v0.0.2/wallarium-0.0.2-x86_64-linux.tar.zst
-	sha256sums = b30b59c82c730f4af8d065b0784b6dca8f9715364d2a79e1bdd42f39e298157d
+	source = wallarium-0.0.3-x86_64-linux.tar.zst::https://github.com/wallarium/wallarium/releases/download/v0.0.3/wallarium-0.0.3-x86_64-linux.tar.zst
+	sha256sums = 27e768342fb1f1f1fb419e93a900e601af374001aefa343b331fc3bde106bb0a
 
 pkgname = wallarium-bin
