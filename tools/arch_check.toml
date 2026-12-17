@@ -97,6 +97,12 @@ debt = "web-cef-launch-supervised"
 
 [[exception]]
 check = "spawn"
+path = "crates/wlr-web/src/cef_session_fixture.rs"
+reason = "The test-support fixture starts a stand-in helper (cat) that the fixture instance owns as its helper Child, as the session owns the CEF helper; the product never builds this module."
+debt = "web-cef-launch-supervised"
+
+[[exception]]
+check = "spawn"
 path = "crates/wlr-web/src/cef_session.rs"
 reason = "The session launches the prepared CEF helper command directly and tracks its scope."
 debt = "web-cef-launch-supervised"

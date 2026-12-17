@@ -946,6 +946,27 @@ pub(crate) fn viewport_control(
     data
 }
 
+#[cfg(target_os = "linux")]
+/// Reads the viewport and generation of the `WLVP` at the head of `control`;
+/// `None` until all of it has arrived.
+pub(crate) fn viewport_request(
+    control: &[u8],
+) -> Result<Option<(crate::CefViewport, u64)>, WebError> {
+    let Some(data) = control.first_chunk::<VIEWPORT_BYTES>() else {
+        return Ok(None);
+    };
+    let u32_at =
+        |at: usize| u32::from_le_bytes([data[at], data[at + 1], data[at + 2], data[at + 3]]);
+    let invalid = WebError::Limit("invalid scaled CEF viewport control");
+    if &data[..4] != b"WLVP" || u32_at(24) != 2 || u32_at(32) != 0 {
+        return Err(invalid);
+    }
+    let viewport =
+        crate::CefViewport::new([u32_at(8), u32_at(12)], u32_at(28)).map_err(|_| invalid)?;
+    let generation = u64::from_le_bytes(data[16..24].try_into().expect("fixed viewport control"));
+    Ok(Some((viewport, generation)))
+}
+
 fn instance_control(magic: &[u8; 4]) -> [u8; INSTANCE_CONTROL_BYTES] {
     let mut data = [0; INSTANCE_CONTROL_BYTES];
     data[..4].copy_from_slice(magic);
@@ -1198,6 +1219,24 @@ mod tests {
             Header::decode(&old).is_err(),
             "no previous protocol version"
         );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn viewport_request_reads_what_the_host_writes_and_rejects_other_versions() {
+        let viewport = crate::CefViewport::new([320, 200], 180).unwrap();
+        let control = viewport_control(CefViewId::FIRST, viewport, 7);
+        assert_eq!(viewport_request(&control).unwrap(), Some((viewport, 7)));
+        assert_eq!(
+            viewport_request(&control[..VIEWPORT_BYTES - 1]).unwrap(),
+            None
+        );
+        let mut other_version = control;
+        other_version[24] = 3;
+        assert!(viewport_request(&other_version).is_err());
+        let mut trailing = control;
+        trailing[32] = 1;
+        assert!(viewport_request(&trailing).is_err());
     }
 
     #[cfg(target_os = "linux")]

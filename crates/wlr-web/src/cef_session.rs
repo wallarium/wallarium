@@ -7,6 +7,9 @@ use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+#[cfg(feature = "test-support")]
+#[path = "cef_session_fixture.rs"]
+mod fixture;
 #[cfg(test)]
 #[path = "cef_launch_command_tests.rs"]
 mod launch_command_tests;
@@ -25,6 +28,8 @@ mod retirement_diagnostics_tests;
 #[cfg(test)]
 #[path = "cef_trace_backpressure_tests.rs"]
 mod trace_backpressure_tests;
+#[cfg(feature = "test-support")]
+pub use fixture::CefHelperFixture;
 
 use rustix::fs::OFlags;
 

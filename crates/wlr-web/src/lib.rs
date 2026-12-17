@@ -202,6 +202,8 @@ pub use cef_ipc::GpuSlot;
 
 #[cfg(target_os = "linux")]
 mod cef_session;
+#[cfg(all(target_os = "linux", feature = "test-support"))]
+pub use cef_session::CefHelperFixture;
 #[cfg(target_os = "linux")]
 pub use cef_session::{
     CefConfig, CefInstance, CefPoll, CefRecovery, CefRecoveryPoll, CefRecoveryReason,

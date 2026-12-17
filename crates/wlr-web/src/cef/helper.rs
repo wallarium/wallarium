@@ -5065,24 +5065,15 @@ impl ViewLoop {
 
     /// `WLVP`: a scaled viewport.
     fn viewport_control(&mut self, control: &[u8], fault: &mut LoopFault<'_>) -> ControlStep {
-        if control.len() < cef_ipc::VIEWPORT_BYTES {
-            return ControlStep::Wait;
-        }
-        let data = &control[..cef_ipc::VIEWPORT_BYTES];
-        let u32_at = |at| u32::from_le_bytes([data[at], data[at + 1], data[at + 2], data[at + 3]]);
-        let extent = [u32_at(8), u32_at(12)];
-        let scale = u32_at(28);
-        let Some(viewport) = crate::CefViewport::new(extent, scale)
-            .ok()
-            .filter(|_| u32_at(24) == 2 && u32_at(32) == 0)
-        else {
-            fault.replace(WebError::Limit("invalid scaled CEF viewport control"));
-            return ControlStep::Reject;
+        let (viewport, generation) = match cef_ipc::viewport_request(control) {
+            Ok(Some(request)) => request,
+            Ok(None) => return ControlStep::Wait,
+            Err(error) => {
+                fault.replace(error);
+                return ControlStep::Reject;
+            }
         };
-        let mut generation = [0; 8];
-        generation.copy_from_slice(&data[16..24]);
-        self.view
-            .resize_view(viewport, u64::from_le_bytes(generation));
+        self.view.resize_view(viewport, generation);
         self.frames.discard_unpublished();
         with_host(&self.view, |host| {
             // SAFETY: live retained browser host on its CEF UI thread; screen

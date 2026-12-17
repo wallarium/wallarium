@@ -2684,6 +2684,50 @@ mod tests {
         assert_eq!(entry.generation, generation);
     }
 
+    /// Recovery reopens the page on the recreated browser: the page keeps its
+    /// number and the viewport it got while the browser recovered, its view
+    /// becomes the first view of the new instance, the helper receives that
+    /// viewport, and the page takes the generation of the new view.
+    #[test]
+    fn recovery_reopens_the_page_on_the_recreated_browser() {
+        let mut playback = super::diagnostic_tests::empty_playback();
+        playback.session = Some(CefInstance::recoverable_fixture(
+            wlr_web::CefRecoveryReason::ProcessExited,
+        ));
+        let page = playback.first_page();
+        playback
+            .request_recovery(wlr_web::WebError::Stopped)
+            .unwrap();
+        let viewport = CefViewport::new([4, 4], 120).unwrap();
+        assert!(playback.resize_scaled(page, viewport).unwrap());
+        // The restart came due and the relaunch succeeded.
+        let (recovery, mut helper) =
+            CefRecovery::relaunched_fixture(&mut playback.session).unwrap();
+        playback.recovery = Some(recovery);
+
+        playback.update().unwrap();
+
+        assert!(!playback.recovery_requested);
+        assert_eq!(playback.first_page(), page);
+        let entry = playback.pages.get(page).unwrap();
+        assert_eq!(entry.view, CefViewId::FIRST);
+        assert_eq!(entry.viewport, viewport);
+        let session = playback.session.as_ref().unwrap();
+        assert_eq!(session.epoch(), 1);
+        let view = session.view(CefViewId::FIRST).unwrap();
+        assert_eq!(entry.generation, view.generation());
+        assert_eq!(
+            entry.generation,
+            (1 << 32) | 2,
+            "the first resize of the epoch-1 view"
+        );
+        assert_eq!(
+            helper.next_viewport(Duration::from_secs(5)).unwrap(),
+            (CefViewId::FIRST, viewport, entry.generation)
+        );
+        playback.stop().unwrap();
+    }
+
     #[test]
     fn capture_cpu_relaunch_failure_does_not_schedule_another_launch() {
         let mut playback = super::diagnostic_tests::empty_playback();
