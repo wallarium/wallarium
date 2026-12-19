@@ -194,7 +194,7 @@ fn analyse(
             pointer,
             // The static reasons are `SeparateReason` codes (decision
             // `protocol/v2-without-groups`): the kind, and content that
-            // reads the pointer.
+            // reads the pointer exclusively.
             shared: match crate::config::shared::shared_compatibility(resolved).and_then(|()| {
                 pointer_use
                     .ok()

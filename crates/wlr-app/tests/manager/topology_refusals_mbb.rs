@@ -583,7 +583,7 @@ fn accept_launch_behind_retiring_root(next_id: &str) -> RetiringRootLaunch {
 
     let (release, gate) = UnixStream::pair().unwrap();
     let mut runtime = restart_fixture_with(RuntimeFixture::build_with_worker(
-        false,
+        wlr_content::ProjectKind::Scene,
         None,
         |base, name| base.cpu_worker_with_exit_gate(name, gate),
     ));

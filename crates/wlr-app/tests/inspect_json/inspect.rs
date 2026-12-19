@@ -58,6 +58,12 @@ fn web_project_reports_title_typed_properties_and_pointer_support() {
     );
     assert_eq!(result.preset, None);
     assert_eq!(result.capabilities.pointer, Support::Supported {});
+    // Equal Web wallpapers share one browser; the pointer goes to each
+    // output's own view, so it keeps no Web wallpaper apart.
+    assert_eq!(
+        result.capabilities.shared,
+        wlr_control::protocol::SharedSupport::Supported {}
+    );
     assert!(matches!(
         result.capabilities.playback_rate,
         PlaybackRateSupport::Unsupported { .. }
@@ -340,7 +346,11 @@ fn property_schema_carries_file_type_directory_mode_editable_and_unknown_definit
 #[test]
 fn shared_capability_comes_from_the_group_content_check() {
     use wlr_control::protocol::SharedSupport;
-    for (kind, file) in [("scene", "scene.json"), ("video", "clip.mp4")] {
+    for (kind, file) in [
+        ("scene", "scene.json"),
+        ("video", "clip.mp4"),
+        ("web", "index.html"),
+    ] {
         let project = Project::new(json!({"type":kind,"file":file}));
         let result = inspect_project(&project.0).unwrap();
         assert_eq!(
@@ -349,23 +359,6 @@ fn shared_capability_comes_from_the_group_content_check() {
             "{kind}"
         );
     }
-
-    let web = Project::new(json!({"type":"web","file":"index.html"}));
-    let result = inspect_project(&web.0).unwrap();
-    let resolved = crate::project_selection::resolve(&web.0, &BTreeMap::new()).unwrap();
-    let refusal = crate::config::shared::shared_compatibility(&resolved).unwrap_err();
-    assert_eq!(
-        result.capabilities.shared,
-        SharedSupport::Unsupported {
-            code: refusal.code.to_owned(),
-            reason: refusal.reason,
-        },
-        "inspect reports exactly the group check"
-    );
-    assert!(matches!(
-        &result.capabilities.shared,
-        SharedSupport::Unsupported { code, .. } if code == "unsupported-kind"
-    ));
 
     let root =
         Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/application/poison-package");

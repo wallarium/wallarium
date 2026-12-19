@@ -696,7 +696,7 @@ pub(super) fn run_on(
         .ok_or_else(|| anyhow!("missing independent Platform report"))
 }
 
-fn surface_pointer(policy: PointerPolicy, stop: &StopToken) -> Option<StopToken> {
+pub(super) fn surface_pointer(policy: PointerPolicy, stop: &StopToken) -> Option<StopToken> {
     (policy == PointerPolicy::SurfaceLocal).then(|| stop.clone())
 }
 

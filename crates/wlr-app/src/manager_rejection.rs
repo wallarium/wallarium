@@ -550,7 +550,7 @@ impl Server {
                     && self.desired.get(name).is_some_and(|assignment| {
                         self.groups.get(&id).is_some_and(|group| {
                             group.member_shows(assignment)
-                                && self.worker_sound_matches(&group.worker, assignment)
+                                && self.generation_serves(&group.worker, assignment)
                         })
                     })
             }
@@ -603,7 +603,7 @@ impl Server {
             .filter(|(name, assignment)| {
                 self.desired_group_of(name).as_deref() == Some(id)
                     && self.desired.get(*name) == Some(*assignment)
-                    && self.worker_sound_matches(&group.worker, assignment)
+                    && self.generation_serves(&group.worker, assignment)
             })
             .map(|(name, _)| name.to_owned())
             .collect()
@@ -1641,7 +1641,7 @@ impl Server {
             .map(|group| {
                 group
                     .launched_members()
-                    .filter(|(_, assignment)| self.worker_sound_matches(&group.worker, assignment))
+                    .filter(|(_, assignment)| self.generation_serves(&group.worker, assignment))
                     .map(|(output, assignment)| (output.to_owned(), assignment.clone()))
                     .collect()
             })

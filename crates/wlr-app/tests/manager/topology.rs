@@ -553,8 +553,9 @@ fn saved(values: Vec<serde_json::Value>) -> BTreeMap<String, Assignment> {
 
 /// Decision `shared/auto-topology` (N22) over real projects: a scene that
 /// does not read the cursor merges, one whose script reads
-/// `cursorScreenPosition` stays separate (`pointer`), as does a Web page
-/// (`unsupported-kind`); another placement is another recipe.
+/// `cursorScreenPosition` stays separate (`pointer`); a Web page merges, its
+/// pointer goes to each output's own view (decision `shared/web-groups`);
+/// another placement is another recipe.
 #[test]
 fn real_projects_merge_unless_they_read_the_pointer() {
     let projects = Projects::new();
@@ -582,13 +583,44 @@ fn real_projects_merge_unless_they_read_the_pointer() {
     let plan = plan_topology(&assignments, &facts, ON, &|_| false, None);
     assert_eq!(
         shared(&plan),
+        [
+            ("auto-1".to_owned(), vec!["A".into(), "B".into()]),
+            ("auto-2".to_owned(), vec!["F".into(), "G".into()]),
+        ],
+        "{plan:?}"
+    );
+    assert_eq!(reason(&plan, "C"), Some(SeparateReason::Pointer));
+    assert_eq!(reason(&plan, "D"), Some(SeparateReason::Pointer));
+    assert_eq!(reason(&plan, "H"), Some(SeparateReason::RecipeDiffers));
+}
+
+/// Decision `shared/web-groups`: with pointer input on for both outputs a
+/// pair of equal Web wallpapers is one group (each output's events go to its
+/// own view), while a pair of parallax scenes stays separate (`pointer`).
+#[test]
+fn web_pair_with_pointer_enabled_is_planned_into_one_group() {
+    let projects = Projects::new();
+    let web = projects.web("page");
+    let parallax = projects.scene("parallax", json!([]));
+    std::fs::write(
+        parallax.join("scene.json"),
+        br#"{"general":{"cameraparallax":true,"orthogonalprojection":{"width":320,"height":180}},"objects":[]}"#,
+    )
+    .unwrap();
+    let assignments = saved(vec![
+        json!({"output":"A","project":web,"pointer":true}),
+        json!({"output":"B","project":web,"pointer":true}),
+        json!({"output":"C","project":parallax,"pointer":true}),
+        json!({"output":"D","project":parallax,"pointer":true}),
+    ]);
+    let plan = plan_topology(&assignments, &ProjectFacts::default(), ON, &|_| false, None);
+    assert_eq!(
+        shared(&plan),
         [("auto-1".to_owned(), vec!["A".into(), "B".into()])],
         "{plan:?}"
     );
     assert_eq!(reason(&plan, "C"), Some(SeparateReason::Pointer));
     assert_eq!(reason(&plan, "D"), Some(SeparateReason::Pointer));
-    assert_eq!(reason(&plan, "F"), Some(SeparateReason::UnsupportedKind));
-    assert_eq!(reason(&plan, "H"), Some(SeparateReason::RecipeDiffers));
 }
 
 #[test]

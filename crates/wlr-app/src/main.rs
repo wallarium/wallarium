@@ -805,12 +805,13 @@ fn run_wallpaper_group(
         options.fps_mode = fps_mode;
         let _termination = if let Some(control) = &management {
             options.stop = control.stop_token();
-            control.waiting("metadata and web config validated")?;
             None
         } else {
             Some(termination::install(&mut options.stop)?)
         };
-        let diagnostic_export = std::env::var_os("WLR_WEB_TRACE").is_some_and(|value| value != "0");
+        // The completion export describes the run of one independent output.
+        let diagnostic_export =
+            shared.is_none() && std::env::var_os("WLR_WEB_TRACE").is_some_and(|value| value != "0");
         let (completed, completions) = std::sync::mpsc::sync_channel(1);
         let diagnostic_lost = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
         let web_stop = options.stop;
@@ -827,6 +828,31 @@ fn run_wallpaper_group(
             management: management.as_ref(),
             stop: &web_stop,
         }));
+        let properties = live_properties::LiveProperties::new(resolved.properties().clone(), None);
+        // One browser for every output of a Web group, a view per distinct
+        // output viewport (decision `shared/web-groups`).
+        if let Some(shared) = shared {
+            let control = management
+                .as_ref()
+                .context("managed group source authority missing")?;
+            control.shared_profile_prepared()?;
+            let result = shared_host::run_managed(
+                start,
+                shared_host::single::EarlyGpu::inline(),
+                shared.views(),
+                presentation_mode,
+                shared_host::Managed {
+                    control: std::sync::Arc::clone(&shared),
+                    properties,
+                    rate: wlr_control::protocol::PlaybackRate::NORMAL,
+                    pointer_policy: options.pointer_policy,
+                },
+            );
+            return web::finish(result, control.native_retired(shared.cleanup_confirmed()));
+        }
+        if let Some(control) = &management {
+            control.waiting("metadata and web config validated")?;
+        }
         let mut measurement = measurement::Run::from_env(options.max_fps);
         let report = shared_host::single::run_single(
             start,
@@ -840,10 +866,7 @@ fn run_wallpaper_group(
                     max_fps: options.max_fps,
                 },
                 mode: presentation_mode,
-                properties: Some(live_properties::LiveProperties::new(
-                    resolved.properties().clone(),
-                    None,
-                )),
+                properties: Some(properties),
                 rate: wlr_control::protocol::PlaybackRate::NORMAL,
             },
             &mut measurement,
@@ -1179,9 +1202,12 @@ fn run_wallpaper_group(
             display_gpu,
             shared.views(),
             presentation_mode,
-            std::sync::Arc::clone(&shared),
-            properties,
-            playback_rate,
+            shared_host::Managed {
+                control: std::sync::Arc::clone(&shared),
+                properties,
+                rate: playback_rate,
+                pointer_policy: wlr_platform::PointerPolicy::Passthrough,
+            },
         );
         return web::finish(result, control.native_retired(shared.cleanup_confirmed()));
     }

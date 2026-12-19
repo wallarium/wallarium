@@ -18,6 +18,9 @@ pub(crate) enum Admission {
     /// A Scene or Video worker inside the service scope; the worker must
     /// dispatch exactly this kind (`Containment::Native`).
     Contained(wlr_content::ProjectKind),
+    /// A Web worker under the delegated service: an independent launch or
+    /// one group whose generation holds its browser scope (decision
+    /// `shared/web-groups`); the worker dispatches only Web.
     Web,
     Unsupported,
 }
@@ -811,13 +814,15 @@ impl Epoch {
         self.record["stores"] = json!([previous, next]);
         self.write(store)
     }
-    /// `root_scoped`: the launch's generation scope holds the worker root.
+    /// `generation_scoped`: the launch's generation holds its own scope, which
+    /// proves the generation's end (the root's for Scene/Video, the browser's
+    /// for Web).
     pub(crate) fn admit(
         &mut self,
         store: &Store,
         assignment: &Assignment,
         message: &Value,
-        root_scoped: bool,
+        generation_scoped: bool,
     ) -> Result<Admission> {
         ensure!(
             !self.blocked,
@@ -834,17 +839,16 @@ impl Epoch {
                 self.delegated()
                     && plan.groups.len() == 1
                     && plan.independent.is_empty()
-                    && root_scoped
+                    && generation_scoped
                     && message["shared_group"].as_str() == Some(plan.groups[0].id.as_str())
             }
         };
         let kind = crate::project_selection::resolve(&assignment.project, &assignment.dependencies)
             .ok()
             .map(|project| project.project().kind());
-        if matches!(config, RuntimeConfig::Independent(_))
-            && kind == Some(wlr_content::ProjectKind::Web)
-            && self.delegated()
-        {
+        // Web: an independent launch, or one group whose generation holds its
+        // browser scope (decision `shared/web-groups`), under delegation.
+        if contained && kind == Some(wlr_content::ProjectKind::Web) && self.delegated() {
             return Ok(Admission::Web);
         }
         self.admit_class(store, contained, kind)

@@ -255,7 +255,6 @@ impl Fixture {
         .remove(0)
     }
     /// A Web project assigned to `output`.
-    #[cfg(target_os = "linux")]
     pub(super) fn web_assignment(&self, output: &str) -> Assignment {
         let assignment = self.assignment(output);
         fs::write(
@@ -10158,7 +10157,11 @@ fn containment_keeps_every_reachable_bootstrap_combination() {
     for (case, hold, admission, expected, permitted) in table {
         let containment = containment_of(hold.clone(), admission).unwrap();
         assert_eq!(containment, expected, "{case}");
-        assert_eq!(containment.root_scoped(), hold == Hold::Root, "{case}");
+        assert_eq!(
+            containment.held_by_generation(),
+            hold != Hold::None,
+            "{case}"
+        );
         let admitted = match admission {
             Some(Admission::Contained(kind)) => Some(kind),
             _ => None,
@@ -10191,6 +10194,100 @@ fn containment_keeps_every_reachable_bootstrap_combination() {
         assert!(
             containment_of(hold.clone(), admission).is_err(),
             "{hold:?} with {admission:?} is not a launch"
+        );
+    }
+}
+
+/// Decision `shared/web-groups`: the root of a Web group launches beneath its
+/// generation's browser scope, with or without the service epoch; it takes
+/// the pointer of every output's view while input is on (a parallax Scene's
+/// group root passes input through); its worker accepts the group only
+/// beneath that scope.
+#[cfg(target_os = "linux")]
+#[test]
+fn web_group_bootstrap_carries_its_browser_scope_and_pointer() {
+    use crate::manager::containment::WebContainment;
+    let mut fixture = Fixture::new();
+    let a = fixture.web_assignment("A");
+    let mut b = a.clone();
+    b.output = "B".into();
+    fixture.install(vec![a.clone(), b]);
+    let mut owner = a.clone();
+    owner.output = "@shared:desk".into();
+    let scopes = fixture.root.join("scopes");
+    fs::create_dir(&scopes).unwrap();
+    let ticket = Ticket {
+        request: 40,
+        connection: 0,
+    };
+    let server = &mut fixture.server;
+    server.recovery.test_capability(&scopes);
+    server
+        .recovery
+        .test_launch_generation(&owner, ticket, &scopes)
+        .unwrap();
+    assert!(!server.recovery.fenced(ticket));
+    let config = json!({"version":11,"assignments":[
+            {"output":"A","project":a.project},{"output":"B","project":a.project}],
+        "groups":[{"id":"desk","members":["A","B"]}]});
+    let beneath = Containment::Web(WebContainment::Beneath(format!("web-{}", ticket.request)));
+    let message = json!({"config":config,"shared_group":"desk"});
+    assert_eq!(
+        server.launch_containment(&owner, ticket, &message).unwrap(),
+        beneath,
+        "without the service epoch"
+    );
+    let directory = server.directory.clone();
+    server.service_epoch =
+        Some(service_recovery::synthetic_bootstrap(&server.store, &directory, 100).unwrap());
+    assert_eq!(
+        server.launch_containment(&owner, ticket, &message).unwrap(),
+        beneath,
+        "admitted by the service epoch"
+    );
+    assert_eq!(
+        server.service_epoch.as_ref().unwrap().status()["automatic_supported"],
+        true
+    );
+
+    assert_eq!(server.launch_pointer(&owner, true), (true, true));
+    let mut opted_out = owner.clone();
+    opted_out.pointer = false;
+    assert_eq!(server.launch_pointer(&opted_out, true), (true, false));
+    let parallax = fixture.scene_assignment("C");
+    fs::write(
+        parallax.project.join("scene.json"),
+        br#"{"general":{"cameraparallax":true,"orthogonalprojection":{"width":64,"height":64}},"objects":[]}"#,
+    )
+    .unwrap();
+    assert_eq!(
+        fixture.server.launch_pointer(&parallax, false),
+        (true, true)
+    );
+    assert_eq!(
+        fixture.server.launch_pointer(&parallax, true),
+        (false, false)
+    );
+
+    let members = json!([{"output":"A","request":41,"connection":0},
+        {"output":"B","request":42,"connection":0}]);
+    for (containment, accepted) in [
+        (beneath, true),
+        (Containment::Web(WebContainment::Service), false),
+        (Containment::Open, false),
+        (Containment::native(true, None).unwrap(), false),
+    ] {
+        let bootstrap = json!({"config":config,"shared_group":"desk","members":members,
+            "audio":crate::config::WallpaperAudio::default().value(),
+            crate::manager::containment::KEY:containment.value()});
+        let (control, _events) =
+            WorkerControl::channel(ticket, wlr_platform::StopToken::default()).unwrap();
+        let launch = prepare_worker_launch(&control, &bootstrap, ticket);
+        assert_eq!(
+            launch.is_ok(),
+            accepted,
+            "{containment:?}: {:?}",
+            launch.err()
         );
     }
 }

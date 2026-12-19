@@ -643,6 +643,62 @@ fn service_epoch_video_group_is_contained_and_binds_the_video_dispatch() {
     let _ = wire.join().unwrap();
 }
 
+/// Decision `shared/web-groups`: the root of one delegated Web group whose
+/// generation holds its own scope is admitted as Web and keeps the epoch's
+/// coverage (the coverage line is unchanged); without the held scope, with
+/// the wrong group id or without delegation it is never admitted.
+#[cfg(target_os = "linux")]
+#[test]
+fn service_epoch_web_group_is_admitted_as_web_and_keeps_coverage() {
+    for case in ["web", "unscoped", "wrong-group", "nondelegated"] {
+        let fixture = Fixture::new();
+        let mut epoch = fixture.initial();
+        if case == "nondelegated" {
+            epoch.record["owner"]["policy"]["Delegate"] = json!("no");
+        }
+        let mut config = shared_epoch_config(&fixture);
+        let source = fixture.directory.join("web");
+        fs::create_dir(&source).unwrap();
+        fs::write(
+            source.join("project.json"),
+            br#"{"type":"web","file":"index.html"}"#,
+        )
+        .unwrap();
+        fs::write(source.join("index.html"), b"<html></html>").unwrap();
+        for assignment in config["assignments"].as_array_mut().unwrap() {
+            assignment["project"] = json!(source);
+        }
+        let parsed = RuntimeConfig::parse_plan(&serde_json::to_vec(&config).unwrap()).unwrap();
+        let group = if case == "wrong-group" {
+            "other"
+        } else {
+            "desk"
+        };
+        let message = json!({"config":config,"shared_group":group});
+        let admission = epoch
+            .admit(
+                &fixture.store,
+                &parsed.assignments()[0],
+                &message,
+                case != "unscoped",
+            )
+            .unwrap();
+        let persisted: Value =
+            serde_json::from_slice(&fixture.store.read_service_epoch().unwrap().unwrap()).unwrap();
+        if case == "web" {
+            assert!(matches!(admission, Admission::Web), "{case}");
+            assert_eq!(persisted["coverage"], COVERAGE);
+            assert!(epoch.execstop_coverage().is_ok());
+        } else {
+            assert!(
+                !matches!(admission, Admission::Contained(_) | Admission::Web),
+                "{case} must never admit"
+            );
+            assert_ne!(persisted["coverage"], COVERAGE, "{case}");
+        }
+    }
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 fn service_epoch_shared_dirty_retains_full_envelope_and_partial_stop_intent() {

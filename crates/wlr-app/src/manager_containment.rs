@@ -83,14 +83,16 @@ impl Containment {
         })
     }
 
-    /// Whether the generation's own scope holds the worker root.
-    pub(crate) fn root_scoped(&self) -> bool {
+    /// Whether the generation's own scope holds this launch: the worker
+    /// root of a Scene/Video generation or the browser of a Web one. A
+    /// Shared group requires it (decision `shared/web-groups`).
+    pub(crate) fn held_by_generation(&self) -> bool {
         matches!(
             self,
             Self::Native {
                 root_scoped: true,
                 ..
-            }
+            } | Self::Web(WebContainment::Beneath(_))
         )
     }
 

@@ -888,16 +888,20 @@ fn prepare_worker_launch(
             )
         }
         RuntimeConfig::Shared(config) => {
+            let containment = control.containment();
             ensure!(
-                control.containment().root_scoped(),
-                "group worker requires owned Scene scope"
+                containment.held_by_generation(),
+                "group worker requires its generation's own scope"
             );
             let mut plan = config.plan()?;
             ensure!(
                 plan.groups.len() == 1 && plan.independent.is_empty(),
-                "group bootstrap requires one explicit Scene group"
+                "group bootstrap requires one explicit group"
             );
             let recipe = plan.groups.remove(0);
+            containment
+                .permits(recipe.source.project().kind())
+                .context("group source kind outside its generation's scope")?;
             ensure!(
                 input["shared_group"] == recipe.id.as_str(),
                 "group bootstrap stable ID mismatch"
@@ -5200,11 +5204,11 @@ impl Server {
         &mut self,
         assignment: &Assignment,
         message: &Value,
-        root_scoped: bool,
+        generation_scoped: bool,
     ) -> Result<Option<service_recovery::Admission>> {
         self.service_epoch
             .as_mut()
-            .map(|epoch| epoch.admit(&self.store, assignment, message, root_scoped))
+            .map(|epoch| epoch.admit(&self.store, assignment, message, generation_scoped))
             .transpose()
     }
 
@@ -5216,8 +5220,10 @@ impl Server {
         ticket: Ticket,
         message: &Value,
     ) -> Result<Containment> {
-        let root_scoped = self.recovery.fenced(ticket);
-        let admission = self.admit_service_launch(assignment, message, root_scoped)?;
+        // The generation's own scope proves its end: the root's scope of a
+        // Scene/Video generation, the browser scope of a Web one.
+        let generation_scoped = self.recovery.proves_extinction(ticket);
+        let admission = self.admit_service_launch(assignment, message, generation_scoped)?;
         containment_of(self.recovery.hold(ticket), admission)
     }
 
@@ -5265,7 +5271,15 @@ impl Server {
     /// policy. A queued replacement still needs to restore disabled sound.
     fn output_worker_matches(&self, worker: &Worker, assignment: &Assignment) -> bool {
         !(worker.wallpaper_sound_disabled() && self.launch_owed_for(&assignment.output))
-            && self.worker_sound_matches(worker, assignment)
+            && self.generation_serves(worker, assignment)
+    }
+
+    /// Whether the running process `worker` (an independent worker or a
+    /// group root) serves `assignment` with what it fixed at launch: the
+    /// wallpaper's sound route and the pointer policy (decision
+    /// `shared/web-groups`).
+    fn generation_serves(&self, worker: &Worker, assignment: &Assignment) -> bool {
+        self.worker_sound_matches(worker, assignment)
             && self.worker_pointer_matches(worker, assignment)
     }
 
@@ -5278,6 +5292,22 @@ impl Server {
                 ))
     }
 
+    /// The pointer policy a launch of `assignment` fixes for its worker's
+    /// life (`grouped`: a group root): whether the content takes the pointer
+    /// in that process, and whether input is enabled for it now. A group root
+    /// takes it only for content that sends each output's events to its own
+    /// view (Web, decision `shared/web-groups`); Scene and Video groups pass
+    /// input through.
+    fn launch_pointer(&self, assignment: &Assignment, grouped: bool) -> (bool, bool) {
+        let takes = self.assignment_pointer_use(assignment).taken_in(grouped);
+        let enabled = takes
+            && crate::pointer_input::pointer_enabled(
+                self.desktop.manager().pointer,
+                assignment.pointer,
+            );
+        (takes, enabled)
+    }
+
     fn launch_worker(
         &mut self,
         assignment: &Assignment,
@@ -5287,13 +5317,11 @@ impl Server {
         audio_receiver: Option<std::os::unix::net::UnixDatagram>,
     ) -> Result<Worker> {
         let global_pointer = self.desktop.manager().pointer;
-        // Shared workers always pass input through. For independent workers,
-        // remember the launch policy for reuse and candidate supersession.
-        // The worker independently validates its content before exposing input.
-        let takes_pointer = message.get("shared_group").is_none()
-            && self.assignment_pointer_use(assignment).takes();
-        let pointer_enabled = takes_pointer
-            && crate::pointer_input::pointer_enabled(global_pointer, assignment.pointer);
+        // Remember the launch policy for reuse, candidate supersession and
+        // group relaunch. The worker independently validates its content
+        // before exposing input.
+        let (takes_pointer, pointer_enabled) =
+            self.launch_pointer(assignment, message.get("shared_group").is_some());
         message["pointer"] = json!(global_pointer);
         let muted = self.desktop.muted();
         message["desktop_muted"] = json!(muted);

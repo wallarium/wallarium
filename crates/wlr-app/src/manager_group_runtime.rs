@@ -2870,7 +2870,10 @@ impl Server {
                 && group.worker.stop_error.is_none()
                 && group.worker.degraded.is_none()
                 && !group.worker.script_restarting
-                && self.recovery.fenced(group.worker.ticket)
+                // The generation's scope proves its end: the root's scope of
+                // a Scene/Video group, the browser scope of a Web group whose
+                // root lies outside it (decision `shared/web-groups`).
+                && self.recovery.proves_extinction(group.worker.ticket)
                 && (!group.audio_started || self.group_audio_live_now(&group.owner.output))
                 && group
                     .members
@@ -3710,8 +3713,7 @@ impl Server {
             }
             Some(root) => {
                 self.recovery
-                    .test_hold_removable_generation(&owner.output, ticket, &root.scopes);
-                Ok(())
+                    .test_hold_removable_group_root(&owner, ticket, &root.scopes)
             }
             None => register(self),
         };
@@ -5026,7 +5028,7 @@ impl Server {
                     let target = self.owns_member_signal(group, &member.expected.address)
                         && self.enabled.contains(name)
                         && self.desired.get(name) == Some(shown)
-                        && self.worker_sound_matches(&group.worker, shown)
+                        && self.generation_serves(&group.worker, shown)
                         && match self.desired_group_of(name) {
                             Some(id) => {
                                 id == group.process_id()

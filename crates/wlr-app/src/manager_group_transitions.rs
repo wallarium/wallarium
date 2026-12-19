@@ -252,7 +252,7 @@ impl GroupWorker {
                         .iter()
                         .find(|next| next.output == member.expected.address.output)
                         .is_some_and(|next| {
-                            server.worker_sound_matches(&self.worker, next)
+                            server.generation_serves(&self.worker, next)
                                 && fit(launched, current, next) != Fit::Relaunch
                                 && live_property_changes(current, next)
                                     .is_ok_and(|changes| changes.is_some())
@@ -283,7 +283,7 @@ fn generation_runs(
         && specification.members.iter().all(|target| {
             running.iter().any(|member| {
                 member.expected.address.output == target.output
-                    && server.worker_sound_matches(&group.worker, target)
+                    && server.generation_serves(&group.worker, target)
                     && fit(
                         &member.expected.assignment,
                         group.effective_assignment(member),
@@ -300,7 +300,7 @@ fn generation_matches<'next>(
 ) -> bool {
     let mut shown = group.shown_members().map(|(_, assignment)| assignment);
     wanted.all(|target| {
-        shown.next() == Some(target) && server.worker_sound_matches(&group.worker, target)
+        shown.next() == Some(target) && server.generation_serves(&group.worker, target)
     }) && shown.next().is_none()
 }
 
@@ -1357,7 +1357,11 @@ impl Server {
             let Some(target) = next.assignments.get(name) else {
                 return Ok(GroupPlan::Relaunch);
             };
-            if !self.worker_sound_matches(&group.worker, target) {
+            // The root's sound route and pointer policy are fixed at launch:
+            // a Web group follows a changed pointer switch by
+            // make-before-break, as an independent worker does (decision
+            // `shared/web-groups`).
+            if !self.generation_serves(&group.worker, target) {
                 return Ok(GroupPlan::Relaunch);
             }
             match fit(&member.expected.assignment, current, target) {
@@ -2224,7 +2228,7 @@ impl Server {
                     group.members.get(index).is_some_and(|member| {
                         (slot == GroupSlot::Candidate || member.stage == MemberStage::Confirming)
                             && group.effective_assignment(member) == assignment
-                            && self.worker_sound_matches(&group.worker, assignment)
+                            && self.generation_serves(&group.worker, assignment)
                             && member_can_show()
                     })
                 })

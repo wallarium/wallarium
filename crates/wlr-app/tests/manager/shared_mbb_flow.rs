@@ -1621,3 +1621,73 @@ fn a_member_output_back_after_activate_catches_up_before_the_old_retires() {
     fixture.poll();
     assert_eq!(fixture.phase(), Some(CandidatePhase::RetiringOld));
 }
+
+/// Decision `shared/web-groups`: the root of a Web group fixes its pointer
+/// policy at launch, so turning pointer input off relaunches the group make
+/// before break: a candidate generation with its own browser scope prepares
+/// next to the running one, which keeps showing.
+#[test]
+fn web_group_relaunches_when_its_pointer_policy_changes() {
+    use crate::manager_runtime::control::ControlConn;
+    super::super::transaction_per_output::desk_planner();
+    let mut runtime = restart_fixture_with(RuntimeFixture::web());
+    let scopes = runtime.base.root.join("scopes");
+    fs::create_dir(&scopes).unwrap();
+    let first = runtime.group.as_ref().unwrap();
+    let specification = first.specification.clone();
+    let server = &mut runtime.base.server;
+    for member in &specification.members {
+        server.state.cancel(&member.output);
+        server
+            .state
+            .outputs
+            .get_mut(&member.output)
+            .unwrap()
+            .connection = Connection::Present;
+    }
+    server
+        .recovery
+        .test_forget_generation(first.worker.ticket.request);
+    server.recovery.test_capability(&scopes);
+    server.persist(None, true).unwrap();
+
+    let (root, _running_peer) = runtime.base.cpu_worker(RESTART_KEY);
+    seam::hand_in_group_root(root, scopes.clone());
+    let server = &mut runtime.base.server;
+    server.spawn_group(specification).unwrap();
+    let group = server.groups.get_mut("desk").unwrap();
+    group.worker.stage = Stage::Active;
+    group.profile = true;
+    group.audio_permitted = true;
+    // The policy `launch_worker` fixed for a Web root while input was on.
+    group.worker.takes_pointer = true;
+    group.worker.pointer_enabled = true;
+    run_members(group);
+    let running = group.worker.ticket;
+    assert!(!server.recovery.fenced(running));
+    assert!(scopes.join(format!("web-{}", running.request)).is_dir());
+
+    let (replacement, _replacement_peer) = runtime.base.cpu_worker(RESTART_KEY);
+    seam::hand_in_group_root(replacement, scopes.clone());
+    let server = &mut runtime.base.server;
+    server
+        .commit_settings(
+            &mut ControlConn::internal(),
+            &json!({"manager":{"pointer":false}}),
+        )
+        .expect("accepted");
+    if let Some(unused) = seam::take_group_root(RESTART_KEY) {
+        server.quarantine.push(unused.worker);
+    }
+    assert!(!server.desktop.manager().pointer);
+    let candidate = server
+        .group_candidates
+        .get("desk")
+        .expect("a new Web generation takes the changed pointer policy")
+        .worker
+        .ticket;
+    assert_ne!(candidate, running);
+    assert_eq!(server.groups["desk"].worker.ticket, running);
+    assert!(scopes.join(format!("web-{}", candidate.request)).is_dir());
+    assert!(!server.recovery.fenced(candidate));
+}

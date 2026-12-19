@@ -4,6 +4,7 @@ use crate::manager::WorkerEvents;
 #[cfg(target_os = "linux")]
 use crate::manager_runtime::tests::memory_roots;
 use crate::manager_runtime::tests::{apply_request, outputs, run_accepted};
+use wlr_content::ProjectKind;
 use wlr_control::protocol::Request;
 
 #[cfg(target_os = "linux")]
@@ -93,15 +94,20 @@ impl RuntimeFixture {
     }
     /// `hung`: the group root records SIGTERM but never retires.
     fn with_root(hung: bool) -> Self {
-        Self::build(hung, false, None)
+        Self::build(hung, ProjectKind::Scene, None)
     }
     /// A group of one Video wallpaper on A and B (decision `shared/epoch-covers-video`).
     #[cfg(target_os = "linux")]
     fn video() -> Self {
-        Self::build(false, true, None)
+        Self::build(false, ProjectKind::Video, None)
     }
-    fn build(hung: bool, video: bool, cap: Option<u32>) -> Self {
-        Self::build_with_worker(video, cap, |base, output| {
+    /// A group of one Web wallpaper on A and B (decision `shared/web-groups`).
+    #[cfg(target_os = "linux")]
+    fn web() -> Self {
+        Self::build(false, ProjectKind::Web, None)
+    }
+    fn build(hung: bool, kind: ProjectKind, cap: Option<u32>) -> Self {
+        Self::build_with_worker(kind, cap, |base, output| {
             if hung {
                 base.hung_worker(output)
             } else {
@@ -110,12 +116,12 @@ impl RuntimeFixture {
         })
     }
     fn build_with_worker(
-        video: bool,
+        kind: ProjectKind,
         cap: Option<u32>,
         worker: impl FnOnce(&mut super::super::tests::Fixture, &str) -> (Worker, UnixStream),
     ) -> Self {
         let mut base = super::super::tests::Fixture::new();
-        let mut a = if video {
+        let mut a = if kind == ProjectKind::Video {
             let project = base.root.join("video");
             fs::create_dir(&project).unwrap();
             fs::write(
@@ -133,6 +139,8 @@ impl RuntimeFixture {
             .unwrap()
             .assignments
             .remove(0)
+        } else if kind == ProjectKind::Web {
+            base.web_assignment("A")
         } else {
             base.scene_assignment("A")
         };
@@ -1391,7 +1399,7 @@ fn shared_runtime_owned_root_exit_and_clean_ack_do_not_replace_missing_source_re
 #[cfg(target_os = "linux")]
 fn shared_failing_root_without_source_receipt(source_announced: bool) -> RuntimeFixture {
     let mut fixture = RuntimeFixture::build_with_worker(
-        false,
+        ProjectKind::Scene,
         None,
         super::super::tests::Fixture::failing_worker,
     );
@@ -3145,7 +3153,7 @@ fn shared_live_cap_keeps_an_absent_member_quiescent_and_commits_on_return() {
     use crate::manager_runtime::group_edit::GroupEntry;
     use wlr_control::protocol::{Applied, Event, TransactionPhase};
 
-    let mut fixture = RuntimeFixture::build(false, false, Some(60));
+    let mut fixture = RuntimeFixture::build(false, ProjectKind::Scene, Some(60));
     let root = fixture.base.root.clone();
     let (server, group) = fixture.parts();
     fs::write(
@@ -6614,3 +6622,87 @@ fn group_root_in_its_scope_stops_only_through_its_scope() {
 
 #[path = "topology_refusals.rs"]
 mod topology_refusals;
+
+/// The running Web group `desk` (A and B) under the saved intent, its
+/// generation registered with the delegated capability: its browser scope
+/// `scopes/web-<request>` holds the browser, its root lies outside.
+#[cfg(target_os = "linux")]
+fn running_web_desk() -> (RuntimeFixture, std::path::PathBuf) {
+    use crate::manager_runtime::group_edit::GroupEntry;
+    let mut fixture = RuntimeFixture::web();
+    let scopes = fixture.base.root.join("scopes");
+    fs::create_dir(&scopes).unwrap();
+    let (server, group) = fixture.parts();
+    let mut desired = server.desired_edit();
+    desired.groups.push(GroupEntry {
+        id: "desk".into(),
+        members: vec!["A".into(), "B".into()],
+    });
+    server.set_desired(&desired).unwrap();
+    server.enabled = ["A", "B"].map(String::from).into();
+    server.recovery.change_intent(RESTART_KEY).unwrap();
+    server.persist(None, true).unwrap();
+    server.recovery.test_capability(&scopes);
+    server
+        .recovery
+        .test_launch_generation(&group.owner, group.worker.ticket, &scopes)
+        .unwrap();
+    let ticket = group.worker.ticket;
+    assert!(!server.recovery.fenced(ticket));
+    assert!(server.recovery.proves_extinction(ticket));
+    let browser = scopes.join(format!("web-{}", ticket.request));
+    assert!(browser.is_dir());
+    (fixture, browser)
+}
+
+/// Decision `shared/web-groups`: the root of a Web group lies outside its
+/// generation's browser scope, yet that scope proves the generation's end,
+/// so a settled Web group is ready for the Shared ExecStop quiesce.
+#[cfg(target_os = "linux")]
+#[test]
+fn web_group_root_is_quiesce_ready_without_a_root_scope() {
+    let (mut fixture, _browser) = running_web_desk();
+    fixture.activate_member(0);
+    fixture.activate_member(1);
+    let server = &mut fixture.base.server;
+    server
+        .groups
+        .insert("desk".into(), fixture.group.take().unwrap());
+    assert!(server.shared_groups_quiesce_ready());
+}
+
+/// Decision `shared/web-groups`: a showing Web group whose root crashes after
+/// its browser is gone proves its end by the empty browser scope, retires
+/// and waits for its restart after the normal backoff, like an independent
+/// Web worker.
+#[cfg(target_os = "linux")]
+#[test]
+fn web_group_crash_with_empty_browser_scope_enters_restart_backoff() {
+    use wlr_control::protocol::RestartState;
+    let (mut fixture, browser) = running_web_desk();
+    let mut group = fixture.group.take().unwrap();
+    group.worker.stage = Stage::Active;
+    group.audio_permitted = true;
+    run_members(&mut group);
+    kill_root(&mut group);
+    let server = &mut fixture.base.server;
+    server.groups.insert("desk".into(), group);
+    server
+        .poll_groups()
+        .expect("a group crash is not a manager-wide error");
+    assert!(server.groups["desk"].crashed);
+    assert!(server.recovery.auto_restarting(RESTART_KEY));
+    server.poll_owned_recovery().unwrap();
+    assert!(!browser.exists(), "the empty browser scope is removed");
+    server.poll_groups().unwrap();
+    assert!(
+        server.groups.is_empty(),
+        "an extinct crashed group is retired"
+    );
+    let status = server.wire_status(&mut super::super::control::WireCache::default());
+    let restart = process_restart(&status, "A").unwrap();
+    assert_eq!(
+        (restart.state, restart.failures),
+        (RestartState::Waiting, 1)
+    );
+}

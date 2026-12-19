@@ -2268,7 +2268,7 @@ impl Recovery {
     /// under its current intent, holding a stand-in scope (not kernel proof).
     #[cfg(all(test, target_os = "linux"))]
     pub(super) fn test_hold_generation(&mut self, output: &str, ticket: Ticket, root: &Path) {
-        self.test_hold_worker(output, ticket, Some(stand_in_scope(root)));
+        self.test_hold_worker(output, ticket, Some(stand_in_scope(root)), false);
     }
     /// CPU test input only: [`Self::test_hold_generation`] with a removable
     /// stand-in scope `parent/worker-<request>`: its retirement is proven and
@@ -2281,7 +2281,27 @@ impl Recovery {
         parent: &Path,
     ) {
         let scope = stand_in_child_scope(parent, &scope_name(ticket.request, true), true);
-        self.test_hold_worker(output, ticket, Some(scope));
+        self.test_hold_worker(output, ticket, Some(scope), false);
+    }
+    /// CPU test input only: the launched root generation of a group of
+    /// `owner`, holding a removable stand-in scope of its kind as a
+    /// registration would ([`Self::register_role`]): the root's scope
+    /// `parent/worker-<request>` of a Scene/Video group, the browser scope
+    /// `parent/web-<request>` of a Web group.
+    #[cfg(all(test, target_os = "linux"))]
+    pub(super) fn test_hold_removable_group_root(
+        &mut self,
+        owner: &Assignment,
+        ticket: Ticket,
+        parent: &Path,
+    ) -> Result<()> {
+        let web = crate::project_selection::resolve(&owner.project, &owner.dependencies)?
+            .project()
+            .kind()
+            == wlr_content::ProjectKind::Web;
+        let scope = stand_in_child_scope(parent, &scope_name(ticket.request, !web), !web);
+        self.test_hold_worker(&owner.output, ticket, Some(scope), web);
+        Ok(())
     }
     /// CPU test input only: a launched Web generation of `output` holding a
     /// removable stand-in browser scope `parent/web-<request>`. Its root
@@ -2317,7 +2337,7 @@ impl Recovery {
     /// Records a launched CPU worker whose child must be reaped without a scope.
     #[cfg(test)]
     pub(super) fn test_hold_unfenced_generation(&mut self, output: &str, ticket: Ticket) {
-        self.test_hold_worker(output, ticket, None);
+        self.test_hold_worker(output, ticket, None, false);
     }
     /// CPU test input only: a make-before-break candidate registered and
     /// launched next to the running generation of `assignment.output`.
@@ -2347,7 +2367,7 @@ impl Recovery {
         self.generations.remove(&request);
     }
     #[cfg(test)]
-    fn test_hold_worker(&mut self, output: &str, ticket: Ticket, scope: Option<Scope>) {
+    fn test_hold_worker(&mut self, output: &str, ticket: Ticket, scope: Option<Scope>, web: bool) {
         let intent = self.intents.get(output).copied().unwrap_or(0);
         self.generations.insert(
             ticket.request,
@@ -2356,7 +2376,7 @@ impl Recovery {
                 ticket,
                 intent,
                 role: Role::Ordinary,
-                web: false,
+                web,
                 scope,
                 partial: None,
                 launch_pending: false,

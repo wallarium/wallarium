@@ -183,7 +183,7 @@ impl Server {
             || (group.candidate_phase.is_none()
                 && member.fits_assignment(desired)
                 && self.desired_group_of(&desired.output).as_deref() == Some(group.process_id())))
-            && self.worker_sound_matches(&group.worker, desired)
+            && self.generation_serves(&group.worker, desired)
     }
 
     fn visit_owners<'a>(
@@ -370,7 +370,7 @@ impl Server {
         (member.stage == MemberStage::Active
             && &member.expected.address == address
             && group.effective_assignment(member) == assignment
-            && self.worker_sound_matches(&group.worker, assignment))
+            && self.generation_serves(&group.worker, assignment))
         .then_some(member)
     }
 

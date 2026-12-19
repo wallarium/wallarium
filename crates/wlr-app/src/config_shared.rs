@@ -350,18 +350,12 @@ pub(crate) fn shared_compatibility(source: &ResolvedProject) -> Result<(), Share
     match source.project().kind() {
         // Video: one decoder, media clock and sound for every output; each
         // output fills its own extent like an independent Video (decision `video/shared-group-single-decoder`).
-        ProjectKind::Scene | ProjectKind::Video => Ok(()),
-        // One CEF page cannot be shown at several output sizes without either
-        // a resampled single viewport or one renderer per output (decision `video/web-unsupported-in-shared`).
-        ProjectKind::Web => Err(SharedRefusal {
-            code: "unsupported-kind",
-            reason: "Shared groups do not show Web wallpapers: one page cannot render at several \
-                     output sizes yet; run it on each output separately"
-                .into(),
-        }),
+        // Web: one browser with one view per distinct output viewport
+        // (decision `shared/web-groups`).
+        ProjectKind::Scene | ProjectKind::Video | ProjectKind::Web => Ok(()),
         _ => Err(SharedRefusal {
             code: "unsupported-kind",
-            reason: "Shared groups show only Scene and Video wallpapers".into(),
+            reason: "Shared groups show only Scene, Video and Web wallpapers".into(),
         }),
     }
 }
@@ -375,10 +369,10 @@ fn grouped_imports(
     source: &ResolvedProject,
 ) -> Result<BTreeMap<String, (u64, u64)>> {
     shared_compatibility(source)?;
-    if assignment.web.is_some() {
+    if assignment.web.is_some() && source.project().kind() != ProjectKind::Web {
         return Err(SharedRefusal {
             code: "unsupported-kind",
-            reason: "Shared groups forbid Web backend settings".into(),
+            reason: "Shared groups forbid Web backend settings on another wallpaper kind".into(),
         }
         .into());
     }
@@ -487,8 +481,11 @@ pub(crate) fn same_recipe(
 /// already names, so equal wallpapers share one process at any volume
 /// (decision `audio/sound-belongs-to-wallpaper`). Existing Assignment has
 /// no selectable Scene backend/quality/clock/seed; V2's strict parser rejects
-/// invented policy keys.
-fn recipe_fields(assignment: &Assignment, source: &ResolvedProject) -> [(&'static str, String); 7] {
+/// invented policy keys. One browser has one sandbox profile and one pointer
+/// policy for all its outputs, so the effective Web settings and, for content
+/// whose pointer goes to each output's own view, the pointer switch are part
+/// of the recipe (decision `shared/web-groups`).
+fn recipe_fields(assignment: &Assignment, source: &ResolvedProject) -> [(&'static str, String); 9] {
     let imports = import_closure(source).map_err(|error| format!("{error:#}"));
     [
         (
@@ -521,6 +518,20 @@ fn recipe_fields(assignment: &Assignment, source: &ResolvedProject) -> [(&'stati
         (
             "playback rate differs",
             format!("{:?}", assignment.playback_rate),
+        ),
+        // Absent settings are the default settings; the whole structure is
+        // compared, so a new browser option is part of the recipe.
+        (
+            "web settings differ",
+            format!("{:?}", assignment.web.clone().unwrap_or_default()),
+        ),
+        (
+            "pointer setting differs",
+            if PointerUse::of_kind(source.project().kind()) == Some(PointerUse::PerOutput) {
+                format!("{:?}", assignment.pointer)
+            } else {
+                String::new()
+            },
         ),
     ]
 }

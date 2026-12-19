@@ -17,7 +17,7 @@ pub(crate) use video::VideoStart;
 #[cfg(all(test, target_os = "linux"))]
 pub(crate) use web::tests::retire_managed_browser;
 pub(crate) use web::{WebCompletion, WebStart, upload_web_paint};
-use wlr_platform::{OutputMode, StopToken};
+use wlr_platform::{OutputMode, PointerPolicy, StopToken};
 use wlr_render::RenderError;
 
 mod canvas;
@@ -304,44 +304,35 @@ fn run_outputs(
     )
 }
 
-/// Runs a manager-owned group. `properties` are the source's effective user
-/// property values; the source applies the manager's `set-property` changes
-/// to them as an independent worker does.
+/// Runs a manager-owned group.
 pub(crate) fn run_managed(
     start: GroupStart<'_>,
     gpu: single::EarlyGpu,
     views: Vec<BackgroundView>,
     mode: crate::presentation::Mode,
-    control: Arc<crate::manager_runtime::group_runtime::Control>,
-    properties: crate::live_properties::LiveProperties,
-    rate: wlr_control::protocol::PlaybackRate,
+    managed: Managed,
 ) -> anyhow::Result<()> {
     let outputs = background_outputs(views);
     validate_common_outputs(&outputs)?;
     if start.management().is_none() {
         return Err(invalid("managed group requires source control").into());
     }
-    run_outputs_inner(
-        start,
-        gpu,
-        outputs,
-        None,
-        mode,
-        None,
-        Some(Managed {
-            control,
-            properties,
-            rate,
-        }),
-    )
+    run_outputs_inner(start, gpu, outputs, None, mode, None, Some(managed))
 }
 
-/// What only a manager-owned group has: its control, the source's effective
-/// user property values and the group's playback rate.
-struct Managed {
-    control: Arc<crate::manager_runtime::group_runtime::Control>,
-    properties: crate::live_properties::LiveProperties,
-    rate: wlr_control::protocol::PlaybackRate,
+/// What only a manager-owned group has.
+pub(crate) struct Managed {
+    pub(crate) control: Arc<crate::manager_runtime::group_runtime::Control>,
+    /// The source's effective user property values; the source applies the
+    /// manager's `set-property` changes to them as an independent worker does.
+    pub(crate) properties: crate::live_properties::LiveProperties,
+    /// The group's playback rate.
+    pub(crate) rate: wlr_control::protocol::PlaybackRate,
+    /// The root's pointer policy: surface-local for a Web group with pointer
+    /// input on, whose source takes each output's events in that output's
+    /// view (decision `shared/web-groups`); Scene and Video groups pass input
+    /// through.
+    pub(crate) pointer_policy: PointerPolicy,
 }
 
 fn run_outputs_inner(
@@ -354,20 +345,23 @@ fn run_outputs_inner(
     managed: Option<Managed>,
 ) -> anyhow::Result<()> {
     let started = Instant::now();
-    let (managed, properties, rate) = match managed {
+    let (managed, properties, rate, surface_pointer) = match managed {
         Some(Managed {
             control,
             properties,
             rate,
+            pointer_policy,
         }) => (
             group::Control::ManagedGroup(control),
             Some(properties),
             rate,
+            single::surface_pointer(pointer_policy, start.stop()),
         ),
         None => (
             group::Control::UnmanagedGroup,
             None,
             wlr_control::protocol::PlaybackRate::NORMAL,
+            None,
         ),
     };
     let measurement = measurement_binding
@@ -390,7 +384,7 @@ fn run_outputs_inner(
             properties,
             rate,
             clock: single::ClockPolicy::GROUP,
-            surface_pointer: None,
+            surface_pointer,
             #[cfg(all(test, feature = "bench"))]
             last_presented: None,
         },

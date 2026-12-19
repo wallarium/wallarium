@@ -222,14 +222,20 @@ fn refusal_code(config: &SharedConfig) -> Option<&'static str> {
         .map(|refusal| refusal.code)
 }
 
+/// Scene, Video and Web are planned into groups (decision `shared/web-groups`);
+/// other kinds and Web settings on a non-Web assignment are refused before
+/// any preparation.
 #[test]
 fn shared_config_grouped_kind_and_backend_settings_fail_before_preparation() {
     let fixture = Fixture::new();
     let web = fixture.project("web", "web");
-    assert_eq!(
-        refusal_code(&parse(&pair(&web)).unwrap()),
-        Some("unsupported-kind")
-    );
+    let plan = parse(&pair(&web)).unwrap();
+    let plan = plan
+        .plan()
+        .expect("a pair of equal Web wallpapers is one group");
+    assert_eq!(plan.groups.len(), 1);
+    assert_eq!(plan.groups[0].members.len(), 2);
+    assert!(plan.independent.is_empty());
     // An Application project is refused already by the resolver.
     let application = fixture.project("application", "application");
     assert!(parse(&pair(&application)).unwrap().plan().is_err());
@@ -239,6 +245,61 @@ fn shared_config_grouped_kind_and_backend_settings_fail_before_preparation() {
     assert_eq!(
         refusal_code(&parse(&web_options).unwrap()),
         Some("unsupported-kind")
+    );
+}
+
+/// Web settings and the pointer switch are part of a Web recipe: one browser
+/// instance has one sandbox profile and one input policy for all its outputs.
+/// Absent settings are the default settings. A Scene does not take the
+/// pointer per output, so its switch stays out of its recipe.
+#[test]
+fn shared_config_web_groups_only_equal_web_settings_and_pointer() {
+    let fixture = Fixture::new();
+    let web = fixture.project("web", "web");
+    let differs = |change: &dyn Fn(&mut Value), field: &str| {
+        let mut value = pair(&web);
+        change(&mut value);
+        let error = parse(&value).unwrap().plan().expect_err(field);
+        assert!(format!("{error:#}").contains(field), "{error:#}");
+        assert_eq!(
+            refusal_code(&parse(&value).unwrap()),
+            None,
+            "a recipe difference is not a refusal of the wallpaper"
+        );
+    };
+    differs(
+        &|value| value["assignments"][1]["web"] = json!({"timezone":"UTC"}),
+        "web settings differ",
+    );
+    differs(
+        &|value| value["assignments"][1]["web"] = json!({"renderer_policy":"software"}),
+        "web settings differ",
+    );
+    differs(
+        &|value| value["assignments"][1]["pointer"] = json!(false),
+        "pointer setting differs",
+    );
+    let mut value = pair(&web);
+    value["assignments"][0]["web"] = json!({});
+    value["assignments"][1]["web"] = json!({"renderer_policy":"hardware"});
+    let plan = parse(&value).unwrap();
+    assert_eq!(
+        plan.plan()
+            .expect("default settings are absent settings")
+            .groups
+            .len(),
+        1
+    );
+    let scene = fixture.project("scene", "scene");
+    let mut value = pair(&scene);
+    value["assignments"][1]["pointer"] = json!(false);
+    let plan = parse(&value).unwrap();
+    assert_eq!(
+        plan.plan()
+            .expect("a Scene recipe ignores the pointer switch")
+            .groups
+            .len(),
+        1
     );
 }
 
@@ -543,6 +604,13 @@ fn compatible_recipe_accepts_exactly_the_pairs_with_one_recipe_identity() {
         change(&mut changed);
         changed
     };
+    let web = fixture.project("web", "web");
+    let web_assignment = |change: &dyn Fn(&mut Assignment)| {
+        let mut changed = assignment("B", &web);
+        changed.dependencies.clear();
+        change(&mut changed);
+        changed
+    };
     let corpus = vec![
         assignment("A", &on),
         changed(&|a| a.fps = 15),
@@ -562,6 +630,23 @@ fn compatible_recipe_accepts_exactly_the_pairs_with_one_recipe_identity() {
         changed(&|a| {
             a.dependencies.insert("extra".into(), extra.clone());
         }),
+        // A Scene ignores the pointer switch in its recipe.
+        changed(&|a| a.pointer = false),
+        web_assignment(&|_| {}),
+        web_assignment(&|a| a.web = Some(crate::config::WebSettings::default())),
+        web_assignment(&|a| {
+            a.web = Some(crate::config::WebSettings {
+                timezone: Some("UTC".into()),
+                ..Default::default()
+            });
+        }),
+        web_assignment(&|a| {
+            a.web = Some(crate::config::WebSettings {
+                renderer_policy: crate::config::WebRendererPolicy::Software,
+                ..Default::default()
+            });
+        }),
+        web_assignment(&|a| a.pointer = false),
     ];
     let resolved: Vec<_> = corpus
         .iter()
@@ -580,7 +665,7 @@ fn compatible_recipe_accepts_exactly_the_pairs_with_one_recipe_identity() {
             accepted += usize::from(compatible);
         }
     }
-    // The corpus has both kinds: equal recipes (alias, fps, output) and
-    // differing ones.
+    // The corpus has both kinds: equal recipes (alias, fps, output, Scene
+    // pointer, default Web settings) and differing ones.
     assert!(accepted > corpus.len() && accepted < corpus.len() * corpus.len());
 }
