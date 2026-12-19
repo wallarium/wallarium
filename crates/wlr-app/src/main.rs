@@ -799,22 +799,18 @@ fn run_wallpaper_group(
             let cleanup = playback.stop();
             return web::finish(result, cleanup);
         }
-        let mut options =
-            web::run_options(&command, requested_size, duration, forever, monitor, fps)?;
-        options.pointer_policy = pointer_policy;
-        options.fps_mode = fps_mode;
+        let mut web_stop = wlr_platform::StopToken::default();
         let _termination = if let Some(control) = &management {
-            options.stop = control.stop_token();
+            web_stop = control.stop_token();
             None
         } else {
-            Some(termination::install(&mut options.stop)?)
+            Some(termination::install(&mut web_stop)?)
         };
         // The completion export describes the run of one independent output.
         let diagnostic_export =
             shared.is_none() && std::env::var_os("WLR_WEB_TRACE").is_some_and(|value| value != "0");
         let (completed, completions) = std::sync::mpsc::sync_channel(1);
         let diagnostic_lost = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
-        let web_stop = options.stop;
         let start = shared_host::GroupStart::Web(Box::new(shared_host::WebStart {
             config,
             frame_path: web_frame_path,
@@ -845,11 +841,12 @@ fn run_wallpaper_group(
                     control: std::sync::Arc::clone(&shared),
                     properties,
                     rate: wlr_control::protocol::PlaybackRate::NORMAL,
-                    pointer_policy: options.pointer_policy,
+                    pointer_policy,
                 },
             );
             return web::finish(result, control.native_retired(shared.cleanup_confirmed()));
         }
+        let options = web::run_options(&command, requested_size, duration, forever, monitor, fps)?;
         if let Some(control) = &management {
             control.waiting("metadata and web config validated")?;
         }
@@ -861,8 +858,8 @@ fn run_wallpaper_group(
             shared_host::single::Options {
                 duration: options.duration,
                 member: shared_host::single::MemberOptions {
-                    pointer_policy: options.pointer_policy,
-                    fps_mode: options.fps_mode,
+                    pointer_policy,
+                    fps_mode,
                     max_fps: options.max_fps,
                 },
                 mode: presentation_mode,

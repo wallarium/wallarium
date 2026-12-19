@@ -166,8 +166,9 @@ for CPU, memory and GPU; frames/s should match the content (30 for scenes and we
 Application wallpapers are not in the table: none of the three players supports them.
 
 **Where Wallarium loses.** Web is its weak spot: on two monitors black_clock uses about 1.8× the CPU
-and memory of Waywallen, because each monitor gets its own sandboxed browser
-([#1](https://github.com/wallarium/wallarium/issues/1)). On the GPU-heavy Hexagon New it shows
+and memory of Waywallen, because in the measured version each monitor got its own sandboxed browser
+([#1](https://github.com/wallarium/wallarium/issues/1)). Identical web wallpapers now share one
+browser; these rows have not been measured again yet. On the GPU-heavy Hexagon New it shows
 1–4 frames/s against Waywallen's 11 ([#2](https://github.com/wallarium/wallarium/issues/2)).
 On scenes linux-wallpaperengine uses less CPU (but 2–3× more GPU and about twice the memory).
 
@@ -207,8 +208,10 @@ Pick the one that suits your desktop; the numbers above should help.
 
 ## Known limitations
 
-- **Web wallpapers are experimental.** Pages with heavy canvas or WebGL effects can be very slow,
-  and each monitor runs its own browser, so two monitors cost twice as much.
+- **Web wallpapers are experimental.** Pages with heavy canvas or WebGL effects can be very slow.
+  Identical web wallpapers on several monitors share one browser, so on monitors of the same size
+  and scale the cursor and hover effects over one monitor also appear on the other; switching the
+  shared process off gives each monitor its own browser at the cost of more CPU and memory.
 - **Not every scene works.** Some particle operators, shader features, 3D-tilted layers, 3D models
   and video textures inside scenes are still missing.
   If the engine detects an unsupported feature during the scene load check, the picker marks the

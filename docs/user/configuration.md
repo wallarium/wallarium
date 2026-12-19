@@ -108,7 +108,9 @@ crash takes the wallpaper off all those monitors at once (it restarts automatica
 in Settings, Performance, **Draw identical wallpapers once for all monitors**, or with
 `wallarium manager set-settings --state-dir "$S" --shared-processes false`.
 
-Web wallpapers always run one browser per monitor.
+Identical web wallpapers share one browser too. Monitors of the same size and scale show one page,
+so the cursor and hover effects over one of them also appear on the other. If that bothers you,
+switch the setting off: each monitor then runs its own browser.
 
 ## Mouse input
 
@@ -137,7 +139,9 @@ the wallpaper and is the same on every monitor that shows it.
 - Network access is off: a page can load only its own files. Wallpapers that need the internet
   (weather, feeds) do not get it, and the first refused request is logged.
 - Pages use your system time zone (`TZ` or `/etc/localtime`), or UTC if it cannot be read.
-- Each monitor runs its own browser, and web wallpapers are limited to 60 frames/s.
+- Identical web wallpapers on several monitors share one browser (see
+  [Shared process](#shared-process)); with that setting off, each monitor runs its own browser.
+  Web wallpapers are limited to 60 frames/s.
 
 ## Assignments from a file
 
