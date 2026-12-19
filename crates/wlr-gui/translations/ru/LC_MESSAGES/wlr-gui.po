@@ -1696,8 +1696,8 @@ msgstr "Изменение видно и на других мониторах, �
 msgid "Draw identical wallpapers once for all monitors"
 msgstr "Рисовать одинаковые обои один раз на все мониторы"
 
-msgid "Less load, and the monitors show the same frame at the same moment. If it crashes, it goes out on all those monitors at once."
-msgstr "Меньше нагрузка, и мониторы показывают один и тот же кадр одновременно. При сбое обои гаснут сразу на всех этих мониторах."
+msgid "Less load, and the monitors show the same frame at the same moment. If it crashes, it goes out on all those monitors at once. For web wallpapers, the pointer and hover on one monitor also show on another monitor of the same size."
+msgstr "Меньше нагрузка, и мониторы показывают один и тот же кадр одновременно. При сбое обои гаснут сразу на всех этих мониторах. У веб-обоев курсор и наведение на одном мониторе видны и на другом мониторе того же размера."
 
 msgid "Each monitor draws its own copy: more load, but a crash on one monitor does not affect the others."
 msgstr "Каждый монитор рисует свою копию: нагрузка выше, зато сбой на одном мониторе не задевает остальные."

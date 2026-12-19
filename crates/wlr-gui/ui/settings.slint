@@ -389,7 +389,7 @@ export component SettingsPage inherits Rectangle {
                         // Shared drawing for identical wallpapers (`manager.shared_processes`,
                         // decision `gui/protocol-2-monitors-page`).
                         shared-process := Row {
-                            property <string> shared-hint: @tr("Less load, and the monitors show the same frame at the same moment. If it crashes, it goes out on all those monitors at once.");
+                            property <string> shared-hint: @tr("Less load, and the monitors show the same frame at the same moment. If it crashes, it goes out on all those monitors at once. For web wallpapers, the pointer and hover on one monitor also show on another monitor of the same size.");
                             property <string> separate-hint: @tr("Each monitor draws its own copy: more load, but a crash on one monitor does not affect the others.");
                             label: @tr("Draw identical wallpapers once for all monitors");
                             hint: Backend.shared-processes ? shared-process.shared-hint : shared-process.separate-hint;
