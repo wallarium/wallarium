@@ -1,10 +1,11 @@
 //! The one source of a Shared host: a Scene, Video or Web producer behind the
-//! same contract (install, service, produce, compose, pause, retire). Web
-//! runs only under an independent output (decision `video/web-unsupported-in-shared`).
+//! same contract (install, service, produce, compose, pause, retire).
 //!
 //! Which canvas each output composes is the producer's to say (decision
-//! `shared/source-canvases`): Scene, Video and Web each draw one picture,
-//! [`CanvasId::SOLE`], and ignore the canvas argument.
+//! `shared/source-canvases`): Scene and Video draw one picture,
+//! [`CanvasId::SOLE`], and ignore the canvas argument; Web draws a canvas per
+//! browser view, one for each distinct viewport of the outputs (decision
+//! `web/views-follow-output-viewports`).
 //!
 //! An enum, not a trait object (decision `shared/offscreen-bench-output-sink`): concrete producers, one
 //! `match` per call, and each keeps its own types.
@@ -40,6 +41,13 @@ impl<'source> GroupStart<'source> {
     /// `web/independent-web-through-shared-host`).
     pub(super) fn media_clock(&self) -> bool {
         !matches!(self, Self::Web(_))
+    }
+    /// Whether surface-local pointer input reaches the source from every
+    /// output of a group: a page takes each output's pointer in its own
+    /// view, while a Scene camera follows one output (decision
+    /// `video/parallax-in-shared-passthrough`).
+    pub(super) fn pointer_from_every_output(&self) -> bool {
+        matches!(self, Self::Web(_))
     }
     pub(super) fn stop(&self) -> &'source wlr_platform::StopToken {
         match self {
@@ -85,7 +93,7 @@ impl Cleanup {
     }
 }
 
-/// One production: the publication every output composes and its counts.
+/// One production: the publication the outputs of its canvas compose and its counts.
 pub(super) struct Produced {
     pub(super) publication: Publication,
     pub(super) statistics: ProductionStatistics,
@@ -109,12 +117,15 @@ impl Produced {
 impl GroupProducer {
     /// Prepares the source for `format` on the GPU of the first admitted
     /// surface, of `surface` size; returns it with its prepared GPU bytes.
+    /// `frame_rate`: the fastest configured cap of the outputs, the rate a
+    /// browser paints all its views at.
     pub(super) fn prepare(
         gpu: &Arc<Gpu>,
         format: wgpu::TextureFormat,
         start: GroupStart<'_>,
         reserved_bytes: u64,
         surface: wlr_platform::SurfaceSize,
+        frame_rate: u32,
     ) -> Result<(Self, u64), RenderError> {
         match start {
             GroupStart::Scene(start) => {
@@ -132,10 +143,10 @@ impl GroupProducer {
                     0,
                 ))
             }
-            // The canvas follows the page viewport, like a decoded frame.
+            // The canvases follow the page viewports, like a decoded frame.
             GroupStart::Web(start) => Ok((
                 Self::Web(Box::new(WebProducer::prepare(
-                    gpu, format, *start, surface,
+                    gpu, format, *start, surface, frame_rate,
                 )?)),
                 0,
             )),
@@ -152,35 +163,51 @@ impl GroupProducer {
         }
     }
 
-    /// Feeds the surface-local pointer of the one output into a Scene's held
-    /// camera sample or into the page; `None` drops the sample (input
-    /// stopped). A Video takes no pointer.
+    /// Feeds the surface-local pointer of output `slot`; `None` drops the
+    /// held sample or interaction (input stopped). A Scene's camera takes the
+    /// pointer of the `sole_output` of its source only; a Web page takes each
+    /// output's pointer in the view that output composes; a Video takes none.
     pub(super) fn surface_input(
         &mut self,
+        slot: usize,
+        sole_output: bool,
         event: Option<wlr_platform::SurfaceInputEvent>,
     ) -> Result<(), RenderError> {
         match self {
             Self::Scene(producer) => {
-                match event {
-                    Some(event) => producer.surface_input(event),
-                    None => producer.clear_pointer(),
+                if sole_output {
+                    match event {
+                        Some(event) => producer.surface_input(event),
+                        None => producer.clear_pointer(),
+                    }
                 }
                 Ok(())
             }
             Self::Video(_) => Ok(()),
-            Self::Web(producer) => producer.surface_input(event),
+            Self::Web(producer) => producer.surface_input(slot, event),
         }
     }
 
-    /// The one output's surface now has `size`; returns whether the source's
-    /// canvases or their readiness may have changed. Only a Web page follows its surface.
+    /// Output `slot`'s surface now has `size`; returns whether the source's
+    /// canvases, the output's canvas or their readiness may have changed.
+    /// Only a Web page follows its surfaces.
     pub(super) fn surface_size(
         &mut self,
+        slot: usize,
         size: wlr_platform::SurfaceSize,
     ) -> Result<bool, RenderError> {
         match self {
             Self::Scene(_) | Self::Video(_) => Ok(false),
-            Self::Web(producer) => producer.surface_size(size),
+            Self::Web(producer) => producer.surface_size(slot, size),
+        }
+    }
+
+    /// Output `slot` left the source: a Web view it was the last to use
+    /// closes.
+    pub(super) fn member_left(&mut self, slot: usize) -> Result<(), RenderError> {
+        match self {
+            Self::Scene(_) | Self::Video(_) => Ok(()),
+            Self::Web(producer) => producer.member_left(slot),
         }
     }
 
@@ -243,13 +270,19 @@ impl GroupProducer {
     }
 
     /// The canvas output `slot` composes; `None` while it has no picture.
-    pub(super) fn canvas(&self, _slot: usize) -> Option<CanvasId> {
-        Some(CanvasId::SOLE)
+    pub(super) fn canvas(&self, slot: usize) -> Option<CanvasId> {
+        match self {
+            Self::Scene(_) | Self::Video(_) => Some(CanvasId::SOLE),
+            Self::Web(producer) => producer.canvas(slot),
+        }
     }
 
     /// The open canvases.
-    pub(super) fn canvases(&self) -> CanvasSet {
-        CanvasSet::sole()
+    pub(super) fn canvases(&self) -> Result<CanvasSet, RenderError> {
+        match self {
+            Self::Scene(_) | Self::Video(_) => Ok(CanvasSet::sole()),
+            Self::Web(producer) => producer.canvases(),
+        }
     }
 
     /// Services the source once; returns the canvases it changed.
@@ -265,7 +298,7 @@ impl GroupProducer {
                 .update(elapsed, activity, frame_at, wall)?
                 .is_some(),
             Self::Video(producer) => producer.update(elapsed)?,
-            Self::Web(producer) => producer.update()?,
+            Self::Web(producer) => return producer.update(),
         };
         Ok(if changed {
             CanvasSet::sole()
@@ -319,20 +352,20 @@ impl GroupProducer {
     /// The source generation an independent output prepares for: a Video's
     /// media generation or a managed Web page's publication generation; a
     /// Scene has none.
-    pub(super) fn source_generation(&self, _canvas: CanvasId) -> Option<u64> {
+    pub(super) fn source_generation(&self, canvas: CanvasId) -> Option<u64> {
         match self {
             Self::Scene(_) => None,
             Self::Video(producer) => producer.media_generation(),
-            Self::Web(producer) => producer.source_generation(),
+            Self::Web(producer) => producer.source_generation(canvas),
         }
     }
 
     /// Whether `canvas` can be shown.
-    pub(super) fn prepared_for_activation(&self, _canvas: CanvasId) -> bool {
+    pub(super) fn prepared_for_activation(&self, canvas: CanvasId) -> bool {
         match self {
             Self::Scene(producer) => producer.prepared_for_activation(),
             Self::Video(producer) => producer.ready(),
-            Self::Web(producer) => producer.prepared_for_activation(),
+            Self::Web(producer) => producer.prepared_for_activation(canvas),
         }
     }
 
@@ -345,7 +378,7 @@ impl GroupProducer {
         epoch: u64,
         camera: Option<[u32; 2]>,
         gpu_budget: Option<&Mutex<Budget>>,
-        _canvas: CanvasId,
+        canvas: CanvasId,
     ) -> Result<Option<Produced>, RenderError> {
         match self {
             Self::Scene(producer) => {
@@ -376,7 +409,7 @@ impl GroupProducer {
             }
             Self::Web(producer) => {
                 let before = producer.statistics().productions;
-                let publication = producer.produce(gpu)?;
+                let publication = producer.produce(gpu, canvas)?;
                 Ok(Produced::uploads(
                     publication,
                     producer.statistics().productions - before,
@@ -392,14 +425,14 @@ impl GroupProducer {
         output: &wgpu::Texture,
         publication: Publication,
         pointer_output: Option<[u32; 2]>,
-        _canvas: CanvasId,
+        canvas: CanvasId,
     ) -> Result<(), RenderError> {
         match self {
             Self::Scene(producer) => {
                 producer.compose_current(gpu, output, publication, pointer_output)
             }
             Self::Video(producer) => producer.compose(gpu, output, publication),
-            Self::Web(producer) => producer.compose(gpu, output, publication),
+            Self::Web(producer) => producer.compose(gpu, output, publication, canvas),
         }
     }
 
@@ -438,7 +471,7 @@ impl GroupProducer {
     pub(super) fn measurement_source(
         &self,
         renderer: u64,
-        _canvas: CanvasId,
+        canvas: CanvasId,
     ) -> Result<(wlr_platform::measurement::SourceIdentity, u64), wlr_platform::measurement::Fault>
     {
         use wlr_platform::measurement::{Fault, SourceIdentity};
@@ -471,7 +504,7 @@ impl GroupProducer {
                     uploads,
                 ))
             }
-            Self::Web(producer) => producer.measurement_source(),
+            Self::Web(producer) => producer.measurement_source(canvas),
         }
     }
 

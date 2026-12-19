@@ -32,6 +32,7 @@ pub(crate) mod single;
 mod source;
 mod video;
 mod web;
+mod web_views;
 use clock::SourceClock;
 use logic::Budget;
 

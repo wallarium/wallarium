@@ -36,13 +36,6 @@ impl std::fmt::Display for WebPageId {
 
 /// A refused page close: the page stays open and its number goes back to
 /// the caller.
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "the Shared Web producer opens and closes pages (decision `web/views-follow-output-viewports`); until it does, only tests do"
-    )
-)]
 #[derive(Debug)]
 pub(crate) struct ClosePageError {
     pub(crate) page: WebPageId,
@@ -110,13 +103,6 @@ pub(super) struct RestorePlan {
 /// current instance. Never empty: the last page closes with the playback.
 pub(super) struct PageSet {
     /// The number of the last page opened.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "the Shared Web producer opens and closes pages (decision `web/views-follow-output-viewports`); until it does, only tests do"
-        )
-    )]
     issued: PageNumber,
     pages: Vec<Page>,
 }
@@ -138,13 +124,6 @@ impl PageSet {
 
     /// Wants another page at `viewport`, without a view yet; its number is
     /// above every number issued before.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "the Shared Web producer opens and closes pages (decision `web/views-follow-output-viewports`); until it does, only tests do"
-        )
-    )]
     pub(super) fn open(&mut self, viewport: CefViewport) -> WebPageId {
         let number = PageNumber(
             self.issued
@@ -163,13 +142,6 @@ impl PageSet {
     }
 
     /// Whether `page` may close: it is a page of this set and not its last.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "the Shared Web producer opens and closes pages (decision `web/views-follow-output-viewports`); until it does, only tests do"
-        )
-    )]
     pub(super) fn may_close(&self, page: &WebPageId) -> Result<()> {
         self.get(page.number())?;
         if self.pages.len() == 1 {
@@ -180,13 +152,6 @@ impl PageSet {
 
     /// No longer wants `page`; its view, if any, is the caller's to close
     /// first. Refused as [`Self::may_close`] refuses, changing nothing.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "the Shared Web producer opens and closes pages (decision `web/views-follow-output-viewports`); until it does, only tests do"
-        )
-    )]
     pub(super) fn close(&mut self, page: WebPageId) -> Result<(), ClosePageError> {
         if let Err(error) = self.may_close(&page) {
             return Err(ClosePageError { page, error });
@@ -248,13 +213,8 @@ impl PageSet {
         self.pages[index].number()
     }
 
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "the Shared Web producer opens and closes pages (decision `web/views-follow-output-viewports`); until it does, only tests do"
-        )
-    )]
+    /// The pages in number order; only tests list them.
+    #[cfg(test)]
     pub(super) fn iter(&self) -> impl Iterator<Item = &Page> {
         self.pages.iter()
     }

@@ -268,7 +268,7 @@ fn follow_canvases(
     canvases: &mut Canvases,
     slots: &mut [Slot],
 ) -> Result<(), RenderError> {
-    for index in canvases.sync(&producer.canvases(), |slot| producer.canvas(slot))? {
+    for index in canvases.sync(&producer.canvases()?, |slot| producer.canvas(slot))? {
         slots[index].progress.invalidate()?;
     }
     Ok(())
@@ -281,7 +281,7 @@ fn follow_readiness(
     canvases: &mut Canvases,
 ) -> Result<CanvasSet, RenderError> {
     let mut changed = CanvasSet::default();
-    for canvas in producer.canvases().iter() {
+    for canvas in producer.canvases()?.iter() {
         if canvases.set_ready(canvas, producer.prepared_for_activation(canvas)) {
             changed.insert(canvas)?;
         }
@@ -379,6 +379,8 @@ pub(super) struct SourceCore {
     /// Participant whose frame serviced the source last ([`service_owner`]).
     servicer: Option<usize>,
     slots: Vec<Slot>,
+    /// The fastest configured cap of the participants.
+    frame_rate_cap: u32,
     totals: Totals,
     failure: Option<RenderError>,
     measurement: Option<measurement::Run>,
@@ -430,6 +432,12 @@ impl SourceCore {
                 .iter()
                 .map(|fps| Slot::new(Duration::from_secs_f64(1.0 / f64::from(*fps))))
                 .collect(),
+            frame_rate_cap: setup
+                .caps
+                .iter()
+                .copied()
+                .max()
+                .expect("a source has at least one participant: a group starts with output 0"),
             totals: Totals::default(),
             failure: None,
             measurement: setup.measurement,
@@ -481,6 +489,14 @@ impl SourceCore {
             None => Ok(()),
         };
         result.map_err(|error| self.fail(error))
+    }
+
+    /// The fastest configured frame cap of the participants: a browser paints
+    /// all its views at one rate, which must not slow any output (decision
+    /// `web/views-follow-output-viewports`). The caps hold for the whole
+    /// source; one output's cap is its own.
+    pub(super) fn frame_rate_cap(&self) -> u32 {
+        self.frame_rate_cap
     }
 
     /// Format of the installed scene; `None` until the first surface admits one.
@@ -1265,26 +1281,25 @@ impl SourceCore {
 
     /// Surface-local pointer input of output `index` (`None`: input stopped,
     /// the held sample is dropped). Only the one output of a source of one
-    /// drives the camera or the page; other input is ignored.
+    /// drives a Scene camera; a Web page takes every output's pointer in the
+    /// view that output composes.
     pub(super) fn surface_input(
         &mut self,
         index: usize,
         event: Option<wlr_platform::SurfaceInputEvent>,
     ) -> Result<(), RenderError> {
-        if index == 0
-            && self.camera_output()
-            && let Some(producer) = self.producer.as_mut()
-        {
-            let result = producer.surface_input(event);
-            return result.map_err(|error| self.fail(error));
-        }
-        Ok(())
+        let sole_output = self.camera_output();
+        let Some(producer) = self.producer.as_mut() else {
+            return Ok(());
+        };
+        let result = producer.surface_input(index, sole_output, event);
+        result.map_err(|error| self.fail(error))
     }
 
-    /// Output `index` attached or resized its surface to `size`. A source of
-    /// one output follows it (a Web page's viewport); a readiness edge then
-    /// asks the outputs composing that canvas for a new composition, as a
-    /// service does.
+    /// Output `index` attached or resized its surface to `size`. A Web source
+    /// follows it with the view of that viewport; a change of canvases or
+    /// readiness then asks the outputs composing the changed canvases for a
+    /// new composition, as a service does.
     pub(super) fn surface_size(
         &mut self,
         index: usize,
@@ -1298,13 +1313,10 @@ impl SourceCore {
         index: usize,
         size: wlr_platform::SurfaceSize,
     ) -> Result<(), RenderError> {
-        if index != 0 || !self.camera_output() {
-            return Ok(());
-        }
         let Some(producer) = self.producer.as_mut() else {
             return Ok(());
         };
-        if !producer.surface_size(size)? {
+        if !producer.surface_size(index, size)? {
             return Ok(());
         }
         follow_canvases(producer, &mut self.canvases, &mut self.slots)?;
@@ -1335,15 +1347,33 @@ impl SourceCore {
         }
     }
 
-    /// Clears a slot whose participant left or whose surface went away.
+    /// Clears the slot of a participant that left. The producer hears it
+    /// first, and the canvases follow at once: a Web view nobody composes
+    /// any more closes with its canvas (decision `shared/source-canvases`).
     fn detach(&mut self, index: usize, now: Instant) -> Result<(), RenderError> {
+        let left = self.member_left(index);
         let slot = &mut self.slots[index];
         slot.attached = false;
         slot.bootstrap_candidate = false;
         slot.active = false;
         slot.cadence.interrupt();
         self.refresh_owner();
-        self.sync_pause(now)
+        let paused = self.sync_pause(now);
+        left.and(paused)
+    }
+
+    /// Tells the producer that participant `index` left and follows its
+    /// canvases.
+    fn member_left(&mut self, index: usize) -> Result<(), RenderError> {
+        let result = self.member_left_inner(index);
+        result.map_err(|error| self.fail(error))
+    }
+    fn member_left_inner(&mut self, index: usize) -> Result<(), RenderError> {
+        let Some(producer) = self.producer.as_mut() else {
+            return Ok(());
+        };
+        producer.member_left(index)?;
+        follow_canvases(producer, &mut self.canvases, &mut self.slots)
     }
 
     /// Retires the source after its last participant left.
@@ -1683,7 +1713,7 @@ impl SharedSource {
                 self.lock()
             };
             core.member_lost(index);
-            // A pause failure here is the source's failure (kept by `fail`)
+            // A producer or pause failure here is the source's failure (kept by `fail`)
             // and reaches the completion; the slot must still be freed, or
             // the source would never retire.
             let _ = core.detach(index, Instant::now());

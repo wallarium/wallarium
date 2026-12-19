@@ -41,10 +41,6 @@ impl std::fmt::Display for WebPageId {
 }
 
 /// A refused page close; the page goes back to the caller.
-#[expect(
-    dead_code,
-    reason = "the Shared Web producer opens a page per output viewport (decision `web/views-follow-output-viewports`); off Linux nothing opens pages yet"
-)]
 #[derive(Debug)]
 pub(crate) struct ClosePageError {
     pub(crate) page: WebPageId,
@@ -214,14 +210,7 @@ impl WebPlayback {
     pub(crate) fn bind_gpu(&self, _gpu: &Arc<wlr_render::Gpu>) {}
 }
 
-#[expect(
-    dead_code,
-    reason = "the Shared Web producer opens a page per output viewport (decision `web/views-follow-output-viewports`); off Linux nothing opens pages yet"
-)]
 impl WebPlayback {
-    pub(crate) fn page_ids(&self) -> std::iter::Empty<&WebPageId> {
-        match self.0 {}
-    }
     pub(crate) fn open_page(&mut self, viewport: CefViewport) -> Result<WebPageId> {
         let _ = viewport;
         match self.0 {}

@@ -1061,15 +1061,9 @@ impl WebPlayback {
     }
 }
 
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "the Shared Web producer opens a page per output viewport (decision `web/views-follow-output-viewports`); until it does, only tests open and close pages"
-    )
-)]
 impl WebPlayback {
     /// The pages open now, in number order.
+    #[cfg(test)]
     pub(crate) fn page_ids(&self) -> impl Iterator<Item = &WebPageId> {
         self.pages.iter().map(web_pages::Page::id)
     }

@@ -138,7 +138,7 @@ fn duplicate_viewport_configure_preserves_capture_before_and_after_first_submit(
         publisher.publication(document, capture),
         publisher.uploaded
     ));
-    publisher.presented(true, Some(captured), true);
+    publisher.presented(true, Some(captured));
     assert_eq!(publisher.activated(), Some(700));
     publisher.surface_resized(false);
     assert!(publication_ready(
@@ -243,7 +243,7 @@ fn qualifying_upload_is_pinned_through_first_submission_then_ordinary_stream_res
     assert_eq!(publisher.uploaded.unwrap().sequence, 9);
     assert!(publisher.ready(before, None));
     assert_eq!(publisher.uploaded.unwrap().capture, Some(700));
-    publisher.presented(true, Some(captured), true);
+    publisher.presented(true, Some(captured));
     let after = publisher.publication(document, activation);
     assert!(publication_ready(after, ordinary));
     assert!(!publication_ready(
@@ -288,24 +288,22 @@ fn activation_is_recorded_only_for_an_accepted_present_of_the_capture_upload() {
     let captured = receipt(identity, 9, Some(700));
     let mut publisher = TestPublisher::default();
     publisher.uploaded(Some(captured));
-    publisher.presented(false, Some(captured), true);
+    publisher.presented(false, Some(captured));
     assert_eq!(publisher.activated(), None, "the manager did not accept it");
-    publisher.presented(true, Some(captured), false);
-    assert_eq!(publisher.activated(), None, "an older canvas was presented");
-    publisher.presented(true, None, true);
+    publisher.presented(true, None);
     assert_eq!(publisher.activated(), None, "no capture to release");
     publisher.uploaded(Some(receipt(identity, 100, None)));
-    publisher.presented(true, Some(captured), true);
+    publisher.presented(true, Some(captured));
     assert_eq!(
         publisher.activated(),
         None,
         "the canvas holds another paint"
     );
     publisher.uploaded(Some(receipt(identity, 9, Some(701))));
-    publisher.presented(true, Some(captured), true);
+    publisher.presented(true, Some(captured));
     assert_eq!(publisher.activated(), None, "another capture receipt");
     publisher.uploaded(Some(captured));
-    publisher.presented(true, Some(captured), true);
+    publisher.presented(true, Some(captured));
     assert_eq!(publisher.activated(), Some(700));
 }
 
@@ -324,14 +322,14 @@ fn source_generation_advances_on_identity_change_and_desktop_resume() {
     assert_eq!(publisher.generation(), first);
 
     publisher.uploaded(Some(captured));
-    publisher.presented(true, Some(captured), true);
+    publisher.presented(true, Some(captured));
     assert!(publisher.observe(2));
     let navigated = publisher.generation();
     assert_ne!(navigated, first);
     assert!(publisher.uploaded.is_none() && publisher.activated().is_none());
 
     publisher.uploaded(Some(captured));
-    publisher.presented(true, Some(captured), true);
+    publisher.presented(true, Some(captured));
     publisher.desktop_toggled(true);
     assert_eq!(publisher.generation(), navigated, "a pause keeps it");
     assert!(
@@ -474,8 +472,9 @@ fn source_core_retires_an_exhausted_browser_cleanly() {
         events.try_recv().expect("entry")["event"],
         "preparing-source"
     );
-    let gpu = Gpu::new(Gpu::instance(), None).expect("Vulkan adapter for the source canvas");
-    let renderer = FrameRenderer::new(&gpu, FORMAT).expect("source canvas renderer");
+    let gpu =
+        Arc::new(Gpu::new(Gpu::instance(), None).expect("Vulkan adapter for the source canvas"));
+    let viewport = CefViewport::new([640, 360], 120).expect("viewport");
     let source = SharedSource::new(SourceCore::new(SourceSetup {
         started: Instant::now(),
         mode: crate::presentation::Mode::Source,
@@ -492,7 +491,8 @@ fn source_core_retires_an_exhausted_browser_cleanly() {
         },
     }));
     source.join(0).expect("the one participant");
-    let producer = WebProducer::new(renderer, playback, page, true, None);
+    let producer = WebProducer::new(&gpu, FORMAT, playback, page, viewport, true, None)
+        .expect("source canvas renderer");
     source
         .lock()
         .install(FORMAT, Some(GroupProducer::Web(Box::new(producer))), None)
@@ -512,6 +512,389 @@ fn source_core_retires_an_exhausted_browser_cleanly() {
     assert_eq!(receipt["clean"], true);
     assert_eq!(receipt["ok"], false);
     assert_eq!(receipt["exhausted"], "memory");
+}
+
+/// A browser paints all views at one rate: the fastest configured cap of the
+/// outputs, which for one output is its own.
+#[test]
+fn instance_frame_rate_is_the_fastest_member_cap() {
+    use super::super::{
+        single::ClockPolicy,
+        source::{SourceCore, SourceSetup, SourceSignals},
+    };
+    let cap = |caps: Vec<u32>| {
+        SourceCore::new(SourceSetup {
+            started: Instant::now(),
+            mode: crate::presentation::Mode::Source,
+            management: None,
+            control: None,
+            properties: None,
+            measurement: None,
+            caps,
+            signals: Arc::new(SourceSignals::default()),
+            rate: wlr_control::protocol::PlaybackRate::NORMAL,
+            clock: ClockPolicy::GROUP,
+        })
+        .frame_rate_cap()
+    };
+    assert_eq!(cap(vec![30]), 30);
+    assert_eq!(cap(vec![30, 144, 60]), 144);
+    assert_eq!(cap(vec![60, 60, 24, 60]), 60);
+}
+
+/// An output that stops composing a view (it left, or its move settled on
+/// another view) cancels the interaction it left on that view's page, which
+/// the view's other outputs still show; an interaction another output took
+/// over since is not its to cancel.
+#[test]
+fn a_leaving_output_cancels_its_press_on_the_old_view() {
+    let v = CanvasId::SOLE;
+    let w = v.next().expect("second canvas");
+    let mut pointers = Pointers::default();
+    let on_v = |_: usize| Some(v);
+
+    pointers.delivered(0, v);
+    assert_eq!(pointers.released(on_v), [], "A still composes V");
+    pointers.left(0).expect("slot of A");
+    assert_eq!(
+        pointers.released(|slot| (slot != 0).then_some(v)),
+        [v],
+        "A left with a press on V"
+    );
+    assert_eq!(pointers.released(on_v), [], "released once");
+
+    pointers.delivered(0, v);
+    pointers.delivered(1, v);
+    assert_eq!(
+        pointers.released(|slot| (slot != 0).then_some(v)),
+        [],
+        "B pressed V after A: the interaction is B's"
+    );
+
+    pointers.delivered(2, v);
+    assert_eq!(
+        pointers.released(|slot| Some(if slot == 2 { w } else { v })),
+        [v],
+        "C's move settled on W"
+    );
+    assert!(pointers.left(MAX_MEMBERS).is_err());
+}
+
+/// Fixture of [`web_views_follow_output_viewports_in_one_browser`].
+#[cfg(target_os = "linux")]
+mod views {
+    pub(super) use super::super::super::{
+        producer::{GroupProducer, GroupStart},
+        single::ClockPolicy,
+        source::{FrameTiming, SharedSource, SourceCore, SourceSetup, SourceSignals},
+    };
+    pub(super) use super::super::WebStart;
+    pub(super) use std::{
+        sync::Arc,
+        time::{Duration, Instant},
+    };
+    pub(super) use wlr_platform::{PhysicalSize, StopToken, SurfaceSize};
+    pub(super) use wlr_render::{Gpu, shared_scene::Publication};
+
+    pub(super) const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
+    pub(super) const WAIT: Duration = Duration::from_secs(15);
+    /// The page background of `fixtures/web/readiness/static.html`.
+    pub(super) const BACKGROUND: [u8; 3] = [19, 79, 157];
+
+    pub(super) fn surface(css_size: [u32; 2], scale120: u32) -> SurfaceSize {
+        SurfaceSize {
+            physical: PhysicalSize {
+                width: css_size[0] * scale120 / 120,
+                height: css_size[1] * scale120 / 120,
+            },
+            css_size,
+            scale120,
+        }
+    }
+
+    pub(super) fn output(gpu: &Gpu, surface: SurfaceSize) -> wgpu::Texture {
+        gpu.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("web-views-output"),
+            size: wgpu::Extent3d {
+                width: surface.physical.width,
+                height: surface.physical.height,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: FORMAT,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        })
+    }
+
+    /// The colour at the centre of `texture`.
+    pub(super) fn centre(gpu: &Gpu, texture: &wgpu::Texture) -> [u8; 3] {
+        let buffer = gpu.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("web-views-readback"),
+            size: 256,
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        let mut encoder = gpu.device.create_command_encoder(&Default::default());
+        encoder.copy_texture_to_buffer(
+            wgpu::TexelCopyTextureInfo {
+                texture,
+                mip_level: 0,
+                origin: wgpu::Origin3d {
+                    x: texture.width() / 2,
+                    y: texture.height() / 2,
+                    z: 0,
+                },
+                aspect: wgpu::TextureAspect::All,
+            },
+            wgpu::TexelCopyBufferInfo {
+                buffer: &buffer,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(256),
+                    rows_per_image: Some(1),
+                },
+            },
+            wgpu::Extent3d {
+                width: 1,
+                height: 1,
+                depth_or_array_layers: 1,
+            },
+        );
+        gpu.queue.submit([encoder.finish()]);
+        let (sender, mapped) = std::sync::mpsc::sync_channel(1);
+        buffer
+            .slice(..)
+            .map_async(wgpu::MapMode::Read, move |result| {
+                let _ = sender.send(result);
+            });
+        gpu.device
+            .poll(wgpu::PollType::Wait {
+                submission_index: None,
+                timeout: Some(Duration::from_secs(20)),
+            })
+            .expect("GPU idle");
+        mapped
+            .recv_timeout(Duration::from_secs(1))
+            .expect("mapped")
+            .expect("map");
+        let bytes = buffer.slice(..).get_mapped_range().expect("range");
+        [bytes[0], bytes[1], bytes[2]]
+    }
+
+    pub(super) fn near(actual: [u8; 3], expected: [u8; 3]) -> bool {
+        actual
+            .iter()
+            .zip(expected)
+            .all(|(actual, expected)| actual.abs_diff(expected) <= 2)
+    }
+
+    /// The pages open in the source's browser.
+    pub(super) fn pages(core: &SourceCore) -> usize {
+        match core.producer_for_test() {
+            Some(GroupProducer::Web(producer)) => producer.playback.page_ids().count(),
+            _ => panic!("a Web source"),
+        }
+    }
+
+    /// The canvas renderer a publication comes from: one per view.
+    pub(super) fn view(publication: Publication) -> u64 {
+        publication.render_sample()[0]
+    }
+
+    /// Composes the canvas of output `slot` into `output` once it is ready.
+    pub(super) fn compose(
+        core: &mut SourceCore,
+        gpu: &Gpu,
+        slot: usize,
+        output: &wgpu::Texture,
+    ) -> Option<Publication> {
+        if !core.ready(slot) {
+            return None;
+        }
+        core.compose(
+            slot,
+            gpu,
+            output,
+            (slot as u64 + 1, 1),
+            FrameTiming::default(),
+            None,
+        )
+        .expect("composition")
+        .map(|composed| composed.publication)
+    }
+
+    /// Services the source until `done` holds, at most [`WAIT`].
+    pub(super) fn until(
+        source: &SharedSource,
+        what: &str,
+        mut done: impl FnMut(&mut SourceCore) -> bool,
+    ) {
+        let deadline = Instant::now() + WAIT;
+        loop {
+            {
+                let mut core = source.lock();
+                core.service(Instant::now(), None, 0).expect("service");
+                if done(&mut core) {
+                    return;
+                }
+            }
+            assert!(Instant::now() < deadline, "{what} within {WAIT:?}");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+}
+
+/// Three outputs of one Web source share one browser: outputs of one
+/// viewport compose one view, another viewport paints its own, an output
+/// joining an open view's viewport moves there, a scale change of a
+/// shared view moves make-before-break, and the views nobody composes
+/// close as the outputs leave. CPU frame path.
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "requires WLR_CEF_HELPER/WLR_CEF_RUNTIME and a Vulkan adapter"]
+fn web_views_follow_output_viewports_in_one_browser() {
+    use views::*;
+    let helper = std::env::var_os("WLR_CEF_HELPER").expect("WLR_CEF_HELPER required");
+    let runtime = std::env::var_os("WLR_CEF_RUNTIME").expect("WLR_CEF_RUNTIME required");
+    let project =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/web/readiness");
+    let audio = crate::audio::AudioOptions {
+        volume: 0,
+        ..Default::default()
+    };
+    let policy = crate::web::WebAudioPolicy::new(&audio, "background", 0);
+    let config = policy.configure(
+        crate::web::CefConfig::new(
+            std::path::Path::new(&helper),
+            std::path::Path::new(&runtime),
+        )
+        .expect("CEF configuration")
+        .with_timeout(WAIT)
+        .expect("CEF timeout"),
+    );
+    let stop = StopToken::default();
+    let start = GroupStart::Web(Box::new(WebStart {
+        config,
+        frame_path: crate::web::WebFramePath::default(),
+        project: &project,
+        entry: "static.html",
+        group: None,
+        policy,
+        completion: None,
+        management: None,
+        stop: &stop,
+    }));
+    let (wide, square, dense) = (
+        surface([256, 144], 120),
+        surface([128, 128], 120),
+        surface([128, 72], 240),
+    );
+    assert_eq!(dense.physical, wide.physical, "a scale change alone");
+    let gpu = Arc::new(Gpu::new(Gpu::instance(), None).expect("Vulkan adapter"));
+    let source = SharedSource::new(SourceCore::new(SourceSetup {
+        started: Instant::now(),
+        mode: crate::presentation::Mode::Source,
+        management: None,
+        control: None,
+        properties: None,
+        measurement: None,
+        caps: vec![120; 3],
+        signals: Arc::new(SourceSignals::default()),
+        rate: wlr_control::protocol::PlaybackRate::NORMAL,
+        clock: ClockPolicy::GROUP,
+    }));
+    let frame_rate = source.lock().frame_rate_cap();
+    let (producer, _) = GroupProducer::prepare(&gpu, FORMAT, start, 0, wide, frame_rate)
+        .expect("the browser launches");
+    source
+        .lock()
+        .install(FORMAT, Some(producer), None)
+        .expect("install the Web source");
+    let mut outputs = [wide, wide, square].map(|size| output(&gpu, size));
+    {
+        let mut core = source.lock();
+        for (slot, size) in [wide, wide, square].into_iter().enumerate() {
+            source.join(slot).expect("a free slot");
+            let member = core.slot(slot);
+            member.attached = true;
+            member.active = true;
+            core.surface_size(slot, size)
+                .expect("the output's viewport");
+        }
+    }
+
+    let mut shown = [None; 3];
+    until(&source, "every output shows its view", |core| {
+        for (slot, shown) in shown.iter_mut().enumerate() {
+            *shown = compose(core, &gpu, slot, &outputs[slot]).or(*shown);
+        }
+        shown.iter().all(Option::is_some)
+    });
+    let [a, b, c] = shown.map(|shown| view(shown.expect("shown")));
+    assert_eq!(a, b, "outputs of one viewport compose one view");
+    assert_ne!(a, c, "another viewport has its own view");
+    {
+        // One pass, without a service between: A and B show one publication.
+        let mut core = source.lock();
+        assert_eq!(pages(&core), 2);
+        let [pa, pb, pc] = [0, 1, 2]
+            .map(|slot| compose(&mut core, &gpu, slot, &outputs[slot]).expect("still shown"));
+        assert_eq!(pa, pb, "outputs of one viewport show one publication");
+        assert_ne!(pa, pc, "another viewport shows its own");
+    }
+    for (slot, output) in outputs.iter().enumerate() {
+        let colour = centre(&gpu, output);
+        assert!(near(colour, BACKGROUND), "output {slot}: {colour:?}");
+    }
+
+    outputs[2] = output(&gpu, wide);
+    source
+        .lock()
+        .surface_size(2, wide)
+        .expect("C takes the viewport of A");
+    until(&source, "C composes the view of A alone", |core| {
+        let shown = compose(core, &gpu, 2, &outputs[2]);
+        pages(core) == 1 && shown.map(view) == Some(a)
+    });
+
+    source
+        .lock()
+        .surface_size(0, dense)
+        .expect("A doubles its scale");
+    {
+        let mut core = source.lock();
+        let shown = compose(&mut core, &gpu, 0, &outputs[0]).expect("A keeps composing");
+        assert_eq!(
+            view(shown),
+            a,
+            "A composes the old view until its own shows"
+        );
+        assert_eq!(pages(&core), 2, "the new view is open");
+    }
+    let mut moved = None;
+    until(&source, "A composes its own view", |core| {
+        moved = compose(core, &gpu, 0, &outputs[0]).map(view);
+        moved.is_some_and(|moved| moved != a)
+    });
+    assert_eq!(pages(&source.lock()), 2);
+    let colour = centre(&gpu, &outputs[0]);
+    assert!(near(colour, BACKGROUND), "A at scale 240: {colour:?}");
+
+    source.leave(1).expect("B leaves");
+    source.leave(2).expect("C leaves");
+    {
+        let mut core = source.lock();
+        assert_eq!(pages(&core), 1, "the old view closed with its last output");
+        let shown = compose(&mut core, &gpu, 0, &outputs[0]).expect("A goes on");
+        assert_eq!(Some(view(shown)), moved);
+    }
+    source.leave(0).expect("the source retires");
+    let completion = source.take_completion().expect("completion");
+    assert!(completion.result.is_ok(), "{:?}", completion.result.err());
+    assert!(completion.cleanup_clean);
 }
 
 #[cfg(all(feature = "bench", target_os = "linux"))]

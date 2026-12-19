@@ -1,16 +1,25 @@
-//! Web source of an independent output: one browser for the whole run.
+//! Web source of a Shared host: one browser for the whole run, with a view
+//! per distinct viewport of the participants (decision
+//! `web/views-follow-output-viewports`).
 //!
 //! The browser starts with the first admitted surface, on that surface's GPU,
-//! and lives until the source retires. A lost surface pauses it like a
-//! desktop pause (`SourceCore::sync_pause`); a returning surface starts a new
-//! configure sequence and shows a fresh paint of its own size. Paints are
-//! uploaded once into a [`FrameRenderer`] at composition, as a Video frame is
+//! at the fastest frame rate of the participants, and lives until the source
+//! retires. Each participant composes the canvas of the view of its own
+//! viewport ([`ViewTable`]); one output alone resizes its view in place. A
+//! lost surface pauses the browser like a desktop pause
+//! (`SourceCore::sync_pause`); a returning surface starts a new configure
+//! sequence and shows a fresh paint of its own size. Paints are uploaded once
+//! into their view's [`FrameRenderer`] at composition, as a Video frame is
 //! (decision `web/independent-web-through-shared-host`).
 //!
 //! A managed worker admits only paints of the current publication: the
 //! document the browser reports ready and, after a resume or navigation, the
-//! exact paint captured after the activation dispatch ([`Publisher`]).
+//! exact paint captured after the activation dispatch ([`Publisher`]), for
+//! each view on its own.
+use super::canvas::{CanvasId, CanvasSet};
 use super::producer::Cleanup;
+use super::source::MAX_MEMBERS;
+use super::web_views::{Action, ViewTable};
 use crate::pointer_input::SurfaceAdmission;
 use crate::web::{WebPageId, WebPlayback};
 use std::{
@@ -26,6 +35,7 @@ use wlr_platform::SurfaceSize;
 use wlr_render::{
     FrameRenderer, Gpu, ProductionStatistics, RenderError, shared_scene::Publication,
 };
+use wlr_web::CefViewport;
 
 /// Everything a Web source needs before its first surface: the browser is
 /// launched for that surface's viewport.
@@ -320,17 +330,12 @@ impl<S: PartialEq, I: Copy + PartialEq, R: Copy + PartialEq> Publisher<S, I, R> 
         self.uploaded = provenance;
     }
 
-    /// One native present. Only a present the manager accepted, of the
-    /// canvas holding exactly the current activation capture, releases the
-    /// capture pin; the ordinary stream resumes after it.
-    fn presented(
-        &mut self,
-        accepted: bool,
-        capture: Option<PublicationReceipt<I, R>>,
-        presented_current_upload: bool,
-    ) {
+    /// One native present of this canvas's current upload. Only a present
+    /// the manager accepted, of the canvas holding exactly the current
+    /// activation capture, releases the capture pin; the ordinary stream
+    /// resumes after it.
+    fn presented(&mut self, accepted: bool, capture: Option<PublicationReceipt<I, R>>) {
         if accepted
-            && presented_current_upload
             && let Some(capture) = capture
             && self.uploaded == Some(capture)
         {
@@ -442,14 +447,172 @@ fn web_measurement_identity(
     }
 }
 
-/// The browser, its admission state and the one canvas every present composes.
-pub(super) struct WebProducer {
-    renderer: FrameRenderer,
-    playback: Box<WebPlayback>,
-    /// The page of `playback` this producer shows.
+/// One browser view of the source: its page, the canvas its paints are
+/// uploaded into and their admission. The viewport it paints is its key in
+/// the [`ViewTable`].
+struct WebView {
+    canvas: CanvasId,
     page: WebPageId,
+    renderer: FrameRenderer,
     admission: WebAdmission,
-    pointer: SurfaceAdmission,
+}
+
+impl WebView {
+    fn new(canvas: CanvasId, page: WebPageId, renderer: FrameRenderer, managed: bool) -> Self {
+        Self {
+            canvas,
+            page,
+            renderer,
+            admission: Admission::new(managed),
+        }
+    }
+}
+
+/// Whether `view` can be shown: the browser confirmed its activity after a
+/// resume, and its canvas or staged paint shows the current publication.
+fn activation_readiness(playback: &WebPlayback, view: &WebView) -> Result<bool, RenderError> {
+    let page = &view.page;
+    if !playback.desktop_presentation_allowed(page).map_err(input)? {
+        return Ok(false);
+    }
+    Ok(match &view.admission {
+        Admission::Ordinary { canvas } => {
+            canvas.is_some() || playback.has_frame(page).map_err(input)?
+        }
+        Admission::Managed(publisher) => {
+            let (document, activation) = browser_publication(playback, page)?;
+            let staged = playback.staged_receipt(page).map_err(input)?.map(
+                |(identity, sequence, capture)| PublicationReceipt {
+                    identity,
+                    sequence,
+                    capture,
+                },
+            );
+            publisher.ready(publisher.publication(document, activation), staged)
+        }
+    })
+}
+
+/// Follows the publication of `view` after a browser service; `before` is
+/// its staged paint before it. Returns whether the view changed: a new paint
+/// was staged or the publication identity moved.
+fn refresh_view(
+    playback: &mut WebPlayback,
+    view: &mut WebView,
+    before: Option<StagedReceipt>,
+) -> Result<bool, RenderError> {
+    let page = &view.page;
+    let staged = |playback: &WebPlayback| -> Result<bool, RenderError> {
+        Ok(playback.has_frame(page).map_err(input)?
+            && playback.staged_receipt(page).map_err(input)? != before)
+    };
+    let Admission::Managed(publisher) = &mut view.admission else {
+        return staged(playback);
+    };
+    let changed = publisher.observe(ManagedWebIdentity::of(playback, page)?);
+    let (document, activation) = browser_publication(playback, page)?;
+    if matches!(
+        publisher.publication(document, activation),
+        PagePublication::Pending
+    ) {
+        // Pending/older paints are expected while a new capture is being
+        // published. Return the credit and keep the active canvas.
+        if let Some(paint) = playback.take_frame(page).map_err(input)? {
+            playback.recycle_paint(paint).map_err(input)?;
+        }
+        return Ok(changed);
+    }
+    Ok(changed || staged(playback)?)
+}
+
+type StagedReceipt = (
+    wlr_web::CefFrameIdentity,
+    u64,
+    Option<wlr_web::CefActivationReceipt>,
+);
+
+/// Surface input of one participant.
+#[derive(Default)]
+struct ParticipantPointer {
+    /// Its surface event filter.
+    admission: SurfaceAdmission,
+    /// The view its last admitted event went to, unless another
+    /// participant's event went there since: the interaction that view's
+    /// page holds is this participant's.
+    holds: Option<CanvasId>,
+}
+
+/// Surface input of every participant: which events each admits, and whose
+/// interaction each page holds (decision `web/views-follow-output-viewports`:
+/// the filter per participant, the interaction per page).
+struct Pointers([ParticipantPointer; MAX_MEMBERS]);
+
+impl Default for Pointers {
+    fn default() -> Self {
+        Self(std::array::from_fn(|_| ParticipantPointer::default()))
+    }
+}
+
+impl Pointers {
+    fn get_mut(&mut self, slot: usize) -> Result<&mut ParticipantPointer, RenderError> {
+        self.0
+            .get_mut(slot)
+            .ok_or_else(|| input("a Web pointer of a participant beyond the group's outputs"))
+    }
+
+    /// An admitted event of participant `slot` went to the page of
+    /// `canvas`: the interaction there is its own from now on.
+    fn delivered(&mut self, slot: usize, canvas: CanvasId) {
+        for (other, pointer) in self.0.iter_mut().enumerate() {
+            pointer.holds = if other == slot {
+                Some(canvas)
+            } else {
+                pointer.holds.filter(|held| *held != canvas)
+            };
+        }
+    }
+
+    /// Releases the interactions of participants that no longer compose the
+    /// view they hold one on (`composes`: the view each participant composes
+    /// now; a participant that left composes none). Returns those views:
+    /// their pages cancel the interaction, which other outputs of the view
+    /// would otherwise go on seeing pressed.
+    fn released(&mut self, composes: impl Fn(usize) -> Option<CanvasId>) -> Vec<CanvasId> {
+        let mut released = Vec::new();
+        for (slot, pointer) in self.0.iter_mut().enumerate() {
+            if let Some(held) = pointer.holds
+                && composes(slot) != Some(held)
+            {
+                pointer.holds = None;
+                released.push(held);
+            }
+        }
+        released
+    }
+
+    /// Participant `slot` left: a participant joining its slot starts with
+    /// a fresh filter. Its interaction is [`Self::released`] with its view.
+    fn left(&mut self, slot: usize) -> Result<(), RenderError> {
+        self.get_mut(slot)?.admission = SurfaceAdmission::default();
+        Ok(())
+    }
+}
+
+/// The browser and a view for each distinct viewport of the participants
+/// (decision `web/views-follow-output-viewports`): [`ViewTable`] decides
+/// which view each participant composes, this producer opens, resizes and
+/// closes the views and uploads each view's paints into its own canvas.
+pub(super) struct WebProducer {
+    playback: Box<WebPlayback>,
+    /// The GPU and format new views' canvases are made for.
+    gpu: Arc<Gpu>,
+    format: wgpu::TextureFormat,
+    managed: bool,
+    table: ViewTable<CefViewport>,
+    /// The open views, in opening order, as the table names them.
+    views: Vec<WebView>,
+    /// Surface input of each participant.
+    pointers: Pointers,
     uploads: u64,
     statistics: ProductionStatistics,
     completion: Option<WebCompletion>,
@@ -459,14 +622,16 @@ pub(super) struct WebProducer {
 }
 
 impl WebProducer {
-    /// Launches the browser for the first admitted surface of `surface` size
-    /// and binds it to `gpu`. The renderer uses the default placement: Web
+    /// Launches the browser at `frame_rate` for the first admitted surface
+    /// of `surface` size and binds it to `gpu`; its first page paints that
+    /// surface's viewport. The renderers use the default placement: Web
     /// refuses `--fit` and `--position`.
     pub(super) fn prepare(
         gpu: &Arc<Gpu>,
         format: wgpu::TextureFormat,
         start: WebStart<'_>,
         surface: SurfaceSize,
+        frame_rate: u32,
     ) -> Result<Self, RenderError> {
         let WebStart {
             config,
@@ -479,7 +644,7 @@ impl WebProducer {
             management,
             ..
         } = start;
-        let renderer = FrameRenderer::new(gpu, format)?;
+        let config = config.with_frame_rate(frame_rate).map_err(input)?;
         let viewport = crate::web::surface_viewport(surface).map_err(input)?;
         let assets = crate::web::WebAssets::open(project, entry).map_err(input)?;
         let (mut playback, page) =
@@ -501,140 +666,252 @@ impl WebProducer {
         }
         playback.bind_gpu(gpu);
         crate::web::report_scaled_viewport(surface, viewport);
-        Ok(Self::new(
-            renderer,
+        Self::new(
+            gpu,
+            format,
             playback,
             page,
+            viewport,
             management.is_some(),
             completion,
-        ))
+        )
     }
 
-    /// A producer of a launched browser showing its `page`; `managed`: a
-    /// worker manager admits its paints ([`Admission`]).
-    pub(super) fn new(
-        renderer: FrameRenderer,
-        playback: WebPlayback,
+    /// A producer of a launched browser whose one page paints `viewport` for
+    /// no participant yet, as [`CanvasId::SOLE`]; `managed`: a worker
+    /// manager admits its paints ([`Admission`]). The browser stops if its
+    /// canvas cannot be made.
+    fn new(
+        gpu: &Arc<Gpu>,
+        format: wgpu::TextureFormat,
+        mut playback: WebPlayback,
         page: WebPageId,
+        viewport: CefViewport,
         managed: bool,
         completion: Option<WebCompletion>,
-    ) -> Self {
-        Self {
-            renderer,
-            page,
+    ) -> Result<Self, RenderError> {
+        let renderer = match FrameRenderer::new(gpu, format) {
+            Ok(renderer) => renderer,
+            Err(error) => {
+                let cleanup = playback.stop();
+                return crate::web::finish(Err(error.into()), cleanup)
+                    .map_err(|error| RenderError::Initialization(format!("{error:#}")));
+            }
+        };
+        Ok(Self {
             playback: Box::new(playback),
-            admission: Admission::new(managed),
-            pointer: SurfaceAdmission::default(),
+            gpu: Arc::clone(gpu),
+            format,
+            managed,
+            table: ViewTable::new(viewport),
+            views: vec![WebView::new(CanvasId::SOLE, page, renderer, managed)],
+            pointers: Pointers::default(),
             uploads: 0,
             statistics: ProductionStatistics::default(),
             completion,
             desktop_paused: false,
-        }
-    }
-
-    /// Services the browser once. Returns whether the source changed: a new
-    /// paint was staged or the publication identity moved.
-    pub(super) fn update(&mut self) -> Result<bool, RenderError> {
-        let page = &self.page;
-        let before = self.playback.staged_receipt(page).map_err(input)?;
-        match &self.admission {
-            Admission::Managed(publisher) => self.playback.update_managed(|updated| {
-                if updated == page {
-                    publisher.activated()
-                } else {
-                    None
-                }
-            }),
-            Admission::Ordinary { .. } => self.playback.update(),
-        }
-        .map_err(input)?;
-        if self.desktop_paused {
-            return Ok(false);
-        }
-        let staged = |playback: &WebPlayback| -> Result<bool, RenderError> {
-            Ok(playback.has_frame(page).map_err(input)?
-                && playback.staged_receipt(page).map_err(input)? != before)
-        };
-        let Admission::Managed(publisher) = &mut self.admission else {
-            return staged(&self.playback);
-        };
-        let changed = publisher.observe(ManagedWebIdentity::of(&self.playback, page)?);
-        let (document, activation) = browser_publication(&self.playback, page)?;
-        if matches!(
-            publisher.publication(document, activation),
-            PagePublication::Pending
-        ) {
-            // Pending/older paints are expected while a new capture is being
-            // published. Return the credit and keep the active canvas.
-            if let Some(paint) = self.playback.take_frame(page).map_err(input)? {
-                self.playback.recycle_paint(paint).map_err(input)?;
-            }
-            return Ok(changed);
-        }
-        Ok(changed || staged(&self.playback)?)
-    }
-
-    /// Ready to present: the browser confirmed its activity after a resume,
-    /// and the canvas or the staged paint shows the current publication.
-    pub(super) fn prepared_for_activation(&self) -> bool {
-        // An unknown page is not ready. It cannot first appear here: the same
-        // pass already ran `update`, where it failed the source.
-        self.activation_readiness().unwrap_or(false)
-    }
-
-    fn activation_readiness(&self) -> Result<bool, RenderError> {
-        let page = &self.page;
-        if !self
-            .playback
-            .desktop_presentation_allowed(page)
-            .map_err(input)?
-        {
-            return Ok(false);
-        }
-        Ok(match &self.admission {
-            Admission::Ordinary { canvas } => {
-                canvas.is_some() || self.playback.has_frame(page).map_err(input)?
-            }
-            Admission::Managed(publisher) => {
-                let (document, activation) = browser_publication(&self.playback, page)?;
-                let staged = self.playback.staged_receipt(page).map_err(input)?.map(
-                    |(identity, sequence, capture)| PublicationReceipt {
-                        identity,
-                        sequence,
-                        capture,
-                    },
-                );
-                publisher.ready(publisher.publication(document, activation), staged)
-            }
         })
     }
 
-    /// Uploads the staged paint, if any, and returns the publication every
-    /// present composes. `None` once no presentable upload remains (a
-    /// rejected paint left no valid canvas): the source is not ready.
-    pub(super) fn produce(&mut self, gpu: &Gpu) -> Result<Option<Publication>, RenderError> {
-        if let Some(paint) = self.playback.take_frame(&self.page).map_err(input)? {
-            self.upload(gpu, paint)?;
+    /// The canvas participant `slot` composes; `None` while it has none.
+    pub(super) fn canvas(&self, slot: usize) -> Option<CanvasId> {
+        self.table.canvas(slot)
+    }
+
+    /// The open canvases, one per view.
+    pub(super) fn canvases(&self) -> Result<CanvasSet, RenderError> {
+        let mut canvases = CanvasSet::default();
+        for canvas in self.table.canvases() {
+            canvases.insert(canvas)?;
         }
-        let ready = match &self.admission {
+        Ok(canvases)
+    }
+
+    fn view(&self, canvas: CanvasId) -> Option<&WebView> {
+        self.views.iter().find(|view| view.canvas == canvas)
+    }
+
+    fn view_index(&self, canvas: CanvasId) -> Result<usize, RenderError> {
+        self.views
+            .iter()
+            .position(|view| view.canvas == canvas)
+            .ok_or_else(|| input(format!("the Web source has no view for {canvas:?}")))
+    }
+
+    /// Services the browser once, then follows the publication of every view
+    /// and settles the participants on the views that show one. Returns the
+    /// canvases that changed: a new paint was staged, the publication
+    /// identity moved, or a participant arrived on it.
+    pub(super) fn update(&mut self) -> Result<CanvasSet, RenderError> {
+        let before = self
+            .views
+            .iter()
+            .map(|view| self.playback.staged_receipt(&view.page).map_err(input))
+            .collect::<Result<Vec<_>, _>>()?;
+        let views = &self.views;
+        if self.managed {
+            self.playback.update_managed(|updated| {
+                views
+                    .iter()
+                    .find(|view| &view.page == updated)
+                    .and_then(|view| match &view.admission {
+                        Admission::Managed(publisher) => publisher.activated(),
+                        Admission::Ordinary { .. } => None,
+                    })
+            })
+        } else {
+            self.playback.update()
+        }
+        .map_err(input)?;
+        let mut changed = CanvasSet::default();
+        if !self.desktop_paused {
+            for (view, before) in self.views.iter_mut().zip(before) {
+                if refresh_view(&mut self.playback, view, before)? {
+                    changed.insert(view.canvas)?;
+                }
+            }
+        }
+        let composed: [Option<CanvasId>; MAX_MEMBERS] =
+            std::array::from_fn(|slot| self.table.canvas(slot));
+        let mut ready = CanvasSet::default();
+        for view in &self.views {
+            if activation_readiness(&self.playback, view)? {
+                ready.insert(view.canvas)?;
+            }
+        }
+        let actions = self.table.settle(|canvas| ready.contains(canvas))?;
+        self.follow_table(actions, None)?;
+        let mut open = CanvasSet::default();
+        for canvas in self.table.canvases() {
+            let arrived = composed.iter().enumerate().any(|(slot, before)| {
+                self.table.canvas(slot) == Some(canvas) && *before != Some(canvas)
+            });
+            if changed.contains(canvas) || arrived {
+                open.insert(canvas)?;
+            }
+        }
+        Ok(open)
+    }
+
+    /// Follows a change of the table: cancels the interactions participants
+    /// left behind on views they no longer compose, then carries out
+    /// `actions` (a view closes only once nobody composes it, so its page is
+    /// still open here).
+    fn follow_table(
+        &mut self,
+        actions: Vec<Action<CefViewport>>,
+        surface: Option<SurfaceSize>,
+    ) -> Result<(), RenderError> {
+        let table = &self.table;
+        for canvas in self.pointers.released(|slot| table.canvas(slot)) {
+            let index = self.view_index(canvas)?;
+            self.playback
+                .cancel_surface_pointer(&self.views[index].page)
+                .map_err(input)?;
+        }
+        self.carry_out(actions, surface)
+    }
+
+    /// Opens, resizes and closes views as the table decided. `surface`: the
+    /// surface whose new viewport asked for it, reported once carried out.
+    fn carry_out(
+        &mut self,
+        actions: Vec<Action<CefViewport>>,
+        surface: Option<SurfaceSize>,
+    ) -> Result<(), RenderError> {
+        for action in actions {
+            match action {
+                Action::Open { canvas, key } => {
+                    let renderer = FrameRenderer::new(&self.gpu, self.format)?;
+                    // A page that cannot open fails the source, and so the
+                    // group (decision `shared/member-failure-is-group-failure`).
+                    let page = self
+                        .playback
+                        .open_page(key)
+                        .map_err(|error| RenderError::Initialization(format!("{error:#}")))?;
+                    self.views
+                        .push(WebView::new(canvas, page, renderer, self.managed));
+                    if let Some(surface) = surface {
+                        crate::web::report_scaled_viewport(surface, key);
+                    }
+                }
+                Action::Resize { canvas, key } => {
+                    let index = self.view_index(canvas)?;
+                    let view = &mut self.views[index];
+                    let changed = self
+                        .playback
+                        .resize_scaled(&view.page, key)
+                        .map_err(input)?;
+                    view.admission.surface_resized(changed);
+                    if changed && let Some(surface) = surface {
+                        crate::web::report_scaled_viewport(surface, key);
+                    }
+                }
+                Action::Close { canvas } => {
+                    let index = self.view_index(canvas)?;
+                    let view = self.views.remove(index);
+                    self.playback
+                        .close_page(view.page)
+                        .map_err(|refused| input(format!("{refused}: {:#}", refused.error)))?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Ready to present `canvas`: the browser confirmed its activity after a
+    /// resume, and the canvas or its view's staged paint shows the current
+    /// publication.
+    pub(super) fn prepared_for_activation(&self, canvas: CanvasId) -> bool {
+        // An unknown page is not ready. It cannot first appear here: the same
+        // pass already ran `update`, where it failed the source.
+        self.view(canvas)
+            .is_some_and(|view| activation_readiness(&self.playback, view).unwrap_or(false))
+    }
+
+    /// Uploads the staged paint of `canvas`'s view, if any, and returns the
+    /// publication its participants compose. `None` once no presentable
+    /// upload remains (a rejected paint left no valid canvas): the canvas is
+    /// not ready.
+    pub(super) fn produce(
+        &mut self,
+        gpu: &Gpu,
+        canvas: CanvasId,
+    ) -> Result<Option<Publication>, RenderError> {
+        let index = self.view_index(canvas)?;
+        if let Some(paint) = self
+            .playback
+            .take_frame(&self.views[index].page)
+            .map_err(input)?
+        {
+            self.upload(gpu, index, paint)?;
+        }
+        let view = &self.views[index];
+        let ready = match &view.admission {
             Admission::Ordinary { canvas } => canvas.is_some(),
             Admission::Managed(publisher) => {
-                let (document, activation) = browser_publication(&self.playback, &self.page)?;
+                let (document, activation) = browser_publication(&self.playback, &view.page)?;
                 publisher.ready(publisher.publication(document, activation), None)
             }
         };
-        Ok(self.renderer.publication().filter(|_| ready))
+        Ok(view.renderer.publication().filter(|_| ready))
     }
 
-    fn upload(&mut self, gpu: &Gpu, mut paint: wlr_web::OwnedPaint) -> Result<(), RenderError> {
+    fn upload(
+        &mut self,
+        gpu: &Gpu,
+        index: usize,
+        mut paint: wlr_web::OwnedPaint,
+    ) -> Result<(), RenderError> {
         let provenance = paint.source_identity().map(|identity| PublicationReceipt {
             identity,
             sequence: paint.sequence,
             capture: paint.activation_receipt(),
         });
         let playback = &mut self.playback;
-        let page = &self.page;
-        if let Admission::Managed(publisher) = &mut self.admission {
+        let view = &mut self.views[index];
+        let page = &view.page;
+        if let Admission::Managed(publisher) = &mut view.admission {
             let publication = match browser_publication(playback, page) {
                 Ok((document, activation)) => publisher.publication(document, activation),
                 Err(error) => {
@@ -655,7 +932,7 @@ impl WebProducer {
             .upload_region(page, &paint)
             .map_err(input)
             .and_then(|region| {
-                upload_web_paint(&mut self.renderer, gpu, playback, page, &paint, region)
+                upload_web_paint(&mut view.renderer, gpu, playback, page, &paint, region)
             });
         let recorded = match &uploaded {
             Ok(bytes) => playback
@@ -672,62 +949,76 @@ impl WebProducer {
         self.uploads = self.uploads.saturating_add(1);
         self.statistics.productions = self.statistics.productions.saturating_add(1);
         wlr_platform::bench::count(wlr_platform::bench::Counter::Productions);
-        self.admission.uploaded(provenance);
+        view.admission.uploaded(provenance);
         Ok(())
     }
 
-    /// Composes the canvas into `output` at its own extent.
+    /// Composes the canvas of `canvas`'s view into `output` at its own extent.
     pub(super) fn compose(
         &mut self,
         gpu: &Gpu,
         output: &wgpu::Texture,
         publication: Publication,
+        canvas: CanvasId,
     ) -> Result<(), RenderError> {
-        self.renderer.compose(gpu, output, publication)?;
+        let index = self.view_index(canvas)?;
+        self.views[index]
+            .renderer
+            .compose(gpu, output, publication)?;
         self.statistics.compositions = self.statistics.compositions.saturating_add(1);
         self.statistics.outputs = self.statistics.outputs.saturating_add(1);
         Ok(())
     }
 
     /// A native present of `publication`, `accepted` by the manager as the
-    /// first present of the current submission identity.
+    /// first present of the current submission identity. Only the view whose
+    /// canvas holds `publication` can have presented it.
     pub(super) fn presented(&mut self, publication: Publication, accepted: bool) {
-        if let Admission::Managed(publisher) = &mut self.admission {
+        let playback = &self.playback;
+        let Some(view) = self
+            .views
+            .iter_mut()
+            .find(|view| view.renderer.publication() == Some(publication))
+        else {
+            return;
+        };
+        if let Admission::Managed(publisher) = &mut view.admission {
             publisher.presented(
                 accepted,
                 // An unknown page has no capture. It cannot first appear
                 // here: the pass that presented already ran `update`.
-                captured_receipt(&self.playback, &self.page).ok().flatten(),
-                self.renderer.publication() == Some(publication),
+                captured_receipt(playback, &view.page).ok().flatten(),
             );
         }
     }
 
-    /// Surface-local pointer input (`None`: input stopped, the held
-    /// interaction is cancelled). Stale native input never reaches the page.
+    /// Surface-local pointer input of participant `slot` (`None`: input
+    /// stopped, the interaction it holds is cancelled). It goes to the page
+    /// of the view the participant composes now; the page drops a pointer of
+    /// another viewport (during a move). Stale native input never reaches
+    /// the page.
     pub(super) fn surface_input(
         &mut self,
+        slot: usize,
         event: Option<wlr_platform::SurfaceInputEvent>,
     ) -> Result<(), RenderError> {
-        let playback = &mut self.playback;
-        let page = &self.page;
-        let result = match event {
+        let canvas = self.table.canvas(slot);
+        let pointer = self.pointers.get_mut(slot)?;
+        let cancel = match event {
             None => {
-                self.pointer.withdraw();
-                playback.cancel_surface_pointer(page)
+                pointer.admission.withdraw();
+                pointer.holds.take()
             }
             Some(wlr_platform::SurfaceInputEvent::Geometry(geometry)) => {
-                if self.pointer.geometry(geometry) {
-                    playback.cancel_surface_pointer(page)
-                } else {
-                    Ok(())
-                }
-            }
-            Some(wlr_platform::SurfaceInputEvent::Pointer(event)) => {
-                if !self.pointer.accept(&event) {
+                if !pointer.admission.geometry(geometry) {
                     return Ok(());
                 }
-                let result = playback.surface_pointer(page, event);
+                pointer.holds.take()
+            }
+            Some(wlr_platform::SurfaceInputEvent::Pointer(event)) => {
+                if !pointer.admission.accept(&event) {
+                    return Ok(());
+                }
                 if matches!(
                     event.kind,
                     wlr_platform::SurfacePointerKind::Cancel {
@@ -735,36 +1026,64 @@ impl WebProducer {
                             | wlr_platform::PointerCancelReason::SurfaceLost
                     }
                 ) {
-                    self.pointer.withdraw();
+                    pointer.admission.withdraw();
                 }
-                result
+                let Some(canvas) = canvas else {
+                    return Ok(());
+                };
+                let index = self.view_index(canvas)?;
+                self.pointers.delivered(slot, canvas);
+                return self
+                    .playback
+                    .surface_pointer(&self.views[index].page, event)
+                    .map_err(input);
             }
         };
-        result.map_err(input)
+        let Some(canvas) = cancel else {
+            return Ok(());
+        };
+        let index = self.view_index(canvas)?;
+        self.playback
+            .cancel_surface_pointer(&self.views[index].page)
+            .map_err(input)
     }
 
-    /// The surface now has `size`. Returns whether the page viewport changed:
-    /// the canvas is then empty until a paint of the new viewport arrives.
-    /// A physical-only change keeps the canvas.
-    pub(super) fn surface_size(&mut self, size: SurfaceSize) -> Result<bool, RenderError> {
+    /// Participant `slot`'s surface now has `size`: it composes the view of
+    /// that viewport, which may open, resize in place or wait for its
+    /// publication. Returns whether the source's canvases, the participant's
+    /// canvas or their readiness may have changed; a physical-only change
+    /// keeps everything.
+    pub(super) fn surface_size(
+        &mut self,
+        slot: usize,
+        size: SurfaceSize,
+    ) -> Result<bool, RenderError> {
         let viewport = crate::web::surface_viewport(size).map_err(input)?;
-        let changed = self
-            .playback
-            .resize_scaled(&self.page, viewport)
-            .map_err(input)?;
-        self.admission.surface_resized(changed);
-        if changed {
-            crate::web::report_scaled_viewport(size, viewport);
-        }
+        let before = self.table.canvas(slot);
+        let actions = self.table.attach(slot, viewport)?;
+        let changed = !actions.is_empty() || self.table.canvas(slot) != before;
+        self.follow_table(actions, Some(size))?;
         Ok(changed)
     }
 
+    /// Participant `slot` left: the interaction it held is cancelled, and
+    /// the view it was the last to use closes.
+    pub(super) fn member_left(&mut self, slot: usize) -> Result<(), RenderError> {
+        let actions = self.table.leave(slot)?;
+        self.pointers.left(slot)?;
+        self.follow_table(actions, None)
+    }
+
+    /// Pauses or resumes the browser; no view shows a paint from before the
+    /// edge after it.
     pub(super) fn set_desktop_paused(&mut self, paused: bool) -> Result<(), RenderError> {
         if self.desktop_paused == paused {
             return Ok(());
         }
         self.playback.set_desktop_paused(paused).map_err(input)?;
-        self.admission.desktop_toggled(paused);
+        for view in &mut self.views {
+            view.admission.desktop_toggled(paused);
+        }
         self.desktop_paused = paused;
         Ok(())
     }
@@ -776,10 +1095,10 @@ impl WebProducer {
             .min(Duration::from_millis(2))
     }
 
-    /// The publication generation an independent output prepares for; a CLI
-    /// run has no manager to prepare for.
-    pub(super) fn source_generation(&self) -> Option<u64> {
-        match &self.admission {
+    /// The publication generation an independent output prepares for on
+    /// `canvas`; a CLI run has no manager to prepare for.
+    pub(super) fn source_generation(&self, canvas: CanvasId) -> Option<u64> {
+        match &self.view(canvas)?.admission {
             Admission::Managed(publisher) => Some(publisher.generation()),
             Admission::Ordinary { .. } => None,
         }
@@ -789,18 +1108,19 @@ impl WebProducer {
         &mut self.playback
     }
 
-    /// The identity of the paint in the canvas, which every present of it
+    /// The identity of the paint in `canvas`, which every present of it
     /// shows, and the upload count; unavailable while the canvas holds no
     /// attributable paint.
     pub(super) fn measurement_source(
         &self,
+        canvas: CanvasId,
     ) -> Result<(wlr_platform::measurement::SourceIdentity, u64), wlr_platform::measurement::Fault>
     {
-        let canvas = self
-            .admission
-            .canvas()
+        let paint = self
+            .view(canvas)
+            .and_then(|view| view.admission.canvas())
             .ok_or(wlr_platform::measurement::Fault::CaptureFailed)?;
-        Ok((web_measurement_identity(canvas.identity), self.uploads))
+        Ok((web_measurement_identity(paint.identity), self.uploads))
     }
 
     pub(super) fn uploads(&self) -> u64 {

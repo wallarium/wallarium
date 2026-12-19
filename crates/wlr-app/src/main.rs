@@ -732,7 +732,6 @@ fn run_wallpaper_group(
                 Duration::ZERO
             },
         ))?
-        .with_frame_rate(fps)?
         .with_timezone(&timezone)?;
         let config = match management
             .as_ref()
@@ -760,6 +759,9 @@ fn run_wallpaper_group(
         let config = web_properties::configure(policy.configure(config), &resolved)?;
         let web_frame_path = web::WebFramePath::default();
         if command == "capture" {
+            // A presented page paints at the fastest cap of its outputs,
+            // set where the Shared host launches the browser.
+            let config = config.with_frame_rate(fps)?;
             web::report_viewport(requested_size, fitted_viewport);
             let viewport = wlr_web::CefViewport::new(
                 [fitted_viewport.width(), fitted_viewport.height()],

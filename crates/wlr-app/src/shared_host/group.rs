@@ -422,8 +422,9 @@ impl<'start> Group<'start> {
             .expect("scene start poisoned")
             .take()
             .ok_or_else(|| invalid("shared scene start already consumed"))?;
+        let frame_rate = core.frame_rate_cap();
         let (producer, failure) =
-            match GroupProducer::prepare(gpu, format, start, reserved_bytes, surface) {
+            match GroupProducer::prepare(gpu, format, start, reserved_bytes, surface, frame_rate) {
                 Ok((producer, bytes)) => {
                     let failure = self
                         .budget
@@ -569,7 +570,11 @@ pub(super) fn run(
     if independent && outputs.len() != 1 {
         return Err(invalid("independent presentation requires one output").into());
     }
-    pointer_admitted(surface_pointer.is_some(), outputs.len())?;
+    pointer_admitted(
+        surface_pointer.is_some(),
+        outputs.len(),
+        start.pointer_from_every_output(),
+    )?;
     let start_is_scene = matches!(start, GroupStart::Scene(_));
     let source_control = start.management().cloned();
     let external_stop = start.stop().clone();
@@ -746,10 +751,17 @@ pub(super) fn independent_source_retired(
     }
 }
 
-/// Surface-local pointer input moves the camera of one output; a group of
-/// several passes input through (decision `video/parallax-in-shared-passthrough`).
-fn pointer_admitted(surface_pointer: bool, outputs: usize) -> Result<(), RenderError> {
-    if surface_pointer && outputs != 1 {
+/// Surface-local pointer input moves the camera of one output; a Scene or
+/// Video group of several passes input through (decision
+/// `video/parallax-in-shared-passthrough`). A Web source takes the pointer of
+/// every output in the view that output composes (`every_output`, decision
+/// `web/views-follow-output-viewports`).
+fn pointer_admitted(
+    surface_pointer: bool,
+    outputs: usize,
+    every_output: bool,
+) -> Result<(), RenderError> {
+    if surface_pointer && outputs != 1 && !every_output {
         return Err(invalid(
             "surface-local pointer input needs a group of one output",
         ));
@@ -763,10 +775,21 @@ mod tests {
 
     #[test]
     fn only_a_group_of_one_output_takes_surface_local_pointer_input() {
-        assert!(pointer_admitted(true, 1).is_ok());
-        assert!(pointer_admitted(true, 2).is_err());
-        assert!(pointer_admitted(false, 2).is_ok());
-        assert!(pointer_admitted(false, 1).is_ok());
+        assert!(pointer_admitted(true, 1, false).is_ok());
+        assert!(pointer_admitted(true, 2, false).is_err());
+        assert!(pointer_admitted(false, 2, false).is_ok());
+        assert!(pointer_admitted(false, 1, false).is_ok());
+    }
+
+    #[test]
+    fn every_output_of_a_web_group_admits_the_pointer() {
+        for outputs in 1..=crate::config::shared::GroupLimits::MAX_MEMBERS {
+            assert!(pointer_admitted(true, outputs, true).is_ok(), "{outputs}");
+        }
+        assert!(
+            pointer_admitted(true, 2, false).is_err(),
+            "a Scene group of two still refuses it"
+        );
     }
 
     fn source(outputs: usize) -> SharedSource {

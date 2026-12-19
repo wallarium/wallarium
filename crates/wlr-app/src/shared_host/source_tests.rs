@@ -13,6 +13,15 @@ mod snapshot_controls;
 
 const MS: Duration = Duration::from_millis(1);
 
+// Only the native Web view test reads the producer back.
+#[cfg(target_os = "linux")]
+impl SourceCore {
+    /// The installed producer, for tests that drive one through the source.
+    pub(in crate::shared_host) fn producer_for_test(&self) -> Option<&GroupProducer> {
+        self.producer.as_ref()
+    }
+}
+
 fn core(caps: Vec<u32>) -> SourceCore {
     SourceCore::new(source_setup(caps))
 }
