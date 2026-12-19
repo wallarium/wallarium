@@ -13,6 +13,15 @@ own manager and checked to sit in this probe's unit cgroup. Checks:
      visible fault (project, count, `recover`);
   3. `manager recover` starts the group again with a fresh counter;
   4. `manager stop` during the backoff cancels the pending restart.
+
+With --web the same steps run over a Web group (default project
+fixtures/web/general-fps; install.json names the CEF helper of --bin-dir and
+the --cef-runtime directory): while the group shows, the unit holds exactly one
+browser process (wlr-cef-helper without --type=), in a `web-*` scope of the
+unit and not in the group root's cgroup; after the final stop no helper and no
+`web-*` scope is left (decision `shared/web-groups`). With --independent
+(`manager.shared_processes` off) the two outputs show in separate processes,
+each with its own browser in its own `web-*` scope, and stop cleanly.
 """
 import argparse
 import json
@@ -25,8 +34,13 @@ import time
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import manager_unit  # noqa: E402
 from manager_unit import process, recovery_message, require, root_pid, stages, wait  # noqa: E402
+from cef_ab import argv_of  # noqa: E402
+from cef_roles import role  # noqa: E402
 
 OUTPUTS = ["Virtual-0", "Virtual-1"]
+WEB_PROJECT = manager_unit.ROOT / "fixtures/web/general-fps"
+CEF_HELPER = "wlr-cef-helper"
+CGROUP_ROOT = Path("/sys/fs/cgroup")
 
 
 def restart(status):
@@ -43,12 +57,111 @@ def shared_active(status):
             and root_pid(status, OUTPUTS[0]) is not None)
 
 
+def separate_active(status):
+    """Both outputs Active, each in a separate process of its own."""
+    processes = [process(status, name) for name in OUTPUTS]
+    return (stages(status) == {name: "active" for name in OUTPUTS}
+            and all(row and row["kind"] == "separate" for row in processes)
+            and len({row["id"] for row in processes}) == len(OUTPUTS))
+
+
+def unit_cgroups(unit):
+    """Every cgroup of the unit, as a path relative to the unit's cgroup, with its PIDs."""
+    root = CGROUP_ROOT / unit.show("ControlGroup")["ControlGroup"].lstrip("/")
+    groups = {}
+    for procs in root.rglob("cgroup.procs"):
+        try:
+            pids = [int(pid) for pid in procs.read_text().split()]
+        except OSError:
+            continue  # the group went away while it was read
+        groups[procs.parent.relative_to(root)] = pids
+    return groups
+
+
+def browsers(groups):
+    """PID -> cgroup of every browser process (wlr-cef-helper without --type=) in `groups`."""
+    found = {}
+    for group, pids in groups.items():
+        for pid in pids:
+            try:
+                comm = Path(f"/proc/{pid}/comm").read_text().strip()
+                if role(pid, argv_of(pid), comm) == "browser":
+                    found[pid] = group
+            except OSError:
+                continue  # the process exited while it was read
+    return found
+
+
+def worker_roots(groups):
+    """PIDs of the manager's worker processes (`wallarium manager worker`) in `groups`."""
+    found = []
+    for pids in groups.values():
+        for pid in pids:
+            try:
+                argv = argv_of(pid)
+            except OSError:
+                continue
+            # The manager starts its workers through a pinned /proc/PID/fd path.
+            if argv[1:3] == ["manager", "worker"]:
+                found.append(pid)
+    return found
+
+
+def web_scope(group):
+    """The `web-*` scope component of a unit cgroup path, or None."""
+    return next((part for part in group.parts if part.startswith("web-")), None)
+
+
+def check_browsers(unit, expected):
+    """`expected` browsers, each in its own `web-*` scope and outside the cgroups of the
+    worker roots."""
+    groups = unit_cgroups(unit)
+    found = browsers(groups)
+    roots = worker_roots(groups)
+    require(len(roots) == expected, f"{len(roots)} worker roots, expected {expected}")
+    require(len(found) == expected, f"{len(found)} browser processes, expected {expected}: {found}")
+    scopes = {pid: web_scope(group) for pid, group in found.items()}
+    require(all(scopes.values()), f"a browser outside a web-* scope: {found}")
+    require(len(set(scopes.values())) == expected, f"browsers share a web-* scope: {found}")
+    root_groups = [group for group, pids in groups.items() if set(pids) & set(roots)]
+    require(len(root_groups) == len(set(roots)), f"process roots {roots} not found in the unit")
+    for pid, group in found.items():
+        require(not any(group == root or root in group.parents for root in root_groups),
+                f"browser {pid} in {group} sits under a process root's cgroup")
+    return {str(pid): str(group) for pid, group in found.items()}
+
+
+def check_web_gone(unit):
+    """After stop: no browser process and no `web-*` scope left in the unit."""
+    def gone():
+        groups = unit_cgroups(unit)
+        left = [group for group in groups if web_scope(group)]
+        return not browsers(groups) and not left
+    wait(gone, 15, "no browser process and no web-* scope after stop")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     manager_unit.add_arguments(parser)
+    scene_project = parser.get_default("project")
+    parser.set_defaults(project=None)
+    parser.add_argument("--web", action="store_true", help="probe a Web group")
+    parser.add_argument("--cef-runtime", help="CEF runtime directory (with --web)")
+    parser.add_argument("--independent", action="store_true",
+                        help="with --web: shared processes off, one browser per output")
     options = parser.parse_args()
+    require(options.web or not (options.independent or options.cef_runtime),
+            "--independent and --cef-runtime need --web")
+    require(not options.web or options.cef_runtime, "--web needs --cef-runtime")
+    options.project = options.project or str(WEB_PROJECT if options.web else scene_project)
+    if options.web:
+        bins = Path(options.bin_dir).resolve()
+        extra = {"workers": manager_unit.scene_workers(bins) | {"cef_helper": bins / CEF_HELPER},
+                 "cef_runtime": Path(options.cef_runtime).resolve()}
+    else:
+        extra = {}
 
-    with manager_unit.Unit(options, f"wlr-shared-restart-probe-{os.getpid()}") as unit:
+    with manager_unit.Unit(options, f"wlr-shared-restart-probe-{os.getpid()}", **extra) as unit:
         def step(name, **facts):
             unit.record("steps", {"step": name} | facts)
 
@@ -70,9 +183,30 @@ def main():
         try:
             unit.start()
             wait(unit.status, 30, "manager status")
-            unit.apply(manager_unit.desired(options.project, OUTPUTS))
-            wait(active, options.active_timeout, "Shared process Active on both outputs")
+            document = manager_unit.desired(options.project, OUTPUTS)
+            if options.web:
+                document["manager"] = {"shared_processes": not options.independent}
+            unit.apply(document)
+            if options.independent:
+                def separate():
+                    status = unit.status()
+                    return status if separate_active(status) else None
+                status = wait(separate, options.active_timeout,
+                              "separate processes Active on both outputs")
+                step("active", processes=[process(status, name) for name in OUTPUTS])
+                step("browsers", browsers=check_browsers(unit, 2))
+                stop = unit.cli("stop")
+                require(stop.returncode == 0, f"stop failed: {stop.stderr}")
+                check_web_gone(unit)
+                step("stopped")
+                print(json.dumps({"ok": True, "unit": unit.name}))
+                return
+            status = wait(active, options.active_timeout, "Shared process Active on both outputs")
             step("active")
+            if options.web:
+                require(worker_roots(unit_cgroups(unit)) == [root_pid(status, OUTPUTS[0])],
+                        "the group root is not the unit's only worker")
+                step("browsers", browsers=check_browsers(unit, 1))
 
             # 1-2. Crash until the limit; each restart waits at least its backoff.
             for failure, delay in [(1, 1), (2, 2), (3, 4), (4, 8)]:
@@ -131,6 +265,8 @@ def main():
             require(not running, "stop did not cancel the pending restart")
             require(restart(status) is None and status["last_error"] is None,
                     "a user stop is shown as a fault")
+            if options.web:
+                check_web_gone(unit)
             print(json.dumps({"ok": True, "unit": unit.name}))
         except SystemExit:
             # Leave the evidence next to the report before tearing the unit down.
