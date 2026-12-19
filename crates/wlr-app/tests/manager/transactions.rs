@@ -903,6 +903,73 @@ fn assert_wire_event_without_input(
 }
 
 #[test]
+fn idle_wire_waits_without_turns_and_still_delivers_event_and_retirement() {
+    use std::io::{BufRead, BufReader, Read};
+    use std::os::unix::net::UnixStream;
+    use std::sync::mpsc::{self, RecvTimeoutError};
+
+    // The old 100 ms poll period re-entered the wait about three times here.
+    const IDLE: Duration = Duration::from_millis(350);
+    let (control, receiver) = WorkerControl::channel(
+        Ticket {
+            request: 7,
+            connection: 0,
+        },
+        wlr_platform::StopToken::default(),
+    )
+    .unwrap();
+    let (peer, owned) = UnixStream::pair().expect("create worker wire socket pair");
+    peer.set_read_timeout(Some(Duration::from_secs(2)))
+        .expect("set peer read timeout");
+    let mut peer = BufReader::new(peer);
+    let (probe, waits) = mpsc::sync_channel(64);
+    control
+        .0
+        .wire_wait_probe
+        .set(probe)
+        .expect("install worker wire wait probe before starting the thread");
+    let owner = control.clone();
+    let thread = std::thread::spawn(move || super::worker_wire(owned, &owner, receiver));
+
+    waits
+        .recv_timeout(Duration::from_secs(5))
+        .expect("worker wire did not enter its wait");
+    assert_eq!(
+        waits.recv_timeout(IDLE),
+        Err(RecvTimeoutError::Timeout),
+        "an idle worker wire must not wake without work"
+    );
+
+    control
+        .0
+        .events
+        .try_send(serde_json::json!({"event":"idle-probe"}))
+        .expect("queue an event");
+    let mut line = String::new();
+    peer.read_line(&mut line).expect("read the queued event");
+    let event: serde_json::Value = serde_json::from_str(&line).expect("event is JSON");
+    assert_eq!(event["event"], "idle-probe");
+    waits
+        .recv_timeout(Duration::from_secs(5))
+        .expect("worker wire must wait again after delivering the event");
+
+    control.finish(&Ok(())).expect("queue retirement receipt");
+    line.clear();
+    peer.read_line(&mut line).expect("read retirement receipt");
+    let retired: serde_json::Value = serde_json::from_str(&line).expect("receipt is JSON");
+    assert_eq!(retired["event"], "retired");
+    assert_eq!(
+        peer.read(&mut [0]).expect("read after retirement"),
+        0,
+        "expected EOF after retired"
+    );
+    thread
+        .join()
+        .expect("join worker wire thread")
+        .expect("worker wire must exit cleanly");
+}
+
+#[test]
 fn wire_delivers_visual_withdrawn_without_waiting_for_input() {
     use wlr_platform::{
         PhysicalSize, SurfaceSize, VisualBinding, VisualWithdrawalReceipt, VisualWithdrawalRequest,

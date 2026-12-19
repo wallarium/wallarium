@@ -2792,11 +2792,12 @@ fn worker_wire_loop(
 ) -> Result<()> {
     use rustix::{event, io::Errno};
 
-    let wait = Duration::from_millis(100);
+    // The read follows readiness and never waits, so the socket has no
+    // receive timeout; every source of work (an emitted event, `finish`, a
+    // command, the manager closing the socket) wakes the untimed poll
+    // (decision `manager/worker-wire-wakes-on-emit`).
     stream.set_nonblocking(false)?;
-    stream.set_read_timeout(Some(wait))?;
     stream.set_write_timeout(Some(Duration::from_secs(5)))?;
-    let timeout = event::Timespec::try_from(wait)?;
     let waker = &control.0.events.waker;
     let readable = event::PollFlags::IN | event::PollFlags::HUP | event::PollFlags::ERR;
     let mut input = Vec::new();
@@ -2823,7 +2824,7 @@ fn worker_wire_loop(
         if let Some(probe) = control.0.wire_wait_probe.get() {
             let _ = probe.try_send(());
         }
-        match event::poll(&mut ready, Some(&timeout)) {
+        match event::poll(&mut ready, None) {
             Ok(_) if ready[0].revents().intersects(readable) => {}
             Ok(_) | Err(Errno::INTR) => continue,
             Err(error) => return Err(std::io::Error::from(error).into()),
@@ -2854,10 +2855,9 @@ fn worker_wire_loop(
                     "worker command exceeds {WORKER_COMMAND_BYTES} bytes"
                 );
             }
-            // SO_RCVTIMEO makes this read return EINTR on any handled signal,
-            // even with SA_RESTART; the manager's own SIGTERM stop request
-            // lands here. Ending the thread would close the event channel and
-            // lose the clean retirement receipt.
+            // A handled signal can interrupt the read; ending the thread would
+            // close the event channel and lose the clean retirement receipt
+            // (decision `manager/eintr-retry`).
             Err(error) if transient_io(&error) => {}
             Err(error) => return Err(error.into()),
         }
