@@ -387,6 +387,21 @@ impl<S: PartialEq, I: Copy + PartialEq, R: Copy + PartialEq> Admission<S, I, R> 
         }
     }
 
+    /// A fresh admission of the same kind, for a new view of the source:
+    /// every view of a source admits paints one way.
+    fn renewed(&self) -> Self {
+        Self::new(matches!(self, Self::Managed(_)))
+    }
+
+    /// The activation capture whose first present the manager accepted; a
+    /// CLI run has none.
+    fn activated(&self) -> Option<R> {
+        match self {
+            Self::Ordinary { .. } => None,
+            Self::Managed(publisher) => publisher.activated(),
+        }
+    }
+
     /// Provenance of the paint in the canvas. A later document does not
     /// relabel it: only the next upload does.
     fn canvas(&self) -> Option<PublicationReceipt<I, R>> {
@@ -458,12 +473,17 @@ struct WebView {
 }
 
 impl WebView {
-    fn new(canvas: CanvasId, page: WebPageId, renderer: FrameRenderer, managed: bool) -> Self {
+    fn new(
+        canvas: CanvasId,
+        page: WebPageId,
+        renderer: FrameRenderer,
+        admission: WebAdmission,
+    ) -> Self {
         Self {
             canvas,
             page,
             renderer,
-            admission: Admission::new(managed),
+            admission,
         }
     }
 }
@@ -607,9 +627,10 @@ pub(super) struct WebProducer {
     /// The GPU and format new views' canvases are made for.
     gpu: Arc<Gpu>,
     format: wgpu::TextureFormat,
-    managed: bool,
     table: ViewTable<CefViewport>,
-    /// The open views, in opening order, as the table names them.
+    /// The open views, in opening order, as the table names them. Never
+    /// empty: the last view closes only with the source. All of them admit
+    /// paints one way, the way of the first ([`Admission::renewed`]).
     views: Vec<WebView>,
     /// Surface input of each participant.
     pointers: Pointers,
@@ -624,8 +645,9 @@ pub(super) struct WebProducer {
 impl WebProducer {
     /// Launches the browser at `frame_rate` for the first admitted surface
     /// of `surface` size and binds it to `gpu`; its first page paints that
-    /// surface's viewport. The renderers use the default placement: Web
-    /// refuses `--fit` and `--position`.
+    /// surface's viewport. The canvas of that page is made first, so a GPU
+    /// failure never starts a browser. The renderers use the default
+    /// placement: Web refuses `--fit` and `--position`.
     pub(super) fn prepare(
         gpu: &Arc<Gpu>,
         format: wgpu::TextureFormat,
@@ -647,6 +669,7 @@ impl WebProducer {
         let config = config.with_frame_rate(frame_rate).map_err(input)?;
         let viewport = crate::web::surface_viewport(surface).map_err(input)?;
         let assets = crate::web::WebAssets::open(project, entry).map_err(input)?;
+        let renderer = FrameRenderer::new(gpu, format)?;
         let (mut playback, page) =
             WebPlayback::launch_presented(&config, &frame_path, assets, viewport)
                 .map_err(initialization)?;
@@ -666,51 +689,37 @@ impl WebProducer {
         }
         playback.bind_gpu(gpu);
         crate::web::report_scaled_viewport(surface, viewport);
-        Self::new(
-            gpu,
-            format,
-            playback,
-            page,
-            viewport,
-            management.is_some(),
-            completion,
-        )
+        // A worker manager admits the paints of a managed source.
+        let admission = Admission::new(management.is_some());
+        let first = WebView::new(CanvasId::SOLE, page, renderer, admission);
+        Ok(Self::new(
+            gpu, format, playback, first, viewport, completion,
+        ))
     }
 
-    /// A producer of a launched browser whose one page paints `viewport` for
-    /// no participant yet, as [`CanvasId::SOLE`]; `managed`: a worker
-    /// manager admits its paints ([`Admission`]). The browser stops if its
-    /// canvas cannot be made.
+    /// A producer of a launched browser whose one page, the view `first`
+    /// as [`CanvasId::SOLE`], paints `viewport` for no participant yet; the
+    /// admission of `first` is the source's.
     fn new(
         gpu: &Arc<Gpu>,
         format: wgpu::TextureFormat,
-        mut playback: WebPlayback,
-        page: WebPageId,
+        playback: WebPlayback,
+        first: WebView,
         viewport: CefViewport,
-        managed: bool,
         completion: Option<WebCompletion>,
-    ) -> Result<Self, RenderError> {
-        let renderer = match FrameRenderer::new(gpu, format) {
-            Ok(renderer) => renderer,
-            Err(error) => {
-                let cleanup = playback.stop();
-                return crate::web::finish(Err(error.into()), cleanup)
-                    .map_err(|error| RenderError::Initialization(format!("{error:#}")));
-            }
-        };
-        Ok(Self {
+    ) -> Self {
+        Self {
             playback: Box::new(playback),
             gpu: Arc::clone(gpu),
             format,
-            managed,
             table: ViewTable::new(viewport),
-            views: vec![WebView::new(CanvasId::SOLE, page, renderer, managed)],
+            views: vec![first],
             pointers: Pointers::default(),
             uploads: 0,
             statistics: ProductionStatistics::default(),
             completion,
             desktop_paused: false,
-        })
+        }
     }
 
     /// The canvas participant `slot` composes; `None` while it has none.
@@ -749,18 +758,14 @@ impl WebProducer {
             .map(|view| self.playback.staged_receipt(&view.page).map_err(input))
             .collect::<Result<Vec<_>, _>>()?;
         let views = &self.views;
-        if self.managed {
-            self.playback.update_managed(|updated| {
+        match views[0].admission {
+            Admission::Managed(_) => self.playback.update_managed(|updated| {
                 views
                     .iter()
                     .find(|view| &view.page == updated)
-                    .and_then(|view| match &view.admission {
-                        Admission::Managed(publisher) => publisher.activated(),
-                        Admission::Ordinary { .. } => None,
-                    })
-            })
-        } else {
-            self.playback.update()
+                    .and_then(|view| view.admission.activated())
+            }),
+            Admission::Ordinary { .. } => self.playback.update(),
         }
         .map_err(input)?;
         let mut changed = CanvasSet::default();
@@ -823,6 +828,7 @@ impl WebProducer {
             match action {
                 Action::Open { canvas, key } => {
                     let renderer = FrameRenderer::new(&self.gpu, self.format)?;
+                    let admission = self.views[0].admission.renewed();
                     // A page that cannot open fails the source, and so the
                     // group (decision `shared/member-failure-is-group-failure`).
                     let page = self
@@ -830,7 +836,7 @@ impl WebProducer {
                         .open_page(key)
                         .map_err(|error| RenderError::Initialization(format!("{error:#}")))?;
                     self.views
-                        .push(WebView::new(canvas, page, renderer, self.managed));
+                        .push(WebView::new(canvas, page, renderer, admission));
                     if let Some(surface) = surface {
                         crate::web::report_scaled_viewport(surface, key);
                     }
@@ -972,7 +978,8 @@ impl WebProducer {
 
     /// A native present of `publication`, `accepted` by the manager as the
     /// first present of the current submission identity. Only the view whose
-    /// canvas holds `publication` can have presented it.
+    /// canvas holds `publication` can have presented it; a publication no
+    /// view holds any more releases nothing.
     pub(super) fn presented(&mut self, publication: Publication, accepted: bool) {
         let playback = &self.playback;
         let Some(view) = self

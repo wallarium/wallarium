@@ -419,6 +419,37 @@ fn canvas_claim_follows_pause_and_viewport_in_both_admissions() {
     }
 }
 
+/// A present of a publication no view's canvas holds any more releases no
+/// capture. `WebProducer::presented` finds the view by the publication its
+/// renderer holds, which needs a GPU and a browser; this covers what that
+/// view's admission sees once its canvas no longer holds the capture: a
+/// new viewport or a pause edge emptied it, and a late present of the old
+/// capture paint must not count as its first submission.
+#[test]
+fn a_present_of_a_capture_the_canvas_no_longer_holds_records_nothing() {
+    let identity = [1_u64, 2, 3, 4, 5];
+    let captured = receipt(identity, 9, Some(700));
+    let emptied: [fn(&mut TestPublisher); 2] = [
+        |publisher| publisher.surface_resized(true),
+        |publisher| publisher.desktop_toggled(true),
+    ];
+    for empty in emptied {
+        let mut publisher = TestPublisher::default();
+        publisher.observe(1);
+        publisher.uploaded(Some(captured));
+        empty(&mut publisher);
+        publisher.presented(true, Some(captured));
+        assert_eq!(publisher.activated(), None, "stale canvas presented");
+        publisher.uploaded(Some(captured));
+        publisher.presented(true, Some(captured));
+        assert_eq!(
+            publisher.activated(),
+            Some(700),
+            "the capture uploaded again is released by its own present"
+        );
+    }
+}
+
 // The browser runtime and its retirement fixtures exist only on Linux.
 #[cfg(target_os = "linux")]
 /// Retires the browser of a managed Web source as an independent worker
@@ -491,8 +522,9 @@ fn source_core_retires_an_exhausted_browser_cleanly() {
         },
     }));
     source.join(0).expect("the one participant");
-    let producer = WebProducer::new(&gpu, FORMAT, playback, page, viewport, true, None)
-        .expect("source canvas renderer");
+    let renderer = FrameRenderer::new(&gpu, FORMAT).expect("source canvas renderer");
+    let first = WebView::new(CanvasId::SOLE, page, renderer, Admission::new(true));
+    let producer = WebProducer::new(&gpu, FORMAT, playback, first, viewport, None);
     source
         .lock()
         .install(FORMAT, Some(GroupProducer::Web(Box::new(producer))), None)

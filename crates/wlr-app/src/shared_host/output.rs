@@ -797,8 +797,10 @@ impl SharedOutputPresenter {
         }
         let attached = {
             let mut core = presenter.source.lock();
-            // A no-op for the first surface, whose size prepared the source;
-            // a returning surface of another size gets its own viewport.
+            // Seats a Web participant on the view of its viewport: the first
+            // surface on the view the browser opened for it at launch, a
+            // returning surface of another size on a view of its own. Scene
+            // and Video sources do not follow their surfaces.
             core.surface_size(presenter.member.index, surface)
                 .and_then(|()| {
                     exchange(&mut core, &mut presenter.member);
