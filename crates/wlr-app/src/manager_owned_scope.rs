@@ -990,6 +990,22 @@ impl Recovery {
     pub(super) fn fenced(&self, ticket: Ticket) -> bool {
         self.scope(ticket).is_some_and(|scope| scope.holds_root)
     }
+    /// The worker's requested stop is bounded by its own kill deadline, not
+    /// by its generation's scope: its root lies outside that scope.
+    pub(super) fn bounds_own_stop(&self, worker: &Worker) -> bool {
+        worker.stop != WorkerStop::NotRequested && !self.fenced(worker.ticket)
+    }
+    /// Enforces the stop deadline of a root outside its generation's scope,
+    /// an independent worker's or a group's (decision
+    /// `manager/root-stop-bound-outside-scope`). A root in its scope is killed
+    /// by the scope's `cgroup.kill` at the generation's deadline, and a
+    /// shutdown kills every root by its own escalation.
+    pub(super) fn bound_root_stop(&self, worker: &mut Worker, now: Instant) -> RootKill {
+        if !self.bounds_own_stop(worker) || self.shutdown_started() {
+            return RootKill::NotDue;
+        }
+        worker.kill_overdue_root(now)
+    }
     fn scope(&self, ticket: Ticket) -> Option<&Scope> {
         self.generations
             .get(&ticket.request)
@@ -1584,11 +1600,9 @@ impl Server {
                 }
             }
             // This pass runs even when a group or audio poll returns early.
-            if worker.superseded()
-                && !self.recovery.shutdown_started()
-                && !self.recovery.fenced(worker.ticket)
-            {
-                worker.escalate_elapsed_stop(now);
+            if worker.superseded() {
+                let kill = self.recovery.bound_root_stop(worker, now);
+                worker.settle_root_kill(kill);
             }
             if let Some(outcome) = worker.removal_outcome(&self.recovery) {
                 removals.push((worker.ticket.request, outcome));
@@ -1602,7 +1616,14 @@ impl Server {
             let independent = self.expire_superseded_candidates(now);
             crate::web::finish(independent, self.expire_group_successor_waits(now))?;
         }
-        for group in self.groups.values().chain(self.group_candidates.values()) {
+        for group in self
+            .groups
+            .values_mut()
+            .chain(self.group_candidates.values_mut())
+        {
+            // Also when the group poll returned early. Its exit and receipts
+            // are left to the group poll, the stream's only reader.
+            self.recovery.bound_root_stop(&mut group.worker, now);
             self.recovery.note(&group.worker);
         }
         let mut ready_to_release = Vec::new();
@@ -2261,6 +2282,23 @@ impl Recovery {
     ) {
         let scope = stand_in_child_scope(parent, &scope_name(ticket.request, true), true);
         self.test_hold_worker(output, ticket, Some(scope));
+    }
+    /// CPU test input only: a launched Web generation of `output` holding a
+    /// removable stand-in browser scope `parent/web-<request>`. Its root
+    /// lies outside that scope, as a Web launch's does.
+    #[cfg(all(test, target_os = "linux"))]
+    pub(super) fn test_hold_browser_generation(
+        &mut self,
+        output: &str,
+        ticket: Ticket,
+        parent: &Path,
+    ) {
+        let scope = stand_in_child_scope(parent, &scope_name(ticket.request, false), false);
+        self.test_hold_worker(output, ticket, Some(scope));
+        self.generations
+            .get_mut(&ticket.request)
+            .expect("generation held above")
+            .web = true;
     }
     /// CPU test input only: a generation of `assignment` registered like
     /// [`Self::register`] and launched. With the capability its scope is a

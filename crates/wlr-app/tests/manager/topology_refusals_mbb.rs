@@ -4490,7 +4490,7 @@ fn unreaped_unscoped_candidate_fails_the_waiting_revision_without_a_receipt() {
 #[test]
 fn a_candidate_stopped_before_replacement_fails_the_successor_at_the_original_deadline() {
     use crate::manager::OwnedProcess;
-    use crate::manager_runtime::{WorkerStop, stop_worker};
+    use crate::manager_runtime::{RootKill, WorkerStop, stop_worker};
 
     for already_escalated in [false, true] {
         let mut fixture = MbbFixture::new();
@@ -4513,7 +4513,10 @@ fn a_candidate_stopped_before_replacement_fails_the_successor_at_the_original_de
         worker.stop = WorkerStop::Requested { kill_at: past };
         worker.deadline = Some(past);
         if already_escalated {
-            assert!(worker.escalate_elapsed_stop(Instant::now()));
+            assert_eq!(
+                worker.kill_overdue_root(Instant::now()),
+                RootKill::Signalled
+            );
             assert!(worker.deadline.is_none());
         } else {
             send(

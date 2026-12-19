@@ -1463,7 +1463,10 @@ impl GroupWorker {
         self.stop_command_pending = true;
         self.dirty = true;
         self.worker.stage = Stage::Retiring;
-        self.worker.deadline = Some(Instant::now() + super::WORKER_STOP_GRACE);
+        // Enforced only for a root outside its generation's scope (decision
+        // `manager/root-stop-bound-outside-scope`).
+        self.worker
+            .arm_stop_bound(Instant::now() + super::WORKER_STOP_GRACE);
         let signal = self.worker.owned.request_stop();
         self.worker.stop_error = signal.as_ref().err().map(bounded);
         signal

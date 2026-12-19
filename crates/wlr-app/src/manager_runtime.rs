@@ -1324,6 +1324,21 @@ enum WorkerStop {
     Escalated,
 }
 
+/// What enforcing a root's stop deadline did. It reads nothing from the
+/// root's stream: whoever reads that stream observes the exit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RootKill {
+    /// No stop deadline is armed or it has not passed, the root already
+    /// exited, or its stop is bounded by its scope or the shutdown.
+    NotDue,
+    /// SIGKILL was sent through the root's pidfd.
+    Signalled,
+    /// The root had exited before the kill; the status, if already reaped.
+    Exited(Option<std::process::ExitStatus>),
+    /// The kill failed and is retried after [`WORKER_KILL_RETRY_DELAY`].
+    Failed,
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum CandidateRetirement {
     None,
@@ -1563,13 +1578,22 @@ impl Worker {
         };
     }
 
-    /// Sends SIGKILL for an overdue unfenced stop and reports whether it was sent.
-    fn escalate_elapsed_stop(&mut self, now: Instant) -> bool {
+    /// Arms the stop deadline of a live root: at `stop_by` it is killed,
+    /// unless its generation's scope bounds its stop.
+    fn arm_stop_bound(&mut self, stop_by: Instant) {
+        if self.stop == WorkerStop::NotRequested && self.exit.is_none() {
+            self.stop = WorkerStop::Requested { kill_at: stop_by };
+        }
+    }
+
+    /// Sends SIGKILL through the root's pidfd once its armed stop deadline
+    /// has passed. The stream is left to its reader.
+    fn kill_overdue_root(&mut self, now: Instant) -> RootKill {
         let WorkerStop::Requested { kill_at } = self.stop else {
-            return false;
+            return RootKill::NotDue;
         };
         if self.exit.is_some() || now < kill_at {
-            return false;
+            return RootKill::NotDue;
         }
         match self.owned.force_kill_with_outcome() {
             Ok(ForceKillOutcome::Signalled) => {
@@ -1577,17 +1601,9 @@ impl Worker {
                 if !self.superseded() {
                     self.deadline = None;
                 }
-                true
+                RootKill::Signalled
             }
-            Ok(ForceKillOutcome::Exited(exit)) => {
-                // The child may have sent its final receipt since the poll's
-                // first read. Drain it before the exit path decides cleanup.
-                self.observe_worker_stop();
-                if let Some(exit) = exit {
-                    self.exit = Some(exit);
-                }
-                false
-            }
+            Ok(ForceKillOutcome::Exited(exit)) => RootKill::Exited(exit),
             Err(error) => {
                 self.stop = WorkerStop::Requested {
                     kill_at: Instant::now() + WORKER_KILL_RETRY_DELAY,
@@ -1601,8 +1617,26 @@ impl Worker {
                             Some(self.retirement_diagnostic("owned worker stop escalation failed"));
                     }
                 }
+                RootKill::Failed
+            }
+        }
+    }
+
+    /// An independent worker reads its own stream after the kill: a root
+    /// that exited first may have sent its final receipt since the poll's
+    /// first read, so it is drained before the exit decides cleanup.
+    /// Returns whether SIGKILL was sent.
+    fn settle_root_kill(&mut self, kill: RootKill) -> bool {
+        match kill {
+            RootKill::Signalled => true,
+            RootKill::Exited(exit) => {
+                self.observe_worker_stop();
+                if let Some(exit) = exit {
+                    self.exit = Some(exit);
+                }
                 false
             }
+            RootKill::NotDue | RootKill::Failed => false,
         }
     }
 
@@ -5641,7 +5675,7 @@ impl Server {
                 continue;
             };
             let fenced = self.recovery.fenced(worker.ticket);
-            let stopping = !fenced && worker.stop != WorkerStop::NotRequested;
+            let stopping = self.recovery.bounds_own_stop(&worker);
             let result = (|| -> Result<()> {
                 if worker.stop == WorkerStop::Escalated {
                     worker.observe_worker_stop();
@@ -5653,8 +5687,9 @@ impl Server {
                 let now = Instant::now();
                 if stopping {
                     worker.finish_retirement_observation(observed, ObservationContext::Stop);
+                    let kill = self.recovery.bound_root_stop(&mut worker, now);
                     ensure!(
-                        !worker.escalate_elapsed_stop(now)
+                        !worker.settle_root_kill(kill)
                             || worker.compositor_lost
                             || worker.reported_clean_exhaustion(),
                         "owned active worker deadline elapsed"
@@ -6002,7 +6037,7 @@ impl Server {
                     }
                     Ok(())
                 };
-                if self.recovery.fenced(worker.ticket) || worker.stop == WorkerStop::NotRequested {
+                if !self.recovery.bounds_own_stop(&worker) {
                     let _ = stop_worker(&mut worker);
                 }
                 if worker.stage != Stage::CleanupUnconfirmed {
@@ -6015,7 +6050,7 @@ impl Server {
             self.observe_removal_worker(&mut worker);
             self.recovery.note(&worker);
             let fenced = self.recovery.fenced(worker.ticket);
-            let stopping = !fenced && worker.stop != WorkerStop::NotRequested;
+            let stopping = self.recovery.bounds_own_stop(&worker);
             let handled = if worker.stage == Stage::CleanupUnconfirmed
                 && !worker.compositor_lost
                 && !stopping
@@ -6079,12 +6114,11 @@ impl Server {
             let previous_exhaustion = worker.exhausted;
             let observed = apply_worker_events(&mut worker, record_retirement);
             worker.finish_retirement_observation(observed, ObservationContext::Retirement);
+            // Quarantine already owns the failure. A live worker placed
+            // here after a failed launch still has to finish its stop.
+            let kill = self.recovery.bound_root_stop(&mut worker, Instant::now());
+            worker.settle_root_kill(kill);
             let fenced = self.recovery.fenced(worker.ticket);
-            if !fenced && worker.stop != WorkerStop::NotRequested {
-                // Quarantine already owns the failure. A live worker placed
-                // here after a failed launch still has to finish its stop.
-                worker.escalate_elapsed_stop(Instant::now());
-            }
             if previous_exhaustion.is_none() && worker.exhausted.is_some() {
                 self.store_owed |= worker.record_quarantined_exhaustion(&mut self.state);
             }
@@ -6116,8 +6150,7 @@ impl Server {
     /// Returns whether its cleanup is unconfirmed: the poll quarantines it,
     /// while a retired generation has already proved it gone.
     fn active_exited(&mut self, name: &str, worker: &Worker) -> Result<bool> {
-        let retiring = worker.stage == Stage::Retiring
-            || (!self.recovery.fenced(worker.ticket) && worker.stop != WorkerStop::NotRequested);
+        let retiring = worker.stage == Stage::Retiring || self.recovery.bounds_own_stop(worker);
         let unexpected = "active worker ended unexpectedly; confirmed settings retained";
         let (unconfirmed, failure_reason) = if worker.compositor_lost
             || (!retiring && worker.confirmed_resource_exhaustion())
@@ -6394,12 +6427,13 @@ impl Server {
         }
         let observed = apply_worker_events(worker, record_retirement);
         let now = Instant::now();
-        if !self.recovery.fenced(worker.ticket)
-            && matches!(worker.stop, WorkerStop::Requested { .. })
-        {
+        // Escalated returned above: a stop bounded by its own deadline is
+        // still pending here.
+        if self.recovery.bounds_own_stop(worker) {
             worker.finish_retirement_observation(observed, ObservationContext::Stop);
+            let kill = self.recovery.bound_root_stop(worker, now);
             ensure!(
-                !worker.escalate_elapsed_stop(now),
+                !worker.settle_root_kill(kill),
                 "owned worker retirement deadline elapsed"
             );
             return Ok(());
@@ -6418,9 +6452,7 @@ impl Server {
     }
 
     fn advance(&mut self, name: &str, worker: &mut Worker) -> Result<()> {
-        if self.recovery.closed(worker.ticket)
-            || (!self.recovery.fenced(worker.ticket) && worker.stop != WorkerStop::NotRequested)
-        {
+        if self.recovery.closed(worker.ticket) || self.recovery.bounds_own_stop(worker) {
             // Closed admission cannot consume late Prepared/Present/activation
             // messages. Continue consuming only actual retirement observations.
             return self.poll_retiring_candidate(worker, true);
@@ -7349,9 +7381,7 @@ fn request_worker_stop(worker: &mut Worker, drained: Result<()>) -> Result<()> {
         .deadline
         .filter(|_| worker.superseded())
         .unwrap_or_else(|| Instant::now() + WORKER_STOP_GRACE);
-    if worker.stop == WorkerStop::NotRequested && worker.exit.is_none() {
-        worker.stop = WorkerStop::Requested { kill_at: stop_by };
-    }
+    worker.arm_stop_bound(stop_by);
     if worker.stage == Stage::CleanupUnconfirmed {
         worker.stop_error = worker
             .owned

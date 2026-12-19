@@ -1138,14 +1138,14 @@ fn stopping_a_worker_that_hangs_up_after_the_signal_retires_it_without_failure()
     assert!(!worker.closed);
 }
 
-fn kill_deadline(worker: &Worker) -> Instant {
+pub(super) fn kill_deadline(worker: &Worker) -> Instant {
     let WorkerStop::Requested { kill_at } = worker.stop else {
         panic!("worker stop must be pending");
     };
     kill_at
 }
 
-fn expire_kill_deadline(worker: &mut Worker) {
+pub(super) fn expire_kill_deadline(worker: &mut Worker) {
     let WorkerStop::Requested { kill_at } = &mut worker.stop else {
         panic!("worker stop must be pending");
     };
@@ -1336,7 +1336,11 @@ fn unscoped_worker_exit_at_sigkill_is_a_normal_retirement() {
     drop(take_journal());
     // Exercise the race after the first read. A full poll would already
     // observe this exit before reaching the escalation attempt.
-    assert!(!worker.escalate_elapsed_stop(Instant::now() + WORKER_STOP_GRACE));
+    let kill = server
+        .recovery
+        .bound_root_stop(worker, Instant::now() + WORKER_STOP_GRACE);
+    assert_eq!(kill, RootKill::Exited(Some(exit)));
+    assert!(!worker.settle_root_kill(kill));
     assert_eq!(worker.exit, Some(exit));
     assert_eq!(worker.clean, Some(true));
     server.poll().unwrap();
@@ -1365,7 +1369,10 @@ fn unscoped_stop_retries_failed_sigkill_and_saves_failure_once() {
     let worker = server.active.get_mut("A").unwrap();
     let retry_at = kill_deadline(worker);
     assert!(retry_at >= before_attempt + WORKER_KILL_RETRY_DELAY);
-    assert!(!worker.escalate_elapsed_stop(retry_at - Duration::from_millis(1)));
+    assert_eq!(
+        worker.kill_overdue_root(retry_at - Duration::from_millis(1)),
+        RootKill::NotDue
+    );
     assert!(worker.owned.try_wait().unwrap().is_none());
     let lines = take_journal();
     assert_eq!(lines.len(), 1, "{lines:?}");

@@ -6429,5 +6429,188 @@ fn shared_execstop_quiesce_with_group_audio_certifies_clean_stop() {
     assert_eq!(actual["revision"], saved["revision"].as_u64().unwrap() + 1);
 }
 
+/// A Shared root that does not retire after its stop, polled by the
+/// manager under the stop deadline `group.stop()` armed. Polls end once
+/// `done` holds; a poll error may only report the root's unclean
+/// retirement.
+#[cfg(target_os = "linux")]
+fn poll_stopped_root(server: &mut Server, what: &str, done: impl Fn(&Server) -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        if let Err(error) = server.poll() {
+            let error = format!("{error:#}");
+            assert!(
+                error.contains("group process closed without actual source/cleanup receipts")
+                    || error.contains("group root exited with primary failure"),
+                "{what}: {error}"
+            );
+        }
+        if done(server) {
+            return;
+        }
+        assert!(Instant::now() < deadline, "{what}");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// A Shared root outside its generation's scope (a Web root next to its
+/// browser scope) that ignores its stop is killed by its own pidfd at the
+/// stop deadline; the browser scope is then put down and removed, and the
+/// group gives both outputs back (decision `manager/root-stop-bound-outside-scope`).
+#[cfg(target_os = "linux")]
+#[test]
+fn group_root_outside_its_scope_is_killed_at_its_stop_deadline() {
+    use super::super::tests::{expire_kill_deadline, kill_deadline};
+    use std::os::unix::process::ExitStatusExt;
+
+    let mut fixture = RuntimeFixture::with_root(true);
+    let mut group = fixture.group.take().unwrap();
+    let ticket = group.worker.ticket;
+    let request = ticket.request;
+    let parent = fixture.base.root.clone();
+    let scope = parent.join(format!("web-{request}"));
+    let server = &mut fixture.base.server;
+    server
+        .recovery
+        .test_hold_browser_generation(&group.owner.output, ticket, &parent);
+    assert!(!server.recovery.fenced(ticket));
+    // A browser process is still alive in the scope.
+    fs::write(scope.join("cgroup.events"), b"populated 1\n").unwrap();
+
+    let before = Instant::now();
+    group.stop().unwrap();
+    let kill_at = kill_deadline(&group.worker);
+    assert!(kill_at >= before + WORKER_STOP_GRACE);
+    assert!(kill_at <= Instant::now() + WORKER_STOP_GRACE);
+    server.groups.insert("desk".into(), group);
+    let _ = server.poll();
+    let root = &mut server.groups.get_mut("desk").unwrap().worker;
+    assert!(
+        root.owned.try_wait().unwrap().is_none(),
+        "killed before its deadline"
+    );
+    expire_kill_deadline(root);
+
+    poll_stopped_root(server, "the root was killed at its deadline", |server| {
+        server.groups["desk"].worker.exit.is_some()
+    });
+    let root = &server.groups["desk"].worker;
+    assert_eq!(
+        root.exit.unwrap().signal(),
+        Some(rustix::process::Signal::KILL.as_raw())
+    );
+    assert_eq!(root.stop, WorkerStop::Escalated);
+
+    // After the root's reap the browser scope is killed at the generation's
+    // own deadline, then removed once empty.
+    server
+        .poll_owned_recovery_at(Instant::now() + Duration::from_secs(60))
+        .unwrap();
+    assert_eq!(fs::read_to_string(scope.join("cgroup.kill")).unwrap(), "1");
+    fs::write(scope.join("cgroup.events"), b"populated 0\n").unwrap();
+    poll_stopped_root(server, "the stopped group retired", |server| {
+        !server.recovery.has_generation(request) && !server.groups.contains_key("desk")
+    });
+    assert!(!scope.exists());
+    for name in ["A", "B"] {
+        assert!(!server.output_held_by_group(name), "{name}");
+    }
+}
+
+/// The kill of an overdue group root reads nothing from its stream: a
+/// member receipt the root sent before its deadline is the group's to
+/// record, also when the kill comes in the same poll.
+#[cfg(target_os = "linux")]
+#[test]
+fn overdue_group_root_kill_leaves_member_receipts_to_the_group() {
+    use super::super::tests::expire_kill_deadline;
+    use std::io::Write as _;
+
+    let mut fixture = RuntimeFixture::with_root(true);
+    fixture.bind_and_prepare(0);
+    let parent = fixture.base.root.clone();
+    let mut group = fixture.group.take().unwrap();
+    let ticket = group.worker.ticket;
+    let nonce = 9;
+    group.stop_member(0, nonce).unwrap();
+    assert_eq!(group.members[0].stage, MemberStage::Detaching);
+    let bound = &group.members[0].expected;
+    let withdrawal = wlr_platform::VisualWithdrawalRequest {
+        sequence: nonce,
+        expected: bound.current.unwrap().binding,
+    };
+    let receipt = wlr_platform::VisualWithdrawalReceipt {
+        request: withdrawal,
+        binding: withdrawal.expected,
+    };
+    let detached = Message::Member {
+        address: bound.address.clone(),
+        event: MemberEvent::Detached(receipt),
+    };
+    let message: Value = serde_json::from_slice(&detached.encode().unwrap()).unwrap();
+    let detached = json!({"event":"shared-member","request":ticket.request,"message":message});
+    let stop_target = json!({"event":"shared-member-stop-target","request":ticket.request,
+        "output":bound.address.output,"member_request":bound.address.ticket.request,
+        "member_connection":bound.address.ticket.connection,
+        "withdrawal":crate::manager_visual::request_value(withdrawal)});
+    let server = &mut fixture.base.server;
+    server
+        .recovery
+        .test_hold_browser_generation(&group.owner.output, ticket, &parent);
+    group.stop().unwrap();
+    fixture
+        .peer
+        .write_all(format!("{stop_target}\n{detached}\n").as_bytes())
+        .unwrap();
+    expire_kill_deadline(&mut group.worker);
+    server.groups.insert("desk".into(), group);
+
+    server.poll().unwrap();
+    let group = &server.groups["desk"];
+    assert_eq!(group.worker.stop, WorkerStop::Escalated);
+    assert_eq!(group.members[0].stage, MemberStage::Detached);
+    assert_eq!(group.members[0].visual_receipt, Some(receipt));
+}
+
+/// A root inside its generation's scope is stopped only through that
+/// scope: its own pidfd is never signalled, and at the generation's
+/// deadline the scope's `cgroup.kill` takes it.
+#[cfg(target_os = "linux")]
+#[test]
+fn group_root_in_its_scope_stops_only_through_its_scope() {
+    use super::super::tests::expire_kill_deadline;
+
+    let mut fixture = RuntimeFixture::with_root(true);
+    let mut group = fixture.group.take().unwrap();
+    let ticket = group.worker.ticket;
+    let parent = fixture.base.root.clone();
+    let scope = parent.join(format!("worker-{}", ticket.request));
+    let server = &mut fixture.base.server;
+    server
+        .recovery
+        .test_hold_removable_generation(&group.owner.output, ticket, &parent);
+    assert!(server.recovery.fenced(ticket));
+    fs::write(scope.join("cgroup.events"), b"populated 1\n").unwrap();
+    group.stop().unwrap();
+    expire_kill_deadline(&mut group.worker);
+    server.groups.insert("desk".into(), group);
+
+    for _ in 0..3 {
+        let _ = server.poll();
+    }
+    let root = &mut server.groups.get_mut("desk").unwrap().worker;
+    assert!(matches!(root.stop, WorkerStop::Requested { .. }));
+    assert!(root.owned.try_wait().unwrap().is_none());
+    assert_eq!(fs::read_to_string(scope.join("cgroup.kill")).unwrap(), "");
+    server
+        .poll_owned_recovery_at(Instant::now() + Duration::from_secs(60))
+        .unwrap();
+    assert_eq!(fs::read_to_string(scope.join("cgroup.kill")).unwrap(), "1");
+    let group = server.groups.get_mut("desk").unwrap();
+    assert!(matches!(group.worker.stop, WorkerStop::Requested { .. }));
+    // The stand-in scope kills nothing: the kernel's `cgroup.kill` would.
+    kill_root(group);
+}
+
 #[path = "topology_refusals.rs"]
 mod topology_refusals;

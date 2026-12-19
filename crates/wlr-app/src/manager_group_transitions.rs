@@ -213,10 +213,9 @@ impl GroupWorker {
             let kill_at = match self.worker.stop {
                 WorkerStop::Requested { kill_at } => kill_at.min(now + WORKER_STOP_GRACE),
                 WorkerStop::Escalated => now,
-                WorkerStop::NotRequested if self.stopping => {
-                    let stop_by = now + WORKER_STOP_GRACE;
-                    self.worker.deadline.map_or(stop_by, |due| due.min(stop_by))
-                }
+                // The stop arms no kill deadline for a root that had already
+                // exited: its scope's retirement still gets the stop grace.
+                WorkerStop::NotRequested if self.stopping => now + WORKER_STOP_GRACE,
                 WorkerStop::NotRequested => {
                     let stop_at = self
                         .members
