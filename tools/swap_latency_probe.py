@@ -21,6 +21,7 @@ The installed service, its Store and the user's compositor are never touched.
 """
 import argparse
 import json
+import os
 from pathlib import Path
 import statistics
 import sys
@@ -95,9 +96,15 @@ def document(project, assets, fps):
 
 
 def presented(changes, index):
-    """Whether change `index` has its record with the new worker's first present."""
-    return len(changes) > index and \
-        changes[index]["latency"]["workers"][-1].get("first_present") is not None
+    """Whether change `index` has its record with the new worker's first present.
+    The record is written once: without a first present the change failed."""
+    if len(changes) <= index:
+        return False
+    record = changes[index]["latency"]
+    require(record["workers"][-1].get("first_present") is not None,
+            f"change {index} has no first present: outcome {record.get('outcome')}, "
+            f"code {record.get('code')}")
+    return True
 
 
 def journal_lines(unit):
@@ -122,7 +129,7 @@ def main():
     options.project = str(projects[0])
     order = sequence(options.scenario, projects, options.changes)
 
-    with manager_unit.Unit(options, "wlr-swap-latency", outputs=1,
+    with manager_unit.Unit(options, f"wlr-swap-latency-{os.getpid()}", outputs=1,
                            size=(width, height)) as unit:
         unit.environment["WLR_LOAD_TRACE"] = "1"
         unit.start()

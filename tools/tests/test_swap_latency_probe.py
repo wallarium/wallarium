@@ -41,6 +41,16 @@ class Journal(unittest.TestCase):
         self.assertEqual(probe.parse_journal(lines)[0]["trace"], {})
 
 
+class Presented(unittest.TestCase):
+    def test_waits_for_the_record_and_fails_on_one_without_first_present(self):
+        changes = probe.parse_journal([latency(1)])
+        self.assertTrue(probe.presented(changes, 0))
+        self.assertFalse(probe.presented(changes, 1))
+        failed = probe.parse_journal([latency(2, first_present=None)])
+        with self.assertRaises(SystemExit):
+            probe.presented(failed, 0)
+
+
 class Rows(unittest.TestCase):
     def test_row_and_summary(self):
         rows = [probe.change_row({"latency": json.loads(latency(n, first_present=fp)[16:]),
