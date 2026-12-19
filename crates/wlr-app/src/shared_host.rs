@@ -18,7 +18,7 @@ pub(crate) use video::VideoStart;
 pub(crate) use web::tests::retire_managed_browser;
 pub(crate) use web::{WebCompletion, WebStart, upload_web_paint};
 use wlr_platform::{OutputMode, StopToken};
-use wlr_render::{Gpu, RenderError};
+use wlr_render::RenderError;
 
 mod canvas;
 pub(crate) mod clock;
@@ -353,11 +353,7 @@ fn run_outputs_inner(
         .transpose()?;
     // Adapter selection precedes surfaces. Every surface must explicitly admit
     // this adapter and the common encoded UNORM format before source activation.
-    let policy = crate::gpu_policy::process()
-        .map_err(|error| RenderError::Initialization(format!("{error:#}")))?;
-    let gpu = Arc::new(Gpu::new_on(Gpu::instance(), None, policy.pci_address())?);
-    policy.report_adapter(&gpu);
-    crate::video::enable_hw_decode(&gpu);
+    let adapter = single::Adapter::process()?;
     group::run(
         start,
         outputs,
@@ -365,7 +361,7 @@ fn run_outputs_inner(
             started,
             duration,
             mode: presentation_mode,
-            adapter: single::Adapter::Chosen(gpu),
+            adapter,
             budget: Arc::new(Mutex::new(Budget::default())),
             measurement,
             control: managed,

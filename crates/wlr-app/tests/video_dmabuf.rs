@@ -148,7 +148,12 @@ fn vaapi_dmabuf_matches_cpu_yuv420() -> Result<()> {
         return Ok(());
     };
     let pci = wlr_host_env::drm::pci_address_of_node(&node)?;
-    let gpu = Gpu::new_on(Gpu::instance(), None, pci.as_deref())?;
+    let instance = Gpu::instance();
+    let adapter = pci
+        .as_deref()
+        .and_then(|address| Gpu::adapter_at_pci(&instance, address))
+        .with_context(|| format!("no Vulkan adapter at {}", node.display()))?;
+    let gpu = Gpu::open(instance, adapter)?;
     if !gpu.dmabuf_import() {
         eprintln!("skip: the Vulkan device does not import DMA-BUFs");
         return Ok(());

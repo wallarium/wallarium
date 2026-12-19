@@ -1,24 +1,33 @@
 //! One GPU per display process: the wgpu renderer, the browser's hardware WebGL
 //! and VAAPI decoding use the same device.
 //!
-//! The source of the choice is, in order: the explicit `WLR_RENDER_NODE` (wgpu then
-//! prefers the adapter at that node's PCI address); otherwise the adapter wgpu
-//! chooses by default, mapped to its render node through sysfs. When no node can
-//! be matched, Web and VAAPI keep the deterministic node discovery and the reason
-//! is printed. The choice is made once, on first use, and printed.
+//! The policy owns the process's one `wgpu::Instance` and chooses the renderer
+//! adapter on it once, before any surface; every renderer of the process opens
+//! on that adapter ([`GpuPolicy::open`]) and every surface must admit it. The
+//! source of the choice is, in order: the explicit `WLR_RENDER_NODE` (the adapter
+//! at that node's PCI address; without one the renderer refuses rather than
+//! render on another GPU); otherwise the adapter wgpu chooses by default, mapped
+//! to its render node through sysfs. When no node can be matched, Web and
+//! VAAPI keep the deterministic node discovery and the reason is printed. The
+//! choice is made once, on first use, and printed.
 
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
 use wlr_host_env::drm;
+use wlr_render::{Gpu, RenderError};
 
 /// The process GPU choice.
 #[derive(Debug)]
 pub struct GpuPolicy {
+    /// The process's one instance; the adapter and every surface belong to it.
+    instance: wgpu::Instance,
+    /// The renderer adapter, or why there is none.
+    adapter: Result<wgpu::Adapter, String>,
     /// Render node shared by Web and VAAPI; `None` keeps their own discovery.
+    /// Independent of `adapter`: an explicit node holds even without a
+    /// renderer adapter, and an adapter may have no matching node.
     node: Option<PathBuf>,
-    /// PCI address of the adapter wgpu must render on, when known.
-    pci_address: Option<String>,
 }
 
 impl GpuPolicy {
@@ -26,20 +35,17 @@ impl GpuPolicy {
     pub fn render_node(&self) -> Option<&Path> {
         self.node.as_deref()
     }
-    /// PCI address for [`wlr_render::Gpu::new_on`].
-    pub fn pci_address(&self) -> Option<&str> {
-        self.pci_address.as_deref()
-    }
-    /// Reports when the renderer did not get the adapter this policy chose.
-    pub fn report_adapter(&self, gpu: &wlr_render::Gpu) {
-        if let Some(wanted) = &self.pci_address
-            && gpu.pci_address().as_deref() != Some(wanted.as_str())
-        {
-            report(&format!(
-                "gpu policy: renderer adapter {:?} differs from the chosen PCI {wanted} (no compatible adapter there)",
-                gpu.pci_address()
-            ));
-        }
+
+    /// Opens the renderer on the chosen adapter.
+    ///
+    /// # Errors
+    /// No renderer adapter, or device creation failed.
+    pub fn open(&self) -> Result<Gpu, RenderError> {
+        let adapter = self
+            .adapter
+            .as_ref()
+            .map_err(|reason| RenderError::Initialization(reason.clone()))?;
+        Gpu::open(self.instance.clone(), adapter.clone())
     }
 }
 
@@ -59,7 +65,9 @@ static POLICY: OnceLock<Result<GpuPolicy, String>> = OnceLock::new();
 pub fn process() -> anyhow::Result<&'static GpuPolicy> {
     POLICY
         .get_or_init(|| {
-            let policy = decide()?;
+            let explicit = drm::preferred_render_node().map_err(|error| error.to_string())?;
+            let policy = decide(Gpu::instance(), explicit)?;
+            wlr_content::load_trace::mark("gpu-policy-end");
             if let Some(node) = &policy.node
                 && let Err(error) = wlr_video::use_vaapi_render_node(node.clone())
             {
@@ -73,8 +81,10 @@ pub fn process() -> anyhow::Result<&'static GpuPolicy> {
         .map_err(|reason| anyhow::anyhow!("{reason}"))
 }
 
-fn decide() -> Result<GpuPolicy, String> {
-    if let Some(node) = drm::preferred_render_node().map_err(|error| error.to_string())? {
+/// Chooses the renderer adapter on `instance` and the render node for Web and
+/// VAAPI; `explicit` is the configured render node, if any.
+fn decide(instance: wgpu::Instance, explicit: Option<PathBuf>) -> Result<GpuPolicy, String> {
+    if let Some(node) = explicit {
         drm::verify_node(&node).map_err(|error| error.to_string())?;
         let pci_address = drm::pci_address_of_node(&node).unwrap_or_else(|error| {
             report(&format!(
@@ -83,62 +93,92 @@ fn decide() -> Result<GpuPolicy, String> {
             ));
             None
         });
-        report(&format!(
-            "gpu policy: explicit {} {} (PCI {}); renderer, Web and VAAPI use it",
-            drm::RENDER_NODE_SETTING,
-            node.display(),
-            pci_address.as_deref().unwrap_or("unknown")
-        ));
+        let adapter = explicit_adapter(&instance, &node, pci_address.as_deref());
+        match &adapter {
+            Ok(_) => report(&format!(
+                "gpu policy: explicit {} {} (PCI {}); renderer, Web and VAAPI use it",
+                drm::RENDER_NODE_SETTING,
+                node.display(),
+                pci_address.as_deref().unwrap_or("unknown")
+            )),
+            Err(reason) => report(&format!(
+                "gpu policy: {reason}; the renderer refuses, Web and VAAPI keep the node"
+            )),
+        }
         return Ok(GpuPolicy {
+            instance,
+            adapter,
             node: Some(node),
-            pci_address,
         });
     }
-    let info = match wlr_render::Gpu::default_adapter(&wlr_render::Gpu::instance(), None) {
-        Ok(adapter) => adapter.get_info(),
+    let adapter = match Gpu::default_adapter(&instance, None) {
+        Ok(adapter) => adapter,
         Err(error) => {
             report(&format!(
                 "gpu policy: no renderer adapter ({error}); Web and VAAPI discover their node"
             ));
             return Ok(GpuPolicy {
+                instance,
+                adapter: Err(error.to_string()),
                 node: None,
-                pci_address: None,
             });
         }
     };
+    let info = adapter.get_info();
     let gpu = identity(&info.device_pci_bus_id, info.vendor, info.device);
-    let adapter = format!(
+    let described = describe(&info);
+    let node = match drm::render_node_for_gpu(&gpu) {
+        Ok((node, by)) => {
+            report(&format!(
+                "gpu policy: renderer adapter {described} → {} (matched by {by:?}); Web and VAAPI use it",
+                node.display()
+            ));
+            Some(node)
+        }
+        Err(error) => {
+            report(&format!(
+                "gpu policy: renderer adapter {described} has no matching render node ({error}); Web and VAAPI discover their node"
+            ));
+            None
+        }
+    };
+    Ok(GpuPolicy {
+        instance,
+        adapter: Ok(adapter),
+        node,
+    })
+}
+
+/// The adapter at the explicit render node `node`. Without one the renderer
+/// refuses: rendering elsewhere would split the process across two GPUs.
+fn explicit_adapter(
+    instance: &wgpu::Instance,
+    node: &Path,
+    pci_address: Option<&str>,
+) -> Result<wgpu::Adapter, String> {
+    pci_address
+        .and_then(|address| Gpu::adapter_at_pci(instance, address))
+        .ok_or_else(|| {
+            format!(
+                "explicit {} {} (PCI {}) has no renderer adapter",
+                drm::RENDER_NODE_SETTING,
+                node.display(),
+                pci_address.unwrap_or("unknown")
+            )
+        })
+}
+
+/// The adapter as a policy line names it.
+fn describe(info: &wgpu::AdapterInfo) -> String {
+    format!(
         "{} {:04x}:{:04x} PCI {}",
         info.name,
         info.vendor,
         info.device,
-        gpu.pci_address.as_deref().unwrap_or("unreported")
-    );
-    match drm::render_node_for_gpu(&gpu) {
-        Ok((node, by)) => {
-            report(&format!(
-                "gpu policy: renderer adapter {adapter} → {} (matched by {by:?}); Web and VAAPI use it",
-                node.display()
-            ));
-            let pci_address = match by {
-                drm::NodeMatch::PciAddress => gpu.pci_address,
-                drm::NodeMatch::PciIds => drm::pci_address_of_node(&node).ok().flatten(),
-            };
-            Ok(GpuPolicy {
-                node: Some(node),
-                pci_address,
-            })
-        }
-        Err(error) => {
-            report(&format!(
-                "gpu policy: renderer adapter {adapter} has no matching render node ({error}); Web and VAAPI discover their node"
-            ));
-            Ok(GpuPolicy {
-                node: None,
-                pci_address: gpu.pci_address,
-            })
-        }
-    }
+        Some(info.device_pci_bus_id.as_str())
+            .filter(|address| !address.is_empty())
+            .unwrap_or("unreported")
+    )
 }
 
 /// The adapter's PCI identity as Vulkan reports it; wgpu leaves the address
@@ -201,15 +241,67 @@ mod tests {
         );
     }
 
+    /// An instance with only the noop backend: one adapter, no GPU, no node.
+    fn noop_instance() -> wgpu::Instance {
+        let mut descriptor = wgpu::InstanceDescriptor::new_without_display_handle();
+        descriptor.backends = wgpu::Backends::NOOP;
+        descriptor.backend_options.noop.enable = true;
+        wgpu::Instance::new(descriptor)
+    }
+
+    #[test]
+    fn renderer_opens_the_adapter_the_policy_chose() {
+        let policy = decide(noop_instance(), None).expect("policy");
+        let chosen = policy.adapter.as_ref().expect("noop adapter").clone();
+        let gpu = policy.open().expect("renderer on the noop adapter");
+        assert_eq!(gpu.adapter, chosen, "the renderer opens the chosen adapter");
+        assert_eq!(
+            gpu.instance, policy.instance,
+            "the renderer shares the policy's instance"
+        );
+    }
+
+    #[test]
+    fn default_adapter_without_a_render_node_keeps_node_discovery() {
+        let policy = decide(noop_instance(), None).expect("policy");
+        assert!(policy.adapter.is_ok());
+        assert_eq!(policy.render_node(), None);
+    }
+
+    #[test]
+    fn no_adapter_is_an_explicit_renderer_error() {
+        let mut descriptor = wgpu::InstanceDescriptor::new_without_display_handle();
+        descriptor.backends = wgpu::Backends::empty();
+        let policy = decide(wgpu::Instance::new(descriptor), None).expect("policy");
+        assert_eq!(policy.render_node(), None);
+        match policy.open() {
+            Err(RenderError::Initialization(reason)) => assert!(!reason.is_empty()),
+            other => panic!("expected an initialization error, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn explicit_node_without_its_adapter_refuses_the_renderer() {
+        let instance = noop_instance();
+        let node = Path::new("/dev/dri/renderD128");
+        for pci_address in [Some("0000:26:00.0"), None] {
+            let reason = explicit_adapter(&instance, node, pci_address)
+                .expect_err("no noop adapter sits at a PCI address");
+            assert!(
+                reason.contains("renderD128") && reason.contains("has no renderer adapter"),
+                "reason: {reason}"
+            );
+        }
+    }
+
     /// Live evidence: which adapter wgpu renders on here and which node follows.
     #[test]
     #[ignore = "host-specific: creates a Vulkan instance and reads /sys and /dev/dri"]
     fn host_gpu_policy_report() {
         let policy = process().expect("host GPU policy");
         println!("policy: {policy:?}");
-        let gpu = wlr_render::Gpu::new_on(wlr_render::Gpu::instance(), None, policy.pci_address())
-            .expect("host renderer");
+        let gpu = policy.open().expect("host renderer");
         println!("renderer adapter: {:?}", gpu.adapter.get_info());
-        assert_eq!(gpu.pci_address().as_deref(), policy.pci_address());
+        assert_eq!(Ok(&gpu.adapter), policy.adapter.as_ref());
     }
 }

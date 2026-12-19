@@ -530,40 +530,21 @@ impl ClockPolicy {
     }
 }
 
-/// Where a Shared host's GPU comes from (one-presenter step 3d).
-pub(crate) enum Adapter {
-    /// Chosen before any surface by the process policy: every surface of a
-    /// group must admit this adapter.
-    Chosen(Arc<wlr_render::Gpu>),
-    /// Chosen for compatibility with the first surface. On reconnect the
-    /// source keeps that adapter and the new surface must admit it.
-    FirstSurface(FirstSurface),
-}
-
-pub(crate) struct FirstSurface {
-    instance: wgpu::Instance,
-    policy: Option<&'static crate::gpu_policy::GpuPolicy>,
-    gpu: Mutex<Option<Arc<wlr_render::Gpu>>>,
-}
+/// The display process's GPU: opened once on the adapter the process policy
+/// chose before any surface. Every surface — an independent output, each
+/// member of a group, a reconnected surface — must admit this adapter.
+pub(crate) struct Adapter(Arc<wlr_render::Gpu>);
 
 impl Adapter {
-    /// No GPU until the first surface; `policy` gives the preferred PCI
-    /// address and hears which adapter was taken (`None`: the default one).
-    pub(crate) fn first_surface(policy: Option<&'static crate::gpu_policy::GpuPolicy>) -> Self {
-        Self::FirstSurface(FirstSurface {
-            instance: wlr_render::Gpu::instance(),
-            policy,
-            gpu: Mutex::new(None),
-        })
-    }
-
-    /// The GPU chosen so far, if any.
-    #[cfg(all(test, feature = "bench"))]
-    pub(crate) fn chosen(&self) -> Option<Arc<wlr_render::Gpu>> {
-        match self {
-            Self::Chosen(gpu) => Some(Arc::clone(gpu)),
-            Self::FirstSurface(first) => first.gpu.lock().expect("adapter poisoned").clone(),
-        }
+    /// Opens the renderer on the process policy's adapter.
+    ///
+    /// # Errors
+    /// The policy refused (a malformed explicit render node), there is no
+    /// renderer adapter, or device creation failed.
+    pub(crate) fn process() -> Result<Self, RenderError> {
+        let policy = crate::gpu_policy::process()
+            .map_err(|error| RenderError::Initialization(format!("{error:#}")))?;
+        Ok(Self(Arc::new(policy.open()?)))
     }
 
     /// A sink on `target`, its capabilities on the adapter and the GPU it
@@ -580,49 +561,9 @@ impl Adapter {
         ),
         RenderError,
     > {
-        let (sink, gpu) = match self {
-            Self::Chosen(gpu) => (
-                crate::output_sink::OutputSink::create(&gpu.instance, target)?,
-                Arc::clone(gpu),
-            ),
-            Self::FirstSurface(first) => {
-                let sink = crate::output_sink::OutputSink::create(&first.instance, target)?;
-                let gpu = first.gpu(&sink)?;
-                (sink, gpu)
-            }
-        };
-        let caps = super::admit_capabilities(sink.capabilities(&gpu.adapter))?;
-        Ok((sink, caps, gpu))
-    }
-}
-
-impl FirstSurface {
-    /// The GPU of the first surface; created compatible with `sink` when it
-    /// is the first.
-    fn gpu(
-        &self,
-        sink: &crate::output_sink::OutputSink,
-    ) -> Result<Arc<wlr_render::Gpu>, RenderError> {
-        // Only assignments happen under the lock; a failed creation leaves
-        // `None` and the next surface tries again.
-        let mut chosen = self.gpu.lock().expect("adapter poisoned");
-        if let Some(gpu) = chosen.as_ref() {
-            return Ok(Arc::clone(gpu));
-        }
-        let gpu = Arc::new(wlr_render::Gpu::new_on(
-            self.instance.clone(),
-            sink.compatible_surface(),
-            self.policy
-                .and_then(crate::gpu_policy::GpuPolicy::pci_address),
-        )?);
-        if let Some(policy) = self.policy {
-            policy.report_adapter(&gpu);
-        }
-        if sink.compatible_surface().is_some() {
-            crate::video::enable_hw_decode(&gpu);
-        }
-        *chosen = Some(Arc::clone(&gpu));
-        Ok(gpu)
+        let sink = crate::output_sink::OutputSink::create(&self.0.instance, target)?;
+        let caps = super::admit_capabilities(sink.capabilities(&self.0.adapter))?;
+        Ok((sink, caps, Arc::clone(&self.0)))
     }
 }
 
@@ -635,7 +576,7 @@ pub(crate) struct Options {
 }
 
 /// Shows one independent output through the Shared host. Management and stop
-/// come from `start`, and the first surface chooses the adapter.
+/// come from `start`; the process GPU is opened before any surface.
 pub(crate) fn run_single(
     start: GroupStart<'_>,
     output: OutputMode,
@@ -643,16 +584,8 @@ pub(crate) fn run_single(
     measurement: &mut crate::measurement::Run,
 ) -> Result<RunReport> {
     wlr_content::load_trace::mark("display-begin");
-    let policy = crate::gpu_policy::process()
-        .map_err(|error| RenderError::Initialization(format!("{error:#}")))?;
-    wlr_content::load_trace::mark("gpu-policy-end");
-    let (output, setup) = setup(
-        &start,
-        output,
-        options,
-        Adapter::first_surface(Some(policy)),
-        Backend::Native,
-    );
+    let adapter = Adapter::process()?;
+    let (output, setup) = setup(&start, output, options, adapter, Backend::Native);
     run_on(start, output, setup, Some(measurement))
 }
 
@@ -797,14 +730,13 @@ mod tests {
         }
     }
 
-    /// An independent output's first surface selects its adapter. A later
-    /// surface of the same output keeps it on reconnect.
+    /// Every surface of the process — a second output, a reconnected
+    /// surface — renders on the one GPU the process opened.
     #[cfg(feature = "bench")]
     #[test]
     #[ignore = "needs a Vulkan GPU; run with --features bench -- --ignored"]
-    fn first_surface_chooses_the_adapter_once_and_keeps_it() {
-        let adapter = Adapter::first_surface(None);
-        assert!(adapter.chosen().is_none(), "no GPU before a surface");
+    fn process_adapter_serves_every_surface() {
+        let adapter = Adapter::process().expect("process GPU");
         let target = || {
             crate::output_sink::OutputTarget::Sim(wlr_platform::sim::SimTarget(
                 wlr_platform::sim::SimDisplay::new(wlr_platform::sim::SimConfig {
@@ -822,12 +754,10 @@ mod tests {
         };
         let (_first_sink, caps, first) = adapter.sink(target()).expect("first surface");
         assert!(caps.present_modes.contains(&wgpu::PresentMode::Fifo));
-        let chosen = adapter.chosen().expect("chosen at the first surface");
-        assert!(Arc::ptr_eq(&first, &chosen));
-        let (_second_sink, _, second) = adapter.sink(target()).expect("reconnected surface");
+        let (_second_sink, _, second) = adapter.sink(target()).expect("second surface");
         assert!(
             Arc::ptr_eq(&first, &second),
-            "a later surface keeps the adapter"
+            "every surface renders on the process GPU"
         );
     }
 }

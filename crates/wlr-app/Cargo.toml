@@ -71,6 +71,8 @@ wlr-platform = { workspace = true, features = ["test-support"] }
 wlr-video = { workspace = true, features = ["test-support"] }
 # Helper-less CEF owners for the WebPlayback restart-limit tests.
 wlr-web = { workspace = true, features = ["test-support"] }
+# The noop backend gives the GPU policy tests a real adapter without a GPU.
+wgpu = { workspace = true, features = ["noop"] }
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]
 # Fixture delegation and groups over plain directories; never in a shipped build.

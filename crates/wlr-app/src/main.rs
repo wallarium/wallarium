@@ -769,19 +769,8 @@ fn run_wallpaper_group(
             let (mut playback, page) =
                 web::WebPlayback::launch_presented(&config, &web_frame_path, assets, viewport)?;
             let result = (|| -> Result<()> {
-                let render_policy = config
-                    .hardware_webgl()
-                    .map(|_| gpu_policy::process())
-                    .transpose()?;
-                let gpu = std::sync::Arc::new(wlr_render::Gpu::new_on(
-                    wlr_render::Gpu::instance(),
-                    None,
-                    render_policy.and_then(gpu_policy::GpuPolicy::pci_address),
-                )?);
+                let gpu = std::sync::Arc::new(gpu_policy::process()?.open()?);
                 playback.bind_gpu(&gpu);
-                if let Some(policy) = render_policy {
-                    policy.report_adapter(&gpu);
-                }
                 let mut renderer =
                     wlr_render::FrameRenderer::new(&gpu, wgpu::TextureFormat::Rgba8Unorm)?;
                 let paint = playback.settled_frame(web::capture_settle(time)?)?;
@@ -1379,7 +1368,7 @@ fn run_wallpaper_group(
     if command != "capture" {
         bail!("unknown command {command}");
     }
-    let gpu = wlr_render::Gpu::new(wlr_render::Gpu::instance(), None)?;
+    let gpu = gpu_policy::process()?.open()?;
     println!("adapter: {:?}", gpu.adapter.get_info());
     let (size, rgba) = if let Some(mut scene) = scene {
         let factory = script_factory

@@ -136,15 +136,6 @@ impl OutputSink {
         }
     }
 
-    /// The native surface an adapter must be compatible with, if any.
-    pub(crate) fn compatible_surface(&self) -> Option<&wgpu::Surface<'static>> {
-        match self {
-            Self::Surface(surface) => Some(surface),
-            #[cfg(feature = "bench")]
-            Self::Offscreen(_) => None,
-        }
-    }
-
     /// Surface capabilities; the offscreen ring offers the encoded UNORM formats
     /// with FIFO/opaque render-attachment support.
     pub(crate) fn capabilities(&self, adapter: &wgpu::Adapter) -> wgpu::SurfaceCapabilities {

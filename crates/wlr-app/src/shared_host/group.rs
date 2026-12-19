@@ -32,8 +32,7 @@ pub(super) struct Setup {
     pub started: Instant,
     pub duration: Option<Duration>,
     pub mode: crate::presentation::Mode,
-    /// Where the GPU comes from: chosen before the surfaces (a group) or by
-    /// the first surface (an independent output, one-presenter step 3d).
+    /// The process GPU, chosen before any surface; every surface admits it.
     pub adapter: Adapter,
     pub budget: Arc<Mutex<Budget>>,
     pub measurement: Option<measurement::Run>,

@@ -381,39 +381,34 @@ impl Gpu {
             }
         })
     }
+    /// Opens the renderer on the default adapter (see [`Gpu::default_adapter`]).
+    ///
+    /// # Errors
+    /// No (compatible) adapter, or device creation failed.
     pub fn new(
         instance: wgpu::Instance,
         surface: Option<&wgpu::Surface<'_>>,
     ) -> Result<Self, RenderError> {
-        Self::new_on(instance, surface, None)
+        let adapter = Self::default_adapter(&instance, surface)?;
+        Self::open(instance, adapter)
     }
-    /// Like [`Gpu::new`], but on the adapter at `pci_address` (`dddd:bb:dd.f`)
-    /// when one there is compatible with `surface`; otherwise the default
-    /// adapter. Callers compare [`Gpu::pci_address`] to learn which was used.
+    /// The adapter at `pci_address` (`dddd:bb:dd.f`), if this instance has one.
+    pub fn adapter_at_pci(instance: &wgpu::Instance, pci_address: &str) -> Option<wgpu::Adapter> {
+        pollster::block_on(instance.enumerate_adapters(Self::BACKENDS))
+            .into_iter()
+            .find(|adapter| {
+                adapter
+                    .get_info()
+                    .device_pci_bus_id
+                    .eq_ignore_ascii_case(pci_address)
+            })
+    }
+    /// Opens the renderer's device on an adapter already chosen on `instance`.
     ///
     /// # Errors
-    /// No (compatible) adapter, or device creation failed.
-    pub fn new_on(
-        instance: wgpu::Instance,
-        surface: Option<&wgpu::Surface<'_>>,
-        pci_address: Option<&str>,
-    ) -> Result<Self, RenderError> {
+    /// Device creation failed.
+    pub fn open(instance: wgpu::Instance, adapter: wgpu::Adapter) -> Result<Self, RenderError> {
         load_trace::mark("gpu-begin");
-        let preferred = pci_address.and_then(|address| {
-            pollster::block_on(instance.enumerate_adapters(Self::BACKENDS))
-                .into_iter()
-                .find(|adapter| {
-                    adapter
-                        .get_info()
-                        .device_pci_bus_id
-                        .eq_ignore_ascii_case(address)
-                        && surface.is_none_or(|surface| adapter.is_surface_supported(surface))
-                })
-        });
-        let adapter = match preferred {
-            Some(adapter) => adapter,
-            None => Self::default_adapter(&instance, surface)?,
-        };
         let gpu = Self::open_on_adapter(
             instance,
             adapter,
@@ -5642,7 +5637,7 @@ mod tests {
     }
 
     /// Linux keeps exactly the Vulkan-only instance it had before backends
-    /// became per-OS; `Gpu::new_on` enumerates the same set.
+    /// became per-OS; `Gpu::adapter_at_pci` enumerates the same set.
     #[cfg(target_os = "linux")]
     #[test]
     fn linux_renders_on_vulkan_only() {
