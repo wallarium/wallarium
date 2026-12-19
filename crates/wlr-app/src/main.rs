@@ -830,6 +830,7 @@ fn run_wallpaper_group(
         let report = shared_host::single::run_single(
             start,
             options.mode,
+            shared_host::single::EarlyGpu::inline(),
             shared_host::single::Options {
                 duration: options.duration,
                 member: shared_host::single::MemberOptions {
@@ -879,6 +880,17 @@ fn run_wallpaper_group(
         );
         return Ok(());
     }
+    // A display command opens its GPU while the content loads; the display
+    // takes it, and leaving earlier waits for it. The Shared group root is
+    // `background` too.
+    let display_gpu = if matches!(
+        command.as_str(),
+        "preview" | "background" | "mirror-preview" | "mirror-background"
+    ) {
+        shared_host::single::EarlyGpu::start()
+    } else {
+        shared_host::single::EarlyGpu::inline()
+    };
     let mut live_scripts = None;
     // Image of each scene object, for user-property changes in place (live only).
     let mut object_images = Vec::new();
@@ -1163,6 +1175,7 @@ fn run_wallpaper_group(
         };
         let result = shared_host::run_managed(
             start,
+            display_gpu,
             shared.views(),
             presentation_mode,
             std::sync::Arc::clone(&shared),
@@ -1219,6 +1232,7 @@ fn run_wallpaper_group(
             ("mirror-background", true) => {
                 shared_host::run_background_measured(
                     start,
+                    display_gpu,
                     mirror_screens,
                     presentation_mode,
                     measurement_source_binding
@@ -1227,10 +1241,17 @@ fn run_wallpaper_group(
                 )?;
             }
             ("mirror-background", false) => {
-                shared_host::run_background(start, mirror_screens, duration, presentation_mode)?;
+                shared_host::run_background(
+                    start,
+                    display_gpu,
+                    mirror_screens,
+                    duration,
+                    presentation_mode,
+                )?;
             }
             (_, true) => shared_host::run_measured(
                 start,
+                display_gpu,
                 mirror_views,
                 presentation_mode,
                 measurement_source_binding
@@ -1238,7 +1259,13 @@ fn run_wallpaper_group(
                     .expect("measurement binding validated"),
             )?,
             (_, false) => {
-                shared_host::run_bounded(start, mirror_views, duration, presentation_mode)?;
+                shared_host::run_bounded(
+                    start,
+                    display_gpu,
+                    mirror_views,
+                    duration,
+                    presentation_mode,
+                )?;
             }
         }
         println!("{command} completed");
@@ -1340,6 +1367,7 @@ fn run_wallpaper_group(
         let report = shared_host::single::run_single(
             start,
             options.mode,
+            display_gpu,
             shared_host::single::Options {
                 duration: options.duration,
                 member: shared_host::single::MemberOptions {

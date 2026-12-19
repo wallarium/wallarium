@@ -127,12 +127,14 @@ fn invalid(message: &str) -> RenderError {
 /// No desktop assignment, manager protocol or automatic grouping is changed.
 pub(crate) fn run_bounded<'start>(
     start: impl Into<GroupStart<'start>>,
+    gpu: single::EarlyGpu,
     views: Vec<View>,
     duration: Duration,
     presentation_mode: crate::presentation::Mode,
 ) -> anyhow::Result<()> {
     run_outputs(
         start.into(),
+        gpu,
         preview_outputs(views),
         duration,
         presentation_mode,
@@ -144,12 +146,14 @@ pub(crate) fn run_bounded<'start>(
 /// source and native lanes as preview. This does not persist any assignment.
 pub(crate) fn run_background<'start>(
     start: impl Into<GroupStart<'start>>,
+    gpu: single::EarlyGpu,
     views: Vec<BackgroundView>,
     duration: Duration,
     presentation_mode: crate::presentation::Mode,
 ) -> anyhow::Result<()> {
     run_outputs(
         start.into(),
+        gpu,
         background_outputs(views),
         duration,
         presentation_mode,
@@ -159,12 +163,14 @@ pub(crate) fn run_background<'start>(
 
 pub(crate) fn run_measured<'start>(
     start: impl Into<GroupStart<'start>>,
+    gpu: single::EarlyGpu,
     views: Vec<View>,
     mode: crate::presentation::Mode,
     source_binding: &str,
 ) -> anyhow::Result<()> {
     run_outputs(
         start.into(),
+        gpu,
         preview_outputs(views),
         Duration::from_secs(180),
         mode,
@@ -174,12 +180,14 @@ pub(crate) fn run_measured<'start>(
 
 pub(crate) fn run_background_measured<'start>(
     start: impl Into<GroupStart<'start>>,
+    gpu: single::EarlyGpu,
     views: Vec<BackgroundView>,
     mode: crate::presentation::Mode,
     source_binding: &str,
 ) -> anyhow::Result<()> {
     run_outputs(
         start.into(),
+        gpu,
         background_outputs(views),
         Duration::from_secs(180),
         mode,
@@ -226,7 +234,15 @@ pub(crate) fn run_sim<'start>(
         })
         .collect();
     validate_common_outputs(&outputs)?;
-    run_outputs_inner(start.into(), outputs, Some(duration), mode, None, None)
+    run_outputs_inner(
+        start.into(),
+        single::EarlyGpu::inline(),
+        outputs,
+        Some(duration),
+        mode,
+        None,
+        None,
+    )
 }
 
 fn preview_outputs(views: Vec<View>) -> Vec<OutputSpec> {
@@ -263,6 +279,7 @@ fn background_outputs(views: Vec<BackgroundView>) -> Vec<OutputSpec> {
 
 fn run_outputs(
     start: GroupStart<'_>,
+    gpu: single::EarlyGpu,
     outputs: Vec<OutputSpec>,
     duration: Duration,
     presentation_mode: crate::presentation::Mode,
@@ -278,6 +295,7 @@ fn run_outputs(
     }
     run_outputs_inner(
         start,
+        gpu,
         outputs,
         Some(duration),
         presentation_mode,
@@ -291,6 +309,7 @@ fn run_outputs(
 /// to them as an independent worker does.
 pub(crate) fn run_managed(
     start: GroupStart<'_>,
+    gpu: single::EarlyGpu,
     views: Vec<BackgroundView>,
     mode: crate::presentation::Mode,
     control: Arc<crate::manager_runtime::group_runtime::Control>,
@@ -304,6 +323,7 @@ pub(crate) fn run_managed(
     }
     run_outputs_inner(
         start,
+        gpu,
         outputs,
         None,
         mode,
@@ -326,6 +346,7 @@ struct Managed {
 
 fn run_outputs_inner(
     start: GroupStart<'_>,
+    gpu: single::EarlyGpu,
     outputs: Vec<OutputSpec>,
     duration: Option<Duration>,
     presentation_mode: crate::presentation::Mode,
@@ -354,7 +375,7 @@ fn run_outputs_inner(
         .transpose()?;
     // Adapter selection precedes surfaces. Every surface must explicitly admit
     // this adapter and the common encoded UNORM format before source activation.
-    let adapter = single::Adapter::process()?;
+    let adapter = gpu.adapter()?;
     group::run(
         start,
         outputs,
