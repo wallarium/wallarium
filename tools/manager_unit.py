@@ -164,9 +164,10 @@ class Unit:
     that tears down only what it started."""
 
     def __init__(self, options, tag, *, launcher=render_launcher, workers=None,
-                 cef_runtime=None):
+                 cef_runtime=None, outputs=2, size=(640, 360)):
         """`launcher(engine, unit)` is the launcher text; `workers` and
-        `cef_runtime` go to install.json (default: the Scene workers in `--bin-dir`)."""
+        `cef_runtime` go to install.json (default: the Scene workers in `--bin-dir`);
+        `outputs` virtual outputs of `size` (width, height) in the headless KWin."""
         bins = Path(options.bin_dir).resolve()
         self.engine = bins / "wallarium"
         self.workers = scene_workers(bins) if workers is None else workers
@@ -178,6 +179,8 @@ class Unit:
         self.cef_runtime = cef_runtime
         self.launcher_text = launcher(self.engine, self.name)
         self.kwin = None
+        self.outputs = outputs
+        self.size = size
         self.report = {"unit": self.name, "project": str(Path(options.project).resolve()),
                        "bin_dir": str(bins)}
 
@@ -193,7 +196,8 @@ class Unit:
             self.launcher = self.home / "bin/wallarium-session"
             self.launcher.write_text(self.launcher_text)
             self.launcher.chmod(0o700)
-            self.socket, self.xdg, self.kwin = headless_kwin.start(self.temp, self.tag)
+            self.socket, self.xdg, self.kwin = headless_kwin.start(
+                self.temp, self.tag, outputs=self.outputs, width=self.size[0], height=self.size[1])
             install = Path(self.xdg["XDG_DATA_HOME"]) / "wallarium/install.json"
             install.parent.mkdir(mode=0o700)
             install.write_bytes(package.install_record(
