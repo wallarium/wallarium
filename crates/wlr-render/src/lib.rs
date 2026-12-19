@@ -350,10 +350,13 @@ impl Gpu {
     pub const BACKENDS: wgpu::Backends = wgpu::Backends::METAL;
 
     pub fn instance() -> wgpu::Instance {
-        wgpu::Instance::new(wgpu::InstanceDescriptor {
+        load_trace::mark("instance-begin");
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
             backends: Self::BACKENDS,
             ..wgpu::InstanceDescriptor::new_without_display_handle()
-        })
+        });
+        load_trace::mark("instance-end");
+        instance
     }
     /// The adapter the renderer chooses by default: low power first, compatible
     /// with `surface` when one is given. [`Gpu::new`] uses exactly this choice.

@@ -325,6 +325,7 @@ impl<'start> Group<'start> {
             false
         };
         let pointer_unavailable = target.pointer_input_unavailable();
+        wlr_content::load_trace::mark("surface-attach");
         let (sink, caps, gpu) = self.adapter.sink(target)?;
         let physical = [size.physical.width, size.physical.height];
         validate_size(physical)?;

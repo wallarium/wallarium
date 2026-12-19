@@ -642,8 +642,10 @@ pub(crate) fn run_single(
     options: Options,
     measurement: &mut crate::measurement::Run,
 ) -> Result<RunReport> {
+    wlr_content::load_trace::mark("display-begin");
     let policy = crate::gpu_policy::process()
         .map_err(|error| RenderError::Initialization(format!("{error:#}")))?;
+    wlr_content::load_trace::mark("gpu-policy-end");
     let (output, setup) = setup(
         &start,
         output,
