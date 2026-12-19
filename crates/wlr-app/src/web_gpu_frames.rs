@@ -394,6 +394,25 @@ mod tests {
         );
     }
 
+    /// The first paint of `view` that passed readiness. Earlier paints are its
+    /// CPU readiness seed; they are recycled.
+    fn ready_paint(
+        session: &mut wlr_web::CefInstance,
+        view: CefViewId,
+        until: Instant,
+    ) -> wlr_web::OwnedPaint {
+        loop {
+            let next = paint(session, view, until);
+            if matches!(
+                session.view(view).unwrap().document_state(),
+                wlr_web::CefDocumentState::Ready { .. }
+            ) {
+                return next;
+            }
+            session.view_mut(view).unwrap().recycle_paint(next).unwrap();
+        }
+    }
+
     /// The next paint of `view`, servicing the instance while it waits.
     fn paint(
         session: &mut wlr_web::CefInstance,
@@ -491,9 +510,9 @@ mod tests {
             "DMA-BUF frame path unavailable on this GPU"
         );
         let until = Instant::now() + Duration::from_secs(20);
-        let first = paint(&mut session, CefViewId::FIRST, until);
+        let first = ready_paint(&mut session, CefViewId::FIRST, until);
         let second = session.create_view(second_viewport).unwrap();
-        let other = paint(&mut session, second, until);
+        let other = ready_paint(&mut session, second, until);
         assert!(
             session.gpu_frames_active(),
             "DMA-BUF frame path unavailable on this GPU"
@@ -531,13 +550,29 @@ mod tests {
         session.close_view(second).unwrap();
         let closed = Instant::now();
         let mut painted_after = 0;
+        // Chromium answers the output growing for the second view with one
+        // software paint of the first view; it stays queued until polled here.
+        let mut cpu_paints = 0;
+        let mut gpu_seen = false;
         while closed.elapsed() < Duration::from_secs(1) || painted_after == 0 {
             let next = paint(
                 &mut session,
                 CefViewId::FIRST,
                 closed + Duration::from_secs(3),
             );
-            assert_eq!(next.gpu_slot().unwrap().view, CefViewId::FIRST);
+            match next.gpu_slot() {
+                Some(slot) => {
+                    assert_eq!(slot.view, CefViewId::FIRST);
+                    gpu_seen = true;
+                }
+                None => {
+                    cpu_paints += 1;
+                    assert!(
+                        !gpu_seen && cpu_paints == 1,
+                        "only the queued software paint precedes the GPU stream"
+                    );
+                }
+            }
             if closed.elapsed() >= Duration::from_secs(1) {
                 painted_after += 1;
             }
