@@ -4,7 +4,7 @@ use serde_json::Value;
 
 use super::{
     array, blend, boolean, check_preparation, first_texture, integer, number, particle_flags,
-    range, text, vector,
+    range, text, unless_interrupted, vector,
 };
 use crate::assets::{Assets, validate_name};
 use crate::particle_atlas::is_spritesheet;
@@ -1411,39 +1411,49 @@ impl<'a> NativePlanner<'a> {
     }
 
     /// The comparisons new to this scene that an enabled layer `object` adds.
-    pub(super) fn layer(&mut self, object: &Value, name: &str) -> Vec<Comparison> {
+    ///
+    /// # Errors
+    /// Reports the preparation interruption observed while planning.
+    pub(super) fn layer(
+        &mut self,
+        object: &Value,
+        name: &str,
+    ) -> Result<Vec<Comparison>, ContentError> {
         if layer_enabled(object, self.props, name).is_ok_and(|enabled| enabled) {
-            self.visit(name, 0);
+            self.visit(name, 0)?;
         }
-        std::mem::take(&mut self.requests)
+        Ok(std::mem::take(&mut self.requests))
     }
 }
 
 impl NativePlanner<'_> {
-    fn visit(&mut self, name: &str, depth: usize) {
+    fn visit(&mut self, name: &str, depth: usize) -> Result<(), ContentError> {
         if depth > MAX_CHILD_DEPTH
             || self.visited.len() >= MAX_SYSTEMS
             || self.visited.iter().any(|visited| visited == name)
             || validate_name(name).is_err()
-            || check_preparation(Some(self.options), name).is_err()
         {
-            return;
+            return Ok(());
         }
+        check_preparation(Some(self.options), name)?;
         self.visited.push(name.to_owned());
-        let Ok(data) = self.assets.json(name) else {
-            return;
+        let Some(data) = unless_interrupted(self.assets.json(name))? else {
+            return Ok(());
         };
-        if let Ok(NativeRequest::Compare(comparison)) = self.request(&data, name) {
+        if let Some(NativeRequest::Compare(comparison)) =
+            unless_interrupted(self.request(&data, name))?
+        {
             self.requests.push(*comparison);
         }
         let Some(children) = data.get("children").and_then(Value::as_array) else {
-            return;
+            return Ok(());
         };
         for child in children {
             if let Ok((child, _)) = child_reference(child, self.props, name) {
-                self.visit(child, depth + 1);
+                self.visit(child, depth + 1)?;
             }
         }
+        Ok(())
     }
 
     /// Derives the variant as [`parse_node`] does for an accepted system.

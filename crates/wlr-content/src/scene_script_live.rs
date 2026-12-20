@@ -583,7 +583,8 @@ impl SceneScriptPlan {
     /// `Ok(None)` after the pool retires.
     ///
     /// # Errors
-    /// As [`Self::load_live`]; a guess that fails to plan is not an error.
+    /// As [`Self::load_live`]; a guess that fails to plan is not an error,
+    /// but a cancellation or deadline it observed ends the load.
     pub fn load_live_speculative<T>(
         &self,
         resolved: &ResolvedProject,
@@ -601,9 +602,10 @@ impl SceneScriptPlan {
             let live = self.load_live(resolved, assets_dir, outcome(&state), budget, options)?;
             return Ok(Some((live, state)));
         };
-        let guess = crate::warning::with_speculative(|| {
+        // Planning is part of the preparation: an interruption it observed ends it.
+        let guess = crate::scene::unless_interrupted(crate::warning::with_speculative(|| {
             self.plan_authored(resolved, assets_dir, budget, options)
-        })
+        }))?
         .unwrap_or_default();
         guess.load_extendable(options, helpers, |options, pool| {
             let Some(state) = init() else {
@@ -1555,6 +1557,117 @@ mod tests {
         .unwrap();
         let (live, _) = loaded.expect("the pool ran a request before init answered");
         assert_eq!(live.scene.images.len(), 1);
+    }
+
+    #[test]
+    fn cancellation_observed_while_planning_ends_the_load_before_init_and_the_pool() {
+        use crate::shader::{
+            model::{CompileRequest, CompileResponse},
+            with_scene_shader_prefetch_threads,
+            worker::{ShaderCompileHost, ShaderHostError},
+        };
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
+        use std::time::{Duration, Instant};
+        use std::{fs, path::PathBuf};
+
+        struct Fixture(PathBuf);
+        impl Drop for Fixture {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+
+        #[derive(Default)]
+        struct Requests(AtomicUsize);
+        impl ShaderCompileHost for Requests {
+            fn transact(
+                &self,
+                _: &CompileRequest,
+                _: Instant,
+                _: &dyn Fn() -> bool,
+            ) -> Result<CompileResponse, ShaderHostError> {
+                self.0.fetch_add(1, Relaxed);
+                Err(ShaderHostError::Failed("no requests expected".into()))
+            }
+        }
+
+        let fixture = Fixture(
+            std::env::temp_dir().join(format!("wlr-live-plan-cancel-{}", std::process::id())),
+        );
+        for dir in ["models", "materials", "shaders"] {
+            fs::create_dir_all(fixture.0.join(dir)).unwrap();
+        }
+        let write = |name: &str, bytes: &[u8]| fs::write(fixture.0.join(name), bytes).unwrap();
+        write(
+            "project.json",
+            br#"{"type":"scene","title":"cancel while planning","file":"scene.json"}"#,
+        );
+        write(
+            "scene.json",
+            br#"{"general":{"orthogonalprojection":{"width":64,"height":32}},"objects":[
+                {"image":"models/sq.json","size":"8 8",
+                 "origin":{"value":"8 16 0","script":"export function update(v){return v}"}}
+            ]}"#,
+        );
+        write("models/sq.json", br#"{"material":"materials/sq.json"}"#);
+        write(
+            "materials/sq.json",
+            br#"{"passes":[{"shader":"plain","blending":"translucent","textures":["white"]}]}"#,
+        );
+        write(
+            "shaders/plain.vert",
+            include_bytes!("shader/reference/genericimage2.vert"),
+        );
+        write(
+            "shaders/plain.frag",
+            include_bytes!("shader/reference/genericimage2.frag"),
+        );
+
+        let resolved = crate::resolve_project(&fixture.0, &BTreeMap::new()).unwrap();
+        let plan = SceneScriptPlan::read(&resolved, None).unwrap().unwrap();
+        let host = Requests::default();
+        let polls = AtomicUsize::new(0);
+        let cancel = || {
+            polls.fetch_add(1, Relaxed);
+            true
+        };
+        let options = crate::SceneLoadOptions {
+            shader_host: &host,
+            deadline: Instant::now() + Duration::from_secs(30),
+            cancel: &cancel,
+        };
+        fn authored(outcome: &SceneOutcome) -> &SceneOutcome {
+            outcome
+        }
+        let init_called = AtomicBool::new(false);
+        let result = with_scene_shader_prefetch_threads(2, || {
+            plan.load_live_speculative(
+                &resolved,
+                None,
+                SceneCpuBudget::default(),
+                Some(&options),
+                || {
+                    init_called.store(true, Relaxed);
+                    Some(plan.authored_outcome())
+                },
+                authored,
+            )
+        });
+        assert!(
+            matches!(&result, Err(ContentError::Invalid { reason, .. }) if reason == "scene preparation cancelled"),
+            "planning must end the load with the cancellation, got {result:?}"
+        );
+        assert!(
+            !init_called.load(Relaxed),
+            "init must not run after cancellation"
+        );
+        // An opened pool would poll cancellation from its helpers and the loader.
+        assert_eq!(
+            polls.load(Relaxed),
+            1,
+            "only the planner's first poll is observed"
+        );
+        assert_eq!(host.0.load(Relaxed), 0, "no shader request may run");
     }
 
     #[test]

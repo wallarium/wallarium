@@ -6,10 +6,12 @@ pub mod controls;
 mod shader_host;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
+use wlr_content::shader::with_scene_shader_prefetch_threads;
 use wlr_content::{
-    AuthoredPass, ContentError, ImageEffect, PassContext, PassTexture, Scene, TextureAddress,
-    TextureFilter, TextureSampling,
+    AuthoredPass, ContentError, ImageEffect, PassContext, PassTexture, Scene, SceneLoadOptions,
+    TextureAddress, TextureFilter, TextureSampling,
 };
 
 #[test]
@@ -141,6 +143,62 @@ fn preregistered_literal_order_previous_resolution_and_crop_controls_are_nonvacu
     assert_eq!(
         format!("{:x}", digest.finalize()),
         "03c8232f934ce12c199b2631d652bef02084979ff0c362b4231bd962e73ae25d"
+    );
+}
+
+/// Cancels at each successive poll on the loading thread until one lands inside
+/// the local graph, and returns that poll's ordinal. Every cancelled load must
+/// stop at the poll that observed it.
+fn first_cancellation_inside_the_local_graph(prefetch_threads: usize) -> usize {
+    let fixture = controls::Fixture::new(&controls::Case::new(controls::Kind::Targets)).unwrap();
+    let metadata = wlr_content::load_project(fixture.root()).unwrap();
+    let loader = std::thread::current().id();
+    for checkpoint in 1..=1000 {
+        let calls = AtomicUsize::new(0);
+        // Prefetch helpers poll too; only the loading thread (planner, then
+        // loader) is counted, and helpers see the cancellation once it flipped.
+        let cancel = || {
+            if std::thread::current().id() == loader {
+                calls.fetch_add(1, Ordering::Relaxed) + 1 >= checkpoint
+            } else {
+                calls.load(Ordering::Relaxed) >= checkpoint
+            }
+        };
+        let options = SceneLoadOptions {
+            shader_host: &shader_host::InProcess,
+            deadline: Instant::now() + Duration::from_secs(30),
+            cancel: &cancel,
+        };
+        let result = with_scene_shader_prefetch_threads(prefetch_threads, || {
+            wlr_content::load_scene_with_options(fixture.root(), None, &metadata, &options)
+        });
+        assert_eq!(
+            calls.load(Ordering::Relaxed),
+            checkpoint,
+            "poll {checkpoint}: preparation must stop at the first observed cancellation"
+        );
+        match result {
+            Err(ContentError::Unsupported { asset, feature })
+                if asset == "effects/local/effect.json" && feature.contains(": cancelled:") =>
+            {
+                return checkpoint;
+            }
+            Err(ContentError::Invalid { reason, .. }) if reason.contains("cancelled") => {}
+            other => panic!("poll {checkpoint} must cancel preparation, got {other:?}"),
+        }
+    }
+    panic!("no poll inside the local graph");
+}
+
+#[test]
+fn cancellation_polled_inside_the_local_graph_ends_the_load_there() {
+    // The loader alone, then the planner ahead of it: the planner reaches the
+    // local graph before the loader and before the pool opens.
+    let loader = first_cancellation_inside_the_local_graph(0);
+    let planner = first_cancellation_inside_the_local_graph(2);
+    assert!(
+        planner < loader,
+        "the planner polls inside the local graph first ({planner} vs {loader})"
     );
 }
 

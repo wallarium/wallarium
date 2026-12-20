@@ -633,9 +633,7 @@ pub(crate) fn plan_scripted(
         Some(script),
     )?;
     let (_, layers) = scene_layers(&assets, &data, &dynamic_alpha, props, name, Some(script))?;
-    Ok(shader_prefetch::plan(
-        &assets, &layers, props, name, options,
-    ))
+    shader_prefetch::plan(&assets, &layers, props, name, options)
 }
 
 /// The loader proper. `image_objects`, when given, receives for every scene
@@ -671,13 +669,12 @@ fn load_scene_indexed(
         Some(_) => Helpers::default(),
         None => options.map_or_else(Helpers::default, |_| Helpers::for_scene()),
     };
-    let plan = options
-        .filter(|_| pool.is_some() || helpers.is_enabled())
-        .map_or_else(Plan::default, |options| {
-            crate::warning::with_speculative(|| {
-                shader_prefetch::plan(&assets, &layers, props, name, options)
-            })
-        });
+    let plan = match options.filter(|_| pool.is_some() || helpers.is_enabled()) {
+        Some(options) => crate::warning::with_speculative(|| {
+            shader_prefetch::plan(&assets, &layers, props, name, options)
+        })?,
+        None => Plan::default(),
+    };
     let general = &data["general"];
     let load = |options: Option<&crate::SceneLoadOptions<'_>>| {
         let scripted = layers.scripted;
@@ -1310,6 +1307,18 @@ fn set_draw_order(scene: &mut Scene, order: Vec<crate::SceneDraw>) {
         }
     }
     scene.draw_order = Some(order);
+}
+
+/// A result the planner may skip: content errors become `None`, for the loader
+/// to report; an interrupted preparation stays an error.
+pub(crate) fn unless_interrupted<T>(
+    result: Result<T, ContentError>,
+) -> Result<Option<T>, ContentError> {
+    match result {
+        Ok(value) => Ok(Some(value)),
+        Err(error) if preparation_interrupted(&error) => Err(error),
+        Err(_) => Ok(None),
+    }
 }
 
 fn preparation_interrupted(error: &ContentError) -> bool {

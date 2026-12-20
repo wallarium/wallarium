@@ -110,7 +110,7 @@ pub(crate) fn load_graph_with_texture_resolver(
     let asset = instance["file"].as_str().unwrap_or("effect");
     check_preparation(options, asset)?;
     let mut graph = super::super::input::load_local_effect(assets, instance, props, options)
-        .map_err(|error| unsupported(asset, error.to_string()))?;
+        .map_err(|error| super::super::input::local_effect_error(asset, error))?;
     let pixel_quad = after_local_graph
         && graph.targets.is_empty()
         && graph.history_copy.is_none()

@@ -16,6 +16,13 @@ const DEPTH: usize = 16;
 mod local;
 pub(crate) use local::load as load_local_effect;
 
+/// The scene error for a [`load_local_effect`] failure on effect `asset`, as
+/// the loader and the planner report it. A polled cancellation or deadline keeps
+/// its code in the feature, where the scene recognizes the interruption.
+pub(crate) fn local_effect_error(asset: &str, error: SpikeError) -> ContentError {
+    crate::unsupported(asset, error.to_string())
+}
+
 pub fn digest(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))
 }

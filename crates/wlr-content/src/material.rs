@@ -11,7 +11,9 @@ pub struct SceneLoadOptions<'host> {
     /// Runs every compile phase under the host's isolation, including concurrent Prepare calls.
     pub shader_host: &'host (dyn crate::shader::worker::ShaderCompileHost + Sync),
     pub deadline: Instant,
-    /// Reports cancellation from the loader or a prefetch worker.
+    /// Reports cancellation from the loader or a prefetch worker. It is polled,
+    /// possibly from several threads and again after it first returned true;
+    /// whoever observes cancellation stops its own work.
     pub cancel: &'host (dyn Fn() -> bool + Sync),
 }
 
