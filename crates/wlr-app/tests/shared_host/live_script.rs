@@ -268,8 +268,10 @@ fn group_outputs_see_one_script_step_and_one_state() {
 }
 
 /// The live script worker children (`--scene-live`) this test thread spawned.
+/// Linux only: it reads the thread's children from `/proc`.
 /// A child's parent is the thread that forked it, so workers of tests running
 /// in other threads of the same process are not counted.
+#[cfg(target_os = "linux")]
 fn own_live_workers() -> Vec<rustix::process::Pid> {
     let thread = rustix::thread::gettid().as_raw_nonzero();
     let children = std::fs::read_to_string(format!(
@@ -291,6 +293,7 @@ fn own_live_workers() -> Vec<rustix::process::Pid> {
 /// the worker replies; then the source sleeps without a service deadline. The
 /// worker child is stopped while the tick is sent, so the reply is held until
 /// the test lets it run.
+#[cfg(target_os = "linux")]
 #[test]
 fn paused_source_waits_for_the_tick_in_flight_then_sleeps() {
     use crate::scene_script_live::TICK_DEADLINE;
