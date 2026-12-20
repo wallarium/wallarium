@@ -1151,16 +1151,50 @@ impl ResourceLimit {
     }
 }
 
-struct WorkerState {
-    transition: Mutex<()>,
+/// What one request asks of the process: its ticket and how far showing it
+/// has come. The process keeps everything else across requests.
+struct Transaction {
     ticket: Ticket,
     sequence: AtomicU64,
     prepared: AtomicBool,
     presented: AtomicBool,
     confirmation: AtomicU64,
-    commit_policy: Arc<CommitPolicy>,
-    allow_audio: Arc<AtomicBool>,
     committed: AtomicBool,
+    allow_audio: Arc<AtomicBool>,
+}
+
+impl Transaction {
+    fn new(ticket: Ticket) -> Self {
+        Self {
+            ticket,
+            sequence: AtomicU64::new(0),
+            prepared: AtomicBool::new(false),
+            presented: AtomicBool::new(false),
+            confirmation: AtomicU64::new(0),
+            committed: AtomicBool::new(false),
+            allow_audio: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    /// The current source and geometry no longer have a prepared frame.
+    fn unprepare(&self) {
+        self.prepared.store(false, Ordering::Release);
+        self.presented.store(false, Ordering::Release);
+    }
+
+    /// The `(sequence, confirmation)` a submission belongs to.
+    fn submission(&self) -> (u64, u64) {
+        (
+            self.sequence.load(Ordering::Acquire),
+            self.confirmation.load(Ordering::Acquire),
+        )
+    }
+}
+
+struct WorkerState {
+    transition: Mutex<()>,
+    transaction: Transaction,
+    commit_policy: Arc<CommitPolicy>,
     finished: AtomicBool,
     exhausted: std::sync::OnceLock<ResourceLimit>,
     owned_work_started: AtomicBool,
@@ -1376,7 +1410,7 @@ impl WorkerControl {
         members: Vec<(Assignment, Ticket)>,
     ) -> Result<Arc<crate::manager_runtime::group_runtime::Control>> {
         let group = crate::manager_runtime::group_runtime::Control::new(
-            self.0.ticket,
+            self.0.transaction.ticket,
             members,
             self.0.events.clone(),
             self.stop_token(),
@@ -1409,14 +1443,15 @@ impl WorkerControl {
     pub(crate) fn shared_profile_prepared(&self) -> Result<()> {
         self.0.owned_work_started.store(true, Ordering::Release);
         self.0.cleanup_clean.store(false, Ordering::Release);
-        self.0.sequence.store(1, Ordering::Release);
-        self.0.prepared.store(true, Ordering::Release);
+        self.0.transaction.sequence.store(1, Ordering::Release);
+        self.0.transaction.prepared.store(true, Ordering::Release);
         self.wake_audio_clock();
         self.emit(json!({"event":"shared-profile-prepared","sequence":1}))
     }
     pub(crate) fn shared_presented(&self, confirmation: u64) {
-        self.0.presented.store(true, Ordering::Release);
+        self.0.transaction.presented.store(true, Ordering::Release);
         self.0
+            .transaction
             .confirmation
             .fetch_max(confirmation, Ordering::AcqRel);
     }
@@ -1573,7 +1608,7 @@ impl WorkerControl {
     /// additionally belongs to a surface sequence, which can change in flight.
     pub(crate) fn apply_desktop_policy(&self, policy: &Value) -> Result<()> {
         ensure!(
-            policy["request"].as_u64() == Some(self.0.ticket.request),
+            policy["request"].as_u64() == Some(self.0.transaction.ticket.request),
             "desktop policy root ticket mismatch"
         );
         ensure!(
@@ -1627,7 +1662,7 @@ impl WorkerControl {
         } else {
             None
         };
-        let visual_changed = if sequence == self.0.sequence.load(Ordering::Acquire) {
+        let visual_changed = if sequence == self.0.transaction.sequence.load(Ordering::Acquire) {
             if let Some(previous) = &old.visual
                 && previous["revision"].as_u64() == Some(revision)
             {
@@ -1771,14 +1806,8 @@ impl WorkerControl {
         let (events, receiver) = WorkerEvents::channel(16).context("creating worker wire waker")?;
         let control = Self(Arc::new(WorkerState {
             transition: Mutex::new(()),
-            ticket,
-            sequence: AtomicU64::new(0),
-            prepared: AtomicBool::new(false),
-            presented: AtomicBool::new(false),
-            confirmation: AtomicU64::new(0),
+            transaction: Transaction::new(ticket),
             commit_policy: Arc::default(),
-            allow_audio: Arc::new(AtomicBool::new(false)),
-            committed: AtomicBool::new(false),
             finished: AtomicBool::new(false),
             exhausted: std::sync::OnceLock::new(),
             owned_work_started: AtomicBool::new(false),
@@ -1909,7 +1938,7 @@ impl WorkerControl {
 
     pub fn source_degraded(&self, reason: &str, generation: u64) -> Result<()> {
         let reason: String = reason.chars().take(512).collect();
-        self.emit(json!({"event":"source-degraded","sequence":self.0.sequence.load(Ordering::Acquire),"reason":reason,"generation":generation}))
+        self.emit(json!({"event":"source-degraded","sequence":self.0.transaction.sequence.load(Ordering::Acquire),"reason":reason,"generation":generation}))
     }
 
     pub fn script_lifecycle(&self, phase: &str, generation: u64, elapsed_ns: u64) -> Result<()> {
@@ -1933,19 +1962,19 @@ impl WorkerControl {
                         .is_some_and(|owner| owner.generation == generation),
                 "stale initial script ready owner"
             );
-            return self.emit(json!({"event":"script-lifecycle","sequence":self.0.sequence.load(Ordering::Acquire),"phase":phase,"generation":generation,"elapsed_ns":elapsed_ns}));
+            return self.emit(json!({"event":"script-lifecycle","sequence":self.0.transaction.sequence.load(Ordering::Acquire),"phase":phase,"generation":generation,"elapsed_ns":elapsed_ns}));
         }
-        self.emit(json!({"event":"script-lifecycle","sequence":self.0.sequence.load(Ordering::Acquire),"phase":phase,"generation":generation,"elapsed_ns":elapsed_ns}))
+        self.emit(json!({"event":"script-lifecycle","sequence":self.0.transaction.sequence.load(Ordering::Acquire),"phase":phase,"generation":generation,"elapsed_ns":elapsed_ns}))
     }
 
     pub fn stop_token(&self) -> wlr_platform::StopToken {
         self.0.stop.clone()
     }
     pub fn audio_permission(&self) -> Arc<AtomicBool> {
-        Arc::clone(&self.0.allow_audio)
+        Arc::clone(&self.0.transaction.allow_audio)
     }
     pub fn audio_allowed(&self) -> bool {
-        self.0.allow_audio.load(Ordering::Acquire)
+        self.0.transaction.allow_audio.load(Ordering::Acquire)
     }
 
     /// See `analysis_held`: set once from the bootstrap message.
@@ -1958,7 +1987,7 @@ impl WorkerControl {
         self.0
             .analysis_held
             .load(Ordering::Acquire)
-            .then(|| Arc::clone(&self.0.allow_audio))
+            .then(|| Arc::clone(&self.0.transaction.allow_audio))
     }
     pub fn set_controller_audio(&self, hosted: bool) {
         self.0.controller_audio.store(hosted, Ordering::Release);
@@ -2064,7 +2093,7 @@ impl WorkerControl {
         visual.supported = supported;
         drop(visual);
         self.emit(
-            json!({"event":"visual-state","sequence":self.0.sequence.load(Ordering::Acquire),
+            json!({"event":"visual-state","sequence":self.0.transaction.sequence.load(Ordering::Acquire),
             "supported":supported,"binding":crate::manager_visual::binding_value(binding)}),
         )
     }
@@ -2091,7 +2120,7 @@ impl WorkerControl {
         });
         drop(visual);
         self.emit(
-            json!({"event":"visual-withdrawn","sequence":self.0.sequence.load(Ordering::Acquire),
+            json!({"event":"visual-withdrawn","sequence":self.0.transaction.sequence.load(Ordering::Acquire),
             "receipt":crate::manager_visual::receipt_value(receipt)}),
         )
     }
@@ -2117,7 +2146,7 @@ impl WorkerControl {
         }
     }
     pub fn needs_preparation(&self) -> bool {
-        !self.0.prepared.load(Ordering::Acquire)
+        !self.0.transaction.prepared.load(Ordering::Acquire)
     }
 
     pub fn factory_enter(&self) -> Result<()> {
@@ -2174,8 +2203,7 @@ impl WorkerControl {
             .lock()
             .expect("worker transition lock poisoned");
         self.0.cleanup_clean.store(clean, Ordering::Release);
-        self.0.prepared.store(false, Ordering::Release);
-        self.0.presented.store(false, Ordering::Release);
+        self.0.transaction.unprepare();
         let mut visual = self.0.visual.lock().expect("visual control poisoned");
         *visual = crate::manager_visual::State::default();
         let changed = self.0.commit_policy.update(|state| {
@@ -2203,8 +2231,7 @@ impl WorkerControl {
             .lock()
             .expect("worker transition lock poisoned");
         self.0.cleanup_clean.store(false, Ordering::Release);
-        self.0.prepared.store(false, Ordering::Release);
-        self.0.presented.store(false, Ordering::Release);
+        self.0.transaction.unprepare();
         self.set_presentation_allowed(false);
     }
 
@@ -2225,14 +2252,14 @@ impl WorkerControl {
             .expect("worker transition lock poisoned");
         let sequence = self
             .0
+            .transaction
             .sequence
             .try_update(Ordering::AcqRel, Ordering::Acquire, |current| {
                 current.checked_add(1)
             })
             .map_err(|_| anyhow::anyhow!("worker generation exhausted"))?
             + 1;
-        self.0.prepared.store(false, Ordering::Release);
-        self.0.presented.store(false, Ordering::Release);
+        self.0.transaction.unprepare();
         self.set_presentation_allowed(false);
         self.emit(json!({"event":"configuring","sequence":sequence}))?;
         if let Some((binding, supported)) = restate {
@@ -2248,20 +2275,20 @@ impl WorkerControl {
             .lock()
             .expect("worker transition lock poisoned");
         RenderReceipt {
-            ticket: self.0.ticket,
+            ticket: self.0.transaction.ticket,
             width,
             height,
             rgba_bytes,
         }
         .validate()?;
-        let sequence = self.0.sequence.load(Ordering::Acquire);
-        self.0.prepared.store(true, Ordering::Release);
+        let sequence = self.0.transaction.sequence.load(Ordering::Acquire);
+        self.0.transaction.prepared.store(true, Ordering::Release);
         self.wake_audio_clock();
         self.emit(json!({"event":"prepared","sequence":sequence,"width":width,
             "height":height,"rgba_bytes":rgba_bytes}))?;
         // A committed worker can recover/reconfigure itself; a new candidate
         // still needs the exact-sequence manager Activate command.
-        if self.0.committed.load(Ordering::Acquire) {
+        if self.0.transaction.committed.load(Ordering::Acquire) {
             self.set_presentation_allowed(true);
         }
         Ok(())
@@ -2273,10 +2300,7 @@ impl WorkerControl {
             .transition
             .lock()
             .expect("worker transition lock poisoned");
-        (
-            self.0.sequence.load(Ordering::Acquire),
-            self.0.confirmation.load(Ordering::Acquire),
-        )
+        self.0.transaction.submission()
     }
 
     /// Return true only when this actual submission belongs to the current gate.
@@ -2286,17 +2310,13 @@ impl WorkerControl {
             .transition
             .lock()
             .expect("worker transition lock poisoned");
-        if !self.0.prepared.load(Ordering::Acquire)
+        if !self.0.transaction.prepared.load(Ordering::Acquire)
             || !self.0.commit_policy.lock().allowed
-            || submitted
-                != (
-                    self.0.sequence.load(Ordering::Acquire),
-                    self.0.confirmation.load(Ordering::Acquire),
-                )
+            || submitted != self.0.transaction.submission()
         {
             return Ok(false);
         }
-        if !self.0.presented.swap(true, Ordering::AcqRel) {
+        if !self.0.transaction.presented.swap(true, Ordering::AcqRel) {
             self.emit(json!({"event":"first-present-submitted",
                 "sequence":submitted.0,"confirmation":submitted.1}))?;
         }
@@ -2309,8 +2329,7 @@ impl WorkerControl {
             .transition
             .lock()
             .expect("worker transition lock poisoned");
-        self.0.prepared.store(false, Ordering::Release);
-        self.0.presented.store(false, Ordering::Release);
+        self.0.transaction.unprepare();
         self.set_presentation_allowed(false);
         self.emit(
             json!({"event":"waiting-for-output","source":"not-started","renderer":"not-started","preflight":preflight}),
@@ -2352,8 +2371,8 @@ impl WorkerControl {
     }
 
     fn emit(&self, mut event: Value) -> Result<()> {
-        event["request"] = json!(self.0.ticket.request);
-        event["connection"] = json!(self.0.ticket.connection);
+        event["request"] = json!(self.0.transaction.ticket.request);
+        event["connection"] = json!(self.0.transaction.ticket.connection);
         self.0
             .events
             .try_send(event)
@@ -2498,11 +2517,11 @@ impl WorkerControl {
         }
         if action == "status" {
             return self.emit(
-                json!({"event":"status","sequence":self.0.sequence.load(Ordering::Acquire),
-                "prepared":self.0.prepared.load(Ordering::Acquire),
-                    "presented":self.0.presented.load(Ordering::Acquire),
-                    "confirmation":self.0.confirmation.load(Ordering::Acquire),
-                "audio_allowed":self.0.allow_audio.load(Ordering::Acquire)}),
+                json!({"event":"status","sequence":self.0.transaction.sequence.load(Ordering::Acquire),
+                "prepared":self.0.transaction.prepared.load(Ordering::Acquire),
+                    "presented":self.0.transaction.presented.load(Ordering::Acquire),
+                    "confirmation":self.0.transaction.confirmation.load(Ordering::Acquire),
+                "audio_allowed":self.0.transaction.allow_audio.load(Ordering::Acquire)}),
             );
         }
         if action == "audio-none" {
@@ -2513,7 +2532,7 @@ impl WorkerControl {
             );
             // In `advance_group_candidate`'s Confirming phase, the candidate can
             // start its own sound after its members confirm their first frames.
-            if self.0.presented.load(Ordering::Acquire) {
+            if self.0.transaction.presented.load(Ordering::Acquire) {
                 self.detach_controller_audio();
             } else {
                 self.set_controller_audio(false);
@@ -2531,8 +2550,8 @@ impl WorkerControl {
             .as_u64()
             .context("worker command sequence missing")?;
         ensure!(
-            sequence == self.0.sequence.load(Ordering::Acquire)
-                && self.0.prepared.load(Ordering::Acquire)
+            sequence == self.0.transaction.sequence.load(Ordering::Acquire)
+                && self.0.transaction.prepared.load(Ordering::Acquire)
                 && !self.0.stop.is_stopped(),
             "stale/unprepared worker activation sequence"
         );
@@ -2556,7 +2575,7 @@ impl WorkerControl {
                     .audio_clock
                     .lock()
                     .expect("hosted media clock poisoned")
-                    .cut(&command["cut"], self.0.ticket.request)?;
+                    .cut(&command["cut"], self.0.transaction.ticket.request)?;
             }
             "audio-draining" => {
                 if self.detached_audio_command() {
@@ -2567,7 +2586,7 @@ impl WorkerControl {
                     .audio_clock
                     .lock()
                     .expect("hosted media clock poisoned")
-                    .draining(&command["end"], self.0.ticket.request)?;
+                    .draining(&command["end"], self.0.transaction.ticket.request)?;
             }
             "audio-ended" => {
                 if self.detached_audio_command() {
@@ -2578,7 +2597,7 @@ impl WorkerControl {
                     .audio_clock
                     .lock()
                     .expect("hosted media clock poisoned")
-                    .finish(&command["end"], self.0.ticket.request)?;
+                    .finish(&command["end"], self.0.transaction.ticket.request)?;
             }
             "activate" => {
                 self.set_presentation_allowed(true);
@@ -2587,28 +2606,34 @@ impl WorkerControl {
                 let requested = command["confirmation"]
                     .as_u64()
                     .context("confirmation identity missing")?;
-                let previous = self.0.confirmation.load(Ordering::Acquire);
+                let previous = self.0.transaction.confirmation.load(Ordering::Acquire);
                 ensure!(
                     requested == previous || previous.checked_add(1) == Some(requested),
                     "invalid confirmation identity"
                 );
                 if requested != previous {
                     ensure!(
-                        self.0.presented.load(Ordering::Acquire),
+                        self.0.transaction.presented.load(Ordering::Acquire),
                         "post-retirement confirmation before first submit"
                     );
-                    self.0.confirmation.store(requested, Ordering::Release);
-                    self.0.presented.store(false, Ordering::Release);
+                    self.0
+                        .transaction
+                        .confirmation
+                        .store(requested, Ordering::Release);
+                    self.0.transaction.presented.store(false, Ordering::Release);
                 }
             }
             "permit-audio" => {
                 ensure!(
-                    self.0.presented.load(Ordering::Acquire)
-                        && self.0.confirmation.load(Ordering::Acquire) >= 1,
+                    self.0.transaction.presented.load(Ordering::Acquire)
+                        && self.0.transaction.confirmation.load(Ordering::Acquire) >= 1,
                     "audio before post-retirement native submission"
                 );
-                self.0.committed.store(true, Ordering::Release);
-                self.0.allow_audio.store(true, Ordering::Release);
+                self.0.transaction.committed.store(true, Ordering::Release);
+                self.0
+                    .transaction
+                    .allow_audio
+                    .store(true, Ordering::Release);
                 self.emit(json!({"event":"audio-permitted","sequence":sequence}))?;
             }
             _ => anyhow::bail!("unknown worker control command"),
@@ -2663,8 +2688,9 @@ pub(crate) fn write_bounded(stream: &UnixStream, bytes: &[u8], deadline: Instant
 
 /// [`write_bounded`] that sends `descriptor` (`SCM_RIGHTS`) with the first
 /// bytes that leave: the attempt that moves at least one byte carries it, so
-/// the peer collects it by reading the frame's first byte with `recvmsg`
-/// (the worker's bootstrap, decision `manager/output-change-parked-processes`).
+/// the peer collects it by reading the frame's first byte with `recvmsg`. Only
+/// a frame the worker declares for descriptors keeps it (`DescriptorFrame`,
+/// decision `manager/output-change-parked-processes`).
 /// An attempt that moves nothing sends nothing, the descriptor included.
 pub(crate) fn write_bounded_with(
     stream: &UnixStream,

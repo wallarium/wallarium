@@ -368,6 +368,7 @@ fn worker_generation_rejects_stale_activation_and_old_inflight_submission() {
     assert!(
         !control
             .0
+            .transaction
             .presented
             .load(std::sync::atomic::Ordering::Acquire)
     );
@@ -427,6 +428,7 @@ fn pre_retirement_frame_cannot_be_relabelled_as_post_retirement_confirmation() {
     assert!(
         control
             .0
+            .transaction
             .presented
             .load(std::sync::atomic::Ordering::Acquire)
     );
@@ -1072,4 +1074,44 @@ fn wire_delivers_first_present_without_waiting_for_input() {
             );
         },
     );
+}
+
+/// A descriptor on the first byte of a frame not declared for descriptors (any
+/// command) never reaches the worker: the wire reads the command and the
+/// kernel closes the descriptor.
+#[test]
+fn wire_discards_a_descriptor_on_an_undeclared_frame() {
+    use std::io::{BufRead, BufReader};
+    use std::os::fd::AsFd;
+    use std::os::unix::net::{UnixDatagram, UnixStream};
+
+    let (control, receiver) = WorkerControl::channel(
+        Ticket {
+            request: 7,
+            connection: 0,
+        },
+        wlr_platform::StopToken::default(),
+    )
+    .unwrap();
+    let (peer, owned) = UnixStream::pair().unwrap();
+    peer.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    let owner = control.clone();
+    let thread = std::thread::spawn(move || super::worker_wire(owned, &owner, receiver));
+    let (clock, endpoint) = UnixDatagram::pair().unwrap();
+    super::write_bounded_with(
+        &peer,
+        b"{\"command\":\"status\"}\n",
+        Some(endpoint.as_fd()),
+        Instant::now() + Duration::from_secs(5),
+    )
+    .unwrap();
+    drop(endpoint);
+    let mut reader = BufReader::new(peer);
+    let mut line = String::new();
+    reader.read_line(&mut line).unwrap();
+    let event: serde_json::Value = serde_json::from_str(&line).unwrap();
+    assert_eq!(event["event"], "status");
+    assert!(clock.send(b"x").is_err(), "the descriptor stayed open");
+    drop(reader);
+    thread.join().unwrap().unwrap();
 }

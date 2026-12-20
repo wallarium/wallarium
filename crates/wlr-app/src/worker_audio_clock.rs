@@ -39,7 +39,7 @@ pub(crate) fn attach(
 
 fn validate_request(identity: Identity, control: &WorkerControl) -> Result<()> {
     ensure!(
-        identity.request.get() == control.0.ticket.request,
+        identity.request.get() == control.0.transaction.ticket.request,
         "mismatched clock reader request"
     );
     Ok(())
@@ -170,7 +170,7 @@ fn read(
                 .lock()
                 .expect("worker transition lock poisoned");
             if control.controller_audio()
-                && control.0.prepared.load(Ordering::Acquire)
+                && control.0.transaction.prepared.load(Ordering::Acquire)
                 && !control.0.stop.is_stopped()
             {
                 control

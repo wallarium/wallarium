@@ -579,14 +579,38 @@ fn receive_bytes_until(
     receive_rest_until(stream, Vec::new(), limit, deadline, stop)
 }
 
-/// The worker's bootstrap and the descriptors sent with it (the clock
-/// endpoint of hosted audio). The manager attaches them to the frame's first
-/// byte, so that byte is read alone with a non-peek `recvmsg` that has room
-/// for one descriptor more than allowed: a peek, or the plain reads of the
-/// rest, would let the kernel drop them unseen.
-fn receive_bootstrap_until(
+/// A frame the manager may send with descriptors (`SCM_RIGHTS`) on its first
+/// byte; the worker reads it where it expects it, with
+/// [`receive_descriptor_frame_until`]. Every other frame is read with plain
+/// reads, and the kernel closes a descriptor that comes with one: it never
+/// reaches the worker.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DescriptorFrame {
+    /// The worker's bootstrap, with the clock endpoint of hosted audio.
+    Bootstrap,
+}
+
+impl DescriptorFrame {
+    fn limit(self) -> usize {
+        match self {
+            Self::Bootstrap => WORKER_BOOTSTRAP_BYTES,
+        }
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::Bootstrap => "bootstrap",
+        }
+    }
+}
+
+/// One `frame` and the descriptors sent with it. The manager attaches them to
+/// the frame's first byte, so that byte is read alone with a non-peek
+/// `recvmsg` that has room for one descriptor more than any frame carries: a
+/// peek, or the plain reads of the rest, would let the kernel drop them unseen.
+fn receive_descriptor_frame_until(
     stream: &mut UnixStream,
-    limit: usize,
+    frame: DescriptorFrame,
     deadline: Instant,
     stop: Option<&wlr_platform::StopToken>,
 ) -> Result<(Value, Vec<OwnedFd>)> {
@@ -623,7 +647,7 @@ fn receive_bootstrap_until(
             .flatten()
             .collect();
         if received.flags.contains(ReturnFlags::CTRUNC) {
-            return Err(BootstrapDescriptorError::Truncated.into());
+            return Err(DescriptorError::Truncated(frame).into());
         }
         break descriptors;
     };
@@ -635,7 +659,7 @@ fn receive_bootstrap_until(
     let bytes = if first[0] == b'\n' {
         Vec::new()
     } else {
-        receive_rest_until(stream, first.to_vec(), limit, deadline, stop)?
+        receive_rest_until(stream, first.to_vec(), frame.limit(), deadline, stop)?
     };
     let value = serde_json::from_slice(&bytes).context("manager protocol JSON")?;
     Ok((value, descriptors))
@@ -646,10 +670,11 @@ const RECV_DESCRIPTORS: rustix::net::RecvFlags = rustix::net::RecvFlags::CMSG_CL
 #[cfg(not(target_os = "linux"))]
 const RECV_DESCRIPTORS: rustix::net::RecvFlags = rustix::net::RecvFlags::empty();
 
-/// Why a worker refuses the descriptors sent with its bootstrap: exactly one,
-/// a datagram socket, comes with `controller_audio` and none without it.
+/// Why a worker refuses the descriptors sent with a [`DescriptorFrame`]: with
+/// the bootstrap exactly one, a datagram socket, comes with `controller_audio`
+/// and none without it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum BootstrapDescriptorError {
+enum DescriptorError {
     /// Hosted audio without its clock endpoint.
     Missing,
     /// Hosted audio with more than one descriptor (how many arrived).
@@ -657,12 +682,12 @@ enum BootstrapDescriptorError {
     /// Descriptors with a bootstrap that hosts no audio (how many).
     Unexpected(usize),
     /// More descriptors than the worker has room for: the kernel cut them off.
-    Truncated,
+    Truncated(DescriptorFrame),
     /// The endpoint is not a datagram socket.
     NotDatagram,
 }
 
-impl std::fmt::Display for BootstrapDescriptorError {
+impl std::fmt::Display for DescriptorError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Missing => f.write_str("hosted audio bootstrap without its clock endpoint"),
@@ -678,13 +703,13 @@ impl std::fmt::Display for BootstrapDescriptorError {
                     "bootstrap without hosted audio carries {count} descriptors"
                 )
             }
-            Self::Truncated => f.write_str("bootstrap descriptors truncated"),
+            Self::Truncated(frame) => write!(f, "{} descriptors truncated", frame.name()),
             Self::NotDatagram => f.write_str("clock endpoint is not a datagram socket"),
         }
     }
 }
 
-impl std::error::Error for BootstrapDescriptorError {}
+impl std::error::Error for DescriptorError {}
 
 /// The clock endpoint `input` announces, from the descriptors that came with
 /// it; `None` when the worker hosts no audio.
@@ -697,19 +722,19 @@ fn bootstrap_audio_endpoint(
     let hosted = input["controller_audio"] == true;
     match (hosted, <[OwnedFd; 1]>::try_from(descriptors)) {
         (false, _) if count == 0 => Ok(None),
-        (false, _) => Err(BootstrapDescriptorError::Unexpected(count).into()),
+        (false, _) => Err(DescriptorError::Unexpected(count).into()),
         (true, Ok([endpoint])) => {
             ensure!(
                 input["audio_endpoint"] == token,
                 "clock bootstrap nonce mismatch"
             );
             if rustix::net::sockopt::socket_type(&endpoint)? != rustix::net::SocketType::DGRAM {
-                return Err(BootstrapDescriptorError::NotDatagram.into());
+                return Err(DescriptorError::NotDatagram.into());
             }
             Ok(Some(endpoint.into()))
         }
-        (true, Err(_)) if count == 0 => Err(BootstrapDescriptorError::Missing.into()),
-        (true, Err(_)) => Err(BootstrapDescriptorError::Extra(count).into()),
+        (true, Err(_)) if count == 0 => Err(DescriptorError::Missing.into()),
+        (true, Err(_)) => Err(DescriptorError::Extra(count).into()),
     }
 }
 
@@ -1051,9 +1076,9 @@ fn await_bootstrap(
         }
         wlr_content::load_trace::mark("spare-assigned");
     }
-    let bootstrap = receive_bootstrap_until(
+    let bootstrap = receive_descriptor_frame_until(
         stream,
-        WORKER_BOOTSTRAP_BYTES,
+        DescriptorFrame::Bootstrap,
         Instant::now() + Duration::from_secs(5),
         Some(stop),
     );
