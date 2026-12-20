@@ -54,14 +54,11 @@ pub fn validate_request(
     if command == "preview" && (!duration.is_finite() || !(0.1..=20.).contains(&duration)) {
         bail!("web preview duration must be finite in .1..20 seconds");
     }
-    if command == "mirror-background" && monitor.is_some() {
-        bail!("mirror-background names its outputs with --screen, not --monitor")
-    }
-    if matches!(command, "background" | "mirror-background")
+    if command == "background"
         && !forever
         && (!duration.is_finite() || !(0.1..=3600.).contains(&duration))
     {
-        bail!("web {command} duration must be finite in .1..3600 seconds")
+        bail!("web background duration must be finite in .1..3600 seconds")
     }
     if helper.is_none() || runtime.is_none() {
         bail!("web presentation requires explicit --web-helper PATH and --web-runtime DIR")
@@ -3389,39 +3386,8 @@ mod tests {
             CefLifetime::Continuous
         ));
         let helper = Some(Path::new("not-opened"));
-        for duration in [0.1, 20.5, 3600.] {
-            validate_request(
-                "mirror-background",
-                0.,
-                duration,
-                false,
-                helper,
-                helper,
-                None,
-            )
-            .expect("a bounded run of up to an hour");
-        }
-        for (duration, forever, monitor) in [
-            (0.05, false, None),
-            (3600.5, false, None),
-            (f64::NAN, false, None),
-            (1., true, None),
-            (1., false, Some("DP-1")),
-        ] {
-            assert!(
-                validate_request(
-                    "mirror-background",
-                    0.,
-                    duration,
-                    forever,
-                    helper,
-                    helper,
-                    monitor
-                )
-                .is_err(),
-                "{duration} {forever} {monitor:?}"
-            );
-        }
+        validate_request("mirror-background", 0., 3600., false, helper, helper, None)
+            .expect("an hour-long Shared background");
     }
     #[test]
     fn web_requests_keep_capture_preview_bounded_and_require_named_background() {

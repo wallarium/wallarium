@@ -43,10 +43,11 @@ engine shows each output through a Wayland connection of its own, its
 surfaces get the same id, and one entry then sums them (`connections` > 1);
 per-output rates of one Shared engine are not in the trace.
 
-Every `browser` process must sit in its own resource scope: the last
-component of /proc/PID/cgroup is `wlr-web-<32 hex>.scope` (`browser_scope` of
-the instance). Otherwise the run prints `FAIL: browser outside a wlr-web
-scope` after writing its result and exits non-zero.
+Every instance must have exactly one `browser` process, in its own resource
+scope: the last component of its /proc/PID/cgroup is `wlr-web-<32 hex>.scope`
+(`browser_scope` of the instance). Otherwise the run prints `FAIL: an
+instance needs exactly one browser, in a wlr-web scope` after writing its
+result and exits non-zero.
 
 Isolation: private XDG tree and XDG_RUNTIME_DIR with KWin's socket in it,
 absolute WAYLAND_DISPLAY, no PULSE_SERVER, --mute. Only the user manager's
@@ -62,8 +63,9 @@ Writes OUT/result.json, OUT/commands.txt and one trace log per engine
 in pairs, without KWin: the medians over the BASE runs and over the TEST runs
 (repeats of one scenario) per role and in total, `cpu_ratio`, `pss_ratio`
 and, when both have it, `gpu_sm_ratio` (TEST / BASE), and presented/s of
-every TEST surface over the median of all BASE surfaces (an entry over
-several same-id surfaces counts at their mean). JSON goes to
+every TEST surface over the median of all BASE surfaces. An entry over
+several same-id surfaces (`connections` > 1) is no surface's rate: it is
+reported as `mean_of_surfaces` with its surface count and gets no ratio. JSON goes to
 stdout, a line per role and per surface to stderr.
 
 usage:
@@ -356,20 +358,30 @@ def compare(pairs):
                                      [r['sum']['roles'].get(name) for r in tests])
                         for name in roles},
               'total': ratios([r['sum']['total'] for r in bases], [r['sum']['total'] for r in tests])}
-    def per_surface(rates):
-        # An entry for one id on several connections sums them: their mean.
-        return rates['presented_per_s'] / rates.get('connections', 1)
-    base_rates = [per_surface(s) for r in bases for i in r['instances']
-                  for s in i['fps'].get('surfaces', {}).values()]
+    # An entry over several connections sums surfaces that share an id: it is
+    # no surface's rate, only their mean, and gets no ratio.
+    def surfaces(results):
+        for r in results:
+            for i in r['instances']:
+                for surface, rates in i['fps'].get('surfaces', {}).items():
+                    yield f'{i["output"]}/{surface}', rates, rates.get('connections', 1)
+    base_rates = [rates['presented_per_s'] for _, rates, n in surfaces(bases) if n == 1]
     base = statistics.median(base_rates) if base_rates else None
-    test_rates = {}
-    for r in tests:
-        for i in r['instances']:
-            for surface, rates in i['fps'].get('surfaces', {}).items():
-                test_rates.setdefault(f'{i["output"]}/{surface}', []).append(per_surface(rates))
-    test_rates = {k: statistics.median(v) for k, v in sorted(test_rates.items())}
-    report['presented'] = {'base_median_per_s': base, 'test_per_s': test_rates,
-                           'ratio': {k: v / base if base else None for k, v in test_rates.items()}}
+    single, shared = {}, {}
+    for key, rates, n in surfaces(tests):
+        if n == 1:
+            single.setdefault(key, []).append(rates['presented_per_s'])
+        else:
+            entry = shared.setdefault(key, {'means': [], 'surfaces': n})
+            entry['means'].append(rates['presented_per_s'] / n)
+            entry['surfaces'] = max(entry['surfaces'], n)
+    single = {k: statistics.median(v) for k, v in sorted(single.items())}
+    mean = {k: {'mean_per_s': statistics.median(v['means']), 'surfaces': v['surfaces']}
+            for k, v in sorted(shared.items())}
+    report['presented'] = {
+        'base_median_per_s': base, 'test_per_s': single, 'mean_of_surfaces': mean,
+        'ratio': {k: v / base if base else None for k, v in single.items()} | dict.fromkeys(mean),
+        'ratio_reason': dict.fromkeys(mean, 'connections share ids')}
     return report
 
 
@@ -380,9 +392,12 @@ def print_comparison(report):
         print(f'{name:36} ' + ' '.join(f'{ratio} {number(row[ratio])}'
                                        for _, ratio in COMPARED if ratio in row), file=sys.stderr)
     presented = report['presented']
-    for surface, ratio in presented['ratio'].items():
-        print(f'{surface:36} presented {presented["test_per_s"][surface]:.1f}/s, ratio {number(ratio)} '
+    for surface, rate in presented['test_per_s'].items():
+        print(f'{surface:36} presented {rate:.1f}/s, ratio {number(presented["ratio"][surface])} '
               f'to base median {number(presented["base_median_per_s"])}/s', file=sys.stderr)
+    for surface, entry in presented['mean_of_surfaces'].items():
+        print(f'{surface:36} mean of {entry["surfaces"]} surfaces {entry["mean_per_s"]:.1f}/s, '
+              f'no ratio: {presented["ratio_reason"][surface]}', file=sys.stderr)
 
 
 def main():
@@ -514,9 +529,12 @@ def main():
         total = result['sum']['total']
         print(f'{args.scenario} sum: CPU {total["cpu_pct"]:.1f}% PSS {total["pss_mib_median"]:.0f} MiB '
               f'(swapped {total["swap_pss_mib_median"]:.0f} MiB)')
-        outside = [s['pid'] for inst in instances for s in inst['browser_scope'] if s['unit'] is None]
-        if outside:
-            raise SystemExit(f'FAIL: browser outside a wlr-web scope {outside}')
+        wrong = {inst['output']: [(s['pid'], s['unit'] or s['cgroup']) for s in inst['browser_scope']]
+                 for inst in instances
+                 if len(inst['browser_scope']) != 1 or inst['browser_scope'][0]['unit'] is None}
+        if wrong:
+            raise SystemExit('FAIL: an instance needs exactly one browser, in a wlr-web scope; '
+                             f'found {wrong}')
     finally:
         try:
             left = stop_engines(procs, known, STOP_SECONDS)

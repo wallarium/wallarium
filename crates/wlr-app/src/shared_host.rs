@@ -393,33 +393,39 @@ fn run_outputs_inner(
     .map(|_| ())
 }
 
+/// Shortest bounded mirror run.
+const MIRROR_DURATION_MIN: Duration = Duration::from_millis(100);
 /// Longest bounded mirror run on background outputs, as long as an independent `background`.
-pub(crate) const BACKGROUND_DURATION_LIMIT: Duration = Duration::from_secs(3600);
+const BACKGROUND_DURATION_LIMIT: Duration = Duration::from_secs(3600);
 /// Longest bounded mirror run in preview windows, as long as a Web `preview`.
-pub(crate) const PREVIEW_DURATION_LIMIT: Duration = Duration::from_secs(20);
+const PREVIEW_DURATION_LIMIT: Duration = Duration::from_secs(20);
 
-fn duration_limit(mode: &OutputMode) -> Duration {
-    match mode {
-        OutputMode::Background { .. } => BACKGROUND_DURATION_LIMIT,
-        OutputMode::Preview { .. } => PREVIEW_DURATION_LIMIT,
-    }
-}
-
-fn validate_outputs(outputs: &[OutputSpec], duration: Duration) -> Result<(), RenderError> {
-    validate_common_outputs(outputs)?;
-    // The strictest kind among the outputs; none (refused above) admits nothing.
-    let limit = outputs
-        .iter()
-        .map(|output| duration_limit(&output.mode))
-        .min()
-        .unwrap_or_default();
-    if duration.is_zero() || duration > limit {
+/// The one bound of a mirror run's duration: on background outputs
+/// (`background`) up to an hour, in preview windows up to 20 seconds.
+pub(crate) fn mirror_duration(background: bool, duration: Duration) -> Result<(), RenderError> {
+    let limit = if background {
+        BACKGROUND_DURATION_LIMIT
+    } else {
+        PREVIEW_DURATION_LIMIT
+    };
+    if !(MIRROR_DURATION_MIN..=limit).contains(&duration) {
         return Err(invalid(&format!(
-            "bounded mirror duration must be within (0, {}s] on these outputs",
+            "mirror duration must be finite in .1..{} seconds",
             limit.as_secs()
         )));
     }
     Ok(())
+}
+
+fn validate_outputs(outputs: &[OutputSpec], duration: Duration) -> Result<(), RenderError> {
+    validate_common_outputs(outputs)?;
+    // A group is one kind of output; a mix (never built) takes the stricter bound.
+    mirror_duration(
+        outputs
+            .iter()
+            .all(|output| matches!(output.mode, OutputMode::Background { .. })),
+        duration,
+    )
 }
 
 fn validate_measurement_outputs(
@@ -638,6 +644,10 @@ mod tests {
         let windows = preview_outputs(vec![view, view]);
         validate_outputs(&windows, Duration::from_secs(20)).expect("20 s in preview windows");
         assert!(validate_outputs(&windows, Duration::from_secs(21)).is_err());
+        for background in [true, false] {
+            mirror_duration(background, Duration::from_millis(100)).expect("the shortest run");
+            assert!(mirror_duration(background, Duration::from_millis(99)).is_err());
+        }
     }
 
     #[test]

@@ -110,15 +110,13 @@ def read_process(pid):
     return cpu, start, int(pss[1]), int(swap[1]) if swap else 0
 
 
-def engine_argv(bindir, project, outputs, duration, cef_runtime, shared=None):
+def engine_argv(bindir, project, outputs, duration, cef_runtime, *, shared):
     """Command line of one muted Web engine with a 30 FPS cap on every output of `outputs`.
 
-    One output is an independent `wallarium background --monitor OUT`; several
-    (or `shared=True`, a Shared source on one output) are one `wallarium
+    `shared=False`: an independent `wallarium background --monitor OUT` on its
+    one output; `shared=True`: one Shared source on all of them, `wallarium
     mirror-background --screen OUT@30 ...`.
     """
-    if shared is None:
-        shared = len(outputs) > 1
     if not shared and len(outputs) != 1:
         raise ValueError(f'an independent engine shows one output, not {outputs}')
     if shared:
@@ -502,7 +500,8 @@ def run(label, bindir, scene, args, out, env):
         for output in OUTPUTS:
             traces[output] = out / f'{tag}-{output}.log'
             procs.append(start_engine(
-                engine_argv(bindir, project, [output], args.warmup + args.measure + 15, args.cef_runtime),
+                engine_argv(bindir, project, [output], args.warmup + args.measure + 15, args.cef_runtime,
+                            shared=False),
                 env, traces[output]))
         roots = [p.pid for p in procs]
         time.sleep(args.warmup + 3)

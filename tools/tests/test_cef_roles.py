@@ -115,7 +115,7 @@ class ArgvTests(unittest.TestCase):
         for name in ('shared-same', 'shared-different'):
             groups = cef_roles.engine_groups(name, outputs)
             self.assertEqual(groups, [outputs])
-            argv = cef_ab.engine_argv(bindir, project, groups[0], 60, runtime)
+            argv = cef_ab.engine_argv(bindir, project, groups[0], 60, runtime, shared=True)
             self.assertEqual(argv, [
                 '/b/wallarium', 'mirror-background', '/p', '--screen', 'Virtual-0@30',
                 '--screen', 'Virtual-1@30', '--duration', '60', '--mute',
@@ -132,7 +132,7 @@ class ArgvTests(unittest.TestCase):
         self.assertEqual(cef_roles.engine_groups('one', ['Virtual-0']), [['Virtual-0']])
         with self.assertRaises(ValueError):
             cef_ab.engine_argv(bindir, project, outputs, 60, runtime, shared=False)
-        argv = cef_ab.engine_argv(bindir, project, ['Virtual-0'], 60, runtime)
+        argv = cef_ab.engine_argv(bindir, project, ['Virtual-0'], 60, runtime, shared=False)
         self.assertEqual(argv, [
             '/b/wallarium', 'background', '/p', '--monitor', 'Virtual-0', '--duration', '60',
             '--fps', '30', '--mute', '--presentation-mode', 'source',
@@ -169,6 +169,22 @@ class CompareTests(unittest.TestCase):
         self.assertEqual(report['presented']['base_median_per_s'], 20)
         self.assertEqual(report['presented']['ratio'], {
             'Virtual-0,Virtual-1/wl_surface#3': 1.0, 'Virtual-0,Virtual-1/wl_surface#4': 1.0})
+        self.assertEqual(report['presented']['mean_of_surfaces'], {})
+
+    def test_surfaces_sharing_an_id_get_a_mean_and_no_ratio(self):
+        with tempfile.TemporaryDirectory() as temp:
+            base, test = Path(temp, 'base'), Path(temp, 'test')
+            shared = result(10, 100, 4, [42])
+            shared['instances'][0]['fps']['surfaces']['wl_surface#3']['connections'] = 2
+            for path, value in ((base, result(10, 100, 4, [21])), (test, shared)):
+                path.mkdir()
+                Path(path, 'result.json').write_text(json.dumps(value))
+            presented = cef_roles.compare([(base, test)])['presented']
+        key = 'Virtual-0,Virtual-1/wl_surface#3'
+        self.assertEqual(presented['test_per_s'], {})
+        self.assertEqual(presented['mean_of_surfaces'], {key: {'mean_per_s': 21, 'surfaces': 2}})
+        self.assertEqual(presented['ratio'], {key: None})
+        self.assertEqual(presented['ratio_reason'], {key: 'connections share ids'})
 
 
 if __name__ == '__main__':

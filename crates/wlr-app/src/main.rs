@@ -526,16 +526,11 @@ fn run_wallpaper_group(
             size.is_none() && monitor.is_none(),
             "mirror commands use --view or --screen for their outputs"
         );
-        let limit = if command == "mirror-background" {
-            shared_host::BACKGROUND_DURATION_LIMIT
-        } else {
-            shared_host::PREVIEW_DURATION_LIMIT
-        };
-        anyhow::ensure!(
-            duration.is_finite() && duration >= 0.1 && duration <= limit.as_secs_f64(),
-            "mirror duration must be finite in .1..{} seconds",
-            limit.as_secs()
-        );
+        shared_host::mirror_duration(
+            command == "mirror-background",
+            Duration::try_from_secs_f64(duration)
+                .map_err(|_| anyhow::anyhow!("mirror duration must be finite"))?,
+        )?;
         anyhow::ensure!(
             management.is_none(),
             "mirror commands are unmanaged and bounded"
