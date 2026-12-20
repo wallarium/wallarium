@@ -20,8 +20,9 @@ Scenarios:
   shared-one, shared-same, shared-different
              the same layouts, one Shared engine.
 
-After --warmup s the tool samples once a second for --measure s. Per engine
-instance and per role:
+The measurement window is chosen before the engines start: in CLOCK_MONOTONIC,
+START = now + --warmup s and END = START + --measure s. From START the tool
+samples once a second until END. Per engine instance and per role:
   - CPU % of one core: utime+stime deltas of processes alive at both ends of
     the window (processes that came or went inside it are counted separately);
   - PSS and SwapPss: /proc/PID/smaps_rollup summed per role in every sample,
@@ -37,11 +38,21 @@ line; their type comes from tools/cef_ab.py `process_type`.
     `drm-engine-*` busy % from DRM fdinfo; the instance's `gpu` names the
     source or why there is none.
 The CEF GPU process is checked for a hardware path as in tools/cef_ab.py, and
-frames are counted in the engine's WAYLAND_DEBUG=client trace, in total and
-per wl_surface id (`fps.surfaces`). The trace names no connection: a Shared
-engine shows each output through a Wayland connection of its own, its
-surfaces get the same id, and one entry then sums them (`connections` > 1);
-per-output rates of one Shared engine are not in the trace.
+frames are counted in the engine's WAYLAND_DEBUG=client trace over the window,
+in total and per wl_surface id (`fps.surfaces`). The trace names no
+connection: a Shared engine shows each output through a Wayland connection of
+its own, its surfaces get the same id, and one entry then sums them
+(`connections` > 1). A Shared engine therefore counts its outputs itself: it
+gets the same window (`--measurement START:END`, bound to the sha256 of
+`wallarium`) and reports, at the first read after END, the successful
+present returns (not scanout) of each output between its endpoints. After
+the window the tool waits up to 5 s for that report (tools/cef_ab.py
+`engine_window`): `fps.outputs` holds each output's `presented_per_s` by the
+output name of its --screen, `fps.engine_presented_per_s` their sum and
+`fps.trace_presented_per_s` the trace's sum next to it, a cross-check (the
+trace counts wp_presentation_feedback.presented). A missing report or an
+UNKNOWN one fails the run with `FAIL: engine window ...` after its result is
+written.
 
 Every instance must have exactly one `browser` process, in its own resource
 scope: the last component of its /proc/PID/cgroup is `wlr-web-<32 hex>.scope`
@@ -63,10 +74,12 @@ Writes OUT/result.json, OUT/commands.txt and one trace log per engine
 in pairs, without KWin: the medians over the BASE runs and over the TEST runs
 (repeats of one scenario) per role and in total, `cpu_ratio`, `pss_ratio`
 and, when both have it, `gpu_sm_ratio` (TEST / BASE), and presented/s of
-every TEST surface over the median of all BASE surfaces. An entry over
-several same-id surfaces (`connections` > 1) is no surface's rate: it is
-reported as `mean_of_surfaces` with its surface count and gets no ratio. JSON goes to
-stdout, a line per role and per surface to stderr.
+every TEST output over the median of all BASE outputs. An output's rate is
+the engine window's `fps.outputs` where the instance has one, otherwise its
+trace surface's. A trace entry over several same-id surfaces (`connections`
+> 1) is no surface's rate: it is reported as `mean_of_surfaces` with its
+surface count and gets no ratio. JSON goes to stdout, a line per role and
+per output to stderr.
 
 usage:
   python3 -I tools/cef_roles.py --build DIR --cef-runtime DIR --project DIR
@@ -89,8 +102,8 @@ import time
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from cef_ab import (  # noqa: E402
-    CLK, argv_of, engine_argv, flag, gpu_by_pid, gpu_process_check, parent_of, process_type,
-    read_process, start_engine, stop_engines, trace_rates, tree)
+    CLK, argv_of, engine_argv, engine_window, flag, gpu_by_pid, gpu_process_check, parent_of,
+    process_type, read_process, start_engine, stop_engines, trace_rates, tree)
 import headless_kwin  # noqa: E402
 
 BASE = (2560, 1440)
@@ -105,6 +118,7 @@ SCENARIOS = {
 }
 WRAPPERS = {'bwrap', 'systemd-run'}
 STOP_SECONDS = 15
+WINDOW_REPORT_NS = 5 * 10**9
 WEB_SCOPE = re.compile(r'wlr-web-[0-9a-f]{32}\.scope')
 
 
@@ -358,22 +372,29 @@ def compare(pairs):
                                      [r['sum']['roles'].get(name) for r in tests])
                         for name in roles},
               'total': ratios([r['sum']['total'] for r in bases], [r['sum']['total'] for r in tests])}
-    # An entry over several connections sums surfaces that share an id: it is
-    # no surface's rate, only their mean, and gets no ratio.
-    def surfaces(results):
+    # Presented/s of each output: the engine window's where the instance has
+    # one, else the trace surface's. A trace entry over several connections
+    # sums surfaces that share an id: it is no surface's rate, only their
+    # mean, and gets no ratio.
+    def outputs(results):
         for r in results:
             for i in r['instances']:
+                if 'outputs' in i['fps']:
+                    for output, rates in i['fps']['outputs'].items():
+                        yield f'{i["output"]}/{output}', rates['presented_per_s'], 1
+                    continue
                 for surface, rates in i['fps'].get('surfaces', {}).items():
-                    yield f'{i["output"]}/{surface}', rates, rates.get('connections', 1)
-    base_rates = [rates['presented_per_s'] for _, rates, n in surfaces(bases) if n == 1]
+                    yield (f'{i["output"]}/{surface}', rates['presented_per_s'],
+                           rates.get('connections', 1))
+    base_rates = [rate for _, rate, n in outputs(bases) if n == 1]
     base = statistics.median(base_rates) if base_rates else None
     single, shared = {}, {}
-    for key, rates, n in surfaces(tests):
+    for key, rate, n in outputs(tests):
         if n == 1:
-            single.setdefault(key, []).append(rates['presented_per_s'])
+            single.setdefault(key, []).append(rate)
         else:
             entry = shared.setdefault(key, {'means': [], 'surfaces': n})
-            entry['means'].append(rates['presented_per_s'] / n)
+            entry['means'].append(rate / n)
             entry['surfaces'] = max(entry['surfaces'], n)
     single = {k: statistics.median(v) for k, v in sorted(single.items())}
     mean = {k: {'mean_per_s': statistics.median(v['means']), 'surfaces': v['surfaces']}
@@ -385,9 +406,53 @@ def compare(pairs):
     return report
 
 
+def wait_until(ns):
+    """Sleep until CLOCK_MONOTONIC reads `ns`."""
+    time.sleep(max(0, ns - time.monotonic_ns()) / 1e9)
+
+
+def await_window(path, deadline_ns):
+    """`engine_window` of the log `path`, waiting for it until CLOCK_MONOTONIC `deadline_ns`.
+
+    Returns (window, None), or (None, why there is none).
+    """
+    while True:
+        try:
+            window = engine_window(path)
+        except ValueError as error:
+            return None, str(error)
+        if window is not None:
+            return window, None
+        if time.monotonic_ns() >= deadline_ns:
+            return None, 'no end phase reported'
+        time.sleep(0.1)
+
+
+def instance_fps(fps, outputs, window):
+    """Trace rates `fps` of an instance on `outputs`, with its engine window (window, failure).
+
+    An engine window adds `outputs` (presented and per second of each output,
+    by name) and the engine's and the trace's presented/s sums side by side.
+    """
+    if window is None:
+        return fps
+    window, failure = window
+    fps = fps | {'trace_presented_per_s': fps['presented_per_s']}
+    if window is None:
+        return fps | {'engine_window': {'failure': failure}}
+    fps['engine_window'] = {'status': window['status'], 'span_s': window['span_s']}
+    fps['outputs'] = {outputs[o['index']]: {'index': o['index'], 'presented': o['presented'],
+                                            'presented_per_s': o['per_s']}
+                      for o in window['outputs']}
+    fps['engine_presented_per_s'] = sum(o['per_s'] for o in window['outputs'])
+    return fps
+
+
+def number(value):
+    return '-' if value is None else f'{value:.3f}'
+
+
 def print_comparison(report):
-    def number(value):
-        return '-' if value is None else f'{value:.3f}'
     for name, row in [*report['roles'].items(), ('total', report['total'])]:
         print(f'{name:36} ' + ' '.join(f'{ratio} {number(row[ratio])}'
                                        for _, ratio in COMPARED if ratio in row), file=sys.stderr)
@@ -427,6 +492,9 @@ def main():
         if not (build / name).is_file():
             raise SystemExit(f'missing {build / name}')
     scenario = SCENARIOS[args.scenario]
+    sha256 = subprocess.check_output(['sha256sum', str(build / 'wallarium'),
+                                      str(build / 'wlr-cef-helper')], text=True).splitlines()
+    binding = sha256[0].split()[0]
     out = args.out.resolve()
     out.mkdir(parents=True, exist_ok=False)
     live = os.environ['XDG_RUNTIME_DIR']
@@ -448,28 +516,27 @@ def main():
         # An engine is named by its outputs: `Virtual-0`, or `Virtual-0,Virtual-1` for a Shared one.
         names = [','.join(group) for group in groups]
         traces = {}
+        start_ns = time.monotonic_ns() + args.warmup * 10**9
+        end_ns = start_ns + args.measure * 10**9
+        measurement = (start_ns, end_ns, binding) if scenario['shared'] else None
         for name, group in zip(names, groups):
             argv = engine_argv(build, args.project.resolve(), group,
                                args.warmup + args.measure + 20, args.cef_runtime.resolve(),
-                               shared=scenario['shared'])
+                               shared=scenario['shared'], measurement=measurement)
             commands.append(argv)
             traces[name] = out / f'{"+".join(group)}.log'
             procs.append(start_engine(argv, env, traces[name]))
         (out / 'commands.txt').write_text(''.join(shlex.join(c) + '\n' for c in commands))
-        time.sleep(args.warmup)
+        wait_until(start_ns)
         dead = {n: p.returncode for n, p in zip(names, procs) if p.poll() is not None}
         if dead:
             raise SystemExit(f'FAIL: engine exited during warm-up {dead}; see {out}')
         offsets0 = {n: t.stat().st_size for n, t in traces.items()}
         series = {n: [] for n in names}
-        gpu = {n: gpu_process_check([p.pid]) for n, p in zip(names, procs)}
-        processes = {n: inventory(p.pid) for n, p in zip(names, procs)}
-        scopes = {n: browser_scopes(rows) for n, rows in processes.items()}
         with ThreadPoolExecutor(1) as pool:
             gpu_use = pool.submit(gpu_by_pid, tree([p.pid for p in procs]), args.measure)
-            t0 = time.monotonic()
             for tick in range(args.measure + 1):
-                time.sleep(max(0.0, t0 + tick - time.monotonic()))
+                wait_until(start_ns + tick * 10**9)
                 for name, p in zip(names, procs):
                     s = sample(p.pid)
                     series[name].append(s)
@@ -479,6 +546,11 @@ def main():
         dead = {n: p.returncode for n, p in zip(names, procs) if p.poll() is not None}
         if dead:
             raise SystemExit(f'FAIL: engine exited during the window {dead}; see {out}')
+        gpu = {n: gpu_process_check([p.pid]) for n, p in zip(names, procs)}
+        processes = {n: inventory(p.pid) for n, p in zip(names, procs)}
+        scopes = {n: browser_scopes(rows) for n, rows in processes.items()}
+        reported = time.monotonic_ns() + WINDOW_REPORT_NS
+        windows = {n: await_window(traces[n], reported) for n in names} if measurement else {}
         instances = []
         for name, group, p in zip(names, groups, procs):
             summary = summarize(series[name])
@@ -492,7 +564,8 @@ def main():
                 'gpu': {k: v for k, v in gpu_use.items() if k != 'pids'},
                 'missing_roles': missing,
                 'browser_scope': scopes[name],
-                'fps': trace_rates(traces[name], offsets0[name], offsets1[name], summary['seconds']),
+                'fps': instance_fps(trace_rates(traces[name], offsets0[name], offsets1[name],
+                                                summary['seconds']), group, windows.get(name)),
                 'gpu_process': gpu[name],
                 'processes': processes[name],
                 'hardware': bool(gpu[name]) and all(g['hardware'] for g in gpu[name])})
@@ -501,8 +574,7 @@ def main():
             'scenario': args.scenario, 'project': str(args.project.resolve()),
             'build': str(build), 'cef_runtime': str(args.cef_runtime.resolve()),
             'warmup_s': args.warmup, 'measure_s': args.measure,
-            'sha256': subprocess.check_output(['sha256sum', str(build / 'wallarium'),
-                                               str(build / 'wlr-cef-helper')], text=True).splitlines(),
+            'sha256': sha256,
             'kwin_version': subprocess.run(['kwin_wayland', '--version'], capture_output=True,
                                            text=True).stdout.strip(),
             'cpus': os.cpu_count(), 'loadavg_start': Path('/proc/loadavg').read_text().strip(),
@@ -517,6 +589,13 @@ def main():
                   f'attach/presented {fps["attach_per_s"]:.1f}/{fps["presented_per_s"]:.1f} per s, '
                   f'missing {inst["missing_roles"]}, GPU {inst["gpu"]} {inst["total"]["gpu"]}',
                   flush=True)
+            if 'trace_presented_per_s' in fps:
+                print(f'    presented per s: engine {number(fps.get("engine_presented_per_s"))}, '
+                      f'trace {fps["trace_presented_per_s"]:.1f}, engine window '
+                      f'{fps["engine_window"]}', flush=True)
+            for output, rates in fps.get('outputs', {}).items():
+                print(f'    {output:28} engine presented {rates["presented"]} '
+                      f'({rates["presented_per_s"]:.1f} per s)', flush=True)
             for surface, rates in fps['surfaces'].items():
                 print(f'    {surface:28} attach/presented {rates["attach_per_s"]:.1f}/'
                       f'{rates["presented_per_s"]:.1f} per s over {rates["connections"]} '
@@ -532,9 +611,15 @@ def main():
         wrong = {inst['output']: [(s['pid'], s['unit'] or s['cgroup']) for s in inst['browser_scope']]
                  for inst in instances
                  if len(inst['browser_scope']) != 1 or inst['browser_scope'][0]['unit'] is None}
+        failures = []
         if wrong:
-            raise SystemExit('FAIL: an instance needs exactly one browser, in a wlr-web scope; '
-                             f'found {wrong}')
+            failures.append('FAIL: an instance needs exactly one browser, in a wlr-web scope; '
+                            f'found {wrong}')
+        unmeasured = {name: failure for name, (_, failure) in windows.items() if failure}
+        if unmeasured:
+            failures.append(f'FAIL: engine window {unmeasured}')
+        if failures:
+            raise SystemExit('\n'.join(failures))
     finally:
         try:
             left = stop_engines(procs, known, STOP_SECONDS)

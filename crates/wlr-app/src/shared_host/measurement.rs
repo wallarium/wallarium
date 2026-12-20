@@ -1,5 +1,5 @@
 //! Opt-in counters and bounded actual-present timestamps; no rendering authority.
-use super::{Totals, invalid};
+use super::{Totals, canvas::CanvasId, invalid, producer::GroupProducer};
 use crate::{measurement::Clock, scene_producer::SceneProducer};
 use serde_json::{Value, json};
 use std::{
@@ -18,12 +18,10 @@ use wlr_platform::{
 };
 use wlr_render::{RenderError, shared_scene::Publication};
 
-const WARMUP_NS: u64 = 30_000_000_000;
-const OBSERVATION_NS: u64 = 120_000_000_000;
 const EXPORT_BYTES: usize = 4 << 20;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct Script {
+pub(super) struct Script {
     generation: u64,
     configuration_revision: u64,
     transaction_revision: u64,
@@ -32,18 +30,36 @@ struct Script {
     published: bool,
 }
 
-/// A source configuration observation sampled after update and before preparation.
-/// Animation transaction and historical publication flags are diagnostics only.
+/// The source identity an output's canvas shows, sampled after update and
+/// before preparation. A Scene shows one renderer to every output; a Web
+/// source shows each output the view of its viewport.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) struct Source {
-    renderer: u64,
-    identity: Option<SourceIdentity>,
-    script: Option<Script>,
+pub(super) enum Source {
+    /// Animation transaction and historical publication flags are diagnostics only.
+    Scene {
+        renderer: u64,
+        identity: Option<SourceIdentity>,
+        script: Option<Script>,
+    },
+    /// The identity of the paint of the view (`WebProducer::measurement_source`).
+    Web(SourceIdentity),
 }
 
 impl Source {
-    pub(super) fn capture(producer: &SceneProducer) -> Self {
-        Self {
+    /// The identity `canvas` of `producer` shows; `None` for a Video, which
+    /// is not measured, and for a Web canvas without an attributable paint.
+    pub(super) fn capture(producer: &GroupProducer, canvas: CanvasId) -> Option<Self> {
+        match producer {
+            GroupProducer::Scene(scene) => Some(Self::scene(scene)),
+            GroupProducer::Web(web) => web
+                .measurement_source(canvas)
+                .ok()
+                .map(|(identity, _)| Self::Web(identity)),
+            GroupProducer::Video(_) => None,
+        }
+    }
+    fn scene(producer: &SceneProducer) -> Self {
+        Self::Scene {
             renderer: producer.measurement_renderer_generation(),
             identity: producer.measurement_source_identity(),
             script: producer.measurement_script_binding().map(|binding| Script {
@@ -57,33 +73,65 @@ impl Source {
         }
     }
     fn healthy(self) -> bool {
-        self.renderer != 0
-            && self.identity.is_some()
-            && self
-                .script
-                .is_none_or(|script| script.ready && !script.degraded)
+        match self {
+            Self::Scene {
+                renderer,
+                identity,
+                script,
+            } => {
+                renderer != 0
+                    && identity.is_some()
+                    && script.is_none_or(|script| script.ready && !script.degraded)
+            }
+            Self::Web(_) => true,
+        }
     }
     fn matches(self, other: Self) -> bool {
+        let configuration = |script: Option<Script>| {
+            script.map(|script| (script.generation, script.configuration_revision))
+        };
         self.healthy()
             && other.healthy()
-            && self.renderer == other.renderer
-            && self.identity == other.identity
-            && self
-                .script
-                .map(|script| (script.generation, script.configuration_revision))
-                == other
-                    .script
-                    .map(|script| (script.generation, script.configuration_revision))
+            && match (self, other) {
+                (
+                    Self::Scene {
+                        renderer,
+                        identity,
+                        script,
+                    },
+                    Self::Scene {
+                        renderer: other_renderer,
+                        identity: other_identity,
+                        script: other_script,
+                    },
+                ) => {
+                    renderer == other_renderer
+                        && identity == other_identity
+                        && configuration(script) == configuration(other_script)
+                }
+                (Self::Web(identity), Self::Web(other)) => identity == other,
+                (Self::Scene { .. }, Self::Web(_)) | (Self::Web(_), Self::Scene { .. }) => false,
+            }
     }
     fn json(self) -> Value {
-        let identity = match self.identity {
+        let (renderer, identity, script) = match self {
+            Self::Scene {
+                renderer,
+                identity,
+                script,
+            } => (renderer, identity, script),
+            Self::Web(identity) => {
+                return json!({"source":crate::measurement::source_json(identity)});
+            }
+        };
+        let identity = match identity {
             Some(SourceIdentity::Scene { session, revision }) => {
                 json!({"kind":"scene","session":session,"configuration_revision":revision})
             }
             _ => json!({"status":"UNKNOWN"}),
         };
-        json!({"renderer_generation":self.renderer,"source":identity,
-            "script_observation":self.script.map(|script| json!({
+        json!({"renderer_generation":renderer,"source":identity,
+            "script_observation":script.map(|script| json!({
                 "generation":script.generation,"configuration_revision":script.configuration_revision,
                 "transaction_revision_diagnostic":script.transaction_revision,"ready":script.ready,
                 "degraded":script.degraded,"historically_published_diagnostic":script.published,
@@ -507,7 +555,8 @@ impl Probe {
 #[derive(Clone, Copy)]
 struct Endpoint {
     bracket: ReadBracket,
-    source: Source,
+    /// The identity each output's canvas showed at this read.
+    sources: [Option<Source>; 4],
     totals: Totals,
     uploads: Option<u64>,
     outputs: [Snapshot; 4],
@@ -526,7 +575,8 @@ impl Endpoint {
     }
     fn json(self, count: usize) -> Value {
         json!({"before_ns":self.bracket.before().ns(),"after_ns":self.bracket.after().ns(),
-            "source_binding":self.source.json(),"source_counters":{
+            "source_bindings":self.sources[..count].iter().map(|source| source.map(Source::json)).collect::<Vec<_>>(),
+            "source_counters":{
                 "services":self.totals.services,"productions":self.totals.productions,
                 "effect_passes":self.totals.effect_passes,"particle_snapshots":self.totals.particle_snapshots,
                 "source_uploads":self.uploads,"scene_compositions":self.totals.compositions,
@@ -555,47 +605,99 @@ fn snapshot_json(snapshot: &Snapshot) -> Value {
         "last_actual_present":snapshot.last_present.map(present_json),"loss":loss_json(snapshot.loss)})
 }
 
-#[derive(Default)]
+/// The shortest and longest window a caller may request.
+const WINDOW_NS: std::ops::RangeInclusive<u64> = 1_000_000_000..=3_600_000_000_000;
+/// How late after its requested bound an endpoint read may begin.
+const ENDPOINT_LATENESS_NS: u64 = 250_000_000;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Phase {
+    Start,
+    End,
+}
+
+impl Phase {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Start => "start",
+            Self::End => "end",
+        }
+    }
+}
+
+/// The caller's CLOCK_MONOTONIC window `[start, end]` and the endpoints
+/// captured for it.
 struct Window {
-    warmup: Option<MonotonicStamp>,
-    start: Option<ReadBracket>,
-    end: Option<ReadBracket>,
+    requested: [u64; 2],
+    start: Option<Endpoint>,
+    end: Option<Endpoint>,
 }
 
 impl Window {
-    fn due(&self, now: MonotonicStamp) -> Option<&'static str> {
-        if self.end.is_some() {
-            return None;
-        }
-        if let Some(start) = self.start {
-            (now.domain() == start.after().domain()
-                && now
-                    .ns()
-                    .checked_sub(start.after().ns())
-                    .is_some_and(|span| span >= OBSERVATION_NS))
-            .then_some("end")
-        } else {
-            self.warmup
-                .filter(|warmup| {
-                    now.domain() == warmup.domain()
-                        && now
-                            .ns()
-                            .checked_sub(warmup.ns())
-                            .is_some_and(|span| span >= WARMUP_NS)
-                })
-                .map(|_| "start")
+    fn new(requested: [u64; 2]) -> Self {
+        Self {
+            requested,
+            start: None,
+            end: None,
         }
     }
+    /// The endpoint a read beginning at `now` captures: "start" at the first
+    /// read of a ready source at or after the requested start, then "end" at
+    /// the first read at or after the requested end. A completed window
+    /// never opens again.
+    fn due(&self, now: MonotonicStamp, ready: bool) -> Option<Phase> {
+        let [start, end] = self.requested;
+        match (self.start, self.end) {
+            (_, Some(_)) => None,
+            (Some(_), None) => (now.ns() >= end).then_some(Phase::End),
+            (None, None) => (ready && now.ns() >= start).then_some(Phase::Start),
+        }
+    }
+    /// The loss of a `phase` read beginning at `now` later than tolerated
+    /// after its requested bound: a late start shortens the window, a late
+    /// end exceeds it.
+    fn late(&self, phase: Phase, now: MonotonicStamp) -> Option<Fault> {
+        let (bound, fault) = match phase {
+            Phase::Start => (self.requested[0], Fault::ShortSpan),
+            Phase::End => (self.requested[1], Fault::SpanExceeded),
+        };
+        now.ns()
+            .checked_sub(bound)
+            .is_some_and(|late| late > ENDPOINT_LATENESS_NS)
+            .then_some(fault)
+    }
+}
+
+/// Each output's presents between the window's endpoints over the span
+/// they bound.
+fn window_json(start: Endpoint, end: Endpoint, count: usize) -> Value {
+    let (from, to) = (start.bracket.after().ns(), end.bracket.before().ns());
+    let span = to.checked_sub(from).filter(|span| *span != 0);
+    let outputs: Vec<_> = start.outputs[..count]
+        .iter()
+        .zip(&end.outputs[..count])
+        .enumerate()
+        .map(|(index, (before, after))| {
+            let presented = after
+                .counters
+                .presented
+                .checked_sub(before.counters.presented);
+            let per_s = presented
+                .zip(span)
+                .map(|(presented, span)| presented as f64 * 1e9 / span as f64);
+            json!({"index":index,"presented":presented,"per_s":per_s})
+        })
+        .collect();
+    json!({"start_ns":from,"end_ns":to,"span_ns":span,"outputs":outputs})
 }
 
 pub(super) struct Run {
     clock: Clock,
     binding: String,
+    deadline: Duration,
     outputs: Vec<Output>,
     window: Window,
     baseline: Option<Endpoint>,
-    start: Option<Endpoint>,
-    end: Option<Endpoint>,
     retained: Vec<Vec<u64>>,
     loss: Loss,
     next_poll: Instant,
@@ -604,7 +706,15 @@ pub(super) struct Run {
 }
 
 impl Run {
-    pub(super) fn new(binding: &str, count: usize) -> Result<Self, RenderError> {
+    /// A run over `count` outputs measuring the CLOCK_MONOTONIC `window`
+    /// `[start, end]`, which spans 1..=3600 seconds and ends within
+    /// `deadline` of now.
+    pub(super) fn new(
+        binding: &str,
+        count: usize,
+        window: [u64; 2],
+        deadline: Duration,
+    ) -> Result<Self, RenderError> {
         if binding.len() != 64
             || !binding
                 .bytes()
@@ -614,19 +724,37 @@ impl Run {
                 "measurement source binding must be 64 lowercase hexadecimal digits",
             ));
         }
+        let [start, end] = window;
+        if !end
+            .checked_sub(start)
+            .is_some_and(|span| WINDOW_NS.contains(&span))
+        {
+            return Err(invalid("measurement window must span 1..=3600 seconds"));
+        }
         let clock = crate::measurement::kernel_clock()
             .map_err(|error| invalid(&format!("measurement kernel clock: {error:#}")))?;
+        let now = clock
+            .read()
+            .map_err(|fault| invalid(&format!("measurement clock read: {fault:?}")))?;
+        if u64::try_from(deadline.as_nanos())
+            .ok()
+            .and_then(|deadline| now.ns().checked_add(deadline))
+            .is_none_or(|limit| end > limit)
+        {
+            return Err(invalid(
+                "measurement window must end within the run deadline",
+            ));
+        }
         let outputs = (0..count)
             .map(|_| Output::new(clock))
             .collect::<Result<_, _>>()?;
         Ok(Self {
             clock,
             binding: binding.into(),
+            deadline,
             outputs,
-            window: Window::default(),
+            window: Window::new(window),
             baseline: None,
-            start: None,
-            end: None,
             retained: Vec::new(),
             loss: Loss::default(),
             next_poll: Instant::now(),
@@ -634,11 +762,13 @@ impl Run {
             stages: std::array::from_fn(|_| StageDuration::default()),
         })
     }
-    pub(super) fn begin_stage(&self, source: Source) -> StageStart {
+    /// Times a source stage of `producer`. A Web source has no one identity
+    /// for its views, so its stages carry none.
+    pub(super) fn begin_stage(&self, producer: &GroupProducer) -> StageStart {
         StageStart {
             before: self.clock.read(),
             context: StageContext {
-                source_before_call: Some(source),
+                source_before_call: producer.scene().map(Source::scene),
                 render_sample: None,
                 lane_lifetime: None,
                 surface_generation: None,
@@ -656,10 +786,10 @@ impl Run {
                 "acquire":trace.stages[OutputStage::Acquire as usize].json(),
                 "present":trace.stages[OutputStage::Present as usize].json()})
         }).collect();
-        json!({"scope":"lifetime returned calls, including errors; not the 120 second observation window",
+        json!({"scope":"lifetime returned calls, including errors; not the requested window",
             "clock_domain":crate::measurement::domain_json(self.clock.domain()),
             "boundary":"CPU elapsed across existing calls; includes internal waits, not GPU execution time or scanout",
-            "missing_source":"null means no prepared source is available for that call",
+            "missing_source":"null means no prepared source is available for that call or the source has no one identity: Web is per view",
             "update":self.stages[SourceStage::Update as usize].json(),
             "prepare_layers":self.stages[SourceStage::PrepareLayers as usize].json(),"outputs":outputs})
     }
@@ -668,23 +798,29 @@ impl Run {
     }
     pub(super) fn member_lost(&mut self, index: usize) {
         self.outputs[index].count(|counts| &mut counts.member_losses);
-        if self.end.is_none() {
+        if self.window.end.is_none() {
             lose(&mut self.loss, Fault::IdentityChanged);
         }
     }
-    pub(super) fn poll(&mut self, producer: &SceneProducer, totals: &Totals) {
-        if self.end.is_some() || Instant::now() < self.next_poll {
+    /// Reads an endpoint at most every 10 ms. `sources`: the identity each
+    /// output's canvas shows; `uploads`: the source's upload count.
+    pub(super) fn poll(
+        &mut self,
+        sources: [Option<Source>; 4],
+        uploads: Option<u64>,
+        totals: &Totals,
+    ) {
+        if self.window.end.is_some() || Instant::now() < self.next_poll {
             return;
         }
         self.next_poll = Instant::now() + Duration::from_millis(10);
-        let capture = self.capture(producer, totals);
-        let endpoint = match capture {
-            Ok(endpoint) => endpoint,
-            Err(fault) => {
-                lose(&mut self.loss, fault);
-                return;
-            }
-        };
+        match self.capture(sources, uploads, totals) {
+            Ok(endpoint) => self.observe(endpoint),
+            Err(fault) => lose(&mut self.loss, fault),
+        }
+    }
+
+    fn observe(&mut self, endpoint: Endpoint) {
         if self.latest.is_some_and(|previous| {
             previous.bracket.after().domain() != endpoint.bracket.before().domain()
                 || previous.bracket.after().ns() > endpoint.bracket.before().ns()
@@ -701,70 +837,65 @@ impl Run {
                 lose(&mut self.loss, fault);
             }
         } else if ready {
-            self.window.warmup = Some(endpoint.bracket.after());
             self.baseline = Some(endpoint);
         }
-        if let Some(phase) = self.window.due(endpoint.bracket.before()) {
-            if phase == "start" {
-                self.window.start = Some(endpoint.bracket);
-                self.start = Some(endpoint);
-                self.emit_phase("start", endpoint, None);
-            } else {
-                let start = self.start.expect("end follows captured start");
-                if endpoint
-                    .bracket
-                    .before()
-                    .ns()
-                    .checked_sub(start.bracket.after().ns())
-                    .is_none_or(|span| span < OBSERVATION_NS)
-                {
-                    lose(&mut self.loss, Fault::ShortSpan);
-                }
-                self.retained = self
-                    .outputs
-                    .iter()
-                    .map(|output| {
-                        let trace = output.trace.lock().expect("measurement counters poisoned");
-                        trace
-                            .stamps
-                            .iter()
-                            .copied()
-                            .filter(|stamp| {
-                                *stamp >= start.bracket.after().ns()
-                                    && *stamp <= endpoint.bracket.before().ns()
-                            })
-                            .collect()
-                    })
-                    .collect();
-                for (index, stamps) in self.retained.iter().enumerate() {
-                    let before = start.outputs[index].counters;
-                    let after = endpoint.outputs[index].counters;
-                    if after
-                        .values()
-                        .into_iter()
-                        .zip(before.values())
-                        .any(|(after, before)| after < before)
-                    {
-                        lose(&mut self.loss, Fault::CounterReset);
-                    }
-                    if after.presented.checked_sub(before.presented) != Some(stamps.len() as u64) {
-                        // A cross-thread commit straddling an endpoint cannot be
-                        // silently aligned to the timestamp-selected window.
-                        lose(&mut self.loss, Fault::CountMismatch);
-                    }
-                }
-                self.window.end = Some(endpoint.bracket);
-                self.end = Some(endpoint);
-                self.emit_phase("end", endpoint, Some(start));
-            }
+        let now = endpoint.bracket.before();
+        let Some(phase) = self.window.due(now, ready) else {
+            return;
+        };
+        if let Some(fault) = self.window.late(phase, now) {
+            lose(&mut self.loss, fault);
         }
+        if phase == Phase::End {
+            let start = self.window.start.expect("end follows captured start");
+            self.retained = self
+                .outputs
+                .iter()
+                .map(|output| {
+                    let trace = output.trace.lock().expect("measurement counters poisoned");
+                    trace
+                        .stamps
+                        .iter()
+                        .copied()
+                        .filter(|stamp| {
+                            *stamp >= start.bracket.after().ns()
+                                && *stamp <= endpoint.bracket.before().ns()
+                        })
+                        .collect()
+                })
+                .collect();
+            for (index, stamps) in self.retained.iter().enumerate() {
+                let before = start.outputs[index].counters;
+                let after = endpoint.outputs[index].counters;
+                if after
+                    .values()
+                    .into_iter()
+                    .zip(before.values())
+                    .any(|(after, before)| after < before)
+                {
+                    lose(&mut self.loss, Fault::CounterReset);
+                }
+                if after.presented.checked_sub(before.presented) != Some(stamps.len() as u64) {
+                    // A cross-thread commit straddling an endpoint cannot be
+                    // silently aligned to the timestamp-selected window.
+                    lose(&mut self.loss, Fault::CountMismatch);
+                }
+            }
+            self.window.end = Some(endpoint);
+        } else {
+            self.window.start = Some(endpoint);
+        }
+        self.emit_phase(phase);
     }
 
-    fn capture(&self, producer: &SceneProducer, totals: &Totals) -> Result<Endpoint, Fault> {
+    fn capture(
+        &self,
+        sources: [Option<Source>; 4],
+        uploads: Option<u64>,
+        totals: &Totals,
+    ) -> Result<Endpoint, Fault> {
         let before = self.clock.read()?;
         let totals = *totals;
-        let source = Source::capture(producer);
-        let uploads = producer.source_upload_count();
         // Freeze all dedicated measurement counters through the closing read.
         // Capture never enters a desired/native gate. Output commits acquire
         // these short locks only after their GPU call has returned.
@@ -785,47 +916,61 @@ impl Run {
         drop(guards);
         Ok(Endpoint {
             bracket,
-            source,
+            sources,
             totals,
             uploads,
             outputs,
         })
     }
 
-    pub(super) fn final_source(&mut self, producer: &SceneProducer, totals: &Totals) {
-        match self.capture(producer, totals) {
+    pub(super) fn final_source(
+        &mut self,
+        sources: [Option<Source>; 4],
+        uploads: Option<u64>,
+        totals: &Totals,
+    ) {
+        match self.capture(sources, uploads, totals) {
             Ok(endpoint) => self.latest = Some(endpoint),
             Err(fault) => lose(&mut self.loss, fault),
         }
     }
 
-    fn emit_phase(&mut self, phase: &str, endpoint: Endpoint, start: Option<Endpoint>) {
-        let output_loss = endpoint.outputs[..self.outputs.len()]
+    fn phase_json(&self, phase: Phase) -> Value {
+        let count = self.outputs.len();
+        let (endpoint, start) = match phase {
+            Phase::Start => (self.window.start, None),
+            Phase::End => (self.window.end, self.window.start),
+        };
+        let endpoint = endpoint.expect("a phase is reported once its endpoint is captured");
+        let output_loss = endpoint.outputs[..count]
             .iter()
             .any(|output| output.loss.first_fault.is_some() || output.loss.count_overflow);
-        let value = json!({"schema":1,"event":"shared-mirror-measurement","phase":phase,
+        json!({"schema":1,"event":"shared-mirror-measurement","phase":phase.name(),
             "status":if self.loss.first_fault.is_some() || self.loss.count_overflow || output_loss { "UNKNOWN" } else { "UNVERIFIED_REQUIRE_EXTERNAL_BINDING" },
             "source_binding_label":self.binding,"source_binding_label_kind":"supplied manifest label; not ELF/source proof",
             "clock_domain":crate::measurement::domain_json(self.clock.domain()),
-            "warmup_started_ns":self.window.warmup.map(MonotonicStamp::ns),
-            "warmup_seconds_required":30,"observation_seconds_required":120,"max_run_seconds":180,
-            "endpoint":endpoint.json(self.outputs.len()),"start_endpoint":start.map(|endpoint| endpoint.json(self.outputs.len())),
-            "submission_timestamps_ns":if phase == "end" { Some(&self.retained) } else { None },
+            "requested_window_ns":self.window.requested,"deadline_seconds":self.deadline.as_secs_f64(),
+            "endpoint":endpoint.json(count),"start_endpoint":start.map(|endpoint| endpoint.json(count)),
+            "window":start.map(|start| window_json(start, endpoint, count)),
+            "submission_timestamps_ns":if phase == Phase::End { Some(&self.retained) } else { None },
             "loss":loss_json(self.loss),"retirement":"NOT_YET_OBSERVED; process retained until explicit bounded deadline",
             "scanout":"UNKNOWN","first_valid_image":"UNKNOWN_REQUIRE_EXTERNAL_QUALITY",
             "external_resource_window_alignment":"UNKNOWN_REQUIRE_OBSERVER_BINDING",
-            "submission_gap_quantiles":"UNKNOWN_UNTIL_RETIREMENT"});
-        if let Err(error) = emit_bounded(value) {
+            "submission_gap_quantiles":"UNKNOWN_UNTIL_RETIREMENT"})
+    }
+
+    fn emit_phase(&mut self, phase: Phase) {
+        if let Err(error) = emit_bounded(self.phase_json(phase)) {
             lose(&mut self.loss, Fault::ControlIo);
             eprintln!("shared measurement export failed: {error}");
         }
     }
 
     pub(super) fn finish(mut self, retired: bool) {
-        if self.start.is_none() {
+        if self.window.start.is_none() {
             lose(&mut self.loss, Fault::MissingStart);
         }
-        if self.end.is_none() {
+        if self.window.end.is_none() {
             lose(&mut self.loss, Fault::MissingEnd);
         }
         if !retired {
@@ -839,7 +984,7 @@ impl Run {
         if retired && retired_at.is_none() {
             lose(&mut self.loss, Fault::CaptureFailed);
         }
-        let output_loss = self.end.is_some_and(|end| {
+        let output_loss = self.window.end.is_some_and(|end| {
             end.outputs[..self.outputs.len()]
                 .iter()
                 .any(|output| output.loss.first_fault.is_some() || output.loss.count_overflow)
@@ -873,8 +1018,8 @@ impl Run {
             "status":if invalid { "UNKNOWN" } else { "UNVERIFIED_REQUIRE_EXTERNAL_BINDING" },
             "source_binding_label":self.binding,"source_binding_label_kind":"supplied manifest label; not ELF/source proof",
             "clock_domain":crate::measurement::domain_json(self.clock.domain()),"retired_at_ns":retired_at.map(MonotonicStamp::ns),
-            "start_bracket":self.start.map(|endpoint| [endpoint.bracket.before().ns(),endpoint.bracket.after().ns()]),
-            "end_bracket":self.end.map(|endpoint| [endpoint.bracket.before().ns(),endpoint.bracket.after().ns()]),
+            "start_bracket":self.window.start.map(|endpoint| [endpoint.bracket.before().ns(),endpoint.bracket.after().ns()]),
+            "end_bracket":self.window.end.map(|endpoint| [endpoint.bracket.before().ns(),endpoint.bracket.after().ns()]),
             "submission_gap_quantiles_not_scanout":quantiles,"loss":loss_json(self.loss),
             "final_diagnostic_source_snapshot":self.latest.map(|endpoint| endpoint.json(self.outputs.len())),
             "final_diagnostic_outputs":final_outputs,
@@ -887,12 +1032,11 @@ impl Run {
     }
 }
 
+/// Each output's canvas keeps showing the identity it showed at `before`,
+/// and its last present shows that identity.
 fn validate_continuity(before: Endpoint, after: Endpoint, count: usize) -> Result<(), Fault> {
     if before.bracket.after().domain() != after.bracket.before().domain() {
         return Err(Fault::ClockDomain);
-    }
-    if !before.source.matches(after.source) {
-        return Err(Fault::IdentityChanged);
     }
     if after
         .source_values()
@@ -909,8 +1053,12 @@ fn validate_continuity(before: Endpoint, after: Endpoint, count: usize) -> Resul
     {
         return Err(Fault::CounterReset);
     }
-    let current_source = after.source;
-    for (before, after) in before.outputs[..count].iter().zip(&after.outputs[..count]) {
+    for index in 0..count {
+        let current = match (before.sources[index], after.sources[index]) {
+            (Some(old), Some(current)) if old.matches(current) => current,
+            _ => return Err(Fault::IdentityChanged),
+        };
+        let (before, after) = (&before.outputs[index], &after.outputs[index]);
         let old = before.last_present.ok_or(Fault::CaptureFailed)?;
         let new = after.last_present.ok_or(Fault::CaptureFailed)?;
         if after.retired
@@ -920,7 +1068,7 @@ fn validate_continuity(before: Endpoint, after: Endpoint, count: usize) -> Resul
             || new.generation != after.generation
             || old.lifetime != new.lifetime
             || old.generation != new.generation
-            || !current_source.matches(new.source)
+            || !current.matches(new.source)
             || !old.source.matches(new.source)
         {
             return Err(Fault::IdentityChanged);
@@ -962,19 +1110,26 @@ fn retain_stamp(stamps: &mut Vec<u64>, stamp: u64) -> Result<(), Fault> {
     Ok(())
 }
 
+/// Every output's canvas shows a healthy identity, and the output's last
+/// present on its current surface showed that identity.
 fn ready(endpoint: Endpoint, count: usize, domain: ClockDomain) -> bool {
-    endpoint.source.healthy()
-        && endpoint.uploads.is_some()
-        && endpoint.outputs[..count].iter().all(|output| {
-            !output.retired
-                && output.last_present.is_some_and(|last| {
-                    last.source.matches(endpoint.source)
-                        && last.lifetime == output.lifetime
-                        && last.generation == output.generation
-                        && output.visual == Some(last.visual)
-                        && last.stamp.domain() == domain
+    endpoint.uploads.is_some()
+        && endpoint.outputs[..count]
+            .iter()
+            .zip(endpoint.sources)
+            .all(|(output, source)| {
+                source.is_some_and(|source| {
+                    source.healthy()
+                        && !output.retired
+                        && output.last_present.is_some_and(|last| {
+                            last.source.matches(source)
+                                && last.lifetime == output.lifetime
+                                && last.generation == output.generation
+                                && output.visual == Some(last.visual)
+                                && last.stamp.domain() == domain
+                        })
                 })
-        })
+            })
 }
 
 fn emit_bounded(value: Value) -> anyhow::Result<()> {
@@ -990,374 +1145,5 @@ fn emit_bounded(value: Value) -> anyhow::Result<()> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn domain() -> ClockDomain {
-        ClockDomain {
-            boot_id: [1; 16],
-            namespace_dev: 2,
-            namespace_ino: 3,
-            monotonic_offset_ns: 0,
-            boottime_offset_ns: 0,
-        }
-    }
-    fn stamp(ns: u64) -> MonotonicStamp {
-        MonotonicStamp::from_clock_monotonic_ns(domain(), ns)
-    }
-
-    /// An independent output's probe reports nothing before the surface
-    /// is bound and the source known; then a submission bound to the visual
-    /// and source identity, and an endpoint carrying the source's uploads that
-    /// refuses a source whose identity changed since the presented frame.
-    #[test]
-    fn probe_answers_the_measured_run_like_the_window_presenter() {
-        let mut probe = Probe::new(Clock::synthetic(domain()));
-        let renderer = probe.renderer_generation().expect("no overflow");
-        let scene = SourceIdentity::Scene {
-            session: renderer,
-            revision: 0,
-        };
-        let native = NativeCounters {
-            attempts: 3,
-            successful_submissions: 2,
-            source_uploads: 0,
-            updates: 4,
-        };
-        let current = |identity: SourceIdentity| move |_: u64| Ok::<_, Fault>((identity, 7_u64));
-        probe.submitted();
-        assert!(probe.submission().is_none(), "no visual, no source yet");
-        assert!(matches!(
-            probe.endpoint(native, current(scene)),
-            Err(Fault::CaptureFailed)
-        ));
-        let visual = VisualBinding {
-            connection_generation: 1,
-            surface_generation: 1,
-            geometry_revision: 1,
-            size: wlr_platform::SurfaceSize {
-                physical: wlr_platform::PhysicalSize {
-                    width: 640,
-                    height: 480,
-                },
-                css_size: [640, 480],
-                scale120: 120,
-            },
-        };
-        probe.visual(visual);
-        probe.observed(Ok(scene));
-        probe.submitted();
-        let submission = probe.submission().expect("submitted frame");
-        assert_eq!(submission.identity.visual, visual);
-        assert_eq!(submission.identity.source, scene);
-        assert_eq!(submission.identity.renderer_generation, renderer);
-        let endpoint = probe
-            .endpoint(native, current(scene))
-            .expect("endpoint of the presented source");
-        assert_eq!(
-            endpoint.counters(),
-            NativeCounters {
-                source_uploads: 7,
-                ..native
-            }
-        );
-        let changed = SourceIdentity::Scene {
-            session: renderer,
-            revision: 1,
-        };
-        assert!(matches!(
-            probe.endpoint(native, current(changed)),
-            Err(Fault::IdentityChanged)
-        ));
-        // A source that cannot claim an identity (scripts) clears it.
-        probe.observed(Err(Fault::CaptureFailed));
-        probe.submitted();
-        assert!(probe.submission().is_none());
-    }
-    fn source() -> Source {
-        Source {
-            renderer: 9,
-            identity: Some(SourceIdentity::Scene {
-                session: 5,
-                revision: 0,
-            }),
-            script: Some(Script {
-                generation: 5,
-                configuration_revision: 0,
-                transaction_revision: 1,
-                ready: true,
-                degraded: false,
-                published: false,
-            }),
-        }
-    }
-    fn endpoint(source: Source) -> Endpoint {
-        let visual = VisualBinding {
-            connection_generation: 1,
-            surface_generation: 1,
-            geometry_revision: 1,
-            size: wlr_platform::SurfaceSize {
-                physical: wlr_platform::PhysicalSize {
-                    width: 640,
-                    height: 480,
-                },
-                css_size: [640, 480],
-                scale120: 120,
-            },
-        };
-        let present = Present {
-            stamp: stamp(9),
-            source,
-            visual,
-            lifetime: 1,
-            generation: 1,
-            render_sample: [9, 1],
-        };
-        let mut outputs = [Snapshot::default(); 4];
-        outputs[0] = Snapshot {
-            counters: Counters {
-                acquire_attempts: 1,
-                queue_submissions: 1,
-                presented: 1,
-                ..Counters::default()
-            },
-            visual: Some(visual),
-            first_present: Some(present),
-            last_present: Some(present),
-            lifetime: 1,
-            generation: 1,
-            ..Snapshot::default()
-        };
-        Endpoint {
-            bracket: ReadBracket::new(stamp(10), stamp(11)).expect("synthetic read bracket"),
-            source,
-            totals: Totals::default(),
-            uploads: Some(1),
-            outputs,
-        }
-    }
-
-    fn stage_start(before: u64, source: Option<Source>) -> StageStart {
-        StageStart {
-            before: Ok(stamp(before)),
-            context: StageContext {
-                source_before_call: source,
-                render_sample: Some([9, before]),
-                lane_lifetime: Some(7),
-                surface_generation: Some(3),
-            },
-        }
-    }
-
-    #[test]
-    fn stage_duration_keeps_max_call_context_and_reports_clock_and_overflow_loss() {
-        let mut duration = StageDuration::default();
-        duration.record(stage_start(10, Some(source())), Ok(stamp(20)));
-        let mut next = source();
-        next.renderer = 42;
-        duration.record(stage_start(30, Some(next)), Ok(stamp(100)));
-        assert_eq!(
-            (
-                duration.calls,
-                duration.samples,
-                duration.sum_ns,
-                duration.max_ns
-            ),
-            (2, 2, 80, 70)
-        );
-        let slowest = duration.slowest.expect("longest returned call retained");
-        assert_eq!(
-            (slowest.bracket.before().ns(), slowest.bracket.after().ns()),
-            (30, 100)
-        );
-        assert_eq!(slowest.context.source_before_call, Some(next));
-        assert_eq!(slowest.context.render_sample, Some([9, 30]));
-        assert_eq!(slowest.context.lane_lifetime, Some(7));
-        assert_eq!(slowest.context.surface_generation, Some(3));
-
-        let mut other_domain = domain();
-        other_domain.namespace_ino += 1;
-        duration.record(
-            stage_start(110, None),
-            Ok(MonotonicStamp::from_clock_monotonic_ns(other_domain, 120)),
-        );
-        assert_eq!(duration.loss.first_fault, Some(Fault::ClockDomain));
-        assert_eq!(
-            (duration.calls, duration.samples, duration.sum_ns),
-            (3, 2, 80)
-        );
-        duration.record(stage_start(130, None), Err(Fault::CaptureFailed));
-        assert_eq!(
-            (duration.calls, duration.samples, duration.loss.fault_count),
-            (4, 2, 2)
-        );
-        assert_eq!(duration.json()["status"], "UNKNOWN");
-
-        let mut overflow = StageDuration {
-            sum_ns: u64::MAX - 5,
-            ..StageDuration::default()
-        };
-        overflow.record(stage_start(10, None), Ok(stamp(20)));
-        assert_eq!(overflow.loss.first_fault, Some(Fault::CounterOverflow));
-        assert_eq!(
-            (overflow.calls, overflow.samples, overflow.sum_ns),
-            (1, 0, u64::MAX - 5)
-        );
-        assert!(
-            overflow.slowest.is_none(),
-            "overflow cannot publish a partial valid aggregate"
-        );
-        overflow.calls = u64::MAX;
-        overflow.record(stage_start(30, None), Ok(stamp(31)));
-        assert_eq!(overflow.calls, u64::MAX, "call counts never wrap");
-        assert_eq!(overflow.loss.fault_count, 2);
-    }
-
-    #[test]
-    fn lifetime_stage_diagnostics_remain_available_without_start_or_end() {
-        let clock = Clock::synthetic(domain());
-        let mut trace = Trace {
-            snapshot: Snapshot::default(),
-            stamps: Vec::new(),
-            stages: std::array::from_fn(|_| StageDuration::default()),
-        };
-        for (index, stage) in trace.stages.iter_mut().enumerate() {
-            // Acquisition has no prepared source; null must survive export.
-            let source = (index != OutputStage::Acquire as usize).then(source);
-            stage.record(stage_start(10, source), Ok(stamp(30 + index as u64)));
-        }
-        let mut run = Run {
-            clock,
-            binding: "0".repeat(64),
-            outputs: vec![Output {
-                clock,
-                trace: Arc::new(Mutex::new(trace)),
-            }],
-            window: Window::default(),
-            baseline: None,
-            start: None,
-            end: None,
-            retained: Vec::new(),
-            loss: Loss::default(),
-            next_poll: Instant::now(),
-            latest: None,
-            stages: std::array::from_fn(|_| StageDuration::default()),
-        };
-        for stage in &mut run.stages {
-            stage.record(stage_start(1, Some(source())), Ok(stamp(6)));
-        }
-        // Missing observation endpoints remain a measurement failure, while
-        // returned-call diagnostics retain their independently valid evidence.
-        lose(&mut run.loss, Fault::MissingStart);
-        lose(&mut run.loss, Fault::MissingEnd);
-        let diagnostics = run.stage_diagnostics();
-        for name in ["update", "prepare_layers"] {
-            assert_eq!(diagnostics[name]["returned_calls"], 1);
-            assert_eq!(diagnostics[name]["status"], "LIFETIME_DIAGNOSTIC_ONLY");
-        }
-        for name in ["compose", "acquire", "present"] {
-            assert_eq!(diagnostics["outputs"][0][name]["returned_calls"], 1);
-            assert_eq!(
-                diagnostics["outputs"][0][name]["status"],
-                "LIFETIME_DIAGNOSTIC_ONLY"
-            );
-        }
-        assert_eq!(diagnostics["outputs"][0]["output_index"], 0);
-        assert!(diagnostics["outputs"][0]["acquire"]["max_call"]["source_before_call"].is_null());
-        assert!(run.start.is_none() && run.end.is_none());
-        assert_eq!(run.loss.first_fault, Some(Fault::MissingStart));
-        assert_eq!(run.loss.fault_count, 2);
-    }
-
-    #[test]
-    fn warmup_and_observation_use_complete_conservative_read_brackets() {
-        let mut window = Window {
-            warmup: Some(stamp(10_000_000_000)),
-            ..Window::default()
-        };
-        assert_eq!(window.due(stamp(39_999_999_999)), None);
-        assert_eq!(window.due(stamp(40_000_000_000)), Some("start"));
-        // A slow three-second Start capture cannot enter the 120-second span.
-        window.start = Some(
-            ReadBracket::new(stamp(40_000_000_000), stamp(43_000_000_000)).expect("start bracket"),
-        );
-        assert_eq!(window.due(stamp(162_999_999_999)), None);
-        assert_eq!(window.due(stamp(163_000_000_000)), Some("end"));
-        window.end = Some(
-            ReadBracket::new(stamp(163_000_000_000), stamp(163_000_000_001)).expect("end bracket"),
-        );
-        assert_eq!(
-            window.due(stamp(170_000_000_000)),
-            None,
-            "completed windows never restart"
-        );
-    }
-
-    #[test]
-    fn healthy_observed_generation_cannot_substitute_for_last_actual_frame_binding() {
-        let original = source();
-        assert!(
-            ready(endpoint(original), 1, domain()),
-            "matching current and actually presented bindings may arm warmup"
-        );
-        let mut animated = original;
-        let script = animated.script.as_mut().expect("script diagnostic");
-        script.transaction_revision = 999;
-        script.published = true;
-        assert!(
-            original.matches(animated),
-            "animation transactions and historical publication are not configuration revisions"
-        );
-        let mut future = original;
-        future.identity = Some(SourceIdentity::Scene {
-            session: 6,
-            revision: 0,
-        });
-        future
-            .script
-            .as_mut()
-            .expect("script diagnostic")
-            .generation = 6;
-        let mut observed = endpoint(original);
-        observed.source = future;
-        assert!(future.healthy());
-        assert!(
-            !ready(observed, 1, domain()),
-            "current ready getter does not bind a retained old-generation frame"
-        );
-        assert_eq!(
-            validate_continuity(endpoint(original), observed, 1),
-            Err(Fault::IdentityChanged)
-        );
-        let mut changed_visual = endpoint(original);
-        changed_visual.outputs[0].generation = 2;
-        assert!(
-            !ready(changed_visual, 1, domain()),
-            "unpresented surface generation is not steady state"
-        );
-    }
-
-    #[test]
-    fn full_timestamp_storage_reports_loss_without_growing_or_truncating() {
-        let mut stamps = vec![1; MAX_SUBMISSION_STAMPS];
-        let fault =
-            retain_stamp(&mut stamps, 2).expect_err("bounded storage rejects one more event");
-        assert_eq!(fault, Fault::TimestampOverflow);
-        assert_eq!(stamps.len(), MAX_SUBMISSION_STAMPS);
-        assert!(stamps.iter().all(|stamp| *stamp == 1));
-        let mut loss = Loss::default();
-        lose(&mut loss, fault);
-        assert_eq!(loss.first_fault, Some(Fault::TimestampOverflow));
-        assert_eq!(loss.fault_count, 1);
-    }
-
-    #[test]
-    fn gap_statistics_use_exact_retained_gaps_and_reject_invalid_time_order() {
-        let value = quantiles_json(&[100, 110, 130, 160]);
-        assert_eq!(value["gap_count"], 3);
-        assert_eq!(value["p50_ns"], 20);
-        assert_eq!(value["p95_ns"], 30);
-        assert_eq!(value["p99_ns"], 30);
-        assert_eq!(quantiles_json(&[110, 100])["status"], "UNKNOWN");
-    }
-}
+#[path = "measurement_tests.rs"]
+mod tests;

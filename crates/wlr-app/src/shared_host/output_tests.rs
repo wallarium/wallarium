@@ -1034,7 +1034,14 @@ fn resuming_a_static_member_requests_one_frame_of_the_same_content() {
 
 /// A measured source with `outputs` slots and its first output's counters.
 fn measured_source(outputs: usize) -> (SharedSource, measurement::Output) {
-    let run = measurement::Run::new(&"a".repeat(64), outputs).expect("measurement run");
+    let now = crate::measurement::kernel_clock()
+        .expect("kernel clock")
+        .read()
+        .expect("clock read")
+        .ns();
+    let window = [now + 1_000_000_000, now + 2_000_000_000];
+    let run = measurement::Run::new(&"a".repeat(64), outputs, window, Duration::from_secs(60))
+        .expect("measurement run");
     let output = run.output(0);
     let core = SourceCore::new(super::super::source::SourceSetup {
         started: Instant::now(),

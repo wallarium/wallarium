@@ -382,7 +382,7 @@ impl Run {
     }
 }
 
-fn source_json(source: SourceIdentity) -> Value {
+pub(crate) fn source_json(source: SourceIdentity) -> Value {
     match source {
         SourceIdentity::Scene { session, revision } => {
             json!({"kind":"scene","session":session,"revision":revision})

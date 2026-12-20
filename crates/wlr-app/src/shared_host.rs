@@ -131,6 +131,7 @@ pub(crate) fn run_bounded<'start>(
     views: Vec<View>,
     duration: Duration,
     presentation_mode: crate::presentation::Mode,
+    measurement: Option<Measurement<'_>>,
 ) -> anyhow::Result<()> {
     run_outputs(
         start.into(),
@@ -138,7 +139,7 @@ pub(crate) fn run_bounded<'start>(
         preview_outputs(views),
         duration,
         presentation_mode,
-        None,
+        measurement,
     )
 }
 
@@ -150,6 +151,7 @@ pub(crate) fn run_background<'start>(
     views: Vec<BackgroundView>,
     duration: Duration,
     presentation_mode: crate::presentation::Mode,
+    measurement: Option<Measurement<'_>>,
 ) -> anyhow::Result<()> {
     run_outputs(
         start.into(),
@@ -157,42 +159,16 @@ pub(crate) fn run_background<'start>(
         background_outputs(views),
         duration,
         presentation_mode,
-        None,
+        measurement,
     )
 }
 
-pub(crate) fn run_measured<'start>(
-    start: impl Into<GroupStart<'start>>,
-    gpu: single::EarlyGpu,
-    views: Vec<View>,
-    mode: crate::presentation::Mode,
-    source_binding: &str,
-) -> anyhow::Result<()> {
-    run_outputs(
-        start.into(),
-        gpu,
-        preview_outputs(views),
-        Duration::from_secs(180),
-        mode,
-        Some(source_binding),
-    )
-}
-
-pub(crate) fn run_background_measured<'start>(
-    start: impl Into<GroupStart<'start>>,
-    gpu: single::EarlyGpu,
-    views: Vec<BackgroundView>,
-    mode: crate::presentation::Mode,
-    source_binding: &str,
-) -> anyhow::Result<()> {
-    run_outputs(
-        start.into(),
-        gpu,
-        background_outputs(views),
-        Duration::from_secs(180),
-        mode,
-        Some(source_binding),
-    )
+/// An opt-in measurement of a mirror run: the supplied source binding label
+/// and the caller's CLOCK_MONOTONIC window `[start, end]` in nanoseconds
+/// (decision `shared/mirror-measurement-window`).
+pub(crate) struct Measurement<'binding> {
+    pub(crate) binding: &'binding str,
+    pub(crate) window: [u64; 2],
 }
 
 /// Bench only: the unmodified host on synthetic vblank outputs.
@@ -283,23 +259,24 @@ fn run_outputs(
     outputs: Vec<OutputSpec>,
     duration: Duration,
     presentation_mode: crate::presentation::Mode,
-    measurement_binding: Option<&str>,
+    measurement: Option<Measurement<'_>>,
 ) -> anyhow::Result<()> {
-    if measurement_binding.is_some() {
-        validate_measurement_outputs(&outputs, duration)?;
-    } else {
-        validate_outputs(&outputs, duration)?;
-    }
+    validate_outputs(&outputs, duration)?;
     if start.management().is_some() {
         return Err(invalid("bounded mirror does not support managed scene activation").into());
     }
+    let measurement = measurement
+        .map(|Measurement { binding, window }| {
+            measurement::Run::new(binding, outputs.len(), window, duration)
+        })
+        .transpose()?;
     run_outputs_inner(
         start,
         gpu,
         outputs,
         Some(duration),
         presentation_mode,
-        measurement_binding,
+        measurement,
         None,
     )
 }
@@ -341,7 +318,7 @@ fn run_outputs_inner(
     outputs: Vec<OutputSpec>,
     duration: Option<Duration>,
     presentation_mode: crate::presentation::Mode,
-    measurement_binding: Option<&str>,
+    measurement: Option<measurement::Run>,
     managed: Option<Managed>,
 ) -> anyhow::Result<()> {
     let started = Instant::now();
@@ -364,9 +341,6 @@ fn run_outputs_inner(
             None,
         ),
     };
-    let measurement = measurement_binding
-        .map(|binding| measurement::Run::new(binding, outputs.len()))
-        .transpose()?;
     // Adapter selection precedes surfaces. Every surface must explicitly admit
     // this adapter and the common encoded UNORM format before source activation.
     let adapter = gpu.adapter()?;
@@ -426,19 +400,6 @@ fn validate_outputs(outputs: &[OutputSpec], duration: Duration) -> Result<(), Re
             .all(|output| matches!(output.mode, OutputMode::Background { .. })),
         duration,
     )
-}
-
-fn validate_measurement_outputs(
-    outputs: &[OutputSpec],
-    duration: Duration,
-) -> Result<(), RenderError> {
-    validate_common_outputs(outputs)?;
-    if duration != Duration::from_secs(180) || outputs.iter().any(|output| output.max_fps != 60) {
-        return Err(invalid(
-            "measured mirror requires a 180s deadline and cap60 on every output",
-        ));
-    }
-    Ok(())
 }
 
 fn validate_common_outputs(outputs: &[OutputSpec]) -> Result<(), RenderError> {
@@ -526,26 +487,6 @@ fn choose_supported_format(
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn measured_deadline_and_cap_are_explicit_and_do_not_relax_normal_probes() {
-        let view = View {
-            size: [640, 480],
-            max_fps: 60,
-        };
-        let outputs = preview_outputs(vec![view, view]);
-        assert!(validate_measurement_outputs(&outputs, Duration::from_secs(180)).is_ok());
-        assert!(validate_outputs(&outputs, Duration::from_secs(180)).is_err());
-        assert!(validate_measurement_outputs(&outputs, Duration::from_secs(20)).is_err());
-        let outputs = preview_outputs(vec![
-            view,
-            View {
-                max_fps: 120,
-                ..view
-            },
-        ]);
-        assert!(validate_measurement_outputs(&outputs, Duration::from_secs(180)).is_err());
-    }
 
     fn validate(views: &[View], duration: Duration) -> Result<(), RenderError> {
         validate_outputs(&preview_outputs(views.to_vec()), duration)

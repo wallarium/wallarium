@@ -152,11 +152,12 @@ Mirror preview explicitly shares one Scene or Video state across 2..4 independen
 windows, with an upper cap per view and a maximum duration of 20 seconds.
 Mirror background shows one Scene, Video or Web source on 1..4 explicit output
 names for at most 1 hour.
-Only mirror commands accept --measurement: all output caps must be 60, --duration
-is unavailable, and the explicit run deadline is 180 seconds. Supply a 64-digit
-lowercase --measurement-source-binding SHA256 manifest label; this label alone
-does not prove the running ELF/source. It observes after
-30 seconds warmup and at least 120 seconds between complete counter endpoints.
+Only Scene and Web mirrors accept --measurement START_NS:END_NS: a CLOCK_MONOTONIC
+window of 1..3600 seconds that ends within the run's --duration. Each output reports
+its successful present returns (not scanout) between the first read of a ready source
+at or after START_NS and the first read at or after END_NS, and per second over that span.
+Supply a 64-digit lowercase --measurement-source-binding SHA256 manifest label; this
+label alone does not prove the running ELF/source.
 This mode does not authorize or validate a performance comparison.
 
 Only the documented supported scene/image/effect/particle profile is accepted;
@@ -316,7 +317,7 @@ fn run_wallpaper_group(
     let mut mirror_screens = Vec::new();
     let mut duration = 10.0_f64;
     let mut duration_explicit = false;
-    let mut measurement = false;
+    let mut measurement_window = None;
     let mut measurement_source_binding = None;
     let mut forever = false;
     let mut fps = 30;
@@ -351,11 +352,6 @@ fn run_wallpaper_group(
             capture_text_snapshot = true;
             continue;
         }
-        if arg == "--measurement" {
-            anyhow::ensure!(is_mirror, "--measurement is only valid for mirror commands");
-            measurement = true;
-            continue;
-        }
         if arg == "--mute" {
             audio.mute = true;
             continue;
@@ -374,6 +370,10 @@ fn run_wallpaper_group(
             continue;
         }
         match arg.as_str() {
+            "--measurement" => {
+                anyhow::ensure!(is_mirror, "--measurement is only valid for mirror commands");
+                measurement_window = Some(parse_measurement_window(&value)?);
+            }
             "--measurement-source-binding" => {
                 measurement_source_binding = Some(value);
             }
@@ -507,30 +507,32 @@ fn run_wallpaper_group(
         capture_text_snapshot || text_font_aliases.is_empty(),
         "--text-font-alias requires --capture-text"
     );
-    anyhow::ensure!(
-        measurement || measurement_source_binding.is_none(),
-        "--measurement-source-binding requires --measurement"
-    );
-    if measurement {
-        let binding = measurement_source_binding
-            .as_deref()
-            .context("--measurement requires --measurement-source-binding SHA256")?;
-        anyhow::ensure!(
-            binding.len() == 64
-                && binding
-                    .bytes()
-                    .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte)),
-            "measurement source binding must be 64 lowercase hex digits"
-        );
-    }
+    let measurement_request = match (measurement_window, measurement_source_binding) {
+        (None, None) => None,
+        (None, Some(_)) => bail!("--measurement-source-binding requires --measurement"),
+        (Some(_), None) => bail!("--measurement requires --measurement-source-binding SHA256"),
+        (Some(window), Some(binding)) => {
+            anyhow::ensure!(
+                binding.len() == 64
+                    && binding
+                        .bytes()
+                        .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte)),
+                "measurement source binding must be 64 lowercase hex digits"
+            );
+            Some((binding, window))
+        }
+    };
+    let mirror_measurement =
+        measurement_request
+            .as_ref()
+            .map(|(binding, window)| shared_host::Measurement {
+                binding,
+                window: *window,
+            });
     if forever && duration_explicit {
         bail!("--forever and --duration cannot be combined");
     }
     if is_mirror {
-        anyhow::ensure!(
-            !measurement || !duration_explicit,
-            "--measurement uses a fixed 180 second deadline; omit --duration"
-        );
         anyhow::ensure!(
             size.is_none() && monitor.is_none(),
             "mirror commands use --view or --screen for their outputs"
@@ -557,13 +559,6 @@ fn run_wallpaper_group(
                 .max()
                 .expect("mirror views validated nonempty")
         };
-        if measurement {
-            anyhow::ensure!(
-                mirror_views.iter().all(|view| view.max_fps == 60)
-                    && mirror_screens.iter().all(|screen| screen.max_fps == 60),
-                "--measurement requires the same 60 FPS cap on every output"
-            );
-        }
     }
     if !time.is_finite() || !(0.0..=86_400.0).contains(&time) {
         bail!("time must be finite in 0..86400 seconds");
@@ -608,8 +603,12 @@ fn run_wallpaper_group(
         "mirror-preview requires a Scene or Video project"
     );
     anyhow::ensure!(
-        !measurement || metadata.kind() == wlr_content::ProjectKind::Scene,
-        "--measurement is defined for Scene mirrors"
+        mirror_measurement.is_none()
+            || matches!(
+                metadata.kind(),
+                wlr_content::ProjectKind::Scene | wlr_content::ProjectKind::Web
+            ),
+        "--measurement is defined for Scene and Web mirrors"
     );
     let pointer_use = if !pointer_enabled || !matches!(command.as_str(), "preview" | "background") {
         pointer_input::PointerUse::Ignores
@@ -870,6 +869,7 @@ fn run_wallpaper_group(
                 mirror_screens,
                 Duration::from_secs_f64(duration),
                 presentation_mode,
+                mirror_measurement,
             )?;
             println!("{command} completed");
             return Ok(());
@@ -1280,45 +1280,24 @@ fn run_wallpaper_group(
             })
         };
         let duration = Duration::from_secs_f64(duration);
-        match (command.as_str(), measurement) {
-            ("mirror-background", true) => {
-                shared_host::run_background_measured(
-                    start,
-                    display_gpu,
-                    mirror_screens,
-                    presentation_mode,
-                    measurement_source_binding
-                        .as_deref()
-                        .expect("measurement binding validated"),
-                )?;
-            }
-            ("mirror-background", false) => {
-                shared_host::run_background(
-                    start,
-                    display_gpu,
-                    mirror_screens,
-                    duration,
-                    presentation_mode,
-                )?;
-            }
-            (_, true) => shared_host::run_measured(
+        if command == "mirror-background" {
+            shared_host::run_background(
+                start,
+                display_gpu,
+                mirror_screens,
+                duration,
+                presentation_mode,
+                mirror_measurement,
+            )?;
+        } else {
+            shared_host::run_bounded(
                 start,
                 display_gpu,
                 mirror_views,
+                duration,
                 presentation_mode,
-                measurement_source_binding
-                    .as_deref()
-                    .expect("measurement binding validated"),
-            )?,
-            (_, false) => {
-                shared_host::run_bounded(
-                    start,
-                    display_gpu,
-                    mirror_views,
-                    duration,
-                    presentation_mode,
-                )?;
-            }
+                mirror_measurement,
+            )?;
         }
         println!("{command} completed");
         return Ok(());
@@ -1734,15 +1713,47 @@ fn validate_mirror_screens(screens: &[shared_host::BackgroundView]) -> Result<u3
         .context("mirror screens validated nonempty")
 }
 
+/// `START_NS:END_NS`: two decimal CLOCK_MONOTONIC nanoseconds, `START < END`.
+fn parse_measurement_window(value: &str) -> Result<[u64; 2]> {
+    let decimal = |text: &str| {
+        (!text.is_empty() && text.bytes().all(|byte| byte.is_ascii_digit()))
+            .then(|| text.parse::<u64>().ok())
+            .flatten()
+    };
+    value
+        .split_once(':')
+        .and_then(|(start, end)| Some([decimal(start)?, decimal(end)?]))
+        .filter(|[start, end]| start < end)
+        .context("--measurement takes START_NS:END_NS of CLOCK_MONOTONIC")
+}
+
 #[cfg(test)]
 mod mirror_measurement_tests {
     use super::*;
+
+    const BINDING: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+
+    fn refusal(arguments: &[&str]) -> String {
+        format!(
+            "{:#}",
+            run_wallpaper(
+                arguments.iter().map(|argument| (*argument).to_owned()),
+                None
+            )
+            .expect_err("the request is refused")
+        )
+    }
 
     #[test]
     fn measurement_manifest_label_is_required_and_never_enables_measurement_alone() {
         for (arguments, expected) in [
             (
-                vec!["mirror-background", "missing-project", "--measurement"],
+                vec![
+                    "mirror-background",
+                    "missing-project",
+                    "--measurement",
+                    "1:2",
+                ],
                 "requires --measurement-source-binding",
             ),
             (
@@ -1750,7 +1761,7 @@ mod mirror_measurement_tests {
                     "mirror-background",
                     "missing-project",
                     "--measurement-source-binding",
-                    "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                    BINDING,
                 ],
                 "requires --measurement",
             ),
@@ -1759,6 +1770,7 @@ mod mirror_measurement_tests {
                     "mirror-background",
                     "missing-project",
                     "--measurement",
+                    "1:2",
                     "--measurement-source-binding",
                     "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
                 ],
@@ -1769,48 +1781,96 @@ mod mirror_measurement_tests {
                     "mirror-background",
                     "missing-project",
                     "--measurement",
+                    "1:2",
                     "--measurement-source-binding",
                     "abc",
                 ],
                 "64 lowercase hex digits",
             ),
         ] {
-            let error = run_wallpaper(arguments.into_iter().map(str::to_owned), None)
-                .expect_err("invalid label must fail before content loading");
+            let error = refusal(&arguments);
             assert!(
-                error.to_string().contains(expected),
+                error.contains(expected),
                 "expected {expected:?}, got {error}"
             );
         }
     }
 
     #[test]
-    fn measurement_opt_in_keeps_deadline_and_workload_guards_before_content_loading() {
-        for (mut arguments, expected) in [
-            (
-                vec!["preview", "missing-project", "--measurement"],
-                "only valid for mirror commands",
-            ),
-            (
-                vec![
-                    "mirror-preview",
-                    "missing-project",
-                    "--measurement",
-                    "--duration",
-                    "150",
-                ],
-                "fixed 180 second deadline",
-            ),
-            (
-                vec![
-                    "mirror-background",
-                    "missing-project",
-                    "--measurement",
-                    "--duration",
-                    "20",
-                ],
-                "fixed 180 second deadline",
-            ),
+    fn measurement_window_is_parsed_before_content_loading() {
+        for window in ["5", "10:5", "5:5", "a:b", "+1:2", "1:", ":2", "1:2:3"] {
+            let error = refusal(&[
+                "mirror-background",
+                "missing-project",
+                "--screen",
+                "eDP-1@60",
+                "--measurement",
+                window,
+                "--measurement-source-binding",
+                BINDING,
+            ]);
+            assert!(
+                error.contains("--measurement takes START_NS:END_NS of CLOCK_MONOTONIC"),
+                "{window:?}: {error}"
+            );
+        }
+        assert!(
+            refusal(&["mirror-background", "missing-project", "--measurement"])
+                .contains("missing value after --measurement")
+        );
+        assert!(
+            refusal(&["preview", "missing-project", "--measurement", "1:2"])
+                .contains("only valid for mirror commands")
+        );
+        assert!(
+            refusal(&[
+                "mirror-background",
+                "missing-project",
+                "--screen",
+                "eDP-1@60",
+                "--measurement",
+                "1:2",
+            ])
+            .contains("requires --measurement-source-binding")
+        );
+        // The deadline and caps follow the ordinary mirror rules: the request
+        // reaches the project.
+        for arguments in [
+            vec![
+                "mirror-background",
+                "missing-project",
+                "--screen",
+                "eDP-1@60",
+                "--screen",
+                "HDMI-A-1@144",
+                "--duration",
+                "20",
+            ],
+            vec![
+                "mirror-preview",
+                "missing-project",
+                "--view",
+                "64x64@60",
+                "--view",
+                "64x64@120",
+                "--duration",
+                "15",
+            ],
+        ] {
+            let mut arguments = arguments;
+            arguments.extend([
+                "--measurement",
+                "1000000000:3000000000",
+                "--measurement-source-binding",
+                BINDING,
+            ]);
+            let error = refusal(&arguments);
+            assert!(
+                error.contains("resolving selected local wallpaper"),
+                "{arguments:?}: {error}"
+            );
+        }
+        for (arguments, expected) in [
             (
                 vec![
                     "mirror-preview",
@@ -1818,10 +1878,11 @@ mod mirror_measurement_tests {
                     "--view",
                     "64x64@60",
                     "--view",
-                    "64x64@120",
-                    "--measurement",
+                    "64x64@60",
+                    "--duration",
+                    "21",
                 ],
-                "same 60 FPS cap",
+                "duration must be finite in .1..20",
             ),
             (
                 vec![
@@ -1829,52 +1890,50 @@ mod mirror_measurement_tests {
                     "missing-project",
                     "--screen",
                     "eDP-1@60",
-                    "--screen",
-                    "HDMI-A-1@30",
-                    "--measurement",
-                ],
-                "same 60 FPS cap",
-            ),
-            (
-                vec![
-                    "mirror-preview",
-                    "missing-project",
-                    "--view",
-                    "64x64@60",
-                    "--view",
-                    "64x64@60",
-                    "--duration",
-                    "150",
-                ],
-                "duration must be finite",
-            ),
-            (
-                vec![
-                    "mirror-background",
-                    "missing-project",
-                    "--screen",
-                    "eDP-1@60",
-                    "--screen",
-                    "HDMI-A-1@60",
                     "--duration",
                     "3601",
                 ],
                 "duration must be finite in .1..3600",
             ),
         ] {
-            if arguments.contains(&"--measurement") && arguments[0] != "preview" {
-                arguments.extend([
-                    "--measurement-source-binding",
-                    "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-                ]);
-            }
-            let error = run_wallpaper(arguments.into_iter().map(str::to_owned), None)
-                .expect_err("invalid measurement request must fail before content loading");
+            let mut arguments = arguments;
+            arguments.extend([
+                "--measurement",
+                "1:2",
+                "--measurement-source-binding",
+                BINDING,
+            ]);
+            let error = refusal(&arguments);
             assert!(
-                error.to_string().contains(expected),
+                error.contains(expected),
                 "expected {expected:?}, got {error}"
             );
         }
+    }
+
+    #[test]
+    fn measurement_refuses_a_video_mirror() {
+        let project = tempfile::tempdir().expect("temporary project");
+        std::fs::write(
+            project.path().join("project.json"),
+            r#"{"type":"video","file":"clip.mp4"}"#,
+        )
+        .expect("project.json");
+        let path = project.path().to_str().expect("UTF-8 temporary path");
+        let error = refusal(&[
+            "mirror-background",
+            path,
+            "--screen",
+            "eDP-1@60",
+            "--measurement",
+            "1:2000000000",
+            "--measurement-source-binding",
+            BINDING,
+        ]);
+        assert!(
+            error.contains("--measurement is defined for Scene and Web mirrors"),
+            "{error}"
+        );
     }
 }
 

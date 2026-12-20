@@ -70,6 +70,58 @@ class TraceTests(unittest.TestCase):
         self.assertEqual(rates['surfaces'], {'wl_surface#15': {
             'attach_per_s': 2.0, 'commit_per_s': 0, 'presented_per_s': 2.0, 'connections': 2}})
 
+class WindowTests(unittest.TestCase):
+    @staticmethod
+    def log(*events):
+        lines = ['[1.0]  -> wl_surface#3.attach(wl_buffer#30, 0, 0)',
+                 '{"schema":1,"event":"native-measurement","status":"UNKNOWN"}']
+        for event in events:
+            lines += [json.dumps(event), '[2.0]  -> wl_surface#3.commit()']
+        return '\n'.join(lines) + '\n'
+
+    @staticmethod
+    def event(phase, status='UNVERIFIED_REQUIRE_EXTERNAL_BINDING', first_fault=None):
+        event = {'schema': 1, 'event': 'shared-mirror-measurement', 'phase': phase,
+                 'status': status, 'loss': {'first_fault': first_fault, 'fault_count': 0}}
+        if phase == 'end':
+            event['window'] = {'start_ns': 10, 'end_ns': 2_000_000_010, 'span_ns': 2_000_000_000,
+                               'outputs': [{'index': 0, 'presented': 60, 'per_s': 30.0},
+                                           {'index': 1, 'presented': 58, 'per_s': 29.0}]}
+        return event
+
+    def read(self, text):
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp, 'Virtual-0+Virtual-1.log')
+            path.write_text(text)
+            return cef_ab.engine_window(path)
+
+    def test_engine_window_is_read_between_trace_lines(self):
+        self.assertIsNone(self.read(self.log(self.event('start'))), 'no end phase yet')
+        window = self.read(self.log(self.event('start'), self.event('end'),
+                                    self.event('retired', 'UNKNOWN', 'RetirementUnconfirmed')))
+        self.assertEqual(window, {
+            'status': 'UNVERIFIED_REQUIRE_EXTERNAL_BINDING', 'span_s': 2.0,
+            'outputs': [{'index': 0, 'presented': 60, 'per_s': 30.0},
+                        {'index': 1, 'presented': 58, 'per_s': 29.0}]})
+        fps = cef_roles.instance_fps({'presented_per_s': 61.0, 'surfaces': {}},
+                                     ['Virtual-0', 'Virtual-1'], (window, None))
+        self.assertEqual(fps['outputs'], {
+            'Virtual-0': {'index': 0, 'presented': 60, 'presented_per_s': 30.0},
+            'Virtual-1': {'index': 1, 'presented': 58, 'presented_per_s': 29.0}})
+        self.assertEqual((fps['engine_presented_per_s'], fps['trace_presented_per_s']),
+                         (59.0, 61.0))
+        self.assertEqual(fps['engine_window'],
+                         {'status': 'UNVERIFIED_REQUIRE_EXTERNAL_BINDING', 'span_s': 2.0})
+
+    def test_unknown_engine_window_names_its_first_fault(self):
+        with self.assertRaisesRegex(ValueError, 'ShortSpan'):
+            self.read(self.log(self.event('end', 'UNKNOWN', 'ShortSpan')))
+        fps = cef_roles.instance_fps({'presented_per_s': 61.0, 'surfaces': {}},
+                                     ['Virtual-0'], (None, 'no end phase reported'))
+        self.assertNotIn('outputs', fps)
+        self.assertEqual(fps['engine_window'], {'failure': 'no end phase reported'})
+
+
 class PmonTests(unittest.TestCase):
     def test_pmon_columns_by_header_and_dashes_are_zero(self):
         text = '\n'.join([
@@ -139,6 +191,23 @@ class ArgvTests(unittest.TestCase):
             '--web-helper', '/b/wlr-cef-helper', '--web-runtime', '/rt'])
 
 
+    def test_shared_engine_gets_the_measurement_window_and_binding(self):
+        bindir, project, runtime = Path('/b'), Path('/p'), Path('/rt')
+        binding = 'a' * 64
+        argv = cef_ab.engine_argv(bindir, project, ['Virtual-0', 'Virtual-1'], 60, runtime,
+                                  shared=True, measurement=(5_000, 9_000, binding))
+        self.assertEqual(argv, [
+            '/b/wallarium', 'mirror-background', '/p', '--screen', 'Virtual-0@30',
+            '--screen', 'Virtual-1@30', '--duration', '60', '--measurement', '5000:9000',
+            '--measurement-source-binding', binding, '--mute', '--presentation-mode', 'source',
+            '--web-helper', '/b/wlr-cef-helper', '--web-runtime', '/rt'])
+        background = cef_ab.engine_argv(bindir, project, ['Virtual-0'], 60, runtime, shared=False)
+        self.assertNotIn('--measurement', background)
+        with self.assertRaises(ValueError):
+            cef_ab.engine_argv(bindir, project, ['Virtual-0'], 60, runtime, shared=False,
+                               measurement=(5_000, 9_000, binding))
+
+
 def result(cpu, pss, sm, presented):
     roles = {'browser': {'cpu_pct': cpu, 'pss_mib_median': pss, 'gpu': {'sm_pct': sm}},
              'renderer': {'cpu_pct': 2 * cpu, 'pss_mib_median': 2 * pss, 'gpu': {}}}
@@ -185,6 +254,28 @@ class CompareTests(unittest.TestCase):
         self.assertEqual(presented['mean_of_surfaces'], {key: {'mean_per_s': 21, 'surfaces': 2}})
         self.assertEqual(presented['ratio'], {key: None})
         self.assertEqual(presented['ratio_reason'], {key: 'connections share ids'})
+
+
+    def test_output_ratios_use_engine_window_rates(self):
+        with tempfile.TemporaryDirectory() as temp:
+            base, test = Path(temp, 'base'), Path(temp, 'test')
+            one = result(10, 100, 4, [99])
+            one['instances'][0]['output'] = 'Virtual-0'
+            one['instances'][0]['fps']['outputs'] = {
+                'Virtual-0': {'index': 0, 'presented': 600, 'presented_per_s': 30.0}}
+            same = result(10, 100, 4, [99])
+            same['instances'][0]['fps']['surfaces']['wl_surface#3']['connections'] = 2
+            same['instances'][0]['fps']['outputs'] = {
+                'Virtual-0': {'index': 0, 'presented': 570, 'presented_per_s': 28.5},
+                'Virtual-1': {'index': 1, 'presented': 600, 'presented_per_s': 30.0}}
+            for path, value in ((base, one), (test, same)):
+                path.mkdir()
+                Path(path, 'result.json').write_text(json.dumps(value))
+            presented = cef_roles.compare([(base, test)])['presented']
+        self.assertEqual(presented['base_median_per_s'], 30.0)
+        self.assertEqual(presented['ratio'], {'Virtual-0,Virtual-1/Virtual-0': 0.95,
+                                              'Virtual-0,Virtual-1/Virtual-1': 1.0})
+        self.assertEqual(presented['mean_of_surfaces'], {}, 'the trace is not read for outputs')
 
 
 if __name__ == '__main__':

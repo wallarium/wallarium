@@ -110,23 +110,60 @@ def read_process(pid):
     return cpu, start, int(pss[1]), int(swap[1]) if swap else 0
 
 
-def engine_argv(bindir, project, outputs, duration, cef_runtime, *, shared):
+def engine_argv(bindir, project, outputs, duration, cef_runtime, *, shared, measurement=None):
     """Command line of one muted Web engine with a 30 FPS cap on every output of `outputs`.
 
     `shared=False`: an independent `wallarium background --monitor OUT` on its
     one output; `shared=True`: one Shared source on all of them, `wallarium
-    mirror-background --screen OUT@30 ...`.
+    mirror-background --screen OUT@30 ...`. `measurement=(start_ns, end_ns,
+    binding)`: the Shared engine reports the presents of each output in that
+    CLOCK_MONOTONIC window (`--measurement START_NS:END_NS
+    --measurement-source-binding SHA256`, read back by `engine_window`); an
+    independent engine has no such window.
     """
     if not shared and len(outputs) != 1:
         raise ValueError(f'an independent engine shows one output, not {outputs}')
+    if not shared and measurement is not None:
+        raise ValueError('an independent engine has no engine window')
     if shared:
         targets = [a for output in outputs for a in ('--screen', f'{output}@30')]
         command, cap = 'mirror-background', []
     else:
         targets, command, cap = ['--monitor', outputs[0]], 'background', ['--fps', '30']
+    window = []
+    if measurement is not None:
+        start, end, binding = measurement
+        window = ['--measurement', f'{start}:{end}', '--measurement-source-binding', binding]
     return [str(bindir / 'wallarium'), command, str(project), *targets,
-            '--duration', str(duration), *cap, '--mute', '--presentation-mode', 'source',
+            '--duration', str(duration), *cap, *window, '--mute', '--presentation-mode', 'source',
             '--web-helper', str(bindir / 'wlr-cef-helper'), '--web-runtime', str(cef_runtime)]
+
+
+def engine_window(path):
+    """The window a Shared engine measured, from its log (trace and stdout in one file).
+
+    Reads the `shared-mirror-measurement` event of phase `end`:
+    `{'status', 'span_s', 'outputs': [{'index', 'presented', 'per_s'}]}`, the
+    presents (successful present returns, not scanout) of each output between
+    the window's endpoints. None while the engine has not reported the end;
+    ValueError naming the first fault when its status is UNKNOWN.
+    """
+    for raw in Path(path).read_bytes().splitlines():
+        if not raw.startswith(b'{') or b'"shared-mirror-measurement"' not in raw:
+            continue
+        try:
+            event = json.loads(raw)
+        except ValueError:
+            continue
+        if event.get('event') != 'shared-mirror-measurement' or event.get('phase') != 'end':
+            continue
+        if event['status'] == 'UNKNOWN':
+            raise ValueError(f'engine window UNKNOWN, first fault {event["loss"]["first_fault"]}')
+        window = event['window']
+        span = window['span_ns']
+        return {'status': event['status'], 'span_s': None if span is None else span / 1e9,
+                'outputs': window['outputs']}
+    return None
 
 
 def start_engine(argv, env, log):

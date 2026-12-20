@@ -898,8 +898,7 @@ impl SourceCore {
         let timing = self
             .measurement
             .as_ref()
-            .zip(producer.scene())
-            .map(|(run, scene)| run.begin_stage(measurement::Source::capture(scene)));
+            .map(|run| run.begin_stage(producer));
         producer.set_frame_interval(frame_interval);
         // Video can open or recover its native stream during this service.
         producer.sync_desktop_mute(self.management.as_ref());
@@ -942,12 +941,7 @@ impl SourceCore {
                 self.signals.notify(Some(by));
             }
         }
-        if let (Some(run), Some(scene)) = (
-            self.measurement.as_mut(),
-            self.producer.as_ref().and_then(GroupProducer::scene),
-        ) {
-            run.poll(scene, &self.totals);
-        }
+        self.poll_measurement();
         Ok(())
     }
 
@@ -1176,8 +1170,7 @@ impl SourceCore {
             .measurement
             .as_ref()
             .and(self.producer.as_ref())
-            .and_then(GroupProducer::scene)
-            .map(measurement::Source::capture);
+            .and_then(|producer| measurement::Source::capture(producer, canvas));
         let producer = self
             .producer
             .as_mut()
@@ -1271,8 +1264,7 @@ impl SourceCore {
         let timing = self
             .measurement
             .as_ref()
-            .zip(producer.scene())
-            .map(|(run, scene)| run.begin_stage(measurement::Source::capture(scene)));
+            .map(|run| run.begin_stage(producer));
         let canvas = self
             .canvases
             .get_mut(id)
@@ -1317,12 +1309,7 @@ impl SourceCore {
             ready_at: Instant::now(),
         });
         canvas.changed = false;
-        if let (Some(run), Some(scene)) = (
-            self.measurement.as_mut(),
-            self.producer.as_ref().and_then(GroupProducer::scene),
-        ) {
-            run.poll(scene, &self.totals);
-        }
+        self.poll_measurement();
         Ok(())
     }
 
@@ -1429,6 +1416,14 @@ impl SourceCore {
             .measurement_source(renderer, canvas)
     }
 
+    /// Reads a measurement endpoint of what each output's canvas shows.
+    fn poll_measurement(&mut self) {
+        if let (Some(run), Some(producer)) = (self.measurement.as_mut(), self.producer.as_ref()) {
+            let (sources, uploads) = measured_sources(producer, &self.canvases, self.slots.len());
+            run.poll(sources, uploads, &self.totals);
+        }
+    }
+
     fn member_lost(&mut self, index: usize) {
         if let Some(run) = &mut self.measurement {
             run.member_lost(index);
@@ -1470,11 +1465,9 @@ impl SourceCore {
         let mut failure = self.failure.take();
         let mut measurement = self.measurement.take();
         let mut producer = self.producer.take();
-        if let (Some(run), Some(scene)) = (
-            &mut measurement,
-            producer.as_ref().and_then(GroupProducer::scene),
-        ) {
-            run.final_source(scene, &self.totals);
+        if let (Some(run), Some(producer)) = (&mut measurement, &producer) {
+            let (sources, uploads) = measured_sources(producer, &self.canvases, members);
+            run.final_source(sources, uploads, &self.totals);
         }
         let cleanup = producer.as_mut().map_or(Ok(()), GroupProducer::shutdown);
         let source_cleanup_confirmed =
@@ -1511,6 +1504,23 @@ impl SourceCore {
             summary,
         }
     }
+}
+
+/// The identity the canvas of each of the `members` participants of
+/// `producer` shows and the source's upload count, as a measurement endpoint
+/// reads them.
+fn measured_sources(
+    producer: &GroupProducer,
+    canvases: &Canvases,
+    members: usize,
+) -> ([Option<measurement::Source>; MAX_MEMBERS], Option<u64>) {
+    let sources = std::array::from_fn(|index| {
+        (index < members)
+            .then(|| canvases.of(index))
+            .flatten()
+            .and_then(|canvas| measurement::Source::capture(producer, canvas))
+    });
+    (sources, producer.source_upload_count())
 }
 
 /// Lock-free signals between participants: Platform-loop wakers, per-slot
