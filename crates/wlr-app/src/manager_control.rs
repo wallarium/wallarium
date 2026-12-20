@@ -953,8 +953,10 @@ impl Server {
     ) -> Result<()> {
         let document = json!({ "manager": manager });
         self.offer_next_revision(conn, stop)?;
-        // The spare goes first when settings change.
+        // The processes that show nothing go first when settings change.
         self.recovery.close_spare_window("manager settings changed");
+        self.recovery
+            .evict_parked(super::owned_scope::EvictReason::Settings);
         // Topology settings can replace workers; power policies apply live.
         self.commit_settings(conn, &document)
     }

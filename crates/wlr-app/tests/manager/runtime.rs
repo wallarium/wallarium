@@ -406,6 +406,7 @@ impl Fixture {
             output: output.to_owned(),
             owned,
             stream,
+            token: String::new(),
             ticket: Ticket {
                 request: 1,
                 connection: 0,
@@ -437,9 +438,8 @@ impl Fixture {
             degraded: None,
             script_generation: 0,
             script_restarting: false,
-            wallpaper_audio: Default::default(),
+            launched: Launched::default(),
             sound_rebuild: false,
-            launched_silent: false,
             audio_hosted: false,
             audio_audible: false,
             audio_detached: None,
@@ -447,8 +447,6 @@ impl Fixture {
             applied_interval: None,
             frame_stats: None,
             analysis: None,
-            takes_pointer: false,
-            pointer_enabled: false,
             pointer_unavailable: None,
             desktop_stacking: None,
             applied_rate: None,
@@ -459,6 +457,9 @@ impl Fixture {
 impl Drop for Fixture {
     fn drop(&mut self) {
         self.server.recovery.cleanup_test_partials();
+        self.server
+            .recovery
+            .evict_parked(super::owned_scope::EvictReason::Stop);
         for worker in self
             .server
             .active
@@ -3464,6 +3465,20 @@ fn stop_failures(server: &Server) -> Vec<(&str, &str)> {
         .collect()
 }
 
+/// The old process gets `park` and confirms it, as a display process does.
+#[cfg(target_os = "linux")]
+fn confirm_park_command(peer: &mut UnixStream) {
+    peer.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+    let park = receive(peer, 4096).unwrap();
+    assert_eq!(park["command"], "park", "{park}");
+    send(
+        peer,
+        &json!({"event":"parked","request":park["request"],"nonce":park["nonce"],
+            "report":{"gpu_bytes":0,"sound":"none"}}),
+    )
+    .unwrap();
+}
+
 fn expect_stop_command(peer: &mut UnixStream) {
     peer.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
     assert_eq!(receive(peer, 4096).unwrap()["command"], "stop");
@@ -5815,8 +5830,8 @@ mod audio_withdrawal {
         let deadline = Instant::now() + Duration::from_secs(10);
         let candidate = server.candidates.get_mut("A").unwrap();
         candidate.deadline = Some(deadline);
-        candidate.takes_pointer = true;
-        candidate.pointer_enabled = true;
+        candidate.launched.takes_pointer = true;
+        candidate.launched.pointer_enabled = true;
         let superseded_ticket = candidate.ticket;
         assert!(server.desktop.manager().pointer);
         assert!(server.assignment_pointer_use(&server.desired["A"]).takes());
@@ -5909,7 +5924,7 @@ mod audio_withdrawal {
         assert!(server.state.outputs["A"].recovery_required.is_none());
         let candidate = &server.candidates["A"];
         assert_ne!(candidate.ticket, superseded_ticket);
-        assert!(candidate.takes_pointer && !candidate.pointer_enabled);
+        assert!(candidate.launched.takes_pointer && !candidate.launched.pointer_enabled);
         let request = candidate.ticket.request;
         for event in [
             json!({"event":"configuring","request":request,"sequence":1}),
@@ -5955,8 +5970,8 @@ mod audio_withdrawal {
         let deadline = Instant::now() + Duration::from_secs(10);
         let candidate = server.candidates.get_mut("A").unwrap();
         candidate.deadline = Some(deadline);
-        candidate.takes_pointer = true;
-        candidate.pointer_enabled = true;
+        candidate.launched.takes_pointer = true;
+        candidate.launched.pointer_enabled = true;
         let ticket = candidate.ticket;
         let request = ticket.request;
         let sequence = candidate.sequence;
@@ -6705,6 +6720,74 @@ mod audio_withdrawal {
         assert_eq!(candidate.ticket, ticket);
         assert!(matches!(candidate.stage, Stage::Confirming | Stage::Active));
         assert!(candidate.error.is_none());
+    }
+
+    /// With sound hosted by the manager the old process parks only once the
+    /// handoff ended at the audio cut: before it, it keeps its sound and
+    /// gets nothing but the withdrawal.
+    #[test]
+    fn withdrawn_old_worker_parks_only_after_audio_cut() {
+        let mut handoff = Handoff::withdrawing_with_old_worker(Fixture::cpu_worker);
+        let root = handoff.fixture.root.clone();
+        let server = &mut handoff.fixture.server;
+        let project = server.state.outputs["A"]
+            .confirmed
+            .as_ref()
+            .unwrap()
+            .project
+            .clone();
+        fs::write(
+            project.join("scene.json"),
+            br#"{"general":{"orthogonalprojection":{"width":64,"height":64}},"objects":[]}"#,
+        )
+        .unwrap();
+        server.recovery.test_capability(&root);
+        let old_ticket = server.active["A"].ticket;
+        server
+            .recovery
+            .test_hold_removable_generation("A", old_ticket, &root);
+        let request = handoff.present_candidate().request;
+        handoff.take_cut_window(request);
+        handoff.assert_fresh_submit(request);
+        let server = &mut handoff.fixture.server;
+        server.poll().unwrap();
+        handoff.old_peer.set_nonblocking(true).unwrap();
+        let mut byte = [0];
+        assert!(
+            matches!(std::io::Read::read(&mut handoff.old_peer, &mut byte),
+                Err(error) if error.kind() == ErrorKind::WouldBlock),
+            "nothing reaches the old process before the cut"
+        );
+        handoff.old_peer.set_nonblocking(false).unwrap();
+
+        handoff.queue_cut(request);
+        let server = &mut handoff.fixture.server;
+        server.poll_controller_audio().unwrap();
+        assert_eq!(
+            receive(&mut handoff.candidate_peer, 4096).unwrap()["command"],
+            "audio-cut"
+        );
+        let park = receive(&mut handoff.old_peer, 4096).unwrap();
+        assert_eq!(park["command"], "park", "{park}");
+        assert_eq!(park["request"], old_ticket.request);
+        send(
+            &mut handoff.old_peer,
+            &json!({"event":"parked","request":old_ticket.request,"nonce":park["nonce"],
+                "report":{"gpu_bytes":0,"sound":"released"}}),
+        )
+        .unwrap();
+        let server = &mut handoff.fixture.server;
+        server.poll().unwrap();
+        assert_eq!(
+            receive(&mut handoff.candidate_peer, 4096).unwrap()["command"],
+            "confirm-active"
+        );
+        assert!(!server.active.contains_key("A") || server.active["A"].ticket.request == request);
+        assert_eq!(
+            server.recovery.parked_outputs(),
+            BTreeSet::from(["A".to_owned()])
+        );
+        assert!(!server.recovery.has_generation(old_ticket.request));
     }
 
     fn assert_candidate_disconnect_retires_old(receipt_before_disconnect: bool) {
@@ -8867,8 +8950,8 @@ fn destructive_candidate_failure_with_confirmed_cleanup_retries_once_and_becomes
     .unwrap();
     server.poll_workers().unwrap();
     assert_eq!(server.candidates[OUTPUT].stage, Stage::RetiringOld);
-    expect_stop_command(&mut active_peer);
-    finish_clean_cpu_retirement(server.active.get_mut(OUTPUT).unwrap(), &mut active_peer);
+    // A delegated Scene parks instead of stopping.
+    confirm_park_command(&mut active_peer);
     server.poll_workers().unwrap();
     assert!(!server.recovery.has_generation(old_request));
     assert_eq!(server.candidates[OUTPUT].stage, Stage::Confirming);
@@ -9001,8 +9084,13 @@ fn destructive_web_candidate_failure_arms_the_retry_only_with_a_browser_scope() 
         .unwrap();
         server.poll_workers().unwrap();
         assert_eq!(server.candidates[OUTPUT].stage, Stage::RetiringOld);
-        expect_stop_command(&mut active_peer);
-        finish_clean_cpu_retirement(server.active.get_mut(OUTPUT).unwrap(), &mut active_peer);
+        if scoped {
+            // A delegated Scene parks instead of stopping.
+            confirm_park_command(&mut active_peer);
+        } else {
+            expect_stop_command(&mut active_peer);
+            finish_clean_cpu_retirement(server.active.get_mut(OUTPUT).unwrap(), &mut active_peer);
+        }
         server.poll_workers().unwrap();
         assert_eq!(server.candidates[OUTPUT].stage, Stage::Confirming);
         candidate_peer

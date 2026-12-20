@@ -438,7 +438,7 @@ fn restart_keeps_wallpaper_sound_through_a_dangling_project_alias() {
     fs::rename(&moved, &real).unwrap();
     let _a_peer = start_wallpaper(&mut fixture, "A");
     assert_eq!(fixture.server.wallpaper_key_of("A"), Some(real.as_path()));
-    assert_eq!(fixture.server.active["A"].wallpaper_audio, sound(26));
+    assert_eq!(fixture.server.active["A"].launched.sound, sound(26));
 }
 
 #[test]
@@ -610,7 +610,7 @@ fn independent_wallpaper_volume_change_is_live() {
     seam::record_separate_starts();
     let server = &mut fixture.server;
     let worker = &server.active["A"];
-    assert_eq!(worker.wallpaper_audio, sound(40));
+    assert_eq!(worker.launched.sound, sound(40));
     let running = worker.ticket.request;
     let launch_revision = worker
         .transaction_revision
@@ -639,12 +639,12 @@ fn independent_wallpaper_volume_to_zero_rebuilds() {
     let mut replacement_peer = hand_in_candidate(&mut fixture, "A");
     let server = &mut fixture.server;
     let worker = &server.active["A"];
-    assert_eq!(worker.wallpaper_audio, sound(40));
+    assert_eq!(worker.launched.sound, sound(40));
     let running = worker.ticket.request;
 
     let revision = change_independent_wallpaper_volume(server, 0);
     let replacement = &server.candidates["A"];
-    assert_eq!(replacement.wallpaper_audio, sound(0));
+    assert_eq!(replacement.launched.sound, sound(0));
     let replacement_request = replacement.ticket.request;
     assert_ne!(replacement_request, running);
     assert_eq!(server.active["A"].ticket.request, running);
@@ -713,7 +713,7 @@ fn wallpaper_volume_change_during_independent_mbb_reaches_the_candidate() {
     let first_revision = server.revision;
     assert_eq!(server.rejections.owed("A"), Some(first_revision));
     let replacement = &server.candidates["A"];
-    assert_eq!(replacement.wallpaper_audio, sound(40));
+    assert_eq!(replacement.launched.sound, sound(40));
     let replacement_request = replacement.ticket.request;
     assert_ne!(replacement_request, running);
     seam::record_separate_starts();
@@ -722,7 +722,7 @@ fn wallpaper_volume_change_during_independent_mbb_reaches_the_candidate() {
     server.settle_transactions();
     let replacement = &server.candidates["A"];
     assert_eq!(replacement.ticket.request, replacement_request);
-    assert_eq!(replacement.wallpaper_audio, sound(60));
+    assert_eq!(replacement.launched.sound, sound(60));
     assert_eq!(server.active["A"].ticket.request, running);
     let superseded = transactions(server, first_revision);
     assert!(
@@ -756,7 +756,7 @@ fn wallpaper_volume_change_during_independent_mbb_reaches_the_candidate() {
     );
     assert!(seam::separate_starts().is_empty());
     assert_eq!(server.active["A"].ticket.request, replacement_request);
-    assert_eq!(server.active["A"].wallpaper_audio, sound(60));
+    assert_eq!(server.active["A"].launched.sound, sound(60));
     assert_eq!(
         transactions(server, revision),
         [&first_frame_commit("A", revision)]
@@ -799,7 +799,7 @@ fn setting_unchanged_wallpaper_audio_replaces_a_detached_independent_worker() {
     let replacement = &server.candidates["A"];
     let replacement_request = replacement.ticket.request;
     assert_ne!(replacement_request, running);
-    assert_eq!(replacement.wallpaper_audio, sound(40));
+    assert_eq!(replacement.launched.sound, sound(40));
     assert_eq!(server.active["A"].ticket.request, running);
     assert!(transactions(server, revision).is_empty());
 
@@ -812,7 +812,7 @@ fn setting_unchanged_wallpaper_audio_replaces_a_detached_independent_worker() {
     );
     let worker = &server.active["A"];
     assert_eq!(worker.ticket.request, replacement_request);
-    assert_eq!(worker.wallpaper_audio, sound(40));
+    assert_eq!(worker.launched.sound, sound(40));
     assert!(worker.audio_detached.is_none());
     assert_eq!(
         transactions(server, revision),

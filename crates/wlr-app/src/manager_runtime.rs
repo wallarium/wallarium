@@ -1602,8 +1602,28 @@ impl WorkerExit {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum WorkerStop {
     NotRequested,
-    Requested { kill_at: Instant },
+    Requested {
+        kill_at: Instant,
+    },
     Escalated,
+    /// The process leaves its output parked instead of stopping (decision
+    /// `manager/output-change-parked-processes`): `park` `nonce` was sent and
+    /// its receipt is awaited until `deadline`; a refusal, the deadline, its
+    /// end or any stop turns it into the stop it replaced.
+    Parking {
+        nonce: u64,
+        deadline: Instant,
+    },
+    /// The process confirmed its park: no surface, paused, its report.
+    Parked(owned_scope::ParkedReport),
+}
+
+/// How a process leaving its output was released: it ended, or it parked
+/// and lives on without its surface.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Released {
+    Exited,
+    Parked,
 }
 
 /// What enforcing a root's stop deadline did. It reads nothing from the
@@ -1674,10 +1694,51 @@ impl WorkerStopFailures {
     }
 }
 
+/// What a display process fixed at its launch and keeps for its life: the
+/// route of its wallpaper's sound (decision `audio/sound-belongs-to-wallpaper`)
+/// and its pointer policy (decision `shared/web-groups`). Whether a running
+/// process serves a wanted assignment, and whether a parked one can show it
+/// again, are both read from it.
+#[derive(Debug, Clone, Default, PartialEq)]
+struct Launched {
+    /// The wallpaper record captured at launch; volume and mute follow it
+    /// live, the route stays.
+    sound: crate::config::WallpaperAudio,
+    /// The process runs without the sound it records (a Shared group
+    /// launched silent after sound failures): any sound change rebuilds it.
+    silent: bool,
+    /// The content takes the pointer in this process.
+    takes_pointer: bool,
+    /// Pointer input was enabled for it at launch.
+    pointer_enabled: bool,
+}
+
+impl Launched {
+    /// Whether the process plays `wanted`: the same route, so volume and
+    /// mute change live. One that runs without sound (`detached`: its
+    /// hosted sound was detached in place since) plays only the very record
+    /// it was launched with.
+    fn plays(&self, wanted: &crate::config::WallpaperAudio, detached: bool) -> bool {
+        if self.silent || detached {
+            self.sound == *wanted
+        } else {
+            self.sound.same_route(wanted)
+        }
+    }
+
+    /// Whether its pointer input matches the policy that `enabled` it now.
+    fn pointer_serves(&self, enabled: bool) -> bool {
+        self.pointer_enabled == (self.takes_pointer && enabled)
+    }
+}
+
 struct Worker {
     output: String,
     owned: OwnedProcess,
     stream: UnixStream,
+    /// The token the process presented at launch: the nonce of its audio
+    /// endpoint, kept while it parks and shows again.
+    token: String,
     ticket: Ticket,
     /// The accepted output revision this independent candidate was launched for.
     transaction_revision: Option<u64>,
@@ -1717,14 +1778,12 @@ struct Worker {
     degraded: Option<String>,
     script_generation: u64,
     script_restarting: bool,
-    /// The wallpaper record captured at this generation's launch.
-    wallpaper_audio: crate::config::WallpaperAudio,
+    /// What the process fixed at its launch: its wallpaper's sound and its
+    /// pointer policy.
+    launched: Launched,
     /// A live volume or mute change could not reach this generation: its
     /// sound is rebuilt, and it never counts as playing the wallpaper sound.
     sound_rebuild: bool,
-    /// The generation runs without the sound it records (a Shared group
-    /// launched silent after sound failures): any sound change rebuilds it.
-    launched_silent: bool,
     audio_hosted: bool,
     /// In-process Video or Web playback opened at launch (volume above 0,
     /// muted or not) and still possible.
@@ -1739,9 +1798,6 @@ struct Worker {
     frame_stats: Option<wlr_platform::FrameStats>,
     /// Sound analysis state the worker reported last (`audio-analysis`).
     analysis: Option<wlr_control::protocol::AnalysisState>,
-    /// Pointer capability and the policy the manager launched this worker with.
-    takes_pointer: bool,
-    pointer_enabled: bool,
     /// Why requested surface-local pointer input is unavailable
     /// (`pointer-input`), for diagnostics only.
     pointer_unavailable: Option<String>,
@@ -1844,7 +1900,8 @@ impl Worker {
                 self.deadline
                     .map_or(kill_at, |deadline| deadline.min(kill_at)),
             ),
-            WorkerStop::NotRequested => {
+            // A candidate never parks.
+            WorkerStop::NotRequested | WorkerStop::Parking { .. } | WorkerStop::Parked(_) => {
                 let stop_by = Instant::now() + WORKER_STOP_GRACE;
                 let retiring = matches!(
                     self.stage,
@@ -1858,6 +1915,70 @@ impl Worker {
                 })
             }
         };
+    }
+
+    /// Whether the process leaving its output was released: it ended, or it
+    /// confirmed its park. `None` while it still leaves.
+    fn released(&self) -> Option<Released> {
+        if self.exit.is_some() {
+            Some(Released::Exited)
+        } else if matches!(self.stop, WorkerStop::Parked(_)) {
+            Some(Released::Parked)
+        } else {
+            None
+        }
+    }
+
+    /// The process leaves its output parked: asked to, or confirmed. Such a
+    /// process takes no command but `stop` and `status` (anything else is a
+    /// wire error there): every sender skips it.
+    fn leaves_parked(&self) -> bool {
+        matches!(
+            self.stop,
+            WorkerStop::Parking { .. } | WorkerStop::Parked(_)
+        )
+    }
+
+    /// Refuses `command` to a process that leaves its output parked
+    /// ([`Self::leaves_parked`]), before anything reaches its wire.
+    fn ensure_takes(&self, command: &str) -> Result<()> {
+        ensure!(
+            !self.leaves_parked() || matches!(command, "stop" | "status"),
+            "a parking process takes no {command}"
+        );
+        Ok(())
+    }
+
+    /// Turns a park that cannot complete into the stop it replaced: refused
+    /// or overdue at `now`, or the process ended or closed its control
+    /// before it was taken into the parked set.
+    fn settle_parking(&mut self, now: Instant) {
+        let ended = self.exit.is_some() || self.closed;
+        match self.stop {
+            WorkerStop::Parking { deadline, .. } if ended || now >= deadline => {
+                self.abandon_parking(if ended {
+                    "it ended before its park receipt"
+                } else {
+                    "no park receipt in time"
+                });
+            }
+            WorkerStop::Parked(_) if ended => {
+                self.abandon_parking("it ended while it waited to be parked");
+            }
+            _ => {}
+        }
+    }
+
+    /// The process stops instead of parking, as it would have without
+    /// parking; the request's error is reconciled with its terminal receipt.
+    fn abandon_parking(&mut self, reason: &str) {
+        journal(&format!(
+            "manager output {}: worker pid={} not parked: {reason}",
+            self.output,
+            self.owned.id()
+        ));
+        self.stop = WorkerStop::NotRequested;
+        let _ = request_worker_stop(self, Ok(()));
     }
 
     /// Arms the stop deadline of a live root: at `stop_by` it is killed,
@@ -1953,7 +2074,7 @@ impl Worker {
     /// A muted wallpaper keeps its playback open to unmute live, silent.
     fn holds_audible_playback(&self) -> bool {
         self.audio_audible
-            && !self.wallpaper_audio.mute
+            && !self.launched.sound.mute
             && self.exit.is_none()
             && self.clean != Some(true)
     }
@@ -2145,6 +2266,7 @@ impl Worker {
         value: Value,
         deadline: Instant,
     ) -> Result<()> {
+        self.ensure_takes(command)?;
         let mut message = json!({"command":command,"sequence":self.sequence,"confirmation":1});
         message[key] = value;
         let deadline = deadline.min(Instant::now() + Duration::from_secs(5));
@@ -2160,6 +2282,7 @@ impl Worker {
         update: &media::Update,
         write: impl FnOnce(&UnixStream, &[u8]) -> Result<()>,
     ) -> Result<()> {
+        self.ensure_takes("media")?;
         let message =
             json!({"command":"media","sequence":self.sequence,"confirmation":1,"media":update});
         let frame = encode_frame(&message, WORKER_COMMAND_BYTES)?;
@@ -2276,6 +2399,7 @@ impl Worker {
         })
     }
     fn command_until(&mut self, command: &str, deadline: Instant) -> Result<()> {
+        self.ensure_takes(command)?;
         let result = send_until(
             &mut self.stream,
             &json!({"command":command,"sequence":self.sequence,"confirmation":1}),
@@ -4740,7 +4864,7 @@ impl Server {
                         && (self.recovery.can_defer(&assignment.output)
                             || (!renewed
                                 && (worker.sound_rebuild
-                                    || worker.wallpaper_audio
+                                    || worker.launched.sound
                                         != self.wallpaper_audio_with_edits(
                                             assignment,
                                             self.pending_wallpapers.as_ref(),
@@ -5431,8 +5555,12 @@ impl Server {
     }
 
     fn spawn(&mut self, assignment: &Assignment, ticket: Ticket) -> Result<Worker> {
-        let spare = self.recovery.holds_spare() && self.spare_admits(assignment);
-        let source = self.recovery.register_launch(assignment, ticket, spare)?;
+        let unshown = self
+            .unshown_admits(assignment)
+            .then(|| self.launch_wants(assignment));
+        let source = self
+            .recovery
+            .register_launch(assignment, ticket, unshown.as_ref())?;
         let result = self.spawn_registered(assignment, ticket, source);
         if let Err(error) = &result {
             self.recovery.close(ticket, &bounded(error), Instant::now());
@@ -5452,6 +5580,7 @@ impl Server {
         let token = match &source {
             owned_scope::LaunchSource::Exec => worker_token()?,
             owned_scope::LaunchSource::Spare(spare) => spare.token.clone(),
+            owned_scope::LaunchSource::Parked(parked) => parked.token.clone(),
         };
         let audio_receiver = self.prepare_controller_audio(assignment, ticket, &token)?;
         let audio_hosted = audio_receiver.is_some();
@@ -5465,7 +5594,7 @@ impl Server {
             "audio_endpoint":audio_hosted.then_some(&token)});
         let mut worker =
             self.launch_worker(assignment, ticket, &token, message, audio_receiver, source)?;
-        worker.wallpaper_audio = sound;
+        worker.launched.sound = sound;
         worker.transaction_revision = self.rejections.owed(&assignment.output);
         Ok(worker)
     }
@@ -5570,12 +5699,14 @@ impl Server {
     }
 
     fn worker_pointer_matches(&self, worker: &Worker, assignment: &Assignment) -> bool {
-        worker.pointer_enabled
-            == (worker.takes_pointer
-                && crate::pointer_input::pointer_enabled(
-                    self.desktop.manager().pointer,
-                    assignment.pointer,
-                ))
+        worker
+            .launched
+            .pointer_serves(self.pointer_wanted(assignment))
+    }
+
+    /// Whether the manager and `assignment` enable pointer input for it.
+    fn pointer_wanted(&self, assignment: &Assignment) -> bool {
+        crate::pointer_input::pointer_enabled(self.desktop.manager().pointer, assignment.pointer)
     }
 
     /// The pointer policy a launch of `assignment` fixes for its worker's
@@ -5586,12 +5717,7 @@ impl Server {
     /// input through.
     fn launch_pointer(&self, assignment: &Assignment, grouped: bool) -> (bool, bool) {
         let takes = self.assignment_pointer_use(assignment).taken_in(grouped);
-        let enabled = takes
-            && crate::pointer_input::pointer_enabled(
-                self.desktop.manager().pointer,
-                assignment.pointer,
-            );
-        (takes, enabled)
+        (takes, takes && self.pointer_wanted(assignment))
     }
 
     fn launch_worker(
@@ -5631,30 +5757,54 @@ impl Server {
             Some(wlr_content::ProjectKind::Video | wlr_content::ProjectKind::Web)
         ) && crate::audio::native_output_available()
             && sound.audible();
-        let (owned, stream) = match source {
-            owned_scope::LaunchSource::Exec => self.exec_worker(assignment, ticket, token)?,
+        /// What the launch's process is still to be told.
+        enum Opening {
+            /// A process without content: the whole bootstrap.
+            Bootstrap,
+            /// A parked process took its `show`; media newer than
+            /// `media_sent` follows by the media poll.
+            Shown { media_sent: Option<u64> },
+        }
+        let (owned, stream, opening) = match source {
+            owned_scope::LaunchSource::Exec => {
+                let (owned, stream) = self.exec_worker(assignment, ticket, token)?;
+                (owned, stream, Opening::Bootstrap)
+            }
             owned_scope::LaunchSource::Spare(spare) => {
-                // The adopted process is already in its generation's scope
-                // and said hello: its launch is the adoption.
+                let root = self.adopted_root(assignment, ticket, latency::Origin::Spare)?;
+                (root, spare.stream, Opening::Bootstrap)
+            }
+            owned_scope::LaunchSource::Parked(parked) => {
                 let root = self.recovery.take_adopted_root(ticket)?;
-                if let Some(entered) = self.latency.spawn_enter() {
-                    self.latency.spawn_return(
-                        entered,
-                        &assignment.output,
-                        ticket.request,
-                        Some(root.id()),
-                        latency::Origin::Spare,
-                    );
+                let audio_endpoint = audio_receiver.as_ref().map(std::os::fd::AsFd::as_fd);
+                match self.send_worker_show(&parked.stream, &message, audio_endpoint) {
+                    Ok(()) => {
+                        self.note_adoption(assignment, ticket, root.id(), latency::Origin::Parked);
+                        let media_sent = parked.media_sent;
+                        (root, parked.stream, Opening::Shown { media_sent })
+                    }
+                    Err(error) => {
+                        // It never took its show: it is evicted and this
+                        // launch starts its own process, as without it.
+                        journal(&format!(
+                            "manager output {}: parked pid={} did not take its show: {}; starting a new process",
+                            assignment.output,
+                            root.id(),
+                            bounded(&error)
+                        ));
+                        drop(parked.stream);
+                        self.recovery.replace_adopted_root(ticket, root)?;
+                        let (owned, stream) = self.exec_worker(assignment, ticket, token)?;
+                        (owned, stream, Opening::Bootstrap)
+                    }
                 }
-                self.latency
-                    .mark_process(ticket.request, root.id(), latency::Mark::Hello);
-                (root, spare.stream)
             }
         };
         let mut worker = Worker {
             output: assignment.output.clone(),
             owned,
             stream,
+            token: token.to_owned(),
             ticket,
             transaction_revision: None,
             removal_requested: false,
@@ -5683,9 +5833,13 @@ impl Server {
             degraded: None,
             script_generation: 0,
             script_restarting: false,
-            wallpaper_audio: Default::default(),
+            launched: Launched {
+                sound: Default::default(),
+                silent: false,
+                takes_pointer,
+                pointer_enabled,
+            },
             sound_rebuild: false,
-            launched_silent: false,
             audio_hosted,
             audio_audible,
             audio_detached: None,
@@ -5693,20 +5847,22 @@ impl Server {
             applied_interval: None,
             frame_stats: None,
             analysis: None,
-            takes_pointer,
-            pointer_enabled,
             pointer_unavailable: None,
             desktop_stacking: None,
             applied_rate: None,
             replaces_member: false,
         };
         self.recovery.launch_finished(ticket);
-        let authorized = self.send_worker_bootstrap(
-            &mut worker,
-            kind,
-            message,
-            audio_receiver.as_ref().map(std::os::fd::AsFd::as_fd),
-        );
+        let audio_endpoint = audio_receiver.as_ref().map(std::os::fd::AsFd::as_fd);
+        let authorized = match opening {
+            Opening::Shown { media_sent } => {
+                worker.media_sent = media_sent;
+                Ok(())
+            }
+            Opening::Bootstrap => {
+                self.send_worker_bootstrap(&mut worker, kind, message, audio_endpoint)
+            }
+        };
         // Sent with the bootstrap or not at all: the manager keeps no copy.
         drop(audio_receiver);
         if let Err(error) = authorized {
@@ -5721,6 +5877,41 @@ impl Server {
                 .insert((ticket.request, worker.sequence), json!({"muted":true}));
         }
         Ok(worker)
+    }
+
+    /// The root of launch `ticket` adopted from a process that showed
+    /// nothing ([`owned_scope::Recovery::register_launch`]): already in its
+    /// generation's scope and connected, so its launch is the adoption.
+    fn adopted_root(
+        &mut self,
+        assignment: &Assignment,
+        ticket: Ticket,
+        origin: latency::Origin,
+    ) -> Result<OwnedProcess> {
+        let root = self.recovery.take_adopted_root(ticket)?;
+        self.note_adoption(assignment, ticket, root.id(), origin);
+        Ok(root)
+    }
+
+    /// Latency of an adoption: its spawn and hello are the adoption itself.
+    fn note_adoption(
+        &mut self,
+        assignment: &Assignment,
+        ticket: Ticket,
+        pid: u32,
+        origin: latency::Origin,
+    ) {
+        if let Some(entered) = self.latency.spawn_enter() {
+            self.latency.spawn_return(
+                entered,
+                &assignment.output,
+                ticket.request,
+                Some(pid),
+                origin,
+            );
+        }
+        self.latency
+            .mark_process(ticket.request, pid, latency::Mark::Hello);
     }
 
     /// The display process command: `manager worker` that connects to
@@ -5895,6 +6086,7 @@ impl Server {
                     .chain(self.group_candidates.values_mut())
                     .map(|group| &mut group.worker),
             )
+            .filter(|worker| !worker.leaves_parked())
         {
             let started = now();
             let remaining = deadline.saturating_duration_since(started);
@@ -5910,6 +6102,7 @@ impl Server {
         self.run_accepted_work();
         let result = self.poll_workers();
         self.replenish_spare();
+        self.keep_parked();
         if let Err(error) = self.settle_forgotten() {
             self.report_forget_error(&error.context("settling forgotten outputs"));
         }
@@ -5962,6 +6155,9 @@ impl Server {
     ) -> Result<()> {
         if event["event"] == "visual-withdrawn" {
             return self.controller_visual_event(name, worker, event);
+        }
+        if record_parking(worker, event)? {
+            return Ok(());
         }
         worker.record_video_audio(event);
         record_visual(worker, event)?;
@@ -6080,6 +6276,7 @@ impl Server {
                     self.active_worker_event(&name, worker, event)
                 });
                 let now = Instant::now();
+                worker.settle_parking(now);
                 if stopping {
                     worker.finish_retirement_observation(observed, ObservationContext::Stop);
                     let kill = self.recovery.bound_root_stop(&mut worker, now);
@@ -6153,6 +6350,11 @@ impl Server {
                     worker.report_failure(&bounded(&error), outcome);
                 }
                 deferred = crate::web::finish(deferred, refused);
+            }
+            if worker.leaves_parked() && !self.successor_takes_over(&name) {
+                // Past the irreversible boundary its successor failed: it
+                // stops as it would have without parking.
+                worker.abandon_parking("its successor no longer takes the output over");
             }
             self.observe_removal_worker(&mut worker);
             self.recovery.note(&worker);
@@ -7016,12 +7218,20 @@ impl Server {
                     } else if worker.stage == Stage::Prepared {
                         self.state.activated(name, worker.ticket, now)?;
                         worker.stage = Stage::Submitted;
-                        if let Some(old) = self.active.get_mut(name) {
+                        if self.active.contains_key(name) {
                             // Same-layer submission is not a compositor takeover proof.
                             // This marks the explicit irreversible retirement boundary.
                             worker.stage = Stage::RetiringOld;
-                            worker.deadline = Some(now + Duration::from_secs(10));
-                            let _ = stop_worker(old); // Reconcile request error with actual terminal ACK below.
+                            // The old process parks or stops; a park that
+                            // does not complete stops it after `PARK_LIMIT`.
+                            let parking = self.leave_output(name);
+                            let limit = Duration::from_secs(10)
+                                + if parking {
+                                    owned_scope::PARK_LIMIT
+                                } else {
+                                    Duration::ZERO
+                                };
+                            worker.deadline = Some(now + limit);
                         } else if replaces_member {
                             // Both Shared handoffs detach the member after this
                             // frame. Its siblings keep showing in the same root.
@@ -7088,11 +7298,22 @@ impl Server {
                 worker.deadline = Some(now + Duration::from_secs(10));
             }
         } else if worker.stage == Stage::RetiringOld {
-            let old = self
+            let released = self
                 .active
                 .get(name)
-                .context("retiring old session identity missing")?;
-            if old.exit.is_some() {
+                .context("retiring old session identity missing")?
+                .released();
+            if released == Some(Released::Parked) && self.park_left(name, now) {
+                self.state.retired_old(name, worker.ticket)?;
+                self.recovery.output_switched(now);
+                worker.command("confirm-active")?;
+                worker.stage = Stage::Confirming;
+                worker.deadline = Some(now + Duration::from_secs(10));
+            } else if released == Some(Released::Exited) {
+                let old = self
+                    .active
+                    .get(name)
+                    .context("retiring old session identity missing")?;
                 let cleanup_confirmed = old.retirement_confirmed();
                 if old.exhausted.is_some() || (cleanup_confirmed && old.stop_failures.unrecorded())
                 {
@@ -7121,7 +7342,7 @@ impl Server {
                 self.active.remove(name);
                 self.state.retired_old(name, worker.ticket)?;
                 // A change replaced the wallpaper of this output.
-                self.recovery.open_spare_window(now);
+                self.recovery.output_switched(now);
                 worker.command("confirm-active")?;
                 worker.stage = Stage::Confirming;
                 worker.deadline = Some(now + Duration::from_secs(10));
@@ -7517,7 +7738,62 @@ fn validate_visual_withdrawal(worker: &Worker, event: &Value) -> Result<()> {
     Ok(())
 }
 
+/// Applies a park receipt (`parked`, `park-refused`, both of the parked
+/// request); `false` for any other event. A receipt for a park that was
+/// overridden since is ignored; a refusal, or a receipt of a process that
+/// still holds its playback, makes the park due, so the poll stops the
+/// process instead.
+fn record_parking(worker: &mut Worker, event: &Value) -> Result<bool> {
+    let refused = match event["event"].as_str() {
+        Some("parked") => false,
+        Some("park-refused") => true,
+        _ => return Ok(false),
+    };
+    let nonce = event["nonce"]
+        .as_u64()
+        .context("park receipt without its nonce")?;
+    let WorkerStop::Parking {
+        nonce: requested, ..
+    } = worker.stop
+    else {
+        return Ok(true);
+    };
+    if nonce != requested {
+        return Ok(true);
+    }
+    ensure!(
+        event["request"] == worker.ticket.request,
+        "park receipt request mismatch"
+    );
+    let refusal = if refused {
+        Some(event["reason"].as_str().unwrap_or("no reason given"))
+    } else if owned_scope::ParkedReport::holds_sound(&event["report"]) {
+        Some("it still holds its playback")
+    } else {
+        None
+    };
+    worker.stop = match refusal {
+        Some(reason) => {
+            journal(&format!(
+                "manager output {}: park refused: {}",
+                worker.output,
+                bounded_reason(reason)
+            ));
+            // Due now: the poll stops the process instead.
+            WorkerStop::Parking {
+                nonce,
+                deadline: Instant::now(),
+            }
+        }
+        None => WorkerStop::Parked(owned_scope::ParkedReport::parse(&event["report"])?),
+    };
+    Ok(true)
+}
+
 fn record_retirement(worker: &mut Worker, event: &Value) -> Result<()> {
+    if record_parking(worker, event)? {
+        return Ok(());
+    }
     if event["event"] == "visual-withdrawn" {
         record_visual_withdrawal(worker, event);
         return Ok(());
@@ -7767,6 +8043,13 @@ fn stop_worker(worker: &mut Worker) -> Result<()> {
 fn request_worker_stop(worker: &mut Worker, drained: Result<()>) -> Result<()> {
     if worker.stop == WorkerStop::Escalated {
         return drained;
+    }
+    if matches!(
+        worker.stop,
+        WorkerStop::Parking { .. } | WorkerStop::Parked(_)
+    ) {
+        // A stop overrides a park: a late receipt is ignored.
+        worker.stop = WorkerStop::NotRequested;
     }
     if worker.superseded() && worker.exit.is_some() {
         // The successor still needs a cleanup outcome, even after reap.

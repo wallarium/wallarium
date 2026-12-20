@@ -140,7 +140,7 @@ fn running_sound_desk(
     let server = &mut runtime.base.server;
     server.spawn_group(specification).unwrap();
     let group = server.groups.get_mut("desk").unwrap();
-    assert_eq!(group.worker.wallpaper_audio, initial);
+    assert_eq!(group.worker.launched.sound, initial);
     group.worker.stage = Stage::Active;
     group.worker.audio_audible = in_process;
     group.profile = true;
@@ -244,7 +244,7 @@ fn live_wallpaper_sound_reaches_a_shared_process_playing_its_own_sound() {
         .collect();
     assert_eq!(sent.len(), 1, "{sent:?}");
     assert_eq!(sent[0]["sound"], json!({"volume":70,"mute":true}));
-    assert_eq!(server.groups["desk"].worker.wallpaper_audio, wanted);
+    assert_eq!(server.groups["desk"].worker.launched.sound, wanted);
     assert_desk_took_the_sound_live(server, running, revision);
 }
 
@@ -271,7 +271,7 @@ fn failed_live_wallpaper_sound_rebuilds_the_sound_and_keeps_the_picture() {
     // The running generation keeps showing A and B until its replacement shows.
     assert_eq!(server.groups["desk"].worker.ticket.request, running);
     assert!(server.groups["desk"].worker.sound_rebuild);
-    assert_eq!(server.groups["desk"].worker.wallpaper_audio, initial);
+    assert_eq!(server.groups["desk"].worker.launched.sound, initial);
     assert!(server.group_running(RESTART_KEY));
     assert_eq!(server.groups["desk"].worker.stage, Stage::Active);
     server.launch_owed(false).unwrap();
@@ -281,7 +281,7 @@ fn failed_live_wallpaper_sound_rebuilds_the_sound_and_keeps_the_picture() {
         .expect("a new Shared generation rebuilds the sound");
     assert_ne!(candidate.worker.ticket.request, running);
     assert_eq!(
-        candidate.worker.wallpaper_audio,
+        candidate.worker.launched.sound,
         WallpaperAudio {
             volume: 60,
             ..Default::default()
@@ -556,7 +556,7 @@ fn wallpaper_sound_waits_for_recover_when_both_shared_members_require_it() {
         )),
         "the running sound must keep volume 26 until recover"
     );
-    assert_eq!(group.worker.wallpaper_audio, initial);
+    assert_eq!(group.worker.launched.sound, initial);
 
     let reply = run_accepted(
         server,
@@ -576,7 +576,7 @@ fn wallpaper_sound_waits_for_recover_when_both_shared_members_require_it() {
         assert!(server.state.outputs[name].recovery_required.is_none());
     }
     assert!(server.group_running(RESTART_KEY));
-    assert_eq!(server.groups["desk"].worker.wallpaper_audio, wanted);
+    assert_eq!(server.groups["desk"].worker.launched.sound, wanted);
     assert!(
         audio_commands
             .try_iter()
@@ -1660,8 +1660,8 @@ fn web_group_relaunches_when_its_pointer_policy_changes() {
     group.profile = true;
     group.audio_permitted = true;
     // The policy `launch_worker` fixed for a Web root while input was on.
-    group.worker.takes_pointer = true;
-    group.worker.pointer_enabled = true;
+    group.worker.launched.takes_pointer = true;
+    group.worker.launched.pointer_enabled = true;
     run_members(group);
     let running = group.worker.ticket;
     assert!(!server.recovery.fenced(running));
@@ -1690,4 +1690,29 @@ fn web_group_relaunches_when_its_pointer_policy_changes() {
     assert_eq!(server.groups["desk"].worker.ticket, running);
     assert!(scopes.join(format!("web-{}", candidate.request)).is_dir());
     assert!(!server.recovery.fenced(candidate));
+}
+
+/// A Shared candidate preparing next to its running generation evicts every
+/// parked process: its fit counted their memory as available.
+#[test]
+fn a_shared_candidate_evicts_parked_processes() {
+    let mut fixture = MbbFixture::new();
+    let base = &mut fixture.runtime.base;
+    let parked = base.scene_assignment("P");
+    let (worker, _peer) = base.cpu_worker("P");
+    let root = base.root.clone();
+    let server = &mut base.server;
+    server
+        .recovery
+        .test_park(worker, &parked, 0, &root, &server.memory_roots);
+    assert!(!server.recovery.parked_outputs().is_empty());
+    assert!(!server.group_candidates.is_empty());
+    drop(take_journal());
+    server.keep_parked();
+    assert!(server.recovery.parked_outputs().is_empty());
+    assert!(
+        take_journal()
+            .iter()
+            .any(|line| line.contains("evicted: a Shared candidate needs its memory"))
+    );
 }

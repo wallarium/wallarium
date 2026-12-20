@@ -4,7 +4,7 @@
 //! * a worker or group-root control socket becomes readable (event or EOF);
 //! * a worker or group-root process exits (its pidfd);
 //! * the spare display process connects or exits (its handshake socket, its
-//!   pidfd);
+//!   pidfd), a parked display process exits (its pidfd);
 //! * the shared [`Waker`]: a pushed control request, the accept thread's end,
 //!   a changed desktop signal (layout, idle, lock, power supply), a
 //!   managed-audio event or actor end, a change of the desktop outputs;
@@ -13,15 +13,16 @@
 //! * a timeout: the nearest worker, group root or Shared member deadline, the
 //!   end of a pending hide delay, the end of a restart backoff or of the
 //!   stable run that resets restart failures, the diagnostics refresh, a
-//!   request latency deadline, the end of the spare's switching window, or
+//!   request latency deadline, the end of the spare's switching window or
+//!   of the parked set's activity window, or
 //!   the poll tick while some state is still
 //!   observed by polling (transitions, quarantine, held recovery scopes and
 //!   retired spares, unsettled audio, errors).
 //!
 //! In steady state (every worker `Active` or waiting for its output, audio
 //! live, nothing held, no switching window) no timeout is armed: an idle
-//! manager does not wake. A waiting spare wakes it only by an event or at the
-//! window's end.
+//! manager does not wake. A waiting spare or a parked process wakes it only
+//! by an event or at its window's end.
 use std::{
     os::unix::net::UnixStream,
     sync::atomic::{AtomicU64, Ordering},
@@ -196,6 +197,7 @@ fn wait(server: &Server, inputs: &LoopInputs<'_>, due: Option<Instant>) -> Resul
         server
             .recovery
             .spare_fds()
+            .chain(server.recovery.parked_fds())
             .map(|fd| PollFd::from_borrowed_fd(fd, PollFlags::IN)),
     );
     let timeout = due.map(|due| {
@@ -254,6 +256,7 @@ impl Server {
         due = earliest(due, self.latency.next_poll(now));
         due = earliest(due, self.rejections.cleanup_deadline());
         due = earliest(due, self.recovery.spare_deadline());
+        due = earliest(due, self.recovery.parked_deadline());
         for worker in self.active.values() {
             if !matches!(worker.stage, Stage::Active | Stage::Waiting) {
                 return tick;

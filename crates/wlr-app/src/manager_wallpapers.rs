@@ -38,7 +38,7 @@ enum Generation {
 
 impl Worker {
     pub(super) fn wallpaper_sound_disabled(&self) -> bool {
-        self.launched_silent || self.audio_detached.is_some()
+        self.launched.silent || self.audio_detached.is_some()
     }
 }
 
@@ -605,15 +605,16 @@ impl Server {
     /// generation whose sound failed, or whose live change failed, rebuilds
     /// for any change (decision `audio/sound-belongs-to-wallpaper`).
     pub(super) fn worker_sound_matches(&self, worker: &Worker, assignment: &Assignment) -> bool {
-        let wanted = self.wallpaper_audio_with_edits(assignment, self.pending_wallpapers.as_ref());
-        let launched = &worker.wallpaper_audio;
-        if worker.sound_rebuild {
-            return false;
-        }
-        if worker.wallpaper_sound_disabled() {
-            return *launched == wanted;
-        }
-        launched.same_route(&wanted)
+        !worker.sound_rebuild
+            && worker.launched.plays(
+                &self.wanted_sound(assignment),
+                worker.audio_detached.is_some(),
+            )
+    }
+
+    /// The sound `assignment` wants now, with edits not yet saved.
+    pub(super) fn wanted_sound(&self, assignment: &Assignment) -> WallpaperAudio {
+        self.wallpaper_audio_with_edits(assignment, self.pending_wallpapers.as_ref())
     }
 
     /// Updates running generations with an output eligible for the sound
@@ -638,11 +639,12 @@ impl Server {
         let mut lagging = Vec::new();
         let mut note =
             |generation: Generation, worker: &Worker, assignment: Option<&Assignment>| {
-                let Some(assignment) = assignment else {
+                // A process leaving its output parked takes no sound change.
+                let Some(assignment) = assignment.filter(|_| !worker.leaves_parked()) else {
                     return;
                 };
                 let wanted = self.wallpaper_audio_for(assignment);
-                let launched = &worker.wallpaper_audio;
+                let launched = &worker.launched.sound;
                 if *launched != wanted
                     && launched.same_route(&wanted)
                     && !worker.sound_rebuild
@@ -742,7 +744,7 @@ impl Server {
                 .live_sound_worker_mut(&generation)
                 .expect("the lagging generation is still owned");
             match result {
-                Ok(()) => worker.wallpaper_audio = wanted,
+                Ok(()) => worker.launched.sound = wanted,
                 Err(error) => {
                     eprintln!(
                         "manager output {}: live wallpaper sound change failed, rebuilding the sound: {error:#}",

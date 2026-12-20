@@ -436,7 +436,8 @@ impl Server {
     }
 
     /// Sends one value to the worker owned by `key`, remembering it for
-    /// the worker's result. Independent outputs may have no active worker.
+    /// the worker's result. Independent outputs may have no active worker;
+    /// one leaving its output parked takes no property change.
     fn send_live(
         &mut self,
         key: &str,
@@ -448,7 +449,11 @@ impl Server {
         if let Some(group) = key.strip_prefix("@shared:") {
             return self.send_group_property(group, name, value, preview, revisions);
         }
-        let Some(worker) = self.active.get_mut(key) else {
+        let Some(worker) = self
+            .active
+            .get_mut(key)
+            .filter(|worker| !worker.leaves_parked())
+        else {
             if !preview {
                 self.live_properties.clear_previewed(key, name);
             }

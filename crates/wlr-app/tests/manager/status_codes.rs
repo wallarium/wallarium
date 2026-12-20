@@ -241,8 +241,8 @@ fn clean_memory_exhaustion_of_retiring_web_worker_preserves_handoff_in_either_po
         state.running = true;
         state.connection = crate::manager::Connection::Present;
         worker.ticket = server.state.reserve_group_root().unwrap();
-        worker.takes_pointer = true;
-        worker.pointer_enabled = true;
+        worker.launched.takes_pointer = true;
+        worker.launched.pointer_enabled = true;
         let old_ticket = worker.ticket;
         server
             .recovery
@@ -315,7 +315,7 @@ fn clean_memory_exhaustion_of_superseded_confirmation_preserves_pointer_change_d
     group_runtime::transitions::seam::hand_in_output_candidate(replacement);
     let server = &mut fixture.server;
     let old_ticket = server.candidates[OUTPUT].ticket;
-    assert!(server.candidates[OUTPUT].pointer_enabled);
+    assert!(server.candidates[OUTPUT].launched.pointer_enabled);
 
     let reply = run_accepted(
         server,
@@ -352,7 +352,7 @@ fn clean_memory_exhaustion_of_superseded_confirmation_preserves_pointer_change_d
     server.poll().unwrap();
     let next_request = server.candidates[OUTPUT].ticket.request;
     assert_ne!(next_request, old_ticket.request);
-    assert!(!server.candidates[OUTPUT].pointer_enabled);
+    assert!(!server.candidates[OUTPUT].launched.pointer_enabled);
     submit_candidate_frame(server, OUTPUT, &mut next_peer);
     confirm_candidate_frame(server, OUTPUT, &mut next_peer);
 

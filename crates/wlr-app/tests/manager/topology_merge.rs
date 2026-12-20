@@ -963,8 +963,8 @@ fn pointer_toggle_settings_replace_only_active_pointer_consumers() {
     );
     for name in ["READING", "UNREADABLE", "WEB", "OPTED-OUT"] {
         let worker = fixture.server.active.get_mut(name).unwrap();
-        worker.takes_pointer = true;
-        worker.pointer_enabled = name != "OPTED-OUT";
+        worker.launched.takes_pointer = true;
+        worker.launched.pointer_enabled = name != "OPTED-OUT";
     }
     let peers: Vec<_> = ["READING", "UNREADABLE", "WEB"]
         .into_iter()
@@ -992,8 +992,8 @@ fn pointer_toggle_settings_replace_only_active_pointer_consumers() {
         ["READING", "UNREADABLE", "WEB"]
     );
     for name in ["READING", "UNREADABLE", "WEB"] {
-        assert!(server.candidates[name].takes_pointer);
-        assert!(!server.candidates[name].pointer_enabled);
+        assert!(server.candidates[name].launched.takes_pointer);
+        assert!(!server.candidates[name].launched.pointer_enabled);
         assert_eq!(server.rejections.owed(name), Some(server.revision));
     }
     for name in ["CALM", "VIDEO", "OPTED-OUT"] {
@@ -1009,7 +1009,7 @@ fn pointer_toggle_settings_replace_only_active_pointer_consumers() {
         .expect("accepted");
     for name in ["READING", "UNREADABLE", "WEB"] {
         assert!(
-            server.active[name].pointer_enabled,
+            server.active[name].launched.pointer_enabled,
             "the old picture still serves {name}"
         );
         assert_eq!(server.candidates[name].stage, Stage::Retiring);
@@ -1028,8 +1028,8 @@ fn pointer_toggle_rollback_reconciles_a_consumer_that_already_committed() {
     .unwrap();
     running(&mut fixture, &[web.clone(), on(&web, "B")]);
     for worker in fixture.server.active.values_mut() {
-        worker.takes_pointer = true;
-        worker.pointer_enabled = true;
+        worker.launched.takes_pointer = true;
+        worker.launched.pointer_enabled = true;
     }
     runtime::record_separate_starts();
 
@@ -1044,7 +1044,7 @@ fn pointer_toggle_rollback_reconciles_a_consumer_that_already_committed() {
     assert_eq!(runtime::separate_starts().len(), 2);
 
     // A has switched to passthrough. B fails before its first frame.
-    server.active.get_mut("A").unwrap().pointer_enabled = false;
+    server.active.get_mut("A").unwrap().launched.pointer_enabled = false;
     let shown = server.desired["A"].clone();
     server.assignment_committed("A", &shown);
     assert_eq!(server.rejections.owed("A"), None);

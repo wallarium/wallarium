@@ -139,7 +139,10 @@ fn a_change_adopts_the_spare_into_its_generation() {
     fixture.install(vec![assignment.clone()]);
     let (pid, _) = start_spare(&mut fixture);
     poll_until(&mut fixture, connected);
-    assert!(fixture.server.spare_admits(&assignment), "a Scene takes it");
+    assert!(
+        fixture.server.unshown_admits(&assignment),
+        "a Scene takes it"
+    );
     let ticket = Ticket {
         request: 41,
         connection: 0,
@@ -148,7 +151,11 @@ fn a_change_adopts_the_spare_into_its_generation() {
     let source = fixture
         .server
         .recovery
-        .register_launch(&assignment, ticket, true)
+        .register_launch(
+            &assignment,
+            ticket,
+            Some(&fixture.server.launch_wants(&assignment)),
+        )
         .unwrap();
     let LaunchSource::Spare(adopted) = &source else {
         panic!("the ready spare is adopted");
@@ -199,12 +206,16 @@ fn an_unconnected_spare_gives_way_to_an_exec_launch() {
     };
 
     // As `spawn` asks: the window holds a spare and the launch admits one.
-    assert!(fixture.server.recovery.holds_spare());
-    assert!(fixture.server.spare_admits(&assignment));
+    assert!(fixture.server.recovery.spares.spare().is_some());
+    assert!(fixture.server.unshown_admits(&assignment));
     let error = fixture
         .server
         .recovery
-        .register_launch(&assignment, ticket, true)
+        .register_launch(
+            &assignment,
+            ticket,
+            Some(&fixture.server.launch_wants(&assignment)),
+        )
         .err()
         .expect("the stand-in capability makes no kernel scope");
     // The launch went on to its own exec registration: only that creates a
@@ -268,15 +279,15 @@ fn the_spare_serves_scene_and_software_video_only() {
     )
     .unwrap();
     fs::write(video.project.join("clip.mp4"), b"").unwrap();
-    assert!(fixture.server.spare_admits(&scene));
-    assert!(!fixture.server.spare_admits(&web));
+    assert!(fixture.server.unshown_admits(&scene));
+    assert!(!fixture.server.unshown_admits(&web));
     assert!(
         fixture.server.installation.video_hwdec_available(),
         "the fixture installs the decode helper"
     );
-    assert!(!fixture.server.spare_admits(&video), "hardware decode");
+    assert!(!fixture.server.unshown_admits(&video), "hardware decode");
     fixture.server.installation = crate::manager_runtime::install::Installation::unconfigured();
-    assert!(fixture.server.spare_admits(&video), "software decode");
+    assert!(fixture.server.unshown_admits(&video), "software decode");
 }
 
 /// Death while waiting is no failure and no episode; the spare is not

@@ -157,14 +157,16 @@ impl WorkerRecord {
     }
 }
 
-/// Where a launch's process came from: started for it, or the adopted spare
-/// (decision `manager/output-change-parked-processes`). A spare's
+/// Where a launch's process came from: started for it, the adopted spare or
+/// the parked process that showed it before (decision
+/// `manager/output-change-parked-processes`). An adopted process's
 /// `spawn_enter`, `spawn_return` and `hello` all mark its adoption.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub(super) enum Origin {
     Launch,
     Spare,
+    Parked,
 }
 
 #[derive(Clone, Copy)]

@@ -1672,7 +1672,7 @@ impl Server {
             &self.memory_roots,
             Some(running.worker.owned.id()),
             &candidate,
-            self.recovery.spare_memory(),
+            self.recovery.unshown_memory(),
         )
     }
 
@@ -1732,7 +1732,7 @@ impl Server {
             &self.memory_roots,
             root,
             &candidate,
-            self.recovery.spare_memory(),
+            self.recovery.unshown_memory(),
         )
     }
 
@@ -2003,7 +2003,7 @@ impl Server {
             let clock = candidate.clock.take();
             self.prepare_controller_audio_clock(
                 &candidate.owner,
-                &candidate.worker.wallpaper_audio,
+                &candidate.worker.launched.sound,
                 candidate.worker.ticket,
                 &candidate.endpoint,
                 clock,
@@ -2707,7 +2707,7 @@ impl Server {
     /// A departing Shared member cannot satisfy a separate output that needs
     /// input for an exclusive pointer consumer.
     pub(super) fn pointer_needs_separate(&self, assignment: &Assignment) -> bool {
-        crate::pointer_input::pointer_enabled(self.desktop.manager().pointer, assignment.pointer)
+        self.pointer_wanted(assignment)
             && self.desired_group_of(&assignment.output).is_none()
             && self.assignment_pointer_use(assignment).exclusive()
     }
@@ -3817,8 +3817,8 @@ impl Server {
         })();
         match result {
             Ok((mut worker, clock, token, fit)) => {
-                worker.wallpaper_audio = saved_sound;
-                worker.launched_silent = silent.is_some();
+                worker.launched.sound = saved_sound;
+                worker.launched.silent = silent.is_some();
                 Ok(GroupWorker {
                     specification,
                     owner,
@@ -4748,12 +4748,12 @@ impl Server {
                 // starts as a fresh one once the old generation is gone
                 // (`advance_group_candidate`, `Confirming`).
                 if group.clock.is_some()
-                    && self.group_audio_accepts(&group.owner.output, &group.worker.wallpaper_audio)
+                    && self.group_audio_accepts(&group.owner.output, &group.worker.launched.sound)
                 {
                     let clock = group.clock.take();
                     self.prepare_controller_audio_clock(
                         &group.owner,
-                        &group.worker.wallpaper_audio,
+                        &group.worker.launched.sound,
                         group.worker.ticket,
                         &group.endpoint,
                         clock,
@@ -4763,7 +4763,7 @@ impl Server {
             } else if let Some(clock) = group.clock.take() {
                 self.prepare_controller_audio_clock(
                     &group.owner,
-                    &group.worker.wallpaper_audio,
+                    &group.worker.launched.sound,
                     group.worker.ticket,
                     &group.endpoint,
                     Some(clock),

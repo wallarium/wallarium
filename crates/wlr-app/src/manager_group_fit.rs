@@ -230,8 +230,9 @@ pub(crate) enum Candidate {
 
 /// The estimate: the candidate's weight against `MemAvailable` with a reserve,
 /// against free VRAM of a discrete card, and memory pressure. `released` is
-/// memory that goes before the candidate starts (the manager's spare display
-/// process, which a Shared launch retires first) and counts as available. A
+/// memory that goes before the candidate starts (the manager's processes
+/// that show nothing, spare and parked, which a Shared launch retires
+/// first) and counts as available. A
 /// reading that fails (`Unsupported` outside Linux included) answers
 /// `Exceeds`, so the switch falls back to break-before-make; only a kernel
 /// without PSI or a machine without a discrete card skips that check.

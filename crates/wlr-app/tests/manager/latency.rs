@@ -402,8 +402,8 @@ fn two_scene_outputs_reach_spawn_within_a_second_with_slow_analysis() {
         outputs: None,
     };
     dispatch_offer(server, 24, request, Duration::ZERO);
-    assert!(server.candidates[&first.output].pointer_enabled);
-    assert!(server.candidates[&second.output].pointer_enabled);
+    assert!(server.candidates[&first.output].launched.pointer_enabled);
+    assert!(server.candidates[&second.output].launched.pointer_enabled);
     // Both assignments use the same content key. The pre-offer plan fills
     // it once, and both launches and the reply status share that entry.
     assert_eq!(server.test_counts.pointer_analyses.get(), 1);

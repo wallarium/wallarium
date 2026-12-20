@@ -65,6 +65,9 @@ pub(in crate::manager_runtime) enum LaunchSource {
     Exec,
     /// The adopted spare.
     Spare(Adopted),
+    /// The adopted parked process that showed this assignment
+    /// ([`super::parked`]).
+    Parked(super::parked::Unparked),
 }
 
 /// The switching window and the spare in it.
@@ -343,16 +346,23 @@ impl Recovery {
     }
 
     /// Registers generation `ticket` of `assignment` and where its process
-    /// comes from: the spare when `spare_admitted` and it is ready
-    /// ([`Self::adopt_spare`]), otherwise a new exec ([`Self::register`]).
+    /// comes from. A launch that admits a process showing nothing (`unshown`:
+    /// what it wants of one) takes the parked process that serves it
+    /// ([`Self::adopt_parked`]), else the ready spare ([`Self::adopt_spare`]);
+    /// otherwise a new exec ([`Self::register`]).
     pub(in crate::manager_runtime) fn register_launch(
         &mut self,
         assignment: &Assignment,
         ticket: Ticket,
-        spare_admitted: bool,
+        unshown: Option<&super::parked::Wants>,
     ) -> Result<LaunchSource> {
-        if spare_admitted && let Some(adopted) = self.adopt_spare(assignment, ticket)? {
-            return Ok(LaunchSource::Spare(adopted));
+        if let Some(wants) = unshown {
+            if let Some(unparked) = self.adopt_parked(assignment, ticket, wants)? {
+                return Ok(LaunchSource::Parked(unparked));
+            }
+            if let Some(adopted) = self.adopt_spare(assignment, ticket)? {
+                return Ok(LaunchSource::Spare(adopted));
+            }
         }
         self.register(assignment, ticket)?;
         Ok(LaunchSource::Exec)
@@ -400,8 +410,8 @@ impl Recovery {
         Ok(Some(Adopted { stream, token }))
     }
 
-    /// The adopted root of launch `ticket` ([`Self::register_launch`]), now
-    /// the launch's worker.
+    /// The adopted root of launch `ticket` ([`Self::register_launch`]): the
+    /// spare's or the parked process's, now the launch's worker.
     pub(in crate::manager_runtime) fn take_adopted_root(
         &mut self,
         ticket: Ticket,
@@ -414,7 +424,7 @@ impl Recovery {
             Some(PartialRoot::Pinned(root)) => Ok(root),
             other => {
                 generation.partial = other;
-                bail!("the launch holds no adopted spare root")
+                bail!("the launch holds no adopted root")
             }
         }
     }
@@ -457,13 +467,6 @@ impl Recovery {
         })
     }
 
-    /// Whether the window holds a spare, connected or not: a launch asks
-    /// for it ([`Self::register_launch`]), which adopts a ready one and
-    /// counts one that has not said hello as an unused death.
-    pub(in crate::manager_runtime) fn holds_spare(&self) -> bool {
-        self.capability.is_some() && self.spares.spare().is_some()
-    }
-
     /// Memory the spares hold now (`memory.current` of their scopes, the
     /// waiting one and the retired ones): a Shared switch has it once they
     /// are gone, so its fit counts it as available. An unreadable scope
@@ -485,20 +488,6 @@ impl Recovery {
 }
 
 impl Server {
-    /// Whether the spare may serve the launch of `assignment`: Scene, or Video
-    /// that decodes in software. Web keeps its browser in its own scope and
-    /// Shared roots are launched by the group runtime.
-    pub(in crate::manager_runtime) fn spare_admits(&self, assignment: &Assignment) -> bool {
-        use wlr_content::ProjectKind;
-        match crate::project_selection::resolve(&assignment.project, &assignment.dependencies)
-            .map(|resolved| resolved.project().kind())
-        {
-            Ok(ProjectKind::Scene) => true,
-            Ok(ProjectKind::Video) => !self.installation.video_hwdec_available(),
-            _ => false,
-        }
-    }
-
     /// Keeps the spare to its policy. It goes when no independent output is
     /// left to change, and when a Shared candidate generation prepares next
     /// to a running one (a Shared launch retires it first,

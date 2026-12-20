@@ -215,8 +215,13 @@ impl GroupWorker {
                 WorkerStop::Escalated => now,
                 // The stop arms no kill deadline for a root that had already
                 // exited: its scope's retirement still gets the stop grace.
-                WorkerStop::NotRequested if self.stopping => now + WORKER_STOP_GRACE,
-                WorkerStop::NotRequested => {
+                // A group root never parks.
+                WorkerStop::NotRequested | WorkerStop::Parking { .. } | WorkerStop::Parked(_)
+                    if self.stopping =>
+                {
+                    now + WORKER_STOP_GRACE
+                }
+                WorkerStop::NotRequested | WorkerStop::Parking { .. } | WorkerStop::Parked(_) => {
                     let stop_at = self
                         .members
                         .iter()
@@ -1885,10 +1890,12 @@ impl Server {
     /// the group's generation (or is refused, and the rollback makes the
     /// running generation the wanted one again).
     fn launch_group(&mut self, id: &str) -> Result<bool> {
-        // The spare goes first: a Shared launch's fit counted its memory as
-        // available (`group_fit::assess`).
+        // The processes that show nothing go first: a Shared launch's fit
+        // counted their memory as available (`group_fit::assess`).
         self.recovery
             .close_spare_window("a Shared process launches");
+        self.recovery
+            .evict_parked(crate::manager_runtime::owned_scope::EvictReason::CandidateMemory);
         let Some(specification) = self.enabled_specification(id)? else {
             return Ok(true);
         };
@@ -2285,15 +2292,12 @@ impl Server {
                 // The CPU fixture cannot launch a worker: it hands one in.
                 worker.ticket = ticket;
                 worker.transaction_revision = self.rejections.owed(name);
-                worker.wallpaper_audio = self.wallpaper_audio_for(assignment);
+                worker.launched.sound = self.wallpaper_audio_for(assignment);
                 worker.sequence = 0;
                 worker.stage = Stage::Waiting;
-                worker.takes_pointer = self.assignment_pointer_use(assignment).takes();
-                worker.pointer_enabled = worker.takes_pointer
-                    && crate::pointer_input::pointer_enabled(
-                        self.desktop.manager().pointer,
-                        assignment.pointer,
-                    );
+                worker.launched.takes_pointer = self.assignment_pointer_use(assignment).takes();
+                worker.launched.pointer_enabled =
+                    worker.launched.takes_pointer && self.pointer_wanted(assignment);
                 self.candidates.insert(name.to_owned(), worker);
                 return Ok(());
             }

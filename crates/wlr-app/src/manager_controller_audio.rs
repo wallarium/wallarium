@@ -1509,8 +1509,14 @@ impl Server {
                             continue;
                         }
                         slot.phase = Phase::RetiringOld;
-                        if let Some(old) = self.active.get_mut(name) {
-                            let _ = stop_worker(old);
+                        // The hosted-audio handoff has ended: the old process
+                        // parks or stops now, never before its sound moved.
+                        if self.leave_output(name)
+                            && let Some(candidate) = self.candidates.get_mut(name)
+                        {
+                            candidate.deadline = candidate
+                                .deadline
+                                .map(|deadline| deadline + owned_scope::PARK_LIMIT);
                         }
                     }
                 }
@@ -1819,28 +1825,45 @@ impl Server {
             worker.activate_once()?;
         }
         if slot.phase == Phase::RetiringOld && worker.stage == Stage::AudioHandoff {
-            let old = self
+            let released = self
                 .active
                 .get(name)
-                .context("old retained visual process missing")?;
-            if let Some(exit) = old.exit {
-                ensure!(
-                    old.clean == Some(true) && exit.success(),
-                    "old render child cleanup unconfirmed after audio cut"
-                );
-                self.recovery.note(old);
-                // The worker receipt and exit precede scope extinction. Keep
-                // the handoff slot until the old scope and audio are released.
-                if self.recovery.has_generation(old.ticket.request) {
-                    return Ok(());
+                .context("old retained visual process missing")?
+                .released();
+            let left = match released {
+                None => false,
+                // Parking ends its generation: its scope goes with it.
+                Some(Released::Parked) => self.park_left(name, Instant::now()),
+                Some(Released::Exited) => {
+                    let old = self
+                        .active
+                        .get(name)
+                        .context("old retained visual process missing")?;
+                    let exit = old.exit.expect("an exited process has its status");
+                    ensure!(
+                        old.clean == Some(true) && exit.success(),
+                        "old render child cleanup unconfirmed after audio cut"
+                    );
+                    self.recovery.note(old);
+                    // The worker receipt and exit precede scope extinction.
+                    // Keep the handoff slot until the old scope and audio
+                    // are released.
+                    !self.recovery.has_generation(old.ticket.request)
                 }
+            };
+            if left {
                 self.active.remove(name);
+                self.recovery.output_switched(Instant::now());
                 self.state.retired_old(name, worker.ticket)?;
                 worker.command("confirm-active")?;
                 worker.stage = Stage::Confirming;
                 worker.deadline = Some(Instant::now() + Duration::from_secs(10));
             }
         }
+        let slot = self
+            .audio
+            .get(name)
+            .context("hosted candidate audio owner missing")?;
         if slot.confirmed_submit && slot.cut.is_some() && worker.stage == Stage::Confirming {
             self.commit_output_frame(name, worker)?;
             worker.command("permit-audio")?;

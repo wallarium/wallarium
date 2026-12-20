@@ -1,9 +1,10 @@
 //! Display processes that show nothing (decision
-//! `manager/output-change-parked-processes`): the spare now, parked
-//! processes next. Each holds its own scope and no content, so they share
-//! one way to see its exit and its memory, to ask whether memory admits
-//! keeping one, and to retire one: its root killed and reaped, then its
-//! scope removed. Which of them to keep is the policy of their owners.
+//! `manager/output-change-parked-processes`): the spare and parked
+//! processes. Each holds its own scope and shows nothing, so they share one
+//! way to see its exit and its memory, to ask whether memory admits keeping
+//! one, to retire one (its root killed and reaped, then its scope removed)
+//! and which content may live in one. Which of them to keep is the policy
+//! of their owners.
 
 use super::*;
 
@@ -149,5 +150,31 @@ pub(super) fn memory_admits(
             group_fit::PRESSURE_LIMIT
         )),
         _ => Ok(()),
+    }
+}
+
+impl Recovery {
+    /// Memory the processes that show nothing hold now: a Shared switch has
+    /// it once they are gone, so its fit counts it as available.
+    pub(in crate::manager_runtime) fn unshown_memory(&self) -> u64 {
+        self.spare_memory().saturating_add(self.parked_memory())
+    }
+}
+
+impl Server {
+    /// Whether a process that shows nothing may serve the launch of
+    /// `assignment`: Scene, or Video that decodes in software. Web keeps its
+    /// browser in its own scope, and Video decoded in hardware does not
+    /// sleep without its surface; Shared roots are launched by the group
+    /// runtime.
+    pub(in crate::manager_runtime) fn unshown_admits(&self, assignment: &Assignment) -> bool {
+        use wlr_content::ProjectKind;
+        match crate::project_selection::resolve(&assignment.project, &assignment.dependencies)
+            .map(|resolved| resolved.project().kind())
+        {
+            Ok(ProjectKind::Scene) => true,
+            Ok(ProjectKind::Video) => !self.installation.video_hwdec_available(),
+            _ => false,
+        }
     }
 }

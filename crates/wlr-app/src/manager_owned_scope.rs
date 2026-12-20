@@ -2,10 +2,13 @@
 use super::*;
 use std::process::Child;
 
+#[path = "manager_parked.rs"]
+mod parked;
 #[path = "manager_spare.rs"]
 mod spare;
 #[path = "manager_unshown.rs"]
 mod unshown;
+pub(super) use parked::{EvictReason, PARK_LIMIT, ParkedReport};
 pub(super) use spare::LaunchSource;
 
 // Restart policy (decision `groups/unified-restart-backoff-policy`).
@@ -448,6 +451,8 @@ pub(super) struct Recovery {
     receipts: std::collections::VecDeque<(u64, Value)>,
     /// The spare display process and the spares being retired.
     spares: spare::Spares,
+    /// Parked display processes and the evicted ones being retired.
+    parked: parked::ParkedSet,
 }
 impl Recovery {
     fn unsupported_reason(&self) -> Option<&str> {
@@ -1076,13 +1081,14 @@ impl Recovery {
         self.generations.values().any(|generation| {
             generation.closed || generation.launch_pending || generation.partial.is_some()
         }) || self.spares.retiring()
+            || self.parked.retiring()
             || self
                 .episodes
                 .values()
                 .any(|episode| matches!(episode.phase, RetryPhase::Retiring))
     }
     pub(super) fn has_owners(&self) -> bool {
-        !self.generations.is_empty() || self.spares.retiring()
+        !self.generations.is_empty() || self.spares.retiring() || self.parked.retiring()
     }
     /// Requests of every registered generation of `key` (an output or a
     /// group owner `@shared:<id>`), oldest first. A group has two while a
@@ -1598,6 +1604,7 @@ impl Server {
 
     pub(super) fn poll_owned_recovery_at(&mut self, now: Instant) -> Result<()> {
         self.recovery.poll_spares(now);
+        self.recovery.poll_parked(now);
         let mut removals = Vec::new();
         for (worker, quarantined) in self
             .active
@@ -2466,7 +2473,8 @@ impl Recovery {
         self.shutdown_escalated = true;
         let now = Instant::now();
         self.spares.close("manager shutdown escalated to SIGKILL");
-        let mut result = self.force_spares();
+        self.evict_parked(EvictReason::Stop);
+        let mut result = crate::web::finish(self.force_spares(), self.force_parked());
         for generation in self.generations.values_mut() {
             generation.close("manager shutdown escalated to SIGKILL", now);
             generation.force_at = Some(now);
@@ -2480,7 +2488,7 @@ impl Recovery {
     /// every partial root retired and every held scope empty. Remaining
     /// generations then have no outcome left to wait for.
     pub(super) fn processes_extinct(&self) -> Result<bool> {
-        if self.spares.retiring() {
+        if self.spares.retiring() || self.parked.retiring() {
             return Ok(false);
         }
         for generation in self.generations.values() {
@@ -2506,8 +2514,12 @@ impl Recovery {
             return;
         }
         self.shutdown = Some(mode);
-        // The spare goes first: it shows nothing.
+        // The processes that show nothing go first.
         self.spares.close("manager shutdown");
+        self.evict_parked(match mode {
+            Shutdown::Signal => EvictReason::Stop,
+            Shutdown::Quiesce => EvictReason::Quiesce,
+        });
         self.queued_apply.clear();
         for episode in self.episodes.values_mut() {
             episode.auto_retry = false;

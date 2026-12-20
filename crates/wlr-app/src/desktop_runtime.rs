@@ -72,7 +72,8 @@ impl Server {
             if matches!(
                 worker.stage,
                 Stage::Retiring | Stage::Failed | Stage::CleanupUnconfirmed
-            ) {
+            ) || worker.leaves_parked()
+            {
                 continue;
             }
             // Initial/recreated native admission completes before intentional pause.
