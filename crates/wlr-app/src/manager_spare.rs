@@ -20,6 +20,7 @@
 //! retired without an episode, and after [`UNUSED_DEATHS_LIMIT`] in a row this
 //! manager starts no more.
 
+use super::unshown::{Retirements, exited, memory_admits, scope_memory};
 use super::*;
 
 /// How long after the last change the spare waits for the next one.
@@ -66,46 +67,6 @@ pub(in crate::manager_runtime) enum LaunchSource {
     Spare(Adopted),
 }
 
-/// A retired spare: its root killed and awaited, then its scope removed.
-struct Retiring {
-    /// `None` once reaped.
-    root: Option<PartialRoot>,
-    scope: Scope,
-}
-
-/// Kills `root` by its pidfd and the rest of `scope` by `cgroup.kill` (a
-/// spare holds no content and nothing to clean up), then awaits both in
-/// `retiring`.
-fn kill_into(retiring: &mut Vec<Retiring>, mut root: PartialRoot, scope: Scope) {
-    if let Err(error) = root.force_kill() {
-        journal(&format!("manager spare: killing its root: {error:#}"));
-    }
-    if let Err(error) = scope.kill() {
-        journal(&format!("manager spare: killing its scope: {error:#}"));
-    }
-    retiring.push(Retiring {
-        root: Some(root),
-        scope,
-    });
-}
-
-impl Retiring {
-    /// Reaps the root, then removes the empty scope. `true` once both are done.
-    fn settle(&mut self) -> Result<bool> {
-        if let Some(root) = &mut self.root {
-            let exit = match root {
-                PartialRoot::Pinned(root) => root.try_wait()?,
-                PartialRoot::Unpinned(child) => child.try_wait()?,
-            };
-            if exit.is_none() {
-                return Ok(false);
-            }
-            self.root = None;
-        }
-        cgroup::remove_if_empty(&mut self.scope.group)
-    }
-}
-
 /// The switching window and the spare in it.
 #[derive(Default)]
 enum Window {
@@ -121,14 +82,24 @@ enum Window {
 }
 
 /// This manager's spare, the spares it retires and whether it may start more.
-#[derive(Default)]
 pub(super) struct Spares {
     window: Window,
-    retiring: Vec<Retiring>,
+    retired: Retirements,
     /// Spares that died before use since the last adoption.
     unused_deaths: u8,
     /// Numbers the scopes of this manager's spares.
     sequence: u64,
+}
+
+impl Default for Spares {
+    fn default() -> Self {
+        Self {
+            window: Window::Closed,
+            retired: Retirements::new("manager spare"),
+            unused_deaths: 0,
+            sequence: 0,
+        }
+    }
 }
 
 /// A spare ready for adoption, taken apart.
@@ -151,11 +122,11 @@ impl Spares {
 
     /// Some retired spare still holds a process or its scope.
     pub(super) fn retiring(&self) -> bool {
-        !self.retiring.is_empty()
+        self.retired.pending()
     }
 
     fn retire(&mut self, root: PartialRoot, scope: Scope) {
-        kill_into(&mut self.retiring, root, scope);
+        self.retired.kill(root, scope);
     }
 
     /// Closes the window and retires its spare; `reason` goes to the journal
@@ -259,80 +230,38 @@ impl Spares {
     }
 }
 
-/// `memory.current` of `scope`.
-fn scope_memory(scope: &Scope) -> Result<u64> {
-    use std::io::Read as _;
-    let mut text = String::new();
-    scope
-        .group
-        .open_read("memory.current")?
-        .take(64)
-        .read_to_string(&mut text)?;
-    Ok(text.trim().parse()?)
-}
-
-/// The process has exited (its pidfd is readable); a failed poll reads as
-/// exited, so an unobservable spare is never adopted.
-fn exited(root: &OwnedProcess) -> bool {
-    readable([root.exit_fd()], Duration::ZERO).unwrap_or(true)
-}
-
 /// Starts a spare root in `scope`: admitted on exec, pinned, then confirmed.
 /// On failure what is left (the scope, and the child if one was started)
-/// goes to `retiring`.
+/// is retired.
 fn start_root(
     scope: Scope,
     command: &mut Command,
     spawn: impl FnOnce(&mut Command) -> std::io::Result<Child>,
-    retiring: &mut Vec<Retiring>,
+    retired: &mut Retirements,
 ) -> Result<(OwnedProcess, Scope)> {
     if let Err(error) = scope.admit_root_on_exec(command) {
-        retiring.push(Retiring { root: None, scope });
+        retired.scope_only(scope);
         return Err(error);
     }
     let child = match spawn(command) {
         Ok(child) => child,
         Err(error) => {
-            retiring.push(Retiring { root: None, scope });
+            retired.scope_only(scope);
             return Err(error.into());
         }
     };
     let root = match OwnedProcess::new_unreaped(child) {
         Ok(root) => root,
         Err((child, error)) => {
-            kill_into(retiring, PartialRoot::Unpinned(child), scope);
+            retired.kill(PartialRoot::Unpinned(child), scope);
             return Err(error);
         }
     };
     if let Err(error) = scope.confirm_root(&root) {
-        kill_into(retiring, PartialRoot::Pinned(root), scope);
+        retired.kill(PartialRoot::Pinned(root), scope);
         return Err(error);
     }
     Ok((root, scope))
-}
-
-/// Whether memory admits a spare: `MemAvailable` at least the reserve plus
-/// [`MEMORY_HEADROOM`], and memory pressure `some avg10` at most
-/// [`group_fit::PRESSURE_LIMIT`]. A reading that fails refuses.
-fn memory_admits(roots: &wlr_host_env::memory::Roots) -> std::result::Result<(), String> {
-    use wlr_host_env::memory;
-    let system = memory::system_memory(roots).map_err(|error| error.to_string())?;
-    let wanted = group_fit::reserve(system).saturating_add(MEMORY_HEADROOM);
-    if system.available < wanted {
-        return Err(format!(
-            "MemAvailable {} MiB < reserve and headroom {} MiB",
-            system.available >> 20,
-            wanted >> 20
-        ));
-    }
-    match memory::memory_pressure(roots).map_err(|error| error.to_string())? {
-        Some(pressure) if pressure.some_avg10 > group_fit::PRESSURE_LIMIT => Err(format!(
-            "memory pressure some avg10 {} > {}",
-            pressure.some_avg10,
-            group_fit::PRESSURE_LIMIT
-        )),
-        _ => Ok(()),
-    }
 }
 
 impl Recovery {
@@ -361,7 +290,7 @@ impl Recovery {
     /// The window waits for its spare and nothing is left of the last one.
     pub(in crate::manager_runtime) fn spare_wanted(&self) -> bool {
         matches!(self.spares.window, Window::Open { spare: None, .. })
-            && self.spares.retiring.is_empty()
+            && !self.spares.retired.pending()
             && self.capability.is_some()
             && !self.shutdown_started()
     }
@@ -393,7 +322,7 @@ impl Recovery {
         let spares = &mut self.spares;
         spares.sequence += 1;
         let started = create(capability, spares.sequence)
-            .and_then(|scope| start_root(scope, command, spawn, &mut spares.retiring));
+            .and_then(|scope| start_root(scope, command, spawn, &mut spares.retired));
         match started {
             Ok((root, scope)) => {
                 if let Window::Open { spare, .. } = &mut spares.window {
@@ -500,20 +429,7 @@ impl Recovery {
             self.spares.close("no change within the idle window");
         }
         self.spares.poll_spare();
-        let mut unobserved = false;
-        self.spares
-            .retiring
-            .retain_mut(|retiring| match retiring.settle() {
-                Ok(done) => !done,
-                Err(error) => {
-                    journal(&format!(
-                        "manager spare: its end cannot be observed: {error:#}"
-                    ));
-                    unobserved = true;
-                    false
-                }
-            });
-        self.shutdown_unclean |= unobserved;
+        self.shutdown_unclean |= self.spares.retired.settle();
     }
 
     /// The end of the switching window: the loop wakes then to retire the
@@ -557,20 +473,14 @@ impl Recovery {
             .spare()
             .map(|spare| &spare.scope)
             .into_iter()
-            .chain(self.spares.retiring.iter().map(|retiring| &retiring.scope))
+            .chain(self.spares.retired.scopes())
             .filter_map(|scope| scope_memory(scope).ok())
             .fold(0, u64::saturating_add)
     }
 
     /// Shutdown escalation: SIGKILL the roots of retired spares again.
     pub(super) fn force_spares(&mut self) -> Result<()> {
-        let mut result = Ok(());
-        for retiring in &mut self.spares.retiring {
-            if let Some(root) = &mut retiring.root {
-                result = crate::web::finish(result, root.force_kill());
-            }
-        }
-        result
+        self.spares.retired.force()
     }
 }
 
@@ -610,7 +520,7 @@ impl Server {
         if !self.recovery.spare_wanted() || !self.candidates.is_empty() {
             return;
         }
-        if let Err(reason) = memory_admits(&self.memory_roots) {
+        if let Err(reason) = memory_admits(&self.memory_roots, MEMORY_HEADROOM) {
             journal(&format!("manager spare not started: {reason}"));
             self.recovery.close_spare_window(&reason);
             return;

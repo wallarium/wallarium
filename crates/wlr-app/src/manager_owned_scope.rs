@@ -4,6 +4,8 @@ use std::process::Child;
 
 #[path = "manager_spare.rs"]
 mod spare;
+#[path = "manager_unshown.rs"]
+mod unshown;
 pub(super) use spare::LaunchSource;
 
 // Restart policy (decision `groups/unified-restart-backoff-policy`).
