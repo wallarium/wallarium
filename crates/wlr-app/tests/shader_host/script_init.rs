@@ -72,6 +72,22 @@ fn children() -> Vec<u32> {
         .collect()
 }
 
+/// Children running the shader worker executable. An exited child has no
+/// executable to compare, so this sees only live ones; exited but unreaped
+/// shader children are covered where the pool is the only child source
+/// (`a_failed_init_retires_the_pool_before_preparation_returns`).
+fn shader_children() -> Vec<u32> {
+    use std::os::unix::fs::MetadataExt;
+    let shader = std::fs::metadata(shader_worker()).expect("shader worker executable");
+    children()
+        .into_iter()
+        .filter(|pid| {
+            std::fs::metadata(format!("/proc/{pid}/exe"))
+                .is_ok_and(|exe| (exe.dev(), exe.ino()) == (shader.dev(), shader.ino()))
+        })
+        .collect()
+}
+
 #[test]
 fn stop_during_init_retires_the_pool_and_reports_it_clean() {
     let project = Project::new(serde_json::json!([square(
@@ -124,6 +140,55 @@ fn stop_during_init_retires_the_pool_and_reports_it_clean() {
 }
 
 #[test]
+fn a_failed_init_retires_the_pool_before_preparation_returns() {
+    // What `load` runs when `init` fails: `init` answers `None` without a stop
+    // (the script error stays with `load`), so the helpers finish their
+    // requests instead of cancelling them.
+    let project = Project::new(serde_json::json!([square(
+        "export function update(v) { return v; }"
+    )]));
+    let resolved = project.resolved();
+    let plan = wlr_content::SceneScriptPlan::read(&resolved, None)
+        .unwrap()
+        .expect("scene has scripts");
+    let (control, events) = WorkerControl::for_test(crate::manager::Ticket {
+        request: 1,
+        connection: 1,
+    });
+    let stop = wlr_platform::StopToken::default();
+    let prepared = wlr_content::shader::with_scene_shader_prefetch_threads(2, || {
+        prepare_scene(
+            crate::shader_host::ShaderWorker::uncached(&shader_worker()),
+            &stop,
+            Some(&control),
+            |options| {
+                plan.load_live_speculative(
+                    &resolved,
+                    None,
+                    wlr_content::SceneCpuBudget::default(),
+                    Some(options),
+                    || None::<wlr_script::SceneOutcome>,
+                    |outcome| outcome,
+                )
+            },
+        )
+    });
+    assert!(
+        matches!(prepared, Ok(Some(None))),
+        "the pool retires as an ordinary end"
+    );
+    assert!(children().is_empty(), "no shader child after preparation");
+    control.finish(&Ok(())).unwrap();
+    let events: Vec<_> = events.try_iter().collect();
+    assert_eq!(events[0]["event"], "preparing-content", "{events:?}");
+    let retired = events
+        .iter()
+        .find(|event| event["event"] == "retired")
+        .expect("the worker reports its retirement");
+    assert_eq!(retired["clean"], true, "{events:?}");
+}
+
+#[test]
 fn a_script_failure_during_init_is_reported_as_the_script_error() {
     let project = Project::new(serde_json::json!([square(
         "await new Promise(() => {}); export function update(v) { return v; }"
@@ -147,5 +212,10 @@ fn a_script_failure_during_init_is_reported_as_the_script_error() {
         "{text}"
     );
     assert!(!text.contains("preparing scene"), "{text}");
-    assert!(children().is_empty(), "no shader child after preparation");
+    // The failed SceneScript worker is reaped in the background by design
+    // (`SceneLiveWorker::retire`) and may still be a child here.
+    assert!(
+        shader_children().is_empty(),
+        "no shader child after preparation"
+    );
 }
