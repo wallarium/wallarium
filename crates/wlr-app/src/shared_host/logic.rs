@@ -8,12 +8,18 @@ const MAX_OUTPUT_TEXELS: u64 = 32_000_000;
 
 /// Admission estimate; safe wgpu does not expose the driver's WSI allocation count.
 #[derive(Debug, Default)]
-pub(super) struct Budget {
+pub(crate) struct Budget {
     scene: u64,
     surfaces: [u64; 4],
 }
 
 impl Budget {
+    /// The scene's admitted share, without surfaces: what a parked display
+    /// keeps (decision `manager/output-change-parked-processes`).
+    pub(crate) fn scene_bytes(&self) -> u64 {
+        self.scene
+    }
+
     /// Surface high-water reservations, admitted under the same GPU profile.
     pub(super) fn surface_bytes(&self) -> u64 {
         self.surfaces.iter().sum()

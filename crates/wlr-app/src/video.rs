@@ -75,6 +75,20 @@ pub fn renderable_output(requested: VideoOutput, gpu: &wlr_render::Gpu) -> Video
     }
 }
 
+/// Whether live Video of `output` may decode on the GPU in this process: a
+/// hardware decoder keeps its driver threads awake while paused, so such a
+/// display does not park (decision `manager/output-change-parked-processes`).
+pub(crate) fn may_decode_in_hardware(output: VideoOutput) -> bool {
+    !matches!(
+        live_decode_policy(output),
+        VideoDecodePolicy::Software
+            | VideoDecodePolicy::ZeroCopy {
+                setting: HwdecSetting::Off,
+                ..
+            }
+    )
+}
+
 fn live_decode_policy(output: VideoOutput) -> VideoDecodePolicy {
     if output == VideoOutput::RgbaSrgb {
         return VideoDecodePolicy::Software;

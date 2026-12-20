@@ -2,7 +2,6 @@
 
 use std::{
     collections::BTreeMap,
-    io::Read,
     net::Shutdown,
     os::fd::{BorrowedFd, OwnedFd},
     os::unix::net::UnixStream,
@@ -126,6 +125,9 @@ impl std::error::Error for OutputRecoveryRequired {}
 
 #[path = "worker_audio_clock.rs"]
 pub(crate) mod audio_clock_reader;
+
+#[path = "worker_parking.rs"]
+pub(crate) mod parking;
 
 #[path = "manager_containment.rs"]
 pub(crate) mod containment;
@@ -1152,7 +1154,8 @@ impl ResourceLimit {
 }
 
 /// What one request asks of the process: its ticket and how far showing it
-/// has come. The process keeps everything else across requests.
+/// has come. The process keeps everything else across requests; a show from
+/// parking replaces the transaction (under `transition`) with the new request's.
 struct Transaction {
     ticket: Ticket,
     sequence: AtomicU64,
@@ -1160,7 +1163,6 @@ struct Transaction {
     presented: AtomicBool,
     confirmation: AtomicU64,
     committed: AtomicBool,
-    allow_audio: Arc<AtomicBool>,
 }
 
 impl Transaction {
@@ -1172,7 +1174,6 @@ impl Transaction {
             presented: AtomicBool::new(false),
             confirmation: AtomicU64::new(0),
             committed: AtomicBool::new(false),
-            allow_audio: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -1192,8 +1193,27 @@ impl Transaction {
 }
 
 struct WorkerState {
-    transition: Mutex<()>,
-    transaction: Transaction,
+    /// Serializes the transaction's steps and guards the process phase
+    /// (showing, parking, parked: decision `manager/output-change-parked-processes`).
+    transition: Mutex<parking::ProcessPhase>,
+    /// Read through [`WorkerState::transaction`]; replaced only under `transition`.
+    transaction: Mutex<Arc<Transaction>>,
+    /// The gate of the process's sound: native playback and a held analysis
+    /// capture wait for it, and they live as long as the process. Opened by
+    /// the current transaction's `permit-audio`; a new transaction (a show
+    /// from parking) starts with it closed.
+    allow_audio: Arc<AtomicBool>,
+    /// Keeps the independent surface withdrawn while parked.
+    hold: wlr_platform::SurfaceHold,
+    /// What decides whether the process may park, bound when its display starts.
+    park_terms: std::sync::OnceLock<parking::ParkTerms>,
+    /// What a show must agree with, fixed by the bootstrap.
+    show_terms: std::sync::OnceLock<parking::ShowTerms>,
+    /// The hosted sound's endpoint, clock reader and script sound link, while
+    /// the manager hosts it. `controller_audio` stays apart: it says whether
+    /// the picture follows hosted time (also before the endpoint attaches and
+    /// after a detach), not whether an endpoint is open.
+    hosted_sound: Mutex<Option<audio_clock_reader::HostedSound>>,
     commit_policy: Arc<CommitPolicy>,
     finished: AtomicBool,
     exhausted: std::sync::OnceLock<ResourceLimit>,
@@ -1227,17 +1247,25 @@ struct WorkerState {
     group: Mutex<Option<Arc<crate::manager_runtime::group_runtime::Control>>>,
     visual: Mutex<crate::manager_visual::State>,
     audio_clock: Mutex<crate::managed_audio::clock::MediaClock>,
-    /// Wakes the clock reader on preparation so it can apply a retained snapshot
-    /// without waiting for another datagram.
-    audio_clock_wake: std::sync::OnceLock<Waker>,
     properties: Mutex<crate::live_properties::PropertyInbox>,
-    /// Script sound control over the hosted clock endpoint (decision `audio/control-via-renderer-clock-socket`).
-    sound_link: std::sync::OnceLock<Arc<crate::managed_audio::sound_ipc::WorkerLink>>,
     /// Woken after a `set-property` is queued: a Shared group source applies
     /// changes on its participants' loops, which may sleep until a deadline.
     property_waker: Mutex<Option<std::task::Waker>>,
     /// The independent surface owns the strong reference for its lifetime.
     presentation_waker: Mutex<Weak<std::task::Waker>>,
+}
+
+impl WorkerState {
+    /// The current transaction. A caller holding `transition` sees the same
+    /// one on every call; others see one of the two around a show.
+    fn transaction(&self) -> Arc<Transaction> {
+        Arc::clone(
+            &self
+                .transaction
+                .lock()
+                .expect("worker transaction poisoned"),
+        )
+    }
 }
 
 /// Producer handle shared by worker and group control for the same wire.
@@ -1410,7 +1438,7 @@ impl WorkerControl {
         members: Vec<(Assignment, Ticket)>,
     ) -> Result<Arc<crate::manager_runtime::group_runtime::Control>> {
         let group = crate::manager_runtime::group_runtime::Control::new(
-            self.0.transaction.ticket,
+            self.0.transaction().ticket,
             members,
             self.0.events.clone(),
             self.stop_token(),
@@ -1443,15 +1471,18 @@ impl WorkerControl {
     pub(crate) fn shared_profile_prepared(&self) -> Result<()> {
         self.0.owned_work_started.store(true, Ordering::Release);
         self.0.cleanup_clean.store(false, Ordering::Release);
-        self.0.transaction.sequence.store(1, Ordering::Release);
-        self.0.transaction.prepared.store(true, Ordering::Release);
+        self.0.transaction().sequence.store(1, Ordering::Release);
+        self.0.transaction().prepared.store(true, Ordering::Release);
         self.wake_audio_clock();
         self.emit(json!({"event":"shared-profile-prepared","sequence":1}))
     }
     pub(crate) fn shared_presented(&self, confirmation: u64) {
-        self.0.transaction.presented.store(true, Ordering::Release);
         self.0
-            .transaction
+            .transaction()
+            .presented
+            .store(true, Ordering::Release);
+        self.0
+            .transaction()
             .confirmation
             .fetch_max(confirmation, Ordering::AcqRel);
     }
@@ -1608,7 +1639,7 @@ impl WorkerControl {
     /// additionally belongs to a surface sequence, which can change in flight.
     pub(crate) fn apply_desktop_policy(&self, policy: &Value) -> Result<()> {
         ensure!(
-            policy["request"].as_u64() == Some(self.0.transaction.ticket.request),
+            policy["request"].as_u64() == Some(self.0.transaction().ticket.request),
             "desktop policy root ticket mismatch"
         );
         ensure!(
@@ -1662,7 +1693,7 @@ impl WorkerControl {
         } else {
             None
         };
-        let visual_changed = if sequence == self.0.transaction.sequence.load(Ordering::Acquire) {
+        let visual_changed = if sequence == self.0.transaction().sequence.load(Ordering::Acquire) {
             if let Some(previous) = &old.visual
                 && previous["revision"].as_u64() == Some(revision)
             {
@@ -1805,8 +1836,13 @@ impl WorkerControl {
     ) -> Result<(Self, mpsc::Receiver<Value>)> {
         let (events, receiver) = WorkerEvents::channel(16).context("creating worker wire waker")?;
         let control = Self(Arc::new(WorkerState {
-            transition: Mutex::new(()),
-            transaction: Transaction::new(ticket),
+            transition: Mutex::new(parking::ProcessPhase::Showing),
+            transaction: Mutex::new(Arc::new(Transaction::new(ticket))),
+            allow_audio: Arc::new(AtomicBool::new(false)),
+            hold: wlr_platform::SurfaceHold::default(),
+            park_terms: std::sync::OnceLock::new(),
+            show_terms: std::sync::OnceLock::new(),
+            hosted_sound: Mutex::new(None),
             commit_policy: Arc::default(),
             finished: AtomicBool::new(false),
             exhausted: std::sync::OnceLock::new(),
@@ -1832,9 +1868,7 @@ impl WorkerControl {
             group: Mutex::new(None),
             visual: Mutex::new(crate::manager_visual::State::default()),
             audio_clock: Mutex::new(crate::managed_audio::clock::MediaClock::default()),
-            audio_clock_wake: std::sync::OnceLock::new(),
             properties: Mutex::new(crate::live_properties::PropertyInbox::default()),
-            sound_link: std::sync::OnceLock::new(),
             property_waker: Mutex::new(None),
             presentation_waker: Mutex::new(Weak::new()),
         }));
@@ -1938,7 +1972,7 @@ impl WorkerControl {
 
     pub fn source_degraded(&self, reason: &str, generation: u64) -> Result<()> {
         let reason: String = reason.chars().take(512).collect();
-        self.emit(json!({"event":"source-degraded","sequence":self.0.transaction.sequence.load(Ordering::Acquire),"reason":reason,"generation":generation}))
+        self.emit(json!({"event":"source-degraded","sequence":self.0.transaction().sequence.load(Ordering::Acquire),"reason":reason,"generation":generation}))
     }
 
     pub fn script_lifecycle(&self, phase: &str, generation: u64, elapsed_ns: u64) -> Result<()> {
@@ -1962,19 +1996,19 @@ impl WorkerControl {
                         .is_some_and(|owner| owner.generation == generation),
                 "stale initial script ready owner"
             );
-            return self.emit(json!({"event":"script-lifecycle","sequence":self.0.transaction.sequence.load(Ordering::Acquire),"phase":phase,"generation":generation,"elapsed_ns":elapsed_ns}));
+            return self.emit(json!({"event":"script-lifecycle","sequence":self.0.transaction().sequence.load(Ordering::Acquire),"phase":phase,"generation":generation,"elapsed_ns":elapsed_ns}));
         }
-        self.emit(json!({"event":"script-lifecycle","sequence":self.0.transaction.sequence.load(Ordering::Acquire),"phase":phase,"generation":generation,"elapsed_ns":elapsed_ns}))
+        self.emit(json!({"event":"script-lifecycle","sequence":self.0.transaction().sequence.load(Ordering::Acquire),"phase":phase,"generation":generation,"elapsed_ns":elapsed_ns}))
     }
 
     pub fn stop_token(&self) -> wlr_platform::StopToken {
         self.0.stop.clone()
     }
     pub fn audio_permission(&self) -> Arc<AtomicBool> {
-        Arc::clone(&self.0.transaction.allow_audio)
+        Arc::clone(&self.0.allow_audio)
     }
     pub fn audio_allowed(&self) -> bool {
-        self.0.transaction.allow_audio.load(Ordering::Acquire)
+        self.0.allow_audio.load(Ordering::Acquire)
     }
 
     /// See `analysis_held`: set once from the bootstrap message.
@@ -1987,29 +2021,61 @@ impl WorkerControl {
         self.0
             .analysis_held
             .load(Ordering::Acquire)
-            .then(|| Arc::clone(&self.0.transaction.allow_audio))
+            .then(|| Arc::clone(&self.0.allow_audio))
     }
     pub fn set_controller_audio(&self, hosted: bool) {
         self.0.controller_audio.store(hosted, Ordering::Release);
     }
-    /// Registers the worker's single clock reader for preparation notifications.
-    pub(crate) fn set_audio_clock_wake(&self, waker: Waker) -> Result<()> {
-        self.0
-            .audio_clock_wake
-            .set(waker)
-            .map_err(|_| anyhow::anyhow!("clock reader already attached"))
-    }
     fn wake_audio_clock(&self) {
-        if let Some(waker) = self.0.audio_clock_wake.get() {
-            waker.wake();
+        if let Some(hosted) = self
+            .0
+            .hosted_sound
+            .lock()
+            .expect("hosted sound slot poisoned")
+            .as_ref()
+        {
+            hosted.wake();
         }
     }
-    /// Installs the renderer end of script sound control, once.
-    pub(crate) fn set_sound_link(&self, link: Arc<crate::managed_audio::sound_ipc::WorkerLink>) {
-        let _ = self.0.sound_link.set(link);
-    }
+    /// The script sound link of the current hosted sound, read at each use so
+    /// that a released or replaced sound is never written to.
     pub(crate) fn sound_link(&self) -> Option<Arc<crate::managed_audio::sound_ipc::WorkerLink>> {
-        self.0.sound_link.get().cloned()
+        self.0
+            .hosted_sound
+            .lock()
+            .expect("hosted sound slot poisoned")
+            .as_ref()
+            .map(|hosted| Arc::clone(hosted.link()))
+    }
+    /// Starts reading the hosted sound's clock from `socket`, the endpoint of
+    /// request `identity`: at launch from the bootstrap, after parking from
+    /// the show. The slot is empty then: launch has had none, parking released it.
+    pub(crate) fn attach_hosted_sound(
+        &self,
+        socket: std::os::unix::net::UnixDatagram,
+        identity: crate::managed_audio::ipc::Identity,
+    ) -> Result<()> {
+        let hosted = audio_clock_reader::attach(socket, identity, self)?;
+        *self
+            .0
+            .hosted_sound
+            .lock()
+            .expect("hosted sound slot poisoned") = hosted;
+        Ok(())
+    }
+    /// Ends the hosted sound: the reader thread ends and the endpoint closes;
+    /// whether there was one. Never called under `transition`: the reader takes it.
+    pub(crate) fn release_hosted_sound(&self) -> Result<bool> {
+        let hosted = self
+            .0
+            .hosted_sound
+            .lock()
+            .expect("hosted sound slot poisoned")
+            .take();
+        hosted
+            .map(audio_clock_reader::HostedSound::finish)
+            .transpose()
+            .map(|finished| finished.is_some())
     }
     pub fn controller_audio(&self) -> bool {
         self.0.controller_audio.load(Ordering::Acquire)
@@ -2093,7 +2159,7 @@ impl WorkerControl {
         visual.supported = supported;
         drop(visual);
         self.emit(
-            json!({"event":"visual-state","sequence":self.0.transaction.sequence.load(Ordering::Acquire),
+            json!({"event":"visual-state","sequence":self.0.transaction().sequence.load(Ordering::Acquire),
             "supported":supported,"binding":crate::manager_visual::binding_value(binding)}),
         )
     }
@@ -2120,7 +2186,7 @@ impl WorkerControl {
         });
         drop(visual);
         self.emit(
-            json!({"event":"visual-withdrawn","sequence":self.0.transaction.sequence.load(Ordering::Acquire),
+            json!({"event":"visual-withdrawn","sequence":self.0.transaction().sequence.load(Ordering::Acquire),
             "receipt":crate::manager_visual::receipt_value(receipt)}),
         )
     }
@@ -2146,7 +2212,7 @@ impl WorkerControl {
         }
     }
     pub fn needs_preparation(&self) -> bool {
-        !self.0.transaction.prepared.load(Ordering::Acquire)
+        !self.0.transaction().prepared.load(Ordering::Acquire)
     }
 
     pub fn factory_enter(&self) -> Result<()> {
@@ -2197,13 +2263,13 @@ impl WorkerControl {
     }
 
     pub fn native_retired(&self, clean: bool) -> Result<()> {
-        let _transition = self
+        let transition = self
             .0
             .transition
             .lock()
             .expect("worker transition lock poisoned");
         self.0.cleanup_clean.store(clean, Ordering::Release);
-        self.0.transaction.unprepare();
+        self.0.transaction().unprepare();
         let mut visual = self.0.visual.lock().expect("visual control poisoned");
         *visual = crate::manager_visual::State::default();
         let changed = self.0.commit_policy.update(|state| {
@@ -2214,7 +2280,10 @@ impl WorkerControl {
         if changed {
             self.wake_presentation();
         }
+        // A surface withdrawn for parking waits for no output: the process
+        // answers `parked` instead.
         if clean
+            && *transition == parking::ProcessPhase::Showing
             && !self.0.run_ending.load(Ordering::Acquire)
             && self.0.exhausted.get().is_none()
             && !self.0.stop.is_stopped()
@@ -2231,7 +2300,7 @@ impl WorkerControl {
             .lock()
             .expect("worker transition lock poisoned");
         self.0.cleanup_clean.store(false, Ordering::Release);
-        self.0.transaction.unprepare();
+        self.0.transaction().unprepare();
         self.set_presentation_allowed(false);
     }
 
@@ -2252,14 +2321,14 @@ impl WorkerControl {
             .expect("worker transition lock poisoned");
         let sequence = self
             .0
-            .transaction
+            .transaction()
             .sequence
             .try_update(Ordering::AcqRel, Ordering::Acquire, |current| {
                 current.checked_add(1)
             })
             .map_err(|_| anyhow::anyhow!("worker generation exhausted"))?
             + 1;
-        self.0.transaction.unprepare();
+        self.0.transaction().unprepare();
         self.set_presentation_allowed(false);
         self.emit(json!({"event":"configuring","sequence":sequence}))?;
         if let Some((binding, supported)) = restate {
@@ -2275,20 +2344,20 @@ impl WorkerControl {
             .lock()
             .expect("worker transition lock poisoned");
         RenderReceipt {
-            ticket: self.0.transaction.ticket,
+            ticket: self.0.transaction().ticket,
             width,
             height,
             rgba_bytes,
         }
         .validate()?;
-        let sequence = self.0.transaction.sequence.load(Ordering::Acquire);
-        self.0.transaction.prepared.store(true, Ordering::Release);
+        let sequence = self.0.transaction().sequence.load(Ordering::Acquire);
+        self.0.transaction().prepared.store(true, Ordering::Release);
         self.wake_audio_clock();
         self.emit(json!({"event":"prepared","sequence":sequence,"width":width,
             "height":height,"rgba_bytes":rgba_bytes}))?;
         // A committed worker can recover/reconfigure itself; a new candidate
         // still needs the exact-sequence manager Activate command.
-        if self.0.transaction.committed.load(Ordering::Acquire) {
+        if self.0.transaction().committed.load(Ordering::Acquire) {
             self.set_presentation_allowed(true);
         }
         Ok(())
@@ -2300,7 +2369,7 @@ impl WorkerControl {
             .transition
             .lock()
             .expect("worker transition lock poisoned");
-        self.0.transaction.submission()
+        self.0.transaction().submission()
     }
 
     /// Return true only when this actual submission belongs to the current gate.
@@ -2310,13 +2379,13 @@ impl WorkerControl {
             .transition
             .lock()
             .expect("worker transition lock poisoned");
-        if !self.0.transaction.prepared.load(Ordering::Acquire)
+        if !self.0.transaction().prepared.load(Ordering::Acquire)
             || !self.0.commit_policy.lock().allowed
-            || submitted != self.0.transaction.submission()
+            || submitted != self.0.transaction().submission()
         {
             return Ok(false);
         }
-        if !self.0.transaction.presented.swap(true, Ordering::AcqRel) {
+        if !self.0.transaction().presented.swap(true, Ordering::AcqRel) {
             self.emit(json!({"event":"first-present-submitted",
                 "sequence":submitted.0,"confirmation":submitted.1}))?;
         }
@@ -2329,7 +2398,7 @@ impl WorkerControl {
             .transition
             .lock()
             .expect("worker transition lock poisoned");
-        self.0.transaction.unprepare();
+        self.0.transaction().unprepare();
         self.set_presentation_allowed(false);
         self.emit(
             json!({"event":"waiting-for-output","source":"not-started","renderer":"not-started","preflight":preflight}),
@@ -2371,8 +2440,8 @@ impl WorkerControl {
     }
 
     fn emit(&self, mut event: Value) -> Result<()> {
-        event["request"] = json!(self.0.transaction.ticket.request);
-        event["connection"] = json!(self.0.transaction.ticket.connection);
+        event["request"] = json!(self.0.transaction().ticket.request);
+        event["connection"] = json!(self.0.transaction().ticket.connection);
         self.0
             .events
             .try_send(event)
@@ -2436,7 +2505,7 @@ impl WorkerControl {
     }
 
     fn command(&self, command: &Value) -> Result<()> {
-        let _transition = self
+        let mut transition = self
             .0
             .transition
             .lock()
@@ -2444,6 +2513,14 @@ impl WorkerControl {
         let action = command["command"]
             .as_str()
             .context("worker command missing")?;
+        if action == "park" {
+            return self.park(&mut transition, command);
+        }
+        // A parked process serves no request: only its status and stop.
+        ensure!(
+            *transition == parking::ProcessPhase::Showing || matches!(action, "stop" | "status"),
+            "{action} for a parking or parked process"
+        );
         if action == "desktop-pause" {
             return self.apply_desktop_policy(&command["policy"]);
         }
@@ -2517,11 +2594,11 @@ impl WorkerControl {
         }
         if action == "status" {
             return self.emit(
-                json!({"event":"status","sequence":self.0.transaction.sequence.load(Ordering::Acquire),
-                "prepared":self.0.transaction.prepared.load(Ordering::Acquire),
-                    "presented":self.0.transaction.presented.load(Ordering::Acquire),
-                    "confirmation":self.0.transaction.confirmation.load(Ordering::Acquire),
-                "audio_allowed":self.0.transaction.allow_audio.load(Ordering::Acquire)}),
+                json!({"event":"status","sequence":self.0.transaction().sequence.load(Ordering::Acquire),
+                "prepared":self.0.transaction().prepared.load(Ordering::Acquire),
+                    "presented":self.0.transaction().presented.load(Ordering::Acquire),
+                    "confirmation":self.0.transaction().confirmation.load(Ordering::Acquire),
+                "audio_allowed":self.0.allow_audio.load(Ordering::Acquire)}),
             );
         }
         if action == "audio-none" {
@@ -2532,7 +2609,7 @@ impl WorkerControl {
             );
             // In `advance_group_candidate`'s Confirming phase, the candidate can
             // start its own sound after its members confirm their first frames.
-            if self.0.transaction.presented.load(Ordering::Acquire) {
+            if self.0.transaction().presented.load(Ordering::Acquire) {
                 self.detach_controller_audio();
             } else {
                 self.set_controller_audio(false);
@@ -2550,8 +2627,8 @@ impl WorkerControl {
             .as_u64()
             .context("worker command sequence missing")?;
         ensure!(
-            sequence == self.0.transaction.sequence.load(Ordering::Acquire)
-                && self.0.transaction.prepared.load(Ordering::Acquire)
+            sequence == self.0.transaction().sequence.load(Ordering::Acquire)
+                && self.0.transaction().prepared.load(Ordering::Acquire)
                 && !self.0.stop.is_stopped(),
             "stale/unprepared worker activation sequence"
         );
@@ -2575,7 +2652,7 @@ impl WorkerControl {
                     .audio_clock
                     .lock()
                     .expect("hosted media clock poisoned")
-                    .cut(&command["cut"], self.0.transaction.ticket.request)?;
+                    .cut(&command["cut"], self.0.transaction().ticket.request)?;
             }
             "audio-draining" => {
                 if self.detached_audio_command() {
@@ -2586,7 +2663,7 @@ impl WorkerControl {
                     .audio_clock
                     .lock()
                     .expect("hosted media clock poisoned")
-                    .draining(&command["end"], self.0.transaction.ticket.request)?;
+                    .draining(&command["end"], self.0.transaction().ticket.request)?;
             }
             "audio-ended" => {
                 if self.detached_audio_command() {
@@ -2597,7 +2674,7 @@ impl WorkerControl {
                     .audio_clock
                     .lock()
                     .expect("hosted media clock poisoned")
-                    .finish(&command["end"], self.0.transaction.ticket.request)?;
+                    .finish(&command["end"], self.0.transaction().ticket.request)?;
             }
             "activate" => {
                 self.set_presentation_allowed(true);
@@ -2606,34 +2683,37 @@ impl WorkerControl {
                 let requested = command["confirmation"]
                     .as_u64()
                     .context("confirmation identity missing")?;
-                let previous = self.0.transaction.confirmation.load(Ordering::Acquire);
+                let previous = self.0.transaction().confirmation.load(Ordering::Acquire);
                 ensure!(
                     requested == previous || previous.checked_add(1) == Some(requested),
                     "invalid confirmation identity"
                 );
                 if requested != previous {
                     ensure!(
-                        self.0.transaction.presented.load(Ordering::Acquire),
+                        self.0.transaction().presented.load(Ordering::Acquire),
                         "post-retirement confirmation before first submit"
                     );
                     self.0
-                        .transaction
+                        .transaction()
                         .confirmation
                         .store(requested, Ordering::Release);
-                    self.0.transaction.presented.store(false, Ordering::Release);
+                    self.0
+                        .transaction()
+                        .presented
+                        .store(false, Ordering::Release);
                 }
             }
             "permit-audio" => {
                 ensure!(
-                    self.0.transaction.presented.load(Ordering::Acquire)
-                        && self.0.transaction.confirmation.load(Ordering::Acquire) >= 1,
+                    self.0.transaction().presented.load(Ordering::Acquire)
+                        && self.0.transaction().confirmation.load(Ordering::Acquire) >= 1,
                     "audio before post-retirement native submission"
                 );
-                self.0.transaction.committed.store(true, Ordering::Release);
                 self.0
-                    .transaction
-                    .allow_audio
+                    .transaction()
+                    .committed
                     .store(true, Ordering::Release);
+                self.0.allow_audio.store(true, Ordering::Release);
                 self.emit(json!({"event":"audio-permitted","sequence":sequence}))?;
             }
             _ => anyhow::bail!("unknown worker control command"),
@@ -2755,6 +2835,239 @@ fn send_with_descriptor(
         &mut control,
         crate::control_transport::SEND_NOW,
     )
+}
+
+/// A frame the manager may send with descriptors (`SCM_RIGHTS`) on its first
+/// byte. The worker reads every frame's first byte alone with
+/// [`receive_frame_start`]; only a declared frame keeps what came with it,
+/// any other frame's descriptors are closed unread.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DescriptorFrame {
+    /// The worker's bootstrap, with the clock endpoint of hosted audio.
+    Bootstrap,
+    /// A show from parking, with the clock endpoint of its hosted audio.
+    Show,
+}
+
+impl DescriptorFrame {
+    /// The declared frame a wire command is, if any.
+    fn of(command: &Value) -> Option<Self> {
+        (command["command"] == "show").then_some(Self::Show)
+    }
+
+    pub(crate) fn limit(self) -> usize {
+        match self {
+            Self::Bootstrap => crate::manager_runtime::WORKER_BOOTSTRAP_BYTES,
+            Self::Show => WORKER_COMMAND_BYTES,
+        }
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::Bootstrap => "bootstrap",
+            Self::Show => "show",
+        }
+    }
+}
+
+/// Why a worker refuses the descriptors sent with a [`DescriptorFrame`]: a
+/// frame whose sound the manager hosts brings exactly one, a datagram socket;
+/// one without hosted sound brings none.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DescriptorError {
+    /// Hosted audio without its clock endpoint.
+    Missing(DescriptorFrame),
+    /// Hosted audio with more than one descriptor (how many arrived).
+    Extra(DescriptorFrame, usize),
+    /// Descriptors with a frame that hosts no audio (how many).
+    Unexpected(DescriptorFrame, usize),
+    /// More descriptors than the worker has room for: the kernel cut them off.
+    Truncated(DescriptorFrame),
+    /// The endpoint is not a datagram socket.
+    NotDatagram(DescriptorFrame),
+}
+
+impl std::fmt::Display for DescriptorError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Missing(frame) => {
+                write!(
+                    f,
+                    "hosted audio {} without its clock endpoint",
+                    frame.name()
+                )
+            }
+            Self::Extra(frame, count) => write!(
+                f,
+                "hosted audio {} with {count} descriptors, not one",
+                frame.name()
+            ),
+            Self::Unexpected(frame, count) => write!(
+                f,
+                "{} without hosted audio carries {count} descriptors",
+                frame.name()
+            ),
+            Self::Truncated(frame) => write!(f, "{} descriptors truncated", frame.name()),
+            Self::NotDatagram(frame) => write!(
+                f,
+                "clock endpoint of the {} is not a datagram socket",
+                frame.name()
+            ),
+        }
+    }
+}
+
+impl std::error::Error for DescriptorError {}
+
+/// A frame's first byte and what came with it.
+pub(crate) struct FrameStart {
+    pub(crate) byte: u8,
+    descriptors: Vec<OwnedFd>,
+    /// More descriptors came than there was room for; the kernel closed the rest.
+    truncated: bool,
+}
+
+impl FrameStart {
+    /// The descriptors, for a frame read as `frame`.
+    pub(crate) fn descriptors(self, frame: DescriptorFrame) -> Result<Vec<OwnedFd>> {
+        if self.truncated {
+            return Err(DescriptorError::Truncated(frame).into());
+        }
+        Ok(self.descriptors)
+    }
+}
+
+#[cfg(target_os = "linux")]
+const RECV_DESCRIPTORS: rustix::net::RecvFlags = rustix::net::RecvFlags::CMSG_CLOEXEC;
+#[cfg(not(target_os = "linux"))]
+const RECV_DESCRIPTORS: rustix::net::RecvFlags = rustix::net::RecvFlags::empty();
+
+/// Reads a frame's first byte alone, with a non-peek `recvmsg` that has room
+/// for one descriptor more than any frame carries: the manager attaches them
+/// to that byte, and a peek or a plain read would let the kernel drop them
+/// unseen. `None`: the peer closed the stream.
+pub(crate) fn receive_frame_start(
+    stream: &UnixStream,
+    flags: rustix::net::RecvFlags,
+) -> rustix::io::Result<Option<FrameStart>> {
+    use rustix::net::{RecvAncillaryBuffer, RecvAncillaryMessage, ReturnFlags, recvmsg};
+    let mut first = [0; 1];
+    let mut space = [std::mem::MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(2))];
+    let mut control = RecvAncillaryBuffer::new(&mut space);
+    let received = recvmsg(
+        stream,
+        &mut [std::io::IoSliceMut::new(&mut first)],
+        &mut control,
+        flags | RECV_DESCRIPTORS,
+    )?;
+    let descriptors: Vec<OwnedFd> = control
+        .drain()
+        .filter_map(|message| match message {
+            RecvAncillaryMessage::ScmRights(rights) => Some(rights),
+            _ => None,
+        })
+        .flatten()
+        .collect();
+    if received.bytes == 0 {
+        return Ok(None);
+    }
+    // Linux marks them close-on-exec as they arrive (`RECV_DESCRIPTORS`).
+    #[cfg(not(target_os = "linux"))]
+    for descriptor in &descriptors {
+        rustix::io::fcntl_setfd(descriptor, rustix::io::FdFlags::CLOEXEC)?;
+    }
+    Ok(Some(FrameStart {
+        byte: first[0],
+        descriptors,
+        truncated: received.flags.contains(ReturnFlags::CTRUNC),
+    }))
+}
+
+/// What one [`read_frame_rest`] took.
+pub(crate) enum FrameRest {
+    /// The newline arrived: the frame is whole, without it.
+    Complete,
+    /// More of the frame is still to come.
+    Partial,
+    /// The peer closed the stream.
+    Closed,
+}
+
+/// Takes what `stream` holds of the frame whose first bytes are in `bytes`,
+/// up to and including its newline and never past it: the next frame's first
+/// byte, which may carry descriptors, stays for [`receive_frame_start`].
+/// `limit` bounds the frame without its newline. With `RecvFlags::DONTWAIT`
+/// it never waits; without, it waits as the socket's read timeout allows.
+pub(crate) fn read_frame_rest(
+    stream: &UnixStream,
+    bytes: &mut Vec<u8>,
+    limit: usize,
+    flags: rustix::net::RecvFlags,
+) -> std::io::Result<FrameRest> {
+    use rustix::net::{RecvFlags, recv};
+    let exceeded = || std::io::Error::other("manager message exceeds byte limit");
+    let mut chunk = [0; 4096];
+    // The rest of the frame within the limit, its newline included.
+    let room = chunk
+        .len()
+        .min(limit.saturating_add(1).saturating_sub(bytes.len()));
+    if room == 0 {
+        return Err(exceeded());
+    }
+    let (peeked, _) = recv(stream, &mut chunk[..room], RecvFlags::PEEK | flags)?;
+    if peeked == 0 {
+        return Ok(FrameRest::Closed);
+    }
+    let end = chunk[..peeked].iter().position(|byte| *byte == b'\n');
+    let take = end.map_or(peeked, |end| end + 1);
+    let (taken, _) = recv(stream, &mut chunk[..take], flags)?;
+    if taken != take {
+        return Err(std::io::Error::other(
+            "manager frame shrank between peek and read",
+        ));
+    }
+    match end {
+        Some(end) => {
+            bytes.extend_from_slice(&chunk[..end]);
+            Ok(FrameRest::Complete)
+        }
+        None if bytes.len() + take > limit => Err(exceeded()),
+        None => {
+            bytes.extend_from_slice(&chunk[..take]);
+            Ok(FrameRest::Partial)
+        }
+    }
+}
+
+/// The clock endpoint `sound` announces (`controller_audio`, nonce
+/// `audio_endpoint`: the bootstrap, or a show's `sound`), from the
+/// descriptors that came with `frame`; `None` when the manager hosts no
+/// sound. `token` is the process's launch nonce.
+pub(crate) fn audio_endpoint(
+    frame: DescriptorFrame,
+    sound: &Value,
+    token: &str,
+    descriptors: Vec<OwnedFd>,
+) -> Result<Option<std::os::unix::net::UnixDatagram>> {
+    let count = descriptors.len();
+    let hosted = sound["controller_audio"] == true;
+    match (hosted, <[OwnedFd; 1]>::try_from(descriptors)) {
+        (false, _) if count == 0 => Ok(None),
+        (false, _) => Err(DescriptorError::Unexpected(frame, count).into()),
+        (true, Ok([endpoint])) => {
+            ensure!(
+                sound["audio_endpoint"] == token,
+                "clock {} nonce mismatch",
+                frame.name()
+            );
+            if rustix::net::sockopt::socket_type(&endpoint)? != rustix::net::SocketType::DGRAM {
+                return Err(DescriptorError::NotDatagram(frame).into());
+            }
+            Ok(Some(endpoint.into()))
+        }
+        (true, Err(_)) if count == 0 => Err(DescriptorError::Missing(frame).into()),
+        (true, Err(_)) => Err(DescriptorError::Extra(frame, count).into()),
+    }
 }
 
 // The media envelope can carry seven escaped text fields, two cover IDs and the
@@ -2894,7 +3207,7 @@ fn worker_wire(
 
 /// Only small bounded protocol frames cross the dedicated worker connection.
 fn worker_wire_loop(
-    mut stream: UnixStream,
+    stream: UnixStream,
     control: &WorkerControl,
     receiver: mpsc::Receiver<Value>,
     mut media: WireMedia,
@@ -2909,11 +3222,13 @@ fn worker_wire_loop(
     stream.set_write_timeout(Some(Duration::from_secs(5)))?;
     let waker = &control.0.events.waker;
     let readable = event::PollFlags::IN | event::PollFlags::HUP | event::PollFlags::ERR;
-    let mut input = Vec::new();
+    let mut incoming = IncomingFrame::default();
     loop {
         // Clear wakes before checking for work so concurrent updates can wake poll
         // (decision `manager/worker-wire-wakes-on-emit`).
         waker.drain();
+        // A hold receipt wakes this thread: its answer goes out below.
+        control.poll_park()?;
         let finished = control.0.finished.load(Ordering::Acquire);
         while let Ok(event) = receiver.try_recv() {
             let mut output = serde_json::to_vec(&event)?;
@@ -2938,37 +3253,87 @@ fn worker_wire_loop(
             Ok(_) | Err(Errno::INTR) => continue,
             Err(error) => return Err(std::io::Error::from(error).into()),
         }
-        let mut chunk = [0; WORKER_COMMAND_BYTES];
-        match stream.read(&mut chunk) {
-            Ok(0) => {
+        match incoming.read(&stream) {
+            Ok(Incoming::Closed) => {
                 control.request_source_stop();
                 return Ok(());
             }
-            Ok(count) => {
-                input.extend_from_slice(&chunk[..count]);
-                while let Some(end) = input.iter().position(|byte| *byte == b'\n') {
-                    ensure!(
-                        end < WORKER_COMMAND_BYTES,
-                        "worker command exceeds {WORKER_COMMAND_BYTES} bytes"
-                    );
-                    let command: Value = serde_json::from_slice(&input[..end])?;
-                    input.drain(..=end);
-                    if command["command"] == "media" {
+            Ok(Incoming::Partial) => {}
+            Ok(Incoming::Frame { bytes, start }) => {
+                let command: Value = serde_json::from_slice(&bytes)?;
+                match DescriptorFrame::of(&command) {
+                    Some(frame) => control.show(&command, start.descriptors(frame)?)?,
+                    // An undeclared frame's descriptors close here, unread.
+                    None if command["command"] == "media" => {
                         media.store(control, &command["media"])?;
-                    } else {
-                        control.command(&command)?;
                     }
+                    None => control.command(&command)?,
                 }
-                ensure!(
-                    input.len() < WORKER_COMMAND_BYTES,
-                    "worker command exceeds {WORKER_COMMAND_BYTES} bytes"
-                );
             }
             // A handled signal can interrupt the read; ending the thread would
             // close the event channel and lose the clean retirement receipt
             // (decision `manager/eintr-retry`).
             Err(error) if transient_io(&error) => {}
             Err(error) => return Err(error.into()),
+        }
+    }
+}
+
+/// The manager frame the wire is reading. Its first byte is read alone with
+/// [`receive_frame_start`], the rest up to its newline only: a read never
+/// takes the next frame's first byte, which may carry descriptors.
+#[derive(Default)]
+struct IncomingFrame {
+    start: Option<FrameStart>,
+    bytes: Vec<u8>,
+}
+
+enum Incoming {
+    /// The manager closed the connection.
+    Closed,
+    /// The frame continues in a later read.
+    Partial,
+    /// A whole frame without its newline, and its first byte's descriptors.
+    Frame { bytes: Vec<u8>, start: FrameStart },
+}
+
+impl IncomingFrame {
+    /// Reads what the stream has of the current frame; never waits.
+    fn read(&mut self, stream: &UnixStream) -> std::io::Result<Incoming> {
+        use rustix::net::RecvFlags;
+        let start = match &self.start {
+            Some(start) => start,
+            None => match receive_frame_start(stream, RecvFlags::DONTWAIT)? {
+                None => return Ok(Incoming::Closed),
+                Some(start) => self.start.insert(start),
+            },
+        };
+        if self.bytes.is_empty() && start.byte == b'\n' {
+            return Ok(self.complete());
+        }
+        if self.bytes.is_empty() {
+            self.bytes.push(start.byte);
+        }
+        match read_frame_rest(
+            stream,
+            &mut self.bytes,
+            WORKER_COMMAND_BYTES,
+            RecvFlags::DONTWAIT,
+        ) {
+            Ok(FrameRest::Complete) => Ok(self.complete()),
+            Ok(FrameRest::Closed) => Ok(Incoming::Closed),
+            // The first byte came alone: the rest is still on its way.
+            Ok(FrameRest::Partial) => Ok(Incoming::Partial),
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => Ok(Incoming::Partial),
+            Err(error) => Err(error),
+        }
+    }
+
+    fn complete(&mut self) -> Incoming {
+        let frame = std::mem::take(self);
+        Incoming::Frame {
+            bytes: frame.bytes,
+            start: frame.start.expect("a frame starts before it completes"),
         }
     }
 }

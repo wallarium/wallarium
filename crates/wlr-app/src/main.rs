@@ -1017,13 +1017,12 @@ fn run_wallpaper_group(
                 Some(None) => None,
                 Some(Some((scene, mut live))) => {
                     // The output actor plays script-controlled sound (decision `audio/control-via-renderer-clock-socket`).
-                    if let Some(link) = management
+                    if let Some(control) = management
                         .as_ref()
                         .filter(|control| control.controller_audio())
-                        .and_then(|control| control.sound_link())
                     {
                         live.attach_sound(Box::new(
-                            managed_audio::sound_ipc::ManagedSoundControl::new(link),
+                            managed_audio::sound_ipc::ManagedSoundControl::new(control.clone()),
                         ));
                     }
                     live_scripts = Some(live);

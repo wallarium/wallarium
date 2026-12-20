@@ -11,6 +11,10 @@ mod shader_host;
 #[path = "../../../wlr-content/tests/support/local_multipass.rs"]
 mod snapshot_controls;
 
+#[cfg(feature = "bench")]
+#[path = "../../tests/shared_host/parking_gpu.rs"]
+mod parking_gpu;
+
 const MS: Duration = Duration::from_millis(1);
 
 // Only the native Web view test reads the producer back.
@@ -3361,7 +3365,7 @@ mod video_gpu {
 
     /// A 16:9 clip whose red channel encodes the frame number at every pixel
     /// and whose green/blue are a horizontal/vertical ramp (crop is visible).
-    fn clip(dir: &std::path::Path) -> std::path::PathBuf {
+    pub(super) fn clip(dir: &std::path::Path) -> std::path::PathBuf {
         let path = dir.join("clip.mp4");
         let ffmpeg = wlr_video::trusted_ffmpeg().expect("trusted ffmpeg");
         let status = std::process::Command::new(ffmpeg)

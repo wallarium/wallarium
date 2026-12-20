@@ -540,14 +540,14 @@ where
                     break StopReason::Closed;
                 }
                 // Release GPU surface leases before destroying the native role.
-                detach_presenter(&mut renderer, &mut notified_interval)?;
-                forget_presenter_wake(
+                retire_surface_presenter(
+                    &mut renderer,
+                    &mut notified_interval,
                     &mut wake_registration,
                     |token| events.handle().remove(token),
                     &mut schedule,
                     &mut state.presenter_wake,
-                );
-                state.input.forget_delivery();
+                )?;
                 state.clear_target();
                 close_deadline = None;
                 surface_lost = false;
@@ -561,13 +561,14 @@ where
                 // Never draw into that surface while waiting. A normal close can
                 // also outlive output metadata after suspend; retry with a fresh
                 // surface generation instead of exiting the continuous worker.
-                detach_presenter(&mut renderer, &mut notified_interval)?;
-                forget_presenter_wake(
+                retire_surface_presenter(
+                    &mut renderer,
+                    &mut notified_interval,
                     &mut wake_registration,
                     |token| events.handle().remove(token),
                     &mut schedule,
                     &mut state.presenter_wake,
-                );
+                )?;
                 let ready = if surface_lost {
                     now >= *close_deadline.get_or_insert(now + Duration::from_millis(250))
                 } else {
@@ -577,7 +578,6 @@ where
                     if surface_lost {
                         return Err(presenter("surface", "surface lost without output removal"));
                     }
-                    state.input.forget_delivery();
                     state.clear_target();
                     close_deadline = None;
                     waiting_logged = false;
@@ -592,18 +592,18 @@ where
                 if let Some(target) = state.target.clone() {
                     // The presenter and its GPU swapchain go first: no late WSI
                     // attach can follow the null attach.
-                    detach_presenter(&mut renderer, &mut notified_interval)?;
-                    forget_presenter_wake(
+                    retire_surface_presenter(
+                        &mut renderer,
+                        &mut notified_interval,
                         &mut wake_registration,
                         |token| events.handle().remove(token),
                         &mut schedule,
                         &mut state.presenter_wake,
-                    );
+                    )?;
                     if !state.closed && !state.output_removed {
                         target.surface().attach(None, 0, 0);
                         target.surface().commit();
                     }
-                    state.input.forget_delivery();
                     state.clear_target();
                     // The last lease: the role and its wl_surface are destroyed.
                     drop(target);
@@ -1386,7 +1386,10 @@ impl State {
         self.requested_frame.state_only_commit();
         self.feedback.invalidate_request();
     }
+    /// The surface's native role goes: its input deliveries are forgotten and
+    /// its target released.
     fn clear_target(&mut self) {
+        self.input.forget_delivery();
         self.withdraw_input();
         self.input_surface = None;
         if let Some(trace) = &mut self.trace {
@@ -1676,6 +1679,22 @@ impl Dispatch<wl_callback::WlCallback, VisualWithdrawalRequest> for State {
             }
         }
     }
+}
+
+/// Retires a surface's presenter and forgets its wake, before the surface's
+/// native role goes: the GPU leases and swapchain go first, so no late WSI
+/// attach can follow (closed, removed and held surfaces alike).
+fn retire_surface_presenter<R: Presenter, T>(
+    renderer: &mut Option<R>,
+    notified_interval: &mut Option<Duration>,
+    wake_registration: &mut Option<T>,
+    remove: impl FnOnce(T),
+    schedule: &mut Schedule,
+    presenter_wake: &mut bool,
+) -> Result<(), PlatformError> {
+    detach_presenter(renderer, notified_interval)?;
+    forget_presenter_wake(wake_registration, remove, schedule, presenter_wake);
+    Ok(())
 }
 
 /// User data of the round trip that confirms a held surface's destruction.

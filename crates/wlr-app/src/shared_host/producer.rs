@@ -51,6 +51,19 @@ impl<'source> GroupStart<'source> {
     pub(super) fn pointer_from_every_output(&self) -> bool {
         matches!(self, Self::Web(_))
     }
+    /// The kind of display parking is decided from (decision
+    /// `manager/output-change-parked-processes`, point 6).
+    pub(super) fn park_profile(&self) -> crate::manager::parking::ParkProfile {
+        use crate::manager::parking::ParkProfile;
+        match self {
+            Self::Scene(_) => ParkProfile::Scene,
+            Self::Video(start) => ParkProfile::Video {
+                output: start.output,
+                own_sound: start.sound.is_some(),
+            },
+            Self::Web(_) => ParkProfile::Web,
+        }
+    }
     pub(super) fn stop(&self) -> &'source wlr_platform::StopToken {
         match self {
             Self::Scene(start) => start.stop,

@@ -34,7 +34,7 @@ mod video;
 mod web;
 mod web_views;
 use clock::SourceClock;
-use logic::Budget;
+pub(crate) use logic::Budget;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct View {

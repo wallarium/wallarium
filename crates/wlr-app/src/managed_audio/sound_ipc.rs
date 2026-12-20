@@ -153,31 +153,59 @@ impl WorkerLink {
 
 /// [`SceneSoundControl`] of a renderer whose audio the output actor plays.
 /// Never blocks: a full socket keeps the latest state per layer for retry.
-#[derive(Debug)]
+/// It owns no endpoint: each use reads the process's current hosted sound
+/// ([`crate::manager::WorkerControl::sound_link`]), so states wait while no
+/// sound is hosted (parked) and go to the sound a show attached.
 pub(crate) struct ManagedSoundControl {
-    link: Arc<WorkerLink>,
+    control: crate::manager::WorkerControl,
+    /// The link the states last went to, only to tell a new hosted sound.
+    link: std::sync::Weak<WorkerLink>,
     unsent: BTreeMap<u64, SoundState>,
     delivered: BTreeMap<u64, u32>,
     failed: bool,
 }
 
+impl std::fmt::Debug for ManagedSoundControl {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ManagedSoundControl")
+            .field("unsent", &self.unsent)
+            .field("delivered", &self.delivered)
+            .field("failed", &self.failed)
+            .finish_non_exhaustive()
+    }
+}
+
 impl ManagedSoundControl {
-    pub(crate) fn new(link: Arc<WorkerLink>) -> Self {
+    pub(crate) fn new(control: crate::manager::WorkerControl) -> Self {
         Self {
-            link,
+            control,
+            link: std::sync::Weak::new(),
             unsent: BTreeMap::new(),
             delivered: BTreeMap::new(),
             failed: false,
         }
     }
 
+    /// The current hosted sound's link; a new one clears an old endpoint failure.
+    fn current_link(&mut self) -> Option<Arc<WorkerLink>> {
+        let link = self.control.sound_link()?;
+        if !std::ptr::eq(self.link.as_ptr(), Arc::as_ptr(&link)) {
+            self.link = Arc::downgrade(&link);
+            self.failed = false;
+        }
+        Some(link)
+    }
+
     fn flush(&mut self) {
+        let Some(link) = self.current_link() else {
+            return;
+        };
         if self.failed {
             return;
         }
         while let Some((&layer, &state)) = self.unsent.first_key_value() {
-            let sent = encode_update(self.link.identity, &LayerUpdate { layer, state })
-                .and_then(|bytes| send(&self.link.socket, &bytes));
+            let sent = encode_update(link.identity, &LayerUpdate { layer, state })
+                .and_then(|bytes| send(&link.socket, &bytes));
             match sent {
                 Ok(true) => {
                     self.unsent.remove(&layer);
@@ -203,7 +231,10 @@ impl SceneSoundControl for ManagedSoundControl {
 
     fn take_ended(&mut self) -> Vec<(u64, u32)> {
         self.flush();
-        let table = self.link.ended.lock().expect("sound end table poisoned");
+        let Some(link) = self.control.sound_link() else {
+            return Vec::new();
+        };
+        let table = link.ended.lock().expect("sound end table poisoned");
         let mut fresh = Vec::new();
         for &(layer, starts) in table.iter() {
             if self.delivered.insert(layer, starts) != Some(starts) {

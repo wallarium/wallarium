@@ -32,15 +32,15 @@ use crate::{
     },
     managed_audio::Output as AudioOutput,
     manager::{
-        Containment, ForceKillOutcome, Manager, MediaBootstrap, OwnedProcess, RenderReceipt,
-        ResourceLimit, Ticket, WORKER_COMMAND_BYTES, WorkerConnection, WorkerControl,
-        WorkerFailureCause,
+        Containment, DescriptorFrame, ForceKillOutcome, Manager, MediaBootstrap, OwnedProcess,
+        RenderReceipt, ResourceLimit, Ticket, WORKER_COMMAND_BYTES, WorkerConnection,
+        WorkerControl, WorkerFailureCause,
     },
     media, media_source,
 };
 
 // The private bootstrap carries the config and room for one media update.
-const WORKER_BOOTSTRAP_BYTES: usize = MAX_BYTES + WORKER_COMMAND_BYTES;
+pub(crate) const WORKER_BOOTSTRAP_BYTES: usize = MAX_BYTES + WORKER_COMMAND_BYTES;
 // Maximum wait for socket space across a whole media fanout.
 const MEDIA_WRITE_LIMIT: Duration = Duration::from_millis(20);
 /// Minimum time left at the start of a worker's turn for a failure to disable media.
@@ -579,31 +579,6 @@ fn receive_bytes_until(
     receive_rest_until(stream, Vec::new(), limit, deadline, stop)
 }
 
-/// A frame the manager may send with descriptors (`SCM_RIGHTS`) on its first
-/// byte; the worker reads it where it expects it, with
-/// [`receive_descriptor_frame_until`]. Every other frame is read with plain
-/// reads, and the kernel closes a descriptor that comes with one: it never
-/// reaches the worker.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum DescriptorFrame {
-    /// The worker's bootstrap, with the clock endpoint of hosted audio.
-    Bootstrap,
-}
-
-impl DescriptorFrame {
-    fn limit(self) -> usize {
-        match self {
-            Self::Bootstrap => WORKER_BOOTSTRAP_BYTES,
-        }
-    }
-
-    fn name(self) -> &'static str {
-        match self {
-            Self::Bootstrap => "bootstrap",
-        }
-    }
-}
-
 /// One `frame` and the descriptors sent with it. The manager attaches them to
 /// the frame's first byte, so that byte is read alone with a non-peek
 /// `recvmsg` that has room for one descriptor more than any frame carries: a
@@ -614,11 +589,8 @@ fn receive_descriptor_frame_until(
     deadline: Instant,
     stop: Option<&wlr_platform::StopToken>,
 ) -> Result<(Value, Vec<OwnedFd>)> {
-    use rustix::net::{RecvAncillaryBuffer, RecvAncillaryMessage, ReturnFlags, recvmsg};
     stream.set_nonblocking(false)?;
-    let mut first = [0; 1];
-    let mut space = [std::mem::MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(2))];
-    let descriptors = loop {
+    let start = loop {
         ensure!(
             !stop.is_some_and(wlr_platform::StopToken::is_stopped),
             "manager request cancelled"
@@ -626,116 +598,21 @@ fn receive_descriptor_frame_until(
         let remaining = deadline.saturating_duration_since(Instant::now());
         ensure!(!remaining.is_zero(), "manager frame deadline elapsed");
         stream.set_read_timeout(Some(remaining.min(Duration::from_millis(100))))?;
-        let mut control = RecvAncillaryBuffer::new(&mut space);
-        let received = match recvmsg(
-            &*stream,
-            &mut [std::io::IoSliceMut::new(&mut first)],
-            &mut control,
-            RECV_DESCRIPTORS,
-        ) {
-            Ok(received) => received,
-            Err(rustix::io::Errno::AGAIN | rustix::io::Errno::INTR) => continue,
+        match crate::manager::receive_frame_start(stream, rustix::net::RecvFlags::empty()) {
+            Ok(start) => break start.context("manager peer disconnected")?,
+            Err(rustix::io::Errno::AGAIN | rustix::io::Errno::INTR) => {}
             Err(error) => return Err(error.into()),
-        };
-        ensure!(received.bytes != 0, "manager peer disconnected");
-        let descriptors: Vec<OwnedFd> = control
-            .drain()
-            .filter_map(|message| match message {
-                RecvAncillaryMessage::ScmRights(rights) => Some(rights),
-                _ => None,
-            })
-            .flatten()
-            .collect();
-        if received.flags.contains(ReturnFlags::CTRUNC) {
-            return Err(DescriptorError::Truncated(frame).into());
         }
-        break descriptors;
     };
-    // Linux marks them close-on-exec as they arrive (`RECV_DESCRIPTORS`).
-    #[cfg(not(target_os = "linux"))]
-    for descriptor in &descriptors {
-        rustix::io::fcntl_setfd(descriptor, rustix::io::FdFlags::CLOEXEC)?;
-    }
-    let bytes = if first[0] == b'\n' {
+    let first = start.byte;
+    let descriptors = start.descriptors(frame)?;
+    let bytes = if first == b'\n' {
         Vec::new()
     } else {
-        receive_rest_until(stream, first.to_vec(), frame.limit(), deadline, stop)?
+        receive_rest_until(stream, vec![first], frame.limit(), deadline, stop)?
     };
     let value = serde_json::from_slice(&bytes).context("manager protocol JSON")?;
     Ok((value, descriptors))
-}
-
-#[cfg(target_os = "linux")]
-const RECV_DESCRIPTORS: rustix::net::RecvFlags = rustix::net::RecvFlags::CMSG_CLOEXEC;
-#[cfg(not(target_os = "linux"))]
-const RECV_DESCRIPTORS: rustix::net::RecvFlags = rustix::net::RecvFlags::empty();
-
-/// Why a worker refuses the descriptors sent with a [`DescriptorFrame`]: with
-/// the bootstrap exactly one, a datagram socket, comes with `controller_audio`
-/// and none without it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum DescriptorError {
-    /// Hosted audio without its clock endpoint.
-    Missing,
-    /// Hosted audio with more than one descriptor (how many arrived).
-    Extra(usize),
-    /// Descriptors with a bootstrap that hosts no audio (how many).
-    Unexpected(usize),
-    /// More descriptors than the worker has room for: the kernel cut them off.
-    Truncated(DescriptorFrame),
-    /// The endpoint is not a datagram socket.
-    NotDatagram,
-}
-
-impl std::fmt::Display for DescriptorError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Missing => f.write_str("hosted audio bootstrap without its clock endpoint"),
-            Self::Extra(count) => {
-                write!(
-                    f,
-                    "hosted audio bootstrap with {count} descriptors, not one"
-                )
-            }
-            Self::Unexpected(count) => {
-                write!(
-                    f,
-                    "bootstrap without hosted audio carries {count} descriptors"
-                )
-            }
-            Self::Truncated(frame) => write!(f, "{} descriptors truncated", frame.name()),
-            Self::NotDatagram => f.write_str("clock endpoint is not a datagram socket"),
-        }
-    }
-}
-
-impl std::error::Error for DescriptorError {}
-
-/// The clock endpoint `input` announces, from the descriptors that came with
-/// it; `None` when the worker hosts no audio.
-fn bootstrap_audio_endpoint(
-    input: &Value,
-    token: &str,
-    descriptors: Vec<OwnedFd>,
-) -> Result<Option<std::os::unix::net::UnixDatagram>> {
-    let count = descriptors.len();
-    let hosted = input["controller_audio"] == true;
-    match (hosted, <[OwnedFd; 1]>::try_from(descriptors)) {
-        (false, _) if count == 0 => Ok(None),
-        (false, _) => Err(DescriptorError::Unexpected(count).into()),
-        (true, Ok([endpoint])) => {
-            ensure!(
-                input["audio_endpoint"] == token,
-                "clock bootstrap nonce mismatch"
-            );
-            if rustix::net::sockopt::socket_type(&endpoint)? != rustix::net::SocketType::DGRAM {
-                return Err(DescriptorError::NotDatagram.into());
-            }
-            Ok(Some(endpoint.into()))
-        }
-        (true, Err(_)) if count == 0 => Err(DescriptorError::Missing.into()),
-        (true, Err(_)) => Err(DescriptorError::Extra(count).into()),
-    }
 }
 
 /// [`receive_bytes_until`] of a frame whose first `bytes` were already read.
@@ -754,29 +631,25 @@ fn receive_rest_until(
         let remaining = deadline.saturating_duration_since(Instant::now());
         ensure!(!remaining.is_zero(), "manager frame deadline elapsed");
         stream.set_read_timeout(Some(remaining.min(Duration::from_millis(100))))?;
-        let mut chunk = [0; 4096];
-        let count = match rustix::net::recv(&*stream, &mut chunk, rustix::net::RecvFlags::PEEK) {
-            Ok((count, _)) => count,
-            Err(rustix::io::Errno::AGAIN | rustix::io::Errno::INTR) => continue,
+        match crate::manager::read_frame_rest(
+            stream,
+            &mut bytes,
+            limit,
+            rustix::net::RecvFlags::empty(),
+        ) {
+            Ok(crate::manager::FrameRest::Complete) => {
+                ensure!(
+                    Instant::now() < deadline
+                        && !stop.is_some_and(wlr_platform::StopToken::is_stopped),
+                    "manager frame completed after cancellation/deadline"
+                );
+                return Ok(bytes);
+            }
+            Ok(crate::manager::FrameRest::Partial) => {}
+            Ok(crate::manager::FrameRest::Closed) => bail!("manager peer disconnected"),
+            Err(error) if crate::manager::transient_io(&error) => {}
             Err(error) => return Err(error.into()),
-        };
-        ensure!(count != 0, "manager peer disconnected");
-        let newline = chunk[..count].iter().position(|byte| *byte == b'\n');
-        let consume = newline.map_or(count, |end| end + 1);
-        ensure!(
-            bytes.len().saturating_add(newline.unwrap_or(count)) <= limit,
-            "manager message exceeds byte limit"
-        );
-        stream.read_exact(&mut chunk[..consume])?;
-        if let Some(end) = newline {
-            bytes.extend_from_slice(&chunk[..end]);
-            ensure!(
-                Instant::now() < deadline && !stop.is_some_and(wlr_platform::StopToken::is_stopped),
-                "manager frame completed after cancellation/deadline"
-            );
-            return Ok(bytes);
         }
-        bytes.extend_from_slice(&chunk[..count]);
     }
 }
 
@@ -1161,21 +1034,19 @@ fn worker(options: BTreeMap<String, String>) -> Result<()> {
             }
             None => {}
         }
+        control.set_show_terms(crate::manager::parking::ShowTerms::new(
+            token,
+            global_pointer,
+            &sound,
+        ))?;
         // Checked here so a refusal reaches the manager as this launch's failure.
-        let audio_endpoint = match bootstrap_audio_endpoint(&input, token, descriptors)? {
-            Some(receiver) => Some((
-                receiver,
-                crate::managed_audio::ipc::Identity::new(ticket.request, token)?,
-            )),
-            None => None,
-        };
-        let reader = match audio_endpoint {
-            Some((socket, identity)) => {
-                crate::manager::audio_clock_reader::attach(socket, identity, control)?
-            }
-            None => None,
-        };
-        let result = if let Some((shared, resolved)) = shared {
+        if let Some(socket) =
+            crate::manager::audio_endpoint(DescriptorFrame::Bootstrap, &input, token, descriptors)?
+        {
+            let identity = crate::managed_audio::ipc::Identity::new(ticket.request, token)?;
+            control.attach_hosted_sound(socket, identity)?;
+        }
+        if let Some((shared, resolved)) = shared {
             crate::run_wallpaper_group(
                 args.into_iter(),
                 Some(control.clone()),
@@ -1184,9 +1055,7 @@ fn worker(options: BTreeMap<String, String>) -> Result<()> {
             )
         } else {
             crate::run_wallpaper(args.into_iter(), Some(control.clone()))
-        };
-        let clock_joined = reader.map_or(Ok(()), |reader| reader.finish());
-        crate::web::finish(result, clock_joined)
+        }
     };
     run_worker_launch(stream, ticket, stop, muted, media, &input, run)
 }
@@ -1391,6 +1260,8 @@ where
         }
         run(&control)
     });
+    // The hosted sound ends with the run, whichever step attached it.
+    let result = crate::web::finish(result, control.release_hosted_sound().map(drop));
     let notification = control.finish(&result);
     let joined = wire
         .join()

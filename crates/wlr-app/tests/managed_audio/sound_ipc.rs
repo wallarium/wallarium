@@ -55,22 +55,39 @@ fn out_of_range_volume_is_rejected() {
     assert!(parse_update(&bytes, identity).is_err());
 }
 
+/// A worker control hosting the sound of request 3 on `worker`'s endpoint.
+fn hosted(worker: UnixDatagram) -> crate::manager::WorkerControl {
+    let (control, _events) = crate::manager::WorkerControl::for_test(crate::manager::Ticket {
+        request: 3,
+        connection: 0,
+    });
+    control.set_controller_audio(true);
+    control
+        .attach_hosted_sound(worker, Identity::new(3, TOKEN).unwrap())
+        .unwrap();
+    control
+}
+
+fn received(actor: &UnixDatagram) -> Option<LayerUpdate> {
+    let mut bytes = [0_u8; MAX_PACKET + 1];
+    let count = actor.recv(&mut bytes).ok()?;
+    parse_update(&bytes[..count], Identity::new(3, TOKEN).unwrap()).unwrap()
+}
+
 #[test]
 fn control_sends_latest_states_and_reports_each_end_once() {
-    let identity = Identity::new(3, TOKEN).unwrap();
     let (worker, actor) = UnixDatagram::pair().unwrap();
     actor.set_nonblocking(true).unwrap();
-    let link = Arc::new(WorkerLink::new(worker, identity).unwrap());
-    let mut control = ManagedSoundControl::new(Arc::clone(&link));
+    let process = hosted(worker);
+    let link = process.sound_link().unwrap();
+    let mut control = ManagedSoundControl::new(process.clone());
     control.apply(
         178,
         &state(SoundPlayState::Playing, 1),
         &[SoundCommand::Play],
     );
-    let mut bytes = [0_u8; MAX_PACKET + 1];
-    let count = actor.recv(&mut bytes).unwrap();
     assert_eq!(
-        parse_update(&bytes[..count], identity).unwrap(),
+        received(&actor),
         Some(LayerUpdate {
             layer: 178,
             state: state(SoundPlayState::Playing, 1)
@@ -84,4 +101,38 @@ fn control_sends_latest_states_and_reports_each_end_once() {
     assert!(control.take_ended().is_empty());
     link.store_ended(vec![(178, 2)]);
     assert_eq!(control.take_ended(), [(178, 2)]);
+    drop(link);
+    assert!(process.release_hosted_sound().unwrap());
+}
+
+/// The script control owns no endpoint: releasing the hosted sound (parking)
+/// closes it for good, states wait while none is hosted, and the next hosted
+/// sound (a show) gets them.
+#[test]
+fn script_control_follows_the_hosted_sound_across_release_and_attach() {
+    let (worker, actor) = UnixDatagram::pair().unwrap();
+    actor.set_nonblocking(true).unwrap();
+    let process = hosted(worker);
+    let mut control = ManagedSoundControl::new(process.clone());
+    control.apply(1, &state(SoundPlayState::Playing, 1), &[SoundCommand::Play]);
+    assert!(received(&actor).is_some());
+
+    assert!(process.release_hosted_sound().unwrap());
+    assert!(
+        actor.send(b"x").is_err(),
+        "the released endpoint stayed open in the script control"
+    );
+    control.apply(1, &state(SoundPlayState::Paused, 1), &[SoundCommand::Pause]);
+    assert!(control.take_ended().is_empty());
+
+    let (worker, next) = UnixDatagram::pair().unwrap();
+    next.set_nonblocking(true).unwrap();
+    process
+        .attach_hosted_sound(worker, Identity::new(3, TOKEN).unwrap())
+        .unwrap();
+    control.apply(2, &state(SoundPlayState::Playing, 1), &[SoundCommand::Play]);
+    let mut layers = [received(&next), received(&next)].map(|update| update.unwrap().layer);
+    layers.sort_unstable();
+    assert_eq!(layers, [1, 2], "the waiting state and the new one");
+    assert!(process.release_hosted_sound().unwrap());
 }

@@ -60,12 +60,11 @@ fn attach_hosted_installs_sound_link_and_starts_reader() {
     let (_sender, socket) = UnixDatagram::pair().unwrap();
     let (control, _events) = control(1);
 
-    let reader = attach(socket, identity, &control)
+    let hosted = attach(socket, identity, &control)
         .unwrap()
         .expect("hosted audio must start a clock reader");
-    assert!(control.sound_link().is_some());
     control.0.stop.stop();
-    reader.finish().unwrap();
+    hosted.finish().unwrap();
 }
 
 #[test]
@@ -131,13 +130,13 @@ fn reader_applies_snapshot_after_idle() {
     let identity = Identity::new(1, "0123456789abcdef0123456789abcdef").unwrap();
     let (mut writer, socket) = Writer::pair(identity).unwrap();
     let (control, _events) = control(1);
-    let reader = Reader::spawn(socket, identity, control.clone()).unwrap();
+    control.attach_hosted_sound(socket, identity).unwrap();
     control.prepared(1, 1, 4).unwrap();
     thread::sleep(Duration::from_millis(30));
 
     send_paused_snapshot(&mut writer, 1);
     wait_for_paused_snapshot(&control);
-    reader.finish().unwrap();
+    control.release_hosted_sound().unwrap();
 }
 
 #[test]
@@ -145,14 +144,14 @@ fn reader_applies_held_snapshot_when_source_becomes_prepared() {
     let identity = Identity::new(1, "0123456789abcdef0123456789abcdef").unwrap();
     let (mut writer, socket) = Writer::pair(identity).unwrap();
     let (control, _events) = control(1);
-    let reader = Reader::spawn(socket, identity, control.clone()).unwrap();
+    control.attach_hosted_sound(socket, identity).unwrap();
     send_paused_snapshot(&mut writer, 1);
     thread::sleep(Duration::from_millis(20));
     assert_eq!(control.controller_media_time().unwrap(), Duration::ZERO);
 
     control.prepared(1, 1, 4).unwrap();
     wait_for_paused_snapshot(&control);
-    reader.finish().unwrap();
+    control.release_hosted_sound().unwrap();
 }
 
 #[test]
@@ -160,7 +159,7 @@ fn reader_keeps_b_zero_coalesces_backlog_preserves_preparation_gate_and_actually
     let identity = Identity::new(2, "0123456789abcdef0123456789abcdef").unwrap();
     let (mut writer, socket) = Writer::pair(identity).unwrap();
     let (control, _events) = control(2);
-    let reader = Reader::spawn(socket, identity, control.clone()).unwrap();
+    control.attach_hosted_sound(socket, identity).unwrap();
     for _ in 0..500 {
         writer.send(None).unwrap();
     }
@@ -209,7 +208,7 @@ fn reader_keeps_b_zero_coalesces_backlog_preserves_preparation_gate_and_actually
     }
     // Explicit stop is a lifecycle signal, not a datagram EOF inference.
     control.0.stop.stop();
-    reader.finish().unwrap();
+    control.release_hosted_sound().unwrap();
     assert!(
         !control.0.finished.load(Ordering::Acquire),
         "reader join grants no renderer retirement authority"

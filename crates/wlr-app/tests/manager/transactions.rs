@@ -368,7 +368,7 @@ fn worker_generation_rejects_stale_activation_and_old_inflight_submission() {
     assert!(
         !control
             .0
-            .transaction
+            .transaction()
             .presented
             .load(std::sync::atomic::Ordering::Acquire)
     );
@@ -428,7 +428,7 @@ fn pre_retirement_frame_cannot_be_relabelled_as_post_retirement_confirmation() {
     assert!(
         control
             .0
-            .transaction
+            .transaction()
             .presented
             .load(std::sync::atomic::Ordering::Acquire)
     );
@@ -1077,8 +1077,8 @@ fn wire_delivers_first_present_without_waiting_for_input() {
 }
 
 /// A descriptor on the first byte of a frame not declared for descriptors (any
-/// command) never reaches the worker: the wire reads the command and the
-/// kernel closes the descriptor.
+/// command but `show`) never reaches the worker: the wire reads the command
+/// and closes the descriptor unread.
 #[test]
 fn wire_discards_a_descriptor_on_an_undeclared_frame() {
     use std::io::{BufRead, BufReader};

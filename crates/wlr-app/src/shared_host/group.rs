@@ -277,7 +277,11 @@ impl<'start> Group<'start> {
             max_fps: output.max_fps,
             fps_mode: output.fps_mode,
             stop: self.stops[index].clone(),
-            hold: wlr_platform::SurfaceHold::default(),
+            // A managed independent output parks on its worker's command.
+            hold: match (&self.control, &self.source_control) {
+                (Control::Independent, Some(control)) => control.surface_hold(),
+                _ => wlr_platform::SurfaceHold::default(),
+            },
         };
         let attach = |target, size, clock| {
             self.attach(index, target, size, clock).map_err(|error| {
@@ -626,6 +630,11 @@ pub(super) fn run(
     let _property_registration = source_control
         .as_ref()
         .map(|control| PropertyWake::install(control.clone(), Waker::from(Arc::clone(&signals))));
+    if independent && let Some(control) = &source_control {
+        control
+            .set_park_terms(start.park_profile(), Arc::clone(&budget))
+            .map_err(|error| invalid(&format!("{error:#}")))?;
+    }
     let group = Group {
         source,
         start: Mutex::new(Some(start)),

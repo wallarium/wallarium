@@ -1,5 +1,6 @@
 //! CPU-only bootstrap lifecycle controls; no renderer or native audio starts.
 use super::*;
+use crate::manager::DescriptorError;
 use std::os::unix::net::UnixDatagram;
 
 fn exercise(run: impl FnOnce(&WorkerControl) -> Result<()>) -> (Result<()>, Value) {
@@ -268,12 +269,21 @@ fn take_bootstrap(peer: &mut UnixStream) -> Result<(Value, Vec<OwnedFd>)> {
     receive_descriptor_frame_until(peer, DescriptorFrame::Bootstrap, soon(), None)
 }
 
-/// The refusal `bootstrap_audio_endpoint` gives, as its typed error.
+/// The refusal the bootstrap's [`crate::manager::audio_endpoint`] gives, as its typed error.
 fn refusal(input: &Value, descriptors: Vec<OwnedFd>) -> DescriptorError {
     let error = bootstrap_audio_endpoint(input, TOKEN, descriptors).unwrap_err();
     *error
         .downcast_ref::<DescriptorError>()
         .unwrap_or_else(|| panic!("untyped refusal: {error:#}"))
+}
+
+/// The bootstrap's clock endpoint, as the worker takes it.
+fn bootstrap_audio_endpoint(
+    input: &Value,
+    token: &str,
+    descriptors: Vec<OwnedFd>,
+) -> Result<Option<UnixDatagram>> {
+    crate::manager::audio_endpoint(DescriptorFrame::Bootstrap, input, token, descriptors)
 }
 
 /// A sender other than the manager's: `frame` with all of `descriptors`.
@@ -357,7 +367,10 @@ fn hosted_bootstrap_without_its_endpoint_is_refused() {
     let (stream, mut peer) = UnixStream::pair().unwrap();
     crate::manager::write_bounded(&stream, &bootstrap_frame(true, 0), soon()).unwrap();
     let (input, descriptors) = take_bootstrap(&mut peer).unwrap();
-    assert_eq!(refusal(&input, descriptors), DescriptorError::Missing);
+    assert_eq!(
+        refusal(&input, descriptors),
+        DescriptorError::Missing(DescriptorFrame::Bootstrap)
+    );
 }
 
 #[test]
@@ -372,7 +385,10 @@ fn hosted_bootstrap_with_two_descriptors_is_refused() {
         &[endpoint.as_fd(), second.as_fd()],
     );
     let (input, descriptors) = take_bootstrap(&mut peer).unwrap();
-    assert_eq!(refusal(&input, descriptors), DescriptorError::Extra(2));
+    assert_eq!(
+        refusal(&input, descriptors),
+        DescriptorError::Extra(DescriptorFrame::Bootstrap, 2)
+    );
 }
 
 #[test]
@@ -404,7 +420,10 @@ fn descriptor_without_hosted_audio_is_refused() {
     )
     .unwrap();
     let (input, descriptors) = take_bootstrap(&mut peer).unwrap();
-    assert_eq!(refusal(&input, descriptors), DescriptorError::Unexpected(1));
+    assert_eq!(
+        refusal(&input, descriptors),
+        DescriptorError::Unexpected(DescriptorFrame::Bootstrap, 1)
+    );
 }
 
 #[test]
@@ -420,7 +439,10 @@ fn endpoint_that_is_not_a_datagram_socket_is_refused() {
     )
     .unwrap();
     let (input, descriptors) = take_bootstrap(&mut peer).unwrap();
-    assert_eq!(refusal(&input, descriptors), DescriptorError::NotDatagram);
+    assert_eq!(
+        refusal(&input, descriptors),
+        DescriptorError::NotDatagram(DescriptorFrame::Bootstrap)
+    );
 }
 
 #[test]
@@ -462,7 +484,10 @@ fn descriptor_after_the_first_byte_is_not_an_endpoint() {
     .unwrap();
     drop(endpoint);
     let (input, descriptors) = take_bootstrap(&mut peer).unwrap();
-    assert_eq!(refusal(&input, descriptors), DescriptorError::Missing);
+    assert_eq!(
+        refusal(&input, descriptors),
+        DescriptorError::Missing(DescriptorFrame::Bootstrap)
+    );
     assert_eq!(
         receive(&mut peer, WORKER_COMMAND_BYTES).unwrap()["command"],
         "desktop-pause"

@@ -22,24 +22,50 @@ use std::{
 
 const DRAIN_LIMIT: usize = 32;
 
+/// The hosted sound of a display process: its clock reader and the link
+/// its scripts send sound control through, both on the one endpoint the
+/// manager gave for one request. Dropping it closes the endpoint.
+pub(crate) struct HostedSound {
+    reader: Reader,
+    link: Arc<WorkerLink>,
+}
+
+impl HostedSound {
+    /// Wakes the reader to apply a retained snapshot (the source became prepared).
+    pub(crate) fn wake(&self) {
+        self.reader.wake.wake();
+    }
+
+    pub(crate) fn link(&self) -> &Arc<WorkerLink> {
+        &self.link
+    }
+
+    /// Closes the endpoint and joins the reader with its outcome.
+    pub(crate) fn finish(self) -> Result<()> {
+        drop(self.link);
+        self.reader.finish()
+    }
+}
+
 pub(crate) fn attach(
     socket: UnixDatagram,
     identity: Identity,
     control: &WorkerControl,
-) -> Result<Option<Reader>> {
+) -> Result<Option<HostedSound>> {
     validate_request(identity, control)?;
     // A later audio-none is safe because the reader checks controller_audio on every snapshot.
     if !control.controller_audio() {
         return Ok(None);
     }
     // Script sound control shares the endpoint (decision `audio/control-via-renderer-clock-socket`).
-    control.set_sound_link(Arc::new(WorkerLink::new(socket.try_clone()?, identity)?));
-    Reader::spawn(socket, identity, control.clone()).map(Some)
+    let link = Arc::new(WorkerLink::new(socket.try_clone()?, identity)?);
+    let reader = Reader::spawn(socket, identity, control.clone())?;
+    Ok(Some(HostedSound { reader, link }))
 }
 
 fn validate_request(identity: Identity, control: &WorkerControl) -> Result<()> {
     ensure!(
-        identity.request.get() == control.0.transaction.ticket.request,
+        identity.request.get() == control.0.transaction().ticket.request,
         "mismatched clock reader request"
     );
     Ok(())
@@ -60,7 +86,6 @@ impl Reader {
         validate_request(identity, &control)?;
         socket.set_nonblocking(true)?;
         let wake = Waker::new()?;
-        control.set_audio_clock_wake(wake.clone())?;
         let thread_wake = wake.clone();
         let stop = Arc::new(AtomicBool::new(false));
         let thread_stop = Arc::clone(&stop);
@@ -170,7 +195,7 @@ fn read(
                 .lock()
                 .expect("worker transition lock poisoned");
             if control.controller_audio()
-                && control.0.transaction.prepared.load(Ordering::Acquire)
+                && control.0.transaction().prepared.load(Ordering::Acquire)
                 && !control.0.stop.is_stopped()
             {
                 control
