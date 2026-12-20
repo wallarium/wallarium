@@ -289,6 +289,7 @@ where
     };
     let app = appkit::App::new(mtm, activation).map_err(|error| appkit("application", error))?;
     let _stop_wake = options.stop.register_loop_waker(appkit::stop_waker());
+    let _hold_wake = options.hold.register_loop_waker(appkit::stop_waker());
     if options.pointer_policy == PointerPolicy::SurfaceLocal {
         eprintln!(
             "AppKit: surface-local pointer input is not implemented; \
@@ -348,6 +349,11 @@ where
             }
             if deadline.is_some_and(|deadline| now >= deadline) {
                 break StopReason::Deadline;
+            }
+            // The AppKit window is not withdrawn on command here: the hold is
+            // answered as unsupported and the window stays shown.
+            if options.hold.held() {
+                options.hold.refuse();
             }
             if let Some((_, expires)) = &pending_initialization {
                 if state.closed || state.output_removed {

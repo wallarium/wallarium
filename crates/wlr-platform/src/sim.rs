@@ -8,7 +8,8 @@
 //! frame callbacks at the vblank that latches the last presented image, and a
 //! small FIFO image ring whose images are released by vblanks. Acquisition can
 //! be delayed to model a slow output. Not modelled: Wayland socket traffic,
-//! Mesa WSI threads/locks, resize, visual withdrawal and pointer input.
+//! Mesa WSI threads/locks, resize, visual withdrawal and pointer input. A
+//! surface hold retires the presenter and recreates it on release.
 
 use std::{
     collections::VecDeque,
@@ -26,8 +27,9 @@ use crate::{
     platform::{
         AttemptCompletion, LoopWait, admit_receipt_wake, admit_submission_request, apply_rate,
         attempt_due, complete_attempt, finish_presenter, forget_presenter_wake, loop_wait,
-        physical_size, prepare_attempt, presenter, validate_options, wake_loop_on_stop,
+        physical_size, prepare_attempt, presenter, validate_options, wake_loop_on_control,
     },
+    retire_presenter,
     schedule::Schedule,
 };
 
@@ -413,15 +415,17 @@ enum Woken {
 
 /// Runs one synthetic output with `run`'s frame policy until deadline or stop.
 ///
-/// The factory is called once, immediately, with the display's size (preview
-/// mode uses its logical size at scale 1).
+/// The factory is called with the display's size (preview mode uses its
+/// logical size at scale 1) at once and again after each [`crate::SurfaceHold`]
+/// release, which stands in for a new configure. A hold retires the presenter
+/// and is confirmed at once: the display has no protocol to round-trip.
 ///
 /// # Errors
 /// Rejects invalid options and returns presenter failures like `run`.
 pub fn run<R, E>(
     options: RunOptions,
     display: Arc<SimDisplay>,
-    factory: impl FnOnce(SimTarget, SurfaceSize) -> Result<R, FactoryError<E>>,
+    mut factory: impl FnMut(SimTarget, SurfaceSize) -> Result<R, FactoryError<E>>,
 ) -> Result<RunReport, PlatformError>
 where
     R: Presenter,
@@ -447,15 +451,9 @@ where
     let mut events =
         EventLoop::<LoopState>::try_new().map_err(|error| presenter("sim event loop", error))?;
     let mut state = LoopState::default();
-    let _stop_wake = wake_loop_on_stop(&options.stop, &events.handle())
-        .map_err(|error| presenter("sim stop wake", error))?;
-    let mut renderer = Some(
-        factory(SimTarget(Arc::clone(&display)), size).map_err(|error| match error {
-            FactoryError::Fatal(error) | FactoryError::CleanSurfaceCancelled(error) => {
-                presenter("initialize", error)
-            }
-        })?,
-    );
+    let _control_wake = wake_loop_on_control(&options, &events.handle())
+        .map_err(|error| presenter("sim control wake", error))?;
+    let mut renderer: Option<R> = None;
     let mut wake_registration = None;
     let result = (|| {
         let mut frames = 0_u64;
@@ -475,68 +473,95 @@ where
             if deadline.is_some_and(|deadline| now >= deadline) {
                 break StopReason::Deadline;
             }
+            if options.hold.held() {
+                if renderer.is_some() {
+                    retire_presenter(&mut renderer)?;
+                    forget_presenter_wake(
+                        &mut wake_registration,
+                        |token| events.handle().remove(token),
+                        &mut schedule,
+                        &mut state.presenter_wake,
+                    );
+                    // The next presenter starts on a fresh schedule, as a new surface does.
+                    schedule = Schedule::new(now, options.max_fps).without_presentation_feedback();
+                    apply_rate(&mut schedule, &options, refresh_mhz, None);
+                    callback_at = None;
+                    meter = crate::frame_stats::FrameMeter::new(crate::FrameSource::Commit);
+                }
+                options.hold.confirm();
+            } else if renderer.is_none() {
+                renderer = Some(factory(SimTarget(Arc::clone(&display)), size).map_err(
+                    |error| match error {
+                        FactoryError::Fatal(error) | FactoryError::CleanSurfaceCancelled(error) => {
+                            presenter("initialize", error)
+                        }
+                    },
+                )?);
+            }
             let callback_received = callback_at.is_some_and(|at| at <= now);
             if callback_received {
                 callback_at = None;
                 schedule.permission = true;
                 display.record(|stats| stats.callbacks += 1);
             }
-            let renderer_ref = renderer.as_mut().expect("sim presenter installed");
-            if let Some(source) = renderer_ref.take_wake_source() {
-                forget_presenter_wake(
-                    &mut wake_registration,
-                    |token| events.handle().remove(token),
-                    &mut schedule,
-                    &mut state.presenter_wake,
-                );
-                state.wake_sequence += 1;
-                let sequence = state.wake_sequence;
-                wake_registration = Some(
-                    events
-                        .handle()
-                        .insert_source(source.0, move |(), &mut (), state: &mut LoopState| {
-                            if state.wake_sequence == sequence {
-                                state.presenter_wake = true;
-                            }
-                        })
-                        .map_err(|error| presenter("presenter wake", error))?,
-                );
-                admit_receipt_wake(Some(&mut *renderer_ref), &mut schedule);
-            }
-            let elapsed = Instant::now().saturating_duration_since(started);
-            renderer_ref
-                .update(elapsed)
-                .map_err(|error| presenter("update", error))?;
-            admit_submission_request(renderer_ref, &mut schedule, false);
-            prepare_attempt(
-                Some(&mut *renderer_ref),
-                &mut schedule,
-                std::mem::take(&mut state.presenter_wake),
-            );
-            let present_started = Instant::now();
             let mut attempted = false;
-            if attempt_due(renderer_ref, &schedule, true, present_started) {
-                attempted = true;
-                let outcome = renderer_ref
-                    .present(present_started.saturating_duration_since(started))
-                    .map_err(|error| presenter("frame", error))?;
-                match complete_attempt(renderer_ref, &mut schedule, outcome, present_started) {
-                    AttemptCompletion::SurfaceLost => {
-                        return Err(presenter("surface", "sim surface lost"));
-                    }
-                    AttemptCompletion::Presented => {
-                        frames += 1;
-                        meter.frame();
-                    }
-                    AttemptCompletion::Retry => {}
+            let mut callback_requested = false;
+            if let Some(renderer_ref) = renderer.as_mut() {
+                if let Some(source) = renderer_ref.take_wake_source() {
+                    forget_presenter_wake(
+                        &mut wake_registration,
+                        |token| events.handle().remove(token),
+                        &mut schedule,
+                        &mut state.presenter_wake,
+                    );
+                    state.wake_sequence += 1;
+                    let sequence = state.wake_sequence;
+                    wake_registration = Some(
+                        events
+                            .handle()
+                            .insert_source(source.0, move |(), &mut (), state: &mut LoopState| {
+                                if state.wake_sequence == sequence {
+                                    state.presenter_wake = true;
+                                }
+                            })
+                            .map_err(|error| presenter("presenter wake", error))?,
+                    );
+                    admit_receipt_wake(Some(&mut *renderer_ref), &mut schedule);
                 }
-            }
-            if let Some(stats) = meter.tick(Instant::now()) {
-                renderer_ref.frame_stats_changed(stats);
-            }
-            let callback_requested = schedule.take_callback_request(Instant::now());
-            if callback_requested {
-                callback_at = Some(display.callback_time(Instant::now()));
+                let elapsed = Instant::now().saturating_duration_since(started);
+                renderer_ref
+                    .update(elapsed)
+                    .map_err(|error| presenter("update", error))?;
+                admit_submission_request(renderer_ref, &mut schedule, false);
+                prepare_attempt(
+                    Some(&mut *renderer_ref),
+                    &mut schedule,
+                    std::mem::take(&mut state.presenter_wake),
+                );
+                let present_started = Instant::now();
+                if attempt_due(renderer_ref, &schedule, true, present_started) {
+                    attempted = true;
+                    let outcome = renderer_ref
+                        .present(present_started.saturating_duration_since(started))
+                        .map_err(|error| presenter("frame", error))?;
+                    match complete_attempt(renderer_ref, &mut schedule, outcome, present_started) {
+                        AttemptCompletion::SurfaceLost => {
+                            return Err(presenter("surface", "sim surface lost"));
+                        }
+                        AttemptCompletion::Presented => {
+                            frames += 1;
+                            meter.frame();
+                        }
+                        AttemptCompletion::Retry => {}
+                    }
+                }
+                if let Some(stats) = meter.tick(Instant::now()) {
+                    renderer_ref.frame_stats_changed(stats);
+                }
+                callback_requested = schedule.take_callback_request(Instant::now());
+                if callback_requested {
+                    callback_at = Some(display.callback_time(Instant::now()));
+                }
             }
             display.record(|stats| {
                 if woken == Woken::Timeout && !attempted {
@@ -554,7 +579,11 @@ where
                 &schedule,
                 deadline,
                 true,
-                [callback_at, schedule.callback_due(), meter.next_tick()],
+                [
+                    callback_at,
+                    renderer.as_ref().and(schedule.callback_due()),
+                    renderer.as_ref().and(meter.next_tick()),
+                ],
             );
             count(Counter::LoopIterations);
             events

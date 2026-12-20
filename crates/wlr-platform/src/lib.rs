@@ -78,9 +78,9 @@ pub use outputs::{
     enumerate_outputs,
 };
 pub use platform::{
-    FactoryError, FpsMode, MeasurementSubmission, OutputMode, PhysicalSize, PlatformError,
-    PresentOutcome, Presenter, RefreshDivisor, RunOptions, RunReport, StopReason, StopToken,
-    StopWakeRegistration, SurfaceSize, retire_presenter, run,
+    FactoryError, FpsMode, HoldReceipt, MeasurementSubmission, OutputMode, PhysicalSize,
+    PlatformError, PresentOutcome, Presenter, RefreshDivisor, RunOptions, RunReport, StopReason,
+    StopToken, StopWakeRegistration, SurfaceHold, SurfaceSize, retire_presenter, run,
 };
 /// Measured runs exist only with the Wayland backend (decision `platform/cfg-module-boundary`).
 #[cfg(target_os = "linux")]

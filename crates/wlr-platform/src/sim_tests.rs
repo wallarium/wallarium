@@ -132,6 +132,7 @@ fn options_in(max_fps: u32, fps_mode: crate::FpsMode, seconds: f64) -> RunOption
         max_fps,
         fps_mode,
         stop: StopToken::default(),
+        hold: crate::SurfaceHold::default(),
     }
 }
 
@@ -169,7 +170,14 @@ fn measure_on<R: Presenter<Error = FakeError>>(
     let report = run(
         options_in(max_fps, fps_mode, 1.1),
         Arc::clone(&display),
-        |target, _| Ok::<_, FactoryError<FakeError>>(make(target.0)),
+        // Never held: the factory runs once.
+        {
+            let mut make = Some(make);
+            move |target, _| {
+                let make = make.take().expect("one factory call");
+                Ok::<_, FactoryError<FakeError>>(make(target.0))
+            }
+        },
     )
     .expect("sim run");
     assert_eq!(report.reason, StopReason::Deadline);
@@ -610,7 +618,7 @@ fn loop_reports_the_committed_frame_rate_once_while_steady() {
     let started = Instant::now();
     let shared = Arc::clone(&reports);
     let report = run(options(20, 3.5), display(60.0), move |target, _| {
-        Ok::<_, FactoryError<FakeError>>(Reporting(Inline(target.0), shared))
+        Ok::<_, FactoryError<FakeError>>(Reporting(Inline(target.0), Arc::clone(&shared)))
     })
     .expect("sim run");
     assert!(report.frames_presented >= 60, "{report:?}");
@@ -679,4 +687,137 @@ fn idle_presenter_without_deadline_sleeps_until_stop() {
         "no wake without a deadline: (iterations, timeout dispatches) {counts:?}"
     );
     assert!(stats.loop_iterations <= 2, "{counts:?}");
+}
+
+/// Counts the presenters the factory installed and the ones retired.
+struct Counted(Inline, Arc<std::sync::atomic::AtomicUsize>);
+impl Presenter for Counted {
+    type Error = FakeError;
+    fn resize(&mut self, size: SurfaceSize) -> Result<(), FakeError> {
+        self.0.resize(size)
+    }
+    fn present(&mut self, elapsed: Duration) -> Result<PresentOutcome, FakeError> {
+        self.0.present(elapsed)
+    }
+    fn shutdown(&mut self) -> Result<(), FakeError> {
+        self.1.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        Ok(())
+    }
+}
+
+/// Sends one message per wake: the receipt a parking owner waits for.
+struct Receipts(std::sync::Mutex<mpsc::Sender<()>>);
+impl std::task::Wake for Receipts {
+    fn wake(self: Arc<Self>) {
+        let _ = self.0.lock().expect("receipt sender").send(());
+    }
+}
+
+fn wait_until(what: &str, mut ready: impl FnMut() -> bool) {
+    let until = Instant::now() + Duration::from_secs(3);
+    while !ready() {
+        assert!(Instant::now() < until, "timed out waiting for {what}");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// A hold retires the presenter and is confirmed; while held nothing is
+/// presented and the loop does not wake; release runs the factory again
+/// (the sim's new configure) and frames resume.
+#[test]
+fn surface_hold_retires_sleeps_and_release_recreates() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let display = display(120.0);
+    let run_options = options(60, 30.0);
+    let (stop, hold) = (run_options.stop.clone(), run_options.hold.clone());
+    let (installed, retired) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+    let runner = {
+        let (display, installed, retired) = (
+            Arc::clone(&display),
+            Arc::clone(&installed),
+            Arc::clone(&retired),
+        );
+        std::thread::spawn(move || {
+            run(run_options, display, |target, _| {
+                installed.fetch_add(1, Ordering::AcqRel);
+                Ok::<_, FactoryError<FakeError>>(Counted(Inline(target.0), Arc::clone(&retired)))
+            })
+        })
+    };
+    wait_until("first frames", || display.stats().presents >= 5);
+
+    let (sender, receipts) = mpsc::channel();
+    hold.hold(Waker::from(Arc::new(Receipts(std::sync::Mutex::new(
+        sender,
+    )))));
+    receipts
+        .recv_timeout(Duration::from_secs(1))
+        .expect("hold receipt");
+    assert_eq!(hold.receipt(), Some(crate::HoldReceipt::Withdrawn));
+    assert_eq!(
+        retired.load(Ordering::Acquire),
+        1,
+        "presenter retired before the receipt"
+    );
+    // The iteration that confirmed may still be finishing its own bookkeeping.
+    std::thread::sleep(Duration::from_millis(50));
+    let before = display.stats();
+    std::thread::sleep(Duration::from_millis(400));
+    let held = display.stats().since(&before);
+    assert_eq!(
+        (held.presents, held.attempts, held.loop_iterations),
+        (0, 0, 0),
+        "held: no presents and no wakeups"
+    );
+
+    hold.release();
+    assert_eq!(hold.receipt(), None);
+    wait_until("frames after release", || {
+        display.stats().since(&before).presents >= 5
+    });
+    assert_eq!(
+        installed.load(Ordering::Acquire),
+        2,
+        "release reruns the factory once"
+    );
+    stop.stop();
+    let report = runner.join().expect("runner").expect("sim run");
+    assert_eq!(report.reason, StopReason::Requested, "{report:?}");
+    assert_eq!(retired.load(Ordering::Acquire), 2);
+}
+
+/// Held before the run starts: no surface is ever made, the hold is confirmed
+/// at once and the loop sleeps until stop.
+#[test]
+fn surface_held_from_start_never_runs_the_factory() {
+    let display = display(60.0);
+    let run_options = options(60, 30.0);
+    let (stop, hold) = (run_options.stop.clone(), run_options.hold.clone());
+    let (sender, receipts) = mpsc::channel();
+    hold.hold(Waker::from(Arc::new(Receipts(std::sync::Mutex::new(
+        sender,
+    )))));
+    let runner = {
+        let display = Arc::clone(&display);
+        std::thread::spawn(move || {
+            run(run_options, display, |_, _| -> Result<Inline, _> {
+                Err(FactoryError::Fatal(FakeError))
+            })
+        })
+    };
+    receipts
+        .recv_timeout(Duration::from_secs(1))
+        .expect("hold receipt");
+    std::thread::sleep(Duration::from_millis(300));
+    stop.stop();
+    let report = runner.join().expect("runner").expect("sim run");
+    assert_eq!(
+        (report.reason, report.frames_presented),
+        (StopReason::Requested, 0)
+    );
+    assert!(
+        display.stats().loop_iterations <= 2,
+        "{:?}",
+        display.stats()
+    );
 }

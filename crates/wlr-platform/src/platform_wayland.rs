@@ -1,5 +1,5 @@
 //! Wayland backend of the presentation loop: connection, roles (layer surface,
-//! xdg window), frame callbacks, surface input and visual withdrawal.
+//! xdg window), frame callbacks, surface input, visual withdrawal and surface hold.
 
 use super::*;
 use crate::frame_requests::{FeedbackUse, FrameRequests, RequestedFrame};
@@ -364,8 +364,8 @@ where
     WaylandSource::new(connection.clone(), queue)
         .insert(events.handle())
         .map_err(|e| wayland("event source", e))?;
-    let _stop_wake =
-        wake_loop_on_stop(&options.stop, &events.handle()).map_err(|e| wayland("stop wake", e))?;
+    let _control_wake =
+        wake_loop_on_control(&options, &events.handle()).map_err(|e| wayland("control wake", e))?;
     // A measurement request is read on the next iteration; readiness only wakes the loop.
     if let Some(measurement) = &measurement {
         let control = measurement
@@ -416,6 +416,7 @@ where
         visual_sync: None,
         visual_done: None,
         visual_diagnostic: None,
+        hold_sync: None,
     };
     // Initial output names arrive asynchronously. Dispatch remains bounded even
     // when a compositor never provides output metadata or configure permission.
@@ -582,7 +583,42 @@ where
                     waiting_logged = false;
                 }
             }
-            if state.target.is_none() && !state.closed && !state.visual.fenced() {
+            let held = options.hold.held();
+            if held && state.visual.fenced() {
+                // A sticky visual withdrawal never recreates its surface, so a
+                // release could not bring it back.
+                options.hold.refuse();
+            } else if held {
+                if let Some(target) = state.target.clone() {
+                    // The presenter and its GPU swapchain go first: no late WSI
+                    // attach can follow the null attach.
+                    detach_presenter(&mut renderer, &mut notified_interval)?;
+                    forget_presenter_wake(
+                        &mut wake_registration,
+                        |token| events.handle().remove(token),
+                        &mut schedule,
+                        &mut state.presenter_wake,
+                    );
+                    if !state.closed && !state.output_removed {
+                        target.surface().attach(None, 0, 0);
+                        target.surface().commit();
+                    }
+                    state.input.forget_delivery();
+                    state.clear_target();
+                    // The last lease: the role and its wl_surface are destroyed.
+                    drop(target);
+                    state.hold_sync = Some(connection.display().sync(&qh, SurfaceHoldSync));
+                    // This surface lifetime is retired here; nothing is left to confirm.
+                    pending_initialization = None;
+                    close_deadline = None;
+                    surface_lost = false;
+                    waiting_logged = false;
+                }
+                if state.hold_sync.is_none() {
+                    options.hold.confirm();
+                }
+            }
+            if state.target.is_none() && !held && !state.closed && !state.visual.fenced() {
                 let available = match &options.mode {
                     OutputMode::Preview { .. } => true,
                     OutputMode::Background { output } => {
@@ -1299,6 +1335,9 @@ struct State {
     visual_sync: Option<(wl_callback::WlCallback, VisualWithdrawalRequest)>,
     visual_done: Option<VisualWithdrawalRequest>,
     visual_diagnostic: Option<WithdrawalDiagnostic>,
+    /// Round trip after a held surface was destroyed; the hold is confirmed
+    /// once it is answered.
+    hold_sync: Option<wl_callback::WlCallback>,
 }
 
 impl State {
@@ -1635,6 +1674,26 @@ impl Dispatch<wl_callback::WlCallback, VisualWithdrawalRequest> for State {
             if let Some(diagnostic) = &mut state.visual_diagnostic {
                 diagnostic.received(*request, Instant::now());
             }
+        }
+    }
+}
+
+/// User data of the round trip that confirms a held surface's destruction.
+struct SurfaceHoldSync;
+
+impl Dispatch<wl_callback::WlCallback, SurfaceHoldSync> for State {
+    fn event(
+        state: &mut Self,
+        callback: &wl_callback::WlCallback,
+        event: wl_callback::Event,
+        _: &SurfaceHoldSync,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if matches!(event, wl_callback::Event::Done { .. })
+            && state.hold_sync.as_ref() == Some(callback)
+        {
+            state.hold_sync = None;
         }
     }
 }

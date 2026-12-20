@@ -86,7 +86,7 @@ struct StopWakeSlot {
     waker: Arc<Waker>,
 }
 
-/// Removes only its own StopToken notification when the event owner retires.
+/// Removes only its own StopToken or SurfaceHold notification when its owner retires.
 #[derive(Debug)]
 #[must_use = "keep the registration alive while its event owner is running"]
 pub struct StopWakeRegistration {
@@ -193,19 +193,137 @@ fn register_stop_wake(
     )
 }
 
-/// Lets [`StopToken::stop`] from any thread end this loop's dispatch sleep:
-/// the token pings a source of the loop whose callback does nothing, since
-/// the loop reads the stop flag on every iteration.
+/// Lets [`StopToken::stop`] and [`SurfaceHold`] changes from any thread end
+/// this loop's dispatch sleep: both ping one source of the loop whose callback
+/// does nothing, since the loop reads both tokens on every iteration.
 #[cfg(target_os = "linux")]
-pub(crate) fn wake_loop_on_stop<S>(
-    stop: &StopToken,
+pub(crate) fn wake_loop_on_control<S>(
+    options: &RunOptions,
     handle: &smithay_client_toolkit::reexports::calloop::LoopHandle<'_, S>,
-) -> std::io::Result<StopWakeRegistration> {
+) -> std::io::Result<[StopWakeRegistration; 2]> {
     let (waker, source) = crate::presentation_wake()?;
     handle
         .insert_source(source.0, |(), &mut (), _: &mut S| {})
         .map_err(|error| std::io::Error::other(error.error))?;
-    Ok(stop.register_loop_waker(waker))
+    Ok([
+        options.stop.register_loop_waker(waker.clone()),
+        options.hold.register_loop_waker(waker),
+    ])
+}
+
+/// Thread-safe command to keep the run's native surface withdrawn while the
+/// process stays alive (parking, decision `manager/output-change-parked-processes`).
+///
+/// While held, the loop retires the presenter, unmaps and destroys the surface
+/// role, confirms with a compositor round trip and then creates no target: with
+/// nothing to present it sleeps until release, stop or the run deadline.
+/// Release recreates the surface through the ordinary path (a new configure,
+/// then the factory). Only Wayland and the `sim` loop can hold; X11 and AppKit
+/// answer [`HoldReceipt::Unsupported`] and keep showing.
+#[derive(Clone, Debug, Default)]
+pub struct SurfaceHold {
+    phase: Arc<Mutex<HoldPhase>>,
+    /// The platform loop's dispatch wake, as [`StopToken`]'s loop slot.
+    loop_wake: Arc<Mutex<Option<StopWakeSlot>>>,
+}
+
+#[derive(Debug, Default)]
+enum HoldPhase {
+    #[default]
+    Released,
+    /// Held; the loop has not confirmed the withdrawal yet.
+    Requested {
+        receipt: Waker,
+    },
+    Withdrawn,
+    Refused,
+}
+
+/// The loop's answer to [`SurfaceHold::hold`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HoldReceipt {
+    /// No surface exists, the compositor has processed the destruction of the
+    /// last one, and none is created until release.
+    Withdrawn,
+    /// This backend cannot hold its surface; it stays shown and the hold is void.
+    Unsupported,
+}
+
+impl SurfaceHold {
+    /// Requests the withdrawal; `receipt` is woken once [`Self::receipt`] has
+    /// the answer, at once when the surface is already held withdrawn.
+    pub fn hold(&self, receipt: Waker) {
+        let mut phase = self.phase.lock().expect("surface hold poisoned");
+        if matches!(*phase, HoldPhase::Withdrawn) {
+            drop(phase);
+            receipt.wake();
+            return;
+        }
+        // A Waker's destructor may re-enter: the replaced phase drops unlocked.
+        let old = std::mem::replace(&mut *phase, HoldPhase::Requested { receipt });
+        drop(phase);
+        drop(old);
+        self.wake_loop();
+    }
+    /// Ends the hold; the loop recreates the surface. A pending receipt is dropped unwoken.
+    pub fn release(&self) {
+        let old = std::mem::take(&mut *self.phase.lock().expect("surface hold poisoned"));
+        if matches!(old, HoldPhase::Requested { .. } | HoldPhase::Withdrawn) {
+            drop(old);
+            self.wake_loop();
+        }
+    }
+    /// The answer to the current hold; `None` while it is pending or released.
+    pub fn receipt(&self) -> Option<HoldReceipt> {
+        match *self.phase.lock().expect("surface hold poisoned") {
+            HoldPhase::Withdrawn => Some(HoldReceipt::Withdrawn),
+            HoldPhase::Refused => Some(HoldReceipt::Unsupported),
+            HoldPhase::Released | HoldPhase::Requested { .. } => None,
+        }
+    }
+    /// Whether the loop must keep (or get) its surface withdrawn.
+    pub(crate) fn held(&self) -> bool {
+        matches!(
+            *self.phase.lock().expect("surface hold poisoned"),
+            HoldPhase::Requested { .. } | HoldPhase::Withdrawn
+        )
+    }
+    /// The loop has no surface and the compositor processed the last destruction.
+    pub(crate) fn confirm(&self) {
+        self.answer(HoldPhase::Withdrawn);
+    }
+    /// This loop cannot hold its surface.
+    pub(crate) fn refuse(&self) {
+        self.answer(HoldPhase::Refused);
+    }
+    fn answer(&self, answer: HoldPhase) {
+        let old = {
+            let mut phase = self.phase.lock().expect("surface hold poisoned");
+            if !matches!(*phase, HoldPhase::Requested { .. }) {
+                return;
+            }
+            std::mem::replace(&mut *phase, answer)
+        };
+        if let HoldPhase::Requested { receipt } = old {
+            receipt.wake();
+        }
+    }
+    fn wake_loop(&self) {
+        let wake = self
+            .loop_wake
+            .lock()
+            .expect("surface hold wake poisoned")
+            .as_ref()
+            .map(|slot| Arc::clone(&slot.waker));
+        if let Some(wake) = wake {
+            wake.wake_by_ref();
+        }
+    }
+    /// Registers the running platform loop's dispatch wake until the guard is
+    /// dropped. Not woken on registration: the loop reads the hold every iteration.
+    pub(crate) fn register_loop_waker(&self, wake: Waker) -> StopWakeRegistration {
+        register_stop_wake(&self.loop_wake, wake).0
+    }
 }
 
 /// Admission settings for a bounded presentation or continuous background.
@@ -225,6 +343,8 @@ pub struct RunOptions {
     pub fps_mode: FpsMode,
     /// Optional external cancellation, independent of frame callbacks.
     pub stop: StopToken,
+    /// Keeps the native surface withdrawn while held ([`SurfaceHold`]).
+    pub hold: SurfaceHold,
 }
 
 pub use wlr_control::fps::{FpsMode, RefreshDivisor};
@@ -1925,6 +2045,49 @@ mod tests {
             self.0.fetch_add(1, Ordering::AcqRel);
         }
     }
+    #[test]
+    fn surface_hold_answers_once_per_request_and_release_voids_it() {
+        let hold = SurfaceHold::default();
+        let woken = Arc::new(CountStopWake::default());
+        let loop_woken = Arc::new(CountStopWake::default());
+        let _loop = hold.register_loop_waker(Waker::from(Arc::clone(&loop_woken)));
+        let count = |wake: &Arc<CountStopWake>| wake.0.load(Ordering::Acquire);
+
+        hold.hold(Waker::from(Arc::clone(&woken)));
+        assert!(hold.held());
+        assert_eq!(
+            (hold.receipt(), count(&woken), count(&loop_woken)),
+            (None, 0, 1)
+        );
+        hold.confirm();
+        hold.confirm();
+        assert_eq!(hold.receipt(), Some(HoldReceipt::Withdrawn));
+        assert_eq!(count(&woken), 1, "one receipt per request");
+        // Already withdrawn: answered at once, the loop has nothing to do.
+        hold.hold(Waker::from(Arc::clone(&woken)));
+        assert_eq!((count(&woken), count(&loop_woken)), (2, 1));
+
+        hold.release();
+        assert!(!hold.held());
+        assert_eq!((hold.receipt(), count(&loop_woken)), (None, 2));
+        hold.confirm();
+        assert_eq!(hold.receipt(), None, "a released hold is never confirmed");
+
+        hold.hold(Waker::from(Arc::clone(&woken)));
+        hold.refuse();
+        assert!(!hold.held(), "a refused hold keeps the surface shown");
+        assert_eq!(
+            (hold.receipt(), count(&woken)),
+            (Some(HoldReceipt::Unsupported), 3)
+        );
+        hold.release();
+        assert_eq!(
+            count(&loop_woken),
+            3,
+            "a refused hold has nothing to release"
+        );
+    }
+
     #[test]
     fn event_driven_stop_registration_is_single_owner_generation_safe_and_retires() {
         let stop = StopToken::default();

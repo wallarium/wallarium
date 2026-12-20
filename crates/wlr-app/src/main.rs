@@ -1347,6 +1347,7 @@ fn run_wallpaper_group(
             fps_mode,
             pointer_policy,
             stop: wlr_platform::StopToken::default(),
+            hold: wlr_platform::SurfaceHold::default(),
         };
         let _termination = if let Some(control) = &management {
             options.stop = control.stop_token();

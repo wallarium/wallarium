@@ -277,6 +277,7 @@ impl<'start> Group<'start> {
             max_fps: output.max_fps,
             fps_mode: output.fps_mode,
             stop: self.stops[index].clone(),
+            hold: wlr_platform::SurfaceHold::default(),
         };
         let attach = |target, size, clock| {
             self.attach(index, target, size, clock).map_err(|error| {

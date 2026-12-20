@@ -377,8 +377,8 @@ where
             |_, _, _: &mut State| Ok(PostAction::Continue),
         )
         .map_err(|error| x11("event source", error))?;
-    let _stop_wake = wake_loop_on_stop(&options.stop, &events.handle())
-        .map_err(|error| x11("stop wake", error))?;
+    let _control_wake = wake_loop_on_control(&options, &events.handle())
+        .map_err(|error| x11("control wake", error))?;
     let mut state = State {
         display,
         outputs,
@@ -438,6 +438,11 @@ where
             }
             if deadline.is_some_and(|deadline| now >= deadline) {
                 break StopReason::Deadline;
+            }
+            // A desktop window is not withdrawn on command here: the hold is
+            // answered as unsupported and the window stays shown.
+            if options.hold.held() {
+                options.hold.refuse();
             }
             if let Some((_, expires)) = &pending_initialization {
                 if state.closed || state.output_removed {

@@ -1807,11 +1807,12 @@ mod gpu {
         );
         let mut starts = Vec::with_capacity(2);
         let stop = StopToken::default();
-        let output = TimedOutput {
+        // Installed once: the run is never held, so the factory is not called again.
+        let mut output = Some(TimedOutput {
             presenter: &mut presenter,
             starts: &mut starts,
             stop: stop.clone(),
-        };
+        });
         let report = sim::run(
             RunOptions {
                 pointer_policy: PointerPolicy::Passthrough,
@@ -1822,9 +1823,10 @@ mod gpu {
                 max_fps: CAP,
                 fps_mode: FpsMode::Cap,
                 stop,
+                hold: wlr_platform::SurfaceHold::default(),
             },
             display,
-            |_, _| Ok::<_, FactoryError<RenderError>>(output),
+            |_, _| Ok::<_, FactoryError<RenderError>>(output.take().expect("one factory call")),
         )
         .expect("run the simulator without presentation feedback");
         assert_eq!(report.reason, StopReason::Requested);

@@ -102,6 +102,7 @@ pub fn run_options(
         fps_mode: wlr_platform::FpsMode::Cap,
         pointer_policy: wlr_platform::PointerPolicy::Passthrough,
         stop: wlr_platform::StopToken::default(),
+        hold: wlr_platform::SurfaceHold::default(),
     })
 }
 
