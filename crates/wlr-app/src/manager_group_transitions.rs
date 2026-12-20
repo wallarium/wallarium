@@ -1885,6 +1885,10 @@ impl Server {
     /// the group's generation (or is refused, and the rollback makes the
     /// running generation the wanted one again).
     fn launch_group(&mut self, id: &str) -> Result<bool> {
+        // The spare goes first: a Shared launch's fit counted its memory as
+        // available (`group_fit::assess`).
+        self.recovery
+            .close_spare_window("a Shared process launches");
         let Some(specification) = self.enabled_specification(id)? else {
             return Ok(true);
         };

@@ -1672,6 +1672,7 @@ impl Server {
             &self.memory_roots,
             Some(running.worker.owned.id()),
             &candidate,
+            self.recovery.spare_memory(),
         )
     }
 
@@ -1727,7 +1728,12 @@ impl Server {
             Some((root, _)) => (Some(root), Candidate::Other(None)),
             None => (None, Candidate::Other(None)),
         };
-        assess(&self.memory_roots, root, &candidate)
+        assess(
+            &self.memory_roots,
+            root,
+            &candidate,
+            self.recovery.spare_memory(),
+        )
     }
 
     /// Starts a candidate generation of desired group `id` next to its
@@ -3797,7 +3803,14 @@ impl Server {
             let config = shared.encode()?;
             let member_tickets:Vec<_>=members.iter().map(|member|json!({"output":member.expected.address.output,"request":member.expected.address.ticket.request,"connection":member.expected.address.ticket.connection})).collect();
             let message = json!({"config":serde_json::from_slice::<Value>(&config)?,"audio":sound.value(),"shared_group":specification.id,"members":member_tickets,"request":ticket.request,"connection":ticket.connection,"controller_audio":clock.is_some(),"analysis_held":candidate,"recovered_subset":specification.members.len() < configured,"audio_endpoint":clock.is_some().then_some(&token)});
-            let worker = self.launch_worker(&owner, ticket, &token, message, receiver)?;
+            let worker = self.launch_worker(
+                &owner,
+                ticket,
+                &token,
+                message,
+                receiver,
+                super::owned_scope::LaunchSource::Exec,
+            )?;
             let fit =
                 candidate.then(|| super::group_fit::FitMonitor::new(self.memory_roots.clone()));
             Ok((worker, clock, token, fit))

@@ -921,6 +921,13 @@ fn readable<const N: usize>(
     }
 }
 
+/// A fresh token a display process presents in its hello.
+fn worker_token() -> Result<String> {
+    let mut entropy = [0; 16];
+    File::open("/dev/urandom")?.read_exact(&mut entropy)?;
+    Ok(entropy.iter().map(|byte| format!("{byte:02x}")).collect())
+}
+
 fn listener(path: &Path) -> Result<UnixListener> {
     ensure!(
         path.as_os_str().len() < 104,
@@ -931,8 +938,135 @@ fn listener(path: &Path) -> Result<UnixListener> {
     Ok(socket)
 }
 
+/// How a display process starts: launched for one assignment, or as the
+/// manager's spare that waits for one (decision
+/// `manager/output-change-parked-processes`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WorkerStart {
+    /// The bootstrap follows the hello at once.
+    Launch,
+    /// The bootstrap comes when a change adopts the process, if ever.
+    Spare,
+}
+
+impl WorkerStart {
+    /// The value of `--start`.
+    fn arg(self) -> &'static str {
+        match self {
+            Self::Launch => "launch",
+            Self::Spare => "spare",
+        }
+    }
+
+    fn parse(value: &str) -> Result<Self> {
+        match value {
+            "launch" => Ok(Self::Launch),
+            "spare" => Ok(Self::Spare),
+            _ => bail!("unknown worker start {value:?}"),
+        }
+    }
+}
+
+/// How a spare's wait for its bootstrap ended.
+#[derive(Debug, PartialEq, Eq)]
+enum SpareWait {
+    /// The manager wrote to the connection: a bootstrap or its end.
+    Assigned,
+    /// SIGINT/SIGTERM (also the manager's exit) stopped the process.
+    Stopped,
+}
+
+/// Sleeps until the manager writes to `stream` or a termination signal
+/// writes to `wake` (registered with [`crate::termination::wake_on_termination`]
+/// after `stop`'s installation). Nothing else wakes it: a waiting spare has no
+/// periodic wake-up.
+fn await_spare_assignment(
+    stream: &UnixStream,
+    wake: &UnixStream,
+    stop: &wlr_platform::StopToken,
+) -> Result<SpareWait> {
+    use rustix::event::{PollFd, PollFlags, poll};
+    loop {
+        // A signal before the wake was registered only set the flag.
+        if stop.is_stopped() {
+            return Ok(SpareWait::Stopped);
+        }
+        let mut fds = [
+            PollFd::new(stream, PollFlags::IN),
+            PollFd::new(wake, PollFlags::IN),
+        ];
+        match poll(&mut fds, None) {
+            Ok(_) => {}
+            Err(rustix::io::Errno::INTR) => continue,
+            Err(error) => return Err(error).context("waiting for the spare's bootstrap"),
+        }
+        if !fds[0].revents().is_empty() {
+            return Ok(SpareWait::Assigned);
+        }
+        // Only a termination signal writes the wake.
+        if !fds[1].revents().is_empty() {
+            return Ok(SpareWait::Stopped);
+        }
+    }
+}
+
+/// The GPU step a display process takes before its bootstrap: only a spare
+/// takes one, the process GPU policy (the instance and the chosen adapter).
+/// The device opens after the bootstrap, beside the content load
+/// (`EarlyGpu::start` in the display path): an open device keeps driver
+/// threads waking the waiting process.
+trait GpuBeforeBootstrap {
+    fn policy(&self);
+}
+
+/// The process's own GPU policy ([`crate::gpu_policy::process`]).
+struct ProcessGpuPolicy;
+
+impl GpuBeforeBootstrap for ProcessGpuPolicy {
+    /// A refused policy is the launch's to report, as it would be without a
+    /// spare.
+    fn policy(&self) {
+        if let Err(error) = crate::gpu_policy::process() {
+            eprintln!("spare worker: GPU policy refused: {error:#}");
+        }
+    }
+}
+
+/// A display process from its hello to its bootstrap: a launch reads it at
+/// once; a spare takes `gpu`'s policy step and sleeps until the manager
+/// assigns it. `None` when the process was stopped first.
+fn await_bootstrap(
+    start: WorkerStart,
+    stream: &mut UnixStream,
+    stop: &wlr_platform::StopToken,
+    gpu: &impl GpuBeforeBootstrap,
+) -> Result<Option<(Value, Vec<OwnedFd>)>> {
+    if start == WorkerStart::Spare {
+        gpu.policy();
+        let (wake, woken) = UnixStream::pair().context("creating the spare's stop wake")?;
+        wake.set_nonblocking(true)?;
+        let _wake = crate::termination::wake_on_termination(&wake)?;
+        if await_spare_assignment(stream, &woken, stop)? == SpareWait::Stopped {
+            return Ok(None);
+        }
+        wlr_content::load_trace::mark("spare-assigned");
+    }
+    let bootstrap = receive_bootstrap_until(
+        stream,
+        WORKER_BOOTSTRAP_BYTES,
+        Instant::now() + Duration::from_secs(5),
+        Some(stop),
+    );
+    // Stopped before it was given anything to show: nothing to clean up.
+    if stop.is_stopped() {
+        return Ok(None);
+    }
+    bootstrap.map(Some)
+}
+
 fn worker(options: BTreeMap<String, String>) -> Result<()> {
-    ensure!(options.len() == 2, "invalid worker launch options");
+    ensure!(options.len() == 3, "invalid worker launch options");
+    let start = WorkerStart::parse(options.get("--start").context("worker start missing")?)?;
     let socket = options
         .get("--connect")
         .context("worker control socket missing")?;
@@ -957,17 +1091,11 @@ fn worker(options: BTreeMap<String, String>) -> Result<()> {
         &mut stream,
         &json!({"token":token,"pid":std::process::id()}),
     )?;
-    let bootstrap = receive_bootstrap_until(
-        &mut stream,
-        WORKER_BOOTSTRAP_BYTES,
-        Instant::now() + Duration::from_secs(5),
-        Some(&stop),
-    );
-    // Stopped before it was given anything to show: nothing to clean up.
-    if stop.is_stopped() {
+    let Some((mut input, descriptors)) =
+        await_bootstrap(start, &mut stream, &stop, &ProcessGpuPolicy)?
+    else {
         return Ok(());
-    }
-    let (mut input, descriptors) = bootstrap?;
+    };
     let ticket = Ticket {
         request: input["request"]
             .as_u64()
@@ -5407,8 +5535,9 @@ impl Server {
     }
 
     fn spawn(&mut self, assignment: &Assignment, ticket: Ticket) -> Result<Worker> {
-        self.recovery.register(assignment, ticket)?;
-        let result = self.spawn_registered(assignment, ticket);
+        let spare = self.recovery.holds_spare() && self.spare_admits(assignment);
+        let source = self.recovery.register_launch(assignment, ticket, spare)?;
+        let result = self.spawn_registered(assignment, ticket, source);
         if let Err(error) = &result {
             self.recovery.close(ticket, &bounded(error), Instant::now());
             self.recovery.abort_unsubmitted_audio(ticket.request);
@@ -5418,10 +5547,16 @@ impl Server {
         result
     }
 
-    fn spawn_registered(&mut self, assignment: &Assignment, ticket: Ticket) -> Result<Worker> {
-        let mut entropy = [0; 16];
-        File::open("/dev/urandom")?.read_exact(&mut entropy)?;
-        let token: String = entropy.iter().map(|byte| format!("{byte:02x}")).collect();
+    fn spawn_registered(
+        &mut self,
+        assignment: &Assignment,
+        ticket: Ticket,
+        source: owned_scope::LaunchSource,
+    ) -> Result<Worker> {
+        let token = match &source {
+            owned_scope::LaunchSource::Exec => worker_token()?,
+            owned_scope::LaunchSource::Spare(spare) => spare.token.clone(),
+        };
         let audio_receiver = self.prepare_controller_audio(assignment, ticket, &token)?;
         let audio_hosted = audio_receiver.is_some();
         let config = Config {
@@ -5432,7 +5567,8 @@ impl Server {
             "audio":sound.value(),
             "request":ticket.request,"connection":ticket.connection,"controller_audio":audio_hosted,
             "audio_endpoint":audio_hosted.then_some(&token)});
-        let mut worker = self.launch_worker(assignment, ticket, &token, message, audio_receiver)?;
+        let mut worker =
+            self.launch_worker(assignment, ticket, &token, message, audio_receiver, source)?;
         worker.wallpaper_audio = sound;
         worker.transaction_revision = self.rejections.owed(&assignment.output);
         Ok(worker)
@@ -5569,6 +5705,7 @@ impl Server {
         token: &str,
         mut message: Value,
         audio_receiver: Option<std::os::unix::net::UnixDatagram>,
+        source: owned_scope::LaunchSource,
     ) -> Result<Worker> {
         // The endpoint travels with the bootstrap that announces it.
         ensure!(
@@ -5598,41 +5735,24 @@ impl Server {
             Some(wlr_content::ProjectKind::Video | wlr_content::ProjectKind::Web)
         ) && crate::audio::native_output_available()
             && sound.audible();
-        let handshake = WorkerHandshake::open(&self.directory, token)?;
-        let engine = crate::process_supervisor::pinned_exec_path(&self.engine)?;
-        let mut command = Command::new(engine);
-        command
-            .args(["manager", "worker", "--connect"])
-            .arg(handshake.path())
-            .args(["--token", token])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            // Retain panic/runtime diagnostics in the manager's configured sink
-            // (the service journal), including failures before a wire receipt.
-            .stderr(Stdio::inherit());
-        // A scoped root enters its generation group before exec. Membership is confirmed after pinning.
-        let owned = self.recovery.spawn_root(ticket, &mut command, |command| {
-            let entered = self.latency.spawn_enter();
-            let child = command.spawn();
-            if let Some(entered) = entered {
-                let pid = child.as_ref().ok().map(std::process::Child::id);
+        let (owned, stream) = match source {
+            owned_scope::LaunchSource::Exec => self.exec_worker(assignment, ticket, token)?,
+            owned_scope::LaunchSource::Spare(spare) => {
+                // The adopted process is already in its generation's scope
+                // and said hello: its launch is the adoption.
+                let root = self.recovery.take_adopted_root(ticket)?;
+                if let Some(entered) = self.latency.spawn_enter() {
+                    self.latency.spawn_return(
+                        entered,
+                        &assignment.output,
+                        ticket.request,
+                        Some(root.id()),
+                        latency::Origin::Spare,
+                    );
+                }
                 self.latency
-                    .spawn_return(entered, &assignment.output, ticket.request, pid);
-            }
-            child
-        })?;
-        let deadline = manager_io_deadline(Instant::now() + WORKER_HANDSHAKE_LIMIT);
-        let accepted = handshake.accept_until(&owned, deadline);
-        drop(handshake);
-        let stream = match accepted {
-            Ok(stream) => {
-                self.latency
-                    .mark_process(ticket.request, owned.id(), latency::Mark::Hello);
-                stream
-            }
-            Err(error) => {
-                self.recovery.retain_failed_root(ticket, owned);
-                return Err(WorkerHandshakeFailure::new(error, deadline).into());
+                    .mark_process(ticket.request, root.id(), latency::Mark::Hello);
+                (root, spare.stream)
             }
         };
         let mut worker = Worker {
@@ -5705,6 +5825,88 @@ impl Server {
                 .insert((ticket.request, worker.sequence), json!({"muted":true}));
         }
         Ok(worker)
+    }
+
+    /// The display process command: `manager worker` that connects to
+    /// `handshake` with its token, started as `start`.
+    fn worker_command(&self, handshake: &WorkerHandshake, start: WorkerStart) -> Result<Command> {
+        let engine = crate::process_supervisor::pinned_exec_path(&self.engine)?;
+        let mut command = Command::new(engine);
+        command
+            .args(["manager", "worker", "--connect"])
+            .arg(handshake.path())
+            .args(["--token", &handshake.token, "--start", start.arg()])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            // Retain panic/runtime diagnostics in the manager's configured sink
+            // (the service journal), including failures before a wire receipt.
+            .stderr(Stdio::inherit());
+        Ok(command)
+    }
+
+    /// Starts the process of launch `ticket` and waits for its hello.
+    fn exec_worker(
+        &mut self,
+        assignment: &Assignment,
+        ticket: Ticket,
+        token: &str,
+    ) -> Result<(OwnedProcess, UnixStream)> {
+        let handshake = WorkerHandshake::open(&self.directory, token)?;
+        let mut command = self.worker_command(&handshake, WorkerStart::Launch)?;
+        // A scoped root enters its generation group before exec. Membership is confirmed after pinning.
+        let owned = self.recovery.spawn_root(ticket, &mut command, |command| {
+            let entered = self.latency.spawn_enter();
+            let child = command.spawn();
+            if let Some(entered) = entered {
+                let pid = child.as_ref().ok().map(std::process::Child::id);
+                self.latency.spawn_return(
+                    entered,
+                    &assignment.output,
+                    ticket.request,
+                    pid,
+                    latency::Origin::Launch,
+                );
+            }
+            child
+        })?;
+        let deadline = manager_io_deadline(Instant::now() + WORKER_HANDSHAKE_LIMIT);
+        let accepted = handshake.accept_until(&owned, deadline);
+        drop(handshake);
+        match accepted {
+            Ok(stream) => {
+                self.latency
+                    .mark_process(ticket.request, owned.id(), latency::Mark::Hello);
+                Ok((owned, stream))
+            }
+            Err(error) => {
+                self.recovery.retain_failed_root(ticket, owned);
+                Err(WorkerHandshakeFailure::new(error, deadline).into())
+            }
+        }
+    }
+
+    /// Starts the spare display process the switching window wants; its
+    /// hello is accepted later, by event ([`owned_scope::Recovery::poll_spares`]).
+    /// Any failure closes the switching window: no spare before the next
+    /// change.
+    fn spawn_spare(&mut self) -> Result<()> {
+        let prepared = worker_token()
+            .and_then(|token| WorkerHandshake::open(&self.directory, &token))
+            .and_then(|handshake| {
+                let command = self.worker_command(&handshake, WorkerStart::Spare)?;
+                Ok((handshake, command))
+            });
+        match prepared {
+            Ok((handshake, mut command)) => {
+                self.recovery
+                    .spawn_spare(handshake, &mut command, |command| command.spawn())
+            }
+            Err(error) => {
+                self.recovery
+                    .close_spare_window("its process could not be prepared");
+                Err(error)
+            }
+        }
     }
 
     fn send_worker_bootstrap(
@@ -5811,6 +6013,7 @@ impl Server {
     fn poll(&mut self) -> Result<()> {
         self.run_accepted_work();
         let result = self.poll_workers();
+        self.replenish_spare();
         if let Err(error) = self.settle_forgotten() {
             self.report_forget_error(&error.context("settling forgotten outputs"));
         }
@@ -7021,6 +7224,8 @@ impl Server {
                 self.recovery.note(old);
                 self.active.remove(name);
                 self.state.retired_old(name, worker.ticket)?;
+                // A change replaced the wallpaper of this output.
+                self.recovery.open_spare_window(now);
                 worker.command("confirm-active")?;
                 worker.stage = Stage::Confirming;
                 worker.deadline = Some(now + Duration::from_secs(10));

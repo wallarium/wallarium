@@ -141,7 +141,7 @@ fn same_project_fits_with_room() {
     fixture.meminfo(32 * 1024, 16 * 1024);
     fixture.pressure("0.00");
     fixture.generation(400, 100, 200, 0);
-    let fit = assess(&fixture.roots(), Some(ROOT), &Candidate::SameProject);
+    let fit = assess(&fixture.roots(), Some(ROOT), &Candidate::SameProject, 0);
     assert_eq!(fit, CandidateFit::Fits);
 }
 
@@ -151,11 +151,29 @@ fn same_project_exceeds_without_room() {
     // need 1500 MiB ×1.25 = 1875 + reserve 5 % of 32 GiB (1638) = 3513 > 3000.
     fixture.meminfo(32 * 1024, 3000);
     fixture.generation(1000, 300, 200, 0);
-    let fit = assess(&fixture.roots(), Some(ROOT), &Candidate::SameProject);
+    let fit = assess(&fixture.roots(), Some(ROOT), &Candidate::SameProject, 0);
     assert!(is_exceeds(&fit), "{fit:?}");
     // The same weight fits once the headroom is there: 3513 ≤ 3600.
     fixture.meminfo(32 * 1024, 3600);
-    let fit = assess(&fixture.roots(), Some(ROOT), &Candidate::SameProject);
+    let fit = assess(&fixture.roots(), Some(ROOT), &Candidate::SameProject, 0);
+    assert_eq!(fit, CandidateFit::Fits);
+}
+
+/// Memory a Shared launch frees first (the spare display process) counts as
+/// available: 3000 MiB available plus 600 MiB released fits as 3600 does.
+#[test]
+fn released_memory_counts_as_available() {
+    let fixture = Fixture::new("released");
+    fixture.meminfo(32 * 1024, 3000);
+    fixture.generation(1000, 300, 200, 0);
+    let fit = assess(&fixture.roots(), Some(ROOT), &Candidate::SameProject, 0);
+    assert!(is_exceeds(&fit), "{fit:?}");
+    let fit = assess(
+        &fixture.roots(),
+        Some(ROOT),
+        &Candidate::SameProject,
+        600 * MIB,
+    );
     assert_eq!(fit, CandidateFit::Fits);
 }
 
@@ -179,10 +197,10 @@ fn memory_pressure_exceeds() {
     fixture.meminfo(32 * 1024, 30 * 1024);
     fixture.generation(100, 0, 0, 0);
     fixture.pressure("10.50");
-    let fit = assess(&fixture.roots(), Some(ROOT), &Candidate::SameProject);
+    let fit = assess(&fixture.roots(), Some(ROOT), &Candidate::SameProject, 0);
     assert!(is_exceeds(&fit), "{fit:?}");
     fixture.pressure("10.00");
-    let fit = assess(&fixture.roots(), Some(ROOT), &Candidate::SameProject);
+    let fit = assess(&fixture.roots(), Some(ROOT), &Candidate::SameProject, 0);
     assert_eq!(fit, CandidateFit::Fits);
 }
 
@@ -190,7 +208,7 @@ fn memory_pressure_exceeds() {
 fn unreadable_meminfo_exceeds() {
     let fixture = Fixture::new("no-meminfo");
     fixture.generation(100, 0, 0, 0);
-    let fit = assess(&fixture.roots(), Some(ROOT), &Candidate::SameProject);
+    let fit = assess(&fixture.roots(), Some(ROOT), &Candidate::SameProject, 0);
     assert!(is_exceeds(&fit), "{fit:?}");
 }
 
@@ -199,7 +217,7 @@ fn no_vram_source_does_not_block() {
     let fixture = Fixture::new("no-vram");
     fixture.meminfo(64 * 1024, 48 * 1024);
     fixture.generation(100, 0, 0, 20 * 1024);
-    let fit = assess(&fixture.roots(), Some(ROOT), &Candidate::SameProject);
+    let fit = assess(&fixture.roots(), Some(ROOT), &Candidate::SameProject, 0);
     assert_eq!(fit, CandidateFit::Fits);
 }
 
@@ -210,10 +228,10 @@ fn discrete_vram_short_exceeds() {
     fixture.generation(100, 0, 0, 1000);
     // 1000 MiB ×1.25 = 1250 > 8192 − 7000 = 1192.
     fixture.vram(8192, 7000);
-    let fit = assess(&fixture.roots(), Some(ROOT), &Candidate::SameProject);
+    let fit = assess(&fixture.roots(), Some(ROOT), &Candidate::SameProject, 0);
     assert!(is_exceeds(&fit), "{fit:?}");
     fixture.vram(8192, 6000);
-    let fit = assess(&fixture.roots(), Some(ROOT), &Candidate::SameProject);
+    let fit = assess(&fixture.roots(), Some(ROOT), &Candidate::SameProject, 0);
     assert_eq!(fit, CandidateFit::Fits);
 }
 
@@ -268,12 +286,18 @@ fn a_scripted_candidate_counts_its_script_worker() {
     fixture.generation(100, 0, 0, 0);
     let wanted = |need: Need| (need.bytes + need.bytes / 4 + GIB).div_ceil(MIB);
     fixture.meminfo(16 * 1024, wanted(plain_need));
-    let fit = assess(&fixture.roots(), Some(ROOT), &Candidate::Other(Some(plain)));
+    let fit = assess(
+        &fixture.roots(),
+        Some(ROOT),
+        &Candidate::Other(Some(plain)),
+        0,
+    );
     assert_eq!(fit, CandidateFit::Fits);
     let fit = assess(
         &fixture.roots(),
         Some(ROOT),
         &Candidate::Other(Some(scripted)),
+        0,
     );
     assert!(is_exceeds(&fit), "{fit:?}");
 }
@@ -340,7 +364,12 @@ fn other_project_exceeds_by_its_shape() {
             scripts: false,
         },
     };
-    let fit = assess(&fixture.roots(), Some(ROOT), &Candidate::Other(Some(shape)));
+    let fit = assess(
+        &fixture.roots(),
+        Some(ROOT),
+        &Candidate::Other(Some(shape)),
+        0,
+    );
     assert!(is_exceeds(&fit), "{fit:?}");
 }
 
@@ -350,15 +379,15 @@ fn unknown_other_project_weighs_at_least_the_floor() {
     fixture.generation(100, 0, 0, 0);
     // 1 GiB ×1.25 = 1280 + reserve 1024 = 2304.
     fixture.meminfo(8 * 1024, 2200);
-    let fit = assess(&fixture.roots(), Some(ROOT), &Candidate::Other(None));
+    let fit = assess(&fixture.roots(), Some(ROOT), &Candidate::Other(None), 0);
     assert!(is_exceeds(&fit), "{fit:?}");
     fixture.meminfo(8 * 1024, 2400);
-    let fit = assess(&fixture.roots(), Some(ROOT), &Candidate::Other(None));
+    let fit = assess(&fixture.roots(), Some(ROOT), &Candidate::Other(None), 0);
     assert_eq!(fit, CandidateFit::Fits);
     // A heavier running generation raises the fallback to its own weight:
     // 2000 ×1.25 + 1024 = 3524 > 2400.
     fixture.generation(2000, 0, 0, 0);
-    let fit = assess(&fixture.roots(), Some(ROOT), &Candidate::Other(None));
+    let fit = assess(&fixture.roots(), Some(ROOT), &Candidate::Other(None), 0);
     assert!(is_exceeds(&fit), "{fit:?}");
 }
 
@@ -385,7 +414,7 @@ fn no_psi_does_not_block() {
     let fixture = Fixture::new("psi-none");
     fixture.meminfo(32 * 1024, 30 * 1024);
     fixture.generation(100, 0, 0, 0);
-    let fit = assess(&fixture.roots(), Some(ROOT), &Candidate::SameProject);
+    let fit = assess(&fixture.roots(), Some(ROOT), &Candidate::SameProject, 0);
     assert_eq!(fit, CandidateFit::Fits);
 }
 
@@ -395,7 +424,7 @@ fn malformed_pressure_exceeds() {
     fixture.meminfo(32 * 1024, 30 * 1024);
     fixture.generation(100, 0, 0, 0);
     fixture.write("proc/pressure/memory", "some avg10=garbage\n");
-    let fit = assess(&fixture.roots(), Some(ROOT), &Candidate::SameProject);
+    let fit = assess(&fixture.roots(), Some(ROOT), &Candidate::SameProject, 0);
     assert!(is_exceeds(&fit), "{fit:?}");
 }
 
@@ -406,7 +435,7 @@ fn malformed_vram_exceeds() {
     fixture.generation(100, 0, 0, 0);
     fixture.vram(8192, 0);
     fixture.write("sys/class/drm/card1/device/mem_info_vram_used", "garbage\n");
-    let fit = assess(&fixture.roots(), Some(ROOT), &Candidate::SameProject);
+    let fit = assess(&fixture.roots(), Some(ROOT), &Candidate::SameProject, 0);
     assert!(is_exceeds(&fit), "{fit:?}");
 }
 
@@ -416,7 +445,7 @@ fn floor_fixture(name: &str) -> Fixture {
     let fixture = Fixture::new(name);
     fixture.meminfo(8 * 1024, 2200);
     fixture.generation(100, 0, 0, 0);
-    let fit = assess(&fixture.roots(), Some(ROOT), &Candidate::SameProject);
+    let fit = assess(&fixture.roots(), Some(ROOT), &Candidate::SameProject, 0);
     assert_eq!(fit, CandidateFit::Fits, "the known weight alone fits");
     fixture
 }
@@ -425,7 +454,7 @@ fn floor_fixture(name: &str) -> Fixture {
 fn unreadable_gpu_memory_weighs_at_least_the_floor() {
     let fixture = floor_fixture("gpu-unreadable");
     fixture.remove(&format!("proc/{ROOT}/fdinfo"));
-    let fit = assess(&fixture.roots(), Some(ROOT), &Candidate::SameProject);
+    let fit = assess(&fixture.roots(), Some(ROOT), &Candidate::SameProject, 0);
     assert!(is_exceeds(&fit), "{fit:?}");
 }
 
@@ -434,7 +463,7 @@ fn truncated_process_tree_weighs_at_least_the_floor() {
     let fixture = floor_fixture("tree-truncated");
     let children: String = (1000..1257).map(|pid| format!("{pid} ")).collect();
     fixture.write(&format!("proc/{ROOT}/task/{ROOT}/children"), &children);
-    let fit = assess(&fixture.roots(), Some(ROOT), &Candidate::SameProject);
+    let fit = assess(&fixture.roots(), Some(ROOT), &Candidate::SameProject, 0);
     assert!(is_exceeds(&fit), "{fit:?}");
 }
 
@@ -444,7 +473,7 @@ fn truncated_gpu_memory_weighs_at_least_the_floor() {
     for fd in 100..4200 {
         fixture.write(&format!("proc/{ROOT}/fdinfo/{fd}"), "pos:\t0\n");
     }
-    let fit = assess(&fixture.roots(), Some(ROOT), &Candidate::SameProject);
+    let fit = assess(&fixture.roots(), Some(ROOT), &Candidate::SameProject, 0);
     assert!(is_exceeds(&fit), "{fit:?}");
 }
 
@@ -456,7 +485,7 @@ fn unreadable_tree_keeps_the_known_gpu_part() {
     fixture.meminfo(8 * 1024, 3000);
     fixture.generation(100, 0, 2000, 0);
     fixture.remove(&format!("proc/{ROOT}/smaps_rollup"));
-    let fit = assess(&fixture.roots(), Some(ROOT), &Candidate::SameProject);
+    let fit = assess(&fixture.roots(), Some(ROOT), &Candidate::SameProject, 0);
     assert!(is_exceeds(&fit), "{fit:?}");
 }
 

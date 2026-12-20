@@ -127,7 +127,7 @@ fn wallpaper_sound_command_changes_the_process_playback() {
 /// the descriptor count, what its stdin is, the bootstrap, and for an audio
 /// endpoint its socket type and the datagram waiting in it.
 #[cfg(target_os = "linux")]
-fn endpoint_recording_engine(root: &std::path::Path) -> File {
+pub(super) fn endpoint_recording_engine(root: &std::path::Path) -> File {
     use std::os::unix::fs::PermissionsExt;
     let path = root.join("endpoint-engine");
     let script = "#!/usr/bin/python3\n\
@@ -184,7 +184,14 @@ fn launch_recorded(
         "audio":crate::config::WallpaperAudio::default().value(),
         "request":ticket.request,"connection":ticket.connection,"controller_audio":hosted,
         "audio_endpoint":hosted.then_some(token)});
-    let worker = server.launch_worker(&assignment, ticket, token, message, receiver)?;
+    let worker = server.launch_worker(
+        &assignment,
+        ticket,
+        token,
+        message,
+        receiver,
+        owned_scope::LaunchSource::Exec,
+    )?;
     let path = fixture
         .root
         .join(format!("endpoint-{}.json", worker.owned.id()));

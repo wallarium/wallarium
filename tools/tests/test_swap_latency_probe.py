@@ -9,9 +9,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import swap_latency_probe as probe  # noqa: E402
 
 
-def latency(request_id, kind="apply", first_present=500.0):
-    workers = [{"output": "Virtual-0", "pid": 7, "request": request_id, "spawn_enter": 10.0,
-                "spawn_return": 12.0, "hello": 50.0, "ready": 499.0,
+def latency(request_id, kind="apply", first_present=500.0, origin="launch"):
+    workers = [{"output": "Virtual-0", "pid": 7, "request": request_id, "origin": origin,
+                "spawn_enter": 10.0, "spawn_return": 12.0, "hello": 50.0, "ready": 499.0,
                 "first_present": first_present}] if kind == "apply" else []
     return "manager-latency " + json.dumps({"request_id": request_id, "kind": kind,
                                             "workers": workers})
@@ -53,13 +53,20 @@ class Presented(unittest.TestCase):
 
 class Rows(unittest.TestCase):
     def test_row_and_summary(self):
-        rows = [probe.change_row({"latency": json.loads(latency(n, first_present=fp)[16:]),
+        rows = [probe.change_row({"latency": json.loads(latency(n, first_present=fp,
+                                                                origin=origin)[16:]),
                                   "trace": {"gpu-end": fp - 100}})
-                for n, fp in ((1, 500.0), (2, 300.0), (3, 900.0))]
+                for n, fp, origin in ((1, 500.0, "launch"), (2, 300.0, "spare"),
+                                      (3, 900.0, "spare"))]
         self.assertEqual(rows[0]["first_present"], 500.0)
         self.assertEqual(rows[0]["worker.gpu-end"], 400.0)
+        self.assertEqual(rows[1]["origin"], "spare")
         summary = probe.summary(rows)
         self.assertEqual(summary["first_present"], {"median": 500.0, "max": 900.0, "n": 3})
+        self.assertEqual(summary["by_origin"]["launch"]["first_present"],
+                         {"median": 500.0, "max": 500.0, "n": 1})
+        self.assertEqual(summary["by_origin"]["spare"]["first_present"],
+                         {"median": 600.0, "max": 900.0, "n": 2})
 
 
 class Order(unittest.TestCase):

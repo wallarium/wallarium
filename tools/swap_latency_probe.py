@@ -17,6 +17,13 @@ The first apply (cold start of the first wallpaper) is not counted. Each change
 waits for its record with `first_present`, then `--settle` seconds so the
 previous wallpaper has retired before the next request.
 
+Each row names the `origin` of its worker: `launch` (started for the change) or
+`spare` (the manager's spare process, adopted; it appears after a change has
+replaced a wallpaper and lives for the switching window, so a `--settle` above
+that window measures changes without it). A spare's load-trace marks count from
+its own start; `worker.spare-assigned` is its adoption. The summary also gives
+the medians of each origin apart (`by_origin`).
+
 The installed service, its Store and the user's compositor are never touched.
 """
 import argparse
@@ -64,18 +71,31 @@ def change_row(change):
     worker = change["latency"]["workers"][-1]
     row = {mark: worker.get(mark) for mark in MARKS}
     row["spawn_return"] = worker.get("spawn_return")
+    row["origin"] = worker.get("origin")
     row.update({f"worker.{name}": value for name, value in change["trace"].items()})
     return row
 
 
-def summary(rows):
+def medians(rows):
     """Median and maximum of every numeric column across `rows`."""
-    keys = sorted({key for row in rows for key, value in row.items() if value is not None})
+    keys = sorted({key for row in rows for key, value in row.items()
+                   if isinstance(value, (int, float))})
     result = {}
     for key in keys:
         values = [row[key] for row in rows if row.get(key) is not None]
         result[key] = {"median": round(statistics.median(values), 1),
                        "max": round(max(values), 1), "n": len(values)}
+    return result
+
+
+def summary(rows):
+    """`medians` of all rows, and of the rows of each worker origin apart: a
+    spare's worker marks count from its own start, a launch's from the change."""
+    result = medians(rows)
+    origins = sorted({row.get("origin") or "unknown" for row in rows})
+    result["by_origin"] = {origin: medians([row for row in rows
+                                            if (row.get("origin") or "unknown") == origin])
+                           for origin in origins}
     return result
 
 

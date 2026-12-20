@@ -188,6 +188,12 @@ impl Installation {
         )
     }
 
+    /// A Video worker gets the hardware decode helper: it does not decode in
+    /// software.
+    pub(crate) fn video_hwdec_available(&self) -> bool {
+        self.video_hwdec.is_ok()
+    }
+
     /// The helper paths a worker of `kind` gets in its bootstrap message
     /// (`WorkerPaths`); empty for a kind without helpers or when unavailable.
     pub(crate) fn bootstrap(&self, kind: Option<ProjectKind>) -> Value {

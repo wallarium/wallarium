@@ -141,6 +141,7 @@ pub(super) struct WorkerRecord {
     pub(super) output: String,
     pub(super) pid: u32,
     pub(super) request: u64,
+    pub(super) origin: Origin,
     pub(super) spawn_enter: f64,
     pub(super) spawn_return: f64,
     pub(super) hello: Option<f64>,
@@ -154,6 +155,16 @@ impl WorkerRecord {
     fn pending(&self) -> bool {
         self.first_present.is_none() && !self.terminated
     }
+}
+
+/// Where a launch's process came from: started for it, or the adopted spare
+/// (decision `manager/output-change-parked-processes`). A spare's
+/// `spawn_enter`, `spawn_return` and `hello` all mark its adoption.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub(super) enum Origin {
+    Launch,
+    Spare,
 }
 
 #[derive(Clone, Copy)]
@@ -254,6 +265,7 @@ impl Tracker {
         output: &str,
         request: u64,
         pid: Option<u32>,
+        origin: Origin,
     ) {
         let Some(trace) = &mut self.executing else {
             return;
@@ -269,6 +281,7 @@ impl Tracker {
             output: output.to_owned(),
             pid,
             request,
+            origin,
             spawn_enter,
             spawn_return,
             hello: None,

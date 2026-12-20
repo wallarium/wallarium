@@ -175,6 +175,11 @@ fn received_to_spawn_includes_queue_wait_and_durable_store() {
         (worker.output.as_str(), worker.pid, worker.request),
         (OUTPUT, pid, ticket.request)
     );
+    assert_eq!(
+        worker.origin,
+        latency::Origin::Launch,
+        "no spare was waiting"
+    );
     assert_eq!(worker.first_present, None);
 }
 

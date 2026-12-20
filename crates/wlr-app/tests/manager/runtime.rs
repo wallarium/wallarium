@@ -10350,6 +10350,7 @@ fn worker_handshake_child() {
     let options = BTreeMap::from([
         ("--connect".to_owned(), connect),
         ("--token".to_owned(), token),
+        ("--start".to_owned(), WorkerStart::Launch.arg().to_owned()),
     ]);
     worker(options).unwrap();
 }

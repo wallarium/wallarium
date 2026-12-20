@@ -2,6 +2,10 @@
 use super::*;
 use std::process::Child;
 
+#[path = "manager_spare.rs"]
+mod spare;
+pub(super) use spare::LaunchSource;
+
 // Restart policy (decision `groups/unified-restart-backoff-policy`).
 #[cfg(test)]
 use crate::restart_policy::MAX_RETRY_DELAY;
@@ -34,12 +38,20 @@ impl Capability {
     /// The scope of generation `request`: one that holds the worker root, or
     /// a browser scope beside it (decision `web/browser-scope-at-registration`).
     fn create_scope(&self, request: u64, holds_root: bool) -> Result<Scope> {
+        self.create_named(&scope_name(request, holds_root), holds_root)
+    }
+    /// The scope `spare-<sequence>` of this manager's spare display process,
+    /// which holds its root ([`spare`]).
+    fn create_spare_scope(&self, sequence: u64) -> Result<Scope> {
+        self.create_named(&format!("spare-{sequence}"), true)
+    }
+    fn create_named(&self, name: &str, holds_root: bool) -> Result<Scope> {
         let mut random = [0; 8];
         File::open("/dev/urandom")?.read_exact(&mut random)?;
         let nonce: String = random.iter().map(|byte| format!("{byte:02x}")).collect();
         let group = cgroup::Group::create(
             &self.delegation,
-            &format!("{}-{nonce}", scope_name(request, holds_root)),
+            &format!("{name}-{nonce}"),
             &cgroup::GroupLimits::default(),
         )?;
         Ok(Scope {
@@ -432,6 +444,8 @@ pub(super) struct Recovery {
     observed_at: Option<Instant>,
     /// Receipts of retired candidate/superseded generations, oldest first.
     receipts: std::collections::VecDeque<(u64, Value)>,
+    /// The spare display process and the spares being retired.
+    spares: spare::Spares,
 }
 impl Recovery {
     fn unsupported_reason(&self) -> Option<&str> {
@@ -743,6 +757,28 @@ impl Recovery {
         role: Role,
         create: impl FnOnce(&Capability, u64, bool) -> Result<Scope>,
     ) -> Result<()> {
+        let web = self.admit_registration(assignment, ticket)?;
+        // Capability/create precedes prepare_controller_audio and every spawn.
+        let scope = match self
+            .capability
+            .as_ref()
+            .map(|capability| create(capability, ticket.request, !web))
+            .transpose()
+        {
+            Ok(scope) => scope,
+            Err(error) => {
+                self.unavailable = Some(bounded(&error));
+                self.capability = None;
+                return Err(error);
+            }
+        };
+        self.insert_generation(assignment, ticket, role, web, scope);
+        Ok(())
+    }
+    /// Whether generation `ticket` of `assignment` may be registered now: not
+    /// after shutdown began, within the bound, not twice, and its project
+    /// resolves. Returns whether it is a Web generation.
+    fn admit_registration(&self, assignment: &Assignment, ticket: Ticket) -> Result<bool> {
         // Every worker needs a registered generation before spawn
         // (decision `manager/sigterm-exit-reflects-cleanup`).
         ensure!(
@@ -760,22 +796,18 @@ impl Recovery {
         );
         let resolved =
             crate::project_selection::resolve(&assignment.project, &assignment.dependencies)?;
-        let kind = resolved.project().kind();
-        let web = kind == wlr_content::ProjectKind::Web;
-        // Capability/create precedes prepare_controller_audio and every spawn.
-        let scope = match self
-            .capability
-            .as_ref()
-            .map(|capability| create(capability, ticket.request, !web))
-            .transpose()
-        {
-            Ok(scope) => scope,
-            Err(error) => {
-                self.unavailable = Some(bounded(&error));
-                self.capability = None;
-                return Err(error);
-            }
-        };
+        Ok(resolved.project().kind() == wlr_content::ProjectKind::Web)
+    }
+    /// Holds the admitted generation `ticket` of `assignment` with `scope`,
+    /// its launch pending.
+    fn insert_generation(
+        &mut self,
+        assignment: &Assignment,
+        ticket: Ticket,
+        role: Role,
+        web: bool,
+        scope: Option<Scope>,
+    ) {
         let intent = self.intents.get(&assignment.output).copied().unwrap_or(0);
         self.generations.insert(
             ticket.request,
@@ -802,7 +834,6 @@ impl Recovery {
                 force_at: None,
             },
         );
-        Ok(())
     }
     pub(super) fn register_group(&mut self, assignment: &Assignment, ticket: Ticket) -> Result<()> {
         self.register_group_with(assignment, ticket, Capability::create_scope)
@@ -1042,13 +1073,14 @@ impl Recovery {
     pub(super) fn retiring(&self) -> bool {
         self.generations.values().any(|generation| {
             generation.closed || generation.launch_pending || generation.partial.is_some()
-        }) || self
-            .episodes
-            .values()
-            .any(|episode| matches!(episode.phase, RetryPhase::Retiring))
+        }) || self.spares.retiring()
+            || self
+                .episodes
+                .values()
+                .any(|episode| matches!(episode.phase, RetryPhase::Retiring))
     }
     pub(super) fn has_owners(&self) -> bool {
-        !self.generations.is_empty()
+        !self.generations.is_empty() || self.spares.retiring()
     }
     /// Requests of every registered generation of `key` (an output or a
     /// group owner `@shared:<id>`), oldest first. A group has two while a
@@ -1563,6 +1595,7 @@ impl Server {
     }
 
     pub(super) fn poll_owned_recovery_at(&mut self, now: Instant) -> Result<()> {
+        self.recovery.poll_spares(now);
         let mut removals = Vec::new();
         for (worker, quarantined) in self
             .active
@@ -2430,7 +2463,8 @@ impl Recovery {
     pub(super) fn force_extinction(&mut self) -> Result<()> {
         self.shutdown_escalated = true;
         let now = Instant::now();
-        let mut result = Ok(());
+        self.spares.close("manager shutdown escalated to SIGKILL");
+        let mut result = self.force_spares();
         for generation in self.generations.values_mut() {
             generation.close("manager shutdown escalated to SIGKILL", now);
             generation.force_at = Some(now);
@@ -2444,6 +2478,9 @@ impl Recovery {
     /// every partial root retired and every held scope empty. Remaining
     /// generations then have no outcome left to wait for.
     pub(super) fn processes_extinct(&self) -> Result<bool> {
+        if self.spares.retiring() {
+            return Ok(false);
+        }
         for generation in self.generations.values() {
             if generation.partial.is_some()
                 || generation.launch_pending
@@ -2467,6 +2504,8 @@ impl Recovery {
             return;
         }
         self.shutdown = Some(mode);
+        // The spare goes first: it shows nothing.
+        self.spares.close("manager shutdown");
         self.queued_apply.clear();
         for episode in self.episodes.values_mut() {
             episode.auto_retry = false;

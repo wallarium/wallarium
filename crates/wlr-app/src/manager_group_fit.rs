@@ -229,15 +229,23 @@ pub(crate) enum Candidate {
 }
 
 /// The estimate: the candidate's weight against `MemAvailable` with a reserve,
-/// against free VRAM of a discrete card, and memory pressure. A reading that
-/// fails (`Unsupported` outside Linux included) answers `Exceeds`, so the
-/// switch falls back to break-before-make; only a kernel without PSI or a
-/// machine without a discrete card skips that check.
-pub(crate) fn assess(roots: &Roots, root: Option<u32>, candidate: &Candidate) -> CandidateFit {
-    let system = match memory::system_memory(roots) {
+/// against free VRAM of a discrete card, and memory pressure. `released` is
+/// memory that goes before the candidate starts (the manager's spare display
+/// process, which a Shared launch retires first) and counts as available. A
+/// reading that fails (`Unsupported` outside Linux included) answers
+/// `Exceeds`, so the switch falls back to break-before-make; only a kernel
+/// without PSI or a machine without a discrete card skips that check.
+pub(crate) fn assess(
+    roots: &Roots,
+    root: Option<u32>,
+    candidate: &Candidate,
+    released: u64,
+) -> CandidateFit {
+    let mut system = match memory::system_memory(roots) {
         Ok(system) => system,
         Err(error) => return exceeds(format!("system memory unreadable: {error}")),
     };
+    system.available = system.available.saturating_add(released);
     match memory::memory_pressure(roots) {
         Ok(None) => {}
         Ok(Some(pressure)) if pressure.some_avg10 > PRESSURE_LIMIT => {

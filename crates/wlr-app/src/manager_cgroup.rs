@@ -81,6 +81,9 @@ mod unsupported {
         pub(crate) fn populated(&self) -> Result<bool> {
             match *self {}
         }
+        pub(crate) fn open_read(&self, _name: &str) -> Result<std::fs::File> {
+            match *self {}
+        }
         pub(crate) fn kill(&self) -> Result<()> {
             match *self {}
         }
