@@ -288,6 +288,7 @@ where
         OutputMode::Preview { .. } => Activation::Regular,
     };
     let app = appkit::App::new(mtm, activation).map_err(|error| appkit("application", error))?;
+    let _stop_wake = options.stop.register_loop_waker(appkit::stop_waker());
     if options.pointer_policy == PointerPolicy::SurfaceLocal {
         eprintln!(
             "AppKit: surface-local pointer input is not implemented; \
@@ -628,6 +629,7 @@ where
                     state.visual.pending_deadline(),
                     pending_initialization.as_ref().map(|(_, expires)| *expires),
                     close_deadline,
+                    renderer.as_ref().and(meter.next_tick()),
                 ],
             );
             crate::bench::count(crate::bench::Counter::LoopIterations);

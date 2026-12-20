@@ -167,20 +167,26 @@ impl State {
         self.input.withdraw();
     }
 
+    /// Handles every event libxcb holds or can read without blocking;
+    /// returns whether there was any.
+    fn take_events(&mut self) -> Result<bool, PlatformError> {
+        let mut taken = false;
+        while let Some(event) = self
+            .display
+            .connection
+            .poll_for_event()
+            .map_err(|error| x11("events", error))?
+        {
+            self.handle(event);
+            taken = true;
+        }
+        Ok(taken)
+    }
+
     /// Drains every queued event; libxcb may have read some while waiting
     /// for a reply, so the socket alone does not say whether any are queued.
     fn drain(&mut self) -> Result<(), PlatformError> {
-        loop {
-            let event = self
-                .display
-                .connection
-                .poll_for_event()
-                .map_err(|error| x11("events", error))?;
-            let Some(event) = event else {
-                break;
-            };
-            self.handle(event);
-        }
+        self.take_events()?;
         if std::mem::take(&mut self.outputs_changed) {
             self.outputs = self.display.outputs()?;
             self.follow_output()?;
@@ -371,6 +377,8 @@ where
             |_, _, _: &mut State| Ok(PostAction::Continue),
         )
         .map_err(|error| x11("event source", error))?;
+    let _stop_wake = wake_loop_on_stop(&options.stop, &events.handle())
+        .map_err(|error| x11("stop wake", error))?;
     let mut state = State {
         display,
         outputs,
@@ -739,9 +747,14 @@ where
                     state.visual.pending_deadline(),
                     pending_initialization.as_ref().map(|(_, expires)| *expires),
                     close_deadline,
+                    renderer.as_ref().and(meter.next_tick()),
                 ],
             );
             state.display.flush()?;
+            // Replies read since `drain` (outputs, scale, docking, the Vulkan
+            // present on this connection) may have queued events in libxcb
+            // and left the socket unreadable: they must not wait for a timeout.
+            let wait = dispatch_wait(state.take_events()?, wait);
             crate::bench::count(crate::bench::Counter::LoopIterations);
             events
                 .dispatch(wait, &mut state)
@@ -760,6 +773,17 @@ where
         })
     })();
     finish_presenter(&mut renderer, result)
+}
+
+/// The dispatch sleep once the loop looked into libxcb's queue: events taken
+/// there are handled on the next iteration at once, not at the next deadline
+/// (there may be none).
+fn dispatch_wait(events_taken: bool, wait: Option<Duration>) -> Option<Duration> {
+    if events_taken {
+        Some(Duration::ZERO)
+    } else {
+        wait
+    }
 }
 
 /// Pacing on X11: whole refreshes exactly n periods apart start to start, an
@@ -880,6 +904,26 @@ mod tests {
         x11_rate(&mut schedule, max_fps, mode, refresh_mhz, cap);
         schedule.submitted(now);
         schedule.next_frame - now
+    }
+
+    /// Without an X server in the test environment only the decision is
+    /// tested; `take_events` is the same reader `drain` uses.
+    #[test]
+    fn events_queued_by_a_reply_end_the_sleep_at_once() {
+        assert_eq!(dispatch_wait(true, None), Some(Duration::ZERO));
+        assert_eq!(
+            dispatch_wait(true, Some(Duration::from_secs(1))),
+            Some(Duration::ZERO)
+        );
+        assert_eq!(
+            dispatch_wait(false, None),
+            None,
+            "nothing queued: no timeout"
+        );
+        assert_eq!(
+            dispatch_wait(false, Some(Duration::from_millis(7))),
+            Some(Duration::from_millis(7))
+        );
     }
 
     #[test]

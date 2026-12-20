@@ -5,9 +5,11 @@
 //! last five closed buckets (fewer during the first five seconds). A report
 //! goes out after the first closed second and then only when the rate moved
 //! by at least `max(1 fps, 3 %)` (or the source changed), at most once per
-//! five seconds: a steady output sends nothing. The meter never wakes the
-//! loop; it is advanced on the iterations that happen anyway (at most 100 ms
-//! apart).
+//! five seconds: a steady output sends nothing. The meter is advanced on the
+//! loop's iterations; [`FrameMeter::next_tick`] is the loop deadline that keeps
+//! a report on time while one can still come out, and none once the window is
+//! empty and a zero rate would not be reported (the last report was 0 or
+//! within the threshold of it), so a paused output is not woken for it.
 
 use std::time::{Duration, Instant};
 
@@ -118,6 +120,22 @@ impl FrameMeter {
             self.last = Some((stats, now));
         }
         due.then_some(stats)
+    }
+
+    /// When the loop must tick again: the end of the open bucket, or `None`
+    /// when nothing can be reported before the next frame (the clock has not
+    /// started, or every bucket is empty and a zero rate would not move far
+    /// enough from the last report to be reported).
+    pub(crate) fn next_tick(&self) -> Option<Instant> {
+        let since = self.open_since?;
+        let empty = self.open == (0, 0) && self.closed.iter().all(|bucket| *bucket == (0, 0));
+        let zero = FrameStats {
+            fps_tenths: 0,
+            discarded_tenths: (self.source == FrameSource::Presentation).then_some(0),
+            source: self.source,
+        };
+        let settled = self.last.is_some_and(|(last, _)| !moved(last, zero));
+        (!(empty && settled)).then_some(since + BUCKET)
     }
 
     fn stats(&self) -> FrameStats {
@@ -291,5 +309,59 @@ mod tests {
             "a new surface reports after its first second"
         );
         assert_eq!(reports[0].1.source, FrameSource::Commit);
+    }
+
+    #[test]
+    fn next_tick_stops_when_a_low_rate_would_not_report_zero() {
+        let start = Instant::now();
+        let second = |n: u32| start + BUCKET * n;
+        let mut meter = FrameMeter::new(FrameSource::Commit);
+        meter.tick(start);
+        meter.frame();
+        meter.frame();
+        let mut last = None;
+        for n in 1..=4 {
+            last = meter.tick(second(n)).or(last);
+        }
+        // One frame in the fifth second; the window then reports 0.2 fps.
+        meter.frame();
+        let mut ticks = 0;
+        while let Some(at) = meter.next_tick() {
+            ticks += 1;
+            assert!(ticks <= 12, "the meter settles: last {last:?}");
+            last = meter.tick(at).or(last);
+        }
+        let last = last.expect("a report");
+        assert_eq!(
+            last.fps_tenths, 2,
+            "the last report stays below 1 fps, so zero is never reported: {last:?}"
+        );
+    }
+
+    #[test]
+    fn next_tick_follows_the_decay_and_stops_once_zero_is_reported() {
+        let start = Instant::now();
+        let mut meter = FrameMeter::new(FrameSource::Presentation);
+        assert_eq!(meter.next_tick(), None, "the clock has not started");
+        run(&mut meter, start, 0, 3, 60, 0);
+        // Frames stop: the loop now wakes only at next_tick.
+        let mut ticks = 0;
+        let mut last = None;
+        while let Some(at) = meter.next_tick() {
+            ticks += 1;
+            assert!(ticks <= 12, "the decay ends within the window and spacing");
+            last = meter.tick(at).or(last);
+        }
+        assert_eq!(
+            last,
+            Some(shown(0, 0)),
+            "zero is reported before the meter sleeps"
+        );
+        assert!(ticks >= BUCKETS, "the window decays one second at a time");
+        meter.frame();
+        assert!(
+            meter.next_tick().is_some(),
+            "a new frame needs a report again"
+        );
     }
 }

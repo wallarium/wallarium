@@ -65,13 +65,19 @@ pub enum OutputMode {
     },
 }
 
-/// Thread-safe cancellation for a controlling owner. Signal handlers can set the
-/// external atomic supplied to `from_shared_flag`; `stop` also notifies an owner
-/// through a mutex and must be called outside a signal handler.
+/// Thread-safe cancellation for a controlling owner. `stop` sets the flag and
+/// wakes the registered owner and the running platform loop through a mutex,
+/// so it must be called outside a signal handler. A signal handler may only
+/// store the external atomic supplied to `from_shared_flag`; such a bare store
+/// wakes nobody, so its owner relays it to `stop`.
 #[derive(Clone, Debug, Default)]
 pub struct StopToken {
     flag: Arc<AtomicBool>,
+    /// The controlling owner's notification (`register_waker`).
     wake: Arc<Mutex<Option<StopWakeSlot>>>,
+    /// The platform loop's dispatch wake (`register_loop_waker`): an owner
+    /// and the loop it runs are woken independently.
+    loop_wake: Arc<Mutex<Option<StopWakeSlot>>>,
 }
 
 #[derive(Debug)]
@@ -112,58 +118,94 @@ impl StopToken {
     /// Shares an external cancellation flag with the presentation loop.
     ///
     /// The controller must only set the flag; resetting cancellation while a run
-    /// is active would permit playback to continue after a stop request.
+    /// is active would permit playback to continue after a stop request. A bare
+    /// store wakes no sleeping loop: the controller relays it to [`Self::stop`]
+    /// from an ordinary thread.
     pub fn from_shared_flag(flag: Arc<AtomicBool>) -> Self {
         Self {
             flag,
             wake: Arc::new(Mutex::new(None)),
+            loop_wake: Arc::new(Mutex::new(None)),
         }
     }
 
-    /// Requests teardown on the next event-loop wakeup.
-    ///
-    /// Dispatch sleeps at most 100 milliseconds. Initial registry negotiation
-    /// and a blocked renderer or graphics driver cannot be interrupted here.
+    /// Requests teardown: wakes the registered owner and the sleeping platform
+    /// loop, which then retires at once. Initial registry negotiation and a
+    /// blocked renderer or graphics driver cannot be interrupted here.
     pub fn stop(&self) {
         self.flag.store(true, Ordering::Release);
-        let wake = self
-            .wake
-            .lock()
-            .expect("Stop wake poisoned")
-            .as_ref()
-            .map(|slot| Arc::clone(&slot.waker));
-        if let Some(wake) = wake {
+        let wakers = [&self.wake, &self.loop_wake].map(|slot| {
+            slot.lock()
+                .expect("Stop wake poisoned")
+                .as_ref()
+                .map(|slot| Arc::clone(&slot.waker))
+        });
+        // Outside the locks: a waker may re-enter registration.
+        for wake in wakers.into_iter().flatten() {
             wake.wake_by_ref();
         }
     }
     /// Registers this token's single event owner until the guard is dropped.
     /// A replacement retires the previous owner; a stale guard cannot remove it.
-    /// External flag stores retain the documented 100ms polling fallback.
     pub fn register_waker(&self, wake: Waker) -> StopWakeRegistration {
-        let owner = Arc::new(());
-        let wake = Arc::new(wake);
-        let old = self
-            .wake
-            .lock()
-            .expect("Stop wake poisoned")
-            .replace(StopWakeSlot {
-                owner: Arc::clone(&owner),
-                waker: Arc::clone(&wake),
-            });
-        let changed = old.as_ref().is_none_or(|old| !old.waker.will_wake(&wake));
-        drop(old);
-        if changed {
+        let (registration, changed) = register_stop_wake(&self.wake, wake);
+        if let Some(wake) = changed {
             wake.wake_by_ref(); // Includes an already-requested stop, without same-owner spin.
         }
-        StopWakeRegistration {
-            slot: Arc::downgrade(&self.wake),
-            owner,
-        }
+        registration
+    }
+    /// Registers the running platform loop's dispatch wake until the guard is
+    /// dropped, independent of the owner's [`Self::register_waker`]. Not woken
+    /// on registration: the loop reads the flag before every sleep.
+    pub(crate) fn register_loop_waker(&self, wake: Waker) -> StopWakeRegistration {
+        register_stop_wake(&self.loop_wake, wake).0
     }
     /// Reports whether cancellation has been requested.
     pub fn is_stopped(&self) -> bool {
         self.flag.load(Ordering::Acquire)
     }
+}
+
+/// Installs `wake` in `slot`, retiring its previous holder; returns the new
+/// waker when it differs from the replaced one.
+fn register_stop_wake(
+    slot: &Arc<Mutex<Option<StopWakeSlot>>>,
+    wake: Waker,
+) -> (StopWakeRegistration, Option<Arc<Waker>>) {
+    let owner = Arc::new(());
+    let wake = Arc::new(wake);
+    let old = slot
+        .lock()
+        .expect("Stop wake poisoned")
+        .replace(StopWakeSlot {
+            owner: Arc::clone(&owner),
+            waker: Arc::clone(&wake),
+        });
+    let changed = old.as_ref().is_none_or(|old| !old.waker.will_wake(&wake));
+    // A Waker's destructor may re-enter registration: dropped outside the lock.
+    drop(old);
+    (
+        StopWakeRegistration {
+            slot: Arc::downgrade(slot),
+            owner,
+        },
+        changed.then_some(wake),
+    )
+}
+
+/// Lets [`StopToken::stop`] from any thread end this loop's dispatch sleep:
+/// the token pings a source of the loop whose callback does nothing, since
+/// the loop reads the stop flag on every iteration.
+#[cfg(target_os = "linux")]
+pub(crate) fn wake_loop_on_stop<S>(
+    stop: &StopToken,
+    handle: &smithay_client_toolkit::reexports::calloop::LoopHandle<'_, S>,
+) -> std::io::Result<StopWakeRegistration> {
+    let (waker, source) = crate::presentation_wake()?;
+    handle
+        .insert_source(source.0, |(), &mut (), _: &mut S| {})
+        .map_err(|error| std::io::Error::other(error.error))?;
+    Ok(stop.register_loop_waker(waker))
 }
 
 /// Admission settings for a bounded presentation or continuous background.
@@ -562,19 +604,24 @@ pub trait Presenter {
     fn presentation_cap(&self) -> Option<u32> {
         None
     }
-    /// Maximum dispatch sleep while this presenter has active source work.
-    fn update_interval(&self) -> Duration {
-        Duration::from_millis(100)
+    /// Longest dispatch sleep while this presenter has source work to poll.
+    /// `None` (the default) bounds no sleep: the loop then sleeps until an
+    /// event, a deadline or a frame.
+    fn update_interval(&self) -> Option<Duration> {
+        None
     }
     /// Earliest owned source service or preparation deadline, independent of
-    /// compositor permission and native receipt polling. None preserves existing
-    /// presenters' dispatch timing; this hook grants no submission permission.
+    /// compositor permission and native receipt polling. `None` sets no
+    /// deadline; this hook grants no submission permission.
     fn source_service_deadline(&self) -> Option<Instant> {
         None
     }
     /// Services owned sources independently of compositor frame permission.
     ///
-    /// Called on existing dispatch iterations (at most 100 ms apart while active).
+    /// Called on every loop iteration. The loop wakes only for a native or
+    /// presenter-wake event, a frame, `source_service_deadline` or
+    /// `update_interval`: there is no periodic call. A presenter with work in
+    /// progress and no wake source for its end must declare a deadline.
     /// No GPU surface acquisition or presentation is implied.
     ///
     /// # Errors
@@ -1048,13 +1095,15 @@ pub(crate) fn complete_attempt<R: Presenter>(
 }
 
 pub(crate) struct LoopWait {
-    pub(crate) wait: Duration,
+    /// `None`: nothing is due, the loop sleeps until an event.
+    pub(crate) wait: Option<Duration>,
     pub(crate) allowed: bool,
     pub(crate) at: Instant,
 }
 
-/// Bounded dispatch sleep from run/source/presentation deadlines plus extra
-/// loop-owned deadlines (visual withdrawal, pending initialization, close retry).
+/// Dispatch sleep until the earliest run/source/presentation deadline or extra
+/// loop-owned deadline (visual withdrawal, pending initialization, close retry,
+/// frame-rate report); `None` when none is set.
 pub(crate) fn loop_wait<R: Presenter>(
     renderer: Option<&R>,
     schedule: &Schedule,
@@ -1065,13 +1114,15 @@ pub(crate) fn loop_wait<R: Presenter>(
     let mut remaining = dispatch_timeout(
         deadline,
         Instant::now(),
-        renderer.map(Presenter::update_interval),
+        renderer.and_then(Presenter::update_interval),
     );
-    if let Some(source_deadline) = renderer.and_then(Presenter::source_service_deadline) {
-        remaining = source_service_wait(remaining, Some(source_deadline), Instant::now());
-    }
+    remaining = source_service_wait(
+        remaining,
+        renderer.and_then(Presenter::source_service_deadline),
+        Instant::now(),
+    );
     for extra in extra.into_iter().flatten() {
-        remaining = remaining.min(extra.saturating_duration_since(Instant::now()));
+        remaining = earliest(remaining, extra.saturating_duration_since(Instant::now()));
     }
     let allowed = renderer.is_some_and(|renderer| runnable_frame(renderer, visible));
     let at = Instant::now();
@@ -1082,9 +1133,18 @@ pub(crate) fn loop_wait<R: Presenter>(
     }
 }
 
-fn source_service_wait(remaining: Duration, deadline: Option<Instant>, now: Instant) -> Duration {
+/// The shorter of an optional sleep bound and `limit`.
+fn earliest(remaining: Option<Duration>, limit: Duration) -> Option<Duration> {
+    Some(remaining.map_or(limit, |remaining| remaining.min(limit)))
+}
+
+fn source_service_wait(
+    remaining: Option<Duration>,
+    deadline: Option<Instant>,
+    now: Instant,
+) -> Option<Duration> {
     deadline.map_or(remaining, |deadline| {
-        remaining.min(deadline.saturating_duration_since(now))
+        earliest(remaining, deadline.saturating_duration_since(now))
     })
 }
 
@@ -1093,26 +1153,23 @@ fn presentation_wait(
     schedule: &Schedule,
     allowed: bool,
     now: Instant,
-    remaining: Duration,
-) -> Duration {
-    if allowed {
-        schedule.wait(now, remaining)
+    remaining: Option<Duration>,
+) -> Option<Duration> {
+    if allowed && schedule.permission {
+        Some(schedule.wait(now, remaining.unwrap_or(Duration::MAX)))
     } else {
         remaining
     }
 }
 
+/// The run deadline and the presenter's polling interval; no other bound.
 fn dispatch_timeout(
     deadline: Option<Instant>,
     now: Instant,
     source_interval: Option<Duration>,
-) -> Duration {
-    let limit = source_interval.map_or(Duration::from_millis(100), |interval| {
-        interval.min(Duration::from_millis(100))
-    });
-    deadline.map_or(limit, |deadline| {
-        deadline.saturating_duration_since(now).min(limit)
-    })
+) -> Option<Duration> {
+    let run = deadline.map(|deadline| deadline.saturating_duration_since(now));
+    run.into_iter().chain(source_interval).min()
 }
 
 fn deliver_surface_input<R: Presenter>(
@@ -1241,11 +1298,21 @@ mod tests {
     fn local_source_deadline_defaults_none_and_never_grants_frame_permission() {
         let now = Instant::now();
         assert_eq!(FailingShutdown.source_service_deadline(), None);
-        let remaining = Duration::from_millis(100);
+        assert_eq!(FailingShutdown.update_interval(), None);
+        let remaining = Some(Duration::from_millis(100));
         assert_eq!(source_service_wait(remaining, None, now), remaining);
+        assert_eq!(
+            source_service_wait(None, None, now),
+            None,
+            "no deadline, no bound"
+        );
         let due = now + Duration::from_millis(4);
+        assert_eq!(
+            source_service_wait(None, Some(due), now),
+            Some(Duration::from_millis(4))
+        );
         let wait = source_service_wait(remaining, Some(due), now);
-        assert_eq!(wait, Duration::from_millis(4));
+        assert_eq!(wait, Some(Duration::from_millis(4)));
         let mut schedule = Schedule::new(now, 60);
         schedule.permission = false;
         let cap = schedule.next_frame;
@@ -1255,11 +1322,11 @@ mod tests {
         assert!(!schedule.ready(now));
         assert_eq!(
             source_service_wait(remaining, Some(due), due),
-            Duration::ZERO
+            Some(Duration::ZERO)
         );
         assert_eq!(
-            source_service_wait(Duration::from_millis(2), Some(due), now),
-            Duration::from_millis(2),
+            source_service_wait(Some(Duration::from_millis(2)), Some(due), now),
+            Some(Duration::from_millis(2)),
             "run/visual/other earlier deadlines remain earlier"
         );
     }
@@ -1505,7 +1572,7 @@ mod tests {
     fn closed_presentation_gate_waits_and_reopens_without_losing_permission() {
         let started = Instant::now();
         let mut schedule = Schedule::new(started, 30);
-        let remaining = Duration::from_millis(100);
+        let remaining = Some(Duration::from_millis(100));
         let activation = started + Duration::from_secs(2);
         assert_eq!(
             presentation_wait(&schedule, false, activation, remaining),
@@ -1517,7 +1584,12 @@ mod tests {
         );
         assert_eq!(
             presentation_wait(&schedule, true, activation, remaining),
-            Duration::ZERO
+            Some(Duration::ZERO)
+        );
+        assert_eq!(
+            presentation_wait(&schedule, true, activation, None),
+            Some(Duration::ZERO),
+            "a due frame bounds an otherwise unbounded sleep"
         );
         schedule.completed(activation, activation, PresentOutcome::Skipped);
         assert_eq!(
@@ -1525,7 +1597,7 @@ mod tests {
             remaining
         );
         assert!(
-            presentation_wait(&schedule, true, activation, remaining) > Duration::ZERO,
+            presentation_wait(&schedule, true, activation, remaining) > Some(Duration::ZERO),
             "activation must preserve failed-acquisition backoff"
         );
         assert!(schedule.ready(activation + Duration::from_millis(100)));
@@ -1534,17 +1606,19 @@ mod tests {
     #[test]
     fn audio_dispatch_caps_are_independent_of_frame_permission_and_honor_deadlines() {
         let now = Instant::now();
-        assert_eq!(
-            dispatch_timeout(None, now, None),
-            Duration::from_millis(100)
-        );
+        assert_eq!(dispatch_timeout(None, now, None), None, "no ceiling");
         assert_eq!(
             dispatch_timeout(None, now, Some(Duration::from_millis(34))),
-            Duration::from_millis(34)
+            Some(Duration::from_millis(34))
         );
         assert_eq!(
-            dispatch_timeout(None, now, Some(Duration::from_millis(8))),
-            Duration::from_millis(8)
+            dispatch_timeout(None, now, Some(Duration::from_secs(5))),
+            Some(Duration::from_secs(5)),
+            "a long interval is kept, not cut to a ceiling"
+        );
+        assert_eq!(
+            dispatch_timeout(Some(now + Duration::from_secs(7)), now, None),
+            Some(Duration::from_secs(7))
         );
         assert_eq!(
             dispatch_timeout(
@@ -1552,7 +1626,7 @@ mod tests {
                 now,
                 Some(Duration::from_millis(8))
             ),
-            Duration::from_millis(3)
+            Some(Duration::from_millis(3))
         );
         assert_eq!(
             dispatch_timeout(
@@ -1560,11 +1634,11 @@ mod tests {
                 now,
                 Some(Duration::from_millis(34))
             ),
-            Duration::from_millis(12)
+            Some(Duration::from_millis(12))
         );
         assert_eq!(
             dispatch_timeout(Some(now), now, Some(Duration::from_millis(34))),
-            Duration::ZERO
+            Some(Duration::ZERO)
         );
     }
     #[test]
@@ -1635,7 +1709,7 @@ mod tests {
         for millis in [0, 100, 500, 900] {
             let at = now + Duration::from_millis(millis);
             let wait = presentation_wait(&schedule, false, at, dispatch_timeout(None, at, None));
-            assert_eq!(wait, Duration::from_millis(100));
+            assert_eq!(wait, None);
         }
     }
 
@@ -1894,6 +1968,63 @@ mod tests {
     }
 
     #[test]
+    fn stop_wakes_the_loop_and_the_owner_independently() {
+        let stop = StopToken::default();
+        let owner = Arc::new(CountStopWake::default());
+        let looped = Arc::new(CountStopWake::default());
+        let _owner = stop.register_waker(Waker::from(Arc::clone(&owner)));
+        let registration = stop.register_loop_waker(Waker::from(Arc::clone(&looped)));
+        assert_eq!(
+            owner.0.load(Ordering::Acquire),
+            1,
+            "owner registration wakes"
+        );
+        assert_eq!(
+            looped.0.load(Ordering::Acquire),
+            0,
+            "the loop reads the flag itself before it sleeps"
+        );
+        let from = stop.clone();
+        std::thread::spawn(move || from.stop())
+            .join()
+            .expect("stop thread");
+        assert_eq!(owner.0.load(Ordering::Acquire), 2);
+        assert_eq!(looped.0.load(Ordering::Acquire), 1, "stop wakes the loop");
+        drop(registration);
+        stop.stop();
+        assert_eq!(owner.0.load(Ordering::Acquire), 3);
+        assert_eq!(
+            looped.0.load(Ordering::Acquire),
+            1,
+            "a retired loop is not woken"
+        );
+    }
+
+    #[test]
+    fn loop_without_deadlines_sleeps_without_timeout() {
+        let now = Instant::now();
+        let schedule = Schedule::new(now, 60);
+        let idle = loop_wait(None::<&FailingShutdown>, &schedule, None, false, []);
+        assert_eq!(idle.wait, None, "no presenter, no deadline: no timeout");
+        let idle = loop_wait(Some(&FailingShutdown), &schedule, None, false, [None]);
+        assert_eq!(idle.wait, None, "a presenter without deadlines adds none");
+        let bounded = loop_wait(
+            Some(&FailingShutdown),
+            &schedule,
+            Some(now + Duration::from_secs(60)),
+            false,
+            [Some(now + Duration::from_secs(30))],
+        );
+        assert!(
+            bounded
+                .wait
+                .is_some_and(|wait| wait <= Duration::from_secs(30)),
+            "{:?}",
+            bounded.wait
+        );
+    }
+
+    #[test]
     fn event_driven_stop_replacement_drops_displaced_waker_outside_lock() {
         struct Reenter {
             stop: StopToken,
@@ -1993,9 +2124,9 @@ mod source_cadence_tests {
                         &schedule,
                         runnable_frame(&source, true),
                         at,
-                        Duration::from_millis(2)
+                        Some(Duration::from_millis(2))
                     ),
-                    Duration::from_millis(2)
+                    Some(Duration::from_millis(2))
                 );
             }
         }

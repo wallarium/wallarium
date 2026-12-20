@@ -843,6 +843,14 @@ impl Control {
         socket.set_nonblocking(true)?;
         Ok(Self { socket })
     }
+    /// A second descriptor of the control socket for the event loop to watch:
+    /// readiness only wakes the loop, requests are read by [`Self::poll`].
+    /// # Errors
+    /// Returns the descriptor duplication failure.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn wake_fd(&self) -> io::Result<UnixDatagram> {
+        self.socket.try_clone()
+    }
     /// Consumes at most one datagram and attempts at most one immediate ACK.
     ///
     /// Capture is called only for a valid next request. Malformed floods, full

@@ -16,7 +16,7 @@ use smithay_client_toolkit::{
     delegate_xdg_window,
     output::{OutputHandler, OutputState},
     reexports::{
-        calloop::EventLoop,
+        calloop::{EventLoop, Interest, Mode, PostAction, generic::Generic},
         calloop_wayland_source::WaylandSource,
         protocols::wp::{
             fractional_scale::v1::client::{
@@ -364,6 +364,23 @@ where
     WaylandSource::new(connection.clone(), queue)
         .insert(events.handle())
         .map_err(|e| wayland("event source", e))?;
+    let _stop_wake =
+        wake_loop_on_stop(&options.stop, &events.handle()).map_err(|e| wayland("stop wake", e))?;
+    // A measurement request is read on the next iteration; readiness only wakes the loop.
+    if let Some(measurement) = &measurement {
+        let control = measurement
+            .session
+            .control
+            .wake_fd()
+            .map_err(|e| wayland("measurement control", e))?;
+        events
+            .handle()
+            .insert_source(
+                Generic::new(control, Interest::READ, Mode::Level),
+                |_, _, _: &mut State| Ok(PostAction::Continue),
+            )
+            .map_err(|e| wayland("measurement control", e))?;
+    }
     let native_pointer = NativePointer::new(&globals, &qh, options.pointer_policy)?;
     let mut state = State {
         compositor,
@@ -1060,6 +1077,7 @@ where
                         .as_ref()
                         .map(|pending| pending.expires),
                     close_deadline,
+                    renderer.as_ref().and(state.feedback.meter.next_tick()),
                 ],
             );
             if let Some(trace) = &mut state.trace {
@@ -2427,7 +2445,13 @@ mod presentation_feedback_tests {
         let mut wake_seed = 0x4471_9a53;
         loop {
             let pacing_wake = now
-                + presentation_wait(&schedule, presentation_resume_at.is_none(), now, end - now);
+                + presentation_wait(
+                    &schedule,
+                    presentation_resume_at.is_none(),
+                    now,
+                    Some(end - now),
+                )
+                .expect("bounded by the scenario end");
             let wake = [
                 callback_at,
                 presentations

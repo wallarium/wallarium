@@ -12,7 +12,13 @@
 //! has run on macOS yet. Behaviour that only a Mac can confirm is marked in the
 //! comments.
 
-use std::{cell::Cell, ptr::NonNull, time::Duration};
+use std::{
+    cell::Cell,
+    ptr::NonNull,
+    sync::Arc,
+    task::{Wake, Waker},
+    time::Duration,
+};
 
 use dispatch2::DispatchQueue;
 use objc2::{
@@ -160,18 +166,21 @@ impl App {
         self.app.activateIgnoringOtherApps(true);
     }
 
-    /// Waits for events at most `wait` and dispatches every queued one.
+    /// Waits for events at most `wait` (`None`: until an event) and
+    /// dispatches every queued one.
     ///
     /// The wait runs the main run loop in the default mode, so the display
-    /// link and notification callbacks run inside it; the display link posts
-    /// a wake event to end the wait early. Bounded: at most
+    /// link, notification callbacks and main-queue jobs run inside it; they
+    /// post a wake event to end the wait early. Bounded: at most
     /// [`MAX_EVENTS_PER_PUMP`] events per call.
-    pub(crate) fn pump(&self, wait: Duration) {
+    pub(crate) fn pump(&self, wait: Option<Duration>) {
         autoreleasepool(|_| {
             // SAFETY: NSDefaultRunLoopMode is an immutable constant NSString
             // exported by Foundation, valid for the whole process.
             let mode = unsafe { NSDefaultRunLoopMode };
-            let mut until = NSDate::dateWithTimeIntervalSinceNow(wait.as_secs_f64());
+            let mut until = wait.map_or_else(NSDate::distantFuture, |wait| {
+                NSDate::dateWithTimeIntervalSinceNow(wait.as_secs_f64())
+            });
             for _ in 0..MAX_EVENTS_PER_PUMP {
                 let Some(event) = self.app.nextEventMatchingMask_untilDate_inMode_dequeue(
                     NSEventMask::Any,
@@ -227,18 +236,21 @@ define_class!(
         #[unsafe(method(screensChanged:))]
         fn screens_changed(&self, _notification: &NSNotification) {
             self.ivars().screens.set(true);
+            post_wake(self.mtm());
         }
 
         // SAFETY: as above.
         #[unsafe(method(windowChanged:))]
         fn window_changed(&self, _notification: &NSNotification) {
             self.ivars().window.set(true);
+            post_wake(self.mtm());
         }
 
         // SAFETY: as above.
         #[unsafe(method(windowWillClose:))]
         fn window_will_close(&self, _notification: &NSNotification) {
             self.ivars().closed.set(true);
+            post_wake(self.mtm());
         }
     }
 
@@ -264,6 +276,29 @@ fn post_wake(mtm: MainThreadMarker) {
     if let Some(event) = event {
         NSApplication::sharedApplication(mtm).postEvent_atStart(&event, false);
     }
+}
+
+/// Ends the main thread's event wait from any thread: a main-queue job, run
+/// inside [`App::pump`], posts the wake event (`StopToken::stop` on macOS).
+struct MainQueueWake;
+
+impl Wake for MainQueueWake {
+    fn wake(self: Arc<Self>) {
+        self.wake_by_ref();
+    }
+
+    fn wake_by_ref(self: &Arc<Self>) {
+        DispatchQueue::main().exec_async(|| {
+            if let Some(mtm) = MainThreadMarker::new() {
+                post_wake(mtm);
+            }
+        });
+    }
+}
+
+/// The waker [`crate::StopToken`] uses to end the AppKit loop's wait.
+pub(crate) fn stop_waker() -> Waker {
+    Waker::from(Arc::new(MainQueueWake))
 }
 
 /// The run's observer: screen-parameter changes for the whole run, window

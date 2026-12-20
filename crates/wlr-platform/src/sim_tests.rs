@@ -268,8 +268,8 @@ fn sim_counts_update_only_iterations_after_start() {
             false
         }
 
-        fn update_interval(&self) -> Duration {
-            Duration::from_millis(1)
+        fn update_interval(&self) -> Option<Duration> {
+            Some(Duration::from_millis(1))
         }
 
         fn present(&mut self, _: Duration) -> Result<PresentOutcome, FakeError> {
@@ -626,4 +626,57 @@ fn loop_reports_the_committed_frame_rate_once_while_steady() {
         (Duration::from_millis(900)..Duration::from_millis(1500)).contains(&after),
         "{after:?}"
     );
+}
+
+/// A presenter with nothing to show and no source deadline sets no wait: the
+/// loop sleeps until an event, and `stop()` from another thread is that event
+/// even though the presenter registered no wake source of its own.
+#[test]
+fn idle_presenter_without_deadline_sleeps_until_stop() {
+    struct Idle;
+
+    impl Presenter for Idle {
+        type Error = FakeError;
+
+        fn resize(&mut self, _: SurfaceSize) -> Result<(), FakeError> {
+            Ok(())
+        }
+
+        fn frame_pending(&self) -> bool {
+            false
+        }
+
+        fn present(&mut self, _: Duration) -> Result<PresentOutcome, FakeError> {
+            panic!("an idle presenter has no frame to submit")
+        }
+    }
+
+    // Shorter than the first frame-rate report (one second), so nothing else is due.
+    const STOP_AFTER: Duration = Duration::from_millis(500);
+    let display = display(120.0);
+    let run_options = options(60, 30.0);
+    let stop = run_options.stop.clone();
+    let stopper = std::thread::spawn(move || {
+        std::thread::sleep(STOP_AFTER);
+        stop.stop();
+        Instant::now()
+    });
+    let report = run(run_options, Arc::clone(&display), |_, _| {
+        Ok::<_, FactoryError<FakeError>>(Idle)
+    })
+    .expect("sim run");
+    let returned = Instant::now();
+    let stopped = stopper.join().expect("stopper");
+    assert_eq!(report.reason, StopReason::Requested, "{report:?}");
+    assert!(
+        returned.saturating_duration_since(stopped) < Duration::from_secs(1),
+        "stop wakes the sleeping loop"
+    );
+    let stats = display.stats();
+    let counts = (stats.loop_iterations, stats.timeout_dispatches);
+    assert!(
+        stats.timeout_dispatches <= 1,
+        "no wake without a deadline: (iterations, timeout dispatches) {counts:?}"
+    );
+    assert!(stats.loop_iterations <= 2, "{counts:?}");
 }

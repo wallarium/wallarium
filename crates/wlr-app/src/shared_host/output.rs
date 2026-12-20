@@ -617,12 +617,8 @@ fn service_wait_interval(
     owner: usize,
     deadline: Option<Instant>,
     interval: Duration,
-) -> Duration {
-    if index == owner && deadline.is_some() {
-        interval
-    } else {
-        Duration::MAX
-    }
+) -> Option<Duration> {
+    (index == owner && deadline.is_some()).then_some(interval)
 }
 
 /// The service owner (fastest active output) wakes for the routine
@@ -1063,7 +1059,7 @@ impl Presenter for SharedOutputPresenter {
     fn desktop_stacking_changed(&mut self, stacking: wlr_platform::DesktopStacking) {
         self.member.desktop_stacking_changed(stacking);
     }
-    fn update_interval(&self) -> Duration {
+    fn update_interval(&self) -> Option<Duration> {
         let signals = self.source.signals();
         service_wait_interval(
             self.member.index,

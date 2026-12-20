@@ -6,7 +6,11 @@ use signal_hook::{
     consts::signal::{SIGINT, SIGTERM},
 };
 use std::{
+    io::{ErrorKind, Read},
+    net::Shutdown,
+    os::unix::net::UnixStream,
     sync::{Arc, Condvar, MutexGuard, atomic::AtomicBool},
+    thread::JoinHandle,
     time::{Duration, Instant},
 };
 use wlr_platform::StopToken;
@@ -14,6 +18,8 @@ use wlr_platform::StopToken;
 /// Keeps both actions installed until the live command has finished cleanup.
 pub(crate) struct Registration {
     actions: Vec<SigId>,
+    /// Only [`install`]'s registration relays its flag to `StopToken::stop`.
+    relay: Option<Relay>,
 }
 
 impl Drop for Registration {
@@ -21,17 +27,84 @@ impl Drop for Registration {
         for action in self.actions.drain(..) {
             signal_hook::low_level::unregister(action);
         }
+        // After the actions: no signal can write once the relay retires.
+        drop(self.relay.take());
+    }
+}
+
+/// The thread that turns each signal byte into `StopToken::stop`, which a
+/// signal action may not call (it locks): the stop then wakes the registered
+/// owner and the sleeping platform loop instead of waiting for a poll.
+struct Relay {
+    /// Kept to end the relay: shutting its writing down ends the reads.
+    wake: UnixStream,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl Relay {
+    /// Starts the relay for `stop`; returns it with the endpoint the signal
+    /// actions write to.
+    fn start(stop: StopToken) -> Result<(Self, UnixStream)> {
+        let (wake, mut read) = UnixStream::pair().context("creating termination relay")?;
+        let signal = wake.try_clone().context("cloning termination relay")?;
+        let thread = std::thread::Builder::new()
+            .name("termination-relay".into())
+            .spawn(move || {
+                let mut bytes = [0; 16];
+                loop {
+                    // Blocks without a timeout: a signal byte or the retirement wakes it.
+                    match read.read(&mut bytes) {
+                        Ok(0) => return,
+                        Ok(_) => stop.stop(),
+                        Err(error) if error.kind() == ErrorKind::Interrupted => {}
+                        Err(error) => {
+                            eprintln!("termination relay stopped: {error}");
+                            return;
+                        }
+                    }
+                }
+            })
+            .context("starting termination relay")?;
+        Ok((
+            Self {
+                wake,
+                thread: Some(thread),
+            },
+            signal,
+        ))
+    }
+}
+
+impl Drop for Relay {
+    fn drop(&mut self) {
+        // Ends the relay's read once it has drained the bytes already sent.
+        if let Err(error) = self.wake.shutdown(Shutdown::Write) {
+            // The relay would never see the end: leave it blocked (it holds
+            // only its socket and a token) rather than hang cleanup on a join.
+            eprintln!("termination relay not retired: {error}");
+            return;
+        }
+        if let Some(thread) = self.thread.take()
+            && thread.join().is_err()
+        {
+            eprintln!("termination relay panicked");
+        }
     }
 }
 
 /// Installs before native resources are created; partial installation rolls back.
+/// Each signal sets the flag, then the relay thread calls `StopToken::stop`,
+/// which wakes the registered owner and the sleeping platform loop.
 ///
 /// Call before cloning or sharing the token: installation replaces its flag.
 /// The live entry points pass fresh RunOptions before handing them to the loop.
 pub(crate) fn install(stop: &mut StopToken) -> Result<Registration> {
     let flag = Arc::new(AtomicBool::new(stop.is_stopped()));
+    let token = StopToken::from_shared_flag(Arc::clone(&flag));
+    let (relay, signal_wake) = Relay::start(token.clone())?;
     let mut registration = Registration {
-        actions: Vec::with_capacity(2),
+        actions: Vec::with_capacity(4),
+        relay: Some(relay),
     };
     for signal in [SIGINT, SIGTERM] {
         // Registration allocates here, not in the signal action. The library's
@@ -40,8 +113,18 @@ pub(crate) fn install(stop: &mut StopToken) -> Result<Registration> {
             signal_hook::flag::register(signal, Arc::clone(&flag))
                 .with_context(|| format!("installing termination signal {signal}"))?,
         );
+        // Registered after the flag: actions run in order, so the relay sees it set.
+        registration.actions.push(
+            signal_hook::low_level::pipe::register(
+                signal,
+                signal_wake
+                    .try_clone()
+                    .context("cloning termination relay endpoint")?,
+            )
+            .with_context(|| format!("installing termination relay for {signal}"))?,
+        );
     }
-    *stop = StopToken::from_shared_flag(flag);
+    *stop = token;
     Ok(registration)
 }
 
@@ -53,6 +136,7 @@ pub(crate) fn install_urgent() -> Result<(Registration, StopToken)> {
     let flag = Arc::new(AtomicBool::new(false));
     let mut registration = Registration {
         actions: Vec::with_capacity(2),
+        relay: None,
     };
     for signal in [SIGINT, SIGTERM] {
         registration.actions.push(
@@ -98,6 +182,7 @@ pub(crate) fn wait_until_urgent<'a, T>(
 pub(crate) fn wake_on_termination(wake: &std::os::unix::net::UnixStream) -> Result<Registration> {
     let mut registration = Registration {
         actions: Vec::with_capacity(2),
+        relay: None,
     };
     for signal in [SIGINT, SIGTERM] {
         registration.actions.push(
@@ -119,6 +204,7 @@ pub(crate) fn wake_scripts_on_stop(
 ) -> Result<Registration> {
     let mut registration = Registration {
         actions: Vec::with_capacity(2),
+        relay: None,
     };
     for signal in [SIGINT, SIGTERM] {
         registration.actions.push(
@@ -135,13 +221,32 @@ mod tests {
     use std::{
         io::{BufRead, BufReader, Write},
         process::{Child, Command, Stdio},
-        sync::mpsc,
+        sync::{atomic::Ordering, mpsc},
         thread,
         time::{Duration, Instant},
     };
 
     const CHILD_MODE: &str = "WLR_TERMINATION_TEST_CHILD";
     const LIMIT: Duration = Duration::from_secs(5);
+    /// Within the parent's `LIMIT`, so a missing wake fails in the child.
+    const WAKE_LIMIT: Duration = Duration::from_secs(2);
+
+    /// Unparks the waiting child thread and records that a stop woke it.
+    struct Unpark {
+        thread: thread::Thread,
+        woken: AtomicBool,
+    }
+
+    impl std::task::Wake for Unpark {
+        fn wake(self: Arc<Self>) {
+            self.wake_by_ref();
+        }
+
+        fn wake_by_ref(self: &Arc<Self>) {
+            self.woken.store(true, Ordering::SeqCst);
+            self.thread.unpark();
+        }
+    }
 
     struct OwnedChild(Child);
 
@@ -170,7 +275,26 @@ mod tests {
         let _registration = (mode != "baseline")
             .then(|| install(&mut stop))
             .transpose()?;
+        let woken = (mode == "wakes").then(|| {
+            let woken = Arc::new(Unpark {
+                thread: thread::current(),
+                woken: AtomicBool::new(false),
+            });
+            let registration = stop.register_waker(std::task::Waker::from(Arc::clone(&woken)));
+            // Registration wakes once by itself; only the signal counts.
+            woken.woken.store(false, Ordering::SeqCst);
+            (woken, registration)
+        });
         line("READY");
+        if let Some((woken, _registration)) = &woken {
+            let deadline = Instant::now() + WAKE_LIMIT;
+            while !woken.woken.load(Ordering::SeqCst) {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                anyhow::ensure!(!remaining.is_zero(), "signal did not wake the stop waker");
+                thread::park_timeout(remaining);
+            }
+            anyhow::ensure!(stop.is_stopped(), "woken before the stop request");
+        }
         let deadline = Instant::now() + LIMIT;
         while !stop.is_stopped() {
             anyhow::ensure!(Instant::now() < deadline, "child stop deadline exceeded");
@@ -307,6 +431,11 @@ mod tests {
     #[test]
     fn sigint_retires_before_exit() {
         exercise("normal", Some(rustix::process::Signal::INT));
+    }
+
+    #[test]
+    fn sigterm_wakes_the_registered_stop_waker() {
+        exercise("wakes", Some(rustix::process::Signal::TERM));
     }
 
     #[test]

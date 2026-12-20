@@ -16,7 +16,7 @@ fn service_owner_uses_the_source_interval() {
     let deadline = Instant::now() + interval;
     assert_eq!(
         service_wait_interval(1, 1, Some(deadline), interval),
-        interval
+        Some(interval)
     );
     assert_eq!(
         member_service_deadline(1, 1, Some(deadline), interval),
@@ -30,10 +30,7 @@ fn service_owner_uses_the_source_interval() {
 fn other_outputs_use_the_service_backstop() {
     let interval = Duration::from_millis(17);
     let deadline = Instant::now() + interval;
-    assert_eq!(
-        service_wait_interval(0, 1, Some(deadline), interval),
-        Duration::MAX
-    );
+    assert_eq!(service_wait_interval(0, 1, Some(deadline), interval), None);
     let own = Duration::from_millis(33);
     assert_eq!(
         member_service_deadline(0, 1, Some(deadline), own),
@@ -47,10 +44,7 @@ fn other_outputs_use_the_service_backstop() {
 fn a_sleeping_source_bounds_no_wait() {
     let interval = Duration::from_millis(33);
     for (index, owner) in [(0, 0), (0, 1)] {
-        assert_eq!(
-            service_wait_interval(index, owner, None, interval),
-            Duration::MAX
-        );
+        assert_eq!(service_wait_interval(index, owner, None, interval), None);
         assert_eq!(member_service_deadline(index, owner, None, interval), None);
     }
 }

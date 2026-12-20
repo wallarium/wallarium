@@ -2,7 +2,8 @@
 //!
 //! The loop is `run_inner` without Wayland: the same [`Schedule`] and the same
 //! per-iteration order update → admit → present → completed → callback request
-//! → bounded dispatch, sharing the policy helpers in `platform.rs`. A
+//! → dispatch until the next deadline or event, sharing the policy helpers in
+//! `platform.rs`. A
 //! [`SimDisplay`] replaces the compositor: a vblank clock (refresh, jitter),
 //! frame callbacks at the vblank that latches the last presented image, and a
 //! small FIFO image ring whose images are released by vblanks. Acquisition can
@@ -25,7 +26,7 @@ use crate::{
     platform::{
         AttemptCompletion, LoopWait, admit_receipt_wake, admit_submission_request, apply_rate,
         attempt_due, complete_attempt, finish_presenter, forget_presenter_wake, loop_wait,
-        physical_size, prepare_attempt, presenter, validate_options,
+        physical_size, prepare_attempt, presenter, validate_options, wake_loop_on_stop,
     },
     schedule::Schedule,
 };
@@ -446,6 +447,8 @@ where
     let mut events =
         EventLoop::<LoopState>::try_new().map_err(|error| presenter("sim event loop", error))?;
     let mut state = LoopState::default();
+    let _stop_wake = wake_loop_on_stop(&options.stop, &events.handle())
+        .map_err(|error| presenter("sim stop wake", error))?;
     let mut renderer = Some(
         factory(SimTarget(Arc::clone(&display)), size).map_err(|error| match error {
             FactoryError::Fatal(error) | FactoryError::CleanSurfaceCancelled(error) => {
@@ -551,7 +554,7 @@ where
                 &schedule,
                 deadline,
                 true,
-                [callback_at, schedule.callback_due()],
+                [callback_at, schedule.callback_due(), meter.next_tick()],
             );
             count(Counter::LoopIterations);
             events
