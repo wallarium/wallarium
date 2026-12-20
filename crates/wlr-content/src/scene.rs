@@ -56,7 +56,7 @@ use crate::property_animation::{
 };
 use crate::shader::input::{self, ImagePass, TextureBinding};
 use crate::shader::native::{NativeMatch, NativeShader};
-use crate::shader::prefetch::Helpers;
+use crate::shader::prefetch::{Extension, Helpers, Plan};
 use crate::{
     AudioPulse, BlendMode, ContentError, DecodedImage, Godrays, ImageEffect, Limits, Scene,
     SceneImage, Tint, decode_texture, invalid, scene_script::AppliedScene, unsupported,
@@ -542,6 +542,9 @@ type ValidateHiddenImage<'a> = dyn Fn(&Assets, usize, &SceneImage) -> Result<(),
 pub(crate) struct ScriptLoad<'a> {
     pub(crate) applied: &'a AppliedScene,
     pub(crate) validate_hidden: Option<&'a ValidateHiddenImage<'a>>,
+    /// The prefetch pool opened before `init` answered; the load extends it
+    /// with its exact plan instead of opening its own.
+    pub(crate) pool: Option<&'a Extension<'a>>,
 }
 
 /// Loads a Scene from a script-snapshot copy of its JSON (see `scene_script`).
@@ -611,6 +614,30 @@ fn load_scene_inner(
     .map(|(scene, _)| scene)
 }
 
+/// The prefetch plan of a scripted scene, read the way the loader reads it.
+pub(crate) fn plan_scripted(
+    resolved: &crate::ResolvedProject,
+    assets_dir: Option<&Path>,
+    budget: crate::SceneCpuBudget,
+    options: &crate::SceneLoadOptions<'_>,
+    script: ScriptLoad<'_>,
+) -> Result<Plan, ContentError> {
+    let metadata = resolved.project();
+    let (props, name) = (metadata.properties(), metadata.file());
+    let (assets, data, dynamic_alpha) = open_scene(
+        resolved.base_root(),
+        assets_dir,
+        metadata,
+        budget,
+        None,
+        Some(script),
+    )?;
+    let (_, layers) = scene_layers(&assets, &data, &dynamic_alpha, props, name, Some(script))?;
+    Ok(shader_prefetch::plan(
+        &assets, &layers, props, name, options,
+    ))
+}
+
 /// The loader proper. `image_objects`, when given, receives for every scene
 /// object the binding of the image it produced (live SceneScript).
 #[allow(clippy::too_many_arguments)]
@@ -625,6 +652,76 @@ fn load_scene_indexed(
     script: Option<ScriptLoad<'_>>,
     mut image_objects: Option<&mut Vec<Option<ScriptImage>>>,
 ) -> Result<(Scene, usize), ContentError> {
+    let (props, name) = (metadata.properties(), metadata.file());
+    let (assets, data, dynamic_alpha) = open_scene(
+        project_dir,
+        assets_dir,
+        metadata,
+        budget,
+        text_inputs,
+        script,
+    )?;
+    let (scene, layers) = scene_layers(&assets, &data, &dynamic_alpha, props, name, script)?;
+    if let Some(bindings) = image_objects.as_deref_mut() {
+        bindings.clear();
+        bindings.resize_with(layers.objects.len(), || None);
+    }
+    let pool = script.and_then(|script| script.pool);
+    let helpers = match pool {
+        Some(_) => Helpers::default(),
+        None => options.map_or_else(Helpers::default, |_| Helpers::for_scene()),
+    };
+    let plan = options
+        .filter(|_| pool.is_some() || helpers.is_enabled())
+        .map_or_else(Plan::default, |options| {
+            crate::warning::with_speculative(|| {
+                shader_prefetch::plan(&assets, &layers, props, name, options)
+            })
+        });
+    let general = &data["general"];
+    let load = |options: Option<&crate::SceneLoadOptions<'_>>| {
+        let scripted = layers.scripted;
+        let load = || {
+            load_scene_objects(
+                assets,
+                layers,
+                scene,
+                general,
+                props,
+                name,
+                options,
+                resolved,
+                text_inputs,
+                script,
+                image_objects,
+            )
+        };
+        if scripted {
+            crate::warning::track_scene_warnings(load)
+        } else {
+            load()
+        }
+    };
+    match pool {
+        Some(pool) => {
+            pool.extend(plan);
+            load(options)
+        }
+        None => plan.load(options, helpers, load),
+    }
+}
+
+/// Opens the assets and reads the scene JSON the loader works on: the
+/// script snapshot when given, otherwise the authored file with unexecuted
+/// property scripts stripped and its dynamic-alpha objects.
+fn open_scene(
+    project_dir: &Path,
+    assets_dir: Option<&Path>,
+    metadata: &crate::Project,
+    budget: crate::SceneCpuBudget,
+    text_inputs: Option<&crate::scene_text::TextSceneInputs<'_>>,
+    script: Option<ScriptLoad<'_>>,
+) -> Result<(Assets, Value, BTreeSet<usize>), ContentError> {
     if metadata.kind() != crate::ProjectKind::Scene {
         return Err(unsupported(
             "project.json",
@@ -659,7 +756,18 @@ fn load_scene_indexed(
             strip_unexecuted_property_scripts(object, name);
         }
     }
-    let props = metadata.properties();
+    Ok((assets, data, dynamic_alpha))
+}
+
+/// The empty scene with its general settings and the planned layers.
+fn scene_layers<'a>(
+    assets: &Assets,
+    data: &'a Value,
+    dynamic_alpha: &'a BTreeSet<usize>,
+    props: &Value,
+    name: &str,
+    script: Option<ScriptLoad<'a>>,
+) -> Result<(Scene, SceneLayers<'a>), ContentError> {
     let general = &data["general"];
     let shake = camera_shake::parse(general, props, name)?;
     let width = integer(&general["orthogonalprojection"], "width", name)?;
@@ -684,13 +792,9 @@ fn load_scene_indexed(
         shake,
         camera_zoom: scene_zoom(general, props, name)?,
     };
-    let objects = array(&data, "objects", name)?;
+    let objects = array(data, "objects", name)?;
     if objects.len() > 4096 {
         return Err(invalid(name, "more than 4096 objects"));
-    }
-    if let Some(bindings) = image_objects.as_deref_mut() {
-        bindings.clear();
-        bindings.resize_with(objects.len(), || None);
     }
     // Lights draw nothing themselves; lit base materials read all of them.
     let lighting = lights::parse(general, objects, props, name)?;
@@ -709,7 +813,7 @@ fn load_scene_indexed(
     };
     let plan_groups = || {
         groups::CompositionGroups::plan(world.group_objects(objects), props, name, |object| {
-            composition_group(&assets, object, props, name)
+            composition_group(assets, object, props, name)
         })
     };
     let groups = if script.is_some() {
@@ -735,7 +839,7 @@ fn load_scene_indexed(
                 name,
                 Some(&visible),
             )?;
-            diagnose_scene_animations(&data, name, |index, object| {
+            diagnose_scene_animations(data, name, |index, object| {
                 visible[index]
                     || graph.offscreen(index)
                     || !(is_timeline_image(object) || shape::is_object(object))
@@ -745,44 +849,14 @@ fn load_scene_indexed(
     };
     let layers = SceneLayers {
         objects,
-        dynamic_alpha: script.map_or(&dynamic_alpha, |script| &script.applied.dynamic_alpha),
+        dynamic_alpha: script.map_or(dynamic_alpha, |script| &script.applied.dynamic_alpha),
         graph,
         world,
         groups,
         lighting,
         scripted: script.is_some(),
     };
-    let helpers = options.map_or_else(Helpers::default, |_| Helpers::for_scene());
-    let plan = options
-        .filter(|_| helpers.is_enabled())
-        .map_or_else(Default::default, |options| {
-            crate::warning::with_speculative(|| {
-                shader_prefetch::plan(&assets, &layers, props, name, options)
-            })
-        });
-    plan.load(options, helpers, |options| {
-        let scripted = layers.scripted;
-        let load = || {
-            load_scene_objects(
-                assets,
-                layers,
-                scene,
-                general,
-                props,
-                name,
-                options,
-                resolved,
-                text_inputs,
-                script,
-                image_objects,
-            )
-        };
-        if scripted {
-            crate::warning::track_scene_warnings(load)
-        } else {
-            load()
-        }
-    })
+    Ok((scene, layers))
 }
 
 struct SceneLayers<'a> {

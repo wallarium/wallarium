@@ -169,7 +169,7 @@ impl ShaderCompileHost for Probe {
 fn loader_claims_a_queued_key_and_the_pool_skips_it() {
     let inner = Probe::new(Speculative::Failed);
     let options = options(&inner);
-    let host = PrefetchHost::new(&options, plan(&["first", "first"]));
+    let host = PrefetchHost::new(&options, plan(&["first", "first"]), true);
     assert!(matches!(
         host.transact(&request("first"), options.deadline, options.cancel),
         Ok(CompileResponse::Prepared(Err(error))) if error.detail == "loader result"
@@ -183,7 +183,7 @@ fn loader_claims_a_queued_key_and_the_pool_skips_it() {
 fn same_label_with_different_request_bytes_misses() {
     let inner = Probe::new(Speculative::Failed);
     let options = options(&inner);
-    let host = PrefetchHost::new(&options, plan(&["first"]));
+    let host = PrefetchHost::new(&options, plan(&["first"]), true);
     let mut changed = request("first");
     let CompileRequest::Prepare(source) = &mut changed else {
         unreachable!();
@@ -200,7 +200,7 @@ fn same_label_with_different_request_bytes_misses() {
 fn failed_speculation_retries_with_the_loader_cancel_and_deadline() {
     let inner = Probe::new(Speculative::Failed);
     let options = options(&inner);
-    let host = PrefetchHost::new(&options, plan(&["first"]));
+    let host = PrefetchHost::new(&options, plan(&["first"]), true);
     run_worker(&host);
     let deadline = Instant::now() + Duration::from_secs(2);
     assert!(matches!(
@@ -223,7 +223,7 @@ fn unconfirmed_result_transfers_its_owner_without_retrying_prepare() {
     let retired = Arc::new(AtomicUsize::new(0));
     let inner = Probe::new(Speculative::Unconfirmed(Arc::clone(&retired)));
     let options = options(&inner);
-    let host = PrefetchHost::new(&options, plan(&["first"]));
+    let host = PrefetchHost::new(&options, plan(&["first"]), true);
     run_worker(&host);
     let Err(ShaderHostError::CleanupUnconfirmed {
         reason,
@@ -245,7 +245,7 @@ fn planned_compare_is_served_from_the_pool() {
     let options = options(&inner);
     let mut plan = Plan::default();
     assert!(plan.push_compare(comparison("particle")));
-    let host = PrefetchHost::new(&options, plan);
+    let host = PrefetchHost::new(&options, plan, true);
     run_worker(&host);
     assert!(matches!(
         host.transact(&compare("particle"), options.deadline, options.cancel),
@@ -263,7 +263,7 @@ fn identical_compares_are_planned_once() {
     assert!(plan.push_compare(comparison("particle")));
     assert!(plan.push_compare(comparison("particle")));
     assert_eq!(plan.jobs.len(), 1);
-    let host = PrefetchHost::new(&options, plan);
+    let host = PrefetchHost::new(&options, plan, true);
     run_worker(&host);
     for _ in 0..2 {
         host.transact(&compare("particle"), options.deadline, options.cancel)
@@ -279,7 +279,7 @@ fn failed_compare_speculation_retries_with_the_loader_cancel_and_deadline() {
     let options = options(&inner);
     let mut plan = Plan::default();
     assert!(plan.push_compare(comparison("particle")));
-    let host = PrefetchHost::new(&options, plan);
+    let host = PrefetchHost::new(&options, plan, true);
     run_worker(&host);
     let deadline = Instant::now() + Duration::from_secs(2);
     assert!(matches!(
@@ -304,7 +304,7 @@ fn unconfirmed_compare_hands_its_owner_on_under_the_supplied_label() {
     let options = options(&inner);
     let mut plan = Plan::default();
     assert!(plan.push_compare(comparison("shaders/genericparticle")));
-    let host = PrefetchHost::new(&options, plan);
+    let host = PrefetchHost::new(&options, plan, true);
     run_worker(&host);
     let Err(ContentError::ShaderWorkerCleanupUnconfirmed {
         asset, mut cleanup, ..
@@ -322,7 +322,7 @@ fn unconsumed_owners_join_the_loader_owner_even_when_one_retry_fails() {
     let retired = Arc::new(AtomicUsize::new(0));
     let inner = Probe::new(Speculative::Unconfirmed(Arc::clone(&retired)));
     let options = options(&inner);
-    let host = PrefetchHost::new(&options, plan(&["second", "third"]));
+    let host = PrefetchHost::new(&options, plan(&["second", "third"]), true);
     run_worker(&host);
     run_worker(&host);
     let Err(ContentError::ShaderWorkerCleanupUnconfirmed {
@@ -363,7 +363,7 @@ fn unconsumed_owner_replaces_an_otherwise_successful_load() {
     let retired = Arc::new(AtomicUsize::new(0));
     let inner = Probe::new(Speculative::Unconfirmed(Arc::clone(&retired)));
     let options = options(&inner);
-    let host = PrefetchHost::new(&options, plan(&["first"]));
+    let host = PrefetchHost::new(&options, plan(&["first"]), true);
     run_worker(&host);
     let Err(ContentError::ShaderWorkerCleanupUnconfirmed {
         asset,
@@ -386,7 +386,7 @@ fn unconsumed_owner_preserves_the_loader_error_and_asset() {
     let retired = Arc::new(AtomicUsize::new(0));
     let inner = Probe::new(Speculative::Unconfirmed(Arc::clone(&retired)));
     let options = options(&inner);
-    let host = PrefetchHost::new(&options, plan(&["speculative-effect.json"]));
+    let host = PrefetchHost::new(&options, plan(&["speculative-effect.json"]), true);
     run_worker(&host);
 
     let loader_error = crate::unsupported("materials/a.json", "unsupported blend mode");
@@ -465,4 +465,95 @@ fn leaving_the_load_cancels_and_joins_an_in_flight_worker() {
         assert!(inner.observed_cancel.load(Relaxed));
         assert!(matches!(signal.try_recv(), Err(mpsc::TryRecvError::Empty)));
     }
+}
+
+fn hit(
+    host: &PrefetchHost<'_>,
+    options: &SceneLoadOptions<'_>,
+    request: &CompileRequest,
+) -> String {
+    match host.transact(request, options.deadline, options.cancel) {
+        Ok(CompileResponse::Prepared(Err(error))) => error.detail,
+        _ => panic!("fixture answers every Prepare with its detail"),
+    }
+}
+
+#[test]
+fn a_helper_out_of_jobs_waits_for_the_extension_and_runs_it() {
+    let inner = Probe::new(Speculative::Answered);
+    let options = options(&inner);
+    let host = PrefetchHost::new(&options, Plan::default(), false);
+    thread::scope(|scope| {
+        let helper = scope.spawn(|| host.run_worker(1));
+        Extension(&host).extend(plan(&["late"]));
+        helper.join().unwrap();
+    });
+    assert_eq!(inner.worker_calls.load(Relaxed), 1);
+    assert_eq!(hit(&host, &options, &request("late")), "pool result");
+    assert_eq!(inner.loader_calls.load(Relaxed), 0);
+}
+
+#[test]
+fn a_guess_the_exact_plan_repeats_runs_once() {
+    let inner = Probe::new(Speculative::Answered);
+    let options = options(&inner);
+    let host = PrefetchHost::new(&options, plan(&["guess"]), false);
+    thread::scope(|scope| {
+        let helper = scope.spawn(|| host.run_worker(1));
+        Extension(&host).extend(plan(&["guess", "late"]));
+        helper.join().unwrap();
+    });
+    assert_eq!(inner.worker_calls.load(Relaxed), 2);
+    for label in ["guess", "late"] {
+        assert_eq!(hit(&host, &options, &request(label)), "pool result");
+    }
+    assert_eq!(inner.loader_calls.load(Relaxed), 0);
+}
+
+#[test]
+fn a_dropped_guess_is_not_run_and_answers_no_other_request() {
+    let inner = Probe::new(Speculative::Answered);
+    let options = options(&inner);
+    let host = PrefetchHost::new(&options, plan(&["guess"]), false);
+    Extension(&host).extend(plan(&["real"]));
+    run_worker(&host);
+    assert_eq!(inner.worker_calls.load(Relaxed), 1);
+    assert_eq!(hit(&host, &options, &request("real")), "pool result");
+    let mut changed = request("guess");
+    let CompileRequest::Prepare(source) = &mut changed else {
+        unreachable!();
+    };
+    source.fragment.push_str("post-init fragment");
+    assert_eq!(hit(&host, &options, &changed), "loader result");
+    assert_eq!(hit(&host, &options, &request("guess")), "loader result");
+    assert_eq!(inner.loader_calls.load(Relaxed), 2);
+    assert_eq!(inner.worker_calls.load(Relaxed), 1);
+}
+
+#[test]
+fn leaving_an_unextended_load_wakes_and_joins_waiting_helpers() {
+    use std::sync::mpsc;
+
+    let (done, finished) = mpsc::channel();
+    // Not scoped: a helper that missed its wakeup must fail the test, not hang it.
+    thread::spawn(move || {
+        for _ in 0..50 {
+            let inner = Probe::new(Speculative::Answered);
+            let options = options(&inner);
+            let helpers = with_scene_shader_prefetch_threads(2, Helpers::for_scene);
+            plan(&["guess"])
+                .load_extendable(&options, helpers, |options, _| {
+                    options
+                        .shader_host
+                        .transact(&request("guess"), options.deadline, options.cancel)
+                        .map(drop)
+                        .map_err(|_| crate::invalid("scene.json", "fixture transact"))
+                })
+                .unwrap();
+        }
+        done.send(()).unwrap();
+    });
+    finished
+        .recv_timeout(Duration::from_secs(30))
+        .expect("every load returns once its helpers are woken and joined");
 }

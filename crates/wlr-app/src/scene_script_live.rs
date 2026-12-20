@@ -26,7 +26,7 @@ use std::{
     time::{Duration, Instant, SystemTime},
 };
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Result, bail};
 use wlr_content::{LayerChange, LiveLayerUpdate, LiveLayers, ResolvedProject};
 use wlr_render::{HitGeometryRevision, SceneRenderer};
 use wlr_script::{
@@ -45,7 +45,7 @@ use cursor::{CursorQuad, PointerDispatch};
 
 /// Wall deadline of module evaluation, `init` and `applyUserProperties`
 /// (decision `scenescript/runtime-per-scene`: the host's outer wall deadline).
-const PREPARE_DEADLINE: Duration = Duration::from_secs(30);
+pub(crate) const PREPARE_DEADLINE: Duration = Duration::from_secs(30);
 /// Wall deadline of one tick reply. The child's own CPU budget is 50 ms.
 pub(crate) const TICK_DEADLINE: Duration = Duration::from_secs(1);
 /// A tick still pending at a poll past this bound counts as late on reply.
@@ -382,36 +382,50 @@ pub(crate) fn load(
     };
     let mut worker =
         SceneLiveWorker::spawn(executable.path(), &setup, zone).map_err(script_error)?;
-    let first = wait_reply(&mut worker, PREPARE_DEADLINE, stop)?;
-    let Some(first) = first else {
-        return Ok(None);
-    };
-    let state = SceneState::initial(first, &setup)
-        .map_err(|error| script_error(SceneWorkerError::Script(error)))?;
-    let outcome = state.outcome();
-    let mut layers = None;
-    let mut constants = Vec::new();
-    let scene = {
-        let mut load = |options: Option<&wlr_content::SceneLoadOptions<'_>>| {
-            plan.load_live(resolved, assets, outcome, budget, options)
-                .map(|live| {
-                    layers = Some(live.layers);
-                    constants = live.constants;
-                    live.scene
-                })
-        };
-        if let Some(worker) = shader_worker {
-            match crate::shader_host::prepare_scene(worker, stop, control, |options| {
-                load(Some(options))
-            })? {
-                Some(scene) => scene,
-                None => return Ok(None),
-            }
-        } else {
-            load(None)?
+    let (live, state) = if let Some(shader_worker) = shader_worker {
+        // The prefetch pool works while `init` runs; the load's own limit
+        // starts when `init` answers (decision `scenescript/init-inside-content-preparation`).
+        let init_end = Instant::now() + PREPARE_DEADLINE;
+        let mut init_error = None;
+        let prepared = crate::shader_host::prepare_scene_until(
+            shader_worker,
+            stop,
+            control,
+            crate::manager::ContentPreparation::Scripted,
+            init_end + crate::shader_host::LOAD_LIMIT,
+            |options| {
+                plan.load_live_speculative(
+                    resolved,
+                    assets,
+                    budget,
+                    Some(options),
+                    || {
+                        initial_state(&mut worker, &setup, init_end, stop).unwrap_or_else(|error| {
+                            init_error = Some(error);
+                            None
+                        })
+                    },
+                    SceneState::outcome,
+                )
+            },
+        );
+        match after_init(prepared, init_error)? {
+            Some(loaded) => loaded,
+            None => return Ok(None),
         }
+    } else {
+        let init_end = Instant::now() + PREPARE_DEADLINE;
+        let Some(state) = initial_state(&mut worker, &setup, init_end, stop)? else {
+            return Ok(None);
+        };
+        let live = plan.load_live(resolved, assets, state.outcome(), budget, None)?;
+        (live, state)
     };
-    let layers = layers.context("live scene bindings missing")?;
+    let wlr_content::LiveScene {
+        scene,
+        layers,
+        constants,
+    } = live;
     let live = state.outcome().programs.iter().filter(|p| p.live).count();
     println!(
         "scenescript: {} programs ({} live), {} layers ({} created at init), {}",
@@ -1376,10 +1390,9 @@ fn take_admitted_updates<T>(
 /// Blocks (at most `deadline`) for the first reply; `None` when stopped.
 fn wait_reply(
     worker: &mut SceneLiveWorker,
-    deadline: Duration,
+    end: Instant,
     stop: &wlr_platform::StopToken,
 ) -> Result<Option<SceneDelta>> {
-    let end = Instant::now() + deadline;
     loop {
         if stop.is_stopped() {
             return Ok(None);
@@ -1392,6 +1405,42 @@ fn wait_reply(
         }
         std::thread::sleep(Duration::from_millis(1));
     }
+}
+
+/// The outcome of a preparation that ran `init` inside it. A stop wins, then
+/// the script's own failure (a preparation failure after it is only logged:
+/// the script is the cause), then the preparation; `Ok(None)` also when
+/// `init` saw the stop.
+pub(crate) fn after_init<T>(
+    prepared: Result<Option<Option<T>>>,
+    init_error: Option<anyhow::Error>,
+) -> Result<Option<T>> {
+    match (prepared, init_error) {
+        (Ok(None), _) => Ok(None),
+        (prepared, Some(error)) => {
+            if let Err(preparation) = prepared {
+                eprintln!("scene preparation after the SceneScript failure: {preparation:#}");
+            }
+            Err(error)
+        }
+        (prepared, None) => prepared.map(Option::flatten),
+    }
+}
+
+/// The script state after `init`; `None` when `stop` came first.
+fn initial_state(
+    worker: &mut SceneLiveWorker,
+    setup: &SceneSetup,
+    end: Instant,
+    stop: &wlr_platform::StopToken,
+) -> Result<Option<SceneState>> {
+    let Some(first) = wait_reply(worker, end, stop)? else {
+        return Ok(None);
+    };
+    let state = SceneState::initial(first, setup)
+        .map_err(|error| script_error(SceneWorkerError::Script(error)))?;
+    wlr_content::load_trace::mark("scenescript-init-end");
+    Ok(Some(state))
 }
 
 fn script_error(error: SceneWorkerError) -> anyhow::Error {

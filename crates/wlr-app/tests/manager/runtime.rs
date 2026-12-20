@@ -10291,3 +10291,45 @@ fn web_group_bootstrap_carries_its_browser_scope_and_pointer() {
         );
     }
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn content_stage_limit_follows_the_declared_preparation_kind() {
+    let limits = [
+        (Some("scene"), Some(Duration::from_secs(30))),
+        (Some("scripted"), Some(Duration::from_secs(70))),
+        (Some("unknown"), None),
+        (None, None),
+    ];
+    for (kind, limit) in limits {
+        let (stream, mut peer) = UnixStream::pair().unwrap();
+        let mut fixture = waiting_candidate("cpu", false, Stdio::null(), stream);
+        let server = &mut fixture.server;
+        let request = server.candidates["A"].ticket.request;
+        let mut event = json!({"event":"preparing-content","request":request,
+            "preflight":"scene CPU content preparation; renderer not started"});
+        if let Some(kind) = kind {
+            event["preparation"] = kind.into();
+        }
+        send(&mut peer, &event).unwrap();
+        let before = Instant::now();
+        let _ = server.poll();
+        let after = Instant::now();
+        let content = server
+            .candidates
+            .get("A")
+            .filter(|worker| worker.stage == Stage::Content);
+        match limit {
+            Some(limit) => {
+                let deadline = content
+                    .and_then(|worker| worker.deadline)
+                    .unwrap_or_else(|| panic!("{kind:?} enters Content with a deadline"));
+                assert!(
+                    deadline >= before + limit && deadline <= after + limit,
+                    "{kind:?}"
+                );
+            }
+            None => assert!(content.is_none(), "{kind:?} is refused"),
+        }
+    }
+}

@@ -15,6 +15,7 @@ use crate::{
     assets::Assets,
     invalid,
     scene::hierarchy::{Links, Placement, local_placement},
+    shader::prefetch::{Extension, Helpers, Plan},
 };
 
 /// Dynamic state of one drawn image, in the loader's units.
@@ -571,6 +572,88 @@ impl SceneScriptPlan {
         budget: SceneCpuBudget,
         options: Option<&crate::SceneLoadOptions<'_>>,
     ) -> Result<LiveScene, ContentError> {
+        self.load_live_in(resolved, assets_dir, outcome, budget, options, None)
+    }
+
+    /// [`Self::load_live`] for an outcome `init` has yet to produce: the
+    /// prefetch pool starts on the authored scene, `init` runs while it
+    /// works, and the load then extends the pool with its exact plan. Only
+    /// exact request bytes and texture payloads are ever served, so a wrong
+    /// guess costs work, not results. `None` from `init` ends the load with
+    /// `Ok(None)` after the pool retires.
+    ///
+    /// # Errors
+    /// As [`Self::load_live`]; a guess that fails to plan is not an error.
+    pub fn load_live_speculative<T>(
+        &self,
+        resolved: &ResolvedProject,
+        assets_dir: Option<&Path>,
+        budget: SceneCpuBudget,
+        options: Option<&crate::SceneLoadOptions<'_>>,
+        init: impl FnOnce() -> Option<T>,
+        outcome: impl Fn(&T) -> &SceneOutcome,
+    ) -> Result<Option<(LiveScene, T)>, ContentError> {
+        let helpers = options.map_or_else(Helpers::default, |_| Helpers::for_scene());
+        let Some(options) = options.filter(|_| helpers.is_enabled()) else {
+            let Some(state) = init() else {
+                return Ok(None);
+            };
+            let live = self.load_live(resolved, assets_dir, outcome(&state), budget, options)?;
+            return Ok(Some((live, state)));
+        };
+        let guess = crate::warning::with_speculative(|| {
+            self.plan_authored(resolved, assets_dir, budget, options)
+        })
+        .unwrap_or_default();
+        guess.load_extendable(options, helpers, |options, pool| {
+            let Some(state) = init() else {
+                return Ok(None);
+            };
+            let live = self.load_live_in(
+                resolved,
+                assets_dir,
+                outcome(&state),
+                budget,
+                Some(options),
+                Some(pool),
+            )?;
+            Ok(Some((live, state)))
+        })
+    }
+
+    /// The prefetch plan of the scene as authored, before any script ran.
+    fn plan_authored(
+        &self,
+        resolved: &ResolvedProject,
+        assets_dir: Option<&Path>,
+        budget: SceneCpuBudget,
+        options: &crate::SceneLoadOptions<'_>,
+    ) -> Result<Plan, ContentError> {
+        let assets = Assets::open(resolved.base_root(), assets_dir, Limits::default())?;
+        let applied =
+            self.apply_indexed(&self.authored_outcome(), |asset| assets.json(asset).is_ok())?;
+        crate::scene::plan_scripted(
+            resolved,
+            assets_dir,
+            budget,
+            options,
+            crate::scene::ScriptLoad {
+                applied: &applied,
+                validate_hidden: None,
+                pool: None,
+            },
+        )
+    }
+
+    fn load_live_in(
+        &self,
+        resolved: &ResolvedProject,
+        assets_dir: Option<&Path>,
+        outcome: &SceneOutcome,
+        budget: SceneCpuBudget,
+        options: Option<&crate::SceneLoadOptions<'_>>,
+        pool: Option<&Extension<'_>>,
+    ) -> Result<LiveScene, ContentError> {
         if &self.project != resolved.project() {
             return Err(invalid("scene script", "snapshot project changed"));
         }
@@ -601,6 +684,7 @@ impl SceneScriptPlan {
             crate::scene::ScriptLoad {
                 applied: &applied,
                 validate_hidden: Some(&validate_hidden),
+                pool,
             },
             Some(&mut image_objects),
         )?;
@@ -1356,6 +1440,122 @@ impl LiveLayers {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn prefetch_runs_while_init_is_still_waiting() {
+        use crate::shader::{
+            model::{CompileRequest, CompileResponse},
+            with_scene_shader_prefetch_threads,
+            worker::{ShaderCompileHost, ShaderHostError, serve},
+        };
+        use std::sync::{Condvar, Mutex};
+        use std::time::{Duration, Instant};
+        use std::{fs, path::PathBuf};
+
+        struct Fixture(PathBuf);
+        impl Drop for Fixture {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+
+        /// Answers in process and tells whoever waits that a request ran.
+        #[derive(Default)]
+        struct FirstRequest {
+            ran: Mutex<bool>,
+            signal: Condvar,
+        }
+        impl ShaderCompileHost for FirstRequest {
+            fn transact(
+                &self,
+                request: &CompileRequest,
+                _: Instant,
+                _: &dyn Fn() -> bool,
+            ) -> Result<CompileResponse, ShaderHostError> {
+                *self.ran.lock().unwrap() = true;
+                self.signal.notify_all();
+                let bytes = serde_json::to_vec(request).unwrap();
+                Ok(serve(serde_json::from_slice(&bytes).unwrap()))
+            }
+        }
+
+        fn authored(outcome: &SceneOutcome) -> &SceneOutcome {
+            outcome
+        }
+
+        let fixture = Fixture(
+            std::env::temp_dir().join(format!("wlr-live-prefetch-init-{}", std::process::id())),
+        );
+        for dir in ["models", "materials", "shaders"] {
+            fs::create_dir_all(fixture.0.join(dir)).unwrap();
+        }
+        let write = |name: &str, bytes: &[u8]| fs::write(fixture.0.join(name), bytes).unwrap();
+        write(
+            "project.json",
+            br#"{"type":"scene","title":"prefetch before init","file":"scene.json"}"#,
+        );
+        write(
+            "scene.json",
+            br#"{"general":{"orthogonalprojection":{"width":64,"height":32}},"objects":[
+                {"image":"models/sq.json","size":"8 8",
+                 "origin":{"value":"8 16 0","script":"export function update(v){return v}"}}
+            ]}"#,
+        );
+        write("models/sq.json", br#"{"material":"materials/sq.json"}"#);
+        // An authored (not native) base: its Prepare is the planned request.
+        write(
+            "materials/sq.json",
+            br#"{"passes":[{"shader":"plain","blending":"translucent","textures":["white"]}]}"#,
+        );
+        write(
+            "shaders/plain.vert",
+            include_bytes!("shader/reference/genericimage2.vert"),
+        );
+        write(
+            "shaders/plain.frag",
+            include_bytes!("shader/reference/genericimage2.frag"),
+        );
+        let mut tex = b"TEXV0005\0TEXI0001\0".to_vec();
+        for word in [0u32, 2, 2, 2, 2, 2, 0] {
+            tex.extend_from_slice(&word.to_le_bytes());
+        }
+        tex.extend_from_slice(b"TEXB0001\0");
+        for word in [1u32, 1, 2, 2, 16] {
+            tex.extend_from_slice(&word.to_le_bytes());
+        }
+        tex.extend_from_slice(&[255; 16]);
+        write("materials/white.tex", &tex);
+
+        let resolved = crate::resolve_project(&fixture.0, &BTreeMap::new()).unwrap();
+        let plan = SceneScriptPlan::read(&resolved, None).unwrap().unwrap();
+        let host = FirstRequest::default();
+        let options = crate::SceneLoadOptions {
+            shader_host: &host,
+            deadline: Instant::now() + Duration::from_secs(30),
+            cancel: &|| false,
+        };
+        let loaded = with_scene_shader_prefetch_threads(2, || {
+            plan.load_live_speculative(
+                &resolved,
+                None,
+                SceneCpuBudget::default(),
+                Some(&options),
+                || {
+                    // `init` answers only once the pool has run a request.
+                    let ran = host.ran.lock().unwrap();
+                    let (ran, _) = host
+                        .signal
+                        .wait_timeout_while(ran, Duration::from_secs(30), |ran| !*ran)
+                        .unwrap();
+                    ran.then(|| plan.authored_outcome())
+                },
+                authored,
+            )
+        })
+        .unwrap();
+        let (live, _) = loaded.expect("the pool ran a request before init answered");
+        assert_eq!(live.scene.images.len(), 1);
+    }
 
     #[test]
     fn live_text_keeps_its_raster_and_placement_updates_until_a_new_string_succeeds() {

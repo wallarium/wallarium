@@ -1659,7 +1659,7 @@ exec /bin/cat 3>&1 >/dev/null
         .expect("spawn the gated test worker");
     wait_reply(
         &mut worker,
-        PREPARE_DEADLINE,
+        Instant::now() + PREPARE_DEADLINE,
         &wlr_platform::StopToken::default(),
     )
     .expect("read the setup reply")

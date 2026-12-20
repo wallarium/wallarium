@@ -638,6 +638,10 @@ impl TexturePlan {
     }
 
     fn push(&mut self, mip: MipZero) -> Option<usize> {
+        self.admit(Arc::new(mip))
+    }
+
+    fn admit(&mut self, mip: Arc<MipZero>) -> Option<usize> {
         let remaining = self.cap - self.charged;
         if mip.bytes.capacity().saturating_add(mip.decode_peak) > remaining {
             return None;
@@ -647,10 +651,32 @@ impl TexturePlan {
         self.keys.entry(key).or_default().push(index);
         self.charged += mip.bytes.capacity();
         self.entries.push(Some(Entry {
-            mip: Arc::new(mip),
+            mip,
             state: State::Queued,
         }));
         Some(index)
+    }
+
+    /// The live entry holding exactly these payload bytes.
+    fn find(&self, mip: &MipZero) -> Option<usize> {
+        let key = Key::new(mip.bytes.len(), mip.kind, mip.limits);
+        self.keys.get(&key)?.iter().copied().find(|&index| {
+            self.entries[index]
+                .as_ref()
+                .is_some_and(|entry| entry.mip.bytes == mip.bytes)
+        })
+    }
+
+    /// Drops a queued entry and its charge; later lookups miss it.
+    fn forget(&mut self, index: usize) {
+        let Some(entry) = self.entries[index].take() else {
+            return;
+        };
+        self.charged -= entry.mip.bytes.capacity();
+        let key = Key::new(entry.mip.bytes.len(), entry.mip.kind, entry.mip.limits);
+        if let Some(indices) = self.keys.get_mut(&key) {
+            indices.retain(|&known| known != index);
+        }
     }
 }
 
@@ -665,6 +691,39 @@ impl TextureMemo {
             plan: Mutex::new(plan),
             completed: Condvar::new(),
         }
+    }
+
+    /// Merges a later plan of the same load: payloads already held keep their
+    /// entry, new ones are admitted within the cap, and queued entries the
+    /// plan no longer names are dropped. Returns, by index of `plan`, the
+    /// entry each newly admitted job runs.
+    pub(crate) fn extend(&self, plan: TexturePlan) -> Vec<Option<usize>> {
+        let mut memo = self.plan.lock().expect("texture prefetch memo poisoned");
+        let guessed = memo.entries.len();
+        let mut wanted = vec![false; guessed];
+        let admitted = plan
+            .entries
+            .into_iter()
+            .map(|entry| {
+                let mip = entry?.mip;
+                if let Some(known) = memo.find(&mip) {
+                    if let Some(wanted) = wanted.get_mut(known) {
+                        *wanted = true;
+                    }
+                    return None;
+                }
+                memo.admit(mip)
+            })
+            .collect();
+        for (index, wanted) in wanted.into_iter().enumerate() {
+            let queued = memo.entries[index]
+                .as_ref()
+                .is_some_and(|entry| matches!(entry.state, State::Queued));
+            if !wanted && queued {
+                memo.forget(index);
+            }
+        }
+        admitted
     }
 
     pub(crate) fn start(&self, index: usize, pool_size: usize) -> Option<DecodeJob> {
@@ -1105,6 +1164,59 @@ mod tests {
             panic!("the admitted PNG must decode");
         };
         assert_eq!(decoded.image.rgba.len(), rgba8);
+    }
+
+    #[test]
+    fn extension_keeps_exact_payloads_admits_new_ones_and_forgets_dropped_guesses() {
+        static BUDGET: DecodeBudget = DecodeBudget::new(PREFETCH_BYTES);
+        let limits = Limits::default();
+        let mip = |bytes: &[u8]| MipZero {
+            bytes: bytes.to_vec(),
+            kind: 13,
+            extent: [4, 4],
+            decode_peak: 64,
+            limits,
+            before_decode: None,
+        };
+        let plan = |payloads: &[&[u8]]| {
+            let mut plan = TexturePlan::new(PREFETCH_BYTES);
+            plan.decode_budget = &BUDGET;
+            for payload in payloads {
+                plan.push(mip(payload)).unwrap();
+            }
+            plan
+        };
+        let kept: &[u8] = b"kept payload";
+        let dropped: &[u8] = b"guessed only";
+        // Same length, kind and limits as `kept`, different bytes.
+        let lookalike: &[u8] = b"kept PAYLOAD";
+        assert_eq!(lookalike.len(), kept.len());
+
+        let memo = TextureMemo::new(plan(&[kept, dropped]));
+        let charged = |memo: &TextureMemo| memo.plan.lock().unwrap().charged;
+        assert_eq!(charged(&memo), kept.len() + dropped.len());
+        let admitted = memo.extend(plan(&[kept, lookalike]));
+        assert_eq!(
+            admitted,
+            [None, Some(2)],
+            "the held payload adds no job; the lookalike is a new entry"
+        );
+        let held = memo.plan.lock().unwrap();
+        assert!(
+            held.entries[0].is_some(),
+            "the guessed payload keeps its entry"
+        );
+        assert!(held.entries[1].is_none(), "the dropped guess is forgotten");
+        assert_eq!(held.find(&mip(lookalike)), Some(2));
+        assert_eq!(held.find(&mip(dropped)), None);
+        drop(held);
+        assert_eq!(
+            charged(&memo),
+            kept.len() + lookalike.len(),
+            "the dropped guess returns its charge"
+        );
+        assert!(memo.start(1, 1).is_none(), "a forgotten entry never starts");
+        assert!(memo.start(0, 1).is_some());
     }
 
     #[test]

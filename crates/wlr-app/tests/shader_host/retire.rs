@@ -41,7 +41,7 @@ impl ShaderWorkerCleanup for ConfirmsRetirement {
 
 fn load_error_after_pool_retirement(load: ContentError) -> ContentError {
     let attempts = Arc::new(AtomicUsize::new(0));
-    let result = with_pool_retirement(
+    let result = with_pool_retirement::<()>(
         Err(load),
         Err(Box::new(ConfirmsRetirement(Arc::clone(&attempts)))),
     );
@@ -100,7 +100,7 @@ fn prefetch_cleanup_preserves_the_load_error_with_or_without_idle_pool_cleanup()
             })),
         };
         let result = retire_preparation(
-            with_pool_retirement(Err(load), pool_retirement),
+            with_pool_retirement::<()>(Err(load), pool_retirement),
             None,
             &wlr_platform::StopToken::default(),
             Duration::ZERO,
@@ -177,7 +177,7 @@ fn an_unconfirmed_cleanup_ends_the_wait_reported_and_retained() {
     thread::spawn(move || {
         let stop = wlr_platform::StopToken::default();
         let result = retire_preparation(
-            with_pool_retirement(Err(unconfirmed), Ok(())),
+            with_pool_retirement::<()>(Err(unconfirmed), Ok(())),
             Some(&control),
             &stop,
             Duration::from_millis(200),

@@ -13,7 +13,10 @@ use wlr_content::{
     shader::worker::{CleanupError, ShaderWorkerCleanup},
 };
 
-use crate::{manager::WorkerControl, trusted_worker::Executable};
+use crate::{
+    manager::{ContentPreparation, WorkerControl},
+    trusted_worker::Executable,
+};
 
 /// Loads a live scene with the default budget and records the image each
 /// scene object produced (for user-property changes in place).
@@ -61,21 +64,42 @@ pub(crate) fn load_scene_with_budget(
     })
 }
 
+/// How long a scene load may run once its inputs are known.
+pub(crate) const LOAD_LIMIT: Duration = Duration::from_secs(30);
+
 /// Reuses one trusted executable, bounded preparation and owned retirement path.
-pub(crate) fn prepare_scene(
+pub(crate) fn prepare_scene<T>(
     worker: &Path,
     stop: &wlr_platform::StopToken,
     control: Option<&WorkerControl>,
-    load: impl FnOnce(
-        &wlr_content::SceneLoadOptions<'_>,
-    ) -> std::result::Result<wlr_content::Scene, wlr_content::ContentError>,
-) -> Result<Option<wlr_content::Scene>> {
+    load: impl FnOnce(&wlr_content::SceneLoadOptions<'_>) -> std::result::Result<T, ContentError>,
+) -> Result<Option<T>> {
+    prepare_scene_until(
+        worker,
+        stop,
+        control,
+        ContentPreparation::Scene,
+        Instant::now() + LOAD_LIMIT,
+        load,
+    )
+}
+
+/// [`prepare_scene`] whose preparation, and every shader request in it,
+/// ends at `deadline`; `preparation` tells the manager what runs in it.
+pub(crate) fn prepare_scene_until<T>(
+    worker: &Path,
+    stop: &wlr_platform::StopToken,
+    control: Option<&WorkerControl>,
+    preparation: ContentPreparation,
+    deadline: Instant,
+    load: impl FnOnce(&wlr_content::SceneLoadOptions<'_>) -> std::result::Result<T, ContentError>,
+) -> Result<Option<T>> {
     if stop.is_stopped() {
         return Ok(None);
     }
     let executable = Executable::open(worker).context("pinning trusted shader worker")?;
     if let Some(control) = control
-        && let Err(error) = control.content_preparing()
+        && let Err(error) = control.content_preparing(preparation)
     {
         control.content_retired(); // No child was authorized after a failed notification.
         return Err(error);
@@ -85,7 +109,7 @@ pub(crate) fn prepare_scene(
     let launcher = wlr_shader_worker::ShaderWorkerLauncher::new(executable.path());
     let options = wlr_content::SceneLoadOptions {
         shader_host: &launcher,
-        deadline: Instant::now() + Duration::from_secs(30),
+        deadline,
         cancel: &cancel,
     };
     let result = load(&options);
@@ -104,7 +128,7 @@ pub(crate) fn prepare_scene(
 
 /// How long a preparation retries an unconfirmed shader worker retirement
 /// before it fails with the owner retained.
-const RETIRE_WAIT: Duration = Duration::from_secs(5);
+pub(crate) const RETIRE_WAIT: Duration = Duration::from_secs(5);
 
 /// Shader worker owners whose retirement stayed unconfirmed past
 /// [`RETIRE_WAIT`]. Dropping one is not a retirement, so they are kept for the
@@ -183,12 +207,12 @@ fn with_pool_retirement<T>(
 /// load error when available, or reports an ordinary retirement failure.
 /// If retirement remains unconfirmed, the owner stays in [`UNCONFIRMED`]
 /// and the outer error reports that recovery is still pending.
-fn retire_preparation(
-    result: PreparationResult<wlr_content::Scene>,
+fn retire_preparation<T>(
+    result: PreparationResult<T>,
     control: Option<&WorkerControl>,
     stop: &wlr_platform::StopToken,
     wait: Duration,
-) -> Result<Result<wlr_content::Scene, ContentError>> {
+) -> Result<Result<T, ContentError>> {
     let (asset, reason, mut cleanup, load_error) = match result {
         PreparationResult::Retired(result) => return Ok(result),
         PreparationResult::CleanupUnconfirmed {
@@ -240,3 +264,7 @@ mod tests;
 #[cfg(test)]
 #[path = "../tests/shader_host/retire.rs"]
 mod retire_tests;
+
+#[cfg(test)]
+#[path = "../tests/shader_host/script_init.rs"]
+mod script_init_tests;

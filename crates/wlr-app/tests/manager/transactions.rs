@@ -212,8 +212,12 @@ fn cpu_content_work_is_dirty_before_spawn_and_unknown_cleanup_is_not_terminal() 
         wlr_platform::StopToken::default(),
     )
     .unwrap();
-    control.content_preparing().unwrap();
-    assert_eq!(events.try_recv().unwrap()["event"], "preparing-content");
+    control
+        .content_preparing(crate::manager::ContentPreparation::Scene)
+        .unwrap();
+    let event = events.try_recv().unwrap();
+    assert_eq!(event["event"], "preparing-content");
+    assert_eq!(event["preparation"], "scene");
     assert!(
         !control
             .0
@@ -300,7 +304,9 @@ fn unfinished_cpu_content_scope_cannot_emit_clean_even_without_a_gpu() {
         wlr_platform::StopToken::default(),
     )
     .unwrap();
-    control.content_preparing().unwrap();
+    control
+        .content_preparing(crate::manager::ContentPreparation::Scene)
+        .unwrap();
     events.try_recv().unwrap();
     control
         .finish(&Err(anyhow::anyhow!("unreconciled CPU owner")))

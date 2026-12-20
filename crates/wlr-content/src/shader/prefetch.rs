@@ -175,9 +175,37 @@ impl Plan {
         let Some(options) = options.filter(|_| helpers.is_enabled()) else {
             return with_loader_memo(None, || load(options));
         };
+        self.run(options, helpers, true, |options, _| load(Some(options)))
+    }
+
+    /// Opens the pool on this plan while the rest of the load is unknown.
+    /// Helpers that run out of jobs wait until `load` calls
+    /// [`Extension::extend`] or returns.
+    pub(crate) fn load_extendable<T>(
+        self,
+        options: &SceneLoadOptions<'_>,
+        helpers: Helpers,
+        load: impl FnOnce(&SceneLoadOptions<'_>, &Extension<'_>) -> Result<T, ContentError>,
+    ) -> Result<T, ContentError> {
+        self.run(options, helpers, false, load)
+    }
+
+    fn run<T>(
+        self,
+        options: &SceneLoadOptions<'_>,
+        helpers: Helpers,
+        sealed: bool,
+        load: impl FnOnce(&SceneLoadOptions<'_>, &Extension<'_>) -> Result<T, ContentError>,
+    ) -> Result<T, ContentError> {
         let pool_size = helpers.count;
-        let threads = pool_size.min(self.jobs.len());
-        let host = PrefetchHost::new(options, self);
+        // An open plan may still grow, so it gets every helper.
+        let threads = if sealed {
+            pool_size.min(self.jobs.len())
+        } else {
+            pool_size
+        };
+        let host = PrefetchHost::new(options, self, sealed);
+        load_trace::mark("scene-prefetch-begin");
         let result = thread::scope(|scope| {
             let _finish = FinishOnDrop(&host);
             for _ in 0..threads {
@@ -200,9 +228,22 @@ impl Plan {
                 deadline: options.deadline,
                 cancel: options.cancel,
             };
-            with_loader_memo(Some(&host.textures), || load(Some(&options)))
+            let extension = Extension(&host);
+            with_loader_memo(Some(&host.textures), || load(&options, &extension))
         });
         host.reconcile(result)
+    }
+}
+
+/// The open pool of a load whose full plan is known only part-way through.
+pub(crate) struct Extension<'a>(&'a PrefetchHost<'a>);
+
+impl Extension<'_> {
+    /// Adds the requests and textures of `plan` that the pool does not hold
+    /// yet, drops queued guesses the plan no longer asks for, and seals the
+    /// pool: helpers then stop once the jobs run out.
+    pub(crate) fn extend(&self, plan: Plan) {
+        self.0.extend(plan);
     }
 }
 
@@ -232,16 +273,19 @@ enum ClaimedJob {
 }
 
 struct Memo {
+    keys: HashMap<Box<[u8]>, usize>,
     entries: Vec<Entry>,
+    jobs: Vec<Job>,
     next: usize,
+    /// No extension will add jobs: a helper without a job leaves instead of
+    /// waiting. Independent of `finished`, which ends the pool at any point.
+    sealed: bool,
     budget: MemoBudget,
     compiles: HashMap<Box<[u8]>, Arc<CompileResponse>>,
 }
 
 struct PrefetchHost<'a> {
     options: &'a SceneLoadOptions<'a>,
-    keys: HashMap<Box<[u8]>, usize>,
-    jobs: Vec<Job>,
     memo: Mutex<Memo>,
     textures: Arc<TextureMemo>,
     completed: Condvar,
@@ -252,20 +296,25 @@ struct FinishOnDrop<'a, 'host>(&'a PrefetchHost<'host>);
 
 impl Drop for FinishOnDrop<'_, '_> {
     fn drop(&mut self) {
+        // Under the memo lock, so a helper between its check and its wait
+        // cannot miss the wakeup. A poisoned lock still excludes that helper.
+        let guard = self.0.memo.lock();
         self.0.finished.store(true, Relaxed);
+        drop(guard);
         self.0.completed.notify_all();
     }
 }
 
 impl<'a> PrefetchHost<'a> {
-    fn new(options: &'a SceneLoadOptions<'a>, plan: Plan) -> Self {
+    fn new(options: &'a SceneLoadOptions<'a>, plan: Plan, sealed: bool) -> Self {
         Self {
             options,
-            keys: plan.keys,
-            jobs: plan.jobs,
             memo: Mutex::new(Memo {
+                keys: plan.keys,
                 entries: plan.entries,
+                jobs: plan.jobs,
                 next: 0,
+                sealed,
                 budget: plan.budget,
                 compiles: HashMap::new(),
             }),
@@ -278,7 +327,16 @@ impl<'a> PrefetchHost<'a> {
     fn next_job(&self, pool_size: usize) -> Option<ClaimedJob> {
         let mut memo = self.memo.lock().expect("shader prefetch memo poisoned");
         while !self.finished.load(Relaxed) {
-            let job = *self.jobs.get(memo.next)?;
+            let Some(&job) = memo.jobs.get(memo.next) else {
+                if memo.sealed {
+                    return None;
+                }
+                memo = self
+                    .completed
+                    .wait(memo)
+                    .expect("shader prefetch memo poisoned while waiting for the full plan");
+                continue;
+            };
             memo.next += 1;
             match job {
                 Job::Request(index) => {
@@ -299,6 +357,67 @@ impl<'a> PrefetchHost<'a> {
             }
         }
         None
+    }
+
+    fn extend(&self, plan: Plan) {
+        let Plan {
+            keys,
+            entries,
+            textures,
+            jobs,
+            budget: _,
+        } = plan;
+        let textures = self.textures.extend(textures);
+        let mut plan_keys = vec![None; entries.len()];
+        for (key, index) in keys {
+            plan_keys[index] = Some(key);
+        }
+        let mut entries: Vec<Option<Entry>> = entries.into_iter().map(Some).collect();
+        let mut memo = self.memo.lock().expect("shader prefetch memo poisoned");
+        let guessed = memo.entries.len();
+        let mut wanted = vec![false; guessed];
+        let Memo {
+            keys: known,
+            entries: known_entries,
+            jobs: known_jobs,
+            budget,
+            ..
+        } = &mut *memo;
+        for job in jobs {
+            match job {
+                Job::Request(index) => {
+                    let (Some(key), Some(entry)) = (plan_keys[index].take(), entries[index].take())
+                    else {
+                        continue;
+                    };
+                    if let Some(&known) = known.get(&key) {
+                        // The guess already holds this exact request.
+                        if let Some(wanted) = wanted.get_mut(known) {
+                            *wanted = true;
+                        }
+                    } else if budget.reserve(key.len()) {
+                        known.insert(key, known_entries.len());
+                        known_jobs.push(Job::Request(known_entries.len()));
+                        known_entries.push(entry);
+                    }
+                }
+                Job::Texture(index) => {
+                    if let Some(Some(index)) = textures.get(index) {
+                        known_jobs.push(Job::Texture(*index));
+                    }
+                }
+            }
+        }
+        for (entry, wanted) in known_entries.iter_mut().zip(wanted) {
+            if !wanted && matches!(entry, Entry::Queued(_)) {
+                // A guess the load will not ask for: helpers skip it, and a
+                // loader that asks anyway runs it itself.
+                *entry = Entry::DoneFailed;
+            }
+        }
+        memo.sealed = true;
+        drop(memo);
+        self.completed.notify_all();
     }
 
     fn complete(&self, index: usize, entry: Entry) {
@@ -491,10 +610,10 @@ impl ShaderCompileHost for PrefetchHost<'_> {
         if matches!(request, CompileRequest::Compile { .. }) {
             return self.compile(request, deadline, cancel);
         }
-        let Some(&index) = serde_json::to_vec(request)
-            .ok()
-            .and_then(|key| self.keys.get(key.as_slice()))
-        else {
+        let key = serde_json::to_vec(request).ok();
+        let mut memo = self.memo.lock().expect("shader prefetch memo poisoned");
+        let Some(index) = key.and_then(|key| memo.keys.get(key.as_slice()).copied()) else {
+            drop(memo);
             if matches!(request, CompileRequest::Compare(_)) {
                 // An unplanned comparison still shares one answer per load.
                 return self.compile(request, deadline, cancel);
@@ -502,7 +621,6 @@ impl ShaderCompileHost for PrefetchHost<'_> {
             load_trace::count(Phase::ShaderPrefetchMiss);
             return transact();
         };
-        let mut memo = self.memo.lock().expect("shader prefetch memo poisoned");
         if matches!(memo.entries[index], Entry::Running) {
             let _trace = load_trace::span(Phase::ShaderPrefetchWait);
             memo = self

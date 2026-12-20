@@ -6578,7 +6578,8 @@ impl Server {
                 "preparing-content" if worker.stage == Stage::Waiting => {
                     worker.stage = Stage::Content;
                     worker.preflight = preflight(event)?;
-                    worker.deadline = Some(now + Duration::from_secs(30));
+                    let preparation = crate::manager::ContentPreparation::from_event(event)?;
+                    worker.deadline = Some(now + preparation.limit());
                 }
                 "preparing-source" if worker.stage == Stage::Waiting => {
                     worker.stage = Stage::Preparing;

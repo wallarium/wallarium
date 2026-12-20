@@ -511,6 +511,7 @@ impl SceneScriptPlan {
             crate::scene::ScriptLoad {
                 applied: &applied,
                 validate_hidden: None,
+                pool: None,
             },
             None,
         )?;

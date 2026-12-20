@@ -59,6 +59,46 @@ pub(crate) fn bounded_problem(code: ProblemCode, reason: &str) -> Problem {
 
 const PREPARE_LIMIT: Duration = Duration::from_secs(30);
 
+/// What a worker runs between `preparing-content` and its result. The
+/// manager bounds the Content stage by its own limit for each kind, above
+/// the worker's limits so the worker reports the reason (decision
+/// `scenescript/init-inside-content-preparation`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ContentPreparation {
+    /// A scene load.
+    Scene,
+    /// A SceneScript `init`, then the scene load.
+    Scripted,
+}
+
+impl ContentPreparation {
+    fn wire(self) -> &'static str {
+        match self {
+            Self::Scene => "scene",
+            Self::Scripted => "scripted",
+        }
+    }
+
+    pub(crate) fn from_event(event: &Value) -> Result<Self> {
+        match event["preparation"].as_str() {
+            Some("scene") => Ok(Self::Scene),
+            Some("scripted") => Ok(Self::Scripted),
+            _ => anyhow::bail!("invalid content preparation kind"),
+        }
+    }
+
+    /// The Content stage limit of this kind.
+    pub(crate) fn limit(self) -> Duration {
+        match self {
+            Self::Scene => Duration::from_secs(30),
+            Self::Scripted => crate::scene_script_live::PREPARE_DEADLINE
+                .saturating_add(crate::shader_host::LOAD_LIMIT)
+                .saturating_add(crate::shader_host::RETIRE_WAIT)
+                .saturating_add(Duration::from_secs(5)),
+        }
+    }
+}
+
 pub(crate) fn worker_prepare_limit(kind: Option<wlr_content::ProjectKind>) -> Duration {
     if kind == Some(wlr_content::ProjectKind::Web) {
         // A Web candidate can spend a full startup attempt on each profile.
@@ -2091,7 +2131,7 @@ impl WorkerControl {
         self.emit(json!({"event":"preparing-source"}))
     }
 
-    pub fn content_preparing(&self) -> Result<()> {
+    pub fn content_preparing(&self, preparation: ContentPreparation) -> Result<()> {
         let _transition = self
             .0
             .transition
@@ -2099,7 +2139,7 @@ impl WorkerControl {
             .expect("worker transition lock poisoned");
         self.0.owned_work_started.store(true, Ordering::Release);
         self.0.cleanup_clean.store(false, Ordering::Release);
-        self.emit(json!({"event":"preparing-content","preflight":"scene CPU content preparation; renderer not started"}))
+        self.emit(json!({"event":"preparing-content","preflight":"scene CPU content preparation; renderer not started","preparation":preparation.wire()}))
     }
 
     pub fn content_retired(&self) {
