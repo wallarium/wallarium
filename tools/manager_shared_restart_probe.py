@@ -15,13 +15,17 @@ own manager and checked to sit in this probe's unit cgroup. Checks:
   4. `manager stop` during the backoff cancels the pending restart.
 
 With --web the same steps run over a Web group (default project
-fixtures/web/general-fps; install.json names the CEF helper of --bin-dir and
-the --cef-runtime directory): while the group shows, the unit holds exactly one
-browser process (wlr-cef-helper without --type=), in a `web-*` scope of the
-unit and not in the group root's cgroup; after the final stop no helper and no
-`web-*` scope is left (decision `shared/web-groups`). With --independent
-(`manager.shared_processes` off) the two outputs show in separate processes,
-each with its own browser in its own `web-*` scope, and stop cleanly.
+fixtures/web/cadence/static, a plain page; install.json names the CEF helper of
+--bin-dir and the --cef-runtime directory): while the group shows, the unit
+holds exactly one browser process (wlr-cef-helper without --type=), in a
+`web-*` scope of the unit; the group root lies outside every `web-*` scope and
+the browser is not in or under the root's cgroup (decision
+`web/browser-scope-at-registration`: a Web generation's scope holds its browser,
+not its root); after the final stop no helper and no `web-*` scope is left
+(decision `shared/web-groups`). With --independent (`manager.shared_processes`
+off) the two outputs show in separate processes, each with its own browser in
+its own `web-*` scope, and stop cleanly. The roots of Web processes are not in a
+scope of their own, so two roots may share one cgroup (the manager's).
 """
 import argparse
 import json
@@ -38,7 +42,7 @@ from cef_ab import argv_of  # noqa: E402
 from cef_roles import role  # noqa: E402
 
 OUTPUTS = ["Virtual-0", "Virtual-1"]
-WEB_PROJECT = manager_unit.ROOT / "fixtures/web/general-fps"
+WEB_PROJECT = manager_unit.ROOT / "fixtures/web/cadence/static"
 CEF_HELPER = "wlr-cef-helper"
 CGROUP_ROOT = Path("/sys/fs/cgroup")
 
@@ -113,8 +117,8 @@ def web_scope(group):
 
 
 def check_browsers(unit, expected):
-    """`expected` browsers, each in its own `web-*` scope and outside the cgroups of the
-    worker roots."""
+    """`expected` browsers, each in its own `web-*` scope; the worker roots outside every
+    `web-*` scope and no browser in or under a root's cgroup."""
     groups = unit_cgroups(unit)
     found = browsers(groups)
     roots = worker_roots(groups)
@@ -123,12 +127,15 @@ def check_browsers(unit, expected):
     scopes = {pid: web_scope(group) for pid, group in found.items()}
     require(all(scopes.values()), f"a browser outside a web-* scope: {found}")
     require(len(set(scopes.values())) == expected, f"browsers share a web-* scope: {found}")
-    root_groups = [group for group, pids in groups.items() if set(pids) & set(roots)]
-    require(len(root_groups) == len(set(roots)), f"process roots {roots} not found in the unit")
+    root_groups = {group for group, pids in groups.items() if set(pids) & set(roots)}
+    require(not any(web_scope(group) for group in root_groups),
+            f"a process root inside a web-* scope: {sorted(map(str, root_groups))}")
     for pid, group in found.items():
         require(not any(group == root or root in group.parents for root in root_groups),
                 f"browser {pid} in {group} sits under a process root's cgroup")
-    return {str(pid): str(group) for pid, group in found.items()}
+    return {"browsers": {str(pid): str(group) for pid, group in found.items()},
+            "roots": {str(pid): str(group) for group, pids in groups.items()
+                      for pid in pids if pid in roots}}
 
 
 def check_web_gone(unit):
@@ -194,7 +201,7 @@ def main():
                 status = wait(separate, options.active_timeout,
                               "separate processes Active on both outputs")
                 step("active", processes=[process(status, name) for name in OUTPUTS])
-                step("browsers", browsers=check_browsers(unit, 2))
+                step("browsers", **check_browsers(unit, 2))
                 stop = unit.cli("stop")
                 require(stop.returncode == 0, f"stop failed: {stop.stderr}")
                 check_web_gone(unit)
@@ -206,7 +213,7 @@ def main():
             if options.web:
                 require(worker_roots(unit_cgroups(unit)) == [root_pid(status, OUTPUTS[0])],
                         "the group root is not the unit's only worker")
-                step("browsers", browsers=check_browsers(unit, 1))
+                step("browsers", **check_browsers(unit, 1))
 
             # 1-2. Crash until the limit; each restart waits at least its backoff.
             for failure, delay in [(1, 1), (2, 2), (3, 4), (4, 8)]:
