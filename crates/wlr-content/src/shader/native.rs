@@ -9,7 +9,7 @@ use std::collections::BTreeMap;
 
 use serde_json::Value;
 
-use super::model::SourceProgram;
+use super::model::{Comparison, SourceProgram};
 use crate::{ContentError, SceneLoadOptions, assets::Assets, invalid, scene::check_preparation};
 
 /// A shader with a native renderer path.
@@ -19,6 +19,37 @@ pub(crate) enum NativeShader {
     Particle,
     /// A solid layer; one with zero alpha needs no draw at all.
     Solid,
+}
+
+/// What [`NativeShader::check`] needs before its answer.
+pub(crate) enum NativeRequest {
+    /// The sources alone decide.
+    Settled(NativeMatch),
+    /// The worker must compare the computations.
+    Compare(Box<Comparison>),
+}
+
+impl NativeRequest {
+    /// Runs the comparison, if one is needed, with the options it was built with.
+    pub(crate) fn settle(
+        self,
+        options: Option<&SceneLoadOptions<'_>>,
+    ) -> Result<NativeMatch, ContentError> {
+        let Comparison {
+            supplied,
+            reference,
+        } = match self {
+            Self::Settled(answer) => return Ok(answer),
+            Self::Compare(comparison) => *comparison,
+        };
+        let options = options.expect("a comparison is built only with load options");
+        Ok(
+            match super::worker::compare_owned(supplied, reference, options)? {
+                Ok(()) => NativeMatch::Same,
+                Err(difference) => NativeMatch::Different(difference.to_string()),
+            },
+        )
+    }
 }
 
 /// Answer of [`NativeShader::check`].
@@ -68,6 +99,21 @@ impl NativeShader {
         textures: &BTreeMap<u32, String>,
         options: Option<&SceneLoadOptions<'_>>,
     ) -> Result<NativeMatch, ContentError> {
+        self.request(assets, name, combos, textures, options)?
+            .settle(options)
+    }
+
+    /// Answers [`check`](Self::check) from the sources alone, or builds the exact
+    /// comparison it sends to the shader worker. The scene prefetch plans the
+    /// same request ahead of the loader.
+    pub(crate) fn request(
+        self,
+        assets: &Assets,
+        name: &str,
+        combos: &BTreeMap<String, &Value>,
+        textures: &BTreeMap<u32, String>,
+        options: Option<&SceneLoadOptions<'_>>,
+    ) -> Result<NativeRequest, ContentError> {
         let [vertex, fragment] = ["vert", "frag"].map(|stage| format!("shaders/{name}.{stage}"));
         let read = |path: &str| {
             check_preparation(options, path)?;
@@ -81,17 +127,17 @@ impl NativeShader {
             std::str::from_utf8(&bytes).is_ok_and(|source| source.lines().eq(reference.lines()))
         };
         if same(read(&vertex)?, reference[0]) && same(read(&fragment)?, reference[1]) {
-            return Ok(NativeMatch::Same);
+            return Ok(NativeRequest::Settled(NativeMatch::Same));
         }
         let Some(options) = options else {
-            return Ok(NativeMatch::Unverified);
+            return Ok(NativeRequest::Settled(NativeMatch::Unverified));
         };
         let mut values = BTreeMap::new();
         for (combo, value) in combos {
             let Some(value) = value.as_i64().and_then(|value| i32::try_from(value).ok()) else {
-                return Ok(NativeMatch::Different(format!(
+                return Ok(NativeRequest::Settled(NativeMatch::Different(format!(
                     "combo {combo} is not an integer"
-                )));
+                ))));
             };
             values.insert(combo.clone(), value);
         }
@@ -116,15 +162,10 @@ impl NativeShader {
             closure,
             scripted_constants: std::collections::BTreeSet::new(),
         };
-        let answer = super::worker::compare_owned(
-            program(sources, textures.clone(), closure),
-            program(reference.map(str::to_owned), referenced, Vec::new()),
-            options,
-        )?;
-        Ok(match answer {
-            Ok(()) => NativeMatch::Same,
-            Err(difference) => NativeMatch::Different(difference.to_string()),
-        })
+        Ok(NativeRequest::Compare(Box::new(Comparison {
+            supplied: program(sources, textures.clone(), closure),
+            reference: program(reference.map(str::to_owned), referenced, Vec::new()),
+        })))
     }
 }
 

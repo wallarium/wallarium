@@ -110,8 +110,7 @@ impl Assets {
     }
 
     /// Strict variant of [`Self::media_range_optional`]: absence is an error.
-    #[cfg(test)]
-    pub fn media_range(&self, name: &str) -> Result<OwnedMediaRange, ContentError> {
+    pub(crate) fn media_range(&self, name: &str) -> Result<OwnedMediaRange, ContentError> {
         self.media_range_optional(name)?.ok_or_else(|| {
             invalid(
                 name,

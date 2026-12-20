@@ -22,7 +22,11 @@ fn helper_count_uses_worker_cpus_or_available_parallelism() {
 }
 
 fn request(label: &str) -> CompileRequest {
-    CompileRequest::Prepare(SourceProgram {
+    CompileRequest::Prepare(source(label))
+}
+
+fn source(label: &str) -> SourceProgram {
+    SourceProgram {
         label: label.into(),
         vertex: String::new(),
         fragment: String::new(),
@@ -34,7 +38,27 @@ fn request(label: &str) -> CompileRequest {
         override_textures: Default::default(),
         closure: Vec::new(),
         scripted_constants: Default::default(),
+    }
+}
+
+fn comparison(label: &str) -> Box<Comparison> {
+    Box::new(Comparison {
+        supplied: source(label),
+        reference: source("reference"),
     })
+}
+
+fn compare(label: &str) -> CompileRequest {
+    CompileRequest::Compare(comparison(label))
+}
+
+/// The response of the request's own kind.
+fn answer(request: &CompileRequest, detail: &str) -> CompileResponse {
+    let error = SpikeError::new("fixture", "probe", detail);
+    match request {
+        CompileRequest::Compare(_) => CompileResponse::Compared(Err(error)),
+        _ => CompileResponse::Prepared(Err(error)),
+    }
 }
 
 fn plan(labels: &[&str]) -> Plan {
@@ -87,6 +111,7 @@ struct Probe {
 }
 
 enum Speculative {
+    Answered,
     Failed,
     Unconfirmed(Arc<AtomicUsize>),
 }
@@ -106,7 +131,7 @@ impl Probe {
 impl ShaderCompileHost for Probe {
     fn transact(
         &self,
-        _: &CompileRequest,
+        request: &CompileRequest,
         deadline: Instant,
         cancel: &dyn Fn() -> bool,
     ) -> Result<CompileResponse, ShaderHostError> {
@@ -116,18 +141,18 @@ impl ShaderCompileHost for Probe {
                 .loader_deadline
                 .lock()
                 .expect("fixture deadline poisoned") = Some(deadline);
-            return Ok(CompileResponse::Prepared(Err(SpikeError::new(
-                "fixture",
-                "loader",
+            return Ok(answer(
+                request,
                 if cancel() {
                     "loader cancel"
                 } else {
                     "loader result"
                 },
-            ))));
+            ));
         }
         self.worker_calls.fetch_add(1, Relaxed);
         match &self.speculative {
+            Speculative::Answered => Ok(answer(request, "pool result")),
             Speculative::Failed => Err(ShaderHostError::Failed("speculative failure".into())),
             Speculative::Unconfirmed(retired) => Err(ShaderHostError::CleanupUnconfirmed {
                 reason: "speculative cleanup".into(),
@@ -210,6 +235,84 @@ fn unconfirmed_result_transfers_its_owner_without_retrying_prepare() {
     assert_eq!(reason, "speculative cleanup");
     assert_eq!(inner.loader_calls.load(Relaxed), 0);
     assert!(host.reconcile(Ok(())).is_ok());
+    cleanup.retry_retire(options.deadline).unwrap();
+    assert_eq!(retired.load(Relaxed), 1);
+}
+
+#[test]
+fn planned_compare_is_served_from_the_pool() {
+    let inner = Probe::new(Speculative::Answered);
+    let options = options(&inner);
+    let mut plan = Plan::default();
+    assert!(plan.push_compare(comparison("particle")));
+    let host = PrefetchHost::new(&options, plan);
+    run_worker(&host);
+    assert!(matches!(
+        host.transact(&compare("particle"), options.deadline, options.cancel),
+        Ok(CompileResponse::Compared(Err(error))) if error.detail == "pool result"
+    ));
+    assert_eq!(inner.worker_calls.load(Relaxed), 1);
+    assert_eq!(inner.loader_calls.load(Relaxed), 0);
+}
+
+#[test]
+fn identical_compares_are_planned_once() {
+    let inner = Probe::new(Speculative::Answered);
+    let options = options(&inner);
+    let mut plan = Plan::default();
+    assert!(plan.push_compare(comparison("particle")));
+    assert!(plan.push_compare(comparison("particle")));
+    assert_eq!(plan.jobs.len(), 1);
+    let host = PrefetchHost::new(&options, plan);
+    run_worker(&host);
+    for _ in 0..2 {
+        host.transact(&compare("particle"), options.deadline, options.cancel)
+            .unwrap();
+    }
+    assert_eq!(inner.worker_calls.load(Relaxed), 1);
+    assert_eq!(inner.loader_calls.load(Relaxed), 0);
+}
+
+#[test]
+fn failed_compare_speculation_retries_with_the_loader_cancel_and_deadline() {
+    let inner = Probe::new(Speculative::Failed);
+    let options = options(&inner);
+    let mut plan = Plan::default();
+    assert!(plan.push_compare(comparison("particle")));
+    let host = PrefetchHost::new(&options, plan);
+    run_worker(&host);
+    let deadline = Instant::now() + Duration::from_secs(2);
+    assert!(matches!(
+        host.transact(&compare("particle"), deadline, &|| true),
+        Ok(CompileResponse::Compared(Err(error))) if error.detail == "loader cancel"
+    ));
+    assert_eq!(
+        *inner
+            .loader_deadline
+            .lock()
+            .expect("fixture deadline poisoned"),
+        Some(deadline)
+    );
+    assert_eq!(inner.loader_calls.load(Relaxed), 1);
+    assert_eq!(inner.worker_calls.load(Relaxed), 1);
+}
+
+#[test]
+fn unconfirmed_compare_hands_its_owner_on_under_the_supplied_label() {
+    let retired = Arc::new(AtomicUsize::new(0));
+    let inner = Probe::new(Speculative::Unconfirmed(Arc::clone(&retired)));
+    let options = options(&inner);
+    let mut plan = Plan::default();
+    assert!(plan.push_compare(comparison("shaders/genericparticle")));
+    let host = PrefetchHost::new(&options, plan);
+    run_worker(&host);
+    let Err(ContentError::ShaderWorkerCleanupUnconfirmed {
+        asset, mut cleanup, ..
+    }) = host.reconcile(Ok(()))
+    else {
+        panic!("an unconsumed owner prevents a clean return");
+    };
+    assert_eq!(asset, "shaders/genericparticle");
     cleanup.retry_retire(options.deadline).unwrap();
     assert_eq!(retired.load(Relaxed), 1);
 }

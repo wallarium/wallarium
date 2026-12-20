@@ -1,4 +1,4 @@
-//! Scene-scoped worker pool for exact Prepare requests and embedded TEX mips.
+//! Scene-scoped worker pool for exact Prepare and Compare requests and embedded TEX mips.
 
 use std::cell::Cell;
 use std::collections::{HashMap, hash_map::Entry as MapEntry};
@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 
 use wlr_cpu::WorkerSet;
 
-use super::model::{CompileRequest, CompileResponse, SourceProgram};
+use super::model::{Comparison, CompileRequest, CompileResponse, SourceProgram};
 use super::worker::{
     CleanupError, PROGRAM_SECONDS, ShaderCompileHost, ShaderHostError, ShaderWorkerCleanup,
 };
@@ -136,7 +136,15 @@ impl Plan {
 
     /// Returns false when the plan has reached its byte budget.
     pub(crate) fn push(&mut self, source: SourceProgram) -> bool {
-        let request = CompileRequest::Prepare(source);
+        self.push_request(CompileRequest::Prepare(source))
+    }
+
+    /// Returns false when the plan has reached its byte budget.
+    pub(crate) fn push_compare(&mut self, comparison: Box<Comparison>) -> bool {
+        self.push_request(CompileRequest::Compare(comparison))
+    }
+
+    fn push_request(&mut self, request: CompileRequest) -> bool {
         let Ok(key) = serde_json::to_vec(&request) else {
             return true;
         };
@@ -147,7 +155,7 @@ impl Plan {
             let index = self.entries.len();
             slot.insert(index);
             self.entries.push(Entry::Queued(Box::new(request)));
-            self.jobs.push(Job::Prepare(index));
+            self.jobs.push(Job::Request(index));
         }
         true
     }
@@ -214,12 +222,12 @@ enum Entry {
 
 #[derive(Clone, Copy)]
 enum Job {
-    Prepare(usize),
+    Request(usize),
     Texture(usize),
 }
 
 enum ClaimedJob {
-    Prepare(usize, Box<CompileRequest>),
+    Request(usize, Box<CompileRequest>),
     Texture(usize, DecodeJob),
 }
 
@@ -273,12 +281,12 @@ impl<'a> PrefetchHost<'a> {
             let job = *self.jobs.get(memo.next)?;
             memo.next += 1;
             match job {
-                Job::Prepare(index) => {
+                Job::Request(index) => {
                     if matches!(memo.entries[index], Entry::Queued(_))
                         && let Entry::Queued(request) =
                             std::mem::replace(&mut memo.entries[index], Entry::Running)
                     {
-                        return Some(ClaimedJob::Prepare(index, request));
+                        return Some(ClaimedJob::Request(index, request));
                     }
                 }
                 Job::Texture(index) => {
@@ -301,7 +309,7 @@ impl<'a> PrefetchHost<'a> {
         self.completed.notify_all();
     }
 
-    fn complete_prepare(
+    fn complete_response(
         &self,
         index: usize,
         response_bytes: Option<usize>,
@@ -323,7 +331,7 @@ impl<'a> PrefetchHost<'a> {
                 break;
             };
             let (index, request) = match job {
-                ClaimedJob::Prepare(index, request) => (index, request),
+                ClaimedJob::Request(index, request) => (index, request),
                 ClaimedJob::Texture(index, job) => {
                     self.textures
                         .run(index, job, self.options.deadline, &cancel);
@@ -344,18 +352,22 @@ impl<'a> PrefetchHost<'a> {
             }));
             let entry = match result {
                 Ok(Ok(response)) => {
-                    self.complete_prepare(index, serialized_response_len(&response), || response);
+                    self.complete_response(index, serialized_response_len(&response), || response);
                     continue;
                 }
                 Ok(Err(ShaderHostError::Failed(_) | ShaderHostError::Unsupported(_))) => {
                     Entry::DoneFailed
                 }
                 Ok(Err(ShaderHostError::CleanupUnconfirmed { reason, cleanup })) => {
-                    let CompileRequest::Prepare(source) = *request else {
-                        unreachable!("the prefetch plan queues only Prepare requests");
+                    let asset = match *request {
+                        CompileRequest::Prepare(source) => source.label,
+                        CompileRequest::Compare(comparison) => comparison.supplied.label,
+                        CompileRequest::Compile { .. } => {
+                            unreachable!("the prefetch plan queues no Compile")
+                        }
                     };
                     Entry::Unconfirmed(Unconfirmed {
-                        asset: source.label,
+                        asset,
                         reason,
                         cleanup,
                     })
@@ -476,16 +488,17 @@ impl ShaderCompileHost for PrefetchHost<'_> {
         cancel: &dyn Fn() -> bool,
     ) -> Result<CompileResponse, ShaderHostError> {
         let transact = || self.options.shader_host.transact(request, deadline, cancel);
-        if matches!(
-            request,
-            CompileRequest::Compile { .. } | CompileRequest::Compare(_)
-        ) {
+        if matches!(request, CompileRequest::Compile { .. }) {
             return self.compile(request, deadline, cancel);
         }
         let Some(&index) = serde_json::to_vec(request)
             .ok()
             .and_then(|key| self.keys.get(key.as_slice()))
         else {
+            if matches!(request, CompileRequest::Compare(_)) {
+                // An unplanned comparison still shares one answer per load.
+                return self.compile(request, deadline, cancel);
+            }
             load_trace::count(Phase::ShaderPrefetchMiss);
             return transact();
         };
@@ -495,7 +508,7 @@ impl ShaderCompileHost for PrefetchHost<'_> {
             memo = self
                 .completed
                 .wait_while(memo, |memo| matches!(memo.entries[index], Entry::Running))
-                .expect("shader prefetch memo poisoned while waiting for Prepare");
+                .expect("shader prefetch memo poisoned while waiting for a planned request");
         }
         match &memo.entries[index] {
             Entry::Queued(_) => {
@@ -504,7 +517,7 @@ impl ShaderCompileHost for PrefetchHost<'_> {
                 let result = transact();
                 match &result {
                     Ok(response) => {
-                        self.complete_prepare(index, serialized_response_len(response), || {
+                        self.complete_response(index, serialized_response_len(response), || {
                             response.clone()
                         })
                     }

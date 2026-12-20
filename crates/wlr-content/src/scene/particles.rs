@@ -7,7 +7,9 @@ use super::{
     range, text, vector,
 };
 use crate::assets::{Assets, validate_name};
-use crate::shader::native::{NativeMatch, NativeShader};
+use crate::particle_atlas::is_spritesheet;
+use crate::shader::model::Comparison;
+use crate::shader::native::{NativeMatch, NativeRequest, NativeShader};
 use crate::{
     BlendMode, ContentError, ParticleAlpha, ParticleAlphaChange, ParticleAlphaComposition,
     ParticleAlphaOscillation, ParticleAngularMotion, ParticleBlend, ParticleColorChange,
@@ -317,6 +319,29 @@ fn check_native_shader(
     system: &ParticleVariant,
     options: Option<&SceneLoadOptions<'_>>,
 ) -> Result<(), ContentError> {
+    let shader = NativeShader::Particle;
+    match native_request(assets, pass, props, asset, system, options)?.settle(options)? {
+        NativeMatch::Same => Ok(()),
+        NativeMatch::Different(difference) => Err(unsupported(
+            asset,
+            format!(
+                "particle shader {} differs from its native implementation ({difference})",
+                shader.name()
+            ),
+        )),
+        NativeMatch::Unverified => Err(unsupported(shader.name(), super::UNVERIFIED_SHADER)),
+    }
+}
+
+/// The request [`check_native_shader`] settles for this system.
+fn native_request(
+    assets: &Assets,
+    pass: &Value,
+    props: &Value,
+    asset: &str,
+    system: &ParticleVariant,
+    options: Option<&SceneLoadOptions<'_>>,
+) -> Result<NativeRequest, ContentError> {
     let textures = crate::shader::input::texture_names(pass, props)
         .map_err(|error| invalid(asset, error.to_string()))?;
     let format = match textures.get(&0) {
@@ -342,17 +367,7 @@ fn check_native_shader(
     }
     combos.insert("TEX0FORMAT".to_owned(), &format);
     let shader = NativeShader::Particle;
-    match shader.check(assets, shader.name(), &combos, &textures, options)? {
-        NativeMatch::Same => Ok(()),
-        NativeMatch::Different(difference) => Err(unsupported(
-            asset,
-            format!(
-                "particle shader {} differs from its native implementation ({difference})",
-                shader.name()
-            ),
-        )),
-        NativeMatch::Unverified => Err(unsupported(shader.name(), super::UNVERIFIED_SHADER)),
-    }
+    shader.request(assets, shader.name(), &combos, &textures, options)
 }
 
 /// What the engine derives from a system when it selects shader combos.
@@ -361,6 +376,19 @@ struct ParticleVariant {
     frame_blend: bool,
     trail: bool,
     refraction: bool,
+}
+
+impl ParticleVariant {
+    /// `flags` of the system definition, `pass` the one material pass.
+    fn new(flags: u32, atlas: bool, trail: bool, pass: &Value) -> Self {
+        Self {
+            atlas,
+            // Flag 2 is "No frame blending".
+            frame_blend: flags & 2 == 0,
+            trail,
+            refraction: requests_refraction(pass),
+        }
+    }
 }
 
 fn atlas_material_state(pass: &Value, asset: &str) -> Result<(), ContentError> {
@@ -636,12 +664,17 @@ fn parse_renderer(renderer: &Value, props: &Value, name: &str) -> Result<Rendere
 /// Whether a material TEX is a spritesheet (flag 4), from its header only.
 fn tex_is_spritesheet(assets: &Assets, texture_name: &str) -> Result<bool, ContentError> {
     let path = format!("materials/{texture_name}.tex");
-    let bytes = assets.read(&path)?;
-    let flags = bytes
-        .get(22..26)
-        .map(|raw| u32::from_le_bytes(raw.try_into().expect("four byte header")))
-        .ok_or_else(|| invalid(&path, "truncated texture header"))?;
-    Ok(flags & 4 != 0)
+    let range = assets.media_range(&path)?;
+    let mut header = [0; 26];
+    let mut filled = 0;
+    while filled < header.len() {
+        let read = range.read_at(filled as u64, &mut header[filled..])?;
+        if read == 0 {
+            break;
+        }
+        filled += read;
+    }
+    is_spritesheet(&header[..filled], &path)
 }
 
 fn refraction_normal(
@@ -1078,18 +1111,10 @@ pub(super) fn load<'a, 'options>(
 ) -> Result<Vec<ParticleSystem>, ContentError> {
     let _trace = crate::load_trace::span(crate::load_trace::Phase::Particles);
     check_preparation(context.options, name)?;
-    let instance = &object["instanceoverride"];
-    if !instance.is_null() && !instance.is_object() {
-        return Err(invalid(
-            name,
-            "particle instanceoverride must be an object or null",
-        ));
-    }
-    // A disabled layer owns no systems or resources. Resolve the same typed
-    // boolean/property wrapper before definition I/O or inactive modifiers.
-    if !boolean(instance.get("enabled"), true, context.props, name)? {
+    if !layer_enabled(object, context.props, name)? {
         return Ok(Vec::new());
     }
+    let instance = &object["instanceoverride"];
     let modifiers = instance_modifiers(instance, context.props, name)?;
     let parallax_depth = if context.parallax_enabled {
         super::parallax_depth(object, context.props, name)?
@@ -1107,6 +1132,19 @@ pub(super) fn load<'a, 'options>(
     loader.visit(object, name, None, None)?;
     validate_event_capacity(&loader.systems, 1, &mut (0u64, 0u64), name)?;
     Ok(loader.systems)
+}
+
+/// A disabled layer owns no systems or resources. Resolves the same typed
+/// boolean/property wrapper before definition I/O or inactive modifiers.
+fn layer_enabled(object: &Value, props: &Value, name: &str) -> Result<bool, ContentError> {
+    let instance = &object["instanceoverride"];
+    if !instance.is_null() && !instance.is_object() {
+        return Err(invalid(
+            name,
+            "particle instanceoverride must be an object or null",
+        ));
+    }
+    boolean(instance.get("enabled"), true, props, name)
 }
 
 // Charge actual concurrent slot products before renderer slot/GPU allocation.
@@ -1316,6 +1354,125 @@ fn validate_trail_basis(
     Ok(())
 }
 
+/// The one renderer of a system definition.
+fn renderer(data: &Value, props: &Value, name: &str) -> Result<Renderer, ContentError> {
+    let default_renderers = [serde_json::json!({"name":"sprite"})];
+    // An absent or empty renderer list means the default sprite (as upstream).
+    let renderers = if data
+        .get("renderer")
+        .is_none_or(|value| value.as_array().is_some_and(Vec::is_empty))
+    {
+        default_renderers.as_slice()
+    } else {
+        array(data, "renderer", name)?
+    };
+    if renderers.len() != 1 {
+        return Err(unsupported(
+            name,
+            "particle renderer requires exactly one renderer",
+        ));
+    }
+    parse_renderer(&renderers[0], props, name)
+}
+
+fn requests_refraction(pass: &Value) -> bool {
+    pass.get("combos")
+        .and_then(Value::as_object)
+        .and_then(|combos| combos.get("REFRACT"))
+        .is_some_and(|value| value.as_i64() != Some(0))
+}
+
+/// Plans the native shader comparisons the particle systems of one scene will
+/// request, in loading order, without decoding textures. Definitions and the
+/// system bound are shared by every layer, as the loader counts them per scene.
+/// A definition the loader would refuse plans nothing below it: the loader reports it.
+pub(super) struct NativePlanner<'a> {
+    assets: &'a Assets,
+    props: &'a Value,
+    options: &'a SceneLoadOptions<'a>,
+    /// A definition reached twice requests the same comparison.
+    visited: Vec<String>,
+    requests: Vec<Comparison>,
+}
+
+impl<'a> NativePlanner<'a> {
+    pub(super) fn new(
+        assets: &'a Assets,
+        props: &'a Value,
+        options: &'a SceneLoadOptions<'a>,
+    ) -> Self {
+        Self {
+            assets,
+            props,
+            options,
+            visited: Vec::new(),
+            requests: Vec::new(),
+        }
+    }
+
+    /// The comparisons new to this scene that an enabled layer `object` adds.
+    pub(super) fn layer(&mut self, object: &Value, name: &str) -> Vec<Comparison> {
+        if layer_enabled(object, self.props, name).is_ok_and(|enabled| enabled) {
+            self.visit(name, 0);
+        }
+        std::mem::take(&mut self.requests)
+    }
+}
+
+impl NativePlanner<'_> {
+    fn visit(&mut self, name: &str, depth: usize) {
+        if depth > MAX_CHILD_DEPTH
+            || self.visited.len() >= MAX_SYSTEMS
+            || self.visited.iter().any(|visited| visited == name)
+            || validate_name(name).is_err()
+            || check_preparation(Some(self.options), name).is_err()
+        {
+            return;
+        }
+        self.visited.push(name.to_owned());
+        let Ok(data) = self.assets.json(name) else {
+            return;
+        };
+        if let Ok(NativeRequest::Compare(comparison)) = self.request(&data, name) {
+            self.requests.push(*comparison);
+        }
+        let Some(children) = data.get("children").and_then(Value::as_array) else {
+            return;
+        };
+        for child in children {
+            if let Ok((child, _)) = child_reference(child, self.props, name) {
+                self.visit(child, depth + 1);
+            }
+        }
+    }
+
+    /// Derives the variant as [`parse_node`] does for an accepted system.
+    fn request(&self, data: &Value, name: &str) -> Result<NativeRequest, ContentError> {
+        let flags = particle_flags(data.get("flags"), name)?;
+        let trail = matches!(renderer(data, self.props, name)?, Renderer::Trail(_));
+        let material_name = text(data, "material", name)?;
+        let material = self.assets.json(material_name)?;
+        let passes = array(&material, "passes", material_name)?;
+        let [pass] = passes else {
+            return Err(unsupported(material_name, "particle material passes"));
+        };
+        if text(pass, "shader", material_name)? != NativeShader::Particle.name() {
+            return Err(unsupported(material_name, "particle material shader"));
+        }
+        let texture = first_texture(pass, self.props, material_name)?;
+        let atlas = tex_is_spritesheet(self.assets, &texture)?;
+        let variant = ParticleVariant::new(flags, atlas, trail, pass);
+        native_request(
+            self.assets,
+            pass,
+            self.props,
+            material_name,
+            &variant,
+            Some(self.options),
+        )
+    }
+}
+
 fn parse_node(
     assets: &Assets,
     modifiers: LayerModifiers,
@@ -1452,23 +1609,7 @@ fn parse_node(
             "particle sphere distances outside nonnegative bounded range",
         ));
     }
-    let default_renderers = [serde_json::json!({"name":"sprite"})];
-    // An absent or empty renderer list means the default sprite (as upstream).
-    let renderers = if data
-        .get("renderer")
-        .is_none_or(|value| value.as_array().is_some_and(Vec::is_empty))
-    {
-        default_renderers.as_slice()
-    } else {
-        array(data, "renderer", name)?
-    };
-    if renderers.len() != 1 {
-        return Err(unsupported(
-            name,
-            "particle renderer requires exactly one renderer",
-        ));
-    }
-    let (trail, rope, orientation) = match parse_renderer(&renderers[0], props, name)? {
+    let (trail, rope, orientation) = match renderer(data, props, name)? {
         Renderer::Sprite(orientation) => (None, None, orientation),
         Renderer::Trail(trail) => (Some(trail), None, crate::ParticleOrientation::Screen),
         Renderer::Rope(rope) => (None, Some(rope), crate::ParticleOrientation::Screen),
@@ -1495,11 +1636,7 @@ fn parse_node(
             ));
         }
     };
-    let refraction_requested = passes[0]
-        .get("combos")
-        .and_then(Value::as_object)
-        .and_then(|combos| combos.get("REFRACT"))
-        .is_some_and(|value| value.as_i64() != Some(0));
+    let refraction_requested = requests_refraction(&passes[0]);
     // Additive and worldspace refraction (decision `particles/refraction-wider-support`): the fragment reads the
     // prefix at its own raster position, whatever the blend or birth basis.
     if refraction_requested && flags & 4 != 0 {
@@ -1642,19 +1779,14 @@ fn parse_node(
     } else {
         None
     };
-    check_native_shader(
-        assets,
+    // A requested refraction that the system cannot honour was refused above.
+    let variant = ParticleVariant::new(
+        flags,
+        matches!(&texture, crate::ParticleTexture::Atlas(_)),
+        trail.is_some(),
         &passes[0],
-        props,
-        material_name,
-        &ParticleVariant {
-            atlas: matches!(&texture, crate::ParticleTexture::Atlas(_)),
-            frame_blend: flags & 2 == 0,
-            trail: trail.is_some(),
-            refraction: refraction.is_some(),
-        },
-        options,
-    )?;
+    );
+    check_native_shader(assets, &passes[0], props, material_name, &variant, options)?;
     validate_trail_basis(&model, trail.is_some() || rope.is_some(), name)?;
     let mut angular_velocity_min = [0.; 3];
     let mut angular_velocity_max = [0.; 3];
@@ -1663,7 +1795,7 @@ fn parse_node(
         blend: particle_blend,
         sequence_multiplier,
         random_frame,
-        frame_blend: flags & 2 == 0,
+        frame_blend: variant.frame_blend,
         perspective: flags & 4 != 0,
         refraction,
         trail,

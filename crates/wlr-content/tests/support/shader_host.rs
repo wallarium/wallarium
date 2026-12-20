@@ -7,7 +7,7 @@ use std::sync::{Condvar, Mutex};
 use std::time::Instant;
 
 use wlr_content::shader::{
-    model::{CompileRequest, CompileResponse},
+    model::{Comparison, CompileRequest, CompileResponse},
     with_scene_shader_prefetch_threads,
     worker::{ShaderCompileHost, ShaderHostError, serve},
 };
@@ -65,6 +65,7 @@ impl ShaderCompileHost for NoCompile {
     }
 }
 
+/// Prepare labels and [`compare_key`]s by the thread that ran them.
 #[derive(Default)]
 struct PrepareCalls {
     pool: BTreeSet<String>,
@@ -75,6 +76,8 @@ struct PrepareCalls {
 #[derive(Default)]
 struct CountingHost<'a> {
     wait_for: Option<&'a str>,
+    /// Comparisons the pool must have run before a loader Compile proceeds.
+    compares: &'a [&'a str],
     calls: Mutex<PrepareCalls>,
     completed: Condvar,
 }
@@ -88,30 +91,42 @@ impl ShaderCompileHost for CountingHost<'_> {
     ) -> Result<CompileResponse, ShaderHostError> {
         if let CompileRequest::Compile { pipeline, .. } = request {
             let mut calls = self.calls.lock().expect("fixture Prepare counts poisoned");
-            if let Some(label) = self.wait_for {
-                // Keep a loader Compile in flight until a later Prepare has
+            let awaited: Vec<&str> = self
+                .wait_for
+                .into_iter()
+                .chain(self.compares.iter().copied())
+                .collect();
+            if !awaited.is_empty() {
+                // Keep a loader Compile in flight until later requests have
                 // run on the pool, independent of OS thread scheduling.
                 let (guard, _) = self
                     .completed
                     .wait_timeout_while(
                         calls,
                         deadline.saturating_duration_since(Instant::now()),
-                        |calls| !calls.pool.contains(label),
+                        |calls| !awaited.iter().all(|label| calls.pool.contains(*label)),
                     )
                     .expect("fixture Prepare counts poisoned while waiting");
                 calls = guard;
-                assert!(calls.pool.contains(label), "pool never prepared {label}");
+                for label in awaited {
+                    assert!(calls.pool.contains(label), "pool never ran {label}");
+                }
             }
             calls.compiled.insert(pipeline.label.clone());
         }
         let mut response = InProcess.transact(request, deadline, cancel)?;
-        if let CompileRequest::Prepare(source) = request {
+        let label = match request {
+            CompileRequest::Prepare(source) => Some(source.label.clone()),
+            CompileRequest::Compare(comparison) => Some(compare_key(comparison)),
+            CompileRequest::Compile { .. } => None,
+        };
+        if let Some(label) = label {
             let mut calls = self.calls.lock().expect("fixture Prepare counts poisoned");
             if is_prefetch_thread() {
-                calls.pool.insert(source.label.clone());
+                calls.pool.insert(label);
                 self.completed.notify_all();
             } else {
-                calls.loader.insert(source.label.clone());
+                calls.loader.insert(label);
             }
         }
         if let CompileResponse::Compiled(Ok(program)) = &mut response {
@@ -150,5 +165,47 @@ pub fn assert_prefetch_parity(
             .count();
         assert!(hits > 0, "no compiled pass used a prefetched Prepare");
         assert!(calls.compiled.contains(label) && !calls.loader.contains(label));
+    }
+}
+
+/// Names a comparison by its supplied program and the combos that specialize it.
+pub fn compare_key(comparison: &Comparison) -> String {
+    let supplied = &comparison.supplied;
+    let combos: Vec<&str> = supplied
+        .material_combos
+        .keys()
+        .map(String::as_str)
+        .collect();
+    format!("{} {}", supplied.label, combos.join(","))
+}
+
+/// Holds the loader's Compile until the pool has run each comparison, then
+/// proves the loader took every one of them from the pool.
+pub fn assert_compares_prefetched(
+    load: impl Fn(&(dyn ShaderCompileHost + Sync)) -> Result<Scene, ContentError>,
+    compares: &[&str],
+) {
+    assert_prefetch_parity(&load, None);
+    let host = CountingHost {
+        compares,
+        ..CountingHost::default()
+    };
+    let (scene, _) = collect_warnings(|| with_scene_shader_prefetch_threads(4, || load(&host)));
+    scene.unwrap();
+    let calls = host
+        .calls
+        .into_inner()
+        .expect("fixture Prepare counts poisoned");
+    assert!(
+        !calls.compiled.is_empty(),
+        "no loader Compile held the loader back"
+    );
+    for key in compares {
+        assert!(
+            calls.pool.contains(*key) && !calls.loader.contains(*key),
+            "{key}: pool {:?}, loader {:?}",
+            calls.pool,
+            calls.loader
+        );
     }
 }

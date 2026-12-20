@@ -1,4 +1,4 @@
-//! Finds Prepare requests and owned TEX inputs available before ordered loading.
+//! Finds Prepare and native Compare requests and owned TEX inputs available before ordered loading.
 
 use std::collections::{BTreeMap, HashSet};
 
@@ -8,12 +8,14 @@ use super::{
     EffectPreparation, SceneLayers, array, authored_base_material, boolean, check_preparation,
     effect_preparations, graph,
     imports::{BindingPlan, binding_error, read_stamped_json},
-    lit_material, pulse_legacy, reads_scene_prefix, shape, text, zero_area_solid,
+    lit_material, number, particles, pulse_legacy, reads_scene_prefix, shape, text,
+    zero_area_solid,
 };
 use crate::assets::Assets;
 use crate::shader::{
     input::{self, TextureBinding},
-    model::SourceProgram,
+    model::{Comparison, SourceProgram},
+    native::{NativeRequest, NativeShader},
     pass,
     prefetch::Plan,
 };
@@ -33,6 +35,7 @@ pub(super) fn plan(
         options,
         seen: HashSet::new(),
     };
+    let mut particle_plan = particles::NativePlanner::new(assets, props, options);
     let candidates = layers.objects.iter().enumerate();
     let passes = [false, true]
         .into_iter()
@@ -45,7 +48,11 @@ pub(super) fn plan(
         let model_name = (!is_shape)
             .then(|| object.get("image").and_then(Value::as_str))
             .flatten();
-        if model_name.is_none() && object.get("text").is_none() && !is_shape {
+        // The loader reads an object as a particle layer only after the other kinds.
+        let particle = (model_name.is_none() && object.get("text").is_none() && !is_shape)
+            .then(|| object.get("particle").and_then(Value::as_str))
+            .flatten();
+        if model_name.is_none() && object.get("text").is_none() && !is_shape && particle.is_none() {
             continue;
         }
         if check_preparation(Some(options), name).is_err() {
@@ -55,6 +62,17 @@ pub(super) fn plan(
         let hidden = !offscreen
             && (!boolean(object.get("visible"), true, props, name).unwrap_or(false)
                 || layers.groups.hidden_with_group(index));
+        if let Some(particle) = particle {
+            // The loader skips hidden particle layers.
+            if !hidden && !hidden_pass {
+                for comparison in particle_plan.layer(object, particle) {
+                    if !plan.push_compare(Box::new(comparison)) {
+                        return plan;
+                    }
+                }
+            }
+            continue;
+        }
         if hidden != hidden_pass
             || (hidden && model_name.is_none() && !(is_shape && layers.graph.is_referenced(index)))
         {
@@ -69,6 +87,9 @@ pub(super) fn plan(
             routes
         };
         if let Some(model_name) = model_name {
+            // The loader asks for a zero-alpha solid only with a constant alpha.
+            let zero_alpha = !layers.dynamic_alpha.contains(&index)
+                && number(object.get("alpha"), 1.0, props, name).is_ok_and(|alpha| alpha == 0.0);
             let Ok((base, bindings)) = image_base(
                 assets,
                 object,
@@ -76,20 +97,14 @@ pub(super) fn plan(
                 props,
                 name,
                 offscreen,
+                zero_alpha,
                 &layers.lighting,
                 options,
             ) else {
                 continue;
             };
-            if let Some(source) = base {
-                textures.program(&mut plan, &source, |slot, _| {
-                    matches!(bindings.get(&slot), Some(TextureBinding::Asset(_)))
-                });
-                if !plan.push(source) {
-                    return plan;
-                }
-            } else if let Some(TextureBinding::Asset(name)) = bindings.get(&0) {
-                textures.push(&mut plan, name);
+            if !textures.image(&mut plan, base, &bindings) {
+                return plan;
             }
         }
         let Ok(effects) = array(object, "effects", name) else {
@@ -177,6 +192,33 @@ impl Textures<'_> {
         }
     }
 
+    /// Plans an image base with its textures; false when the plan is full.
+    fn image(
+        &mut self,
+        plan: &mut Plan,
+        base: ImageBase,
+        bindings: &BTreeMap<u32, TextureBinding>,
+    ) -> bool {
+        let comparison = match base {
+            ImageBase::Authored { source, solid } => {
+                self.program(plan, &source, |slot, _| {
+                    matches!(bindings.get(&slot), Some(TextureBinding::Asset(_)))
+                });
+                if !plan.push(*source) {
+                    return false;
+                }
+                solid
+            }
+            ImageBase::Native(comparison) => {
+                if let Some(TextureBinding::Asset(name)) = bindings.get(&0) {
+                    self.push(plan, name);
+                }
+                comparison
+            }
+        };
+        comparison.is_none_or(|comparison| plan.push_compare(comparison))
+    }
+
     fn push(&mut self, plan: &mut Plan, name: &str) {
         let path = texture::asset_path(name);
         if self.seen.contains(&path) || check_preparation(Some(self.options), &path).is_err() {
@@ -184,6 +226,24 @@ impl Textures<'_> {
         }
         plan.push_texture(self.assets, &path);
         self.seen.insert(path);
+    }
+}
+
+/// The base pass of an image layer as the loader will prepare it.
+enum ImageBase {
+    /// The native path, with the comparison that decides whether it stands in.
+    Native(Option<Box<Comparison>>),
+    /// An authored base, with the comparison a zero-alpha solid asks for.
+    Authored {
+        source: Box<SourceProgram>,
+        solid: Option<Box<Comparison>>,
+    },
+}
+
+fn comparison(request: Result<NativeRequest, ContentError>) -> Option<Box<Comparison>> {
+    match request {
+        Ok(NativeRequest::Compare(comparison)) => Some(comparison),
+        Ok(NativeRequest::Settled(_)) | Err(_) => None,
     }
 }
 
@@ -195,9 +255,10 @@ fn image_base(
     props: &Value,
     name: &str,
     offscreen: bool,
+    zero_alpha: bool,
     lighting: &SceneLighting,
     options: &SceneLoadOptions<'_>,
-) -> Result<(Option<SourceProgram>, BTreeMap<u32, TextureBinding>), ContentError> {
+) -> Result<(ImageBase, BTreeMap<u32, TextureBinding>), ContentError> {
     let model = assets.json(model_name)?;
     if !offscreen && zero_area_solid(object, &model, props, name)? {
         return Err(crate::invalid(model_name, "image has no drawn area"));
@@ -221,7 +282,15 @@ fn image_base(
     )?
     .is_none()
     {
-        return Ok((None, bindings.textures));
+        let shader = NativeShader::Image;
+        let request = shader.request(
+            assets,
+            shader.name(),
+            &material_pass.combos(),
+            &bindings.slots(),
+            Some(options),
+        );
+        return Ok((ImageBase::Native(comparison(request)), bindings.textures));
     }
     let reads_prefix = reads_scene_prefix(&model, &material_pass, props, model_name)?;
     let mut source =
@@ -229,5 +298,23 @@ fn image_base(
             .map_err(|error| crate::unsupported(material_name, error.to_string()))?
             .program;
     pass::apply_base_lighting(&mut source, lighting, reads_prefix)?;
-    Ok((Some(source), bindings.textures))
+    let solid = zero_alpha
+        .then(|| {
+            let shader = text(material_pass.pass, "shader", material_name).ok()?;
+            comparison(NativeShader::Solid.request(
+                assets,
+                shader,
+                &material_pass.combos(),
+                &BTreeMap::new(),
+                Some(options),
+            ))
+        })
+        .flatten();
+    Ok((
+        ImageBase::Authored {
+            source: Box::new(source),
+            solid,
+        },
+        bindings.textures,
+    ))
 }

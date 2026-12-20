@@ -125,6 +125,15 @@ pub(crate) struct AtlasRegistry {
     static_keys: BTreeMap<SourceKey, PreparedStaticTexture>,
     resources: Vec<PreparedAtlas>,
 }
+/// Whether a TEX header (at least its first 26 bytes) marks a sprite sheet.
+pub(crate) fn is_spritesheet(header: &[u8], path: &str) -> Result<bool, ContentError> {
+    let flags = header
+        .get(22..26)
+        .map(|raw| u32::from_le_bytes(raw.try_into().expect("four byte header")))
+        .ok_or_else(|| crate::invalid(path, "truncated texture header"))?;
+    Ok(flags & 4 != 0)
+}
+
 impl AtlasRegistry {
     pub(crate) fn into_resources(self) -> Vec<PreparedAtlas> {
         self.resources
@@ -161,11 +170,7 @@ impl AtlasRegistry {
         checkpoint()?;
         let (bytes, tex_origin) = assets.read_with_origin(&path)?;
         checkpoint()?;
-        let flags = bytes
-            .get(22..26)
-            .map(|v| u32::from_le_bytes(v.try_into().expect("four-byte slice")))
-            .unwrap_or(0);
-        if flags & 4 == 0 {
+        if !is_spritesheet(&bytes, &path)? {
             // Fixed legacy static RGBA/mip0 policy has its own identity namespace.
             // Resolve and hash every reference before lookup, even after a prior hit.
             let key = SourceKey {

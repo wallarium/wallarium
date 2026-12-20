@@ -11,6 +11,7 @@ use std::time::{Duration, Instant};
 
 use particle::{Fixture, node};
 use serde_json::json;
+use wlr_content::shader::worker::ShaderCompileHost;
 use wlr_content::{ContentError, ImageSource, Scene, SceneLoadOptions};
 
 const LIBRARY: &str = "
@@ -100,9 +101,16 @@ fn updated_engine() -> Fixture {
 }
 
 fn load(fixture: &Fixture) -> Result<Scene, ContentError> {
+    load_with(fixture, &shader_host::InProcess)
+}
+
+fn load_with(
+    fixture: &Fixture,
+    host: &(dyn ShaderCompileHost + Sync),
+) -> Result<Scene, ContentError> {
     let metadata = wlr_content::load_project(&fixture.0).unwrap();
     let options = SceneLoadOptions {
-        shader_host: &shader_host::InProcess,
+        shader_host: host,
         deadline: Instant::now() + Duration::from_secs(30),
         cancel: &|| false,
     };
@@ -154,4 +162,55 @@ fn particle_shader_with_other_math_is_refused_with_the_difference() {
     let error = load(&fixture).unwrap_err();
     assert!(matches!(error, ContentError::Unsupported { .. }));
     assert!(error.to_string().contains("position.x"), "{error}");
+}
+
+#[test]
+fn native_comparisons_run_ahead_on_the_prefetch_pool() {
+    let fixture = updated_engine();
+    // A constant zero-alpha solid compares its flat shader after compiling it;
+    // that Compile holds the loader until the pool has run every comparison.
+    let reference = |stage| match stage {
+        "vert" => include_str!("../src/shader/reference/flat.vert"),
+        _ => include_str!("../src/shader/reference/flat.frag"),
+    };
+    for stage in ["vert", "frag"] {
+        let rewritten = format!("// engine update\n{}", reference(stage));
+        fixture.write(&format!("shaders/flat.{stage}"), rewritten.as_bytes());
+    }
+    fixture.write(
+        "models/solid.json",
+        br#"{"material":"materials/solid.json","solidlayer":true}"#,
+    );
+    fixture.write(
+        "materials/solid.json",
+        br#"{"passes":[{"shader":"flat","blending":"translucent"}]}"#,
+    );
+    // Other image math keeps the image comparison from settling on the sources.
+    let changed = IMAGE_FRAGMENT.replace("color.a *= g_UserAlpha", "color.a *= 0.5 * g_UserAlpha");
+    fixture.write("shaders/genericimage2.frag", changed.as_bytes());
+    // A trail requires the spelled-out material state.
+    fixture.write(
+        "materials/original.json",
+        br#"{"passes":[{"shader":"genericparticle","blending":"additive","textures":["original"],"cullmode":"nocull","depthtest":"disabled","depthwrite":"disabled"}]}"#,
+    );
+    let mut root = node();
+    root["children"] = json!([{"particle": "particles/trail.json"}]);
+    let mut trail = node();
+    trail["renderer"] = json!([{"name": "spritetrail"}]);
+    fixture.node("root", &root);
+    fixture.node("trail", &trail);
+    fixture.scene(json!([
+        {"image": "models/solid.json", "origin": "50 50 0", "size": "10 10", "alpha": 0},
+        {"image": "models/base.json", "origin": "100 100 0", "size": "10 10"},
+        {"particle": "particles/root.json", "origin": "100 100 0"},
+    ]));
+    shader_host::assert_compares_prefetched(
+        |host| load_with(&fixture, host),
+        &[
+            "shaders/flat ",
+            "shaders/genericimage2 ",
+            "shaders/genericparticle TEX0FORMAT",
+            "shaders/genericparticle TEX0FORMAT,THICKFORMAT,TRAILRENDERER",
+        ],
+    );
 }
