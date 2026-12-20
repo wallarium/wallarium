@@ -39,6 +39,8 @@ signal-hook-registry.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 rustix = { workspace = true, features = ["process", "net", "event", "stdio"] }
+# Identity of the shader worker binary in the scene disk cache key.
+sha2.workspace = true
 # perf_event_open for bench counters and `siginfo_t` for the manager stop
 # origin (decision `manager/sigterm-sender-check`); rustix wraps neither.
 libc = "=0.2.191"
@@ -63,7 +65,6 @@ futures-lite.workspace = true
 # Simulated native output for the closed-loop clock tests and control of the gate's
 # audio server for the web-audio tests; never in the shipped build.
 wlr-audio = { workspace = true, features = ["sim", "test-support"] }
-sha2.workspace = true
 tempfile.workspace = true
 # Synthetic MDL puppets for the scene verdict tests.
 wlr-content = { workspace = true, features = ["test-support"] }

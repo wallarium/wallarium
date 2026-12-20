@@ -143,8 +143,16 @@ impl NativeShader {
         }
         let (sources, closure) = super::input::load_stages(assets, [&vertex, &fragment], options)
             .map_err(|error| invalid(name, error.to_string()))?;
+        // The computation reads a slot, not the texture in it: the request names
+        // each bound slot by its number, so that the same shader, combos and
+        // bound slots make the same request in every scene and the answer is
+        // shared (decision `perf/scene-disk-cache`).
+        let bound: BTreeMap<u32, String> = textures
+            .keys()
+            .map(|slot| (*slot, format!("slot{slot}")))
+            .collect();
         // The reference declares only the slots its path reads.
-        let referenced = textures
+        let referenced = bound
             .iter()
             .filter(|(slot, _)| reference[1].contains(&format!("g_Texture{slot};")))
             .map(|(slot, name)| (*slot, name.clone()))
@@ -163,7 +171,7 @@ impl NativeShader {
             scripted_constants: std::collections::BTreeSet::new(),
         };
         Ok(NativeRequest::Compare(Box::new(Comparison {
-            supplied: program(sources, textures.clone(), closure),
+            supplied: program(sources, bound, closure),
             reference: program(reference.map(str::to_owned), referenced, Vec::new()),
         })))
     }

@@ -27,7 +27,10 @@ use rustix::{
 };
 use wlr_content::shader::{
     model::{CompileRequest, CompileResponse, SpikeError},
-    worker::{CleanupError, PROGRAM_SECONDS, ShaderHostError, ShaderWorkerCleanup},
+    worker::{
+        CleanupError, IPC_FRAME_BYTES, PROGRAM_SECONDS, ShaderHostError, ShaderWorkerCleanup,
+        decode_response,
+    },
 };
 use wlr_process::{
     limits::{Inherited, Profile, Resource, cap_inherited, restore_cpu_signal},
@@ -35,7 +38,6 @@ use wlr_process::{
 };
 
 const SERVE: &str = "--wlr-shader-worker-serve";
-const IPC_BYTES: usize = 8 << 20;
 const LENGTH_BYTES: usize = size_of::<u32>();
 const REQUEST_ID_BYTES: usize = size_of::<u64>();
 const HEADER_BYTES: usize = LENGTH_BYTES + REQUEST_ID_BYTES;
@@ -77,7 +79,7 @@ fn read_frame(reader: &mut impl Read, bytes: &mut Vec<u8>) -> io::Result<Option<
         }
     }
     let len = u32::from_le_bytes(length) as usize;
-    if len > IPC_BYTES {
+    if len > IPC_FRAME_BYTES {
         return Err(frame_too_large());
     }
     let mut request_id = [0; REQUEST_ID_BYTES];
@@ -115,7 +117,7 @@ impl<F: Fn() -> Result<(), SpikeError>> BoundedFrame<F> {
 impl<F: Fn() -> Result<(), SpikeError>> Write for BoundedFrame<F> {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
         (self.check)().map_err(io::Error::other)?;
-        if bytes.len() > (IPC_BYTES + HEADER_BYTES).saturating_sub(self.bytes.len()) {
+        if bytes.len() > (IPC_FRAME_BYTES + HEADER_BYTES).saturating_sub(self.bytes.len()) {
             return Err(frame_too_large());
         }
         self.bytes.extend_from_slice(bytes);
@@ -134,7 +136,7 @@ const PROFILE: Profile = Profile {
         #[cfg(target_os = "linux")]
         (Resource::AddressSpace, ADDRESS_BYTES),
         (Resource::CpuSeconds, TOTAL_CPU_SECONDS),
-        (Resource::FileSize, IPC_BYTES as u64),
+        (Resource::FileSize, IPC_FRAME_BYTES as u64),
         (Resource::CoreSize, 0),
         (Resource::OpenFiles, 64),
     ],
@@ -447,22 +449,7 @@ impl Worker {
                 "shader response request ID mismatch: expected {request_id}, got {received_id}"
             ));
         }
-        let response = serde_json::from_slice(&bytes)
-            .map_err(|value| format!("shader response JSON: {value}"))?;
-        match (request, &response) {
-            (CompileRequest::Prepare(_), CompileResponse::Prepared(_))
-            | (CompileRequest::Compile { .. }, CompileResponse::Compiled(_))
-            | (CompileRequest::Compare(_), CompileResponse::Compared(_)) => Ok(response),
-            (CompileRequest::Prepare(_), _) => {
-                Err("shader response phase mismatch: expected prepare".into())
-            }
-            (CompileRequest::Compile { .. }, _) => {
-                Err("shader response phase mismatch: expected compile".into())
-            }
-            (CompileRequest::Compare(_), _) => {
-                Err("shader response phase mismatch: expected compare".into())
-            }
-        }
+        decode_response(request, &bytes)
     }
 
     fn stop(mut self, reason: &str) -> Result<Self, ShaderHostError> {

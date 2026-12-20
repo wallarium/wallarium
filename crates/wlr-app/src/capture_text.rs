@@ -42,7 +42,7 @@ pub(crate) fn load(
     epoch: u64,
     aliases: &SceneFontAliases,
     budget: SceneCpuBudget,
-    shader_worker: Option<&Path>,
+    shader_worker: Option<crate::shader_host::ShaderWorker<'_>>,
     stop: &wlr_platform::StopToken,
 ) -> Result<Scene> {
     let load = |plan: &SceneTextPlan, values: &[String]| -> Result<Scene> {

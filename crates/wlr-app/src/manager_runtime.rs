@@ -1215,6 +1215,9 @@ fn arguments(
     if let Some(sink) = &sound.sink {
         args.extend(["--audio-sink".to_owned(), sink.clone()]);
     }
+    if let Some(identity) = &paths.shader_worker_identity {
+        args.extend(["--shader-worker-identity".into(), identity.to_string()]);
+    }
     if let Some(worker) = &paths.script_worker {
         args.extend(["--script-worker".into(), path(worker)?]);
     }

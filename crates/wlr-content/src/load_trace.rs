@@ -32,6 +32,12 @@ pub enum Phase {
     ShaderPrefetchHit,
     ShaderPrefetchWait,
     ShaderPrefetchMiss,
+    /// Reading and decoding one shader answer from the disk cache.
+    ShaderCacheRead,
+    ShaderCacheHit,
+    ShaderCacheMiss,
+    /// An entry the store or the answer decoding refused.
+    ShaderCacheReject,
     Particles,
     Puppet,
     Text,
@@ -41,7 +47,7 @@ pub enum Phase {
 }
 
 impl Phase {
-    const ALL: [Self; 23] = [
+    const ALL: [Self; 27] = [
         Self::Json,
         Self::PackageRead,
         Self::TextureDecode,
@@ -59,6 +65,10 @@ impl Phase {
         Self::ShaderPrefetchHit,
         Self::ShaderPrefetchWait,
         Self::ShaderPrefetchMiss,
+        Self::ShaderCacheRead,
+        Self::ShaderCacheHit,
+        Self::ShaderCacheMiss,
+        Self::ShaderCacheReject,
         Self::Particles,
         Self::Puppet,
         Self::Text,
@@ -86,6 +96,10 @@ impl Phase {
             Self::ShaderPrefetchHit => "shader-prefetch-hit",
             Self::ShaderPrefetchWait => "shader-prefetch-wait",
             Self::ShaderPrefetchMiss => "shader-prefetch-miss",
+            Self::ShaderCacheRead => "shader-cache-read",
+            Self::ShaderCacheHit => "shader-cache-hit",
+            Self::ShaderCacheMiss => "shader-cache-miss",
+            Self::ShaderCacheReject => "shader-cache-reject",
             Self::Particles => "particles",
             Self::Puppet => "puppet",
             Self::Text => "text",
@@ -159,7 +173,7 @@ pub fn span(phase: Phase) -> Span {
 }
 
 /// Records an occurrence without contributing duration.
-pub(crate) fn count(phase: Phase) {
+pub fn count(phase: Phase) {
     if RECORDING.load(Relaxed) {
         TOTALS[phase as usize].record(0);
     }

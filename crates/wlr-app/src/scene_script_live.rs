@@ -345,7 +345,7 @@ pub(crate) fn load(
     clock: Clock,
     fps: u32,
     budget: wlr_content::SceneCpuBudget,
-    shader_worker: Option<&Path>,
+    shader_worker: Option<crate::shader_host::ShaderWorker<'_>>,
     stop: &wlr_platform::StopToken,
     control: Option<&crate::manager::WorkerControl>,
 ) -> Result<Option<Option<(wlr_content::Scene, LiveScripts)>>> {

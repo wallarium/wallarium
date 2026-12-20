@@ -66,7 +66,7 @@ fn load(project: &Project) -> (wlr_content::Scene, crate::scene_script_live::Liv
         crate::scene_script_live::Clock::Fixed(EPOCH),
         30,
         wlr_content::SceneCpuBudget::default(),
-        Some(&shader_worker()),
+        Some(crate::shader_host::ShaderWorker::uncached(&shader_worker())),
         &wlr_platform::StopToken::default(),
         None,
     )

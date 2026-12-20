@@ -13,7 +13,7 @@ use anyhow::{Result, ensure};
 /// executable File is held.
 #[derive(Debug)]
 pub(crate) struct Executable {
-    _file: File,
+    file: File,
     executable: PathBuf,
 }
 
@@ -48,13 +48,16 @@ impl Executable {
             "trusted worker must be an explicit trusted native executable"
         );
         let executable = crate::process_supervisor::worker_exec_path(path, &file)?;
-        Ok(Self {
-            _file: file,
-            executable,
-        })
+        Ok(Self { file, executable })
     }
 
     pub(crate) fn path(&self) -> &Path {
         &self.executable
+    }
+
+    /// Another handle on the pinned file, for reading the exact bytes that
+    /// run (positioned reads; the shared offset is not used).
+    pub(crate) fn pinned(&self) -> std::io::Result<File> {
+        self.file.try_clone()
     }
 }

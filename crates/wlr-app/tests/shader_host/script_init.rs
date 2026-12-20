@@ -88,21 +88,26 @@ fn stop_during_init_retires_the_pool_and_reports_it_clean() {
     let stop = wlr_platform::StopToken::default();
     let mut init_ran = false;
     let prepared = wlr_content::shader::with_scene_shader_prefetch_threads(2, || {
-        prepare_scene(&shader_worker(), &stop, Some(&control), |options| {
-            plan.load_live_speculative(
-                &resolved,
-                None,
-                wlr_content::SceneCpuBudget::default(),
-                Some(options),
-                || {
-                    init_ran = true;
-                    // The host stops while `init` has not answered.
-                    stop.stop();
-                    None::<wlr_script::SceneOutcome>
-                },
-                |outcome| outcome,
-            )
-        })
+        prepare_scene(
+            crate::shader_host::ShaderWorker::uncached(&shader_worker()),
+            &stop,
+            Some(&control),
+            |options| {
+                plan.load_live_speculative(
+                    &resolved,
+                    None,
+                    wlr_content::SceneCpuBudget::default(),
+                    Some(options),
+                    || {
+                        init_ran = true;
+                        // The host stops while `init` has not answered.
+                        stop.stop();
+                        None::<wlr_script::SceneOutcome>
+                    },
+                    |outcome| outcome,
+                )
+            },
+        )
     })
     .expect("a stop is not an error");
     assert!(init_ran);
@@ -130,7 +135,7 @@ fn a_script_failure_during_init_is_reported_as_the_script_error() {
         Clock::Fixed(0),
         30,
         wlr_content::SceneCpuBudget::default(),
-        Some(&shader_worker()),
+        Some(crate::shader_host::ShaderWorker::uncached(&shader_worker())),
         &wlr_platform::StopToken::default(),
         None,
     ) else {

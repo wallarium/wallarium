@@ -22,6 +22,7 @@
 
 use std::path::{Path, PathBuf};
 
+use crate::shader_cache::WorkerIdentity;
 use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
 use wlr_content::ProjectKind;
@@ -40,6 +41,9 @@ pub(crate) struct Unavailable {
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct ScenePaths {
     shader: PathBuf,
+    /// The shader worker's file and content hash: the engine of the scene
+    /// disk cache. `None` turns the cache off, nothing else.
+    shader_identity: Option<WorkerIdentity>,
     script: PathBuf,
 }
 
@@ -98,6 +102,7 @@ impl Installation {
         let workers = record.workers();
         let scene = executable("workers.shader", workers.shader()).and_then(|shader| {
             Ok(ScenePaths {
+                shader_identity: shader_identity(&shader),
                 shader,
                 script: executable("workers.script", workers.script())?,
             })
@@ -151,6 +156,7 @@ impl Installation {
             source: Some(root.join("install.json")),
             scene: Ok(ScenePaths {
                 shader: root.join("bin/wlr-shader-worker"),
+                shader_identity: None,
                 script: root.join("bin/wlr-script-worker"),
             }),
             web: Ok(WebPaths {
@@ -188,8 +194,14 @@ impl Installation {
         let text = |path: &Path| path.to_str().map(str::to_owned);
         match kind {
             Some(ProjectKind::Scene) => match &self.scene {
-                Ok(scene) => json!({"shader_worker":text(&scene.shader),
-                    "script_worker":text(&scene.script)}),
+                Ok(scene) => {
+                    let mut paths = json!({"shader_worker":text(&scene.shader),
+                        "script_worker":text(&scene.script)});
+                    if let Some(identity) = &scene.shader_identity {
+                        paths["shader_worker_identity"] = identity.to_string().into();
+                    }
+                    paths
+                }
                 Err(_) => json!({}),
             },
             Some(ProjectKind::Web) => match &self.web {
@@ -252,6 +264,7 @@ impl Installation {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct WorkerPaths {
     pub(crate) shader_worker: Option<PathBuf>,
+    pub(crate) shader_worker_identity: Option<WorkerIdentity>,
     pub(crate) script_worker: Option<PathBuf>,
     pub(crate) web_helper: Option<PathBuf>,
     pub(crate) web_runtime: Option<PathBuf>,
@@ -285,18 +298,49 @@ impl WorkerPaths {
         ensure!(
             fields.keys().all(|key| matches!(
                 key.as_str(),
-                "shader_worker" | "script_worker" | "web_helper" | "web_runtime" | "video_hwdec"
+                "shader_worker"
+                    | "shader_worker_identity"
+                    | "script_worker"
+                    | "web_helper"
+                    | "web_runtime"
+                    | "video_hwdec"
             )),
             "unknown worker installation path"
         );
+        let shader_worker_identity = fields
+            .get("shader_worker_identity")
+            .map(|value| {
+                value
+                    .as_str()
+                    .context("worker shader_worker_identity must be a string")?
+                    .parse()
+                    .map_err(anyhow::Error::msg)
+            })
+            .transpose()?;
+        ensure!(
+            shader_worker_identity.is_none() || fields.contains_key("shader_worker"),
+            "worker shader_worker_identity without shader_worker"
+        );
         Ok(Self {
             shader_worker: path("shader_worker")?,
+            shader_worker_identity,
             script_worker: path("script_worker")?,
             web_helper: path("web_helper")?,
             web_runtime: path("web_runtime")?,
             video_hwdec: path("video_hwdec")?,
         })
     }
+}
+
+/// The identity of the admitted shader worker at `path`, hashed once per
+/// `serve`. A failure only turns the scene disk cache off (journaled).
+fn shader_identity(path: &Path) -> Option<WorkerIdentity> {
+    crate::trusted_worker::Executable::open(path)
+        .and_then(|executable| Ok(WorkerIdentity::of(&executable)?))
+        .inspect_err(|error| {
+            eprintln!("manager: scene disk cache off: shader worker identity: {error:#}");
+        })
+        .ok()
 }
 
 /// An absolute path without empty, `.` or `..` components and without NUL.

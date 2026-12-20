@@ -219,3 +219,37 @@ fn engine_shaders_under_the_named_assets_root_match_the_references() {
     }
     assert!(differences.is_empty(), "{}", differences.join("\n"));
 }
+
+#[test]
+fn a_comparison_names_the_bound_slots_not_the_textures_in_them() {
+    let root = fixture(NativeShader::Image, |source| {
+        format!("// rewritten\n{source}")
+    });
+    let assets = Assets::open(root.path(), None, Limits::default()).unwrap();
+    let options = SceneLoadOptions {
+        shader_host: &NoCompileHost,
+        deadline: Instant::now() + Duration::from_secs(60),
+        cancel: &|| false,
+    };
+    let request = |texture: &str| {
+        let textures = BTreeMap::from([(0, texture.to_owned())]);
+        let request = NativeShader::Image
+            .request(
+                &assets,
+                "genericimage2",
+                &BTreeMap::new(),
+                &textures,
+                Some(&options),
+            )
+            .unwrap();
+        let super::NativeRequest::Compare(comparison) = request else {
+            panic!("a rewritten shader is compared")
+        };
+        serde_json::to_vec(&CompileRequest::Compare(comparison)).unwrap()
+    };
+    // Two scenes with their own layer images share one answer.
+    assert_eq!(
+        request("materials/first-scene"),
+        request("materials/second")
+    );
+}

@@ -17,6 +17,9 @@ use crate::{ContentError, SceneLoadOptions, invalid};
 pub const PROGRAM_SECONDS: u64 = 10;
 const LOAD_SECONDS: u64 = 30;
 
+/// Largest JSON payload of one worker message, request or response.
+pub const IPC_FRAME_BYTES: usize = 8 << 20;
+
 /// The pure compiler step. The host calls it inside its isolated worker, after
 /// limits are applied and before any response is written.
 #[must_use]
@@ -31,6 +34,37 @@ pub fn serve(request: CompileRequest) -> CompileResponse {
         CompileRequest::Compare(programs) => CompileResponse::Compared(
             super::equivalence::compare(&programs.supplied, &programs.reference),
         ),
+    }
+}
+
+/// Decodes the answer to `request` from the JSON the worker writes. Every
+/// answer a host returns passes here, from the worker or from a store of
+/// earlier answers: the size cap, the encoding and the phase are checked once.
+///
+/// # Errors
+/// The reason the bytes are not an answer to `request`.
+pub fn decode_response(request: &CompileRequest, bytes: &[u8]) -> Result<CompileResponse, String> {
+    if bytes.len() > IPC_FRAME_BYTES {
+        return Err(format!(
+            "shader response of {} bytes exceeds 8 MiB",
+            bytes.len()
+        ));
+    }
+    let response =
+        serde_json::from_slice(bytes).map_err(|value| format!("shader response JSON: {value}"))?;
+    match (request, &response) {
+        (CompileRequest::Prepare(_), CompileResponse::Prepared(_))
+        | (CompileRequest::Compile { .. }, CompileResponse::Compiled(_))
+        | (CompileRequest::Compare(_), CompileResponse::Compared(_)) => Ok(response),
+        (CompileRequest::Prepare(_), _) => {
+            Err("shader response phase mismatch: expected prepare".into())
+        }
+        (CompileRequest::Compile { .. }, _) => {
+            Err("shader response phase mismatch: expected compile".into())
+        }
+        (CompileRequest::Compare(_), _) => {
+            Err("shader response phase mismatch: expected compare".into())
+        }
     }
 }
 
@@ -289,6 +323,43 @@ mod tests {
         )
         .unwrap_err();
         assert!(mismatch.to_string().contains("phase mismatch"));
+    }
+
+    #[test]
+    fn decoded_response_must_answer_the_phase_of_its_request() {
+        let compile = CompileRequest::Compile {
+            pipeline: empty_pipeline(),
+            policies: Vec::new(),
+        };
+        let compared = serde_json::to_vec(&CompileResponse::Compared(Err(error(
+            "fixture_compare",
+            "different",
+        ))))
+        .unwrap();
+        let mismatch = decode_response(&compile, &compared).unwrap_err();
+        assert_eq!(mismatch, "shader response phase mismatch: expected compile");
+
+        let compiled =
+            serde_json::to_vec(&CompileResponse::Compiled(Err(error("fixture", "refused"))))
+                .unwrap();
+        let Ok(CompileResponse::Compiled(Err(refusal))) = decode_response(&compile, &compiled)
+        else {
+            panic!("a refusal inside the answer is still an answer of its phase")
+        };
+        assert!(refusal.to_string().contains("refused"));
+    }
+
+    #[test]
+    fn decoded_response_refuses_garbage_and_oversized_bytes() {
+        let compile = CompileRequest::Compile {
+            pipeline: empty_pipeline(),
+            policies: Vec::new(),
+        };
+        let garbage = decode_response(&compile, b"{\"Compiled\":").unwrap_err();
+        assert!(garbage.starts_with("shader response JSON:"), "{garbage}");
+        let oversized = vec![b' '; IPC_FRAME_BYTES + 1];
+        let refusal = decode_response(&compile, &oversized).unwrap_err();
+        assert!(refusal.contains("exceeds 8 MiB"), "{refusal}");
     }
 
     #[test]

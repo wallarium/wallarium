@@ -15,15 +15,31 @@ use wlr_content::{
 
 use crate::{
     manager::{ContentPreparation, WorkerControl},
+    shader_cache::Disk,
     trusted_worker::Executable,
 };
+
+/// The shader worker of a scene preparation and the disk cache of its answers,
+/// which only the process that shows scenes opens.
+#[derive(Clone, Copy)]
+pub(crate) struct ShaderWorker<'a> {
+    pub(crate) path: &'a Path,
+    pub(crate) cache: Option<&'a Disk>,
+}
+
+impl<'a> ShaderWorker<'a> {
+    /// The worker without the disk cache (inspection, admission).
+    pub(crate) fn uncached(path: &'a Path) -> Self {
+        Self { path, cache: None }
+    }
+}
 
 /// Loads a live scene with the default budget and records the image each
 /// scene object produced (for user-property changes in place).
 pub(crate) fn load_scene_indexed(
     resolved: &wlr_content::ResolvedProject,
     assets: Option<&Path>,
-    worker: &Path,
+    worker: ShaderWorker<'_>,
     stop: &wlr_platform::StopToken,
     control: Option<&WorkerControl>,
     object_images: &mut Vec<Option<usize>>,
@@ -54,7 +70,7 @@ pub(crate) fn capture_budget(command: &str, value: &str) -> Result<wlr_content::
 pub(crate) fn load_scene_with_budget(
     resolved: &wlr_content::ResolvedProject,
     assets: Option<&Path>,
-    worker: &Path,
+    worker: ShaderWorker<'_>,
     stop: &wlr_platform::StopToken,
     control: Option<&WorkerControl>,
     budget: wlr_content::SceneCpuBudget,
@@ -69,7 +85,7 @@ pub(crate) const LOAD_LIMIT: Duration = Duration::from_secs(30);
 
 /// Reuses one trusted executable, bounded preparation and owned retirement path.
 pub(crate) fn prepare_scene<T>(
-    worker: &Path,
+    worker: ShaderWorker<'_>,
     stop: &wlr_platform::StopToken,
     control: Option<&WorkerControl>,
     load: impl FnOnce(&wlr_content::SceneLoadOptions<'_>) -> std::result::Result<T, ContentError>,
@@ -87,7 +103,7 @@ pub(crate) fn prepare_scene<T>(
 /// [`prepare_scene`] whose preparation, and every shader request in it,
 /// ends at `deadline`; `preparation` tells the manager what runs in it.
 pub(crate) fn prepare_scene_until<T>(
-    worker: &Path,
+    worker: ShaderWorker<'_>,
     stop: &wlr_platform::StopToken,
     control: Option<&WorkerControl>,
     preparation: ContentPreparation,
@@ -97,7 +113,7 @@ pub(crate) fn prepare_scene_until<T>(
     if stop.is_stopped() {
         return Ok(None);
     }
-    let executable = Executable::open(worker).context("pinning trusted shader worker")?;
+    let executable = Executable::open(worker.path).context("pinning trusted shader worker")?;
     if let Some(control) = control
         && let Err(error) = control.content_preparing(preparation)
     {
@@ -107,8 +123,9 @@ pub(crate) fn prepare_scene_until<T>(
     let cancel = || stop.is_stopped();
     // The launcher spawns the pinned procfd path verbatim; `executable` outlives it.
     let launcher = wlr_shader_worker::ShaderWorkerLauncher::new(executable.path());
+    let cached = crate::shader_cache::host(&launcher, &executable, worker.cache);
     let options = wlr_content::SceneLoadOptions {
-        shader_host: &launcher,
+        shader_host: &cached,
         deadline,
         cancel: &cancel,
     };

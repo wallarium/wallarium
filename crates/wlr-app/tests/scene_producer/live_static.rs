@@ -775,7 +775,7 @@ fn a_static_effect_can_reuse_still_raw_but_needs_frames_for_animated_raw() {
         let mut scene = crate::shader_host::load_scene_with_budget(
             &resolved,
             None,
-            &shader_worker,
+            crate::shader_host::ShaderWorker::uncached(&shader_worker),
             &stop,
             None,
             SceneCpuBudget::default(),

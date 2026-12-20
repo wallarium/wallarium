@@ -96,13 +96,13 @@ fn read_pinned(path: &Path, expected: &str) -> Vec<u8> {
     .expect("open pinned regular input");
     let mut file = File::from(fd);
     let metadata = file.metadata().expect("input metadata");
-    assert!(metadata.is_file() && metadata.len() <= IPC_BYTES as u64);
+    assert!(metadata.is_file() && metadata.len() <= IPC_FRAME_BYTES as u64);
     let mut bytes = Vec::new();
     (&mut file)
-        .take(IPC_BYTES as u64 + 1)
+        .take(IPC_FRAME_BYTES as u64 + 1)
         .read_to_end(&mut bytes)
         .expect("bounded input read");
-    assert!(bytes.len() <= IPC_BYTES);
+    assert!(bytes.len() <= IPC_FRAME_BYTES);
     assert_eq!(
         crate::sha256_hex(&bytes),
         expected,
@@ -116,7 +116,7 @@ fn write_private(path: &Path, bytes: &[u8], output_bytes: &mut usize) -> String 
         .checked_add(bytes.len())
         .expect("output accounting");
     assert!(*output_bytes <= 64 << 20, "64MiB aggregate evidence cap");
-    assert!(bytes.len() <= IPC_BYTES, "bounded evidence output");
+    assert!(bytes.len() <= IPC_FRAME_BYTES, "bounded evidence output");
     create_file(
         path.parent().expect("output parent"),
         path.file_name()
@@ -230,7 +230,7 @@ fn export_original44_production_responses() {
             policies,
         };
         let request_bytes = serde_json::to_vec(&request).expect("request identity");
-        assert!(request_bytes.len() <= IPC_BYTES);
+        assert!(request_bytes.len() <= IPC_FRAME_BYTES);
         let key = crate::sha256_hex(&request_bytes);
         if !variants.contains_key(&key) {
             let deadline = Instant::now() + Duration::from_secs(PROGRAM_SECONDS);

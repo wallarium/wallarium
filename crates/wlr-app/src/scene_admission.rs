@@ -232,6 +232,8 @@ pub(crate) fn load(
     stop: &StopToken,
 ) -> Result<Option<Admitted>> {
     let budget = SceneCpuBudget::default();
+    // Inspection runs under the admission limits and writes no cache.
+    let shader_worker = shader_worker.map(crate::shader_host::ShaderWorker::uncached);
     if let Some((scene, programs)) =
         crate::capture_script::load(resolved, assets, budget, shader_worker, stop)?
     {

@@ -95,9 +95,15 @@ fn a_complete_file_makes_scene_and_web_available_and_hands_workers_their_paths()
     assert!(status.web.available, "{status:?}");
     assert_eq!(installation.check(ProjectKind::Scene), Ok(()));
     let scene = installation.bootstrap(Some(ProjectKind::Scene));
+    // Hashed once here, at admission: the display process only compares it.
+    let identity = crate::shader_cache::WorkerIdentity::of(
+        &crate::trusted_worker::Executable::open(&tree.bin("wlr-shader-worker")).unwrap(),
+    )
+    .unwrap();
     assert_eq!(
         scene,
         json!({"shader_worker":tree.bin("wlr-shader-worker"),
+            "shader_worker_identity":identity.to_string(),
             "script_worker":tree.bin("wlr-script-worker")})
     );
     let web = installation.bootstrap(Some(ProjectKind::Web));
@@ -115,6 +121,7 @@ fn a_complete_file_makes_scene_and_web_available_and_hands_workers_their_paths()
     );
     // What a worker reads back from its bootstrap.
     let paths = WorkerPaths::from_bootstrap(&scene).unwrap();
+    assert_eq!(paths.shader_worker_identity, Some(identity));
     assert_eq!(paths.script_worker, Some(tree.bin("wlr-script-worker")));
     assert_eq!(paths.web_helper, None);
     assert_eq!(paths.video_hwdec, None);
@@ -464,8 +471,17 @@ fn aur_package_install_json_admits_scene_and_web() {
     assert_eq!(status.source.as_deref(), Some(system.to_str().unwrap()));
     assert!(status.scene.available, "{status:?}");
     assert!(status.web.available, "{status:?}");
+    let mut scene = installation.bootstrap(Some(ProjectKind::Scene));
+    assert!(
+        scene["shader_worker_identity"].is_string(),
+        "the admitted shader worker is hashed: {scene}"
+    );
+    scene
+        .as_object_mut()
+        .unwrap()
+        .remove("shader_worker_identity");
     assert_eq!(
-        installation.bootstrap(Some(ProjectKind::Scene)),
+        scene,
         json!({"shader_worker":libdir.join("bin/wlr-shader-worker"),
             "script_worker":libdir.join("bin/wlr-script-worker")})
     );
@@ -551,4 +567,23 @@ fn worker_paths_from_a_bootstrap_are_closed_and_absolute() {
     let paths = WorkerPaths::from_bootstrap(&json!({"video_hwdec":"/b/v"})).unwrap();
     assert_eq!(paths.video_hwdec, Some(PathBuf::from("/b/v")));
     assert!(WorkerPaths::from_bootstrap(&json!({"video_hwdec":"b/v"})).is_err());
+    // An identity names the shader worker beside it and is well formed.
+    let identity = format!("{}:1:2:3:4.5:6.7", "ab".repeat(32));
+    let paths = WorkerPaths::from_bootstrap(
+        &json!({"shader_worker":"/b/s","shader_worker_identity":identity}),
+    )
+    .unwrap();
+    assert_eq!(
+        paths
+            .shader_worker_identity
+            .map(|identity| identity.to_string()),
+        Some(identity.clone())
+    );
+    assert!(WorkerPaths::from_bootstrap(&json!({"shader_worker_identity":identity})).is_err());
+    assert!(
+        WorkerPaths::from_bootstrap(
+            &json!({"shader_worker":"/b/s","shader_worker_identity":"ab:1"})
+        )
+        .is_err()
+    );
 }

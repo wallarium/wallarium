@@ -63,6 +63,7 @@ mod scene_script_host;
 mod scene_script_live;
 mod scene_sound_control;
 mod scene_video;
+mod shader_cache;
 mod shader_host;
 mod shared_host;
 // The user service manager behind one API: systemd on Linux, Unsupported
@@ -333,6 +334,7 @@ fn run_wallpaper_group(
     let mut web_renderer = config::WebRendererPolicy::default();
     let mut scene_cpu_budget = wlr_content::SceneCpuBudget::default();
     let mut shader_worker = None;
+    let mut shader_worker_identity: Option<shader_cache::WorkerIdentity> = None;
     let mut script_worker = None;
     let mut video_hwdec = None;
     let mut pointer_enabled = wlr_control::protocol::Assignment::DEFAULT_POINTER;
@@ -470,6 +472,10 @@ fn run_wallpaper_group(
                 scene_cpu_budget = shader_host::capture_budget(&command, &value)?;
             }
             "--shader-worker" => shader_worker = Some(PathBuf::from(value)),
+            // The manager's hash of the installed worker: the engine of the scene disk cache.
+            "--shader-worker-identity" => {
+                shader_worker_identity = Some(value.parse().map_err(anyhow::Error::msg)?);
+            }
             "--script-worker" => script_worker = Some(PathBuf::from(value)),
             "--video-hwdec" => {
                 // Capture and inspection decode on the CPU (exact frames).
@@ -630,6 +636,10 @@ fn run_wallpaper_group(
     anyhow::ensure!(
         capture_cursor.is_none() || metadata.kind() == wlr_content::ProjectKind::Scene,
         "--cursor requires a Scene project"
+    );
+    anyhow::ensure!(
+        shader_worker_identity.is_none() || shader_worker.is_some(),
+        "--shader-worker-identity requires --shader-worker"
     );
     if shader_worker.is_some() && metadata.kind() != wlr_content::ProjectKind::Scene {
         bail!("--shader-worker is only valid for scene projects");
@@ -940,6 +950,18 @@ fn run_wallpaper_group(
     } else {
         shared_host::single::EarlyGpu::inline()
     };
+    // The disk cache of shader worker answers: this process owns it and its
+    // writer thread for its whole life. It needs the manager's identity of the
+    // installed worker; inspection writes none.
+    let shader_cache = shader_worker_identity
+        .filter(|_| command != "inspect")
+        .and_then(shader_cache::Disk::open_user);
+    let scene_shader_worker = shader_worker
+        .as_deref()
+        .map(|path| shader_host::ShaderWorker {
+            path,
+            cache: shader_cache.as_ref(),
+        });
     let mut live_scripts = None;
     // Image of each scene object, for user-property changes in place (live only).
     let mut object_images = Vec::new();
@@ -953,7 +975,7 @@ fn run_wallpaper_group(
                 epoch,
                 &text_font_aliases,
                 scene_cpu_budget,
-                shader_worker.as_deref(),
+                scene_shader_worker,
                 &worker_stop,
             )?
         } else if command == "inspect" {
@@ -987,7 +1009,7 @@ fn run_wallpaper_group(
                 clock,
                 fps,
                 scene_cpu_budget,
-                shader_worker.as_deref(),
+                scene_shader_worker,
                 &worker_stop,
                 management.as_ref(),
             )? {
@@ -1010,7 +1032,7 @@ fn run_wallpaper_group(
             }
         } {
             scene
-        } else if let Some(worker) = &shader_worker {
+        } else if let Some(worker) = scene_shader_worker {
             let prepared = if command == "capture" {
                 shader_host::load_scene_with_budget(
                     &resolved,

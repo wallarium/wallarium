@@ -98,16 +98,19 @@ fn shared_preparation_cancellation_skips_closure_and_keeps_ordinary_content_erro
     let stop = wlr_platform::StopToken::default();
     stop.stop();
     assert!(
-        prepare_scene::<()>(Path::new("/missing/worker"), &stop, None, |_| {
-            panic!("cancelled preparation must not run the loader")
-        })
+        prepare_scene::<()>(
+            ShaderWorker::uncached(Path::new("/missing/worker")),
+            &stop,
+            None,
+            |_| { panic!("cancelled preparation must not run the loader") }
+        )
         .unwrap()
         .is_none()
     );
     let fixture = Fixture::new();
     let path = fixture.elf("worker", b"\x7fELFnot executed");
     let stop = wlr_platform::StopToken::default();
-    let error = prepare_scene::<()>(&path, &stop, None, |options| {
+    let error = prepare_scene::<()>(ShaderWorker::uncached(&path), &stop, None, |options| {
         // The host injects its isolated launcher; content sees only the boundary.
         let _: &dyn wlr_content::shader::worker::ShaderCompileHost = options.shader_host;
         assert!(!(options.cancel)());

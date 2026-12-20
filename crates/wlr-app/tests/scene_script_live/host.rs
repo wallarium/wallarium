@@ -177,7 +177,7 @@ pub(crate) fn load_live_with(
         Clock::Fixed(EPOCH),
         30,
         wlr_content::SceneCpuBudget::default(),
-        shader_worker,
+        shader_worker.map(crate::shader_host::ShaderWorker::uncached),
         &wlr_platform::StopToken::default(),
         None,
     )

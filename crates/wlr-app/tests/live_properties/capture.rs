@@ -104,7 +104,7 @@ fn change_in_place_matches_a_fresh_preparation_with_the_same_value() {
         let scene = crate::shader_host::load_scene_indexed(
             resolved,
             Some(&assets),
-            &worker,
+            crate::shader_host::ShaderWorker::uncached(&worker),
             &stop,
             None,
             &mut images,

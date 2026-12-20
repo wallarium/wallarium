@@ -13,7 +13,7 @@ pub(crate) fn load(
     resolved: &ResolvedProject,
     assets: Option<&Path>,
     budget: SceneCpuBudget,
-    shader_worker: Option<&Path>,
+    shader_worker: Option<crate::shader_host::ShaderWorker<'_>>,
     stop: &wlr_platform::StopToken,
 ) -> Result<Option<(Scene, usize)>> {
     let Some(plan) = SceneScriptPlan::read(resolved, assets)? else {

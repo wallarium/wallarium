@@ -41,9 +41,9 @@ fn macos_pipe_profile_denies_all_file_access() {
 #[test]
 fn frame_limit_and_cancellation_fail_before_child_execution() {
     let mut frame = BoundedFrame::new(|| Ok(()));
-    frame.bytes.resize(HEADER_BYTES + IPC_BYTES - 1, 0);
+    frame.bytes.resize(HEADER_BYTES + IPC_FRAME_BYTES - 1, 0);
     assert!(frame.write_all(&[0, 1]).is_err());
-    assert_eq!(frame.bytes.len(), HEADER_BYTES + IPC_BYTES - 1);
+    assert_eq!(frame.bytes.len(), HEADER_BYTES + IPC_FRAME_BYTES - 1);
 
     let mut frame = BoundedFrame::new(|| Err(error("cancelled", "test stop")));
     assert!(frame.write_all(b"request").is_err());
@@ -62,7 +62,7 @@ fn clean_eof_is_distinct_from_truncated_and_oversized_frames() {
         let error = read_frame(&mut input, &mut bytes).unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::UnexpectedEof);
     }
-    let oversized = (IPC_BYTES as u32 + 1).to_le_bytes();
+    let oversized = (IPC_FRAME_BYTES as u32 + 1).to_le_bytes();
     let error = read_frame(&mut oversized.as_slice(), &mut bytes).unwrap_err();
     assert_eq!(error.kind(), io::ErrorKind::InvalidData);
 }
