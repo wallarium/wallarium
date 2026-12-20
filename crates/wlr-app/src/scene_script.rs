@@ -15,6 +15,7 @@ use std::{
         Arc, Mutex, TryLockError,
         atomic::{AtomicBool, AtomicU8, Ordering},
     },
+    task::Waker,
     thread::{self, JoinHandle},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
@@ -119,6 +120,9 @@ struct Controls {
     active: AtomicBool,
     client_fault: AtomicU8,
     events: Mutex<Option<Event>>,
+    /// Woken when the supervisor publishes an event: a paused owner, which
+    /// does not poll, then takes it.
+    event_waker: Mutex<Option<Waker>>,
     receipt: Mutex<Option<Receipt>>,
     wake_read: UnixStream,
     wake_write: UnixStream,
@@ -139,6 +143,7 @@ impl Controls {
             active: AtomicBool::new(false),
             client_fault: AtomicU8::new(0),
             events: Mutex::new(None),
+            event_waker: Mutex::new(None),
             receipt: Mutex::new(None),
             wake_read,
             wake_write,
@@ -175,6 +180,15 @@ impl Controls {
         // The supervisor is the only producer. Fault replaces a stale candidate;
         // normal admissions below never run while this single slot is occupied.
         *self.events.lock().expect("script event slot poisoned") = Some(event);
+        let waker = self
+            .event_waker
+            .lock()
+            .expect("script event waker poisoned")
+            .clone();
+        // Woken outside the locks: a waker may re-enter its owner.
+        if let Some(waker) = waker {
+            waker.wake();
+        }
     }
     fn event_pending(&self) -> bool {
         self.events
@@ -602,6 +616,18 @@ impl SceneScripts {
                 self.controls.stop();
                 bail!("script receipt slot poisoned; cleanup unconfirmed");
             }
+        }
+    }
+    /// `waker` is woken whenever an event is published; at once if one
+    /// already waits, so an event published before registration is not lost.
+    pub(crate) fn set_event_waker(&self, waker: &Waker) {
+        *self
+            .controls
+            .event_waker
+            .lock()
+            .expect("script event waker poisoned") = Some(waker.clone());
+        if self.controls.event_pending() {
+            waker.wake_by_ref();
         }
     }
     pub(crate) fn set_admission(&self, admission: Admission) {

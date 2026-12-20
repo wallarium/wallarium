@@ -266,3 +266,120 @@ fn group_outputs_see_one_script_step_and_one_state() {
     // this factory (none in a group process) could take it.
     assert!(scripts.lease_live().is_ok_and(|lease| lease.is_some()));
 }
+
+/// The live script worker children (`--scene-live`) this test thread spawned.
+/// A child's parent is the thread that forked it, so workers of tests running
+/// in other threads of the same process are not counted.
+fn own_live_workers() -> Vec<rustix::process::Pid> {
+    let thread = rustix::thread::gettid().as_raw_nonzero();
+    let children = std::fs::read_to_string(format!(
+        "/proc/{}/task/{thread}/children",
+        std::process::id()
+    ))
+    .expect("this thread's children");
+    children
+        .split_whitespace()
+        .filter(|pid| {
+            std::fs::read(format!("/proc/{pid}/cmdline"))
+                .is_ok_and(|cmdline| cmdline.split(|b| *b == 0).any(|arg| arg == b"--scene-live"))
+        })
+        .filter_map(|pid| rustix::process::Pid::from_raw(pid.parse().ok()?))
+        .collect()
+}
+
+/// A tick in flight on the pause edge keeps the paused source servicing until
+/// the worker replies; then the source sleeps without a service deadline. The
+/// worker child is stopped while the tick is sent, so the reply is held until
+/// the test lets it run.
+#[test]
+fn paused_source_waits_for_the_tick_in_flight_then_sleeps() {
+    use crate::scene_script_live::TICK_DEADLINE;
+    use rustix::process::{Signal, kill_process};
+
+    let project = project();
+    let worker = worker();
+    let (scene, live) = load(&project);
+    let mut source = crate::manager_runtime::group_runtime::PreparedSource::new(scene, true)
+        .expect("a group with live scripts");
+    let mut scripts = crate::scene_script_host::Factory::new(Some(&worker), 30, Some(EPOCH))
+        .expect("script factory");
+    scripts.set_live(live);
+    let gpu = Gpu::new(Gpu::instance(), None).expect("offscreen GPU adapter");
+    let stop = wlr_platform::StopToken::default();
+    let producer = crate::scene_producer::SceneProducer::prepare(
+        &gpu,
+        FORMAT,
+        crate::scene_producer::Start {
+            scene: source.scene(),
+            scripts: &mut scripts,
+            management: None,
+            stop: &stop,
+            monitor: None,
+            sound: None,
+            placement: wlr_render::Placement::default(),
+        },
+        0,
+    )
+    .expect("group producer");
+    let mut core = core(vec![30]);
+    core.install(FORMAT, Some(GroupProducer::Scene(Box::new(producer))), None)
+        .expect("installed");
+    let slot = core.slot(0);
+    slot.attached = true;
+    slot.active = true;
+    fn paused_work(core: &mut SourceCore) -> PausedWork {
+        core.producer.as_mut().expect("installed").paused_work()
+    }
+    // Running: the worker answers every tick of the first scene step.
+    core.time_override = Some(Duration::from_millis(100));
+    let deadline = Instant::now() + 10 * TICK_DEADLINE;
+    loop {
+        core.service(Instant::now(), None, 0)
+            .expect("running service");
+        if paused_work(&mut core) == PausedWork::Idle {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the worker answers its setup and first tick"
+        );
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let [worker_child] = own_live_workers()[..] else {
+        panic!("one live script worker: {:?}", own_live_workers());
+    };
+    kill_process(worker_child, Signal::STOP).expect("stop the worker child");
+    // The next scene step sends a tick the stopped worker cannot answer.
+    core.time_override = Some(Duration::from_millis(200));
+    let now = Instant::now();
+    core.service(now, None, 0).expect("running service");
+    assert_eq!(
+        paused_work(&mut core),
+        PausedWork::Poll,
+        "a tick is in flight"
+    );
+    let slot = core.slot(0);
+    slot.attached = false;
+    slot.active = false;
+    core.sync_pause(now).expect("pause edge");
+    assert!(core.paused() && core.service_due(now));
+    core.service(now, None, 0).expect("pause edge service");
+    assert!(
+        core.signals.next_service().is_some(),
+        "the paused source polls for the reply in flight"
+    );
+    kill_process(worker_child, Signal::CONT).expect("resume the worker child");
+    let deadline = Instant::now() + 2 * TICK_DEADLINE;
+    while core.signals.next_service().is_some() {
+        let now = Instant::now();
+        assert!(
+            now < deadline,
+            "the paused source takes the reply and sleeps"
+        );
+        if core.service_due(now) {
+            core.service(now, None, 0).expect("paused service");
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert!(!core.service_due(Instant::now() + Duration::from_secs(10)));
+}

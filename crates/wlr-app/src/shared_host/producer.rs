@@ -11,11 +11,13 @@
 //! `match` per call, and each keeps its own types.
 use super::canvas::{CanvasId, CanvasSet};
 use super::logic::Budget;
+use super::source::PausedWork;
 use super::video::{VideoProducer, VideoStart};
 use super::web::{WebProducer, WebStart};
 use crate::scene_producer::{Activity, AudioClock, SceneProducer, Start};
 use std::{
     sync::{Arc, Mutex},
+    task::Waker,
     time::{Duration, Instant},
 };
 use wlr_render::{Gpu, ProductionStatistics, RenderError, shared_scene::Publication};
@@ -334,6 +336,34 @@ impl GroupProducer {
         // (34 ms) and property work stay upper bounds of the interval; a static
         // scene keeps its background cadence instead of the frame rate.
         Some(scene.update_interval(audio, frame_interval))
+    }
+
+    /// What the paused source still has to poll after a service. Scene polls
+    /// its own unfinished preparation; a Video's paused work (audio
+    /// preparation) wakes the source when it ends; a paused Web page is
+    /// still polled at its own interval.
+    pub(super) fn paused_work(&mut self) -> PausedWork {
+        match self {
+            Self::Scene(producer) => {
+                if producer.paused_work_pending() {
+                    PausedWork::Poll
+                } else {
+                    PausedWork::Idle
+                }
+            }
+            Self::Video(_) => PausedWork::Idle,
+            Self::Web(_) => PausedWork::Poll,
+        }
+    }
+
+    /// Registers the waker an owned preparation thread wakes when it ends,
+    /// so a paused source learns of it without polling.
+    pub(super) fn set_preparation_waker(&mut self, waker: &Waker) {
+        match self {
+            Self::Scene(producer) => producer.set_preparation_waker(waker),
+            Self::Video(producer) => producer.set_preparation_waker(waker),
+            Self::Web(_) => {}
+        }
     }
 
     pub(super) fn set_frame_interval(&mut self, interval: Option<Duration>) {

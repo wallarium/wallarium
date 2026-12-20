@@ -8,6 +8,7 @@ use std::{
         Arc, Mutex,
         mpsc::{self, Receiver, SyncSender, TryRecvError},
     },
+    task::Waker,
     thread,
     time::{Duration, Instant},
 };
@@ -247,6 +248,7 @@ impl Factory {
             // Shared cancellation authority, not a clone of the unique recipe.
             stop: stop.clone(),
             began: Instant::now(),
+            event_waker: None,
         };
         let setup = session.register_owner();
         if let Err(primary) = setup {
@@ -290,6 +292,8 @@ pub(crate) struct Session {
     stopped: Cell<bool>,
     stop: wlr_platform::StopToken,
     began: Instant,
+    /// Woken by every script event, for this and every restarted owner.
+    event_waker: Option<Waker>,
 }
 
 /// Read-only observed script state, without presentation or publication authority.
@@ -322,6 +326,15 @@ impl Session {
     }
     pub(crate) fn ready(&self) -> bool {
         self.ready
+    }
+    /// `waker` is woken by every script event (readiness, assignment,
+    /// acceptance, fault), so a paused owner services the session without
+    /// polling it.
+    pub(crate) fn set_event_waker(&mut self, waker: &Waker) {
+        if let Some(scripts) = &self.scripts {
+            scripts.set_event_waker(waker);
+        }
+        self.event_waker = Some(waker.clone());
     }
     pub(crate) fn interval(&self) -> Duration {
         self.interval
@@ -582,6 +595,9 @@ impl Session {
                 );
             }
         };
+        if let Some(waker) = &self.event_waker {
+            scripts.set_event_waker(waker);
+        }
         self.scripts = Some(scripts);
         self.generation = generation;
         self.sequence = 1;
@@ -932,6 +948,7 @@ mod measurement_binding_tests {
             stopped: Cell::new(false),
             stop: wlr_platform::StopToken::default(),
             began: Instant::now(),
+            event_waker: None,
         }
     }
 

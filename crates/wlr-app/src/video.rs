@@ -197,18 +197,16 @@ impl LiveVideoPlayback {
         let cancel = wlr_video::PrepareCancel::new();
         // One shared cancellation/deadline owner prevents another probe after retirement.
         let worker_cancel = cancel.clone();
-        let prepare = std::thread::Builder::new()
-            .name("video-audio-prepare".into())
-            .spawn(move || {
-                Ok(
-                    wlr_video::VideoAudioSession::prepare_cancellable_with_output_and_policy(
-                        prepared_input,
-                        &worker_cancel,
-                        output,
-                        policy,
-                    )?,
-                )
-            })?;
+        let prepare = crate::preparation::Preparation::spawn("video-audio-prepare", move || {
+            Ok(
+                wlr_video::VideoAudioSession::prepare_cancellable_with_output_and_policy(
+                    prepared_input,
+                    &worker_cancel,
+                    output,
+                    policy,
+                )?,
+            )
+        })?;
         Ok(Self::Grouped(Box::new(GroupedVideoPlayback {
             silent: VideoPlayback::new_with_output(input, output, policy)?,
             prepare: Some(prepare),
@@ -355,6 +353,15 @@ impl LiveVideoPlayback {
     pub(crate) fn missing_audio_track(&self) -> bool {
         matches!(self, Self::Grouped(playback) if playback.missing_audio_track)
     }
+    /// `waker` is woken when the group's audio preparation ends, so a paused
+    /// source takes its result without polling.
+    pub(crate) fn set_preparation_waker(&self, waker: &std::task::Waker) {
+        if let Self::Grouped(playback) = self
+            && let Some(prepare) = &playback.prepare
+        {
+            prepare.set_waker(waker);
+        }
+    }
     pub(crate) fn poll_audio_preparation(&mut self) -> Result<()> {
         if let Self::Grouped(playback) = self {
             playback.poll_preparation()?;
@@ -452,7 +459,7 @@ impl VideoHandoff {
 }
 pub struct GroupedVideoPlayback {
     silent: VideoPlayback,
-    prepare: Option<std::thread::JoinHandle<Result<Option<wlr_video::PreparedVideoAudio>>>>,
+    prepare: Option<crate::preparation::Preparation<Result<Option<wlr_video::PreparedVideoAudio>>>>,
     prepared: Option<wlr_video::PreparedVideoAudio>,
     missing_audio_track: bool,
     cancel: wlr_video::PrepareCancel,
@@ -475,7 +482,7 @@ impl GroupedVideoPlayback {
         if let Some(fault) = &self.prepare_cleanup {
             return Err(wlr_video::VideoAudioError::Cleanup(std::sync::Arc::clone(fault)).into());
         }
-        if let Some(worker) = self.prepare.take_if(|worker| worker.is_finished()) {
+        if let Some(worker) = self.prepare.take_if(|worker| worker.ended()) {
             let result = worker
                 .join()
                 .map_err(|_| anyhow::anyhow!("video audio preparation panicked"))?;

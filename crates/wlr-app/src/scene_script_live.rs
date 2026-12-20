@@ -567,6 +567,12 @@ impl LiveScripts {
         self.frozen.as_deref()
     }
 
+    /// Whether a reply from the worker is still to come: a tick or a request
+    /// in flight. Only [`Self::service`] takes it.
+    pub(crate) fn busy(&self) -> bool {
+        self.in_flight.is_some() || self.worker.as_ref().is_some_and(|worker| !worker.is_idle())
+    }
+
     #[cfg(test)]
     pub(crate) fn tick_in_flight(&self) -> bool {
         self.in_flight.is_some()

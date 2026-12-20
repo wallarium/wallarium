@@ -13,7 +13,15 @@ use std::sync::mpsc::Receiver;
 #[test]
 fn service_owner_uses_the_source_interval() {
     let interval = Duration::from_millis(350);
-    assert_eq!(service_wait_interval(1, 1, interval), interval);
+    let deadline = Instant::now() + interval;
+    assert_eq!(
+        service_wait_interval(1, 1, Some(deadline), interval),
+        interval
+    );
+    assert_eq!(
+        member_service_deadline(1, 1, Some(deadline), interval),
+        Some(deadline)
+    );
 }
 
 /// A non-owner leaves its routine wake to the backup deadline. Returning
@@ -21,7 +29,30 @@ fn service_owner_uses_the_source_interval() {
 #[test]
 fn other_outputs_use_the_service_backstop() {
     let interval = Duration::from_millis(17);
-    assert_eq!(service_wait_interval(0, 1, interval), Duration::MAX);
+    let deadline = Instant::now() + interval;
+    assert_eq!(
+        service_wait_interval(0, 1, Some(deadline), interval),
+        Duration::MAX
+    );
+    let own = Duration::from_millis(33);
+    assert_eq!(
+        member_service_deadline(0, 1, Some(deadline), own),
+        Some(deadline + own)
+    );
+}
+
+/// A sleeping source neither bounds a participant's wait nor gives it a
+/// deadline: the paused loop sleeps until an event.
+#[test]
+fn a_sleeping_source_bounds_no_wait() {
+    let interval = Duration::from_millis(33);
+    for (index, owner) in [(0, 0), (0, 1)] {
+        assert_eq!(
+            service_wait_interval(index, owner, None, interval),
+            Duration::MAX
+        );
+        assert_eq!(member_service_deadline(index, owner, None, interval), None);
+    }
 }
 
 #[derive(Default)]

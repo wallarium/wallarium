@@ -1,6 +1,9 @@
 //! Authored scene MONITOR input; independent from authored sound playback.
 use anyhow::{Result, ensure};
-use std::time::{Duration, Instant};
+use std::{
+    task::Waker,
+    time::{Duration, Instant},
+};
 use wlr_audio::{SceneMonitorCapture, SceneSpectrumSnapshot, SpectrumState};
 use wlr_content::AudioSpectrum;
 
@@ -320,7 +323,7 @@ impl ContinuityTrace {
 pub struct SceneSounds {
     desktop_paused: bool,
     continuity_trace: Option<ContinuityTrace>,
-    prepare: Option<std::thread::JoinHandle<Result<wlr_video::PreparedSceneSound>>>,
+    prepare: Option<crate::preparation::Preparation<Result<wlr_video::PreparedSceneSound>>>,
     prepared: Option<wlr_video::PreparedSceneSound>,
     cancel: wlr_video::PrepareCancel,
     session: Option<wlr_video::SceneSoundSession>,
@@ -363,18 +366,16 @@ impl SceneSounds {
         }
         // The worker shares only explicit cancellation/deadline ownership.
         let worker_cancel = cancel.clone();
-        let prepare = std::thread::Builder::new()
-            .name("scene-sound-prepare".into())
-            .spawn(move || {
-                let inputs = snapshot_inputs(sources, &worker_cancel)?;
-                match wlr_video::SceneSoundSession::prepare_owned_snapshot_cancellable(
-                    inputs,
-                    &worker_cancel,
-                ) {
-                    Ok(prepared) => Ok(prepared),
-                    Err(failure) => Err(retire_preparation_failure(failure)),
-                }
-            })?;
+        let prepare = crate::preparation::Preparation::spawn("scene-sound-prepare", move || {
+            let inputs = snapshot_inputs(sources, &worker_cancel)?;
+            match wlr_video::SceneSoundSession::prepare_owned_snapshot_cancellable(
+                inputs,
+                &worker_cancel,
+            ) {
+                Ok(prepared) => Ok(prepared),
+                Err(failure) => Err(retire_preparation_failure(failure)),
+            }
+        })?;
         Ok(Some(Self {
             desktop_paused: false,
             continuity_trace: std::env::var_os("WLR_AUDIO_CONTINUITY_TRACE")
@@ -393,6 +394,13 @@ impl SceneSounds {
     /// Preparing or sticky cleanup uncertainty cannot retire the previous source.
     pub fn prepared_for_activation(&self) -> bool {
         self.prepare_cleanup.is_none() && (self.prepared.is_some() || self.session.is_some())
+    }
+    /// `waker` is woken when the preparation ends: a paused owner then
+    /// services the sounds once to take the result.
+    pub(crate) fn set_preparation_waker(&self, waker: &Waker) {
+        if let Some(prepare) = &self.prepare {
+            prepare.set_waker(waker);
+        }
     }
     pub(crate) fn set_desktop_paused(&mut self, paused: bool) -> Result<()> {
         if self.desktop_paused == paused {
@@ -423,7 +431,7 @@ impl SceneSounds {
         if self
             .prepare
             .as_ref()
-            .is_some_and(|worker| worker.is_finished())
+            .is_some_and(crate::preparation::Preparation::ended)
         {
             let result = self
                 .prepare

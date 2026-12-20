@@ -609,13 +609,38 @@ pub(super) fn frame_interval_changed(source: &SharedSource, member: &Member, int
 }
 
 /// Only the owner bounds its wait by the source interval. Other outputs use
-/// the backup deadline returned by `source_service_deadline`.
-fn service_wait_interval(index: usize, owner: usize, interval: Duration) -> Duration {
-    if index == owner {
+/// the backup deadline returned by `source_service_deadline`. A source without
+/// a deadline (paused, nothing left to finish) bounds no wait: only an event
+/// wakes the loop.
+fn service_wait_interval(
+    index: usize,
+    owner: usize,
+    deadline: Option<Instant>,
+    interval: Duration,
+) -> Duration {
+    if index == owner && deadline.is_some() {
         interval
     } else {
         Duration::MAX
     }
+}
+
+/// The service owner (fastest active output) wakes for the routine
+/// `deadline`; the others one own frame (`own_interval`) later, as a backstop
+/// if the owner is blocked. Any participant that finds the deadline passed
+/// services it. `None` while the source sleeps.
+fn member_service_deadline(
+    index: usize,
+    owner: usize,
+    deadline: Option<Instant>,
+    own_interval: Duration,
+) -> Option<Instant> {
+    let deadline = deadline?;
+    Some(if index == owner {
+        deadline
+    } else {
+        deadline + own_interval
+    })
 }
 
 #[derive(Clone, Copy)]
@@ -1043,19 +1068,17 @@ impl Presenter for SharedOutputPresenter {
         service_wait_interval(
             self.member.index,
             signals.owner(),
+            signals.next_service(),
             signals.service_interval(),
         )
     }
-    /// The service owner (fastest active output) wakes for the routine
-    /// deadline; the others one own frame later, as a backstop if the owner is
-    /// blocked. Any participant that finds the deadline passed services it.
     fn source_service_deadline(&self) -> Option<Instant> {
-        let deadline = self.source.next_service();
-        Some(if self.source.signals().owner() == self.member.index {
-            deadline
-        } else {
-            deadline + self.member.interval
-        })
+        member_service_deadline(
+            self.member.index,
+            self.source.signals().owner(),
+            self.source.next_service(),
+            self.member.interval,
+        )
     }
     fn update(&mut self, _: Duration) -> Result<(), RenderError> {
         self.update_service = None;
@@ -1070,13 +1093,15 @@ impl Presenter for SharedOutputPresenter {
         let policy_changed = self.member.observe_policy();
         // A busy source is being serviced or composed by another participant,
         // so a routine update skips it. It waits instead when this loop woke
-        // for the service deadline, when the source changed since this
-        // participant last looked (stale), or when its own policy changed.
+        // for the service deadline or a requested service (a preparation
+        // ended), when the source changed since this participant last looked
+        // (stale), or when its own policy changed.
         let stale = self.source.signals().take_stale(self.member.index);
+        let requested = self.source.signals().take_service_request();
         let due = self
             .source_service_deadline()
             .is_some_and(|deadline| Instant::now() >= deadline);
-        let core = if due || stale || policy_changed {
+        let core = if due || stale || policy_changed || requested {
             Some(self.source.lock())
         } else {
             self.source.try_lock()
@@ -1086,7 +1111,7 @@ impl Presenter for SharedOutputPresenter {
             let now = Instant::now();
             core.sync_pause(now)?;
             let applied = core.apply_properties(&self.gpu, self.member.index)?;
-            let serviced = core.service_due(now);
+            let serviced = requested || core.service_due(now);
             if serviced {
                 // Far from the render window, script and audio service use real time.
                 let commit_at = self

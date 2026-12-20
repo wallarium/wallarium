@@ -287,6 +287,27 @@ impl SceneProducer {
         }
     }
 
+    /// Whether paused work is left that only polling finishes: the first
+    /// frames of video textures (bounded by their preparation deadline) and
+    /// a live script tick or request in flight (bounded by the tick
+    /// deadline). Sound preparation and script session events wake the
+    /// source themselves ([`Self::set_preparation_waker`]); an idle live
+    /// worker gets no tick while paused.
+    pub(crate) fn paused_work_pending(&mut self) -> bool {
+        !self.videos.ready() || self.live.as_mut().is_some_and(|live| live.get().busy())
+    }
+
+    /// `waker` is woken when the sound preparation ends and by every script
+    /// session event.
+    pub(crate) fn set_preparation_waker(&mut self, waker: &std::task::Waker) {
+        if let Some(sounds) = &self.sounds {
+            sounds.set_preparation_waker(waker);
+        }
+        if let Some(scripts) = &mut self.scripts {
+            scripts.set_event_waker(waker);
+        }
+    }
+
     pub(crate) fn presentation_tick_due(&mut self, at: Instant) -> bool {
         !self.desktop_paused
             && self
@@ -451,7 +472,9 @@ impl SceneProducer {
             self.pointer.consume_edges(consumed);
         }
         if self.desktop_paused {
-            // Continue owned preparation/health servicing; no tick or publication.
+            // Paused: take a finished sound preparation; no tick or
+            // publication. The paused source services this only on the pause
+            // edge, on a preparation's wake and while `paused_work_pending`.
             if let Some(sounds) = &mut self.sounds {
                 sounds
                     .update(elapsed)

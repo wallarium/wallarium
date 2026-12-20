@@ -473,20 +473,22 @@ fn a_saved_frame_sample_cannot_rewind_a_shared_scene_after_another_output_advanc
     assert_eq!(resumed.elapsed, other.elapsed);
 }
 
-#[test]
-fn paused_fast_member_does_not_drive_live_service() {
+/// A source of `caps` outputs serving a continuous scene (a shaking camera,
+/// no images, scripts, sounds or videos), managed by `management`.
+fn scene_core(
+    gpu: &Gpu,
+    management: Option<crate::manager::WorkerControl>,
+    caps: Vec<u32>,
+) -> SourceCore {
     use crate::{
         scene_producer::{SceneProducer, Start},
         scene_script_host::Factory,
-        scene_script_live::tests::gpu,
     };
 
-    let gpu = gpu();
     let format = wgpu::TextureFormat::Rgba8Unorm;
-    let (control, _events) = property_control();
     let mut core = SourceCore::new(SourceSetup {
-        management: Some(control.clone()),
-        ..source_setup(vec![144, 15])
+        management,
+        ..source_setup(caps)
     });
     let mut scene = wlr_content::Scene {
         width: 16,
@@ -509,7 +511,7 @@ fn paused_fast_member_does_not_drive_live_service() {
         }),
     };
     let producer = SceneProducer::prepare(
-        &gpu,
+        gpu,
         format,
         Start {
             scene: &mut scene,
@@ -525,6 +527,14 @@ fn paused_fast_member_does_not_drive_live_service() {
     .unwrap();
     core.install(format, Some(GroupProducer::Scene(Box::new(producer))), None)
         .unwrap();
+    core
+}
+
+#[test]
+fn paused_fast_member_does_not_drive_live_service() {
+    let gpu = crate::scene_script_live::tests::gpu();
+    let (control, _events) = property_control();
+    let mut core = scene_core(&gpu, Some(control.clone()), vec![144, 15]);
 
     let fast = Duration::from_secs_f64(1.0 / 144.0);
     let slow = Duration::from_secs_f64(1.0 / 15.0);
@@ -535,7 +545,7 @@ fn paused_fast_member_does_not_drive_live_service() {
         core.set_member_interval(index, interval);
     }
 
-    let start = core.service.next();
+    let start = core.service.next().expect("running");
     let mut now = start;
     for hosted_audio in [false, true] {
         control.set_controller_audio(hosted_audio);
@@ -570,10 +580,90 @@ fn paused_fast_member_does_not_drive_live_service() {
                 1,
             )
             .unwrap();
-            assert_eq!(core.service.next(), now + service_interval);
+            assert_eq!(
+                core.service.next().expect("running"),
+                now + service_interval
+            );
             now += slow;
         }
     }
+}
+
+/// Pauses `core` with `pause(core, true)`, services the pause edge and
+/// resumes ten seconds later with `pause(core, false)`.
+fn assert_paused_source_sleeps(core: &mut SourceCore, pause: impl Fn(&mut SourceCore, bool)) {
+    let start = Instant::now();
+    core.sync_pause(start).unwrap();
+    assert!(!core.paused());
+    core.service(start, None, 0).unwrap();
+    let at = start + 100 * MS;
+    pause(core, true);
+    core.sync_pause(at).unwrap();
+    assert!(core.paused(), "the pause takes effect");
+    assert!(core.service_due(at), "the pause edge is serviced once");
+    let paused = core
+        .service(at, None, 0)
+        .unwrap()
+        .expect("installed")
+        .elapsed;
+    let resumed_at = at + Duration::from_secs(10);
+    assert!(
+        !core.service_due(resumed_at),
+        "a paused source has no service deadline"
+    );
+    assert_eq!(core.signals.next_service(), None);
+    pause(core, false);
+    core.sync_pause(resumed_at).unwrap();
+    assert!(!core.paused());
+    assert!(
+        core.service_due(resumed_at),
+        "the resume is serviced at once"
+    );
+    let resumed = core
+        .service(resumed_at, None, 0)
+        .unwrap()
+        .expect("installed")
+        .elapsed;
+    assert!(
+        resumed.abs_diff(paused) < Duration::from_micros(1),
+        "the scene time continues from the pause: {paused:?} -> {resumed:?}"
+    );
+}
+
+#[test]
+fn paused_source_has_no_service_deadline_and_resumes_at_once() {
+    let gpu = crate::scene_script_live::tests::gpu();
+    let mut core = scene_core(&gpu, None, vec![30]);
+    let slot = core.slot(0);
+    slot.attached = true;
+    slot.active = true;
+    // Without an attached surface the source pauses.
+    assert_paused_source_sleeps(&mut core, |core, paused| {
+        let slot = core.slot(0);
+        slot.attached = !paused;
+        slot.active = !paused;
+    });
+}
+
+#[test]
+fn desktop_paused_source_has_no_service_deadline_and_resumes_at_once() {
+    let gpu = crate::scene_script_live::tests::gpu();
+    let (control, _events) = property_control();
+    let mut core = scene_core(&gpu, Some(control.clone()), vec![30]);
+    let slot = core.slot(0);
+    slot.attached = true;
+    slot.active = true;
+    let revision = std::cell::Cell::new(0);
+    assert_paused_source_sleeps(&mut core, |core, paused| {
+        revision.set(revision.get() + 1);
+        control
+            .command_for_test(&serde_json::json!({"command":"desktop-pause","policy":{
+                "request":5,"sequence":control.submission_identity().0,
+                "revision":revision.get(),"paused":paused,"cap":null,"members":null,
+                "muted":false}}))
+            .expect("desktop policy");
+        core.slot(0).active = !paused;
+    });
 }
 
 #[test]
@@ -647,8 +737,8 @@ fn shorter_service_interval_advances_the_deadline() {
     let mut clock = ServiceClock::new(now);
     clock.serviced(now, 50 * MS);
     clock.repace(16 * MS);
-    assert_eq!(clock.next(), now + 16 * MS);
-    assert_eq!(clock.interval, 16 * MS);
+    assert_eq!(clock.next().expect("running"), now + 16 * MS);
+    assert_eq!(clock.interval(), 16 * MS);
 }
 
 /// A slower cadence takes effect at the next service. Recomputing the pending
@@ -661,10 +751,10 @@ fn longer_service_interval_keeps_the_pending_deadline() {
     clock.reanchor(now + 10 * MS);
     clock.repace(20 * MS);
     let next = now + 26 * MS;
-    assert_eq!(clock.next(), next);
-    assert_eq!(clock.interval, 20 * MS);
-    clock.serviced(next, clock.interval);
-    assert_eq!(clock.next(), next + 20 * MS);
+    assert_eq!(clock.next().expect("running"), next);
+    assert_eq!(clock.interval(), 20 * MS);
+    clock.serviced(next, clock.interval());
+    assert_eq!(clock.next().expect("running"), next + 20 * MS);
 }
 
 /// A restart schedules service at once. The old service time would move
@@ -677,8 +767,8 @@ fn repacing_a_restarted_clock_keeps_the_immediate_deadline() {
     let resumed = now + Duration::from_secs(1);
     clock.restart(resumed);
     clock.repace(16 * MS);
-    assert_eq!(clock.next(), resumed);
-    assert_eq!(clock.interval, 16 * MS);
+    assert_eq!(clock.next().expect("running"), resumed);
+    assert_eq!(clock.interval(), 16 * MS);
 }
 
 /// The first service stays immediately due. A clock that paces from
@@ -688,8 +778,8 @@ fn repacing_before_the_first_service_only_changes_the_interval() {
     let now = Instant::now();
     let mut clock = ServiceClock::new(now);
     clock.repace(16 * MS);
-    assert_eq!(clock.next(), now);
-    assert_eq!(clock.interval, 16 * MS);
+    assert_eq!(clock.next().expect("running"), now);
+    assert_eq!(clock.interval(), 16 * MS);
 }
 
 /// The fastest attached slot bounds service using its actual or configured
@@ -735,7 +825,7 @@ fn a_frame_does_not_repeat_a_recent_service() {
     }
     clock.reanchor(serviced + 2 * MS);
     assert_eq!(
-        clock.next(),
+        clock.next().expect("running"),
         serviced + 2 * MS + Duration::from_micros(5_556)
     );
     // A slow-service scene: a recent service that is not due before the next
@@ -790,18 +880,11 @@ fn a_static_source_change_wakes_the_other_participants() {
     assert!(!wakes_others(false, true, true), "continuous: own schedule");
     assert!(!wakes_others(false, false, false), "nothing changed");
 
-    #[derive(Default)]
-    struct Count(std::sync::atomic::AtomicUsize);
-    impl Wake for Count {
-        fn wake(self: Arc<Self>) {
-            self.wake_by_ref();
-        }
-        fn wake_by_ref(self: &Arc<Self>) {
-            self.0.fetch_add(1, Ordering::AcqRel);
-        }
-    }
     let signals = SourceSignals::default();
-    let (servicer, other) = (Arc::new(Count::default()), Arc::new(Count::default()));
+    let (servicer, other) = (
+        Arc::new(WakeCount::default()),
+        Arc::new(WakeCount::default()),
+    );
     signals.join(0, Waker::from(Arc::clone(&servicer)));
     signals.join(1, Waker::from(Arc::clone(&other)));
     signals.notify(Some(0));
@@ -1170,12 +1253,128 @@ fn service_deadline_mirror_round_trips_without_the_lock() {
     assert_eq!(signals.service_interval(), Duration::from_secs(1));
     let deadline = Instant::now() + 37 * MS;
     let interval = Duration::from_nanos(16_666_667);
-    signals.publish_service(deadline, interval);
-    let read = signals.next_service();
+    signals.publish_service(Some(deadline), interval);
+    let read = signals.next_service().expect("a deadline");
     assert!(read <= deadline && deadline - read < Duration::from_micros(1));
     assert_eq!(signals.service_interval(), interval);
-    signals.publish_service(deadline, Duration::MAX);
+    signals.publish_service(Some(deadline), Duration::MAX);
     assert_eq!(signals.service_interval(), Duration::from_nanos(u64::MAX));
+    // A sleeping source publishes no deadline; its interval stays readable.
+    signals.publish_service(None, interval);
+    assert_eq!(signals.next_service(), None);
+    assert_eq!(signals.service_interval(), interval);
+}
+
+/// A finished preparation the paused source does not poll wakes every
+/// participant and requests one service: the source has no deadline.
+#[test]
+fn preparation_wake_requests_one_paused_service() {
+    let gpu = crate::scene_script_live::tests::gpu();
+    let mut core = scene_core(&gpu, None, vec![30, 30]);
+    let now = Instant::now();
+    core.sync_pause(now).unwrap();
+    assert!(core.paused(), "no surface is attached");
+    core.service(now, None, 0).unwrap();
+    assert_eq!(core.signals.next_service(), None, "the source sleeps");
+    let woken = Arc::new(WakeCount::default());
+    let other = Arc::new(WakeCount::default());
+    core.signals.join(0, Waker::from(Arc::clone(&woken)));
+    core.signals.join(1, Waker::from(Arc::clone(&other)));
+    assert!(!core.signals.take_service_request());
+    for index in [0, 1] {
+        core.signals.take_stale(index);
+    }
+
+    core.signals.preparation_waker().wake();
+    for (index, count) in [&woken, &other].into_iter().enumerate() {
+        assert_eq!(
+            count.0.load(Ordering::Acquire),
+            1,
+            "participant {index} woken"
+        );
+        assert!(
+            core.signals.take_stale(index),
+            "its update takes the source"
+        );
+    }
+    assert!(core.signals.take_service_request(), "the first services it");
+    assert!(!core.signals.take_service_request(), "once");
+    // The requested service finds nothing left to poll: the source sleeps on.
+    core.service(now + 50 * MS, None, 0).unwrap();
+    assert_eq!(core.signals.next_service(), None);
+}
+
+/// A running source polls its work on its own cadence: script events and
+/// preparation ends (a property script publishes on every tick) neither
+/// request a service nor wake a participant until the pause edge arms the
+/// waker; the resume disarms it again.
+#[test]
+fn preparation_wake_is_armed_only_while_paused() {
+    let gpu = crate::scene_script_live::tests::gpu();
+    let mut core = scene_core(&gpu, None, vec![30]);
+    let woken = Arc::new(WakeCount::default());
+    core.signals.join(0, Waker::from(Arc::clone(&woken)));
+    let slot = core.slot(0);
+    slot.attached = true;
+    slot.active = true;
+    let now = Instant::now();
+    core.sync_pause(now).unwrap();
+    core.service(now, None, 0).unwrap();
+    let next = core.signals.next_service();
+    let waker = core.signals.preparation_waker();
+    for _ in 0..30 {
+        waker.wake_by_ref();
+    }
+    assert_eq!(woken.0.load(Ordering::Acquire), 0, "no participant woken");
+    assert!(!core.signals.take_stale(0));
+    assert!(!core.signals.take_service_request(), "no extra service");
+    assert_eq!(
+        core.signals.next_service(),
+        next,
+        "the cadence is unchanged"
+    );
+
+    let paused_at = now + 100 * MS;
+    let slot = core.slot(0);
+    slot.attached = false;
+    slot.active = false;
+    core.sync_pause(paused_at).unwrap();
+    core.service(paused_at, None, 0).unwrap();
+    core.signals.take_stale(0);
+    let before = woken.0.load(Ordering::Acquire);
+    waker.wake_by_ref();
+    assert_eq!(
+        woken.0.load(Ordering::Acquire),
+        before + 1,
+        "armed on pause"
+    );
+    assert!(core.signals.take_service_request());
+
+    waker.wake_by_ref();
+    let resumed_at = paused_at + 100 * MS;
+    let slot = core.slot(0);
+    slot.attached = true;
+    slot.active = true;
+    core.sync_pause(resumed_at).unwrap();
+    assert!(
+        !core.signals.take_service_request(),
+        "the resume drops a paused request"
+    );
+    waker.wake_by_ref();
+    assert!(!core.signals.take_service_request(), "disarmed on resume");
+}
+
+/// Counts the wakes of a participant's loop.
+#[derive(Default)]
+struct WakeCount(std::sync::atomic::AtomicUsize);
+
+impl Wake for WakeCount {
+    fn wake(self: Arc<Self>) {
+        self.wake_by_ref();
+    }
+    fn wake_by_ref(self: &Arc<Self>) {
+        self.0.fetch_add(1, Ordering::AcqRel);
+    }
 }
 
 #[test]
@@ -2612,9 +2811,9 @@ mod gpu {
         };
         assert_eq!(last_update_instants(&core), Some((commit, now)));
         assert_eq!(core.source_time(now).expect("frame sample"), predicted);
-        assert_eq!(core.service.last, Some(now), "service uses real time");
+        assert_eq!(core.service.last(), Some(now), "service uses real time");
 
-        let update_at = core.service.next();
+        let update_at = core.service.next().expect("running");
         assert!(
             update_at < commit,
             "routine service is due before the commit"
@@ -2644,7 +2843,7 @@ mod gpu {
             slot.attached = true;
             slot.active = true;
         }
-        let start = core.service.next();
+        let start = core.service.next().expect("running");
         let initial = core.source_time(start).expect("initial local time");
         for (index, wall_ms, commit_ms) in [(0, 0, 100), (1, 16, 72), (1, 32, 88), (0, 48, 116)] {
             let now = start + wall_ms * MS;
@@ -2657,7 +2856,7 @@ mod gpu {
                 Some(expected),
                 "member {index} service"
             );
-            assert_eq!(core.service.last, Some(now));
+            assert_eq!(core.service.last(), Some(now));
             let time = core.frame_time(now, commit_at, index).expect("frame time");
             core.produce(&gpu, now, time.elapsed, None, index)
                 .expect("produce independently of service");
@@ -2679,7 +2878,7 @@ mod gpu {
             core.slot(index).attached = true;
         }
         core.slot(0).active = true;
-        let start = core.service.next();
+        let start = core.service.next().expect("running");
         let initial = core.source_time(start).expect("initial local time");
         core.service(start, Some(start + 100 * MS), 0)
             .expect("sole presenting member");
@@ -2711,7 +2910,7 @@ mod gpu {
             .expect("routine wake at a slow cap");
         {
             let mut core = source.lock();
-            let updated_at = core.service.last.expect("routine service ran");
+            let updated_at = core.service.last().expect("routine service ran");
             assert_eq!(
                 core.last_service_elapsed,
                 Some(initial + (updated_at - start))
@@ -2726,15 +2925,18 @@ mod gpu {
             .expect("service at the commit deadline");
 
         let mut core = source.lock();
-        let updated_at = core.service.last.expect("update serviced the source");
+        let updated_at = core.service.last().expect("update serviced the source");
         let update_sample = core
             .last_service_elapsed
             .expect("time handed to producer.update");
         assert_eq!(update_sample, initial + (commit - start));
-        assert_eq!(core.service.next(), updated_at + core.service.interval);
+        assert_eq!(
+            core.service.next().expect("running"),
+            updated_at + core.service.interval()
+        );
 
         let frame_now = updated_at + MS;
-        let interval = core.service.interval;
+        let interval = core.service.interval();
         assert_eq!(
             core.service.frame(frame_now, interval),
             FrameService::Recent
@@ -2748,7 +2950,7 @@ mod gpu {
             .service_before_frame(time, interval, 0, None)
             .expect("service at the new deadline");
         assert!(serviced);
-        assert_eq!(core.service.last, Some(frame_now));
+        assert_eq!(core.service.last(), Some(frame_now));
         core.compose(
             0,
             &gpu,
@@ -2866,7 +3068,7 @@ mod gpu {
             slot.attached = true;
             slot.active = true;
         }
-        let start = core.service.next();
+        let start = core.service.next().expect("running");
         let time = core.frame_time(start, None, 0).expect("first frame time");
         core.produce(&gpu, start, time.elapsed, None, 0)
             .expect("anchor the stateful producer clock");
@@ -2892,7 +3094,7 @@ mod gpu {
         core.time_override = core.last_service_elapsed;
         let frame_now = previous + MS;
         let commit_at = Some(frame_now + 30 * MS);
-        let interval = core.service.interval;
+        let interval = core.service.interval();
         assert_eq!(
             core.service.frame(frame_now, interval),
             FrameService::Recent
@@ -2944,7 +3146,7 @@ mod gpu {
         assert_eq!(core.totals.services, 1);
         let interval = Duration::from_micros(8_333);
         assert!(
-            now + interval >= core.service.next(),
+            now + interval >= core.service.next().expect("running"),
             "the deadline lies within one frame: the old rule serviced again"
         );
         let time = core
@@ -3001,7 +3203,7 @@ mod gpu {
         let now = start + reduced * 4;
         let mut core = source.lock();
         core.service(now, None, 0).expect("service");
-        let step = core.service.next() - now;
+        let step = core.service.next().expect("running") - now;
         // What Independent computes for the same scene and applied interval.
         let independent = match core.producer.as_ref().expect("installed") {
             crate::shared_host::producer::GroupProducer::Scene(producer) => {
@@ -3051,7 +3253,7 @@ mod gpu {
                 .expect("service at the reduced rate");
             let producer = core.producer.as_ref().expect("installed");
             (
-                core.service.next(),
+                core.service.next().expect("running"),
                 producer.update_interval(
                     crate::scene_producer::AudioClock::Local,
                     reduced,
@@ -3065,7 +3267,7 @@ mod gpu {
             )
         };
         platform_applies(&source, 0, restored, serviced);
-        let next = source.next_service();
+        let next = source.next_service().expect("running");
         let interval = source.signals().service_interval();
         drop(source);
         let _ = std::fs::remove_dir_all(&root);
@@ -3215,6 +3417,32 @@ mod video_gpu {
             std::thread::sleep(Duration::from_millis(5));
         }
         latest.expect("independent frame")
+    }
+
+    #[test]
+    #[ignore = "requires FFmpeg with libx264 and Vulkan; a paused Video source sleeps"]
+    fn paused_video_source_has_no_service_deadline_and_resumes_at_once() {
+        let dir = tempfile::tempdir().expect("fixture directory");
+        let path = clip(dir.path());
+        let gpu = Gpu::new(Gpu::instance(), None).expect("offscreen Vulkan device");
+        let mut core = core(vec![FPS]);
+        core.install(
+            FORMAT,
+            Some(GroupProducer::Video(Box::new(VideoProducer::new(
+                wlr_render::FrameRenderer::new(&gpu, FORMAT).expect("renderer"),
+                playback(&path),
+            )))),
+            None,
+        )
+        .expect("install video");
+        let slot = core.slot(0);
+        slot.attached = true;
+        slot.active = true;
+        assert_paused_source_sleeps(&mut core, |core, paused| {
+            let slot = core.slot(0);
+            slot.attached = !paused;
+            slot.active = !paused;
+        });
     }
 
     #[cfg(target_os = "linux")]

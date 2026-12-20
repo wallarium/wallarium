@@ -143,6 +143,11 @@ impl VideoProducer {
         }
     }
 
+    /// See [`LiveVideoPlayback::set_preparation_waker`].
+    pub(super) fn set_preparation_waker(&self, waker: &std::task::Waker) {
+        self.playback.set_preparation_waker(waker);
+    }
+
     pub(super) fn report_missing_audio(&mut self, control: &crate::manager::WorkerControl) {
         if !self.reported_missing_audio && self.playback.missing_audio_track() {
             self.reported_missing_audio = control.video_without_audio().is_ok();

@@ -49,6 +49,7 @@ mod playback_rate;
     )
 )]
 mod pointer_input;
+mod preparation;
 mod presentation;
 mod process_supervisor;
 mod project_selection;

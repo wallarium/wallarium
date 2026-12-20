@@ -591,3 +591,53 @@ fn contended_empty_receipt_mailbox_defers_without_recommit_and_stop_cancels_flus
         retire(&mut client);
     }
 }
+
+/// Hands every wake to the test thread.
+struct EventWakes(std::sync::mpsc::SyncSender<()>);
+
+impl std::task::Wake for EventWakes {
+    fn wake(self: Arc<Self>) {
+        self.wake_by_ref();
+    }
+    fn wake_by_ref(self: &Arc<Self>) {
+        let _ = self.0.try_send(());
+    }
+}
+
+fn event_waker() -> (Waker, std::sync::mpsc::Receiver<()>) {
+    let (sender, woken) = std::sync::mpsc::sync_channel(4);
+    (Waker::from(Arc::new(EventWakes(sender))), woken)
+}
+
+/// A paused owner does not poll its scripts: every published event wakes
+/// it, and an event published before registration wakes it at registration.
+#[test]
+fn published_events_wake_the_owner() {
+    let module = PropertyModule::tint_color(
+        PropertyIdentity {
+            object_index: 0,
+            effect_index: 0,
+            pass_index: 0,
+        },
+        Vec3Target::TintColor {
+            image: 0,
+            effect: 0,
+        },
+        "export function update(value) { return value; }".into(),
+        [1.; 3],
+    )
+    .expect("CPU property fixture");
+    let (scripts, _dropped) =
+        SceneScripts::without_supervisor_for_test(module, 7).expect("test script owner");
+    let (waker, woken) = event_waker();
+    scripts.set_event_waker(&waker);
+    assert!(woken.try_recv().is_err(), "no event, no wake");
+    scripts.controls.publish(Event::Fault(WorkerError::Busy));
+    woken.try_recv().expect("the event wakes the owner");
+    assert!(woken.try_recv().is_err(), "once");
+    let (late, late_woken) = event_waker();
+    scripts.set_event_waker(&late);
+    late_woken
+        .try_recv()
+        .expect("the waiting event wakes a late waker at once");
+}

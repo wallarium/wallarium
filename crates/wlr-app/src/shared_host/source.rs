@@ -43,6 +43,8 @@ const MAX_CADENCE: Duration = Duration::from_secs(1);
 /// Initial service interval and fallback cap when no surface is attached.
 const DEFAULT_SERVICE_INTERVAL_NS: u64 = 1_000_000_000;
 const DEFAULT_SERVICE_INTERVAL: Duration = Duration::from_nanos(DEFAULT_SERVICE_INTERVAL_NS);
+/// The service deadline mirror of a source without a deadline.
+const NO_SERVICE: u64 = u64::MAX;
 
 /// An active output that has not presented for this many of its own intervals
 /// is blocked (acquire stuck, no callbacks) and stops counting as the fastest.
@@ -127,42 +129,96 @@ pub(super) enum FrameService {
     Recent,
 }
 
+/// When the source is serviced next.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Schedule {
+    /// Running: routine service at `next`; `last` is the latest service of
+    /// this cadence (`None` before the first one or after a restart).
+    Running {
+        next: Instant,
+        last: Option<Instant>,
+    },
+    /// Paused, but the producer's own work there is not finished yet (a script
+    /// reply, a first video frame): serviced at `next`, every interval.
+    Settling { next: Instant },
+    /// Paused with nothing left to finish: no deadline, only an event (a
+    /// resume, a finished preparation) services the source.
+    Paused,
+}
+
+/// What a paused producer still has to finish after a service
+/// ([`GroupProducer::paused_work`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum PausedWork {
+    /// Nothing, or only work that wakes the source when it ends.
+    Idle,
+    /// Work the producer finds finished only by polling it.
+    Poll,
+}
+
 /// When the source is serviced (scripts, sound, monitor). One clock for all
 /// participants, under the source lock: whoever finds it due services once and
 /// moves it, so a second participant at the same deadline finds it not due.
 #[derive(Clone, Copy, Debug)]
 pub(super) struct ServiceClock {
-    next: Instant,
+    schedule: Schedule,
     interval: Duration,
-    last: Option<Instant>,
     member_intervals: [Option<Duration>; MAX_MEMBERS],
 }
 
 impl ServiceClock {
     pub(super) fn new(now: Instant) -> Self {
         Self {
-            next: now,
+            schedule: Schedule::Running {
+                next: now,
+                last: None,
+            },
             interval: DEFAULT_SERVICE_INTERVAL,
-            last: None,
             member_intervals: [None; MAX_MEMBERS],
         }
     }
-    pub(super) fn next(&self) -> Instant {
-        self.next
+    /// The next service; `None` while paused with nothing to finish.
+    pub(super) fn next(&self) -> Option<Instant> {
+        match self.schedule {
+            Schedule::Running { next, .. } | Schedule::Settling { next } => Some(next),
+            Schedule::Paused => None,
+        }
+    }
+    /// The latest service of the running cadence.
+    pub(super) fn last(&self) -> Option<Instant> {
+        match self.schedule {
+            Schedule::Running { last, .. } => last,
+            Schedule::Settling { .. } | Schedule::Paused => None,
+        }
     }
     pub(super) fn due(&self, now: Instant) -> bool {
-        now >= self.next
+        self.next().is_some_and(|next| now >= next)
     }
-    /// Records a service at `now`; the next is `interval` later.
+    /// Records a running service at `now`; the next is `interval` later.
     pub(super) fn serviced(&mut self, now: Instant, interval: Duration) {
         self.interval = interval;
-        self.next = now + interval;
-        self.last = Some(now);
+        self.schedule = Schedule::Running {
+            next: now + interval,
+            last: Some(now),
+        };
+    }
+    /// Records a paused service at `now`: unfinished `work` is serviced again
+    /// an interval later, otherwise the source sleeps until an event.
+    pub(super) fn paused_serviced(&mut self, now: Instant, interval: Duration, work: PausedWork) {
+        self.interval = interval;
+        self.schedule = match work {
+            PausedWork::Poll => Schedule::Settling {
+                next: now + interval,
+            },
+            PausedWork::Idle => Schedule::Paused,
+        };
     }
     /// A frame that serviced (or counted a recent service) re-anchors the
     /// next deadline at its end, like the ordinary path's update timeout.
     pub(super) fn reanchor(&mut self, end: Instant) {
-        self.next = end + self.interval;
+        if let Schedule::Running { next, .. } = &mut self.schedule {
+            *next = end + self.interval;
+        }
     }
     /// Records the interval the platform applies to this participant.
     pub(super) fn set_member_interval(&mut self, index: usize, interval: Duration) {
@@ -171,30 +227,48 @@ impl ServiceClock {
     pub(super) fn member_interval(&self, index: usize) -> Option<Duration> {
         self.member_intervals[index]
     }
-    /// Repacing may advance the deadline. A longer interval leaves the
-    /// pending service in place and takes effect after it.
+    pub(super) fn interval(&self) -> Duration {
+        self.interval
+    }
+    /// Repacing may advance a running deadline. A longer interval leaves the
+    /// pending service in place and takes effect after it; a paused schedule
+    /// keeps its own deadline.
     pub(super) fn repace(&mut self, interval: Duration) {
         let previous = std::mem::replace(&mut self.interval, interval);
         if interval <= previous
-            && let Some(next) = self.last.and_then(|last| last.checked_add(interval))
+            && let Schedule::Running {
+                next,
+                last: Some(last),
+            } = &mut self.schedule
+            && let Some(paced) = last.checked_add(interval)
         {
-            self.next = self.next.min(next);
+            *next = (*next).min(paced);
         }
     }
-    /// After a pause edge, service at once and start a new cadence.
+    /// After a resume edge, service at once and start a new cadence.
     pub(super) fn restart(&mut self, now: Instant) {
-        self.next = now;
-        self.last = None;
+        self.schedule = Schedule::Running {
+            next: now,
+            last: None,
+        };
+    }
+    /// After a pause edge, service once at once: that service tells the
+    /// producer it is paused and learns what it still has to finish.
+    pub(super) fn pause(&mut self, now: Instant) {
+        self.schedule = Schedule::Settling { next: now };
     }
     /// The service decision of a frame of an output presenting every
     /// `frame_interval`: service when the routine deadline would otherwise
     /// come due before the next frame. Half, not a whole interval, bounds
     /// "recent", so frame jitter below the cap does not suppress the per-frame
-    /// service of a continuous scene.
+    /// service of a continuous scene. A paused source has no frames.
     pub(super) fn frame(&self, now: Instant, frame_interval: Duration) -> FrameService {
-        if now + frame_interval < self.next {
+        let Schedule::Running { next, last } = self.schedule else {
+            return FrameService::NotDue;
+        };
+        if now + frame_interval < next {
             FrameService::NotDue
-        } else if self.last.is_some_and(|last| now < last + self.interval / 2) {
+        } else if last.is_some_and(|last| now < last + self.interval / 2) {
             FrameService::Recent
         } else {
             FrameService::Service
@@ -473,6 +547,7 @@ impl SourceCore {
         if let Some(producer) = &mut self.producer {
             producer.set_playback_rate(rate);
             producer.set_frame_interval(frame_interval);
+            producer.set_preparation_waker(&self.signals.preparation_waker());
         }
         // The group's own clock runs at the rate; with hosted sound the
         // manager's actor reports it instead, until the sound is detached.
@@ -544,7 +619,7 @@ impl SourceCore {
         // Another output may advance the source while this output has no source
         // lock. Only reuse the update's sample if it still belongs to this frame.
         if let Some(time) = update_service
-            && self.service.last == Some(time.now)
+            && self.service.last() == Some(time.now)
             && self.last_service_elapsed == Some(time.elapsed)
             && self.last_scene_elapsed == time.elapsed
         {
@@ -590,7 +665,7 @@ impl SourceCore {
 
     fn publish_service(&self) {
         self.signals
-            .publish_service(self.service.next(), self.service.interval);
+            .publish_service(self.service.next(), self.service.interval());
     }
 
     pub(super) fn slot(&mut self, index: usize) -> &mut Slot {
@@ -755,13 +830,21 @@ impl SourceCore {
         let audio = Self::audio_clock(self.management.as_ref());
         let repaced = producer
             .frame_paced_service_interval(audio, frame_interval)
-            .filter(|&interval| interval != self.service.interval);
+            .filter(|&interval| interval != self.service.interval());
         if let Some(interval) = repaced {
             self.service.repace(interval);
         }
         if activity_changed {
-            // Do not replay old deadlines or show a pre-pause production.
-            self.service.restart(now);
+            // Do not replay old deadlines or show a pre-pause production. A
+            // resume services at once on a new cadence; a pause services once
+            // to tell the producer, which then says what is left to finish.
+            let paused = self.clock.paused();
+            if paused {
+                self.service.pause(now);
+            } else {
+                self.service.restart(now);
+            }
+            self.signals.set_paused(paused);
             self.last_service_elapsed = None;
             self.publish_service();
             for canvas in self.canvases.iter_mut() {
@@ -842,7 +925,12 @@ impl SourceCore {
         let audio = Self::audio_clock(self.management.as_ref());
         let interval = producer.update_interval(audio, cap, frame_interval);
         let ready_changed = follow_readiness(producer, &mut self.canvases)?;
-        self.service.serviced(now, interval);
+        if self.clock.paused() {
+            self.service
+                .paused_serviced(now, interval, producer.paused_work());
+        } else {
+            self.service.serviced(now, interval);
+        }
         self.publish_service();
         for canvas in ready_changed.iter() {
             changed.insert(canvas)?;
@@ -962,7 +1050,7 @@ impl SourceCore {
         let now = time.now;
         let decision = if self
             .service
-            .last
+            .last()
             .zip(update_service)
             .is_some_and(|(last, updated)| last >= updated.now)
         {
@@ -1432,8 +1520,16 @@ pub(super) struct SourceSignals {
     /// Set when the source changed in a way participant `i` has not exchanged
     /// yet; its next `update` then waits for the lock instead of skipping it.
     stale: [AtomicBool; MAX_MEMBERS],
-    /// Mirrors of the service clock for the dispatch wait.
+    /// Mirrors of the service clock for the dispatch wait; [`NO_SERVICE`]
+    /// while the source has no deadline.
     next_service: AtomicU64,
+    /// A preparation the source owns ended: the next participant update
+    /// services the source even without a deadline.
+    service_requested: AtomicBool,
+    /// Set from the pause edge to the resume: only a paused source is woken
+    /// by [`Self::preparation_waker`]; a running one polls its work on its
+    /// own cadence, so script events and preparation ends change nothing there.
+    paused: AtomicBool,
     service_interval_ns: AtomicU64,
     owner: AtomicUsize,
     origin: Instant,
@@ -1458,6 +1554,8 @@ impl Default for SourceSignals {
             participants: Mutex::default(),
             stale: std::array::from_fn(|_| AtomicBool::new(false)),
             next_service: AtomicU64::new(0),
+            service_requested: AtomicBool::new(false),
+            paused: AtomicBool::new(false),
             service_interval_ns: AtomicU64::new(DEFAULT_SERVICE_INTERVAL_NS),
             owner: AtomicUsize::new(0),
             origin: Instant::now(),
@@ -1508,6 +1606,28 @@ impl SourceSignals {
         self.stale[index].store(true, Ordering::Release);
     }
 
+    /// Wakes one participant, the service owner if it has joined, else the
+    /// first that has, and marks it stale so its update takes the source.
+    fn wake_one(&self) {
+        let wake = {
+            let participants = self.participants.lock().expect("source wake list poisoned");
+            let owner = self.owner();
+            participants[owner]
+                .as_ref()
+                .map(|waker| (owner, waker.clone()))
+                .or_else(|| {
+                    participants.iter().enumerate().find_map(|(index, waker)| {
+                        waker.as_ref().map(|waker| (index, waker.clone()))
+                    })
+                })
+        };
+        // Woken outside the lock: a waker may re-enter the wake list.
+        if let Some((index, waker)) = wake {
+            self.mark_stale(index);
+            waker.wake();
+        }
+    }
+
     /// One participant is enough to apply the group's mute to the source.
     pub(super) fn desktop_mute_waker(self: &Arc<Self>) -> Waker {
         struct DesktopMuteWake(Arc<SourceSignals>);
@@ -1517,42 +1637,68 @@ impl SourceSignals {
             }
 
             fn wake_by_ref(self: &Arc<Self>) {
-                let signals = &self.0;
-                let wake = {
-                    let participants = signals
-                        .participants
-                        .lock()
-                        .expect("source wake list poisoned");
-                    let owner = signals.owner();
-                    participants[owner]
-                        .as_ref()
-                        .map(|waker| (owner, waker.clone()))
-                        .or_else(|| {
-                            participants.iter().enumerate().find_map(|(index, waker)| {
-                                waker.as_ref().map(|waker| (index, waker.clone()))
-                            })
-                        })
-                };
-                if let Some((index, waker)) = wake {
-                    signals.mark_stale(index);
-                    waker.wake();
-                }
+                self.0.wake_one();
             }
         }
         Waker::from(Arc::new(DesktopMuteWake(Arc::clone(self))))
     }
 
-    pub(super) fn publish_service(&self, deadline: Instant, interval: Duration) {
+    /// On a paused source, requests one service and wakes every participant:
+    /// paused work the source does not poll has ended (a preparation, a script
+    /// event). Whichever participant updates first services it; one whose
+    /// surface is lost leaves the request to the others. On a running source
+    /// it does nothing. Work that ended before the pause edge is taken by the
+    /// edge's own service, so nothing is lost while it is disarmed.
+    pub(super) fn preparation_waker(self: &Arc<Self>) -> Waker {
+        struct PreparationWake(Arc<SourceSignals>);
+        impl Wake for PreparationWake {
+            fn wake(self: Arc<Self>) {
+                self.wake_by_ref();
+            }
+
+            fn wake_by_ref(self: &Arc<Self>) {
+                if !self.0.paused.load(Ordering::Acquire) {
+                    return;
+                }
+                self.0.service_requested.store(true, Ordering::Release);
+                self.0.notify(None);
+            }
+        }
+        Waker::from(Arc::new(PreparationWake(Arc::clone(self))))
+    }
+
+    /// Arms the preparation waker from the pause edge (before its service)
+    /// and disarms it with its request on the resume.
+    fn set_paused(&self, paused: bool) {
+        self.paused.store(paused, Ordering::Release);
+        if !paused {
+            self.service_requested.store(false, Ordering::Release);
+        }
+    }
+
+    /// Whether a service was requested since the last call.
+    pub(super) fn take_service_request(&self) -> bool {
+        self.service_requested.swap(false, Ordering::AcqRel)
+    }
+
+    pub(super) fn publish_service(&self, deadline: Option<Instant>, interval: Duration) {
         let interval_ns = u64::try_from(interval.as_nanos()).unwrap_or(u64::MAX);
-        let deadline_ns = u64::try_from(deadline.saturating_duration_since(self.origin).as_nanos())
-            .unwrap_or(u64::MAX);
+        // A deadline beyond the mirror's range is as far as no deadline.
+        let deadline_ns = deadline.map_or(NO_SERVICE, |deadline| {
+            u64::try_from(deadline.saturating_duration_since(self.origin).as_nanos())
+                .unwrap_or(NO_SERVICE)
+        });
         self.service_interval_ns
             .store(interval_ns, Ordering::Release);
         self.next_service.store(deadline_ns, Ordering::Release);
     }
 
-    pub(super) fn next_service(&self) -> Instant {
-        self.origin + Duration::from_nanos(self.next_service.load(Ordering::Acquire))
+    /// The mirrored service deadline; `None` while the source sleeps.
+    pub(super) fn next_service(&self) -> Option<Instant> {
+        match self.next_service.load(Ordering::Acquire) {
+            NO_SERVICE => None,
+            deadline_ns => Some(self.origin + Duration::from_nanos(deadline_ns)),
+        }
     }
 
     pub(super) fn service_interval(&self) -> Duration {
@@ -1676,7 +1822,7 @@ impl SharedSource {
         self.core.is_poisoned()
     }
 
-    pub(super) fn next_service(&self) -> Instant {
+    pub(super) fn next_service(&self) -> Option<Instant> {
         self.signals.next_service()
     }
 
