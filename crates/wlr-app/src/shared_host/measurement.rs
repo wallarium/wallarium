@@ -802,7 +802,13 @@ impl Run {
             lose(&mut self.loss, Fault::IdentityChanged);
         }
     }
-    /// Reads an endpoint at most every 10 ms. `sources`: the identity each
+    /// Whether [`Self::poll`] reads an endpoint now: at most every 10 ms,
+    /// and never after the window ended. The caller samples the sources only
+    /// then.
+    pub(super) fn due(&self) -> bool {
+        self.window.end.is_none() && Instant::now() >= self.next_poll
+    }
+    /// Reads an endpoint when [`Self::due`]. `sources`: the identity each
     /// output's canvas shows; `uploads`: the source's upload count.
     pub(super) fn poll(
         &mut self,
@@ -810,7 +816,7 @@ impl Run {
         uploads: Option<u64>,
         totals: &Totals,
     ) {
-        if self.window.end.is_some() || Instant::now() < self.next_poll {
+        if !self.due() {
             return;
         }
         self.next_poll = Instant::now() + Duration::from_millis(10);

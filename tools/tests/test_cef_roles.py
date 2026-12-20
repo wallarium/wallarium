@@ -277,6 +277,25 @@ class CompareTests(unittest.TestCase):
                                               'Virtual-0,Virtual-1/Virtual-1': 1.0})
         self.assertEqual(presented['mean_of_surfaces'], {}, 'the trace is not read for outputs')
 
+    def test_engine_and_trace_rates_are_not_compared(self):
+        with tempfile.TemporaryDirectory() as temp:
+            base, test = Path(temp, 'base'), Path(temp, 'test')
+            one = result(10, 100, 4, [30])
+            one['instances'][0]['output'] = 'Virtual-0'
+            same = result(10, 100, 4, [99])
+            same['instances'][0]['fps']['outputs'] = {
+                'Virtual-0': {'index': 0, 'presented': 600, 'presented_per_s': 30.0}}
+            for path, value in ((base, one), (test, same)):
+                path.mkdir()
+                Path(path, 'result.json').write_text(json.dumps(value))
+            presented = cef_roles.compare([(base, test)])['presented']
+        key = 'Virtual-0,Virtual-1/Virtual-0'
+        self.assertEqual(presented['base_sources'], ['trace'])
+        self.assertEqual(presented['test_per_s'], {key: 30.0})
+        self.assertEqual(presented['ratio'], {key: None})
+        self.assertEqual(presented['ratio_reason'],
+                         {key: 'base from trace, test from engine window'})
+
 
 if __name__ == '__main__':
     unittest.main()

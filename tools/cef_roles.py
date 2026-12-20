@@ -78,12 +78,13 @@ every TEST output over the median of all BASE outputs. An output's rate is
 the engine window's `fps.outputs` where the instance has one, otherwise its
 trace surface's. A trace entry over several same-id surfaces (`connections`
 > 1) is no surface's rate: it is reported as `mean_of_surfaces` with its
-surface count and gets no ratio. JSON goes to stdout, a line per role and
-per output to stderr.
+surface count and gets no ratio; so does a TEST rate from another source
+than the BASE rates (engine window against trace), with `ratio_reason`
+naming both. JSON goes to stdout, a line per role and per output to stderr.
 
 usage:
   python3 -I tools/cef_roles.py --build DIR --cef-runtime DIR --project DIR
-         --scenario NAME --out DIR [--warmup 10] [--measure 30]
+         --scenario NAME --out DIR [--warmup 20] [--measure 30]
   python3 -I tools/cef_roles.py --compare BASE_DIR TEST_DIR [BASE_DIR2 TEST_DIR2 ...]
 """
 import argparse
@@ -372,26 +373,30 @@ def compare(pairs):
                                      [r['sum']['roles'].get(name) for r in tests])
                         for name in roles},
               'total': ratios([r['sum']['total'] for r in bases], [r['sum']['total'] for r in tests])}
-    # Presented/s of each output: the engine window's where the instance has
-    # one, else the trace surface's. A trace entry over several connections
-    # sums surfaces that share an id: it is no surface's rate, only their
-    # mean, and gets no ratio.
+    # Presented/s of each output and where it comes from: the engine window's
+    # where the instance has one, else the trace surface's. A trace entry over
+    # several connections sums surfaces that share an id: it is no surface's
+    # rate, only their mean, and gets no ratio. Neither does a TEST rate whose
+    # source differs from the BASE rates': the engine counts present returns,
+    # the trace presented feedback.
     def outputs(results):
         for r in results:
             for i in r['instances']:
                 if 'outputs' in i['fps']:
                     for output, rates in i['fps']['outputs'].items():
-                        yield f'{i["output"]}/{output}', rates['presented_per_s'], 1
+                        yield f'{i["output"]}/{output}', rates['presented_per_s'], 1, 'engine window'
                     continue
                 for surface, rates in i['fps'].get('surfaces', {}).items():
                     yield (f'{i["output"]}/{surface}', rates['presented_per_s'],
-                           rates.get('connections', 1))
-    base_rates = [rate for _, rate, n in outputs(bases) if n == 1]
-    base = statistics.median(base_rates) if base_rates else None
-    single, shared = {}, {}
-    for key, rate, n in outputs(tests):
+                           rates.get('connections', 1), 'trace')
+    base_rates = [(rate, source) for _, rate, n, source in outputs(bases) if n == 1]
+    base = statistics.median(rate for rate, _ in base_rates) if base_rates else None
+    base_sources = sorted({source for _, source in base_rates})
+    single, shared, sources = {}, {}, {}
+    for key, rate, n, source in outputs(tests):
         if n == 1:
             single.setdefault(key, []).append(rate)
+            sources.setdefault(key, set()).add(source)
         else:
             entry = shared.setdefault(key, {'means': [], 'surfaces': n})
             entry['means'].append(rate / n)
@@ -399,10 +404,14 @@ def compare(pairs):
     single = {k: statistics.median(v) for k, v in sorted(single.items())}
     mean = {k: {'mean_per_s': statistics.median(v['means']), 'surfaces': v['surfaces']}
             for k, v in sorted(shared.items())}
+    mixed = {k: f'base from {" and ".join(base_sources)}, test from {" and ".join(sorted(v))}'
+             for k, v in sources.items() if base_rates and sorted(v) != base_sources}
     report['presented'] = {
-        'base_median_per_s': base, 'test_per_s': single, 'mean_of_surfaces': mean,
-        'ratio': {k: v / base if base else None for k, v in single.items()} | dict.fromkeys(mean),
-        'ratio_reason': dict.fromkeys(mean, 'connections share ids')}
+        'base_median_per_s': base, 'base_sources': base_sources, 'test_per_s': single,
+        'mean_of_surfaces': mean,
+        'ratio': {k: v / base if base and k not in mixed else None for k, v in single.items()}
+        | dict.fromkeys(mean),
+        'ratio_reason': dict.fromkeys(mean, 'connections share ids') | mixed}
     return report
 
 
@@ -458,8 +467,10 @@ def print_comparison(report):
                                        for _, ratio in COMPARED if ratio in row), file=sys.stderr)
     presented = report['presented']
     for surface, rate in presented['test_per_s'].items():
+        reason = presented['ratio_reason'].get(surface)
         print(f'{surface:36} presented {rate:.1f}/s, ratio {number(presented["ratio"][surface])} '
-              f'to base median {number(presented["base_median_per_s"])}/s', file=sys.stderr)
+              f'to base median {number(presented["base_median_per_s"])}/s'
+              + (f' (no ratio: {reason})' if reason else ''), file=sys.stderr)
     for surface, entry in presented['mean_of_surfaces'].items():
         print(f'{surface:36} mean of {entry["surfaces"]} surfaces {entry["mean_per_s"]:.1f}/s, '
               f'no ratio: {presented["ratio_reason"][surface]}', file=sys.stderr)
@@ -472,7 +483,7 @@ def main():
     parser.add_argument('--project', type=Path)
     parser.add_argument('--scenario', choices=SCENARIOS)
     parser.add_argument('--out', type=Path)
-    parser.add_argument('--warmup', type=int, default=10)
+    parser.add_argument('--warmup', type=int, default=20)
     parser.add_argument('--measure', type=int, default=30)
     parser.add_argument('--compare', type=Path, nargs='+', metavar='DIR')
     args = parser.parse_args()

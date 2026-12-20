@@ -1416,9 +1416,12 @@ impl SourceCore {
             .measurement_source(renderer, canvas)
     }
 
-    /// Reads a measurement endpoint of what each output's canvas shows.
+    /// Reads a measurement endpoint of what each output's canvas shows; the
+    /// canvases are sampled only when the run reads one.
     fn poll_measurement(&mut self) {
-        if let (Some(run), Some(producer)) = (self.measurement.as_mut(), self.producer.as_ref()) {
+        if let (Some(run), Some(producer)) = (self.measurement.as_mut(), self.producer.as_ref())
+            && run.due()
+        {
             let (sources, uploads) = measured_sources(producer, &self.canvases, self.slots.len());
             run.poll(sources, uploads, &self.totals);
         }

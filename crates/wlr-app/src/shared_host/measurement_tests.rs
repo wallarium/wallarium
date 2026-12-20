@@ -333,6 +333,7 @@ fn requested_window_opens_and_closes_at_its_monotonic_bounds() {
 
     // Through the run: reads before START capture nothing.
     let mut run = run(1, [START, END]);
+    assert!(run.due(), "the first read is due at once");
     run.observe(endpoint_of(&[source()], &[1], START - MS));
     assert!(run.baseline.is_some() && run.window.start.is_none());
     run.observe(endpoint_of(&[source()], &[1], START));
@@ -342,6 +343,7 @@ fn requested_window_opens_and_closes_at_its_monotonic_bounds() {
     run.observe(endpoint_of(&[source()], &[1], END));
     assert!(run.window.end.is_some());
     assert_eq!(run.loss.first_fault, None);
+    assert!(!run.due(), "nothing is read after the window ended");
 }
 
 #[test]
