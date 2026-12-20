@@ -148,9 +148,10 @@ Scene sound the CLI plays itself (--audio-volume above 0) needs rate 1; Video so
 fixed permits repeating retained content at the configured cap. Neither is scanout feedback.
 Background requires an explicit output name (Wayland or X11 RandR). Bounded duration is at most
 1 hour; --forever waits for the selected output to reconnect until stopped.
-Mirror preview explicitly shares one scene state across 2..4 independent windows,
-with an upper cap per view and a maximum duration of 20 seconds.
-Mirror background uses 1..4 explicit output names and the same bounded lifetime.
+Mirror preview explicitly shares one Scene or Video state across 2..4 independent
+windows, with an upper cap per view and a maximum duration of 20 seconds.
+Mirror background shows one Scene, Video or Web source on 1..4 explicit output
+names for at most 1 hour.
 Only mirror commands accept --measurement: all output caps must be 60, --duration
 is unavailable, and the explicit run deadline is 180 seconds. Supply a 64-digit
 lowercase --measurement-source-binding SHA256 manifest label; this label alone
@@ -525,9 +526,15 @@ fn run_wallpaper_group(
             size.is_none() && monitor.is_none(),
             "mirror commands use --view or --screen for their outputs"
         );
+        let limit = if command == "mirror-background" {
+            shared_host::BACKGROUND_DURATION_LIMIT
+        } else {
+            shared_host::PREVIEW_DURATION_LIMIT
+        };
         anyhow::ensure!(
-            duration.is_finite() && (0.1..=20.).contains(&duration),
-            "mirror duration must be finite in .1..20 seconds"
+            duration.is_finite() && duration >= 0.1 && duration <= limit.as_secs_f64(),
+            "mirror duration must be finite in .1..{} seconds",
+            limit.as_secs()
         );
         anyhow::ensure!(
             management.is_none(),
@@ -593,12 +600,8 @@ fn run_wallpaper_group(
         control.validate_project_kind(metadata.kind())?;
     }
     anyhow::ensure!(
-        !is_mirror
-            || matches!(
-                metadata.kind(),
-                wlr_content::ProjectKind::Scene | wlr_content::ProjectKind::Video
-            ),
-        "mirror commands require a Scene or Video project"
+        command != "mirror-preview" || metadata.kind() != wlr_content::ProjectKind::Web,
+        "mirror-preview requires a Scene or Video project"
     );
     anyhow::ensure!(
         !measurement || metadata.kind() == wlr_content::ProjectKind::Scene,
@@ -807,8 +810,9 @@ fn run_wallpaper_group(
             Some(termination::install(&mut web_stop)?)
         };
         // The completion export describes the run of one independent output.
-        let diagnostic_export =
-            shared.is_none() && std::env::var_os("WLR_WEB_TRACE").is_some_and(|value| value != "0");
+        let diagnostic_export = shared.is_none()
+            && !is_mirror
+            && std::env::var_os("WLR_WEB_TRACE").is_some_and(|value| value != "0");
         let (completed, completions) = std::sync::mpsc::sync_channel(1);
         let diagnostic_lost = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
         let start = shared_host::GroupStart::Web(Box::new(shared_host::WebStart {
@@ -845,6 +849,19 @@ fn run_wallpaper_group(
                 },
             );
             return web::finish(result, control.native_retired(shared.cleanup_confirmed()));
+        }
+        // An unmanaged Shared source on named outputs, the same browser and
+        // views as a group's (decision `web/shared-cost-stand-mirror-background`).
+        if is_mirror {
+            shared_host::run_background(
+                start,
+                shared_host::single::EarlyGpu::inline(),
+                mirror_screens,
+                Duration::from_secs_f64(duration),
+                presentation_mode,
+            )?;
+            println!("{command} completed");
+            return Ok(());
         }
         let options = web::run_options(&command, requested_size, duration, forever, monitor, fps)?;
         if let Some(control) = &management {
@@ -1829,9 +1846,9 @@ mod mirror_measurement_tests {
                     "--screen",
                     "HDMI-A-1@60",
                     "--duration",
-                    "150",
+                    "3601",
                 ],
-                "duration must be finite",
+                "duration must be finite in .1..3600",
             ),
         ] {
             if arguments.contains(&"--measurement") && arguments[0] != "preview" {
@@ -1942,8 +1959,17 @@ mod mirror_screen_tests {
                 "duration must be finite",
             ),
             (
-                vec!["mirror-background", "missing-project", "--duration", "20.1"],
-                "duration must be finite",
+                vec![
+                    "mirror-background",
+                    "missing-project",
+                    "--duration",
+                    "3600.1",
+                ],
+                "duration must be finite in .1..3600",
+            ),
+            (
+                vec!["mirror-preview", "missing-project", "--duration", "20.1"],
+                "duration must be finite in .1..20",
             ),
             (
                 vec!["mirror-background", "missing-project", "--monitor", "eDP-1"],
@@ -1965,6 +1991,38 @@ mod mirror_screen_tests {
                 "expected {expected:?}, got {error}"
             );
         }
+    }
+
+    #[test]
+    fn mirror_preview_refuses_a_web_project() {
+        let project = tempfile::tempdir().expect("temporary project");
+        std::fs::write(
+            project.path().join("project.json"),
+            r#"{"type":"web","file":"index.html"}"#,
+        )
+        .expect("project.json");
+        std::fs::write(project.path().join("index.html"), "<p>web</p>").expect("index.html");
+        let path = project.path().to_str().expect("UTF-8 temporary path");
+        let error = run_wallpaper(
+            [
+                "mirror-preview",
+                path,
+                "--view",
+                "640x360@30",
+                "--view",
+                "640x360@30",
+            ]
+            .into_iter()
+            .map(str::to_owned),
+            None,
+        )
+        .expect_err("a Web mirror preview is refused before the browser starts");
+        assert!(
+            error
+                .to_string()
+                .contains("mirror-preview requires a Scene or Video project"),
+            "{error:#}"
+        );
     }
 }
 

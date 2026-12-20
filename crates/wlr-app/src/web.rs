@@ -54,11 +54,14 @@ pub fn validate_request(
     if command == "preview" && (!duration.is_finite() || !(0.1..=20.).contains(&duration)) {
         bail!("web preview duration must be finite in .1..20 seconds");
     }
-    if command == "background"
+    if command == "mirror-background" && monitor.is_some() {
+        bail!("mirror-background names its outputs with --screen, not --monitor")
+    }
+    if matches!(command, "background" | "mirror-background")
         && !forever
         && (!duration.is_finite() || !(0.1..=3600.).contains(&duration))
     {
-        bail!("web background duration must be finite in .1..3600 seconds")
+        bail!("web {command} duration must be finite in .1..3600 seconds")
     }
     if helper.is_none() || runtime.is_none() {
         bail!("web presentation requires explicit --web-helper PATH and --web-runtime DIR")
@@ -155,9 +158,10 @@ pub fn capture_settle(time: f64) -> Result<Duration> {
     Ok(Duration::from_secs_f64(time))
 }
 
-/// Bounded commands allow enough time for startup and the requested settle interval.
+/// A background, on one output or several, keeps its browser for the whole run;
+/// bounded commands allow enough time for startup and the requested settle interval.
 pub fn lifetime(command: &str, settle: Duration) -> CefLifetime {
-    if command == "background" {
+    if matches!(command, "background" | "mirror-background") {
         CefLifetime::Continuous
     } else {
         CefLifetime::Bounded(CAPTURE_FIRST_PAINT_WAIT + settle)
@@ -3377,6 +3381,47 @@ mod tests {
         assert!(
             matches!(lifetime("capture", Duration::from_secs(30)),CefLifetime::Bounded(duration) if duration==Duration::from_secs(63))
         );
+    }
+    #[test]
+    fn mirror_background_is_a_continuous_web_run() {
+        assert!(matches!(
+            lifetime("mirror-background", Duration::ZERO),
+            CefLifetime::Continuous
+        ));
+        let helper = Some(Path::new("not-opened"));
+        for duration in [0.1, 20.5, 3600.] {
+            validate_request(
+                "mirror-background",
+                0.,
+                duration,
+                false,
+                helper,
+                helper,
+                None,
+            )
+            .expect("a bounded run of up to an hour");
+        }
+        for (duration, forever, monitor) in [
+            (0.05, false, None),
+            (3600.5, false, None),
+            (f64::NAN, false, None),
+            (1., true, None),
+            (1., false, Some("DP-1")),
+        ] {
+            assert!(
+                validate_request(
+                    "mirror-background",
+                    0.,
+                    duration,
+                    forever,
+                    helper,
+                    helper,
+                    monitor
+                )
+                .is_err(),
+                "{duration} {forever} {monitor:?}"
+            );
+        }
     }
     #[test]
     fn web_requests_keep_capture_preview_bounded_and_require_named_background() {

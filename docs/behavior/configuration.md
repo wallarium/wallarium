@@ -25,7 +25,7 @@
 | `capture PROJECT` | Offscreen PNG; явные время анимации, wall-clock время, размер в физических пикселях, путь вывода |
 | `preview PROJECT` | Окно на ограниченное время; размер в логических единицах |
 | `background PROJECT --monitor OUTPUT` | Обои на названном output на заданное время или до остановки (`--forever`) |
-| `mirror-preview` / `mirror-background` | Явный Shared на 2–4 окнах или outputs |
+| `mirror-preview` / `mirror-background` | Явный Shared без manager: `mirror-background` — одни обои Scene, Video или Web на 1–4 названных outputs, до часа; `mirror-preview` — Scene или Video в 2–4 окнах, до 20 с |
 | `manager serve` | Запуск сервиса manager. Автозапуск ставится отдельно. `--intent-dir` задаёт каталог долговременного намерения |
 | `manager status / apply / start / stop / pause / resume / recover` | Управление сохранёнными назначениями и сеансами manager (протокол — [control](control.md)) |
 

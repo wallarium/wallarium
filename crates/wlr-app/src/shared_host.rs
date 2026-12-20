@@ -393,10 +393,31 @@ fn run_outputs_inner(
     .map(|_| ())
 }
 
+/// Longest bounded mirror run on background outputs, as long as an independent `background`.
+pub(crate) const BACKGROUND_DURATION_LIMIT: Duration = Duration::from_secs(3600);
+/// Longest bounded mirror run in preview windows, as long as a Web `preview`.
+pub(crate) const PREVIEW_DURATION_LIMIT: Duration = Duration::from_secs(20);
+
+fn duration_limit(mode: &OutputMode) -> Duration {
+    match mode {
+        OutputMode::Background { .. } => BACKGROUND_DURATION_LIMIT,
+        OutputMode::Preview { .. } => PREVIEW_DURATION_LIMIT,
+    }
+}
+
 fn validate_outputs(outputs: &[OutputSpec], duration: Duration) -> Result<(), RenderError> {
     validate_common_outputs(outputs)?;
-    if duration.is_zero() || duration > Duration::from_secs(20) {
-        return Err(invalid("bounded mirror duration must be within (0, 20s]"));
+    // The strictest kind among the outputs; none (refused above) admits nothing.
+    let limit = outputs
+        .iter()
+        .map(|output| duration_limit(&output.mode))
+        .min()
+        .unwrap_or_default();
+    if duration.is_zero() || duration > limit {
+        return Err(invalid(&format!(
+            "bounded mirror duration must be within (0, {}s] on these outputs",
+            limit.as_secs()
+        )));
     }
     Ok(())
 }
@@ -561,7 +582,7 @@ mod tests {
         assert!(validate_outputs(&[], Duration::from_secs(20)).is_err());
         assert!(validate_outputs(&screen(0), Duration::from_secs(20)).is_err());
         assert!(validate_outputs(&screen(241), Duration::from_secs(20)).is_err());
-        assert!(validate_outputs(&screen(60), Duration::from_secs(21)).is_err());
+        assert!(validate_outputs(&screen(60), Duration::from_secs(3601)).is_err());
         let screens = background_outputs(
             (0..5)
                 .map(|index| BackgroundView {
@@ -597,8 +618,26 @@ mod tests {
             validate_outputs(&screens("eDP-1", "HDMI-A-1", 241), Duration::from_secs(1)).is_err()
         );
         assert!(
-            validate_outputs(&screens("eDP-1", "HDMI-A-1", 60), Duration::from_secs(21)).is_err()
+            validate_outputs(&screens("eDP-1", "HDMI-A-1", 60), Duration::from_secs(3601)).is_err()
         );
+    }
+
+    #[test]
+    fn mirror_duration_is_bounded_by_output_mode() {
+        let screens = background_outputs(vec![BackgroundView {
+            name: "eDP-1".into(),
+            max_fps: 60,
+            fps_mode: wlr_platform::FpsMode::Cap,
+        }]);
+        validate_outputs(&screens, Duration::from_secs(3600)).expect("an hour on a background");
+        assert!(validate_outputs(&screens, Duration::from_secs(3601)).is_err());
+        let view = View {
+            size: [640, 360],
+            max_fps: 60,
+        };
+        let windows = preview_outputs(vec![view, view]);
+        validate_outputs(&windows, Duration::from_secs(20)).expect("20 s in preview windows");
+        assert!(validate_outputs(&windows, Duration::from_secs(21)).is_err());
     }
 
     #[test]
