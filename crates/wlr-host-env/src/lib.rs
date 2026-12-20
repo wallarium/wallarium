@@ -10,6 +10,10 @@
 //! - [`memory`]: memory, memory pressure and GPU memory readings of the
 //!   machine and of a process tree (Linux; Unsupported elsewhere).
 //! - [`boot`]: the kernel boot ID (Linux; Unsupported elsewhere).
+//! - [`user_dirs`]: per-user cache and config directories by the rules of each
+//!   OS, and a private directory below such a base, opened without symlinks (Unix).
+//! - [`scene_cache`]: the disk cache of scene-load results, owned by the
+//!   display process (Unix; Unsupported elsewhere).
 //!
 //! Per OS:
 //! - Linux: everything above.
@@ -36,7 +40,9 @@ mod install;
 #[cfg(target_os = "linux")]
 mod kernel_file;
 pub mod memory;
+pub mod scene_cache;
 pub mod timezone;
+pub mod user_dirs;
 
 use std::path::PathBuf;
 

@@ -9,12 +9,18 @@ publish.workspace = true
 [dependencies]
 serde.workspace = true
 serde_json.workspace = true
+# Keys and body hashes of the scene disk cache (decision `perf/scene-disk-cache`).
+sha2.workspace = true
 thiserror.workspace = true
 
 # Unix: install.json (decision `platform/macos-launchd-service`).
 # Linux and macOS: suspend-inclusive clock. Linux also uses rustix for kernel files and DRM nodes.
+# Unix: private per-user directories (owner check needs the current UID).
 [target.'cfg(unix)'.dependencies]
-rustix.workspace = true
+rustix = { workspace = true, features = ["process"] }
+
+[dev-dependencies]
+tempfile.workspace = true
 
 [lints]
 workspace = true

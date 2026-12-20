@@ -10,7 +10,7 @@ use std::{
     fs::{File, Metadata},
     io::{ErrorKind, Write},
     os::unix::fs::MetadataExt,
-    path::{Component, Path, PathBuf},
+    path::Path,
     sync::atomic::{AtomicU64, Ordering},
 };
 
@@ -18,9 +18,10 @@ use anyhow::{Context, Result, bail, ensure};
 use rustix::{
     fs::{AtFlags, Mode, OFlags},
     io::Errno,
-    process::{Resource, getrlimit, getuid},
+    process::{Resource, getrlimit},
 };
 use wlr_content::OwnedMediaRange;
+use wlr_host_env::user_dirs;
 use wlr_video::PrepareCancel;
 
 const SOURCE_BYTES: u64 = 128 << 20;
@@ -47,7 +48,14 @@ impl MediaSnapshotBatch {
     pub(crate) fn open(lengths: &[u64], control: &PrepareCancel) -> Result<Self> {
         control.check()?;
         let reservation = reserve(lengths, getrlimit(Resource::Fsize).current)?;
-        let directory = open_spool(&default_spool_path()?)?;
+        let base = user_dirs::base_dir(user_dirs::Os::CURRENT, user_dirs::Kind::Cache, &|name| {
+            std::env::var_os(name)
+        })
+        .context("media snapshots require an absolute HOME or XDG_CACHE_HOME")?;
+        let directory = open_spool(
+            &base,
+            &Path::new(user_dirs::APP_DIR).join("media-snapshots"),
+        )?;
         control.check()?;
         Ok(Self {
             directory,
@@ -134,68 +142,20 @@ fn check_fsize(length: u64, soft_fsize: Option<u64>) -> Result<()> {
     Ok(())
 }
 
-fn default_spool_path() -> Result<PathBuf> {
-    let base = match std::env::var_os("XDG_CACHE_HOME") {
-        Some(value) if !value.is_empty() => PathBuf::from(value),
-        _ => PathBuf::from(
-            std::env::var_os("HOME").context("media snapshots require HOME or XDG_CACHE_HOME")?,
-        )
-        .join(".cache"),
-    };
-    ensure!(
-        base.is_absolute(),
-        "media snapshot cache path must be absolute"
-    );
-    Ok(base.join("wallarium/media-snapshots"))
-}
-
-fn open_spool(path: &Path) -> Result<File> {
-    ensure!(path.is_absolute(), "media snapshot spool must be absolute");
-    // Walk each component through a pinned parent, refusing symlinks anywhere.
-    // Missing cache directories are private; existing ancestors are not chmodded.
-    let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
-    let mut parent = File::from(rustix::fs::open("/", flags, Mode::empty())?);
-    let mut components = 0;
-    for component in path.components() {
-        let Component::Normal(name) = component else {
-            ensure!(
-                component == Component::RootDir,
-                "media snapshot spool contains non-normal components"
-            );
-            continue;
-        };
-        components += 1;
-        ensure!(components <= 128, "media snapshot spool path is too deep");
-        match rustix::fs::mkdirat(&parent, name, Mode::RUSR | Mode::WUSR | Mode::XUSR) {
-            Ok(()) | Err(Errno::EXIST) => {}
-            Err(error) => return Err(error).context("creating media snapshot spool directory"),
-        }
-        parent = File::from(
-            rustix::fs::openat(&parent, name, flags, Mode::empty())
-                .context("opening media snapshot spool without symlinks")?,
-        );
-    }
-    ensure!(
-        components > 0,
-        "media snapshot spool requires a private directory"
-    );
-    let metadata = parent.metadata()?;
-    ensure!(
-        metadata.is_dir() && metadata.uid() == getuid().as_raw(),
-        "media snapshot spool must belong to current UID"
-    );
-    ensure!(
-        metadata.mode() & 0o7777 == 0o700,
-        "media snapshot spool must have mode 0700"
-    );
-    let filesystem = rustix::fs::fstatfs(&parent)?;
+/// The private spool directory `below` the user's cache `base`
+/// ([`user_dirs::open_private_dir`]), refused on tmpfs and ramfs, which keep
+/// snapshots in memory.
+fn open_spool(base: &Path, below: &Path) -> Result<File> {
+    let directory =
+        user_dirs::open_private_dir(base, below).context("opening media snapshot spool")?;
+    let filesystem = rustix::fs::fstatfs(&directory)?;
     // Linux filesystem magic is a 32-bit value even when statfs stores a long.
     let magic = filesystem.f_type as u32;
     ensure!(
         magic != 0x0102_1994 && magic != 0x8584_58f6,
         "media snapshot spool refuses tmpfs and ramfs"
     );
-    Ok(parent)
+    Ok(directory)
 }
 
 #[derive(Debug)]

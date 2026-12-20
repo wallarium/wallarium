@@ -2,6 +2,7 @@ use super::*;
 use std::{
     io::{Read, Seek, SeekFrom},
     os::unix::fs::{DirBuilderExt, symlink},
+    path::PathBuf,
 };
 
 struct Fixture {
@@ -49,7 +50,7 @@ impl Fixture {
 
     fn batch(&self, lengths: &[u64]) -> MediaSnapshotBatch {
         MediaSnapshotBatch {
-            directory: open_spool(&self.root.join("spool")).unwrap(),
+            directory: open_spool(&self.root, Path::new("spool")).unwrap(),
             lengths: reserve(lengths, getrlimit(Resource::Fsize).current).unwrap(),
             count: lengths.len(),
             next: Some(0),
@@ -347,34 +348,36 @@ fn original_deadline_expires_midcopy_and_stays_expired() {
 fn spool_refuses_symlinks_and_nonprivate_mode_and_pins_original_inode() {
     let fixture = Fixture::new();
     let path = fixture.root.join("spool");
-    let directory = open_spool(&path).unwrap();
+    let spool = Path::new("spool");
+    let directory = open_spool(&fixture.root, spool).unwrap();
     symlink(&path, fixture.root.join("link")).unwrap();
-    assert!(open_spool(&fixture.root.join("link")).is_err());
-    assert!(open_spool(&fixture.root.join("link/descendant")).is_err());
+    assert!(open_spool(&fixture.root, Path::new("link")).is_err());
+    assert!(open_spool(&fixture.root, Path::new("link/descendant")).is_err());
     std::fs::set_permissions(&path, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
-    assert!(open_spool(&path).is_err());
+    assert!(open_spool(&fixture.root, spool).is_err());
     std::fs::set_permissions(&path, std::os::unix::fs::PermissionsExt::from_mode(0o700)).unwrap();
     std::fs::rename(&path, fixture.root.join("old-spool")).unwrap();
     symlink(fixture.root.join("old-spool"), &path).unwrap();
     let mut snapshot = anonymous_file(&directory).unwrap();
     assert_eq!(snapshot.writable_mut().metadata().unwrap().nlink(), 0);
-    assert!(open_spool(&path).is_err());
+    assert!(open_spool(&fixture.root, spool).is_err());
 }
 
 #[cfg(target_os = "linux")]
 #[test]
 fn tmpfs_spool_is_explicitly_refused_when_host_has_shm() {
     // The Linux test host must provide /dev/shm. Do not silently skip the control.
-    let path = Path::new("/dev/shm").join(format!(
+    let name = format!(
         "wlr-media-snapshot-{}-{}",
         std::process::id(),
         NEXT_NAME.fetch_add(1, Ordering::Relaxed)
-    ));
+    );
+    let path = Path::new("/dev/shm").join(&name);
     std::fs::DirBuilder::new()
         .mode(0o700)
         .create(&path)
         .unwrap();
-    let result = open_spool(&path);
+    let result = open_spool(Path::new("/dev/shm"), Path::new(&name));
     std::fs::remove_dir(&path).unwrap();
     assert!(result.unwrap_err().to_string().contains("tmpfs and ramfs"));
 }
