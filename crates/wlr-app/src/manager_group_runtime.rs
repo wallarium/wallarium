@@ -1612,6 +1612,7 @@ impl Server {
     /// decision `shared/group-candidate-fit`).
     pub(crate) fn candidate_fits(&self, id: &str) -> CandidateFit {
         use super::group_fit::{Candidate, ProjectShape, assess, loose_textures};
+        use wlr_content::ProjectKind;
         let Some(running) = self.groups.get(id) else {
             return self.merge_fits(id);
         };
@@ -1624,41 +1625,46 @@ impl Server {
         let first = next.as_ref().and_then(|next| next.members.first());
         let candidate = match first {
             Some(first) if first.project == running.owner.project => Candidate::SameProject,
-            Some(first) => Candidate::Other(
-                // Members keep their outputs; their physical extents are the
-                // running generation's. A video frame extent or a packaged
-                // Scene is not read here: those fall back to the fact.
-                crate::project_selection::resolve(&first.project, &first.dependencies)
-                    .ok()
-                    .filter(|resolved| resolved.project().kind() == wlr_content::ProjectKind::Scene)
-                    .and_then(|resolved| {
-                        // Its own script worker runs next to the running one's;
-                        // an unreadable plan is left to loading, as in admission.
-                        let scripts =
-                            wlr_content::SceneScriptPlan::read(&resolved, first.assets.as_deref())
-                                .is_ok_and(|plan| plan.is_some());
-                        Some((loose_textures(resolved.base_root())?, scripts))
-                    })
-                    .and_then(|(textures, scripts)| {
-                        let members = next.as_ref()?.members.iter().map(|member| {
+            Some(first) => {
+                // Members keep their outputs; their surfaces are the running
+                // generation's. A member without one, a video frame extent or
+                // a packaged Scene is not read here: those fall back to the fact.
+                let surfaces = next.as_ref().and_then(|next| {
+                    next.members
+                        .iter()
+                        .map(|member| {
                             running
                                 .members
                                 .iter()
                                 .find(|running| running.expected.address.output == member.output)
                                 .and_then(|running| running.expected.current)
-                                .map(|current| {
-                                    let size = current.binding.size.physical;
-                                    [size.width, size.height]
-                                })
-                        });
-                        Some(ProjectShape {
-                            textures,
-                            members: members.collect::<Option<_>>()?,
-                            video: None,
-                            scripts,
+                                .map(|current| current.binding.size)
                         })
-                    }),
-            ),
+                        .collect::<Option<Vec<_>>>()
+                });
+                let shape = surfaces.and_then(|surfaces| {
+                    let resolved =
+                        crate::project_selection::resolve(&first.project, &first.dependencies)
+                            .ok()?;
+                    match resolved.project().kind() {
+                        ProjectKind::Scene => {
+                            // Its own script worker runs next to the running
+                            // one's; an unreadable plan is left to loading, as
+                            // in admission.
+                            let scripts = wlr_content::SceneScriptPlan::read(
+                                &resolved,
+                                first.assets.as_deref(),
+                            )
+                            .is_ok_and(|plan| plan.is_some());
+                            let textures = loose_textures(resolved.base_root())?;
+                            Some(ProjectShape::scene(&surfaces, textures, scripts))
+                        }
+                        ProjectKind::Web => Some(ProjectShape::web(&surfaces)),
+                        _ => None,
+                    }
+                });
+                Candidate::Other(shape)
+            }
             None => Candidate::Other(None),
         };
         assess(

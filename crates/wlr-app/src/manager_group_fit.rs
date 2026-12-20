@@ -15,11 +15,13 @@
 //! the watch ([`FitMonitor`]) only while its owner keeps a candidate and at
 //! most once per [`POLL_INTERVAL`].
 
+use std::collections::BTreeSet;
 use std::fs;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
 use wlr_host_env::memory::{self, Roots, SystemMemory};
+use wlr_platform::SurfaceSize;
 
 use super::group_runtime::CandidateFit;
 
@@ -45,6 +47,14 @@ pub(crate) const VIDEO_DECODER_FRAMES: u64 = 32;
 pub(crate) const SCRIPT_WORKER_BYTES: u64 = 32 * MIB;
 /// Decoded frames a video generation queues (`wlr-video` `QUEUED_FRAMES`).
 pub(crate) const VIDEO_QUEUED_FRAMES: u64 = 16;
+/// A Web generation with one view: its worker and the whole browser (browser,
+/// GPU, renderer, zygotes and network processes). One 2560x1440 output of a
+/// plain clock page measured 620.1 MiB PSS in total; rounded up (decision
+/// `shared/web-groups`, which a measurement of a running group refines).
+pub(crate) const WEB_INSTANCE_BYTES: u64 = 640 * MIB;
+/// Each further distinct viewport of a Web generation: one more view, whose
+/// renderer measured 126.4 MiB PSS in the same run; rounded up.
+pub(crate) const WEB_VIEW_BYTES: u64 = 128 * MIB;
 /// Weight of a generation that could not be read or estimated, unless the
 /// known part of the running one weighs more.
 pub(crate) const FALLBACK_FLOOR_BYTES: u64 = GIB;
@@ -121,51 +131,114 @@ pub(crate) fn running_fact(roots: &Roots, root: u32) -> Fact {
 }
 
 /// What decides the weight of another project's generation.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ProjectShape {
-    /// Storage extent of every texture (RGBA8 on the GPU after decoding).
-    pub(crate) textures: Vec<[u32; 2]>,
     /// Physical extent of every member's surface.
     pub(crate) members: Vec<[u32; 2]>,
-    /// Frame extent of a video project (replaces the textures).
-    pub(crate) video: Option<[u32; 2]>,
-    /// The scene runs live SceneScript: its generation has its own script
-    /// worker next to the running one's.
-    pub(crate) scripts: bool,
+    /// What the generation shows, by kind.
+    pub(crate) content: Content,
+}
+
+/// The kind-specific part of a [`ProjectShape`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Content {
+    /// A scene with loose textures.
+    Scene {
+        /// Storage extent of every texture (RGBA8 on the GPU after decoding).
+        textures: Vec<[u32; 2]>,
+        /// The scene runs live SceneScript: its generation has its own
+        /// script worker next to the running one's.
+        scripts: bool,
+    },
+    /// A video. Only the formula reads it: the switch does not read the frame
+    /// extent of a video project and weighs it as an unknown one.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "the switch reads no video frame extent")
+    )]
+    Video {
+        /// Frame extent of the video.
+        frame: [u32; 2],
+    },
+    /// A web page in one browser.
+    Web {
+        /// Distinct viewports of the members (physical extent and scale):
+        /// the browser keeps one view for each.
+        views: usize,
+    },
+}
+
+impl ProjectShape {
+    /// A Scene project shown on surfaces of `members`.
+    pub(crate) fn scene(members: &[SurfaceSize], textures: Vec<[u32; 2]>, scripts: bool) -> Self {
+        Self {
+            members: extents(members),
+            content: Content::Scene { textures, scripts },
+        }
+    }
+
+    /// A Web project shown on surfaces of `members`.
+    pub(crate) fn web(members: &[SurfaceSize]) -> Self {
+        let views: BTreeSet<_> = members
+            .iter()
+            .map(|size| (size.physical.width, size.physical.height, size.scale120))
+            .collect();
+        Self {
+            members: extents(members),
+            content: Content::Web { views: views.len() },
+        }
+    }
+}
+
+fn extents(members: &[SurfaceSize]) -> Vec<[u32; 2]> {
+    members
+        .iter()
+        .map(|size| [size.physical.width, size.physical.height])
+        .collect()
 }
 
 fn area(extent: [u32; 2]) -> u64 {
     u64::from(extent[0]) * u64::from(extent[1])
 }
 
-/// `base + Σ textures w·h·bpp·4/3 + Σ members W·H·8·k`, plus the script
-/// worker of a scene with live scripts; a video counts
-/// `queued frames × W·H·1.5 + decoder` instead of textures. Textures and
-/// targets are on the GPU.
+/// The render targets of the members, `Σ members W·H·8·k`, plus by kind:
+/// - Scene: `base + Σ textures w·h·bpp·4/3`, plus the script worker of a
+///   scene with live scripts;
+/// - Video: `base + queued frames × W·H·1.5 + decoder`;
+/// - Web: one browser with its first view and one more view for each further
+///   distinct viewport, `instance + (views − 1) × view`.
+///
+/// Textures, video frames and targets are on the GPU. The targets are counted
+/// for Web too, although the measured instance already holds part of them:
+/// overestimating is the safe side.
 pub(crate) fn shape_need(shape: &ProjectShape) -> Need {
-    let content = match shape.video {
-        Some(frame) => {
-            (VIDEO_QUEUED_FRAMES + VIDEO_DECODER_FRAMES) * area(frame) * 3 / 2 + VIDEO_DECODER_BYTES
-        }
-        None => shape
-            .textures
-            .iter()
-            .map(|&extent| area(extent) * 4 * 4 / 3)
-            .sum(),
-    };
     let targets: u64 = shape
         .members
         .iter()
         .map(|&extent| area(extent) * 8 * TARGETS_PER_MEMBER)
         .sum();
-    let scripts = if shape.scripts {
-        SCRIPT_WORKER_BYTES
-    } else {
-        0
+    let (host, gpu) = match &shape.content {
+        Content::Scene { textures, scripts } => {
+            let textures: u64 = textures
+                .iter()
+                .map(|&extent| area(extent) * 4 * 4 / 3)
+                .sum();
+            let worker = if *scripts { SCRIPT_WORKER_BYTES } else { 0 };
+            (BASE_BYTES + worker, textures)
+        }
+        Content::Video { frame } => {
+            let frames = (VIDEO_QUEUED_FRAMES + VIDEO_DECODER_FRAMES) * area(*frame) * 3 / 2
+                + VIDEO_DECODER_BYTES;
+            (BASE_BYTES, frames)
+        }
+        Content::Web { views } => (
+            WEB_INSTANCE_BYTES + views.saturating_sub(1) as u64 * WEB_VIEW_BYTES,
+            0,
+        ),
     };
     Need {
-        bytes: BASE_BYTES + content + targets + scripts,
-        gpu: content + targets,
+        bytes: host + gpu + targets,
+        gpu: gpu + targets,
     }
 }
 

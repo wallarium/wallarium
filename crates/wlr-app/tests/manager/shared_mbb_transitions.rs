@@ -99,6 +99,52 @@ fn two_generations_that_do_not_fit_take_the_old_path() {
     assert!(seam::starts().is_empty(), "no candidate");
 }
 
+/// A Scene group switching to a Web wallpaper is weighed as one browser
+/// generation (decision `shared/web-groups`, «Память кандидата»), not as the
+/// 1 GiB floor of an unknown project: memory for 640 MiB ×1.25 + reserve but
+/// not for the floor keeps make-before-break; less is refused with the reason.
+#[test]
+fn web_candidate_of_another_project_is_estimated_from_its_shape() {
+    use crate::manager_runtime::tests::write_memory;
+
+    seam::assume_candidate_starts(true);
+    super::transaction_per_output::desk_planner();
+    let mut fixture = running();
+    let web = fixture.base.web_assignment("W").project;
+    let root = fixture.base.root.clone();
+    let server = &mut fixture.base.server;
+    apply_project(server, &web).expect("the candidate is owed, not refused");
+    assert_eq!(planned_group(server, &["A", "B"]), "desk");
+    let group = server.groups.get_mut("desk").unwrap();
+    // Both outputs show one viewport of the running generation: one view.
+    for (index, member) in group.members.iter_mut().enumerate() {
+        member.expected.current = Some(FrameContext {
+            binding: binding(index as u64 + 1),
+            sequence: 1,
+            confirmation: 1,
+        });
+    }
+    // 640 MiB ×1.25 = 800 + reserve 1024 ≤ 2200 < 1 GiB ×1.25 + 1024 = 2304.
+    write_memory(&root, 16 * 1024, 2200);
+    assert_eq!(server.candidate_fits("desk"), CandidateFit::Fits);
+    write_memory(&root, 16 * 1024, 1800);
+    let fit = server.candidate_fits("desk");
+    assert!(
+        matches!(&fit, CandidateFit::Exceeds { reason } if reason.contains("need 640 MiB")),
+        "unexpected group fit: {fit:?}"
+    );
+    // A member without a current binding leaves the shape unread: the floor.
+    server.groups.get_mut("desk").unwrap().members[1]
+        .expected
+        .current = None;
+    write_memory(&root, 16 * 1024, 2200);
+    let fit = server.candidate_fits("desk");
+    assert!(
+        matches!(&fit, CandidateFit::Exceeds { reason } if reason.contains("need 1024 MiB")),
+        "unexpected group fit: {fit:?}"
+    );
+}
+
 #[test]
 fn nothing_shown_to_keep_is_break_before_make() {
     let mut fixture = running();

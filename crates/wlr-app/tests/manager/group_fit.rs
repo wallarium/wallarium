@@ -5,6 +5,7 @@
 use std::path::PathBuf;
 
 use super::*;
+use wlr_platform::SurfaceSize;
 
 const ROOT: u32 = 100;
 const CHILD: u32 = 101;
@@ -219,10 +220,11 @@ fn discrete_vram_short_exceeds() {
 #[test]
 fn other_project_follows_the_formula() {
     let shape = ProjectShape {
-        textures: vec![[2048, 2048], [1024, 512]],
         members: vec![[2560, 1440], [1920, 1080]],
-        video: None,
-        scripts: false,
+        content: Content::Scene {
+            textures: vec![[2048, 2048], [1024, 512]],
+            scripts: false,
+        },
     };
     // Each texture rounds down on its own.
     let textures = 2048 * 2048 * 4 * 4 / 3 + 1024 * 512 * 4 * 4 / 3;
@@ -235,10 +237,10 @@ fn other_project_follows_the_formula() {
         }
     );
     let video = ProjectShape {
-        textures: vec![[4096, 4096]],
         members: vec![[1920, 1080]],
-        video: Some([3840, 2160]),
-        scripts: false,
+        content: Content::Video {
+            frame: [3840, 2160],
+        },
     };
     // Queued frames, the decoder's own 32 frames and its fixed 90 MiB.
     let frames = (16 + 32) * 3840 * 2160 * 3 / 2 + 90 * MIB;
@@ -254,13 +256,17 @@ fn other_project_follows_the_formula() {
 #[test]
 fn a_scripted_candidate_counts_its_script_worker() {
     let plain = ProjectShape {
-        textures: vec![[1024, 1024]],
         members: vec![[1920, 1080], [1920, 1080]],
-        video: None,
-        scripts: false,
+        content: Content::Scene {
+            textures: vec![[1024, 1024]],
+            scripts: false,
+        },
     };
     let scripted = ProjectShape {
-        scripts: true,
+        content: Content::Scene {
+            textures: vec![[1024, 1024]],
+            scripts: true,
+        },
         ..plain.clone()
     };
     let (plain_need, scripted_need) = (shape_need(&plain), shape_need(&scripted));
@@ -284,6 +290,55 @@ fn a_scripted_candidate_counts_its_script_worker() {
     assert!(is_exceeds(&fit), "{fit:?}");
 }
 
+fn surface(physical: [u32; 2], scale120: u32) -> SurfaceSize {
+    SurfaceSize {
+        physical: wlr_platform::PhysicalSize {
+            width: physical[0],
+            height: physical[1],
+        },
+        css_size: physical.map(|side| side * 120 / scale120),
+        scale120,
+    }
+}
+
+/// One browser for the generation and a view for each distinct viewport of
+/// its members (decision `shared/web-groups`, «Память кандидата»): two
+/// outputs of one size and scale share a view, another scale opens one more.
+#[test]
+fn web_shape_counts_one_instance_and_a_view_per_distinct_viewport() {
+    let same = ProjectShape::web(&[surface([2560, 1440], 120), surface([2560, 1440], 120)]);
+    assert_eq!(same.content, Content::Web { views: 1 });
+    assert_eq!(same.members, vec![[2560, 1440], [2560, 1440]]);
+    let targets = 2 * 2560 * 1440 * 8 * 7;
+    assert_eq!(
+        shape_need(&same),
+        Need {
+            bytes: 640 * MIB + targets,
+            gpu: targets,
+        }
+    );
+    // The same physical extent at another scale is another page viewport.
+    let scaled = ProjectShape::web(&[surface([2560, 1440], 120), surface([2560, 1440], 150)]);
+    assert_eq!(scaled.content, Content::Web { views: 2 });
+    assert_eq!(
+        shape_need(&scaled),
+        Need {
+            bytes: 640 * MIB + 128 * MIB + targets,
+            gpu: targets,
+        }
+    );
+    let different = ProjectShape::web(&[
+        surface([2880, 1800], 150),
+        surface([2560, 1440], 120),
+        surface([2560, 1440], 120),
+    ]);
+    assert_eq!(different.content, Content::Web { views: 2 });
+    assert_eq!(
+        shape_need(&different).bytes,
+        640 * MIB + 128 * MIB + (2880 * 1800 + 2 * 2560 * 1440) * 8 * 7
+    );
+}
+
 #[test]
 fn other_project_exceeds_by_its_shape() {
     let fixture = Fixture::new("other-shape");
@@ -291,10 +346,11 @@ fn other_project_exceeds_by_its_shape() {
     fixture.meminfo(16 * 1024, 2500);
     fixture.generation(100, 0, 0, 0);
     let shape = ProjectShape {
-        textures: vec![[4096, 4096]; 8],
         members: vec![[3840, 2160]],
-        video: None,
-        scripts: false,
+        content: Content::Scene {
+            textures: vec![[4096, 4096]; 8],
+            scripts: false,
+        },
     };
     let fit = assess(&fixture.roots(), Some(ROOT), &Candidate::Other(Some(shape)));
     assert!(is_exceeds(&fit), "{fit:?}");
