@@ -1232,10 +1232,6 @@ impl Store {
 
     /// The boot-independent user intent (decision `manager/intent-stored-outside-boot-store`); only in a Store
     /// opened on the `--intent-dir` directory.
-    #[cfg(test)]
-    pub(crate) fn read_intent(&self) -> Result<Option<Vec<u8>>> {
-        self.read_entry(INTENT_FILE, MAX_BYTES)
-    }
     pub(crate) fn replace_intent(&self, bytes: &[u8]) -> Result<Durability> {
         self.replace_entry(INTENT_FILE, bytes, MAX_BYTES)
     }

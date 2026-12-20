@@ -1,10 +1,106 @@
-//! Boot-independent intent and the current saved schema.
+//! Boot-independent intent and the current saved schema; the intent writer.
 use super::*;
 use std::{
     os::unix::fs::DirBuilderExt,
     path::PathBuf,
-    sync::atomic::{AtomicU64, Ordering},
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        mpsc,
+    },
 };
+
+use wlr_control::protocol::{OutputSet, Reply, Request, ServerFrame};
+
+/// How long a test waits for the writer or a gated write waits for its release.
+const WAIT: Duration = Duration::from_secs(10);
+
+/// The directory's real Store behind test probes: each write reports its
+/// file and bytes as it starts, optionally waits for a release, can fail
+/// once before reaching the Store, and reports that it returned.
+pub(crate) struct Probe {
+    store: Store,
+    entered: mpsc::Sender<(IntentFile, Vec<u8>)>,
+    release: Option<mpsc::Receiver<()>>,
+    fail_first: Option<IntentFile>,
+    returned: mpsc::Sender<IntentFile>,
+}
+
+impl IntentSink for Probe {
+    fn write(&mut self, file: IntentFile, bytes: &[u8]) -> Result<Durability> {
+        let _ = self.entered.send((file, bytes.to_vec()));
+        let result = (|| {
+            if let Some(release) = &self.release {
+                release
+                    .recv_timeout(WAIT)
+                    .context("the test did not release the write")?;
+            }
+            if self.fail_first == Some(file) {
+                self.fail_first = None;
+                bail!("injected {file:?} write failure");
+            }
+            self.store.write(file, bytes)
+        })();
+        let _ = self.returned.send(file);
+        result
+    }
+}
+
+/// Waits until every write handed to `intent` has finished, at most until `deadline`.
+pub(crate) fn settle(intent: &IntentStore, deadline: Instant) -> Flush {
+    intent
+        .shared
+        .wait(deadline, &wlr_platform::StopToken::default())
+}
+
+/// The test side of a [`Probe`].
+pub(crate) struct Probes {
+    pub(crate) entered: mpsc::Receiver<(IntentFile, Vec<u8>)>,
+    pub(crate) returned: mpsc::Receiver<IntentFile>,
+    release: mpsc::Sender<()>,
+}
+
+impl Probes {
+    /// Lets one gated write proceed.
+    pub(crate) fn release(&self) {
+        self.release.send(()).unwrap();
+    }
+
+    /// Every write started so far, waiting for the writer to settle first.
+    pub(crate) fn writes(&self, intent: &IntentStore) -> Vec<(IntentFile, Vec<u8>)> {
+        assert_eq!(settle(intent, Instant::now() + WAIT), Flush::Settled);
+        self.entered.try_iter().collect()
+    }
+}
+
+/// Opens `directory` with a [`Probe`]; `gated` writes wait for [`Probes::release`].
+pub(crate) fn probed(
+    directory: &Path,
+    gated: bool,
+    fail_first: Option<IntentFile>,
+) -> (IntentStore, Probes) {
+    let (entered, entered_rx) = mpsc::channel();
+    let (release_tx, release) = mpsc::channel();
+    let (returned, returned_rx) = mpsc::channel();
+    let intent = IntentStore::open_with(directory, |store| Probe {
+        store,
+        entered,
+        release: gated.then_some(release),
+        fail_first,
+        returned,
+    })
+    .unwrap();
+    let probes = Probes {
+        entered: entered_rx,
+        returned: returned_rx,
+        release: release_tx,
+    };
+    (intent, probes)
+}
+
+/// The project of output A in saved intent bytes.
+pub(crate) fn project_of(bytes: &[u8]) -> Value {
+    serde_json::from_slice::<Value>(bytes).unwrap()["desired"]["assignments"][0]["project"].clone()
+}
 
 static NEXT: AtomicU64 = AtomicU64::new(0);
 
@@ -118,7 +214,7 @@ fn older_intent_schema_is_set_aside_without_reading_the_payload() {
     }
     let intent = IntentStore::open(&directory).unwrap();
     assert_eq!(intent.intent(), &Intent::empty());
-    assert!(intent.store().read_intent().unwrap().is_none());
+    assert!(!directory.join("intent.json").exists());
     assert_eq!(
         std::fs::read(directory.join("intent.json.old-v8")).unwrap(),
         bytes
@@ -223,15 +319,8 @@ fn wallpaper_recency_round_trips_and_seeds_the_boot_store() {
         let mut intent = IntentStore::open(&dirs.intent()).unwrap();
         intent.record(saved.clone()).unwrap();
     }
-    let file: Value = serde_json::from_slice(
-        &IntentStore::open(&dirs.intent())
-            .unwrap()
-            .store()
-            .read_intent()
-            .unwrap()
-            .unwrap(),
-    )
-    .unwrap();
+    let file: Value =
+        serde_json::from_slice(&std::fs::read(dirs.intent().join("intent.json")).unwrap()).unwrap();
     assert_eq!(file["desired"]["wallpapers"], with_sound()["wallpapers"]);
     assert_eq!(file["wallpaper_recency"], json!(["/fixture/scene"]));
     let intent = IntentStore::open(&dirs.intent()).unwrap();
@@ -249,4 +338,291 @@ fn wallpaper_recency_round_trips_and_seeds_the_boot_store() {
         state.wallpapers.audio(Path::new("/fixture/scene")).volume,
         30
     );
+}
+
+/// An intent assigning `project` to output A.
+fn assigned(project: &str) -> Intent {
+    Intent {
+        desired: json!({"version":11,"assignments":[{"output":"A","project":project}]}),
+        enabled: BTreeSet::new(),
+        wallpapers: Wallpapers::default(),
+    }
+}
+
+fn saved_file(directory: &Path) -> Option<Vec<u8>> {
+    match std::fs::read(directory.join("intent.json")) {
+        Ok(bytes) => Some(bytes),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(error) => panic!("reading intent.json: {error}"),
+    }
+}
+
+/// The accepted reply does not wait for `intent.json`: the manager thread
+/// hands the intent over and the writer saves it while the reply is out.
+#[test]
+fn intent_write_does_not_block_the_accepted_reply() {
+    let mut fixture = super::super::tests::Fixture::new();
+    let assignments = vec![fixture.assignment("A"), fixture.assignment("B")];
+    fixture.install(assignments);
+    let directory = fixture.root.join("intent");
+    let (intent, probes) = probed(&directory, true, None);
+    let server = &mut fixture.server;
+    server.intent = Some(intent);
+    server.intent_restored = true;
+
+    let reply = super::super::tests::run_accepted(
+        server,
+        Request::RemoveAssignment {
+            outputs: OutputSet::one("A").unwrap(),
+        },
+    )
+    .unwrap();
+    assert!(
+        matches!(
+            reply,
+            ServerFrame::Result {
+                reply: Reply::Accepted { .. },
+                ..
+            }
+        ),
+        "{reply:?}"
+    );
+    let (file, bytes) = probes
+        .entered
+        .recv_timeout(WAIT)
+        .expect("the intent write started");
+    assert_eq!(file, IntentFile::Intent);
+    let saved: Value = serde_json::from_slice(&bytes).unwrap();
+    let outputs: Vec<&Value> = saved["desired"]["assignments"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|assignment| &assignment["output"])
+        .collect();
+    assert_eq!(outputs, [&json!("B")], "A is removed");
+    assert!(
+        probes.returned.try_recv().is_err(),
+        "the accepted reply waited for the intent write"
+    );
+
+    probes.release();
+    let intent = server.intent.as_ref().unwrap();
+    assert_eq!(settle(intent, Instant::now() + WAIT), Flush::Settled);
+    assert_eq!(saved_file(&directory), Some(bytes));
+}
+
+/// A newer intent replaces one the writer has not taken: with A on the
+/// disk path, B is never written and C lands last.
+#[test]
+fn latest_intent_wins_while_a_write_is_in_flight() {
+    let dirs = Dirs::new();
+    let (mut intent, probes) = probed(&dirs.intent(), true, None);
+    intent.record(assigned("/fixture/a")).unwrap();
+    let (_, first) = probes.entered.recv_timeout(WAIT).unwrap();
+    intent.record(assigned("/fixture/b")).unwrap();
+    intent.record(assigned("/fixture/c")).unwrap();
+    probes.release();
+    probes.release();
+
+    let rest = probes.writes(&intent);
+    let projects: Vec<Value> = std::iter::once(&first)
+        .chain(rest.iter().map(|(_, bytes)| bytes))
+        .map(|bytes| project_of(bytes))
+        .collect();
+    assert_eq!(projects, [json!("/fixture/a"), json!("/fixture/c")]);
+    assert_eq!(
+        project_of(&saved_file(&dirs.intent()).unwrap()),
+        json!("/fixture/c")
+    );
+}
+
+/// A failed write leaves the file as it was; the same intent recorded
+/// again is written, not skipped as already saved.
+#[test]
+fn failed_intent_write_is_rewritten_by_the_same_intent() {
+    let dirs = Dirs::new();
+    let (mut intent, probes) = probed(&dirs.intent(), false, Some(IntentFile::Intent));
+    intent.record(assigned("/fixture/a")).unwrap();
+    assert_eq!(probes.writes(&intent).len(), 1);
+    assert_eq!(saved_file(&dirs.intent()), None);
+
+    intent.record(assigned("/fixture/a")).unwrap();
+    assert_eq!(probes.writes(&intent).len(), 1, "the same intent again");
+    assert_eq!(
+        project_of(&saved_file(&dirs.intent()).unwrap()),
+        json!("/fixture/a")
+    );
+    intent.record(assigned("/fixture/a")).unwrap();
+    assert!(probes.writes(&intent).is_empty(), "saved: nothing to write");
+}
+
+#[test]
+fn flush_settles_a_slow_write_before_the_deadline() {
+    let dirs = Dirs::new();
+    let (mut intent, probes) = probed(&dirs.intent(), true, None);
+    intent.record(assigned("/fixture/a")).unwrap();
+    probes.entered.recv_timeout(WAIT).unwrap();
+    let release = probes.release.clone();
+    let releaser = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(100));
+        release.send(()).unwrap();
+    });
+    assert_eq!(settle(&intent, Instant::now() + WAIT), Flush::Settled);
+    releaser.join().unwrap();
+    assert_eq!(
+        project_of(&saved_file(&dirs.intent()).unwrap()),
+        json!("/fixture/a")
+    );
+}
+
+#[test]
+fn flush_returns_pending_at_the_deadline() {
+    let dirs = Dirs::new();
+    let (mut intent, probes) = probed(&dirs.intent(), true, None);
+    intent.record(assigned("/fixture/a")).unwrap();
+    probes.entered.recv_timeout(WAIT).unwrap();
+    let start = Instant::now();
+    assert_eq!(
+        settle(&intent, start + Duration::from_millis(50)),
+        Flush::Pending
+    );
+    assert!(start.elapsed() < WAIT);
+    assert_eq!(saved_file(&dirs.intent()), None);
+    probes.release();
+    assert_eq!(settle(&intent, Instant::now() + WAIT), Flush::Settled);
+    assert!(saved_file(&dirs.intent()).is_some());
+}
+
+/// The project of output B as the only assignment of the fixture's file.
+fn outputs_of(bytes: &[u8]) -> Vec<Value> {
+    serde_json::from_slice::<Value>(bytes).unwrap()["desired"]["assignments"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|assignment| assignment["output"].clone())
+        .collect()
+}
+
+/// A server with assignments A and B and a gated intent directory whose
+/// first write (A removed) has been handed over.
+fn server_removing_a() -> (super::super::tests::Fixture, Probes, PathBuf) {
+    let mut fixture = super::super::tests::Fixture::new();
+    let assignments = vec![fixture.assignment("A"), fixture.assignment("B")];
+    fixture.install(assignments);
+    let directory = fixture.root.join("intent");
+    let (intent, probes) = probed(&directory, true, None);
+    fixture.server.intent = Some(intent);
+    fixture.server.intent_restored = true;
+    super::super::tests::run_accepted(
+        &mut fixture.server,
+        Request::RemoveAssignment {
+            outputs: OutputSet::one("A").unwrap(),
+        },
+    )
+    .unwrap();
+    probes.entered.recv_timeout(WAIT).unwrap();
+    let _ = super::super::take_journal();
+    (fixture, probes, directory)
+}
+
+fn intent_flush_phase() -> String {
+    super::super::take_journal()
+        .into_iter()
+        .find(|line| line.contains(r#""phase":"intent-flush""#))
+        .expect("the stop journals the intent flush")
+}
+
+/// Stop closes the intent directory before the quiesce reply: the last
+/// accepted intent is in its file.
+#[test]
+fn stop_closes_the_intent_directory_with_the_last_intent() {
+    let (mut fixture, probes, directory) = server_removing_a();
+    probes.release();
+    fixture
+        .server
+        .finish_intent(Instant::now() + WAIT, &wlr_platform::StopToken::default());
+    assert!(fixture.server.intent.is_none());
+    assert!(intent_flush_phase().contains(r#""settled":true"#));
+    assert_eq!(outputs_of(&saved_file(&directory).unwrap()), [json!("B")]);
+}
+
+/// A write held on the disk ends the stop's wait at its deadline, with no
+/// further wait after it.
+#[test]
+fn stop_leaves_a_held_intent_write_at_the_deadline() {
+    let (mut fixture, probes, directory) = server_removing_a();
+    let start = Instant::now();
+    fixture.server.finish_intent(
+        start + Duration::from_millis(50),
+        &wlr_platform::StopToken::default(),
+    );
+    assert!(
+        start.elapsed() < Duration::from_millis(400),
+        "{:?}",
+        start.elapsed()
+    );
+    assert!(fixture.server.intent.is_none());
+    assert!(intent_flush_phase().contains(r#""settled":false"#));
+    assert_eq!(saved_file(&directory), None);
+    probes.release();
+}
+
+/// A repeated stop signal cuts the intent flush short.
+#[test]
+fn an_urgent_stop_cuts_the_intent_flush_short() {
+    let (mut fixture, probes, _) = server_removing_a();
+    let urgent = wlr_platform::StopToken::default();
+    urgent.stop();
+    let start = Instant::now();
+    fixture.server.finish_intent(start + WAIT, &urgent);
+    assert!(
+        start.elapsed() < Duration::from_secs(1),
+        "{:?}",
+        start.elapsed()
+    );
+    assert!(intent_flush_phase().contains(r#""settled":false"#));
+    probes.release();
+}
+
+/// A failed registry write is written again when the directory closes.
+#[test]
+fn failed_registry_write_is_retried_at_close() {
+    let dirs = Dirs::new();
+    let (intent, probes) = probed(&dirs.intent(), false, Some(IntentFile::Outputs));
+    let bytes = b"{\"version\":1,\"outputs\":{}}\n".to_vec();
+    intent.save_outputs(bytes.clone());
+    assert_eq!(probes.writes(&intent).len(), 1);
+    let path = dirs.intent().join("outputs.json");
+    assert!(!path.exists());
+    assert_eq!(
+        intent.close(Instant::now() + WAIT, &wlr_platform::StopToken::default()),
+        Flush::Settled
+    );
+    assert_eq!(probes.entered.try_iter().count(), 1, "written again");
+    assert_eq!(std::fs::read(path).unwrap(), bytes);
+}
+
+struct Panicking;
+
+impl IntentSink for Panicking {
+    fn write(&mut self, _: IntentFile, _: &[u8]) -> Result<Durability> {
+        panic!("injected intent writer panic");
+    }
+}
+
+/// A writer that panicked ends every wait at once instead of at its deadline.
+#[test]
+fn a_panicked_writer_does_not_hold_the_flush() {
+    let dirs = Dirs::new();
+    let mut intent = IntentStore::open_with(&dirs.intent(), |_| Panicking).unwrap();
+    intent.record(assigned("/fixture/a")).unwrap();
+    let start = Instant::now();
+    assert_eq!(settle(&intent, start + WAIT), Flush::Pending);
+    assert!(start.elapsed() < WAIT / 2, "{:?}", start.elapsed());
+    let start = Instant::now();
+    assert_eq!(
+        intent.close(start + WAIT, &wlr_platform::StopToken::default()),
+        Flush::Pending
+    );
+    assert!(start.elapsed() < WAIT / 2);
 }

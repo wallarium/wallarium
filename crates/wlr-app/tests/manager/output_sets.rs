@@ -12,7 +12,7 @@ use super::*;
 #[cfg(target_os = "linux")]
 use crate::manager_runtime::group_runtime::transitions::{group_retiring, seam};
 use crate::manager_runtime::{
-    intent::IntentStore,
+    intent::{IntentFile, tests::probed},
     tests::{Fixture, run_accepted},
 };
 use wlr_control::protocol::{
@@ -189,13 +189,13 @@ fn forgetting_disconnected_outputs_reports_only_the_failed_worker() {
     read_stop(&mut b, "stop");
 }
 
+/// Without an intent directory the registry is written in the boot Store
+/// on the manager thread, so its failure is the command's diagnostic.
 #[test]
 fn forgetting_outputs_reports_the_failed_stop_even_if_the_registry_save_fails() {
     let (mut fixture, [a, mut b]) = two_independent();
     drop(a);
-    let intent = IntentStore::open(&fixture.root.join("intent")).unwrap();
     let server = &mut fixture.server;
-    server.intent = Some(intent);
     // Without an owner, C can be settled on the next poll.
     server.state.outputs.entry("C".into()).or_default();
     let seen: [OutputInfo; 3] = ["A", "B", "C"].map(|name| {
@@ -204,14 +204,12 @@ fn forgetting_outputs_reports_the_failed_stop_even_if_the_registry_save_fails() 
     assert!(server.seen_outputs.observe(&seen, true));
     server.seen_outputs.observe(&[], true);
     server.save_output_registry().unwrap();
-    // This fixture has not restored the boot-independent intent, so the
-    // injection applies only to the registry, whose Store is separate.
-    server
-        .intent
-        .as_ref()
-        .unwrap()
-        .store()
-        .fail_next_directory_sync();
+    // The forget command's own save passes; the registry write after it
+    // meets a directory where its file should be.
+    let registry = fixture.root.join("state").join("outputs.json");
+    std::fs::remove_file(&registry).unwrap();
+    std::fs::create_dir(&registry).unwrap();
+    let server = &mut fixture.server;
     let offered = server.revision + 1;
     let reason = format!(
         "stopping owned worker {} on A",
@@ -235,13 +233,86 @@ fn forgetting_outputs_reports_the_failed_stop_even_if_the_registry_save_fails() 
     assert_eq!(status.revision, revision);
     assert!(status.outputs.iter().all(|output| output.name != "C"));
     assert!(server.state.outputs.contains_key("C"));
-    assert!(status.durability_unknown, "the registry sync failed");
+    let problem = status
+        .last_error
+        .as_ref()
+        .expect("the registry write failed");
+    assert!(
+        problem
+            .message
+            .as_deref()
+            .is_some_and(|message| message.contains("saving the output registry")),
+        "{problem:?}"
+    );
+    assert!(!status.durability_unknown);
     assert!(server.desired.is_empty());
     assert_only_a_failed_event(server, revision, &reason);
     assert_eq!(
         transactions(server),
         [(String::from("A"), TransactionPhase::Failed)]
     );
+    read_stop(&mut b, "stop");
+}
+
+/// In the boot Store, a registry write whose directory sync is unproven
+/// after `forget-output` leaves the manager's durability unknown.
+#[test]
+fn forget_registry_sync_failure_in_boot_store_marks_durability_unknown() {
+    let mut fixture = Fixture::new();
+    let server = &mut fixture.server;
+    let seen: OutputInfo =
+        serde_json::from_value(json!({"name":"A","scale":1.0,"transform":"normal"})).unwrap();
+    assert!(server.seen_outputs.observe(&[seen], true));
+    server.store.fail_next_directory_sync();
+    server.save_registry_after_forget();
+    assert!(server.uncertain);
+    let status = server.wire_status(&mut super::super::control::WireCache::default());
+    assert!(status.durability_unknown);
+}
+
+/// In the intent directory the registry is written by the intent writer
+/// after the command replied: its failure is journaled and changes
+/// neither the reply nor the manager's diagnostics.
+#[test]
+fn forget_registry_write_failure_in_intent_dir_is_journal_only() {
+    let (mut fixture, [a, mut b]) = two_independent();
+    drop(a);
+    let (intent, probes) = probed(
+        &fixture.root.join("intent"),
+        false,
+        Some(IntentFile::Outputs),
+    );
+    let server = &mut fixture.server;
+    let seen: [OutputInfo; 2] = ["A", "B"].map(|name| {
+        serde_json::from_value(json!({"name":name,"scale":1.0,"transform":"normal"})).unwrap()
+    });
+    assert!(server.seen_outputs.observe(&seen, true));
+    server.seen_outputs.observe(&[], true);
+    server.intent = Some(intent);
+    let reply = run_accepted(
+        server,
+        Request::ForgetOutput {
+            outputs: set(&["A", "B"]),
+        },
+    )
+    .expect("the saved forget command is accepted");
+    let ServerFrame::Result {
+        reply: Reply::Accepted { status, .. },
+        ..
+    } = reply
+    else {
+        panic!("expected accepted reply, received {reply:?}");
+    };
+    let writes = probes.writes(server.intent.as_ref().unwrap());
+    assert_eq!(
+        writes.iter().map(|(file, _)| *file).collect::<Vec<_>>(),
+        [IntentFile::Outputs],
+        "the registry write was tried"
+    );
+    assert!(!fixture.root.join("intent").join("outputs.json").exists());
+    assert!(!status.durability_unknown);
+    assert!(status.last_error.is_none(), "{:?}", status.last_error);
+    assert!(!server.uncertain);
     read_stop(&mut b, "stop");
 }
 

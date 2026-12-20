@@ -2707,14 +2707,13 @@ fn serve(directory: &Path, intent: Option<&Path>) -> Result<()> {
     };
     // Superseded transactions are queued only after the workers retired; give
     // their writers a minimum window even when that used up the grace.
-    let drained = hub.wait_for_subscribers(
-        deadline.max(Instant::now() + control::SHUTDOWN_SUBSCRIPTION_DRAIN),
-        &urgent,
-    );
+    let drain_deadline = deadline.max(Instant::now() + control::SHUTDOWN_SUBSCRIPTION_DRAIN);
+    let drained = hub.wait_for_subscribers(drain_deadline, &urgent);
     let cleanup = server.finish_stop(crate::web::finish(
         crate::web::finish(cleanup, accepted),
         drained,
     ));
+    server.finish_intent(drain_deadline, &urgent);
     let endpoint_cleanup = if cleanup.is_ok() {
         match fs::remove_file(&path) {
             Ok(()) => Ok(()),
@@ -3057,6 +3056,27 @@ const SHUTDOWN_GRACE: Duration = Duration::from_secs(6);
 const ESCALATION_REAP: Duration = Duration::from_secs(3);
 
 impl Server {
+    /// Closes the intent directory on stop, before the quiesce reply: the
+    /// last intent reaches its file within the subscriber drain's deadline
+    /// (no budget term of its own), or sooner on an urgent stop. A write still
+    /// stuck on the disk is only journaled: the boot Store holds the intent,
+    /// so it changes neither the quiescence certificate nor the exit status.
+    fn finish_intent(&mut self, deadline: Instant, urgent: &wlr_platform::StopToken) {
+        let Some(intent) = self.intent.take() else {
+            return;
+        };
+        let since = Instant::now();
+        let flush = intent.close(deadline, urgent);
+        self.journal_stop_phase(
+            "intent-flush",
+            format_args!(
+                r#","settled":{},"wait_ms":{}"#,
+                flush == intent::Flush::Settled,
+                stop_millis(since.elapsed())
+            ),
+        );
+    }
+
     /// Phase names and field keys are fixed. Any extra JSON fields include
     /// their leading comma and use booleans, integers, or fixed strings.
     fn journal_stop_phase(&self, phase: &str, fields: std::fmt::Arguments<'_>) {
@@ -3540,9 +3560,9 @@ impl Server {
                     && self.quiesce.is_none()
                     && let Some(intent) = &mut self.intent
                 {
-                    // Not a failure of this transaction: the boot Store already
-                    // holds it and rolling memory back would split the two. The
-                    // next change writes the whole intent again.
+                    // Handed to the intent writer, not written here. Not a
+                    // failure of this transaction: the boot Store already
+                    // holds it and rolling memory back would split the two.
                     if let Err(error) = intent.record(intent::Intent {
                         desired: intent_desired,
                         enabled: self.enabled.clone(),

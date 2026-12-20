@@ -219,20 +219,14 @@ impl OutputOffer {
 }
 
 impl super::Server {
-    /// Where the registry is saved: next to the saved intent when the
-    /// manager has the boot-independent directory, else the boot Store.
-    fn registry_store(&self) -> &crate::config::Store {
-        self.intent
-            .as_ref()
-            .map_or(&self.store, super::intent::IntentStore::store)
-    }
-
     /// Loads the registry from where it is saved (`serve`, once the
     /// intent directory is known), keeping what this run already learned.
     pub(crate) fn load_output_registry(&mut self) -> Result<()> {
-        let (mut saved, mut changed) = if let Some(intent) = &self.intent {
-            let store = intent.store();
-            match store.read_versioned_state(OUTPUTS_FILE, MAX_FILE_BYTES, "version", SCHEMA)? {
+        let (mut saved, mut changed) = if let Some(intent) = &mut self.intent {
+            let state = intent
+                .take_saved_outputs()
+                .context("the saved output registry is loaded once per intent directory")?;
+            match state {
                 VersionedState::Current(value) => (OutputRegistry::decode(value)?, false),
                 // Keep the clean start authoritative after setting aside a file.
                 VersionedState::SetAside => (OutputRegistry::default(), true),
@@ -270,19 +264,23 @@ impl super::Server {
         Ok(())
     }
 
-    /// Writes the registry.
+    /// Saves the registry: next to the saved intent through the intent
+    /// writer when the manager has the boot-independent directory (a
+    /// failure is journaled there), else synchronously in the boot Store.
     pub(crate) fn save_output_registry(&self) -> Result<()> {
-        match self
-            .registry_store()
-            .replace_outputs(&self.seen_outputs.encode()?)?
-        {
-            crate::config::Durability::Durable => Ok(()),
-            crate::config::Durability::VisibleNotSynced(reason) => {
-                anyhow::bail!(
-                    "the output registry is saved but its durability is unknown: {reason}"
-                )
-            }
-        }
+        let bytes = self.seen_outputs.encode()?;
+        let Some(intent) = &self.intent else {
+            return match self.store.replace_outputs(&bytes)? {
+                crate::config::Durability::Durable => Ok(()),
+                crate::config::Durability::VisibleNotSynced(reason) => {
+                    anyhow::bail!(
+                        "the output registry is saved but its durability is unknown: {reason}"
+                    )
+                }
+            };
+        };
+        intent.save_outputs(bytes);
+        Ok(())
     }
 
     /// Starts the live output watch; without one (X11, no display, other

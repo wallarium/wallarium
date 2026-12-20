@@ -706,6 +706,55 @@ fn a_rollback_restores_the_intent_when_the_previous_process_died() {
     );
 }
 
+/// A rollback before the first frame is a newer intent than the rejected
+/// change: `intent.json` never holds the rejected assignment after the
+/// previous one and ends with the previous one, however the writer
+/// batches the install, the change and the rollback.
+#[test]
+fn rollback_writes_the_previous_assignment_after_the_rejected_one() {
+    use crate::manager_runtime::intent::tests::{probed, project_of};
+
+    let mut fixture = super::super::tests::Fixture::new();
+    let directory = fixture.root.join("intent");
+    let (intent, probes) = probed(&directory, true, None);
+    fixture.server.intent = Some(intent);
+    fixture.server.intent_restored = true;
+    let (_, next) = independent_change_failing(&mut fixture, false);
+    let previous = fixture.server.state.outputs["CPU-1"]
+        .confirmed
+        .clone()
+        .expect("the previous assignment was saved");
+    let server = &mut fixture.server;
+    server.recovery.test_retired("CPU-1", Instant::now());
+    let _ = server.poll();
+    if let Some(candidate) = server.candidates.get_mut("CPU-1") {
+        candidate.clean = Some(true);
+    }
+    assert_eq!(server.desired["CPU-1"], previous, "the intent is restored");
+    // Enough for every write the writer can still be handed.
+    for _ in 0..4 {
+        probes.release();
+    }
+
+    let written: Vec<_> = probes
+        .writes(server.intent.as_ref().unwrap())
+        .into_iter()
+        .map(|(_, bytes)| project_of(&bytes))
+        .collect();
+    let previous = json!(previous.project);
+    let next = json!(next.project);
+    assert_ne!(next, previous);
+    assert_eq!(written.last(), Some(&previous), "{written:?}");
+    assert!(
+        !written
+            .windows(2)
+            .any(|pair| pair[0] == previous && pair[1] == next),
+        "the rejected assignment is written after the previous one: {written:?}"
+    );
+    let saved = std::fs::read(directory.join("intent.json")).unwrap();
+    assert_eq!(project_of(&saved), previous);
+}
+
 /// Review K3 B5: the first frame after a rollback keeps the one failed
 /// event and the rejection of the candidate.
 #[test]

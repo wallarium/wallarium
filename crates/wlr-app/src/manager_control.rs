@@ -1072,16 +1072,25 @@ impl Server {
         self.track_removal(forget_revision, failures);
 
         if registry_changed {
-            // Keep Store's durability outcome for the manager diagnostic.
-            let store = self
-                .intent
-                .as_ref()
-                .map_or(&self.store, super::intent::IntentStore::store);
-            let registry_write = self
-                .seen_outputs
-                .encode()
-                .and_then(|bytes| store.replace_outputs(&bytes));
-            match registry_write {
+            self.save_registry_after_forget();
+        }
+        conn.finish_reply(self, forget_revision, BTreeMap::new())
+    }
+
+    /// Saves the registry without the forgotten monitors, after their intent
+    /// was handed over or saved. The command is already committed, so a
+    /// failure is reported, never returned.
+    pub(super) fn save_registry_after_forget(&mut self) {
+        match self.seen_outputs.encode() {
+            Err(error) => {
+                self.report_forget_error(&error.context("saving the output registry"));
+            }
+            // The intent writer saves it after the intent handed over
+            // before and journals a failure.
+            Ok(bytes) if let Some(intent) = &self.intent => intent.save_outputs(bytes),
+            // In the boot Store, keep the durability outcome for the
+            // manager diagnostic.
+            Ok(bytes) => match self.store.replace_outputs(&bytes) {
                 Ok(Durability::Durable) => {}
                 Ok(Durability::VisibleNotSynced(reason)) => {
                     self.uncertain = true;
@@ -1092,9 +1101,8 @@ impl Server {
                 Err(error) => {
                     self.report_forget_error(&error.context("saving the output registry"))
                 }
-            }
+            },
         }
-        conn.finish_reply(self, forget_revision, BTreeMap::new())
     }
 
     /// Reports a failure after the intent was saved and the command was accepted.
@@ -1959,18 +1967,13 @@ impl Hub {
         deadline: Instant,
         urgent: &wlr_platform::StopToken,
     ) -> Result<()> {
-        let mut state = self.lock();
-        while !state.subscribers.is_empty() && !urgent.is_stopped() {
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            if remaining.is_zero() {
-                break;
-            }
-            // Repeated signals set a flag, so check it even if no writer leaves.
-            (state, _) = self
-                .drained
-                .wait_timeout(state, remaining.min(Duration::from_millis(25)))
-                .expect("snapshot hub holders never panic while holding the lock");
-        }
+        let (state, _) = crate::termination::wait_until_urgent(
+            &self.drained,
+            self.lock(),
+            deadline,
+            urgent,
+            |state| state.subscribers.is_empty(),
+        );
         // Intake threads own the writers and are already detached. Any still
         // draining here can finish on their own or be ended by process exit.
         // Subscribers own no wallpaper resources, so a slow reader (a tray

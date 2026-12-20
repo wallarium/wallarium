@@ -5,7 +5,7 @@
 //! sources are fed by hand.
 use super::super::{
     Server,
-    intent::IntentStore,
+    intent::{Flush, IntentFile, IntentStore, tests::probed},
     tests::{Fixture, memory_roots, run_accepted},
 };
 use super::{MAX_FILE_BYTES, OutputRegistry, SCHEMA};
@@ -37,14 +37,34 @@ fn restart(fixture: &mut Fixture) {
     let state = fixture.root.join("state");
     let spare = fixture.root.join("spare");
     let placeholder = Server::restore(Store::reopen(&spare).unwrap(), &spare, false).unwrap();
-    // Keep the intent directory lock while replacing the server. The new
-    // server still reads outputs.json from disk, just as serve does.
-    let intent = fixture.server.intent.take();
+    // Closing the intent directory lets its writer finish; the new server
+    // reopens it and reads outputs.json from disk, just as serve does.
+    let had_intent = fixture.server.intent.take().is_some();
     drop(std::mem::replace(&mut fixture.server, placeholder));
     fixture.server = Server::restore(Store::reopen(&state).unwrap(), &state, false).unwrap();
     fixture.server.memory_roots = memory_roots(&fixture.root);
-    fixture.server.intent = intent;
+    if had_intent {
+        fixture.server.intent = Some(IntentStore::open(&fixture.root.join("intent")).unwrap());
+    }
     fixture.server.load_output_registry().unwrap();
+}
+
+/// The registry in the intent directory once its writer has settled; `None` without a file.
+fn saved_next_to_intent(fixture: &Fixture) -> Option<OutputRegistry> {
+    if let Some(intent) = &fixture.server.intent {
+        assert_eq!(
+            super::super::intent::tests::settle(
+                intent,
+                std::time::Instant::now() + std::time::Duration::from_secs(10)
+            ),
+            Flush::Settled
+        );
+    }
+    match std::fs::read(fixture.root.join("intent").join("outputs.json")) {
+        Ok(bytes) => Some(OutputRegistry::decode(serde_json::from_slice(&bytes).unwrap()).unwrap()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(error) => panic!("reading outputs.json: {error}"),
+    }
 }
 
 fn forget(server: &mut Server, name: &str) {
@@ -136,8 +156,7 @@ fn the_registry_moves_next_to_the_saved_intent() {
     let intent = IntentStore::open(&intent_dir).unwrap();
     fixture.server.intent = Some(intent);
     fixture.server.load_output_registry().unwrap();
-    let store = fixture.server.intent.as_ref().unwrap().store();
-    let registry = OutputRegistry::load(store).unwrap();
+    let registry = saved_next_to_intent(&fixture).unwrap();
     assert_eq!(
         registry.get("DP-1").unwrap().model.as_deref(),
         Some("U2720Q")
@@ -151,8 +170,8 @@ fn a_forgotten_monitor_does_not_return_from_the_boot_registry() {
     let name = "DP-1";
     live(&mut fixture.server, &[info(name, "U2720Q", 59_997)]);
     let intent = IntentStore::open(&fixture.root.join("intent")).unwrap();
-    assert!(intent.store().read_outputs().unwrap().is_none());
     fixture.server.intent = Some(intent);
+    assert!(saved_next_to_intent(&fixture).is_none());
     restart(&mut fixture);
     assert!(
         fixture.server.seen_outputs.contains(name),
@@ -169,18 +188,9 @@ fn a_forgotten_monitor_does_not_return_from_the_boot_registry() {
 
     for attempt in 1..=2 {
         restart(&mut fixture);
+        let saved = saved_next_to_intent(&fixture).expect("the main registry exists");
+        assert_eq!(saved.names().count(), 0, "disk after restart {attempt}");
         let server = &fixture.server;
-        let store = server.intent.as_ref().unwrap().store();
-        let bytes = store
-            .read_outputs()
-            .unwrap()
-            .expect("the main registry exists");
-        let saved: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
-        assert_eq!(
-            saved["outputs"],
-            serde_json::json!({}),
-            "disk after restart {attempt}"
-        );
         assert!(
             status(server).outputs.is_empty(),
             "status after restart {attempt}"
@@ -190,6 +200,36 @@ fn a_forgotten_monitor_does_not_return_from_the_boot_registry() {
             "registry after restart {attempt}"
         );
     }
+}
+
+/// `forget-output` hands the reduced intent to the writer before the
+/// reduced registry: a registry entry is removed only after the intent
+/// without its assignment is saved.
+#[test]
+fn forget_writes_the_registry_after_the_intent() {
+    let mut fixture = Fixture::new();
+    let (intent, probes) = probed(&fixture.root.join("intent"), false, None);
+    fixture.server.intent = Some(intent);
+    fixture.server.load_output_registry().unwrap();
+    fixture.server.intent_restored = true;
+    let assignment = fixture.assignment("DP-1");
+    fixture.install(vec![assignment]);
+    live(&mut fixture.server, &[info("DP-1", "U2720Q", 59_997)]);
+    probes.writes(fixture.server.intent.as_ref().unwrap());
+
+    forget(&mut fixture.server, "DP-1");
+    let writes = probes.writes(fixture.server.intent.as_ref().unwrap());
+    let forgotten_intent = writes
+        .iter()
+        .position(|(file, bytes)| {
+            *file == IntentFile::Intent && super::super::intent::tests::project_of(bytes).is_null()
+        })
+        .expect("the intent without DP-1 is written");
+    let (last, bytes) = writes.last().unwrap();
+    assert_eq!(*last, IntentFile::Outputs, "{writes:?}");
+    assert!(writes.len() - 1 > forgotten_intent);
+    let registry = OutputRegistry::decode(serde_json::from_slice(bytes).unwrap()).unwrap();
+    assert!(!registry.contains("DP-1"));
 }
 
 #[test]
@@ -213,7 +253,7 @@ fn a_forgotten_monitor_stays_forgotten_without_an_intent_directory() {
 #[test]
 fn startup_observations_are_saved_alongside_the_main_registry() {
     let mut fixture = Fixture::new();
-    let intent = IntentStore::open(&fixture.root.join("intent")).unwrap();
+    let intent_dir = fixture.root.join("intent");
     let mut saved = OutputRegistry::default();
     saved.observe(
         &[
@@ -222,11 +262,11 @@ fn startup_observations_are_saved_alongside_the_main_registry() {
         ],
         false,
     );
-    intent
-        .store()
+    Store::open(&intent_dir)
+        .unwrap()
         .replace_outputs(&saved.encode().unwrap())
         .unwrap();
-    fixture.server.intent = Some(intent);
+    fixture.server.intent = Some(IntentStore::open(&intent_dir).unwrap());
     fixture.server.output_source.offered.offer(vec![
         info("DP-1", "U2720Q", 143_998),
         info("DP-3", "S2721DGF", 164_997),
@@ -234,8 +274,7 @@ fn startup_observations_are_saved_alongside_the_main_registry() {
     fixture.server.poll_outputs().unwrap();
     fixture.server.load_output_registry().unwrap();
 
-    let store = fixture.server.intent.as_ref().unwrap().store();
-    let saved = OutputRegistry::load(store).unwrap();
+    let saved = saved_next_to_intent(&fixture).unwrap();
     let names: Vec<_> = saved.names().map(String::as_str).collect();
     assert_eq!(names, ["DP-1", "DP-2", "DP-3"]);
     assert_eq!(saved.get("DP-1").unwrap().refresh_mhz, Some(143_998));

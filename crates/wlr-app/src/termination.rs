@@ -5,7 +5,10 @@ use signal_hook::{
     SigId,
     consts::signal::{SIGINT, SIGTERM},
 };
-use std::sync::{Arc, atomic::AtomicBool};
+use std::{
+    sync::{Arc, Condvar, MutexGuard, atomic::AtomicBool},
+    time::{Duration, Instant},
+};
 use wlr_platform::StopToken;
 
 /// Keeps both actions installed until the live command has finished cleanup.
@@ -58,6 +61,33 @@ pub(crate) fn install_urgent() -> Result<(Registration, StopToken)> {
         );
     }
     Ok((registration, StopToken::from_shared_flag(flag)))
+}
+
+/// How often [`wait_until_urgent`] looks at the urgent flag: the signal
+/// handler only stores it, so there is no event that would wake the wait.
+const URGENT_CHECK: Duration = Duration::from_millis(25);
+
+/// Waits on `changed` until `done` holds for the guarded state, `deadline`
+/// passes or `urgent` (from [`install_urgent`]) is set. Returns the guard
+/// and whether `done` holds.
+pub(crate) fn wait_until_urgent<'a, T>(
+    changed: &Condvar,
+    mut guard: MutexGuard<'a, T>,
+    deadline: Instant,
+    urgent: &StopToken,
+    mut done: impl FnMut(&T) -> bool,
+) -> (MutexGuard<'a, T>, bool) {
+    while !done(&guard) && !urgent.is_stopped() {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        (guard, _) = changed
+            .wait_timeout(guard, remaining.min(URGENT_CHECK))
+            .expect("a waited-on state is poisoned only by a holder that panicked under its lock");
+    }
+    let finished = done(&guard);
+    (guard, finished)
 }
 
 /// Wakes a poll(2) loop on SIGINT/SIGTERM: each signal writes one byte into

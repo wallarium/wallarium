@@ -4533,7 +4533,11 @@ fn accepted_quiesce_does_not_retry_pending_intent_write() {
 
     assert_eq!(server.revision, revision + 1);
     let intent = server.intent.as_ref().unwrap();
-    assert!(intent.store().read_intent().unwrap().is_none());
+    assert_eq!(
+        intent::tests::settle(intent, Instant::now() + Duration::from_secs(10)),
+        intent::Flush::Settled
+    );
+    assert!(!fixture.root.join("intent").join("intent.json").exists());
 }
 
 #[test]
