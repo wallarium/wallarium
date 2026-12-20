@@ -236,18 +236,6 @@ fn other_project_follows_the_formula() {
             gpu: textures + targets,
         }
     );
-    let video = ProjectShape {
-        members: vec![[1920, 1080]],
-        content: Content::Video {
-            frame: [3840, 2160],
-        },
-    };
-    // Queued frames, the decoder's own 32 frames and its fixed 90 MiB.
-    let frames = (16 + 32) * 3840 * 2160 * 3 / 2 + 90 * MIB;
-    assert_eq!(
-        shape_need(&video).bytes,
-        105 * MIB + frames + 1920 * 1080 * 8 * 7
-    );
 }
 
 /// A candidate scene with live SceneScript brings its own script worker:

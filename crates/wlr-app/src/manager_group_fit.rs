@@ -32,12 +32,6 @@ const GIB: u64 = 1 << 30;
 pub(crate) const BASE_BYTES: u64 = 105 * MIB;
 /// Render targets per member, in `W·H·8` units, estimated from measurements.
 pub(crate) const TARGETS_PER_MEMBER: u64 = 7;
-/// Fixed working memory of the CPU (h264) video decoder on top of its frame
-/// queue, estimated from measurements.
-pub(crate) const VIDEO_DECODER_BYTES: u64 = 90 * MIB;
-/// Frames the CPU decoder keeps internally, in `W·H·1.5` units, calibrated
-/// from measurements: decoder = `VIDEO_DECODER_BYTES + 32·W·H·1.5`.
-pub(crate) const VIDEO_DECODER_FRAMES: u64 = 32;
 /// Live SceneScript worker of a scene with scripts (decision
 /// `shared/live-scenescript-in-shared`), RAM only. The heaviest corpus scene with live
 /// scripts (3122339805, 190 layers) peaks at 9.3 MiB PSS and 15.0 MiB VmHWM,
@@ -45,8 +39,6 @@ pub(crate) const VIDEO_DECODER_FRAMES: u64 = 32;
 /// scenes outside the corpus; it stays far below the QuickJS heap limit
 /// (64 MiB, `wlr_script::SceneLimits`), which no corpus scene approaches.
 pub(crate) const SCRIPT_WORKER_BYTES: u64 = 32 * MIB;
-/// Decoded frames a video generation queues (`wlr-video` `QUEUED_FRAMES`).
-pub(crate) const VIDEO_QUEUED_FRAMES: u64 = 16;
 /// A Web generation with one view: its worker and the whole browser (browser,
 /// GPU, renderer, zygotes and network processes). One 2560x1440 output of a
 /// plain clock page measured 620.1 MiB PSS in total; rounded up (decision
@@ -150,16 +142,6 @@ pub(crate) enum Content {
         /// script worker next to the running one's.
         scripts: bool,
     },
-    /// A video. Only the formula reads it: the switch does not read the frame
-    /// extent of a video project and weighs it as an unknown one.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "the switch reads no video frame extent")
-    )]
-    Video {
-        /// Frame extent of the video.
-        frame: [u32; 2],
-    },
     /// A web page in one browser.
     Web {
         /// Distinct viewports of the members (physical extent and scale):
@@ -204,11 +186,10 @@ fn area(extent: [u32; 2]) -> u64 {
 /// The render targets of the members, `Σ members W·H·8·k`, plus by kind:
 /// - Scene: `base + Σ textures w·h·bpp·4/3`, plus the script worker of a
 ///   scene with live scripts;
-/// - Video: `base + queued frames × W·H·1.5 + decoder`;
 /// - Web: one browser with its first view and one more view for each further
 ///   distinct viewport, `instance + (views − 1) × view`.
 ///
-/// Textures, video frames and targets are on the GPU. The targets are counted
+/// Textures and targets are on the GPU. The targets are counted
 /// for Web too, although the measured instance already holds part of them:
 /// overestimating is the safe side.
 pub(crate) fn shape_need(shape: &ProjectShape) -> Need {
@@ -225,11 +206,6 @@ pub(crate) fn shape_need(shape: &ProjectShape) -> Need {
                 .sum();
             let worker = if *scripts { SCRIPT_WORKER_BYTES } else { 0 };
             (BASE_BYTES + worker, textures)
-        }
-        Content::Video { frame } => {
-            let frames = (VIDEO_QUEUED_FRAMES + VIDEO_DECODER_FRAMES) * area(*frame) * 3 / 2
-                + VIDEO_DECODER_BYTES;
-            (BASE_BYTES, frames)
         }
         Content::Web { views } => (
             WEB_INSTANCE_BYTES + views.saturating_sub(1) as u64 * WEB_VIEW_BYTES,

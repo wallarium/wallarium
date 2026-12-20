@@ -1660,6 +1660,7 @@ impl Server {
                             Some(ProjectShape::scene(&surfaces, textures, scripts))
                         }
                         ProjectKind::Web => Some(ProjectShape::web(&surfaces)),
+                        ProjectKind::Video => None,
                         _ => None,
                     }
                 });
