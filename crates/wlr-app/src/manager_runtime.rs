@@ -552,6 +552,8 @@ fn encode_frame(value: &Value, limit: usize) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
+/// One frame within the default 5 s: the tests' side of the worker socket.
+#[cfg(test)]
 fn receive(stream: &mut UnixStream, limit: usize) -> Result<Value> {
     receive_until(stream, limit, Instant::now() + Duration::from_secs(5), None)
 }
@@ -678,6 +680,103 @@ fn receive_worker_hello(
     Ok(())
 }
 
+/// The manager's end of one display process's identity handshake: the
+/// private socket it connects to and the token it must present. The first
+/// step of a generation's `Launching`; the socket path lives as long as this
+/// value.
+struct WorkerHandshake {
+    listener: UnixListener,
+    path: PathBuf,
+    token: String,
+}
+
+impl WorkerHandshake {
+    /// Binds the private socket for the process that will present `token`.
+    fn open(directory: &Path, token: &str) -> Result<Self> {
+        let path = directory.join(format!("w-{}.sock", &token[..16]));
+        let listener = listener(&path)?;
+        let handshake = Self {
+            listener,
+            path,
+            token: token.to_owned(),
+        };
+        handshake.listener.set_nonblocking(true)?;
+        Ok(handshake)
+    }
+
+    /// The socket path the process is told to connect to.
+    fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// Takes the process's connection if it is waiting, without blocking for
+    /// one: `None` while `owned` runs and has not connected. An accepted
+    /// connection must carry `owned`'s hello (its PID and the token) by
+    /// `deadline`.
+    ///
+    /// # Errors
+    /// `owned` exited before connecting, the hello is late or names another
+    /// process or token, or the socket failed.
+    fn poll_accept(&self, owned: &OwnedProcess, deadline: Instant) -> Result<Option<UnixStream>> {
+        match self.listener.accept() {
+            Ok((mut stream, _)) => {
+                stream.set_write_timeout(Some(Duration::from_secs(5)))?;
+                receive_worker_hello(&mut stream, owned.id(), &self.token, deadline)?;
+                Ok(Some(stream))
+            }
+            Err(error) if crate::manager::transient_io(&error) => {
+                ensure!(
+                    !readable([owned.exit_fd()], Duration::ZERO)?,
+                    "worker exited during handshake"
+                );
+                Ok(None)
+            }
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    /// Waits until `owned` connects and says hello, sleeping on the socket
+    /// and the process's exit until `deadline`.
+    ///
+    /// # Errors
+    /// As [`Self::poll_accept`], or the deadline passed first.
+    fn accept_until(&self, owned: &OwnedProcess, deadline: Instant) -> Result<UnixStream> {
+        use std::os::fd::AsFd;
+        loop {
+            if let Some(stream) = self.poll_accept(owned, deadline)? {
+                return Ok(stream);
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            ensure!(!remaining.is_zero(), "worker handshake timed out");
+            readable([self.listener.as_fd(), owned.exit_fd()], remaining)?;
+        }
+    }
+}
+
+impl Drop for WorkerHandshake {
+    fn drop(&mut self) {
+        // The socket only admits this handshake. A leftover file in the
+        // private directory admits nothing: the listener is closed.
+        let _ = fs::remove_file(&self.path);
+    }
+}
+
+/// Waits up to `timeout` until one of `fds` is readable; an interrupted wait
+/// reads as "none yet".
+fn readable<const N: usize>(
+    fds: [std::os::fd::BorrowedFd<'_>; N],
+    timeout: Duration,
+) -> Result<bool> {
+    use rustix::event::{PollFd, PollFlags, Timespec, poll};
+    let timeout = Timespec::try_from(timeout).context("poll timeout out of range")?;
+    let mut polled = fds.map(|fd| PollFd::from_borrowed_fd(fd, PollFlags::IN));
+    match poll(&mut polled, Some(&timeout)) {
+        Ok(ready) => Ok(ready > 0),
+        Err(rustix::io::Errno::INTR) => Ok(false),
+        Err(error) => Err(error.into()),
+    }
+}
+
 fn listener(path: &Path) -> Result<UnixListener> {
     ensure!(
         path.as_os_str().len() < 104,
@@ -699,16 +798,32 @@ fn worker(options: BTreeMap<String, String>) -> Result<()> {
     let token = options
         .get("--token")
         .context("worker control token missing")?;
-    let mut stream = UnixStream::connect(socket)?;
     let parent = rustix::process::getppid().context("worker parent is no longer available")?;
+    // Before the hello: from its first word on, this process stops on request
+    // and with the manager, also while it waits for its bootstrap.
+    let mut stop = wlr_platform::StopToken::default();
+    let _signals = crate::termination::install(&mut stop)?; // Before clones/thread creation.
+    // The manager's death stops this worker even if its socket end is missed
+    // (decision `platform/macos-manager`).
+    crate::process_supervisor::stop_with_parent(parent)?;
+    let mut stream = UnixStream::connect(socket)?;
     check_peer(&stream, Some(parent.as_raw_pid() as u32))?;
-    stream.set_read_timeout(Some(Duration::from_secs(5)))?;
     stream.set_write_timeout(Some(Duration::from_secs(5)))?;
     send(
         &mut stream,
         &json!({"token":token,"pid":std::process::id()}),
     )?;
-    let mut input = receive(&mut stream, WORKER_BOOTSTRAP_BYTES)?;
+    let bootstrap = receive_until(
+        &mut stream,
+        WORKER_BOOTSTRAP_BYTES,
+        Instant::now() + Duration::from_secs(5),
+        Some(&stop),
+    );
+    // Stopped before it was given anything to show: nothing to clean up.
+    if stop.is_stopped() {
+        return Ok(());
+    }
+    let mut input = bootstrap?;
     let ticket = Ticket {
         request: input["request"]
             .as_u64()
@@ -721,11 +836,6 @@ fn worker(options: BTreeMap<String, String>) -> Result<()> {
         .as_bool()
         .context("worker desktop mute missing")?;
     let media = worker_media_bootstrap(directory, &mut input)?;
-    let mut stop = wlr_platform::StopToken::default();
-    let _signals = crate::termination::install(&mut stop)?; // Before clones/thread creation.
-    // The manager's death stops this worker even if its socket end is missed
-    // (decision `platform/macos-manager`).
-    crate::process_supervisor::stop_with_parent(parent)?;
     let run = |control: &WorkerControl,
                WorkerLaunch {
                    assignment,
@@ -5345,9 +5455,7 @@ impl Server {
             Some(wlr_content::ProjectKind::Video | wlr_content::ProjectKind::Web)
         ) && crate::audio::native_output_available()
             && sound.audible();
-        let path = self.directory.join(format!("w-{}.sock", &token[..16]));
-        let socket = listener(&path)?;
-        socket.set_nonblocking(true)?;
+        let handshake = WorkerHandshake::open(&self.directory, token)?;
         let engine = crate::process_supervisor::pinned_exec_path(&self.engine)?;
         let stdin = audio_receiver.map_or_else(Stdio::null, |receiver| {
             Stdio::from(File::from(OwnedFd::from(receiver)))
@@ -5355,7 +5463,7 @@ impl Server {
         let mut command = Command::new(engine);
         command
             .args(["manager", "worker", "--connect"])
-            .arg(&path)
+            .arg(handshake.path())
             .args(["--token", token])
             .stdin(stdin)
             .stdout(Stdio::null())
@@ -5363,7 +5471,7 @@ impl Server {
             // (the service journal), including failures before a wire receipt.
             .stderr(Stdio::inherit());
         // A scoped root enters its generation group before exec. Membership is confirmed after pinning.
-        let mut owned = self.recovery.spawn_root(ticket, &mut command, |command| {
+        let owned = self.recovery.spawn_root(ticket, &mut command, |command| {
             let entered = self.latency.spawn_enter();
             let child = command.spawn();
             if let Some(entered) = entered {
@@ -5374,31 +5482,14 @@ impl Server {
             child
         })?;
         let deadline = manager_io_deadline(Instant::now() + WORKER_HANDSHAKE_LIMIT);
-        let handshake = (|| -> Result<UnixStream> {
-            let mut stream = loop {
-                match socket.accept() {
-                    Ok((stream, _)) => break stream,
-                    Err(error) if crate::manager::transient_io(&error) => {
-                        let remaining = deadline.saturating_duration_since(Instant::now());
-                        ensure!(!remaining.is_zero(), "worker handshake timed out");
-                        ensure!(
-                            owned.try_wait()?.is_none(),
-                            "worker exited during handshake"
-                        );
-                        thread::sleep(remaining.min(Duration::from_millis(10)));
-                    }
-                    Err(error) => return Err(error.into()),
-                }
-            };
-            stream.set_write_timeout(Some(Duration::from_secs(5)))?;
-            receive_worker_hello(&mut stream, owned.id(), token, deadline)?;
-            self.latency
-                .mark_process(ticket.request, owned.id(), latency::Mark::Hello);
-            Ok(stream)
-        })();
-        let _ = fs::remove_file(&path);
-        let stream = match handshake {
-            Ok(stream) => stream,
+        let accepted = handshake.accept_until(&owned, deadline);
+        drop(handshake);
+        let stream = match accepted {
+            Ok(stream) => {
+                self.latency
+                    .mark_process(ticket.request, owned.id(), latency::Mark::Hello);
+                stream
+            }
             Err(error) => {
                 self.recovery.retain_failed_root(ticket, owned);
                 return Err(WorkerHandshakeFailure::new(error, deadline).into());

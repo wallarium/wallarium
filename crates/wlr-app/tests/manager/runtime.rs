@@ -10333,3 +10333,177 @@ fn content_stage_limit_follows_the_declared_preparation_kind() {
         }
     }
 }
+
+const HANDSHAKE_TOKEN: &str = "0123456789abcdef0123456789abcdef";
+
+/// The real worker entry, run by a re-exec of this test binary so that the
+/// test process is its parent and the other end of its handshake.
+#[test]
+fn worker_handshake_child() {
+    let (Ok(connect), Ok(token)) = (
+        std::env::var("WLR_MANAGER_WORKER_CONNECT"),
+        std::env::var("WLR_MANAGER_WORKER_TOKEN"),
+    ) else {
+        return;
+    };
+    let options = BTreeMap::from([
+        ("--connect".to_owned(), connect),
+        ("--token".to_owned(), token),
+    ]);
+    worker(options).unwrap();
+}
+
+/// An engine that closes its output and lives `seconds` without connecting.
+fn silent_engine(root: &Path, seconds: u32) -> File {
+    let path = root.join("silent-engine");
+    fs::write(
+        &path,
+        format!(
+            "#!/usr/bin/python3\n\
+             import os, time\n\
+             os.close(1)\n\
+             os.close(2)\n\
+             time.sleep({seconds})\n"
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
+    File::open(&path).unwrap()
+}
+
+fn handshake_sockets(directory: &Path) -> Vec<PathBuf> {
+    fs::read_dir(directory)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| {
+            path.file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.starts_with("w-") && name.ends_with(".sock"))
+        })
+        .collect()
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn worker_launch_refuses_a_hello_with_another_token() {
+    let mut fixture = Fixture::new();
+    let assignment = fixture.assignment("A");
+    fixture.install(vec![assignment.clone()]);
+    let path = fixture.root.join("wrong-token-engine");
+    fs::write(
+        &path,
+        "#!/usr/bin/python3\n\
+         import json, os, socket, sys\n\
+         args = sys.argv[1:]\n\
+         s = socket.socket(socket.AF_UNIX)\n\
+         s.connect(args[args.index('--connect') + 1])\n\
+         s.sendall((json.dumps({'token': 'not-the-token', 'pid': os.getpid()}) + '\\n').encode())\n",
+    )
+    .unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
+    let server = &mut fixture.server;
+    server.engine = File::open(path).unwrap();
+    let ticket = Ticket {
+        request: 21,
+        connection: 0,
+    };
+
+    let error = server.spawn(&assignment, ticket).err().unwrap();
+    let failure = error.downcast_ref::<WorkerHandshakeFailure>().unwrap();
+    assert!(!failure.timed_out);
+    assert!(format!("{error:#}").contains("worker identity handshake mismatch"));
+    assert!(handshake_sockets(&server.directory).is_empty());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn worker_launch_times_out_at_the_manager_deadline() {
+    let mut fixture = Fixture::new();
+    let assignment = fixture.assignment("A");
+    fixture.install(vec![assignment.clone()]);
+    let server = &mut fixture.server;
+    server.engine = silent_engine(&fixture.root, 3);
+    let ticket = Ticket {
+        request: 22,
+        connection: 0,
+    };
+
+    let started = Instant::now();
+    let error = {
+        let _limit = ManagerIoDeadline::within(started + Duration::from_millis(300));
+        server.spawn(&assignment, ticket).err().unwrap()
+    };
+    let failure = error.downcast_ref::<WorkerHandshakeFailure>().unwrap();
+    assert!(failure.timed_out, "{error:#}");
+    assert!(format!("{error:#}").contains("worker handshake timed out"));
+    assert!(started.elapsed() < Duration::from_secs(2));
+    assert!(handshake_sockets(&server.directory).is_empty());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn worker_handshake_poll_does_not_wait_and_sees_an_exit() {
+    let fixture = Fixture::new();
+    let handshake = WorkerHandshake::open(&fixture.server.directory, HANDSHAKE_TOKEN).unwrap();
+    let path = handshake.path().to_owned();
+    let child = Command::new("sleep")
+        .arg("30")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut owned = OwnedProcess::new(child).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(30);
+
+    let started = Instant::now();
+    assert!(handshake.poll_accept(&owned, deadline).unwrap().is_none());
+    assert!(started.elapsed() < Duration::from_secs(1));
+
+    owned.force_kill().unwrap();
+    // The exit wakes the wait long before its deadline.
+    let error = handshake.accept_until(&owned, deadline).unwrap_err();
+    assert!(format!("{error:#}").contains("worker exited during handshake"));
+    assert!(started.elapsed() < Duration::from_secs(5));
+    owned.try_wait().unwrap().unwrap();
+
+    assert!(path.exists());
+    drop(handshake);
+    assert!(!path.exists());
+}
+
+/// A worker that said hello stops on SIGTERM while it waits for its
+/// bootstrap: its termination handler is installed before the hello.
+#[cfg(target_os = "linux")]
+#[test]
+fn worker_waiting_for_its_bootstrap_stops_on_sigterm() {
+    let fixture = Fixture::new();
+    let handshake = WorkerHandshake::open(&fixture.server.directory, HANDSHAKE_TOKEN).unwrap();
+    let child = Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "manager_runtime::tests::worker_handshake_child",
+            "--nocapture",
+        ])
+        .env("WLR_MANAGER_WORKER_CONNECT", handshake.path())
+        .env("WLR_MANAGER_WORKER_TOKEN", HANDSHAKE_TOKEN)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut owned = OwnedProcess::new(child).unwrap();
+    let _stream = handshake
+        .accept_until(&owned, Instant::now() + Duration::from_secs(10))
+        .unwrap();
+
+    let signalled = Instant::now();
+    owned.request_stop().unwrap();
+    assert!(
+        readable([owned.exit_fd()], Duration::from_secs(4)).unwrap(),
+        "worker did not stop before its bootstrap deadline"
+    );
+    let status = owned.try_wait().unwrap().unwrap();
+    assert!(status.success(), "{status:?}");
+    assert!(signalled.elapsed() < Duration::from_secs(4));
+}

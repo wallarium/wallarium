@@ -159,9 +159,9 @@ count = 1
 [[exception]]
 check = "sleep"
 path = "crates/wlr-app/src/manager_runtime.rs"
-reason = "The manager polls worker handshakes, group commits and retirement during shutdown."
+reason = "The manager polls group commits and retirement during shutdown."
 debt = "manager-wait-poll-sleep"
-count = 4
+count = 3
 
 [[exception]]
 check = "sleep"
