@@ -502,6 +502,7 @@ fn member_stop_during_media_discovery_keeps_peer_alive() {
                 "containment":{"native":{"root_scoped":true,"admitted":null}},
                 "members":members
             }),
+            None,
         )
         .unwrap();
     let mut input = receive(&mut fixture.peer, WORKER_BOOTSTRAP_BYTES).unwrap();

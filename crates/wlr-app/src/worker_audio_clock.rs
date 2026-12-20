@@ -12,7 +12,7 @@ use rustix::{
 };
 use std::{
     io,
-    os::{fd::AsFd, unix::net::UnixDatagram},
+    os::unix::net::UnixDatagram,
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -21,10 +21,6 @@ use std::{
 };
 
 const DRAIN_LIMIT: usize = 32;
-
-pub(crate) fn duplicate_endpoint(fd: impl AsFd) -> Result<UnixDatagram> {
-    Ok(UnixDatagram::from(rustix::io::fcntl_dupfd_cloexec(fd, 3)?))
-}
 
 pub(crate) fn attach(
     socket: UnixDatagram,

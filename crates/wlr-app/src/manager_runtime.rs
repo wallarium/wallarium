@@ -576,7 +576,151 @@ fn receive_bytes_until(
     stop: Option<&wlr_platform::StopToken>,
 ) -> Result<Vec<u8>> {
     stream.set_nonblocking(false)?;
-    let mut bytes = Vec::new();
+    receive_rest_until(stream, Vec::new(), limit, deadline, stop)
+}
+
+/// The worker's bootstrap and the descriptors sent with it (the clock
+/// endpoint of hosted audio). The manager attaches them to the frame's first
+/// byte, so that byte is read alone with a non-peek `recvmsg` that has room
+/// for one descriptor more than allowed: a peek, or the plain reads of the
+/// rest, would let the kernel drop them unseen.
+fn receive_bootstrap_until(
+    stream: &mut UnixStream,
+    limit: usize,
+    deadline: Instant,
+    stop: Option<&wlr_platform::StopToken>,
+) -> Result<(Value, Vec<OwnedFd>)> {
+    use rustix::net::{RecvAncillaryBuffer, RecvAncillaryMessage, ReturnFlags, recvmsg};
+    stream.set_nonblocking(false)?;
+    let mut first = [0; 1];
+    let mut space = [std::mem::MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(2))];
+    let descriptors = loop {
+        ensure!(
+            !stop.is_some_and(wlr_platform::StopToken::is_stopped),
+            "manager request cancelled"
+        );
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        ensure!(!remaining.is_zero(), "manager frame deadline elapsed");
+        stream.set_read_timeout(Some(remaining.min(Duration::from_millis(100))))?;
+        let mut control = RecvAncillaryBuffer::new(&mut space);
+        let received = match recvmsg(
+            &*stream,
+            &mut [std::io::IoSliceMut::new(&mut first)],
+            &mut control,
+            RECV_DESCRIPTORS,
+        ) {
+            Ok(received) => received,
+            Err(rustix::io::Errno::AGAIN | rustix::io::Errno::INTR) => continue,
+            Err(error) => return Err(error.into()),
+        };
+        ensure!(received.bytes != 0, "manager peer disconnected");
+        let descriptors: Vec<OwnedFd> = control
+            .drain()
+            .filter_map(|message| match message {
+                RecvAncillaryMessage::ScmRights(rights) => Some(rights),
+                _ => None,
+            })
+            .flatten()
+            .collect();
+        if received.flags.contains(ReturnFlags::CTRUNC) {
+            return Err(BootstrapDescriptorError::Truncated.into());
+        }
+        break descriptors;
+    };
+    // Linux marks them close-on-exec as they arrive (`RECV_DESCRIPTORS`).
+    #[cfg(not(target_os = "linux"))]
+    for descriptor in &descriptors {
+        rustix::io::fcntl_setfd(descriptor, rustix::io::FdFlags::CLOEXEC)?;
+    }
+    let bytes = if first[0] == b'\n' {
+        Vec::new()
+    } else {
+        receive_rest_until(stream, first.to_vec(), limit, deadline, stop)?
+    };
+    let value = serde_json::from_slice(&bytes).context("manager protocol JSON")?;
+    Ok((value, descriptors))
+}
+
+#[cfg(target_os = "linux")]
+const RECV_DESCRIPTORS: rustix::net::RecvFlags = rustix::net::RecvFlags::CMSG_CLOEXEC;
+#[cfg(not(target_os = "linux"))]
+const RECV_DESCRIPTORS: rustix::net::RecvFlags = rustix::net::RecvFlags::empty();
+
+/// Why a worker refuses the descriptors sent with its bootstrap: exactly one,
+/// a datagram socket, comes with `controller_audio` and none without it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BootstrapDescriptorError {
+    /// Hosted audio without its clock endpoint.
+    Missing,
+    /// Hosted audio with more than one descriptor (how many arrived).
+    Extra(usize),
+    /// Descriptors with a bootstrap that hosts no audio (how many).
+    Unexpected(usize),
+    /// More descriptors than the worker has room for: the kernel cut them off.
+    Truncated,
+    /// The endpoint is not a datagram socket.
+    NotDatagram,
+}
+
+impl std::fmt::Display for BootstrapDescriptorError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Missing => f.write_str("hosted audio bootstrap without its clock endpoint"),
+            Self::Extra(count) => {
+                write!(
+                    f,
+                    "hosted audio bootstrap with {count} descriptors, not one"
+                )
+            }
+            Self::Unexpected(count) => {
+                write!(
+                    f,
+                    "bootstrap without hosted audio carries {count} descriptors"
+                )
+            }
+            Self::Truncated => f.write_str("bootstrap descriptors truncated"),
+            Self::NotDatagram => f.write_str("clock endpoint is not a datagram socket"),
+        }
+    }
+}
+
+impl std::error::Error for BootstrapDescriptorError {}
+
+/// The clock endpoint `input` announces, from the descriptors that came with
+/// it; `None` when the worker hosts no audio.
+fn bootstrap_audio_endpoint(
+    input: &Value,
+    token: &str,
+    descriptors: Vec<OwnedFd>,
+) -> Result<Option<std::os::unix::net::UnixDatagram>> {
+    let count = descriptors.len();
+    let hosted = input["controller_audio"] == true;
+    match (hosted, <[OwnedFd; 1]>::try_from(descriptors)) {
+        (false, _) if count == 0 => Ok(None),
+        (false, _) => Err(BootstrapDescriptorError::Unexpected(count).into()),
+        (true, Ok([endpoint])) => {
+            ensure!(
+                input["audio_endpoint"] == token,
+                "clock bootstrap nonce mismatch"
+            );
+            if rustix::net::sockopt::socket_type(&endpoint)? != rustix::net::SocketType::DGRAM {
+                return Err(BootstrapDescriptorError::NotDatagram.into());
+            }
+            Ok(Some(endpoint.into()))
+        }
+        (true, Err(_)) if count == 0 => Err(BootstrapDescriptorError::Missing.into()),
+        (true, Err(_)) => Err(BootstrapDescriptorError::Extra(count).into()),
+    }
+}
+
+/// [`receive_bytes_until`] of a frame whose first `bytes` were already read.
+fn receive_rest_until(
+    stream: &mut UnixStream,
+    mut bytes: Vec<u8>,
+    limit: usize,
+    deadline: Instant,
+    stop: Option<&wlr_platform::StopToken>,
+) -> Result<Vec<u8>> {
     loop {
         ensure!(
             !stop.is_some_and(wlr_platform::StopToken::is_stopped),
@@ -813,7 +957,7 @@ fn worker(options: BTreeMap<String, String>) -> Result<()> {
         &mut stream,
         &json!({"token":token,"pid":std::process::id()}),
     )?;
-    let bootstrap = receive_until(
+    let bootstrap = receive_bootstrap_until(
         &mut stream,
         WORKER_BOOTSTRAP_BYTES,
         Instant::now() + Duration::from_secs(5),
@@ -823,7 +967,7 @@ fn worker(options: BTreeMap<String, String>) -> Result<()> {
     if stop.is_stopped() {
         return Ok(());
     }
-    let mut input = bootstrap?;
+    let (mut input, descriptors) = bootstrap?;
     let ticket = Ticket {
         request: input["request"]
             .as_u64()
@@ -864,19 +1008,13 @@ fn worker(options: BTreeMap<String, String>) -> Result<()> {
             }
             None => {}
         }
-        let audio_endpoint = if input["controller_audio"] == true {
-            ensure!(
-                input["audio_endpoint"] == token.as_str(),
-                "clock bootstrap nonce mismatch"
-            );
-            let identity = crate::managed_audio::ipc::Identity::new(ticket.request, token)?;
-            // Retain an owned duplicate before closing the bootstrap descriptor.
-            let receiver =
-                crate::manager::audio_clock_reader::duplicate_endpoint(std::io::stdin())?;
-            rustix::stdio::dup2_stdin(File::open("/dev/null")?)?;
-            Some((receiver, identity))
-        } else {
-            None
+        // Checked here so a refusal reaches the manager as this launch's failure.
+        let audio_endpoint = match bootstrap_audio_endpoint(&input, token, descriptors)? {
+            Some(receiver) => Some((
+                receiver,
+                crate::managed_audio::ipc::Identity::new(ticket.request, token)?,
+            )),
+            None => None,
         };
         let reader = match audio_endpoint {
             Some((socket, identity)) => {
@@ -5432,6 +5570,11 @@ impl Server {
         mut message: Value,
         audio_receiver: Option<std::os::unix::net::UnixDatagram>,
     ) -> Result<Worker> {
+        // The endpoint travels with the bootstrap that announces it.
+        ensure!(
+            audio_receiver.is_some() == (message["controller_audio"] == true),
+            "worker audio endpoint disagrees with its bootstrap"
+        );
         let global_pointer = self.desktop.manager().pointer;
         // Remember the launch policy for reuse, candidate supersession and
         // group relaunch. The worker independently validates its content
@@ -5457,15 +5600,12 @@ impl Server {
             && sound.audible();
         let handshake = WorkerHandshake::open(&self.directory, token)?;
         let engine = crate::process_supervisor::pinned_exec_path(&self.engine)?;
-        let stdin = audio_receiver.map_or_else(Stdio::null, |receiver| {
-            Stdio::from(File::from(OwnedFd::from(receiver)))
-        });
         let mut command = Command::new(engine);
         command
             .args(["manager", "worker", "--connect"])
             .arg(handshake.path())
             .args(["--token", token])
-            .stdin(stdin)
+            .stdin(Stdio::null())
             .stdout(Stdio::null())
             // Retain panic/runtime diagnostics in the manager's configured sink
             // (the service journal), including failures before a wire receipt.
@@ -5545,7 +5685,14 @@ impl Server {
             replaces_member: false,
         };
         self.recovery.launch_finished(ticket);
-        let authorized = self.send_worker_bootstrap(&mut worker, kind, message);
+        let authorized = self.send_worker_bootstrap(
+            &mut worker,
+            kind,
+            message,
+            audio_receiver.as_ref().map(std::os::fd::AsFd::as_fd),
+        );
+        // Sent with the bootstrap or not at all: the manager keeps no copy.
+        drop(audio_receiver);
         if let Err(error) = authorized {
             let _ = stop_worker(&mut worker);
             worker.error = Some(bounded(&error));
@@ -5565,6 +5712,7 @@ impl Server {
         worker: &mut Worker,
         kind: Option<wlr_content::ProjectKind>,
         mut message: Value,
+        audio_endpoint: Option<std::os::fd::BorrowedFd<'_>>,
     ) -> Result<()> {
         use wlr_content::ProjectKind;
         let consumes_media = match kind {
@@ -5597,9 +5745,12 @@ impl Server {
             (None, None)
         };
         let frame = encode_frame(&message, WORKER_BOOTSTRAP_BYTES)?;
-        crate::manager::write_bounded(
+        // The bootstrap is the first thing the manager writes to the worker:
+        // the endpoint rides on its first byte.
+        crate::manager::write_bounded_with(
             &worker.stream,
             &frame,
+            audio_endpoint,
             manager_io_deadline(Instant::now() + Duration::from_secs(5)),
         )?;
         // Keep the bootstrap covers alive through the write.

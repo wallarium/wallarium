@@ -4,7 +4,7 @@ use std::{
     collections::BTreeMap,
     io::Read,
     net::Shutdown,
-    os::fd::OwnedFd,
+    os::fd::{BorrowedFd, OwnedFd},
     os::unix::net::UnixStream,
     path::PathBuf,
     process::{Child, ExitStatus},
@@ -2658,13 +2658,36 @@ fn bounded_error(error: &anyhow::Error) -> String {
 /// `std::io::Error` for callers matching on their kind. Returns an error, with
 /// a prefix possibly written, if the frame is incomplete at the deadline.
 pub(crate) fn write_bounded(stream: &UnixStream, bytes: &[u8], deadline: Instant) -> Result<()> {
+    write_bounded_with(stream, bytes, None, deadline)
+}
+
+/// [`write_bounded`] that sends `descriptor` (`SCM_RIGHTS`) with the first
+/// bytes that leave: the attempt that moves at least one byte carries it, so
+/// the peer collects it by reading the frame's first byte with `recvmsg`
+/// (the worker's bootstrap, decision `manager/output-change-parked-processes`).
+/// An attempt that moves nothing sends nothing, the descriptor included.
+pub(crate) fn write_bounded_with(
+    stream: &UnixStream,
+    bytes: &[u8],
+    mut descriptor: Option<BorrowedFd<'_>>,
+    deadline: Instant,
+) -> Result<()> {
     use rustix::{event, io::Errno, net};
+    ensure!(
+        descriptor.is_none() || !bytes.is_empty(),
+        "a descriptor needs a frame to travel with"
+    );
     let mut sent = 0;
     while sent < bytes.len() {
-        match net::send(stream, &bytes[sent..], crate::control_transport::SEND_NOW) {
+        let attempt = match descriptor {
+            Some(descriptor) => send_with_descriptor(stream, &bytes[sent..], descriptor),
+            None => net::send(stream, &bytes[sent..], crate::control_transport::SEND_NOW),
+        };
+        match attempt {
             Ok(0) => anyhow::bail!("manager peer closed during write"),
             Ok(count) => {
                 sent += count;
+                descriptor = None;
                 continue;
             }
             Err(Errno::INTR) => continue,
@@ -2686,6 +2709,26 @@ pub(crate) fn write_bounded(stream: &UnixStream, bytes: &[u8], deadline: Instant
         }
     }
     Ok(())
+}
+
+/// One nonblocking `sendmsg` of `bytes` with `descriptor` attached.
+fn send_with_descriptor(
+    stream: &UnixStream,
+    bytes: &[u8],
+    descriptor: BorrowedFd<'_>,
+) -> rustix::io::Result<usize> {
+    use rustix::net;
+    let mut space = [std::mem::MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(1))];
+    let mut control = net::SendAncillaryBuffer::new(&mut space);
+    let rights = [descriptor];
+    let pushed = control.push(net::SendAncillaryMessage::ScmRights(&rights));
+    assert!(pushed, "the control buffer is sized for one descriptor");
+    net::sendmsg(
+        stream,
+        &[std::io::IoSlice::new(bytes)],
+        &mut control,
+        crate::control_transport::SEND_NOW,
+    )
 }
 
 // The media envelope can carry seven escaped text fields, two cover IDs and the

@@ -10334,6 +10334,7 @@ fn content_stage_limit_follows_the_declared_preparation_kind() {
     }
 }
 
+#[cfg(target_os = "linux")]
 const HANDSHAKE_TOKEN: &str = "0123456789abcdef0123456789abcdef";
 
 /// The real worker entry, run by a re-exec of this test binary so that the
@@ -10353,6 +10354,7 @@ fn worker_handshake_child() {
     worker(options).unwrap();
 }
 
+#[cfg(target_os = "linux")]
 /// An engine that closes its output and lives `seconds` without connecting.
 fn silent_engine(root: &Path, seconds: u32) -> File {
     let path = root.join("silent-engine");
@@ -10371,6 +10373,7 @@ fn silent_engine(root: &Path, seconds: u32) -> File {
     File::open(&path).unwrap()
 }
 
+#[cfg(target_os = "linux")]
 fn handshake_sockets(directory: &Path) -> Vec<PathBuf> {
     fs::read_dir(directory)
         .unwrap()

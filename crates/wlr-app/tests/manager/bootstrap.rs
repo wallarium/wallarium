@@ -120,3 +120,394 @@ fn wallpaper_sound_command_changes_the_process_playback() {
     }
     assert_eq!(control.wallpaper_gain(), 0.7);
 }
+
+/// A fake engine that takes its bootstrap the way `manager worker` does: one
+/// non-peek `recvmsg` of the first byte collects the descriptors sent with
+/// the frame. It saves what it was given to `endpoint-<pid>.json` in `root`:
+/// the descriptor count, what its stdin is, the bootstrap, and for an audio
+/// endpoint its socket type and the datagram waiting in it.
+#[cfg(target_os = "linux")]
+fn endpoint_recording_engine(root: &std::path::Path) -> File {
+    use std::os::unix::fs::PermissionsExt;
+    let path = root.join("endpoint-engine");
+    let script = "#!/usr/bin/python3\n\
+         import json, os, socket, sys\n\
+         args = sys.argv[1:]\n\
+         path = args[args.index('--connect') + 1]\n\
+         token = args[args.index('--token') + 1]\n\
+         s = socket.socket(socket.AF_UNIX)\n\
+         s.connect(path)\n\
+         s.sendall((json.dumps({'token': token, 'pid': os.getpid()}) + '\\n').encode())\n\
+         first, fds, _, _ = socket.recv_fds(s, 1, 4)\n\
+         f = s.makefile('rb')\n\
+         note = {'fds': len(fds), 'stdin': os.readlink('/proc/self/fd/0'),\n\
+         \x20       'bootstrap': json.loads(first + f.readline())}\n\
+         if fds:\n\
+         \x20   e = socket.socket(fileno=fds[0])\n\
+         \x20   note['datagram'] = e.type == socket.SOCK_DGRAM\n\
+         \x20   e.settimeout(5)\n\
+         \x20   note['received'] = e.recv(64).decode()\n\
+         out = os.path.join(@ROOT@, 'endpoint-%d.json' % os.getpid())\n\
+         open(out + '.tmp', 'w').write(json.dumps(note))\n\
+         os.rename(out + '.tmp', out)\n\
+         for line in f:\n\
+         \x20   if b'\"stop\"' in line:\n\
+         \x20       break\n"
+        .replace("@ROOT@", &format!("{:?}", root.to_str().unwrap()));
+    fs::write(&path, script).unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
+    File::open(&path).unwrap()
+}
+
+/// Launches one Scene worker of `fixture` through `launch_worker` with the
+/// given audio endpoint and returns what the fake engine recorded.
+#[cfg(target_os = "linux")]
+fn launch_recorded(
+    fixture: &mut super::tests::Fixture,
+    hosted: bool,
+    receiver: Option<UnixDatagram>,
+) -> Result<Value> {
+    let assignment = fixture.scene_assignment("A");
+    fixture.install(vec![assignment.clone()]);
+    let server = &mut fixture.server;
+    server.engine = endpoint_recording_engine(&fixture.root);
+    let ticket = Ticket {
+        request: 41,
+        connection: 0,
+    };
+    let token = "0123456789abcdef0123456789abcdef";
+    server.recovery.register(&assignment, ticket)?;
+    let config = Config {
+        assignments: vec![assignment.clone()],
+    };
+    let message = json!({"config":serde_json::from_slice::<Value>(&config.encode()?)?,
+        "audio":crate::config::WallpaperAudio::default().value(),
+        "request":ticket.request,"connection":ticket.connection,"controller_audio":hosted,
+        "audio_endpoint":hosted.then_some(token)});
+    let worker = server.launch_worker(&assignment, ticket, token, message, receiver)?;
+    let path = fixture
+        .root
+        .join(format!("endpoint-{}.json", worker.owned.id()));
+    fixture.server.candidates.insert("A".into(), worker);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !path.is_file() {
+        assert!(
+            Instant::now() < deadline,
+            "the engine recorded no bootstrap"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    Ok(serde_json::from_slice(&fs::read(path)?)?)
+}
+
+/// The audio endpoint travels with the bootstrap over the control socket
+/// (issue #6): stdin is `/dev/null`, exactly one descriptor arrives with the
+/// first byte, and it is the working clock socket.
+#[cfg(target_os = "linux")]
+#[test]
+fn hosted_launch_sends_the_audio_endpoint_with_the_bootstrap() {
+    let mut fixture = super::tests::Fixture::new();
+    let (clock, receiver) = UnixDatagram::pair().unwrap();
+    clock.send(b"clock").unwrap();
+    let note = launch_recorded(&mut fixture, true, Some(receiver)).unwrap();
+    assert_eq!(note["stdin"], "/dev/null", "{note}");
+    assert_eq!(note["fds"], 1, "{note}");
+    assert_eq!(note["datagram"], true, "{note}");
+    assert_eq!(note["received"], "clock", "{note}");
+    assert_eq!(note["bootstrap"]["controller_audio"], true, "{note}");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn launch_without_hosted_audio_sends_no_descriptor() {
+    let mut fixture = super::tests::Fixture::new();
+    let note = launch_recorded(&mut fixture, false, None).unwrap();
+    assert_eq!(note["stdin"], "/dev/null", "{note}");
+    assert_eq!(note["fds"], 0, "{note}");
+}
+
+/// An endpoint without `controller_audio` in the bootstrap (or the reverse)
+/// is the manager's own inconsistency: refused before any process starts.
+#[cfg(target_os = "linux")]
+#[test]
+fn launch_refuses_an_endpoint_that_disagrees_with_the_bootstrap() {
+    for (hosted, receiver) in [(false, Some(UnixDatagram::pair().unwrap().1)), (true, None)] {
+        let mut fixture = super::tests::Fixture::new();
+        let error = launch_recorded(&mut fixture, hosted, receiver).unwrap_err();
+        assert!(format!("{error:#}").contains("audio endpoint"), "{error:#}");
+        assert!(fixture.server.candidates.is_empty());
+    }
+}
+
+// The bootstrap wire: the endpoint rides on the frame's first byte.
+
+const TOKEN: &str = "0123456789abcdef0123456789abcdef";
+
+fn bootstrap_frame(hosted: bool, padding: usize) -> Vec<u8> {
+    encode_frame(
+        &json!({"controller_audio":hosted,"audio_endpoint":hosted.then_some(TOKEN),
+            "padding":"p".repeat(padding)}),
+        WORKER_BOOTSTRAP_BYTES,
+    )
+    .unwrap()
+}
+
+fn soon() -> Instant {
+    Instant::now() + Duration::from_secs(5)
+}
+
+/// What a worker reads from `peer` as its bootstrap.
+fn take_bootstrap(peer: &mut UnixStream) -> Result<(Value, Vec<OwnedFd>)> {
+    receive_bootstrap_until(peer, WORKER_BOOTSTRAP_BYTES, soon(), None)
+}
+
+/// The refusal `bootstrap_audio_endpoint` gives, as its typed error.
+fn refusal(input: &Value, descriptors: Vec<OwnedFd>) -> BootstrapDescriptorError {
+    let error = bootstrap_audio_endpoint(input, TOKEN, descriptors).unwrap_err();
+    *error
+        .downcast_ref::<BootstrapDescriptorError>()
+        .unwrap_or_else(|| panic!("untyped refusal: {error:#}"))
+}
+
+/// A sender other than the manager's: `frame` with all of `descriptors`.
+fn send_with_descriptors(
+    stream: &UnixStream,
+    frame: &[u8],
+    descriptors: &[std::os::fd::BorrowedFd<'_>],
+) {
+    use rustix::net;
+    let mut space = [std::mem::MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(16))];
+    let mut control = net::SendAncillaryBuffer::new(&mut space);
+    assert!(control.push(net::SendAncillaryMessage::ScmRights(descriptors)));
+    let sent = net::sendmsg(
+        stream,
+        &[std::io::IoSlice::new(frame)],
+        &mut control,
+        net::SendFlags::empty(),
+    )
+    .unwrap();
+    assert_eq!(sent, frame.len());
+}
+
+#[test]
+fn endpoint_arrives_with_the_bootstrap_and_works() {
+    use std::os::fd::{AsFd, AsRawFd};
+    let (stream, mut peer) = UnixStream::pair().unwrap();
+    let (clock, endpoint) = UnixDatagram::pair().unwrap();
+    crate::manager::write_bounded_with(
+        &stream,
+        &bootstrap_frame(true, 0),
+        Some(endpoint.as_fd()),
+        soon(),
+    )
+    .unwrap();
+    drop(endpoint); // The manager keeps no copy.
+    let (input, descriptors) = take_bootstrap(&mut peer).unwrap();
+    assert_eq!(input["controller_audio"], true);
+    assert_eq!(descriptors.len(), 1);
+    // Close-on-exec as it arrives: no exec child of the worker holds the clock.
+    assert!(
+        rustix::io::fcntl_getfd(&descriptors[0])
+            .unwrap()
+            .contains(rustix::io::FdFlags::CLOEXEC)
+    );
+    let status = std::process::Command::new("/bin/sh")
+        .args(["-c", "test -d /dev/fd && test ! -e \"/dev/fd/$1\"", "sh"])
+        .arg(descriptors[0].as_raw_fd().to_string())
+        .status()
+        .unwrap();
+    assert!(
+        status.success(),
+        "an exec child retained the clock endpoint"
+    );
+    let socket = bootstrap_audio_endpoint(&input, TOKEN, descriptors)
+        .unwrap()
+        .expect("hosted audio endpoint");
+    clock.send(b"tick").unwrap();
+    let mut buffer = [0; 8];
+    socket
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    let count = socket.recv(&mut buffer).unwrap();
+    assert_eq!(&buffer[..count], b"tick");
+}
+
+#[test]
+fn bootstrap_without_hosted_audio_has_no_endpoint() {
+    let (stream, mut peer) = UnixStream::pair().unwrap();
+    crate::manager::write_bounded(&stream, &bootstrap_frame(false, 0), soon()).unwrap();
+    let (input, descriptors) = take_bootstrap(&mut peer).unwrap();
+    assert!(descriptors.is_empty());
+    assert!(
+        bootstrap_audio_endpoint(&input, TOKEN, descriptors)
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[test]
+fn hosted_bootstrap_without_its_endpoint_is_refused() {
+    let (stream, mut peer) = UnixStream::pair().unwrap();
+    crate::manager::write_bounded(&stream, &bootstrap_frame(true, 0), soon()).unwrap();
+    let (input, descriptors) = take_bootstrap(&mut peer).unwrap();
+    assert_eq!(
+        refusal(&input, descriptors),
+        BootstrapDescriptorError::Missing
+    );
+}
+
+#[test]
+fn hosted_bootstrap_with_two_descriptors_is_refused() {
+    use std::os::fd::AsFd;
+    let (stream, mut peer) = UnixStream::pair().unwrap();
+    let (_clock, endpoint) = UnixDatagram::pair().unwrap();
+    let (_other, second) = UnixDatagram::pair().unwrap();
+    send_with_descriptors(
+        &stream,
+        &bootstrap_frame(true, 0),
+        &[endpoint.as_fd(), second.as_fd()],
+    );
+    let (input, descriptors) = take_bootstrap(&mut peer).unwrap();
+    assert_eq!(
+        refusal(&input, descriptors),
+        BootstrapDescriptorError::Extra(2)
+    );
+}
+
+#[test]
+fn more_descriptors_than_room_are_refused_as_truncated() {
+    use std::os::fd::AsFd;
+    let (stream, mut peer) = UnixStream::pair().unwrap();
+    // Well past the room for two (alignment may leave space for a few more).
+    let pairs: Vec<_> = (0..16).map(|_| UnixDatagram::pair().unwrap()).collect();
+    let descriptors: Vec<_> = pairs.iter().map(|(_, end)| end.as_fd()).collect();
+    send_with_descriptors(&stream, &bootstrap_frame(true, 0), &descriptors);
+    let error = take_bootstrap(&mut peer).unwrap_err();
+    assert_eq!(
+        error.downcast_ref::<BootstrapDescriptorError>(),
+        Some(&BootstrapDescriptorError::Truncated),
+        "{error:#}"
+    );
+}
+
+#[test]
+fn descriptor_without_hosted_audio_is_refused() {
+    use std::os::fd::AsFd;
+    let (stream, mut peer) = UnixStream::pair().unwrap();
+    let (_clock, endpoint) = UnixDatagram::pair().unwrap();
+    crate::manager::write_bounded_with(
+        &stream,
+        &bootstrap_frame(false, 0),
+        Some(endpoint.as_fd()),
+        soon(),
+    )
+    .unwrap();
+    let (input, descriptors) = take_bootstrap(&mut peer).unwrap();
+    assert_eq!(
+        refusal(&input, descriptors),
+        BootstrapDescriptorError::Unexpected(1)
+    );
+}
+
+#[test]
+fn endpoint_that_is_not_a_datagram_socket_is_refused() {
+    use std::os::fd::AsFd;
+    let (stream, mut peer) = UnixStream::pair().unwrap();
+    let (_other, not_datagram) = UnixStream::pair().unwrap();
+    crate::manager::write_bounded_with(
+        &stream,
+        &bootstrap_frame(true, 0),
+        Some(not_datagram.as_fd()),
+        soon(),
+    )
+    .unwrap();
+    let (input, descriptors) = take_bootstrap(&mut peer).unwrap();
+    assert_eq!(
+        refusal(&input, descriptors),
+        BootstrapDescriptorError::NotDatagram
+    );
+}
+
+#[test]
+fn endpoint_with_a_wrong_nonce_is_refused() {
+    use std::os::fd::AsFd;
+    let (stream, mut peer) = UnixStream::pair().unwrap();
+    let (_clock, endpoint) = UnixDatagram::pair().unwrap();
+    crate::manager::write_bounded_with(
+        &stream,
+        &bootstrap_frame(true, 0),
+        Some(endpoint.as_fd()),
+        soon(),
+    )
+    .unwrap();
+    let (input, descriptors) = take_bootstrap(&mut peer).unwrap();
+    let error = bootstrap_audio_endpoint(&input, "fedcba9876543210fedcba9876543210", descriptors)
+        .unwrap_err();
+    assert!(
+        format!("{error:#}").contains("clock bootstrap nonce mismatch"),
+        "{error:#}"
+    );
+}
+
+/// A descriptor that did not come with the bootstrap's first byte is never
+/// the endpoint: the bootstrap counts as without one, and the plain reads of
+/// later frames let the kernel close it.
+#[test]
+fn descriptor_after_the_first_byte_is_not_an_endpoint() {
+    use std::os::fd::AsFd;
+    let (stream, mut peer) = UnixStream::pair().unwrap();
+    let (clock, endpoint) = UnixDatagram::pair().unwrap();
+    crate::manager::write_bounded(&stream, &bootstrap_frame(true, 0), soon()).unwrap();
+    crate::manager::write_bounded_with(
+        &stream,
+        b"{\"command\":\"desktop-pause\"}\n",
+        Some(endpoint.as_fd()),
+        soon(),
+    )
+    .unwrap();
+    drop(endpoint);
+    let (input, descriptors) = take_bootstrap(&mut peer).unwrap();
+    assert_eq!(
+        refusal(&input, descriptors),
+        BootstrapDescriptorError::Missing
+    );
+    assert_eq!(
+        receive(&mut peer, WORKER_COMMAND_BYTES).unwrap()["command"],
+        "desktop-pause"
+    );
+    assert!(clock.send(b"x").is_err(), "the late descriptor stayed open");
+}
+
+/// A bootstrap larger than the socket buffers leaves in several sends; the
+/// endpoint still arrives with its first byte, exactly once.
+#[test]
+fn endpoint_survives_a_bootstrap_sent_in_parts() {
+    use std::os::fd::AsFd;
+    let (stream, mut peer) = UnixStream::pair().unwrap();
+    rustix::net::sockopt::set_socket_send_buffer_size(&stream, 4096).unwrap();
+    rustix::net::sockopt::set_socket_recv_buffer_size(&peer, 4096).unwrap();
+    let (clock, endpoint) = UnixDatagram::pair().unwrap();
+    let padding = 256 * 1024;
+    let writer = std::thread::spawn(move || {
+        crate::manager::write_bounded_with(
+            &stream,
+            &bootstrap_frame(true, padding),
+            Some(endpoint.as_fd()),
+            soon(),
+        )
+        .map(|()| stream)
+    });
+    let (input, descriptors) = take_bootstrap(&mut peer).unwrap();
+    let _stream = writer.join().unwrap().unwrap();
+    assert_eq!(input["padding"].as_str().unwrap().len(), padding);
+    let socket = bootstrap_audio_endpoint(&input, TOKEN, descriptors)
+        .unwrap()
+        .expect("hosted audio endpoint");
+    clock.send(b"tick").unwrap();
+    let mut buffer = [0; 8];
+    socket
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    let count = socket.recv(&mut buffer).unwrap();
+    assert_eq!(&buffer[..count], b"tick");
+}

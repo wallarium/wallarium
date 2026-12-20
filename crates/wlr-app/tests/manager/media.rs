@@ -95,7 +95,7 @@ fn manager_sends_one_update_per_observed_revision_to_scene_and_web_workers() {
     ] {
         fixture
             .server
-            .send_worker_bootstrap(worker, Some(kind), json!({}))
+            .send_worker_bootstrap(worker, Some(kind), json!({}), None)
             .unwrap();
         let bootstrap = receive(peer, WORKER_BOOTSTRAP_BYTES).unwrap();
         assert!(bootstrap.get("media").is_none());
@@ -149,7 +149,7 @@ fn scene_shared_and_web_launch_bootstraps_deliver_media_before_worker_run() {
         let (mut worker, mut peer) = fixture.cpu_worker(name);
         fixture
             .server
-            .send_worker_bootstrap(&mut worker, kind, message)
+            .send_worker_bootstrap(&mut worker, kind, message, None)
             .unwrap();
         let input = receive(&mut peer, WORKER_BOOTSTRAP_BYTES).unwrap();
         assert_eq!(input["media"]["revision"], 8);
@@ -192,7 +192,7 @@ fn scene_shared_and_web_launch_bootstraps_deliver_media_before_worker_run() {
     let (mut video, mut peer) = fixture.cpu_worker("video");
     fixture
         .server
-        .send_worker_bootstrap(&mut video, Some(ProjectKind::Video), json!({}))
+        .send_worker_bootstrap(&mut video, Some(ProjectKind::Video), json!({}), None)
         .unwrap();
     assert!(
         receive(&mut peer, WORKER_BOOTSTRAP_BYTES)
@@ -230,7 +230,7 @@ fn cold_start_first_update_sees_discovery_result() {
         fixture.server.media = Some(source);
         fixture
             .server
-            .send_worker_bootstrap(&mut worker, Some(ProjectKind::Scene), json!({}))
+            .send_worker_bootstrap(&mut worker, Some(ProjectKind::Scene), json!({}), None)
             .unwrap();
         let mut input = receive(&mut peer, WORKER_BOOTSTRAP_BYTES).unwrap();
         assert!(input.get("media").is_none());
@@ -338,7 +338,7 @@ fn expired_empty_discovery_seeds_stopped() {
     let (mut worker, mut peer) = fixture.cpu_worker("scene");
     fixture
         .server
-        .send_worker_bootstrap(&mut worker, Some(ProjectKind::Scene), json!({}))
+        .send_worker_bootstrap(&mut worker, Some(ProjectKind::Scene), json!({}), None)
         .unwrap();
     let mut input = receive(&mut peer, WORKER_BOOTSTRAP_BYTES).unwrap();
     let bootstrap = worker_media_bootstrap(&fixture.server.directory, &mut input).unwrap();

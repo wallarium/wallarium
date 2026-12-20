@@ -243,24 +243,3 @@ fn peer_close_is_neither_eof_nor_cleanup_ack_and_owned_stop_wakes_reader() {
     reader.finish().unwrap();
     assert!(!control.0.finished.load(Ordering::Acquire));
 }
-
-#[test]
-fn duplicated_reader_endpoint_is_cloexec_and_not_inherited_by_actual_exec_child() {
-    use std::os::fd::AsRawFd;
-    let (_sender, receiver) = UnixDatagram::pair().unwrap();
-    let owned = duplicate_endpoint(&receiver).unwrap();
-    assert!(
-        rustix::io::fcntl_getfd(&owned)
-            .unwrap()
-            .contains(rustix::io::FdFlags::CLOEXEC)
-    );
-    let status = std::process::Command::new("/bin/sh")
-        .args(["-c", "test -d /dev/fd && test ! -e \"/dev/fd/$1\"", "sh"])
-        .arg(owned.as_raw_fd().to_string())
-        .status()
-        .unwrap();
-    assert!(
-        status.success(),
-        "actual exec child must not retain renderer clock capability"
-    );
-}

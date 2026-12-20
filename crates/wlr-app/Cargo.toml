@@ -38,7 +38,7 @@ signal-hook.workspace = true
 signal-hook-registry.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-rustix = { workspace = true, features = ["process", "net", "event", "stdio"] }
+rustix = { workspace = true, features = ["process", "net", "event"] }
 # Identity of the shader worker binary in the scene disk cache key.
 sha2.workspace = true
 # perf_event_open for bench counters and `siginfo_t` for the manager stop
