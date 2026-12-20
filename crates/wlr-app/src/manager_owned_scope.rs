@@ -2314,11 +2314,7 @@ impl Recovery {
         parent: &Path,
     ) {
         let scope = stand_in_child_scope(parent, &scope_name(ticket.request, false), false);
-        self.test_hold_worker(output, ticket, Some(scope));
-        self.generations
-            .get_mut(&ticket.request)
-            .expect("generation held above")
-            .web = true;
+        self.test_hold_worker(output, ticket, Some(scope), true);
     }
     /// CPU test input only: a generation of `assignment` registered like
     /// [`Self::register`] and launched. With the capability its scope is a
