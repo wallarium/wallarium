@@ -55,9 +55,13 @@ OUTPUTS = ('eDP-1', 'HDMI-A-1')
 SCENES = {'clock': '2239404078', 'webgl': '1087188303'}
 CLK = os.sysconf('SC_CLK_TCK')
 SOFTWARE = re.compile(rb'swiftshader|swrast|llvmpipe|lavapipe|libvk_swiftshader', re.I)
-ATTACH = re.compile(r'->\s+wl_surface[#@]\d+\.attach\((?:wl_buffer|object)')
-COMMIT = re.compile(r'->\s+wl_surface[#@]\d+\.commit\(\)')
-PRESENTED = re.compile(r'wp_presentation_feedback[#@]\d+\.presented\(')
+ATTACH = re.compile(r'->\s+(wl_surface)[#@](\d+)\.attach\((?:wl_buffer|object)')
+COMMIT = re.compile(r'->\s+(wl_surface)[#@](\d+)\.commit\(\)')
+FEEDBACK = re.compile(r'->\s+wp_presentation[#@]\d+\.feedback\(wl_surface[#@](\d+), '
+                      r'new id wp_presentation_feedback[#@](\d+)\)')
+PRESENTED = re.compile(r'wp_presentation_feedback[#@](\d+)\.presented\(')
+CREATED = re.compile(r'->\s+wl_compositor[#@]\d+\.create_surface\(new id wl_surface[#@](\d+)\)')
+DESTROYED = re.compile(r'->\s+wl_surface[#@](\d+)\.destroy\(\)')
 
 
 def children_map():
@@ -106,10 +110,24 @@ def read_process(pid):
     return cpu, start, int(pss[1]), int(swap[1]) if swap else 0
 
 
-def engine_argv(bindir, project, output, duration, cef_runtime):
-    """Command line of one `wallarium background` Web engine on `output`, muted, 30 FPS cap."""
-    return [str(bindir / 'wallarium'), 'background', str(project), '--monitor', output,
-            '--duration', str(duration), '--fps', '30', '--mute', '--presentation-mode', 'source',
+def engine_argv(bindir, project, outputs, duration, cef_runtime, shared=None):
+    """Command line of one muted Web engine with a 30 FPS cap on every output of `outputs`.
+
+    One output is an independent `wallarium background --monitor OUT`; several
+    (or `shared=True`, a Shared source on one output) are one `wallarium
+    mirror-background --screen OUT@30 ...`.
+    """
+    if shared is None:
+        shared = len(outputs) > 1
+    if not shared and len(outputs) != 1:
+        raise ValueError(f'an independent engine shows one output, not {outputs}')
+    if shared:
+        targets = [a for output in outputs for a in ('--screen', f'{output}@30')]
+        command, cap = 'mirror-background', []
+    else:
+        targets, command, cap = ['--monitor', outputs[0]], 'background', ['--fps', '30']
+    return [str(bindir / 'wallarium'), command, str(project), *targets,
+            '--duration', str(duration), *cap, '--mute', '--presentation-mode', 'source',
             '--web-helper', str(bindir / 'wlr-cef-helper'), '--web-runtime', str(cef_runtime)]
 
 
@@ -189,19 +207,41 @@ def snapshot(roots):
                         threads[(pid, int(task.name), tstart)] = tcpu
                 except OSError:
                     continue
-            for fd in (base / 'fdinfo').iterdir():
-                try:
-                    text = fd.read_text()
-                except OSError:
-                    continue
-                if 'drm-client-id' in text:
-                    values = dict(l.split(':', 1) for l in text.splitlines() if ':' in l)
-                    key = values.get('drm-pdev', '').strip() + ':' + values['drm-client-id'].strip()
-                    clients[key] = {k: v.strip() for k, v in values.items() if k.startswith('drm-')}
+            clients.update(drm_clients(pid))
         except OSError:
             continue
     return {'t': time.monotonic(), 'procs': procs, 'threads': threads, 'clients': clients,
             'pss_kib': pss}
+
+
+def drm_clients(pid):
+    """DRM clients `pid` has open, by `pdev:client-id`: their `drm-*` fdinfo keys.
+
+    A client shared by several descriptors (or processes) has one key, so
+    merging the maps of several processes counts it once.
+    """
+    clients = {}
+    for fd in Path(f'/proc/{pid}/fdinfo').iterdir():
+        try:
+            text = fd.read_text()
+        except OSError:
+            continue
+        if 'drm-client-id' in text:
+            values = dict(l.split(':', 1) for l in text.splitlines() if ':' in l)
+            key = values.get('drm-pdev', '').strip() + ':' + values['drm-client-id'].strip()
+            clients[key] = {k: v.strip() for k, v in values.items() if k.startswith('drm-')}
+    return clients
+
+
+def engine_busy(a, b, seconds):
+    """Busy % of each `drm-engine-*` over `seconds`, summed over the clients in both maps."""
+    busy = {}
+    for key in a.keys() & b.keys():
+        for name, value in b[key].items():
+            if name.startswith('drm-engine-') and name in a[key]:
+                d = int(value.split()[0]) - int(a[key][name].split()[0])
+                busy[name] = busy.get(name, 0) + d / 1e9 / seconds * 100
+    return busy
 
 
 def flag(argv, name):
@@ -254,12 +294,35 @@ GPU_SWITCH = re.compile(r'--(use-gl|use-angle|disable-gpu|enable-unsafe-swiftsha
 HARDWARE_DRIVERS = {'i915', 'xe', 'amdgpu', 'nouveau', 'nvidia-drm', 'nvidia'}
 
 
-def gpu_process_check(roots):
-    """Hardware check of every CEF GPU process in the trees of `roots`.
+def gpu_drivers(pid):
+    """(drivers, GPU device paths) of the descriptors `pid` has open.
 
     Drivers are the DRM fdinfo `drm-driver` values plus `nvidia` when a
     /dev/nvidiaN device is open (the proprietary driver's render node fdinfo
-    names no driver). GL/ANGLE switches are the process's own, or for a
+    names no driver).
+    """
+    base = Path(f'/proc/{pid}')
+    drivers, devices = set(), set()
+    for fd in (base / 'fdinfo').iterdir():
+        try:
+            text = fd.read_text()
+            target = os.readlink(base / 'fd' / fd.name)
+        except OSError:
+            continue
+        match = re.search(r'^drm-driver:\s+(\S+)', text, re.M)
+        if match:
+            drivers.add(match[1])
+        if target.startswith(('/dev/dri/', '/dev/nvidia')):
+            devices.add(target)
+        if re.fullmatch(r'/dev/nvidia\d+', target):
+            drivers.add('nvidia')
+    return drivers, devices
+
+
+def gpu_process_check(roots):
+    """Hardware check of every CEF GPU process in the trees of `roots`.
+
+    Drivers are those of `gpu_drivers`. GL/ANGLE switches are the process's own, or for a
     zygote fork (which keeps the zygote's command line) the browser's, which
     are the ones the GPU process was configured with.
     """
@@ -270,20 +333,7 @@ def gpu_process_check(roots):
             argv = argv_of(pid)
             if process_type(pid, argv) != 'gpu-process':
                 continue
-            drivers, devices = set(), set()
-            for fd in (base / 'fdinfo').iterdir():
-                try:
-                    text = fd.read_text()
-                    target = os.readlink(base / 'fd' / fd.name)
-                except OSError:
-                    continue
-                match = re.search(r'^drm-driver:\s+(\S+)', text, re.M)
-                if match:
-                    drivers.add(match[1])
-                if target.startswith(('/dev/dri/', '/dev/nvidia')):
-                    devices.add(target)
-                if re.fullmatch(r'/dev/nvidia\d+', target):
-                    drivers.add('nvidia')
+            drivers, devices = gpu_drivers(pid)
             maps = (base / 'maps').read_bytes()
             software = sorted({m.decode() for m in SOFTWARE.findall(maps)})
             source, owner = 'own', pid
@@ -308,22 +358,140 @@ def delta(a, b):
     viz = {}
     for k in a['threads'].keys() & b['threads'].keys():
         viz[k[0]] = viz.get(k[0], 0) + (b['threads'][k] - a['threads'][k]) / CLK / dt * 100
-    busy = {}
-    for key in a['clients'].keys() & b['clients'].keys():
-        for name, value in b['clients'][key].items():
-            if name.startswith('drm-engine-') and name in a['clients'][key]:
-                d = int(value.split()[0]) - int(a['clients'][key][name].split()[0])
-                busy[name] = busy.get(name, 0) + d / 1e9 / dt * 100
+    busy = engine_busy(a['clients'], b['clients'], dt)
     return {'cpu_pct': cpu, 'viz_pct': sum(viz.values()), 'viz_by_pid': viz, 'gpu_busy_pct': busy,
             'processes_at_both_ends': len(common), 'processes_start': len(a['procs']),
             'processes_end': len(b['procs'])}
 
 
 def trace_rates(path, start, end, seconds):
-    window = path.read_bytes()[start:end].decode(errors='replace')
-    return {'attach_per_s': len(ATTACH.findall(window)) / seconds,
-            'commit_per_s': len(COMMIT.findall(window)) / seconds,
-            'presented_per_s': len(PRESENTED.findall(window)) / seconds}
+    """Frames per second in the bytes [start, end) of a WAYLAND_DEBUG=client trace.
+
+    Totals and, under `surfaces`, per `wl_surface#S`: buffers attached, commits
+    and presented feedback. A feedback belongs to the surface named in the
+    `wp_presentation.feedback` request that created it; the compositor reuses
+    feedback ids, so the trace is read in order from its start and each event
+    goes to the latest request with its id.
+
+    Object ids are per Wayland connection and the trace does not say which
+    connection a line belongs to. An engine that shows each output through a
+    connection of its own (the Shared host does) creates the same
+    `wl_surface#S` on each, and their lines cannot be told apart: such an
+    entry sums those surfaces, and its `connections` says how many surfaces
+    with that id were alive at once (1 when the id is unambiguous).
+    """
+    surfaces = {}
+    owner = {}
+    alive = {}
+
+    def count(surface, key):
+        entry = surfaces.setdefault(f'wl_surface#{surface}', dict.fromkeys(
+            ('attach_per_s', 'commit_per_s', 'presented_per_s'), 0) | {'connections': 1})
+        entry[key] += 1 / seconds
+        entry['connections'] = max(entry['connections'], alive.get(surface, 0))
+
+    offset = 0
+    for raw in path.read_bytes()[:end].splitlines(keepends=True):
+        inside = offset >= start
+        offset += len(raw)
+        line = raw.decode(errors='replace')
+        if match := CREATED.search(line):
+            alive[match[1]] = alive.get(match[1], 0) + 1
+        elif match := DESTROYED.search(line):
+            alive[match[1]] = max(0, alive.get(match[1], 0) - 1)
+        elif match := FEEDBACK.search(line):
+            owner[match[2]] = match[1]
+        elif not inside:
+            continue
+        elif match := ATTACH.search(line):
+            count(match[2], 'attach_per_s')
+        elif match := COMMIT.search(line):
+            count(match[2], 'commit_per_s')
+        elif (match := PRESENTED.search(line)) and match[1] in owner:
+            count(owner[match[1]], 'presented_per_s')
+    surfaces = dict(sorted(surfaces.items()))
+    return {key: sum(s[key] for s in surfaces.values())
+            for key in ('attach_per_s', 'commit_per_s', 'presented_per_s')} | {'surfaces': surfaces}
+
+
+def parse_pmon(text):
+    """Rows of `nvidia-smi pmon -s um` by PID: [{sm_pct, mem_pct, fb_mib}] in sample order.
+
+    Columns are found by the `# gpu pid ...` header (they differ between driver
+    versions); `-` (idle in that sample) is 0, a row without a PID is skipped.
+    """
+    rows, columns = {}, None
+    for line in text.splitlines():
+        fields = line.split()
+        if not fields:
+            continue
+        if fields[0] == '#':
+            if 'pid' in fields:
+                columns = {name: i - 1 for i, name in enumerate(fields)}
+            continue
+        if columns is None or not fields[columns['pid']].isdecimal():
+            continue
+
+        def value(name):
+            cell = fields[columns[name]]
+            return 0.0 if cell == '-' else float(cell)
+        rows.setdefault(int(fields[columns['pid']]), []).append(
+            {'sm_pct': value('sm'), 'mem_pct': value('mem'), 'fb_mib': value('fb')})
+    return rows
+
+
+def pmon_medians(rows, pids):
+    """Median SM %, memory bandwidth % and framebuffer MiB of each of `pids` seen by pmon."""
+    return {pid: {key: statistics.median(r[key] for r in rows[pid])
+                  for key in ('sm_pct', 'mem_pct', 'fb_mib')} | {'samples': len(rows[pid])}
+            for pid in pids if pid in rows}
+
+
+def gpu_by_pid(pids, seconds):
+    """GPU use of each of `pids` over the next `seconds` s (blocks for that long).
+
+    With the proprietary NVIDIA driver open in any of them (as `gpu_drivers`
+    sees it) the source is `nvidia-smi pmon -s um`, once a second: median SM %,
+    memory bandwidth % and framebuffer MiB per PID. Otherwise `drm-engine-*`
+    fdinfo deltas per PID, each DRM client counted once (with the first PID
+    that has it open). Returns {'source': ..., 'pids': {pid: {...}}} or
+    {'unavailable': reason}.
+    """
+    drivers = set()
+    for pid in pids:
+        try:
+            drivers |= gpu_drivers(pid)[0]
+        except OSError:
+            continue
+    if 'nvidia' in drivers:
+        try:
+            done = subprocess.run(['nvidia-smi', 'pmon', '-s', 'um', '-d', '1', '-c', str(seconds)],
+                                  capture_output=True, text=True, timeout=seconds + 15)
+        except (OSError, subprocess.TimeoutExpired) as error:
+            return {'unavailable': f'nvidia-smi pmon: {error}'}
+        if done.returncode != 0:
+            return {'unavailable': f'nvidia-smi pmon exited {done.returncode}: {done.stderr.strip()}'}
+        return {'source': 'nvidia-smi', 'pids': pmon_medians(parse_pmon(done.stdout), pids)}
+
+    def clients():
+        owned, taken = {}, set()
+        for pid in pids:
+            try:
+                found = drm_clients(pid)
+            except OSError:
+                continue
+            owned[pid] = {k: v for k, v in found.items() if k not in taken}
+            taken |= found.keys()
+        return owned
+    t0, first = time.monotonic(), clients()
+    time.sleep(seconds)
+    t1, last = time.monotonic(), clients()
+    found = {pid: {'engine_pct': engine_busy(first[pid], last[pid], t1 - t0)}
+             for pid in first.keys() & last.keys()}
+    found = {pid: v for pid, v in found.items() if v['engine_pct']}
+    if not found:
+        return {'unavailable': 'no DRM client with drm-engine-* fdinfo in these processes'}
+    return {'source': 'drm-fdinfo', 'pids': found}
 
 
 def run(label, bindir, scene, args, out, env):
@@ -334,7 +502,7 @@ def run(label, bindir, scene, args, out, env):
         for output in OUTPUTS:
             traces[output] = out / f'{tag}-{output}.log'
             procs.append(start_engine(
-                engine_argv(bindir, project, output, args.warmup + args.measure + 15, args.cef_runtime),
+                engine_argv(bindir, project, [output], args.warmup + args.measure + 15, args.cef_runtime),
                 env, traces[output]))
         roots = [p.pid for p in procs]
         time.sleep(args.warmup + 3)

@@ -1,0 +1,175 @@
+"""Pure parts of tools/cef_roles.py and tools/cef_ab.py: no KWin, no CEF."""
+import json
+from pathlib import Path
+import sys
+import tempfile
+import unittest
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import cef_ab  # noqa: E402
+import cef_roles  # noqa: E402
+
+
+class TraceTests(unittest.TestCase):
+    def test_presented_counts_follow_feedback_to_its_surface(self):
+        lines = [
+            # Before the window: feedback #40 belongs to surface #3 and is answered inside it.
+            '[1.0]  -> wl_surface#3.attach(wl_buffer#30, 0, 0)',
+            '[1.0]  -> wp_presentation#9.feedback(wl_surface#3, new id wp_presentation_feedback#40)',
+            '[1.0]  -> wl_surface#3.commit()',
+            'WINDOW',
+            '[2.0] wp_presentation_feedback#40.presented(0, 1, 2, 3, 4, 5, 6)',
+            '[2.0]  -> wl_surface#7.attach(wl_buffer#31, 0, 0)',
+            '[2.0]  -> wp_presentation#9.feedback(wl_surface#7, new id wp_presentation_feedback#40)',
+            '[2.0]  -> wl_surface#7.commit()',
+            '[2.1] wp_presentation_feedback#40.presented(0, 1, 2, 3, 4, 5, 6)',
+            '[2.2]  -> wl_surface#3.attach(wl_buffer#30, 0, 0)',
+            '[2.2]  -> wp_presentation#9.feedback(wl_surface#3, new id wp_presentation_feedback#41)',
+            '[2.2]  -> wl_surface#3.commit()',
+            '[2.3] wp_presentation_feedback#41.discarded()',
+            '[2.4]  -> wl_surface#7.attach(wl_buffer#31, 0, 0)',
+            '[2.4]  -> wp_presentation#9.feedback(wl_surface#7, new id wp_presentation_feedback#41)',
+            '[2.4]  -> wl_surface#7.commit()',
+            '[2.5] wp_presentation_feedback#41.presented(0, 1, 2, 3, 4, 5, 6)',
+        ]
+        text = '\n'.join(lines) + '\n'
+        start = text.index('WINDOW')
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp, 'trace.log')
+            path.write_text(text)
+            rates = cef_ab.trace_rates(path, start, len(text.encode()), 2.0)
+        self.assertEqual(rates['surfaces'], {
+            'wl_surface#3': {'attach_per_s': 0.5, 'commit_per_s': 0.5, 'presented_per_s': 0.5,
+                             'connections': 1},
+            'wl_surface#7': {'attach_per_s': 1.0, 'commit_per_s': 1.0, 'presented_per_s': 1.0,
+                             'connections': 1},
+        })
+        self.assertEqual((rates['attach_per_s'], rates['commit_per_s'], rates['presented_per_s']),
+                         (1.5, 1.5, 1.5))
+
+
+    def test_one_surface_id_on_two_connections_is_counted_once_and_marked(self):
+        # Two connections of one engine each create wl_surface#15: their lines carry no
+        # connection, so the entry sums both surfaces and says so.
+        lines = [
+            '[1.0]  -> wl_compositor#3.create_surface(new id wl_surface#15)',
+            'creating background (profile kwin[1.0]  -> wl_compositor#3.create_surface(new id wl_surface#15)',
+            'WINDOW',
+            '[2.0]  -> wl_surface#15.attach(wl_buffer#31, 0, 0)',
+            '[2.0]  -> wl_surface#15.attach(wl_buffer#31, 0, 0)',
+            '[2.0]  -> wp_presentation#14.feedback(wl_surface#15, new id wp_presentation_feedback#52)',
+            '[2.0]  -> wp_presentation#14.feedback(wl_surface#15, new id wp_presentation_feedback#52)',
+            '[2.1] wp_presentation_feedback#52.presented(0, 1, 2, 3, 4, 5, 6)',
+            '[2.1] wp_presentation_feedback#52.presented(0, 1, 2, 3, 4, 5, 6)',
+        ]
+        text = '\n'.join(lines) + '\n'
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp, 'trace.log')
+            path.write_text(text)
+            rates = cef_ab.trace_rates(path, text.index('WINDOW'), len(text.encode()), 1.0)
+        self.assertEqual(rates['surfaces'], {'wl_surface#15': {
+            'attach_per_s': 2.0, 'commit_per_s': 0, 'presented_per_s': 2.0, 'connections': 2}})
+
+class PmonTests(unittest.TestCase):
+    def test_pmon_columns_by_header_and_dashes_are_zero(self):
+        text = '\n'.join([
+            '# gpu         pid   type     sm    mem    enc    dec    jpg    ofa     fb   ccpm    command',
+            '# Idx           #    C/G      %      %      %      %      %      %     MB     MB    name',
+            '    0       3779     G      4      1      -      -      -      -    170      0    niri',
+            '    0       4088   C+G      -      -      -      -      -      -     95      0    wlr cef',
+            '# gpu         pid   type     sm    mem    enc    dec    jpg    ofa     fb   ccpm    command',
+            '# Idx           #    C/G      %      %      %      %      %      %     MB     MB    name',
+            '    0       3779     G      8      3      -      -      -      -    172      0    niri',
+            '    0       4088   C+G     12      -      -      -      -      -     97      0    wlr cef',
+            '    0          -     -      -      -      -      -      -      -      -      -    -',
+        ]) + '\n'
+        rows = cef_ab.parse_pmon(text)
+        self.assertEqual(rows, {
+            3779: [{'sm_pct': 4.0, 'mem_pct': 1.0, 'fb_mib': 170.0},
+                   {'sm_pct': 8.0, 'mem_pct': 3.0, 'fb_mib': 172.0}],
+            4088: [{'sm_pct': 0.0, 'mem_pct': 0.0, 'fb_mib': 95.0},
+                   {'sm_pct': 12.0, 'mem_pct': 0.0, 'fb_mib': 97.0}],
+        })
+        medians = cef_ab.pmon_medians(rows, [4088, 1])
+        self.assertEqual(medians, {4088: {'sm_pct': 6.0, 'mem_pct': 0.0, 'fb_mib': 96.0,
+                                          'samples': 2}})
+
+
+class ScopeTests(unittest.TestCase):
+    def test_browser_scope_is_the_last_cgroup_component(self):
+        unit = 'wlr-web-' + '0123456789abcdef' * 2 + '.scope'
+        self.assertEqual(cef_roles.browser_scope(
+            f'0::/user.slice/user-1000.slice/user@1000.service/app.slice/{unit}\n'), unit)
+        self.assertIsNone(cef_roles.browser_scope(
+            '0::/user.slice/user-1000.slice/user@1000.service/app.slice/kitty-1.scope\n'))
+        self.assertIsNone(cef_roles.browser_scope(
+            f'0::/user.slice/user@1000.service/app.slice/{unit}/inner\n'))
+        self.assertIsNone(cef_roles.browser_scope(
+            '0::/user.slice/user@1000.service/app.slice/wlr-web-0123.scope\n'))
+
+
+class ArgvTests(unittest.TestCase):
+    def test_shared_scenarios_start_one_mirror_background_engine(self):
+        bindir, project, runtime = Path('/b'), Path('/p'), Path('/rt')
+        outputs = ['Virtual-0', 'Virtual-1']
+        for name in ('shared-same', 'shared-different'):
+            groups = cef_roles.engine_groups(name, outputs)
+            self.assertEqual(groups, [outputs])
+            argv = cef_ab.engine_argv(bindir, project, groups[0], 60, runtime)
+            self.assertEqual(argv, [
+                '/b/wallarium', 'mirror-background', '/p', '--screen', 'Virtual-0@30',
+                '--screen', 'Virtual-1@30', '--duration', '60', '--mute',
+                '--presentation-mode', 'source', '--web-helper', '/b/wlr-cef-helper',
+                '--web-runtime', '/rt'])
+        self.assertEqual(cef_roles.engine_groups('same', outputs), [['Virtual-0'], ['Virtual-1']])
+        self.assertEqual(cef_roles.engine_groups('shared-one', ['Virtual-0']), [['Virtual-0']])
+        self.assertTrue(cef_roles.SCENARIOS['shared-one']['shared'])
+        self.assertEqual(
+            cef_ab.engine_argv(bindir, project, ['Virtual-0'], 60, runtime, shared=True)[1:5],
+            ['mirror-background', '/p', '--screen', 'Virtual-0@30'],
+            'a shared scenario on one output is still one Shared source')
+        self.assertFalse(cef_roles.SCENARIOS['one']['shared'])
+        self.assertEqual(cef_roles.engine_groups('one', ['Virtual-0']), [['Virtual-0']])
+        with self.assertRaises(ValueError):
+            cef_ab.engine_argv(bindir, project, outputs, 60, runtime, shared=False)
+        argv = cef_ab.engine_argv(bindir, project, ['Virtual-0'], 60, runtime)
+        self.assertEqual(argv, [
+            '/b/wallarium', 'background', '/p', '--monitor', 'Virtual-0', '--duration', '60',
+            '--fps', '30', '--mute', '--presentation-mode', 'source',
+            '--web-helper', '/b/wlr-cef-helper', '--web-runtime', '/rt'])
+
+
+def result(cpu, pss, sm, presented):
+    roles = {'browser': {'cpu_pct': cpu, 'pss_mib_median': pss, 'gpu': {'sm_pct': sm}},
+             'renderer': {'cpu_pct': 2 * cpu, 'pss_mib_median': 2 * pss, 'gpu': {}}}
+    return {'scenario': 'x', 'sum': {'roles': roles, 'total': {
+        'cpu_pct': 3 * cpu, 'pss_mib_median': 3 * pss, 'gpu': {'sm_pct': sm}}},
+            'instances': [{'output': 'Virtual-0,Virtual-1', 'fps': {'surfaces': {
+                f'wl_surface#{3 + i}': {'presented_per_s': p} for i, p in enumerate(presented)}}}]}
+
+
+class CompareTests(unittest.TestCase):
+    def test_ratios_use_the_median_of_repeats(self):
+        with tempfile.TemporaryDirectory() as temp:
+            dirs = []
+            for name, value in [('b1', result(10, 100, 4, [20])), ('t1', result(10, 100, 4, [20, 18])),
+                                ('b2', result(20, 300, 8, [22])), ('t2', result(12, 110, 6, [19, 21])),
+                                ('b3', result(30, 200, 6, [18])), ('t3', result(99, 120, 2, [20, 20]))]:
+                Path(temp, name).mkdir()
+                Path(temp, name, 'result.json').write_text(json.dumps(value))
+                dirs.append(Path(temp, name))
+            report = cef_roles.compare([(dirs[0], dirs[1]), (dirs[2], dirs[3]), (dirs[4], dirs[5])])
+        browser = report['roles']['browser']
+        self.assertEqual((browser['base']['cpu_pct'], browser['test']['cpu_pct']), (20, 12))
+        self.assertAlmostEqual(browser['cpu_ratio'], 0.6)
+        self.assertAlmostEqual(browser['pss_ratio'], 110 / 200)
+        self.assertAlmostEqual(browser['gpu_sm_ratio'], 4 / 6)
+        self.assertNotIn('gpu_sm_ratio', report['roles']['renderer'])
+        self.assertAlmostEqual(report['total']['cpu_ratio'], 36 / 60)
+        self.assertEqual(report['presented']['base_median_per_s'], 20)
+        self.assertEqual(report['presented']['ratio'], {
+            'Virtual-0,Virtual-1/wl_surface#3': 1.0, 'Virtual-0,Virtual-1/wl_surface#4': 1.0})
+
+
+if __name__ == '__main__':
+    unittest.main()

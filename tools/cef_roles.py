@@ -1,17 +1,24 @@
 #!/usr/bin/python3
 """Price of Web wallpapers by CEF process role, on a headless KWin.
 
-Answers what a second independent CEF instance costs and which part of it a
-shared instance could save. Each scenario starts a private headless KWin
-(`tools/headless_kwin.py`) and one `wallarium background PROJECT --monitor OUT
---fps 30 --mute --presentation-mode source --web-helper BUILD/wlr-cef-helper
---web-runtime RT` per output; no manager. Scenarios:
+Answers what a second CEF instance costs, which part of it a shared instance
+saves, and what one Web wallpaper costs on one and on two outputs through one
+Shared source. Each scenario starts a private headless KWin
+(`tools/headless_kwin.py`); no manager. Independent scenarios start one
+`wallarium background PROJECT --monitor OUT --fps 30 --mute
+--presentation-mode source --web-helper BUILD/wlr-cef-helper --web-runtime RT`
+per output; shared-* scenarios start one engine for all outputs,
+`wallarium mirror-background PROJECT --screen OUT@30 [--screen OUT@30] ...`
+with the same flags (one browser, a view per distinct output viewport).
+Scenarios:
 
   one        one output 2560x1440, scale 1;
   same       two outputs 2560x1440, scale 1;
   different  Virtual-0 2880x1800 at scale 1.25 (2304x1440 logical) and
              Virtual-1 2560x1440 at scale 1 (mode and scale set through
-             kscreen-doctor on the same KWin).
+             kscreen-doctor on the same KWin);
+  shared-one, shared-same, shared-different
+             the same layouts, one Shared engine.
 
 After --warmup s the tool samples once a second for --measure s. Per engine
 instance and per role:
@@ -24,24 +31,52 @@ helper's --caps-bootstrap launcher), browser (wlr-cef-helper without --type=),
 gpu-process, renderer, zygote, zygote-child, utility:<--utility-sub-type>, and
 other:<executable> for anything else. Zygote forks keep the zygote's command
 line; their type comes from tools/cef_ab.py `process_type`.
+  - GPU per role and in total, over the same window (tools/cef_ab.py
+    `gpu_by_pid`): with the proprietary NVIDIA driver `nvidia-smi pmon`
+    medians per PID (SM %, memory bandwidth %, framebuffer MiB), otherwise
+    `drm-engine-*` busy % from DRM fdinfo; the instance's `gpu` names the
+    source or why there is none.
 The CEF GPU process is checked for a hardware path as in tools/cef_ab.py, and
-frames per output are counted in the engine's WAYLAND_DEBUG=client trace.
+frames are counted in the engine's WAYLAND_DEBUG=client trace, in total and
+per wl_surface id (`fps.surfaces`). The trace names no connection: a Shared
+engine shows each output through a Wayland connection of its own, its
+surfaces get the same id, and one entry then sums them (`connections` > 1);
+per-output rates of one Shared engine are not in the trace.
+
+Every `browser` process must sit in its own resource scope: the last
+component of /proc/PID/cgroup is `wlr-web-<32 hex>.scope` (`browser_scope` of
+the instance). Otherwise the run prints `FAIL: browser outside a wlr-web
+scope` after writing its result and exits non-zero.
 
 Isolation: private XDG tree and XDG_RUNTIME_DIR with KWin's socket in it,
 absolute WAYLAND_DISPLAY, no PULSE_SERVER, --mute. Only the user manager's
-`systemd` and `bus` entries are linked in, for the browser's resource scope.
+`systemd` and `bus` entries are linked in, for the browser's resource scope;
+the engine reaches the bus as `unix:path=<private runtime>/bus`, and no
+variable naming the live runtime directory reaches it.
 Processes are stopped by their own PIDs (SIGTERM, SIGKILL after a deadline).
 
-Writes OUT/result.json, OUT/commands.txt and one trace log per output.
+Writes OUT/result.json, OUT/commands.txt and one trace log per engine
+(`OUT.log`, or `OUT+OUT.log` for a Shared engine).
+
+--compare BASE TEST [BASE TEST ...] reads the result.json of finished runs
+in pairs, without KWin: the medians over the BASE runs and over the TEST runs
+(repeats of one scenario) per role and in total, `cpu_ratio`, `pss_ratio`
+and, when both have it, `gpu_sm_ratio` (TEST / BASE), and presented/s of
+every TEST surface over the median of all BASE surfaces (an entry over
+several same-id surfaces counts at their mean). JSON goes to
+stdout, a line per role and per surface to stderr.
 
 usage:
   python3 -I tools/cef_roles.py --build DIR --cef-runtime DIR --project DIR
-         --scenario one|same|different --out DIR [--warmup 10] [--measure 30]
+         --scenario NAME --out DIR [--warmup 10] [--measure 30]
+  python3 -I tools/cef_roles.py --compare BASE_DIR TEST_DIR [BASE_DIR2 TEST_DIR2 ...]
 """
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import json
 import os
 from pathlib import Path
+import re
 import shlex
 import shutil
 import statistics
@@ -52,19 +87,95 @@ import time
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from cef_ab import (  # noqa: E402
-    CLK, argv_of, engine_argv, flag, gpu_process_check, parent_of, process_type, read_process,
-    start_engine, stop_engines, trace_rates, tree)
+    CLK, argv_of, engine_argv, flag, gpu_by_pid, gpu_process_check, parent_of, process_type,
+    read_process, start_engine, stop_engines, trace_rates, tree)
 import headless_kwin  # noqa: E402
 
 BASE = (2560, 1440)
+DIFFERENT = {'Virtual-0': {'mode': (2880, 1800), 'scale': 1.25}, 'Virtual-1': {'position': (2304, 0)}}
 SCENARIOS = {
-    'one': {'outputs': 1, 'layout': {}},
-    'same': {'outputs': 2, 'layout': {}},
-    'different': {'outputs': 2, 'layout': {'Virtual-0': {'mode': (2880, 1800), 'scale': 1.25},
-                                           'Virtual-1': {'position': (2304, 0)}}},
+    'one': {'outputs': 1, 'layout': {}, 'shared': False},
+    'same': {'outputs': 2, 'layout': {}, 'shared': False},
+    'different': {'outputs': 2, 'layout': DIFFERENT, 'shared': False},
+    'shared-one': {'outputs': 1, 'layout': {}, 'shared': True},
+    'shared-same': {'outputs': 2, 'layout': {}, 'shared': True},
+    'shared-different': {'outputs': 2, 'layout': DIFFERENT, 'shared': True},
 }
 WRAPPERS = {'bwrap', 'systemd-run'}
 STOP_SECONDS = 15
+WEB_SCOPE = re.compile(r'wlr-web-[0-9a-f]{32}\.scope')
+
+
+def engine_groups(scenario, outputs):
+    """Outputs of each engine of `scenario`: all in one Shared engine, or one engine per output."""
+    return [list(outputs)] if SCENARIOS[scenario]['shared'] else [[o] for o in outputs]
+
+
+def engine_env(environ, xdg, socket, live):
+    """Environment of an engine on the private KWin: nothing that leads to the live desktop.
+
+    Live display and bus endpoints, PULSE_SERVER and every variable that names
+    the live runtime directory `live` are dropped; the session bus is the
+    private runtime's `bus` link to the user manager's bus.
+    """
+    runtime = Path(xdg['XDG_RUNTIME_DIR'])
+    kept = {k: v for k, v in environ.items()
+            if k not in headless_kwin.LIVE_ENDPOINTS and k != 'PULSE_SERVER' and live not in v}
+    return kept | xdg | {'WAYLAND_DISPLAY': str(runtime / socket), 'WAYLAND_DEBUG': 'client',
+                         'DBUS_SESSION_BUS_ADDRESS': f'unix:path={runtime / "bus"}'}
+
+
+def browser_scope(cgroup):
+    """The `wlr-web-<32 hex>.scope` unit a process is in, from its /proc/PID/cgroup, or None.
+
+    Only the last component of the unified (`0::`) path counts: a process in a
+    child cgroup of the scope, or in any other unit, is not in it.
+    """
+    lines = cgroup.splitlines()
+    path = next((l[3:] for l in lines if l.startswith('0::')), lines[-1] if lines else '')
+    unit = path.rstrip('/').rsplit('/', 1)[-1]
+    return unit if WEB_SCOPE.fullmatch(unit) else None
+
+
+def browser_scopes(rows):
+    """Scope of every `browser` process of an inventory."""
+    found = []
+    for row in rows:
+        if row['role'] != 'browser':
+            continue
+        try:
+            cgroup = Path(f'/proc/{row["pid"]}/cgroup').read_text()
+        except OSError as error:
+            cgroup = f'unreadable: {error}'
+        found.append({'pid': row['pid'], 'cgroup': cgroup.strip(), 'unit': browser_scope(cgroup)})
+    return found
+
+
+def gpu_roles(gpu, summary, series):
+    """Adds the GPU use of `gpu_by_pid` to `summary`: per role and in total, summed over PIDs.
+
+    A PID takes the role it has in `series`. NVIDIA values are SM %, memory
+    bandwidth % and framebuffer MiB; DRM fdinfo values are busy % per engine.
+    """
+    if 'unavailable' in gpu:
+        summary['total']['gpu'] = {'unavailable': gpu['unavailable']}
+        return
+    roles = {pid: name for s in series for (pid, _), (name, _, _) in s['procs'].items()}
+
+    def add(into, value):
+        for key, amount in value.items():
+            if key == 'samples':
+                continue
+            if isinstance(amount, dict):
+                add(into.setdefault(key, {}), amount)
+            else:
+                into[key] = into.get(key, 0) + amount
+    total = {}
+    for pid, value in gpu['pids'].items():
+        if pid in roles:
+            add(summary['roles'][roles[pid]].setdefault('gpu', {}), value)
+            add(total, value)
+    summary['total']['gpu'] = total
 
 
 def role(pid, argv, comm):
@@ -212,16 +323,90 @@ def arrange(socket, xdg, wanted, commands):
     return shown
 
 
+COMPARED = (('cpu_pct', 'cpu_ratio'), ('pss_mib_median', 'pss_ratio'), ('sm_pct', 'gpu_sm_ratio'))
+
+
+def compare(pairs):
+    """Medians of the BASE and of the TEST runs of `pairs` [(base dir, test dir)] and their ratios."""
+    def load(dirs):
+        return [json.loads(Path(d, 'result.json').read_text()) for d in dirs]
+    bases, tests = load(b for b, _ in pairs), load(t for _, t in pairs)
+
+    def metric(entry, key):
+        return entry.get('gpu', {}).get(key) if key == 'sm_pct' else entry.get(key)
+
+    def side(entries, key):
+        values = [v for e in entries if e is not None and (v := metric(e, key)) is not None]
+        return statistics.median(values) if values else None
+
+    def ratios(base_entries, test_entries):
+        row = {'base': {}, 'test': {}}
+        for key, name in COMPARED:
+            b, t = side(base_entries, key), side(test_entries, key)
+            if b is None or t is None:
+                continue
+            row['base'][key], row['test'][key] = b, t
+            row[name] = t / b if b else None
+        return row
+    roles = sorted({name for r in bases + tests for name in r['sum']['roles']})
+    report = {'base': [str(b) for b, _ in pairs], 'test': [str(t) for _, t in pairs],
+              'base_scenarios': sorted({r['scenario'] for r in bases}),
+              'test_scenarios': sorted({r['scenario'] for r in tests}),
+              'roles': {name: ratios([r['sum']['roles'].get(name) for r in bases],
+                                     [r['sum']['roles'].get(name) for r in tests])
+                        for name in roles},
+              'total': ratios([r['sum']['total'] for r in bases], [r['sum']['total'] for r in tests])}
+    def per_surface(rates):
+        # An entry for one id on several connections sums them: their mean.
+        return rates['presented_per_s'] / rates.get('connections', 1)
+    base_rates = [per_surface(s) for r in bases for i in r['instances']
+                  for s in i['fps'].get('surfaces', {}).values()]
+    base = statistics.median(base_rates) if base_rates else None
+    test_rates = {}
+    for r in tests:
+        for i in r['instances']:
+            for surface, rates in i['fps'].get('surfaces', {}).items():
+                test_rates.setdefault(f'{i["output"]}/{surface}', []).append(per_surface(rates))
+    test_rates = {k: statistics.median(v) for k, v in sorted(test_rates.items())}
+    report['presented'] = {'base_median_per_s': base, 'test_per_s': test_rates,
+                           'ratio': {k: v / base if base else None for k, v in test_rates.items()}}
+    return report
+
+
+def print_comparison(report):
+    def number(value):
+        return '-' if value is None else f'{value:.3f}'
+    for name, row in [*report['roles'].items(), ('total', report['total'])]:
+        print(f'{name:36} ' + ' '.join(f'{ratio} {number(row[ratio])}'
+                                       for _, ratio in COMPARED if ratio in row), file=sys.stderr)
+    presented = report['presented']
+    for surface, ratio in presented['ratio'].items():
+        print(f'{surface:36} presented {presented["test_per_s"][surface]:.1f}/s, ratio {number(ratio)} '
+              f'to base median {number(presented["base_median_per_s"])}/s', file=sys.stderr)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument('--build', type=Path, required=True)
-    parser.add_argument('--cef-runtime', type=Path, required=True)
-    parser.add_argument('--project', type=Path, required=True)
-    parser.add_argument('--scenario', choices=SCENARIOS, required=True)
-    parser.add_argument('--out', type=Path, required=True)
+    parser.add_argument('--build', type=Path)
+    parser.add_argument('--cef-runtime', type=Path)
+    parser.add_argument('--project', type=Path)
+    parser.add_argument('--scenario', choices=SCENARIOS)
+    parser.add_argument('--out', type=Path)
     parser.add_argument('--warmup', type=int, default=10)
     parser.add_argument('--measure', type=int, default=30)
+    parser.add_argument('--compare', type=Path, nargs='+', metavar='DIR')
     args = parser.parse_args()
+    if args.compare:
+        if len(args.compare) % 2:
+            parser.error('--compare takes BASE_DIR TEST_DIR pairs')
+        report = compare(list(zip(args.compare[::2], args.compare[1::2])))
+        print(json.dumps(report, indent=2))
+        print_comparison(report)
+        return 0
+    missing = [name for name in ('build', 'cef_runtime', 'project', 'scenario', 'out')
+               if getattr(args, name) is None]
+    if missing:
+        parser.error('a run needs ' + ', '.join('--' + m.replace('_', '-') for m in missing))
     build = args.build.resolve()
     for name in ('wallarium', 'wlr-cef-helper'):
         if not (build / name).is_file():
@@ -243,51 +428,60 @@ def main():
         if Path(live, 'bus').exists():   # the browser's resource scope talks to the user manager
             (runtime / 'bus').symlink_to(Path(live, 'bus'))
         shown = arrange(socket, xdg, scenario['layout'], commands)
-        outputs = sorted(shown)
-        env = {k: v for k, v in os.environ.items()
-               if k not in headless_kwin.LIVE_ENDPOINTS and k != 'PULSE_SERVER'} | xdg | {
-            'WAYLAND_DISPLAY': str(runtime / socket), 'WAYLAND_DEBUG': 'client'}
-        env.setdefault('DBUS_SESSION_BUS_ADDRESS', f'unix:path={live}/bus')
+        env = engine_env(os.environ, xdg, socket, live)
+        groups = engine_groups(args.scenario, sorted(shown))
+        # An engine is named by its outputs: `Virtual-0`, or `Virtual-0,Virtual-1` for a Shared one.
+        names = [','.join(group) for group in groups]
         traces = {}
-        for output in outputs:
-            argv = engine_argv(build, args.project.resolve(), output,
-                               args.warmup + args.measure + 20, args.cef_runtime.resolve())
+        for name, group in zip(names, groups):
+            argv = engine_argv(build, args.project.resolve(), group,
+                               args.warmup + args.measure + 20, args.cef_runtime.resolve(),
+                               shared=scenario['shared'])
             commands.append(argv)
-            traces[output] = out / f'{output}.log'
-            procs.append(start_engine(argv, env, traces[output]))
+            traces[name] = out / f'{"+".join(group)}.log'
+            procs.append(start_engine(argv, env, traces[name]))
         (out / 'commands.txt').write_text(''.join(shlex.join(c) + '\n' for c in commands))
         time.sleep(args.warmup)
-        dead = {o: p.returncode for o, p in zip(outputs, procs) if p.poll() is not None}
+        dead = {n: p.returncode for n, p in zip(names, procs) if p.poll() is not None}
         if dead:
             raise SystemExit(f'FAIL: engine exited during warm-up {dead}; see {out}')
-        offsets0 = {o: t.stat().st_size for o, t in traces.items()}
-        series = {o: [] for o in outputs}
-        gpu = {o: gpu_process_check([p.pid]) for o, p in zip(outputs, procs)}
-        processes = {o: inventory(p.pid) for o, p in zip(outputs, procs)}
-        t0 = time.monotonic()
-        for tick in range(args.measure + 1):
-            time.sleep(max(0.0, t0 + tick - time.monotonic()))
-            for output, p in zip(outputs, procs):
-                s = sample(p.pid)
-                series[output].append(s)
-                known.update(s['procs'])
-        offsets1 = {o: t.stat().st_size for o, t in traces.items()}
-        dead = {o: p.returncode for o, p in zip(outputs, procs) if p.poll() is not None}
+        offsets0 = {n: t.stat().st_size for n, t in traces.items()}
+        series = {n: [] for n in names}
+        gpu = {n: gpu_process_check([p.pid]) for n, p in zip(names, procs)}
+        processes = {n: inventory(p.pid) for n, p in zip(names, procs)}
+        scopes = {n: browser_scopes(rows) for n, rows in processes.items()}
+        with ThreadPoolExecutor(1) as pool:
+            gpu_use = pool.submit(gpu_by_pid, tree([p.pid for p in procs]), args.measure)
+            t0 = time.monotonic()
+            for tick in range(args.measure + 1):
+                time.sleep(max(0.0, t0 + tick - time.monotonic()))
+                for name, p in zip(names, procs):
+                    s = sample(p.pid)
+                    series[name].append(s)
+                    known.update(s['procs'])
+            gpu_use = gpu_use.result()
+        offsets1 = {n: t.stat().st_size for n, t in traces.items()}
+        dead = {n: p.returncode for n, p in zip(names, procs) if p.poll() is not None}
         if dead:
             raise SystemExit(f'FAIL: engine exited during the window {dead}; see {out}')
         instances = []
-        for output, p in zip(outputs, procs):
-            summary = summarize(series[output])
+        for name, group, p in zip(names, groups, procs):
+            summary = summarize(series[name])
+            gpu_roles(gpu_use, summary, series[name])
             roles = summary['roles']
             missing = [r for r in ('worker', 'browser', 'gpu-process', 'renderer') if r not in roles]
             instances.append({
-                'output': output, 'layout': shown[output], 'engine_pid': p.pid, **summary,
+                'output': name, 'outputs': group,
+                'layout': shown[group[0]] if len(group) == 1 else {o: shown[o] for o in group},
+                'engine_pid': p.pid, **summary,
+                'gpu': {k: v for k, v in gpu_use.items() if k != 'pids'},
                 'missing_roles': missing,
-                'fps': trace_rates(traces[output], offsets0[output], offsets1[output], summary['seconds']),
-                'gpu_process': gpu[output],
-                'processes': processes[output],
-                'hardware': bool(gpu[output]) and all(g['hardware'] for g in gpu[output])})
-        merged = [merge([series[o][i] for o in outputs]) for i in range(len(series[outputs[0]]))]
+                'browser_scope': scopes[name],
+                'fps': trace_rates(traces[name], offsets0[name], offsets1[name], summary['seconds']),
+                'gpu_process': gpu[name],
+                'processes': processes[name],
+                'hardware': bool(gpu[name]) and all(g['hardware'] for g in gpu[name])})
+        merged = [merge([series[n][i] for n in names]) for i in range(len(series[names[0]]))]
         result = {
             'scenario': args.scenario, 'project': str(args.project.resolve()),
             'build': str(build), 'cef_runtime': str(args.cef_runtime.resolve()),
@@ -299,19 +493,30 @@ def main():
             'cpus': os.cpu_count(), 'loadavg_start': Path('/proc/loadavg').read_text().strip(),
             'layout': shown, 'commands': [shlex.join(c) for c in commands],
             'instances': instances, 'sum': summarize(merged)}
+        gpu_roles(gpu_use, result['sum'], merged)
         (out / 'result.json').write_text(json.dumps(result, indent=2) + '\n')
         for inst in instances:
             fps = inst['fps']
             print(f'{args.scenario} {inst["output"]}: CPU {inst["total"]["cpu_pct"]:.1f}% '
                   f'PSS {inst["total"]["pss_mib_median"]:.0f} MiB, hardware={inst["hardware"]}, '
                   f'attach/presented {fps["attach_per_s"]:.1f}/{fps["presented_per_s"]:.1f} per s, '
-                  f'missing {inst["missing_roles"]}', flush=True)
+                  f'missing {inst["missing_roles"]}, GPU {inst["gpu"]} {inst["total"]["gpu"]}',
+                  flush=True)
+            for surface, rates in fps['surfaces'].items():
+                print(f'    {surface:28} attach/presented {rates["attach_per_s"]:.1f}/'
+                      f'{rates["presented_per_s"]:.1f} per s over {rates["connections"]} '
+                      f'surface(s) with this id', flush=True)
             for name, r in inst['roles'].items():
                 print(f'    {name:28} {r["cpu_pct"]:6.1f}% {r["pss_mib_median"]:7.1f} MiB '
-                      f'x{r["processes"]}', flush=True)
+                      f'x{r["processes"]} GPU {r.get("gpu", {})}', flush=True)
+            for scope in inst['browser_scope']:
+                print(f'    browser {scope["pid"]} in {scope["unit"] or scope["cgroup"]}', flush=True)
         total = result['sum']['total']
         print(f'{args.scenario} sum: CPU {total["cpu_pct"]:.1f}% PSS {total["pss_mib_median"]:.0f} MiB '
               f'(swapped {total["swap_pss_mib_median"]:.0f} MiB)')
+        outside = [s['pid'] for inst in instances for s in inst['browser_scope'] if s['unit'] is None]
+        if outside:
+            raise SystemExit(f'FAIL: browser outside a wlr-web scope {outside}')
     finally:
         try:
             left = stop_engines(procs, known, STOP_SECONDS)
