@@ -92,7 +92,21 @@ impl Running {
 
     /// Time until the loop runs another iteration, if within `limit`.
     pub(in super::super) fn next_iteration(&self, limit: Duration) -> Option<Duration> {
+        self.iteration_after(|| (), limit)
+    }
+
+    /// Runs `trigger`, then the time from its return until the loop runs an
+    /// iteration after it, if within `limit`. The count is read before the
+    /// trigger: the wake it causes may start an iteration on another CPU
+    /// before this thread runs again, and a count read after it would wait
+    /// for the next iteration instead (the diagnostics flush 1 s later).
+    pub(in super::super) fn iteration_after(
+        &self,
+        trigger: impl FnOnce(),
+        limit: Duration,
+    ) -> Option<Duration> {
         let base = self.iterations();
+        trigger();
         let began = Instant::now();
         while began.elapsed() < limit {
             if self.iterations() > base {
@@ -148,8 +162,12 @@ fn worker_message_wakes_the_loop_at_once() {
     running.settle();
     assert_eq!(running.next_iteration(Duration::from_millis(200)), None);
     let began = Instant::now();
-    peer.write_all(b"{\"event\":\"noop\"}\n").unwrap();
-    let woke = running.next_iteration(Duration::from_secs(5)).unwrap();
+    let woke = running
+        .iteration_after(
+            || peer.write_all(b"{\"event\":\"noop\"}\n").unwrap(),
+            Duration::from_secs(5),
+        )
+        .unwrap();
     assert!(woke < PROMPT, "worker event waited {woke:?}");
     eprintln!("worker event to iteration: {:?}", began.elapsed());
     running.finish(&mut fixture);
@@ -281,8 +299,9 @@ fn endpoint_removal_wakes_the_idle_loop_without_a_period() {
     eprintln!("idle iterations in 1 s with the endpoint watch: {idle}");
     assert!(idle <= 1, "idle loop woke {idle} times in 1 s");
     let began = Instant::now();
-    fs::remove_file(&path).unwrap();
-    let woke = running.next_iteration(Duration::from_secs(5)).unwrap();
+    let woke = running
+        .iteration_after(|| fs::remove_file(&path).unwrap(), Duration::from_secs(5))
+        .unwrap();
     eprintln!("endpoint removal to iteration: {:?}", began.elapsed());
     assert!(woke < PROMPT, "endpoint removal waited {woke:?}");
     // Past this iteration and the one diagnostics flush after it.
@@ -306,9 +325,11 @@ fn unwatched_endpoint_is_checked_on_its_period() {
     endpoint.notify = None;
     let running = Running::start_with(&mut fixture, Some(endpoint));
     running.settle();
-    fs::remove_file(&path).unwrap();
     let woke = running
-        .next_iteration(EndpointWatch::PERIOD + PROMPT)
+        .iteration_after(
+            || fs::remove_file(&path).unwrap(),
+            EndpointWatch::PERIOD + PROMPT,
+        )
         .expect("the period wakes the idle loop");
     eprintln!("unwatched endpoint check after {woke:?}");
     // The counter moves at the start of an iteration; let it reach the check
@@ -518,14 +539,13 @@ fn idle_loop_sleeps_through_a_niri_storm_that_changes_nothing() {
     assert_eq!(storm_wakes, 0, "an unchanged layout woke the loop");
     // A fullscreen window on the active workspace is a change: at once.
     let window = tiled(1, 1, 1, (1920., 1080.));
-    send.send(format!(
+    let change = format!(
         "{}\n{}\n",
         json!({"WindowOpenedOrChanged":{"window":window}}),
         json!({"WorkspaceActiveWindowChanged":{"workspace_id":1,"active_window_id":1}})
-    ))
-    .unwrap();
+    );
     let woke = running
-        .next_iteration(Duration::from_secs(5))
+        .iteration_after(|| send.send(change).unwrap(), Duration::from_secs(5))
         .expect("a layout change wakes the loop");
     assert!(woke < PROMPT, "layout change waited {woke:?}");
     running.finish(&mut fixture);
