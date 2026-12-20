@@ -582,7 +582,7 @@ gui/501/local.wallarium.manager = {
     fn the_capability_takes_the_label_from_the_installation_file() {
         let dir = TempDir::new();
         let user = dir.path().join("install.json");
-        std::fs::write(&user, r#"{"version":1,"service_unit":"wallarium.service"}"#)
+        std::fs::write(&user, r#"{"version":2,"service_unit":"wallarium.service"}"#)
             .expect("write install file");
         let candidates = InstallCandidates::new(Some(user.clone()), &dir.path().join("root"));
         let launchctl = || Ok(PathBuf::from("/bin/launchctl"));

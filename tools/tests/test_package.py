@@ -4,10 +4,16 @@ import json
 from pathlib import Path
 import re
 import subprocess
+import sys
+import tempfile
 import unittest
 
 TOOL = Path(__file__).resolve().parents[1] / "package.py"
 REPO = TOOL.parents[1]
+sys.path.insert(0, str(TOOL.parent))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import package  # noqa: E402
+from elf_fixture import elf_with_needed  # noqa: E402
 AUR = REPO / "packaging/aur/wallarium-git"
 PACKAGE_LIBDIR = "/usr/lib/wallarium"
 
@@ -25,12 +31,13 @@ class InstallRecord(unittest.TestCase):
     def test_pkgbuild_writes_the_current_install_schema(self):
         record = self.pkgbuild_install_json()
         self.assertEqual(set(record), {"version", "service_unit", "launcher", "engine", "workers", "cef_runtime"})
-        self.assertEqual(record["version"], 1)
+        self.assertEqual(record["version"], 2)
         self.assertEqual(record["service_unit"], "wallarium.service")
         self.assertEqual(record["workers"], {
             "shader": f"{PACKAGE_LIBDIR}/bin/wlr-shader-worker",
             "script": f"{PACKAGE_LIBDIR}/bin/wlr-script-worker",
-            "cef_helper": f"{PACKAGE_LIBDIR}/bin/wlr-cef-helper"})
+            "cef_helper": f"{PACKAGE_LIBDIR}/bin/wlr-cef-helper",
+            "video_hwdec": f"{PACKAGE_LIBDIR}/bin/wlr-video-hwdec"})
         self.assertEqual(record["cef_runtime"], f"{PACKAGE_LIBDIR}/cef135")
         self.assertEqual(record["engine"], f"{PACKAGE_LIBDIR}/bin/wallarium")
         # The package's binaries are the ones install.json names.
@@ -86,6 +93,53 @@ class AurPackages(unittest.TestCase):
         bins = [re.search(pattern, (folder / "PKGBUILD").read_text(), re.M).group(1).split()
                 for folder in (AUR, self.BIN)]
         self.assertEqual(bins[0], bins[1])
+
+
+class FfmpegLinkage(unittest.TestCase):
+    """Only the VA-API helper links FFmpeg (decision `video/vaapi-helper-install-binary`): loading it
+    costs every other process ~32 ms at start."""
+
+    def setUp(self):
+        self.dir = tempfile.TemporaryDirectory()
+        self.addCleanup(self.dir.cleanup)
+
+    def binary(self, name, needed):
+        path = Path(self.dir.name) / name
+        path.write_bytes(elf_with_needed(needed))
+        return str(path)
+
+    def test_needed_libraries_are_read_from_the_dynamic_section(self):
+        path = self.binary("wallarium", ["libpulse.so.0", "libgcc_s.so.1", "libc.so.6"])
+        self.assertEqual(package.elf_needed(path, "built binary"),
+                         ["libpulse.so.0", "libgcc_s.so.1", "libc.so.6"])
+        self.assertEqual(package.elf_needed(self.binary("static", []), "built binary"), [])
+
+    def test_engine_binary_linking_ffmpeg_is_refused(self):
+        for library in ("libavcodec.so.63", "libavformat.so.63", "libavutil.so.61", "libswscale.so.9"):
+            with self.subTest(library=library):
+                path = self.binary("wallarium", ["libpulse.so.0", library, "libc.so.6"])
+                with self.assertRaisesRegex(package.PackageError, f"wallarium links FFmpeg .*{library}"):
+                    package.check_ffmpeg_linkage(path, "wallarium", "built binary")
+        package.check_ffmpeg_linkage(self.binary("wallarium", ["libpulse.so.0", "libc.so.6"]),
+                                     "wallarium", "built binary")
+
+    def test_the_decode_helper_must_link_libavcodec(self):
+        helper = self.binary("wlr-video-hwdec", ["libavformat.so.63", "libavcodec.so.63", "libc.so.6"])
+        package.check_ffmpeg_linkage(helper, "wlr-video-hwdec", "built binary")
+        stub = self.binary("wlr-video-hwdec", ["libc.so.6"])
+        with self.assertRaisesRegex(package.PackageError, "built without the VA-API shim"):
+            package.check_ffmpeg_linkage(stub, "wlr-video-hwdec", "built binary")
+
+    def test_malformed_dynamic_section_is_refused(self):
+        data = bytearray(elf_with_needed(["libc.so.6"]))
+        data[0x38:0x3A] = (4000).to_bytes(2, "little")  # e_phnum past the file
+        path = Path(self.dir.name) / "broken"
+        path.write_bytes(bytes(data))
+        with self.assertRaisesRegex(package.PackageError, "program headers"):
+            package.elf_needed(str(path), "built binary")
+        (Path(self.dir.name) / "short").write_bytes(b"\x7fELF")
+        with self.assertRaisesRegex(package.PackageError, "ELF header"):
+            package.elf_needed(str(Path(self.dir.name) / "short"), "built binary")
 
 
 class PackageCli(unittest.TestCase):

@@ -13,33 +13,33 @@ use std::{ffi::OsString, path::PathBuf};
 use crate::{VideoError, frame::Yuv420Format};
 
 /// Size of one frame record on stdout.
-pub(crate) const RECORD_BYTES: usize = 64;
+pub const RECORD_BYTES: usize = 64;
 const MAGIC: u32 = 0x574C_4844; // "WLHD"
 /// Dmabuf objects (descriptors) one frame may carry.
-pub(crate) const MAX_OBJECTS: usize = 4;
+pub const MAX_OBJECTS: usize = 4;
 /// Record codes of [`Record::format`].
 const FORMAT_NV12: u8 = 0;
 const FORMAT_P010: u8 = 1;
 
 /// Upper bound on the number of unreleased frames in one helper.
-pub(crate) const MAX_HELD_LIMIT: usize = 10;
+pub const MAX_HELD_LIMIT: usize = 10;
 /// One future frame, up to two frames still sampled by the renderer, and one in transit.
-pub(crate) const RESERVED: usize = 4;
+pub const RESERVED: usize = 4;
 
 /// Parsed helper arguments.
 #[derive(Debug, PartialEq, Eq)]
-pub(crate) struct Arguments {
-    pub(crate) node: PathBuf,
+pub struct Arguments {
+    pub node: PathBuf,
     /// How many frames the helper may hold before waiting for a release.
-    pub(crate) max_held: usize,
+    pub max_held: usize,
     /// Absolute source PTS (ns) of the first frame to publish.
-    pub(crate) seek_ns: Option<i64>,
+    pub seek_ns: Option<i64>,
     /// Repeat the input, shifting each repetition by this many timebase ticks.
-    pub(crate) loop_ticks: Option<i64>,
+    pub loop_ticks: Option<i64>,
 }
 
 impl Arguments {
-    pub(crate) fn to_args(&self) -> Vec<OsString> {
+    pub fn to_args(&self) -> Vec<OsString> {
         let mut args = vec![
             "--node".into(),
             self.node.clone().into_os_string(),
@@ -55,7 +55,7 @@ impl Arguments {
         args
     }
 
-    pub(crate) fn parse(mut args: impl Iterator<Item = OsString>) -> Result<Self, String> {
+    pub fn parse(mut args: impl Iterator<Item = OsString>) -> Result<Self, String> {
         let mut node = None;
         let mut max_held = None;
         let mut seek_ns = None;
@@ -100,7 +100,7 @@ impl Arguments {
 
 /// Exit status of the helper; the owner maps it to a fallback reason.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Exit {
+pub enum Exit {
     Usage = 2,
     CodecUnsupported = 3,
     Device = 4,
@@ -109,7 +109,7 @@ pub(crate) enum Exit {
 }
 
 impl Exit {
-    pub(crate) fn from_code(code: Option<i32>) -> Option<Self> {
+    pub fn from_code(code: Option<i32>) -> Option<Self> {
         [
             Self::Usage,
             Self::CodecUnsupported,
@@ -124,28 +124,28 @@ impl Exit {
 
 /// One plane of a frame: which received object, where, and its row pitch.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct PlaneRecord {
-    pub(crate) object: u8,
-    pub(crate) offset: u32,
-    pub(crate) pitch: u32,
+pub struct PlaneRecord {
+    pub object: u8,
+    pub offset: u32,
+    pub pitch: u32,
 }
 
 /// Fixed description of one hardware frame.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct Record {
-    pub(crate) id: u64,
-    pub(crate) width: u32,
-    pub(crate) height: u32,
-    pub(crate) modifier: u64,
-    pub(crate) objects: u8,
+pub struct Record {
+    pub id: u64,
+    pub width: u32,
+    pub height: u32,
+    pub modifier: u64,
+    pub objects: u8,
     /// Sample layout of both planes.
-    pub(crate) format: Yuv420Format,
+    pub format: Yuv420Format,
     /// Y, then interleaved CbCr.
-    pub(crate) planes: [PlaneRecord; 2],
+    pub planes: [PlaneRecord; 2],
 }
 
 impl Record {
-    pub(crate) fn encode(&self) -> [u8; RECORD_BYTES] {
+    pub fn encode(&self) -> [u8; RECORD_BYTES] {
         let mut bytes = [0; RECORD_BYTES];
         bytes[0..4].copy_from_slice(&MAGIC.to_le_bytes());
         bytes[4] = self.objects;
@@ -169,7 +169,7 @@ impl Record {
     /// Validates a record against the probed extent and the format the owner
     /// expects: two planes inside the received objects, pitches at least the row
     /// bytes. A frame of another extent or format ends the stream as unsupported.
-    pub(crate) fn decode(
+    pub fn decode(
         bytes: &[u8],
         width: u32,
         height: u32,

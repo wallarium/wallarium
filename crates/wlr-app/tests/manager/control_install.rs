@@ -71,6 +71,31 @@ fn pair(args: &[String], flag: &str) -> Option<String> {
         .map(|pair| pair[1].clone())
 }
 
+/// The Video worker gets the installation's VA-API decode helper as
+/// `--video-hwdec` (decision `video/vaapi-helper-install-binary`); a worker of
+/// another kind never does.
+#[test]
+fn a_video_worker_gets_the_installation_decode_helper() {
+    let fixture = Fixture::new();
+    let installation = install::Installation::fixture(&fixture.root);
+    let assignment = fixture.assignment("DP-1");
+    let argv = |kind| {
+        let paths =
+            install::WorkerPaths::from_bootstrap(&installation.bootstrap(Some(kind))).unwrap();
+        arguments(&assignment, &Default::default(), &paths, true).unwrap()
+    };
+    assert_eq!(
+        pair(&argv(wlr_content::ProjectKind::Video), "--video-hwdec").map(PathBuf::from),
+        Some(fixture.root.join("bin/wlr-video-hwdec"))
+    );
+    for kind in [
+        wlr_content::ProjectKind::Scene,
+        wlr_content::ProjectKind::Web,
+    ] {
+        assert_eq!(pair(&argv(kind), "--video-hwdec"), None, "{kind:?}");
+    }
+}
+
 /// Stops the fake workers and lets them be reaped before cleanup.
 fn finish(fixture: &mut Fixture, harness: Harness) {
     harness

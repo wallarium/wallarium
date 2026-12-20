@@ -466,11 +466,12 @@ class Probe:
         install = Path(self.env["XDG_DATA_HOME"]) / "wallarium" / "install.json"
         install.parent.mkdir(parents=True, exist_ok=True)
         install.write_text(json.dumps({
-            "version": 1, "service_unit": None, "engine": str(engine),
+            "version": 2, "service_unit": None, "engine": str(engine),
             "workers": {
                 "shader": str(engine.with_name("wlr-shader-worker")),
                 "script": str(script_worker or engine.with_name("wlr-script-worker")),
                 "cef_helper": str(self.data["helper"]["path"]),
+                "video_hwdec": str(engine.with_name("wlr-video-hwdec")),
             },
             "cef_runtime": str(self.data["runtime"]),
         }))

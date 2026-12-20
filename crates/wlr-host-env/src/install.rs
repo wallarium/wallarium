@@ -32,7 +32,7 @@ use std::{
 use serde::Deserialize;
 
 /// Schema version of `install.json` this build understands.
-pub const INSTALL_SCHEMA: u64 = 1;
+pub const INSTALL_SCHEMA: u64 = 2;
 /// The per-user file under the user's data directory.
 pub const USER_INSTALL_FILE: &str = "wallarium/install.json";
 /// The read-only file of a package (AUR, deb, rpm), relative to the
@@ -82,7 +82,7 @@ impl ServiceNaming {
     }
 }
 
-/// An admitted `install.json` of schema version 1.
+/// An admitted `install.json` of schema version 2.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InstallRecord {
     service_unit: Option<String>,
@@ -98,6 +98,7 @@ pub struct InstallWorkers {
     shader: Option<PathBuf>,
     script: Option<PathBuf>,
     cef_helper: Option<PathBuf>,
+    video_hwdec: Option<PathBuf>,
 }
 
 impl InstallRecord {
@@ -155,6 +156,7 @@ impl InstallRecord {
                 shader: path("workers.shader", workers.shader)?,
                 script: path("workers.script", workers.script)?,
                 cef_helper: path("workers.cef_helper", workers.cef_helper)?,
+                video_hwdec: path("workers.video_hwdec", workers.video_hwdec)?,
             },
             cef_runtime: path("cef_runtime", raw.cef_runtime)?,
         })
@@ -202,6 +204,11 @@ impl InstallWorkers {
     pub fn cef_helper(&self) -> Option<&Path> {
         self.cef_helper.as_deref()
     }
+
+    /// `workers.video_hwdec`: the VA-API video decode helper (Linux).
+    pub fn video_hwdec(&self) -> Option<&Path> {
+        self.video_hwdec.as_deref()
+    }
 }
 
 /// Why the contents of an installation file were not admitted.
@@ -213,7 +220,7 @@ pub enum RecordError {
         /// The `version` value as JSON text; `None` when absent.
         found: Option<String>,
     },
-    /// A key schema 1 does not have, for example `future` or `workers.extra`:
+    /// A key schema 2 does not have, for example `future` or `workers.extra`:
     /// most likely written by an installer of another version, not corrupted.
     #[error("unknown field `{field}` (not in schema {INSTALL_SCHEMA})")]
     UnknownField {
@@ -569,9 +576,9 @@ const RECORD_KEYS: [&str; 6] = [
     "workers",
     "cef_runtime",
 ];
-const WORKER_KEYS: [&str; 3] = ["shader", "script", "cef_helper"];
+const WORKER_KEYS: [&str; 4] = ["shader", "script", "cef_helper", "video_hwdec"];
 
-/// The first key (in key order) that schema 1 does not have; inside
+/// The first key (in key order) that schema 2 does not have; inside
 /// `workers` it is dotted. Must match [`RawRecord`] and [`RawWorkers`].
 fn unknown_field(object: &serde_json::Map<String, serde_json::Value>) -> Option<String> {
     if let Some(key) = object
@@ -588,7 +595,7 @@ fn unknown_field(object: &serde_json::Map<String, serde_json::Value>) -> Option<
         .map(|key| format!("workers.{key}"))
 }
 
-/// Schema version 1 as written: which keys exist, each at most once. Values
+/// Schema version 2 as written: which keys exist, each at most once. Values
 /// are typed by hand afterwards, so a type error names its field (serde's
 /// messages do not). `service_unit` must be present (`null` states "no
 /// service"); for the other optional fields `null` and absence are the same.
@@ -638,6 +645,8 @@ struct RawWorkers {
     script: Option<serde_json::Value>,
     #[serde(default)]
     cef_helper: Option<serde_json::Value>,
+    #[serde(default)]
+    video_hwdec: Option<serde_json::Value>,
 }
 
 #[cfg(all(test, target_os = "linux"))]
@@ -645,7 +654,7 @@ mod tests {
     use super::*;
     use std::os::unix::fs::symlink;
 
-    const VALID: &str = r#"{"version":1,"service_unit":"wallarium.service"}"#;
+    const VALID: &str = r#"{"version":2,"service_unit":"wallarium.service"}"#;
 
     struct Dir(PathBuf);
     impl Dir {
@@ -681,9 +690,10 @@ mod tests {
     #[test]
     fn a_full_record_is_admitted() {
         let record = InstallRecord::from_json(
-            br#"{"version":1,"service_unit":"wallarium@main.service",
+            br#"{"version":2,"service_unit":"wallarium@main.service",
                  "launcher":"/h/.local/bin/s","engine":"/r/bin/e",
-                 "workers":{"shader":"/r/bin/sh","script":"/r/bin/sc","cef_helper":"/r/bin/h"},
+                 "workers":{"shader":"/r/bin/sh","script":"/r/bin/sc","cef_helper":"/r/bin/h",
+                            "video_hwdec":"/r/bin/v"},
                  "cef_runtime":"/opt/cef"}"#,
         )
         .unwrap();
@@ -693,17 +703,18 @@ mod tests {
         assert_eq!(record.workers().shader(), Some(Path::new("/r/bin/sh")));
         assert_eq!(record.workers().script(), Some(Path::new("/r/bin/sc")));
         assert_eq!(record.workers().cef_helper(), Some(Path::new("/r/bin/h")));
+        assert_eq!(record.workers().video_hwdec(), Some(Path::new("/r/bin/v")));
         assert_eq!(record.cef_runtime(), Some(Path::new("/opt/cef")));
 
         let minimal = InstallRecord::from_json(
-            br#"{"version":1,"service_unit":null,"engine":null,"workers":{"shader":null}}"#,
+            br#"{"version":2,"service_unit":null,"engine":null,"workers":{"shader":null}}"#,
         )
         .unwrap();
         assert_eq!(minimal.service_unit(), None);
         assert_eq!(minimal.engine(), None);
         assert_eq!(minimal.workers(), &InstallWorkers::default());
         let null_workers =
-            InstallRecord::from_json(br#"{"version":1,"service_unit":null,"workers":null}"#)
+            InstallRecord::from_json(br#"{"version":2,"service_unit":null,"workers":null}"#)
                 .unwrap();
         assert_eq!(null_workers.workers(), &InstallWorkers::default());
     }
@@ -711,9 +722,9 @@ mod tests {
     #[test]
     fn an_unknown_or_missing_version_is_refused_before_fields() {
         for (text, found) in [
-            (r#"{"version":2,"future":1}"#, Some("2")),
-            (r#"{"version":"1","service_unit":null}"#, Some("\"1\"")),
-            (r#"{"version":1.0,"service_unit":null}"#, Some("1.0")),
+            (r#"{"version":1,"future":1}"#, Some("1")),
+            (r#"{"version":"2","service_unit":null}"#, Some("\"2\"")),
+            (r#"{"version":2.0,"service_unit":null}"#, Some("2.0")),
             (r#"{"service_unit":null}"#, None),
         ] {
             assert_eq!(
@@ -725,18 +736,18 @@ mod tests {
             );
         }
         assert!(
-            record_error(r#"{"version":2}"#)
+            record_error(r#"{"version":1}"#)
                 .to_string()
-                .contains("schema version 2 is not supported (needs 1)")
+                .contains("schema version 1 is not supported (needs 2)")
         );
     }
 
     #[test]
     fn unknown_and_repeated_fields_are_refused() {
         for (text, field) in [
-            (r#"{"version":1,"service_unit":null,"future":1}"#, "future"),
+            (r#"{"version":2,"service_unit":null,"future":1}"#, "future"),
             (
-                r#"{"version":1,"service_unit":null,"workers":{"extra":"/a"}}"#,
+                r#"{"version":2,"service_unit":null,"workers":{"extra":"/a"}}"#,
                 "workers.extra",
             ),
         ] {
@@ -746,8 +757,8 @@ mod tests {
             }
         }
         for text in [
-            r#"{"version":1,"service_unit":null,"workers":{"shader":"/a","shader":"/b"}}"#,
-            r#"{"version":1,"version":1,"service_unit":null}"#,
+            r#"{"version":2,"service_unit":null,"workers":{"shader":"/a","shader":"/b"}}"#,
+            r#"{"version":2,"version":2,"service_unit":null}"#,
         ] {
             assert!(
                 matches!(record_error(text), RecordError::Malformed(_)),
@@ -755,7 +766,7 @@ mod tests {
             );
         }
         assert!(
-            record_error(r#"{"version":1,"service_unit":null,"future":1}"#)
+            record_error(r#"{"version":2,"service_unit":null,"future":1}"#)
                 .to_string()
                 .contains("future")
         );
@@ -766,16 +777,16 @@ mod tests {
         for (text, needle) in [
             ("[", "not JSON"),
             ("[1,null,0]", "not a JSON object"),
-            (r#"{"version":1}"#, "service_unit"),
+            (r#"{"version":2}"#, "service_unit"),
             (
-                r#"{"version":1,"service_unit":null,"workers":[]}"#,
+                r#"{"version":2,"service_unit":null,"workers":[]}"#,
                 "workers",
             ),
             (
-                r#"{"version":1,"service_unit":null,"workers":"x"}"#,
+                r#"{"version":2,"service_unit":null,"workers":"x"}"#,
                 "workers",
             ),
-            (r#"{"version":1,"service_unit":null,"engine":1}"#, "engine"),
+            (r#"{"version":2,"service_unit":null,"engine":1}"#, "engine"),
         ] {
             let error = record_error(text);
             assert!(
@@ -796,7 +807,7 @@ mod tests {
             "../a.service",
             ".service",
         ] {
-            let text = format!(r#"{{"version":1,"service_unit":"{unit}"}}"#);
+            let text = format!(r#"{{"version":2,"service_unit":"{unit}"}}"#);
             assert!(
                 matches!(
                     record_error(&text),
@@ -809,7 +820,7 @@ mod tests {
             );
         }
         let long = format!(
-            r#"{{"version":1,"service_unit":"{}.service"}}"#,
+            r#"{{"version":2,"service_unit":"{}.service"}}"#,
             "a".repeat(MAX_UNIT_BYTES)
         );
         assert!(matches!(
@@ -833,7 +844,7 @@ mod tests {
                 "/a/",
                 "/a\\u0000b",
             ] {
-                let text = format!(r#"{{"version":1,"service_unit":null,"{key}":"{bad}"}}"#);
+                let text = format!(r#"{{"version":2,"service_unit":null,"{key}":"{bad}"}}"#);
                 let error = record_error(&text);
                 assert!(
                     matches!(error, RecordError::InvalidField { field: f, .. } if f == field),
@@ -845,9 +856,10 @@ mod tests {
             ("shader", "workers.shader"),
             ("script", "workers.script"),
             ("cef_helper", "workers.cef_helper"),
+            ("video_hwdec", "workers.video_hwdec"),
         ] {
             let text =
-                format!(r#"{{"version":1,"service_unit":null,"workers":{{"{key}":"rel"}}}}"#);
+                format!(r#"{{"version":2,"service_unit":null,"workers":{{"{key}":"rel"}}}}"#);
             let error = record_error(&text);
             assert!(
                 matches!(error, RecordError::InvalidField { field: f, .. } if f == field),
@@ -855,7 +867,7 @@ mod tests {
             );
         }
         let long_path = format!("/{}", "a".repeat(MAX_PATH_BYTES));
-        let text = format!(r#"{{"version":1,"service_unit":null,"engine":"{long_path}"}}"#);
+        let text = format!(r#"{{"version":2,"service_unit":null,"engine":"{long_path}"}}"#);
         assert!(matches!(
             record_error(&text),
             RecordError::InvalidField {
@@ -969,7 +981,7 @@ mod tests {
 
         let system = dir.write(
             "root/usr/share/wallarium/install.json",
-            r#"{"version":1,"service_unit":"system.service","engine":"/usr/lib/e"}"#,
+            r#"{"version":2,"service_unit":"system.service","engine":"/usr/lib/e"}"#,
         );
         let loaded = candidates.load().unwrap();
         assert_eq!(
@@ -995,7 +1007,7 @@ mod tests {
         assert_eq!(candidates.select().unwrap().source, InstallSource::User);
 
         // A broken user file is the answer; the system file is not tried.
-        dir.write("data/wallarium/install.json", r#"{"version":2}"#);
+        dir.write("data/wallarium/install.json", r#"{"version":3}"#);
         let error = candidates.load().unwrap_err();
         assert_eq!(error.path(), Some(user.as_path()));
 
@@ -1046,7 +1058,7 @@ mod naming_tests {
     use super::*;
 
     fn unit_error(text: &str, naming: ServiceNaming) -> Option<RecordError> {
-        let json = format!(r#"{{"version":1,"service_unit":"{text}"}}"#);
+        let json = format!(r#"{{"version":2,"service_unit":"{text}"}}"#);
         InstallRecord::from_json_as(json.as_bytes(), naming).err()
     }
 
@@ -1079,7 +1091,7 @@ mod naming_tests {
         ] {
             assert!(!ServiceNaming::LaunchdLabel.admits(label), "{label:?}");
         }
-        let json = r#"{"version":1,"service_unit":"a/b"}"#;
+        let json = r#"{"version":2,"service_unit":"a/b"}"#;
         match InstallRecord::from_json_as(json.as_bytes(), ServiceNaming::LaunchdLabel) {
             Err(RecordError::InvalidField { field, reason }) => {
                 assert_eq!(field, "service_unit");

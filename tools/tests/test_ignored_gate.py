@@ -124,7 +124,8 @@ class ClassifyTest(unittest.TestCase):
                               'needs offscreen Vulkan and ffmpeg',
                               'requires system FFmpeg with libx264, CPU only',
                               'requires ffprobe to inspect a synthetic video'])
-        self.cases('vaapi', ['requires FFmpeg with libx264 and VA-API H.264 decode'])
+        self.cases('vaapi', ['requires FFmpeg with libx264 and VA-API H.264 decode',
+                             'requires FFmpeg with libx264, VA-API H.264 decode and WLR_VIDEO_HWDEC_BIN'])
         self.cases('gpu', ['requires FFmpeg with libx264, a VA-API shim build and Vulkan DMA-BUF import'])
         self.cases('appointment', ['ENV-only bounded FFmpeg + Vulkan appointment',
                                    'requires FFmpeg and fresh WLR_X_EVIDENCE'])
@@ -196,7 +197,20 @@ class CommandTest(unittest.TestCase):
         vaapi, = [line for line in commands if name in line]
         self.assertIn('cargo nextest run', vaapi)
         self.assertIn('--run-ignored only', vaapi)
-        self.assertIn('package(wlr-video)', vaapi)
+        self.assertIn('package(wlr-video-hwdec)', vaapi)
+
+    def test_run_group_vaapi_builds_the_helper_and_names_it(self):
+        stdout = StringIO()
+        with redirect_stdout(stdout), patch.dict('os.environ', {'CARGO_TARGET_DIR': '/t'}):
+            self.assertEqual(gate.main(['run', '--group', 'vaapi', '--dry-run']), 0)
+        build, nextest = [line for line in stdout.getvalue().splitlines() if line.startswith('+ ')]
+        self.assertIn('-p wlr-video-hwdec --bin wlr-video-hwdec', build)
+        self.assertEqual([arg for arg in nextest.split() if arg.startswith('WLR_')],
+                         ['WLR_VIDEO_HWDEC_BIN=/t/debug/wlr-video-hwdec'])
+        for name in ('vaapi_and_cpu_decode_first_video_track_even_when_second_is_default',
+                     'vaapi_helper_decodes_ahead_only_to_the_owner_limit',
+                     'vaapi_dmabuf_matches_cpu_yuv420'):
+            self.assertIn(name, nextest)
 
     def test_run_group_ffmpeg_plans_one_heavy_nextest(self):
         stdout = StringIO()
@@ -252,6 +266,7 @@ class CommandTest(unittest.TestCase):
         self.assertEqual(env['WLR_SHADER_WORKER'], '/t/debug/wlr-shader-worker')
         self.assertEqual(env['WLR_SCRIPT_WORKER_BIN'], env['WLR_APP_SCRIPT_WORKER'])
         self.assertEqual(env['WLR_CEF_HELPER'], '/t/debug/wlr-cef-helper')
+        self.assertEqual(env['WLR_VIDEO_HWDEC_BIN'], '/t/debug/wlr-video-hwdec')
 
     def test_audio_unit_command_isolates_the_server(self):
         cmd = gate.audio_unit_command(Path('/r'), 42)

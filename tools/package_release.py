@@ -131,6 +131,7 @@ def payload(target_dir, checkout, staging, strip, allow_missing_notices, err, en
             done = subprocess.run([strip, "--strip-debug", copy], capture_output=True, text=True, check=False)
             require(done.returncode == 0, f"{strip} --strip-debug {name}: {done.stderr.strip()[-400:]}")
         check_x86_64(copy)
+        pkg.check_ffmpeg_linkage(copy, name, "release binary")
         leak = leaked_path(copy, builder_paths(target_dir, checkout, environ))
         require(leak is None, f"{name} contains the build machine path {leak}; build it with the path "
                 "remapping of packaging/linux/README.md (section on building the archive)")

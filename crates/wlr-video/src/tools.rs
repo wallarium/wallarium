@@ -7,7 +7,6 @@
 //! lowest verified render node. The first use resolves; later spawns reuse the
 //! result, including a failure.
 
-use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
@@ -18,7 +17,7 @@ use crate::VideoError;
 static FFMPEG: OnceLock<Result<TrustedExecutable, String>> = OnceLock::new();
 static FFPROBE: OnceLock<Result<TrustedExecutable, String>> = OnceLock::new();
 static VAAPI_NODE: OnceLock<Result<PathBuf, String>> = OnceLock::new();
-static HWDEC_HELPER: OnceLock<(PathBuf, Vec<OsString>)> = OnceLock::new();
+static HWDEC_HELPER: OnceLock<PathBuf> = OnceLock::new();
 
 fn unavailable(reason: &str) -> VideoError {
     VideoError::Io(std::io::Error::new(
@@ -111,27 +110,28 @@ pub(crate) fn vaapi_node() -> Result<&'static Path, VideoError> {
         .map_err(|reason| unavailable(reason))
 }
 
-/// Names the program that runs the hardware decode helper
-/// ([`crate::hw::helper_main`]) with `leading` arguments before its own, once
-/// per process. The display process names itself; tests name the
-/// `wlr-video-hwdec` binary. Without it the VA-API path is unavailable.
+/// Names the `wlr-video-hwdec` program of the installation that runs the
+/// hardware decode helper, once per process (decision
+/// `video/vaapi-helper-install-binary`). The caller has admitted it as a
+/// trusted executable and keeps it pinned while the process may spawn it.
+/// Without it the VA-API path is unavailable (`no-helper`).
 ///
 /// # Errors
 /// A different helper was already named.
-pub fn use_hwdec_helper(program: PathBuf, leading: Vec<OsString>) -> Result<(), VideoError> {
-    let pinned = HWDEC_HELPER.get_or_init(|| (program.clone(), leading.clone()));
-    if pinned.0 == program && pinned.1 == leading {
+pub fn use_hwdec_helper(program: PathBuf) -> Result<(), VideoError> {
+    let pinned = HWDEC_HELPER.get_or_init(|| program.clone());
+    if *pinned == program {
         return Ok(());
     }
     Err(unavailable(&format!(
         "hardware decode helper already named as {}",
-        pinned.0.display()
+        pinned.display()
     )))
 }
 
-/// The hardware decode helper program and its leading arguments, if named.
-pub(crate) fn hwdec_helper() -> Option<&'static (PathBuf, Vec<OsString>)> {
-    HWDEC_HELPER.get()
+/// The hardware decode helper program, if named.
+pub(crate) fn hwdec_helper() -> Option<&'static Path> {
+    HWDEC_HELPER.get().map(PathBuf::as_path)
 }
 
 /// The VA-API render node, or why there is none, for [`crate::hw::path::select`].

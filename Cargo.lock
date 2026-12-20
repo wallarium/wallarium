@@ -6030,8 +6030,6 @@ dependencies = [
 name = "wlr-video"
 version = "0.0.3"
 dependencies = [
- "cc",
- "pkg-config",
  "rustix 1.1.6",
  "serde_json",
  "sha2",
@@ -6040,6 +6038,17 @@ dependencies = [
  "wlr-audio",
  "wlr-host-env",
  "wlr-process",
+]
+
+[[package]]
+name = "wlr-video-hwdec"
+version = "0.0.3"
+dependencies = [
+ "cc",
+ "pkg-config",
+ "rustix 1.1.6",
+ "wlr-host-env",
+ "wlr-video",
 ]
 
 [[package]]

@@ -134,15 +134,16 @@ fn content_format(format: Yuv420Format) -> wlr_content::Yuv420Format {
 }
 
 #[test]
-#[ignore = "requires FFmpeg with libx264, libx265 and libsvtav1, a VA-API shim build and Vulkan DMA-BUF import"]
+#[ignore = "requires FFmpeg with libx264, libx265 and libsvtav1, VA-API H.264 decode, WLR_VIDEO_HWDEC_BIN and Vulkan DMA-BUF import"]
 fn vaapi_dmabuf_matches_cpu_yuv420() -> Result<()> {
-    // Only a missing build, render node or import skips the test, and a GPU
-    // without 16-bit textures skips the P010 clips; on a host that has them
-    // every clip must take the DMA-BUF path.
-    if !wlr_video::hw::path::BUILT_WITH_VAAPI {
-        eprintln!("skip: built without the VA-API shim");
-        return Ok(());
-    }
+    // Only a missing render node or import skips the test, and a GPU without
+    // 16-bit textures skips the P010 clips; on a host that has them every clip
+    // must take the DMA-BUF path. The helper is the installation's
+    // `wlr-video-hwdec`, another package: the gate builds it and names it.
+    let helper = PathBuf::from(
+        std::env::var_os("WLR_VIDEO_HWDEC_BIN")
+            .context("WLR_VIDEO_HWDEC_BIN names the built wlr-video-hwdec binary")?,
+    );
     let Some(node) = wlr_host_env::drm::select_render_node()? else {
         eprintln!("skip: no DRM render node");
         return Ok(());
@@ -168,10 +169,7 @@ fn vaapi_dmabuf_matches_cpu_yuv420() -> Result<()> {
         })?;
     assert_eq!(render_node, node, "VA-API and Vulkan must use the same GPU");
     wlr_video::use_vaapi_render_node(node)?;
-    wlr_video::use_hwdec_helper(
-        PathBuf::from(env!("CARGO_BIN_EXE_wallarium")),
-        vec!["video-hwdec".into()],
-    )?;
+    wlr_video::use_hwdec_helper(helper)?;
 
     let dir = tempfile::Builder::new()
         .prefix("wlr-video-dmabuf-")

@@ -4,7 +4,8 @@
 //! [--plan baseline|b-n1|b-n2]` compares Shared with the saved binary's window
 //! topology. The b-n1 and b-n2 plans also use the saved binary's pre-B Shared
 //! topology. The b-n2 plan adds hotplug.
-//! `bench cell ...` is the per-process worker. `bench scene DIR` writes the
+//! `bench cell ...` is the per-process worker; `--video-hwdec PATH` gives it
+//! the VA-API decode helper (decision `video/vaapi-helper-install-binary`). `bench scene DIR` writes the
 //! synthetic heavy scene. `bench summary --out DIR` rebuilds the summary.
 use anyhow::{Context, Result, bail};
 use std::{path::PathBuf, time::Duration};
@@ -42,6 +43,7 @@ pub(crate) fn cli(mut args: impl Iterator<Item = String>) -> Result<()> {
     let mut divisor = None;
     let mut assets = None;
     let mut script_worker = None;
+    let mut video_hwdec = None;
     let mut rate = wlr_control::protocol::PlaybackRate::NORMAL;
     while let Some(arg) = args.next() {
         if arg == "--quick" {
@@ -67,6 +69,7 @@ pub(crate) fn cli(mut args: impl Iterator<Item = String>) -> Result<()> {
             "--divisor" => divisor = Some(value.parse()?),
             "--assets" => assets = Some(PathBuf::from(value)),
             "--script-worker" => script_worker = Some(PathBuf::from(value)),
+            "--video-hwdec" => video_hwdec = Some(PathBuf::from(value)),
             "--rate" => {
                 rate = wlr_control::protocol::PlaybackRate::from_f64(value.parse()?)
                     .map_err(|error| anyhow::anyhow!("--rate: {error}"))?;
@@ -78,8 +81,16 @@ pub(crate) fn cli(mut args: impl Iterator<Item = String>) -> Result<()> {
             other => bail!("unknown bench argument {other:?}"),
         }
     }
+    if video_hwdec.is_some() && command != "cell" {
+        bail!("--video-hwdec is only valid for bench cell");
+    }
     match command.as_str() {
         "cell" => {
+            // The installed service's decode path: VA-API through the
+            // installation's helper, as `--video-hwdec` in `main`.
+            if let Some(helper) = &video_hwdec {
+                crate::video::use_hwdec_helper(helper);
+            }
             match topology {
                 cell::Topology::Window | cell::Topology::SharedOld => bail!(
                     "{} topology is available only in the old binary. Run it through `bench matrix --old-bin PATH`",
@@ -216,6 +227,22 @@ mod tests {
             get(metrics, &format!("iter_per_frame_{label}")),
             get(metrics, &format!("non_frame_iter_per_frame_{label}")),
         );
+    }
+
+    #[test]
+    fn the_decode_helper_is_a_cell_argument_only() {
+        for command in ["matrix", "scene", "summary"] {
+            let error = super::cli(
+                [command, "--video-hwdec", "/nonexistent/wlr-video-hwdec"]
+                    .into_iter()
+                    .map(str::to_owned),
+            )
+            .unwrap_err();
+            assert!(
+                error.to_string().contains("only valid for bench cell"),
+                "{command}: {error:#}"
+            );
+        }
     }
 
     #[test]

@@ -114,7 +114,7 @@ pub enum ErrorKey {
     InstallInvalidField,
     /// This operating system has no installation file yet.
     InstallUnsupported,
-    /// A key schema 1 does not have: the installer and the app are from
+    /// A key schema 2 does not have: the installer and the app are from
     /// different builds.
     InstallUnknownField,
     /// [`ErrorCode::Conflict`].

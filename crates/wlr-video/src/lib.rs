@@ -498,11 +498,11 @@ impl Decoder {
         looping: Option<LoopPeriod>,
         max_held: usize,
     ) -> Result<Command, VideoError> {
-        let (program, leading) = tools::hwdec_helper().ok_or(VideoError::Unsupported(
+        let program = tools::hwdec_helper().ok_or(VideoError::Unsupported(
             "hardware decode helper not named by this process",
         ))?;
         let mut command = Command::new(program);
-        command.args(leading).args(
+        command.args(
             hw::protocol::Arguments {
                 node: tools::vaapi_node()?.to_path_buf(),
                 max_held,
@@ -1748,35 +1748,26 @@ for frame_id in (7, 9):
             decoder.stop().unwrap();
         }
 
-        #[cfg(wlr_video_vaapi)]
         #[test]
-        #[ignore = "requires FFmpeg with libx264, VA-API H.264 decode and a built wlr-video-hwdec binary"]
+        #[ignore = "requires FFmpeg with libx264, VA-API H.264 decode and WLR_VIDEO_HWDEC_BIN"]
         fn vaapi_helper_decodes_ahead_only_to_the_owner_limit() {
             use std::{path::PathBuf, process::Stdio};
 
             use rustix::fs::{MemfdFlags, memfd_create};
             use rustix::io::ioctl_fionread;
 
-            // Cargo exposes the executable path to integration targets only. The
-            // unit harness sits somewhere below the profile directory, which also
-            // holds the built `wlr-video-hwdec`.
-            let helper = std::env::var_os("CARGO_BIN_EXE_wlr-video-hwdec")
-                .map(PathBuf::from)
-                .or_else(|| option_env!("CARGO_BIN_EXE_wlr-video-hwdec").map(PathBuf::from))
-                .unwrap_or_else(|| {
-                    let harness = std::env::current_exe().unwrap();
-                    harness
-                        .ancestors()
-                        .map(|dir| dir.join("wlr-video-hwdec"))
-                        .find(|candidate| candidate.is_file())
-                        .unwrap_or_else(|| harness.with_file_name("wlr-video-hwdec"))
-                });
+            // The helper is the installation's `wlr-video-hwdec` binary, another
+            // package of the workspace: the gate builds it and names it here.
+            let helper = PathBuf::from(
+                std::env::var_os("WLR_VIDEO_HWDEC_BIN")
+                    .expect("WLR_VIDEO_HWDEC_BIN names the built wlr-video-hwdec binary"),
+            );
             assert!(
                 helper.is_file(),
                 "helper binary missing at {}",
                 helper.display()
             );
-            use_hwdec_helper(helper, Vec::new()).unwrap();
+            use_hwdec_helper(helper).unwrap();
 
             let clip =
                 File::from(memfd_create("wlr-video-held-limit", MemfdFlags::CLOEXEC).unwrap());

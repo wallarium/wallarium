@@ -165,6 +165,8 @@ Useful options for `capture`, `preview` and `background`:
 - `--pointer on|off` turns mouse input on or off.
 - Web wallpapers need `--web-helper $BIN/wlr-cef-helper --web-runtime /path/to/cef135`; a web
   preview lasts at most 20 s.
+- Video wallpapers decode on the GPU (VA-API) with `--video-hwdec $BIN/wlr-video-hwdec`
+  (`preview`, `background`); without it they decode on the CPU. `capture` always uses the CPU.
 
 `wallarium background "$P" --monitor eDP-1 --forever` draws a wallpaper on one output without the
 service, until you stop it. It is meant for testing; for everyday use let the service do it.

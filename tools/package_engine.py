@@ -27,7 +27,7 @@ LAUNCHER = "wallarium-session"
 LAUNCHER_TEMPLATE = "wallarium-session.in"
 RELEASE_TEMPLATES = "share/systemd"
 CHECKOUT_DIST = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "dist/systemd")
-ENGINE_BINARIES = ("wallarium", "wlr-cef-helper", "wlr-shader-worker", "wlr-script-worker")
+ENGINE_BINARIES = ("wallarium", "wlr-cef-helper", "wlr-shader-worker", "wlr-script-worker", "wlr-video-hwdec")
 GUI_BINARIES = ("wallarium-picker", "wallarium-tray")
 RELEASE_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._+-]{0,127}")
 SET_ASIDE_NAME = re.compile(r"^.+\.old-v(?:-?[0-9]+|unknown)$")
@@ -339,6 +339,7 @@ def assemble_release(target_dir, release, licenses_from, out, templates):
     digests = {}
     for name in names:
         pkg.check_elf(target_dir + "/" + name, "built binary")
+        pkg.check_ffmpeg_linkage(target_dir + "/" + name, name, "built binary")
         digests[name] = pkg.file_digest(target_dir + "/" + name, "built binary")
     staging = release + ".partial"
     require(not os.path.lexists(staging), f"leftover partial release: {staging}")

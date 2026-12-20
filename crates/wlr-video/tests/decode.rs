@@ -383,10 +383,10 @@ fn bt709_and_bt601_limited_gray_convert_to_full_srgb() {
 
 /// VA-API admission under the 4:2:0 output: only the zero-copy codec profiles
 /// (H.264 8-bit, HEVC Main/Main 10, AV1 Main) reach the helper. Compiled where
-/// `select` gets as far as the profile check (Linux build with VA-API); the
-/// setting and the import capability are fixed by the test, and the render node
-/// and helper are checked only after the profile.
-#[cfg(all(target_os = "linux", wlr_video_vaapi))]
+/// `select` gets as far as the profile check (Linux); the setting and the
+/// import capability are fixed by the test, and the render node and helper
+/// are checked only after the profile.
+#[cfg(target_os = "linux")]
 mod zero_copy_profile {
     use std::{
         fs::File,

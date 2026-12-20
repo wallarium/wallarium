@@ -1,8 +1,7 @@
 //! Which decoder a live video starts with, and why (decision `video/vaapi-decode`).
 //!
 //! The choice is a pure function of what the process knows before spawning
-//! anything: the host setting, whether this build has the VA-API shim, the render
-//! node, whether the renderer can import dmabufs, and whether the stream is in the
+//! anything: the host setting, the render node, whether the renderer can import dmabufs, and whether the stream is in the
 //! zero-copy codec profile list. Runtime failures of the hardware decoder (codec
 //! refused by the driver, import failure, a fault mid-stream) are separate
 //! reasons recorded when the decoder falls back to the CPU.
@@ -68,9 +67,8 @@ pub enum CpuReason {
     Setting,
     /// Hardware decoding exists only on Linux.
     Platform,
-    /// This build has no VA-API shim (no FFmpeg development files at build time).
-    NotBuilt,
-    /// The process has not registered a decode helper.
+    /// The process has no decode helper: the installation names none, or it
+    /// was refused (decision `video/vaapi-helper-install-binary`).
     NoHelper,
     /// No usable DRM render node.
     NoRenderNode,
@@ -92,7 +90,6 @@ impl CpuReason {
         match self {
             Self::Setting => "setting-off",
             Self::Platform => "platform",
-            Self::NotBuilt => "built-without-vaapi",
             Self::NoHelper => "no-helper",
             Self::NoRenderNode => "no-render-node",
             Self::NoDmabufImport => "no-dmabuf-import",
@@ -140,22 +137,17 @@ impl fmt::Display for DecodePath {
     }
 }
 
-/// This build can decode with VA-API at all.
-pub const BUILT_WITH_VAAPI: bool = cfg!(all(target_os = "linux", wlr_video_vaapi));
-
 /// Chooses the starting decoder. `eligible` is the stream's membership in the
 /// zero-copy profile (H.264 8-bit, HEVC Main/Main 10 or AV1 Main as NV12/P010
-/// 4:2:0, progressive, any admitted SDR colour, square pixels, no rotation);
-/// `built` is [`BUILT_WITH_VAAPI`] outside tests.
-pub fn select(environment: &HwdecEnvironment, eligible: bool, built: bool) -> DecodePath {
+/// 4:2:0, progressive, any admitted SDR colour, square pixels, no rotation).
+/// Whether the process has a decode helper is applied afterwards
+/// (`DecodePath::require_helper`).
+pub fn select(environment: &HwdecEnvironment, eligible: bool) -> DecodePath {
     if environment.setting == HwdecSetting::Off {
         return DecodePath::Cpu(CpuReason::Setting);
     }
     if !cfg!(target_os = "linux") {
         return DecodePath::Cpu(CpuReason::Platform);
-    }
-    if !built {
-        return DecodePath::Cpu(CpuReason::NotBuilt);
     }
     if !eligible {
         return DecodePath::Cpu(CpuReason::Profile);
@@ -195,11 +187,11 @@ mod tests {
     #[test]
     fn ready_host_with_eligible_stream_selects_vaapi_on_its_node() {
         assert_eq!(
-            select(&ready(), true, true),
+            select(&ready(), true),
             DecodePath::Vaapi("/dev/dri/renderD128".into())
         );
         assert_eq!(
-            select(&ready(), true, true).to_string(),
+            select(&ready(), true).to_string(),
             "path=vaapi-dmabuf node=/dev/dri/renderD128"
         );
     }
@@ -212,27 +204,20 @@ mod tests {
             ..ready()
         };
         assert_eq!(
-            select(&no_node, true, true),
+            select(&no_node, true),
             DecodePath::Cpu(CpuReason::NoRenderNode)
         );
-        assert_eq!(
-            select(&ready(), false, true),
-            DecodePath::Cpu(CpuReason::Profile)
-        );
+        assert_eq!(select(&ready(), false), DecodePath::Cpu(CpuReason::Profile));
         let no_import = HwdecEnvironment {
             dmabuf_import: false,
             ..ready()
         };
         assert_eq!(
-            select(&no_import, true, true),
+            select(&no_import, true),
             DecodePath::Cpu(CpuReason::NoDmabufImport)
         );
         assert_eq!(
-            select(&ready(), true, false),
-            DecodePath::Cpu(CpuReason::NotBuilt)
-        );
-        assert_eq!(
-            select(&no_node, true, true).to_string(),
+            select(&no_node, true).to_string(),
             "path=cpu reason=no-render-node"
         );
     }
@@ -258,18 +243,12 @@ mod tests {
             setting: HwdecSetting::Off,
             ..ready()
         };
-        assert_eq!(
-            select(&off, true, true),
-            DecodePath::Cpu(CpuReason::Setting)
-        );
+        assert_eq!(select(&off, true), DecodePath::Cpu(CpuReason::Setting));
     }
 
     #[cfg(not(target_os = "linux"))]
     #[test]
     fn other_platforms_always_decode_on_the_cpu() {
-        assert_eq!(
-            select(&ready(), true, true),
-            DecodePath::Cpu(CpuReason::Platform)
-        );
+        assert_eq!(select(&ready(), true), DecodePath::Cpu(CpuReason::Platform));
     }
 }

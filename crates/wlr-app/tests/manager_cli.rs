@@ -121,7 +121,7 @@ impl Fixture {
         fs::create_dir_all(&install).unwrap();
         fs::write(
             install.join("install.json"),
-            serde_json::to_vec(&serde_json::json!({"version":1,
+            serde_json::to_vec(&serde_json::json!({"version":wlr_host_env::INSTALL_SCHEMA,
                 "service_unit":null,
                 "workers":{"shader":bin.join("wlr-shader-worker"),
                     "script":bin.join("wlr-script-worker"),

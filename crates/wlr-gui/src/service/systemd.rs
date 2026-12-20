@@ -175,9 +175,9 @@ mod tests {
         }
     }
 
-    const USER_JSON: &str = r#"{"version":1,"service_unit":"user.service","engine":"/u/e"}"#;
+    const USER_JSON: &str = r#"{"version":2,"service_unit":"user.service","engine":"/u/e"}"#;
     const SYSTEM_JSON: &str =
-        r#"{"version":1,"service_unit":"system.service","launcher":"/usr/bin/l"}"#;
+        r#"{"version":2,"service_unit":"system.service","launcher":"/usr/bin/l"}"#;
 
     fn available(found: Found<Systemd>) -> Service {
         match ServiceCapability::of(found) {
@@ -263,11 +263,11 @@ mod tests {
     fn unknown_field_is_a_clear_error() {
         for (text, name) in [
             (
-                r#"{"version":1,"service_unit":"a.service","future":1}"#,
+                r#"{"version":2,"service_unit":"a.service","future":1}"#,
                 "future",
             ),
             (
-                r#"{"version":1,"service_unit":"a.service","workers":{"extra":"/x"}}"#,
+                r#"{"version":2,"service_unit":"a.service","workers":{"extra":"/x"}}"#,
                 "workers.extra",
             ),
         ] {
@@ -299,21 +299,21 @@ mod tests {
         };
         let mut keys = vec![
             (
-                key_of("version", r#"{"version":2,"service_unit":"a.service"}"#),
+                key_of("version", r#"{"version":1,"service_unit":"a.service"}"#),
                 ErrorKey::InstallVersion,
             ),
             (
-                key_of("malformed", r#"{"version":1}"#),
+                key_of("malformed", r#"{"version":2}"#),
                 ErrorKey::InstallMalformed,
             ),
             (
-                key_of("unit", r#"{"version":1,"service_unit":"a.timer"}"#),
+                key_of("unit", r#"{"version":2,"service_unit":"a.timer"}"#),
                 ErrorKey::InstallInvalidField,
             ),
             (
                 key_of(
                     "worker",
-                    r#"{"version":1,"service_unit":"a.service","workers":{"shader":"rel"}}"#,
+                    r#"{"version":2,"service_unit":"a.service","workers":{"shader":"rel"}}"#,
                 ),
                 ErrorKey::InstallInvalidField,
             ),
@@ -348,7 +348,7 @@ mod tests {
     #[test]
     fn null_unit_and_untrusted_systemctl_are_unavailable() {
         let dir = TempDir::new();
-        let f = files(&dir, Some(r#"{"version":1,"service_unit":null}"#), None);
+        let f = files(&dir, Some(r#"{"version":2,"service_unit":null}"#), None);
         let (key, reason) = unavailable(capability_at(&f.candidates, systemctl));
         assert_eq!(key, ErrorKey::None);
         assert!(reason.contains("service_unit: null"), "{reason}");
@@ -356,7 +356,7 @@ mod tests {
         let dir = TempDir::new();
         let f = files(
             &dir,
-            Some(r#"{"version":1,"service_unit":"a.service"}"#),
+            Some(r#"{"version":2,"service_unit":"a.service"}"#),
             None,
         );
         let (key, reason) =

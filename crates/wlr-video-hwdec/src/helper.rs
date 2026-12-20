@@ -3,7 +3,7 @@
 //!
 //! Runs as its own process so a crash in libavcodec on an untrusted stream
 //! ends only the helper; the owner falls back to the CPU decoder. Transport is
-//! the one in [`super::protocol`]. The owner sets the frame limit for this run.
+//! the one in [`wlr_video::hw::protocol`]. The owner sets the frame limit for this run.
 //! At the limit the helper blocks until the owner releases a frame.
 
 use std::ffi::OsString;
@@ -13,8 +13,8 @@ use std::os::fd::{AsFd, BorrowedFd};
 use rustix::event::{PollFd, PollFlags, poll};
 use rustix::net::{SendAncillaryBuffer, SendAncillaryMessage, SendFlags, sendmsg};
 
-use super::ffi::{HwDecoder, ShimError};
-use super::protocol::{Arguments, Exit, MAX_OBJECTS, PlaneRecord, RECORD_BYTES, Record};
+use crate::ffi::{HwDecoder, ShimError};
+use wlr_video::hw::protocol::{Arguments, Exit, MAX_OBJECTS, PlaneRecord, RECORD_BYTES, Record};
 
 /// Seek preroll before the target, as the CLI decoder's `-ss` (two seconds).
 const PREROLL_NS: i128 = 2_000_000_000;
@@ -43,10 +43,10 @@ pub(crate) fn main(args: impl Iterator<Item = OsString>) -> i32 {
 }
 
 fn run(arguments: &Arguments) -> Result<(), Exit> {
-    let input = crate::ffmpeg_input::stdin_path().map_err(|_| Exit::Usage)?;
+    let input = wlr_video::hw::stdin_path().map_err(|_| Exit::Usage)?;
     let (mut decoder, info) = HwDecoder::open(
         input,
-        crate::probe::FORMATS,
+        wlr_video::hw::FORMATS,
         &arguments.node,
         i32::try_from(arguments.max_held).expect("the parsed frame limit fits in i32"),
     )
@@ -120,7 +120,7 @@ fn run(arguments: &Arguments) -> Result<(), Exit> {
         writeln!(
             stderr,
             "0, {shown}, {shown}, {duration}, {RECORD_BYTES}, 0x{:08x}",
-            crate::frame::payload_adler32(&record)
+            wlr_video::hw::payload_adler32(&record)
         )
         .map_err(|_| Exit::Failure)?;
     }

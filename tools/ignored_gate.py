@@ -20,7 +20,8 @@ Subcommands:
 Runnable groups:
   gpu                Vulkan only; nextest with `--features wlr-app/bench`.
   gpu-shader-worker  Vulkan plus WLR_SHADER_WORKER = the debug wlr-shader-worker.
-  vaapi              FFmpeg with libx264 and VA-API H.264 decode.
+  vaapi              FFmpeg with libx264 and VA-API H.264 decode; WLR_VIDEO_HWDEC_BIN =
+                     the debug wlr-video-hwdec.
   ffmpeg             System FFmpeg/ffprobe with libx264, no VA-API; Vulkan when the test renders.
   script-worker      WLR_SCRIPT_WORKER_BIN / WLR_APP_SCRIPT_WORKER = the debug
                      wlr-script-worker; one test at a time.
@@ -74,7 +75,8 @@ GROUPS = {g.name: g for g in (
     Group("gpu", True, "Vulkan GPU only; bench tests need --features wlr-app/bench"),
     Group("gpu-shader-worker", True, "Vulkan GPU and the matched wlr-shader-worker",
           ("WLR_SHADER_WORKER",)),
-    Group("vaapi", True, "FFmpeg with libx264 and VA-API H.264 decode"),
+    Group("vaapi", True, "FFmpeg with libx264, VA-API H.264 decode and the matched wlr-video-hwdec",
+          ("WLR_VIDEO_HWDEC_BIN",)),
     Group("ffmpeg", True,
           "system FFmpeg/ffprobe with libx264, no VA-API; Vulkan when the test renders"),
     Group("script-worker", True, "CPU, the matched wlr-script-worker; serial",
@@ -309,13 +311,15 @@ def worker_env(target: Path) -> dict[str, str]:
     script = str(target / "debug" / "wlr-script-worker")
     return {"WLR_SHADER_WORKER": str(target / "debug" / "wlr-shader-worker"),
             "WLR_SCRIPT_WORKER_BIN": script, "WLR_APP_SCRIPT_WORKER": script,
-            "WLR_CEF_HELPER": str(target / "debug" / "wlr-cef-helper")}
+            "WLR_CEF_HELPER": str(target / "debug" / "wlr-cef-helper"),
+            "WLR_VIDEO_HWDEC_BIN": str(target / "debug" / "wlr-video-hwdec")}
 
 
 def build_workers_command() -> list[str]:
     return ["cargo", "build", "-j", "6", "-p", "wlr-shader-worker", "--bin", "wlr-shader-worker",
             "-p", "wlr-script", "--bin", "wlr-script-worker",
-            "-p", "wlr-web", "--bin", "wlr-cef-helper"]
+            "-p", "wlr-web", "--bin", "wlr-cef-helper",
+            "-p", "wlr-video-hwdec", "--bin", "wlr-video-hwdec"]
 
 
 def transient_unit(
@@ -595,7 +599,7 @@ def cmd_run(args) -> int:
             workers["WLR_CEF_RUNTIME"] = str(cef_runtime(args.cef_runtime))
         except SystemExit as error:
             results["cef"] = f"REFUSED: {error}"
-    if {"gpu-shader-worker", "script-worker", "cef"} & (selected.keys() - results.keys()):
+    if {"gpu-shader-worker", "script-worker", "cef", "vaapi"} & (selected.keys() - results.keys()):
         _runner(args.dry_run, {})(heavy(build_workers_command()))
     for group, members in selected.items():
         if group in results:

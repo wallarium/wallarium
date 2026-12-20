@@ -73,7 +73,7 @@ class LinuxInstall(unittest.TestCase):
         self.assertTrue((self.home / ".config/systemd/user/wallarium.service").is_file())
         record = json.loads((self.home / ".local/share/wallarium/install.json").read_text())
         self.assertEqual(record["engine"], f"{release_dir}/bin/wallarium")
-        self.assertEqual(set(record["workers"]), {"shader", "script", "cef_helper"})
+        self.assertEqual(set(record["workers"]), {"shader", "script", "cef_helper", "video_hwdec"})
         self.assertTrue(all(path.startswith(str(release_dir) + "/") for path in record["workers"].values()))
         self.assertNotIn("cef_runtime", record)
         picker = (self.home / ".local/share/applications/wallarium-picker.desktop").read_text()

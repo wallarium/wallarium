@@ -12,18 +12,36 @@ use wlr_video::{
     VideoOutput,
 };
 
-static HW_DECODE: OnceLock<Option<bool>> = OnceLock::new();
+/// Whether live Video may import dmabufs on this process's GPU; unset until a
+/// live Video producer prepared (capture and inspection never set it).
+static HW_DECODE: OnceLock<bool> = OnceLock::new();
+/// The installation's `wlr-video-hwdec`, pinned for the life of the process:
+/// its spawn path (a process-fd path on Linux) is valid only while held.
+static HWDEC_HELPER: OnceLock<crate::trusted_worker::Executable> = OnceLock::new();
 
+/// Admits `helper` (`--video-hwdec`, from the installation; decision
+/// `video/vaapi-helper-install-binary`) as a trusted executable and names it
+/// to the decoder. A refused helper is journaled and the process goes on:
+/// eligible streams then decode on the CPU with `reason=no-helper`.
+pub(crate) fn use_hwdec_helper(helper: &std::path::Path) {
+    let pinned = crate::trusted_worker::Executable::open(helper).and_then(|executable| {
+        let executable = HWDEC_HELPER.get_or_init(|| executable);
+        wlr_video::use_hwdec_helper(executable.path().to_owned())?;
+        Ok(())
+    });
+    if let Err(error) = pinned {
+        eprintln!(
+            "video hardware decode helper {} refused: {error:#}",
+            helper.display()
+        );
+    }
+}
+
+/// Lets live Video on `gpu` take the zero-copy path. Whether a decode helper
+/// was named is the decoder's to check: without one an eligible stream
+/// journals `video-decode path=cpu reason=no-helper`.
 pub(crate) fn enable_hw_decode(gpu: &wlr_render::Gpu) {
     HW_DECODE.get_or_init(|| {
-        let registered = (|| -> Result<()> {
-            wlr_video::use_hwdec_helper(std::env::current_exe()?, vec!["video-hwdec".into()])?;
-            Ok(())
-        })();
-        if let Err(error) = registered {
-            eprintln!("video hardware decode helper unavailable: {error:#}");
-            return None;
-        }
         let dmabuf_import = gpu.dmabuf_import();
         if dmabuf_import
             && let Ok(decoder_node) = wlr_video::vaapi_render_node()
@@ -39,10 +57,10 @@ pub(crate) fn enable_hw_decode(gpu: &wlr_render::Gpu) {
                     "video hardware decode disabled: VA-API node {} does not match the renderer ({render_node:?})",
                     decoder_node.display(),
                 );
-                return Some(false);
+                return false;
             }
         }
-        Some(dmabuf_import)
+        dmabuf_import
     });
 }
 
@@ -61,7 +79,7 @@ fn live_decode_policy(output: VideoOutput) -> VideoDecodePolicy {
     if output == VideoOutput::RgbaSrgb {
         return VideoDecodePolicy::Software;
     }
-    let Some(dmabuf_import) = HW_DECODE.get().copied().flatten() else {
+    let Some(dmabuf_import) = HW_DECODE.get().copied() else {
         return VideoDecodePolicy::Software;
     };
     let setting = HwdecSetting::from_env().unwrap_or_else(|error| {

@@ -202,7 +202,7 @@ class MacInstall(unittest.TestCase):
 
         self.assertEqual(self.mode(self.install_json), 0o600)
         self.assertEqual(json.loads(self.install_json.read_text()), {
-            "version": 1, "service_unit": LABEL,
+            "version": 2, "service_unit": LABEL,
             "launcher": str(bin_dir / LAUNCHER),
             "engine": str(bin_dir / "wallarium"),
             "workers": {"shader": str(bin_dir / "wlr-shader-worker"),

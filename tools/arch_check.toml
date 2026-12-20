@@ -27,6 +27,7 @@ wlr-script = ["wlr-process", "wlr-script-protocol"]
 wlr-script-protocol = []
 wlr-shader-worker = ["wlr-content", "wlr-cpu", "wlr-process"]
 wlr-video = ["wlr-audio", "wlr-host-env", "wlr-process"]
+wlr-video-hwdec = ["wlr-video"]
 wlr-web = ["wlr-content", "wlr-control", "wlr-host-env", "wlr-process"]
 
 [[exception]]

@@ -10,7 +10,7 @@ use std::marker::PhantomData;
 use std::os::fd::{BorrowedFd, RawFd};
 use std::path::Path;
 
-use crate::frame::Yuv420Format;
+use wlr_video::Yuv420Format;
 
 /// Shim result codes (`enum` at the top of `shim.c`).
 const OK: i32 = 0;
@@ -265,7 +265,7 @@ mod tests {
     use rustix::fs::{MemfdFlags, memfd_create};
 
     use super::{HwDecoder, OK, WlrHwDecoder};
-    use crate::{DecodePoll, VideoDecodePolicy, VideoDecoder, VideoOutput};
+    use wlr_video::{DecodePoll, VideoDecodePolicy, VideoDecoder, VideoOutput};
 
     unsafe extern "C" {
         fn wlr_hw_test_read_nv12_sample(decoder: *const WlrHwDecoder, id: u64, out: *mut u8)
@@ -333,7 +333,7 @@ mod tests {
         let clip = two_color_tracks();
         let path = format!("/proc/self/fd/{}", clip.as_raw_fd());
         let (mut hw, _) =
-            HwDecoder::open(&path, crate::probe::FORMATS, &node, 1).unwrap_or_else(|error| {
+            HwDecoder::open(&path, wlr_video::hw::FORMATS, &node, 1).unwrap_or_else(|error| {
                 panic!(
                     "opening the VA-API decoder on {}: {error:?}",
                     node.display()

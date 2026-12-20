@@ -317,7 +317,7 @@ class InstallFileTests(GuiFixture):
         result, text = self.install(environ={"HOME": str(self.home)})
         self.assertEqual(result["status"], "applied")
         self.assertEqual(self.install_json(), {
-            "version": 1, "service_unit": "wallarium.service",
+            "version": 2, "service_unit": "wallarium.service",
             "launcher": str(self.home / ".local/bin/wallarium-session")})
         self.assertIn("create    " + str(self.data / package.INSTALL_FILE), text)
         # The fake HOME has no unit file: a note, not a failure, and no guessing elsewhere.

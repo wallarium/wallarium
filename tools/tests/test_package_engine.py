@@ -16,9 +16,17 @@ from unittest.mock import patch
 
 TOOLS = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(TOOLS))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 import package_engine as engine  # noqa: E402
+from elf_fixture import elf_with_needed  # noqa: E402
 
 DIST = TOOLS.parent / "dist/systemd"
+
+
+def built(binary):
+    """A binary as cargo leaves it in target/release: only the VA-API helper links FFmpeg."""
+    needed = ["libavcodec.so.63", "libc.so.6"] if binary == "wlr-video-hwdec" else ["libc.so.6"]
+    return elf_with_needed(needed, payload=b"built " + binary.encode())
 
 
 def output_status(name, stage, *, connected=True, enabled=True, assigned=True):
@@ -285,7 +293,8 @@ class EngineInstall(InstallFixture):
         self.assertEqual(new_record["engine"], new_engine)
         self.assertEqual(new_record["workers"], {"shader": self.bin(self.new, "wlr-shader-worker"),
                                                  "script": self.bin(self.new, "wlr-script-worker"),
-                                                 "cef_helper": self.bin(self.new, "wlr-cef-helper")})
+                                                 "cef_helper": self.bin(self.new, "wlr-cef-helper"),
+                                                 "video_hwdec": self.bin(self.new, "wlr-video-hwdec")})
         for path in (self.desired, self.intent, self.store / "manager.json"):
             self.assertEqual(path.read_bytes(), self.original[path])
         self.assertEqual(self.probes, [("hello", str(self.store)),
@@ -495,11 +504,26 @@ class EngineInstall(InstallFixture):
             self.assertEqual(snapshot(self.root), before)
             shutil.copyfile(DIST / name, templates / name)
 
+    def test_from_target_refuses_an_engine_that_links_ffmpeg(self):
+        # Decision `video/vaapi-helper-install-binary`: FFmpeg only in wlr-video-hwdec.
+        target = self.root / "target/release"
+        target.mkdir(parents=True)
+        for binary in engine.ENGINE_BINARIES:
+            (target / binary).write_bytes(built(binary))
+            (target / binary).chmod(0o755)
+        (target / "wallarium").write_bytes(elf_with_needed(["libavformat.so.63", "libavcodec.so.63"]))
+        fresh = self.releases / "rust-bundle-fresh"
+        before = snapshot(self.root)
+        with self.assertRaisesRegex(engine.PackageError, "wallarium links FFmpeg"):
+            self.run_install(fresh, target_dir=str(target))
+        self.assertEqual(snapshot(self.root), before)
+        self.assertFalse(os.path.lexists(fresh))
+
     def test_from_target_assembles_a_new_release(self):
         target = self.root / "target/release"
         target.mkdir(parents=True)
         for binary in (*engine.ENGINE_BINARIES, "wallarium-tray"):
-            (target / binary).write_bytes(b"\x7fELF built " + binary.encode())
+            (target / binary).write_bytes(built(binary))
             (target / binary).chmod(0o755)
         (self.old / "licenses").mkdir()
         (self.old / "licenses/CEF-LICENSE.txt").write_text("license")
@@ -507,7 +531,7 @@ class EngineInstall(InstallFixture):
         result, text = self.run_install(fresh, target_dir=str(target))
         self.assertEqual(result["status"], "installed", text)
         self.assertIn(f"templates   {DIST}", text)
-        self.assertEqual((fresh / "bin/wallarium-tray").read_bytes(), b"\x7fELF built wallarium-tray")
+        self.assertEqual((fresh / "bin/wallarium-tray").read_bytes(), built("wallarium-tray"))
         self.assertEqual((fresh / "licenses/CEF-LICENSE.txt").read_text(), "license")
         for name in (engine.LAUNCHER_TEMPLATE, engine.UNIT):
             self.assertEqual((fresh / "share/systemd" / name).read_bytes(), (DIST / name).read_bytes())
@@ -571,7 +595,7 @@ class EngineInstall(InstallFixture):
         self.assertEqual(result["status"], "installed", text)
         record = json.loads(self.install_json.read_text())
         self.assertEqual(set(record), {"version", "service_unit", "launcher", "engine", "workers", "cef_runtime"})
-        self.assertEqual(record["version"], 1)
+        self.assertEqual(record["version"], 2)
         self.assertEqual(record["service_unit"], "wallarium.service")
         self.assertEqual(record["workers"]["script"], self.bin(self.new, "wlr-script-worker"))
         self.assertEqual(record["cef_runtime"], "/opt/cef135")
@@ -735,7 +759,7 @@ class FirstInstall(InstallFixture):
         target.mkdir(parents=True)
         for binary in engine.ENGINE_BINARIES:
             path = target / binary
-            path.write_bytes(b"\x7fELF built " + binary.encode())
+            path.write_bytes(built(binary))
             path.chmod(0o755)
         return target
 

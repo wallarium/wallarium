@@ -179,8 +179,8 @@
 
 ### Пути установки
 
-Worker'ы Scene (компиляция шейдеров, SceneScript), helper браузера и его runtime —
-свойство установленного движка, а не назначения. Manager читает их один раз при
+Worker'ы Scene (компиляция шейдеров, SceneScript), helper браузера и его runtime,
+помощник аппаратного декодирования видео — свойство установленного движка, а не назначения. Manager читает их один раз при
 `serve` из файла установки `install.json` ([app](app.md#файл-установки)): сначала
 пользовательский `$XDG_DATA_HOME/wallarium/install.json` (без абсолютного
 `XDG_DATA_HOME` — `~/.local/share/...`), иначе системный
@@ -188,10 +188,11 @@ Worker'ы Scene (компиляция шейдеров, SceneScript), helper б�
 сливаются, битый файл к следующему не переходит. Launcher путь к файлу не передаёт.
 
 ```json
-{"version":1,"service_unit":"wallarium.service",
+{"version":2,"service_unit":"wallarium.service",
  "engine":"/opt/wallarium/bin/wallarium",
  "workers":{"shader":"/opt/wallarium/bin/wlr-shader-worker","script":"/opt/wallarium/bin/wlr-script-worker",
-            "cef_helper":"/opt/wallarium/bin/wlr-cef-helper"},
+            "cef_helper":"/opt/wallarium/bin/wlr-cef-helper",
+            "video_hwdec":"/opt/wallarium/bin/wlr-video-hwdec"},
  "cef_runtime":"/opt/cef135"}
 ```
 
@@ -199,7 +200,11 @@ Worker'ы Scene (компиляция шейдеров, SceneScript), helper б�
   или каталог и весь путь к нему принадлежат root или пользователю и не
   записываемы группой и остальными; worker'ы — исполняемые файлы, `cef_runtime` — каталог.
 - Scene нужны `workers.shader` и `workers.script`, Web — `workers.cef_helper` и
-  `cef_runtime`, Video — ничего. Нет поля, нет файла по пути или путь не прошёл
+  `cef_runtime`. Video доступно всегда: `workers.video_hwdec` (Linux) нужен только
+  аппаратному декодированию. Без него, без файла по пути или если путь не прошёл
+  проверку, видео декодируется на CPU (`video-decode path=cpu reason=no-helper` в
+  журнале процесса показа), а строка manager при `serve` называет причину
+  (`video-hwdec unavailable (path-missing): …`). Для Scene и Web нет поля, нет файла по пути или путь не прошёл
   проверку — этот вид обоев недоступен: его назначения отклоняются
   `preflight-failed` с причиной («scene wallpapers are unavailable (path-missing): …»),
   manager и остальные виды работают. Доступность видна в `status.installation`:

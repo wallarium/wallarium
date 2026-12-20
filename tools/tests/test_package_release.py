@@ -15,10 +15,12 @@ import unittest
 TOOLS = Path(__file__).resolve().parents[1]
 REPO = TOOLS.parent
 sys.path.insert(0, str(TOOLS))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 import package_release as release  # noqa: E402
+from elf_fixture import elf_with_needed  # noqa: E402
 from package import PackageError  # noqa: E402
 
-BINARIES = ("wallarium", "wlr-cef-helper", "wlr-shader-worker", "wlr-script-worker",
+BINARIES = ("wallarium", "wlr-cef-helper", "wlr-shader-worker", "wlr-script-worker", "wlr-video-hwdec",
             "wallarium-picker", "wallarium-tray")
 # What release-archive reads from a checkout.
 CHECKOUT_FILES = ("Cargo.toml", "dist", "crates/wlr-gui/data", "crates/wlr-web/tools/cef135/CEF-LICENSE.txt",
@@ -27,10 +29,10 @@ CHECKOUT_FILES = ("Cargo.toml", "dist", "crates/wlr-gui/data", "crates/wlr-web/t
 ENVIRON = {"SOURCE_DATE_EPOCH": "1700000000", "HOME": "/nonexistent-home"}
 
 
-def fake_elf(machine=62, payload=b""):
-    """A 64-bit little-endian ELF header with e_machine, padded to 64 bytes."""
-    header = b"\x7fELF" + bytes([2, 1, 1]) + bytes(9) + (2).to_bytes(2, "little") + machine.to_bytes(2, "little")
-    return header + bytes(64 - len(header)) + payload
+def fake_elf(name, machine=62, payload=b""):
+    """A 64-bit little-endian ELF executable with e_machine; only the VA-API helper needs FFmpeg."""
+    needed = ["libavcodec.so.63", "libc.so.6"] if name == "wlr-video-hwdec" else ["libc.so.6"]
+    return elf_with_needed(needed, machine, payload)
 
 
 def make_checkout(root, notices=True):
@@ -51,7 +53,7 @@ def make_target(root, machine=62, payload=b""):
     root.mkdir(parents=True)
     for name in BINARIES:
         path = root / name
-        path.write_bytes(fake_elf(machine, payload + name.encode()))
+        path.write_bytes(fake_elf(name, machine, payload + name.encode()))
         path.chmod(0o755)
     return root
 
@@ -133,6 +135,12 @@ class ReleaseArchive(unittest.TestCase):
         shutil.rmtree(self.target)
         self.target = make_target(self.target, payload=f"panic at {self.dir}/checkout/src/main.rs".encode())
         with self.assertRaisesRegex(PackageError, "build machine path"):
+            self.build()
+
+    def test_refuses_an_engine_that_links_ffmpeg(self):
+        # Decision `video/vaapi-helper-install-binary`: FFmpeg only in wlr-video-hwdec.
+        (self.target / "wallarium").write_bytes(elf_with_needed(["libpulse.so.0", "libavcodec.so.63"]))
+        with self.assertRaisesRegex(PackageError, "wallarium links FFmpeg \\(libavcodec.so.63\\)"):
             self.build()
 
     def test_missing_notices_need_the_explicit_flag(self):

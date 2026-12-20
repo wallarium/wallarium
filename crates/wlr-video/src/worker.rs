@@ -504,7 +504,6 @@ impl VideoDecoder {
                     dmabuf_import,
                 },
                 zero_copy_candidate,
-                hw::path::BUILT_WITH_VAAPI,
             )
             .require_helper(tools::hwdec_helper().is_some()),
         };

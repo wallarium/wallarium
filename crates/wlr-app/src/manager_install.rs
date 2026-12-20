@@ -1,14 +1,17 @@
 //! Trusted helper paths of the installation (decisions `packaging/worker-paths-install-property`, `packaging/untrusted-path-type-unavailable`).
 //!
-//! The shader and SceneScript workers, the browser helper and its runtime are
-//! a property of the installed engine, not of an assignment: the manager
+//! The shader and SceneScript workers, the browser helper and its runtime and
+//! the VA-API decode helper are a property of the installed engine, not of an
+//! assignment: the manager
 //! reads them once at `serve` from `install.json`, found by the rule of
 //! platform decision `packaging/system-install-json` (the user's file whole, else the system one; never
 //! merged), and admits each path by the trust rules of `wlr-host-env`
 //! (decision `platform/trusted-external-tool`, `verify_owned`). A kind whose paths are missing or refused
 //! is unavailable: its assignments are refused `preflight-failed` with the
-//! reason, and `status.installation` names the code and the file. Video needs
-//! no helper.
+//! reason, and `status.installation` names the code and the file. Video is
+//! always available: the decode helper (`workers.video_hwdec`, decision
+//! `video/vaapi-helper-install-binary`) is optional, and without it Video
+//! decodes on the CPU; the journal line at `serve` says why it is missing.
 //!
 //! The file is chosen and read by `wlr_host_env` ([`InstallCandidates`],
 //! decision `packaging/install-record-shared-reader`): a found file that is
@@ -52,6 +55,9 @@ pub(crate) struct Installation {
     source: Option<PathBuf>,
     scene: Result<ScenePaths, Unavailable>,
     web: Result<WebPaths, Unavailable>,
+    /// The VA-API decode helper of Video; its absence only moves Video to
+    /// the CPU, so it never makes a kind unavailable.
+    video_hwdec: Result<PathBuf, Unavailable>,
 }
 
 impl Installation {
@@ -108,10 +114,12 @@ impl Installation {
                 runtime: runtime.to_owned(),
             })
         });
+        let video_hwdec = executable("workers.video_hwdec", workers.video_hwdec());
         Self {
             source: Some(path.to_owned()),
             scene,
             web,
+            video_hwdec,
         }
     }
 
@@ -119,7 +127,8 @@ impl Installation {
         Self {
             source,
             scene: Err(why.clone()),
-            web: Err(why),
+            web: Err(why.clone()),
+            video_hwdec: Err(why),
         }
     }
 
@@ -148,6 +157,7 @@ impl Installation {
                 helper: root.join("bin/wlr-cef-helper"),
                 runtime: root.join("cef"),
             }),
+            video_hwdec: Ok(root.join("bin/wlr-video-hwdec")),
         }
     }
 
@@ -156,7 +166,8 @@ impl Installation {
         match kind {
             ProjectKind::Scene => self.scene.as_ref().map(drop).map_err(Clone::clone),
             ProjectKind::Web => self.web.as_ref().map(drop).map_err(Clone::clone),
-            // Video, and any later kind, needs no helper of the installation.
+            // Video, and any later kind, needs no helper of the installation:
+            // without its decode helper Video decodes on the CPU.
             _ => Ok(()),
         }
     }
@@ -175,13 +186,20 @@ impl Installation {
     /// (`WorkerPaths`); empty for a kind without helpers or when unavailable.
     pub(crate) fn bootstrap(&self, kind: Option<ProjectKind>) -> Value {
         let text = |path: &Path| path.to_str().map(str::to_owned);
-        match (kind, &self.scene, &self.web) {
-            (Some(ProjectKind::Scene), Ok(scene), _) => {
-                json!({"shader_worker":text(&scene.shader),"script_worker":text(&scene.script)})
-            }
-            (Some(ProjectKind::Web), _, Ok(web)) => {
-                json!({"web_helper":text(&web.helper),"web_runtime":text(&web.runtime)})
-            }
+        match kind {
+            Some(ProjectKind::Scene) => match &self.scene {
+                Ok(scene) => json!({"shader_worker":text(&scene.shader),
+                    "script_worker":text(&scene.script)}),
+                Err(_) => json!({}),
+            },
+            Some(ProjectKind::Web) => match &self.web {
+                Ok(web) => json!({"web_helper":text(&web.helper),"web_runtime":text(&web.runtime)}),
+                Err(_) => json!({}),
+            },
+            Some(ProjectKind::Video) => match &self.video_hwdec {
+                Ok(helper) => json!({"video_hwdec":text(helper)}),
+                Err(_) => json!({}),
+            },
             _ => json!({}),
         }
     }
@@ -207,7 +225,8 @@ impl Installation {
         }
     }
 
-    /// One journal line at `serve`.
+    /// One journal line at `serve`. `video-hwdec unavailable` means Video
+    /// decodes on the CPU, not that Video is unavailable.
     pub(crate) fn summary(&self) -> String {
         let kind = |name: &str, result: Result<(), &Unavailable>| match result {
             Ok(()) => format!("{name} available"),
@@ -218,12 +237,13 @@ impl Installation {
             ),
         };
         format!(
-            "manager: installation {}: {}; {}",
+            "manager: installation {}: {}; {}; {}",
             self.source
                 .as_ref()
                 .map_or_else(|| "none".to_owned(), |path| path.display().to_string()),
             kind("scene", self.scene.as_ref().map(drop)),
-            kind("web", self.web.as_ref().map(drop))
+            kind("web", self.web.as_ref().map(drop)),
+            kind("video-hwdec", self.video_hwdec.as_ref().map(drop))
         )
     }
 }
@@ -235,6 +255,7 @@ pub(crate) struct WorkerPaths {
     pub(crate) script_worker: Option<PathBuf>,
     pub(crate) web_helper: Option<PathBuf>,
     pub(crate) web_runtime: Option<PathBuf>,
+    pub(crate) video_hwdec: Option<PathBuf>,
 }
 
 impl WorkerPaths {
@@ -264,7 +285,7 @@ impl WorkerPaths {
         ensure!(
             fields.keys().all(|key| matches!(
                 key.as_str(),
-                "shader_worker" | "script_worker" | "web_helper" | "web_runtime"
+                "shader_worker" | "script_worker" | "web_helper" | "web_runtime" | "video_hwdec"
             )),
             "unknown worker installation path"
         );
@@ -273,6 +294,7 @@ impl WorkerPaths {
             script_worker: path("script_worker")?,
             web_helper: path("web_helper")?,
             web_runtime: path("web_runtime")?,
+            video_hwdec: path("video_hwdec")?,
         })
     }
 }

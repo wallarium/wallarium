@@ -197,6 +197,9 @@ default-monitor follows the default output sink, never the microphone. Mute pres
 A wallpaper that reads no spectrum ignores --audio-source and opens no capture.
 One native playback owns each group; waiting clients retry ownership without rewinding visuals.
 Scene CPU preparation can use --shader-worker ABSOLUTE_TRUSTED_EXECUTABLE; SceneScript requires --script-worker ABSOLUTE_TRUSTED_EXECUTABLE. No PATH or project-controlled worker selection.
+Live Video (preview, background, mirror) decodes eligible streams with VA-API only through
+--video-hwdec ABSOLUTE_TRUSTED_EXECUTABLE (the installation's wlr-video-hwdec); without it,
+or when it is refused, Video decodes on the CPU (journal: video-decode path=cpu reason=no-helper).
 
   -h, --help   Show this help without opening a project or GPU";
 
@@ -236,12 +239,6 @@ fn system_font_roots_for(os: &str) -> Vec<PathBuf> {
 
 fn main() -> Result<()> {
     wlr_content::load_trace::start();
-    if std::env::args_os()
-        .nth(1)
-        .is_some_and(|arg| arg == "video-hwdec")
-    {
-        std::process::exit(wlr_video::hw::helper_main(std::env::args_os().skip(2)));
-    }
     // Before any scene loads, in every subcommand (scene-loading workers included).
     wlr_content::set_system_font_roots(system_font_roots())
         .expect("system font roots are set once, first thing in main");
@@ -336,6 +333,7 @@ fn run_wallpaper_group(
     let mut scene_cpu_budget = wlr_content::SceneCpuBudget::default();
     let mut shader_worker = None;
     let mut script_worker = None;
+    let mut video_hwdec = None;
     let mut pointer_enabled = wlr_control::protocol::Assignment::DEFAULT_POINTER;
     let mut capture_cursor = None;
     let mut audio = audio::AudioOptions::default();
@@ -473,6 +471,17 @@ fn run_wallpaper_group(
             }
             "--shader-worker" => shader_worker = Some(PathBuf::from(value)),
             "--script-worker" => script_worker = Some(PathBuf::from(value)),
+            "--video-hwdec" => {
+                // Capture and inspection decode on the CPU (exact frames).
+                anyhow::ensure!(
+                    matches!(
+                        command.as_str(),
+                        "preview" | "background" | "mirror-preview" | "mirror-background"
+                    ),
+                    "--video-hwdec is only valid for preview, background and mirror commands"
+                );
+                video_hwdec = Some(PathBuf::from(value));
+            }
             "--pointer" => {
                 pointer_enabled = match value.as_str() {
                     "on" => true,
@@ -628,6 +637,13 @@ fn run_wallpaper_group(
     }
     if script_worker.is_some() && metadata.kind() != wlr_content::ProjectKind::Scene {
         bail!("--script-worker is only valid for scene projects");
+    }
+    if let Some(helper) = &video_hwdec {
+        anyhow::ensure!(
+            metadata.kind() == wlr_content::ProjectKind::Video,
+            "--video-hwdec is only valid for video projects"
+        );
+        video::use_hwdec_helper(helper);
     }
     let mut worker_stop = wlr_platform::StopToken::default();
     let worker_signals = if shader_worker.is_some() || script_worker.is_some() {

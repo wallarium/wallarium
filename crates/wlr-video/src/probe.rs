@@ -8,7 +8,8 @@ use crate::{VideoError, process};
 
 /// Per-frame cap includes 3840×2160 while limiting CPU/upload allocations to 32 MiB.
 pub(crate) const MAX_PIXELS: u64 = 8_388_608;
-pub(crate) const FORMATS: &str = "mov,matroska,webm,avi";
+/// Demuxers admitted for video input (FFmpeg `-f` list), CLI and hardware helper alike.
+pub const FORMATS: &str = "mov,matroska,webm,avi";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Deinterlace {

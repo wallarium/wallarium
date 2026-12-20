@@ -1218,6 +1218,9 @@ fn arguments(
     if let Some(worker) = &paths.script_worker {
         args.extend(["--script-worker".into(), path(worker)?]);
     }
+    if let Some(helper) = &paths.video_hwdec {
+        args.extend(["--video-hwdec".into(), path(helper)?]);
+    }
     // This runs in the worker after spawn. Only known or possible pointer
     // consumers need an explicit opt-out.
     if !crate::pointer_input::pointer_enabled(global_pointer, assignment.pointer)

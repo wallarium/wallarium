@@ -247,12 +247,12 @@ trap - EXIT
 mv "$release_tmp" "$PREFIX/release.json"
 note "installed $BIN ($commit)"
 
-# install.json, schema 1 (wlr-host-env install.rs): service_unit is the launchd label the picker
+# install.json, schema 2 (wlr-host-env install.rs): service_unit is the launchd label the picker
 # controls; the manager takes the worker paths from here. No browser runtime, so no cef_runtime.
 mkdir -p "$DATA"
 [ -d "$DATA/wallarium" ] || mkdir -m 0700 "$DATA/wallarium"
 json_tmp=$(mktemp "$DATA/wallarium/.install.XXXXXX")
-printf '{"version":1,"service_unit":"%s","launcher":"%s","engine":"%s","workers":{"shader":"%s","script":"%s"}}\n' \
+printf '{"version":2,"service_unit":"%s","launcher":"%s","engine":"%s","workers":{"shader":"%s","script":"%s"}}\n' \
     "$LABEL" "$LAUNCHER" "$BIN/wallarium" "$BIN/wlr-shader-worker" "$BIN/wlr-script-worker" > "$json_tmp"
 chmod 0600 "$json_tmp"
 mv "$json_tmp" "$INSTALL_JSON"

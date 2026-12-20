@@ -266,7 +266,7 @@ pub(crate) fn verify_payload(published: u64) -> bool {
 }
 
 /// FFmpeg framecrc rawvideo uses Adler32 with initial value zero.
-pub(crate) fn payload_adler32(bytes: &[u8]) -> u32 {
+pub fn payload_adler32(bytes: &[u8]) -> u32 {
     let (mut a, mut b) = (0_u32, 0_u32);
     for chunk in bytes.chunks(5552) {
         for &byte in chunk {

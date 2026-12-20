@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/wlr-content", "crates/wlr-cpu", "crates/wlr-render", "crates/wlr-app", "crates/wlr-platform", "crates/wlr-web", "crates/wlr-video", "crates/wlr-audio", "crates/wlr-script", "crates/wlr-script-protocol", "crates/wlr-control", "crates/wlr-shader-worker", "crates/wlr-host-env", "crates/wlr-gui", "crates/wlr-process"]
+members = ["crates/wlr-content", "crates/wlr-cpu", "crates/wlr-render", "crates/wlr-app", "crates/wlr-platform", "crates/wlr-web", "crates/wlr-video", "crates/wlr-video-hwdec", "crates/wlr-audio", "crates/wlr-script", "crates/wlr-script-protocol", "crates/wlr-control", "crates/wlr-shader-worker", "crates/wlr-host-env", "crates/wlr-gui", "crates/wlr-process"]
 
 [workspace.package]
 version = "0.0.3"
@@ -52,7 +52,7 @@ harfrust = { version = "=0.16.0", default-features = false, features = ["std"] }
 skrifa = { version = "=0.50.0", default-features = false, features = ["std"] }
 ab_glyph_rasterizer = { version = "=0.1.10", default-features = false, features = ["std"] }
 unicode-linebreak = "=0.1.5"
-# Build of the VA-API decode shim in wlr-video (decision `video/vaapi-decode`); already in Cargo.lock.
+# Build of the VA-API decode shim in wlr-video-hwdec (decision `video/vaapi-helper-install-binary`); already in Cargo.lock.
 cc = "=1.11.1"
 pkg-config = "=0.3.34"
 # GUI (crates/wlr-gui): decision `gui/slint-ksni-toolkit`.

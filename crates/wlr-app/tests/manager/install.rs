@@ -26,7 +26,12 @@ impl Tree {
                 .create(root.join(dir))
                 .unwrap();
         }
-        for name in ["wlr-shader-worker", "wlr-script-worker", "wlr-cef-helper"] {
+        for name in [
+            "wlr-shader-worker",
+            "wlr-script-worker",
+            "wlr-cef-helper",
+            "wlr-video-hwdec",
+        ] {
             let path = root.join("bundle/bin").join(name);
             fs::write(&path, b"\x7fELF fixture").unwrap();
             fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
@@ -37,10 +42,10 @@ impl Tree {
         self.0.join("bundle/bin").join(name)
     }
     fn complete(&self) -> Value {
-        json!({"version":1,"service_unit":"wallarium.service",
+        json!({"version":2,"service_unit":"wallarium.service",
             "engine":self.bin("wallarium"),
             "workers":{"shader":self.bin("wlr-shader-worker"),"script":self.bin("wlr-script-worker"),
-                "cef_helper":self.bin("wlr-cef-helper")},
+                "cef_helper":self.bin("wlr-cef-helper"),"video_hwdec":self.bin("wlr-video-hwdec")},
             "cef_runtime":self.0.join("bundle/cef")})
     }
     fn write(&self, place: &str, value: &Value) -> PathBuf {
@@ -100,12 +105,67 @@ fn a_complete_file_makes_scene_and_web_available_and_hands_workers_their_paths()
         web,
         json!({"web_helper":tree.bin("wlr-cef-helper"),"web_runtime":tree.0.join("bundle/cef")})
     );
-    assert_eq!(installation.bootstrap(Some(ProjectKind::Video)), json!({}));
+    let video = installation.bootstrap(Some(ProjectKind::Video));
+    assert_eq!(video, json!({"video_hwdec":tree.bin("wlr-video-hwdec")}));
     assert_eq!(installation.bootstrap(None), json!({}));
+    assert!(
+        installation.summary().ends_with("; video-hwdec available"),
+        "{}",
+        installation.summary()
+    );
     // What a worker reads back from its bootstrap.
     let paths = WorkerPaths::from_bootstrap(&scene).unwrap();
     assert_eq!(paths.script_worker, Some(tree.bin("wlr-script-worker")));
     assert_eq!(paths.web_helper, None);
+    assert_eq!(paths.video_hwdec, None);
+    let paths = WorkerPaths::from_bootstrap(&video).unwrap();
+    assert_eq!(paths.video_hwdec, Some(tree.bin("wlr-video-hwdec")));
+    assert_eq!(paths.shader_worker, None);
+}
+
+/// The VA-API decode helper is optional (decision
+/// `video/vaapi-helper-install-binary`): missing or refused, Video stays
+/// available and decodes on the CPU; the journal line at `serve` says why,
+/// and the Video worker gets no helper path.
+#[test]
+fn video_without_its_decode_helper_stays_available_and_the_journal_says_why() {
+    let tree = Tree::new();
+    let mut file = tree.complete();
+    file["workers"]
+        .as_object_mut()
+        .unwrap()
+        .remove("video_hwdec");
+    tree.write("user", &file);
+    let installation = tree.locate();
+    assert_eq!(installation.check(ProjectKind::Video), Ok(()));
+    assert_eq!(installation.bootstrap(Some(ProjectKind::Video)), json!({}));
+    let summary = installation.summary();
+    assert!(
+        summary.contains("video-hwdec unavailable (path-missing)")
+            && summary.contains("no workers.video_hwdec"),
+        "{summary}"
+    );
+    let status = installation.status();
+    assert!(status.scene.available && status.web.available, "{status:?}");
+
+    // A group-writable helper fails the trust rules; nothing else changes.
+    tree.write("user", &tree.complete());
+    fs::set_permissions(
+        tree.bin("wlr-video-hwdec"),
+        fs::Permissions::from_mode(0o720),
+    )
+    .unwrap();
+    let installation = tree.locate();
+    assert_eq!(installation.check(ProjectKind::Video), Ok(()));
+    assert_eq!(installation.bootstrap(Some(ProjectKind::Video)), json!({}));
+    assert!(
+        installation
+            .summary()
+            .contains("video-hwdec unavailable (untrusted)"),
+        "{}",
+        installation.summary()
+    );
+    assert!(installation.status().scene.available);
 }
 
 /// Platform decision `packaging/system-install-json`: the user's file wins whole; the system one is the
@@ -121,7 +181,7 @@ fn user_file_wins_whole_and_system_file_is_the_fallback() {
     );
     assert!(fallback.status().scene.available);
     // A user file without workers is taken whole: no merge with the system one.
-    let user = tree.write("user", &json!({"version":1,"service_unit":null}));
+    let user = tree.write("user", &json!({"version":2,"service_unit":null}));
     let status = tree.locate().status();
     assert_eq!(status.source.as_deref(), Some(user.to_str().unwrap()));
     assert_eq!(code(&status.scene), Some(UnavailableCode::PathMissing));
@@ -153,7 +213,7 @@ fn whole_file_rules_match_the_gui_reader() {
     let tree = Tree::new();
     let mut cases = Vec::new();
     for (key, value) in [
-        ("version", json!(2)),
+        ("version", json!(1)),
         ("service_unit", json!(5)),
         ("engine", json!("relative/engine")),
         ("workers", json!(["/a"])),
@@ -380,7 +440,12 @@ fn aur_package_install_json_admits_scene_and_web() {
             .create(libdir.join(dir))
             .unwrap();
     }
-    for name in ["wlr-shader-worker", "wlr-script-worker", "wlr-cef-helper"] {
+    for name in [
+        "wlr-shader-worker",
+        "wlr-script-worker",
+        "wlr-cef-helper",
+        "wlr-video-hwdec",
+    ] {
         let path = libdir.join("bin").join(name);
         fs::write(&path, b"\x7fELF fixture").unwrap();
         fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
@@ -408,6 +473,10 @@ fn aur_package_install_json_admits_scene_and_web() {
         installation.bootstrap(Some(ProjectKind::Web)),
         json!({"web_helper":libdir.join("bin/wlr-cef-helper"),"web_runtime":libdir.join("cef135")})
     );
+    assert_eq!(
+        installation.bootstrap(Some(ProjectKind::Video)),
+        json!({"video_hwdec":libdir.join("bin/wlr-video-hwdec")})
+    );
 }
 
 #[cfg(target_os = "linux")]
@@ -426,7 +495,7 @@ fn macos_installer_record_admits_scene_worker_paths() {
     let format = script
         .lines()
         .filter_map(|line| line.strip_prefix("printf '"))
-        .find(|line| line.starts_with(r#"{"version":1,"service_unit":"#))
+        .find(|line| line.starts_with(r#"{"version":"#))
         .and_then(|line| line.split_once('\''))
         .and_then(|(format, _)| format.strip_suffix(r"\n"))
         .expect("the installer prints install.json with a single printf format");
@@ -479,4 +548,7 @@ fn worker_paths_from_a_bootstrap_are_closed_and_absolute() {
     let paths =
         WorkerPaths::from_bootstrap(&json!({"web_helper":"/b/h","web_runtime":"/b/cef"})).unwrap();
     assert_eq!(paths.web_runtime, Some(PathBuf::from("/b/cef")));
+    let paths = WorkerPaths::from_bootstrap(&json!({"video_hwdec":"/b/v"})).unwrap();
+    assert_eq!(paths.video_hwdec, Some(PathBuf::from("/b/v")));
+    assert!(WorkerPaths::from_bootstrap(&json!({"video_hwdec":"b/v"})).is_err());
 }

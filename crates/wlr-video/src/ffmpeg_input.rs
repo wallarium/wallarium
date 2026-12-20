@@ -65,7 +65,7 @@ fn current() -> Result<Strategy, VideoError> {
 }
 
 /// The path by which FFmpeg reopens its standard input on this OS.
-pub(crate) fn stdin_path() -> Result<&'static str, VideoError> {
+pub fn stdin_path() -> Result<&'static str, VideoError> {
     current().map(Strategy::stdin_path)
 }
 

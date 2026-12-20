@@ -19,10 +19,6 @@ thiserror.workspace = true
 [target.'cfg(unix)'.dependencies]
 wlr-process.workspace = true
 
-[build-dependencies]
-cc.workspace = true
-pkg-config.workspace = true
-
 [dev-dependencies]
 sha2.workspace = true
 tempfile.workspace = true

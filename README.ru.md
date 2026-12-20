@@ -277,6 +277,10 @@ target/release/wallarium preview "$W" --assets "$A" \
   --script-worker "$PWD/target/release/wlr-script-worker"
 ```
 
+Видео-обои декодируются на видеокарте (VA-API) только с помощником декодирования из сборки, иначе
+на CPU: добавьте `--video-hwdec "$PWD/target/release/wlr-video-hwdec"`. Установленная служба берёт
+помощник из установки.
+
 Проверки, которые использует проект:
 
 ```sh

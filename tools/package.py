@@ -12,6 +12,7 @@ from pathlib import Path
 import re
 import signal
 import stat
+import struct
 import subprocess
 import sys
 import time
@@ -106,7 +107,7 @@ GUI_STATE = "wallarium/gui-install.json"
 ROLE_PATHS = {"engine": "bin/wallarium"}
 # Installation facts other programs read (format: docs/behavior/app.md, «Файл установки»).
 INSTALL_FILE = "wallarium/install.json"
-INSTALL_SCHEMA = 1
+INSTALL_SCHEMA = 2
 DEFAULT_LAUNCHER_NAME = "wallarium-session"  # dist/systemd Exec* use %h/.local/bin/<name>
 DEFAULT_SERVICE_UNIT = "wallarium.service"  # dist/systemd/wallarium.service
 SERVICE_UNIT = re.compile(r"(?![-])[A-Za-z0-9:_.@-]{1,242}(?<!@)\.service")
@@ -182,6 +183,93 @@ def check_elf(path, label):
         require(info.st_size <= MAX_FILE, f"{label} exceeds {MAX_FILE} bytes: {path}")
         require(stream.read(4) == b"\x7fELF", f"{label} is not an ELF executable: {path}")
         require(info.st_mode & 0o111, f"{label} is not executable: {path}")
+
+
+# ELF64 dynamic linking (System V gABI): program header types and dynamic tags `elf_needed` reads.
+PT_LOAD, PT_DYNAMIC = 1, 2
+DT_NULL, DT_NEEDED, DT_STRTAB, DT_STRSZ = 0, 1, 5, 10
+ELF_PROGRAM_HEADER = struct.Struct("<IIQQQQQQ")
+ELF_DYNAMIC_ENTRY = struct.Struct("<qQ")
+MAX_PROGRAM_HEADERS = 256
+MAX_DYNAMIC_BYTES = 1 << 20
+# FFmpeg's libraries; only the VA-API helper links them (decision `video/vaapi-helper-install-binary`).
+FFMPEG_LIBRARY = re.compile(r"lib(?:av[a-z]*|sw[a-z]*|postproc)\.so(?:\..*)?")
+FFMPEG_LINKER = "wlr-video-hwdec"
+
+
+def elf_needed(path, label):
+    """DT_NEEDED of a little-endian ELF64 file, as `readelf -d` lists them; [] without PT_DYNAMIC.
+
+    Reads only the header, the program headers, the dynamic section and its string table (bounded),
+    never the whole binary (release binaries carry debug info)."""
+    try:
+        opened = os.open(path, FILE_FLAGS)
+    except FileNotFoundError as error:
+        raise PackageError(f"missing {label}: {path}") from error
+    with os.fdopen(opened, "rb") as stream:
+        size = regular(stream.fileno(), path).st_size
+
+        def read(offset, length, what):
+            require(0 <= offset and 0 <= length and offset + length <= size,
+                    f"{label} {what} outside the file: {path}")
+            stream.seek(offset)
+            data = stream.read(length)
+            require(len(data) == length, f"{label} {what} truncated: {path}")
+            return data
+
+        header = read(0, 64, "ELF header") if size >= 64 else None
+        require(header is not None and header[:4] == b"\x7fELF" and header[4] == 2 and header[5] == 1,
+                f"{label} has no little-endian ELF64 ELF header: {path}")
+        phoff, = struct.unpack_from("<Q", header, 0x20)
+        phentsize, phnum = struct.unpack_from("<HH", header, 0x36)
+        require(phentsize == ELF_PROGRAM_HEADER.size and phnum <= MAX_PROGRAM_HEADERS,
+                f"{label} has unsupported program headers: {path}")
+        table = read(phoff, phentsize * phnum, "program headers")
+        segments = [ELF_PROGRAM_HEADER.unpack_from(table, index * phentsize) for index in range(phnum)]
+        dynamic = [segment for segment in segments if segment[0] == PT_DYNAMIC]
+        if not dynamic:
+            return []
+        require(len(dynamic) == 1, f"{label} has {len(dynamic)} dynamic sections: {path}")
+        _, _, offset, _, _, filesz, _, _ = dynamic[0]
+        require(filesz <= MAX_DYNAMIC_BYTES, f"{label} dynamic section exceeds {MAX_DYNAMIC_BYTES} bytes: {path}")
+        entries = read(offset, filesz - filesz % ELF_DYNAMIC_ENTRY.size, "dynamic section")
+        needed, strtab, strsz = [], None, None
+        for tag, value in ELF_DYNAMIC_ENTRY.iter_unpack(entries):
+            if tag == DT_NULL:
+                break
+            if tag == DT_NEEDED:
+                needed.append(value)
+            elif tag == DT_STRTAB:
+                strtab = value
+            elif tag == DT_STRSZ:
+                strsz = value
+        if not needed:
+            return []
+        require(strtab is not None and strsz is not None and strsz <= MAX_DYNAMIC_BYTES,
+                f"{label} dynamic section has no usable string table: {path}")
+        # DT_STRTAB is a virtual address: the PT_LOAD segment that maps it gives the file offset.
+        mapped = [file_offset + strtab - vaddr
+                  for kind, _, file_offset, vaddr, _, filesz, _, _ in segments
+                  if kind == PT_LOAD and vaddr <= strtab and strtab + strsz <= vaddr + filesz]
+        require(mapped, f"{label} dynamic string table is not in a loaded segment: {path}")
+        strings = read(mapped[0], strsz, "dynamic string table")
+        names = []
+        for start in needed:
+            end = strings.find(b"\0", start)
+            require(start < strsz and end >= 0, f"{label} DT_NEEDED outside its string table: {path}")
+            names.append(strings[start:end].decode("utf-8", errors="replace"))
+        return names
+
+
+def check_ffmpeg_linkage(path, name, label):
+    """Only `wlr-video-hwdec` links FFmpeg, and it must (a helper built without the shim refuses every
+    video): FFmpeg in any other process costs ~32 ms and ~2000 page faults per start."""
+    ffmpeg = [library for library in elf_needed(path, label) if FFMPEG_LIBRARY.fullmatch(library)]
+    if name == FFMPEG_LINKER:
+        require(any(library.startswith("libavcodec.so") for library in ffmpeg),
+                f"{label} {name} does not link libavcodec (built without the VA-API shim?): {path}")
+    else:
+        require(not ffmpeg, f"{label} {name} links FFmpeg ({', '.join(ffmpeg)}); only {FFMPEG_LINKER} may: {path}")
 
 
 def file_digest(path, label, absent=False):
@@ -549,7 +637,7 @@ def gui_locations(data_home=None, niri_config=None, environ=None):
 # install.json `workers` key -> the release binary (decision `packaging/worker-paths-install-property`: the manager takes its trusted
 # helpers from the installation, not from assignments).
 INSTALL_WORKERS = {"shader": "bin/wlr-shader-worker", "script": "bin/wlr-script-worker",
-                   "cef_helper": "bin/wlr-cef-helper"}
+                   "cef_helper": "bin/wlr-cef-helper", "video_hwdec": "bin/wlr-video-hwdec"}
 
 
 def release_workers(release_dir):

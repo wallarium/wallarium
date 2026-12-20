@@ -57,6 +57,10 @@ def cell(binary, case, topology, warmup, window, log):
     worker = Path(binary).parent / 'wlr-script-worker'
     if worker.exists():
         argv += ['--script-worker', str(worker)]
+    # The installed service decodes Video with VA-API through this helper.
+    hwdec = Path(binary).parent / 'wlr-video-hwdec'
+    if hwdec.exists():
+        argv += ['--video-hwdec', str(hwdec)]
     if ASSETS.is_dir():
         argv += ['--assets', str(ASSETS)]
     with open(log, 'a') as err:

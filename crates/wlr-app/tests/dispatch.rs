@@ -297,3 +297,58 @@ fn analysis_source_without_a_spectrum_reader_starts_the_wallpaper_without_captur
         );
     }
 }
+
+/// Decision `video/vaapi-helper-install-binary`: the VA-API decode helper is
+/// the installation's `wlr-video-hwdec`, not a subcommand of `wallarium`
+/// (which therefore links no FFmpeg), and only live Video takes one.
+#[test]
+fn the_decode_helper_is_not_a_subcommand_and_only_live_video_takes_one() {
+    let result = Command::new(env!("CARGO_BIN_EXE_wallarium"))
+        .args([
+            "video-hwdec",
+            "--node",
+            "/dev/dri/renderD128",
+            "--max-held",
+            "1",
+        ])
+        .stdin(std::process::Stdio::null())
+        .output()
+        .unwrap();
+    let error = String::from_utf8_lossy(&result.stderr);
+    assert_eq!(result.status.code(), Some(1), "{error}");
+    assert!(error.contains("unknown command \"video-hwdec\""), "{error}");
+
+    let root = std::env::temp_dir().join(format!("wlr-video-hwdec-cli-{}", std::process::id()));
+    struct Fixture(std::path::PathBuf);
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    std::fs::create_dir_all(&root).unwrap();
+    let _fixture = Fixture(root.clone());
+    std::fs::write(
+        root.join("project.json"),
+        r#"{"type":"web","file":"never-opened.html"}"#,
+    )
+    .unwrap();
+    for (command, expected) in [
+        (
+            "capture",
+            "--video-hwdec is only valid for preview, background and mirror commands",
+        ),
+        ("preview", "--video-hwdec is only valid for video projects"),
+    ] {
+        let result = Command::new(env!("CARGO_BIN_EXE_wallarium"))
+            .arg(command)
+            .arg(&root)
+            .args(["--video-hwdec", "/nonexistent/wlr-video-hwdec"])
+            .env_remove("WAYLAND_DISPLAY")
+            .env_remove("DISPLAY")
+            .output()
+            .unwrap();
+        let error = String::from_utf8_lossy(&result.stderr);
+        assert!(!result.status.success(), "{command}: {error}");
+        assert!(error.contains(expected), "{command}: {error}");
+    }
+}

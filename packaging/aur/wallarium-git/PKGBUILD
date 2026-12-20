@@ -25,7 +25,7 @@ depends=(
   'vulkan-icd-loader'     # libvulkan.so.1 for wgpu, loaded at run time
   'vulkan-driver'         # any system Vulkan ICD
   'libglvnd'              # EGL/GL for the picker (FemtoVG), loaded at run time
-  'ffmpeg'                # /usr/bin/ffmpeg, ffprobe: video, scene sound (subprocess)
+  'ffmpeg'                # /usr/bin/ffmpeg, ffprobe: video, scene sound (subprocess); libav* linked by wlr-video-hwdec
   'bubblewrap'            # /usr/bin/bwrap: web sandbox, shader/script workers
   'systemd'               # systemd-run, systemctl, the user manager
   'coreutils'             # /usr/bin/timeout inside the sandbox
@@ -44,7 +44,7 @@ source=("${_name}::${WLR_SOURCE:-git+https://github.com/wallarium/wallarium.git}
 sha256sums=('SKIP')
 
 _libdir="/usr/lib/${_name}"
-_bins=(wallarium wlr-cef-helper wlr-shader-worker wlr-script-worker wallarium-picker wallarium-tray)
+_bins=(wallarium wlr-cef-helper wlr-shader-worker wlr-script-worker wlr-video-hwdec wallarium-picker wallarium-tray)
 
 # Fails when pattern $1 is in file $2. A plain `! grep` would not stop makepkg: errexit ignores a
 # negated command.

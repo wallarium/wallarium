@@ -271,6 +271,10 @@ target/release/wallarium preview "$W" --assets "$A" \
   --script-worker "$PWD/target/release/wlr-script-worker"
 ```
 
+A video wallpaper decodes on the GPU (VA-API) only with the decode helper of the build, otherwise
+on the CPU: add `--video-hwdec "$PWD/target/release/wlr-video-hwdec"`. An installed service takes
+the helper from its installation.
+
 Checks used by the project:
 
 ```sh
