@@ -95,7 +95,7 @@ mod linux {
     /// Which socket is bound at a path: a compositor binds a new one, with an
     /// inode of its own, even when it takes over a name.
     fn identity(socket: &Path) -> io::Result<(u64, u64)> {
-        let metadata = std::fs::symlink_metadata(socket)?;
+        let metadata = std::fs::metadata(socket)?;
         Ok((metadata.dev(), metadata.ino()))
     }
 

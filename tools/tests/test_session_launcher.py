@@ -10,6 +10,7 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
 
 TOOLS = Path(__file__).resolve().parents[1]
@@ -127,6 +128,17 @@ class SessionLauncher(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("engine manager hold-display DISPLAY=", lines)
         self.assertNotIn("systemctl --user stop wallarium.service", lines)
+
+    def test_the_successor_of_a_manager_that_just_died_is_stopped(self):
+        dead = subprocess.Popen(["/usr/bin/true"])
+        dead.wait()
+        successor = self.manager(WAYLAND_DISPLAY="wayland-1")
+        restarted = threading.Timer(0.5, self.main_pid.write_text, (f"{successor}\n",))
+        restarted.start()
+        self.addCleanup(restarted.join)
+        result, lines = self.run_launcher("session", WAYLAND_DISPLAY="wayland-1", NEXT_PID=str(dead.pid))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(lines[-1], "systemctl --user stop wallarium.service")
 
     def test_a_failed_hold_leaves_the_service_running(self):
         result, lines = self.run_launcher("session", DISPLAY=":0", HOLD_EXIT="1")

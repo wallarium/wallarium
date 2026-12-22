@@ -73,8 +73,15 @@ case "${1:-start}" in
     "$engine" manager hold-display
     # The process, not the invocation: systemd restarts a crashed manager as a new one. Without a
     # process the service is stopped or waits for such a restart, and both end here.
-    pid=$(systemctl --user show -P MainPID wallarium.service)
-    [ "$pid" = 0 ] || tr '\0' '\n' < "/proc/$pid/environ" | grep -qxF "$display" || exit 0
+    # A process that dies between the two reads leaves no environment: ask for its successor.
+    for _ in 1 2 3 4 5; do
+      pid=$(systemctl --user show -P MainPID wallarium.service)
+      [ "$pid" != 0 ] || break
+      environment=$({ tr '\0' '\n' < "/proc/$pid/environ"; } 2>/dev/null) || environment=
+      [ -z "$environment" ] || break
+      sleep 1
+    done
+    [ "$pid" = 0 ] || printf '%s\n' "$environment" | grep -qxF "$display" || exit 0
     exec systemctl --user stop wallarium.service ;;
   *) echo 'usage: wallarium-session [start|serve|stop|session]' >&2; exit 2 ;;
 esac

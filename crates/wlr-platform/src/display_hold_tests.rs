@@ -95,14 +95,20 @@ impl Drop for Held {
 }
 
 fn hold(test: &str) -> Held {
+    hold_at(test, |socket| socket)
+}
+
+/// `display` names the path the hold is given for the listening socket.
+fn hold_at(test: &str, display: impl FnOnce(PathBuf) -> PathBuf) -> Held {
     let directory =
         std::env::temp_dir().join(format!("wlr-display-hold-{test}-{}", std::process::id()));
     std::fs::create_dir(&directory).expect("test directory");
     let socket = directory.join("wayland-0");
     let listener = UnixListener::bind(&socket).expect("listening socket");
     let (sender, ended) = mpsc::channel();
+    let display = display(socket);
     std::thread::spawn(move || {
-        let _ = sender.send(hold_wayland(&socket));
+        let _ = sender.send(hold_wayland(&display));
     });
     let (first, _) = listener.accept().expect("the hold connects");
     Held {
@@ -193,6 +199,22 @@ fn display_hold_wayland_ends_when_the_listener_closes_a_waiting_connection() {
 #[test]
 fn display_hold_wayland_ends_when_a_new_session_takes_the_name() {
     let mut held = hold("renamed");
+    let socket = held.directory.join("wayland-0");
+    std::fs::remove_file(&socket).expect("the old session removes its socket");
+    let next = UnixListener::bind(&socket).expect("the socket of the next session");
+    held.crash();
+    held.assert_ended();
+    drop(next);
+}
+
+/// `WAYLAND_DISPLAY` may name a link: the socket behind it tells the sessions apart.
+#[test]
+fn display_hold_wayland_ends_when_the_socket_behind_a_link_is_a_new_one() {
+    let mut held = hold_at("linked", |socket| {
+        let link = socket.with_file_name("link");
+        std::os::unix::fs::symlink(&socket, &link).expect("link to the socket");
+        link
+    });
     let socket = held.directory.join("wayland-0");
     std::fs::remove_file(&socket).expect("the old session removes its socket");
     let next = UnixListener::bind(&socket).expect("the socket of the next session");
