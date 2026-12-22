@@ -627,6 +627,8 @@ class EngineInstall(InstallFixture):
         for name in (engine.LAUNCHER_TEMPLATE, engine.UNIT):
             self.assertEqual((fresh / "share/systemd" / name).read_bytes(), (DIST / name).read_bytes())
         info = json.loads((fresh / "release-info.json").read_text())
+        self.assertRegex(info["cef"], r"^[0-9]+\.[0-9]+\.[0-9]+$")
+        self.assertEqual(info["cef"], engine.cef_version(str(TOOLS.parent)))
         self.assertEqual(set(info["sha256"]), {*engine.ENGINE_BINARIES, "wallarium-tray"})
         self.assertNotIn("control_protocol", info)
         record = json.loads(self.install_json.read_text())
