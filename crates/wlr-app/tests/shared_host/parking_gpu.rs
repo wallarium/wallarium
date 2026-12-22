@@ -22,8 +22,10 @@ const SIZE: [u32; 2] = [320, 180];
 
 /// Threads of GPU drivers that wake on their own while a device is open:
 /// not ours, and no switch turns them off (decision
-/// `manager/output-change-parked-processes`, the driver floor).
-const DRIVER_THREADS: &[&str] = &["[vkps] Update"];
+/// `manager/output-change-parked-processes`, the driver floor). The NVIDIA
+/// driver leaves one of them without a name of its own: it carries that of the
+/// thread that opened the device, which has ended by then.
+const DRIVER_THREADS: &[&str] = &["[vkps] Update", "process-gpu"];
 
 /// Context switches (voluntary and not) of every thread of this process,
 /// by thread id, with the thread's name.
@@ -131,6 +133,17 @@ pub(super) fn park_and_show(
         ))
     };
     let stored = cache.path().join("wallarium/scene-cache/gpu-pipelines");
+    // On a thread named as the display's own opening thread: the driver's
+    // unnamed thread takes that name, not the platform loop's.
+    let adapter = std::thread::scope(|scope| {
+        std::thread::Builder::new()
+            .name("process-gpu".into())
+            .spawn_scoped(scope, || single::Adapter::process(pipelines))
+            .expect("GPU opening thread")
+            .join()
+            .expect("GPU opening thread")
+    })
+    .expect("process GPU");
     let (output, setup) = single::setup(
         &start,
         OutputMode::Background {
@@ -147,7 +160,7 @@ pub(super) fn park_and_show(
             properties: None,
             rate: wlr_control::protocol::PlaybackRate::NORMAL,
         },
-        single::Adapter::process(pipelines).expect("process GPU"),
+        adapter,
         Backend::Sim(Arc::clone(&display)),
     );
     let manager = {
