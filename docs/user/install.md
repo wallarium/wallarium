@@ -212,7 +212,10 @@ Exec=/home/you/.local/bin/wallarium-session start
 OnlyShowIn=KDE;
 ```
 
-For the tray icon, open System Settings, Autostart, Add, Add Application, and pick **Wallarium tray**.
+For the tray icon, create `wallarium-tray.desktop` next to it with the same lines, `Name=Wallarium tray`
+and `Exec=/home/you/.local/bin/wallarium-tray --wait-for-host 30`. Do not add the tray from the
+application list in System Settings: that copies the path of the installed version, which an update
+removes.
 
 Plasma draws its own picture, icons and widgets on the desktop. To see the icons on top of your
 wallpaper, right-click the desktop, open **Desktop and Wallpaper** and choose the wallpaper type
