@@ -120,11 +120,11 @@ if command -v "$sysctl" >/dev/null 2>&1; then
 fi
 
 remove "$opt"
-remove "$data_home/wallarium/runtime/cef158-$CEF_VERSION"
-# install.sh killed while it copied the browser runtime.
-remove "$data_home/wallarium/runtime/cef158-$CEF_VERSION.partial"
-# The browser runtime of releases before 0.1.0.
-remove "$data_home/wallarium/runtime/cef135-135.0.17"
+# The browser runtime, and that of releases before 0.1.0.
+for name in "cef158-$CEF_VERSION" cef135-135.0.17; do
+	if [ -d "$data_home/wallarium/runtime/$name" ]; then remove_runtime "$data_home/wallarium/runtime/$name"; fi
+done
+remove_partial_runtimes "$data_home/wallarium/runtime"
 rmdir "$data_home/wallarium/runtime" 2>/dev/null || true
 
 if [ "$purge" = 1 ]; then

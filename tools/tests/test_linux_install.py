@@ -239,12 +239,55 @@ class LinuxInstall(unittest.TestCase):
         done = self.run_script(*with_cef)
         self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
         self.assertFalse(old.exists())
-        self.assertIn(f"removed the browser runtime of an earlier release: {old}", done.stdout)
+        self.assertIn(f"removed {old}\n", done.stdout)
         self.assertTrue(new.is_dir() and foreign.is_dir())
         gone = self.run_script("uninstall.sh")
         self.assertEqual(gone.returncode, 0, gone.stdout + gone.stderr)
         self.assertFalse(new.exists())
         self.assertTrue(foreign.is_dir())
+
+    def test_an_interrupted_removal_does_not_leave_a_runtime_that_looks_installed(self):
+        """rm is killed after its first file, as by a power cut; the marker may be what is left."""
+        old = self.installed_before_0_1_0()
+        version = self.script_value("CEF_VERSION")
+        new = self.browser_runtime(f"cef158-{version}", self.script_value("CEF_SHA256"))
+        rm = self.stub / "rm"
+        for script, runtime in (("install.sh", old), ("uninstall.sh", new)):
+            with self.subTest(script=script):
+                if script == "install.sh":  # no remaining release needs the old runtime
+                    info = self.home / ".local/opt/wallarium/releases/0.0.4-old/release-info.json"
+                    value = {**json.loads(info.read_text()), "cef": version}
+                    info.write_text(json.dumps(value, indent=2, sort_keys=True) + "\n")
+                rm.write_text(f"""#!/bin/sh
+for path; do case $path in *runtime/{runtime.name}*)
+  if [ -d "$path" ]; then /bin/rm -f "$path/libcef.so"; kill -9 $PPID; exit 1; fi ;;
+esac; done
+exec /bin/rm "$@"
+""")
+                rm.chmod(0o755)
+                options = ("--no-start", "--skip-checks") if script == "install.sh" else ()
+                self.assertEqual(self.run_script(script, *options).returncode, -9)
+                rm.unlink()
+                self.assertFalse(runtime.exists())
+                left = runtime.with_name(runtime.name + ".partial")
+                self.assertTrue((left / ".wallarium-cef-sha256").is_file())
+                (left / ".wallarium-cef-sha256").unlink()  # nor does the clean-up need the marker
+                done = self.install() if script == "install.sh" else self.run_script("uninstall.sh")
+                self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+                self.assertFalse(left.exists())
+
+    def test_the_runtime_of_a_release_is_read_whatever_the_layout_of_its_record(self):
+        old = self.installed_before_0_1_0()
+        info = self.home / ".local/opt/wallarium/releases/0.0.4-old/release-info.json"
+        value = {**json.loads(info.read_text()), "cef": "135.0.17"}
+        for text in (json.dumps(value), json.dumps(value, indent=8), "not json"):
+            with self.subTest(text=text[:20]):
+                info.write_text(text)
+                self.completed("0.0.4-old")
+                done = self.install()
+                self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+                self.assertTrue(old.is_dir())
+        self.assertIn("no browser runtime was removed", done.stderr)
 
     def test_an_update_without_the_browser_does_not_claim_a_runtime(self):
         old = self.installed_before_0_1_0()

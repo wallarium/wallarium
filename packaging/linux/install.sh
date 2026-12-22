@@ -419,18 +419,21 @@ fi
 
 # Browser runtimes no remaining release works with. The one of the previous release stays, so that
 # going back to it needs no download.
-needed=' '
-for dir in "$releases"/*; do
-	[ -f "$dir/release-info.json" ] || continue
-	version=$(sed -n 's/^  "cef": "\([0-9.]*\)",\{0,1\}$/\1/p' "$dir/release-info.json")
-	needed="$needed${version:-$CEF_BEFORE_0_1_0} "
-done
-for dir in "$data_home"/wallarium/runtime/cef*-*; do
-	[ -f "$dir/$CEF_MARKER" ] || continue
-	case $needed in *" ${dir##*-} "*) continue ;; esac
-	rm -rf "$dir"
-	say "removed the browser runtime of an earlier release: $dir"
-done
+remove_partial_runtimes "$data_home/wallarium/runtime"
+if "$python" -I -B - "$releases" "$CEF_BEFORE_0_1_0" >"$work/needed-cef" <<'EOF'
+import json, pathlib, sys
+for path in pathlib.Path(sys.argv[1]).glob("*/release-info.json"):
+    print(json.loads(path.read_text("utf-8")).get("cef", sys.argv[2]))
+EOF
+then
+	for dir in "$data_home"/wallarium/runtime/cef[0-9]*-*; do
+		if [ -f "$dir/$CEF_MARKER" ] && ! grep -qxF -- "${dir##*-}" "$work/needed-cef"; then
+			remove_runtime "$dir"
+		fi
+	done
+else
+	warn "a release-info.json in $releases cannot be read; no browser runtime was removed"
+fi
 
 say ""
 say "Wallarium $release_id installed:"
