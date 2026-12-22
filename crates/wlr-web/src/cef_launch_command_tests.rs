@@ -230,8 +230,10 @@ impl Expected<'_> {
             argv.push(format!("/app/{name}"));
         }
         argv.extend(self.gpu);
-        if Path::new("/etc/fonts").is_dir() {
-            argv.extend(strings(&["--ro-bind", "/etc/fonts", "/etc/fonts"]));
+        for directory in ["/etc/fonts", "/var/cache/fontconfig"] {
+            if Path::new(directory).is_dir() {
+                argv.extend(strings(&["--ro-bind", directory, directory]));
+            }
         }
         {
             argv.extend(strings(&["--ro-bind-fd", "<fd>", "/assets"]));

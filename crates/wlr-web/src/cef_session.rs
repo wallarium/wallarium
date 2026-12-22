@@ -184,6 +184,11 @@ impl GpuFrameConfig {
     }
 }
 
+/// What fontconfig reads outside `/usr`: its configuration and the system cache
+/// of the fonts the sandbox already sees there. Without the cache every browser
+/// start scans every installed font again.
+const FONT_DIRECTORIES: [&str; 2] = ["/etc/fonts", "/var/cache/fontconfig"];
+
 /// Explicit trusted helper/runtime configuration; hardware WebGL requires opt-in authority.
 #[derive(Clone, Debug)]
 pub struct CefConfig {
@@ -1202,8 +1207,10 @@ impl CefInstance {
             .map(|hardware| hardware.mount(&mut command))
             .transpose()?
             .unwrap_or_default();
-        if Path::new("/etc/fonts").is_dir() {
-            command.args(["--ro-bind", "/etc/fonts", "/etc/fonts"]);
+        for directory in FONT_DIRECTORIES {
+            if Path::new(directory).is_dir() {
+                command.args(["--ro-bind", directory, directory]);
+            }
         }
         command
             .arg("--ro-bind-fd")
