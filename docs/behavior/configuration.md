@@ -193,7 +193,7 @@ Worker'ы Scene (компиляция шейдеров, SceneScript), helper б�
  "workers":{"shader":"/opt/wallarium/bin/wlr-shader-worker","script":"/opt/wallarium/bin/wlr-script-worker",
             "cef_helper":"/opt/wallarium/bin/wlr-cef-helper",
             "video_hwdec":"/opt/wallarium/bin/wlr-video-hwdec"},
- "cef_runtime":"/opt/cef135"}
+ "cef_runtime":"/opt/cef158"}
 ```
 
 - Пути абсолютные и нормализованные. Каждый проверяется правилами доверия: файл
@@ -211,7 +211,9 @@ Worker'ы Scene (компиляция шейдеров, SceneScript), helper б�
   `source` — какой файл взят, для `scene` и `web` — `available`, `code` и `reason`.
   Коды: `no-install-file` (файла нет), `install-file-invalid` (файл найден, но не понят:
   не обычный файл, больше 64 КиБ, другая версия, неизвестный, повторённый или неверный
-  ключ — Scene и Web недоступны оба), `path-missing`, `not-found`, `untrusted`.
+  ключ — Scene и Web недоступны оба), `path-missing`, `not-found`, `untrusted`,
+  `wrong-version` (в `cef_runtime` лежит другая сборка CEF, чем нужна этому релизу; только Web). Причина для
+  `cef_runtime` всегда называет нужную версию CEF.
 - Пути к worker'ам задаёт `install.json` установленного релиза. Поля назначения
   `shader_worker`, `script_worker`, `web.helper`, `web.runtime` отклоняются.
 - `web` назначения — только `timezone` и `renderer_policy`; без `web` — значения по

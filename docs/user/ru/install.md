@@ -33,8 +33,8 @@
    | Дистрибутив | Пакеты |
    |---|---|
    | Arch, CachyOS, EndeavourOS, Manjaro | `vulkan-icd-loader`, драйвер Vulkan (`vulkan-intel`, `vulkan-radeon` или `nvidia-utils`), `ffmpeg`, `bubblewrap`, `libpulse` (пакет из AUR подтягивает их сам) |
-   | Debian, Ubuntu | `libvulkan1`, `mesa-vulkan-drivers` (или драйвер NVIDIA), `ffmpeg`, `bubblewrap`, `libpulse0` |
-   | Fedora | `vulkan-loader`, `mesa-vulkan-drivers` (или драйвер NVIDIA), `ffmpeg-free` с `openh264` для H.264 или `ffmpeg` из RPM Fusion ещё и для HEVC, `bubblewrap`, `pulseaudio-libs` |
+   | Debian, Ubuntu | `libvulkan1`, `mesa-vulkan-drivers` (или драйвер NVIDIA), `ffmpeg`, `bubblewrap`, `libpulse0`, `bzip2` |
+   | Fedora | `vulkan-loader`, `mesa-vulkan-drivers` (или драйвер NVIDIA), `ffmpeg-free` с `openh264` для H.264 или `ffmpeg` из RPM Fusion ещё и для HEVC, `bubblewrap`, `pulseaudio-libs`, `bzip2` |
 
    Wallarium ищет `ffmpeg`, `ffprobe` и `bwrap` только в системных каталогах (`/usr/bin` и
    подобных), и владельцем файлов должен быть root. Копия в домашнем каталоге не используется.
@@ -46,7 +46,7 @@
 
 - **`wallarium-bin`** — готовая сборка выпуска.
 - **`wallarium-git`** — собирает свежий `main` из исходников (это небыстро; нужен `cargo`).
-- **`wallarium-cef135-bin`** — среда CEF для веб-обоев.
+- **`wallarium-cef158-bin`** — среда CEF для веб-обоев.
 
 ```sh
 git clone https://github.com/wallarium/wallarium.git
@@ -67,7 +67,7 @@ cd wallarium/packaging/aur/wallarium-bin && makepkg -si
 лежат два пакета, только для x86-64:
 
 - `wallarium` — движок, окно выбора и трей;
-- `wallarium-cef135` — браузерная среда, нужна только веб-обоям (скачать около 95 МБ).
+- `wallarium-cef158` — браузерная среда, нужна только веб-обоям (скачать около 125 МБ).
 
 Файлы deb — для Ubuntu 24.04, Ubuntu 26.04 и Debian 13, файлы rpm — для Fedora 44. Положите нужные
 файлы в пустой каталог и установите их оттуда; FFmpeg, загрузчик Vulkan и остальные
@@ -99,6 +99,10 @@ sudo dnf install ./wallarium*.rpm     # Fedora
   sudo dnf swap ffmpeg-free ffmpeg --allowerasing
   ```
 
+**В GNOME** до первого запуска сделайте ещё один шаг, иначе обои не появятся: выйдите из сеанса и войдите
+снова, чтобы GNOME нашёл расширение Wallarium, и включите его командой
+`gnome-extensions enable wallarium@wallarium.github.io` ([подробнее о GNOME](#gnome)).
+
 Дальше — [Первый запуск](#первый-запуск).
 
 ## Архив релиза (Ubuntu, Debian, Fedora, Arch)
@@ -125,10 +129,10 @@ cd wallarium-0.1.0-x86_64-linux
 ```
 
 Установщик работает в домашнем каталоге без прав root. Для установки требуется абсолютный
-`XDG_RUNTIME_DIR`. Сначала установщик проверяет системные зависимости и перечисляет всё,
-чего не хватает, а затем:
+`XDG_RUNTIME_DIR`. Ему нужен `python3`, а для браузерной среды — `bzip2` и `curl` или `wget`. Сначала
+установщик проверяет их и остальные системные зависимости и перечисляет всё, чего не хватает, а затем:
 
-- скачивает браузерную среду CEF 135.0.17 для веб-обоев (около 370 МБ), проверяет её SHA-256 и
+- скачивает браузерную среду CEF 158.0.7 для веб-обоев (около 340 МБ), проверяет её SHA-256 и
   распаковывает в `~/.local/share/wallarium/runtime/` (пропустить — `--no-cef`);
 - кладёт движок и вспомогательные программы в каталог с номером версии внутри
   `~/.local/opt/wallarium/releases/`;
@@ -141,33 +145,39 @@ cd wallarium-0.1.0-x86_64-linux
 - в сеансе Wayland запускает службу и трей (`--no-start` это пропускает;
   `--niri-autostart` также добавляет трей в конфигурацию niri).
 
+Если обои, которые стояли раньше, не могут запуститься (их папка удалена или веб-обои недоступны),
+установка всё равно доводится до конца, а в конце названы монитор и причина.
+
+**В GNOME** после первой установки выйдите из сеанса и войдите снова, затем включите расширение командой
+`gnome-extensions enable wallarium@wallarium.github.io` ([подробнее о GNOME](#gnome)).
+
 `./install.sh --help` перечисляет все параметры. Убедитесь, что `~/.local/bin` есть в `PATH`,
 или вызывайте запускатель по полному пути.
 
 ## Веб-обои: среда CEF
 
 Сцены и видео работают и без неё. Веб-обои работают в Chromium Embedded Framework, причём нужна
-именно версия **CEF 135.0.17** (системный пакет `cef` вашего дистрибутива — другой версии и не
+именно версия **CEF 158.0.7** (системный пакет `cef` вашего дистрибутива — другой версии и не
 подойдёт). Если среды нет, окно выбора помечает веб-обои как недоступные и объясняет почему.
 
 - **AUR:** установите необязательный пакет со средой CEF, который pacman предлагает для
   `wallarium-bin` или `wallarium-git`.
-- **deb и rpm:** установите пакет `wallarium-cef135`.
+- **deb и rpm:** установите пакет `wallarium-cef158`.
 - **Архив релиза:** `install.sh` ставит её, если вы не передали `--no-cef`; чтобы добавить её
   позже, запустите его ещё раз без этого флага (`--cef-archive FILE` берёт уже скачанный архив).
   Вручную её стоит ставить, только если нужно своё расположение:
 
-  1. Скачайте `cef_binary_135.0.17+gcbc1c5b+chromium-135.0.7049.52_linux64_minimal.tar.bz2` с
-     <https://cef-builds.spotifycdn.com/index.html> (Linux 64-bit, версия 135.0.17, «Minimal
+  1. Скачайте `cef_binary_158.0.7+g8900448+chromium-158.0.8127.108_linux64_minimal.tar.bz2` с
+     <https://cef-builds.spotifycdn.com/index.html> (Linux 64-bit, версия 158.0.7, «Minimal
      Distribution»).
-  2. Скопируйте файлы среды в один плоский каталог, например `~/.local/opt/wallarium/cef135`:
+  2. Скопируйте файлы среды в один плоский каталог, например `~/.local/opt/wallarium/cef158`:
 
      ```sh
-     D=~/.local/opt/wallarium/cef135
-     tar -xjf cef_binary_135.0.17*_linux64_minimal.tar.bz2
-     cd cef_binary_135.0.17*_linux64_minimal
+     D=~/.local/opt/wallarium/cef158
+     tar -xjf cef_binary_158.0.7*_linux64_minimal.tar.bz2
+     cd cef_binary_158.0.7*_linux64_minimal
      mkdir -p "$D/locales"
-     cp Release/libcef.so Release/libEGL.so Release/libGLESv2.so Release/libvk_swiftshader.so \
+     cp Release/libcef.so Release/libvk_swiftshader.so \
         Release/v8_context_snapshot.bin Release/vk_swiftshader_icd.json \
         Resources/icudtl.dat Resources/resources.pak \
         Resources/chrome_100_percent.pak Resources/chrome_200_percent.pak "$D/"
@@ -178,7 +188,7 @@ cd wallarium-0.1.0-x86_64-linux
      Копируйте настоящие файлы, а не символические ссылки, и оставьте каталог доступным для записи
      только вам: Wallarium отказывается от среды, которую мог бы изменить кто-то другой.
   3. Добавьте каталог в `~/.local/share/wallarium/install.json` как `"cef_runtime"` (абсолютный
-     путь, например `"cef_runtime": "/home/you/.local/opt/wallarium/cef135"`) и перезапустите
+     путь, например `"cef_runtime": "/home/you/.local/opt/wallarium/cef158"`) и перезапустите
      службу: `systemctl --user restart wallarium.service`.
 
 Веб-обоям также нужен дистрибутив с объединённым `/usr` (`/bin`, `/lib` и `/sbin` — ссылки
@@ -329,7 +339,8 @@ Plasma рисует на рабочем столе свою картинку, з
 обоев **Wallarium** (его добавляют установщик и пакеты; сделайте это один раз для каждого монитора и каждой
 комнаты). При первом выборе этого типа окно настроек рабочего стола закроется само, выбор
 сохраняется. При любом другом типе обои закрывают значки, и окно выбора говорит об этом на странице
-мониторов. Пока Wallarium не запущен, рабочий стол с типом Wallarium чёрный. Перед удалением
+мониторов. Если обои при этом реагируют на мышь, они забирают и правый щелчок: меню рабочего стола не
+открывается. Тогда выберите тип в **«Параметры системы» → «Обои»**. Пока Wallarium не запущен, рабочий стол с типом Wallarium чёрный. Перед удалением
 Wallarium выберите другой тип.
 
 ### GNOME
@@ -347,8 +358,8 @@ Wallarium выберите другой тип.
 
 1. Один раз выйдите из сеанса и войдите снова: новые расширения GNOME находит только при входе. То
    же нужно после обновления, которое меняет расширение.
-2. Включите его в приложении «Расширения» или командой
-   `gnome-extensions enable wallarium@wallarium.github.io`.
+2. Включите его в терминале командой `gnome-extensions enable wallarium@wallarium.github.io` или в
+   приложении «Расширения», если оно есть (в Ubuntu по умолчанию его нет).
 3. Запустите службу командой `wallarium-session start` и выберите обои.
 4. Чтобы служба стартовала вместе с сеансом, создайте
    `~/.config/autostart/wallarium-gnome.desktop` (замените `/home/you`; у пакетов AUR, deb и rpm путь —
@@ -362,6 +373,11 @@ Wallarium выберите другой тип.
    OnlyShowIn=GNOME;
    NoDisplay=true
    ```
+
+5. Если нужен значок в трее, создайте рядом `wallarium-gnome-tray.desktop` с теми же строками,
+   `Name=Wallarium tray` и `Exec=/home/you/.local/bin/wallarium-tray --wait-for-host 30` (у пакетов —
+   `/usr/bin/wallarium-tray`). GNOME показывает значки в трее только с расширением «AppIndicator and
+   KStatusNotifierItem Support»; в Ubuntu оно включено сразу.
 
 Значки рабочего стола остаются над обоями. Если они включены, как в Ubuntu, обои не реагируют на
 мышь. Без значков реагируют, но тогда обои, которым нужна мышь, забирают и правый щелчок: меню
@@ -388,12 +404,16 @@ NoDisplay=true
 
 ## Обновление
 
-- **AUR:** обновляйте как обычно (пересоберите пакет из нового рецепта: `makepkg -si`).
+- **AUR:** обновляйте как обычно (пересоберите пакет из нового рецепта: `makepkg -si`). Wallarium 0.1.0
+  работает с более новой браузерной средой: для веб-обоев установите `wallarium-cef158-bin`. Старый
+  `wallarium-cef135-bin` остаётся в системе, но больше не нужен; удалите его командой
+  `sudo pacman -R wallarium-cef135-bin`.
 - **deb и rpm:** остановите службу (`systemctl --user stop wallarium.service`), установите новые файлы
   той же командой, что и в первый раз, и снова запустите службу: `wallarium-session start`.
 - **Архив релиза:** скачайте новый архив и запустите его `install.sh`. Он остановит работающую
   службу, переключится на новую версию, оставит предыдущую рядом и снова запустит службу, если
-  она работала.
+  она работала. Чтобы вернуться, запустите `install.sh` предыдущего архива. Браузерная среда прежней
+  версии удаляется, когда ею не пользуется ни одна из двух оставленных версий.
 
 Миграций между версиями нет: если формат сохранённого состояния изменился, старый файл
 откладывается как `<name>.old-v<N>`, служба стартует с чистого листа, и обои нужно выбрать заново.
@@ -404,8 +424,8 @@ NoDisplay=true
 1. Остановите службу: `systemctl --user stop wallarium.service` — и уберите добавленные строки
    автозапуска.
 2. **AUR:** `sudo pacman -R wallarium-bin` (или `wallarium-git`).
-   **deb:** `sudo apt purge wallarium wallarium-cef135`.
-   **rpm:** `sudo dnf remove wallarium wallarium-cef135`.
+   **deb:** `sudo apt purge wallarium wallarium-cef158`.
+   **rpm:** `sudo dnf remove wallarium wallarium-cef158`.
    **Архив релиза:** запустите `./uninstall.sh` из архива. Он остановит службу и удалит выпуски,
    запускатель, юнит, runtime-хранилище, пункты меню, значки и среду CEF. Ваши настройки
    и сохранённые обои останутся. `./uninstall.sh --purge` удалит и их.
@@ -433,6 +453,6 @@ python3 tools/package.py gui-bundle --release-dir "$REL" \
 python3 tools/package.py gui-install --release-dir "$REL"
 ```
 
-Чтобы включить веб-обои, добавьте к `engine-install` `--cef-runtime /absolute/path/to/cef135`
+Чтобы включить веб-обои, добавьте к `engine-install` `--cef-runtime /absolute/path/to/cef158`
 (как устроен каталог, см. [Среда CEF](#веб-обои-среда-cef)). Для более новой сборки снова
 запустите `engine-install` с новым именем `--release-dir`; `gui-uninstall` убирает пункты меню.

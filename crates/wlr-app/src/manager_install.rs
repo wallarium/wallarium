@@ -7,7 +7,8 @@
 //! platform decision `packaging/system-install-json` (the user's file whole, else the system one; never
 //! merged), and admits each path by the trust rules of `wlr-host-env`
 //! (decision `platform/trusted-external-tool`, `verify_owned`). A kind whose paths are missing or refused
-//! is unavailable: its assignments are refused `preflight-failed` with the
+//! is unavailable, and so is Web with a runtime of another CEF build (decision
+//! `packaging/cef-build-checked-at-admission`): its assignments are refused `preflight-failed` with the
 //! reason, and `status.installation` names the code and the file. Video is
 //! always available: the decode helper (`workers.video_hwdec`, decision
 //! `video/vaapi-helper-install-binary`) is optional, and without it Video
@@ -21,6 +22,9 @@
 //! not tried (decision `packaging/manager-install-error-codes`).
 
 use std::path::{Path, PathBuf};
+
+#[path = "manager_cef_runtime.rs"]
+mod cef_runtime;
 
 use crate::shader_cache::WorkerIdentity;
 use anyhow::{Context, Result, ensure};
@@ -108,12 +112,16 @@ impl Installation {
             })
         });
         let web = executable("workers.cef_helper", workers.cef_helper()).and_then(|helper| {
-            let runtime = record.cef_runtime().ok_or_else(|| Unavailable {
-                code: UnavailableCode::PathMissing,
-                reason: format!("{file}: no cef_runtime"),
+            let runtime = record.cef_runtime().ok_or_else(|| {
+                needs_cef(Unavailable {
+                    code: UnavailableCode::PathMissing,
+                    reason: format!("{file}: no cef_runtime"),
+                })
             })?;
             TrustedExecutable::verify_owned_directory(runtime, uid)
-                .map_err(|error| refused(&file, "cef_runtime", &error))?;
+                .map_err(|error| refused(&file, "cef_runtime", &error))
+                .and_then(|_| cef_build(&file, runtime))
+                .map_err(needs_cef)?;
             Ok(WebPaths {
                 helper,
                 runtime: runtime.to_owned(),
@@ -389,6 +397,38 @@ fn refused(file: &impl std::fmt::Display, key: &str, error: &SysError) -> Unavai
     }
 }
 
+/// Refuses a runtime of another CEF build: the browser helper would stop at its start.
+fn cef_build(file: &impl std::fmt::Display, runtime: &Path) -> Result<(), Unavailable> {
+    let library = format!("{file}: cef_runtime: {}/libcef.so", runtime.display());
+    match cef_runtime::is_expected(runtime) {
+        Ok(true) => Ok(()),
+        Ok(false) => Err(Unavailable {
+            code: UnavailableCode::WrongVersion,
+            reason: format!("{library} is another version"),
+        }),
+        Err(error) => Err(Unavailable {
+            code: if error.kind() == std::io::ErrorKind::NotFound {
+                UnavailableCode::NotFound
+            } else {
+                UnavailableCode::Untrusted
+            },
+            reason: format!("{library}: {error}"),
+        }),
+    }
+}
+
+/// Adds which browser runtime to install.
+fn needs_cef(why: Unavailable) -> Unavailable {
+    Unavailable {
+        reason: format!(
+            "{}; Web wallpapers need the CEF {} runtime",
+            why.reason,
+            cef_runtime::VERSION
+        ),
+        ..why
+    }
+}
+
 fn kind_name(kind: ProjectKind) -> &'static str {
     match kind {
         ProjectKind::Scene => "scene",
@@ -405,6 +445,7 @@ fn code_name(code: UnavailableCode) -> &'static str {
         UnavailableCode::PathMissing => "path-missing",
         UnavailableCode::NotFound => "not-found",
         UnavailableCode::Untrusted => "untrusted",
+        UnavailableCode::WrongVersion => "wrong-version",
     }
 }
 

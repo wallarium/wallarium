@@ -6,17 +6,19 @@
 #   ~/.local/share/wallarium/install.json       paths the manager, picker and tray read
 #   ~/.local/share/plasma/wallpapers/...        wallpaper type for KDE Plasma
 #   ~/.local/share/gnome-shell/extensions/wallarium@wallarium.github.io   only where GNOME Shell is installed
-#   ~/.local/share/wallarium/runtime/cef135-*   browser runtime for Web wallpapers (unless --no-cef)
+#   ~/.local/share/wallarium/runtime/cef158-*   browser runtime for Web wallpapers (unless --no-cef)
 # Running it again, from this or a newer archive, updates the installation.
 set -eu
 # The engine runs programs only from directories nobody else can write to; Ubuntu's default umask is 002.
 umask 022
 
-CEF_VERSION=135.0.17
-CEF_DIST=cef_binary_135.0.17+gcbc1c5b+chromium-135.0.7049.52_linux64_minimal
-CEF_URL=https://cef-builds.spotifycdn.com/cef_binary_135.0.17%2Bgcbc1c5b%2Bchromium-135.0.7049.52_linux64_minimal.tar.bz2
-CEF_SHA256=24ac1980e62be7b1aea2c337d6bd4bc770dccd8b37e47c6db94b397f13ec4dc6
+CEF_VERSION=158.0.7
+CEF_DIST=cef_binary_158.0.7+g8900448+chromium-158.0.8127.108_linux64_minimal
+CEF_URL=https://cef-builds.spotifycdn.com/cef_binary_158.0.7%2Bg8900448%2Bchromium-158.0.8127.108_linux64_minimal.tar.bz2
+CEF_SHA256=c3000d1c405d083ecc8607908a1c211a1ea069c208a129de32d1fdf462381085
 CEF_MARKER=.wallarium-cef-sha256
+# The browser runtime of releases before 0.1.0, which do not name it in release-info.json.
+CEF_BEFORE_0_1_0=135.0.17
 UNIT=wallarium.service
 GNOME_EXTENSION=wallarium@wallarium.github.io
 GUI_LINKS='wallarium wallarium-picker wallarium-tray'
@@ -69,7 +71,7 @@ config_home=${XDG_CONFIG_HOME:-}
 case $config_home in /*) ;; *) config_home=$HOME/.config ;; esac
 here=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd -P)
 releases=$HOME/.local/opt/wallarium/releases
-cef_dir=$data_home/wallarium/runtime/cef135-$CEF_VERSION
+cef_dir=$data_home/wallarium/runtime/cef158-$CEF_VERSION
 bin_dir=$HOME/.local/bin
 launcher=$bin_dir/wallarium-session
 
@@ -238,7 +240,7 @@ install_cef() {
 	archive=$cef_archive
 	if [ -z "$archive" ]; then
 		archive=$work/cef.tar.bz2
-		say "downloading CEF $CEF_VERSION (about 370 MB): $CEF_URL"
+		say "downloading CEF $CEF_VERSION (about 340 MB): $CEF_URL"
 		if command -v curl >/dev/null 2>&1; then
 			# A server that stops sending must not hold the installer for ever.
 			curl -fL --retry 3 --connect-timeout 30 --speed-limit 1024 --speed-time 60 -o "$archive" "$CEF_URL" || die "CEF download failed"
@@ -261,7 +263,7 @@ install_cef() {
 	mkdir -m 0700 "$stage" "$stage/locales"
 	# What CEF loads, flat and without symlinks. chrome-sandbox is left out: the engine confines
 	# CEF with bubblewrap.
-	for file in Release/libcef.so Release/libEGL.so Release/libGLESv2.so Release/libvk_swiftshader.so; do
+	for file in Release/libcef.so Release/libvk_swiftshader.so; do
 		cp "$from/$file" "$stage/" && chmod 0755 "$stage/$(basename "$file")"
 	done
 	for file in Release/v8_context_snapshot.bin Release/vk_swiftshader_icd.json Resources/icudtl.dat \
@@ -269,10 +271,10 @@ install_cef() {
 		LICENSE.txt CREDITS.html; do
 		cp "$from/$file" "$stage/" && chmod 0644 "$stage/$(basename "$file")"
 	done
-	# The upstream libraries carry about 1.3 GB of debug info; drop it when binutils is there.
+	# The upstream libraries carry about 1.2 GB of symbols; drop it when binutils is there.
 	if command -v strip >/dev/null 2>&1; then
-		for file in libcef.so libEGL.so libGLESv2.so libvk_swiftshader.so; do
-			strip --strip-debug "$stage/$file" || warn "strip --strip-debug $file failed; kept as it is"
+		for file in libcef.so libvk_swiftshader.so; do
+			strip --strip-unneeded "$stage/$file" || warn "strip --strip-unneeded $file failed; kept as it is"
 		done
 	fi
 	cp "$from"/Resources/locales/*.pak "$stage/locales/"
@@ -328,19 +330,15 @@ install_release() {
 	say "unpacked release $release_id: $release"
 }
 
-# The release directory the installed launcher runs, if any.
-launcher_release() {
-	[ -f "$launcher" ] || return 0
-	engine=$(sed -n "s/^engine='\(.*\)'$/\1/p" "$launcher")
-	case $engine in */bin/wallarium) printf '%s\n' "${engine%/bin/wallarium}" ;; esac
-}
-
 # ---------------------------------------------------------------- steps
 
 [ "$with_cef" = 0 ] || install_cef
 install_release
 own_dir "$bin_dir"
-previous=$(launcher_release)
+# The last release whose installation reached its end, as gui-install recorded it: the one to go back
+# to. The launcher may name a later release that never came up.
+completed=$("$python" -I -c 'import json, sys; print(json.load(open(sys.argv[1]))["release"])' \
+	"$data_home/wallarium/gui-install.json" 2>/dev/null || true)
 installer=$release/share/installer/package.py
 
 engine_start=$start
@@ -373,15 +371,8 @@ set -- engine-install --release-dir "$release"
 [ "$with_cef" = 0 ] || set -- "$@" --cef-runtime "$cef_dir"
 [ "$engine_start" = 0 ] || set -- "$@" --start
 if ! "$python" -I -B "$installer" "$@" 2>"$work/engine.err"; then
-	if [ "$previous" = "$release" ] && grep -q 'is already the installed release' "$work/engine.err"; then
-		say "engine: release $release_id is already installed"
-		if [ "$engine_start" = 1 ] && ! "$sysctl" --user is-active --quiet "$UNIT"; then
-			"$sysctl" --user start "$UNIT" || die "systemctl --user start $UNIT failed; see journalctl --user -u $UNIT -b"
-		fi
-	else
-		cat "$work/engine.err" >&2
-		die "engine-install failed"
-	fi
+	cat "$work/engine.err" >&2
+	die "engine-install failed"
 fi
 
 set -- gui-install --release-dir "$release"
@@ -415,20 +406,41 @@ if command -v gnome-shell >/dev/null 2>&1; then
 	fi
 fi
 
-# Keep this release and the one it replaced.
-for dir in "$releases"/*; do
-	{ [ -d "$dir" ] && [ -f "$dir/release-info.json" ]; } || continue
-	{ [ "$dir" = "$release" ] || [ "$dir" = "$previous" ]; } && continue
-	rm -rf "$dir"
-	say "removed old release $dir"
-done
+# Keep this release and the last one installed completely before it. Without a record of that one, or
+# when this release is installed again, it is not known which of the others to keep: all of them stay.
+if [ -n "$completed" ] && [ "$completed" != "$release" ] && [ -f "$completed/release-info.json" ]; then
+	for dir in "$releases"/*; do
+		{ [ -d "$dir" ] && [ -f "$dir/release-info.json" ]; } || continue
+		{ [ "$dir" = "$release" ] || [ "$dir" = "$completed" ]; } && continue
+		rm -rf "$dir"
+		say "removed old release $dir"
+	done
+fi
+
+# Browser runtimes no remaining release works with. The one of the previous release stays, so that
+# going back to it needs no download.
+remove_partial_runtimes "$data_home/wallarium/runtime"
+if "$python" -I -B - "$releases" "$CEF_BEFORE_0_1_0" >"$work/needed-cef" <<'EOF'
+import json, pathlib, sys
+for path in pathlib.Path(sys.argv[1]).glob("*/release-info.json"):
+    print(json.loads(path.read_text("utf-8")).get("cef", sys.argv[2]))
+EOF
+then
+	for dir in "$data_home"/wallarium/runtime/cef[0-9]*-*; do
+		if [ -f "$dir/$CEF_MARKER" ] && ! grep -qxF -- "${dir##*-}" "$work/needed-cef"; then
+			remove_runtime "$dir"
+		fi
+	done
+else
+	warn "a release-info.json in $releases cannot be read; no browser runtime was removed"
+fi
 
 say ""
 say "Wallarium $release_id installed:"
 say "  release   $release"
 say "  launcher  $launcher"
 say "  unit      $config_home/systemd/user/$UNIT (not enabled)"
-if [ "$with_cef" = 1 ]; then say "  browser   $cef_dir"; else say "  browser   none (--no-cef): Web wallpapers are unavailable"; fi
+if [ "$with_cef" = 1 ]; then say "  browser   $cef_dir"; else say "  browser   not changed (--no-cef): Web wallpapers work only with CEF $CEF_VERSION"; fi
 say "Start the service from your graphical session: wallarium-session start"
 case ":${XDG_CURRENT_DESKTOP:-}:" in
 *:niri:*) say "  at login, in the niri config: spawn-at-startup \"wallarium-session\" \"start\"" ;;
@@ -448,4 +460,9 @@ if [ -n "$gnome" ]; then
 fi
 say "Choose wallpapers in Wallarium from the applications menu (wallarium-picker)."
 say "Remove: ./uninstall.sh"
+# Wallpapers that are not shown, with what to do; the installation itself is complete.
+if [ -s "$work/engine.err" ]; then
+	cat "$work/engine.err" >&2
+	[ -z "$notes" ] || printf 'The system check before the installation found:%s\n' "$notes" >&2
+fi
 case ":$PATH:" in *":$bin_dir:"*) ;; *) warn "$bin_dir is not in PATH; add it to run wallarium-session, wallarium-picker and wallarium-tray by name" ;; esac

@@ -168,7 +168,7 @@ fn gpu_equal(gpu: &Gpu, renderer: &mut FrameRenderer, frame: &OwnedPaint) {
     }
 }
 #[test]
-#[ignore = "requires the pinned CEF135 runtime (WLR_CEF_RUNTIME), the matched wlr-cef-helper and a Vulkan GPU"]
+#[ignore = "requires the pinned CEF158 runtime (WLR_CEF_RUNTIME), the matched wlr-cef-helper and a Vulkan GPU"]
 fn resolved_png_callback_url_and_bool_update_retain_authored_pixels() {
     let gpu = Gpu::new(Gpu::instance(), None).unwrap();
     let mut renderer = FrameRenderer::new(&gpu, wgpu::TextureFormat::Rgba8Unorm).unwrap();
@@ -258,7 +258,7 @@ fn uniform_ready_revision(
     }
 }
 #[test]
-#[ignore = "requires the pinned CEF135 runtime (WLR_CEF_RUNTIME), the matched wlr-cef-helper and a Vulkan GPU"]
+#[ignore = "requires the pinned CEF158 runtime (WLR_CEF_RUNTIME), the matched wlr-cef-helper and a Vulkan GPU"]
 fn exact_file_prefix_image_aliases_load_and_plain_descriptor_stays_native() {
     let gpu = Gpu::new(Gpu::instance(), None).unwrap();
     let mut renderer = FrameRenderer::new(&gpu, wgpu::TextureFormat::Rgba8Unorm).unwrap();
@@ -394,7 +394,7 @@ fn jpeg_authored(session: &mut CefInstance, flag: bool, after_document: u64) -> 
     }
 }
 #[test]
-#[ignore = "requires the pinned CEF135 runtime (WLR_CEF_RUNTIME), the matched wlr-cef-helper and a Vulkan GPU"]
+#[ignore = "requires the pinned CEF158 runtime (WLR_CEF_RUNTIME), the matched wlr-cef-helper and a Vulkan GPU"]
 fn resolved_jpeg_pattern_pixels_literal_marker_and_actual_same_origin_reload() {
     let fixture = Fixture::new();
     let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/preset-imports");
@@ -431,7 +431,7 @@ fn resolved_jpeg_pattern_pixels_literal_marker_and_actual_same_origin_reload() {
 }
 
 #[test]
-#[ignore = "requires the pinned CEF135 runtime (WLR_CEF_RUNTIME), the matched wlr-cef-helper and a Vulkan GPU"]
+#[ignore = "requires the pinned CEF158 runtime (WLR_CEF_RUNTIME), the matched wlr-cef-helper and a Vulkan GPU"]
 fn exact_imported_image_set_attribute_aliases_preserve_native_dom_semantics() {
     let gpu = Gpu::new(Gpu::instance(), None).unwrap();
     let mut renderer = FrameRenderer::new(&gpu, wgpu::TextureFormat::Rgba8Unorm).unwrap();
@@ -495,7 +495,7 @@ fn exact_imported_image_set_attribute_aliases_preserve_native_dom_semantics() {
 }
 
 #[test]
-#[ignore = "requires the pinned CEF135 runtime (WLR_CEF_RUNTIME), the matched wlr-cef-helper and a Vulkan GPU"]
+#[ignore = "requires the pinned CEF158 runtime (WLR_CEF_RUNTIME), the matched wlr-cef-helper and a Vulkan GPU"]
 fn same_origin_fetch_and_xhr_deliver_json_and_deny_foreign_connect() {
     let fixture = Fixture::new();
     let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/preset-imports");

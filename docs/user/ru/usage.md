@@ -182,7 +182,7 @@ wallarium preview "$P" --assets "$A" $WORKERS \
 - `--fps 1..240` — верхняя граница; `--fit cover|contain|stretch`; `--playback-rate 0.25..4`.
 - `--audio-volume 0..100` (по умолчанию звук выключен), `--mute`, `--audio-source default-monitor`.
 - `--pointer on|off` включает или выключает ввод мыши.
-- Веб-обоям нужны `--web-helper $BIN/wlr-cef-helper --web-runtime /path/to/cef135`; предпросмотр
+- Веб-обоям нужны `--web-helper $BIN/wlr-cef-helper --web-runtime /path/to/cef158`; предпросмотр
   веб-обоев длится не больше 20 с.
 - Видео-обои декодируются на видеокарте с `--video-hwdec $BIN/wlr-video-hwdec`
   (`preview`, `background`); без него — на CPU. `capture` всегда декодирует на CPU.

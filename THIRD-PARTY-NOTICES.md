@@ -10,7 +10,7 @@ uses the third-party material listed below, each under its own licence.
 - Licence: BSD-3-Clause. Copyright (c) 2008-2020 Marshall A. Greenblatt. Portions
   Copyright (c) 2006-2009 Google Inc.
 - The CEF runtime (`libcef.so` and its resources) is not part of this repository. It is
-  installed separately (for example by the `packaging/aur/wallarium-cef135-bin` recipe)
+  installed separately (for example by the `packaging/aur/wallarium-cef158-bin` recipe)
   together with its own `LICENSE.txt` (BSD-3-Clause) and Chromium `CREDITS.html`.
 
 ## DejaVu Sans font

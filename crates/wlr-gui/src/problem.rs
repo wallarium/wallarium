@@ -71,7 +71,7 @@ pub fn what(key: ErrorKey) -> &'static str {
         ErrorKey::AudioDisabled => tr!("Sound kept failing, so the wallpaper plays without sound."),
         ErrorKey::AudioFailed => tr!("Sound failed, and the wallpaper could not go on without it."),
         ErrorKey::RestoreFailed => {
-            tr!("The wallpaper service could not restore the saved wallpapers at start-up.")
+            tr!("This monitor's saved wallpaper could not be opened; its folder may be gone.")
         }
         ErrorKey::DesktopPolicyFailed => {
             tr!("The wallpaper service could not apply the desktop settings.")

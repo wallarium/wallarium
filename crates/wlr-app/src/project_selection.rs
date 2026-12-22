@@ -94,7 +94,7 @@ pub(crate) fn resolve(
         validate(id, root.to_str().context("dependency root is not UTF-8")?)?;
     }
     wlr_content::resolve_project(selected, dependencies)
-        .context("resolving selected local wallpaper")
+        .with_context(|| format!("wallpaper {}", selected.display()))
 }
 
 /// Resolves an optional explicit preset over `selected` (see
@@ -115,8 +115,13 @@ pub(crate) fn resolve_with_preset(
     for (id, root) in dependencies {
         validate(id, root.to_str().context("dependency root is not UTF-8")?)?;
     }
-    wlr_content::resolve_project_with_preset(selected, preset, dependencies)
-        .context("resolving selected preset over the selected wallpaper")
+    wlr_content::resolve_project_with_preset(selected, preset, dependencies).with_context(|| {
+        format!(
+            "preset {} over wallpaper {}",
+            preset.display(),
+            selected.display()
+        )
+    })
 }
 
 /// Resolves a saved assignment: project, preset, dependencies and user values.

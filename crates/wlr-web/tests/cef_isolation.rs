@@ -78,7 +78,7 @@ fn helper() -> PathBuf {
 fn runtime() -> PathBuf {
     std::env::var_os("WLR_CEF_RUNTIME")
         .map(PathBuf::from)
-        .expect("set WLR_CEF_RUNTIME to the exact installed CEF135 runtime directory")
+        .expect("set WLR_CEF_RUNTIME to the exact installed CEF158 runtime directory")
 }
 
 fn frame(session: &mut CefInstance, until: Instant) -> wlr_web::OwnedPaint {
@@ -101,7 +101,7 @@ fn frame(session: &mut CefInstance, until: Instant) -> wlr_web::OwnedPaint {
 }
 
 #[test]
-#[ignore = "requires exact installed CEF135 runtime and sandbox, explicit WLR_CEF_RUNTIME"]
+#[ignore = "requires exact installed CEF158 runtime and sandbox, explicit WLR_CEF_RUNTIME"]
 fn network_host_files_and_popup_access_are_denied() {
     let directory = Directory::new();
     let project = directory.0.join("project");

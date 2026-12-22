@@ -21,7 +21,7 @@ use super::refs::Ref;
 use crate::WebError;
 use crate::cef_damage::Damage;
 use crate::cef_frames::{GpuPaint, Pixels};
-use crate::cef_gpu_frames::{self, CopyFault, CopyOutcome, RejectReason, Request};
+use crate::cef_gpu_frames::{self, CopyFault, CopyOutcome, FrameModifiers, RejectReason, Request};
 use crate::cef_http::AssetServer;
 use crate::cef_ipc::{self, Header, InstanceControl, MAX_FRAME_BYTES, Route, ViewControl};
 use crate::cef_metrics::{UiPhase, UiPhases};
@@ -128,7 +128,10 @@ impl SpectrumBridge {
 }
 
 const HASH: &str = "5b7c2284ed2542cf6212981d62ca9122fb2a4e88";
-const COMMIT: &str = "cbc1c5b766aec457ec3a565ea4c738bfc6066564";
+const COMMIT: &str = "89004482e7003e635a6178275ac8c294c1512103";
+/// `cef_version_info` of the one admitted build: CEF major, minor, patch and
+/// commit number, then Chromium major, minor, build and patch.
+const VERSION: [i32; 8] = [158, 0, 7, 3749, 158, 0, 8127, 108];
 const CALLBACK_DRAIN_TIMEOUT: Duration = Duration::from_millis(10);
 
 // Aborting on unwind is intentional: CEF may retain callbacks/native threads. This
@@ -150,7 +153,7 @@ struct UnloadSentinel {
 impl Drop for UnloadSentinel {
     fn drop(&mut self) {
         if self.enabled {
-            diagnostic(format_args!("CEF135: library-unload sentinel dropped"));
+            diagnostic(format_args!("CEF158: library-unload sentinel dropped"));
         }
     }
 }
@@ -369,6 +372,7 @@ impl SpectrumTrace {
 #[derive(Debug)]
 struct GpuCapture {
     socket: File,
+    modifiers: FrameModifiers,
     fault_output: File,
     rejected: AtomicU64,
     reject_streak: Mutex<RejectStreak>,
@@ -1375,7 +1379,7 @@ fn startup_published(view: &View, sequence: u64) -> Option<u64> {
         .readiness
         .lock()
         .unwrap_or_else(|_| std::process::abort())
-        .published(sequence, super::readiness::now());
+        .published(sequence);
     if !ready {
         return None;
     }
@@ -1621,23 +1625,30 @@ unsafe extern "C" fn capture_result(
         )
         .map(|view| view.physical_size())
         .unwrap_or_else(|_| std::process::abort());
-        let mut bytes = view
-            .pool
-            .lock()
-            .unwrap_or_else(|_| std::process::abort())
-            .free
-            .pop();
-        let Some(mut bytes) = bytes.take() else {
-            view.readiness
-                .lock()
-                .unwrap_or_else(|_| std::process::abort())
-                .fail("CEF startup capture has no bounded pixel buffer");
-            return;
-        };
         // SAFETY: CEF documents size readable result bytes until callback return;
         // null and the independent JSON/base64/PNG cap were checked above.
         let json = unsafe { std::slice::from_raw_parts(result.cast::<u8>(), size) };
-        let decoded = super::readiness::decode_result(json, extent, &mut bytes);
+        // Only the Seed's pixels become a frame; the other captures are checked for
+        // their extent alone.
+        let mut bytes = None;
+        let decoded = if request.capture == Capture::Seed {
+            let buffer = view
+                .pool
+                .lock()
+                .unwrap_or_else(|_| std::process::abort())
+                .free
+                .pop();
+            let Some(buffer) = buffer else {
+                view.readiness
+                    .lock()
+                    .unwrap_or_else(|_| std::process::abort())
+                    .fail("CEF startup capture has no bounded pixel buffer");
+                return;
+            };
+            super::readiness::decode_result(json, extent, bytes.insert(buffer))
+        } else {
+            super::readiness::screenshot(json, extent).map(drop)
+        };
         let mut pool = view.pool.lock().unwrap_or_else(|_| std::process::abort());
         let mut readiness = view
             .readiness
@@ -1645,7 +1656,7 @@ unsafe extern "C" fn capture_result(
             .unwrap_or_else(|_| std::process::abort());
         let now = super::readiness::now();
         if let Err(error) = decoded {
-            pool.free.push(bytes);
+            pool.free.extend(bytes);
             if readiness.capture_decode_failed(id, error, now)
                 && let Some(paint) = pool.held.take()
             {
@@ -1656,11 +1667,11 @@ unsafe extern "C" fn capture_result(
         }
         readiness.check_deadline(now);
         if readiness.expected(id) != Some(request) {
-            pool.free.push(bytes);
+            pool.free.extend(bytes);
             return;
         }
-        match request.capture {
-            Capture::Seed => {
+        match bytes {
+            Some(bytes) => {
                 let [width, height] = extent;
                 let sequence = view.sequence.fetch_add(1, Ordering::Relaxed) + 1;
                 let paint = Paint {
@@ -1692,11 +1703,10 @@ unsafe extern "C" fn capture_result(
                 pool.damage = crate::cef_damage::Damage::Full;
                 readiness.seed_queued(id, sequence);
             }
-            Capture::Drain => {
+            None => {
                 // Q's PNG is validation-only. Using it as the base would place it
                 // ahead of possibly queued OnPaint callbacks again. Use the held
-                // Draw or request one if the copy was skipped.
-                pool.free.push(bytes);
+                // Draw or request one if none was held.
                 complete_startup_drain(view, &mut pool, &mut readiness, id);
             }
         }
@@ -1839,7 +1849,7 @@ unsafe extern "C" fn on_paint(
             };
             let (damage, area) = if dirty_count > 0 && dirty_count <= 256 && !dirty_rects.is_null()
             {
-                // SAFETY: CEF135 supplies dirty_count readable cef_rect_t entries until
+                // SAFETY: CEF158 supplies dirty_count readable cef_rect_t entries until
                 // OnPaint returns. Count is bounded before creating this borrowed slice.
                 let rects = unsafe { std::slice::from_raw_parts(dirty_rects, dirty_count) };
                 let values = || rects.iter().map(|r| [r.x, r.y, r.width, r.height]);
@@ -1857,7 +1867,7 @@ unsafe extern "C" fn on_paint(
             };
             bytes.resize(length, 0);
             let measured = view.process.transfer_trace.then(Instant::now);
-            // SAFETY: CEF135 supplies width*height*4 readable BGRA bytes for PET_VIEW
+            // SAFETY: CEF158 supplies width*height*4 readable BGRA bytes for PET_VIEW
             // until return. The extent and byte count were bounded before this copy.
             bytes.copy_from_slice(unsafe {
                 std::slice::from_raw_parts(buffer.cast::<u8>(), length)
@@ -1898,7 +1908,7 @@ unsafe extern "C" fn on_accelerated_paint(
             reject(RejectReason::View);
             return;
         }
-        // SAFETY: verified CEF135 supplies a readable size field on a non-null paint
+        // SAFETY: verified CEF158 supplies a readable size field on a non-null paint
         // info pointer for this callback. Check the struct size before borrowing it.
         if unsafe { (*info).size } != mem::size_of::<cef_accelerated_paint_info_t>() {
             reject(RejectReason::Abi);
@@ -1928,7 +1938,7 @@ unsafe extern "C" fn on_accelerated_paint(
             reject(RejectReason::Format);
             return;
         }
-        if modifier != 0 {
+        if !capture.modifiers.admits(modifier) {
             reject(RejectReason::Modifier);
             return;
         }
@@ -2212,7 +2222,7 @@ unsafe extern "C" fn before_close(this: *mut cef_life_span_handler_t, browser: *
                 }
             }
         }
-        diagnostic(format_args!("CEF135: OnBeforeClose view={}", view.id.get()));
+        diagnostic(format_args!("CEF158: OnBeforeClose view={}", view.id.get()));
         view.closed.store(true, Ordering::Release);
     });
 }
@@ -2291,7 +2301,7 @@ unsafe extern "C" fn audio_packet(
     _: i64,
 ) {
     callback(|| {
-        // SAFETY: CEF135 audio callback owns browser +1 and borrows exactly two
+        // SAFETY: CEF158 audio callback owns browser +1 and borrows exactly two
         // readable planar float channels until return, as validated by Started.
         // The checked copy ends here; no pointer enters IPC or another thread.
         unsafe {
@@ -2426,10 +2436,17 @@ fn verify(api: &CefApi, expected_hash: &str, expected_major: i32) -> Result<(), 
     if commit.is_null() || unsafe { CStr::from_ptr(commit) }.to_bytes() != COMMIT.as_bytes() {
         return Err(WebError::Browser("CEF build commit mismatch".into()));
     }
-    for (index, expected) in [expected_major, 0, 17, 3166, 135, 0, 7049, 52]
-        .into_iter()
-        .enumerate()
-    {
+    let version = [
+        expected_major,
+        VERSION[1],
+        VERSION[2],
+        VERSION[3],
+        VERSION[4],
+        VERSION[5],
+        VERSION[6],
+        VERSION[7],
+    ];
+    for (index, expected) in version.into_iter().enumerate() {
         // SAFETY: verified ABI declares int cef_version_info(int), valid entries0..7.
         if unsafe { (api.cef_version_info)(index as i32) } != expected {
             return Err(WebError::Browser("CEF runtime version mismatch".into()));
@@ -2583,17 +2600,17 @@ fn run_cef(arguments: &[String], abi_only: bool, browser_process: bool) -> Resul
         arguments
             .iter()
             .find_map(|arg| arg.strip_prefix("--expected-major="))
-            .map_or(Ok(135), |value| {
+            .map_or(Ok(VERSION[0]), |value| {
                 value
                     .parse::<i32>()
                     .map_err(|_| WebError::Browser("invalid expected-major".into()))
             })?
     } else {
-        135
+        VERSION[0]
     };
     verify(&api, expected_hash, expected_major)?;
     diagnostic(format_args!(
-        "CEF135: API13500/hash/commit/version guard passed"
+        "CEF158: API13500/hash/commit/version guard passed"
     ));
     if abi_only {
         println!("PASS CEF13500 platform hash/build/version guard");
@@ -2746,17 +2763,20 @@ fn run_cef(arguments: &[String], abi_only: bool, browser_process: bool) -> Resul
                 "accelerated frame path requires a render node",
             ))?
             .path();
+        let modifiers = FrameModifiers::from_arguments(arguments)?;
         let stub = WaylandStub::start(
             std::path::Path::new(cef_gpu_frames::WAYLAND_SOCKET),
             &render_node,
             crate::CefViewId::FIRST,
             viewport.physical_size(),
+            modifiers.clone(),
         )
         .unwrap_or_else(|_| fail_gpu_path(&output, CopyFault::Startup));
         (
             Some(stub),
             Some(GpuCapture {
                 socket,
+                modifiers,
                 fault_output: output.try_clone()?,
                 rejected: AtomicU64::new(0),
                 reject_streak: Mutex::new(RejectStreak::default()),
@@ -2889,7 +2909,7 @@ fn run_cef(arguments: &[String], abi_only: bool, browser_process: bool) -> Resul
             rustix::io::close(2);
         }
     }
-    diagnostic(format_args!("CEF135: initialize returned {initialized}"));
+    diagnostic(format_args!("CEF158: initialize returned {initialized}"));
     let frame_channel = crate::cef_frames::PublishChannel::new(frame_output);
     let outcome = views.open(api, &process, first).and_then(|()| {
         run_process(
@@ -3262,7 +3282,7 @@ impl Views {
                 page.report_startup_summary();
             }
             diagnostic(format_args!(
-                "CEF135: stopped after {} accepted paints view={}",
+                "CEF158: stopped after {} accepted paints view={}",
                 view.sequence.load(Ordering::Acquire),
                 view.id.get()
             ));
@@ -3329,7 +3349,7 @@ impl Views {
     }
 
     /// The status of the first view, open or closing, whose renderer ended; an error
-    /// for a termination CEF 135 does not define.
+    /// for a termination CEF 158 does not define.
     fn renderer_terminated(&self) -> Option<Result<Header, WebError>> {
         self.open
             .iter()
@@ -3367,7 +3387,7 @@ impl Views {
     /// here would shut CEF down with a live browser: abort instead.
     fn into_retired(self) -> Vec<ViewRoots> {
         if !self.closed() {
-            diagnostic(format_args!("CEF135: shutdown with a live browser"));
+            diagnostic(format_args!("CEF158: shutdown with a live browser"));
             abort_with_diagnostics(super::diagnostic::DRAIN_TIMEOUT);
         }
         self.retiring
@@ -4114,9 +4134,7 @@ fn tick_activation(
         "CEF activation capture id={id} kind={} document={} request_after_dispatch=true commit_feedback=unavailable",
         request.kind, snapshot.document
     ));
-    let json = format!(
-        "{{\"id\":{id},\"method\":\"Page.captureScreenshot\",\"params\":{{\"format\":\"png\",\"fromSurface\":true}}}}"
-    );
+    let json = super::readiness::capture_message(id);
     let mut sent = false;
     with_host(view, |host| {
         // SAFETY: live UI-thread host, borrowed bounded message for this call.
@@ -4617,10 +4635,10 @@ impl ViewLoop {
         } = frame_rate;
         browser_settings.windowless_frame_rate = effective as i32;
         if effective == configured {
-            diagnostic(format_args!("CEF135 windowless_frame_rate={effective}"));
+            diagnostic(format_args!("CEF158 windowless_frame_rate={effective}"));
         } else {
             diagnostic(format_args!(
-                "CEF135 windowless_frame_rate={effective} configured={configured}"
+                "CEF158 windowless_frame_rate={effective} configured={configured}"
             ));
         }
         browser_settings.background_color = 0xff000000;
@@ -4650,7 +4668,7 @@ impl ViewLoop {
             return Err(WebError::Browser("CEF browser creation refused".into()));
         }
         diagnostic(format_args!(
-            "CEF135: browser creation accepted, pumping UI loop view={}",
+            "CEF158: browser creation accepted, pumping UI loop view={}",
             view.id.get()
         ));
         Ok(Self {
@@ -4850,7 +4868,8 @@ impl ViewLoop {
         };
         if let Some(request) = request {
             #[cfg(debug_assertions)]
-            if request.capture == Capture::Seed {
+            {
+                // Keeps the first request only.
                 let _ = view.readiness_fault.old_id.compare_exchange(
                     0,
                     request.id,
@@ -4866,10 +4885,7 @@ impl ViewLoop {
                 request.generation,
                 view.id.get()
             ));
-            let message = format!(
-                "{{\"id\":{},\"method\":\"Page.captureScreenshot\",\"params\":{{\"format\":\"png\",\"fromSurface\":true}}}}",
-                request.id
-            );
+            let message = super::readiness::capture_message(request.id);
             let mut sent = false;
             with_host(view, |host| {
                 // SAFETY: generated UI-thread host copies this bounded UTF8
@@ -6474,11 +6490,11 @@ mod tests {
             ready.loading(false);
             let seed = ready.request(Duration::ZERO, 0, 3).unwrap();
             ready.seed_queued(seed.id, 1);
-            ready.published(1, Duration::ZERO);
+            ready.published(1);
             let drain = ready.request(Duration::ZERO, 1, 3).unwrap();
             ready.drain_completed(drain.id);
             assert!(ready.catchup_queued(drain.revision, 2));
-            assert!(ready.published(2, Duration::ZERO));
+            assert!(ready.published(2));
         }
         view.sequence.store(2, Ordering::Relaxed);
         view
@@ -6664,11 +6680,12 @@ mod tests {
     }
 
     #[test]
-    fn non_linear_modifier_after_ready_counts_towards_the_gpu_fault() {
+    fn unoffered_modifier_after_ready_counts_towards_the_gpu_fault() {
         let (socket, _peer) = crate::cef_frames::pair().unwrap();
         let (_read, fault_output) = std::io::pipe().unwrap();
         let view = view_state(process_state(Some(GpuCapture {
             socket,
+            modifiers: FrameModifiers::new(vec![0]).unwrap(),
             fault_output: File::from(std::os::fd::OwnedFd::from(fault_output)),
             rejected: AtomicU64::new(0),
             reject_streak: Mutex::new(RejectStreak::default()),
@@ -6718,6 +6735,7 @@ mod tests {
         let (_read, fault_output) = std::io::pipe().unwrap();
         GpuCapture {
             socket,
+            modifiers: FrameModifiers::new(vec![0]).unwrap(),
             fault_output: File::from(std::os::fd::OwnedFd::from(fault_output)),
             rejected: AtomicU64::new(0),
             reject_streak: Mutex::new(RejectStreak::default()),
@@ -6743,6 +6761,7 @@ mod tests {
                 Ok(())
             }
             fn release_view(&self, _: CefViewId) {}
+            fn forget_sources(&self, _: CefViewId) {}
         }
 
         let second = CefViewId::FIRST.next().unwrap();
@@ -6824,6 +6843,7 @@ mod tests {
                     std::path::Path::new("/dev/zero"),
                     CefViewId::FIRST,
                     first_viewport.physical_size(),
+                    FrameModifiers::new(vec![0]).unwrap(),
                 )
                 .unwrap(),
             ),
@@ -6910,7 +6930,7 @@ mod tests {
             readiness.loading(false);
             let seed = readiness.request(Duration::ZERO, 0, 3).unwrap();
             readiness.seed_queued(seed.id, 1);
-            readiness.published(1, Duration::ZERO);
+            readiness.published(1);
             readiness.request(Duration::ZERO, 1, 3).unwrap()
         };
         view.sequence.store(1, Ordering::Relaxed);
@@ -7079,11 +7099,11 @@ mod tests {
             ready.loading(false);
             let p = ready.request(Duration::ZERO, 0, 3).unwrap();
             ready.seed_queued(p.id, 1);
-            ready.published(1, Duration::ZERO);
+            ready.published(1);
             let q = ready.request(Duration::ZERO, 1, 3).unwrap();
             ready.drain_completed(q.id);
             assert!(ready.catchup_queued(q.revision, 2));
-            assert!(ready.published(2, Duration::ZERO));
+            assert!(ready.published(2));
             assert!(ready.ready());
         }
         let request = |millis| {

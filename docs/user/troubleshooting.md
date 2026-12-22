@@ -75,8 +75,10 @@ the picker, the tray and the service must come from the same release.
 
 ## Web wallpapers do not work
 
-- **"web wallpapers are unavailable".** The CEF 135 runtime is not installed or not listed in
+- **"web wallpapers are unavailable".** The CEF 158 runtime is not installed or not listed in
   `install.json`. See [the CEF runtime](install.md#web-wallpapers-the-cef-runtime).
+- **"wrong-version".** `install.json` still names the browser runtime of an earlier Wallarium, for example
+  after an update with `--no-cef`. Run `install.sh` again without that option.
 - **"untrusted" path.** The runtime folder or one of its parents is writable by other users, or the
   files are symbolic links. Copy real files and run `chmod -R go-w` on the folder.
 - **Errors naming `/bin`, `/lib` or `/sbin`.** The sandbox needs a merged-`/usr` system.

@@ -5,8 +5,8 @@ use std::{os::fd::BorrowedFd, time::Duration};
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
 
 use super::{
-    DmabufPlane,
-    web_buffer::{ImportedWebBuffer, WebBufferSource, WebBufferSupport},
+    DmabufPlane, ImportCache, ImportedPlane, duplicate,
+    web_image::{ImportedWebImage, WebImageSource, WebImageSupport},
 };
 use crate::{Gpu, MAX_TEXTURE_SIDE, RenderError, preparation};
 
@@ -25,7 +25,7 @@ const FENCE_WAIT: Timespec = Timespec {
 pub struct DmabufBgra<'a> {
     /// Frame dimensions in pixels.
     pub extent: [u32; 2],
-    /// DRM format modifier. Web slots accept LINEAR (zero).
+    /// DRM format modifier, one of [`super::web_frame_modifiers`].
     pub modifier: u64,
     /// Layout and borrowed descriptor of the packed plane.
     pub plane: DmabufPlane<'a>,
@@ -48,18 +48,19 @@ pub enum CopyOutcome {
 pub struct WebGpuSlots {
     device: wgpu::Device,
     max_side: u32,
-    max_buffer_size: u64,
-    support: WebBufferSupport,
+    support: WebImageSupport,
     extent: Option<[u32; 2]>,
+    /// The browser's capture pool: a few buffers it hands over in turn.
+    imports: ImportCache<ImportedPlane<ImportedWebImage>, ()>,
     slots: [Option<wgpu::Texture>; WEB_GPU_SLOTS],
 }
 
 impl WebGpuSlots {
-    /// Checks DMA-BUF transfer-source support and starts with an empty slot ring.
+    /// Checks DMA-BUF image transfer-source support and starts with an empty slot ring.
     ///
     /// # Errors
     /// Reports GPU slots as unavailable if the device cannot import DMA-BUF
-    /// buffers and transfer ownership to and from the foreign queue family.
+    /// images and transfer ownership to and from the foreign queue family.
     pub fn new(gpu: &Gpu) -> Result<Self, RenderError> {
         if !gpu.dmabuf_import() {
             return Err(RenderError::Input(
@@ -71,23 +72,27 @@ impl WebGpuSlots {
                 "Web GPU slots unavailable: VK_EXT_queue_family_foreign is disabled".into(),
             ));
         }
-        let support = WebBufferSupport::query(&gpu.device)
+        let support = WebImageSupport::query(gpu)
             .map_err(|error| RenderError::Input(format!("Web GPU slots unavailable: {error}")))?;
-        let limits = gpu.device.limits();
         Ok(Self {
             device: gpu.device.clone(),
-            max_side: limits.max_texture_dimension_2d.min(MAX_TEXTURE_SIDE),
-            max_buffer_size: limits.max_buffer_size,
+            max_side: gpu
+                .device
+                .limits()
+                .max_texture_dimension_2d
+                .min(MAX_TEXTURE_SIDE),
             support,
             extent: None,
+            imports: ImportCache::new(),
             slots: Default::default(),
         })
     }
 
     /// Copies the frame to a producer-selected slot and waits for that submission.
     ///
-    /// Each copy imports and releases the frame within the producer's callback.
-    /// A change of extent retires the previous slots.
+    /// The import of a buffer is kept for its next frames; every copy acquires and
+    /// releases it within the producer's callback. A change of extent retires the
+    /// previous slots and imports.
     ///
     /// # Errors
     /// Reports invalid descriptors, failed imports or copies, and a GPU wait timeout.
@@ -114,20 +119,29 @@ impl WebGpuSlots {
                 "Web GPU slots require the Vulkan device that created them".into(),
             ));
         }
-        let source = WebBufferSource::validate(frame, self.max_side, self.max_buffer_size)?;
+        let source = WebImageSource::validate(frame, self.max_side, &self.support)?;
         if !write_fence_ready(frame.plane.fd)? {
             return Ok(CopyOutcome::Skipped);
         }
 
         if self.extent != Some(frame.extent) {
             self.slots = Default::default();
+            self.imports.clear();
             self.extent = Some(frame.extent);
         }
-        let source = preparation::checked(gpu, "Web BGRA DMA-BUF import", || {
-            // SAFETY: The caller holds the callback lease, we observed POLLIN
-            // on the checked DMA-BUF, and support was queried on this device.
-            unsafe { ImportedWebBuffer::import(&gpu.device, &source, &self.support) }
+        self.imports.begin_frame();
+        let import = self.imports.import(source.key(frame)?, |key| {
+            preparation::checked(gpu, "Web BGRA DMA-BUF import", || {
+                Ok(ImportedPlane {
+                    // SAFETY: The caller holds the callback lease, we observed
+                    // POLLIN on the DMA-BUF, and the source passed this device's
+                    // support.
+                    image: unsafe { ImportedWebImage::import(&gpu.device, &source, key)? },
+                    _fd: duplicate(frame.plane.fd)?,
+                })
+            })
         })?;
+        let source = &self.imports.plane(import).image;
         let size = wgpu::Extent3d {
             width: frame.extent[0],
             height: frame.extent[1],
@@ -151,7 +165,7 @@ impl WebGpuSlots {
             // wgpu-core 30 panics when raw and wgpu commands share an encoder.
             // SAFETY: The kernel identified the DMA-BUF and import checked the
             // layout, bounds and memory type. The tracked copy between the raw
-            // barriers reads only validated pixel rows and writes only our slot
+            // barriers reads only the validated image and writes only our slot
             // texture. The callback lease and POLLIN order cooperative writes.
             // The untrusted producer can still change bytes during the copy, so
             // this frame may have arbitrary or torn pixels it could already draw.
@@ -159,7 +173,7 @@ impl WebGpuSlots {
             // tracking keeps the import alive through the FOREIGN release.
             let [acquire, release] = unsafe { source.ownership_commands(&gpu.device)? };
             let mut copy = gpu.device.create_command_encoder(&Default::default());
-            copy.copy_buffer_to_texture(source.copy_source(), target.as_image_copy(), size);
+            copy.copy_texture_to_texture(source.copy_source(), target.as_image_copy(), size);
             let submission = gpu.queue.submit([acquire, copy.finish(), release]);
             gpu.device
                 .poll(wgpu::PollType::Wait {
@@ -169,15 +183,18 @@ impl WebGpuSlots {
                 .map_err(|error| RenderError::Input(format!("Web GPU slot copy wait: {error}")))?;
             Ok(target)
         })?;
-        drop(source);
-        // The copy submission already completed; let wgpu run its deferred
-        // destruction now so the import and its DMA-BUF reference end before
-        // the reply that lets CEF reuse the buffer.
-        gpu.device
-            .poll(wgpu::PollType::Poll)
-            .map_err(|error| RenderError::Input(format!("Web DMA-BUF release poll: {error}")))?;
         self.slots[slot] = Some(target);
         Ok(CopyOutcome::Copied)
+    }
+
+    /// Closes the imports kept for the producer's buffers; its next frames import
+    /// theirs. Call when the producer dropped those buffers: a kept import holds
+    /// their memory. Every copy waited for its submission, so none is in use.
+    pub fn forget_imports(&mut self) {
+        self.imports.clear();
+        // Runs wgpu's deferred destruction now instead of with the next submission,
+        // which a paused producer may not make for hours.
+        let _ = self.device.poll(wgpu::PollType::Poll);
     }
 
     /// Returns the active frame extent once a validated frame selects it.

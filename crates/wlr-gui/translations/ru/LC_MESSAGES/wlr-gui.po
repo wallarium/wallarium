@@ -445,8 +445,8 @@ msgstr "Нажмите «Восстановить» на странице «Мо
 msgid "This desktop cannot show wallpapers yet."
 msgstr "Этот рабочий стол пока не может показывать обои."
 
-msgid "On GNOME 49 or newer, switch on the Wallarium extension in the Extensions app; if it is not there, log out and in first. Older versions of GNOME are not supported."
-msgstr "В GNOME 49 или новее включите расширение Wallarium в приложении «Расширения»; если его там нет, сначала выйдите из сеанса и войдите снова. Более старые версии GNOME не поддерживаются."
+msgid "On GNOME 49 or newer, switch on the Wallarium extension: run “gnome-extensions enable wallarium@wallarium.github.io” in a terminal or use the Extensions app. If GNOME does not find it, log out and in first. Older versions of GNOME are not supported."
+msgstr "В GNOME 49 или новее включите расширение Wallarium: выполните в терминале «gnome-extensions enable wallarium@wallarium.github.io» или откройте приложение «Расширения». Если GNOME его не находит, сначала выйдите из сеанса и войдите снова. Более старые версии GNOME не поддерживаются."
 
 msgid "Check that the project is intact and accessible; the reason is in the details."
 msgstr "Проверьте, что проект цел и доступен; причина — в подробностях."
@@ -1812,11 +1812,11 @@ msgstr "Из-за ошибки звука обои не смогли продо�
 msgid "Check the sound system, then press “Recover”."
 msgstr "Проверьте звуковую систему, затем нажмите «Восстановить»."
 
-msgid "The wallpaper service could not restore the saved wallpapers at start-up."
-msgstr "При запуске служба обоев не смогла восстановить сохранённые обои."
+msgid "This monitor's saved wallpaper could not be opened; its folder may be gone."
+msgstr "Не удалось открыть сохранённые обои этого монитора: возможно, их папки больше нет."
 
-msgid "Apply the wallpapers again; the reason is in the details."
-msgstr "Примените обои заново. Причина указана в подробностях."
+msgid "Choose another wallpaper or restore its subscription; the reason is in the details."
+msgstr "Выберите другие обои или восстановите подписку на эти. Причина указана в подробностях."
 
 msgid "The wallpaper service could not apply the desktop settings."
 msgstr "Служба обоев не смогла применить настройки рабочего стола."

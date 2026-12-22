@@ -292,12 +292,9 @@ impl Hardware {
     pub(crate) fn description(&self) -> &str {
         &self.description
     }
-    /// Whether the driver can render into a LINEAR DMA-BUF, the only layout the
-    /// DMA-BUF frame path admits. NVIDIA's proprietary Vulkan driver offers the
-    /// LINEAR modifier for sampling only, never as a color attachment, so
-    /// Chromium cannot create a surface on such a buffer and paints nothing.
-    pub(crate) fn renders_to_linear(&self) -> bool {
-        self.nvidia.is_none()
+    /// The render node the browser is confined to.
+    pub(crate) fn render_node(&self) -> PathBuf {
+        self.identity.path()
     }
     pub(crate) fn mount_runtime(
         &self,

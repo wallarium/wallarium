@@ -320,7 +320,7 @@ impl Kind {
     }
     /// Reads the kind numbered `code` with the view field `view` (bytes 56..60) and
     /// the time field `nanos` (bytes 32..40): `None` for a number no kind has, a view
-    /// status without its view or a renderer termination CEF 135 does not define.
+    /// status without its view or a renderer termination CEF 158 does not define.
     fn decode(code: u16, view: u32, nanos: u64) -> Option<Self> {
         let addressed = || CefViewId::from_wire(view);
         Some(match code {
@@ -764,7 +764,7 @@ pub(crate) fn sound_moved_status(view: CefViewId, epoch: u64) -> Header {
     }
 }
 
-/// How CEF 135 reports that a renderer process ended (`cef_termination_status_t`).
+/// How CEF 158 reports that a renderer process ended (`cef_termination_status_t`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
 pub(crate) enum RendererTermination {
@@ -782,7 +782,7 @@ pub(crate) enum RendererTermination {
     IntegrityFailure = 5,
 }
 impl RendererTermination {
-    /// The termination CEF numbers `code`; `None` for a number CEF 135 does not have.
+    /// The termination CEF numbers `code`; `None` for a number CEF 158 does not have.
     pub(crate) fn from_code(code: u64) -> Option<Self> {
         Some(match code {
             0 => Self::Abnormal,
@@ -1393,7 +1393,7 @@ mod tests {
             unknown[32..40].copy_from_slice(&code.to_le_bytes());
             assert!(
                 Header::decode(&unknown).is_err(),
-                "CEF 135 has no termination {code}"
+                "CEF 158 has no termination {code}"
             );
         }
         for at in [16, 24, 40, 44, 48, 52, 60] {

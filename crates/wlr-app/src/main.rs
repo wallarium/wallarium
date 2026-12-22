@@ -1904,7 +1904,7 @@ mod mirror_measurement_tests {
             ]);
             let error = refusal(&arguments);
             assert!(
-                error.contains("resolving selected local wallpaper"),
+                error.contains("wallpaper missing-project"),
                 "{arguments:?}: {error}"
             );
         }

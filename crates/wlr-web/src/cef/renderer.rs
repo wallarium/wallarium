@@ -403,9 +403,22 @@ unsafe extern "C" fn browser_destroyed(
             return;
         };
         // A destroyed browser whose context release never came keeps no registration.
+        // A navigation gives the document a new native browser under the same id and
+        // destroys the previous one after the new context registered: a registration
+        // whose context is still valid belongs to the new one.
         let removed = REGISTRATIONS.with(|state| {
             let mut state = state.borrow_mut();
-            let index = state.0.iter().position(|(id, _)| *id == browser)?;
+            let index = state.0.iter().position(|(id, registration)| {
+                *id == browser
+                    // SAFETY: the retained context is live on this renderer thread;
+                    // is_valid needs no entry.
+                    && unsafe {
+                        registration
+                            .context
+                            .is_valid
+                            .is_none_or(|call| call(registration.context.ptr()) == 0)
+                    }
+            })?;
             Some(state.0.swap_remove(index).1)
         });
         // V8 handles are released outside the registry borrow.

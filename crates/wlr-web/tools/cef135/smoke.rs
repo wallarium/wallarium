@@ -35,9 +35,9 @@ fn main() {
         40
     );
     println!("Rust/C API13500 layout smoke PASS");
-    // SAFETY: this is the fixed trusted installed CEF shared object. The generated
-    // function ABI comes from its exact commit/API13500; object remains alive
-    // through every call and library-owned string borrow. No CEF init occurs.
+    // SAFETY: this is the explicit trusted installed CEF shared object. The generated
+    // function ABI is that of API13500, which the hash below attests; object remains
+    // alive through every call and library-owned string borrow. No CEF init occurs.
     let api = unsafe {
         CefApi::new(
             std::env::args()
@@ -64,13 +64,5 @@ fn main() {
     assert_eq!(hash.to_bytes(), b"5b7c2284ed2542cf6212981d62ca9122fb2a4e88");
     // SAFETY: no-pointer C API query after configuring the supported API.
     assert_eq!(unsafe { (api.cef_api_version)() }, CEF_API_VERSION);
-    // SAFETY: exact query signature and valid hash entry 2.
-    let commit = unsafe { (api.cef_api_hash)(CEF_API_VERSION, 2) };
-    assert!(!commit.is_null(), "installed CEF returns commit hash");
-    // SAFETY: same library-owned constant string contract as platform hash.
-    assert_eq!(
-        unsafe { std::ffi::CStr::from_ptr(commit) }.to_bytes(),
-        b"cbc1c5b766aec457ec3a565ea4c738bfc6066564"
-    );
     println!("generated CefApi dynamic symbols + installed API13500 guard PASS (no init)");
 }

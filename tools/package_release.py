@@ -58,7 +58,7 @@ Options:
 Updating: run install.sh from the newer archive. Removing: ./uninstall.sh
 (--purge also removes settings and saved state).
 
-Web wallpapers use the official CEF 135.0.17 build, downloaded by install.sh
+Web wallpapers use the official CEF 158.0.7 build, downloaded by install.sh
 and checked against its SHA-256.
 """
 
@@ -217,7 +217,7 @@ def build(target_dir, out_dir, version=None, checkout=CHECKOUT, environ=None, st
         release = f"{version}-{identity.hexdigest()[:12]}"
         require(engine.RELEASE_ID.fullmatch(release) is not None, f"invalid release id {release!r}")
         info = {"release": release, "version": version, "target": TARGET, "glibc": dotted(GLIBC_FLOOR),
-                "control_protocol": protocol,
+                "control_protocol": protocol, "cef": engine.cef_version(checkout),
                 "commit": git(checkout, "rev-parse", "HEAD"), "sha256": {name: digests[name] for name in release_files}}
         generated["release-info.json"] = (json.dumps(info, indent=2, sort_keys=True) + "\n").encode()
 

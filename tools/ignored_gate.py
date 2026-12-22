@@ -91,13 +91,10 @@ GROUPS = {g.name: g for g in (
     Group("measurement", False,
           "measurement or benchmark: prints figures, no pass/fail; its report runs it in release"),
     Group("cef", True,
-          "pinned CEF135 runtime from --cef-runtime or the install record, debug wlr-cef-helper "
+          "pinned CEF158 runtime from --cef-runtime or the install record, debug wlr-cef-helper "
           "from this run; serial under the exclusive slot",
           ("WLR_CEF_RUNTIME", "WLR_CEF_HELPER")),
     Group("cef-audio", False, "CEF plus an isolated sound server sink; not runnable yet"),
-    Group("dmabuf", False,
-          "CEF on the DMA-BUF frame path: a render node that renders to LINEAR DMA-BUF "
-          "(Mesa); this host's NVIDIA GPU cannot, and such a test fails there explicitly"),
     Group("audio", True,
           "own PipeWire, pipewire-pulse and WirePlumber in a transient user unit; "
           "no devices or session D-Bus, tests use its socket and null sink",
@@ -200,7 +197,7 @@ def classify(test: IgnoredTest) -> str:
         if re.search(r'\bsink\b', reason, re.I) or env & {"WLR_AUDIO_TEST_SINK", "WLR_WEB_ROUTE_RUNTIME"}:
             return "cef-audio"
     if needs_cef:
-        return "dmabuf" if re.search(r'\bLINEAR DMA-BUF\b', reason) else "cef"
+        return "cef"
     if re.search(r'X server|Wayland', reason):
         return "desktop"
     if APPOINTMENT.search(reason):
@@ -279,12 +276,12 @@ def cef_runtime(explicit: str | None, environ=None) -> Path:
             data_home = pkg.gui_locations(environ=environ)["data_home"]
             explicit = pkg.existing_cef_runtime(data_home + "/" + pkg.INSTALL_FILE)
         except pkg.PackageError as error:
-            raise SystemExit("no CEF135 runtime: pass --cef-runtime DIR") from error
+            raise SystemExit("no CEF158 runtime: pass --cef-runtime DIR") from error
     if explicit:
         runtime = Path(explicit).absolute()
         if (runtime / "libcef.so").is_file():
             return runtime
-    raise SystemExit("no CEF135 runtime: pass --cef-runtime DIR")
+    raise SystemExit("no CEF158 runtime: pass --cef-runtime DIR")
 
 
 def heavy(command: list[str], exclusive: bool = True) -> list[str]:

@@ -105,7 +105,7 @@ Wallarium показывает проекты Wallpaper Engine трёх типо
 
 ## Веб-обои (экспериментально)
 
-- HTML, CSS, JavaScript, Canvas, WebAssembly и часть WebGL в браузере CEF 135 в песочнице.
+- HTML, CSS, JavaScript, Canvas, WebAssembly и часть WebGL в браузере CEF 158 в песочнице.
 - Веб-API Wallpaper Engine: свойства, данные для аудиовизуализаторов, уведомления о паузе, ввод
   мыши.
 - Доступа к сети нет: страницы загружают только свои файлы.

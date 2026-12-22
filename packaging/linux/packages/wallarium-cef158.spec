@@ -9,7 +9,7 @@
 # Private libraries: no other package may resolve against them.
 %global __provides_exclude_from ^/usr/lib/wallarium/
 
-Name: wallarium-cef135
+Name: wallarium-cef158
 Version: %{pkg_version}
 Release: %{pkg_release}
 Summary: Browser runtime for the web wallpapers of Wallarium
@@ -23,7 +23,7 @@ Enhances: wallarium
 Requires: /usr/bin/bwrap
 
 %description
-The official build of the Chromium Embedded Framework 135, the exact version
+The official build of the Chromium Embedded Framework 158, the exact version
 Wallarium is made for. It lives in the private directory of Wallarium and is of
 no use to other programs.
 
@@ -37,6 +37,6 @@ mkdir -p %{buildroot}
 cp -a %{stage}/. %{buildroot}
 
 %files
-%license /usr/share/licenses/wallarium-cef135
+%license /usr/share/licenses/wallarium-cef158
 %dir /usr/lib/wallarium
-/usr/lib/wallarium/cef135
+/usr/lib/wallarium/cef158

@@ -501,6 +501,143 @@ fn an_unknown_output_shown_by_its_process_is_present_for_the_merge() {
     assert!(!server.group_output_present("a", "B"), "nothing shows it");
 }
 
+/// Start-up with one wallpaper gone (an unsubscribed project): that output
+/// alone fails with its reason and keeps its enabled intent; the others start,
+/// separate or in a Shared process (decision `manager/restore-per-output`).
+#[test]
+fn restore_starts_the_outputs_next_to_a_missing_wallpaper() {
+    use wlr_control::protocol::ProblemCode;
+
+    for (shared, preset) in [(false, false), (false, true), (true, false), (true, true)] {
+        runtime::assume_group_launches(true);
+        let mut fixture = fixture();
+        let a = fixture.scene_assignment("A");
+        let mut gone = fixture.scene_assignment("C");
+        let removed = if preset {
+            // The wallpaper is there; the preset over it was unsubscribed.
+            let directory = fixture.root.join("preset");
+            std::fs::create_dir(&directory).unwrap();
+            std::fs::write(
+                directory.join("project.json"),
+                br#"{"dependency":"base","preset":{}}"#,
+            )
+            .unwrap();
+            gone.preset = Some(directory.clone());
+            directory
+        } else {
+            gone.project.clone()
+        };
+        let mut assignments = vec![a.clone(), gone.clone()];
+        if shared {
+            assignments.push(on(&a, "B"));
+        }
+        fixture.install(assignments.clone());
+        let server = &mut fixture.server;
+        server.enabled = assignments
+            .iter()
+            .map(|assignment| assignment.output.clone())
+            .collect();
+        let enabled = server.enabled.clone();
+        server.persist(None, false).unwrap();
+        std::fs::remove_dir_all(&removed).unwrap();
+        if !shared {
+            let (worker, peer) = fixture.cpu_worker("A");
+            std::mem::forget(peer);
+            runtime::hand_in_output_candidate(worker);
+        }
+        let server = &mut fixture.server;
+        server
+            .restore_intent(&wlr_platform::StopToken::default())
+            .expect("the missing wallpaper is its output's failure");
+        server.run_accepted_work();
+
+        let failure = server.state.outputs["C"].last_failure.as_ref().unwrap();
+        assert_eq!(failure.code, ProblemCode::RestoreFailed);
+        let message = failure.message.as_deref().unwrap();
+        assert_eq!(message.matches("No such file").count(), 1, "{message}");
+        let path = removed.display().to_string();
+        assert!(message.contains(&path), "{message}");
+        assert!(server.state.outputs["C"].recovery_required.is_none());
+        assert!(!server.candidates.contains_key("C"));
+        assert!(server.last_error.is_none());
+        if shared {
+            assert_eq!(groups(server), [group("a", &["A", "B"])]);
+            assert!(
+                runtime::launches().contains(&"a".to_owned())
+                    || server.launches.contains(&Launch::Group("a".into()))
+            );
+        } else {
+            assert!(server.candidates.contains_key("A"));
+        }
+        assert_eq!(server.enabled, enabled);
+        assert_eq!(server.desired["C"], gone);
+        let saved: Value = serde_json::from_slice(&server.store.read().unwrap().unwrap()).unwrap();
+        assert_eq!(saved["enabled"], json!(enabled));
+        assert_eq!(saved["failures"]["C"]["code"], "restore-failed");
+    }
+}
+
+/// Two Shared groups, one of which lost its wallpaper: the other one starts,
+/// and each member of the lost group has its own failure.
+#[test]
+fn restore_starts_the_group_next_to_a_group_without_its_wallpaper() {
+    use wlr_control::protocol::ProblemCode;
+
+    runtime::assume_group_launches(true);
+    let mut fixture = fixture();
+    let a = fixture.scene_assignment("A");
+    let c = fixture.scene_assignment("C");
+    fixture.install(vec![a.clone(), on(&a, "B"), c.clone(), on(&c, "D")]);
+    let server = &mut fixture.server;
+    server.enabled = ["A", "B", "C", "D"].map(String::from).into();
+    let enabled = server.enabled.clone();
+    server.persist(None, false).unwrap();
+    std::fs::remove_dir_all(&c.project).unwrap();
+    server
+        .restore_intent(&wlr_platform::StopToken::default())
+        .expect("the lost wallpaper is the failure of its own group");
+    server.run_accepted_work();
+
+    assert!(
+        runtime::launches().contains(&"a".to_owned())
+            || server.launches.contains(&Launch::Group("a".into()))
+    );
+    assert!(!runtime::launches().contains(&"c".to_owned()));
+    assert!(!server.launches.contains(&Launch::Group("c".into())));
+    for name in ["C", "D"] {
+        let failure = server.state.outputs[name].last_failure.as_ref().unwrap();
+        assert_eq!(failure.code, ProblemCode::RestoreFailed, "{name}");
+    }
+    for name in ["A", "B"] {
+        assert!(server.state.outputs[name].last_failure.is_none(), "{name}");
+    }
+    assert!(server.last_error.is_none());
+    assert_eq!(server.enabled, enabled);
+}
+
+/// A command that starts one Shared process does not check another group,
+/// whose wallpaper is gone.
+#[test]
+fn a_join_is_accepted_next_to_a_group_without_its_wallpaper() {
+    runtime::assume_group_launches(true);
+    let mut fixture = fixture();
+    let a = fixture.scene_assignment("A");
+    let c = fixture.scene_assignment("C");
+    fixture.install(vec![a.clone(), c.clone()]);
+    let server = &mut fixture.server;
+    let all = [a.clone(), on(&a, "B"), c.clone(), on(&c, "D")];
+    apply(server, None, &all).expect("accepted");
+    let two = [group("a", &["A", "B"]), group("c", &["C", "D"])];
+    assert_eq!(groups(server), two);
+    std::fs::remove_dir_all(&c.project).unwrap();
+
+    apply(server, Some("E"), &[on(&a, "E")]).expect("E joins A and B without C's wallpaper");
+    let three = [group("a", &["A", "B", "E"]), group("c", &["C", "D"])];
+    assert_eq!(groups(server), three);
+    apply(server, Some("F"), &[on(&c, "F")]).expect_err("C's wallpaper is gone");
+    assert_eq!(groups(server), three);
+}
+
 /// A command does not touch outputs with another assignment.
 #[test]
 fn a_merge_leaves_other_outputs_alone() {

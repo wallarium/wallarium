@@ -119,7 +119,7 @@ fn verify_gpu(gpu: &Gpu, renderer: &mut FrameRenderer, frame: &OwnedPaint) {
 
 fn candidate(entry: &str, oracle: Oracle, resize: bool) {
     let runtime =
-        PathBuf::from(std::env::var_os("WLR_CEF_RUNTIME").expect("explicit CEF135 runtime"));
+        PathBuf::from(std::env::var_os("WLR_CEF_RUNTIME").expect("explicit CEF158 runtime"));
     let config = CefConfig::new(Path::new(env!("CARGO_BIN_EXE_wlr-cef-helper")), &runtime)
         .expect("trusted exact helper/runtime")
         .with_lifetime(CefLifetime::Bounded(Duration::from_secs(30)))
@@ -268,17 +268,17 @@ fn candidate(entry: &str, oracle: Oracle, resize: bool) {
 }
 
 #[test]
-#[ignore = "requires coordinated CEF135/GPU native slot"]
+#[ignore = "requires coordinated CEF158/GPU native slot"]
 fn cold_static_first_frame_and_generation_resizes_have_exact_pixels() {
     candidate("static.html", Oracle::Corners, true);
 }
 #[test]
-#[ignore = "requires coordinated CEF135/GPU native slot"]
+#[ignore = "requires coordinated CEF158/GPU native slot"]
 fn legitimate_all_black_static_needs_no_future_natural_paint() {
     candidate("black.html", Oracle::Solid([0, 0, 0, 255]), false);
 }
 #[test]
-#[ignore = "requires coordinated CEF135/GPU native slot"]
+#[ignore = "requires coordinated CEF158/GPU native slot"]
 fn blocking_load_resource_placeholder_is_never_first_ready_pixels() {
     candidate("delayed.html", Oracle::Solid([203, 117, 31, 255]), false);
 }
@@ -286,7 +286,7 @@ fn blocking_load_resource_placeholder_is_never_first_ready_pixels() {
 // Native production geometry is a separate proof from the small lifecycle cases.
 fn fullsize_session(root: &Path, entry: &str, timezone: &str) -> CefInstance {
     let runtime =
-        PathBuf::from(std::env::var_os("WLR_CEF_RUNTIME").expect("explicit CEF135 runtime"));
+        PathBuf::from(std::env::var_os("WLR_CEF_RUNTIME").expect("explicit CEF158 runtime"));
     let config = CefConfig::new(Path::new(env!("CARGO_BIN_EXE_wlr-cef-helper")), &runtime)
         .expect("frozen production helper/runtime")
         .with_lifetime(CefLifetime::Bounded(Duration::from_secs(30)))
@@ -334,7 +334,7 @@ fn fullsize_literal(frame: &OwnedPaint, generation: u64) {
     }
 }
 #[test]
-#[ignore = "coordinated release CEF135/GPU slot; full physical2880x1800 literal oracle"]
+#[ignore = "coordinated release CEF158/GPU slot; full physical2880x1800 literal oracle"]
 fn production_extent_cold_first_frame_and_catchup_match_every_authored_pixel() {
     let gpu = Gpu::new(Gpu::instance(), None).expect("coordinated GPU slot");
     let mut renderer = FrameRenderer::new(&gpu, wgpu::TextureFormat::Rgba8Unorm).unwrap();
@@ -366,7 +366,7 @@ fn production_extent_cold_first_frame_and_catchup_match_every_authored_pixel() {
     session.stop().expect("fullsize normal retirement");
 }
 #[test]
-#[ignore = "explicit real Clock root/timezone/private PNG output; coordinated release CEF135/GPU slot"]
+#[ignore = "explicit real Clock root/timezone/private PNG output; coordinated release CEF158/GPU slot"]
 fn explicit_real_clock_first_frame_fullsize_nonblank_and_exact_gpu_transfer() {
     use image::ImageEncoder;
     let root = PathBuf::from(

@@ -55,7 +55,7 @@ export global ErrorText {
         if key == 48 { return @tr("The wallpaper service could not confirm that wallpapers from its previous run had stopped."); }
         if key == 49 { return @tr("Sound kept failing, so the wallpaper plays without sound."); }
         if key == 50 { return @tr("Sound failed, and the wallpaper could not go on without it."); }
-        if key == 51 { return @tr("The wallpaper service could not restore the saved wallpapers at start-up."); }
+        if key == 51 { return @tr("This monitor's saved wallpaper could not be opened; its folder may be gone."); }
         if key == 52 { return @tr("The wallpaper service could not apply the desktop settings."); }
         if key == 53 { return @tr("While shutting down, the wallpaper service could not confirm that all wallpaper processes had ended."); }
         if key == 54 { return @tr("The wallpaper service encountered an internal error. Wallpapers on other monitors keep running."); }
@@ -119,13 +119,13 @@ export global ErrorText {
         if key == 48 { return @tr("Press “Recover”. If it does not help, restart the wallpaper service."); }
         if key == 49 { return @tr("Sound returns after you apply the wallpaper again, change the volume or choose another wallpaper."); }
         if key == 50 { return @tr("Check the sound system, then press “Recover”."); }
-        if key == 51 { return @tr("Apply the wallpapers again; the reason is in the details."); }
+        if key == 51 { return @tr("Choose another wallpaper or restore its subscription; the reason is in the details."); }
         if key == 52 { return @tr("Check the desktop settings and save them again."); }
         if key == 53 { return @tr("If a wallpaper is still visible, restart the wallpaper service."); }
         if key == 54 { return @tr("If the problem stays, restart the wallpaper service and report it with the details attached."); }
         if key == 55 { return @tr("The change may still take effect — check the monitor state."); }
         if key == 56 { return @tr("Press “Recover” to start it again; if it keeps happening, choose another wallpaper."); }
-        if key == 57 { return @tr("On GNOME 49 or newer, switch on the Wallarium extension in the Extensions app; if it is not there, log out and in first. Older versions of GNOME are not supported."); }
+        if key == 57 { return @tr("On GNOME 49 or newer, switch on the Wallarium extension: run “gnome-extensions enable wallarium@wallarium.github.io” in a terminal or use the Extensions app. If GNOME does not find it, log out and in first. Older versions of GNOME are not supported."); }
         return "";
     }
 }

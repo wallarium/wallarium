@@ -95,7 +95,7 @@ Very large scenes can exceed the engine's memory budget for decoded textures and
 
 ## Web (experimental)
 
-- HTML, CSS, JavaScript, Canvas, WebAssembly and part of WebGL in a sandboxed CEF 135 browser.
+- HTML, CSS, JavaScript, Canvas, WebAssembly and part of WebGL in a sandboxed CEF 158 browser.
 - The Wallpaper Engine web API: properties, audio visualizer data, pause notifications, mouse
   input.
 - No network access: pages load only their own files.

@@ -1,6 +1,6 @@
 # wlr-web
 
-A limited offline HTML/CSS/JavaScript renderer using an explicitly selected CEF135
+A limited offline HTML/CSS/JavaScript renderer using an explicitly selected CEF158
 runtime and a separate owned helper process. Actual `OnPaint` callbacks supply owned
 CPU frames to the shared wgpu uploader. No browser is bundled, downloaded by the
 engine, or attached to a user profile.
@@ -206,7 +206,7 @@ provide aggregate memory/PID caps. It must not be repurposed for external projec
 
 ## Runtime and checks
 
-The dynamic loader requires exact CEF135.0.17, Chromium135.0.7049.52, API13500 and
+The dynamic loader requires exact CEF158.0.7, Chromium158.0.8127.108, API13500 and
 platform hash `5b7c2284ed2542cf6212981d62ca9122fb2a4e88`. A mismatch is rejected before
 initialization. The CEF SDK is not a build dependency. Generated bindings, layout
 assertions, and reproduction instructions live under `tools/cef135`.
@@ -250,7 +250,7 @@ old context data/ACKs cannot invoke the replacement listener or clear its ticket
 self-only media CSP, explicit media MIME and autoplay, retaining all filesystem/network/cgroup limits.
 Default capture and rendering configurations remain silent. CEF's Alloy audio handler
 intercepts source playback; no browser audio device or host audio/session socket is exposed.
-The host owns actual audible playback. Installed CEF135 decoded first-party MP3,
+The host owns actual audible playback. Installed CEF158 decoded first-party MP3,
 Ogg Vorbis and FLAC fixtures through its audio callback to public `poll_audio()`;
 independent stereo frequency and contiguous sample-count checks passed. This decoder
 checkpoint does not establish native sink/monitor playback or generic HTML media

@@ -14,7 +14,7 @@ fn renderer_registers_all_media_listeners_and_decodes_the_cover() {
     let helper =
         std::env::var_os("WLR_CEF_HELPER").expect("set WLR_CEF_HELPER to built dedicated binary");
     let runtime =
-        std::env::var_os("WLR_CEF_RUNTIME").expect("set WLR_CEF_RUNTIME to exact CEF135 directory");
+        std::env::var_os("WLR_CEF_RUNTIME").expect("set WLR_CEF_RUNTIME to exact CEF158 directory");
     let config = CefConfig::new(Path::new(&helper), Path::new(&runtime)).unwrap();
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/fixtures/media-listeners");
     let assets = WebAssets::open(&root, "index.html").unwrap();

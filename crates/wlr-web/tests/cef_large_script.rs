@@ -56,7 +56,7 @@ fn literal(frame: &OwnedPaint) -> bool {
         .all(|pixel| *pixel == [223, 109, 23, 255])
 }
 #[test]
-#[ignore = "requires the pinned CEF135 runtime (WLR_CEF_RUNTIME), the matched wlr-cef-helper and a Vulkan GPU"]
+#[ignore = "requires the pinned CEF158 runtime (WLR_CEF_RUNTIME), the matched wlr-cef-helper and a Vulkan GPU"]
 fn large_valid_script_final_statement_paints_literal_pixels_and_stops() {
     let fixture = Fixture::new();
     let gpu = Gpu::new(Gpu::instance(), None).unwrap();

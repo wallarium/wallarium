@@ -32,8 +32,8 @@ your session and removing it. For what you need first, see
    | Distribution | Packages |
    |---|---|
    | Arch, CachyOS, EndeavourOS, Manjaro | `vulkan-icd-loader`, a Vulkan driver (`vulkan-intel`, `vulkan-radeon` or `nvidia-utils`), `ffmpeg`, `bubblewrap`, `libpulse` (the AUR package pulls these in) |
-   | Debian, Ubuntu | `libvulkan1`, `mesa-vulkan-drivers` (or the NVIDIA driver), `ffmpeg`, `bubblewrap`, `libpulse0` |
-   | Fedora | `vulkan-loader`, `mesa-vulkan-drivers` (or the NVIDIA driver), `ffmpeg-free` with `openh264` for H.264, or `ffmpeg` from RPM Fusion for HEVC too, `bubblewrap`, `pulseaudio-libs` |
+   | Debian, Ubuntu | `libvulkan1`, `mesa-vulkan-drivers` (or the NVIDIA driver), `ffmpeg`, `bubblewrap`, `libpulse0`, `bzip2` |
+   | Fedora | `vulkan-loader`, `mesa-vulkan-drivers` (or the NVIDIA driver), `ffmpeg-free` with `openh264` for H.264, or `ffmpeg` from RPM Fusion for HEVC too, `bubblewrap`, `pulseaudio-libs`, `bzip2` |
 
    Wallarium looks for `ffmpeg`, `ffprobe` and `bwrap` only in system directories (`/usr/bin` and
    similar), owned by root. A copy in your home directory is not used.
@@ -45,7 +45,7 @@ The packages are not published in the AUR yet. Their recipes live in this reposi
 
 - **`wallarium-bin`**: the prebuilt release.
 - **`wallarium-git`**: builds the latest `main` from source (takes a while; needs `cargo`).
-- **`wallarium-cef135-bin`**: the CEF runtime for web wallpapers.
+- **`wallarium-cef158-bin`**: the CEF runtime for web wallpapers.
 
 ```sh
 git clone https://github.com/wallarium/wallarium.git
@@ -66,7 +66,7 @@ The [releases page](https://github.com/wallarium/wallarium/releases/latest) has 
 family, for x86-64 only:
 
 - `wallarium`: the engine, the picker and the tray;
-- `wallarium-cef135`: the browser runtime, needed only for web wallpapers (about 95 MB to download).
+- `wallarium-cef158`: the browser runtime, needed only for web wallpapers (about 125 MB to download).
 
 The deb files are for Ubuntu 24.04, Ubuntu 26.04 and Debian 13, the rpm files for Fedora 44. Put the
 files you want in an empty folder and install them from there; the package manager adds FFmpeg,
@@ -98,6 +98,10 @@ them by itself.
   sudo dnf swap ffmpeg-free ffmpeg --allowerasing
   ```
 
+**On GNOME,** do this before the first run, or no wallpaper appears: log out and in, so that GNOME finds
+the Wallarium extension, then switch it on with `gnome-extensions enable wallarium@wallarium.github.io`
+([more about GNOME](#gnome)).
+
 Continue with [First run](#first-run).
 
 ## Release archive (Ubuntu, Debian, Fedora, Arch)
@@ -124,9 +128,10 @@ cd wallarium-0.1.0-x86_64-linux
 ```
 
 The installer works in your home directory without root and requires an absolute
-`XDG_RUNTIME_DIR`. It checks the system dependencies and lists anything missing, then:
+`XDG_RUNTIME_DIR`. It needs `python3` and, for the browser runtime, `bzip2` and `curl` or `wget`. It
+checks these and the other system dependencies and lists anything missing, then:
 
-- downloads the CEF 135.0.17 browser runtime for web wallpapers (about 370 MB), verifies its
+- downloads the CEF 158.0.7 browser runtime for web wallpapers (about 340 MB), verifies its
   SHA-256 and unpacks it into `~/.local/share/wallarium/runtime/` (skip with `--no-cef`);
 - puts the engine and its helpers in a versioned folder under `~/.local/opt/wallarium/releases/`;
 - installs the service launcher `~/.local/bin/wallarium-session` and the systemd user unit
@@ -138,33 +143,39 @@ The installer works in your home directory without root and requires an absolute
 - on a Wayland session, starts the service and the tray (`--no-start` skips that;
   `--niri-autostart` also adds the tray to your niri config).
 
+If a wallpaper you had before cannot start (its folder is gone, or web wallpapers are not available),
+the installer still finishes and names the monitor and the reason at the end.
+
+**On GNOME,** log out and in after the first installation and switch the extension on with
+`gnome-extensions enable wallarium@wallarium.github.io` ([more about GNOME](#gnome)).
+
 `./install.sh --help` lists all options. Make sure `~/.local/bin` is on your `PATH`, or call the
 launcher by its full path.
 
 ## Web wallpapers: the CEF runtime
 
 Scenes and videos work without it. Web wallpapers run in Chromium Embedded Framework, exactly
-version **CEF 135.0.17** (the system `cef` package of your distribution is a different version and
+version **CEF 158.0.7** (the system `cef` package of your distribution is a different version and
 will not work). If it is missing, the picker marks web wallpapers as unavailable and says why.
 
 - **AUR:** install the optional CEF runtime package that pacman suggests for `wallarium-bin` or
   `wallarium-git`.
-- **deb and rpm:** install the `wallarium-cef135` package.
+- **deb and rpm:** install the `wallarium-cef158` package.
 - **Release archive:** `install.sh` installs it unless you passed `--no-cef`; run it again
   without that flag to add it later (`--cef-archive FILE` uses an archive you already
   downloaded). Only if you need a custom location, set it up by hand:
 
-  1. Download `cef_binary_135.0.17+gcbc1c5b+chromium-135.0.7049.52_linux64_minimal.tar.bz2` from
-     <https://cef-builds.spotifycdn.com/index.html> (Linux 64-bit, version 135.0.17, "Minimal
+  1. Download `cef_binary_158.0.7+g8900448+chromium-158.0.8127.108_linux64_minimal.tar.bz2` from
+     <https://cef-builds.spotifycdn.com/index.html> (Linux 64-bit, version 158.0.7, "Minimal
      Distribution").
-  2. Copy its runtime files into one flat folder, for example `~/.local/opt/wallarium/cef135`:
+  2. Copy its runtime files into one flat folder, for example `~/.local/opt/wallarium/cef158`:
 
      ```sh
-     D=~/.local/opt/wallarium/cef135
-     tar -xjf cef_binary_135.0.17*_linux64_minimal.tar.bz2
-     cd cef_binary_135.0.17*_linux64_minimal
+     D=~/.local/opt/wallarium/cef158
+     tar -xjf cef_binary_158.0.7*_linux64_minimal.tar.bz2
+     cd cef_binary_158.0.7*_linux64_minimal
      mkdir -p "$D/locales"
-     cp Release/libcef.so Release/libEGL.so Release/libGLESv2.so Release/libvk_swiftshader.so \
+     cp Release/libcef.so Release/libvk_swiftshader.so \
         Release/v8_context_snapshot.bin Release/vk_swiftshader_icd.json \
         Resources/icudtl.dat Resources/resources.pak \
         Resources/chrome_100_percent.pak Resources/chrome_200_percent.pak "$D/"
@@ -175,7 +186,7 @@ will not work). If it is missing, the picker marks web wallpapers as unavailable
      Use real files, not symbolic links, and keep the folder writable only by you: Wallarium
      refuses a runtime that someone else could modify.
   3. Add the folder to `~/.local/share/wallarium/install.json` as `"cef_runtime"` (an absolute
-     path, for example `"cef_runtime": "/home/you/.local/opt/wallarium/cef135"`) and restart the
+     path, for example `"cef_runtime": "/home/you/.local/opt/wallarium/cef158"`) and restart the
      service: `systemctl --user restart wallarium.service`.
 
 Web wallpapers also need a distribution with merged `/usr` (`/bin`, `/lib` and `/sbin` are links
@@ -325,7 +336,9 @@ Plasma draws its own picture, icons and widgets on the desktop. To see the icons
 wallpaper, right-click the desktop, open **Desktop and Wallpaper** and choose the wallpaper type
 **Wallarium** (the installer and the packages add it; do this once per monitor and activity). The first time, the
 settings window closes by itself when you apply the type; your choice is saved. With any other type
-the wallpaper covers the icons, and the picker says so on the Monitors page. While Wallarium is not
+the wallpaper covers the icons, and the picker says so on the Monitors page. If the wallpaper reacts to
+the mouse, it then also takes the right click, and the desktop menu does not open. Choose the type in
+**System Settings → Wallpaper** instead. While Wallarium is not
 running, a desktop of the type Wallarium is black. Choose another type before you uninstall
 Wallarium.
 
@@ -344,8 +357,8 @@ and 51. Several real monitors and real hardware have not been tested yet.
 
 1. Log out and in once: GNOME finds new extensions only at login. The same is needed after an update
    that changes the extension.
-2. Switch it on, in the Extensions app or with
-   `gnome-extensions enable wallarium@wallarium.github.io`.
+2. Switch it on with `gnome-extensions enable wallarium@wallarium.github.io` in a terminal, or in the
+   Extensions app if you have it (Ubuntu does not install it by default).
 3. Start the service with `wallarium-session start` and choose a wallpaper.
 4. To start with your session, create `~/.config/autostart/wallarium-gnome.desktop` (replace
    `/home/you`; with an AUR, deb or rpm package the path is `/usr/bin/wallarium-session`):
@@ -358,6 +371,11 @@ and 51. Several real monitors and real hardware have not been tested yet.
    OnlyShowIn=GNOME;
    NoDisplay=true
    ```
+
+5. For the tray icon, create `wallarium-gnome-tray.desktop` next to it with the same lines,
+   `Name=Wallarium tray` and `Exec=/home/you/.local/bin/wallarium-tray --wait-for-host 30`
+   (`/usr/bin/wallarium-tray` with a package). GNOME shows tray icons only with the extension
+   "AppIndicator and KStatusNotifierItem Support"; Ubuntu has it switched on from the start.
 
 Desktop icons stay above the wallpaper. With them switched on, as on Ubuntu, the wallpaper does not
 react to the mouse. Without them it does, but then a wallpaper that uses the mouse also takes the
@@ -384,12 +402,16 @@ still in the application menu.
 
 ## Updating
 
-- **AUR:** update as usual (rebuild the package from the new recipe with `makepkg -si`).
+- **AUR:** update as usual (rebuild the package from the new recipe with `makepkg -si`). Wallarium 0.1.0
+  uses a newer browser runtime: for web wallpapers install `wallarium-cef158-bin`. The old
+  `wallarium-cef135-bin` stays installed but is no longer used; remove it with
+  `sudo pacman -R wallarium-cef135-bin`.
 - **deb and rpm:** stop the service (`systemctl --user stop wallarium.service`), install the new files
   with the same command as the first time, and start it again with `wallarium-session start`.
 - **Release archive:** download the new archive and run its `install.sh`. It stops the running
   service, switches to the new version, keeps the previous one next to it and starts the service
-  again if it was running.
+  again if it was running. To go back, run `install.sh` of the previous archive. The browser runtime
+  of an earlier version is removed once neither of the two kept versions uses it.
 
 There are no migrations between versions: if the saved state format changed, the old file is moved
 aside as `<name>.old-v<N>`, the service starts clean and you choose your wallpapers again. Your
@@ -400,8 +422,8 @@ Steam library is never touched.
 1. Stop the service: `systemctl --user stop wallarium.service`, and remove the autostart lines you
    added.
 2. **AUR:** `sudo pacman -R wallarium-bin` (or `wallarium-git`).
-   **deb:** `sudo apt purge wallarium wallarium-cef135`.
-   **rpm:** `sudo dnf remove wallarium wallarium-cef135`.
+   **deb:** `sudo apt purge wallarium wallarium-cef158`.
+   **rpm:** `sudo dnf remove wallarium wallarium-cef158`.
    **Release archive:** run `./uninstall.sh` from the archive. It stops the service and removes the
    releases, launcher, unit, runtime Store, menu entries, icons and the CEF runtime. Your settings
    and saved wallpapers stay. `./uninstall.sh --purge` removes them too.
@@ -428,6 +450,6 @@ python3 tools/package.py gui-bundle --release-dir "$REL" \
 python3 tools/package.py gui-install --release-dir "$REL"
 ```
 
-Add `--cef-runtime /absolute/path/to/cef135` to `engine-install` to enable web wallpapers (see
+Add `--cef-runtime /absolute/path/to/cef158` to `engine-install` to enable web wallpapers (see
 [the CEF runtime](#web-wallpapers-the-cef-runtime) for the folder layout). For a newer build, run
 `engine-install` again with a new `--release-dir` name; `gui-uninstall` removes the menu entries.

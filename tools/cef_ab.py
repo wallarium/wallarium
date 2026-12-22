@@ -579,7 +579,7 @@ def main():
     parser.add_argument('--warmup', type=int, default=10)
     parser.add_argument('--measure', type=int, default=20)
     parser.add_argument('--cef-runtime', type=Path,
-                        default=Path.home() / '.local/share/wallarium/runtime/cef135-135.0.17')
+                        default=Path.home() / '.local/share/wallarium/runtime/cef158-158.0.7')
     parser.add_argument('--smoke', action='store_true')
     args = parser.parse_args()
     if args.smoke:

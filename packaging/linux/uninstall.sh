@@ -2,7 +2,7 @@
 # Remove what install.sh installed. Settings and saved state stay unless --purge is given.
 set -eu
 
-CEF_VERSION=135.0.17
+CEF_VERSION=158.0.7
 UNIT=wallarium.service
 NIRI_BEGIN='// BEGIN wallarium tray'
 
@@ -14,7 +14,7 @@ usage() {
 	cat <<'EOF'
 Usage: ./uninstall.sh [options]
 
-Stops the Wallarium service and removes the installed releases, the launcher,
+Stops the Wallarium service and the tray and removes the installed releases, the launcher,
 the user unit, menu entries, icons and the browser runtime. Settings, saved
 wallpaper choices and caches stay unless --purge is given.
 
@@ -120,9 +120,11 @@ if command -v "$sysctl" >/dev/null 2>&1; then
 fi
 
 remove "$opt"
-remove "$data_home/wallarium/runtime/cef135-$CEF_VERSION"
-# install.sh killed while it copied the browser runtime.
-remove "$data_home/wallarium/runtime/cef135-$CEF_VERSION.partial"
+# The browser runtime, and that of releases before 0.1.0.
+for name in "cef158-$CEF_VERSION" cef135-135.0.17; do
+	if [ -d "$data_home/wallarium/runtime/$name" ]; then remove_runtime "$data_home/wallarium/runtime/$name"; fi
+done
+remove_partial_runtimes "$data_home/wallarium/runtime"
 rmdir "$data_home/wallarium/runtime" 2>/dev/null || true
 
 if [ "$purge" = 1 ]; then
@@ -136,5 +138,5 @@ else
 	rmdir "$data_home/wallarium" 2>/dev/null || true
 	say "kept settings and saved state (~/.config/wallarium, ~/.local/state/wallarium); --purge removes them"
 fi
-say "a running picker or tray is not stopped; quit it from its menu"
+say "a running picker is not stopped; close its window"
 say "Wallarium removed."

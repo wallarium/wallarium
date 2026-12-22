@@ -36,6 +36,11 @@ impl Tree {
             fs::write(&path, b"\x7fELF fixture").unwrap();
             fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
         }
+        fs::write(
+            root.join("bundle/cef/libcef.so"),
+            cef_runtime::fixture_library(true),
+        )
+        .unwrap();
         Self(root)
     }
     fn bin(&self, name: &str) -> PathBuf {
@@ -377,12 +382,12 @@ fn each_kind_is_unavailable_with_its_own_code_and_path() {
 }
 
 /// The package's system file names `cef_runtime` from an optional package
-/// (cef135-bin): without it Web is unavailable with the reason, Scene runs.
+/// (cef158-bin): without it Web is unavailable with the reason, Scene runs.
 #[test]
 fn a_missing_cef_runtime_makes_only_web_unavailable() {
     let tree = Tree::new();
     let mut file = tree.complete();
-    file["cef_runtime"] = json!(tree.0.join("bundle/cef135-not-installed"));
+    file["cef_runtime"] = json!(tree.0.join("bundle/cef158-not-installed"));
     let system = tree.write("system", &file);
     let installation = tree.locate();
     let status = installation.status();
@@ -420,6 +425,38 @@ fn a_missing_cef_runtime_makes_only_web_unavailable() {
     );
 }
 
+/// An update with `--no-cef` leaves the runtime of the earlier release in the file; the helper would
+/// stop at its start with that one.
+#[test]
+fn a_cef_runtime_of_another_version_makes_only_web_unavailable() {
+    let tree = Tree::new();
+    let library = tree.0.join("bundle/cef/libcef.so");
+    fs::write(&library, cef_runtime::fixture_library(false)).unwrap();
+    tree.write("user", &tree.complete());
+    let installation = tree.locate();
+    let status = installation.status();
+    assert!(status.scene.available, "{status:?}");
+    assert_eq!(code(&status.web), Some(UnavailableCode::WrongVersion));
+    let why = installation.check(ProjectKind::Web).unwrap_err();
+    let refusal = Installation::refusal(ProjectKind::Web, &why);
+    assert!(
+        refusal.starts_with("web wallpapers are unavailable (wrong-version): "),
+        "{refusal}"
+    );
+    assert!(
+        refusal
+            .ends_with("libcef.so is another version; Web wallpapers need the CEF 158.0.7 runtime"),
+        "{refusal}"
+    );
+    assert_eq!(installation.bootstrap(Some(ProjectKind::Web)), json!({}));
+    // An empty directory is no runtime at all.
+    fs::remove_file(&library).unwrap();
+    assert_eq!(
+        code(&tree.locate().status().web),
+        Some(UnavailableCode::NotFound)
+    );
+}
+
 /// The AUR package's `/usr/share/wallarium/install.json`, exactly as its PKGBUILD renders
 /// it from this template (audit 2026-11-23 C2: a package file without `workers` and `cef_runtime`
 /// left Scene and Web `path-missing`).
@@ -441,7 +478,7 @@ fn aur_package_install_json_admits_scene_and_web() {
             .create(tree.0.join(dir))
             .unwrap();
     }
-    for dir in ["bin", "cef135"] {
+    for dir in ["bin", "cef158"] {
         fs::DirBuilder::new()
             .mode(0o755)
             .create(libdir.join(dir))
@@ -457,6 +494,11 @@ fn aur_package_install_json_admits_scene_and_web() {
         fs::write(&path, b"\x7fELF fixture").unwrap();
         fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
     }
+    fs::write(
+        libdir.join("cef158/libcef.so"),
+        cef_runtime::fixture_library(true),
+    )
+    .unwrap();
     let text = PACKAGE_INSTALL_JSON.replace("@LIBDIR@", libdir.to_str().unwrap());
     assert!(!text.contains('@'), "unsubstituted placeholder: {text}");
     let system = tree
@@ -487,7 +529,7 @@ fn aur_package_install_json_admits_scene_and_web() {
     );
     assert_eq!(
         installation.bootstrap(Some(ProjectKind::Web)),
-        json!({"web_helper":libdir.join("bin/wlr-cef-helper"),"web_runtime":libdir.join("cef135")})
+        json!({"web_helper":libdir.join("bin/wlr-cef-helper"),"web_runtime":libdir.join("cef158")})
     );
     assert_eq!(
         installation.bootstrap(Some(ProjectKind::Video)),

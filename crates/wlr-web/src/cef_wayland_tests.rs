@@ -24,8 +24,11 @@ use wayland_protocols::wp::linux_dmabuf::zv1::client::{
 };
 
 use super::WaylandStub;
+use crate::cef_gpu_frames::FrameModifiers;
 
 const RENDER_NODE: &str = "/dev/zero";
+/// A block-linear NVIDIA layout; both halves of the modifier are nonzero.
+const TILED: u64 = 0x0300_0000_0060_6010;
 const ARGB8888: u32 = u32::from_le_bytes(*b"AR24");
 const XRGB8888: u32 = u32::from_le_bytes(*b"XR24");
 
@@ -53,6 +56,7 @@ impl Fixture {
             Path::new(RENDER_NODE),
             crate::CefViewId::FIRST,
             physical,
+            FrameModifiers::new(vec![0, TILED]).unwrap(),
         )
         .unwrap()
     }
@@ -211,7 +215,7 @@ fn advertises_exactly_five_globals() {
 }
 
 #[test]
-fn dmabuf_v3_advertises_two_linear_formats() {
+fn dmabuf_v3_advertises_two_formats_with_each_offered_modifier() {
     let fixture = Fixture::new();
     let _stub = fixture.start([1280, 720]);
     let (_connection, globals, mut queue) = fixture.connect();
@@ -222,11 +226,20 @@ fn dmabuf_v3_advertises_two_linear_formats() {
     events.formats.sort_unstable();
     events.modifiers.sort_unstable();
     assert_eq!(events.formats, [ARGB8888, XRGB8888]);
-    assert_eq!(events.modifiers, [(ARGB8888, 0, 0), (XRGB8888, 0, 0)]);
+    let tiled = |format| (format, (TILED >> 32) as u32, TILED as u32);
+    assert_eq!(
+        events.modifiers,
+        [
+            (ARGB8888, 0, 0),
+            tiled(ARGB8888),
+            (XRGB8888, 0, 0),
+            tiled(XRGB8888)
+        ]
+    );
 }
 
 #[test]
-fn dmabuf_v4_sends_one_tranche_with_a_sealed_linear_format_table() {
+fn dmabuf_v4_sends_one_tranche_with_a_sealed_table_of_the_offered_modifiers() {
     let fixture = Fixture::new();
     let _stub = fixture.start([1280, 720]);
     let (_connection, globals, mut queue) = fixture.connect();
@@ -255,20 +268,27 @@ fn dmabuf_v4_sends_one_tranche_with_a_sealed_linear_format_table() {
     assert_eq!(target, main);
     assert_eq!(
         indices.as_slice(),
-        [0_u16.to_ne_bytes(), 1_u16.to_ne_bytes()].concat()
+        (0_u16..4).flat_map(u16::to_ne_bytes).collect::<Vec<_>>()
     );
     assert_eq!(*flags, WEnum::Value(feedback::TrancheFlags::empty()));
-    assert_eq!(*size, 32);
+    assert_eq!(*size, 64);
     assert_eq!(
         rustix::fs::fcntl_get_seals(fd).unwrap(),
         SealFlags::WRITE | SealFlags::GROW | SealFlags::SHRINK | SealFlags::SEAL,
     );
-    let mut table = [0_u8; 32];
+    let mut table = [0_u8; 64];
     let read = rustix::io::pread(fd, &mut table[..], 0).unwrap();
     assert_eq!(read, table.len());
-    for (entry, format) in table.as_chunks::<16>().0.iter().zip([ARGB8888, XRGB8888]) {
+    let expected = [
+        (ARGB8888, 0),
+        (ARGB8888, TILED),
+        (XRGB8888, 0),
+        (XRGB8888, TILED),
+    ];
+    for (entry, (format, modifier)) in table.as_chunks::<16>().0.iter().zip(expected) {
         assert_eq!(entry[..4], format.to_ne_bytes());
-        assert_eq!(entry[4..], [0; 12]);
+        assert_eq!(entry[4..8], [0; 4]);
+        assert_eq!(entry[8..], modifier.to_ne_bytes());
     }
 }
 
@@ -282,7 +302,7 @@ fn assert_protocol_error(queue: &mut EventQueue<Events>, interface: &str, code: 
 }
 
 #[test]
-fn dmabuf_add_rejects_non_linear_modifiers() {
+fn dmabuf_add_rejects_modifiers_it_did_not_offer() {
     let fixture = Fixture::new();
     let _stub = fixture.start([1280, 720]);
     let fd = File::open(RENDER_NODE).unwrap();
@@ -542,8 +562,14 @@ fn regular_file_is_rejected_as_a_render_node() {
     let fixture = Fixture::new();
     let node = fixture.root.join("regular");
     File::create(&node).unwrap();
-    let error = WaylandStub::start(&fixture.socket, &node, crate::CefViewId::FIRST, [1280, 720])
-        .unwrap_err();
+    let error = WaylandStub::start(
+        &fixture.socket,
+        &node,
+        crate::CefViewId::FIRST,
+        [1280, 720],
+        FrameModifiers::new(vec![0]).unwrap(),
+    )
+    .unwrap_err();
     assert!(
         error.to_string().contains("is not a character device"),
         "{error}"

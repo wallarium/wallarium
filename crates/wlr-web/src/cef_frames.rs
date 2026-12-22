@@ -1855,6 +1855,7 @@ mod tests {
                 Ok(())
             }
             fn release_view(&self, _: CefViewId) {}
+            fn forget_sources(&self, _: CefViewId) {}
         }
 
         const SLOT: u32 = cef_gpu_frames::SLOTS - 1;
@@ -2136,6 +2137,7 @@ mod tests {
                 Ok(())
             }
             fn release_view(&self, _: CefViewId) {}
+            fn forget_sources(&self, _: CefViewId) {}
         }
 
         let (host, helper) = pair().unwrap();

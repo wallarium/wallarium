@@ -5,7 +5,7 @@
 set -u
 prefix=$1
 bin="$(cd "$(dirname "$0")/../.." && pwd -P)/target/release"
-runtime="$HOME/.local/share/wallarium/runtime/cef135-135.0.17"
+runtime="$HOME/.local/share/wallarium/runtime/cef158-158.0.7"
 project="$HOME/.local/share/Steam/steamapps/workshop/content/431960/2239404078"
 pids=()
 cleanup() {

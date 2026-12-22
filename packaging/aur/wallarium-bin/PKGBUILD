@@ -7,7 +7,7 @@
 #   /usr/bin/{wallarium,wallarium-picker,wallarium-tray,wallarium-session}
 #                                                             symlinks for the shell
 # The launcher and the unit come from the archive's share/systemd templates with the system paths
-# substituted. The CEF runtime for Web wallpapers is the separate package wallarium-cef135-bin.
+# substituted. The CEF runtime for Web wallpapers is the separate package wallarium-cef158-bin.
 
 # SHA-256 of the release archive. Filled by tools/package.py aur-bin-update from the archive's
 # .sha256 file when a release is cut; makepkg refuses an empty value.
@@ -39,7 +39,7 @@ depends=(
   'bash'                  # /usr/bin/sh for the launcher
 )
 optdepends=(
-  'wallarium-cef135-bin: web wallpapers (CEF 135 runtime in /usr/lib/wallarium/cef135)'
+  'wallarium-cef158-bin: web wallpapers (CEF 158 runtime in /usr/lib/wallarium/cef158)'
 )
 provides=("${_name}")
 conflicts=("${_name}" "${_name}-git")

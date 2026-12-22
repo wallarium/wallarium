@@ -170,7 +170,7 @@ Useful options for `capture`, `preview` and `background`:
 - `--fps 1..240` is an upper limit; `--fit cover|contain|stretch`; `--playback-rate 0.25..4`.
 - `--audio-volume 0..100` (sound is off by default), `--mute`, `--audio-source default-monitor`.
 - `--pointer on|off` turns mouse input on or off.
-- Web wallpapers need `--web-helper $BIN/wlr-cef-helper --web-runtime /path/to/cef135`; a web
+- Web wallpapers need `--web-helper $BIN/wlr-cef-helper --web-runtime /path/to/cef158`; a web
   preview lasts at most 20 s.
 - Video wallpapers decode on the GPU with `--video-hwdec $BIN/wlr-video-hwdec`
   (`preview`, `background`); without it they decode on the CPU. `capture` always uses the CPU.

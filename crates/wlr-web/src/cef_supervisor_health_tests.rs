@@ -1558,8 +1558,8 @@ fn create_view_writes_its_id_before_its_viewport() {
 fn view_limits_rise_before_creation_and_drop_under_usage_after_close() {
     let mut peer = Peer::scoped();
     let (one, two) = (
-        ("1073741824".to_owned(), "128".to_owned()),
-        ("1879048192".to_owned(), "192".to_owned()),
+        ("1073741824".to_owned(), "192".to_owned()),
+        ("1879048192".to_owned(), "256".to_owned()),
     );
     assert_eq!(peer.scope_limits(), one);
     let created = peer.owner.create_view(small_viewport()).unwrap();
@@ -1574,7 +1574,7 @@ fn view_limits_rise_before_creation_and_drop_under_usage_after_close() {
     peer.health(0).unwrap();
     assert_eq!(
         peer.scope_limits(),
-        ("1879048192".to_owned(), "128".to_owned()),
+        ("1879048192".to_owned(), "192".to_owned()),
         "tasks drop under their usage, memory stays above it"
     );
     let scope = peer.scope.as_ref().unwrap();
@@ -1605,11 +1605,11 @@ fn scope_limit_failures_refuse_the_view_or_fail_the_instance() {
     // writes the limits of the open view again.
     let scope = peer.scope.as_ref().unwrap();
     scope.write("memory.max", "1879048192");
-    scope.write("pids.max", "192");
+    scope.write("pids.max", "256");
     peer.health(0).unwrap();
     assert_eq!(
         peer.scope_limits(),
-        ("1073741824".to_owned(), "128".to_owned())
+        ("1073741824".to_owned(), "192".to_owned())
     );
     let created = peer.owner.create_view(small_viewport()).unwrap();
     peer.owner.close_view(created).unwrap();
@@ -1732,7 +1732,7 @@ fn create_view_writes_systemd_scope_limits_only_after_the_scope_started() {
     assert_eq!(
         manager.limit_writes(),
         [format!(
-            "--user set-property --runtime {UNIT} MemoryMax=1879048192 TasksMax=192"
+            "--user set-property --runtime {UNIT} MemoryMax=1879048192 TasksMax=256"
         )]
     );
     peer.retire();

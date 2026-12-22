@@ -52,7 +52,7 @@ class StageRelease(unittest.TestCase):
         self.assertIn(f"\nExecStart={LIBDIR}/wallarium-session serve\n",
                       (self.root / "usr/lib/systemd/user/wallarium.service").read_text())
         record = json.loads((self.root / "usr/share/wallarium/install.json").read_text())
-        self.assertEqual((record["engine"], record["cef_runtime"]), (f"{LIBDIR}/bin/wallarium", f"{LIBDIR}/cef135"))
+        self.assertEqual((record["engine"], record["cef_runtime"]), (f"{LIBDIR}/bin/wallarium", f"{LIBDIR}/cef158"))
         self.assertTrue((self.root / "usr/share/licenses/wallarium/THIRD-PARTY-NOTICES.md").is_file())
         plasma = self.root / "usr/share/plasma/wallpapers/io.github.wallarium"
         data = REPO / "crates/wlr-gui/data/plasma"

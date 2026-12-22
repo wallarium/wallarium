@@ -1,6 +1,6 @@
 //! Bounded Chromium offscreen rendering with isolated resources and owned process lifetime.
 //!
-//! [`CefInstance::launch_project`] streams owned CEF135 CPU paints from a securely rooted
+//! [`CefInstance::launch_project`] streams owned CEF158 CPU paints from a securely rooted
 //! project under mandatory aggregate memory/PID caps and network/filesystem isolation.
 //! This limited offline HTML/CSS/JS profile supports the bounded WE audio listener
 //! and explicit local-media/WebAudio capture capability. Typed user-property ingress
@@ -160,11 +160,11 @@ pub use cef_ipc::{MAX_VIEWS as CEF_MAX_VIEWS, OwnedPaint, PaintDamage, PaintPixe
 #[cfg(target_os = "linux")]
 #[allow(
     unsafe_code,
-    reason = "version-checked CEF135 FFI is confined to this module"
+    reason = "version-checked CEF158 FFI is confined to this module"
 )]
 mod cef;
 
-/// Runs the dedicated CEF135 helper/subprocess entry point.
+/// Runs the dedicated CEF158 helper/subprocess entry point.
 ///
 /// This function is for the `wlr-cef-helper` executable only, launched in the owned
 /// sandbox. Application callers should use the host session, never invoke CEF in process.

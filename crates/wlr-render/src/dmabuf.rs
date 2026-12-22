@@ -1,4 +1,4 @@
-//! Vulkan DMA-BUF imports for NV12/P010 video and LINEAR Web frames.
+//! Vulkan DMA-BUF imports for NV12/P010 video and single-plane BGRA Web frames.
 #![allow(
     unsafe_code,
     reason = "raw Vulkan capability queries and DMA-BUF import"
@@ -12,13 +12,14 @@ use std::{
 };
 
 use ash::vk;
-use wgpu::hal::api::Vulkan;
+use wgpu::hal::{api::Vulkan, vulkan};
 use wlr_content::Yuv420Format;
 
 use crate::{Gpu, RenderError};
 
-mod web_buffer;
+mod web_image;
 mod web_slots;
+pub use web_image::web_frame_modifiers;
 pub use web_slots::{CopyOutcome, DmabufBgra, WEB_GPU_SLOTS, WebGpuSlots};
 
 pub(super) fn open_with_foreign_queue(
@@ -173,12 +174,8 @@ impl<P, B> ImportCache<P, B> {
         }
     }
 
-    fn import_frame(
-        &mut self,
-        y_key: ImportKey,
-        uv_key: ImportKey,
-        mut create: impl FnMut(&ImportKey) -> Result<P, RenderError>,
-    ) -> Result<ImportedPair, RenderError> {
+    /// Counts a frame and evicts the imports no recent frame used.
+    fn begin_frame(&mut self) {
         self.frame = self.frame.wrapping_add(1);
         // Hits move to the back, so stale imports are always at the front.
         // Ages stay small even when the frame counter wraps.
@@ -189,6 +186,15 @@ impl<P, B> ImportCache<P, B> {
         {
             self.evict_oldest_plane();
         }
+    }
+
+    fn import_frame(
+        &mut self,
+        y_key: ImportKey,
+        uv_key: ImportKey,
+        mut create: impl FnMut(&ImportKey) -> Result<P, RenderError>,
+    ) -> Result<ImportedPair, RenderError> {
+        self.begin_frame();
         let y = self.import(y_key, &mut create)?;
         let uv = self.import(uv_key, create)?;
         Ok(ImportedPair { y, uv })
@@ -276,9 +282,11 @@ impl<P, B> ImportCache<P, B> {
     }
 }
 
-/// One imported plane of a 4:2:0 frame of the given sample layout.
+/// One imported plane: of a 4:2:0 frame of the given sample layout, or the packed
+/// plane of a BGRA8 Web frame.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PlaneFormat {
+    Bgra,
     Luma(Yuv420Format),
     Chroma(Yuv420Format),
 }
@@ -287,6 +295,9 @@ impl PlaneFormat {
     /// The sampled texture format (shared with CPU uploads) and its Vulkan twin.
     fn formats(self) -> (wgpu::TextureFormat, vk::Format) {
         let (format, index, vulkan) = match self {
+            Self::Bgra => {
+                return (wgpu::TextureFormat::Bgra8Unorm, vk::Format::B8G8R8A8_UNORM);
+            }
             Self::Luma(format @ Yuv420Format::Nv12) => (format, 0, vk::Format::R8_UNORM),
             Self::Chroma(format @ Yuv420Format::Nv12) => (format, 1, vk::Format::R8G8_UNORM),
             Self::Luma(format @ Yuv420Format::P010) => (format, 0, vk::Format::R16_UNORM),
@@ -296,12 +307,11 @@ impl PlaneFormat {
     }
 
     fn bytes_per_pixel(self) -> u32 {
-        let (Self::Luma(format) | Self::Chroma(format)) = self;
-        let samples = match self {
-            Self::Luma(_) => 1,
-            Self::Chroma(_) => 2,
-        };
-        samples * format.sample_bytes() as u32
+        match self {
+            Self::Bgra => 4,
+            Self::Luma(format) => format.sample_bytes() as u32,
+            Self::Chroma(format) => 2 * format.sample_bytes() as u32,
+        }
     }
 }
 
@@ -420,6 +430,7 @@ impl DmabufInput {
             let fd = match key.plane {
                 PlaneFormat::Luma(_) => y.fd,
                 PlaneFormat::Chroma(_) => uv.fd,
+                PlaneFormat::Bgra => unreachable!("a 4:2:0 frame has luma and chroma planes"),
             };
             crate::preparation::checked(gpu, "YUV 4:2:0 DMA-BUF plane", || {
                 // SAFETY: The caller supplies the producer's exact layout and surface lease.
@@ -572,14 +583,30 @@ fn query_support(
     // alive. This function only queries capabilities through those handles.
     let adapter = unsafe { gpu.adapter.as_hal::<Vulkan>() }
         .ok_or_else(|| RenderError::Input("DMA-BUF import requires a Vulkan adapter".into()))?;
+    // wgpu-hal passes exactly one VkSubresourceLayout to vkCreateImage.
+    if !modifier_properties(&adapter, format).iter().any(|entry| {
+        entry.drm_format_modifier == modifier
+            && entry.drm_format_modifier_plane_count == 1
+            && entry
+                .drm_format_modifier_tiling_features
+                .contains(vk::FormatFeatureFlags::SAMPLED_IMAGE_FILTER_LINEAR)
+    }) {
+        return Ok(None);
+    }
+    image_support(&adapter, format, modifier, vk::ImageUsageFlags::SAMPLED)
+}
+
+/// The DRM modifiers the driver reports for `format`; empty without Vulkan 1.1.
+fn modifier_properties(
+    adapter: &vulkan::Adapter,
+    format: vk::Format,
+) -> Vec<vk::DrmFormatModifierPropertiesEXT> {
     let shared = adapter.shared_instance();
     if shared.instance_api_version() < vk::API_VERSION_1_1 {
-        return Ok(None);
+        return Vec::new();
     }
     let instance = shared.raw_instance();
     let physical = adapter.raw_physical_device();
-
-    // wgpu-hal passes exactly one VkSubresourceLayout to vkCreateImage.
     let mut modifiers = vk::DrmFormatModifierPropertiesListEXT::default();
     // SAFETY: Vulkan 1.1 is available, and the output chain is writable for the call.
     unsafe {
@@ -594,7 +621,7 @@ fn query_support(
         modifiers.drm_format_modifier_count as usize
     ];
     if properties.is_empty() {
-        return Ok(None);
+        return properties;
     }
     let mut modifiers = vk::DrmFormatModifierPropertiesListEXT::default()
         .drm_format_modifier_properties(&mut properties);
@@ -607,16 +634,20 @@ fn query_support(
         );
     }
     let count = modifiers.drm_format_modifier_count as usize;
-    if !properties.iter().take(count).any(|entry| {
-        entry.drm_format_modifier == modifier
-            && entry.drm_format_modifier_plane_count == 1
-            && entry
-                .drm_format_modifier_tiling_features
-                .contains(vk::FormatFeatureFlags::SAMPLED_IMAGE_FILTER_LINEAR)
-    }) {
-        return Ok(None);
-    }
+    properties.truncate(count);
+    properties
+}
 
+/// The largest single-mip 2D image of `format` with one of its DRM modifiers and
+/// `usage` that the driver imports from a DMA-BUF; `None` when it does not.
+fn image_support(
+    adapter: &vulkan::Adapter,
+    format: vk::Format,
+    modifier: u64,
+    usage: vk::ImageUsageFlags,
+) -> Result<Option<[u32; 2]>, RenderError> {
+    let instance = adapter.shared_instance().raw_instance();
+    let physical = adapter.raw_physical_device();
     let handle = vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT;
     let mut drm = vk::PhysicalDeviceImageDrmFormatModifierInfoEXT::default()
         .drm_format_modifier(modifier)
@@ -626,7 +657,7 @@ fn query_support(
         .format(format)
         .ty(vk::ImageType::TYPE_2D)
         .tiling(vk::ImageTiling::DRM_FORMAT_MODIFIER_EXT)
-        .usage(vk::ImageUsageFlags::SAMPLED)
+        .usage(usage)
         .push_next(&mut drm)
         .push_next(&mut external);
     let mut external = vk::ExternalImageFormatProperties::default();
@@ -656,18 +687,18 @@ fn query_support(
     .then_some([image.max_extent.width, image.max_extent.height]))
 }
 
-/// How the driver finds a plane that does not start its DMA-BUF.
+/// Which offset leads the driver to a plane that does not start its DMA-BUF.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PlaneOffset {
-    /// From the explicit plane layout, as `VK_EXT_image_drm_format_modifier` says.
+    /// The one of the explicit plane layout, as `VK_EXT_image_drm_format_modifier` says.
     Layout,
-    /// From the offset the image is bound at: the proprietary NVIDIA driver
-    /// ignores the one in the layout and samples luma as chroma.
+    /// The one the image is bound at: for tiled layouts the proprietary NVIDIA
+    /// driver ignores the other and reads the start of the object, luma as chroma.
     Binding,
 }
 
 impl PlaneOffset {
-    fn of(hal: &wgpu::hal::vulkan::Device) -> Self {
+    fn of(hal: &vulkan::Device, key: &ImportKey) -> Self {
         let mut driver = vk::PhysicalDeviceDriverProperties::default();
         let mut properties = vk::PhysicalDeviceProperties2::default().push_next(&mut driver);
         // SAFETY: The guard keeps the device's instance and physical device live;
@@ -678,29 +709,78 @@ impl PlaneOffset {
                 .raw_instance()
                 .get_physical_device_properties2(hal.raw_physical_device(), &mut properties);
         }
-        Self::of_driver(driver.driver_id)
+        Self::choose(driver.driver_id, key.modifier, key.offset)
     }
 
-    fn of_driver(driver: vk::DriverId) -> Self {
+    fn choose(driver: vk::DriverId, modifier: u64, offset: u32) -> Self {
         match driver {
-            vk::DriverId::NVIDIA_PROPRIETARY => Self::Binding,
+            vk::DriverId::NVIDIA_PROPRIETARY if modifier != LINEAR && offset != 0 => Self::Binding,
             _ => Self::Layout,
         }
     }
 }
 
-/// A sampled image over imported DMA-BUF memory, also during a partially failed import.
-struct VulkanImage {
+/// `DRM_FORMAT_MOD_LINEAR`.
+const LINEAR: u64 = 0;
+
+/// Imports the plane `key` of the DMA-BUF `fd` as the image `desc` describes, for
+/// the Vulkan `usage` equal to its own. The only way a plane becomes an image,
+/// for video and Web frames alike.
+///
+/// # Safety
+/// The kernel identified the fd as a DMA-BUF of `size` bytes that hold the plane,
+/// and the driver reported the modifier importable for this image description.
+unsafe fn import_image(
+    hal: &vulkan::Device,
+    fd: BorrowedFd<'_>,
+    size: u64,
+    key: &ImportKey,
+    desc: &wgpu::hal::TextureDescriptor<'_>,
+    usage: vk::ImageUsageFlags,
+) -> Result<vulkan::Texture, RenderError> {
+    match PlaneOffset::of(hal, key) {
+        // SAFETY: The caller vouches for the descriptor and the layout; HAL
+        // consumes the duplicate on all paths.
+        PlaneOffset::Layout => unsafe {
+            hal.texture_from_dmabuf_fd(
+                duplicate(fd)?,
+                desc,
+                key.modifier,
+                u64::from(key.pitch),
+                u64::from(key.offset),
+            )
+        }
+        .map_err(|error| RenderError::Input(format!("Vulkan DMA-BUF import: {error}"))),
+        PlaneOffset::Binding => {
+            let owned = BoundImage::import(hal, fd, size, key, usage)?;
+            let image = owned.image;
+            // SAFETY: The descriptor matches the created image. The callback owns
+            // the image and its memory until all HAL uses complete.
+            Ok(unsafe {
+                hal.texture_from_raw(
+                    image,
+                    desc,
+                    Some(Box::new(move || drop(owned))),
+                    vulkan::TextureMemory::External,
+                )
+            })
+        }
+    }
+}
+
+/// An image over the whole imported DMA-BUF, bound at the offset of its plane
+/// ([`PlaneOffset::Binding`]); also during a partially failed import.
+struct BoundImage {
     device: ash::Device,
     image: vk::Image,
     memory: vk::DeviceMemory,
 }
 
-impl Drop for VulkanImage {
+impl Drop for BoundImage {
     fn drop(&mut self) {
         // SAFETY: The image and (possibly null) memory belong to this live
         // device. wgpu defers dropping the HAL texture until the submissions
-        // that sample it have finished.
+        // that read it have finished.
         unsafe {
             self.device.destroy_image(self.image, None);
             self.device.free_memory(self.memory, None);
@@ -708,20 +788,20 @@ impl Drop for VulkanImage {
     }
 }
 
-impl VulkanImage {
-    /// The image of the plane `key` in the DMA-BUF `fd` of `size` bytes. The
-    /// whole object is imported and the image bound at the offset of the plane
-    /// ([`PlaneOffset::Binding`]).
+impl BoundImage {
     fn import(
-        hal: &wgpu::hal::vulkan::Device,
+        hal: &vulkan::Device,
         fd: BorrowedFd<'_>,
         size: u64,
         key: &ImportKey,
+        usage: vk::ImageUsageFlags,
     ) -> Result<Self, RenderError> {
         let device = hal.raw_device();
         let handle = vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT;
+        let failed = |stage: &str, error: vk::Result| {
+            RenderError::Input(format!("DMA-BUF Vulkan {stage}: {error}"))
+        };
         let layouts = [vk::SubresourceLayout {
-            offset: 0,
             row_pitch: key.pitch.into(),
             ..Default::default()
         }];
@@ -741,14 +821,14 @@ impl VulkanImage {
             .array_layers(1)
             .samples(vk::SampleCountFlags::TYPE_1)
             .tiling(vk::ImageTiling::DRM_FORMAT_MODIFIER_EXT)
-            .usage(vk::ImageUsageFlags::SAMPLED)
+            .usage(usage)
             .sharing_mode(vk::SharingMode::EXCLUSIVE)
             .initial_layout(vk::ImageLayout::UNDEFINED)
             .push_next(&mut external)
             .push_next(&mut modifier);
-        // SAFETY: `query_support` accepted this exact single-plane description.
+        // SAFETY: The driver reported this exact single-plane description importable.
         let image = unsafe { device.create_image(&desc, None) }
-            .map_err(|error| vulkan_error("create image", error))?;
+            .map_err(|error| failed("create image", error))?;
         let mut owned = Self {
             device: device.clone(),
             image,
@@ -757,75 +837,46 @@ impl VulkanImage {
         // SAFETY: The image was just created on this device.
         let requirements = unsafe { device.get_image_memory_requirements(image) };
         let offset = u64::from(key.offset);
-        if !offset.is_multiple_of(requirements.alignment) {
+        if !offset.is_multiple_of(requirements.alignment) || offset + requirements.size > size {
             return Err(RenderError::Input(format!(
-                "DMA-BUF plane offset {offset} is not aligned to {}",
-                requirements.alignment
+                "Vulkan needs {} bytes aligned to {} at offset {offset} of a DMA-BUF of {size}",
+                requirements.size, requirements.alignment
             )));
         }
-        // The kernel may report less than the rounded size of the last plane.
-        owned.memory = import_memory(
-            hal,
-            fd,
-            size.max(offset + requirements.size),
-            |fd_types| match requirements.memory_type_bits & fd_types {
-                0 => Err(RenderError::Input(
-                    "video DMA-BUF has no compatible Vulkan memory type".into(),
-                )),
-                types => Ok(types.trailing_zeros()),
-            },
-            None,
-        )?;
-        // SAFETY: Both handles belong to this device; the offset is aligned and
-        // the memory covers the image past it.
+        let external_memory =
+            ash::khr::external_memory_fd::Device::new(hal.shared_instance().raw_instance(), device);
+        let mut properties = vk::MemoryFdPropertiesKHR::default();
+        // SAFETY: DMA-BUF import is enabled on this device and the descriptor is live.
+        unsafe {
+            external_memory.get_memory_fd_properties(handle, fd.as_raw_fd(), &mut properties)
+        }
+        .map_err(|error| failed("fd properties", error))?;
+        let memory_types = requirements.memory_type_bits & properties.memory_type_bits;
+        if memory_types == 0 {
+            return Err(RenderError::Input(
+                "DMA-BUF has no memory type compatible with its image".into(),
+            ));
+        }
+        let imported = duplicate(fd)?;
+        let mut import = vk::ImportMemoryFdInfoKHR::default()
+            .handle_type(handle)
+            .fd(imported.as_raw_fd());
+        let allocate = vk::MemoryAllocateInfo::default()
+            .allocation_size(size)
+            .memory_type_index(memory_types.trailing_zeros())
+            .push_next(&mut import);
+        // SAFETY: The driver allows this memory type for both the descriptor and
+        // the image, and the allocation is the object itself.
+        owned.memory = unsafe { device.allocate_memory(&allocate, None) }
+            .map_err(|error| failed("allocate imported memory", error))?;
+        // Vulkan consumed the duplicate on success and leaves it to us on failure.
+        let _ = imported.into_raw_fd();
+        // SAFETY: Both handles belong to this device, the offset is aligned and
+        // the image ends within the memory.
         unsafe { device.bind_image_memory(image, owned.memory, offset) }
-            .map_err(|error| vulkan_error("bind imported memory", error))?;
+            .map_err(|error| failed("bind imported memory", error))?;
         Ok(owned)
     }
-}
-
-/// Imports `size` bytes of the DMA-BUF `fd` as Vulkan memory. `memory_type`
-/// chooses among the types (a bit set) the driver allows for the descriptor;
-/// `dedicated` names the only resource the memory will be bound to, if any.
-fn import_memory(
-    hal: &wgpu::hal::vulkan::Device,
-    fd: BorrowedFd<'_>,
-    size: u64,
-    memory_type: impl FnOnce(u32) -> Result<u32, RenderError>,
-    dedicated: Option<&mut vk::MemoryDedicatedAllocateInfo<'_>>,
-) -> Result<vk::DeviceMemory, RenderError> {
-    let device = hal.raw_device();
-    let handle = vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT;
-    let external_memory =
-        ash::khr::external_memory_fd::Device::new(hal.shared_instance().raw_instance(), device);
-    let mut properties = vk::MemoryFdPropertiesKHR::default();
-    // SAFETY: DMA-BUF import is enabled on this device and the descriptor is live.
-    unsafe { external_memory.get_memory_fd_properties(handle, fd.as_raw_fd(), &mut properties) }
-        .map_err(|error| vulkan_error("fd properties", error))?;
-    let memory_type = memory_type(properties.memory_type_bits)?;
-    let owned = duplicate(fd)?;
-    let mut import = vk::ImportMemoryFdInfoKHR::default()
-        .handle_type(handle)
-        .fd(owned.as_raw_fd());
-    let mut allocate = vk::MemoryAllocateInfo::default()
-        .allocation_size(size)
-        .memory_type_index(memory_type)
-        .push_next(&mut import);
-    if let Some(dedicated) = dedicated {
-        allocate = allocate.push_next(dedicated);
-    }
-    // SAFETY: The driver allows this memory type for the descriptor, the caller
-    // sized the allocation within the object, and a dedicated allocation names
-    // the caller's live resource.
-    let memory = unsafe { device.allocate_memory(&allocate, None) }
-        .map_err(|error| vulkan_error("allocate imported memory", error))?;
-    // Vulkan consumed the duplicate on success and leaves it to us on failure.
-    let _ = owned.into_raw_fd();
-    Ok(memory)
-}
-
-fn vulkan_error(stage: &str, error: vk::Result) -> RenderError {
-    RenderError::Input(format!("DMA-BUF Vulkan {stage}: {error}"))
 }
 
 /// # Safety
@@ -863,34 +914,9 @@ unsafe fn import_texture(
             memory_flags: wgpu::hal::MemoryFlags::empty(),
             view_formats: Vec::new(),
         };
-        match PlaneOffset::of(&device) {
-            // SAFETY: The capability query matched this descriptor. The caller vouches
-            // for the DMA-BUF layout, and HAL consumes the owned fd on all paths.
-            PlaneOffset::Layout => unsafe {
-                device.texture_from_dmabuf_fd(
-                    duplicate(fd)?,
-                    &desc,
-                    key.modifier,
-                    u64::from(key.pitch),
-                    u64::from(key.offset),
-                )
-            }
-            .map_err(|error| RenderError::Input(format!("Vulkan DMA-BUF import: {error}")))?,
-            PlaneOffset::Binding => {
-                let owned = VulkanImage::import(&device, fd, bytes, key)?;
-                let image = owned.image;
-                // SAFETY: The descriptor matches the created image. The callback owns
-                // the image and its memory until all HAL uses complete.
-                unsafe {
-                    device.texture_from_raw(
-                        image,
-                        &desc,
-                        Some(Box::new(move || drop(owned))),
-                        wgpu::hal::vulkan::TextureMemory::External,
-                    )
-                }
-            }
-        }
+        // SAFETY: `query_support` accepted this description, and the caller
+        // vouches for the DMA-BUF and its layout.
+        unsafe { import_image(&device, fd, bytes, key, &desc, vk::ImageUsageFlags::SAMPLED) }?
     };
     let desc = wgpu::TextureDescriptor {
         label: Some(label),
@@ -1031,19 +1057,27 @@ mod tests {
     }
 
     #[test]
-    fn only_the_proprietary_nvidia_driver_binds_at_the_plane_offset() {
+    fn only_the_proprietary_nvidia_driver_binds_tiled_planes_at_their_offset() {
+        const TILED: u64 = 0x0300_0000_0060_6014;
+        let nvidia = vk::DriverId::NVIDIA_PROPRIETARY;
         assert_eq!(
-            PlaneOffset::of_driver(vk::DriverId::NVIDIA_PROPRIETARY),
+            PlaneOffset::choose(nvidia, TILED, 65536),
             PlaneOffset::Binding
         );
-        for driver in [
-            vk::DriverId::MESA_RADV,
-            vk::DriverId::AMD_OPEN_SOURCE,
-            vk::DriverId::INTEL_OPEN_SOURCE_MESA,
-            vk::DriverId::MESA_NVK,
-            vk::DriverId::default(),
+        for (driver, modifier, offset) in [
+            (nvidia, TILED, 0),
+            (nvidia, LINEAR, 65536),
+            (vk::DriverId::MESA_RADV, TILED, 65536),
+            (vk::DriverId::AMD_OPEN_SOURCE, TILED, 65536),
+            (vk::DriverId::INTEL_OPEN_SOURCE_MESA, TILED, 65536),
+            (vk::DriverId::MESA_NVK, TILED, 65536),
+            (vk::DriverId::default(), TILED, 65536),
         ] {
-            assert_eq!(PlaneOffset::of_driver(driver), PlaneOffset::Layout);
+            assert_eq!(
+                PlaneOffset::choose(driver, modifier, offset),
+                PlaneOffset::Layout,
+                "{driver:?} {modifier:#x} {offset}"
+            );
         }
     }
 
@@ -1069,6 +1103,12 @@ mod tests {
             assert_eq!(plane.formats(), (texture, vulkan), "{plane:?}");
             assert_eq!(plane.bytes_per_pixel(), bytes, "{plane:?}");
         }
+        let bgra = PlaneFormat::Bgra;
+        assert_eq!(
+            bgra.formats(),
+            (wgpu::TextureFormat::Bgra8Unorm, vk::Format::B8G8R8A8_UNORM)
+        );
+        assert_eq!(bgra.bytes_per_pixel(), 4);
         assert_eq!(Y, PlaneFormat::Luma(Nv12));
     }
 
