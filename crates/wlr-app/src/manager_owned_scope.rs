@@ -1453,8 +1453,8 @@ impl Server {
             if let Some(reason) = reason {
                 self.state.failed(&name, code, &reason)?;
             }
-            if compositor_lost && self.recovery.exhausted(&name) {
-                self.give_up_after_compositor_loss(&name)?;
+            if self.recovery.exhausted(&name) && !self.recovery.shutdown_started() {
+                self.give_up_restarts(&name, compositor_lost)?;
             }
         }
         // Independent quiesce commits these receipts in the certificate save.
@@ -1493,15 +1493,26 @@ impl Server {
         }
         Ok(())
     }
-    /// The restart of independent `name` stopped at its limit with a lost
-    /// compositor. A crashed process has recorded its recovery requirement
-    /// at its exit; a lost compositor is one only now.
-    fn give_up_after_compositor_loss(&mut self, name: &str) -> Result<()> {
+    /// The restart of independent `name` stopped at its limit. From here the
+    /// output waits for the user: the requirement names the limit, not the end
+    /// of the last process, and outlives this service. The reason of the last
+    /// failure stays beside it.
+    fn give_up_restarts(&mut self, name: &str, compositor_lost: bool) -> Result<()> {
         let (failures, window) = self.recovery.episodes.get(name).map_or((0, 0), |episode| {
             (episode.budget.failures, episode.budget.recent.len())
         });
+        let what = if compositor_lost {
+            "lost its compositor"
+        } else {
+            "failed"
+        };
+        let last_failure = self
+            .state
+            .outputs
+            .get(name)
+            .and_then(|output| output.last_failure.clone());
         let reason = format!(
-            "automatic restart stopped: the wallpaper process lost its compositor again ({failures} failures in a row, {window} within an hour); run `manager recover` to start it again"
+            "automatic restart stopped: the wallpaper process {what} again ({failures} failures in a row, {window} within an hour); run `manager recover` to start it again"
         );
         journal(&format!("manager output {name}: {reason}"));
         self.state.cleanup_refused(
@@ -1509,6 +1520,11 @@ impl Server {
             wlr_control::protocol::ProblemCode::RestartExhausted,
             &reason,
         )?;
+        if let Some(output) = self.state.outputs.get_mut(name)
+            && last_failure.is_some()
+        {
+            output.last_failure = last_failure;
+        }
         self.fail_transaction(
             &rejection::Subject::Output(name.to_owned()),
             wlr_control::protocol::RejectedCode::RecoveryRequired,

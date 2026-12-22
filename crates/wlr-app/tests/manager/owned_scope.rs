@@ -850,6 +850,46 @@ fn web_crash_with_empty_browser_scope_enters_restart_backoff() {
     assert!(server.quiesce_state().is_ok());
 }
 
+/// The last allowed crash: the output now waits for the user, and the saved
+/// requirement says so. It named the end of the last process before, which a
+/// new service settles by itself, so the limit was lost with a restart.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_crash_at_the_restart_limit_requires_recovery_for_the_limit() {
+    use wlr_control::protocol::ProblemCode;
+
+    let mut fixture = Fixture::new();
+    let (_, _, _peer) = showing_web(&mut fixture, true);
+    let server = &mut fixture.server;
+    let intent = server.recovery.intents.get("A").copied().unwrap_or(0);
+    let mut running = episode(intent);
+    running.phase = RetryPhase::Monitoring;
+    running.budget.failures = MAX_FAILURES - 1;
+    server.recovery.episodes.insert("A".into(), running);
+    let worker = server.active.get_mut("A").unwrap();
+    worker.owned.request_stop().unwrap();
+    revision_wait_unobserved(worker);
+    server.poll().unwrap();
+
+    assert!(server.recovery.exhausted("A"));
+    let output = &server.state.outputs["A"];
+    let required = output.recovery_required.as_ref().unwrap();
+    assert_eq!(required.code, ProblemCode::RestartExhausted);
+    assert!(
+        required
+            .message
+            .as_deref()
+            .unwrap()
+            .contains("failed again")
+    );
+    let failure = output.last_failure.as_ref().unwrap();
+    assert_ne!(failure.code, ProblemCode::RestartExhausted);
+    server.persist(None, false).unwrap();
+    server.snapshot_stop_output_recovery();
+    let saved = server.saved_output_failures(false);
+    assert_eq!(saved["A"]["recovery_required"]["code"], "restart-exhausted");
+}
+
 /// A surviving browser is killed only after root reap and the force deadline.
 /// The kill write alone does not release the generation.
 #[cfg(target_os = "linux")]
