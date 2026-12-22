@@ -132,9 +132,9 @@ Desktop support:
 | Desktop | Status |
 |---|---|
 | niri | Supported, tested every day. |
-| Hyprland, Sway | Should work (standard layer-shell); fullscreen and covered-window detection through their IPC. Not yet tested live. |
+| Hyprland, Sway | Supported; fullscreen and covered-window detection through their IPC. Tested with Hyprland 0.57 and Sway 1.12 in a virtual machine, not yet in daily use. |
 | KDE Plasma (Wayland) | Should work; fullscreen detection through a read-only KWin script. Tested in a nested session only. |
-| Other wlroots compositors | Should work; only fullscreen detection, no covered-window detection. |
+| Other wlroots compositors | Only fullscreen detection, no covered-window detection. Tested with labwc 0.20 in a virtual machine; others should work. |
 | Cinnamon, MATE, XFCE (X11) | Experimental. |
 | GNOME | Not supported: Mutter has no layer-shell. |
 | macOS | **Coming soon.** The first build runs on a real Mac with a working tray; the wallpaper picker and process handling are still being finished. |
@@ -226,8 +226,8 @@ Pick the one that suits your desktop; the numbers above should help.
   is marked **Partially supported** and names what is not played. See
   [supported features](docs/user/features.md).
 - **Application wallpapers** (executables) are not supported and will not be.
-- **GNOME is not supported.** Hyprland, Sway and KDE should work but have not been tested on a
-  real desktop yet; niri is the only desktop tested every day.
+- **GNOME is not supported.** KDE should work but has not been tested on a real desktop yet; Hyprland,
+  Sway and labwc were tested in a virtual machine only. niri is the only desktop tested every day.
 - **Upgrades start clean.** A new version does not carry over the previous version's saved state if
   its format changed: the old file is kept aside as `*.old-v<N>` and you pick your wallpapers again.
 - **Rare service crashes on shutdown or resume** are known and under investigation; the service

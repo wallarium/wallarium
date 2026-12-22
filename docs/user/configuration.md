@@ -83,7 +83,11 @@ resumes exactly where it stopped.
 - Covered and fullscreen windows are detected through niri, Hyprland and Sway IPC and through a
   read-only KWin script on KDE Plasma. Other wlroots compositors only report fullscreen windows. If
   the window layout is unknown, the wallpaper runs at full speed.
-- The screen lock is read from logind (`LockedHint`, set by the compositor or the lock screen).
+- Hyprland shows the wallpaper through a transparent fullscreen window; there the pause is visible as
+  a still picture. Set the fullscreen rule to "Reduce" or "Off" if you use such windows.
+- The screen lock is read from logind (`LockedHint`, set by the compositor or the lock screen) and on
+  Hyprland from the compositor itself. Sway and labwc do not report a lock: they stop asking for
+  frames, so the picture costs nothing, but the wallpaper's sound keeps playing.
 - **Save power automatically** in Settings switches off all automatic rules at once; your manual
   pause stays. `wallarium manager desktop-policy` does the same from the command line until the next
   reboot.

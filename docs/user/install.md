@@ -197,7 +197,7 @@ The picker works without the service too: you can browse the catalog, but applyi
 ## Start with your session
 
 The unit is not enabled on install, because a wallpaper service has to start after your compositor,
-inside your graphical session. Ask your compositor to run `wallarium-session start` at login. The
+inside your graphical session. Ask your compositor to run the launcher at login, as shown below. The
 service then restores the wallpapers you had.
 
 **niri** (`~/.config/niri/config.kdl`):
@@ -218,20 +218,51 @@ layer-rule {
 }
 ```
 
-**Hyprland** (`~/.config/hypr/hyprland.conf`). The first part lets the service see Hyprland's IPC,
-which it uses to pause under fullscreen windows:
+**Hyprland** (`~/.config/hypr/hyprland.lua`):
+
+```lua
+hl.on("hyprland.start", function()
+    hl.exec_cmd("wallarium-session session")
+    hl.exec_cmd("wallarium-tray --wait-for-host 30")
+end)
+
+hl.layer_rule({
+    name    = "wallarium",
+    match   = { namespace = "^wallarium$" },
+    no_anim = true,
+})
+```
+
+The layer rule is there because Hyprland fades every new background in: without it, Hyprland's own
+background shows through for a moment each time you change the wallpaper. Hyprland 0.57 reads only
+`hyprland.lua`; an older release that still uses `hyprland.conf` takes these lines instead (not
+tested):
 
 ```ini
-exec-once = systemctl --user import-environment HYPRLAND_INSTANCE_SIGNATURE && wallarium-session start
+exec-once = wallarium-session session
 exec-once = wallarium-tray --wait-for-host 30
 ```
 
 **Sway** (`~/.config/sway/config`):
 
 ```
-exec systemctl --user import-environment SWAYSOCK && wallarium-session start
+exec wallarium-session session
 exec wallarium-tray --wait-for-host 30
 ```
+
+Also remove or comment out the `output * bg ...` line of the default Sway config. It starts
+`swaybg`, which covers Wallarium after every `swaymsg reload`.
+
+**labwc** (`~/.config/labwc/autostart`) and other wlroots compositors with an autostart file:
+
+```sh
+wallarium-session session &
+wallarium-tray --wait-for-host 30 &
+```
+
+The `session` action starts the service with this session's display and stops it when you log out.
+Use it on every compositor that does not start systemd's `graphical-session.target`; niri and KDE
+Plasma do, so `start` is enough there.
 
 **KDE Plasma:** System Settings, Autostart, Add, Add Login Script, and pick a small script that runs
 `wallarium-session start`. Add **Wallarium tray** as an autostart application if you want the icon.
@@ -248,8 +279,6 @@ Exec=/home/you/.local/bin/wallarium-session session
 OnlyShowIn=X-Cinnamon;XFCE;MATE;
 NoDisplay=true
 ```
-
-The `session` action starts the service with this session's display and stops it when you log out.
 
 `--wait-for-host 30` lets the tray wait up to 30 seconds for your panel to appear. Without a panel
 that shows tray icons the tray exits with code 3 and a message; that is expected, and the picker is
