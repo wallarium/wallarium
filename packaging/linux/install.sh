@@ -97,6 +97,23 @@ find_lib() {
 	return 1
 }
 
+# The same tool the engine takes (WLR_TOOL_BWRAP overrides it there too).
+bwrap=${WLR_TOOL_BWRAP:-/usr/bin/bwrap}
+
+# Starts a program in the namespaces and mounts of the browser sandbox, and in it a second sandbox:
+# the browser isolates its own processes with nested namespaces, which AppArmor may refuse separately.
+# Only Web wallpapers need this, so a refusal is a warning.
+check_web_sandbox() {
+	refusal=$("$bwrap" --unshare-all --die-with-parent --new-session --clearenv --ro-bind /usr /usr \
+		--symlink usr/lib /lib --symlink usr/lib64 /lib64 --proc /proc --dev /dev --tmpfs /tmp \
+		"$bwrap" --unshare-user --unshare-pid --ro-bind / / /usr/bin/true 2>&1) && return
+	hint=''
+	if [ "$(cat /proc/sys/kernel/apparmor_restrict_unprivileged_userns 2>/dev/null)" = 1 ]; then
+		hint=" AppArmor restricts user namespaces here and bwrap needs a profile: see 'Web wallpapers on Ubuntu' in https://github.com/wallarium/wallarium/blob/main/docs/user/install.md"
+	fi
+	note "bubblewrap cannot create a sandbox ($(printf '%s' "${refusal:-no message}" | head -n1)): Web wallpapers will not start; scenes and videos are not affected.$hint"
+}
+
 check_dependencies() {
 	[ "$(uname -m)" = x86_64 ] || need "an x86_64 machine (this is $(uname -m))"
 	glibc=$(getconf GNU_LIBC_VERSION 2>/dev/null | sed -n 's/^glibc //p')
@@ -115,8 +132,11 @@ check_dependencies() {
 		[ -x /usr/bin/$tool ] ||
 			need "/usr/bin/$tool: video wallpapers and scene sound; the engine runs it from /usr/bin only (package ffmpeg; Fedora: ffmpeg-free or ffmpeg from RPM Fusion)"
 	done
-	[ -x /usr/bin/bwrap ] ||
-		need "/usr/bin/bwrap: sandbox of the browser and of the shader and script workers (package bubblewrap)"
+	if [ ! -x "$bwrap" ]; then
+		need "$bwrap: sandbox of the browser (package bubblewrap)"
+	elif [ "$with_cef" = 1 ]; then
+		check_web_sandbox
+	fi
 	{ [ -x /usr/bin/timeout ] && [ -x /usr/bin/sh ]; } ||
 		need "/usr/bin/timeout and /usr/bin/sh (coreutils and a POSIX shell)"
 	if ! command -v "$sysctl" >/dev/null 2>&1; then

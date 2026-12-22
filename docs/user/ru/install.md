@@ -63,7 +63,8 @@ cd wallarium/packaging/aur/wallarium-bin && makepkg -si
 ## Архив релиза (Ubuntu, Debian, Fedora, Arch)
 
 Архив работает на дистрибутивах x86-64 с **glibc 2.39 или новее**: Ubuntu 24.04 и новее, Debian 13
-и новее, актуальные Fedora и Arch и основанные на них. Свою версию покажет
+и новее, актуальные Fedora и Arch и основанные на них. Веб-обоям в Ubuntu нужен
+[ещё один шаг](#веб-обои-в-ubuntu). Свою версию покажет
 `getconf GNU_LIBC_VERSION`; установщик её тоже проверяет. На Debian 12, Ubuntu 22.04 и
 дистрибутивах с musl, например Alpine, архив не работает; на системах со старой glibc
 [соберите программу из исходников](../../../README.ru.md#сборка-из-исходников).
@@ -144,6 +145,37 @@ cd wallarium-0.0.4-x86_64-linux
 Веб-обоям также нужен дистрибутив с объединённым `/usr` (`/bin`, `/lib` и `/sbin` — ссылки
 внутрь `/usr`). Так устроены почти все современные дистрибутивы; в остальных сообщение об ошибке
 называет мешающие записи.
+
+### Веб-обои в Ubuntu
+
+В Ubuntu 24.04 и 26.04 веб-обои не запускаются, пока вы не добавите профиль AppArmor; сцен и видео
+это не касается. Ubuntu запрещает обычным программам пространства имён пользователей, а
+песочница веб-обоев (bubblewrap и Chromium внутри него) построена на них. Собственного профиля
+Ubuntu `bwrap-userns-restrict`, включённого в 26.04, недостаточно: bubblewrap с ним запускается, а
+Chromium внутри — нет. `install.sh` пробует песочницу и предупреждает, если в ней отказано.
+
+Этот профиль разрешает пространства имён для bubblewrap и того, что он запускает:
+
+```sh
+sudo tee /etc/apparmor.d/wallarium-bwrap >/dev/null <<'EOF'
+abi <abi/4.0>,
+include <tunables/global>
+
+profile wallarium-bwrap /usr/bin/bwrap flags=(unconfined) {
+  userns,
+}
+EOF
+if [ -e /etc/apparmor.d/bwrap-userns-restrict ]; then   # Ubuntu 26.04
+  sudo ln -sf /etc/apparmor.d/bwrap-userns-restrict /etc/apparmor.d/disable/
+  sudo apparmor_parser -R /etc/apparmor.d/bwrap-userns-restrict
+fi
+sudo apparmor_parser -r /etc/apparmor.d/wallarium-bwrap
+```
+
+Цена: любая ваша программа сможет получить пространства имён через `bwrap`, а Ubuntu ограничивает их,
+чтобы труднее было использовать ошибки ядра. Чтобы вернуть всё назад, выполните
+`sudo apparmor_parser -R /etc/apparmor.d/wallarium-bwrap`, удалите этот файл и ссылку в
+`/etc/apparmor.d/disable/` и перезагрузитесь.
 
 ## Первый запуск
 

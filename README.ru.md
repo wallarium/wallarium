@@ -69,7 +69,8 @@ cd wallarium/packaging/aur/wallarium-bin && makepkg -si   # готовая сб�
 [последнего выпуска](https://github.com/wallarium/wallarium/releases/latest), распакуйте и
 запустите установщик. Он ставит всё в домашний каталог, права root не нужны. Сам архив 0.0.4 —
 исключение: ему нужна glibc 2.44, и запускается он только на Arch; до следующего выпуска на
-остальных дистрибутивах [соберите программу из исходников](#сборка-из-исходников).
+остальных дистрибутивах [соберите программу из исходников](#сборка-из-исходников). В Ubuntu
+веб-обоям нужен [ещё один шаг](docs/user/ru/install.md#веб-обои-в-ubuntu).
 
 ```sh
 tar --zstd -xf wallarium-0.0.4-x86_64-linux.tar.zst
@@ -103,11 +104,12 @@ cd wallarium-0.0.4-x86_64-linux
 - **FFmpeg** (`ffmpeg`, `ffprobe`) для видеообоев и звука сцен; аппаратное декодирование
   видео работает с FFmpeg версий 6–9;
   **PulseAudio** или **PipeWire** (с его сервером PulseAudio) для звука.
-- **bubblewrap** для песочниц.
+- **bubblewrap** для песочницы веб-обоев.
 - **Wallpaper Engine в Steam.** Wallarium читает ваши подписки Мастерской и общий каталог
   `assets` из Wallpaper Engine; он нужен многим сценам.
 - Веб-обоям дополнительно нужны браузерная среда **CEF 135** и дистрибутив с объединённым
-  `/usr` (Arch, Fedora, Debian 12+, Ubuntu и большинство современных дистрибутивов).
+  `/usr` (Arch, Fedora, Debian 12+, Ubuntu и большинство современных дистрибутивов). В Ubuntu 24.04 и
+  26.04 они запускаются только после [добавления профиля AppArmor](docs/user/ru/install.md#веб-обои-в-ubuntu).
 - Значку в трее нужна панель, которая показывает значки StatusNotifierItem (Waybar, KDE,
   DankMaterialShell и подобные).
 

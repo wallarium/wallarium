@@ -67,7 +67,8 @@ cd wallarium/packaging/aur/wallarium-bin && makepkg -si   # prebuilt release
 [latest release](https://github.com/wallarium/wallarium/releases/latest), unpack it and run the
 installer. It installs into your home directory and needs no root. The 0.0.4 archive itself is an
 exception: it needs glibc 2.44 and starts only on Arch; until the next release,
-[build from source](#building-from-source) on the others.
+[build from source](#building-from-source) on the others. On Ubuntu, web wallpapers need
+[one more step](docs/user/install.md#web-wallpapers-on-ubuntu).
 
 ```sh
 tar --zstd -xf wallarium-0.0.4-x86_64-linux.tar.zst
@@ -101,11 +102,12 @@ Full instructions, including the optional web-wallpaper runtime and uninstalling
 - **FFmpeg** (`ffmpeg`, `ffprobe`) for video wallpapers and scene sound; hardware
   video decoding works with FFmpeg 6 to 9;
   **PulseAudio** or **PipeWire** (with its PulseAudio server) for sound.
-- **bubblewrap** for the sandboxes.
+- **bubblewrap** for the sandbox of web wallpapers.
 - **Wallpaper Engine on Steam.** Wallarium reads your Workshop subscriptions and the shared
   `assets` folder of Wallpaper Engine; many scenes need it.
 - Web wallpapers additionally need the **CEF 135** browser runtime and a distribution with merged
-  `/usr` (Arch, Fedora, Debian 12+, Ubuntu and most current distributions).
+  `/usr` (Arch, Fedora, Debian 12+, Ubuntu and most current distributions). On Ubuntu 24.04 and 26.04
+  they start only after you [add an AppArmor profile](docs/user/install.md#web-wallpapers-on-ubuntu).
 - The tray icon needs a panel that shows StatusNotifierItem icons (Waybar, KDE, DankMaterialShell
   and similar).
 

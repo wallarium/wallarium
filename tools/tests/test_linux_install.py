@@ -54,9 +54,9 @@ class LinuxInstall(unittest.TestCase):
         self.systemctl.write_text(FAKE_SYSTEMCTL)
         self.systemctl.chmod(0o755)
 
-    def run_script(self, name, *arguments):
+    def run_script(self, name, *arguments, **environ):
         env = {"HOME": str(self.home), "PATH": f"{self.stub}:/usr/bin:/bin", "TMPDIR": str(self.dir),
-               "XDG_RUNTIME_DIR": str(self.runtime)}
+               "XDG_RUNTIME_DIR": str(self.runtime), **environ}
         return subprocess.run(["/bin/sh", str(self.archive / name), *arguments, "--systemctl", str(self.systemctl)],
                               env=env, capture_output=True, text=True, timeout=120, check=False)
 
@@ -123,6 +123,23 @@ class LinuxInstall(unittest.TestCase):
                 if refused:
                     self.assertNotEqual(done.returncode, 0)
                     self.assertFalse((self.home / ".local").exists())
+
+    def test_a_refused_web_sandbox_is_a_warning_with_its_reason(self):
+        bwrap = self.stub / "bwrap"
+        archive = self.dir / "no-cef.tar.bz2"
+        archive.write_bytes(b"not cef")
+        reason = "bwrap: setting up uid map: Permission denied"
+        warning = f"bubblewrap cannot create a sandbox ({reason}): Web wallpapers will not start"
+        for refuses, options, warned in ((True, ["--cef-archive", str(archive)], True),
+                                         (False, ["--cef-archive", str(archive)], False),
+                                         (True, ["--no-cef"], False)):
+            with self.subTest(refuses=refuses, options=options):
+                bwrap.write_text(f"#!/bin/sh\necho '{reason}' >&2\nexit 1\n" if refuses else "#!/bin/sh\n")
+                bwrap.chmod(0o755)
+                done = self.run_script("install.sh", "--no-start", *options, WLR_TOOL_BWRAP=str(bwrap))
+                warnings, _, missing = done.stderr.partition("missing dependencies")
+                self.assertEqual(warning in warnings, warned, done.stderr)
+                self.assertNotIn("bubblewrap", missing)
 
     def test_a_cef_archive_with_a_wrong_sha256_installs_nothing(self):
         fake = self.dir / "fake-cef.tar.bz2"

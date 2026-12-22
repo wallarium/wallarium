@@ -62,7 +62,8 @@ Continue with [First run](#first-run).
 ## Release archive (Ubuntu, Debian, Fedora, Arch)
 
 The archive runs on x86-64 distributions with **glibc 2.39 or newer**: Ubuntu 24.04 and later,
-Debian 13 and later, current Fedora and Arch, and what is based on them. `getconf GNU_LIBC_VERSION`
+Debian 13 and later, current Fedora and Arch, and what is based on them. On Ubuntu, web wallpapers need
+[one more step](#web-wallpapers-on-ubuntu). `getconf GNU_LIBC_VERSION`
 prints your version; the installer checks it too. It does not run on Debian 12, Ubuntu 22.04 or
 musl distributions such as Alpine; on older glibc systems
 [build from source](../../README.md#building-from-source).
@@ -141,6 +142,37 @@ will not work). If it is missing, the picker marks web wallpapers as unavailable
 Web wallpapers also need a distribution with merged `/usr` (`/bin`, `/lib` and `/sbin` are links
 into `/usr`). Nearly all current distributions qualify; on others the error names the entries that
 are in the way.
+
+### Web wallpapers on Ubuntu
+
+On Ubuntu 24.04 and 26.04 web wallpapers do not start until you add an AppArmor profile; scenes and
+videos are not affected. Ubuntu forbids unprivileged programs to use user namespaces, and the
+sandbox of web wallpapers (bubblewrap, and Chromium inside it) is built from them. Ubuntu's own
+`bwrap-userns-restrict` profile, active on 26.04, is not enough: it lets bubblewrap start but
+stops Chromium in it. `install.sh` tries the sandbox and warns when it is refused.
+
+This profile allows bubblewrap and what it starts to use user namespaces:
+
+```sh
+sudo tee /etc/apparmor.d/wallarium-bwrap >/dev/null <<'EOF'
+abi <abi/4.0>,
+include <tunables/global>
+
+profile wallarium-bwrap /usr/bin/bwrap flags=(unconfined) {
+  userns,
+}
+EOF
+if [ -e /etc/apparmor.d/bwrap-userns-restrict ]; then   # Ubuntu 26.04
+  sudo ln -sf /etc/apparmor.d/bwrap-userns-restrict /etc/apparmor.d/disable/
+  sudo apparmor_parser -R /etc/apparmor.d/bwrap-userns-restrict
+fi
+sudo apparmor_parser -r /etc/apparmor.d/wallarium-bwrap
+```
+
+The cost: any program of yours can then get user namespaces through `bwrap`, which Ubuntu restricts to
+make kernel bugs harder to exploit. To undo it, run
+`sudo apparmor_parser -R /etc/apparmor.d/wallarium-bwrap`, delete that file and the link in
+`/etc/apparmor.d/disable/`, and restart.
 
 ## First run
 
