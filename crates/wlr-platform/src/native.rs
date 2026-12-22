@@ -36,6 +36,12 @@ use x11rb::{connection::Connection as _, protocol::xproto::ConnectionExt as _};
 pub(crate) enum Role {
     Window(Window),
     Background(LayerSurface),
+    /// The background window on GNOME. The extension's permission outlives
+    /// the window: fields drop in order.
+    Desktop {
+        window: Window,
+        _claim: crate::gnome::Claim,
+    },
 }
 
 #[cfg(target_os = "linux")]
@@ -44,6 +50,7 @@ impl std::fmt::Debug for Role {
         f.write_str(match self {
             Self::Window(_) => "Window",
             Self::Background(_) => "Background",
+            Self::Desktop { .. } => "Desktop",
         })
     }
 }
@@ -182,7 +189,7 @@ impl NativeTarget {
     pub(crate) fn surface(&self) -> &WlSurface {
         match &self.repr {
             Repr::Wayland { role, .. } => match role {
-                Role::Window(window) => window.wl_surface(),
+                Role::Window(window) | Role::Desktop { window, .. } => window.wl_surface(),
                 Role::Background(layer) => layer.wl_surface(),
             },
             Repr::X11(_) => unreachable!("the Wayland loop holds only Wayland targets"),

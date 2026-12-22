@@ -6,7 +6,11 @@ use crate::frame_requests::{FeedbackUse, FrameRequests, RequestedFrame};
 use crate::frame_stats::{FrameMeter, FrameSource};
 use crate::schedule::FeedbackPeriodChange;
 use crate::visual::VisualLifecycle;
-use crate::{CompositorProfile, native::Role};
+use crate::{
+    CompositorProfile, GnomeRefusal,
+    gnome::{Claim, window_tag},
+    native::Role,
+};
 use std::num::NonZeroU64;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -18,16 +22,19 @@ use smithay_client_toolkit::{
     reexports::{
         calloop::{EventLoop, Interest, Mode, PostAction, generic::Generic},
         calloop_wayland_source::WaylandSource,
-        protocols::wp::{
-            fractional_scale::v1::client::{
-                wp_fractional_scale_manager_v1::WpFractionalScaleManagerV1,
-                wp_fractional_scale_v1::{self, WpFractionalScaleV1},
+        protocols::{
+            wp::{
+                fractional_scale::v1::client::{
+                    wp_fractional_scale_manager_v1::WpFractionalScaleManagerV1,
+                    wp_fractional_scale_v1::{self, WpFractionalScaleV1},
+                },
+                presentation_time::client::{
+                    wp_presentation::{self, WpPresentation},
+                    wp_presentation_feedback::{self, WpPresentationFeedback},
+                },
+                viewporter::client::{wp_viewport::WpViewport, wp_viewporter::WpViewporter},
             },
-            presentation_time::client::{
-                wp_presentation::{self, WpPresentation},
-                wp_presentation_feedback::{self, WpPresentationFeedback},
-            },
-            viewporter::client::{wp_viewport::WpViewport, wp_viewporter::WpViewporter},
+            xdg::toplevel_tag::v1::client::xdg_toplevel_tag_manager_v1::XdgToplevelTagManagerV1,
         },
     },
     registry::{ProvidesRegistryState, RegistryHandler, RegistryState},
@@ -321,6 +328,21 @@ pub(super) fn close_retry_ready(deadline: &mut Option<Instant>, now: Instant) ->
     now >= *deadline.get_or_insert(now + LAYER_CLOSE_RETRY)
 }
 
+/// The shell the surface gets its role from, bound once for the run.
+enum SurfaceShell<'a> {
+    /// An ordinary window.
+    Preview { shell: XdgShell, size: (u32, u32) },
+    /// A background layer surface on `output`.
+    Layer { shell: LayerShell, output: &'a str },
+    /// GNOME: a tagged window the Shell extension keeps on the desktop of
+    /// `output`.
+    Desktop {
+        shell: XdgShell,
+        tags: XdgToplevelTagManagerV1,
+        output: &'a str,
+    },
+}
+
 struct PendingSurfaceInitialization {
     error: PlatformError,
     expires: Instant,
@@ -425,15 +447,25 @@ where
         .map_err(|error| connection_error(&connection, "initial dispatch", error))?;
     // Bind required shell protocols before waiting, so unsupported compositors
     // fail explicitly even when the requested connector is currently absent.
-    let xdg_shell = if matches!(options.mode, OutputMode::Preview { .. }) {
-        Some(XdgShell::bind(&globals, &qh).map_err(|e| wayland("xdg shell", e))?)
-    } else {
-        None
-    };
-    let layer_shell = if matches!(options.mode, OutputMode::Background { .. }) {
-        Some(LayerShell::bind(&globals, &qh).map_err(|e| wayland("layer shell", e))?)
-    } else {
-        None
+    let xdg_shell = || XdgShell::bind(&globals, &qh).map_err(|e| wayland("xdg shell", e));
+    let surface_shell = match &options.mode {
+        OutputMode::Preview { width, height } => SurfaceShell::Preview {
+            shell: xdg_shell()?,
+            size: (*width, *height),
+        },
+        OutputMode::Background { output } if profile == CompositorProfile::Mutter => {
+            SurfaceShell::Desktop {
+                shell: xdg_shell()?,
+                tags: globals
+                    .bind(&qh, 1..=1, ())
+                    .map_err(|_| GnomeRefusal::TooOld)?,
+                output,
+            }
+        }
+        OutputMode::Background { output } => SurfaceShell::Layer {
+            shell: LayerShell::bind(&globals, &qh).map_err(|e| wayland("layer shell", e))?,
+            output,
+        },
     };
     let empty_input =
         Region::new(&state.compositor).map_err(|e| wayland("empty input region", e))?;
@@ -644,13 +676,10 @@ where
                     }
                 };
                 if available {
-                    let surface = state.compositor.create_surface(&qh);
-                    let role = match &options.mode {
-                        OutputMode::Preview { width, height } => {
-                            state.logical = (*width, *height);
-                            let shell = xdg_shell
-                                .as_ref()
-                                .expect("preview shell bound before surface creation");
+                    let role = match &surface_shell {
+                        SurfaceShell::Preview { shell, size } => {
+                            state.logical = *size;
+                            let surface = state.compositor.create_surface(&qh);
                             let window =
                                 shell.create_window(surface, WindowDecorations::RequestServer, &qh);
                             window.set_title("Wallarium preview");
@@ -658,10 +687,37 @@ where
                             window.set_min_size(Some((64, 64)));
                             Role::Window(window)
                         }
-                        OutputMode::Background { output } => {
-                            let shell = layer_shell
-                                .as_ref()
-                                .expect("background shell bound before surface creation");
+                        SurfaceShell::Desktop {
+                            shell,
+                            tags,
+                            output,
+                        } => {
+                            // Before the window exists: the extension takes only
+                            // windows of a process that asked first.
+                            let claim = Claim::request(output)?;
+                            if let Some((width, height)) = state.selected_logical_size() {
+                                state.logical = (width, height);
+                            }
+                            let window = shell.create_window(
+                                state.compositor.create_surface(&qh),
+                                WindowDecorations::None,
+                                &qh,
+                            );
+                            window.set_title("Wallarium wallpaper");
+                            window.set_app_id("io.github.wallarium.wallpaper");
+                            tags.set_toplevel_tag(window.xdg_toplevel(), window_tag(output));
+                            eprintln!(
+                                "creating background on Wayland output {output} \
+                                 (compositor profile {}, desktop window)",
+                                profile.name(),
+                            );
+                            Role::Desktop {
+                                window,
+                                _claim: claim,
+                            }
+                        }
+                        SurfaceShell::Layer { shell, output } => {
+                            let surface = state.compositor.create_surface(&qh);
                             let selected_output = state
                                 .selected_output
                                 .as_ref()
@@ -1361,6 +1417,14 @@ impl State {
             .find(|mode| mode.current)
             .and_then(|mode| u32::try_from(mode.refresh_rate).ok())
             .filter(|mhz| *mhz > 0)
+    }
+    /// Logical size of the selected output, as the compositor reports it.
+    fn selected_logical_size(&self) -> Option<(u32, u32)> {
+        let (width, height) = self
+            .outputs
+            .info(self.selected_output.as_ref()?)?
+            .logical_size?;
+        Some((width.try_into().ok()?, height.try_into().ok()?)).filter(|(w, h)| *w > 0 && *h > 0)
     }
     fn is_current_surface(&self, surface: &wl_surface::WlSurface) -> bool {
         self.target
@@ -2102,6 +2166,7 @@ delegate_xdg_window!(State);
 delegate_layer!(State);
 delegate_noop!(State: ignore WpFractionalScaleManagerV1);
 delegate_noop!(State: ignore WpViewporter);
+delegate_noop!(State: ignore XdgToplevelTagManagerV1);
 delegate_noop!(State: ignore wl_buffer::WlBuffer);
 
 /// `CLOCK_MONOTONIC` as `wp_presentation.clock_id` reports it on Linux; the

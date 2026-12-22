@@ -1,11 +1,11 @@
 //! Layout source for compositors that describe the whole layout with
-//! absolute window geometry (sway, Hyprland, KWin, an X11 window manager
+//! absolute window geometry (sway, Hyprland, KWin, GNOME, an X11 window manager
 //! over EWMH), and for wlroots compositors that only list their toplevels
 //! (`wlr-foreign-toplevel-management`: fullscreen per output, no geometry,
 //! so never `Occluded` or `Open`). The sway, Hyprland and X11
 //! adapters subscribe to the compositor's event stream and, on an event that
-//! can move windows, re-query the whole layout; the KWin adapter receives a
-//! whole snapshot from its script after every change. No timer: the reader
+//! can move windows, re-query the whole layout; the KWin and GNOME adapters
+//! receive a whole snapshot from their script or extension after every change. No timer: the reader
 //! thread blocks on its sockets and the monitor's stop pair.
 //!
 //! Like the niri adapter, the thread classifies the watched outputs into a
@@ -80,6 +80,7 @@ impl Adapter {
             Self::Sway(_) => "sway",
             Self::Hyprland(_) => "hyprland",
             Self::KWin { .. } => "kwin",
+            Self::Gnome(_) => "gnome",
             Self::X11(_) => "x11",
             Self::ForeignToplevel => "wlr-foreign-toplevel",
         }
@@ -90,6 +91,7 @@ impl Adapter {
             Self::Sway(path) => super::sway::session(path, stop, sink),
             Self::Hyprland(directory) => super::hyprland::session(directory, stop, sink),
             Self::KWin { bus, runtime } => super::kwin::session(bus, runtime, stop, sink),
+            Self::Gnome(bus) => super::gnome::session(bus, stop, sink),
             Self::X11(display) => super::x11::session(display, stop, sink),
             Self::ForeignToplevel => super::wlr::session(stop, sink),
         }

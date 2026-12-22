@@ -29,6 +29,8 @@ mod desktop_stacking;
 mod frame_requests;
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 mod frame_stats;
+#[cfg(target_os = "linux")]
+mod gnome;
 mod idle;
 // Main-thread release of the AppKit window, portable so it is tested on
 // every OS (decision `platform/macos-target-release-never-waits`).
@@ -65,11 +67,13 @@ mod x11;
 mod x11_desktop;
 
 pub use compositor::{
-    CompositorDetection, CompositorProfile, ProbeError, ProfileSource, detect_compositor,
-    probe_compositor,
+    CompositorDetection, CompositorProfile, ProbeError, ProfileSource, check_background,
+    detect_compositor, probe_compositor,
 };
 pub use desktop_stacking::{DesktopManager, DesktopStacking, StackingRule, StackingWarning};
 pub use frame_stats::{FrameSource, FrameStats};
+#[cfg(target_os = "linux")]
+pub use gnome::GnomeRefusal;
 pub use idle::{IdleMonitor, IdleSnapshot};
 pub use native::NativeTarget;
 pub use output_watch::{OutputWatch, OutputsSnapshot};

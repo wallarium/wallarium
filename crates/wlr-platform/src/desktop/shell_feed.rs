@@ -121,7 +121,7 @@ pub(crate) fn session<F: Feed>(
     sink: &mut Sink<'_>,
     feed: impl FnOnce(String) -> Result<F, DesktopError>,
 ) -> Result<bool, DesktopError> {
-    let stream = super::ipc::connect_owned(bus, "D-Bus session bus")?;
+    let stream = super::connect_session_bus(bus)?;
     let mut connection = Connection::new(stream, stop, MAX_MESSAGE);
     let Some(unique) = connection.authenticate()? else {
         return Ok(false);

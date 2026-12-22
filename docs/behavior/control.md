@@ -1441,6 +1441,7 @@ Outputs с одинаковыми обоями manager может показыв
 | `not-accepted` | Offer не подтверждён (неверный token, тишина, обрыв) | нет |
 | `conflict` | Назначение output не равно `expected_assignment` или звук обоев не равен `expected_audio`. Текущее назначение приходит в `error.assignment` (`assignment-precondition`), текущий звук — в `error.audio` (`wallpaper-audio`) | нет |
 | `output-connected` | `forget-output` назвал подключённый монитор; набор не изменён | нет |
+| `desktop-unsupported` | Рабочий стол сейчас не может показать обои: GNOME без расширения «Wallarium» или старше 49. Отвечает на `set-assignment`, `apply`, `start` и `recover`; ничего не изменено | нет |
 | `deadline-exceeded` | Внутренняя операция не уложилась в срок | нет |
 | `internal` | Дефект manager | нет |
 

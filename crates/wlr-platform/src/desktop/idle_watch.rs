@@ -91,6 +91,7 @@ impl IdleSource {
     fn thread_name(&self) -> &'static str {
         match self {
             Self::X11(_) => "x11-idle",
+            Self::Mutter(_) => "mutter-idle",
         }
     }
 
@@ -103,6 +104,7 @@ impl IdleSource {
     ) -> Result<(), Ended> {
         match self {
             Self::X11(display) => super::x11_idle::session(display, timeout, stop, publish),
+            Self::Mutter(bus) => super::mutter_idle::session(bus, timeout, stop, publish),
         }
     }
 }

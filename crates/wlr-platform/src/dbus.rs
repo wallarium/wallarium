@@ -52,6 +52,7 @@ pub const SIGNAL: u8 = 4;
 const FIELD_PATH: u8 = 1;
 const FIELD_INTERFACE: u8 = 2;
 const FIELD_MEMBER: u8 = 3;
+const FIELD_ERROR_NAME: u8 = 4;
 const FIELD_REPLY_SERIAL: u8 = 5;
 const FIELD_DESTINATION: u8 = 6;
 const FIELD_SENDER: u8 = 7;
@@ -82,6 +83,11 @@ impl Writer {
     }
     fn length(value: usize) -> u32 {
         u32::try_from(value).expect("messages built here are far below 4 GiB")
+    }
+    /// Writes an 8-byte-aligned unsigned integer in little-endian order.
+    pub fn u64(&mut self, value: u64) {
+        self.pad(8);
+        self.bytes.extend_from_slice(&value.to_le_bytes());
     }
     /// Writes a D-Bus string with its 32-bit byte length and NUL terminator.
     ///
@@ -189,6 +195,30 @@ fn method_return(serial: u32, reply_serial: u32, destination: &str) -> Vec<u8> {
     out.bytes
 }
 
+/// An error reply named `name` with the text `text`, as a bus in tests
+/// delivers it from `sender`.
+#[cfg(any(test, feature = "test-support"))]
+pub fn error_from(serial: u32, reply_serial: u32, sender: &str, name: &str, text: &str) -> Vec<u8> {
+    const ERROR: u8 = 3;
+    let (signature, body) = strings(&[text]);
+    let mut out = Writer::default();
+    out.bytes.extend_from_slice(&[b'l', ERROR, 0, 1]);
+    out.u32(Writer::length(body.len()));
+    out.u32(serial);
+    out.u32(0); // Field array length, patched below.
+    out.pad(8);
+    let fields = out.bytes.len();
+    out.field(FIELD_ERROR_NAME, "s", |out| out.string(name));
+    out.field(FIELD_REPLY_SERIAL, "u", |out| out.u32(reply_serial));
+    out.field(FIELD_SENDER, "s", |out| out.string(sender));
+    out.field(FIELD_SIGNATURE, "g", |out| out.signature(&signature));
+    let length = Writer::length(out.bytes.len() - fields).to_le_bytes();
+    out.bytes[12..16].copy_from_slice(&length);
+    out.pad(8);
+    out.bytes.extend_from_slice(&body);
+    out.bytes
+}
+
 /// Encodes individual string arguments and their `s…` body signature.
 pub fn strings(values: &[&str]) -> (String, Vec<u8>) {
     let mut body = Writer::default();
@@ -213,6 +243,8 @@ pub struct Message {
     pub interface: Option<String>,
     /// Method or signal name, if present in the header.
     pub member: Option<String>,
+    /// Error name of an error reply.
+    pub error_name: Option<String>,
     /// Unique bus name of the sender, set by the bus daemon (not forgeable
     /// by the peer).
     pub sender: Option<String>,
@@ -343,6 +375,7 @@ fn parse_within(frame: &[u8], max: usize) -> std::io::Result<Message> {
         path: None,
         interface: None,
         member: None,
+        error_name: None,
         sender: None,
         signature: String::new(),
         big_endian,
@@ -356,6 +389,7 @@ fn parse_within(frame: &[u8], max: usize) -> std::io::Result<Message> {
             (FIELD_PATH, "o") => message.path = Some(reader.string()?.to_owned()),
             (FIELD_INTERFACE, "s") => message.interface = Some(reader.string()?.to_owned()),
             (FIELD_MEMBER, "s") => message.member = Some(reader.string()?.to_owned()),
+            (FIELD_ERROR_NAME, "s") => message.error_name = Some(reader.string()?.to_owned()),
             (FIELD_SENDER, "s") => message.sender = Some(reader.string()?.to_owned()),
             (FIELD_REPLY_SERIAL, "u") => message.reply_serial = Some(reader.u32()?),
             (FIELD_SIGNATURE, "g") => message.signature = reader.signature()?.to_owned(),
@@ -407,6 +441,22 @@ impl Message {
             return Err(invalid("expected an int32"));
         }
         Ok(self.reader().u32()?.cast_signed())
+    }
+    /// The single 32-bit unsigned integer of a reply or signal (`u`).
+    pub fn uint32(&self) -> std::io::Result<u32> {
+        if self.signature != "u" {
+            return Err(invalid("expected a uint32"));
+        }
+        self.reader().u32()
+    }
+    /// The single 64-bit unsigned integer of a test's call (`t`).
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn uint64(&self) -> std::io::Result<u64> {
+        if self.signature != "t" || self.big_endian {
+            return Err(invalid("expected a little-endian uint64"));
+        }
+        let bytes = self.reader().take(8)?.try_into().expect("took eight bytes");
+        Ok(u64::from_le_bytes(bytes))
     }
     /// Reads a body containing one boolean (`b`).
     pub fn boolean(&self) -> std::io::Result<bool> {
@@ -653,9 +703,23 @@ impl<'a> Connection<'a> {
         arguments: &[&str],
         other: &mut dyn FnMut(Message),
     ) -> std::io::Result<Option<Message>> {
+        let (signature, body) = strings(arguments);
+        self.call_with_body(
+            (destination, path, interface, member),
+            (&signature, &body),
+            other,
+        )
+    }
+    /// [`Connection::call`] of `(destination, path, interface, member)` with
+    /// a marshalled body and its signature.
+    pub fn call_with_body(
+        &mut self,
+        (destination, path, interface, member): (&str, &str, &str, &str),
+        (signature, body): (&str, &[u8]),
+        other: &mut dyn FnMut(Message),
+    ) -> std::io::Result<Option<Message>> {
         self.serial = self.serial.wrapping_add(1).max(1);
         let serial = self.serial;
-        let (signature, body) = strings(arguments);
         self.send(&message(
             &Header {
                 kind: METHOD_CALL,
@@ -666,8 +730,8 @@ impl<'a> Connection<'a> {
                 destination: Some(destination),
                 reply_serial: None,
             },
-            &signature,
-            &body,
+            signature,
+            body,
         ))?;
         let deadline = Instant::now() + REPLY_TIMEOUT;
         loop {

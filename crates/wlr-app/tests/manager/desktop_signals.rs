@@ -1,7 +1,7 @@
 //! Desktop signal sources: each starts only when the configuration wants it
 //! and the desktop provides it, independently of the others, and only
 //! changes reach the policy.
-use super::environment::{layout_from_vars, select_layout, x11_session};
+use super::environment::{layout_from_vars, select_idle, select_layout, x11_session};
 use super::*;
 #[cfg(target_os = "linux")]
 use crate::manager_runtime::desktop_policy::Reason;
@@ -570,6 +570,7 @@ fn desktop_signals_compositor_profile_is_visible_in_status() {
         source: wlr_platform::ProfileSource::Registry,
         probe_error: None,
         foreign_toplevel: false,
+        window_tags: None,
     }));
     assert_eq!(
         Signals::new(environment.clone()).compositor_status(),
@@ -581,6 +582,7 @@ fn desktop_signals_compositor_profile_is_visible_in_status() {
         source: wlr_platform::ProfileSource::CurrentDesktop,
         probe_error: Some(wlr_platform::ProbeError::Timeout(Duration::from_secs(1))),
         foreign_toplevel: false,
+        window_tags: None,
     }));
     assert_eq!(
         Signals::new(environment).compositor_status(),
@@ -599,6 +601,7 @@ fn desktop_signals_x11_profile_is_visible_in_status_without_a_namespace() {
         source: wlr_platform::ProfileSource::X11Display,
         probe_error: None,
         foreign_toplevel: false,
+        window_tags: None,
     }));
     assert_eq!(
         Signals::new(environment).compositor_status(),
@@ -846,16 +849,64 @@ fn desktop_signals_x11_session_names_its_display_and_session_bus() {
 }
 
 #[test]
-fn desktop_signals_idle_comes_from_wayland_or_the_x11_display() {
-    let mut environment = Environment::none();
-    assert_eq!(environment.idle_endpoint(), None);
-    environment.x11 = Some(":0".into());
+fn desktop_signals_idle_source_follows_the_session_and_the_compositor() {
+    use wlr_platform::CompositorProfile::{Generic, KWin, Mutter};
+
+    let wayland = ("WAYLAND_DISPLAY", "wayland-0");
+    let runtime = ("XDG_RUNTIME_DIR", "/run/user/1000");
+    let x11 = |display: &str| Some(IdleEndpoint::Desktop(IdleSource::X11(display.into())));
+    let mutter = |bus: &str| Some(IdleEndpoint::Desktop(IdleSource::Mutter(bus.into())));
+    for (pairs, profile, expected) in [
+        (vec![], None, None),
+        (vec![("DISPLAY", ":0")], None, x11(":0")),
+        (
+            vec![wayland, ("DISPLAY", ":0")],
+            Some(Generic),
+            Some(IdleEndpoint::Wayland),
+        ),
+        (
+            vec![wayland, runtime],
+            Some(KWin),
+            Some(IdleEndpoint::Wayland),
+        ),
+        // Mutter has no `ext-idle-notify`.
+        (
+            vec![wayland, runtime],
+            Some(Mutter),
+            mutter("/run/user/1000/bus"),
+        ),
+        (vec![wayland], Some(Mutter), None),
+    ] {
+        let var = |name: &str| {
+            pairs
+                .iter()
+                .find(|(key, _)| *key == name)
+                .map(|(_, value)| std::ffi::OsString::from(value))
+        };
+        assert_eq!(select_idle(var, profile), expected, "{pairs:?} {profile:?}");
+    }
+}
+
+#[test]
+fn desktop_signals_gnome_layout_comes_from_the_extension() {
+    let pairs = [
+        ("WAYLAND_DISPLAY", "wayland-0"),
+        ("XDG_RUNTIME_DIR", "/run/user/1000"),
+        // Left in the user manager by an earlier sway session.
+        ("SWAYSOCK", "/run/user/1000/sway-ipc.sock"),
+    ];
+    let var = |name: &str| {
+        pairs
+            .iter()
+            .find(|(key, _)| *key == name)
+            .map(|(_, value)| std::ffi::OsString::from(value))
+    };
     assert_eq!(
-        environment.idle_endpoint(),
-        Some(IdleEndpoint::Desktop(IdleSource::X11(":0".into())))
+        select_layout(var, Some(wlr_platform::CompositorProfile::Mutter), false),
+        Some(LayoutEndpoint::Snapshot(Adapter::Gnome(
+            "/run/user/1000/bus".into()
+        )))
     );
-    environment.wayland = true;
-    assert_eq!(environment.idle_endpoint(), Some(IdleEndpoint::Wayland));
 }
 
 #[test]
@@ -1026,6 +1077,10 @@ fn desktop_signals_foreign_toplevel_is_chosen_only_with_its_global() {
                 .find(|(key, _)| *key == name)
                 .map(|(_, value)| std::ffi::OsString::from(value))
         };
-        assert_eq!(select_layout(var, global), expected, "{pairs:?} {global}");
+        assert_eq!(
+            select_layout(var, None, global),
+            expected,
+            "{pairs:?} {global}"
+        );
     }
 }

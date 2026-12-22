@@ -61,6 +61,7 @@ export global ErrorText {
         if key == 54 { return @tr("The wallpaper service encountered an internal error. Wallpapers on other monitors keep running."); }
         if key == 55 { return @tr("The service is running, but did not reply in time."); }
         if key == 56 { return @tr("The wallpaper was stopped because its browser reached its memory limit."); }
+        if key == 57 { return @tr("This desktop cannot show wallpapers yet."); }
         return "";
     }
     public pure function forget-what(key: int) -> string {
@@ -124,6 +125,7 @@ export global ErrorText {
         if key == 54 { return @tr("If the problem stays, restart the wallpaper service and report it with the details attached."); }
         if key == 55 { return @tr("The change may still take effect — check the monitor state."); }
         if key == 56 { return @tr("Press “Recover” to start it again; if it keeps happening, choose another wallpaper."); }
+        if key == 57 { return @tr("On GNOME 49 or newer, switch on the Wallarium extension in the Extensions app; if it is not there, log out and in first. Older versions of GNOME are not supported."); }
         return "";
     }
 }

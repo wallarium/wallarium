@@ -4,10 +4,11 @@
 //! Each source runs only while the configuration can act on its value
 //! ([`Wants`]) and only where something provides it ([`Environment`]):
 //! layout from a compositor adapter (`LayoutEndpoint`: niri, sway or
-//! Hyprland IPC, a KWin script, EWMH, whichever the environment names, or
+//! Hyprland IPC, a KWin script, the GNOME Shell extension, EWMH, whichever the environment names, or
 //! wlr-foreign-toplevel on another wlroots compositor),
-//! idle from `ext-idle-notify` through `wlr_platform` on a Wayland display or
-//! from the XSync `IDLETIME` counter in an X11 session, the lock from logind
+//! idle from `ext-idle-notify` through `wlr_platform` on a Wayland display,
+//! from Mutter's idle monitor in GNOME or from the XSync `IDLETIME` counter in
+//! an X11 session, the lock from logind
 //! over the system bus and, in an X11 session, also from the desktop's
 //! screensaver over the session bus, the battery from sysfs and kernel
 //! uevents. None depends on another: idle, lock and battery
@@ -349,7 +350,7 @@ impl Signals {
         // A new idle timeout needs a new notification: restart.
         if wants.idle != previous.idle {
             self.idle.stop();
-            if let (Some(timeout), Some(endpoint)) = (wants.idle, environment.idle_endpoint()) {
+            if let (Some(timeout), Some(endpoint)) = (wants.idle, environment.idle.clone()) {
                 match Idle::start(endpoint, timeout, waker) {
                     Ok(monitor) => self.idle.run(monitor),
                     Err(error) => failed(error),
@@ -521,6 +522,15 @@ impl Signals {
     /// policy's `global.idle` shows alike as `unknown`.
     pub(crate) fn idle_status(&self) -> Value {
         idle_status(self.idle.monitor.as_ref().map(Idle::snapshot))
+    }
+
+    /// Whether this desktop can show a background now; without a compositor
+    /// nothing refuses here.
+    pub(crate) fn check_background(&self) -> Result<(), wlr_platform::PlatformError> {
+        self.environment
+            .compositor
+            .as_ref()
+            .map_or(Ok(()), Compositor::check_background)
     }
 
     /// Compositor profile for status; `null` without a Wayland or X display.

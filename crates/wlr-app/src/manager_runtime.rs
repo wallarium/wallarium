@@ -4349,6 +4349,24 @@ impl Server {
         if let ManagerCommand::RemoveAssignment { outputs } = &command {
             return self.remove_assignments(conn, outputs, stop);
         }
+        // A desktop that cannot show a background refuses before anything is
+        // started. Saved assignments are restored without this check: each output
+        // then reports the reason itself instead of one failed restore.
+        if !restore
+            && matches!(
+                command,
+                ManagerCommand::Apply { .. }
+                    | ManagerCommand::Start { .. }
+                    | ManagerCommand::Recover { .. }
+            )
+        {
+            self.signals.check_background().map_err(|error| {
+                anyhow::Error::new(control::Refusal::new(
+                    ErrorCode::DesktopUnsupported,
+                    error.to_string(),
+                ))
+            })?;
+        }
         if self.shared_request_with_subset(
             conn,
             stop,

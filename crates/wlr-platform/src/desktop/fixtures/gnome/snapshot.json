@@ -1,0 +1,63 @@
+{
+ "version": 1,
+ "activity": "",
+ "outputs": [
+  {
+   "name": "Virtual-1",
+   "x": 0,
+   "y": 0,
+   "width": 1280,
+   "height": 800,
+   "desktop": "0"
+  }
+ ],
+ "windows": [
+  {
+   "x": 0,
+   "y": 0,
+   "width": 1280,
+   "height": 800,
+   "output": "Virtual-1",
+   "layer": 0,
+   "kind": "desktop",
+   "fullscreen": false,
+   "minimized": false,
+   "hidden": false,
+   "showDesktop": false,
+   "desktops": [],
+   "activities": []
+  },
+  {
+   "x": 0,
+   "y": 0,
+   "width": 1280,
+   "height": 800,
+   "output": "Virtual-1",
+   "layer": 0,
+   "kind": "desktop",
+   "fullscreen": false,
+   "minimized": false,
+   "hidden": false,
+   "showDesktop": false,
+   "desktops": [],
+   "activities": []
+  },
+  {
+   "x": 323,
+   "y": 156,
+   "width": 700,
+   "height": 520,
+   "output": "Virtual-1",
+   "layer": 2,
+   "kind": "normal",
+   "fullscreen": false,
+   "minimized": false,
+   "hidden": false,
+   "showDesktop": false,
+   "desktops": [
+    "0"
+   ],
+   "activities": []
+  }
+ ]
+}
