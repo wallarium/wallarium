@@ -183,6 +183,21 @@ impl GpuFrameSink for WebGpuFrames {
         }
     }
 
+    fn forget_sources(&self, view: CefViewId) {
+        let ring = self
+            .copying
+            .lock()
+            .expect("Web GPU ring list mutex poisoned")
+            .as_ref()
+            .and_then(|rings| rings.iter().find(|(id, _)| *id == view))
+            .map(|(_, ring)| Arc::clone(ring));
+        if let Some(ring) = ring {
+            ring.lock()
+                .expect("a panicked Web GPU copy may leave the slot state inconsistent")
+                .forget_imports();
+        }
+    }
+
     fn release_view(&self, view: CefViewId) {
         // A copy of another view holds only its own ring.
         let ring = self
@@ -471,9 +486,11 @@ mod tests {
         }
     }
 
-    #[test]
-    #[ignore = "requires WLR_CEF_HELPER/WLR_CEF_RUNTIME and a render node that renders to LINEAR DMA-BUF (Mesa)"]
-    fn two_views_on_the_dmabuf_path_present_their_own_extents() {
+    /// A browser of the fixture `project` on the DMA-BUF frame path.
+    fn dmabuf_session(
+        project: &str,
+        viewport: wlr_web::CefViewport,
+    ) -> (wlr_web::CefInstance, Arc<Gpu>, Arc<WebGpuFrames>) {
         let helper = std::env::var_os("WLR_CEF_HELPER").expect("WLR_CEF_HELPER required");
         let runtime = std::env::var_os("WLR_CEF_RUNTIME").expect("WLR_CEF_RUNTIME required");
         let config = wlr_web::CefConfig::new(
@@ -482,32 +499,121 @@ mod tests {
         )
         .expect("CEF configuration")
         .with_lifetime(wlr_web::CefLifetime::Bounded(Duration::from_secs(60)))
-        .expect("CEF lifetime")
-        .with_system_hardware_webgl(&wlr_web::GpuSelection::default())
-        .expect("system hardware WebGL");
+        .expect("CEF lifetime");
+        let config = crate::web::hardware_or_software(config).expect("system hardware WebGL");
         assert!(
             config.dmabuf_frames_supported(),
             "DMA-BUF frame path unavailable on this GPU"
         );
-        let gpu = Arc::new(Gpu::new(Gpu::instance(), None).expect("Vulkan adapter"));
+        let gpu = crate::gpu_policy::process().expect("GPU policy").open();
+        let gpu = Arc::new(gpu.expect("Vulkan adapter"));
         let sink = Arc::new(WebGpuFrames::default());
         sink.bind(&gpu);
         let config = config.with_gpu_frames(Arc::clone(&sink) as Arc<dyn GpuFrameSink>);
         let project = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../fixtures/web/cadence/animation");
-        let first_viewport = wlr_web::CefViewport::new([320, 200], 120).unwrap();
-        // Taller than the first view: the stub's output grows for it.
-        let second_viewport = wlr_web::CefViewport::new([256, 400], 120).unwrap();
-        let mut session = wlr_web::CefInstance::launch_project_scaled(
+            .join("../../fixtures/web")
+            .join(project);
+        let session = wlr_web::CefInstance::launch_project_scaled(
             &config,
             wlr_web::WebAssets::open(&project, "index.html").expect("fixture project"),
-            first_viewport,
+            viewport,
         )
         .expect("launched CEF instance");
         assert!(
             session.gpu_frames_active(),
             "DMA-BUF frame path unavailable on this GPU"
         );
+        (session, gpu, sink)
+    }
+
+    /// DMA-BUF descriptors this process holds: the pins of kept imports.
+    fn dmabuf_descriptors() -> usize {
+        std::fs::read_dir("/proc/self/fd")
+            .expect("own descriptors")
+            .filter_map(|entry| std::fs::read_link(entry.ok()?.path()).ok())
+            .filter(|target| target.to_string_lossy().starts_with("/dmabuf:"))
+            .count()
+    }
+
+    /// Services the session until its browser confirmed `status`, returning every
+    /// paint; the number of GPU paints delivered.
+    fn settle(
+        session: &mut wlr_web::CefInstance,
+        status: wlr_web::CefBrowserActivityStatus,
+    ) -> u32 {
+        let until = Instant::now() + Duration::from_secs(10);
+        let mut paints = 0;
+        loop {
+            let mut view = session.view_mut(CefViewId::FIRST).unwrap();
+            if let wlr_web::CefPoll::Frame(paint) = view.poll_frame().expect("owned CEF stream") {
+                paints += u32::from(paint.gpu_slot().is_some());
+                let mut view = session.view_mut(CefViewId::FIRST).unwrap();
+                view.recycle_paint(paint).unwrap();
+                continue;
+            }
+            let reached = session
+                .view(CefViewId::FIRST)
+                .unwrap()
+                .browser_activity()
+                .unwrap()
+                == status;
+            // A resumed page is current again with its first paint.
+            if reached && (status == wlr_web::CefBrowserActivityStatus::Paused || paints > 0) {
+                return paints;
+            }
+            assert!(
+                Instant::now() < until,
+                "{status:?}: {}",
+                session.diagnostics()
+            );
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    /// The browser allocates new capture buffers after every pause, and a static
+    /// page paints too little to age the old imports out.
+    #[test]
+    #[ignore = "requires WLR_CEF_HELPER/WLR_CEF_RUNTIME and a GPU with DMA-BUF modifiers"]
+    fn pauses_of_a_static_page_keep_no_browser_buffer() {
+        use wlr_web::{CefBrowserActivity, CefBrowserActivityStatus};
+        let viewport = wlr_web::CefViewport::new([320, 200], 120).unwrap();
+        let (mut session, _gpu, sink) = dmabuf_session("cadence/static", viewport);
+        let until = Instant::now() + Duration::from_secs(20);
+        let first = ready_paint(&mut session, CefViewId::FIRST, until);
+        assert!(first.gpu_slot().is_some());
+        session
+            .view_mut(CefViewId::FIRST)
+            .unwrap()
+            .recycle_paint(first)
+            .unwrap();
+        for pause in 0..12 {
+            assert!(
+                dmabuf_descriptors() > 0,
+                "the current buffers stay imported"
+            );
+            for (activity, status) in [
+                (CefBrowserActivity::Paused, CefBrowserActivityStatus::Paused),
+                (CefBrowserActivity::Active, CefBrowserActivityStatus::Active),
+            ] {
+                let mut view = session.view_mut(CefViewId::FIRST).unwrap();
+                view.request_browser_activity(activity).unwrap();
+                settle(&mut session, status);
+                if activity == CefBrowserActivity::Paused {
+                    assert_eq!(dmabuf_descriptors(), 0, "after pause {pause}");
+                }
+            }
+        }
+        session.stop().unwrap();
+        sink.retire();
+    }
+
+    #[test]
+    #[ignore = "requires WLR_CEF_HELPER/WLR_CEF_RUNTIME and a GPU with DMA-BUF modifiers"]
+    fn two_views_on_the_dmabuf_path_present_their_own_extents() {
+        let first_viewport = wlr_web::CefViewport::new([320, 200], 120).unwrap();
+        // Taller than the first view: the stub's output grows for it.
+        let second_viewport = wlr_web::CefViewport::new([256, 400], 120).unwrap();
+        let (mut session, gpu, sink) = dmabuf_session("cadence/animation", first_viewport);
         let until = Instant::now() + Duration::from_secs(20);
         let first = ready_paint(&mut session, CefViewId::FIRST, until);
         let second = session.create_view(second_viewport).unwrap();

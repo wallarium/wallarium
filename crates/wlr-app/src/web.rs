@@ -118,11 +118,15 @@ pub fn hardware_or_software(config: wlr_web::CefConfig) -> Result<wlr_web::CefCo
     };
     match config.clone().with_system_hardware_webgl(&selection) {
         Ok(hardware) => {
+            let hardware = match policy.render_node() {
+                Some(node) => hardware.with_frame_modifiers(node, policy.web_frame_modifiers())?,
+                None => hardware,
+            };
             if let Some(chosen) = hardware.hardware_webgl() {
                 eprintln!("web hardware renderer: {chosen}");
                 if !hardware.dmabuf_frames_supported() {
                     eprintln!(
-                        "web: this GPU cannot render into LINEAR DMA-BUFs; frames use shared memory"
+                        "web: the browser and the renderer share no DMA-BUF layout; frames use shared memory"
                     );
                 }
             }
@@ -2661,14 +2665,13 @@ mod tests {
     }
 
     #[test]
-    fn hardware_web_without_linear_render_targets_starts_on_cpu_frames() {
-        // NVIDIA's proprietary driver: WebGL stays on the GPU, but the LINEAR-only
-        // DMA-BUF frame path would paint nothing, so it is never attempted.
+    fn hardware_web_without_a_common_buffer_layout_starts_on_cpu_frames() {
+        // WebGL stays on the GPU; the browser has no buffer to hand over.
         let viewport = CefViewport::new([128, 128], 120).unwrap();
         WebPlayback::launch_presented_with(&WebFramePath::default(), false, viewport, |slots| {
             assert!(
                 slots.is_none(),
-                "no GPU frame slots without LINEAR rendering"
+                "no GPU frame slots without a common layout"
             );
             Ok(CefInstance::recoverable_fixture(
                 wlr_web::CefRecoveryReason::TransportDisconnected,
@@ -2707,14 +2710,14 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "requires explicit CEF135 helper/runtime, hardware WebGL and an isolated scope"]
+    #[ignore = "requires explicit CEF158 helper/runtime, hardware WebGL and an isolated scope"]
     fn capture_recreates_timed_out_accelerated_session_and_returns_cpu_paint() -> Result<()> {
         let helper = std::env::var_os("WLR_CEF_HELPER").context("WLR_CEF_HELPER required")?;
         let runtime = std::env::var_os("WLR_CEF_RUNTIME").context("WLR_CEF_RUNTIME required")?;
         let settle = Duration::from_millis(30);
         let config = CefConfig::new(Path::new(&helper), Path::new(&runtime))?
-            .with_lifetime(lifetime("capture", settle))?
-            .with_system_hardware_webgl(&wlr_web::GpuSelection::default())?;
+            .with_lifetime(lifetime("capture", settle))?;
+        let config = hardware_or_software(config)?;
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/web/daily-geometry");
         let viewport = CefViewport::new([128, 128], 120)?;
         let frame_path = WebFramePath::starting(true);
@@ -3039,7 +3042,7 @@ mod tests {
     /// Two pages of one browser each paint their own physical viewport on the
     /// CPU frame path; after the second closes, the first goes on painting.
     #[test]
-    #[ignore = "requires explicit CEF135 helper/runtime and an isolated scope"]
+    #[ignore = "requires explicit CEF158 helper/runtime and an isolated scope"]
     fn a_second_page_paints_its_own_viewport_and_closes() -> Result<()> {
         let helper = std::env::var_os("WLR_CEF_HELPER").context("WLR_CEF_HELPER required")?;
         let runtime = std::env::var_os("WLR_CEF_RUNTIME").context("WLR_CEF_RUNTIME required")?;

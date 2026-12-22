@@ -293,6 +293,7 @@ impl Expected<'_> {
         if self.accelerated {
             argv.extend(strings(&[
                 "--wlr-frame-path=gpu",
+                "--wlr-frame-modifiers=0",
                 "--wlr-gpu-frame-fd=<fd>",
             ]));
         }
@@ -389,7 +390,7 @@ fn launch_tmpfs_is_sized_for_the_view_ceiling() {
     let runtime = Runtime::new();
     let config = config(&runtime, CefLifetime::Continuous, false);
     let cpu = launch(&config, &runtime);
-    let config = config.with_gpu_frames(Arc::new(Sink));
+    let config = gpu_frames(config, Arc::new(Sink));
     let gpu = config
         .launch_frame_path(true, |sink| {
             Ok(launch_with_sockets(&config, &runtime, sink.is_some()))
@@ -474,6 +475,13 @@ impl GpuFrameSink for Sink {
         panic!("building the command must not copy a frame");
     }
     fn release_view(&self, _: crate::CefViewId) {}
+    fn forget_sources(&self, _: crate::CefViewId) {}
+}
+
+/// `config` on the DMA-BUF frame path with one agreed layout.
+fn gpu_frames(mut config: CefConfig, sink: Arc<dyn GpuFrameSink>) -> CefConfig {
+    config.gpu_frames.modifiers = Some(cef_gpu_frames::FrameModifiers::new(vec![0]).unwrap());
+    config.with_gpu_frames(sink)
 }
 
 #[test]
@@ -481,8 +489,10 @@ impl GpuFrameSink for Sink {
 fn hardware_launch_with_sink_adds_wayland_and_the_second_socket() {
     let runtime = Runtime::new();
     let hardware = Arc::new(Hardware::open_system(&GpuSelection::default()).unwrap());
-    let mut config =
-        config(&runtime, CefLifetime::Continuous, false).with_gpu_frames(Arc::new(Sink));
+    let mut config = gpu_frames(
+        config(&runtime, CefLifetime::Continuous, false),
+        Arc::new(Sink),
+    );
     config.hardware = Some(Arc::clone(&hardware));
     assert_eq!(
         launch(&config, &runtime),
@@ -503,8 +513,10 @@ fn hardware_launch_with_sink_adds_wayland_and_the_second_socket() {
 #[test]
 fn failed_accelerated_start_retries_once_then_config_clones_start_cpu() {
     let runtime = Runtime::new();
-    let mut config =
-        config(&runtime, CefLifetime::Continuous, false).with_gpu_frames(Arc::new(Sink));
+    let mut config = gpu_frames(
+        config(&runtime, CefLifetime::Continuous, false),
+        Arc::new(Sink),
+    );
     config.injected_fault = Some("--wlr-fail-gpu-before-launch");
     let recovered = config.clone();
     let mut paths = Vec::new();
@@ -524,8 +536,10 @@ fn failed_accelerated_start_retries_once_then_config_clones_start_cpu() {
 #[test]
 fn isolation_failure_does_not_retry_the_launch_as_cpu() {
     let runtime = Runtime::new();
-    let mut config =
-        config(&runtime, CefLifetime::Continuous, false).with_gpu_frames(Arc::new(Sink));
+    let mut config = gpu_frames(
+        config(&runtime, CefLifetime::Continuous, false),
+        Arc::new(Sink),
+    );
     config.injected_fault = Some("--wlr-fail-before-launch");
     let mut paths = Vec::new();
     let result = config.launch_frame_path(true, |sink| {
@@ -542,10 +556,7 @@ fn software_profile_ignores_a_gpu_sink_without_hardware_authority() {
     let runtime = Runtime::new();
     let config = config(&runtime, CefLifetime::Continuous, false);
     let cpu = launch(&config, &runtime);
-    assert_eq!(
-        launch(&config.with_gpu_frames(Arc::new(Sink)), &runtime),
-        cpu
-    );
+    assert_eq!(launch(&gpu_frames(config, Arc::new(Sink)), &runtime), cpu);
 }
 
 #[test]
@@ -555,7 +566,7 @@ fn acceleration_switches_and_socket_handoff_are_applied_in_bwrap_argv() {
     let runtime = Runtime::new();
     let config = config(&runtime, CefLifetime::Continuous, false);
     let cpu = launch(&config, &runtime);
-    let config = config.with_gpu_frames(Arc::new(Sink));
+    let config = gpu_frames(config, Arc::new(Sink));
     let gpu = config
         .launch_frame_path(true, |sink| {
             Ok(launch_with_sockets(&config, &runtime, sink.is_some()))
@@ -730,7 +741,7 @@ fn gpu_owner(
     runtime: &Runtime,
     sink: Arc<impl GpuFrameSink + 'static>,
 ) -> (CefInstance, CefConfig, File, File) {
-    let config = config(runtime, CefLifetime::Continuous, false).with_gpu_frames(sink);
+    let config = gpu_frames(config(runtime, CefLifetime::Continuous, false), sink);
     let mut owner = CefInstance::inert();
     owner.instance.terminal = None;
     owner.instance.cleanup_failure = None;
@@ -1437,7 +1448,8 @@ fn first_gpu_paint_while_pausing_prevents_startup_timeout_and_cpu_fallback() {
 
     let runtime = Runtime::new();
     for receive_in_grace in [false, true] {
-        let (mut owner, config, copy_peer, frame_peer) = gpu_owner(&runtime, Arc::new(CopySink));
+        let sink = Arc::new(ViewSink::default());
+        let (mut owner, config, copy_peer, frame_peer) = gpu_owner(&runtime, sink.clone());
         start_cat_peer(&mut owner);
         resource_counters(&mut owner, false);
         let mut status = status_pipe(&mut owner);
@@ -1523,6 +1535,7 @@ fn first_gpu_paint_while_pausing_prevents_startup_timeout_and_cpu_fallback() {
         assert!(!owner.cpu_frames_on_next_launch());
         assert!(config.gpu_frames.sink(true).is_some());
 
+        assert!(sink.forgotten.lock().unwrap().is_empty(), "not paused yet");
         status.write_all(&activity_ack(1, true)).unwrap();
         health_with_heartbeat(&mut owner, &mut status, after_grace).unwrap();
         assert_eq!(
@@ -1532,6 +1545,11 @@ fn first_gpu_paint_while_pausing_prevents_startup_timeout_and_cpu_fallback() {
                 .browser_activity()
                 .unwrap(),
             CefBrowserActivityStatus::Paused
+        );
+        assert_eq!(
+            *sink.forgotten.lock().unwrap(),
+            [crate::CefViewId::FIRST],
+            "a confirmed pause frees the view's imports"
         );
         owner.stop().unwrap();
     }
@@ -2066,6 +2084,7 @@ impl GpuFrameSink for CopySink {
         Ok(())
     }
     fn release_view(&self, _: crate::CefViewId) {}
+    fn forget_sources(&self, _: crate::CefViewId) {}
 }
 
 #[test]
@@ -2246,6 +2265,7 @@ fn copy_protocol_violations_are_terminal_without_cpu_fallback() {
             Ok(())
         }
         fn release_view(&self, _: crate::CefViewId) {}
+        fn forget_sources(&self, _: crate::CefViewId) {}
     }
 
     let runtime = Runtime::new();
@@ -2318,6 +2338,7 @@ fn sink_import_refusal_reports_the_sink_error_without_an_authorizing_final() {
             ))
         }
         fn release_view(&self, _: crate::CefViewId) {}
+        fn forget_sources(&self, _: crate::CefViewId) {}
     }
 
     let runtime = Runtime::new();
@@ -2639,11 +2660,12 @@ fn malformed_pcm_remains_terminal_when_the_wrapper_reports_exit_86() {
     owner.stop().unwrap();
 }
 
-/// Records the copies and releases of every view.
+/// Records the copies, releases and pauses of every view.
 #[derive(Default)]
 struct ViewSink {
     copies: Mutex<Vec<(crate::CefViewId, usize, [u32; 2])>>,
     released: Mutex<Vec<crate::CefViewId>>,
+    forgotten: Mutex<Vec<crate::CefViewId>>,
 }
 impl GpuFrameSink for ViewSink {
     fn copy_in(
@@ -2657,6 +2679,9 @@ impl GpuFrameSink for ViewSink {
     }
     fn release_view(&self, view: crate::CefViewId) {
         self.released.lock().unwrap().push(view);
+    }
+    fn forget_sources(&self, view: crate::CefViewId) {
+        self.forgotten.lock().unwrap().push(view);
     }
 }
 

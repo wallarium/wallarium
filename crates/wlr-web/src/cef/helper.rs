@@ -21,7 +21,7 @@ use super::refs::Ref;
 use crate::WebError;
 use crate::cef_damage::Damage;
 use crate::cef_frames::{GpuPaint, Pixels};
-use crate::cef_gpu_frames::{self, CopyFault, CopyOutcome, RejectReason, Request};
+use crate::cef_gpu_frames::{self, CopyFault, CopyOutcome, FrameModifiers, RejectReason, Request};
 use crate::cef_http::AssetServer;
 use crate::cef_ipc::{self, Header, InstanceControl, MAX_FRAME_BYTES, Route, ViewControl};
 use crate::cef_metrics::{UiPhase, UiPhases};
@@ -372,6 +372,7 @@ impl SpectrumTrace {
 #[derive(Debug)]
 struct GpuCapture {
     socket: File,
+    modifiers: FrameModifiers,
     fault_output: File,
     rejected: AtomicU64,
     reject_streak: Mutex<RejectStreak>,
@@ -1937,7 +1938,7 @@ unsafe extern "C" fn on_accelerated_paint(
             reject(RejectReason::Format);
             return;
         }
-        if modifier != 0 {
+        if !capture.modifiers.admits(modifier) {
             reject(RejectReason::Modifier);
             return;
         }
@@ -2762,17 +2763,20 @@ fn run_cef(arguments: &[String], abi_only: bool, browser_process: bool) -> Resul
                 "accelerated frame path requires a render node",
             ))?
             .path();
+        let modifiers = FrameModifiers::from_arguments(arguments)?;
         let stub = WaylandStub::start(
             std::path::Path::new(cef_gpu_frames::WAYLAND_SOCKET),
             &render_node,
             crate::CefViewId::FIRST,
             viewport.physical_size(),
+            modifiers.clone(),
         )
         .unwrap_or_else(|_| fail_gpu_path(&output, CopyFault::Startup));
         (
             Some(stub),
             Some(GpuCapture {
                 socket,
+                modifiers,
                 fault_output: output.try_clone()?,
                 rejected: AtomicU64::new(0),
                 reject_streak: Mutex::new(RejectStreak::default()),
@@ -6676,11 +6680,12 @@ mod tests {
     }
 
     #[test]
-    fn non_linear_modifier_after_ready_counts_towards_the_gpu_fault() {
+    fn unoffered_modifier_after_ready_counts_towards_the_gpu_fault() {
         let (socket, _peer) = crate::cef_frames::pair().unwrap();
         let (_read, fault_output) = std::io::pipe().unwrap();
         let view = view_state(process_state(Some(GpuCapture {
             socket,
+            modifiers: FrameModifiers::new(vec![0]).unwrap(),
             fault_output: File::from(std::os::fd::OwnedFd::from(fault_output)),
             rejected: AtomicU64::new(0),
             reject_streak: Mutex::new(RejectStreak::default()),
@@ -6730,6 +6735,7 @@ mod tests {
         let (_read, fault_output) = std::io::pipe().unwrap();
         GpuCapture {
             socket,
+            modifiers: FrameModifiers::new(vec![0]).unwrap(),
             fault_output: File::from(std::os::fd::OwnedFd::from(fault_output)),
             rejected: AtomicU64::new(0),
             reject_streak: Mutex::new(RejectStreak::default()),
@@ -6755,6 +6761,7 @@ mod tests {
                 Ok(())
             }
             fn release_view(&self, _: CefViewId) {}
+            fn forget_sources(&self, _: CefViewId) {}
         }
 
         let second = CefViewId::FIRST.next().unwrap();
@@ -6836,6 +6843,7 @@ mod tests {
                     std::path::Path::new("/dev/zero"),
                     CefViewId::FIRST,
                     first_viewport.physical_size(),
+                    FrameModifiers::new(vec![0]).unwrap(),
                 )
                 .unwrap(),
             ),

@@ -136,6 +136,8 @@ impl RetainedProperties {
 }
 #[derive(Clone, Default)]
 struct GpuFrameConfig {
+    /// `None` without a layout both the browser's and the host's GPU use support.
+    modifiers: Option<cef_gpu_frames::FrameModifiers>,
     sink: Arc<Mutex<Option<Arc<dyn GpuFrameSink>>>>,
 }
 impl std::fmt::Debug for GpuFrameConfig {
@@ -154,7 +156,7 @@ impl std::fmt::Debug for GpuFrameConfig {
 }
 impl GpuFrameConfig {
     fn sink(&self, hardware: bool) -> Option<Arc<dyn GpuFrameSink>> {
-        if hardware {
+        if hardware && self.modifiers.is_some() {
             self.sink
                 .lock()
                 .expect("GPU sink config mutex poisoned")
@@ -310,15 +312,34 @@ impl CefConfig {
             .map(crate::cef_gpu::Hardware::description)
     }
 
-    /// Whether the hardware renderer can deliver frames on the DMA-BUF path, whose
-    /// buffers are LINEAR. False without hardware WebGL, and on a GPU that cannot
-    /// render into LINEAR images: such a session keeps WebGL on the GPU and hands
-    /// frames over through shared memory instead.
+    /// Names the GPU the host copies frames on and the DRM modifiers of the BGRA
+    /// buffers it can both render into and copy from. A browser on another GPU
+    /// keeps no modifiers: layouts are private to a device.
+    ///
+    /// # Errors
+    /// [`WebError::Limit`] for more modifiers than the frame path accepts.
+    pub fn with_frame_modifiers(
+        mut self,
+        render_node: &Path,
+        modifiers: Vec<u64>,
+    ) -> Result<Self, WebError> {
+        let same_gpu = self
+            .hardware
+            .as_deref()
+            .is_some_and(|hardware| hardware.render_node() == render_node);
+        self.gpu_frames.modifiers = (same_gpu && !modifiers.is_empty())
+            .then(|| cef_gpu_frames::FrameModifiers::new(modifiers))
+            .transpose()?;
+        Ok(self)
+    }
+
+    /// Whether the hardware renderer can deliver frames on the DMA-BUF path. False
+    /// without hardware WebGL and without a buffer layout both sides support
+    /// ([`Self::with_frame_modifiers`]): such a session keeps WebGL on the GPU and
+    /// hands frames over through shared memory instead.
     #[must_use]
     pub fn dmabuf_frames_supported(&self) -> bool {
-        self.hardware
-            .as_deref()
-            .is_some_and(crate::cef_gpu::Hardware::renders_to_linear)
+        self.hardware.is_some() && self.gpu_frames.modifiers.is_some()
     }
 
     /// Authorizes hardware ANGLE/Vulkan using one render node and one system ICD.
@@ -1334,6 +1355,12 @@ impl CefInstance {
         sandbox::inherit_file(&mut command, writers.frame)?;
         if let Some(writer) = writers.gpu {
             command.arg(cef_gpu_frames::PATH_ARG);
+            let modifiers = config.gpu_frames.modifiers.as_ref();
+            command.arg(
+                modifiers
+                    .expect("a GPU frame writer is made only for a sink, which needs modifiers")
+                    .argument(),
+            );
             command.arg(format!(
                 "{}{fd}",
                 cef_gpu_frames::FD_ARG,
@@ -3377,6 +3404,11 @@ impl Instance {
             ));
         }
         view.activity.acknowledge(reply)?;
+        if reply.paused
+            && let Some(worker) = &self.gpu_worker
+        {
+            worker.forget_sources(view.id);
+        }
         // A pause ACK proves the helper published Ready even if the ordered
         // frame channel has not delivered the barrier to the host yet.
         let now = Instant::now();
