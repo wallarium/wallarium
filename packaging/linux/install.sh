@@ -200,7 +200,7 @@ install_cef() {
 			# A server that stops sending must not hold the installer for ever.
 			curl -fL --retry 3 --connect-timeout 30 --speed-limit 1024 --speed-time 60 -o "$archive" "$CEF_URL" || die "CEF download failed"
 		else
-			wget --timeout=60 --tries=3 -O "$archive" "$CEF_URL" || die "CEF download failed"
+			wget --timeout=60 -O "$archive" "$CEF_URL" || die "CEF download failed"
 		fi
 	fi
 	[ -f "$archive" ] || die "CEF archive not found: $archive"
