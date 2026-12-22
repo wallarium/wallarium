@@ -1407,6 +1407,27 @@ mod tests {
         );
     }
 
+    /// The present floor of an exact cap must not come after the grid deadline of
+    /// the next frame, or every frame wakes once more and the rate falls.
+    #[test]
+    fn an_exact_cap_floor_allows_for_the_work() {
+        let now = Instant::now();
+        let period = refresh_period(Some(144_000)).unwrap();
+        let mut schedule = Schedule::new(now, 60);
+        schedule.set_period(Some(period));
+        schedule.set_pacing(pacing(60, FpsMode::Cap, Some(144_000), None), true);
+        let step = Duration::from_secs_f64(1.0 / 60.0);
+        for frame in 0..30 {
+            let start = schedule.next_frame;
+            let commit = start + Duration::from_millis(8);
+            assert!(schedule.completed(start, commit, PresentOutcome::Presented));
+            // The work window is full, and the grid caught up with its phase.
+            if frame >= 20 {
+                assert_eq!(schedule.next_frame - start, step, "frame {frame}");
+            }
+        }
+    }
+
     #[test]
     fn held_mode_change_keeps_the_native_block_out_of_the_new_interval() {
         let now = Instant::now();

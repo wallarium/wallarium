@@ -201,8 +201,10 @@ fn inline_presenter_cap_below_refresh_adds_timer_iterations() {
     // Cap 60 on 120 Hz (n = 2): a callback is requested with the previous
     // present, then grants permission before the next timer target.
     let (stats, per_frame) = measure(60, 120.0, Inline);
-    let fps = stats.presents as f64 / 0.8;
-    assert!((56.0..=61.0).contains(&fps), "fps {fps}");
+    // The mean interval leaves out the frame at the edge of the window, which
+    // alone is worth 1.25 fps.
+    let fps = 1e3 / stats.present_interval.mean_ms().expect("sampled frames");
+    assert!((56.0..=60.6).contains(&fps), "fps {fps}");
     assert!(
         (1.8..=3.1).contains(&per_frame),
         "iterations per frame {per_frame}"
@@ -221,8 +223,8 @@ fn inline_presenter_cap_below_refresh_adds_timer_iterations() {
 fn inline_presenter_cap60_counts_callback_and_present_phases() {
     for refresh in [120.0, 144.0] {
         let display = SimDisplay::new(SimConfig {
-            // The idle callback can arrive before the divisor timer target,
-            // leaving one more wake for present.
+            // The idle callback can arrive before the divisor timer target or
+            // the exact cap's present floor, leaving one more wake for present.
             acquire_delay: Duration::from_millis(4),
             idle_callback: Some(Duration::from_millis(1)),
             ..display(refresh).config()
@@ -241,12 +243,13 @@ fn inline_presenter_cap60_counts_callback_and_present_phases() {
             stats.callbacks.abs_diff(stats.presents) <= edge_slack,
             "one callback receipt per present: {label}"
         );
-        // The present floor allows for the acquire delay, so it adds no wake
-        // between the callback and the exact cap's present.
-        // The delay varies with the load of the machine, so a few frames may wake once more.
+        // The delay is a real sleep, and the floor of an exact cap allows for the
+        // shortest recent one, so a longer sleep can still cost a third iteration.
+        // `an_exact_cap_floor_allows_for_the_work` checks steady work.
+        let (phases, edge_slack) = if refresh == 120.0 { (2, 2) } else { (3, 3) };
         assert!(
-            frame_iterations <= 2 * stats.presents + stats.presents / 4 + edge_slack,
-            "about two frame iterations per present: {label}"
+            frame_iterations <= phases * stats.presents + edge_slack,
+            "at most {phases} frame iterations per present: {label}"
         );
     }
 }
