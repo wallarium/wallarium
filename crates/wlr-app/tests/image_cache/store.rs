@@ -34,13 +34,18 @@ struct Counting {
 
 impl DecodedImages for Counting {
     fn stored(&self, image: &EncodedImage) -> Option<Vec<u8>> {
-        self.cache.stored(image)
+        let pixels = self.cache.stored(image);
+        let decoded = usize::from(pixels.is_none());
+        self.decoded.fetch_add(decoded, Ordering::SeqCst);
+        pixels
     }
+}
 
-    fn decoded(&self, image: &EncodedImage, pixels: &[u8]) {
-        self.decoded.fetch_add(1, Ordering::SeqCst);
-        self.cache.decoded(image, pixels);
-    }
+/// What happens after the load.
+#[derive(Clone, Copy, PartialEq)]
+enum Then {
+    ShowFrame,
+    Leave,
 }
 
 /// The scenes here show the engine's own shaders, which need no worker.
@@ -120,7 +125,12 @@ fn project(kind: u32) -> tempfile::TempDir {
 
 /// Loads `root` with a store of its own over `base`, as a new process does.
 /// Answers the scene, the images decoded and the journal.
-fn load(root: &Path, base: Option<&Path>, helpers: usize) -> (String, usize, Vec<String>) {
+fn load(
+    root: &Path,
+    base: Option<&Path>,
+    helpers: usize,
+    then: Then,
+) -> (String, usize, Vec<String>) {
     let lines = Arc::new(Mutex::new(Vec::new()));
     let journal: Journal = {
         let lines = Arc::clone(&lines);
@@ -155,6 +165,9 @@ fn load(root: &Path, base: Option<&Path>, helpers: usize) -> (String, usize, Vec
     .unwrap();
     drop(guard);
     let decoded = images.map_or(0, |images| {
+        if then == Then::ShowFrame {
+            images.cache.store_waiting();
+        }
         // Dropping the cache joins its writer: everything is on disk.
         images.decoded.load(Ordering::SeqCst)
     });
@@ -178,15 +191,15 @@ fn the_second_load_reads_the_pixels_the_first_decoded() {
     for kind in [2, 13] {
         let root = project(kind);
         let base = tempfile::tempdir().unwrap();
-        let (uncached, ..) = load(root.path(), None, 1);
+        let (uncached, ..) = load(root.path(), None, 1, Then::Leave);
         assert_eq!(
-            load(root.path(), Some(base.path()), 1),
+            load(root.path(), Some(base.path()), 1, Then::ShowFrame),
             (uncached.clone(), 1, vec![])
         );
         // The loader alone and a prefetch helper share the entry.
         for helpers in [1, 0] {
             assert_eq!(
-                load(root.path(), Some(base.path()), helpers),
+                load(root.path(), Some(base.path()), helpers, Then::ShowFrame),
                 (uncached.clone(), 0, vec![]),
                 "format {kind}, {helpers} helpers"
             );
@@ -199,7 +212,7 @@ fn the_second_load_reads_the_pixels_the_first_decoded() {
 fn a_damaged_entry_is_journaled_decoded_again_and_replaced() {
     let root = project(2);
     let base = tempfile::tempdir().unwrap();
-    let (scene, ..) = load(root.path(), Some(base.path()), 1);
+    let (scene, ..) = load(root.path(), Some(base.path()), 1, Then::ShowFrame);
     let path = entry(base.path());
     let mut bytes = std::fs::read(&path).unwrap();
     *bytes.last_mut().unwrap() ^= 1;
@@ -207,17 +220,32 @@ fn a_damaged_entry_is_journaled_decoded_again_and_replaced() {
 
     let reason = "scene cache: decoded-textures entry rejected: body hash mismatch";
     assert_eq!(
-        load(root.path(), Some(base.path()), 1),
+        load(root.path(), Some(base.path()), 1, Then::ShowFrame),
         (scene.clone(), 1, vec![reason.to_owned()])
     );
-    assert_eq!(load(root.path(), Some(base.path()), 1), (scene, 0, vec![]));
+    assert_eq!(
+        load(root.path(), Some(base.path()), 1, Then::ShowFrame),
+        (scene, 0, vec![])
+    );
+}
+
+#[test]
+fn a_load_that_showed_no_frame_stores_nothing() {
+    let root = project(2);
+    let base = tempfile::tempdir().unwrap();
+    let (scene, decoded, _) = load(root.path(), Some(base.path()), 1, Then::Leave);
+    assert_eq!(decoded, 1);
+    assert_eq!(
+        load(root.path(), Some(base.path()), 1, Then::ShowFrame),
+        (scene, 1, vec![])
+    );
 }
 
 #[test]
 fn an_intact_entry_of_another_length_is_not_an_image() {
     let root = project(2);
     let base = tempfile::tempdir().unwrap();
-    let (scene, ..) = load(root.path(), Some(base.path()), 1);
+    let (scene, ..) = load(root.path(), Some(base.path()), 1, Then::ShowFrame);
     // An entry that passes every check of the store, a pixel short.
     let short: Vec<u8> = vec![7; PIXEL_BYTES - 4];
     let path = entry(base.path());
@@ -233,8 +261,11 @@ fn an_intact_entry_of_another_length_is_not_an_image() {
         PIXEL_BYTES - 4
     );
     assert_eq!(
-        load(root.path(), Some(base.path()), 1),
+        load(root.path(), Some(base.path()), 1, Then::ShowFrame),
         (scene.clone(), 1, vec![reason])
     );
-    assert_eq!(load(root.path(), Some(base.path()), 1), (scene, 0, vec![]));
+    assert_eq!(
+        load(root.path(), Some(base.path()), 1, Then::ShowFrame),
+        (scene, 0, vec![])
+    );
 }

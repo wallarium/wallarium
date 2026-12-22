@@ -1175,6 +1175,7 @@ fn reattach_restores_previously_unadmitted_layer() {
                 monitor: None,
                 sound: None,
                 placement: Placement::default(),
+                images: None,
             },
             reserved_bytes,
         )
@@ -2182,6 +2183,7 @@ fn reconnect_prepares_two_acknowledged_extents_that_cannot_be_restored_in_order(
             monitor: None,
             sound: None,
             placement: wlr_render::Placement::default(),
+            images: None,
         },
         0,
     )

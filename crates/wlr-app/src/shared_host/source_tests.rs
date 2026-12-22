@@ -525,6 +525,7 @@ fn scene_core(
             monitor: None,
             sound: None,
             placement: wlr_render::Placement::default(),
+            images: None,
         },
         0,
     )
@@ -1564,6 +1565,7 @@ mod gpu {
                 monitor: None,
                 sound: None,
                 placement: wlr_render::Placement::default(),
+                images: None,
             },
             0,
         )
@@ -1668,6 +1670,7 @@ mod gpu {
             budget: Arc::new(Mutex::new(budget)),
             external_stop: StopToken::default(),
             probe_clock: None,
+            images: None,
             last_presented: None,
         })
         .expect("attach offscreen output");
@@ -2225,6 +2228,7 @@ mod gpu {
             monitor: None,
             sound: None,
             placement: wlr_render::Placement::default(),
+            images: None,
         });
         let [width, height] = SIZE;
         let display = SimDisplay::new(SimConfig {
@@ -2536,6 +2540,7 @@ mod gpu {
                 budget: Arc::new(Mutex::new(budget)),
                 external_stop: StopToken::default(),
                 probe_clock: None,
+                images: None,
                 last_presented: None,
             })
             .expect("attach the simulated surface");
@@ -2745,6 +2750,7 @@ mod gpu {
                 monitor: None,
                 sound: None,
                 placement: wlr_render::Placement::default(),
+                images: None,
             },
             0,
         )

@@ -39,6 +39,7 @@ fn prepare(
             monitor: None,
             sound: None,
             placement: wlr_render::Placement::default(),
+            images: None,
         },
         0,
     )
@@ -805,6 +806,7 @@ fn a_static_effect_can_reuse_still_raw_but_needs_frames_for_animated_raw() {
                 monitor: None,
                 sound: None,
                 placement: wlr_render::Placement::default(),
+                images: None,
             },
             0,
         )
@@ -875,6 +877,7 @@ fn discarded_animation_does_not_force_continuous_frames() {
                 monitor: None,
                 sound: None,
                 placement: wlr_render::Placement::default(),
+                images: None,
             },
             reserved_bytes,
         )

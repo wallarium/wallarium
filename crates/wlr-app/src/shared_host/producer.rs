@@ -38,6 +38,13 @@ impl<'source> GroupStart<'source> {
             Self::Web(start) => start.management,
         }
     }
+    /// The cache of the images decoded for the scene.
+    pub(super) fn images(&self) -> Option<Arc<crate::image_cache::ImageCache>> {
+        match self {
+            Self::Scene(start) => start.images.clone(),
+            Self::Video(_) | Self::Web(_) => None,
+        }
+    }
     /// Whether the picture runs on the source clock, whose rate the manager
     /// hears. The browser owns Web page time (decision
     /// `web/independent-web-through-shared-host`).

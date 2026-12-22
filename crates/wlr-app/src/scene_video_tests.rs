@@ -55,6 +55,7 @@ fn prepare_managed(
             monitor: None,
             sound: None,
             placement: wlr_render::Placement::default(),
+            images: None,
         },
         0,
     )

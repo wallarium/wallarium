@@ -77,11 +77,10 @@ impl EncodedImage {
 /// A store of decoded pixels that outlives one load.
 pub trait DecodedImages: Send + Sync {
     /// The pixels stored for `image`, exactly as many as it has. A failing
-    /// store answers as if it held nothing.
+    /// store answers as if it held nothing. After `None` the load decodes the
+    /// image itself; the store gets the pixels it lacks on its own, later and off
+    /// the thread the load waits for.
     fn stored(&self, image: &EncodedImage) -> Option<Vec<u8>>;
-
-    /// Keeps the `pixels` just decoded from `image`, which was not stored.
-    fn decoded(&self, image: &EncodedImage, pixels: &[u8]);
 }
 
 /// Uses `images` for the scenes this thread loads until the guard is dropped.
@@ -123,12 +122,10 @@ pub(crate) fn pixels(
     else {
         return image.decode(asset);
     };
-    if let Some(pixels) = images.stored(image) {
-        return Ok(pixels);
+    match images.stored(image) {
+        Some(pixels) => Ok(pixels),
+        None => image.decode(asset),
     }
-    let pixels = image.decode(asset)?;
-    images.decoded(image, &pixels);
-    Ok(pixels)
 }
 
 fn is_worth_keeping(kind: u32, encoded: usize, len: usize) -> bool {

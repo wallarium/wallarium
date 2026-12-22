@@ -672,6 +672,7 @@ pub(super) struct SharedOutputPresenter {
     source: Arc<SharedSource>,
     sink: crate::output_sink::OutputSink,
     gpu: Arc<Gpu>,
+    images: Option<Arc<crate::image_cache::ImageCache>>,
     config: wgpu::SurfaceConfiguration,
     surface_state: SurfaceState,
     budget: Arc<Mutex<Budget>>,
@@ -724,6 +725,8 @@ pub(super) struct Join {
     /// The measured run of an independent output answers its endpoint and
     /// submission questions on this clock (step 3e); `None` otherwise.
     pub(super) probe_clock: Option<crate::measurement::Clock>,
+    /// The cache of the images decoded for the source.
+    pub(super) images: Option<Arc<crate::image_cache::ImageCache>>,
     #[cfg(all(test, feature = "bench"))]
     pub(super) last_presented: Option<LastPresented>,
 }
@@ -740,6 +743,7 @@ impl SharedOutputPresenter {
             budget,
             external_stop,
             probe_clock,
+            images,
             #[cfg(all(test, feature = "bench"))]
             last_presented,
         } = join;
@@ -782,6 +786,7 @@ impl SharedOutputPresenter {
             source,
             sink,
             gpu,
+            images,
             config,
             surface_state: SurfaceState::Configured,
             budget,
@@ -1327,8 +1332,12 @@ impl Presenter for SharedOutputPresenter {
         };
         self.member.acknowledge_present(lane, current)?;
         // The frame is out and the source lock released. Parking or a kill may
-        // come at any time, so the pipelines are stored now, not on exit.
+        // come at any time, so what the load made for later processes is stored
+        // now, not on exit.
         self.gpu.store_pipelines();
+        if let Some(images) = &self.images {
+            images.store_waiting();
+        }
         self.held_ready = held_ready;
         self.native_completion = Some(completed);
         Ok(PresentOutcome::Presented)

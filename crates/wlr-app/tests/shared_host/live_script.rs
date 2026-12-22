@@ -198,6 +198,7 @@ fn group_outputs_see_one_script_step_and_one_state() {
             monitor: None,
             sound: None,
             placement: wlr_render::Placement::default(),
+            images: None,
         },
         0,
     )
@@ -320,6 +321,7 @@ fn paused_source_waits_for_the_tick_in_flight_then_sleeps() {
             monitor: None,
             sound: None,
             placement: wlr_render::Placement::default(),
+            images: None,
         },
         0,
     )

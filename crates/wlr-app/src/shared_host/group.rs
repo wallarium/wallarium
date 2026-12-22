@@ -73,6 +73,7 @@ struct Group<'start> {
     budget: Arc<Mutex<Budget>>,
     control: Control,
     source_control: Option<crate::manager::WorkerControl>,
+    images: Option<Arc<crate::image_cache::ImageCache>>,
     start_is_scene: bool,
     external_stop: StopToken,
     deadline: Option<Instant>,
@@ -378,6 +379,7 @@ impl<'start> Group<'start> {
             budget: Arc::clone(&self.budget),
             external_stop: self.external_stop.clone(),
             probe_clock,
+            images: self.images.clone(),
             #[cfg(all(test, feature = "bench"))]
             last_presented: self.last_presented.clone(),
         })
@@ -582,6 +584,7 @@ pub(super) fn run(
     )?;
     let start_is_scene = matches!(start, GroupStart::Scene(_));
     let source_control = start.management().cloned();
+    let images = start.images();
     let external_stop = start.stop().clone();
     let measurements = (0..outputs.len())
         .map(|index| measurement.as_ref().map(|run| run.output(index)))
@@ -642,6 +645,7 @@ pub(super) fn run(
         budget,
         control,
         source_control,
+        images,
         start_is_scene,
         external_stop,
         deadline: if independent {

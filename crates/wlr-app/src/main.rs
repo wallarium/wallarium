@@ -1254,6 +1254,7 @@ fn run_wallpaper_group(
                 monitor: audio.analysis_source(&command),
                 sound: None,
                 placement,
+                images: image_cache.clone(),
             })
         };
         let result = shared_host::run_managed(
@@ -1302,6 +1303,7 @@ fn run_wallpaper_group(
                 monitor: audio.analysis_source(&command),
                 sound,
                 placement,
+                images: image_cache.clone(),
             })
         } else {
             shared_host::GroupStart::Video(shared_host::VideoStart {
@@ -1418,6 +1420,7 @@ fn run_wallpaper_group(
                 monitor: audio.analysis_source(&command),
                 sound,
                 placement,
+                images: image_cache.clone(),
             })
         } else {
             shared_host::GroupStart::Video(shared_host::VideoStart {

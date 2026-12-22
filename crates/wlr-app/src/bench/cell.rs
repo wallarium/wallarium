@@ -426,6 +426,7 @@ pub(crate) fn run(args: &CellArgs) -> Result<Value> {
                 monitor: None,
                 sound: None,
                 placement: wlr_render::Placement::default(),
+                images: None,
             }),
             None => crate::shared_host::GroupStart::Video(crate::shared_host::VideoStart {
                 input: open_video()?,

@@ -360,6 +360,7 @@ fn a_parked_scene_with_hosted_sound_and_analysis_wakes_nothing() {
         monitor: Some(crate::audio::DEFAULT_MONITOR),
         sound: None,
         placement: wlr_render::Placement::default(),
+        images: None,
     });
     park_and_show(start, &control, events, Some(actor));
 }
@@ -386,6 +387,7 @@ fn a_parked_scripted_scene_wakes_nothing() {
         monitor: None,
         sound: None,
         placement: wlr_render::Placement::default(),
+        images: None,
     });
     park_and_show(start, &control, events, None);
 }

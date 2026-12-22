@@ -36,6 +36,9 @@ pub(crate) struct Start<'source> {
     pub sound: Option<(wlr_audio::PlaybackOptions, crate::audio::GroupClient)>,
     /// Fit and position of the scene on every output.
     pub placement: Placement,
+    /// The disk cache holding the images decoded for this scene until the
+    /// presenters show a frame.
+    pub images: Option<Arc<crate::image_cache::ImageCache>>,
 }
 
 /// An analysis capture source waiting for its gate.
@@ -136,6 +139,8 @@ impl SceneProducer {
             monitor,
             sound,
             placement,
+            // The presenters store what they hold after a frame.
+            images: _,
         } = start;
         scripts
             .restore(scene)
