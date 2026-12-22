@@ -197,9 +197,10 @@ install_cef() {
 		archive=$work/cef.tar.bz2
 		say "downloading CEF $CEF_VERSION (about 370 MB): $CEF_URL"
 		if command -v curl >/dev/null 2>&1; then
-			curl -fL --retry 3 -o "$archive" "$CEF_URL" || die "CEF download failed"
+			# A server that stops sending must not hold the installer for ever.
+			curl -fL --retry 3 --connect-timeout 30 --speed-limit 1024 --speed-time 60 -o "$archive" "$CEF_URL" || die "CEF download failed"
 		else
-			wget -O "$archive" "$CEF_URL" || die "CEF download failed"
+			wget --timeout=60 --tries=3 -O "$archive" "$CEF_URL" || die "CEF download failed"
 		fi
 	fi
 	[ -f "$archive" ] || die "CEF archive not found: $archive"
@@ -372,7 +373,12 @@ say "  launcher  $launcher"
 say "  unit      $config_home/systemd/user/$UNIT (not enabled)"
 if [ "$with_cef" = 1 ]; then say "  browser   $cef_dir"; else say "  browser   none (--no-cef): Web wallpapers are unavailable"; fi
 say "Start the service from your graphical session: wallarium-session start"
-say "  niri: spawn-at-startup \"wallarium-session\" \"start\" in the niri config starts it at login"
+case ":${XDG_CURRENT_DESKTOP:-}:" in
+*:niri:*) say "  at login, in the niri config: spawn-at-startup \"wallarium-session\" \"start\"" ;;
+*:Hyprland:*) say "  at login, in hyprland.lua: hl.on(\"hyprland.start\", function() hl.exec_cmd(\"wallarium-session session\") end)" ;;
+*:sway:*) say "  at login, in the Sway config: exec wallarium-session session" ;;
+*) say "  at login: https://github.com/wallarium/wallarium/blob/main/docs/user/install.md#start-with-your-session" ;;
+esac
 say "Choose wallpapers in Wallarium from the applications menu (wallarium-picker)."
 say "Remove: ./uninstall.sh"
 case ":$PATH:" in *":$bin_dir:"*) ;; *) warn "$bin_dir is not in PATH; add it to run wallarium-session, wallarium-picker and wallarium-tray by name" ;; esac
