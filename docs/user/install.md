@@ -169,8 +169,9 @@ fi
 sudo apparmor_parser -r /etc/apparmor.d/wallarium-bwrap
 ```
 
-The cost: any program of yours can then get user namespaces through `bwrap`, which Ubuntu restricts to
-make kernel bugs harder to exploit. To undo it, run
+The cost: any program of any user on this machine can then get user namespaces through `bwrap`, which
+Ubuntu restricts to make kernel bugs harder to exploit. On 26.04 this also turns off Ubuntu's own
+profile for everything started through `bwrap`. To undo it, run
 `sudo apparmor_parser -R /etc/apparmor.d/wallarium-bwrap`, delete that file and the link in
 `/etc/apparmor.d/disable/`, and restart.
 

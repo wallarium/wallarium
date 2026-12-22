@@ -141,6 +141,14 @@ class LinuxInstall(unittest.TestCase):
                 self.assertEqual(warning in warnings, warned, done.stderr)
                 self.assertNotIn("bubblewrap", missing)
 
+    def test_bubblewrap_is_required_only_with_web_wallpapers(self):
+        archive = self.dir / "no-cef.tar.bz2"
+        archive.write_bytes(b"not cef")
+        for options, required in ((["--cef-archive", str(archive)], True), (["--no-cef"], False)):
+            with self.subTest(options=options):
+                done = self.run_script("install.sh", "--no-start", *options, WLR_TOOL_BWRAP=str(self.stub / "absent"))
+                self.assertEqual("package bubblewrap" in done.stderr, required, done.stderr)
+
     def test_a_cef_archive_with_a_wrong_sha256_installs_nothing(self):
         fake = self.dir / "fake-cef.tar.bz2"
         fake.write_bytes(b"not cef")
