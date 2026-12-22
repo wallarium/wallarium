@@ -370,6 +370,64 @@ fn bt709_and_bt601_limited_gray_keep_encoded_values() {
     }
 }
 
+/// Full-range BT.709 4:4:4 is already the graph's intermediate: `colorspace` has
+/// nothing to convert and must not be asked to (it refuses yuvj444p).
+#[test]
+fn full_range_444_decodes_to_the_encoded_colour() {
+    const COLOR: [u8; 3] = [200, 60, 30];
+    let fixture = Fixture::new();
+    for codec in ["libx264", "mjpeg"] {
+        for (tags, matrix, params) in [
+            (
+                "bt709",
+                "bt709",
+                "colorspace=bt709:color_trc=bt709:color_primaries=bt709",
+            ),
+            (
+                "srgb",
+                "bt709",
+                "colorspace=bt709:color_trc=iec61966-2-1:color_primaries=bt709",
+            ),
+            // 720 lines without tags are BT.709; JPEG itself says BT.601.
+            (
+                "untagged",
+                if codec == "mjpeg" { "bt601" } else { "bt709" },
+                "colorspace=unknown:color_trc=unknown:color_primaries=unknown",
+            ),
+        ] {
+            let context = format!("{codec} {tags}");
+            let path = fixture.0.join(format!("{codec}-{tags}.mkv"));
+            let status = Command::new("/usr/bin/ffmpeg")
+                .args(["-nostdin", "-hide_banner", "-loglevel", "error"])
+                .args(["-f", "lavfi", "-i", "color=0xc83c1e:s=64x720:r=5:d=0.4"])
+                .args([
+                    "-vf",
+                    &format!(
+                        "scale=out_color_matrix={matrix}:out_range=pc,format=yuvj444p,setparams=range=pc:{params}"
+                    ),
+                ])
+                .args(["-c:v", codec, "-q:v", "1", "-threads", "1", "-y"])
+                .arg(&path)
+                .status()
+                .unwrap();
+            assert!(status.success(), "{context}: {status}");
+            let mut decoder = VideoDecoder::open(File::open(&path).unwrap()).unwrap();
+            let assumptions = decoder.info().color_assumptions.clone();
+            let frame = next(&mut decoder)
+                .unwrap_or_else(|| panic!("{context}: no frame ({assumptions:?})"));
+            let pixel = &frame.rgba[..4];
+            assert!(
+                pixel[..3]
+                    .iter()
+                    .zip(COLOR)
+                    .all(|(actual, encoded)| actual.abs_diff(encoded) <= 4),
+                "{context}: {pixel:?}, encoded {COLOR:?} ({assumptions:?})"
+            );
+            decoder.stop().unwrap();
+        }
+    }
+}
+
 /// VA-API admission under the 4:2:0 output: only the zero-copy codec profiles
 /// (H.264 8-bit, HEVC Main/Main 10, AV1 Main) reach the helper. Compiled where
 /// `select` gets as far as the profile check (Linux); the setting and the

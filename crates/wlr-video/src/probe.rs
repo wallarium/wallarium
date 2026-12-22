@@ -298,7 +298,18 @@ impl SdrYuvColor {
     /// The CPU graph to RGBA. The output keeps the source's transfer
     /// characteristics: encoded SDR values are shown as they are (decision
     /// `video/sdr-transfer-kept`).
-    fn cpu_filter(self) -> String {
+    fn cpu_filter(self, pixel_format: &str) -> String {
+        const TO_RGBA: &str =
+            "scale=in_color_matrix=bt709:in_range=full:out_range=full,format=rgba";
+        // `colorspace` has nothing to convert here, and its frame copy refuses
+        // yuvj444p for yuv444p (EINVAL, FFmpeg n9.1 vf_colorspace.c:840).
+        if matches!(pixel_format, "yuv444p" | "yuvj444p")
+            && self.matrix == YuvMatrix::Bt709
+            && self.primaries == YuvPrimaries::Bt709
+            && self.range == YuvRange::Full
+        {
+            return TO_RGBA.to_owned();
+        }
         let (matrix, transfer, primaries, range) = (
             self.matrix.token(),
             self.transfer.token(),
@@ -306,7 +317,7 @@ impl SdrYuvColor {
             self.range.token(),
         );
         format!(
-            "colorspace=ispace={matrix}:itrc={transfer}:iprimaries={primaries}:irange={range}:all=bt709:trc={transfer}:range=pc:format=yuv444p,scale=in_color_matrix=bt709:in_range=full:out_range=full,format=rgba"
+            "colorspace=ispace={matrix}:itrc={transfer}:iprimaries={primaries}:irange={range}:all=bt709:trc={transfer}:range=pc:format=yuv444p,{TO_RGBA}"
         )
     }
 }
@@ -895,12 +906,13 @@ fn chosen<T: ColorToken>(
 /// colour, the alpha branch, then the geometry `suffix`.
 fn sdr_conversion(
     color: SdrYuvColor,
+    pixel_format: &str,
     semiplanar_color: Option<&str>,
     planar_alpha_color: Option<(&str, &str)>,
     vpx_alpha: bool,
     suffix: &str,
 ) -> Conversion {
-    let cpu = color.cpu_filter();
+    let cpu = color.cpu_filter(pixel_format);
     let graph = match semiplanar_color {
         // Closed same-depth layout unpack, before any existing8bit color output.
         Some(planar) => format!("format={planar},{cpu}"),
@@ -1193,6 +1205,7 @@ fn admit(json: &Value) -> Result<VideoInfo, VideoError> {
                 ResolvedYuvColor::Hdr(color) => Conversion::Hdr { color },
                 ResolvedYuvColor::Sdr(color) => sdr_conversion(
                     color,
+                    pixel_format,
                     semiplanar_color,
                     planar_alpha_color,
                     vpx_alpha,
