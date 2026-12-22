@@ -22,10 +22,7 @@ pub(crate) struct Margins {
 
 impl Margins {
     pub(crate) fn new(gpu: &Gpu, format: wgpu::TextureFormat) -> Self {
-        let module = gpu.create_scene_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("placement-margins"),
-            source: wgpu::ShaderSource::Wgsl(SHADER.into()),
-        });
+        let module = gpu.create_shader_module("placement-margins", SHADER);
         let layout = gpu
             .device
             .create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {

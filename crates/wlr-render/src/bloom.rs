@@ -4,7 +4,7 @@
 use bytemuck::{Pod, Zeroable};
 use wlr_content::BloomSettings;
 
-use super::{Gpu, RenderError, gpu_timing::Timing, preparation::buffer_init};
+use super::{EntryPoint, Gpu, Pipeline, RenderError, gpu_timing::Timing, preparation::buffer_init};
 
 const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
 const MAX_TEXELS: u64 = 32_000_000;
@@ -229,40 +229,30 @@ impl Bloom {
                 bind_group_layouts: &[Some(&layout)],
                 immediate_size: 0,
             });
-        let shader = gpu.create_scene_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("native-global-bloom"),
-            source: wgpu::ShaderSource::Wgsl(include_str!("bloom.wgsl").into()),
-        });
+        let shader = gpu.create_shader_module("native-global-bloom", include_str!("bloom.wgsl"));
         let pipelines = ["extract", "blur_x", "blur_y", "combine", "present"].map(|entry| {
             let format = if entry == "present" {
                 output_format
             } else {
                 FORMAT
             };
-            gpu.create_scene_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                label: Some(entry),
-                layout: Some(&pipeline_layout),
-                vertex: wgpu::VertexState {
+            gpu.create_pipeline(&Pipeline {
+                label: entry,
+                layout: &pipeline_layout,
+                vertex: EntryPoint {
                     module: &shader,
-                    entry_point: Some("vertex"),
-                    compilation_options: Default::default(),
-                    buffers: &[],
+                    entry: "vertex",
                 },
-                primitive: wgpu::PrimitiveState::default(),
-                depth_stencil: None,
-                multisample: wgpu::MultisampleState::default(),
-                fragment: Some(wgpu::FragmentState {
+                buffers: &[],
+                fragment: EntryPoint {
                     module: &shader,
-                    entry_point: Some(entry),
-                    compilation_options: Default::default(),
-                    targets: &[Some(wgpu::ColorTargetState {
-                        format,
-                        blend: None,
-                        write_mask: wgpu::ColorWrites::ALL,
-                    })],
-                }),
-                multiview_mask: None,
-                cache: None,
+                    entry,
+                },
+                target: wgpu::ColorTargetState {
+                    format,
+                    blend: None,
+                    write_mask: wgpu::ColorWrites::ALL,
+                },
             })
         });
         let bind =

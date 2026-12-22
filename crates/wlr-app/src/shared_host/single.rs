@@ -557,7 +557,7 @@ impl EarlyGpu {
         Self(
             std::thread::Builder::new()
                 .name("process-gpu".into())
-                .spawn(Adapter::process)
+                .spawn(|| Adapter::process(crate::pipeline_store::open_user))
                 .map_or(Opening::Inline, Opening::Thread),
         )
     }
@@ -577,7 +577,7 @@ impl EarlyGpu {
             Opening::Thread(opening) => opening
                 .join()
                 .unwrap_or_else(|panic| std::panic::resume_unwind(panic)),
-            Opening::Inline => Adapter::process(),
+            Opening::Inline => Adapter::process(crate::pipeline_store::open_user),
         }
     }
 }
@@ -595,15 +595,20 @@ impl Drop for EarlyGpu {
 }
 
 impl Adapter {
-    /// Opens the renderer on the process policy's adapter now.
+    /// Opens the renderer on the process policy's adapter now; compiled
+    /// pipelines are kept in the store `pipelines` opens.
     ///
     /// # Errors
     /// The policy refused (a malformed explicit render node), there is no
     /// renderer adapter, or device creation failed.
-    pub(crate) fn process() -> Result<Self, RenderError> {
+    pub(crate) fn process(
+        pipelines: impl FnOnce() -> Option<Arc<dyn wlr_render::PipelineStore>>,
+    ) -> Result<Self, RenderError> {
         let policy = crate::gpu_policy::process()
             .map_err(|error| RenderError::Initialization(format!("{error:#}")))?;
-        Ok(Self(Arc::new(policy.open()?)))
+        Ok(Self(Arc::new(
+            policy.open()?.with_pipeline_store(pipelines),
+        )))
     }
 
     /// A sink on `target`, its capabilities on the adapter and the GPU it
@@ -829,7 +834,7 @@ mod tests {
     #[test]
     #[ignore = "needs a Vulkan GPU; run with --features bench -- --ignored"]
     fn process_adapter_serves_every_surface() {
-        let adapter = Adapter::process().expect("process GPU");
+        let adapter = Adapter::process(|| None).expect("process GPU");
         let target = || {
             crate::output_sink::OutputTarget::Sim(wlr_platform::sim::SimTarget(
                 wlr_platform::sim::SimDisplay::new(wlr_platform::sim::SimConfig {

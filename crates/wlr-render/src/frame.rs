@@ -56,12 +56,7 @@ impl FrameRenderer {
     }
 
     fn prepare(gpu: &Gpu, output_format: wgpu::TextureFormat) -> Result<Self, RenderError> {
-        let shader = gpu
-            .device
-            .create_shader_module(wgpu::ShaderModuleDescriptor {
-                label: Some("CPU frame shader"),
-                source: wgpu::ShaderSource::Wgsl(include_str!("frame.wgsl").into()),
-            });
+        let shader = gpu.create_shader_module("CPU frame shader", include_str!("frame.wgsl"));
         let layout = gpu
             .device
             .create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -102,7 +97,7 @@ impl FrameRenderer {
                 bind_group_layouts: &[Some(&layout)],
                 immediate_size: 0,
             });
-        let pipeline = crate::pipeline(gpu, &shader, &pipeline_layout, output_format, None);
+        let pipeline = crate::scene_pipeline(gpu, &shader, &pipeline_layout, output_format, None);
         let uniform = buffer_init(
             &gpu.device,
             &wgpu::util::BufferInitDescriptor {
@@ -905,13 +900,9 @@ impl Yuv420Input {
                 bind_group_layouts: &[Some(&layout)],
                 immediate_size: 0,
             });
-        let shader = gpu
-            .device
-            .create_shader_module(wgpu::ShaderModuleDescriptor {
-                label: Some("YUV 4:2:0 to encoded sRGB"),
-                source: wgpu::ShaderSource::Wgsl(include_str!("yuv420.wgsl").into()),
-            });
-        let pipeline = crate::pipeline(
+        let shader =
+            gpu.create_shader_module("YUV 4:2:0 to encoded sRGB", include_str!("yuv420.wgsl"));
+        let pipeline = crate::scene_pipeline(
             gpu,
             &shader,
             &pipeline_layout,

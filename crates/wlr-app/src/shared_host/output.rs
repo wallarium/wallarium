@@ -1326,6 +1326,9 @@ impl Presenter for SharedOutputPresenter {
             current
         };
         self.member.acknowledge_present(lane, current)?;
+        // The frame is out and the source lock released. Parking or a kill may
+        // come at any time, so the pipelines are stored now, not on exit.
+        self.gpu.store_pipelines();
         self.held_ready = held_ready;
         self.native_completion = Some(completed);
         Ok(PresentOutcome::Presented)

@@ -44,10 +44,13 @@ pub enum Phase {
     GpuTexture,
     GpuShaderModule,
     GpuPipeline,
+    /// A shader pair whose compiled pipelines the pipeline store held.
+    GpuPipelineCacheHit,
+    GpuPipelineCacheMiss,
 }
 
 impl Phase {
-    const ALL: [Self; 27] = [
+    const ALL: [Self; 29] = [
         Self::Json,
         Self::PackageRead,
         Self::TextureDecode,
@@ -75,6 +78,8 @@ impl Phase {
         Self::GpuTexture,
         Self::GpuShaderModule,
         Self::GpuPipeline,
+        Self::GpuPipelineCacheHit,
+        Self::GpuPipelineCacheMiss,
     ];
 
     fn name(self) -> &'static str {
@@ -106,6 +111,8 @@ impl Phase {
             Self::GpuTexture => "gpu-texture",
             Self::GpuShaderModule => "gpu-shader-module",
             Self::GpuPipeline => "gpu-pipeline",
+            Self::GpuPipelineCacheHit => "gpu-pipeline-cache-hit",
+            Self::GpuPipelineCacheMiss => "gpu-pipeline-cache-miss",
         }
     }
 }

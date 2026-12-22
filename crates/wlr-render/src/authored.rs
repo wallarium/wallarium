@@ -21,8 +21,8 @@ use wlr_content::{
 };
 
 use super::{
-    Gpu, ImageTarget, RenderError, begin_timed_pass, effect_cache, preparation::buffer_init,
-    scene_thumbnails, timed_image,
+    EntryPoint, Gpu, ImageTarget, Pipeline, RenderError, begin_timed_pass, effect_cache,
+    preparation::buffer_init, scene_thumbnails, timed_image,
 };
 
 #[path = "scratch_targets.rs"]
@@ -2424,14 +2424,9 @@ fn pipeline(
     layout: &wgpu::BindGroupLayout,
     vertex_layout: Option<wgpu::VertexBufferLayout<'_>>,
 ) -> wgpu::RenderPipeline {
-    let vertex = gpu.create_scene_shader_module(wgpu::ShaderModuleDescriptor {
-        label: Some("authored-validated-vertex"),
-        source: wgpu::ShaderSource::Wgsl(vertex_source.into()),
-    });
-    let fragment = gpu.create_scene_shader_module(wgpu::ShaderModuleDescriptor {
-        label: Some("authored-validated-fragment"),
-        source: wgpu::ShaderSource::Wgsl(fragment_source.into()),
-    });
+    let vertex = gpu.create_shader_module("authored-validated-vertex", vertex_source.to_owned());
+    let fragment =
+        gpu.create_shader_module("authored-validated-fragment", fragment_source.to_owned());
     let layout = gpu
         .device
         .create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -2439,34 +2434,24 @@ fn pipeline(
             bind_group_layouts: &[Some(layout)],
             immediate_size: 0,
         });
-    let buffers = [vertex_layout];
-    gpu.create_scene_render_pipeline(&wgpu::RenderPipelineDescriptor {
-        label: Some("authored-ready-linked-program"),
-        layout: Some(&layout),
-        vertex: wgpu::VertexState {
+    let buffers = vertex_layout.map(Some);
+    gpu.create_pipeline(&Pipeline {
+        label: "authored-ready-linked-program",
+        layout: &layout,
+        vertex: EntryPoint {
             module: &vertex,
-            entry_point: Some(vertex_entry),
-            compilation_options: Default::default(),
-            buffers: if buffers[0].is_some() { &buffers } else { &[] },
+            entry: vertex_entry,
         },
-        primitive: wgpu::PrimitiveState {
-            cull_mode: None,
-            ..Default::default()
-        },
-        depth_stencil: None,
-        multisample: Default::default(),
-        fragment: Some(wgpu::FragmentState {
+        buffers: buffers.as_slice(),
+        fragment: EntryPoint {
             module: &fragment,
-            entry_point: Some(fragment_entry),
-            compilation_options: Default::default(),
-            targets: &[Some(wgpu::ColorTargetState {
-                format: wgpu::TextureFormat::Rgba8Unorm,
-                blend: None,
-                write_mask: wgpu::ColorWrites::ALL,
-            })],
-        }),
-        multiview_mask: None,
-        cache: None,
+            entry: fragment_entry,
+        },
+        target: wgpu::ColorTargetState {
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            blend: None,
+            write_mask: wgpu::ColorWrites::ALL,
+        },
     })
 }
 

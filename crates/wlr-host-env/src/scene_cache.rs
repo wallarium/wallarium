@@ -64,19 +64,24 @@ const ENTRY_SUFFIX: &str = ".e";
 pub enum CacheKind {
     /// Answers of the shader worker for one compile request.
     ShaderResults,
+    /// Compiled GPU pipelines, an entry per shader pair.
+    GpuPipelines,
 }
 
 impl CacheKind {
-    /// Directory name under `scene-cache`.
-    fn dir_name(self) -> &'static str {
+    /// Directory name under `scene-cache`; diagnostics name the kind by it.
+    #[must_use]
+    pub fn name(self) -> &'static str {
         match self {
             Self::ShaderResults => "shader-results",
+            Self::GpuPipelines => "gpu-pipelines",
         }
     }
 
     fn tag(self) -> u8 {
         match self {
             Self::ShaderResults => 1,
+            Self::GpuPipelines => 2,
         }
     }
 
@@ -84,6 +89,12 @@ impl CacheKind {
         match self {
             // An entry is one worker answer, which the IPC frame bounds at 8 MiB.
             Self::ShaderResults => Caps {
+                entry_bytes: 8 << 20,
+                total_bytes: 64 << 20,
+                entries: 4096,
+            },
+            // An entry is tens of KiB: measured up to 100 KiB on NVIDIA.
+            Self::GpuPipelines => Caps {
                 entry_bytes: 8 << 20,
                 total_bytes: 64 << 20,
                 entries: 4096,
@@ -245,7 +256,7 @@ impl DiskCache {
     pub fn open_at(base: &Path, kind: CacheKind) -> Result<Self, CacheError> {
         let below = Path::new(user_dirs::APP_DIR)
             .join("scene-cache")
-            .join(kind.dir_name());
+            .join(kind.name());
         let dir = imp::open_dir(base, &below)?;
         Ok(Self {
             kind,

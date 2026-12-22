@@ -12,7 +12,7 @@ use std::time::Duration;
 
 use wlr_content::{ImageMesh, ImagePuppet, PoseScratch, SceneImage};
 
-use crate::{Gpu, RenderError, preparation::buffer_init};
+use crate::{EntryPoint, Gpu, Pipeline, RenderError, ShaderModule, preparation::buffer_init};
 
 /// Local XY per vertex, two f32.
 const POSITION_BYTES: u64 = 8;
@@ -257,7 +257,7 @@ fn upload(
 /// indexed like the quad composite pipelines.
 pub(crate) fn pipelines(
     gpu: &Gpu,
-    shader: &wgpu::ShaderModule,
+    shader: &ShaderModule,
     layout: &wgpu::PipelineLayout,
     format: wgpu::TextureFormat,
     write_mask: wgpu::ColorWrites,
@@ -278,41 +278,34 @@ pub(crate) fn pipelines(
         };
         let position = attributes(0);
         let uv = attributes(1);
-        gpu.create_scene_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("scene-puppet-composite"),
-            layout: Some(layout),
-            vertex: wgpu::VertexState {
+        gpu.create_pipeline(&Pipeline {
+            label: "scene-puppet-composite",
+            layout,
+            vertex: EntryPoint {
                 module: shader,
-                entry_point: Some("puppet_vertex"),
-                compilation_options: Default::default(),
-                buffers: &[
-                    Some(wgpu::VertexBufferLayout {
-                        array_stride: POSITION_BYTES,
-                        step_mode: wgpu::VertexStepMode::Vertex,
-                        attributes: &position,
-                    }),
-                    Some(wgpu::VertexBufferLayout {
-                        array_stride: UV_BYTES,
-                        step_mode: wgpu::VertexStepMode::Vertex,
-                        attributes: &uv,
-                    }),
-                ],
+                entry: "puppet_vertex",
             },
-            primitive: Default::default(),
-            depth_stencil: None,
-            multisample: Default::default(),
-            fragment: Some(wgpu::FragmentState {
+            buffers: &[
+                Some(wgpu::VertexBufferLayout {
+                    array_stride: POSITION_BYTES,
+                    step_mode: wgpu::VertexStepMode::Vertex,
+                    attributes: &position,
+                }),
+                Some(wgpu::VertexBufferLayout {
+                    array_stride: UV_BYTES,
+                    step_mode: wgpu::VertexStepMode::Vertex,
+                    attributes: &uv,
+                }),
+            ],
+            fragment: EntryPoint {
                 module: shader,
-                entry_point: Some("fragment"),
-                compilation_options: Default::default(),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format,
-                    blend,
-                    write_mask,
-                })],
-            }),
-            multiview_mask: None,
-            cache: None,
+                entry: "fragment",
+            },
+            target: wgpu::ColorTargetState {
+                format,
+                blend,
+                write_mask,
+            },
         })
     })
     .collect()

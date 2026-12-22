@@ -1085,7 +1085,7 @@ mod single_host {
                 properties: None,
                 rate: wlr_control::protocol::PlaybackRate::NORMAL,
             },
-            single::Adapter::process().expect("process GPU"),
+            single::Adapter::process(|| None).expect("process GPU"),
             Backend::Sim(Arc::clone(&display)),
         );
         let last = LastPresented::default();

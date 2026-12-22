@@ -39,6 +39,7 @@ mod media_source;
 mod media_source;
 mod output_sink;
 mod outputs;
+mod pipeline_store;
 mod placement;
 mod playback_rate;
 #[cfg_attr(

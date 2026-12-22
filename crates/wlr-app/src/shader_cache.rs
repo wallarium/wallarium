@@ -48,6 +48,24 @@ const HASH_CHUNK: usize = 1 << 20;
 /// continues the usual way.
 pub(crate) type Journal = Arc<dyn Fn(&str) + Send + Sync>;
 
+/// The journal of a process whose stderr is one.
+pub(crate) fn stderr_journal() -> Journal {
+    Arc::new(|line| eprintln!("{line}"))
+}
+
+/// The user's cache directory of `kind`; `None` when the cache is off or
+/// cannot be opened (journaled).
+pub(crate) fn open_user(kind: CacheKind, journal: &Journal) -> Option<DiskCache> {
+    // `Ok(None)`: no absolute cache root, the cache is off by its rule.
+    DiskCache::open_user(kind, &|name| std::env::var_os(name)).unwrap_or_else(|error| {
+        journal(&format!(
+            "scene cache: {} unavailable: {error}",
+            kind.name()
+        ));
+        None
+    })
+}
+
 /// The shader worker binary as the manager admitted it: the file it read and
 /// the SHA-256 of its bytes. Passed to the process that shows scenes, which
 /// uses the cache only while its pinned worker is that same file.
@@ -219,17 +237,8 @@ impl Disk {
     /// The user's cache directory for the answers of `worker`; `None` when the
     /// cache is off or cannot be opened (journaled to stderr).
     pub(crate) fn open_user(worker: WorkerIdentity) -> Option<Self> {
-        let journal: Journal = Arc::new(|line| eprintln!("{line}"));
-        let opened = DiskCache::open_user(CacheKind::ShaderResults, &|name| std::env::var_os(name));
-        let cache = match opened {
-            Ok(Some(cache)) => cache,
-            // No absolute cache root: the cache is off by its rule.
-            Ok(None) => return None,
-            Err(error) => {
-                journal(&format!("scene cache: shader-results unavailable: {error}"));
-                return None;
-            }
-        };
+        let journal = stderr_journal();
+        let cache = open_user(CacheKind::ShaderResults, &journal)?;
         Self::open(Arc::new(cache), worker, Arc::clone(&journal))
             .inspect_err(|error| {
                 journal(&format!(

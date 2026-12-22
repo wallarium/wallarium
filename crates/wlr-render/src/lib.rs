@@ -21,6 +21,7 @@ mod gpu_budget;
 mod gpu_timing;
 mod layer_work;
 mod material_storage;
+mod pipeline_cache;
 mod production;
 #[cfg(test)]
 mod pulse_legacy_tests;
@@ -30,6 +31,8 @@ mod puppet_tests;
 #[cfg(test)]
 mod scene_thumbnail_gpu_tests;
 mod scene_thumbnails;
+pub use pipeline_cache::PipelineStore;
+use pipeline_cache::{EntryPoint, Pipeline, PipelineCaches, ShaderModule};
 pub use production::ProductionStatistics;
 pub use scene_thumbnails::MediaThumbnail;
 
@@ -219,6 +222,8 @@ pub struct Gpu {
     /// Staging bytes written by preparation uploads whose staging copies have
     /// not been submitted yet (see [`Gpu::bound_upload_staging`]).
     staged_upload_bytes: AtomicU64,
+    /// `None`: pipelines are compiled without a store.
+    pipelines: Option<PipelineCaches>,
 }
 
 /// Preparation flushes `write_texture` once this many staging bytes are pending
@@ -421,20 +426,51 @@ impl Gpu {
         Ok(gpu)
     }
 
-    fn create_scene_shader_module(
-        &self,
-        desc: wgpu::ShaderModuleDescriptor<'_>,
-    ) -> wgpu::ShaderModule {
-        let _trace = load_trace::span(Phase::GpuShaderModule);
-        self.device.create_shader_module(desc)
+    /// Keeps compiled pipelines between processes in the store `open` gives.
+    /// `open` is called only on a device that supports it (Vulkan); elsewhere
+    /// pipelines are compiled every time.
+    #[must_use]
+    pub fn with_pipeline_store(
+        mut self,
+        open: impl FnOnce() -> Option<Arc<dyn PipelineStore>>,
+    ) -> Self {
+        self.pipelines = PipelineCaches::new(&self.adapter.get_info(), &self.device, open);
+        self
     }
 
-    fn create_scene_render_pipeline(
+    /// Stores the pipelines compiled since the last call, on a thread that ends
+    /// when they are written. Call it after a present: the next process can then
+    /// use them while this one still runs. Costs a lock when nothing was built.
+    pub fn store_pipelines(&self) {
+        if let Some(pipelines) = &self.pipelines {
+            pipelines.store_used();
+        }
+    }
+
+    fn create_shader_module(
         &self,
-        desc: &wgpu::RenderPipelineDescriptor<'_>,
-    ) -> wgpu::RenderPipeline {
+        label: &str,
+        source: impl Into<std::borrow::Cow<'static, str>>,
+    ) -> ShaderModule {
+        let _trace = load_trace::span(Phase::GpuShaderModule);
+        let source = source.into();
+        ShaderModule {
+            module: self
+                .device
+                .create_shader_module(wgpu::ShaderModuleDescriptor {
+                    label: Some(label),
+                    source: wgpu::ShaderSource::Wgsl(source.as_ref().into()),
+                }),
+            source,
+        }
+    }
+
+    fn create_pipeline(&self, pipeline: &Pipeline<'_>) -> wgpu::RenderPipeline {
         let _trace = load_trace::span(Phase::GpuPipeline);
-        self.device.create_render_pipeline(desc)
+        match &self.pipelines {
+            Some(caches) => caches.create(&self.device, pipeline),
+            None => pipeline.create(&self.device, None),
+        }
     }
 
     fn open_on_adapter(
@@ -448,7 +484,8 @@ impl Gpu {
     ) -> Result<Self, RenderError> {
         let optional_features = wgpu::Features::VULKAN_EXTERNAL_MEMORY_DMA_BUF
             | wgpu::Features::TEXTURE_COMPRESSION_BC
-            | wgpu::Features::TEXTURE_FORMAT_16BIT_NORM;
+            | wgpu::Features::TEXTURE_FORMAT_16BIT_NORM
+            | wgpu::Features::PIPELINE_CACHE;
         let required_features =
             gpu_timing::requested_features(&adapter) | (adapter.features() & optional_features);
         let desc = wgpu::DeviceDescriptor {
@@ -489,6 +526,7 @@ impl Gpu {
             queue,
             device_lost,
             staged_upload_bytes: AtomicU64::new(0),
+            pipelines: None,
         })
     }
 
@@ -2840,10 +2878,7 @@ impl SceneRenderer {
             )?;
         }
         let mut vec3_slots = prepare_vec3_bindings(scene)?;
-        let shader = gpu.create_scene_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("supported-scene-wgsl"),
-            source: wgpu::ShaderSource::Wgsl(include_str!("scene.wgsl").into()),
-        });
+        let shader = gpu.create_shader_module("supported-scene-wgsl", include_str!("scene.wgsl"));
         let entries = [
             wgpu::BindGroupLayoutEntry {
                 binding: 0,
@@ -5194,7 +5229,7 @@ fn prefix_color_writes() -> wgpu::ColorWrites {
 }
 fn scene_pipeline(
     gpu: &Gpu,
-    shader: &wgpu::ShaderModule,
+    shader: &ShaderModule,
     layout: &wgpu::PipelineLayout,
     format: wgpu::TextureFormat,
     blend: Option<wgpu::BlendState>,
@@ -5203,58 +5238,30 @@ fn scene_pipeline(
 }
 fn scene_pipeline_with_mask(
     gpu: &Gpu,
-    shader: &wgpu::ShaderModule,
+    shader: &ShaderModule,
     layout: &wgpu::PipelineLayout,
     format: wgpu::TextureFormat,
     blend: Option<wgpu::BlendState>,
     write_mask: wgpu::ColorWrites,
 ) -> wgpu::RenderPipeline {
-    let _trace = load_trace::span(Phase::GpuPipeline);
-    pipeline_with_mask(gpu, shader, layout, format, blend, write_mask)
-}
-fn pipeline(
-    gpu: &Gpu,
-    shader: &wgpu::ShaderModule,
-    layout: &wgpu::PipelineLayout,
-    format: wgpu::TextureFormat,
-    blend: Option<wgpu::BlendState>,
-) -> wgpu::RenderPipeline {
-    pipeline_with_mask(gpu, shader, layout, format, blend, wgpu::ColorWrites::ALL)
-}
-fn pipeline_with_mask(
-    gpu: &Gpu,
-    shader: &wgpu::ShaderModule,
-    layout: &wgpu::PipelineLayout,
-    format: wgpu::TextureFormat,
-    blend: Option<wgpu::BlendState>,
-    write_mask: wgpu::ColorWrites,
-) -> wgpu::RenderPipeline {
-    gpu.device
-        .create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("scene-pass"),
-            layout: Some(layout),
-            vertex: wgpu::VertexState {
-                module: shader,
-                entry_point: Some("vertex"),
-                compilation_options: Default::default(),
-                buffers: &[],
-            },
-            primitive: Default::default(),
-            depth_stencil: None,
-            multisample: Default::default(),
-            fragment: Some(wgpu::FragmentState {
-                module: shader,
-                entry_point: Some("fragment"),
-                compilation_options: Default::default(),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format,
-                    blend,
-                    write_mask,
-                })],
-            }),
-            multiview_mask: None,
-            cache: None,
-        })
+    gpu.create_pipeline(&Pipeline {
+        label: "scene-pass",
+        layout,
+        vertex: EntryPoint {
+            module: shader,
+            entry: "vertex",
+        },
+        buffers: &[],
+        fragment: EntryPoint {
+            module: shader,
+            entry: "fragment",
+        },
+        target: wgpu::ColorTargetState {
+            format,
+            blend,
+            write_mask,
+        },
+    })
 }
 fn additive_blend() -> wgpu::BlendState {
     wgpu::BlendState {

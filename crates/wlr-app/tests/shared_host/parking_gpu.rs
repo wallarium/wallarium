@@ -2,7 +2,8 @@
 //! sim platform (a Vulkan GPU; ignored by default): the surface goes, the
 //! source pauses, and no thread of this process wakes while parked (driver
 //! threads aside); a show brings the surface back on the running source with
-//! the new request's prepared and first present.
+//! the new request's prepared and first present. The compiled pipelines are on
+//! disk by the time it parks, for the processes shown meanwhile.
 use crate::manager::{Ticket, WorkerControl, parking::ShowTerms};
 use crate::output_sink::Backend;
 use crate::shared_host::{GroupStart, single};
@@ -12,6 +13,7 @@ use std::{
     sync::{Arc, mpsc::Receiver},
     time::Duration,
 };
+use wlr_host_env::scene_cache::{CacheKind, DiskCache};
 use wlr_platform::sim::{SimConfig, SimDisplay};
 use wlr_platform::{FpsMode, OutputMode, PhysicalSize, PointerPolicy, StopReason};
 
@@ -120,6 +122,15 @@ pub(super) fn park_and_show(
         callback_jitter: Duration::ZERO,
         size: PhysicalSize { width, height },
     });
+    let cache = tempfile::tempdir().expect("cache base");
+    let pipelines = || {
+        let cache = DiskCache::open_at(cache.path(), CacheKind::GpuPipelines).expect("cache");
+        Some(crate::pipeline_store::open(
+            cache,
+            Arc::new(|line| panic!("{line}")),
+        ))
+    };
+    let stored = cache.path().join("wallarium/scene-cache/gpu-pipelines");
     let (output, setup) = single::setup(
         &start,
         OutputMode::Background {
@@ -136,7 +147,7 @@ pub(super) fn park_and_show(
             properties: None,
             rate: wlr_control::protocol::PlaybackRate::NORMAL,
         },
-        single::Adapter::process().expect("process GPU"),
+        single::Adapter::process(pipelines).expect("process GPU"),
         Backend::Sim(Arc::clone(&display)),
     );
     let manager = {
@@ -176,6 +187,10 @@ pub(super) fn park_and_show(
             };
             assert_eq!(parked["nonce"], 5);
             assert_eq!(parked["report"]["sound"], sound.as_str());
+            assert!(
+                std::fs::read_dir(&stored).expect("store").next().is_some(),
+                "the pipelines are stored while the process lives"
+            );
             let gpu_bytes = parked["report"]["gpu_bytes"].as_u64();
             assert_eq!(gpu_bytes.map(|bytes| bytes > 0), Some(scene), "{parked}");
             // Settled: what the pause edge started has finished.

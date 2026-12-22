@@ -18,7 +18,10 @@ use wlr_cpu::{
     frame_pool::{self, PoolTiming},
 };
 
-use crate::{Gpu, ImageTarget, RenderError, gpu_timing::Timing, preparation::buffer_init};
+use crate::{
+    EntryPoint, Gpu, ImageTarget, Pipeline, RenderError, gpu_timing::Timing,
+    preparation::buffer_init,
+};
 
 #[path = "particle_atlas.rs"]
 mod atlas;
@@ -2614,10 +2617,8 @@ impl ParticleRenderer {
                     ],
                 })
         });
-        let shader = gpu.create_scene_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("native-particle-sprites"),
-            source: wgpu::ShaderSource::Wgsl(include_str!("particles.wgsl").into()),
-        });
+        let shader =
+            gpu.create_shader_module("native-particle-sprites", include_str!("particles.wgsl"));
         let pipeline_layout = gpu
             .device
             .create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -2634,34 +2635,31 @@ impl ParticleRenderer {
                 })
         });
         let create_pipeline = |blend, label, pipeline_layout: &wgpu::PipelineLayout, fragment| {
-            gpu.create_scene_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                label: Some(label),
-                layout: Some(pipeline_layout),
-                vertex: wgpu::VertexState {
+            gpu.create_pipeline(&Pipeline {
+                label,
+                layout: pipeline_layout,
+                vertex: EntryPoint {
                     module: &shader,
-                    entry_point: Some("vertex"),
-                    compilation_options: Default::default(),
-                    buffers: &[Some(wgpu::VertexBufferLayout {
-                        array_stride: std::mem::size_of::<Instance>() as u64,
-                        step_mode: wgpu::VertexStepMode::Instance,
-                        attributes: &wgpu::vertex_attr_array![0 => Float32x4, 1 => Float32x4, 2 => Float32x4, 3 => Float32x4, 4 => Float32x4, 5 => Float32x4, 6 => Float32x4, 7 => Float32x4, 8 => Float32x4, 9 => Float32x4, 10 => Float32x4, 11 => Float32x4],
-                    })],
+                    entry: "vertex",
                 },
-                primitive: Default::default(),
-                depth_stencil: None,
-                multisample: Default::default(),
-                fragment: Some(wgpu::FragmentState {
+                buffers: &[Some(wgpu::VertexBufferLayout {
+                    array_stride: std::mem::size_of::<Instance>() as u64,
+                    step_mode: wgpu::VertexStepMode::Instance,
+                    attributes: &wgpu::vertex_attr_array![0 => Float32x4, 1 => Float32x4, 2 => Float32x4, 3 => Float32x4, 4 => Float32x4, 5 => Float32x4, 6 => Float32x4, 7 => Float32x4, 8 => Float32x4, 9 => Float32x4, 10 => Float32x4, 11 => Float32x4],
+                })],
+                fragment: EntryPoint {
                     module: &shader,
-                    entry_point: Some(fragment),
-                    compilation_options: Default::default(),
-                    targets: &[Some(wgpu::ColorTargetState {
-                        format,
-                        blend: Some(blend),
-                        write_mask: if has_prefix {crate::prefix_color_writes()} else {wgpu::ColorWrites::ALL},
-                    })],
-                }),
-                multiview_mask: None,
-                cache: None,
+                    entry: fragment,
+                },
+                target: wgpu::ColorTargetState {
+                    format,
+                    blend: Some(blend),
+                    write_mask: if has_prefix {
+                        crate::prefix_color_writes()
+                    } else {
+                        wgpu::ColorWrites::ALL
+                    },
+                },
             })
         };
         let sampler = gpu.device.create_sampler(&wgpu::SamplerDescriptor {
