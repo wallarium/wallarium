@@ -2500,6 +2500,9 @@ mod presentation_feedback_tests {
         hidden: Work,
         /// How long the native present blocks before it commits.
         native: Work,
+        /// How long the GPU works on a frame once it is ready. The native
+        /// present blocks for what is left of it.
+        gpu: Work,
         held: bool,
         counter: fn(u64) -> bool,
         /// The counter counts frames instead of vblanks.
@@ -2524,6 +2527,7 @@ mod presentation_feedback_tests {
                 work: |_, _| Duration::from_millis(10),
                 hidden: |_, _| Duration::ZERO,
                 native: |_, _| Duration::ZERO,
+                gpu: |_, _| Duration::ZERO,
                 held: false,
                 counter: |_| true,
                 counts_frames: false,
@@ -2729,6 +2733,7 @@ mod presentation_feedback_tests {
         let mut work_seed = 0x2545_f491;
         let mut hidden_seed = 0x4528_21e6;
         let mut native_seed = 0x3c6e_f372;
+        let mut gpu_seed = 0x5be0_cd19;
         let mut wake_seed = 0x4471_9a53;
         let mut stamp_seed = 0x1b87_3593;
         loop {
@@ -2828,7 +2833,8 @@ mod presentation_feedback_tests {
                 let released = present.returned_at;
                 let native = (scenario.native)(frame, lcg(&mut native_seed));
                 let completed = if present.policy_changed_at.is_none() {
-                    released + native
+                    let gpu_done = ready + (scenario.gpu)(frame, lcg(&mut gpu_seed));
+                    released.max(gpu_done) + native
                 } else {
                     released
                 };

@@ -284,3 +284,51 @@ fn stamps_that_follow_the_commits_keep_the_cap() {
         assert!((57.0..=60.6).contains(&fps), "{block:?}: {fps:.2} fps");
     }
 }
+
+/// The GPU needs 4 to 8 ms for a frame, by its clock at the moment. Waiting for it
+/// in the present would move the commits by as much.
+#[test]
+fn a_gpu_of_changing_speed_does_not_move_the_commits() {
+    for (mode_mhz, n) in [(120_000, 2), (144_000, 3), (180_000, 3), (180_000, 6)] {
+        let period = refresh_period(Some(mode_mhz)).unwrap();
+        for has_stamps in [true, false] {
+            let label = format!("{mode_mhz} mHz / {n}, changing GPU (stamps={has_stamps})");
+            let result = simulate(
+                &label,
+                Scenario {
+                    mode_mhz,
+                    reported_refresh_ns: u32::try_from(period.as_nanos()).unwrap(),
+                    cap: 240,
+                    fps_mode: FpsMode::RefreshDivisor(RefreshDivisor::new(n).unwrap()),
+                    work: |_, sample| Duration::from_nanos(800_000 + u64::from(sample % 400_001)),
+                    gpu: |frame, sample| {
+                        let clock = if (frame / 7) % 2 == 0 { 4 } else { 7 };
+                        Duration::from_millis(clock) + Duration::from_nanos(sample.into()) / 4_300
+                    },
+                    latch: LATCH,
+                    jitter: true,
+                    held: true,
+                    counter: |_| false,
+                    stamps: has_stamps.then_some(late_stamps),
+                    duration: Duration::from_secs(30),
+                    ..Scenario::cap_30()
+                },
+            );
+            let steady = &result.submissions[60..];
+            let mut intervals: Vec<_> = steady
+                .windows(2)
+                .map(|pair| pair[1].completed - pair[0].completed)
+                .collect();
+            intervals.sort_unstable();
+            let p99 = intervals[intervals.len() * 99 / 100];
+            let slack = Duration::from_micros(2_000);
+            assert!(p99 <= period * n + slack, "{label}: p99 {p99:?}");
+            let off = if has_stamps { 0.002 } else { 0.08 };
+            assert!(
+                result.metrics.off_share <= off,
+                "{label}: {}",
+                result.metrics
+            );
+        }
+    }
+}

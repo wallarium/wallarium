@@ -219,6 +219,9 @@ impl Grid {
 
 /// Longest stall, in grid steps, that keeps the grid's phase.
 const MAX_SKIPPED_STEPS: u32 = 1 << 20;
+/// A native present that blocks for longer waits for the GPU. Rendering earlier
+/// shortens that wait, and the rest is within the slack of a commit.
+const MAX_NATIVE_BLOCK: Duration = Duration::from_millis(1);
 const RENDER_WORK_SAMPLES: usize = 16;
 const MIN_RETRY_BACKOFF: Duration = Duration::from_millis(16);
 // 1 % clock tolerance of real panels.
@@ -303,6 +306,9 @@ pub(crate) struct Schedule {
     render_work: [Option<Duration>; RENDER_WORK_SAMPLES],
     next_render_sample: usize,
     render_estimate: Duration,
+    /// How much earlier to render so that the GPU finishes a held frame before
+    /// its release. Zero where the native present does not wait for the GPU.
+    gpu_lead: Duration,
     // Opt-in only after the current presenter's wake source was registered.
     pub(crate) durable_receipt_wake: bool,
     pending_poll: Option<Instant>,
@@ -356,6 +362,7 @@ impl Schedule {
             render_work: [None; RENDER_WORK_SAMPLES],
             next_render_sample: 0,
             render_estimate: Duration::ZERO,
+            gpu_lead: Duration::ZERO,
             durable_receipt_wake: false,
             period: None,
             mode_changed: false,
@@ -449,12 +456,25 @@ impl Schedule {
             return None;
         }
         let deadline = self.commit_deadline()?;
-        let advance = self
-            .render_lead_limit()
-            .map_or(Duration::ZERO, |limit| self.render_estimate.min(limit));
+        let advance = self.render_lead_limit().map_or(Duration::ZERO, |limit| {
+            (self.render_estimate + self.gpu_lead).min(limit)
+        });
         let start = deadline.checked_sub(advance).unwrap_or(deadline);
         let start = self.retry_deadline.map_or(start, |retry| start.max(retry));
         Some(self.last_commit.map_or(start, |commit| start.max(commit)))
+    }
+
+    /// Accounts for the time a held frame's native present blocked after its
+    /// release. The commit is only as even as that time, so the wait for the GPU
+    /// moves into the hold: the lead grows while presents block, and shrinks
+    /// slowly while they do not, since the GPU then may need less.
+    fn native_present_blocked(&mut self, block: Duration) {
+        self.gpu_lead = if block > MAX_NATIVE_BLOCK {
+            let limit = self.render_lead_limit().unwrap_or_default();
+            (self.gpu_lead + block / 2).min(limit)
+        } else {
+            self.gpu_lead.saturating_sub(self.gpu_lead / 64)
+        };
     }
 
     /// Limit the lead to `(n - 1) * P` on the effective clock so rendering
@@ -912,6 +932,10 @@ impl Schedule {
                 self.retry_backoff = None;
                 self.submitted(started);
                 let deadline = self.next_frame_before_guard;
+                // The first present also builds the swapchain.
+                if self.holds_commit() && self.last_commit.is_some() {
+                    self.native_present_blocked(completed.saturating_duration_since(started));
+                }
                 self.last_start = Some(started);
                 self.last_commit = Some(completed);
                 self.lock.committed(self.frames, started, completed);
