@@ -606,6 +606,8 @@ fn reset_properties_removes_the_user_value_and_the_preset_applies_again() {
     fixture.server.active.insert("CPU-1".into(), worker);
     peer.set_read_timeout(Some(Duration::from_secs(10)))
         .unwrap();
+    // Otherwise the first poll writes the runtime marker and takes a revision.
+    fixture.server.persist(None, true).unwrap();
     let base = fixture.server.revision;
     let harness = serve(&mut fixture, ControlQueue::MANAGER, no_outputs());
     let client = harness.client();

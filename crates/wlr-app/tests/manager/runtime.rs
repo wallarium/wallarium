@@ -7608,7 +7608,26 @@ fn a_showing_process_reports_its_monitor_next_to_a_candidate() {
         .unwrap();
     assert_eq!(connection(server), Connection::Absent);
     server.state.cancel("A");
-    server.state.shown_connection("A", true);
+
+    // The monitor blinks: the candidate reports the return first, the late
+    // loss of the process it replaces is read after it, and that process
+    // stops before it reports its own return.
+    let ticket = server.state.begin(a.clone(), now).unwrap();
+    let bound = server
+        .state
+        .observed_connection("A", ticket.request, 1, Some(now + Duration::from_secs(30)))
+        .unwrap();
+    let receipt = RenderReceipt {
+        ticket: bound,
+        width: 1,
+        height: 1,
+        rgba_bytes: 4,
+    };
+    assert!(server.state.ready("A", receipt, now).unwrap());
+    server.state.shown_connection("A", false);
+    server.state.activated("A", bound, now).unwrap();
+    assert_eq!(connection(server), Connection::Present, "its frame shows");
+    server.state.cancel("A");
 
     candidate.ticket = server.state.begin(a, now).unwrap();
     candidate.sequence = 0;

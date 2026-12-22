@@ -737,6 +737,9 @@ impl Manager {
             "candidate activation timed out"
         );
         pending.phase = Phase::Activated;
+        // The shown frame proves the output. The process it replaces may have
+        // reported an earlier loss late and leaves without reporting a return.
+        output.connection = Connection::Present;
         Ok(())
     }
 

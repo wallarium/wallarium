@@ -3062,12 +3062,13 @@ fn shared_execstop_quiesce_accepts_a_root_that_never_showed() {
 
 /// A running member loses its monitor next to a separate process that has
 /// not reported yet: the output is gone all the same. The surface of a
-/// member that leaves says nothing about the monitor.
+/// member that leaves says nothing about the monitor. The member reports the
+/// return of its monitor next to that ticket too.
 #[test]
 fn shared_member_reports_a_lost_monitor_next_to_another_ticket() {
     use crate::manager::Connection;
 
-    for leaving in [false, true] {
+    for (leaving, main_slot) in [(false, false), (false, true), (true, false), (true, true)] {
         let mut fixture = RuntimeFixture::new();
         fixture.base.server.enabled = ["A", "B"].map(String::from).into();
         fixture.activate_first();
@@ -3079,7 +3080,11 @@ fn shared_member_reports_a_lost_monitor_next_to_another_ticket() {
             member.stop_requested = true;
             member.stage = MemberStage::Detaching;
         }
-        server.state.begin_candidate(next, Instant::now()).unwrap();
+        if main_slot {
+            server.state.begin(next, Instant::now()).unwrap();
+        } else {
+            server.state.begin_candidate(next, Instant::now()).unwrap();
+        }
         assert_eq!(server.state.outputs["A"].connection, Connection::Present);
         let event = json!({"event":"shared-member-unbound",
             "request":group.worker.ticket.request,"output":address.output,
@@ -3095,7 +3100,27 @@ fn shared_member_reports_a_lost_monitor_next_to_another_ticket() {
         };
         assert_eq!(
             server.state.outputs["A"].connection, expected,
-            "leaving={leaving}"
+            "leaving={leaving} main_slot={main_slot}"
+        );
+        if leaving {
+            continue;
+        }
+        server
+            .group_member_event(
+                group,
+                Message::Member {
+                    address,
+                    event: MemberEvent::VisualState {
+                        binding: binding(9),
+                        sequence: 2,
+                    },
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            server.state.outputs["A"].connection,
+            Connection::Present,
+            "the monitor is back, main_slot={main_slot}"
         );
     }
 }
