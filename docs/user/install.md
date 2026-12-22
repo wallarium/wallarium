@@ -201,7 +201,7 @@ exec systemctl --user import-environment SWAYSOCK && wallarium-session start
 exec wallarium-tray --wait-for-host 30
 ```
 
-**KDE Plasma:** create `~/.config/autostart/wallarium.desktop` with the absolute path of the launcher
+**KDE Plasma:** create `~/.config/autostart/wallarium-plasma.desktop` with the absolute path of the launcher
 (replace `/home/you`; with the AUR package it is `/usr/bin/wallarium-session`):
 
 ```ini
