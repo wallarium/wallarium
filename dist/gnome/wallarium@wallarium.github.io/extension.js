@@ -108,9 +108,13 @@ export default class WallariumExtension extends Extension {
                     invocation.return_dbus_error(`${INTERFACE}.Error.UnknownCaller`, error.message);
                     return;
                 }
+                // Switched off for good meanwhile: nobody would hold the window at the bottom.
+                if (!this._callers) {
+                    invocation.return_dbus_error(`${INTERFACE}.Error.Disabled`, 'the extension is switched off');
+                    return;
+                }
                 addClaim(sender, pid, output);
-                // Switched off meanwhile: enable() watches every claimant.
-                this._callers?.watch(sender);
+                this._callers.watch(sender);
                 invocation.return_value(null);
             });
     }

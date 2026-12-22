@@ -157,7 +157,16 @@ class Session:
                                     GLib.Variant("(s)", (code,)))[0])
 
     def state(self):
-        return self.evaluate(STATE_JS)
+        """Waits for the probe: Shell restarts it together with the extension under test."""
+        deadline = time.monotonic() + 10
+        while True:
+            try:
+                return self.evaluate(STATE_JS)
+            except GLib.Error as error:
+                if not error.matches(Gio.dbus_error_quark(), Gio.DBusError.SERVICE_UNKNOWN) \
+                        or time.monotonic() > deadline:
+                    raise
+            time.sleep(0.1)
 
     def extensions(self, action, uuid):
         subprocess.run(["gnome-extensions", action, uuid], env=self.env, check=True)
@@ -375,6 +384,7 @@ def main():
         parser.error("--engine and --project are required")
     root = Path(tempfile.mkdtemp(prefix="wlr-gnome-"))
     session = Session(root)
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(128 + signal.SIGTERM))
     try:
         session.start(options.extension.resolve())
         return run(session, options)
