@@ -160,7 +160,7 @@ KStatusNotifierItem Support». Без такой панели `wallarium-tray` �
 
 Большинству сцен нужны общие ресурсы Wallpaper Engine. Кроме того, сценам нужны обработчики
 шейдеров и скриптов, которые поставляются с Wallarium: при установке из архива релиза они лежат в
-каталоге выпуска `~/.local/opt/wallarium/releases/<release>/bin/`, при установке из AUR — в
+каталоге выпуска `~/.local/opt/wallarium/releases/<release>/bin/`, при установке из пакета AUR, deb или rpm — в
 `/usr/lib/wallarium/bin/`.
 
 ```sh
