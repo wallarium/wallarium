@@ -1812,11 +1812,11 @@ msgstr "Из-за ошибки звука обои не смогли продо�
 msgid "Check the sound system, then press “Recover”."
 msgstr "Проверьте звуковую систему, затем нажмите «Восстановить»."
 
-msgid "The wallpaper service could not restore the saved wallpapers at start-up."
-msgstr "При запуске служба обоев не смогла восстановить сохранённые обои."
+msgid "This monitor's saved wallpaper could not be opened; its folder may be gone."
+msgstr "Не удалось открыть сохранённые обои этого монитора: возможно, их папки больше нет."
 
-msgid "Apply the wallpapers again; the reason is in the details."
-msgstr "Примените обои заново. Причина указана в подробностях."
+msgid "Choose another wallpaper or restore its subscription; the reason is in the details."
+msgstr "Выберите другие обои или восстановите подписку на эти. Причина указана в подробностях."
 
 msgid "The wallpaper service could not apply the desktop settings."
 msgstr "Служба обоев не смогла применить настройки рабочего стола."
