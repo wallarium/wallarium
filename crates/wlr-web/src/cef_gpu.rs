@@ -454,11 +454,23 @@ fn list_on_pci_bus(command: &mut Command, device: &Path, address: &str) {
         .arg(Path::new(PCI_DEVICES).join(address));
 }
 
+/// glibc's heap for the GPU driver; the browser's own memory is in its allocator.
+/// Drivers compile shaders at startup, and glibc keeps what they freed: a fixed
+/// threshold and one arena give it back (decision `web/angle-gl-on-nvidia`).
+const DRIVER_HEAP: [(&str, &str); 3] = [
+    ("MALLOC_MMAP_THRESHOLD_", "131072"),
+    ("MALLOC_TRIM_THRESHOLD_", "131072"),
+    ("MALLOC_ARENA_MAX", "1"),
+];
+
 /// The hardware profile's loader confinement: only the retained private ICD, no
 /// implicit (host) layers, and the expected node identity for the helper guard.
 /// Layers such as MESA device_select or anti_lag are not needed: the loader sees
 /// one ICD and the sandbox one render node, so there is nothing to select.
 fn hardware_environment(command: &mut Command, identity: NodeIdentity) {
+    for (name, value) in DRIVER_HEAP {
+        command.args(["--setenv", name, value]);
+    }
     command
         .args([
             "--setenv",
