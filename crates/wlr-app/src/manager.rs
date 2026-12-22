@@ -296,6 +296,20 @@ impl Output {
         true
     }
 
+    /// The recovery requirement only doubts that one of the output's own
+    /// processes ended; any other waits for the user's decision. A Shared
+    /// member's and a superseded process's doubt have their own owner.
+    pub(crate) fn recovery_doubts_own_cleanup(&self) -> bool {
+        self.group_cleanup_ticket.is_none()
+            && self.stale_cleanup_ticket.is_none()
+            && self.presentation_cleanup.is_empty()
+            && self.recovery_required.as_ref().is_some_and(|problem| {
+                matches!(
+                    problem.code,
+                    ProblemCode::CleanupUnconfirmed | ProblemCode::ObservationFailed
+                )
+            })
+    }
     pub(crate) fn clear_recovery(&mut self) {
         self.recovery_required = None;
         self.group_cleanup_ticket = None;

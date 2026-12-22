@@ -4639,16 +4639,7 @@ fn a_new_service_keeps_only_requirements_that_wait_for_the_user() {
             .terminate(None, &wlr_platform::StopToken::default())
             .unwrap();
 
-        let directory = server.directory.clone();
-        let spare = fixture.root.join("spare-restore");
-        let placeholder = Server::restore(Store::open(&spare).unwrap(), &spare, false).unwrap();
-        drop(std::mem::replace(&mut fixture.server, placeholder));
-        let store = Store::reopen(&directory).unwrap();
-        let epoch = attested
-            .then(|| service_recovery::synthetic_bootstrap(&store, &directory, 100).unwrap());
-        let mut next = Server::restore(store, &directory, false).unwrap();
-        next.service_epoch = epoch;
-        next.settle_previous_cleanup();
+        let next = next_service(&mut fixture, attested);
         let required = |name: &str| {
             next.state.outputs[name]
                 .recovery_required
@@ -4665,6 +4656,210 @@ fn a_new_service_keeps_only_requirements_that_wait_for_the_user() {
         for name in ["A", "B", "C"] {
             assert!(next.state.outputs[name].last_failure.is_some(), "{name}");
         }
+    }
+}
+
+/// The census of the service does not answer for a Store that its last
+/// manager left marked as owning processes.
+#[cfg(target_os = "linux")]
+#[test]
+fn the_census_alone_does_not_settle_a_doubt() {
+    use wlr_control::protocol::ProblemCode;
+
+    for unclean in [false, true] {
+        let mut fixture = Fixture::new();
+        let assignment = fixture.assignment("A");
+        fixture.install(vec![assignment]);
+        let server = &mut fixture.server;
+        server
+            .state
+            .cleanup_refused("A", ProblemCode::CleanupUnconfirmed, "before the stop")
+            .unwrap();
+        let epoch =
+            service_recovery::synthetic_bootstrap(&server.store, &server.directory, 100).unwrap();
+        server.unclean_owner = unclean;
+        server.enter_service(epoch, owned_scope::Recovery::default());
+        assert_eq!(
+            server.state.outputs["A"].recovery_required.is_some(),
+            unclean
+        );
+    }
+}
+
+/// The manager of the next service over the stopped `fixture.server`'s Store;
+/// `attested`: the service census answered.
+#[cfg(target_os = "linux")]
+fn next_service(fixture: &mut Fixture, attested: bool) -> Server {
+    let directory = fixture.server.directory.clone();
+    let spare = fixture.root.join("spare-restore");
+    let placeholder = Server::restore(Store::open(&spare).unwrap(), &spare, false).unwrap();
+    drop(std::mem::replace(&mut fixture.server, placeholder));
+    let store = Store::reopen(&directory).unwrap();
+    let epoch = if attested {
+        service_recovery::synthetic_bootstrap(&store, &directory, 100).unwrap()
+    } else {
+        service_recovery::bootstrap(&store, &directory).unwrap()
+    };
+    let mut next = Server::restore(store, &directory, false).unwrap();
+    next.enter_service(epoch, owned_scope::Recovery::default());
+    next
+}
+
+/// A candidate of `output` whose process ended without a receipt before its
+/// first frame, as by SIGSEGV; its scope is already empty.
+/// `channel_first`: an earlier poll saw its channel close, not its exit.
+#[cfg(target_os = "linux")]
+fn crashed_candidate(
+    fixture: &mut Fixture,
+    assignment: &Assignment,
+    channel_first: bool,
+) -> Ticket {
+    let output = &assignment.output;
+    let (mut worker, peer) = fixture.failing_worker(output);
+    drop(peer);
+    let server = &mut fixture.server;
+    worker.ticket = server
+        .state
+        .begin(assignment.clone(), Instant::now())
+        .unwrap();
+    worker.stage = Stage::Preparing;
+    let ticket = worker.ticket;
+    server
+        .recovery
+        .test_hold_removable_generation(output, ticket, &fixture.root);
+    worker.owned.request_stop().unwrap();
+    wait_for_cpu_worker_exit(&mut worker);
+    worker.exit = None;
+    worker.closed = channel_first;
+    server.candidates.insert(output.clone(), worker);
+    ticket
+}
+
+/// The restart after a crash before the first frame is blocked. The output
+/// waits for the user, so no later service starts the wallpaper again,
+/// whichever sign of the end the manager sees first.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_crash_before_the_first_frame_is_not_repeated_by_every_new_service() {
+    use wlr_control::protocol::ProblemCode;
+
+    for (scope_first, channel_first) in [(false, false), (false, true), (true, false)] {
+        let mut fixture = Fixture::new();
+        let assignment = fixture.assignment("A");
+        fixture.install(vec![assignment.clone()]);
+        fixture.server.enabled.insert("A".into());
+        let ticket = crashed_candidate(&mut fixture, &assignment, channel_first);
+        let server = &mut fixture.server;
+        if scope_first {
+            server.recovery.close(ticket, "crashed", Instant::now());
+        }
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while server.recovery.has_generation(ticket.request) {
+            assert!(Instant::now() < deadline, "the generation did not retire");
+            if scope_first {
+                server.poll_owned_recovery_saved().unwrap();
+            } else {
+                server.poll().unwrap();
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(server.recovery.episode("A").unwrap().awaits_recover());
+        let output = &server.state.outputs["A"];
+        let failure = output.last_failure.clone().unwrap();
+        assert_eq!(failure.code, ProblemCode::CleanupUnconfirmed);
+        let required = output.recovery_required.clone().unwrap();
+        assert_eq!(
+            required.code,
+            ProblemCode::RestartBlocked,
+            "scope_first={scope_first} channel_first={channel_first}"
+        );
+        assert_eq!(required.message, failure.message);
+
+        for _ in 0..2 {
+            let server = &mut fixture.server;
+            accept_independent_quiesce(server);
+            server
+                .terminate(None, &wlr_platform::StopToken::default())
+                .unwrap();
+            let mut next = next_service(&mut fixture, true);
+            assert_eq!(
+                next.state.outputs["A"].recovery_required,
+                Some(required.clone())
+            );
+            assert_eq!(
+                next.held_at_restore(&["A".to_owned()].into()).unwrap(),
+                ["A".to_owned()].into()
+            );
+            fixture.server = next;
+        }
+    }
+}
+
+/// The user stopped the output: nothing waits for a decision, the doubt
+/// about the crashed process stays a doubt.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_crash_of_a_stopped_output_asks_for_no_decision() {
+    use wlr_control::protocol::ProblemCode;
+
+    let mut fixture = Fixture::new();
+    let assignment = fixture.assignment("A");
+    fixture.install(vec![assignment.clone()]);
+    let ticket = crashed_candidate(&mut fixture, &assignment, false);
+    let server = &mut fixture.server;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while server.recovery.has_generation(ticket.request) {
+        assert!(Instant::now() < deadline, "the generation did not retire");
+        server.poll().unwrap();
+        thread::sleep(Duration::from_millis(5));
+    }
+    let required = server.state.outputs["A"].recovery_required.as_ref();
+    assert_eq!(required.unwrap().code, ProblemCode::CleanupUnconfirmed);
+}
+
+/// A rejected wallpaper that crashed next to a blocked one does not replace
+/// the requirement its output went back to.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_rejected_crash_keeps_the_requirement_of_the_previous_assignment() {
+    use wlr_control::protocol::ProblemCode;
+
+    for scope_first in [false, true] {
+        let mut fixture = Fixture::new();
+        let previous = fixture.assignment("A");
+        fixture.install(vec![previous]);
+        fixture.server.enabled.insert("A".into());
+        let next = Assignment {
+            output: "A".into(),
+            ..fixture.assignment("next")
+        };
+        let ticket = crashed_candidate(&mut fixture, &next, false);
+        let server = &mut fixture.server;
+        // The rollback restored the previous requirement and its episode.
+        server
+            .state
+            .cleanup_refused("A", ProblemCode::RestartExhausted, "gave up")
+            .unwrap();
+        server.recovery.restore_blocked_episode("A", None);
+        if scope_first {
+            server.recovery.close(ticket, "crashed", Instant::now());
+        }
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while server.recovery.has_generation(ticket.request) {
+            assert!(Instant::now() < deadline, "the generation did not retire");
+            if scope_first {
+                server.poll_owned_recovery_saved().unwrap();
+            } else {
+                server.poll().unwrap();
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        let required = server.state.outputs["A"].recovery_required.as_ref();
+        assert_eq!(
+            required.unwrap().code,
+            ProblemCode::RestartExhausted,
+            "scope_first={scope_first}"
+        );
     }
 }
 
@@ -9475,7 +9670,11 @@ fn destructive_candidate_failure_without_confirmed_cleanup_does_not_retry() {
             .retry_due(OUTPUT, now + Duration::from_secs(3600), true)
     );
     assert!(server.recovery.episode(OUTPUT).unwrap().awaits_recover());
-    assert!(server.state.outputs[OUTPUT].recovery_required.is_some());
+    let required = server.state.outputs[OUTPUT].recovery_required.as_ref();
+    assert_eq!(
+        required.unwrap().code,
+        wlr_control::protocol::ProblemCode::RestartBlocked
+    );
 }
 
 /// Decision `protocol/status-published-before-reply`: the snapshot the

@@ -654,6 +654,19 @@ impl Recovery {
                 && matches!(episode.phase, RetryPhase::Exhausted)
         })
     }
+    /// The generation of `ticket` no longer decides about its output.
+    pub(super) fn superseded(&self, ticket: Ticket) -> bool {
+        self.generations
+            .get(&ticket.request)
+            .is_some_and(|generation| generation.role == Role::Superseded)
+    }
+    /// Automatic restart of `name` is blocked under its current intent.
+    fn blocked(&self, name: &str) -> bool {
+        let intent = self.intents.get(name).copied().unwrap_or(0);
+        self.episodes.get(name).is_some_and(|episode| {
+            episode.intent == intent && matches!(episode.phase, RetryPhase::Blocked(_))
+        })
+    }
     /// One launch past an exhausted limit, for a group whose sound caused every
     /// failure (decision `groups/exhausted-sound-failures-start-silent`): the episode continues as after a restart, with a
     /// fresh count in a row and the hour window kept, so a later failure takes
@@ -1491,7 +1504,8 @@ impl Server {
             self.recovery.generations.remove(&proof.request);
             self.release_quarantined_worker(proof.request);
         }
-        Ok(())
+        // Only now is every doubt about the retired processes settled.
+        self.refuse_blocked_restart(&name)
     }
     /// The restart of independent `name` stopped at its limit. From here the
     /// output waits for the user: the requirement names the limit, not the end
@@ -1506,20 +1520,64 @@ impl Server {
         } else {
             "failed"
         };
+        let reason = format!(
+            "automatic restart stopped: the wallpaper process {what} again ({failures} failures in a row, {window} within an hour); run `manager recover` to start it again"
+        );
+        journal(&format!("manager output {name}: {reason}"));
+        self.require_recover(
+            name,
+            wlr_control::protocol::ProblemCode::RestartExhausted,
+            &reason,
+        )
+    }
+    /// The last process of independent `name` is gone and its restart is
+    /// blocked: starting the same wallpaper would repeat the failure. A
+    /// requirement that only doubted the end of that process is answered by
+    /// its extinction; the output now waits for the user, also across a
+    /// service restart. A requirement of any other owner stays as it is.
+    fn refuse_blocked_restart(&mut self, name: &str) -> Result<()> {
+        if self.recovery.shutdown_started()
+            || !self.recovery.blocked(name)
+            || !self.enabled.contains(name)
+            || self.launch_owed_for(name)
+            || self.active.contains_key(name)
+            || self.candidates.contains_key(name)
+            || self.output_held_by_group(name)
+        {
+            return Ok(());
+        }
+        let Some(output) = self.state.outputs.get(name) else {
+            return Ok(());
+        };
+        if !output.recovery_doubts_own_cleanup() {
+            return Ok(());
+        }
+        self.store_owed = true;
+        let reason = output
+            .last_failure
+            .as_ref()
+            .and_then(|failure| failure.message.clone())
+            .unwrap_or_else(|| UNREPORTED_END.to_owned());
+        self.require_recover(
+            name,
+            wlr_control::protocol::ProblemCode::RestartBlocked,
+            &reason,
+        )
+    }
+    /// Independent `name` waits for `recover` for `reason`. The last failure
+    /// stays beside the requirement, and an owed change ends here.
+    fn require_recover(
+        &mut self,
+        name: &str,
+        code: wlr_control::protocol::ProblemCode,
+        reason: &str,
+    ) -> Result<()> {
         let last_failure = self
             .state
             .outputs
             .get(name)
             .and_then(|output| output.last_failure.clone());
-        let reason = format!(
-            "automatic restart stopped: the wallpaper process {what} again ({failures} failures in a row, {window} within an hour); run `manager recover` to start it again"
-        );
-        journal(&format!("manager output {name}: {reason}"));
-        self.state.cleanup_refused(
-            name,
-            wlr_control::protocol::ProblemCode::RestartExhausted,
-            &reason,
-        )?;
+        self.state.cleanup_refused(name, code, reason)?;
         if let Some(output) = self.state.outputs.get_mut(name)
             && last_failure.is_some()
         {
@@ -1528,7 +1586,7 @@ impl Server {
         self.fail_transaction(
             &rejection::Subject::Output(name.to_owned()),
             wlr_control::protocol::RejectedCode::RecoveryRequired,
-            &reason,
+            reason,
         );
         Ok(())
     }

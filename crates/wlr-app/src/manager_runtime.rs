@@ -2985,9 +2985,7 @@ fn serve(directory: &Path, intent: Option<&Path>) -> Result<()> {
         server.installation.shader_worker().map(Path::to_owned),
     );
     eprintln!("{}", server.installation.summary());
-    server.service_epoch = Some(service_epoch);
-    server.recovery = recovery;
-    server.settle_previous_cleanup();
+    server.enter_service(service_epoch, recovery);
     // Everything `status` reports is set before the Hub's first snapshot:
     // `status` is answered from it outside the queue, so state set later would
     // change the status without any request (decision `power/desktop-policy-before-first-snapshot`).
@@ -3865,11 +3863,21 @@ impl Server {
         })
     }
 
-    /// The start-up census found nothing in the service older than this
-    /// manager, so no process of an earlier one is left. A saved requirement
-    /// that only doubted the end of such a process is answered by that; one
-    /// that waits for the user (a restart limit, a wallpaper that failed
-    /// before its first frame) stays (decision `manager/quiesce-refuses-by-fact`).
+    /// Takes the service over: its epoch and generation fence, then the
+    /// answer to what the previous manager left in doubt.
+    fn enter_service(&mut self, epoch: service_recovery::Epoch, recovery: owned_scope::Recovery) {
+        self.service_epoch = Some(epoch);
+        self.recovery = recovery;
+        self.settle_previous_cleanup();
+    }
+
+    /// The previous manager marked its Store clean, and the start-up census
+    /// found nothing in the service older than this manager: only both
+    /// together say that no process of an earlier one is left. A saved
+    /// requirement that only doubted the end of such a process is answered by
+    /// that; one that waits for the user (a restart limit, a wallpaper that
+    /// failed before its first frame) stays (decision
+    /// `manager/quiesce-refuses-by-fact`).
     fn settle_previous_cleanup(&mut self) {
         if self.unclean_owner
             || !self
@@ -3880,12 +3888,7 @@ impl Server {
             return;
         }
         for (name, output) in &mut self.state.outputs {
-            if !output.recovery_required.as_ref().is_some_and(|problem| {
-                matches!(
-                    problem.code,
-                    ProblemCode::CleanupUnconfirmed | ProblemCode::ObservationFailed
-                )
-            }) {
+            if !output.recovery_doubts_own_cleanup() {
                 continue;
             }
             eprintln!(
@@ -6603,13 +6606,7 @@ impl Server {
                     .as_deref()
                     .unwrap_or("candidate cleanup was not acknowledged");
                 let (code, diagnostic) = worker.failure(ProblemCode::CleanupUnconfirmed, reason);
-                let cleanup = if worker.superseded() {
-                    self.record_superseded_candidate_cleanup(&worker, code, &diagnostic)
-                } else {
-                    self.recovery.block_retry_after_retirement(&name);
-                    self.state
-                        .candidate_cleanup_refused(&name, worker.ticket, code, &diagnostic)
-                };
+                let cleanup = self.record_candidate_cleanup(&worker, code, &diagnostic);
                 if !failure_reported {
                     worker
                         .report_failure(reason, "recovery-required: candidate cleanup unconfirmed");
@@ -6777,12 +6774,8 @@ impl Server {
             Cow::Borrowed(reason)
         };
         let (code, diagnostic) = worker.failure(code, &diagnostic);
-        let outcome = if cleanup_unconfirmed && worker.superseded() {
-            self.record_superseded_candidate_cleanup(worker, code, &diagnostic)
-        } else if cleanup_unconfirmed {
-            self.recovery.block_retry_after_retirement(name);
-            self.state
-                .candidate_cleanup_refused(name, worker.ticket, code, &diagnostic)
+        let outcome = if cleanup_unconfirmed {
+            self.record_candidate_cleanup(worker, code, &diagnostic)
         } else if worker.stop_failures.unrecorded()
             || (code == ProblemCode::ResourceExhausted && !worker.exhaustion_recorded.get())
         {
@@ -6796,6 +6789,28 @@ impl Server {
         self.state.cancel_ticket(name, worker.ticket);
         self.store_owed = true;
         outcome
+    }
+
+    /// The end of candidate `worker` is unconfirmed. A rejected candidate
+    /// whose output went back to its previous assignment does not replace the
+    /// requirement that came back with it.
+    fn record_candidate_cleanup(
+        &mut self,
+        worker: &Worker,
+        code: ProblemCode,
+        reason: &str,
+    ) -> Result<()> {
+        let name = &worker.output;
+        if worker.superseded() {
+            return self.record_superseded_candidate_cleanup(worker, code, reason);
+        }
+        if self.recovery.superseded(worker.ticket) && self.output_requires_recovery(name) {
+            self.state.cancel_ticket(name, worker.ticket);
+            return self.state.failed(name, code, reason);
+        }
+        self.recovery.block_retry_after_retirement(name);
+        self.state
+            .candidate_cleanup_refused(name, worker.ticket, code, reason)
     }
 
     fn quarantine_candidate(&mut self, mut worker: Worker) {
