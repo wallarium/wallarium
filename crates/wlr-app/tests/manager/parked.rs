@@ -517,7 +517,12 @@ fn a_failed_successor_stops_the_parking_process() {
     drop(candidate_peer);
     let server = &mut fixture.server;
     let deadline = Instant::now() + DEADLINE;
-    while server.active["A"].leaves_parked() {
+    // One poll can both ask the process to stop and find it gone.
+    while server
+        .active
+        .get("A")
+        .is_some_and(|old| old.leaves_parked())
+    {
         assert!(
             Instant::now() < deadline,
             "the parking process kept parking"
