@@ -54,7 +54,7 @@ impl OutputOwners<'_> {
         })
     }
 
-    pub(super) fn has_process(&self) -> bool {
+    pub(in crate::manager_runtime) fn has_process(&self) -> bool {
         self.conflicting
             || self.showing.is_some()
             || matches!(

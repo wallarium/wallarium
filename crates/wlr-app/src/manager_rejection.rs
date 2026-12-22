@@ -973,6 +973,19 @@ impl Server {
             && self.showing_transaction_process(name).is_some()
     }
 
+    /// The independent worker of `ticket` shows the accepted assignment, and
+    /// no other process prepares the output.
+    pub(super) fn independent_shows_wanted_assignment(
+        &self,
+        name: &str,
+        ticket: crate::manager::Ticket,
+    ) -> bool {
+        matches!(
+            self.showing_transaction_process(name),
+            Some(PresentationProcess::Independent(request)) if request == ticket.request
+        )
+    }
+
     fn showing_transaction_process(&self, name: &str) -> Option<PresentationProcess> {
         let output = self.state.outputs.get(name)?;
         let assignment = self.desired.get(name)?;
