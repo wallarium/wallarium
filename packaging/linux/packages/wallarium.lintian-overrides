@@ -1,0 +1,2 @@
+# The release archive keeps the symbol tables: the engine's backtraces name functions with them.
+wallarium: unstripped-binary-or-object [usr/lib/wallarium/bin/*]

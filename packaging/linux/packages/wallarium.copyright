@@ -1,0 +1,17 @@
+Format: https://www.debian.org/doc/packaging-manuals/copyright-format/1.0/
+Upstream-Name: Wallarium
+Source: https://github.com/wallarium/wallarium
+Comment: The licences of the bundled third-party parts are listed in
+ THIRD-PARTY-NOTICES.md; their texts lie next to this file.
+
+Files: *
+Copyright: 2026 Wallarium contributors
+License: GPL-3+
+
+License: GPL-3+
+ This program is free software: you can redistribute it and/or modify it under
+ the terms of the GNU General Public License as published by the Free Software
+ Foundation, either version 3 of the License, or (at your option) any later
+ version.
+ .
+ On Debian systems the text of version 3 is in /usr/share/common-licenses/GPL-3.

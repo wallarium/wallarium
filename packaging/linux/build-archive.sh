@@ -19,6 +19,6 @@ mkdir -p "$target"
 podman run --rm --init --security-opt label=disable \
 	-v "$root:/src:ro" -v "$target:/target" -v wallarium-release-crates:/opt/cargo/registry \
 	-w /src -e CARGO_TARGET_DIR=/target -e "CARGO_BUILD_JOBS=${CARGO_BUILD_JOBS:-$(nproc)}" \
-	"$image" cargo build --release --locked --workspace --bins
+	"$image" sh -c "cargo build --release --locked --workspace --bins && tools/crate_licenses.py /target/release/licenses"
 exec python3 "$root/tools/package.py" release-archive \
 	--target-dir "$target/release" --out-dir "$root/dist-out" "$@"

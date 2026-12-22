@@ -159,6 +159,11 @@ check_dependencies() {
 		note "no Vulkan driver found in /usr/share/vulkan/icd.d: wallpapers do not start without one (Arch: vulkan-intel, vulkan-radeon or nvidia-utils, Debian/Ubuntu/Fedora: mesa-vulkan-drivers, or the NVIDIA driver)"
 	find_lib libwayland-client.so.0 || note "libwayland-client.so.0 not found: needed on Wayland (package wayland / libwayland-client0)"
 	find_lib libxkbcommon.so.0 || note "libxkbcommon.so.0 not found: the picker needs it (package libxkbcommon / libxkbcommon0)"
+	if [ -z "${WAYLAND_DISPLAY:-}" ]; then
+		for lib in libxkbcommon-x11.so.0 libX11.so.6 libX11-xcb.so.1 libXcursor.so.1 libXi.so.6 libXrender.so.1; do
+			find_lib "$lib" || note "$lib not found: the picker needs it on X11 (Arch: libxkbcommon-x11 libx11 libxcursor libxi libxrender, Debian/Ubuntu: libxkbcommon-x11-0 libx11-6 libx11-xcb1 libxcursor1 libxi6 libxrender1, Fedora: libxkbcommon-x11 libX11 libX11-xcb libXcursor libXi libXrender)"
+		done
+	fi
 	find_lib libEGL.so.1 || note "libEGL.so.1 not found: the picker needs EGL (package libglvnd / libegl1)"
 	if command -v ldd >/dev/null 2>&1; then
 		for binary in "$here"/bin/*; do

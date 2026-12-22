@@ -1,0 +1,7 @@
+#!/bin/sh
+set -e
+# A boot loads /etc/apparmor.d by itself; the running system needs the profile now.
+if [ "$1" = configure ] && aa-enabled --quiet 2>/dev/null; then
+	apparmor_parser -r -T /etc/apparmor.d/wallarium ||
+		echo "wallarium: the AppArmor profile was not loaded; web wallpapers may not start" >&2
+fi

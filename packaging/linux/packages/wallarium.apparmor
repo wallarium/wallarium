@@ -1,0 +1,36 @@
+# Ubuntu forbids unprivileged programs to use user namespaces; the sandbox of web wallpapers
+# (bubblewrap, and Chromium's own inside it) is built from them. This profile gives them to
+# bubblewrap when the Wallarium engine, or any program it starts, runs it. Programs outside the
+# engine that run bwrap stay under the rules of the system, whose bwrap profile is left alone.
+# This is no barrier against the user's own programs: one that starts the engine with its code in
+# it (LD_PRELOAD) gets the same right.
+#
+# The engine itself is not restricted, except that it gets no user namespaces. It cannot have
+# flags=(unconfined): the kernel ignores the exec rules of such a profile and would attach the
+# system's bwrap profile, under which Chromium does not start.
+abi <abi/4.0>,
+include <tunables/global>
+
+profile wallarium /usr/lib/wallarium/bin/wallarium flags=(attach_disconnected,mediate_deleted) {
+  capability,
+  file rwlkm /{**,},
+  network,
+  unix,
+  ptrace,
+  signal,
+  mqueue,
+  io_uring,
+  mount,
+  umount,
+  pivot_root,
+  dbus,
+
+  /** pix,
+  /usr/bin/bwrap cx -> bwrap,
+
+  profile bwrap flags=(unconfined) {
+    userns,
+  }
+
+  include if exists <local/wallarium>
+}

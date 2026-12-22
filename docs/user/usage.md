@@ -148,7 +148,8 @@ they start with `wallarium manager`.
 
 Most scenes need the shared Wallpaper Engine assets. Scenes also need the shader and script workers
 that ship with Wallarium; with the release archive they are in the release folder under
-`~/.local/opt/wallarium/releases/<release>/bin/`, with the AUR package in `/usr/lib/wallarium/bin/`.
+`~/.local/opt/wallarium/releases/<release>/bin/`, with the AUR, deb and rpm packages in
+`/usr/lib/wallarium/bin/`.
 
 ```sh
 P=~/.local/share/Steam/steamapps/workshop/content/431960/1888636115   # a wallpaper project

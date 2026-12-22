@@ -1,0 +1,4 @@
+# Chromium is built with its own copies of these libraries.
+wallarium-cef135: embedded-library * [usr/lib/wallarium/cef135/libcef.so]
+# Modes of the AUR recipe, which lays out every package.
+wallarium-cef135: shared-library-is-executable 0755 [usr/lib/wallarium/cef135/*]

@@ -27,6 +27,8 @@ TARGET = "x86_64-linux"
 GNOME_EXTENSION = "wallarium@wallarium.github.io"
 BINARIES = (*engine.ENGINE_BINARIES, *engine.GUI_BINARIES)
 NOTICES = ("LICENSE", "THIRD-PARTY-NOTICES.md")
+# Written next to the binaries by tools/crate_licenses.py.
+CRATE_LICENSES = ("Rust-crates.txt", "Rust-standard-library.html")
 EM_X86_64 = 62
 STRIP = "/usr/bin/strip"
 # The oldest glibc the archive runs on (Ubuntu 24.04; packaging/linux/build compiles against it), and the
@@ -180,8 +182,9 @@ def payload(target_dir, checkout, staging, strip, allow_missing_notices, err, en
     rows["share/installer/leftovers.sh"] = (os.path.join(checkout, "packaging/linux/leftovers.sh"), 0o644)
     for name in ("install.sh", "uninstall.sh"):
         rows[name] = (os.path.join(checkout, "packaging/linux", name), 0o755)
-    for name in NOTICES:
-        source = os.path.join(checkout, name)
+    notices = {name: os.path.join(checkout, name) for name in NOTICES}
+    notices.update({"share/licenses/" + name: os.path.join(target_dir, "licenses", name) for name in CRATE_LICENSES})
+    for name, source in notices.items():
         if os.path.isfile(source):
             rows[name] = (source, 0o644)
         else:

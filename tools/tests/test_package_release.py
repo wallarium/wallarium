@@ -56,6 +56,9 @@ def make_target(root, machine=62, payload=b""):
         path = root / name
         path.write_bytes(fake_elf(name, machine, payload + name.encode()))
         path.chmod(0o755)
+    (root / "licenses").mkdir()
+    for name in release.CRATE_LICENSES:
+        (root / "licenses" / name).write_text("texts\n")
     return root
 
 
@@ -95,7 +98,8 @@ class ReleaseArchive(unittest.TestCase):
                      "share/gui/wallarium-picker.desktop", "share/gui/icons/wallarium-256.png",
                      "share/gui/plasma/metadata.json", "share/gui/plasma/main.qml",
                      "share/gui/plasma/Announce.qml",
-                     "share/licenses/CEF-bindings-LICENSE.txt", "share/xdg/wallarium.desktop",
+                     "share/licenses/CEF-bindings-LICENSE.txt", "share/licenses/Rust-crates.txt",
+                     "share/licenses/Rust-standard-library.html", "share/xdg/wallarium.desktop",
                      "share/gnome-shell/extensions/wallarium@wallarium.github.io/metadata.json",
                      "share/gnome-shell/extensions/wallarium@wallarium.github.io/extension.js"):
             self.assertIn(name, files)

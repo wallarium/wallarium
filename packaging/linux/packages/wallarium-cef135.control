@@ -1,0 +1,14 @@
+Package: wallarium-cef135
+Version: @VERSION@
+Architecture: amd64
+Maintainer: Wallarium <wallarium@users.noreply.github.com>
+Installed-Size: @SIZE@
+Depends: @SHLIBS@, bubblewrap
+Enhances: wallarium
+Section: libs
+Priority: optional
+Homepage: https://cef-builds.spotifycdn.com/index.html
+Description: browser runtime for the web wallpapers of Wallarium
+ The official build of the Chromium Embedded Framework 135, the exact version
+ Wallarium is made for. It lives in the private directory of Wallarium and is
+ of no use to other programs.
