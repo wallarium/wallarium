@@ -1259,7 +1259,7 @@ fn automute_survives_status_edits_and_store_reopen() {
 /// Quiesce refusals carry typed codes and leave the Store unchanged.
 /// A peer that is not the attested service ExecStop (here: a Shared
 /// manager without any service epoch, so no peer can be attested) is
-/// `not-supported`; a manager-wide error is `recovery-required`.
+/// `not-supported`; an unconfirmed earlier manager is `recovery-required`.
 #[test]
 fn quiesce_refusals_carry_codes_and_change_nothing() {
     // Shared: the requester cannot be the attested service ExecStop.
@@ -1296,8 +1296,9 @@ fn quiesce_refusals_carry_codes_and_change_nothing() {
     assert!(fixture.server.quiesce.is_none());
     assert_eq!(fixture.server.store.read().unwrap(), before);
 
-    // An independent output failure alone is eligible. A manager-wide fault
-    // still returns recovery-required before the offer.
+    // An output failure and a manager-wide diagnostic are eligible. The
+    // unconfirmed processes of an earlier manager are recovery-required
+    // before the offer.
     let mut fixture = Fixture::new();
     let a = fixture.assignment("A");
     fixture.install(vec![a]);
@@ -1310,11 +1311,13 @@ fn quiesce_refusals_carry_codes_and_change_nothing() {
             "earlier output failure",
         )
         .unwrap();
-    assert!(fixture.server.quiesce_ready(false).unwrap().is_some());
     fixture.server.last_error = Some(wlr_control::protocol::Problem::new(
         wlr_control::protocol::ProblemCode::DesktopPolicyFailed,
         "saving the desktop policy failed",
     ));
+    assert!(fixture.server.quiesce_ready(false).unwrap().is_some());
+    fixture.server.unclean_owner = true;
+    fixture.server.persist(None, true).unwrap();
     let before = fixture.server.store.read().unwrap();
     let harness = serve(&mut fixture, ControlQueue::MANAGER, no_outputs());
     match harness.client().begin(Request::Quiesce {}).unwrap_err() {

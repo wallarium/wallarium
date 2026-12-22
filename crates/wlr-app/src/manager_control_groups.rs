@@ -9,6 +9,7 @@ use anyhow::Result;
 use wlr_control::protocol::ErrorCode;
 
 use super::Refusal;
+use crate::manager::error_text;
 
 /// Resolve failures are `preflight-failed`; a `fit`, `position` or playback
 /// rate a member's project does not take is `invalid-request`, as for a
@@ -29,7 +30,7 @@ pub(in crate::manager_runtime) fn check_shared_content(
             crate::project_selection::resolve_assignment(assignment).map_err(|error| {
                 anyhow::Error::new(Refusal::new(
                     ErrorCode::PreflightFailed,
-                    format!("output {}: {error:#}", assignment.output),
+                    format!("output {}: {}", assignment.output, error_text(&error)),
                 ))
             })?;
         // One member that cannot play the group's rate refuses the command.
@@ -51,7 +52,7 @@ pub(in crate::manager_runtime) fn check_shared_content(
             .map_err(|error| {
                 anyhow::Error::new(Refusal::new(
                     ErrorCode::PreflightFailed,
-                    format!("output {}: {error:#}", assignment.output),
+                    format!("output {}: {}", assignment.output, error_text(&error)),
                 ))
             })?
             .project()
@@ -63,11 +64,22 @@ pub(in crate::manager_runtime) fn check_shared_content(
             ))
         })?;
     }
-    shared.plan().map_err(|error| {
-        anyhow::Error::new(Refusal::new(
-            ErrorCode::Internal,
-            format!("topology plan holds a group its content does not allow: {error:#}"),
-        ))
-    })?;
+    // Only the groups that start: a wallpaper of another output can be gone.
+    for group in shared.specifications().iter().filter(|group| {
+        group
+            .members
+            .iter()
+            .any(|member| touched.contains(&member.output))
+    }) {
+        shared
+            .group_only(&group.id)
+            .and_then(|group| group.plan().map(drop))
+            .map_err(|error| {
+                anyhow::Error::new(Refusal::new(
+                    ErrorCode::Internal,
+                    format!("topology plan holds a group its content does not allow: {error:#}"),
+                ))
+            })?;
+    }
     Ok(())
 }

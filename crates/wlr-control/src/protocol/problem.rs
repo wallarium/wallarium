@@ -90,7 +90,8 @@ pub enum ProblemCode {
     /// Sound failed and its display process could not go on without it.
     AudioFailed,
     /// Restoring the saved intent at start-up failed; the manager runs and
-    /// answers.
+    /// answers. On an output: its saved wallpaper cannot be shown now (its
+    /// directory is gone); the assignment is kept, the other outputs start.
     RestoreFailed,
     /// Applying the desktop policy failed.
     DesktopPolicyFailed,

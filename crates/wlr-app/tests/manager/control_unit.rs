@@ -384,12 +384,12 @@ fn refusal_keeps_error_context_and_carries_its_code() {
     let context = Err::<(), _>(anyhow::anyhow!("cause"))
         .context(Refusal::new(
             ErrorCode::PreflightFailed,
-            "manager selected project preflight",
+            "cannot open the selected project",
         ))
         .unwrap_err();
     assert_eq!(
         format!("{context:#}"),
-        "manager selected project preflight: cause"
+        "cannot open the selected project: cause"
     );
     assert_eq!(error_code(&context, false), ErrorCode::PreflightFailed);
     let plain = anyhow::anyhow!("unclassified");

@@ -52,8 +52,7 @@ def status(replaced=False):
         episode = {"output": "OWNED", "intent": 1, "failed_attempts": 1, "phase": "monitoring",
                    "blocker": None, "durable": True, "history": [receipt]}
         result["owned_recovery"]["episodes"] = [episode]
-        current["last_failure"] = json.dumps({"episode": "unclean-scope-extinction", "failures": 1,
-                                              "receipts": [receipt]})
+        current["last_failure"] = receipt["failure"]
     return result
 
 
@@ -215,10 +214,9 @@ class OwnedRecoveryControls(unittest.TestCase):
         owner = self.owner()
         replaced = status(True)
         self.assertEqual(self.observe(owner, replaced), probe.row(replaced, "OWNED"))
-        self.assertEqual(owner.result["recovery_history"], {
-            "episode": "unclean-scope-extinction", "failures": 1,
-            "receipts": replaced["owned_recovery"]["episodes"][0]["history"],
-        })
+        self.assertEqual(owner.result["recovery_history"],
+                         replaced["owned_recovery"]["episodes"][0]["history"][0])
+        self.assertEqual(owner.result["recovery_reason"], "injected root exit")
 
     def test_observe_reports_invalid_store_problem(self):
         value = status(True)
@@ -226,8 +224,8 @@ class OwnedRecoveryControls(unittest.TestCase):
         for problem, error in (
             ([], "must be a Problem object"),
             ({"code": "launch-failed", "message": message}, r"\.code must be process-exited"),
-            ({"code": "process-exited", "message": {}}, r"\.message must be a JSON string"),
-            ({"code": "process-exited", "message": "{"}, r"\.message contains invalid JSON"),
+            ({"code": "process-exited", "message": {}}, r"\.message is not the reason"),
+            ({"code": "process-exited", "message": "another"}, r"\.message is not the reason"),
         ):
             with self.subTest(problem=problem):
                 with self.assertRaisesRegex(RuntimeError, r"Store failures.*" + error):
@@ -237,7 +235,7 @@ class OwnedRecoveryControls(unittest.TestCase):
         value = status(True)
         current = probe.row(value, "OWNED")
         current["last_failure"] = {"code": "process-exited", "message": current["last_failure"]}
-        with self.assertRaisesRegex(RuntimeError, "status diagnostics last_failure must be a JSON string"):
+        with self.assertRaisesRegex(RuntimeError, "status has no failure reason"):
             self.observe(self.owner(), value)
 
     def test_replacement_requires_exact_durable_scopeextinct_old_exit_removal_and_new_request(self):
@@ -305,7 +303,7 @@ class OwnedRecoveryControls(unittest.TestCase):
         stopped_status = status(True)
         stopped_status["outputs"][0] = stopped
         stopped_status["owned_recovery"]["generations"] = [generation("ABSENT", 2)]
-        owner.result["recovery_history"] = json.loads(stopped["last_failure"])
+        owner.result["recovery_reason"] = stopped["last_failure"]
         # This separate unbound Stop control uses the literal ABSENT fixture,
         # rather than exercise's dynamically named absent-output appointment.
         owner.waiting_control = ("ABSENT", waiting, pin("ABSENT", 40, 2))
@@ -318,7 +316,7 @@ class OwnedRecoveryControls(unittest.TestCase):
                 mock.patch.object(Path, "exists", return_value=False), \
                 mock.patch.object(probe.time, "monotonic", return_value=100.):
             self.assertEqual(probe.OwnedRecoveryProbe.wait_retired(owner, "OWNED", replacement["confirmed"]), stopped)
-            stopped["last_failure"] = json.dumps({"receipts": []})
+            stopped["last_failure"] = "another reason"
             with self.assertRaisesRegex(RuntimeError, "history"):
                 probe.OwnedRecoveryProbe.wait_retired(owner, "OWNED", replacement["confirmed"])
 

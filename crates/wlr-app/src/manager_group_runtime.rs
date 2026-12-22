@@ -750,7 +750,7 @@ impl Control {
             member.interval = None;
             self.send(Message::Member {
                 address: member.expected.address.clone(),
-                event: MemberEvent::MemberFailed(reason.chars().take(256).collect()),
+                event: MemberEvent::MemberFailed(crate::manager::wire_reason(reason)),
             })
         }
     }
@@ -2361,7 +2361,7 @@ impl Server {
                 continue;
             }
             if let Err(error) = polled {
-                let reason = bounded(&error).chars().take(1024).collect::<String>();
+                let reason = bounded(&error);
                 if candidate.stopping {
                     // Already stopping: its retirement is proven by its scope.
                     eprintln!("manager shared group {id}: retiring candidate: {reason}");
@@ -2858,33 +2858,29 @@ impl Server {
                 // the following reports, which remain on the socket.
                 group.dirty = true;
                 group.worker.input.clear();
-                let reason = bounded(&error).chars().take(1024).collect();
+                let reason = bounded(&error);
                 crate::web::finish(Err(error), self.fail_group(group, reason, None))
             },
             "Shared worker changed before ExecStop quiesce acceptance",
         )
     }
     pub(super) fn shared_groups_quiesce_ready(&self) -> bool {
-        if self.groups.is_empty() {
-            // No group runs: what is left belongs to independent outputs and
-            // to candidates that never took over, both checked by the caller.
-            let known = self
-                .active
-                .values()
-                .chain(self.candidates.values())
-                .chain(self.group_candidates.values().map(|group| &group.worker))
-                .map(|worker| worker.ticket.request)
-                .collect();
-            return self.recovery.holds_only(&known)
-                && self.audio.keys().all(|key| {
-                    controller_audio::group_id(key)
-                        .is_none_or(|id| self.group_candidates.contains_key(id))
+        let roots = self
+            .groups
+            .values()
+            .chain(self.group_candidates.values())
+            .map(|group| group.worker.ticket.request)
+            .collect();
+        if !self
+            .recovery
+            .groups_settled(&roots, &self.quiesce_abortable_candidates())
+            || self.audio.keys().any(|key| {
+                controller_audio::group_id(key).is_some_and(|id| {
+                    !self.groups.contains_key(id) && !self.group_candidates.contains_key(id)
                 })
-                && self
-                    .state
-                    .outputs
-                    .iter()
-                    .all(|(name, output)| !output.running || self.active.contains_key(name));
+            })
+        {
+            return false;
         }
         // Every group (up to 16) must be settled on its own (decision `groups/multiple-groups-alongside-independent`).
         self.groups.values().all(|group| {
@@ -2952,8 +2948,8 @@ impl Server {
                 _ => false,
             }
     }
-    /// Output transactions at Shared ExecStop acceptance (decision `manager/pending-missing-monitor-desired`): none
-    /// needs recovery, and every pending one is the desired intent of a group
+    /// Output transactions at Shared ExecStop acceptance (decision `manager/pending-missing-monitor-desired`):
+    /// every pending one is the desired intent of a group
     /// member that waits for an absent output. Such a pending was never bound,
     /// prepared or activated; the durable Store `desired` already holds its
     /// assignment, so the next start applies it when the monitor returns.
@@ -2961,13 +2957,11 @@ impl Server {
     /// separately; this only replaces the former "no pending at all" rule.
     pub(super) fn shared_outputs_quiesce_settled(&self) -> bool {
         self.state.outputs.iter().all(|(name, output)| {
-            output.recovery_required.is_none()
-                && output.pending.as_ref().is_none_or(|pending| {
-                    self.pending_awaits_absent_member(name, output, pending)
-                            // An independent candidate next to groups,
-                            // checked by the caller like a packaging quiesce.
-                            || self.candidates.contains_key(name)
-                })
+            output.pending.as_ref().is_none_or(|pending| {
+                self.pending_awaits_absent_member(name, output, pending)
+                        // An independent candidate next to groups.
+                        || self.candidates.contains_key(name)
+            })
         })
     }
     fn pending_awaits_absent_member(
@@ -3351,10 +3345,7 @@ impl Server {
         .expect("group found above");
         let failed = self.fail_group(
             &mut group,
-            format!("group audio failed: {reason}")
-                .chars()
-                .take(1024)
-                .collect(),
+            format!("group audio failed: {reason}"),
             Some(reason),
         );
         group.dirty = true;
@@ -3404,7 +3395,7 @@ impl Server {
         group.dirty = true;
         let health = self.group_audio.entry(id.to_owned()).or_default();
         health.audio_failures = health.audio_failures.saturating_add(1);
-        let text: String = reason.chars().take(512).collect();
+        let text = super::bounded_reason(reason);
         health.last_audio = Some(text.clone());
         health.silenced = Some((health.audio_failures, text));
         health.detached_at = Some(Instant::now());
@@ -3490,7 +3481,7 @@ impl Server {
             match audio {
                 Some(audio) => {
                     health.audio_failures = health.audio_failures.saturating_add(1);
-                    health.last_audio = Some(audio.chars().take(512).collect());
+                    health.last_audio = Some(super::bounded_reason(audio));
                 }
                 None => health.other_failure = true,
             }
@@ -3893,7 +3884,7 @@ impl Server {
                     self.state.cleanup_refused(
                         &name,
                         wlr_control::protocol::ProblemCode::LaunchFailed,
-                        &bounded(&error).chars().take(1024).collect::<String>(),
+                        &bounded(&error),
                     )?;
                 }
                 self.persist(None, true)?;
@@ -3901,7 +3892,9 @@ impl Server {
             }
         }
     }
-    pub(super) fn group_scope_history(&mut self, key: &str, history: &str) -> Result<()> {
+    /// The generation of `key` is gone; `reason` is what its process
+    /// reported. It replaces what the manager saw of that end.
+    pub(super) fn group_scope_failure(&mut self, key: &str, reason: Option<&str>) -> Result<()> {
         // The candidate owns the restart episode once it took over. Its
         // predecessor can still be in the running slot while it withdraws.
         if let Some(group) = self
@@ -3915,7 +3908,10 @@ impl Server {
                 return Ok(());
             }
             let first = group.error.get_or_insert_with(|| {
-                crate::manager::problem(wlr_control::protocol::ProblemCode::ProcessExited, history)
+                crate::manager::problem(
+                    wlr_control::protocol::ProblemCode::ProcessExited,
+                    reason.unwrap_or(super::owned_scope::UNREPORTED_END),
+                )
             });
             let code = first.code.clone();
             let first = first.message.clone().unwrap_or_default();
@@ -3929,11 +3925,8 @@ impl Server {
                 }) {
                     continue;
                 }
-                let diagnostic = format!("first_failure={first}; retirement={history}")
-                    .chars()
-                    .take(1024)
-                    .collect::<String>();
-                self.state.failed(name, code.clone(), &diagnostic)?;
+                self.state
+                    .failed(name, code.clone(), reason.unwrap_or(&first))?;
             }
         } else if let Some(shared) = &self.shared_desired {
             for specification in shared.specifications() {
@@ -3944,7 +3937,7 @@ impl Server {
                     self.state.failed(
                         &member.output,
                         wlr_control::protocol::ProblemCode::ProcessExited,
-                        history,
+                        reason.unwrap_or(super::owned_scope::UNREPORTED_END),
                     )?;
                     self.state.cancel(&member.output);
                     self.state.group_member_unbound(&member.output)?;
@@ -4175,7 +4168,7 @@ impl Server {
             if let Err(error) = &polled
                 && !signal_shutdown
             {
-                let reason = bounded(error).chars().take(1024).collect::<String>();
+                let reason = bounded(error);
                 // Collected, not returned here: the group goes back to its
                 // map below (or retires) and stays supervised.
                 result = crate::web::finish(result, self.fail_group(&mut group, reason, None));
@@ -4198,7 +4191,7 @@ impl Server {
                 && !audio_held
                 && !held
                 && ((self.recovery.restart_ready_generation(key, request)
-                    && self.recovery.history(key).is_some())
+                    && self.recovery.last_failure(key).is_some())
                     || self.recovery.generation_history(request).is_some());
             let signal_retired =
                 signal_shutdown && group.worker.exit.is_some() && !audio_held && !held;
@@ -5035,7 +5028,7 @@ impl Server {
         }
         applied?;
         if !preserve_error && let Some(reason) = refusal {
-            group.terminal.refused = Some(reason.chars().take(1024).collect());
+            group.terminal.refused = Some(super::bounded_reason(reason));
         }
         Ok(())
     }

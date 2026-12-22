@@ -637,7 +637,7 @@ fn recovery_contract_one_plan_uses_current_desired_preserves_history_and_barrier
     old_web.root_created = true;
     old_web.root_reaped = true;
     old_web.authorized = true;
-    old_web.close("old unfenced Web has no external-scope proof", now);
+    old_web.close(Some("old unfenced Web has no external-scope proof"), now);
     fixture.server.recovery.generations.insert(99, old_web);
     assert!(
         fixture.server.validate_recovery(&planned).is_err(),
@@ -687,7 +687,7 @@ fn recovery_contract_broken_control_still_reaps_and_audio_ack_is_separate() {
     owner.root_created = true;
     owner.authorized = true;
     owner.audio = AudioOwnership::Submitted(42);
-    owner.close("first actual failure", Instant::now());
+    owner.close(Some("first actual failure"), Instant::now());
     fixture.server.recovery.generations.insert(request, owner);
     // Malformed transport input prevents events() from reaching try_wait().
     peer.write_all(b"not-json\n").unwrap();
@@ -847,8 +847,101 @@ fn web_crash_with_empty_browser_scope_enters_restart_backoff() {
     assert!(!server.recovery.fenced(fresh.ticket));
     server.active.insert("A".into(), fresh);
     server.persist(None, true).unwrap();
-    assert!(!server.recovery.unfinished());
     assert!(server.quiesce_state().is_ok());
+}
+
+/// The last allowed crash: the output now waits for the user, and the saved
+/// requirement says so. It named the end of the last process before, which a
+/// new service settles by itself, so the limit was lost with a restart.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_crash_at_the_restart_limit_requires_recovery_for_the_limit() {
+    use wlr_control::protocol::ProblemCode;
+
+    let mut fixture = Fixture::new();
+    let (_, _, _peer) = showing_web(&mut fixture, true);
+    let server = &mut fixture.server;
+    let intent = server.recovery.intents.get("A").copied().unwrap_or(0);
+    let mut running = episode(intent);
+    running.phase = RetryPhase::Monitoring;
+    running.budget.failures = MAX_FAILURES - 1;
+    server.recovery.episodes.insert("A".into(), running);
+    let worker = server.active.get_mut("A").unwrap();
+    worker.owned.request_stop().unwrap();
+    revision_wait_unobserved(worker);
+    server.poll().unwrap();
+
+    assert!(server.recovery.exhausted("A"));
+    let output = &server.state.outputs["A"];
+    let required = output.recovery_required.as_ref().unwrap();
+    assert_eq!(required.code, ProblemCode::RestartExhausted);
+    assert!(
+        required
+            .message
+            .as_deref()
+            .unwrap()
+            .contains("failed again")
+    );
+    let failure = output.last_failure.as_ref().unwrap();
+    assert_ne!(failure.code, ProblemCode::RestartExhausted);
+    server.persist(None, false).unwrap();
+    server.snapshot_stop_output_recovery();
+    let saved = server.saved_output_failures(false);
+    assert_eq!(saved["A"]["recovery_required"]["code"], "restart-exhausted");
+}
+
+/// A blocked restart replaces only the doubt its own process left: one that
+/// another process owns is cleared or kept by that process.
+#[test]
+fn a_blocked_restart_leaves_the_requirement_of_another_owner() {
+    use crate::manager::{Output, PresentationCleanupBlocker, Ticket};
+    use wlr_control::protocol::ProblemCode;
+
+    const OTHER: Ticket = Ticket {
+        request: 7,
+        connection: 1,
+    };
+    type Record = fn(&mut Output);
+    let owners: [(&str, Record, ProblemCode); 4] = [
+        ("own process", |_| {}, ProblemCode::RestartBlocked),
+        (
+            "Shared member",
+            |output| output.group_cleanup_ticket = Some(OTHER),
+            ProblemCode::CleanupUnconfirmed,
+        ),
+        (
+            "superseded process",
+            |output| output.stale_cleanup_ticket = Some(OTHER),
+            ProblemCode::CleanupUnconfirmed,
+        ),
+        (
+            "displaced generation",
+            |output| {
+                output.presentation_cleanup =
+                    vec![PresentationCleanupBlocker::GroupRoot(OTHER.request)];
+            },
+            ProblemCode::CleanupUnconfirmed,
+        ),
+    ];
+    for (owner, record, expected) in owners {
+        let mut fixture = Fixture::new();
+        let assignment = fixture.assignment("A");
+        fixture.install(vec![assignment]);
+        let server = &mut fixture.server;
+        server.enabled.insert("A".into());
+        let intent = server.recovery.intents.get("A").copied().unwrap_or(0);
+        let mut blocked = episode(intent);
+        blocked.phase = RetryPhase::Blocked("test".into());
+        server.recovery.episodes.insert("A".into(), blocked);
+        server
+            .state
+            .cleanup_refused("A", ProblemCode::CleanupUnconfirmed, "doubt")
+            .unwrap();
+        record(server.state.outputs.get_mut("A").unwrap());
+        server.refuse_blocked_restart("A").unwrap();
+        let required = server.state.outputs["A"].recovery_required.as_ref();
+        assert_eq!(required.unwrap().code, expected, "{owner}");
+    }
 }
 
 /// A surviving browser is killed only after root reap and the force deadline.
@@ -958,7 +1051,6 @@ fn unscoped_web_crash_releases_unconfirmed_after_force_deadline() {
         server.state.outputs["A"].recovery_required.as_ref(),
         Some(&failure)
     );
-    assert!(!server.recovery.unfinished());
     assert!(server.validate_recovery(&[assignment]).is_ok());
     // No shutdown has started, yet a later quiesce or SIGTERM cannot
     // certify clean cleanup: the browser was never proven gone.
@@ -999,7 +1091,6 @@ fn unscoped_web_crash_during_quiesce_marks_shutdown_unclean() {
     assert!(!server.recovery.has_generation(ticket.request));
     assert!(server.recovery.shutdown_unclean());
     assert!(server.owned_processes_reaped().unwrap());
-    assert!(!server.recovery.unfinished());
 }
 
 /// Decision `web/browser-scope-at-registration`: a Web generation holds no
@@ -1576,10 +1667,10 @@ fn recovery_revision_r4_quiesce_commits_both_scope_receipts_in_one_revision() {
     let document: Value = serde_json::from_slice(&durable).unwrap();
     assert_eq!(document["runtime_active"], false);
     for name in ["A", "B"] {
-        let history: Value =
-            serde_json::from_str(document["failures"][name]["message"].as_str().unwrap()).unwrap();
-        assert!(history["receipts"][0]["clean_receipt"].is_null());
-        assert_eq!(history["receipts"][0]["root_exit"]["kind"], "signal");
+        assert!(document["failures"][name]["message"].is_string());
+        let receipt = &fixture.server.recovery.episodes[name].history[0];
+        assert!(receipt["clean_receipt"].is_null());
+        assert_eq!(receipt["root_exit"]["kind"], "signal");
     }
     drop(peers);
 }
@@ -1993,7 +2084,7 @@ fn group_candidate_failure_stays_out_of_the_group_restart_episode() {
     assert!(!pair.scopes.join("worker-901").exists());
     let recovery = pair.recovery();
     assert!(!recovery.episodes.contains_key(GROUP_KEY));
-    assert!(recovery.history(GROUP_KEY).is_none());
+    assert!(recovery.last_failure(GROUP_KEY).is_none());
     assert!(recovery.restart_status(GROUP_KEY, "p".into()).is_none());
     // Its receipt is history of that generation.
     let receipt = recovery
@@ -2083,8 +2174,14 @@ fn group_takeover_hands_the_episode_to_the_candidate_and_retires_the_old_as_hist
     let recovery = pair.recovery();
     assert!(!recovery.has_generation(CANDIDATE.request));
     assert!(recovery.restart_ready_generation(GROUP_KEY, CANDIDATE.request));
-    let history: Value = serde_json::from_str(&recovery.history(GROUP_KEY).unwrap()).unwrap();
-    assert_eq!(history["receipts"][0]["request"], CANDIDATE.request);
+    assert_eq!(
+        recovery.last_failure(GROUP_KEY).as_deref(),
+        Some("new generation crashed")
+    );
+    assert_eq!(
+        recovery.episodes[GROUP_KEY].history[0]["request"],
+        CANDIDATE.request
+    );
     drop(peer);
 }
 
@@ -2108,8 +2205,7 @@ fn group_generation_restart_readiness_is_per_generation() {
     assert!(recovery.restart_ready_generation(GROUP_KEY, RUNNING.request));
     assert!(!recovery.restart_ready_generation(GROUP_KEY, CANDIDATE.request));
     assert_eq!(
-        serde_json::from_str::<Value>(&recovery.history(GROUP_KEY).unwrap()).unwrap()["receipts"]
-            [0]["request"],
+        recovery.episodes[GROUP_KEY].history[0]["request"],
         RUNNING.request
     );
     drop(peer);
@@ -2119,8 +2215,9 @@ fn group_generation_restart_readiness_is_per_generation() {
 #[test]
 fn quiesce_and_shutdown_census_cover_both_generations() {
     let mut pair = GroupPair::with_candidate();
+    let roots = [RUNNING.request, CANDIDATE.request].into();
     assert!(
-        pair.recovery().unfinished(),
+        !pair.recovery().groups_settled(&roots, &[]),
         "a group switch in progress is not a settled quiesce"
     );
     pair.recovery().stop_all(Shutdown::Quiesce);
@@ -2160,7 +2257,6 @@ fn quiesce_and_shutdown_census_cover_both_generations() {
         recovery.shutdown_unclean(),
         "the candidate's unclean end is the shutdown's"
     );
-    assert!(!recovery.unfinished());
 }
 
 // Rules of `wlr_process::cgroup` that the manager's former private copy did

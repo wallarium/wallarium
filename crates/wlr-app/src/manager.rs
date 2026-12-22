@@ -47,13 +47,37 @@ pub(crate) fn problem(code: ProblemCode, reason: &str) -> Problem {
 
 /// Keeps the caller's code and fits the diagnostic into the wire and Store limit.
 pub(crate) fn bounded_problem(code: ProblemCode, reason: &str) -> Problem {
-    let mut end = reason
-        .len()
-        .min(wlr_control::protocol::MAX_PROBLEM_MESSAGE_BYTES);
-    while !reason.is_char_boundary(end) {
-        end -= 1;
+    Problem::new(
+        code,
+        bounded_text(reason, wlr_control::protocol::MAX_PROBLEM_MESSAGE_BYTES),
+    )
+}
+
+/// `text` in at most `bytes`, cut between characters and marked with `…`.
+pub(crate) fn bounded_text(text: &str, bytes: usize) -> String {
+    const CUT: &str = "…";
+    if text.len() <= bytes {
+        return text.to_owned();
     }
-    Problem::new(code, &reason[..end])
+    let end = text.floor_char_boundary(bytes.saturating_sub(CUT.len()));
+    format!("{}{CUT}", &text[..end])
+}
+
+/// `error` with its causes, outermost first. A cause that the text before it
+/// already ends with is not repeated: an error type may show its source both
+/// in its own text and as its source.
+pub(crate) fn error_text(error: &anyhow::Error) -> String {
+    let mut text = String::new();
+    for cause in error.chain() {
+        let cause = cause.to_string();
+        if text.is_empty() {
+            text = cause;
+        } else if !text.ends_with(&cause) {
+            text.push_str(": ");
+            text.push_str(&cause);
+        }
+    }
+    text
 }
 
 const PREPARE_LIMIT: Duration = Duration::from_secs(30);
@@ -289,6 +313,20 @@ impl Output {
         true
     }
 
+    /// The recovery requirement only doubts that one of the output's own
+    /// processes ended; any other waits for the user's decision. A Shared
+    /// member's and a superseded process's doubt have their own owner.
+    pub(crate) fn recovery_doubts_own_cleanup(&self) -> bool {
+        self.group_cleanup_ticket.is_none()
+            && self.stale_cleanup_ticket.is_none()
+            && self.presentation_cleanup.is_empty()
+            && self.recovery_required.as_ref().is_some_and(|problem| {
+                matches!(
+                    problem.code,
+                    ProblemCode::CleanupUnconfirmed | ProblemCode::ObservationFailed
+                )
+            })
+    }
     pub(crate) fn clear_recovery(&mut self) {
         self.recovery_required = None;
         self.group_cleanup_ticket = None;
@@ -2761,15 +2799,20 @@ impl WorkerControl {
 }
 
 fn bounded_error(error: &anyhow::Error) -> String {
+    wire_reason(&error_text(error))
+}
+
+/// The reason a worker reports for its failure: complete up to this limit,
+/// which every later copy (status, Store, journal) can hold.
+pub(crate) fn wire_reason(reason: &str) -> String {
     const MESSAGE_BYTES: usize = 1024;
     // 2048 + 171 fits the 4096-byte frame. The receipt overhead includes both
     // u64 IDs, cause "compositor-lost", and refusal "shared-content".
     const JSON_STRING_BYTES: usize = 2048;
 
-    let mut message = format!("{error:#}");
     let mut json_bytes = 2; // Opening and closing quotes.
     let mut end = 0;
-    for (offset, ch) in message.char_indices() {
+    for (offset, ch) in reason.char_indices() {
         let char_bytes = ch.len_utf8();
         let next = offset + char_bytes;
         // Match serde_json's compact string escapes.
@@ -2783,8 +2826,8 @@ fn bounded_error(error: &anyhow::Error) -> String {
         }
         end = next;
     }
-    message.truncate(end);
-    message
+    // The mark replaces at least as many bytes as it takes.
+    bounded_text(reason, end)
 }
 
 /// Finite protocol write even when a peer drains only occasional bytes.
