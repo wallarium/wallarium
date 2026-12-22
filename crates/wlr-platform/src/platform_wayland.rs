@@ -2787,9 +2787,9 @@ mod presentation_feedback_tests {
                     && let Some(deadline) = deadline
                 {
                     assert!(
-                        completed >= deadline,
-                        "{label}: frame {frame} committed before the pacing deadline at {:?}, due {:?}",
-                        completed - base,
+                        released >= deadline,
+                        "{label}: frame {frame} released before the pacing deadline at {:?}, due {:?}",
+                        released - base,
                         deadline - base,
                     );
                 }

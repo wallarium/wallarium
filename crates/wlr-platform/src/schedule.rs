@@ -504,11 +504,18 @@ impl Schedule {
         let Some(start) = self.lock.next(n, period, now) else {
             return false;
         };
-        // Delayed feedback can leave the lock predicting from a target the last commit missed.
+        // A plan after a late commit can come too close to it. The time a held
+        // frame blocked is part of that interval, so its bound counts from the
+        // commit. Other attempts are spaced from start to start.
+        let spacing = divisor_commit_spacing(n, period);
+        let earliest = if self.holds_commit() {
+            self.last_commit
+                .map(|commit| self.start_for_commit(commit + spacing))
+        } else {
+            self.last_start.map(|previous| previous + spacing)
+        };
         self.deadline_from_lock = true;
-        self.next_frame_before_guard = self.last_start.map_or(start, |previous| {
-            start.max(previous + divisor_commit_spacing(n, period))
-        });
+        self.next_frame_before_guard = earliest.map_or(start, |earliest| start.max(earliest));
         self.enforce_commit_guard();
         true
     }
@@ -574,6 +581,10 @@ impl Schedule {
         }
         self.grid = grid;
         self.set_floor(floor);
+        if was_feedback_divisor != self.feedback_divisor().is_some() {
+            // Only a held frame's work leaves out its rendering.
+            self.lock.forget_work();
+        }
         let rate_changed = old_rate != (interval, floor, self.divisor_rate);
         // Reapplying unchanged pacing leaves a deadline already planned by the lock intact.
         if rate_changed || !self.deadline_from_lock {
@@ -905,7 +916,15 @@ impl Schedule {
                 self.last_commit = Some(completed);
                 self.lock.committed(self.frames, started, completed);
                 self.frames += 1;
-                if let Some((n, period)) = self.lock_pacing()
+                let locked = self.lock_pacing();
+                if let Some((_, period)) = locked
+                    && self.holds_commit()
+                {
+                    // A held frame commits on time unless the GPU was late. The
+                    // next one must not be planned for the vblank it missed.
+                    self.lock.void_missed_plan(period);
+                }
+                if let Some((n, period)) = locked
                     && self.plan_locked_frame(n, period, completed)
                 {
                     self.callback_due = Some(completed);
@@ -1291,6 +1310,93 @@ mod tests {
         assert!(!schedule.ready(retry - Duration::from_nanos(1)));
         assert!(schedule.ready(retry));
         assert_eq!(schedule.wait(skipped, remaining), retry - skipped);
+    }
+
+    /// Fills the work window with frames whose native present blocks for `block`.
+    /// Returns the last commit.
+    fn present_blocking_frames(schedule: &mut Schedule, block: Duration) -> Instant {
+        let mut commit = schedule.next_frame;
+        for _ in 0..8 {
+            let release = schedule.commit_deadline().unwrap();
+            commit = release + block;
+            assert!(schedule.completed(release, commit, PresentOutcome::Presented));
+        }
+        commit
+    }
+
+    #[test]
+    fn held_render_waits_for_the_return_of_a_long_native_present() {
+        let now = Instant::now();
+        let (mut schedule, period) = cap_30_on_120_hz(now);
+        schedule.held_commit = true;
+        let block = Duration::from_millis(12);
+        let last = present_blocking_frames(&mut schedule, block);
+        // Rendering uses the whole lead of three periods.
+        let release = schedule.commit_deadline().unwrap();
+        assert_eq!(release, last + period * 4 - block);
+        schedule.prepared(release - Duration::from_millis(30), release);
+        // The release less that lead falls before the previous present returned.
+        assert!(release - period * 3 < last);
+        assert_eq!(schedule.render_start(), Some(last));
+        schedule.permission = true;
+        assert!(!schedule.ready(last - Duration::from_nanos(1)));
+        assert!(schedule.ready(last));
+    }
+
+    #[test]
+    fn locked_plan_counts_a_blocked_commit_when_the_latch_grows() {
+        let now = Instant::now();
+        let (mut schedule, period) = cap_30_on_120_hz(now);
+        schedule.held_commit = true;
+        let present = |schedule: &mut Schedule, block: u64| {
+            let release = schedule.commit_deadline().unwrap();
+            let commit = release + Duration::from_millis(block);
+            assert!(schedule.completed(release, commit, PresentOutcome::Presented));
+            commit
+        };
+        let first = present(&mut schedule, 1);
+        let vblank = first + Duration::from_millis(2);
+        let feedback = |schedule: &mut Schedule, frame: u64, refresh: u32| {
+            let vblank = vblank + period * refresh;
+            let shown = Shown {
+                frame,
+                vblank,
+                seq: 1 + u64::from(refresh),
+            };
+            schedule.presented_feedback(Some(period), None, Some(shown), vblank);
+        };
+        feedback(&mut schedule, 0, 0);
+        for frame in 1..8 {
+            present(&mut schedule, 1);
+            feedback(&mut schedule, u64::from(frame), frame * 4);
+        }
+        // Frame 8 misses its vblank, but its feedback arrives after frame 9 is
+        // out. Frame 9 blocks for 4 ms more than the others, still on time.
+        present(&mut schedule, 1);
+        let last = present(&mut schedule, 5);
+        feedback(&mut schedule, 8, 33);
+        let commit = schedule.commit_deadline().unwrap() + Duration::from_millis(1);
+        assert!(
+            commit - last >= period * 4 - period / 2,
+            "commit interval {:?}",
+            commit - last
+        );
+    }
+
+    #[test]
+    fn held_mode_change_keeps_the_native_block_out_of_the_new_interval() {
+        let now = Instant::now();
+        let (mut schedule, _) = cap_30_on_120_hz(now);
+        schedule.held_commit = true;
+        let block = Duration::from_millis(5);
+        let last = present_blocking_frames(&mut schedule, block);
+        let period = refresh_period(Some(180_000)).unwrap();
+        schedule.set_period(Some(period));
+        schedule.set_pacing(pacing(30, FpsMode::Cap, Some(180_000), None), true);
+        assert_eq!(
+            schedule.commit_deadline().unwrap() + block,
+            last + period * 6
+        );
     }
 
     fn present_held_frame(schedule: &mut Schedule, started: Instant, work: Duration) -> Instant {

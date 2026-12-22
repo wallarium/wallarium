@@ -165,6 +165,14 @@ pub(crate) fn plan(
     })
 }
 
+/// The vblank a commit made at `at` is expected to be shown at.
+fn predicted(at: Instant, anchor: Anchor, latch: Latch, period: Duration) -> Option<u64> {
+    let period_ns = i128::from(nanos(period).max(1));
+    let ahead = i128::from(signed_ns(at, anchor.vblank)) + i128::from(latch.estimate());
+    let periods = ((ahead + period_ns - 1) / period_ns).max(1);
+    Some(anchor.seq.saturating_add(u64::try_from(periods).ok()?))
+}
+
 /// A planned vblank on a particular clock.
 #[derive(Clone, Copy, Debug)]
 struct Target {
@@ -206,13 +214,20 @@ pub(crate) struct VblankLock {
 
 impl VblankLock {
     /// Forgets the vblank clock: a new divisor, period or surface. The time
-    /// from an attempt to its commit does not depend on that clock and stays.
+    /// from an attempt to its commit does not depend on that clock and stays
+    /// until [`Self::forget_work`].
     pub(crate) fn reset(&mut self) {
         *self = Self {
             work: self.work,
             works: self.works,
             ..Self::default()
         };
+    }
+
+    /// Forgets the work durations: attempts now start at another point of the frame.
+    pub(crate) fn forget_work(&mut self) {
+        self.work = [Duration::ZERO; WORK];
+        self.works = 0;
     }
 
     pub(crate) fn has_plan(&self) -> bool {
@@ -290,14 +305,27 @@ impl VblankLock {
             (Some(shown), Some(target)) => shown.max(target),
             (Some(shown), None) => shown,
             (None, Some(target)) => target,
-            (None, None) => {
-                let period_ns = i128::from(nanos(period).max(1));
-                let ahead =
-                    i128::from(signed_ns(newest.at, anchor.vblank)) + i128::from(latch.estimate());
-                let periods = ((ahead + period_ns - 1) / period_ns).max(1);
-                anchor.seq.saturating_add(u64::try_from(periods).ok()?)
-            }
+            (None, None) => predicted(newest.at, anchor, latch, period)?,
         })
+    }
+
+    /// Drops the plan of the newest frame if its commit came too late for it.
+    /// The next plan then counts from where the frame will be shown, without
+    /// waiting for its feedback.
+    pub(crate) fn void_missed_plan(&mut self, period: Duration) {
+        let (Some(anchor), Some(latch)) = (self.anchor, self.latch) else {
+            return;
+        };
+        if let Some(newest) = self
+            .commits
+            .iter_mut()
+            .flatten()
+            .max_by_key(|commit| commit.frame)
+            && let Some(target) = newest.target
+            && predicted(newest.at, anchor, latch, period).is_some_and(|seq| seq > target.seq)
+        {
+            newest.target = None;
+        }
     }
 
     /// When to start the next attempt for a steady n refreshes per frame on

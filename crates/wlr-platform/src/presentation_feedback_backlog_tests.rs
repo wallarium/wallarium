@@ -1,7 +1,7 @@
 use super::*;
 
 #[test]
-#[should_panic(expected = "committed before the pacing deadline")]
+#[should_panic(expected = "released before the pacing deadline")]
 fn simulation_rejects_a_presenter_that_commits_before_its_deadline() {
     simulate_with_presenter(
         "presenter ignores the deadline",
