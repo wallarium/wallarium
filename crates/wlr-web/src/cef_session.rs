@@ -1288,7 +1288,7 @@ impl CefInstance {
         // Only fixed trusted switch arrays vary; no authored input enters shell text.
         let gpu_flags = profile.flags();
         let launch = format!(
-            "ulimit -c 0 && exec /app/wlr-cef-helper {} --no-first-run --no-default-browser-check --disable-background-networking --disable-component-update --disable-extensions --disable-dev-shm-usage --lang=en-US \"$@\" 3<&0 4>&1 0</dev/null 1>/dev/null",
+            "ulimit -c 0 && exec /app/wlr-cef-helper {} --no-first-run --no-default-browser-check --disable-background-networking --disable-component-update --disable-extensions --disable-component-extensions-with-background-pages --disable-dev-shm-usage --lang=en-US \"$@\" 3<&0 4>&1 0</dev/null 1>/dev/null",
             gpu_flags.join(" ")
         );
         command
