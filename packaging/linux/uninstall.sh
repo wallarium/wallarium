@@ -123,7 +123,7 @@ remove "$opt"
 remove "$data_home/wallarium/runtime/cef158-$CEF_VERSION"
 # install.sh killed while it copied the browser runtime.
 remove "$data_home/wallarium/runtime/cef158-$CEF_VERSION.partial"
-# The browser runtime of releases up to 0.1.0.
+# The browser runtime of releases before 0.1.0.
 remove "$data_home/wallarium/runtime/cef135-135.0.17"
 rmdir "$data_home/wallarium/runtime" 2>/dev/null || true
 

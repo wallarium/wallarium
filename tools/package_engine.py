@@ -625,7 +625,7 @@ def switch_release(loc, release, engine, files, systemd, out, watch, sleep, proc
             log(out, f"aborted: {reason}")
             return {"status": "aborted", "release": release, "reason": reason}
         if result not in ("success", ""):
-            # The manager refuses an orderly stop when it cannot prove its cleanup; up to 0.1.0 also while
+            # The manager refuses an orderly stop when it cannot prove its cleanup; before 0.1.0 also while
             # a wallpaper needed recovery. systemd has ended every process of the unit all the same, so
             # the old release is out of the way.
             log(out, f"note: the old release did not stop cleanly (result {result}); it is stopped, going on")
