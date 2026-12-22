@@ -16,7 +16,7 @@ import stat
 import subprocess
 import sys
 import time
-from contextlib import ExitStack
+from contextlib import ExitStack, suppress
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import package as pkg  # noqa: E402  (shared file helpers; package.py dispatches here)
@@ -228,7 +228,7 @@ def engine_status(engine, store, timeout=STATUS_TIMEOUT):
 
 
 def status_problem(value):
-    """Return the readiness failure, if any, from the new CLI's typed status."""
+    """Why this status is not that of a working manager; None when it is. Wallpapers do not count."""
     if not (isinstance(value, dict) and value.get("type") == "status"
             and isinstance(value.get("outputs"), list)):
         return f"expected a typed status with an outputs list, received {repr(value)[:400]}"
@@ -236,26 +236,50 @@ def status_problem(value):
     recovery = diagnostics.get("service_recovery") if isinstance(diagnostics, dict) else None
     if not (isinstance(recovery, dict) and recovery.get("automatic_supported") is True):
         return "service_recovery.automatic_supported is not true"
-
-    failed, pending = [], []
     for output in value["outputs"]:
         if not (isinstance(output, dict) and isinstance(output.get("name"), str)
                 and isinstance(output.get("stage"), str) and isinstance(output.get("connected"), bool)
                 and isinstance(output.get("enabled"), bool) and "desired" in output):
             return "invalid output in typed manager status"
-        name, stage = output["name"], output["stage"]
-        if stage in ("failed", "recovery-required"):
-            failed.append(f"{name} ({stage})")
-        elif stage != "active" and output["connected"] and output["enabled"] and output["desired"] is not None:
-            pending.append(name)
-    if failed:
-        return "unhealthy outputs: " + ", ".join(sorted(failed))
-    if pending:
-        return "not active: " + ", ".join(sorted(pending))
     return None
 
 
+def failure_text(problem):
+    """One line for a problem {"code", "message"} of the manager status."""
+    message = problem.get("message") or ""
+    with suppress(ValueError, RecursionError, KeyError, IndexError, TypeError):
+        # A failed start is reported as the receipts of its processes; the last one tells the outcome.
+        message = str(json.loads(message)["receipts"][-1]["failure"])
+    lines = [line.strip() for line in message.splitlines() if line.strip()]
+    return lines[0][:300] if lines else str(problem.get("code"))
+
+
+def wallpaper_problems(value):
+    """(failed, starting) lines of a valid status: the enabled wallpapers of connected monitors that are not shown.
+
+    A failed one has a reason and does not start by itself; a starting one may still appear.
+    """
+    failed, starting = [], []
+    last_error = value.get("last_error") or {}
+    start_error = last_error if last_error.get("code") in ("restore-failed", "launch-failed") else None
+    for output in value["outputs"]:
+        if output["stage"] == "active" or not (output["connected"] and output["enabled"] and output["desired"]):
+            continue
+        name = f"{output['name']}: {output['desired'].get('project')}"
+        problem = output.get("recovery") or output.get("last_failure") or start_error
+        if output["stage"] in ("stopped", "failed", "recovery-required") and not output.get("transition") and problem:
+            failed.append(f"{name}: {failure_text(problem)}")
+        else:
+            starting.append(f"{name}: still {output['stage']}")
+    return failed, starting
+
+
 def wait_for_manager(systemd, engine, store, protocol, seconds, sleep, proc, status, read_hello):
+    """Wait for the new manager and then for its wallpapers: (pid, outputs, warnings, reason).
+
+    The release is up when its manager works. A wallpaper that does not start is a warning, and one
+    that has failed for good is not waited for. `reason` tells why the manager is not up.
+    """
     deadline = time.monotonic() + seconds
 
     def timeout(limit=90):
@@ -265,12 +289,13 @@ def wait_for_manager(systemd, engine, store, protocol, seconds, sleep, proc, sta
         return min(limit, remaining)
 
     reason = "unit state: wait budget exhausted"
+    ready = None
     while time.monotonic() < deadline:
         condition = "unit state"
         try:
             state = systemd.show("ActiveState", timeout())
             if state in ("failed", "inactive"):
-                return None, None, f"unit is {state}"
+                return None, None, [], f"unit is {state}"
             require(state == "active", f"expected active, received {state!r}")
 
             condition = "main process"
@@ -306,20 +331,26 @@ def wait_for_manager(systemd, engine, store, protocol, seconds, sleep, proc, sta
             condition = "unit state"
             state = systemd.show("ActiveState", timeout())
             if state in ("failed", "inactive"):
-                return None, None, f"unit is {state}"
+                return None, None, [], f"unit is {state}"
             require(state == "active", f"expected active, received {state!r}")
             condition = "main process"
             current_pid = systemd.show("MainPID", timeout())
             require(current_pid == pid and os.path.samefile(exe, engine),
                     f"main process changed during readiness checks (MainPID {current_pid!r})")
-            return int(pid), value["outputs"], None
+            failed, starting = wallpaper_problems(value)
+            ready = int(pid), value["outputs"], failed + starting, None
+            if not starting:
+                return ready
         except (PackageError, OSError, subprocess.TimeoutExpired) as error:
             reason = f"{condition}: {error}"
+            # A check cut short by the end of the budget says nothing about a manager that worked.
+            if time.monotonic() < deadline:
+                ready = None
 
         remaining = deadline - time.monotonic()
         if remaining > 0:
             sleep(min(1, remaining))
-    return None, None, reason
+    return ready or (None, None, [], reason)
 
 
 # ---------------------------------------------------------------- release
@@ -376,8 +407,12 @@ def read_pending_install(path):
         raise PackageError(f"invalid pending engine install receipt {path}: {error}; remove it by hand") from error
 
 
-def plan(loc, release, out, cef_runtime=None, target_dir=None, *, completing=False):
-    """Everything engine-install would write, computed without changing anything."""
+def plan(loc, release, out, cef_runtime=None, target_dir=None, *, completing=False, starting=False):
+    """Everything engine-install would write, computed without changing anything.
+
+    The installed release is refused when there is nothing to do: no changed file, no interrupted
+    install to complete and no stopped service to start.
+    """
     first_install = not os.path.lexists(loc["launcher"])
     old_launcher, old_release = None, None
     old_engine = "none (first install)"
@@ -407,7 +442,7 @@ def plan(loc, release, out, cef_runtime=None, target_dir=None, *, completing=Fal
         (loc["install"], install, record, install_mode or 0o600),
     ]
     same_release = old_release == release
-    if same_release and not completing:
+    if same_release and not completing and not starting:
         require(any(before != after for _, before, after, _ in files),
                 f"{release} is already the installed release")
     lines = [f"engine-install {release}:",
@@ -514,10 +549,10 @@ def install(release, environ=None, systemctl=None, watch=DEFAULT_WATCH, dry_run=
         require(not os.path.lexists(release), f"release already exists: {release}")
         for name in ENGINE_BINARIES:
             pkg.check_elf(target_dir + "/" + name, "built binary")
-    old_release, engine, templates, files = plan(loc, release, out, cef_runtime, target_dir,
-                                                completing=completing)
-    first_install = old_release is None
     systemd = Systemd(systemctl)
+    old_release, engine, templates, files = plan(loc, release, out, cef_runtime, target_dir, completing=completing,
+                                                starting=start and systemd.active() != "active")
+    first_install = old_release is None
     if first_install:
         state = systemd.active()
         require(state in ("inactive", "failed", ""),
@@ -548,13 +583,14 @@ def switch_release(loc, release, engine, files, systemd, out, watch, sleep, proc
         log(out, f"stopping {UNIT} (old launcher)")
         systemd.run("stop", UNIT, check=False)
         state, result = systemd.active(), systemd.show("Result")
-        if state == "active" or result not in ("success", ""):
-            systemd.run("reset-failed", UNIT, check=False)
-            restarted = systemd.run("start", UNIT, check=False)
-            outcome = "old release restarted" if restarted.returncode == 0 else "old release restart failed"
-            reason = f"unclean stop (state {state}, result {result}); {outcome}, nothing switched"
+        if state not in ("inactive", "failed"):
+            reason = f"{UNIT} did not stop (state {state}, result {result}); nothing switched"
             log(out, f"aborted: {reason}")
             return {"status": "aborted", "release": release, "reason": reason}
+        if result not in ("success", ""):
+            # The manager refuses an orderly stop while a wallpaper needs recovery. systemd has ended
+            # every process of the unit all the same, so the old release is out of the way.
+            log(out, f"note: the old release did not stop cleanly (result {result}); it is stopped, going on")
     before = set_aside_files(loc)
     # Check for an external start before replacing the installation files (audit C5).
     state = systemd.active()
@@ -585,8 +621,8 @@ def switch_release(loc, release, engine, files, systemd, out, watch, sleep, proc
     except (OSError, subprocess.TimeoutExpired) as error:
         reason = f"systemctl start: {error}"
     else:
-        pid, outputs, reason = wait_for_manager(systemd, engine, loc["store"], protocol,
-                                                watch, sleep, proc, status, hello)
+        pid, outputs, warnings, reason = wait_for_manager(systemd, engine, loc["store"], protocol,
+                                                          watch, sleep, proc, status, hello)
         if reason is not None and started.returncode != 0:
             reason += f"; systemctl start exited {started.returncode}: {started.stderr.strip()[-400:]}"
     if reason is not None:
@@ -611,7 +647,7 @@ def switch_release(loc, release, engine, files, systemd, out, watch, sleep, proc
     else:
         log(out, "set aside: none")
     return {"status": "installed", "release": release, "pid": pid, "engine": engine,
-            "control_protocol": protocol, "outputs": outputs, "set_aside": set_aside}
+            "control_protocol": protocol, "outputs": outputs, "warnings": warnings, "set_aside": set_aside}
 
 
 # ---------------------------------------------------------------- CLI
@@ -645,6 +681,8 @@ def run(args):
     except (PackageError, OSError, UnicodeError, subprocess.TimeoutExpired) as error:
         print(f"package: {error}", file=sys.stderr)
         return 1
+    for warning in result.get("warnings", ()):
+        print(f"warning: this wallpaper is not shown: {warning}", file=sys.stderr)
     print(json.dumps(result, sort_keys=True))
     return 0 if result["status"] in ("installed", "dry-run", "installed-not-started") else 3
 

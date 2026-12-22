@@ -375,9 +375,6 @@ set -- engine-install --release-dir "$release"
 if ! "$python" -I -B "$installer" "$@" 2>"$work/engine.err"; then
 	if [ "$previous" = "$release" ] && grep -q 'is already the installed release' "$work/engine.err"; then
 		say "engine: release $release_id is already installed"
-		if [ "$engine_start" = 1 ] && ! "$sysctl" --user is-active --quiet "$UNIT"; then
-			"$sysctl" --user start "$UNIT" || die "systemctl --user start $UNIT failed; see journalctl --user -u $UNIT -b"
-		fi
 	else
 		cat "$work/engine.err" >&2
 		die "engine-install failed"
@@ -415,8 +412,10 @@ if command -v gnome-shell >/dev/null 2>&1; then
 	fi
 fi
 
-# Keep this release and the one it replaced.
+# Keep this release and the one it replaced. Installing the same release again replaces nothing, and
+# which of the others came before it is not known then: they stay until the next update.
 for dir in "$releases"/*; do
+	[ "$previous" != "$release" ] || break
 	{ [ -d "$dir" ] && [ -f "$dir/release-info.json" ]; } || continue
 	{ [ "$dir" = "$release" ] || [ "$dir" = "$previous" ]; } && continue
 	rm -rf "$dir"
@@ -448,4 +447,9 @@ if [ -n "$gnome" ]; then
 fi
 say "Choose wallpapers in Wallarium from the applications menu (wallarium-picker)."
 say "Remove: ./uninstall.sh"
+# Wallpapers that did not start with the new release; the installation itself is complete.
+if grep '^warning: ' "$work/engine.err" >&2; then
+	[ -z "$notes" ] || printf 'The system check found this before the installation:%s\n' "$notes" >&2
+	say "Choose another wallpaper in Wallarium, or start this one again there once the cause is gone."
+fi
 case ":$PATH:" in *":$bin_dir:"*) ;; *) warn "$bin_dir is not in PATH; add it to run wallarium-session, wallarium-picker and wallarium-tray by name" ;; esac

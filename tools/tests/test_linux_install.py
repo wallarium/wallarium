@@ -145,6 +145,19 @@ class LinuxInstall(unittest.TestCase):
         self.assertEqual(purged.returncode, 0, purged.stdout + purged.stderr)
         self.assertFalse((self.home / ".config/wallarium").exists())
 
+    def test_the_replaced_release_is_kept_also_when_installing_again(self):
+        releases = self.home / ".local/opt/wallarium/releases"
+        older, old = releases / "0.0.0-older", releases / "0.0.0-old"
+        self.assertEqual(self.install().returncode, 0)
+        for path in (older, old):
+            shutil.copytree(releases / self.release_id, path)
+        launcher = self.home / ".local/bin/wallarium-session"
+        launcher.write_text(launcher.read_text().replace(self.release_id, old.name))
+        for _ in range(2):
+            done = self.install()
+            self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+            self.assertEqual({path.name for path in releases.iterdir()}, {self.release_id, old.name})
+
     def test_the_installation_is_writable_only_by_its_owner_under_umask_002(self):
         def writable():
             top = self.home / ".local"

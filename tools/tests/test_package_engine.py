@@ -11,7 +11,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 from unittest.mock import patch
 
 TOOLS = Path(__file__).resolve().parents[1]
@@ -29,13 +29,13 @@ def built(binary):
     return elf_with_needed(["libc.so.6"], payload=b"built " + binary.encode() + loaded)
 
 
-def output_status(name, stage, *, connected=True, enabled=True, assigned=True):
+def output_status(name, stage, *, connected=True, enabled=True, assigned=True, **fields):
     return {"name": name, "stage": stage, "connected": connected, "enabled": enabled,
-            "desired": {"output": name, "project": "/p/1"} if assigned else None}
+            "desired": {"output": name, "project": "/p/1"} if assigned else None, **fields}
 
 
-def status_reply(*outputs, automatic=True):
-    return {"type": "status", "outputs": list(outputs),
+def status_reply(*outputs, automatic=True, last_error=None):
+    return {"type": "status", "outputs": list(outputs), "last_error": last_error,
             "diagnostics": {"service_recovery": {"automatic_supported": automatic}}}
 
 
@@ -97,6 +97,9 @@ elif verb == "show":
         start(launcher_engine())
 elif verb == "stop":
     put("stopped-engine", launcher_engine())
+    if (state / "stop-hangs").exists():
+        put("active", "deactivating")
+        sys.exit(1)
     if (state / "stop-fails").exists():
         put("result", "exit-code")
         put("active", "failed")
@@ -365,12 +368,56 @@ class EngineInstall(InstallFixture):
         result, text = self.run_install(status=lambda *_: value)
         self.assertEqual(result["status"], "installed", text)
 
-    def test_failed_or_preparing_outputs_prevent_readiness(self):
-        for stage, reason in (("failed", "unhealthy outputs: DP-1 (failed)"),
-                              ("recovery-required", "unhealthy outputs: DP-1 (recovery-required)"),
-                              ("preparing", "not active: DP-1")):
-            with self.subTest(stage=stage):
-                self.assertEqual(engine.status_problem(status_reply(output_status("DP-1", stage))), reason)
+    def test_a_wallpaper_that_failed_for_good_is_a_warning_without_waiting(self):
+        gone = {"code": "restore-failed", "message": "project directory: No such file or directory (os error 2)"}
+        receipts = [{"failure": "first try"}, {"failure": "browser probe failed: CEF helper closed IPC\nmore"}]
+        browser = {"code": "activation-failed", "message": json.dumps({"failures": 2, "receipts": receipts})}
+        for value, reason in (
+                (status_reply(output_status("DP-1", "stopped"), last_error=gone), gone["message"]),
+                (status_reply(output_status("DP-1", "stopped", last_failure=browser)),
+                 "browser probe failed: CEF helper closed IPC"),
+                (status_reply(output_status("DP-1", "recovery-required", recovery={"code": "restart-blocked"})),
+                 "restart-blocked")):
+            with self.subTest(reason=reason):
+                self.assertIsNone(engine.status_problem(value))
+                self.assertEqual(engine.wallpaper_problems(value), ([f"DP-1: /p/1: {reason}"], []))
+        result, text = self.run_install(watch=45, status=lambda *_: value)
+        self.assertEqual(result["status"], "installed", text)
+        self.assertEqual(result["warnings"], ["DP-1: /p/1: restart-blocked"])
+        self.assertEqual(self.sleeps, [])
+        self.assertFalse(self.pending.exists())
+
+    def test_a_starting_wallpaper_is_waited_for(self):
+        restarting = output_status("DP-1", "stopped", transition="reconfiguring", last_failure={"code": "process-exited"})
+        replies = iter((status_reply(output_status("DP-1", "stopped")),
+                        status_reply(output_status("DP-1", "preparing")), status_reply(restarting),
+                        status_reply(output_status("DP-1", "active"))))
+        result, text = self.run_install(watch=30, status=lambda *_: next(replies))
+        self.assertEqual((result["status"], result["warnings"]), ("installed", []), text)
+        self.assertEqual(self.sleeps, [1, 1, 1])
+
+    def test_a_wallpaper_still_starting_at_the_end_of_the_wait_is_a_warning(self):
+        value = status_reply(output_status("DP-1", "preparing"))
+        result, text = self.run_install(watch=5, status=lambda *_: value)
+        self.assertEqual(result["status"], "installed", text)
+        self.assertEqual(self.sleeps, [1] * 5)
+        self.assertEqual(result["warnings"], ["DP-1: /p/1: still preparing"])
+
+    def test_a_manager_that_dies_while_a_wallpaper_starts_is_not_up(self):
+        def status(*_):
+            (self.fake / "active").write_text("failed")
+            return status_reply(output_status("DP-1", "preparing"))
+        result, text = self.run_install(watch=5, status=status)
+        self.assertEqual(result["status"], "not-up", text)
+        self.assertIn("unit is failed", result["reason"])
+
+    def test_warnings_go_to_stderr_and_the_command_succeeds(self):
+        result = {"status": "installed", "warnings": ["DP-1: /p/1: gone"]}
+        out, err = io.StringIO(), io.StringIO()
+        with patch.object(engine, "install", return_value=result), redirect_stdout(out), redirect_stderr(err):
+            self.assertEqual(engine.main(["engine-install", "--release-dir", str(self.new)]), 0)
+        self.assertEqual(err.getvalue(), "warning: this wallpaper is not shown: DP-1: /p/1: gone\n")
+        self.assertEqual(json.loads(out.getvalue()), result)
 
     def test_unattested_unit_is_not_ready_even_without_assignments(self):
         result, text = self.run_install(status=lambda *_: status_reply(automatic=False))
@@ -459,16 +506,24 @@ class EngineInstall(InstallFixture):
         self.assertIn(self.bin(self.new, "wallarium"), result["reason"])
         self.assertEqual(self.probes, [])
 
-    def test_unclean_stop_switches_nothing(self):
-        self.old_store.mkdir()
+    def test_an_unclean_stop_does_not_keep_the_old_release(self):
+        # The manager refuses quiesce while a wallpaper needs recovery; systemd then ends it itself.
         (self.fake / "stop-fails").touch()
         result, text = self.run_install()
+        self.assertEqual(result["status"], "installed", text)
+        self.assertIn("did not stop cleanly (result exit-code)", text)
+        self.assertEqual(self.calls()[-1]["launcher"], sha(self.launcher.read_bytes()))
+        self.assertIn(self.bin(self.new, "wallarium"), self.launcher.read_text())
+
+    def test_a_service_that_does_not_stop_switches_nothing(self):
+        self.old_store.mkdir()
+        (self.fake / "stop-hangs").touch()
+        result, text = self.run_install()
         self.assertEqual(result["status"], "aborted", text)
-        self.assertIn("unclean stop", result["reason"])
+        self.assertIn("did not stop (state deactivating", result["reason"])
         for path, data in self.original.items():
             self.assertEqual(path.read_bytes(), data, path)
-        self.assertEqual(self.calls()[-1]["verb"], "start")
-        self.assertEqual(self.calls()[-1]["launcher"], sha(self.original[self.launcher]))
+        self.assertNotIn("start", [call["verb"] for call in self.calls()])
         self.assertTrue(self.old_store.is_dir())
         self.assertFalse(self.pending.exists())
 
@@ -609,6 +664,22 @@ class EngineInstall(InstallFixture):
         with self.assertRaisesRegex(engine.PackageError, "already the installed release"):
             self.run_install()
         self.assertEqual(self.calls(), [])
+
+    def test_a_stopped_service_of_the_same_release_is_started_and_checked(self):
+        self.assertEqual(self.run_install()[0]["status"], "installed")
+        with self.assertRaisesRegex(engine.PackageError, "already the installed release"):
+            self.run_install(start=True)
+        for path in self.proc.iterdir():
+            shutil.rmtree(path)
+        (self.fake / "active").write_text("failed")
+        result, text = self.run_install(start=True)
+        self.assertEqual(result["status"], "installed", text)
+        self.assertIn("reset-failed", [call["verb"] for call in self.calls()])
+        for path in self.proc.iterdir():
+            shutil.rmtree(path)
+        (self.fake / "active").write_text("inactive")
+        (self.fake / "start-fails").touch()
+        self.assertEqual(self.run_install(start=True)[0]["status"], "not-up")
 
     def test_same_release_with_incomplete_files_can_be_repaired_without_a_receipt(self):
         launcher, unit, record = self.new_release_files()
