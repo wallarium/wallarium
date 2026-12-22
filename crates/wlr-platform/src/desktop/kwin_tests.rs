@@ -11,6 +11,7 @@
 //! `wallarium` as a normal window in the desktop layer) on both;
 //! a bottom panel; two tiles that cover 96.9 % of DP-1; a small window on
 //! eDP-1; a fullscreen mpv on desktop `d2`; a minimized window and a tooltip.
+use super::super::kwin_script::{plugin_name, text, write_script};
 use super::super::shell_feed::{
     SNAPSHOT,
     fake::{Answer, CLIENT, FakeSessionBus, OWNER},
@@ -24,6 +25,8 @@ use crate::dbus::{Message, Writer};
 use serde_json::{Value, json};
 use std::{
     collections::BTreeMap,
+    fs,
+    os::unix::fs::MetadataExt,
     sync::{Arc, Mutex},
     thread,
     time::Duration,
@@ -233,7 +236,7 @@ fn desktop_kwin_refuses_malformed_or_oversized_snapshots() {
 #[test]
 fn desktop_kwin_script_names_this_connection_and_the_layout_interface() {
     assert_eq!(
-        plugin_name(":1.42").as_deref(),
+        plugin_name("layout", ":1.42").as_deref(),
         Some("wallarium-layout-1-42")
     );
     let long = format!(":{}", "1".repeat(65));
@@ -246,9 +249,9 @@ fn desktop_kwin_script_names_this_connection_and_the_layout_interface() {
         ":1 42",
         long.as_str(),
     ] {
-        assert_eq!(plugin_name(refused), None, "{refused:?}");
+        assert_eq!(plugin_name("layout", refused), None, "{refused:?}");
     }
-    let text = script(":1.42", "wallarium-layout-1-42");
+    let text = text(SCRIPT, ":1.42", "wallarium-layout-1-42");
     assert!(text.contains(r#"const PEER = ":1.42";"#));
     assert!(text.contains(r#"const PLUGIN = "wallarium-layout-1-42";"#));
     assert!(!text.contains("__PEER__") && !text.contains("__PLUGIN__"));
@@ -371,7 +374,7 @@ fn desktop_kwin_session_loads_the_script_and_trusts_only_kwin() {
     let (path, plugin, text) = scripts.lock().unwrap().loaded.clone().unwrap();
     assert_eq!(plugin, "wallarium-layout-1-7");
     assert_eq!(Path::new(&path), runtime.join(format!("{plugin}.js")));
-    assert_eq!(text, script(CLIENT, &plugin));
+    assert_eq!(text, kwin_script::text(SCRIPT, CLIENT, &plugin));
     assert_eq!(
         bus.seen(|seen| seen.calls.clone()),
         ["Hello", "AddMatch", "GetNameOwner", "loadScript", "start"]

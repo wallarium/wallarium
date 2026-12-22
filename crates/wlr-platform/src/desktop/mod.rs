@@ -22,6 +22,8 @@ mod ipc;
 #[cfg(target_os = "linux")]
 mod kwin;
 #[cfg(target_os = "linux")]
+mod kwin_script;
+#[cfg(target_os = "linux")]
 mod niri;
 #[cfg(target_os = "linux")]
 mod reconnect;

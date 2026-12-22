@@ -77,7 +77,60 @@ pub(crate) struct Link<'c, 's> {
     queued: Vec<Message>,
 }
 
-impl Link<'_, '_> {
+impl<'c, 's> Link<'c, 's> {
+    pub(crate) fn new(connection: &'c mut Connection<'s>) -> Self {
+        Self {
+            connection,
+            queued: Vec::new(),
+        }
+    }
+
+    /// The next message, the ones that arrived during a call first.
+    pub(crate) fn next(&mut self, deadline: Option<Instant>) -> Result<Next, DesktopError> {
+        if self.queued.is_empty() {
+            return Ok(self.connection.next(deadline)?);
+        }
+        Ok(Next::Message(self.queued.remove(0)))
+    }
+
+    /// Subscribes to the signals `rule` matches; `None` on stop.
+    pub(crate) fn add_match(&mut self, rule: &str) -> Result<Option<()>, DesktopError> {
+        let Some(added) = self.call(BUS, BUS_PATH, BUS, "AddMatch", &[rule])? else {
+            return Ok(None);
+        };
+        if added.kind != METHOD_RETURN {
+            return Err(DesktopError::Message("AddMatch refused".into()));
+        }
+        Ok(Some(()))
+    }
+
+    /// Subscribes to owner changes of the well-known `name`
+    /// ([`owner_change`]) and returns its owner now (`Some(None)`: not on the
+    /// bus yet). `None` on stop.
+    pub(crate) fn watch_owner(
+        &mut self,
+        name: &str,
+    ) -> Result<Option<Option<String>>, DesktopError> {
+        // Subscribed before asking: no owner change falls between the two.
+        let rule = format!(
+            "type='signal',sender='{BUS}',path='{BUS_PATH}',interface='{BUS}',member='NameOwnerChanged',arg0='{name}'"
+        );
+        if self.add_match(&rule)?.is_none() {
+            return Ok(None);
+        }
+        let Some(reply) = self.call(BUS, BUS_PATH, BUS, "GetNameOwner", &[name])? else {
+            return Ok(None);
+        };
+        // An error is `NameHasNoOwner`.
+        if reply.kind != METHOD_RETURN {
+            return Ok(Some(None));
+        }
+        match reply.strings()?.as_slice() {
+            [unique] if !unique.is_empty() => Ok(Some(Some((*unique).to_owned()))),
+            _ => Err(DesktopError::Message("malformed GetNameOwner reply".into())),
+        }
+    }
+
     /// A method call whose reply is awaited; `None` on stop.
     pub(crate) fn call(
         &mut self,
@@ -112,6 +165,31 @@ impl Link<'_, '_> {
     }
 }
 
+/// Whether `message` is the `member` of `interface` on object `path`.
+pub(crate) fn is_member(message: &Message, path: &str, interface: &str, member: &str) -> bool {
+    message.path.as_deref() == Some(path)
+        && message.interface.as_deref() == Some(interface)
+        && message.member.as_deref() == Some(member)
+}
+
+/// The well-known name and its new owner (`None`: it left the bus) when
+/// `message` is the bus daemon's `NameOwnerChanged`.
+pub(crate) fn owner_change(
+    message: &Message,
+) -> Result<Option<(&str, Option<&str>)>, DesktopError> {
+    if message.kind != SIGNAL
+        || message.sender.as_deref() != Some(BUS)
+        || !is_member(message, BUS_PATH, BUS, "NameOwnerChanged")
+    {
+        return Ok(None);
+    }
+    let arguments = message.strings()?;
+    let [name, _, new] = arguments[..] else {
+        return Err(DesktopError::Message("malformed NameOwnerChanged".into()));
+    };
+    Ok(Some((name, (!new.is_empty()).then_some(new))))
+}
+
 /// One connection lifetime on the session bus at `bus`; `feed` builds the
 /// adapter's side from this connection's unique bus name. `Ok(false)` once
 /// `stop` is shut down.
@@ -127,10 +205,7 @@ pub(crate) fn session<F: Feed>(
         return Ok(false);
     };
     let mut feed = feed(unique)?;
-    let mut link = Link {
-        connection: &mut connection,
-        queued: Vec::new(),
-    };
+    let mut link = Link::new(&mut connection);
     let mut owner = None;
     let result = watch(&mut link, &mut feed, &mut owner, sink);
     feed.close(&mut link, owner.as_deref());
@@ -144,54 +219,34 @@ fn watch<F: Feed>(
     sink: &mut Sink<'_>,
 ) -> Result<bool, DesktopError> {
     let name = F::ADDRESS.name;
-    // Subscribed before asking: no owner change falls between the two.
-    let rule = format!(
-        "type='signal',sender='{BUS}',path='{BUS_PATH}',interface='{BUS}',member='NameOwnerChanged',arg0='{name}'"
-    );
-    let Some(added) = link.call(BUS, BUS_PATH, BUS, "AddMatch", &[&rule])? else {
+    // Without an owner the feed is not on the bus yet.
+    let Some(current) = link.watch_owner(name)? else {
         return Ok(false);
     };
-    if added.kind != METHOD_RETURN {
-        return Err(DesktopError::Message("AddMatch refused".into()));
-    }
-    let Some(reply) = link.call(BUS, BUS_PATH, BUS, "GetNameOwner", &[name])? else {
-        return Ok(false);
-    };
-    // An error (`NameHasNoOwner`): the feed is not on the bus yet.
-    if reply.kind == METHOD_RETURN {
-        match reply.strings()?.as_slice() {
-            [unique] if !unique.is_empty() => *owner = Some((*unique).to_owned()),
-            _ => return Err(DesktopError::Message("malformed GetNameOwner reply".into())),
-        }
-    }
+    *owner = current;
     let mut subscribed = false;
     // Until the first snapshot after a subscription: when to give up.
     let mut first_by = None;
     loop {
-        for message in std::mem::take(&mut link.queued) {
-            if handle(link.connection, feed, owner, sink, &message)? {
-                first_by = None;
-            }
-        }
         if !subscribed && let Some(owner) = owner.as_deref() {
             if feed.subscribe(link, owner)?.is_none() {
                 return Ok(false);
             }
             subscribed = true;
             first_by = Some(Instant::now() + FIRST_SNAPSHOT);
-            continue;
         }
-        if !link.queued.is_empty() {
-            continue;
-        }
-        match link.connection.next(first_by)? {
+        match link.next(first_by)? {
             Next::Stop => return Ok(false),
             Next::Timeout => {
                 return Err(DesktopError::Message(
                     format!("{name} sent no layout snapshot").into(),
                 ));
             }
-            Next::Message(message) => link.queued.push(message),
+            Next::Message(message) => {
+                if handle(link.connection, feed, owner, sink, &message)? {
+                    first_by = None;
+                }
+            }
         }
     }
 }
@@ -209,35 +264,22 @@ fn handle<F: Feed>(
         path,
         interface,
     } = F::ADDRESS;
-    let is = |path: &str, interface: &str, member: &str| {
-        message.path.as_deref() == Some(path)
-            && message.interface.as_deref() == Some(interface)
-            && message.member.as_deref() == Some(member)
-    };
-    if message.kind == SIGNAL
-        && message.sender.as_deref() == Some(BUS)
-        && is(BUS_PATH, BUS, "NameOwnerChanged")
-    {
-        let arguments = message.strings()?;
-        let [changed, _, new] = arguments[..] else {
-            return Err(DesktopError::Message("malformed NameOwnerChanged".into()));
-        };
+    if let Some((changed, new)) = owner_change(message)? {
         if changed != name {
             return Ok(false);
         }
         match owner {
-            Some(owner) if owner != new => {
+            Some(owner) if Some(owner.as_str()) != new => {
                 return Err(DesktopError::Message(
                     format!("{name} left the session bus").into(),
                 ));
             }
             Some(_) => {}
-            None if !new.is_empty() => *owner = Some(new.to_owned()),
-            None => {}
+            None => *owner = new.map(str::to_owned),
         }
         return Ok(false);
     }
-    if message.kind != METHOD_CALL || !is(path, interface, SNAPSHOT) {
+    if message.kind != METHOD_CALL || !is_member(message, path, interface, SNAPSHOT) {
         return Ok(false);
     }
     sink.events(1);
