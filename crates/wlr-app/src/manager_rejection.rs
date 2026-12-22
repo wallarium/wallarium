@@ -336,11 +336,7 @@ pub(super) fn process_changes(
 }
 
 fn bounded_message(reason: &str) -> String {
-    let mut end = reason.len().min(MESSAGE_BYTES);
-    while !reason.is_char_boundary(end) {
-        end -= 1;
-    }
-    reason[..end].to_owned()
+    crate::manager::bounded_text(reason, MESSAGE_BYTES)
 }
 
 impl Server {

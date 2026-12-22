@@ -2116,8 +2116,10 @@ impl Worker {
         }
         diagnostic.push_str("; first_error=");
         diagnostic.push_str(self.error.as_deref().unwrap_or("none"));
-        // At most 1024 Unicode scalars keeps saved failures within 4096 bytes.
-        diagnostic.chars().take(1024).collect()
+        crate::manager::bounded_text(
+            &diagnostic,
+            wlr_control::protocol::MAX_PROBLEM_MESSAGE_BYTES,
+        )
     }
 
     fn failure<'a>(&'a self, code: ProblemCode, reason: &'a str) -> (ProblemCode, Cow<'a, str>) {
@@ -3404,7 +3406,9 @@ fn bounded(error: &anyhow::Error) -> String {
 }
 
 fn bounded_reason(reason: &str) -> String {
-    reason.chars().take(2048).collect()
+    /// Holds a worker's whole reason (`manager::wire_reason`) with its context.
+    const REASON_BYTES: usize = 2048;
+    crate::manager::bounded_text(reason, REASON_BYTES)
 }
 
 #[cfg(test)]
@@ -4810,11 +4814,11 @@ impl Server {
                     continue;
                 }
                 let ticket = self.state.begin(assignment.clone(), Instant::now())?;
-                if let Some(history) = self.recovery.history(&assignment.output) {
+                if let Some(reason) = self.recovery.last_failure(&assignment.output) {
                     self.state.failed(
                         &assignment.output,
                         wlr_control::protocol::ProblemCode::ProcessExited,
-                        &history,
+                        &reason,
                     )?;
                 }
                 if let Err(error) = self.spawn_output_candidate(&assignment, ticket) {

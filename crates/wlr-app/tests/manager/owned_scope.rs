@@ -637,7 +637,7 @@ fn recovery_contract_one_plan_uses_current_desired_preserves_history_and_barrier
     old_web.root_created = true;
     old_web.root_reaped = true;
     old_web.authorized = true;
-    old_web.close("old unfenced Web has no external-scope proof", now);
+    old_web.close(Some("old unfenced Web has no external-scope proof"), now);
     fixture.server.recovery.generations.insert(99, old_web);
     assert!(
         fixture.server.validate_recovery(&planned).is_err(),
@@ -687,7 +687,7 @@ fn recovery_contract_broken_control_still_reaps_and_audio_ack_is_separate() {
     owner.root_created = true;
     owner.authorized = true;
     owner.audio = AudioOwnership::Submitted(42);
-    owner.close("first actual failure", Instant::now());
+    owner.close(Some("first actual failure"), Instant::now());
     fixture.server.recovery.generations.insert(request, owner);
     // Malformed transport input prevents events() from reaching try_wait().
     peer.write_all(b"not-json\n").unwrap();
@@ -1573,10 +1573,10 @@ fn recovery_revision_r4_quiesce_commits_both_scope_receipts_in_one_revision() {
     let document: Value = serde_json::from_slice(&durable).unwrap();
     assert_eq!(document["runtime_active"], false);
     for name in ["A", "B"] {
-        let history: Value =
-            serde_json::from_str(document["failures"][name]["message"].as_str().unwrap()).unwrap();
-        assert!(history["receipts"][0]["clean_receipt"].is_null());
-        assert_eq!(history["receipts"][0]["root_exit"]["kind"], "signal");
+        assert!(document["failures"][name]["message"].is_string());
+        let receipt = &fixture.server.recovery.episodes[name].history[0];
+        assert!(receipt["clean_receipt"].is_null());
+        assert_eq!(receipt["root_exit"]["kind"], "signal");
     }
     drop(peers);
 }
@@ -1990,7 +1990,7 @@ fn group_candidate_failure_stays_out_of_the_group_restart_episode() {
     assert!(!pair.scopes.join("worker-901").exists());
     let recovery = pair.recovery();
     assert!(!recovery.episodes.contains_key(GROUP_KEY));
-    assert!(recovery.history(GROUP_KEY).is_none());
+    assert!(recovery.last_failure(GROUP_KEY).is_none());
     assert!(recovery.restart_status(GROUP_KEY, "p".into()).is_none());
     // Its receipt is history of that generation.
     let receipt = recovery
@@ -2080,8 +2080,14 @@ fn group_takeover_hands_the_episode_to_the_candidate_and_retires_the_old_as_hist
     let recovery = pair.recovery();
     assert!(!recovery.has_generation(CANDIDATE.request));
     assert!(recovery.restart_ready_generation(GROUP_KEY, CANDIDATE.request));
-    let history: Value = serde_json::from_str(&recovery.history(GROUP_KEY).unwrap()).unwrap();
-    assert_eq!(history["receipts"][0]["request"], CANDIDATE.request);
+    assert_eq!(
+        recovery.last_failure(GROUP_KEY).as_deref(),
+        Some("new generation crashed")
+    );
+    assert_eq!(
+        recovery.episodes[GROUP_KEY].history[0]["request"],
+        CANDIDATE.request
+    );
     drop(peer);
 }
 
@@ -2105,8 +2111,7 @@ fn group_generation_restart_readiness_is_per_generation() {
     assert!(recovery.restart_ready_generation(GROUP_KEY, RUNNING.request));
     assert!(!recovery.restart_ready_generation(GROUP_KEY, CANDIDATE.request));
     assert_eq!(
-        serde_json::from_str::<Value>(&recovery.history(GROUP_KEY).unwrap()).unwrap()["receipts"]
-            [0]["request"],
+        recovery.episodes[GROUP_KEY].history[0]["request"],
         RUNNING.request
     );
     drop(peer);
