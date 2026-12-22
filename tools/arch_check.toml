@@ -18,7 +18,7 @@ wlr-audio = []
 wlr-content = ["wlr-cpu", "wlr-script-protocol"]
 wlr-control = ["wlr-process"]
 wlr-cpu = []
-wlr-gui = ["wlr-control", "wlr-host-env"]
+wlr-gui = ["wlr-control", "wlr-host-env", "wlr-platform"]
 wlr-host-env = []
 wlr-platform = ["wlr-control"]
 wlr-process = []
@@ -127,13 +127,6 @@ path = "crates/wlr-app/src/capture_text.rs"
 reason = "Text capture polls for worker messages and child retirement."
 debt = "manager-wait-poll-sleep"
 count = 3
-
-[[exception]]
-check = "sleep"
-path = "crates/wlr-app/src/display_hold.rs"
-reason = "False positives from the #[cfg(all(test, unix))] test module, which the check does not strip."
-debt = "none"
-count = 2
 
 [[exception]]
 check = "sleep"
@@ -652,3 +645,10 @@ path = "crates/wlr-web/src/cef_session.rs"
 reason = "CEF session constructors initialize a test-only injected fault field."
 debt = "architecture-test-seams-in-production-types"
 count = 3
+
+[[exception]]
+check = "sleep"
+path = "crates/wlr-platform/src/display_hold.rs"
+reason = "Limits reconnects to a compositor that crashes right after every start; the thread has nothing else to do."
+debt = "none"
+count = 1

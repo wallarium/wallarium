@@ -35,6 +35,11 @@ const KWIN_MARKER: &str = "org_kde_plasma_shell";
 #[cfg(target_os = "linux")]
 const FOREIGN_TOPLEVEL: &str = "zwlr_foreign_toplevel_manager_v1";
 
+/// Protocol global that announces the session lock (decision
+/// `platform/hyprland-lock-notify`).
+#[cfg(target_os = "linux")]
+const LOCK_NOTIFY: &str = "hyprland_lock_notifier_v1";
+
 /// Namespace of the background surface outside KWin. User layer rules (niri
 /// `layer-rule`, for example) match on it, so it does not change.
 const DEFAULT_NAMESPACE: &str = "wallarium";
@@ -140,6 +145,9 @@ pub struct CompositorDetection {
     /// The registry advertised `zwlr_foreign_toplevel_manager_v1` version 2
     /// or later (false when it was not read).
     pub foreign_toplevel: bool,
+    /// The registry advertised `hyprland_lock_notifier_v1` (false when it was
+    /// not read).
+    pub lock_notify: bool,
 }
 
 /// Profile of the compositor for a reader without its own connection: the
@@ -152,9 +160,9 @@ pub fn detect_compositor(timeout: Duration) -> CompositorDetection {
         return x11_detection(probe_compositor(timeout));
     }
     let probe = probe_registry(timeout);
-    let foreign_toplevel = probe
-        .as_ref()
-        .is_ok_and(|registry| registry.foreign_toplevel);
+    let (foreign_toplevel, lock_notify) = probe.as_ref().map_or((false, false), |registry| {
+        (registry.foreign_toplevel, registry.lock_notify)
+    });
     let probe = probe.map(|registry| registry.profile);
     let current_desktop = probe
         .is_err()
@@ -162,6 +170,7 @@ pub fn detect_compositor(timeout: Duration) -> CompositorDetection {
         .flatten();
     CompositorDetection {
         foreign_toplevel,
+        lock_notify,
         ..resolve(probe, current_desktop.as_deref())
     }
 }
@@ -171,6 +180,7 @@ pub fn detect_compositor(timeout: Duration) -> CompositorDetection {
 struct Registry {
     profile: CompositorProfile,
     foreign_toplevel: bool,
+    lock_notify: bool,
 }
 
 /// An X11 session is X11 whatever the probe said; the probe only explains a
@@ -182,6 +192,7 @@ fn x11_detection(probe: Result<CompositorProfile, ProbeError>) -> CompositorDete
         source: ProfileSource::X11Display,
         probe_error: probe.err(),
         foreign_toplevel: false,
+        lock_notify: false,
     }
 }
 
@@ -196,12 +207,14 @@ fn resolve(
             source: ProfileSource::Registry,
             probe_error: None,
             foreign_toplevel: false,
+            lock_notify: false,
         },
         Err(error) => CompositorDetection {
             profile: CompositorProfile::from_current_desktop(current_desktop.unwrap_or_default()),
             source: ProfileSource::CurrentDesktop,
             probe_error: Some(error),
             foreign_toplevel: false,
+            lock_notify: false,
         },
     }
 }
@@ -253,6 +266,7 @@ fn probe_registry(timeout: Duration) -> Result<Registry, ProbeError> {
         return probe_x11(timeout).map(|profile| Registry {
             profile,
             foreign_toplevel: false,
+            lock_notify: false,
         });
     }
     let deadline = Instant::now() + timeout;
@@ -285,6 +299,7 @@ fn probe_registry(timeout: Duration) -> Result<Registry, ProbeError> {
             CompositorProfile::Generic
         },
         foreign_toplevel: state.foreign_toplevel,
+        lock_notify: state.lock_notify,
     })
 }
 
@@ -302,6 +317,7 @@ fn probe_x11(timeout: Duration) -> Result<CompositorProfile, ProbeError> {
 struct Probe {
     kwin: bool,
     foreign_toplevel: bool,
+    lock_notify: bool,
     complete: bool,
 }
 
@@ -322,6 +338,7 @@ impl Dispatch<wl_registry::WlRegistry, ()> for Probe {
             state.kwin |=
                 CompositorProfile::from_globals([interface.as_str()]) == CompositorProfile::KWin;
             state.foreign_toplevel |= interface == FOREIGN_TOPLEVEL && version >= 2;
+            state.lock_notify |= interface == LOCK_NOTIFY;
         }
     }
 }

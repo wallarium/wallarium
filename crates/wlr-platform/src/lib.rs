@@ -25,6 +25,7 @@ pub mod dbus;
 pub mod desktop;
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 mod desktop_stacking;
+mod display_hold;
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 mod frame_requests;
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
@@ -49,6 +50,8 @@ mod outputs;
 mod platform;
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 mod schedule;
+#[cfg(unix)]
+mod session_lock;
 #[cfg(feature = "sim")]
 pub mod sim;
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
@@ -60,6 +63,8 @@ mod vblank;
 mod visual;
 mod wake;
 #[cfg(target_os = "linux")]
+mod wayland_watch;
+#[cfg(target_os = "linux")]
 mod x11;
 #[cfg(target_os = "linux")]
 mod x11_desktop;
@@ -69,6 +74,7 @@ pub use compositor::{
     probe_compositor,
 };
 pub use desktop_stacking::{DesktopManager, DesktopStacking, StackingRule, StackingWarning};
+pub use display_hold::{DisplayHoldError, hold_display};
 pub use frame_stats::{FrameSource, FrameStats};
 pub use idle::{IdleMonitor, IdleSnapshot};
 pub use native::NativeTarget;
@@ -89,6 +95,8 @@ pub use platform::{MeasurementSession, run_with_measurement};
 pub use toplevels::watch_toplevels;
 pub use toplevels::{MAX_TOPLEVELS, Toplevel, ToplevelError, ToplevelLayout};
 
+#[cfg(unix)]
+pub use session_lock::{SessionLockError, watch_session_lock};
 pub use surface_input::{
     PointerCancelReason, PointerPolicy, SurfaceInputEvent, SurfaceInputGeometry,
     SurfaceInputIdentity, SurfacePointerEvent, SurfacePointerKind,

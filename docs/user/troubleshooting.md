@@ -37,7 +37,11 @@ the picker, the tray and the service must come from the same release.
 - **Nothing on any monitor on GNOME.** GNOME has no layer-shell, so Wallarium cannot draw a desktop
   background there.
 - **The wallpaper is hidden behind another background.** Close other wallpaper programs (`swaybg`,
-  `hyprpaper`, `swww`, Waywallen, linux-wallpaperengine): they use the same background layer.
+  `hyprpaper`, `swww`, Waywallen, linux-wallpaperengine): they use the same background layer. On
+  Sway, `swaybg` comes from the `output * bg ...` line of the default config; remove that line.
+- **The wallpaper is gone after logging out and in again.** The service still runs for the previous
+  session. Start it with `wallarium-session session` in the compositor's autostart, as shown in
+  [Start with your session](install.md#start-with-your-session).
 - **The monitor shows "waiting for monitor".** The assignment is for a monitor name that is not
   connected. Monitor names come from the compositor (`niri msg outputs`, `hyprctl monitors`,
   `swaymsg -t get_outputs`).
@@ -106,9 +110,15 @@ works without the tray.
 
 ## Fullscreen pause does not work on Hyprland or Sway
 
-The service needs the compositor's IPC socket in its environment. Start it with
-`systemctl --user import-environment HYPRLAND_INSTANCE_SIGNATURE` (Hyprland) or
-`SWAYSOCK` (Sway) before `wallarium-session start`, as shown in
+The service needs the compositor's IPC socket in its environment. `wallarium-session` passes it on
+when the compositor itself runs it; a service started in another way, for example with
+`systemctl --user start` or over SSH, does not have it. Use the autostart lines in
+[Start with your session](install.md#start-with-your-session), or run `wallarium-session session &`
+once in a terminal of that session.
+
+## The old background flashes when the wallpaper changes on Hyprland
+
+Hyprland fades new backgrounds in. Add the layer rule from
 [Start with your session](install.md#start-with-your-session).
 
 ## The wrong GPU is used

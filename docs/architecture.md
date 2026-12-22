@@ -106,8 +106,9 @@ FFmpeg не линкует.
   `wlr-video` и `wlr-app` на Unix, `wlr-web` на Linux и `wlr-control` на macOS.
   Потребители объявляют зависимость под `cfg` и возвращают `Unsupported`, если
   механизм недоступен.
-- `wlr-gui` зависит от `wlr-control` и `wlr-host-env`. С host его связывает только
-  протокол управления.
+- `wlr-gui` зависит от `wlr-control`, `wlr-host-env` и, только в Linux, от
+  `wlr-platform`: трей завершается вместе с дисплеем сеанса (`hold_display`). С host
+  его связывает только протокол управления.
 - Только host (`wlr-app`) знает обо всех компонентах показа и собирает их.
   `wlr-app` зависит от `wlr-audio`, `wlr-content`, `wlr-control`, `wlr-host-env`,
   `wlr-platform`, `wlr-process` (Unix), `wlr-render`, `wlr-script`,

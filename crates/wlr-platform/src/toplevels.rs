@@ -88,15 +88,12 @@ pub enum ToplevelError {
 #[cfg(target_os = "linux")]
 mod wayland {
     use super::{MAX_TOPLEVELS, Toplevel, ToplevelError, ToplevelLayout};
-    use smithay_client_toolkit::reexports::{
-        calloop::{EventLoop, Interest, Mode, PostAction, generic::Generic},
-        calloop_wayland_source::WaylandSource,
-        protocols_wlr::foreign_toplevel::v1::client::{
-            zwlr_foreign_toplevel_handle_v1::{self, ZwlrForeignToplevelHandleV1},
-            zwlr_foreign_toplevel_manager_v1::{self, ZwlrForeignToplevelManagerV1},
-        },
+    use smithay_client_toolkit::reexports::protocols_wlr::foreign_toplevel::v1::client::{
+        zwlr_foreign_toplevel_handle_v1::{self, ZwlrForeignToplevelHandleV1},
+        zwlr_foreign_toplevel_manager_v1::{self, ZwlrForeignToplevelManagerV1},
     };
     use std::collections::{BTreeMap, BTreeSet};
+    use std::ops::ControlFlow;
     use std::os::unix::net::UnixStream;
     use wayland_client::{
         Connection, Dispatch, Proxy, QueueHandle, event_created_child,
@@ -146,7 +143,6 @@ mod wayland {
 
     struct State {
         mirror: Mirror,
-        stopped: bool,
         finished: bool,
     }
 
@@ -193,39 +189,17 @@ mod wayland {
                     .collect(),
                 ..Mirror::default()
             },
-            stopped: false,
             finished: false,
         };
-        let mut events = EventLoop::<State>::try_new().map_err(io)?;
-        WaylandSource::new(connection.clone(), queue)
-            .insert(events.handle())
-            .map_err(|error| io(error.error))?;
-        let stop = stop.try_clone().map_err(io)?;
-        events
-            .handle()
-            .insert_source(
-                Generic::new(stop, Interest::READ, Mode::Level),
-                |_, _, state: &mut State| {
-                    state.stopped = true;
-                    Ok(PostAction::Remove)
-                },
-            )
-            .map_err(|error| io(error.error))?;
         // Connected: nothing is fullscreen until the list says so (an
         // output without a covering toplevel is unknown either way, so this
         // early picture claims nothing). Never a blocking roundtrip: only
         // the event loop below, which `stop` interrupts, waits.
         let mut published = state.mirror.layout();
         publish(&published);
-        loop {
-            events.dispatch(None, &mut state).map_err(io)?;
-            if state.stopped {
-                manager.stop();
-                let _ = connection.flush();
-                return Ok(());
-            }
+        crate::wayland_watch::run(&connection, queue, stop, &mut state, |state| {
             if state.finished {
-                return Err(ToplevelError::Finished);
+                return ControlFlow::Break(());
             }
             if std::mem::take(&mut state.mirror.changed) {
                 let layout = state.mirror.layout();
@@ -234,11 +208,15 @@ mod wayland {
                     published = layout;
                 }
             }
+            ControlFlow::Continue(())
+        })
+        .map_err(ToplevelError::Io)?;
+        if state.finished {
+            return Err(ToplevelError::Finished);
         }
-    }
-
-    fn io(error: impl Into<std::io::Error>) -> ToplevelError {
-        ToplevelError::Io(error.into())
+        manager.stop();
+        let _ = connection.flush();
+        Ok(())
     }
 
     impl Dispatch<wl_registry::WlRegistry, GlobalListContents> for State {
