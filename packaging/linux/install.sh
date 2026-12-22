@@ -6,16 +6,16 @@
 #   ~/.local/share/wallarium/install.json       paths the manager, picker and tray read
 #   ~/.local/share/plasma/wallpapers/...        wallpaper type for KDE Plasma
 #   ~/.local/share/gnome-shell/extensions/wallarium@wallarium.github.io   only where GNOME Shell is installed
-#   ~/.local/share/wallarium/runtime/cef135-*   browser runtime for Web wallpapers (unless --no-cef)
+#   ~/.local/share/wallarium/runtime/cef158-*   browser runtime for Web wallpapers (unless --no-cef)
 # Running it again, from this or a newer archive, updates the installation.
 set -eu
 # The engine runs programs only from directories nobody else can write to; Ubuntu's default umask is 002.
 umask 022
 
-CEF_VERSION=135.0.17
-CEF_DIST=cef_binary_135.0.17+gcbc1c5b+chromium-135.0.7049.52_linux64_minimal
-CEF_URL=https://cef-builds.spotifycdn.com/cef_binary_135.0.17%2Bgcbc1c5b%2Bchromium-135.0.7049.52_linux64_minimal.tar.bz2
-CEF_SHA256=24ac1980e62be7b1aea2c337d6bd4bc770dccd8b37e47c6db94b397f13ec4dc6
+CEF_VERSION=158.0.7
+CEF_DIST=cef_binary_158.0.7+g8900448+chromium-158.0.8127.108_linux64_minimal
+CEF_URL=https://cef-builds.spotifycdn.com/cef_binary_158.0.7%2Bg8900448%2Bchromium-158.0.8127.108_linux64_minimal.tar.bz2
+CEF_SHA256=c3000d1c405d083ecc8607908a1c211a1ea069c208a129de32d1fdf462381085
 CEF_MARKER=.wallarium-cef-sha256
 UNIT=wallarium.service
 GNOME_EXTENSION=wallarium@wallarium.github.io
@@ -69,7 +69,7 @@ config_home=${XDG_CONFIG_HOME:-}
 case $config_home in /*) ;; *) config_home=$HOME/.config ;; esac
 here=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd -P)
 releases=$HOME/.local/opt/wallarium/releases
-cef_dir=$data_home/wallarium/runtime/cef135-$CEF_VERSION
+cef_dir=$data_home/wallarium/runtime/cef158-$CEF_VERSION
 bin_dir=$HOME/.local/bin
 launcher=$bin_dir/wallarium-session
 
@@ -238,7 +238,7 @@ install_cef() {
 	archive=$cef_archive
 	if [ -z "$archive" ]; then
 		archive=$work/cef.tar.bz2
-		say "downloading CEF $CEF_VERSION (about 370 MB): $CEF_URL"
+		say "downloading CEF $CEF_VERSION (about 340 MB): $CEF_URL"
 		if command -v curl >/dev/null 2>&1; then
 			# A server that stops sending must not hold the installer for ever.
 			curl -fL --retry 3 --connect-timeout 30 --speed-limit 1024 --speed-time 60 -o "$archive" "$CEF_URL" || die "CEF download failed"
@@ -261,7 +261,7 @@ install_cef() {
 	mkdir -m 0700 "$stage" "$stage/locales"
 	# What CEF loads, flat and without symlinks. chrome-sandbox is left out: the engine confines
 	# CEF with bubblewrap.
-	for file in Release/libcef.so Release/libEGL.so Release/libGLESv2.so Release/libvk_swiftshader.so; do
+	for file in Release/libcef.so Release/libvk_swiftshader.so; do
 		cp "$from/$file" "$stage/" && chmod 0755 "$stage/$(basename "$file")"
 	done
 	for file in Release/v8_context_snapshot.bin Release/vk_swiftshader_icd.json Resources/icudtl.dat \
@@ -269,10 +269,10 @@ install_cef() {
 		LICENSE.txt CREDITS.html; do
 		cp "$from/$file" "$stage/" && chmod 0644 "$stage/$(basename "$file")"
 	done
-	# The upstream libraries carry about 1.3 GB of debug info; drop it when binutils is there.
+	# The upstream libraries carry about 1.2 GB of symbols; drop it when binutils is there.
 	if command -v strip >/dev/null 2>&1; then
-		for file in libcef.so libEGL.so libGLESv2.so libvk_swiftshader.so; do
-			strip --strip-debug "$stage/$file" || warn "strip --strip-debug $file failed; kept as it is"
+		for file in libcef.so libvk_swiftshader.so; do
+			strip --strip-unneeded "$stage/$file" || warn "strip --strip-unneeded $file failed; kept as it is"
 		done
 	fi
 	cp "$from"/Resources/locales/*.pak "$stage/locales/"

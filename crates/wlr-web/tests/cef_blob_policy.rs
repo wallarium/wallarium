@@ -4,7 +4,7 @@ use std::time::{Duration, Instant};
 use wlr_web::{CefConfig, CefInstance, CefLifetime, CefPoll, Viewport, WebAssets};
 
 #[test]
-#[ignore = "requires exact CEF135, user scope and sandbox; explicit WLR_CEF_RUNTIME"]
+#[ignore = "requires exact CEF158, user scope and sandbox; explicit WLR_CEF_RUNTIME"]
 fn blob_script_chain_completes_while_data_remote_eval_and_function_are_csp_blocked() {
     let runtime =
         PathBuf::from(std::env::var_os("WLR_CEF_RUNTIME").expect("explicit pinned runtime"));

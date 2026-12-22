@@ -350,16 +350,16 @@ class InstallFileTests(GuiFixture):
         (self.release / "bin").mkdir(exist_ok=True)
         for name in ("wlr-shader-worker", "wlr-script-worker", "wlr-cef-helper"):
             (self.release / "bin" / name).write_bytes(b"\x7fELF")
-        self.install(environ={"HOME": str(self.home)}, cef_runtime="/opt/cef135")
+        self.install(environ={"HOME": str(self.home)}, cef_runtime="/opt/cef158")
         record = self.install_json()
         self.assertEqual(record["workers"], {
             "shader": str(self.release / "bin/wlr-shader-worker"),
             "script": str(self.release / "bin/wlr-script-worker"),
             "cef_helper": str(self.release / "bin/wlr-cef-helper")})
-        self.assertEqual(record["cef_runtime"], "/opt/cef135")
+        self.assertEqual(record["cef_runtime"], "/opt/cef158")
         # A later install without --cef-runtime keeps the known runtime.
         self.install(environ={"HOME": str(self.home)})
-        self.assertEqual(self.install_json()["cef_runtime"], "/opt/cef135")
+        self.assertEqual(self.install_json()["cef_runtime"], "/opt/cef158")
         with self.assertRaises(package.PackageError):
             self.install(environ={"HOME": str(self.home)}, cef_runtime="relative/cef")
 

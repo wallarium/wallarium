@@ -30,7 +30,7 @@ from run import ASSETS, OUTPUTS, SERVICE, WORKSHOP, focus, niri, niri_pid, visib
 from ww import audio, profile
 from ww.process import CleanupError, Interrupted, Scopes, defer_interrupts, interrupted, userctl
 
-CEF = Path.home() / ".local/share/wallarium/runtime/cef135-135.0.17"
+CEF = Path.home() / ".local/share/wallarium/runtime/cef158-158.0.7"
 WAYWALLEN = Path.home() / ".local/opt/waywallen/squashfs-root/AppRun"
 DEFAULT_IDS = "1888636115,2282120494,2142532648,2866203962,3393721801,2068918000,1214148605,2239404078,1087188303"
 ORDER = {"A1": "rust", "B1": "ww", "B2": "ww", "A2": "rust"}

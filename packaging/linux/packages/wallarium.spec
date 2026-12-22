@@ -33,7 +33,7 @@ Requires: libxkbcommon-x11
 Requires: vulkan-loader
 Recommends: mesa-vulkan-drivers
 Recommends: pulseaudio-daemon
-Suggests: wallarium-cef135
+Suggests: wallarium-cef158
 
 %description
 Wallarium plays the scene, video and web wallpapers of a Wallpaper Engine
@@ -44,7 +44,7 @@ The package starts nothing by itself, with one exception: a Cinnamon, MATE or
 XFCE session on X11 starts the service at the next login, through
 /etc/xdg/autostart/wallarium.desktop.
 
-Web wallpapers need the browser runtime from the wallarium-cef135 package.
+Web wallpapers need the browser runtime from the wallarium-cef158 package.
 
 %install
 mkdir -p %{buildroot}

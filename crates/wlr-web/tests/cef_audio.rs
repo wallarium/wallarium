@@ -54,7 +54,7 @@ fn await_frame(
 }
 
 #[test]
-#[ignore = "requires exact CEF135, user scope and sandbox; explicit WLR_CEF_RUNTIME"]
+#[ignore = "requires exact CEF158, user scope and sandbox; explicit WLR_CEF_RUNTIME"]
 fn registered_renderer_listener_has_stereo_order_freshness_pause_and_generations() {
     let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/web/audio-listener");
     let assets = WebAssets::open(&fixture, "index.html").expect("authored fixture");
@@ -152,7 +152,7 @@ fn registered_renderer_listener_has_stereo_order_freshness_pause_and_generations
 }
 
 #[test]
-#[ignore = "requires exact CEF135/local audio capture, user scope and sandbox; explicit WLR_CEF_RUNTIME"]
+#[ignore = "requires exact CEF158/local audio capture, user scope and sandbox; explicit WLR_CEF_RUNTIME"]
 fn html_local_wav_produces_contiguous_normalized_stereo_pcm_through_cef() {
     let root = support::audio_playback("wlr-cef-local-audio");
     let assets = WebAssets::open(root.path(), "index.html").expect("rooted local audio fixture");
@@ -263,7 +263,7 @@ fn html_local_wav_produces_contiguous_normalized_stereo_pcm_through_cef() {
 }
 
 #[test]
-#[ignore = "requires exact CEF135/local audio capture, user scope and sandbox; explicit WLR_CEF_RUNTIME"]
+#[ignore = "requires exact CEF158/local audio capture, user scope and sandbox; explicit WLR_CEF_RUNTIME"]
 fn stalled_pcm_reader_fails_explicitly_and_stop_rejects_late_audio() {
     let root = support::audio_playback("wlr-cef-slow-pcm");
     let assets = WebAssets::open(root.path(), "index.html").expect("rooted assets");

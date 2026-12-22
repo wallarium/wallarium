@@ -78,7 +78,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         return Err(format!("expected authored CEF OnPaint red/green transition missing: red={red} green={green} paints={count}").into());
     }
     println!(
-        "PASS real CEF135 OnPaint BGRA stream, authored temporal colors, clean stop; paints={count}"
+        "PASS real CEF158 OnPaint BGRA stream, authored temporal colors, clean stop; paints={count}"
     );
     Ok(())
 }

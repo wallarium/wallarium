@@ -231,7 +231,7 @@ def main():
     parser.add_argument('--tags', default='A1,A2')
     parser.add_argument('--audio', choices=('null', 'real'), default='null')
     parser.add_argument('--cef-runtime', type=Path,
-                        default=Path.home() / '.local/share/wallarium/runtime/cef135-135.0.17')
+                        default=Path.home() / '.local/share/wallarium/runtime/cef158-158.0.7')
     parser.add_argument('--switch-workspaces', action='store_true')
     parser.add_argument('--service-running-ok', action='store_true')
     parser.add_argument('--smoke', action='store_true', help='one tag, measure 5 s, no checks, no PNG')

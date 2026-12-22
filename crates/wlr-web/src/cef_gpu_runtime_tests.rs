@@ -76,7 +76,7 @@ fn actual_projection_keeps_fixed_readonly_fd_identities_and_adjacent_loader() {
     )
     .unwrap();
     let (command, files) = fixture.project().unwrap();
-    assert_eq!(files.len(), 13);
+    assert_eq!(files.len(), 11);
     let args: Vec<_> = command.get_args().map(|a| a.to_str().unwrap()).collect();
     assert_eq!(&args[..2], ["--dir", "/runtime"]);
     assert_eq!(
@@ -171,7 +171,7 @@ fn actual_projection_refuses_missing_symlink_nonregular_oversize_and_bad_locales
     .unwrap();
     assert_eq!(
         fixture.project().unwrap().1.len(),
-        12,
+        10,
         "optional sandbox missing stays optional"
     );
     symlink(FILES[1], fixture.runtime.join("chrome-sandbox")).unwrap();
@@ -248,7 +248,7 @@ fn software_profile_projects_adjacent_loader_confined_to_bundled_swiftshader() {
             ("VK_LOADER_LAYERS_DISABLE", "~implicit~"),
         ]
     );
-    assert!(super::super::SOFTWARE_ICD.ends_with(FILES[9]));
+    assert!(super::super::SOFTWARE_ICD.ends_with(FILES[7]));
 }
 
 /// Without a trusted system loader the software renderer is a typed refusal whose

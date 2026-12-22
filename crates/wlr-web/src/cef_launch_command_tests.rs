@@ -27,8 +27,6 @@ impl Runtime {
             "chrome_100_percent.pak",
             "chrome_200_percent.pak",
             "v8_context_snapshot.bin",
-            "libEGL.so",
-            "libGLESv2.so",
             "libvk_swiftshader.so",
             "vk_swiftshader_icd.json",
         ] {
@@ -158,7 +156,7 @@ impl Expected<'_> {
                 "-p",
                 "MemorySwapMax=0",
                 "-p",
-                "TasksMax=128",
+                "TasksMax=192",
                 "-p",
                 "OOMPolicy=stop",
                 "-p",
@@ -219,12 +217,7 @@ impl Expected<'_> {
             HELPER,
             "/app/wlr-cef-helper",
         ]));
-        for name in [
-            "libEGL.so",
-            "libGLESv2.so",
-            "libvk_swiftshader.so",
-            "vk_swiftshader_icd.json",
-        ] {
+        for name in ["libvk_swiftshader.so", "vk_swiftshader_icd.json"] {
             argv.push("--symlink".into());
             argv.push(format!("/runtime/{name}"));
             argv.push(format!("/app/{name}"));
@@ -415,7 +408,7 @@ fn launch_tmpfs_is_sized_for_the_view_ceiling() {
         assert_eq!(after("--size"), [tmp_bytes, "16777216"], "{argv:?}");
         let properties = after("-p");
         assert!(properties.contains(&memory_max), "{properties:?}");
-        assert!(properties.contains(&"TasksMax=128"), "{properties:?}");
+        assert!(properties.contains(&"TasksMax=192"), "{properties:?}");
     }
 }
 

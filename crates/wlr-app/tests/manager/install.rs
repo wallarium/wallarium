@@ -377,12 +377,12 @@ fn each_kind_is_unavailable_with_its_own_code_and_path() {
 }
 
 /// The package's system file names `cef_runtime` from an optional package
-/// (cef135-bin): without it Web is unavailable with the reason, Scene runs.
+/// (cef158-bin): without it Web is unavailable with the reason, Scene runs.
 #[test]
 fn a_missing_cef_runtime_makes_only_web_unavailable() {
     let tree = Tree::new();
     let mut file = tree.complete();
-    file["cef_runtime"] = json!(tree.0.join("bundle/cef135-not-installed"));
+    file["cef_runtime"] = json!(tree.0.join("bundle/cef158-not-installed"));
     let system = tree.write("system", &file);
     let installation = tree.locate();
     let status = installation.status();
@@ -441,7 +441,7 @@ fn aur_package_install_json_admits_scene_and_web() {
             .create(tree.0.join(dir))
             .unwrap();
     }
-    for dir in ["bin", "cef135"] {
+    for dir in ["bin", "cef158"] {
         fs::DirBuilder::new()
             .mode(0o755)
             .create(libdir.join(dir))
@@ -487,7 +487,7 @@ fn aur_package_install_json_admits_scene_and_web() {
     );
     assert_eq!(
         installation.bootstrap(Some(ProjectKind::Web)),
-        json!({"web_helper":libdir.join("bin/wlr-cef-helper"),"web_runtime":libdir.join("cef135")})
+        json!({"web_helper":libdir.join("bin/wlr-cef-helper"),"web_runtime":libdir.join("cef158")})
     );
     assert_eq!(
         installation.bootstrap(Some(ProjectKind::Video)),

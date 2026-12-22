@@ -1,19 +1,19 @@
-# Repackages the official CEF 135 "minimal" Linux x64 distribution, the exact
+# Repackages the official CEF 158 "minimal" Linux x64 distribution, the exact
 # runtime the engine's CEF bindings are generated for (API 13500, hash
 # 5b7c2284ed2542cf6212981d62ca9122fb2a4e88). The system
 # `cef` package of Arch is a different major version and is not ABI compatible.
 #
-# Installed flat into /usr/lib/wallarium/cef135 (root-owned, no
+# Installed flat into /usr/lib/wallarium/cef158 (root-owned, no
 # symlinks: CefConfig::new rejects symlinked runtime files). chrome-sandbox,
 # Chromium's setuid sandbox helper, is not installed: the engine confines CEF
 # with bubblewrap and never uses it.
 
-pkgname=wallarium-cef135-bin
-_cefver='135.0.17+gcbc1c5b+chromium-135.0.7049.52'
+pkgname=wallarium-cef158-bin
+_cefver='158.0.7+g8900448+chromium-158.0.8127.108'
 _cefdir="cef_binary_${_cefver}_linux64_minimal"
-pkgver=135.0.17
+pkgver=158.0.7
 pkgrel=1
-pkgdesc='CEF 135 runtime for wallarium web wallpapers'
+pkgdesc='CEF 158 runtime for wallarium web wallpapers'
 arch=('x86_64')
 url='https://cef-builds.spotifycdn.com/index.html'
 license=('BSD-3-Clause')
@@ -23,15 +23,14 @@ depends=('alsa-lib' 'at-spi2-core' 'cairo' 'dbus' 'expat' 'glib2' 'glibc' 'libgc
          'libxfixes' 'libxkbcommon' 'libxrandr' 'mesa' 'nspr' 'nss' 'pango')
 options=('!debug')      # 1.3 GiB of debug info in the upstream libcef.so
 source=("${_cefdir}.tar.bz2::https://cef-builds.spotifycdn.com/${_cefdir//+/%2B}.tar.bz2")
-# sha1 as published next to the archive on the CDN: 9f16c0b210458a76ae101fba3a28e6c2dcf8a002
-sha256sums=('24ac1980e62be7b1aea2c337d6bd4bc770dccd8b37e47c6db94b397f13ec4dc6')
+# sha1 as published next to the archive on the CDN: 8254a68ce46a6eff19c76ad964dcab5f5d50b02d
+sha256sums=('c3000d1c405d083ecc8607908a1c211a1ea069c208a129de32d1fdf462381085')
 
 package() {
-  local dest="${pkgdir}/usr/lib/wallarium/cef135"
+  local dest="${pkgdir}/usr/lib/wallarium/cef158"
   cd "${_cefdir}"
   install -dm0755 "${dest}/locales"
-  install -m0755 -t "${dest}" Release/libcef.so Release/libEGL.so Release/libGLESv2.so \
-    Release/libvk_swiftshader.so
+  install -m0755 -t "${dest}" Release/libcef.so Release/libvk_swiftshader.so
   install -m0644 -t "${dest}" Release/v8_context_snapshot.bin Release/vk_swiftshader_icd.json \
     Resources/icudtl.dat Resources/resources.pak Resources/chrome_100_percent.pak \
     Resources/chrome_200_percent.pak

@@ -39,7 +39,7 @@ class InstallRecord(unittest.TestCase):
             "script": f"{PACKAGE_LIBDIR}/bin/wlr-script-worker",
             "cef_helper": f"{PACKAGE_LIBDIR}/bin/wlr-cef-helper",
             "video_hwdec": f"{PACKAGE_LIBDIR}/bin/wlr-video-hwdec"})
-        self.assertEqual(record["cef_runtime"], f"{PACKAGE_LIBDIR}/cef135")
+        self.assertEqual(record["cef_runtime"], f"{PACKAGE_LIBDIR}/cef158")
         self.assertEqual(record["engine"], f"{PACKAGE_LIBDIR}/bin/wallarium")
         # The package's binaries are the ones install.json names.
         bins = re.search(r"^_bins=\(([^)]*)\)$", (AUR / "PKGBUILD").read_text(), re.M).group(1).split()

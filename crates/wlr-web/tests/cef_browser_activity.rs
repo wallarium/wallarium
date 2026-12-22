@@ -54,7 +54,7 @@ impl Fixture {
             std::env::var_os("WLR_CEF_HELPER").expect("explicit matched production helper"),
         );
         let runtime =
-            PathBuf::from(std::env::var_os("WLR_CEF_RUNTIME").expect("explicit CEF135 runtime"));
+            PathBuf::from(std::env::var_os("WLR_CEF_RUNTIME").expect("explicit CEF158 runtime"));
         std::fs::write(self.0.join("project.json"),serde_json::to_vec(&serde_json::json!({"type":"web","file":"index.html","general":{"properties":{"bootPaused":{"type":"bool","value":boot_paused}}}})).unwrap()).unwrap();
         let snapshot = wlr_content::load_project(&self.0)
             .unwrap()
@@ -175,7 +175,7 @@ fn until(
     }
 }
 #[test]
-#[ignore = "requires explicit production WLR_CEF_HELPER/WLR_CEF_RUNTIME, isolated CEF135 slot; no playback"]
+#[ignore = "requires explicit production WLR_CEF_HELPER/WLR_CEF_RUNTIME, isolated CEF158 slot; no playback"]
 fn per_browser_native_pause_resume_fences_authored_work_and_fresh_pcm() {
     let fixture = Fixture::new();
     let mut a = fixture.launch(false);

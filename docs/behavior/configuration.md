@@ -193,7 +193,7 @@ Worker'ы Scene (компиляция шейдеров, SceneScript), helper б�
  "workers":{"shader":"/opt/wallarium/bin/wlr-shader-worker","script":"/opt/wallarium/bin/wlr-script-worker",
             "cef_helper":"/opt/wallarium/bin/wlr-cef-helper",
             "video_hwdec":"/opt/wallarium/bin/wlr-video-hwdec"},
- "cef_runtime":"/opt/cef135"}
+ "cef_runtime":"/opt/cef158"}
 ```
 
 - Пути абсолютные и нормализованные. Каждый проверяется правилами доверия: файл

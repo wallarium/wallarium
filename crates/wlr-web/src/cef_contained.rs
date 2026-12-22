@@ -190,7 +190,7 @@ mod tests {
                 GroupLimits {
                     memory_max: Some(memory_max),
                     swap_max: Some(0),
-                    pids_max: Some(128),
+                    pids_max: Some(192),
                     oom_group: true,
                 }
             );

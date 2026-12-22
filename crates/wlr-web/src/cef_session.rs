@@ -430,7 +430,7 @@ impl CefConfig {
         self
     }
 
-    /// Sets the CEF135 windowless paint cap, default30; actual delivery may be lower.
+    /// Sets the CEF158 windowless paint cap, default30; actual delivery may be lower.
     ///
     /// # Errors
     /// Rejects configured caps outside1..=240. Pinned CEF implementation accepts
@@ -1188,12 +1188,7 @@ impl CefInstance {
             .args(["--dir", "/app", "--ro-bind"])
             .arg(&config.helper)
             .arg("/app/wlr-cef-helper");
-        for name in [
-            "libEGL.so",
-            "libGLESv2.so",
-            "libvk_swiftshader.so",
-            "vk_swiftshader_icd.json",
-        ] {
+        for name in ["libvk_swiftshader.so", "vk_swiftshader_icd.json"] {
             command
                 .arg("--symlink")
                 .arg(format!("/runtime/{name}"))
@@ -3942,7 +3937,7 @@ mod tests {
         let helper = std::env::var_os("WLR_CEF_HELPER")
             .expect("set WLR_CEF_HELPER to built dedicated binary");
         let runtime = std::env::var_os("WLR_CEF_RUNTIME")
-            .expect("set WLR_CEF_RUNTIME to exact CEF135 directory");
+            .expect("set WLR_CEF_RUNTIME to exact CEF158 directory");
         CefConfig::new(Path::new(&helper), Path::new(&runtime)).expect("explicit helper/runtime")
     }
     /// The first-party timed red/green page as a rooted project.
@@ -4365,7 +4360,7 @@ mod tests {
         }
     }
     #[test]
-    #[ignore = "requires explicit CEF135 helper/runtime and capped sandbox"]
+    #[ignore = "requires explicit CEF158 helper/runtime and capped sandbox"]
     fn native_reloaded_context_rejects_old_notification_and_ack() {
         let mut config = configuration();
         config.injected_fault = Some("--wlr-audio-test-reload");
@@ -4452,7 +4447,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "requires explicit CEF135 helper/runtime and capped sandbox"]
+    #[ignore = "requires explicit CEF158 helper/runtime and capped sandbox"]
     fn native_missing_ack_fails_with_bounded_ticket() {
         let mut config = configuration();
         config.injected_fault = Some("--wlr-audio-test-no-ack");
@@ -4554,7 +4549,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "requires explicit CEF135 helper/runtime and capped sandbox"]
+    #[ignore = "requires explicit CEF158 helper/runtime and capped sandbox"]
     fn native_pcm_continues_with_actual_maximum_paint_pipe_backpressure() {
         let root =
             Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/web/audio-backpressure");
@@ -5534,7 +5529,7 @@ mod recovery_tests {
             && frame.pixels[bottom + right..bottom + right + 4] == [0, 255, 255, 255]
     }
     #[test]
-    #[ignore = "requires explicit CEF135 runtime/helper and coordinated native slot"]
+    #[ignore = "requires explicit CEF158 runtime/helper and coordinated native slot"]
     fn continuous_startup_can_exceed_steady_heartbeat_budget() {
         let mut config = native_config();
         config.injected_fault = Some("--wlr-startup-test-delay");
@@ -5565,7 +5560,7 @@ mod recovery_tests {
         );
     }
     #[test]
-    #[ignore = "requires explicit CEF135 runtime/helper and coordinated native slot"]
+    #[ignore = "requires explicit CEF158 runtime/helper and coordinated native slot"]
     fn continuous_recovery_retains_root_across_retryable_launch_and_path_replacement() {
         let path = std::env::temp_dir().join(format!("wlr-cef-recovery-{}", std::process::id()));
         let moved = path.with_extension("original");
@@ -5852,7 +5847,7 @@ mod recovery_tests {
         );
     }
     #[test]
-    #[ignore = "requires explicit CEF135 runtime/helper and coordinated native slot"]
+    #[ignore = "requires explicit CEF158 runtime/helper and coordinated native slot"]
     fn continuous_host_death_retires_scope_without_host_cleanup() {
         const CHILD: &str = "WLR_CEF_DAILY_HOST_CHILD";
         if std::env::var_os(CHILD).is_some() {

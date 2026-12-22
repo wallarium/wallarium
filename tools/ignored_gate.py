@@ -91,7 +91,7 @@ GROUPS = {g.name: g for g in (
     Group("measurement", False,
           "measurement or benchmark: prints figures, no pass/fail; its report runs it in release"),
     Group("cef", True,
-          "pinned CEF135 runtime from --cef-runtime or the install record, debug wlr-cef-helper "
+          "pinned CEF158 runtime from --cef-runtime or the install record, debug wlr-cef-helper "
           "from this run; serial under the exclusive slot",
           ("WLR_CEF_RUNTIME", "WLR_CEF_HELPER")),
     Group("cef-audio", False, "CEF plus an isolated sound server sink; not runnable yet"),
@@ -279,12 +279,12 @@ def cef_runtime(explicit: str | None, environ=None) -> Path:
             data_home = pkg.gui_locations(environ=environ)["data_home"]
             explicit = pkg.existing_cef_runtime(data_home + "/" + pkg.INSTALL_FILE)
         except pkg.PackageError as error:
-            raise SystemExit("no CEF135 runtime: pass --cef-runtime DIR") from error
+            raise SystemExit("no CEF158 runtime: pass --cef-runtime DIR") from error
     if explicit:
         runtime = Path(explicit).absolute()
         if (runtime / "libcef.so").is_file():
             return runtime
-    raise SystemExit("no CEF135 runtime: pass --cef-runtime DIR")
+    raise SystemExit("no CEF158 runtime: pass --cef-runtime DIR")
 
 
 def heavy(command: list[str], exclusive: bool = True) -> list[str]:

@@ -7,7 +7,7 @@ post_install() {
     The user unit is /usr/lib/systemd/user/wallarium.service.
     Worker, helper and browser runtime paths are in /usr/share/wallarium/install.json;
     a per-user ~/.local/share/wallarium/install.json replaces it as a whole.
-    Web wallpapers need wallarium-cef135-bin (/usr/lib/wallarium/cef135).
+    Web wallpapers need wallarium-cef158-bin (/usr/lib/wallarium/cef158).
     Before upgrading this package, stop the service from your session (systemctl --user stop wallarium.service) and start it after the upgrade.
 EOF
 }

@@ -2,7 +2,7 @@
 # Remove what install.sh installed. Settings and saved state stay unless --purge is given.
 set -eu
 
-CEF_VERSION=135.0.17
+CEF_VERSION=158.0.7
 UNIT=wallarium.service
 NIRI_BEGIN='// BEGIN wallarium tray'
 
@@ -120,9 +120,11 @@ if command -v "$sysctl" >/dev/null 2>&1; then
 fi
 
 remove "$opt"
-remove "$data_home/wallarium/runtime/cef135-$CEF_VERSION"
+remove "$data_home/wallarium/runtime/cef158-$CEF_VERSION"
 # install.sh killed while it copied the browser runtime.
-remove "$data_home/wallarium/runtime/cef135-$CEF_VERSION.partial"
+remove "$data_home/wallarium/runtime/cef158-$CEF_VERSION.partial"
+# The browser runtime of releases up to 0.1.0.
+remove "$data_home/wallarium/runtime/cef135-135.0.17"
 rmdir "$data_home/wallarium/runtime" 2>/dev/null || true
 
 if [ "$purge" = 1 ]; then

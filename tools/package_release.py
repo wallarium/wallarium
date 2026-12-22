@@ -58,7 +58,7 @@ Options:
 Updating: run install.sh from the newer archive. Removing: ./uninstall.sh
 (--purge also removes settings and saved state).
 
-Web wallpapers use the official CEF 135.0.17 build, downloaded by install.sh
+Web wallpapers use the official CEF 158.0.7 build, downloaded by install.sh
 and checked against its SHA-256.
 """
 

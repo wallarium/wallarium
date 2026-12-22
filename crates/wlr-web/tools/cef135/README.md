@@ -1,4 +1,4 @@
-# Opt-in CEF 135 bindings reproduction
+# Opt-in CEF API 13500 bindings reproduction
 
 This developer tool reproduces the generated **API 13500, x86_64 Linux** Rust C API
 bindings without downloading the CEF binary SDK or changing the normal Cargo build.
@@ -11,7 +11,7 @@ Run from the repository root with the existing Rust toolchain, Python >= 3.12
 
 ```sh
 tools/dev python3 crates/wlr-web/tools/cef135/prepare.py \
-  --runtime /path/to/exact/libcef.so
+  --runtime /path/to/pinned/libcef.so
 ```
 
 The default writable cache is `.local/web-cef` relative to the current working
@@ -19,7 +19,7 @@ directory. To keep a separate cache/output:
 
 ```sh
 tools/dev python3 crates/wlr-web/tools/cef135/prepare.py \
-  --runtime /path/to/exact/libcef.so \
+  --runtime /path/to/pinned/libcef.so \
   --cache .local/web-cef-repro \
   --output .local/web-cef-repro/cef_api13500_linux.rs
 ```
@@ -51,14 +51,16 @@ fail explicitly. The emitted `source-provenance.json` records these same pins.
 CEF's official parser/CAPI generator creates 103 headers. Its official API versions,
 config, version and path metadata generators are reused. The Chromium header replaces
 the source-tree shim as CEF distribution packaging specifies. Config selects x64
-and the official Linux default CEF_X11. The version template receives independently
-queried exact runtime constants because the ordinary formatter needs a full Chromium
-checkout and CEF git history; no C layouts are handwritten.
+and the official Linux default CEF_X11. The version template receives the pinned version constants of
+that commit because the ordinary formatter needs a full Chromium checkout and CEF git
+history; no C layouts are handwritten.
 
-Exact accepted runtime: `135.0.17+gcbc1c5b+chromium-135.0.7049.52`, commit number 3166.
-The first CEF call in an owned 10-second query process is `cef_api_hash(13500, 0)`.
-Required Linux hash: `5b7c2284ed2542cf6212981d62ca9122fb2a4e88`; entry 2 must return
-the full CEF commit above. No CEF structs/callbacks are passed during this preflight.
+The bindings come from the sources of CEF 135 and describe API version 13500, which
+later releases keep: the engine runs them on the runtime it pins (`COMMIT` and
+`VERSION` in `src/cef/helper.rs`). `--runtime` takes that library, or any other that
+provides this API version. The first CEF call in an owned 10-second query process is
+`cef_api_hash(13500, 0)`. Required Linux hash: `5b7c2284ed2542cf6212981d62ca9122fb2a4e88`.
+No CEF structs/callbacks are passed during this preflight.
 Official `CefApiHasher` recomputes API hashes for Linux, Mac and Windows and compares
 all three against the pinned JSON, using the selected existing Clang executable.
 
@@ -93,8 +95,8 @@ Cargo projects are development-only; no root workspace dependency is added.
 Rust size/alignment/field-offset assertion. Explicit cross-checks include settings
 440 bytes, window 88, app 80, client 192, render handler 176/on_paint 96, load handler
 72/on_loading_state_change 40, frame 248/is_main 160/get_url 200. The smoke loads the
-explicit runtime and resolves all generated required symbols, then checks API/hash/
-commit again without initialization. The smoke itself has a 10-second limit. Logs,
+explicit runtime and resolves all generated required symbols, then checks the
+API version and hash again without initialization. The smoke itself has a 10-second limit. Logs,
 `generated-hash.json` and `result.json` stay in the cache.
 
 This verifies source generation and the ABI boundary only. Browser initialization,

@@ -72,11 +72,11 @@ class ClassifyTest(unittest.TestCase):
         self.cases('vaapi', ['requires FFmpeg with libx264 and VA-API H.264 decode'])
         self.cases('script-worker', ['ENV supplies WLR_SCRIPT_WORKER_BIN; external timeout5s, serial',
                                      'requires ENV-bound WLR_APP_SCRIPT_WORKER ELF, CPU only'])
-        self.cases('cef', ['requires explicit CEF135 helper/runtime',
+        self.cases('cef', ['requires explicit CEF158 helper/runtime',
                            'coordinated DEBUG helper native slot',
-                           'requires exact CEF135/local audio capture',
+                           'requires exact CEF158/local audio capture',
                            'requires WLR_CEF_HELPER and WLR_CEF_RUNTIME'])
-        pinned = 'requires the pinned CEF135 runtime (WLR_CEF_RUNTIME), the matched wlr-cef-helper and a Vulkan GPU'
+        pinned = 'requires the pinned CEF158 runtime (WLR_CEF_RUNTIME), the matched wlr-cef-helper and a Vulkan GPU'
         self.assertEqual(ignored(pinned).group, 'cef')
         self.assertEqual(ignored(pinned, path='crates/wlr-web/tests/cef_preset_imports.rs').group,
                          'cef')
@@ -241,7 +241,7 @@ class CommandTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp, redirect_stdout(stdout), \
                 patch.dict('os.environ', {'HOME': tmp, 'XDG_DATA_HOME': tmp}):
             self.assertEqual(gate.main(['run', '--group', 'cef', '--dry-run']), 1)
-        self.assertIn('REFUSED: no CEF135 runtime: pass --cef-runtime DIR', stdout.getvalue())
+        self.assertIn('REFUSED: no CEF158 runtime: pass --cef-runtime DIR', stdout.getvalue())
         self.assertNotIn('\n+ ', stdout.getvalue())
 
     def test_heavy_exclusive_and_slot(self):
