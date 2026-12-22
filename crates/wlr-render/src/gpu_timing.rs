@@ -194,7 +194,7 @@ impl Timing {
                 .device
                 .features()
                 .contains(wgpu::Features::TIMESTAMP_QUERY_INSIDE_ENCODERS),
-            period_ns: f64::from(gpu.queue.get_timestamp_period()),
+            period_ns: f64::from(gpu.queue.timestamp_period()),
             totals: BTreeMap::new(),
             start: now,
             flushed: now,

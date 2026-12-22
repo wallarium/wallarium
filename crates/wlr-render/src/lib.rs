@@ -18,6 +18,8 @@ pub use dmabuf::{CopyOutcome, DmabufBgra, DmabufPlane, DmabufYuv420, WEB_GPU_SLO
 mod effect_cache;
 mod frame;
 mod gpu_budget;
+mod gpu_queue;
+pub use gpu_queue::GpuQueue;
 mod gpu_timing;
 mod layer_work;
 mod material_storage;
@@ -219,7 +221,7 @@ pub struct Gpu {
     pub instance: wgpu::Instance,
     pub adapter: wgpu::Adapter,
     pub device: wgpu::Device,
-    pub queue: wgpu::Queue,
+    pub queue: GpuQueue,
     device_lost: Arc<AtomicBool>,
     /// Staging bytes written by preparation uploads whose staging copies have
     /// not been submitted yet (see [`Gpu::bound_upload_staging`]).
@@ -525,7 +527,7 @@ impl Gpu {
             instance,
             adapter,
             device,
-            queue,
+            queue: GpuQueue::new(queue),
             device_lost,
             staged_upload_bytes: AtomicU64::new(0),
             pipelines: None,
