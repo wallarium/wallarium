@@ -869,9 +869,6 @@ fn every_member_output_lost_ends_the_candidate_without_a_refusal() {
         "no new candidate without an output"
     );
     assert!(server.launches.contains(&Launch::Group("desk".into())));
-    // The owed switch waits for a monitor as long as it takes: the service
-    // stops meanwhile (decision `manager/quiesce-waits-for-output`).
-    assert!(server.group_launch_waits_for_outputs("desk"));
 }
 
 /// The group's sound moves to the candidate at `RetiringOld` through the
@@ -1151,14 +1148,20 @@ fn quiesce_aborts_a_preparing_candidate_without_rollback() {
         .launches
         .insert(Launch::Group("desk".into()));
     let server = fixture.server();
+    let roots = server
+        .groups
+        .values()
+        .chain(server.group_candidates.values())
+        .map(|group| group.worker.ticket.request)
+        .collect();
     assert!(
-        server.recovery.unfinished(),
+        !server.recovery.groups_settled(&roots, &[]),
         "a group switch is in progress"
     );
     let aborting = server.quiesce_abortable_candidates();
     assert_eq!(aborting, [("desk".to_owned(), candidate)]);
     assert!(
-        !server.recovery.unfinished_besides(&[candidate]),
+        server.recovery.groups_settled(&roots, &aborting),
         "only the candidate keeps the quiesce from settling"
     );
     assert!(!server.group_candidate_committing());

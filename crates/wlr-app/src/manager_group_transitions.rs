@@ -1898,14 +1898,6 @@ impl Server {
         })
     }
 
-    /// The owed launch of group `id` waits until one of the group's outputs
-    /// comes back (decision `shared/group-candidate-output-lost`), whether
-    /// the group already runs or its outputs still have their own processes.
-    pub(crate) fn group_launch_waits_for_outputs(&self, id: &str) -> bool {
-        matches!(self.enabled_specification(id),
-            Ok(Some(specification)) if self.outputs_went_away(&specification))
-    }
-
     /// `Ok(true)`: launched or no longer wanted; `Ok(false)`: still waiting.
     /// A make-before-break candidate keeps the launch owed until it becomes
     /// the group's generation (or is refused, and the rollback makes the

@@ -847,7 +847,6 @@ fn web_crash_with_empty_browser_scope_enters_restart_backoff() {
     assert!(!server.recovery.fenced(fresh.ticket));
     server.active.insert("A".into(), fresh);
     server.persist(None, true).unwrap();
-    assert!(!server.recovery.unfinished());
     assert!(server.quiesce_state().is_ok());
 }
 
@@ -958,7 +957,6 @@ fn unscoped_web_crash_releases_unconfirmed_after_force_deadline() {
         server.state.outputs["A"].recovery_required.as_ref(),
         Some(&failure)
     );
-    assert!(!server.recovery.unfinished());
     assert!(server.validate_recovery(&[assignment]).is_ok());
     // No shutdown has started, yet a later quiesce or SIGTERM cannot
     // certify clean cleanup: the browser was never proven gone.
@@ -999,7 +997,6 @@ fn unscoped_web_crash_during_quiesce_marks_shutdown_unclean() {
     assert!(!server.recovery.has_generation(ticket.request));
     assert!(server.recovery.shutdown_unclean());
     assert!(server.owned_processes_reaped().unwrap());
-    assert!(!server.recovery.unfinished());
 }
 
 /// Decision `web/browser-scope-at-registration`: a Web generation holds no
@@ -2119,8 +2116,9 @@ fn group_generation_restart_readiness_is_per_generation() {
 #[test]
 fn quiesce_and_shutdown_census_cover_both_generations() {
     let mut pair = GroupPair::with_candidate();
+    let roots = [RUNNING.request, CANDIDATE.request].into();
     assert!(
-        pair.recovery().unfinished(),
+        !pair.recovery().groups_settled(&roots, &[]),
         "a group switch in progress is not a settled quiesce"
     );
     pair.recovery().stop_all(Shutdown::Quiesce);
@@ -2160,7 +2158,6 @@ fn quiesce_and_shutdown_census_cover_both_generations() {
         recovery.shutdown_unclean(),
         "the candidate's unclean end is the shutdown's"
     );
-    assert!(!recovery.unfinished());
 }
 
 // Rules of `wlr_process::cgroup` that the manager's former private copy did

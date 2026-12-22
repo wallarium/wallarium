@@ -3248,7 +3248,10 @@ fn shared_execstop_quiesce_outputs_accept_absent_member_pending_with_changed_int
         wlr_control::protocol::ProblemCode::CleanupUnconfirmed,
         "unconfirmed",
     ));
-    assert!(!fixture.outputs_settled(), "recovery required");
+    assert!(
+        fixture.outputs_settled(),
+        "a name of the state holds no process"
+    );
     let output = fixture.base.server.state.outputs.get_mut("B").unwrap();
     output.recovery_required = None;
     fixture.base.server.enabled.remove("B");
@@ -3466,6 +3469,84 @@ fn shared_execstop_quiesce_with_changed_absent_member_saves_new_desired_without_
             .unwrap(),
         old.value().unwrap()
     );
+    fixture.base.server = next;
+}
+
+/// An output that needs `recover` next to a running Shared process: its
+/// processes are gone, its restart waits or is over, and the manager keeps a
+/// diagnostic. None of that refuses the ExecStop, and the next manager still
+/// has the intent, the reason and the requirement (decision
+/// `manager/quiesce-refuses-by-fact`).
+#[cfg(target_os = "linux")]
+#[test]
+fn shared_execstop_quiesce_next_to_an_output_that_requires_recovery() {
+    use wlr_control::protocol::{Problem, ProblemCode};
+
+    let mut fixture = RuntimeFixture::new();
+    let c = fixture.base.scene_assignment("C");
+    let server = &mut fixture.base.server;
+    server.enabled = ["A", "B", "C"].map(String::from).into();
+    server.desired.insert("C".into(), c.clone());
+    server
+        .state
+        .outputs
+        .entry("C".into())
+        .or_default()
+        .confirmed = Some(c.clone());
+    server.service_epoch = Some(
+        super::super::service_recovery::synthetic_bootstrap(&server.store, &server.directory, 100)
+            .unwrap(),
+    );
+    fixture.activate_first();
+    let server = &mut fixture.base.server;
+    server
+        .state
+        .cleanup_refused(
+            "C",
+            ProblemCode::RestartExhausted,
+            "five failures in a row; run recover",
+        )
+        .unwrap();
+    server.recovery.test_retired("C", Instant::now());
+    assert!(server.recovery.retry_pending("C"));
+    server.launches.insert(Launch::Output("C".into()));
+    server.last_error = Some(Problem::new(ProblemCode::RestoreFailed, "C did not start"));
+    server.persist(None, true).unwrap();
+
+    let output = fixture.group.as_ref().unwrap().owner.output.clone();
+    let root = send_clean_root_receipts(&mut fixture);
+    let saved = accept_shared_quiesce(&mut fixture);
+    let server = &mut fixture.base.server;
+    server.observe_group_scope(
+        &output,
+        root,
+        json!({"kind":"clean-scope-retired","request":root,"output":output,
+            "scope":{"epoch":"synthetic"},"clean_receipt":true,
+            "root_exit":{"kind":"exit-code","code":0}}),
+    );
+    server
+        .terminate(None, &wlr_platform::StopToken::default())
+        .unwrap();
+    let actual: Value = serde_json::from_slice(&server.store.read().unwrap().unwrap()).unwrap();
+    assert_eq!(actual["runtime_active"], false);
+    for key in ["desired", "enabled", "confirmed"] {
+        assert_eq!(actual[key], saved[key], "{key} preserved");
+    }
+
+    let directory = server.directory.clone();
+    let spare = fixture.base.root.join("spare");
+    let placeholder = Server::restore(Store::open(&spare).unwrap(), &spare, false).unwrap();
+    drop(std::mem::replace(&mut fixture.base.server, placeholder));
+    let next = Server::restore(Store::reopen(&directory).unwrap(), &directory, false).unwrap();
+    assert!(!next.unclean_owner);
+    assert_eq!(next.desired["C"], c);
+    let required = next.state.outputs["C"].recovery_required.as_ref().unwrap();
+    assert_eq!(required.code, ProblemCode::RestartExhausted);
+    assert_eq!(
+        required.message.as_deref(),
+        Some("five failures in a row; run recover")
+    );
+    assert!(next.state.outputs["A"].recovery_required.is_none());
     fixture.base.server = next;
 }
 

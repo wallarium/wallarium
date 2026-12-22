@@ -2865,26 +2865,22 @@ impl Server {
         )
     }
     pub(super) fn shared_groups_quiesce_ready(&self) -> bool {
-        if self.groups.is_empty() {
-            // No group runs: what is left belongs to independent outputs and
-            // to candidates that never took over, both checked by the caller.
-            let known = self
-                .active
-                .values()
-                .chain(self.candidates.values())
-                .chain(self.group_candidates.values().map(|group| &group.worker))
-                .map(|worker| worker.ticket.request)
-                .collect();
-            return self.recovery.holds_only(&known)
-                && self.audio.keys().all(|key| {
-                    controller_audio::group_id(key)
-                        .is_none_or(|id| self.group_candidates.contains_key(id))
+        let roots = self
+            .groups
+            .values()
+            .chain(self.group_candidates.values())
+            .map(|group| group.worker.ticket.request)
+            .collect();
+        if !self
+            .recovery
+            .groups_settled(&roots, &self.quiesce_abortable_candidates())
+            || self.audio.keys().any(|key| {
+                controller_audio::group_id(key).is_some_and(|id| {
+                    !self.groups.contains_key(id) && !self.group_candidates.contains_key(id)
                 })
-                && self
-                    .state
-                    .outputs
-                    .iter()
-                    .all(|(name, output)| !output.running || self.active.contains_key(name));
+            })
+        {
+            return false;
         }
         // Every group (up to 16) must be settled on its own (decision `groups/multiple-groups-alongside-independent`).
         self.groups.values().all(|group| {
@@ -2952,8 +2948,8 @@ impl Server {
                 _ => false,
             }
     }
-    /// Output transactions at Shared ExecStop acceptance (decision `manager/pending-missing-monitor-desired`): none
-    /// needs recovery, and every pending one is the desired intent of a group
+    /// Output transactions at Shared ExecStop acceptance (decision `manager/pending-missing-monitor-desired`):
+    /// every pending one is the desired intent of a group
     /// member that waits for an absent output. Such a pending was never bound,
     /// prepared or activated; the durable Store `desired` already holds its
     /// assignment, so the next start applies it when the monitor returns.
@@ -2961,13 +2957,11 @@ impl Server {
     /// separately; this only replaces the former "no pending at all" rule.
     pub(super) fn shared_outputs_quiesce_settled(&self) -> bool {
         self.state.outputs.iter().all(|(name, output)| {
-            output.recovery_required.is_none()
-                && output.pending.as_ref().is_none_or(|pending| {
-                    self.pending_awaits_absent_member(name, output, pending)
-                            // An independent candidate next to groups,
-                            // checked by the caller like a packaging quiesce.
-                            || self.candidates.contains_key(name)
-                })
+            output.pending.as_ref().is_none_or(|pending| {
+                self.pending_awaits_absent_member(name, output, pending)
+                        // An independent candidate next to groups.
+                        || self.candidates.contains_key(name)
+            })
         })
     }
     fn pending_awaits_absent_member(

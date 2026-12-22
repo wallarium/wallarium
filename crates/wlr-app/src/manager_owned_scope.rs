@@ -1049,29 +1049,25 @@ impl Recovery {
             .get(&ticket.request)
             .and_then(|generation| generation.scope.as_ref())
     }
-    /// Also while a group switch is in progress (a candidate or superseded
-    /// generation is held): that is not a settled quiesce.
-    pub(super) fn unfinished(&self) -> bool {
-        self.unfinished_besides(&[])
-    }
-    /// [`Self::unfinished`] apart from the generations `aborting`: make-before-break
-    /// candidates a Shared quiesce aborts once accepted (decision
-    /// `shared/group-candidate-generation-scope`). Their retirement is still
-    /// awaited and proven like any other generation's before the certificate.
-    pub(super) fn unfinished_besides(&self, aborting: &[u64]) -> bool {
-        self.episodes
-            .values()
-            .any(|episode| matches!(episode.phase, RetryPhase::Retiring | RetryPhase::Backoff(_)))
-            || self
-                .generations
-                .iter()
-                .filter(|(request, _)| !aborting.contains(request))
-                .any(|(_, generation)| {
-                    generation.closed
-                        || generation.launch_pending
-                        || generation.partial.is_some()
-                        || generation.role != Role::Ordinary
-                })
+    /// Every held generation of a Shared process is a running root in `roots`
+    /// or one of the candidates `aborting`, which an accepted quiesce stops
+    /// (decision `shared/group-candidate-generation-scope`). Any other still
+    /// retires or launches, and its receipts are not the certificate's.
+    /// Restart episodes hold no process and do not count.
+    pub(super) fn groups_settled(&self, roots: &BTreeSet<u64>, aborting: &[(String, u64)]) -> bool {
+        self.generations
+            .iter()
+            .filter(|(request, generation)| {
+                generation.output.starts_with("@shared:")
+                    && !aborting.iter().any(|(_, candidate)| candidate == *request)
+            })
+            .all(|(request, generation)| {
+                roots.contains(request)
+                    && !generation.closed
+                    && !generation.launch_pending
+                    && generation.partial.is_none()
+                    && generation.role == Role::Ordinary
+            })
     }
     /// Some held generation or episode is being retired: scope emptiness and
     /// the retry of a durable write have no fd, so the loop polls them.
@@ -1086,12 +1082,6 @@ impl Recovery {
                 .episodes
                 .values()
                 .any(|episode| matches!(episode.phase, RetryPhase::Retiring))
-    }
-    /// Every held generation is one of `requests`.
-    pub(super) fn holds_only(&self, requests: &BTreeSet<u64>) -> bool {
-        self.generations
-            .keys()
-            .all(|request| requests.contains(request))
     }
     pub(super) fn has_owners(&self) -> bool {
         !self.generations.is_empty() || self.spares.retiring() || self.parked.retiring()

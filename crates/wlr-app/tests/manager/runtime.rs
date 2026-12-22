@@ -4495,7 +4495,7 @@ fn package_quiesce_preserves_history_order_failures_and_disabled_outputs() {
 }
 
 #[test]
-fn package_quiesce_refuses_manager_errors_and_healthy_pending_changes_before_offer() {
+fn quiesce_refuses_only_what_a_shutdown_cannot_prove() {
     let mut fixture = Fixture::new();
     assert!(fixture.server.quiesce_state().unwrap().is_none());
     fixture.server.uncertain = true;
@@ -4505,18 +4505,18 @@ fn package_quiesce_refuses_manager_errors_and_healthy_pending_changes_before_off
         wlr_control::protocol::ProblemCode::InternalError,
         "write failed",
     ));
-    assert!(fixture.server.quiesce_state().is_err());
-    fixture.server.last_error = None;
+    assert!(
+        fixture.server.quiesce_state().is_ok(),
+        "a diagnostic holds nothing"
+    );
     fixture.server.unclean_owner = true;
     assert!(fixture.server.quiesce_state().is_err());
     fixture.server.unclean_owner = false;
-    let assignment = fixture.assignment("A");
-    fixture
-        .server
-        .state
-        .begin(assignment, Instant::now())
-        .unwrap();
-    assert!(fixture.server.quiesce_state().is_err());
+    fixture.server.recovery.mark_shutdown_unclean();
+    assert!(
+        fixture.server.quiesce_state().is_err(),
+        "a generation was released without proof of its end"
+    );
 }
 
 fn accept_independent_quiesce(server: &mut Server) {
@@ -7242,51 +7242,6 @@ fn closed_recovery_worker_records_retirement_after_malformed_event() {
     assert_eq!(worker.error.as_deref(), Some(parse_error.as_str()));
 }
 
-// не запускался
-#[test]
-fn refresh_quiesce_workers_records_active_frame_stats_and_leaves_retirement_unread() {
-    let mut fixture = Fixture::new();
-    let (worker, mut peer) = fixture.cpu_worker("A");
-    let request = worker.ticket.request;
-    fixture.server.active.insert("A".into(), worker);
-    let stats = json!({"event":"frame-stats","request":request,
-        "fps_tenths":599,"discarded_tenths":null,"source":"commit"});
-    let receipt = json!({"event":"retired","request":request,"clean":true,"ok":true,"error":null});
-
-    send(&mut peer, &stats).unwrap();
-    fixture.server.refresh_quiesce_workers(false).unwrap();
-    assert_eq!(
-        fixture.server.active["A"].frame_stats,
-        Some(crate::manager::frame_stats_from(&stats).unwrap())
-    );
-
-    send(&mut peer, &receipt).unwrap();
-    fixture.server.refresh_quiesce_workers(false).unwrap();
-    let error = fixture.server.refresh_quiesce_workers(true).unwrap_err();
-    assert_eq!(
-        error.to_string(),
-        "active worker changed before quiesce acceptance"
-    );
-    let worker = fixture.server.active.get_mut("A").unwrap();
-    assert!(worker.clean.is_none());
-    assert_eq!(worker.events().unwrap(), vec![receipt]);
-}
-
-// не запускался
-#[test]
-fn refresh_quiesce_workers_preserves_active_handler_failure_for_poll() {
-    let mut fixture = Fixture::new();
-    let (worker, mut peer) = fixture.cpu_worker("A");
-    let request = worker.ticket.request;
-    fixture.server.active.insert("A".into(), worker);
-    let bad_interval = json!({"event":"frame-interval","request":request,"interval_ns":0});
-    send(&mut peer, &bad_interval).unwrap();
-
-    assert!(fixture.server.refresh_quiesce_workers(false).is_err());
-    let worker = fixture.server.active.get_mut("A").unwrap();
-    assert_eq!(worker.events().unwrap(), vec![bad_interval]);
-}
-
 fn settled_quiesce_fixture() -> (Fixture, UnixStream, UnixStream) {
     let mut fixture = Fixture::new();
     let active = fixture.assignment("A");
@@ -7350,125 +7305,32 @@ fn settled_quiesce_fixture() -> (Fixture, UnixStream, UnixStream) {
     (fixture, active_peer, absent_peer)
 }
 
+/// An independent process is stopped at whatever stage it is, and the
+/// certificate follows the proof of its end alone (decision
+/// `manager/quiesce-refuses-by-fact`). What it reports meanwhile grants
+/// nothing: the saved intent is the next start's.
 #[test]
-fn package_quiesce_settled_absent_preserves_intent_and_fences_late_readiness() {
-    for boundary in ["before-offer", "before-accept", "exited"] {
-        let (mut fixture, _active_peer, mut absent_peer) = settled_quiesce_fixture();
-        let original = fixture.server.store.read().unwrap().unwrap();
-        let request = fixture.server.candidates["B"].ticket.request;
-        let configuring = json!({"event":"configuring","request":request,"sequence":1});
-        if boundary == "exited" {
-            send(
-                &mut absent_peer,
-                &json!({"event":"retired","request":request,"clean":true,"ok":true}),
-            )
-            .unwrap();
-            let worker = fixture.server.candidates.get_mut("B").unwrap();
-            worker.owned.request_stop().unwrap();
-            let deadline = Instant::now() + Duration::from_secs(3);
-            while worker.owned.try_wait().unwrap().is_none() {
-                assert!(Instant::now() < deadline, "owned child exit deadline");
-                thread::sleep(Duration::from_millis(5));
-            }
-            assert!(worker.exit.is_none(), "controller lifetime cache is stale");
-        } else if boundary == "before-offer" {
-            send(&mut absent_peer, &configuring).unwrap();
-        }
-        let (controller, mut client) = UnixStream::pair().unwrap();
-        let event = configuring.clone(); // Independent immutable wire expectation.
-        let peer = thread::spawn(move || {
-            if boundary == "before-accept" {
-                let accept = read_offer(&mut client);
-                send(&mut absent_peer, &event).unwrap();
-                write_frame(&mut client, &accept).unwrap();
-            }
-            absent_peer
-        });
-        let error =
-            dispatch_request(&mut fixture.server, &controller, Request::Quiesce {}).unwrap_err();
-        let _absent_peer = peer.join().unwrap();
-        assert!(error.to_string().contains("candidate worker changed"));
-        assert!(fixture.server.quiesce.is_none());
-        assert_eq!(fixture.server.store.read().unwrap().unwrap(), original);
-        if boundary == "exited" {
-            let worker = &fixture.server.candidates["B"];
-            assert!(worker.exit.unwrap().success());
-            assert_eq!(worker.clean, Some(true), "actual terminal frame retained");
-        } else {
-            // A second request still refuses; neither refresh swallowed the
-            // transition needed by ordinary polling after the refusal.
-            assert!(fixture.server.refresh_quiesce_workers(false).is_err());
-            assert_eq!(
-                fixture
-                    .server
-                    .candidates
-                    .get_mut("B")
-                    .unwrap()
-                    .events()
-                    .unwrap(),
-                vec![configuring]
-            );
-        }
-    }
-    for clean in [true, false] {
+fn quiesce_stops_an_independent_candidate_at_any_stage_by_its_receipt() {
+    let stages = [
+        Stage::Waiting,
+        Stage::Launched,
+        Stage::Content,
+        Stage::Preparing,
+        Stage::Prepared,
+        Stage::Submitted,
+        Stage::RetiringOld,
+        Stage::Confirming,
+        Stage::AudioHandoff,
+    ];
+    for (stage, clean) in stages
+        .into_iter()
+        .map(|stage| (stage, true))
+        .chain([(Stage::Waiting, false), (Stage::Preparing, false)])
+    {
         let (mut fixture, mut active_peer, mut absent_peer) = settled_quiesce_fixture();
         let original = fixture.server.store.read().unwrap().unwrap();
         let saved: Value = serde_json::from_slice(&original).unwrap();
-        assert_eq!(fixture.server.quiesce_state().unwrap(), Some(saved.clone()));
-        let refused = |fixture: &Fixture| {
-            assert!(fixture.server.quiesce_state().is_err());
-            assert!(fixture.server.quiesce.is_none());
-            assert_eq!(fixture.server.store.read().unwrap().unwrap(), original);
-        };
-        for stage in [
-            Stage::Launched,
-            Stage::Content,
-            Stage::Preparing,
-            Stage::Prepared,
-            Stage::Submitted,
-            Stage::Retiring,
-        ] {
-            fixture.server.candidates.get_mut("B").unwrap().stage = stage;
-            refused(&fixture);
-        }
-        fixture.server.candidates.get_mut("B").unwrap().stage = Stage::Waiting;
-        fixture
-            .server
-            .state
-            .outputs
-            .get_mut("B")
-            .unwrap()
-            .pending
-            .as_mut()
-            .unwrap()
-            .ticket
-            .request += 1;
-        refused(&fixture);
-        fixture
-            .server
-            .state
-            .outputs
-            .get_mut("B")
-            .unwrap()
-            .pending
-            .as_mut()
-            .unwrap()
-            .ticket
-            .request -= 1;
-        let original_fps = fixture.server.desired["B"].fps;
-        fixture.server.desired.get_mut("B").unwrap().fps = if original_fps == 24 { 30 } else { 24 };
-        refused(&fixture);
-        fixture.server.desired.get_mut("B").unwrap().fps = original_fps;
-        fixture.server.enabled.remove("B");
-        refused(&fixture);
-        fixture.server.enabled.insert("B".into());
-        let absent = fixture.server.candidates.remove("B").unwrap();
-        fixture.server.quarantine.push(absent);
-        refused(&fixture);
-        let absent = fixture.server.quarantine.pop().unwrap();
-        fixture.server.candidates.insert("B".into(), absent);
-        assert_eq!(fixture.server.quiesce_state().unwrap(), Some(saved.clone()));
-
+        fixture.server.candidates.get_mut("B").unwrap().stage = stage;
         let request = fixture.server.candidates["B"].ticket.request;
         let active_request = fixture.server.active["A"].ticket.request;
         let (controller, mut client) = UnixStream::pair().unwrap();
