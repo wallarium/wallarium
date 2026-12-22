@@ -80,7 +80,10 @@ SOFTWARE.
 
 All Rust dependencies are listed in `Cargo.lock` and are used under their own licences.
 The accepted set (permissive licences plus explicit per-crate exceptions) is enforced by
-`deny.toml` (`cargo deny check licenses`).
+`deny.toml` (`cargo deny check licenses`). The release archive and the packages made from it carry the
+licence texts of the crates and of the Rust standard library: `Rust-crates.txt` and
+`Rust-standard-library.html` (`share/licenses/` in the archive), written by
+`tools/crate_licenses.py`.
 
 ## System libraries
 
