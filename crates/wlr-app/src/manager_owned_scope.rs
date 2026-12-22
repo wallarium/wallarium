@@ -1171,7 +1171,12 @@ impl Recovery {
         );
         let key = generation.output.clone();
         self.change_intent(&key)?;
-        let intent = self.intents[&key];
+        self.give_intent(&key, request);
+        Ok(())
+    }
+    /// The generation `request` alone decides about `key` from now on.
+    fn give_intent(&mut self, key: &str, request: u64) {
+        let intent = self.intents.get(key).copied().unwrap_or(0);
         for generation in self
             .generations
             .values_mut()
@@ -1184,7 +1189,27 @@ impl Recovery {
                 generation.role = Role::Superseded;
             }
         }
-        Ok(())
+    }
+    /// The generation of `ticket` was launched under an earlier intent of its
+    /// output than the current one.
+    pub(super) fn holds_earlier_intent(&self, ticket: Ticket) -> bool {
+        self.generations
+            .get(&ticket.request)
+            .is_some_and(|generation| {
+                let current = self.intents.get(&generation.output).copied().unwrap_or(0);
+                !generation.closed && generation.intent != current
+            })
+    }
+    /// The running generation of `ticket` serves the current intent of its
+    /// output although it was launched under an earlier one. What a process
+    /// launched for that intent left behind is not its history.
+    pub(super) fn keep_for_current_intent(&mut self, ticket: Ticket) {
+        let Some(generation) = self.generations.get(&ticket.request) else {
+            return;
+        };
+        let key = generation.output.clone();
+        self.episodes.remove(&key);
+        self.give_intent(&key, ticket.request);
     }
     /// The generation `request` is still held: its scope, root or audio
     /// may still change.
@@ -1539,10 +1564,7 @@ impl Server {
         if self.recovery.shutdown_started()
             || !self.recovery.blocked(name)
             || !self.enabled.contains(name)
-            || self.launch_owed_for(name)
-            || self.active.contains_key(name)
-            || self.candidates.contains_key(name)
-            || self.output_held_by_group(name)
+            || self.owners(name).has_process()
         {
             return Ok(());
         }
