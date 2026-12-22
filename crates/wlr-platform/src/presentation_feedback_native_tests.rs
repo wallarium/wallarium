@@ -332,3 +332,35 @@ fn a_gpu_of_changing_speed_does_not_move_the_commits() {
         }
     }
 }
+
+/// The compositor misses a vblank now and then. The next frame is on time again, so
+/// the commits stay even and the rate stays at the cap.
+#[test]
+fn a_hitch_of_the_compositor_does_not_move_the_next_frames() {
+    let period = refresh_period(Some(180_000)).unwrap();
+    let base = Instant::now();
+    let mut schedule = Schedule::new(base, 60);
+    schedule.set_period(Some(period));
+    schedule.set_pacing(pacing(60, FpsMode::Cap, Some(180_000), None), true);
+    schedule.held_commit = true;
+    let mut now = base;
+    let mut shown = Vec::new();
+    for frame in 0..1_000_u64 {
+        let commit = schedule.commit_deadline().unwrap().max(now);
+        assert!(schedule.completed(commit, commit, PresentOutcome::Presented));
+        let ready = (commit + LATCH).duration_since(base).as_nanos();
+        let hitch = u128::from(frame % 200 == 199);
+        let seq = u64::try_from(ready.div_ceil(period.as_nanos()) + hitch).unwrap();
+        now = base + period * u32::try_from(seq).unwrap();
+        let vblank = crate::schedule::Shown {
+            frame,
+            vblank: now,
+            seq,
+        };
+        schedule.presented_feedback(Some(period), None, Some(vblank), now);
+        shown.push(seq);
+    }
+    let holds = shown[60..].windows(2).map(|pair| pair[1] - pair[0]);
+    let uneven: Vec<_> = holds.filter(|hold| *hold != 3).collect();
+    assert_eq!(uneven, [4, 2, 4, 2, 4, 2, 4, 2, 4]);
+}

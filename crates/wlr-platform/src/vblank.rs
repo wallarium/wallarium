@@ -103,6 +103,11 @@ impl Latch {
         }
     }
 
+    /// Whether the frame could have been shown a vblank earlier.
+    fn missed(self, lead_ns: i64, period_ns: i64) -> bool {
+        lead_ns - period_ns > self.estimate()
+    }
+
     /// Best estimate of d: the middle of what is known.
     pub(crate) fn estimate(self) -> i64 {
         self.lo + (self.hi - self.lo) / 2
@@ -278,6 +283,8 @@ fn predicted(at: Instant, anchor: Anchor, latch: Latch, period: Duration) -> Opt
 struct Target {
     seq: u64,
     period: Duration,
+    /// When the frame was to be committed.
+    commit: Instant,
 }
 
 /// A committed frame awaiting or having its presentation feedback.
@@ -304,6 +311,9 @@ const FRESH: Duration = Duration::from_secs(1);
 #[derive(Debug, Default)]
 pub(crate) struct VblankLock {
     latch: Option<Latch>,
+    /// The last frame was committed in time and still missed its vblank. Once,
+    /// that is a hitch of the compositor. More in a row mean that d grew.
+    missed: bool,
     anchor: Option<Anchor>,
     commits: [Option<Commit>; COMMITS],
     work: [Duration; WORK],
@@ -360,13 +370,27 @@ impl VblankLock {
             .as_mut()
             .filter(|commit| commit.frame == frame)
         {
-            commit.shown = Some(seq);
             let lead = signed_ns(vblank, commit.at);
             let period_ns = nanos(period);
-            self.latch = Some(match self.latch {
-                Some(latch) => latch.observe(lead, period_ns),
-                None => Latch::from_lead(lead, period_ns),
+            let in_time = commit
+                .target
+                .filter(|target| commit.at <= target.commit + period / 4);
+            let missed = in_time.filter(|_| {
+                self.latch
+                    .is_some_and(|latch| latch.missed(lead, period_ns))
             });
+            if let Some(target) = missed.filter(|_| !self.missed) {
+                // A hitch says nothing of d and moves no later frame: they keep
+                // their vblanks, and so their distance from each other.
+                commit.shown = Some(target.seq.min(seq));
+            } else {
+                commit.shown = Some(seq);
+                self.latch = Some(match self.latch {
+                    Some(latch) => latch.observe(lead, period_ns),
+                    None => Latch::from_lead(lead, period_ns),
+                });
+            }
+            self.missed = missed.is_some();
         }
         if self.anchor.is_none_or(|anchor| seq >= anchor.seq) {
             self.anchor = Some(Anchor { vblank, seq });
@@ -439,17 +463,19 @@ impl VblankLock {
             return None;
         }
         let earliest = self.newest_shown(anchor, latch, period)?.saturating_add(n);
+        let work = self.work();
         let plan = plan(
             anchor,
             earliest,
             period,
             latch.aim(nanos(period)),
-            self.work(),
+            work,
             now,
         )?;
         self.next_target = Some(Target {
             seq: plan.seq,
             period,
+            commit: plan.start + work,
         });
         Some(plan.start)
     }
