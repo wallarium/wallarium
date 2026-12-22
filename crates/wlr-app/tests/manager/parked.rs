@@ -516,20 +516,23 @@ fn a_failed_successor_stops_the_parking_process() {
     assert_eq!(read(&mut old_peer)["command"], "park");
     drop(candidate_peer);
     let server = &mut fixture.server;
-    let deadline = Instant::now() + DEADLINE;
-    // One poll can both ask the process to stop and find it gone.
-    while server
-        .active
-        .get("A")
-        .is_some_and(|old| old.leaves_parked())
-    {
-        assert!(
-            Instant::now() < deadline,
-            "the parking process kept parking"
-        );
+    let WorkerStop::Parking { deadline, .. } = &mut server.active.get_mut("A").unwrap().stop else {
+        panic!("asked to park");
+    };
+    // Only the failure may stop the process now, not an overdue receipt.
+    *deadline += Duration::from_secs(60);
+    // The candidate's control is closed already: one poll sees that, the next
+    // one stops the process, and may find it gone at once.
+    for _ in 0..2 {
         server.poll_workers().unwrap();
-        thread::sleep(Duration::from_millis(5));
     }
+    assert!(
+        server
+            .active
+            .get("A")
+            .is_none_or(|old| !old.leaves_parked()),
+        "the parking process kept parking"
+    );
     assert_eq!(read(&mut old_peer)["command"], "stop");
     assert!(server.recovery.parked.parked.is_empty());
 }
