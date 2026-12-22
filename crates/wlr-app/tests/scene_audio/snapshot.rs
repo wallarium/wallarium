@@ -182,6 +182,7 @@ fn ordinary_snapshot_worker_owns_ranges_and_emits_exact_real_pcm_then_joins() {
         &scene,
         wlr_audio::PlaybackOptions::default(),
         crate::audio::GroupClient::cpu_held(),
+        wlr_video::PrepareCancel::new(),
     )
     .unwrap()
     .unwrap();

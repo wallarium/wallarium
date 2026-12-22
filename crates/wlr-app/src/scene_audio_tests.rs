@@ -106,6 +106,7 @@ fn pristine_zero_activation_keeps_first_native_generation_and_positive_pcm() -> 
             muted: false,
         },
         policy.client(),
+        wlr_video::PrepareCancel::new(),
     )?
     .context("autoplay sound required")?;
     let mut monitor = None;
@@ -659,6 +660,7 @@ fn authored_scene_sound_objects_keep_distinct_gains_across_loops_restart_and_mut
                 muted: false,
             },
             policy.client(),
+            wlr_video::PrepareCancel::new(),
         )?
         .context("authored sound session")?;
         let mut monitor = SceneMonitor::new(&format!("{sink}.monitor"))?;
@@ -793,6 +795,7 @@ fn muted_scene_retains_external_monitor_reactivity(
             muted: true,
         },
         policy.client(),
+        wlr_video::PrepareCancel::new(),
     )?
     .context("muted authored session")?;
     let mut monitor = SceneMonitor::new(&format!("{sink}.monitor"))?;
@@ -985,6 +988,7 @@ fn healthy_scene_sound_gap_retires_old_pcm_and_resumes_at_frozen_visual_anchor()
             muted: false,
         },
         policy.client(),
+        wlr_video::PrepareCancel::new(),
     )?
     .context("authored gap source")?;
     let mut monitor = SceneMonitor::new(&format!("{sink}.monitor"))?;
