@@ -694,7 +694,7 @@ enum PlaneOffset {
     Layout,
     /// The one the image is bound at: the proprietary NVIDIA driver ignores the
     /// other for every modifier and reads the start of the object, luma as chroma.
-    /// An offset below the image's alignment is then refused, not misread.
+    /// An offset that is not a multiple of the image's alignment is then refused, not misread.
     Binding,
 }
 
