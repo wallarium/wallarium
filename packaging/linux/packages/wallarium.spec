@@ -58,8 +58,16 @@ cp -a %{stage}/. %{buildroot}
 /usr/bin/wallarium-session
 /usr/bin/wallarium-tray
 /usr/lib/systemd/user/wallarium.service
+# GNOME Shell is not required, so the package owns the directories too.
+%dir /usr/share/gnome-shell
+%dir /usr/share/gnome-shell/extensions
+/usr/share/gnome-shell/extensions/wallarium@wallarium.github.io
 /usr/lib/wallarium
 /usr/share/applications/wallarium-picker.desktop
 /usr/share/applications/wallarium-tray.desktop
 /usr/share/icons/hicolor/*/apps/wallarium.*
+# Plasma is not required, so the package owns the directories too.
+%dir /usr/share/plasma
+%dir /usr/share/plasma/wallpapers
+/usr/share/plasma/wallpapers/io.github.wallarium
 /usr/share/wallarium

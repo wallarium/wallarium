@@ -113,6 +113,9 @@ package() {
     share/gui/wallarium-picker.desktop share/gui/wallarium-tray.desktop
   # X11 session hook (decision `platform/x11-xdg-autostart`).
   install -Dm0644 share/xdg/wallarium.desktop "${pkgdir}/etc/xdg/autostart/wallarium.desktop"
+  # GNOME shows the wallpaper through this extension; each user enables it.
+  local extension=gnome-shell/extensions/wallarium@wallarium.github.io
+  install -Dm0644 -t "${pkgdir}/usr/share/${extension}" "share/${extension}"/*
   install -Dm0644 share/gui/wallarium.svg \
     "${pkgdir}/usr/share/icons/hicolor/scalable/apps/wallarium.svg"
   local size

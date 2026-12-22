@@ -44,6 +44,9 @@ class StageRelease(unittest.TestCase):
         done = self.stage()
         self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
         self.assertEqual({path.name for path in (self.root / LIBDIR[1:] / "bin").iterdir()}, set(BINARIES))
+        extension = self.root / "usr/share/gnome-shell/extensions/wallarium@wallarium.github.io"
+        self.assertEqual({path.name for path in extension.iterdir()},
+                         {path.name for path in (REPO / "dist/gnome" / extension.name).iterdir()})
         launcher = self.root / LIBDIR[1:] / "wallarium-session"
         self.assertIn(f"\nengine='{LIBDIR}/bin/wallarium'\n", launcher.read_text())
         self.assertIn(f"\nExecStart={LIBDIR}/wallarium-session serve\n",
@@ -51,6 +54,11 @@ class StageRelease(unittest.TestCase):
         record = json.loads((self.root / "usr/share/wallarium/install.json").read_text())
         self.assertEqual((record["engine"], record["cef_runtime"]), (f"{LIBDIR}/bin/wallarium", f"{LIBDIR}/cef135"))
         self.assertTrue((self.root / "usr/share/licenses/wallarium/THIRD-PARTY-NOTICES.md").is_file())
+        plasma = self.root / "usr/share/plasma/wallpapers/io.github.wallarium"
+        data = REPO / "crates/wlr-gui/data/plasma"
+        self.assertEqual({path.name for path in plasma.rglob("*") if path.is_file()},
+                         {path.name for path in data.iterdir()})
+        self.assertTrue((plasma / "contents/ui/main.qml").is_file())
         for path in self.root.rglob("*"):
             if path.is_symlink():
                 self.assertTrue((self.root / "usr/bin" / os.readlink(path)).resolve().is_file(), path)
