@@ -542,14 +542,14 @@ class EngineInstall(InstallFixture):
         self.assertEqual(set(record), {"version", "service_unit", "launcher", "engine", "workers"})
         self.assertEqual(record["workers"]["shader"], self.bin(fresh, "wlr-shader-worker"))
 
-    def test_dropins_refuse_before_any_change(self):
-        dropins = self.unit.parent / (self.unit.name + ".d")
-        dropins.mkdir()
-        before = snapshot(self.root)
-        with self.assertRaisesRegex(engine.PackageError, "drop-ins"):
-            self.run_install()
-        self.assertEqual(snapshot(self.root), before)
-
+    def test_unit_dropins_are_left_alone(self):
+        dropin = self.unit.parent / (self.unit.name + ".d") / "override.conf"
+        dropin.parent.mkdir()
+        dropin.write_text("[Service]\nEnvironment=WLR_RENDER_NODE=/dev/dri/renderD129\n")
+        before = dropin.read_text()
+        result, _ = self.run_install()
+        self.assertEqual(result["status"], "installed")
+        self.assertEqual(dropin.read_text(), before)
 
     def test_inactive_service_is_installed_but_not_started(self):
         (self.fake / "active").write_text("inactive")

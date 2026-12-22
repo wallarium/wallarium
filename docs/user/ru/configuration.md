@@ -181,9 +181,9 @@ wallarium manager apply --state-dir "$S" --config desired.json
 
 - Движок сам выбирает GPU, предпочитая встроенный, и использует один и тот же GPU для отрисовки,
   декодирования видео и браузера. Чтобы выбрать GPU явно, задайте
-  `WLR_RENDER_NODE=/dev/dri/renderD129` (например) в окружении службы.
-  `systemctl --user edit wallarium.service` не подойдёт (служба отказывается от drop-in-файлов), поэтому перед запуском
-  выполните `systemctl --user set-environment WLR_RENDER_NODE=/dev/dri/renderD129`.
+  `WLR_RENDER_NODE=/dev/dri/renderD129` (например) в окружении службы: выполните
+  `systemctl --user edit wallarium.service`, добавьте строки `[Service]` и
+  `Environment=WLR_RENDER_NODE=/dev/dri/renderD129` и перезапустите службу.
 - `ffmpeg`, `ffprobe`, `bwrap` и другие инструменты берутся только из системных каталогов, и их
   владельцем должен быть root. Чтобы использовать другую копию, принадлежащую root, задайте
   `WLR_TOOL_FFMPEG`, `WLR_TOOL_FFPROBE`, `WLR_TOOL_BWRAP` и так далее — абсолютный путь к ней.

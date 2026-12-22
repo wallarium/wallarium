@@ -29,7 +29,7 @@ use std::{
 use wlr_host_env::{TrustedExecutable, Visibility};
 
 /// Properties of the loaded unit that the manager attests.
-const SHOW: &str = "Id,LoadState,ActiveState,SubState,MainPID,ControlPID,InvocationID,ExecMainPID,Job,ControlGroup,KillMode,Restart,FragmentPath,DropInPaths,ExecStart,ExecStartPre,ExecStartPost,ExecStop,ExecStopPost,ExecCondition,ExecReload,Type,Delegate,DelegateSubgroup,NeedDaemonReload";
+const SHOW: &str = "Id,LoadState,ActiveState,SubState,MainPID,ControlPID,InvocationID,ExecMainPID,Job,ControlGroup,KillMode,Restart,FragmentPath,ExecStart,ExecStartPre,ExecStartPost,ExecStop,ExecStopPost,ExecCondition,ExecReload,Type,Delegate,DelegateSubgroup,NeedDaemonReload";
 
 const MAX_COMMAND_LINE: usize = 16_384;
 

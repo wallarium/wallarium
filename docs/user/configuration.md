@@ -173,9 +173,9 @@ changes, with a message naming the field. `wallarium manager --help` describes e
 
 - The engine picks a GPU by itself, preferring the integrated one, and uses the same GPU for
   rendering, video decoding and the browser. To pick one explicitly, set
-  `WLR_RENDER_NODE=/dev/dri/renderD129` (for example) in the service's environment:
-  `systemctl --user edit wallarium.service` is not allowed (the service refuses drop-ins), so use
-  `systemctl --user set-environment WLR_RENDER_NODE=/dev/dri/renderD129` before starting it.
+  `WLR_RENDER_NODE=/dev/dri/renderD129` (for example) in the service's environment: run
+  `systemctl --user edit wallarium.service`, add the lines `[Service]` and
+  `Environment=WLR_RENDER_NODE=/dev/dri/renderD129`, and restart the service.
 - `ffmpeg`, `ffprobe`, `bwrap` and other tools are taken only from system directories and must be
   owned by root. To use another root-owned copy, set `WLR_TOOL_FFMPEG`, `WLR_TOOL_FFPROBE`,
   `WLR_TOOL_BWRAP` and so on to its absolute path.

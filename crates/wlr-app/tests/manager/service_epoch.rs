@@ -921,6 +921,36 @@ fn service_epoch_systemctl_omitted_and_explicit_empty_optional_hooks_are_equival
     }
 }
 
+// Fedora ships `service.d/10-timeout-abort.conf` for every service; the unit
+// was refused for having any drop-in, and the installation failed there.
+#[cfg(target_os = "linux")]
+#[test]
+fn service_epoch_admits_drop_ins_and_refuses_what_they_change() {
+    let mut unit: BTreeMap<String, String> = [
+        ("KillMode", "control-group"),
+        ("Restart", "on-failure"),
+        ("Type", "exec"),
+        (
+            "DropInPaths",
+            "/usr/lib/systemd/user/service.d/10-timeout-abort.conf",
+        ),
+    ]
+    .map(|(key, value)| (key.to_owned(), value.to_owned()))
+    .into();
+    normalize_optional_hooks(&mut unit).unwrap();
+    supported_policy(&unit).unwrap();
+    for (key, value) in [
+        ("KillMode", "process"),
+        ("Restart", "always"),
+        ("Type", "forking"),
+        ("ExecStopPost", "{ path=/fixture/hook ; }"),
+    ] {
+        let mut changed = unit.clone();
+        changed.insert(key.to_owned(), value.to_owned());
+        assert!(supported_policy(&changed).is_err(), "{key}={value}");
+    }
+}
+
 // The old dirty-start error omitted the recovery hint for this failed probe.
 // On a clean start the same probe must still write an unsupported epoch.
 #[cfg(target_os = "linux")]

@@ -137,7 +137,6 @@ def locations(environ, releases_dir=None):
         "home": home or "/",
         "launcher": home + "/.local/bin/" + LAUNCHER,
         "unit": config + "/systemd/user/" + UNIT,
-        "dropins": config + "/systemd/user/" + UNIT + ".d",
         # The launcher imports this file under HOME, independently of XDG_CONFIG_HOME.
         "desired": home + "/.config/wallarium/desired.json",
         "install": install,
@@ -411,8 +410,6 @@ def plan(loc, release, out, cef_runtime=None, target_dir=None, *, completing=Fal
     if same_release and not completing:
         require(any(before != after for _, before, after, _ in files),
                 f"{release} is already the installed release")
-    require(not os.path.lexists(loc["dropins"]),
-            f"unit drop-ins {loc['dropins']} exist; the manager refuses them — remove them by hand first")
     lines = [f"engine-install {release}:",
              f"  old engine  {old_engine}",
              f"  new engine  {engine}",
