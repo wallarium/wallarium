@@ -7,6 +7,7 @@ use crate::frame_stats::{FrameMeter, FrameSource};
 use crate::schedule::FeedbackPeriodChange;
 use crate::visual::VisualLifecycle;
 use crate::{CompositorProfile, native::Role};
+use rustix::event::{PollFd, PollFlags, Timespec};
 use std::num::NonZeroU64;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -292,6 +293,29 @@ fn connection_error(
         }
         _ => wayland(stage, message),
     }
+}
+
+/// A presenter error on a connection the compositor has closed is the loss of
+/// the compositor: the driver uses the same connection and reports its end as
+/// some GPU error (Mesa refuses to configure the surface, for example).
+fn presenter_or_connection_error(connection: &Connection, error: PlatformError) -> PlatformError {
+    match error {
+        PlatformError::Presenter { stage, message } if hung_up(connection) => {
+            PlatformError::WaylandCompositorLost { stage, message }
+        }
+        error => error,
+    }
+}
+
+/// Whether the compositor closed its end of the connection.
+fn hung_up(connection: &Connection) -> bool {
+    let backend = connection.backend();
+    let mut ends = [PollFd::from_borrowed_fd(
+        backend.poll_fd(),
+        PollFlags::empty(),
+    )];
+    rustix::event::poll(&mut ends, Some(&Timespec::default())).is_ok()
+        && ends[0].revents().contains(PollFlags::HUP)
 }
 
 /// The first connect never reports `WaylandCompositorLost`: a missing or wrong
@@ -1159,7 +1183,8 @@ where
             elapsed: started.elapsed(),
             reason,
         })
-    })();
+    })()
+    .map_err(|error| presenter_or_connection_error(&connection, error));
     crate::cadence_probe::finish();
     if let Some(trace) = &mut state.trace {
         let end = match &result {
@@ -2158,6 +2183,29 @@ mod connect_error_tests {
                 "first connect must stay a Wayland setup error"
             );
         }
+    }
+
+    #[test]
+    fn presenter_error_on_a_closed_connection_is_a_lost_compositor() {
+        let (client, server) = std::os::unix::net::UnixStream::pair().expect("socket pair");
+        let connection = Connection::from_socket(client).expect("client connection");
+        let refused = || PlatformError::Presenter {
+            stage: "resize",
+            message: "surface configure".into(),
+        };
+        assert!(matches!(
+            presenter_or_connection_error(&connection, refused()),
+            PlatformError::Presenter { .. }
+        ));
+        drop(server);
+        assert!(matches!(
+            presenter_or_connection_error(&connection, refused()),
+            PlatformError::WaylandCompositorLost { stage: "resize", .. }
+        ));
+        assert!(matches!(
+            presenter_or_connection_error(&connection, PlatformError::Geometry),
+            PlatformError::Geometry
+        ));
     }
 }
 
