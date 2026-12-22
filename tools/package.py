@@ -585,7 +585,7 @@ class TrayControl:
                 pid = int(pid) if pid.isdigit() and pid != "0" else None
                 trays.append({"unit": unit, "pid": pid, "binary": self._exe(pid) if pid else None})
                 seen.add(pid)
-        wanted = set(binaries)
+        wanted = {os.path.realpath(binary) for binary in binaries}  # /proc has no links in its paths
         for name in os.listdir("/proc"):
             if name.isdigit() and int(name) not in seen and self._exe(name) in wanted:
                 trays.append({"unit": None, "pid": int(name), "binary": self._exe(name)})
@@ -628,7 +628,7 @@ def tray_plan(control, tray, previous_release):
     if previous_release:
         binaries.append(previous_release.rstrip("/") + "/bin/wallarium-tray")
     old = control.running(binaries)
-    if len(old) == 1 and old[0]["binary"] == tray:
+    if len(old) == 1 and old[0]["binary"] == os.path.realpath(tray):
         return [], None, [f"the tray of this release is already running ({old[0]['unit'] or 'PID %d' % old[0]['pid']})"]
     unit = tray_unit_name()
     notes = [f"stop the running tray {row['unit'] or 'PID %d' % row['pid']} ({row['binary'] or '?'})" for row in old]
@@ -982,6 +982,7 @@ def stop_trays(control, releases):
     """Stop the trays that run from the releases directory; notes for the user, never raises."""
     notes = []
     try:
+        releases = os.path.realpath(releases)
         names = sorted(os.listdir(releases))
         binaries = [f"{releases}/{name}/bin/wallarium-tray" for name in names]
         for row in control.running(binaries):
@@ -1024,9 +1025,10 @@ def gui_uninstall(niri_autostart=False, dry_run=False, data_home=None, niri_conf
     state_path = locations["data_home"] + "/" + GUI_STATE
     if state is not None:
         changes.append(Change(state_path, None))
-    notes.append("a running tray of this installation is stopped; a running picker is not, close its window")
+    notes.append("a running picker is not stopped; close its window")
     title = "gui-uninstall:"
     if dry_run:
+        notes.append("running trays of this installation would be stopped")
         return run_gui(title, changes, notes, True, out)
     with gui_lock(locations["data_home"]):
         if state is not None:

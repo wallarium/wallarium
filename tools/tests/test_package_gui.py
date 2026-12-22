@@ -8,6 +8,7 @@ from pathlib import Path
 import subprocess
 import tempfile
 import unittest
+from unittest.mock import patch
 
 TOOL = Path(__file__).resolve().parents[1] / "package.py"
 DATA = TOOL.parents[1] / "crates/wlr-gui/data"
@@ -646,6 +647,31 @@ class UninstallStopsTheTray(GuiFixture):
         self.assertEqual([call for call in tray.calls if call[0] == "stop"],
                          [("stop", "wallarium-tray-1.service"), ("stop", 2)])
         self.assertIn("stopped the tray wallarium-tray-1.service\nstopped the tray PID 2\n", text)
+
+    def test_trays_are_found_when_the_home_directory_is_a_link(self):
+        real = self.root / "real-home"
+        binary = real / "releases/r/bin/wallarium-tray"
+        binary.parent.mkdir(parents=True)
+        binary.write_bytes(Path("/bin/sleep").resolve().read_bytes())
+        binary.chmod(0o755)
+        (self.root / "link").symlink_to(real)
+        tools = self.root / "tools"
+        tools.mkdir()
+        (tools / "systemctl").write_text("#!/bin/sh\n")
+        (tools / "systemctl").chmod(0o755)
+        child = subprocess.Popen([str(binary), "30"])
+        self.addCleanup(child.wait)
+        self.addCleanup(lambda: child.poll() is None and child.kill())
+        with patch.object(package, "SYSTEM_BIN", (str(tools),)):
+            notes = package.stop_trays(package.TrayControl({}), str(self.root / "link/releases"))
+        self.assertEqual(notes, [f"stopped the tray PID {child.pid}"])
+        self.assertEqual(child.wait(timeout=5), -15)
+
+    def test_no_tray_is_reported_as_stopped_when_none_runs(self):
+        self.install()
+        _, text = self.uninstall()
+        self.assertNotIn("tray of this installation", text)
+        self.assertNotIn("stopped the tray", text)
 
     def test_a_tray_that_does_not_stop_does_not_stop_the_uninstall(self):
         self.install()
