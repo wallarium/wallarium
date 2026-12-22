@@ -33,7 +33,7 @@ mod puppet_tests;
 mod scene_thumbnail_gpu_tests;
 mod scene_thumbnails;
 use pipeline_builds::{Builds, BuiltPipeline};
-pub use pipeline_cache::PipelineStore;
+pub use pipeline_cache::{CompiledPipelines, PipelineStore};
 use pipeline_cache::{EntryPoint, Pipeline, PipelineCaches, ShaderModule};
 pub use production::ProductionStatistics;
 pub use scene_thumbnails::MediaThumbnail;
@@ -440,9 +440,9 @@ impl Gpu {
         self
     }
 
-    /// Stores the pipelines compiled since the last call, on a thread that ends
-    /// when they are written. Call it after a present: the next process can then
-    /// use them while this one still runs. Costs a lock when nothing was built.
+    /// Stores the pipelines compiled since the last call, on the store's thread.
+    /// Call it after a present: the next process can then use them while this one
+    /// still runs. Costs a lock when nothing was built.
     pub fn store_pipelines(&self) {
         if let Some(pipelines) = &self.pipelines {
             pipelines.store_used();

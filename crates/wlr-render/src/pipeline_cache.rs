@@ -20,17 +20,22 @@ use std::{
     collections::BTreeMap,
     fmt,
     sync::{Arc, Mutex, MutexGuard, OnceLock},
-    thread::JoinHandle,
 };
 
 use wlr_content::load_trace::{self, Phase};
 
+/// Takes the compiled data of an entry from the driver; `None` when the store
+/// already holds it. Slow: it is for the store's own thread.
+pub type CompiledPipelines = Box<dyn FnOnce() -> Option<Vec<u8>> + Send>;
+
 /// Where compiled pipelines are kept between processes. The renderer does not
-/// know the place; a store that fails answers as if it held nothing.
+/// know the place; a store that fails answers as if it held nothing. Dropping
+/// the store waits for the [`CompiledPipelines`] it was given, so none uses the
+/// device while the process tears the driver down.
 ///
 /// # Safety
-/// [`load`](Self::load) returns exactly the bytes an earlier
-/// [`store`](Self::store) was given for the same `shaders`, or `None`: the
+/// [`load`](Self::load) returns exactly the bytes that the `compiled` of an
+/// earlier [`store`](Self::store) gave for the same `shaders`, or `None`: the
 /// driver parses them without checking them.
 #[allow(
     unsafe_code,
@@ -39,9 +44,9 @@ use wlr_content::load_trace::{self, Phase};
 pub unsafe trait PipelineStore: Send + Sync {
     /// The compiled data stored for `shaders`, its integrity verified.
     fn load(&self, shaders: &[u8]) -> Option<Vec<u8>>;
-    /// Stores the compiled data of `shaders`. Called on a thread of its own;
-    /// may block.
-    fn store(&self, shaders: &[u8], compiled: &[u8]);
+    /// Stores what `compiled` gives for `shaders`, later: called right after a
+    /// frame was shown, it must not run `compiled` or write on this thread.
+    fn store(&self, shaders: &[u8], compiled: CompiledPipelines);
 }
 
 /// A shader module with the source that identifies it.
@@ -139,9 +144,6 @@ pub(crate) struct PipelineCaches {
     /// Adapter and driver version: another driver cannot read the data.
     device: String,
     used: Mutex<BTreeMap<Vec<u8>, Used>>,
-    /// Threads writing to the store; joined on drop, so none uses the device
-    /// while the process tears the driver down.
-    writers: Mutex<Vec<JoinHandle<()>>>,
 }
 
 impl PipelineCaches {
@@ -160,7 +162,6 @@ impl PipelineCaches {
             store: open()?,
             device: format!("{key} {}", adapter.driver_info),
             used: Mutex::default(),
-            writers: Mutex::default(),
         })
     }
 
@@ -215,40 +216,27 @@ impl PipelineCaches {
         self.used.lock().expect("pipeline caches poisoned")
     }
 
-    /// Hands the caches used since the last call to a thread that stores those
-    /// the driver added to, then ends. An entry with a pipeline still being built
-    /// waits for a later call. Nothing built: does nothing.
+    /// Hands the caches used since the last call to the store, which keeps those
+    /// the driver added to. An entry with a pipeline still being built waits for
+    /// a later call. Nothing built: does nothing.
     pub(crate) fn store_used(&self) {
         let used: BTreeMap<_, _> = self
             .used()
             .extract_if(.., |_, used| used.building == 0)
             .collect();
-        if used.is_empty() {
-            return;
-        }
-        let store = Arc::clone(&self.store);
-        let writer = std::thread::Builder::new()
-            .name("pipeline-store".into())
-            .spawn(move || {
-                for (shaders, used) in used {
+        for (shaders, used) in used {
+            self.store.store(
+                &shaders,
+                Box::new(move || {
                     let Opened { cache, stored } = used
                         .opened
                         .get()
                         .expect("an entry was opened before its pipelines were built");
-                    if let Some(compiled) = cache.get_data()
-                        && stored.as_ref() != Some(&compiled)
-                    {
-                        store.store(&shaders, &compiled);
-                    }
-                }
-            });
-        match writer {
-            Ok(writer) => {
-                let mut writers = self.writers.lock().expect("pipeline writers poisoned");
-                writers.retain(|writer| !writer.is_finished());
-                writers.push(writer);
-            }
-            Err(error) => eprintln!("GPU: compiled pipelines not stored: writer thread: {error}"),
+                    cache
+                        .get_data()
+                        .filter(|compiled| stored.as_ref() != Some(compiled))
+                }),
+            );
         }
     }
 }
@@ -258,20 +246,6 @@ impl fmt::Debug for PipelineCaches {
         f.debug_struct("PipelineCaches")
             .field("device", &self.device)
             .finish_non_exhaustive()
-    }
-}
-
-impl Drop for PipelineCaches {
-    fn drop(&mut self) {
-        let writers = self
-            .writers
-            .get_mut()
-            .expect("no code panics while it holds the writers");
-        for writer in writers.drain(..) {
-            // A panic was reported by the hook on the writer thread; what it
-            // did not store is compiled again next time.
-            drop(writer.join());
-        }
     }
 }
 

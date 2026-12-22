@@ -4,6 +4,7 @@
 //! threads aside); a show brings the surface back on the running source with
 //! the new request's prepared and first present. The compiled pipelines are on
 //! disk by the time it parks, for the processes shown meanwhile.
+use crate::cache_store::CacheStore;
 use crate::managed_audio::{CutReceipt, clock::monotonic_ns, ipc};
 use crate::manager::{Ticket, WorkerControl, parking::ShowTerms};
 use crate::output_sink::Backend;
@@ -190,10 +191,8 @@ fn park_and_show(
     let cache = tempfile::tempdir().expect("cache base");
     let pipelines = || {
         let cache = DiskCache::open_at(cache.path(), CacheKind::GpuPipelines).expect("cache");
-        Some(crate::pipeline_store::open(
-            cache,
-            Arc::new(|line| panic!("{line}")),
-        ))
+        let store = CacheStore::open(cache, Arc::new(|line| panic!("{line}")));
+        Some(crate::pipeline_store::open(store.expect("cache writer")))
     };
     let stored = cache.path().join("wallarium/scene-cache/gpu-pipelines");
     // On a thread named as the display's own opening thread: the driver's

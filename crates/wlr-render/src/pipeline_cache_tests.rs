@@ -33,11 +33,14 @@ unsafe impl PipelineStore for Memory {
         self.entries.lock().unwrap().get(shaders).cloned()
     }
 
-    fn store(&self, shaders: &[u8], compiled: &[u8]) {
+    fn store(&self, shaders: &[u8], compiled: CompiledPipelines) {
+        let Some(compiled) = compiled() else {
+            return;
+        };
         self.entries
             .lock()
             .unwrap()
-            .insert(shaders.to_vec(), compiled.to_vec());
+            .insert(shaders.to_vec(), compiled);
         self.written.lock().unwrap().push(shaders.to_vec());
     }
 }
@@ -111,7 +114,6 @@ fn show(store: &Arc<Memory>, scene: &Scene) -> Option<Vec<u8>> {
     let mut renderer = SceneRenderer::new(&gpu, scene, FORMAT).unwrap();
     let pixels = renderer.capture(&gpu, [16, 16], Duration::ZERO, 0).unwrap();
     gpu.store_pipelines();
-    // Dropping the GPU waits for the writer.
     Some(pixels)
 }
 
@@ -163,16 +165,11 @@ fn pipelines_are_stored_while_the_process_lives_and_only_once() {
     let _renderer = SceneRenderer::new(&gpu, &scene([1, 2, 3, 255]), FORMAT).unwrap();
     assert!(store.take_written().is_empty(), "loading writes nothing");
     gpu.store_pipelines();
-    let caches = gpu.pipelines.as_ref().unwrap();
-    // The writer ends by itself: a parked process keeps no thread waiting.
-    for writer in caches.writers.lock().unwrap().drain(..) {
-        writer.join().unwrap();
-    }
     assert!(!store.take_written().is_empty());
     gpu.store_pipelines();
     assert!(
-        caches.writers.lock().unwrap().is_empty(),
-        "nothing new was built, no thread starts"
+        store.take_written().is_empty(),
+        "nothing new was built, nothing is written"
     );
 }
 
@@ -187,7 +184,7 @@ fn an_entry_is_not_stored_while_a_pipeline_is_built_through_it() {
     assert_eq!(caches.begin(&gpu.device, b"shaders"), first, "one cache");
     caches.end(b"shaders");
     gpu.store_pipelines();
-    assert!(caches.writers.lock().unwrap().is_empty(), "one is building");
+    assert!(store.take_written().is_empty(), "one is building");
     caches.end(b"shaders");
     gpu.store_pipelines();
     drop(gpu);

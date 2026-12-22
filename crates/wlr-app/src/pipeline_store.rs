@@ -3,20 +3,17 @@
 
 use std::sync::Arc;
 
-use wlr_host_env::scene_cache::{CacheKind, DiskCache, Lookup};
-use wlr_render::PipelineStore;
+use wlr_host_env::scene_cache::CacheKind;
+use wlr_render::{CompiledPipelines, PipelineStore};
 
-use crate::shader_cache::{self, Journal};
+use crate::cache_store::{CacheStore, Found};
 
 /// The engine part of every key. wgpu's shader translation belongs to the
 /// engine version: a new one compiles its pipelines anew.
 const ENGINE: &[u8] = concat!("gpu-pipelines/1 ", env!("CARGO_PKG_VERSION")).as_bytes();
 
 /// The [`CacheKind::GpuPipelines`] directory behind the renderer's store.
-struct DiskPipelines {
-    cache: DiskCache,
-    journal: Journal,
-}
+struct DiskPipelines(CacheStore);
 
 /// How a display process gets its store. The entry point chooses it: the product
 /// passes [`open_user`], a benchmark or a test gives none or one of its own, so
@@ -25,48 +22,32 @@ pub(crate) type OpenStore = fn() -> Option<Arc<dyn PipelineStore>>;
 
 /// The user's pipeline store; `None` when the cache is off or cannot be opened.
 pub(crate) fn open_user() -> Option<Arc<dyn PipelineStore>> {
-    let journal = shader_cache::stderr_journal();
-    let cache = shader_cache::open_user(CacheKind::GpuPipelines, &journal)?;
-    Some(open(cache, journal))
+    CacheStore::open_user(CacheKind::GpuPipelines).map(open)
 }
 
-/// The renderer's store over `cache`, a [`CacheKind::GpuPipelines`] directory.
-pub(crate) fn open(cache: DiskCache, journal: Journal) -> Arc<dyn PipelineStore> {
-    Arc::new(DiskPipelines { cache, journal })
-}
-
-impl DiskPipelines {
-    fn report(&self, what: &str, reason: &dyn std::fmt::Display) {
-        (self.journal)(&format!("scene cache: gpu-pipelines {what}: {reason}"));
-    }
+/// The renderer's store over `store`, a [`CacheKind::GpuPipelines`] directory.
+pub(crate) fn open(store: CacheStore) -> Arc<dyn PipelineStore> {
+    Arc::new(DiskPipelines(store))
 }
 
 #[allow(
     unsafe_code,
     reason = "states the integrity contract of the pipeline store"
 )]
-// SAFETY: `get` answers a hit only for a body whose SHA-256, length and key match
+// SAFETY: `CacheStore::get` answers a hit only for a body whose SHA-256, length and key match
 // the header `put` wrote with it, in a directory only this user can write.
 unsafe impl PipelineStore for DiskPipelines {
     fn load(&self, shaders: &[u8]) -> Option<Vec<u8>> {
-        match self.cache.get(&self.cache.key(ENGINE, shaders)) {
-            Ok(Lookup::Hit(compiled)) => Some(compiled),
-            Ok(Lookup::Miss) => None,
-            Ok(Lookup::Rejected(rejection)) => {
-                self.report("entry rejected", &rejection);
-                None
-            }
-            Err(error) => {
-                self.report("read failed", &error);
-                None
-            }
+        match self.0.get(&self.0.key(ENGINE, shaders)) {
+            Found::Hit(compiled) => Some(compiled),
+            Found::Miss | Found::Rejected => None,
         }
     }
 
-    fn store(&self, shaders: &[u8], compiled: &[u8]) {
-        if let Err(error) = self.cache.put(&self.cache.key(ENGINE, shaders), compiled) {
-            self.report("write failed", &error);
-        }
+    fn store(&self, shaders: &[u8], compiled: CompiledPipelines) {
+        // Waiting, it holds a driver cache: about the size of its shaders.
+        self.0
+            .put(self.0.key(ENGINE, shaders), shaders.len(), compiled);
     }
 }
 
@@ -74,24 +55,27 @@ unsafe impl PipelineStore for DiskPipelines {
 mod tests {
     use std::sync::Mutex;
 
+    use wlr_host_env::scene_cache::DiskCache;
+
     use super::*;
 
     fn store(root: &std::path::Path) -> (Arc<dyn PipelineStore>, Arc<Mutex<Vec<String>>>) {
         let lines = Arc::new(Mutex::new(Vec::new()));
         let journal = Arc::clone(&lines);
         let cache = DiskCache::open_at(root, CacheKind::GpuPipelines).expect("cache directory");
-        let store = open(
+        let store = CacheStore::open(
             cache,
             Arc::new(move |line| journal.lock().unwrap().push(line.to_owned())),
         );
-        (store, lines)
+        (open(store.expect("writer thread")), lines)
     }
 
     #[test]
     fn compiled_data_is_read_back_by_another_process_under_its_shaders_only() {
         let root = tempfile::tempdir().unwrap();
         let (writer, lines) = store(root.path());
-        writer.store(b"shaders", b"compiled");
+        writer.store(b"shaders", Box::new(|| Some(b"compiled".to_vec())));
+        drop(writer); // Waits for the write.
         let (reader, _) = store(root.path());
         assert_eq!(reader.load(b"shaders").as_deref(), Some(&b"compiled"[..]));
         assert_eq!(reader.load(b"another"), None);
@@ -101,8 +85,10 @@ mod tests {
     #[test]
     fn damaged_data_never_reaches_the_driver_and_is_reported() {
         let root = tempfile::tempdir().unwrap();
+        let (writer, _) = store(root.path());
+        writer.store(b"shaders", Box::new(|| Some(b"compiled".to_vec())));
+        drop(writer);
         let (store, lines) = store(root.path());
-        store.store(b"shaders", b"compiled");
         let entry = std::fs::read_dir(root.path().join("wallarium/scene-cache/gpu-pipelines"))
             .unwrap()
             .next()

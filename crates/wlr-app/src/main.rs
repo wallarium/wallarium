@@ -4,6 +4,7 @@ mod bench;
 #[cfg(feature = "bench")]
 #[global_allocator]
 static ALLOCATOR: bench::alloc::CountingAlloc = bench::alloc::CountingAlloc;
+mod cache_store;
 mod capture_script;
 mod capture_text;
 mod config;

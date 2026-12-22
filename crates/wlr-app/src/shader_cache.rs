@@ -17,11 +17,6 @@ use std::{
     io,
     os::unix::fs::{FileExt, MetadataExt},
     str::FromStr,
-    sync::{
-        Arc,
-        mpsc::{SyncSender, sync_channel},
-    },
-    thread::{self, JoinHandle},
     time::Instant,
 };
 
@@ -33,38 +28,17 @@ use wlr_content::{
         worker::{ShaderCompileHost, ShaderHostError, decode_response},
     },
 };
-use wlr_host_env::scene_cache::{CacheKey, CacheKind, DiskCache, Lookup};
+use wlr_host_env::scene_cache::{CacheKey, CacheKind};
 
-use crate::trusted_worker::Executable;
+use crate::{
+    cache_store::{CacheStore, Found},
+    trusted_worker::Executable,
+};
 
 /// First bytes of the engine identity; the SHA-256 of the worker binary follows.
 const ENGINE_TAG: &[u8] = b"shader-results/1\0";
-/// Answers waiting for the writer. A full queue drops the answer: a later miss.
-const WRITE_QUEUE: usize = 32;
 /// Read size while hashing the worker binary.
 const HASH_CHUNK: usize = 1 << 20;
-
-/// Where the cache reports what it could not do. Each line is final: the load
-/// continues the usual way.
-pub(crate) type Journal = Arc<dyn Fn(&str) + Send + Sync>;
-
-/// The journal of a process whose stderr is one.
-pub(crate) fn stderr_journal() -> Journal {
-    Arc::new(|line| eprintln!("{line}"))
-}
-
-/// The user's cache directory of `kind`; `None` when the cache is off or
-/// cannot be opened (journaled).
-pub(crate) fn open_user(kind: CacheKind, journal: &Journal) -> Option<DiskCache> {
-    // `Ok(None)`: no absolute cache root, the cache is off by its rule.
-    DiskCache::open_user(kind, &|name| std::env::var_os(name)).unwrap_or_else(|error| {
-        journal(&format!(
-            "scene cache: {} unavailable: {error}",
-            kind.name()
-        ));
-        None
-    })
-}
 
 /// The shader worker binary as the manager admitted it: the file it read and
 /// the SHA-256 of its bytes. Passed to the process that shows scenes, which
@@ -215,67 +189,31 @@ pub(crate) fn host<'a, H: ShaderCompileHost + Sync>(
     }
 }
 
-/// An opened cache directory and the one thread that writes to it, for the
-/// answers of one worker binary. The process that shows scenes opens one.
+/// The cache for the answers of one worker binary. The process that shows
+/// scenes opens one.
 pub(crate) struct Disk {
-    cache: Arc<DiskCache>,
-    journal: Journal,
+    store: CacheStore,
     worker: WorkerIdentity,
     /// [`WorkerIdentity::engine`] of `worker`.
     engine: Vec<u8>,
-    /// Taken only by `Drop`, which closes the queue before joining.
-    writer: Option<Writer>,
-}
-
-/// The queue of answers to store and the thread that stores them.
-struct Writer {
-    queue: SyncSender<(CacheKey, Vec<u8>)>,
-    thread: JoinHandle<()>,
 }
 
 impl Disk {
     /// The user's cache directory for the answers of `worker`; `None` when the
     /// cache is off or cannot be opened (journaled to stderr).
     pub(crate) fn open_user(worker: WorkerIdentity) -> Option<Self> {
-        let journal = stderr_journal();
-        let cache = open_user(CacheKind::ShaderResults, &journal)?;
-        Self::open(Arc::new(cache), worker, Arc::clone(&journal))
-            .inspect_err(|error| {
-                journal(&format!(
-                    "scene cache: shader-results unavailable: writer thread: {error}"
-                ));
-            })
-            .ok()
+        Some(Self::new(
+            CacheStore::open_user(CacheKind::ShaderResults)?,
+            worker,
+        ))
     }
 
-    pub(crate) fn open(
-        cache: Arc<DiskCache>,
-        worker: WorkerIdentity,
-        journal: Journal,
-    ) -> io::Result<Self> {
-        let (queue, received) = sync_channel::<(CacheKey, Vec<u8>)>(WRITE_QUEUE);
-        let thread = thread::Builder::new()
-            .name("scene-cache-writer".into())
-            .spawn({
-                let cache = Arc::clone(&cache);
-                let journal = Arc::clone(&journal);
-                move || {
-                    for (key, body) in received {
-                        if let Err(error) = cache.put(&key, &body) {
-                            journal(&format!(
-                                "scene cache: shader-results write failed: {error}"
-                            ));
-                        }
-                    }
-                }
-            })?;
-        Ok(Self {
-            cache,
-            journal,
+    pub(crate) fn new(store: CacheStore, worker: WorkerIdentity) -> Self {
+        Self {
+            store,
             engine: worker.engine(),
             worker,
-            writer: Some(Writer { queue, thread }),
-        })
+        }
     }
 
     /// Whether `executable` is the worker this cache answers for; journals why not.
@@ -285,70 +223,35 @@ impl Disk {
             Ok(false) => "the shader worker is not the file the manager admitted".to_owned(),
             Err(error) => format!("shader worker binary: {error}"),
         };
-        (self.journal)(&format!(
-            "scene cache: shader-results off for this load: {reason}"
-        ));
+        self.store.report("off for this load", &reason);
         false
     }
 
     /// The stored answer to `request`, decoded and checked as a worker answer.
     fn lookup(&self, request: &CompileRequest, key: &CacheKey) -> Option<CompileResponse> {
         let _trace = load_trace::span(Phase::ShaderCacheRead);
-        let reason = match self.cache.get(key) {
-            Ok(Lookup::Hit(body)) => match decode_response(request, &body) {
+        match self.store.get(key) {
+            Found::Hit(body) => match decode_response(request, &body) {
                 Ok(response) => {
                     load_trace::count(Phase::ShaderCacheHit);
                     return Some(response);
                 }
-                // Left in place: the answer the worker gives next replaces it.
-                Err(reason) => reason,
+                Err(reason) => {
+                    self.store.reject(&reason);
+                    load_trace::count(Phase::ShaderCacheReject);
+                }
             },
-            Ok(Lookup::Miss) => {
-                load_trace::count(Phase::ShaderCacheMiss);
-                return None;
-            }
-            Ok(Lookup::Rejected(rejection)) => rejection.to_string(),
-            Err(error) => {
-                load_trace::count(Phase::ShaderCacheMiss);
-                (self.journal)(&format!("scene cache: shader-results read failed: {error}"));
-                return None;
-            }
-        };
-        load_trace::count(Phase::ShaderCacheReject);
-        (self.journal)(&format!(
-            "scene cache: shader-results entry rejected: {reason}"
-        ));
+            Found::Miss => load_trace::count(Phase::ShaderCacheMiss),
+            Found::Rejected => load_trace::count(Phase::ShaderCacheReject),
+        }
         None
     }
 
     /// Queues `response` for the writer, off the loading thread.
     fn store(&self, key: CacheKey, response: &CompileResponse) {
-        let body = match serde_json::to_vec(response) {
-            Ok(body) => body,
-            Err(error) => {
-                (self.journal)(&format!(
-                    "scene cache: shader-results write failed: {error}"
-                ));
-                return;
-            }
-        };
-        if let Some(Writer { queue, .. }) = &self.writer {
-            // Full or closed: the answer is not stored and a later load misses.
-            let _ = queue.try_send((key, body));
-        }
-    }
-}
-
-impl Drop for Disk {
-    fn drop(&mut self) {
-        let Some(Writer { queue, thread }) = self.writer.take() else {
-            return;
-        };
-        drop(queue); // The writer finishes what is queued, then ends.
-        if let Err(panic) = thread.join()
-            && !thread::panicking()
-        {
-            std::panic::resume_unwind(panic);
+        match serde_json::to_vec(response) {
+            Ok(body) => self.store.put(key, body.len(), move || Some(body)),
+            Err(error) => self.store.report("write failed", &error),
         }
     }
 }
@@ -375,7 +278,7 @@ impl<H: ShaderCompileHost> ShaderCompileHost for CachedHost<'_, H> {
         let Ok(input) = serde_json::to_vec(request) else {
             return transact();
         };
-        let key = disk.cache.key(&disk.engine, &input);
+        let key = disk.store.key(&disk.engine, &input);
         if let Some(response) = disk.lookup(request, &key) {
             return Ok(response);
         }

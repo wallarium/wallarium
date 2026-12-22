@@ -268,6 +268,12 @@ impl DiskCache {
         })
     }
 
+    /// What the directory holds.
+    #[must_use]
+    pub fn kind(&self) -> CacheKind {
+        self.kind
+    }
+
     /// The key of `input` computed by the engine identified by `engine` (for
     /// example the hash of the pinned worker binary). Every byte that changes
     /// the result belongs in one of the two.

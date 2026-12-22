@@ -5,7 +5,7 @@ use std::{
     collections::BTreeSet,
     path::{Path, PathBuf},
     sync::{
-        Mutex,
+        Arc, Mutex,
         atomic::{AtomicUsize, Ordering},
     },
     time::Duration,
@@ -18,7 +18,9 @@ use wlr_content::{
         worker::serve,
     },
 };
-use wlr_host_env::scene_cache::CacheKind;
+use wlr_host_env::scene_cache::{CacheKind, DiskCache, Lookup};
+
+use crate::cache_store::Journal;
 
 const IMAGE_VERT: &[u8] =
     include_bytes!("../../../wlr-content/src/shader/reference/genericimage2.vert");
@@ -195,16 +197,22 @@ fn load(root: &Path, host: &(dyn ShaderCompileHost + Sync)) -> (String, Vec<Cont
     (format!("{scene:?}"), warnings)
 }
 
+/// The cache under `base` for the answers of `worker`.
+fn open(base: &Path, worker: WorkerIdentity, lines: &Lines) -> Disk {
+    let cache = DiskCache::open_at(base, CacheKind::ShaderResults).unwrap();
+    Disk::new(CacheStore::open(cache, lines.journal()).unwrap(), worker)
+}
+
 /// Loads `root` through the cache with a fresh worker; every answer is on
 /// disk when this returns.
 fn load_cached(
     root: &Path,
-    cache: &Arc<DiskCache>,
+    base: &Path,
     binary: &Binary,
     lines: &Lines,
 ) -> ((String, Vec<ContentWarning>), Worker) {
     let worker = Worker::default();
-    let disk = Disk::open(Arc::clone(cache), binary.identity(), lines.journal()).unwrap();
+    let disk = open(base, binary.identity(), lines);
     let loaded = load(root, &host(&worker, &binary.pinned(), Some(&disk)));
     drop(disk); // Joins the writer.
     (loaded, worker)
@@ -226,12 +234,11 @@ fn second_load_takes_every_answer_from_disk_and_equals_the_first() {
     for refused in [false, true] {
         let root = project(refused);
         let base = tempfile::tempdir().unwrap();
-        let cache = Arc::new(DiskCache::open_at(base.path(), CacheKind::ShaderResults).unwrap());
         let lines = Lines::default();
         let binary = Binary::new(b"\x7fELF worker");
 
         let uncached = load(root.path(), &Worker::default());
-        let (first, worker) = load_cached(root.path(), &cache, &binary, &lines);
+        let (first, worker) = load_cached(root.path(), base.path(), &binary, &lines);
         assert_eq!(first, uncached, "the cache does not change the load");
         let phases = worker.phases.into_inner().unwrap();
         if refused {
@@ -243,7 +250,7 @@ fn second_load_takes_every_answer_from_disk_and_equals_the_first() {
         }
         assert!(!entries(base.path()).is_empty());
 
-        let (second, worker) = load_cached(root.path(), &cache, &binary, &lines);
+        let (second, worker) = load_cached(root.path(), base.path(), &binary, &lines);
         assert_eq!(worker.calls(), 0, "refused: {refused}");
         assert_eq!(second, first, "refused: {refused}");
         assert_eq!(lines.take(), Vec::<String>::new());
@@ -254,10 +261,9 @@ fn second_load_takes_every_answer_from_disk_and_equals_the_first() {
 fn damaged_entries_are_journaled_answered_by_the_worker_and_rewritten() {
     let root = project(false);
     let base = tempfile::tempdir().unwrap();
-    let cache = Arc::new(DiskCache::open_at(base.path(), CacheKind::ShaderResults).unwrap());
     let lines = Lines::default();
     let binary = Binary::new(b"\x7fELF worker");
-    let (first, _) = load_cached(root.path(), &cache, &binary, &lines);
+    let (first, _) = load_cached(root.path(), base.path(), &binary, &lines);
     let stored = entries(base.path());
     for path in &stored {
         let mut bytes = std::fs::read(path).unwrap();
@@ -265,7 +271,7 @@ fn damaged_entries_are_journaled_answered_by_the_worker_and_rewritten() {
         std::fs::write(path, bytes).unwrap();
     }
 
-    let (damaged, worker) = load_cached(root.path(), &cache, &binary, &lines);
+    let (damaged, worker) = load_cached(root.path(), base.path(), &binary, &lines);
     assert_eq!(damaged, first);
     assert!(worker.calls() >= stored.len());
     let journaled = lines.take();
@@ -277,7 +283,7 @@ fn damaged_entries_are_journaled_answered_by_the_worker_and_rewritten() {
         "{journaled:?}"
     );
 
-    let (rewritten, worker) = load_cached(root.path(), &cache, &binary, &lines);
+    let (rewritten, worker) = load_cached(root.path(), base.path(), &binary, &lines);
     assert_eq!(rewritten, first);
     assert_eq!(worker.calls(), 0);
     assert_eq!(lines.take(), Vec::<String>::new());
@@ -309,7 +315,7 @@ fn transact(
 #[test]
 fn an_answer_of_another_phase_is_rejected_and_replaced() {
     let base = tempfile::tempdir().unwrap();
-    let cache = Arc::new(DiskCache::open_at(base.path(), CacheKind::ShaderResults).unwrap());
+    let cache = DiskCache::open_at(base.path(), CacheKind::ShaderResults).unwrap();
     let lines = Lines::default();
     let binary = Binary::new(b"\x7fELF worker");
     let request = CompileRequest::Prepare(program("shaders/genericimage2"));
@@ -326,7 +332,7 @@ fn an_answer_of_another_phase_is_rejected_and_replaced() {
         .unwrap();
 
     let worker = Worker::default();
-    let disk = Disk::open(Arc::clone(&cache), binary.identity(), lines.journal()).unwrap();
+    let disk = open(base.path(), binary.identity(), &lines);
     let answer = transact(&host(&worker, &binary.pinned(), Some(&disk)), &request);
     drop(disk);
     assert!(matches!(answer, Ok(CompileResponse::Prepared(Ok(_)))));
@@ -349,14 +355,13 @@ fn an_answer_of_another_phase_is_rejected_and_replaced() {
 #[test]
 fn another_engine_misses_and_failures_are_not_stored() {
     let base = tempfile::tempdir().unwrap();
-    let cache = Arc::new(DiskCache::open_at(base.path(), CacheKind::ShaderResults).unwrap());
     let lines = Lines::default();
     let first = Binary::new(b"\x7fELF worker one");
     let second = Binary::new(b"\x7fELF worker two");
     assert_ne!(first.identity().engine(), second.identity().engine());
     let request = CompileRequest::Prepare(program("shaders/genericimage2"));
 
-    let disk = Disk::open(Arc::clone(&cache), first.identity(), lines.journal()).unwrap();
+    let disk = open(base.path(), first.identity(), &lines);
     let failed = transact(&host(&Failing, &first.pinned(), Some(&disk)), &request);
     assert!(matches!(failed, Err(ShaderHostError::Failed(_))));
     let worker = Worker::default();
@@ -365,10 +370,10 @@ fn another_engine_misses_and_failures_are_not_stored() {
     drop(disk);
 
     let worker = Worker::default();
-    let disk = Disk::open(Arc::clone(&cache), second.identity(), lines.journal()).unwrap();
+    let disk = open(base.path(), second.identity(), &lines);
     transact(&host(&worker, &second.pinned(), Some(&disk)), &request).unwrap();
     drop(disk);
-    let disk = Disk::open(Arc::clone(&cache), first.identity(), lines.journal()).unwrap();
+    let disk = open(base.path(), first.identity(), &lines);
     transact(&host(&worker, &first.pinned(), Some(&disk)), &request).unwrap();
     drop(disk);
     assert_eq!(
@@ -402,10 +407,9 @@ fn the_identity_is_the_hash_of_the_pinned_binary_and_survives_the_bootstrap() {
 #[test]
 fn a_worker_other_than_the_admitted_one_turns_the_cache_off() {
     let base = tempfile::tempdir().unwrap();
-    let cache = Arc::new(DiskCache::open_at(base.path(), CacheKind::ShaderResults).unwrap());
     let lines = Lines::default();
     let binary = Binary::new(b"\x7fELF first build");
-    let disk = Disk::open(Arc::clone(&cache), binary.identity(), lines.journal()).unwrap();
+    let disk = open(base.path(), binary.identity(), &lines);
     let request = CompileRequest::Prepare(program("shaders/genericimage2"));
     let worker = Worker::default();
     transact(&host(&worker, &binary.pinned(), Some(&disk)), &request).unwrap();
@@ -432,7 +436,6 @@ fn a_worker_other_than_the_admitted_one_turns_the_cache_off() {
 #[test]
 fn a_comparison_is_shared_by_scenes_with_their_own_images() {
     let base = tempfile::tempdir().unwrap();
-    let cache = Arc::new(DiskCache::open_at(base.path(), CacheKind::ShaderResults).unwrap());
     let lines = Lines::default();
     let binary = Binary::new(b"\x7fELF worker");
     let first = project(false);
@@ -449,9 +452,9 @@ fn a_comparison_is_shared_by_scenes_with_their_own_images() {
     )
     .unwrap();
 
-    let (_, worker) = load_cached(first.path(), &cache, &binary, &lines);
+    let (_, worker) = load_cached(first.path(), base.path(), &binary, &lines);
     assert!(worker.phases.into_inner().unwrap().contains("compare"));
-    let (loaded, worker) = load_cached(second.path(), &cache, &binary, &lines);
+    let (loaded, worker) = load_cached(second.path(), base.path(), &binary, &lines);
     assert!(loaded.0.starts_with("Ok("), "{}", loaded.0);
     let phases = worker.phases.into_inner().unwrap();
     assert!(!phases.contains("compare"), "{phases:?}");
