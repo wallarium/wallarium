@@ -62,13 +62,13 @@ cd wallarium/packaging/aur/wallarium-bin && makepkg -si
 
 ## Архив релиза (любой дистрибутив)
 
-Скачайте `wallarium-0.0.3-x86_64-linux.tar.zst` и лежащий рядом файл `.sha256` со
+Скачайте `wallarium-0.0.4-x86_64-linux.tar.zst` и лежащий рядом файл `.sha256` со
 [страницы выпусков](https://github.com/wallarium/wallarium/releases/latest). Затем:
 
 ```sh
-sha256sum -c wallarium-0.0.3-x86_64-linux.tar.zst.sha256
-tar --zstd -xf wallarium-0.0.3-x86_64-linux.tar.zst
-cd wallarium-0.0.3-x86_64-linux
+sha256sum -c wallarium-0.0.4-x86_64-linux.tar.zst.sha256
+tar --zstd -xf wallarium-0.0.4-x86_64-linux.tar.zst
+cd wallarium-0.0.4-x86_64-linux
 ./install.sh
 ```
 

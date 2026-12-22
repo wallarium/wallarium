@@ -10,9 +10,9 @@
 `wallarium-<версия>-x86_64-linux.tar.zst` и файл `.sha256` рядом с ним:
 
 ```sh
-sha256sum -c wallarium-0.0.3-x86_64-linux.tar.zst.sha256
-tar --zstd -xf wallarium-0.0.3-x86_64-linux.tar.zst
-cd wallarium-0.0.3-x86_64-linux
+sha256sum -c wallarium-0.0.4-x86_64-linux.tar.zst.sha256
+tar --zstd -xf wallarium-0.0.4-x86_64-linux.tar.zst
+cd wallarium-0.0.4-x86_64-linux
 ./install.sh
 ```
 
@@ -84,10 +84,10 @@ export RUSTFLAGS="-C force-frame-pointers=yes --remap-path-prefix=$HOME/.cargo=/
 export CFLAGS="-ffile-prefix-map=$HOME/.cargo=/cargo -ffile-prefix-map=$PWD=/wallarium" CXXFLAGS="$CFLAGS"
 cargo build --release --locked --workspace --bins
 tools/package.py release-archive --target-dir target/release --out-dir dist-out
-tools/package.py aur-bin-update --archive dist-out/wallarium-0.0.3-x86_64-linux.tar.zst
+tools/package.py aur-bin-update --archive dist-out/wallarium-0.0.4-x86_64-linux.tar.zst
 ```
 
-`release-archive` берёт шесть бинарей (`strip --strip-debug`), шаблоны systemd, данные GUI,
+`release-archive` берёт семь бинарей (`strip --strip-debug`), шаблоны systemd, данные GUI,
 уведомления о лицензиях, `LICENSE`, `THIRD-PARTY-NOTICES.md`, `install.sh` и
 `uninstall.sh`. Бинарь с путём checkout, target или `$HOME` отклоняется. Архив
 детерминирован при заданном `SOURCE_DATE_EPOCH` (иначе — время коммита HEAD).

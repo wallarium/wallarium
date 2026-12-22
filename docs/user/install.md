@@ -61,13 +61,13 @@ Continue with [First run](#first-run).
 
 ## Release archive (any distribution)
 
-Download `wallarium-0.0.3-x86_64-linux.tar.zst` and the `.sha256` file next to it from the
+Download `wallarium-0.0.4-x86_64-linux.tar.zst` and the `.sha256` file next to it from the
 [releases page](https://github.com/wallarium/wallarium/releases/latest). Then:
 
 ```sh
-sha256sum -c wallarium-0.0.3-x86_64-linux.tar.zst.sha256
-tar --zstd -xf wallarium-0.0.3-x86_64-linux.tar.zst
-cd wallarium-0.0.3-x86_64-linux
+sha256sum -c wallarium-0.0.4-x86_64-linux.tar.zst.sha256
+tar --zstd -xf wallarium-0.0.4-x86_64-linux.tar.zst
+cd wallarium-0.0.4-x86_64-linux
 ./install.sh
 ```
 

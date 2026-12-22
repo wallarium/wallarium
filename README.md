@@ -29,7 +29,7 @@ on Steam, straight from your Steam library, and comes with a picker window and a
   by default and no access to your files. Shaders and scripts from scenes are compiled and run in
   separate sandboxed processes.
 
-> Wallarium 0.0.3 is an early public release. It runs every day on its developer's desktop, but
+> Wallarium 0.0.4 is an early public release. It runs every day on its developer's desktop, but
 > expect rough edges: see [Known limitations](#known-limitations).
 
 ## Gallery
@@ -63,13 +63,13 @@ cd wallarium/packaging/aur/wallarium-bin && makepkg -si   # prebuilt release
 `packaging/aur/wallarium-git` builds the latest `main` from source instead. Web wallpapers additionally need
 `wallarium-cef135-bin` (the CEF browser runtime).
 
-**Any other distribution.** Download `wallarium-0.0.3-x86_64-linux.tar.zst` from the
+**Any other distribution.** Download `wallarium-0.0.4-x86_64-linux.tar.zst` from the
 [latest release](https://github.com/wallarium/wallarium/releases/latest), unpack it and run the
 installer. It installs into your home directory and needs no root:
 
 ```sh
-tar --zstd -xf wallarium-0.0.3-x86_64-linux.tar.zst
-cd wallarium-0.0.3-x86_64-linux
+tar --zstd -xf wallarium-0.0.4-x86_64-linux.tar.zst
+cd wallarium-0.0.4-x86_64-linux
 ./install.sh
 ```
 
