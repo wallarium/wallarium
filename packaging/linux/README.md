@@ -99,17 +99,20 @@ tools/package.py aur-bin-update --archive dist-out/wallarium-0.0.4-x86_64-linux.
   FFmpeg добавляется строкой в `Containerfile` и в эту константу.
 
 `release-archive` берёт семь бинарей (`strip --strip-debug`), шаблоны systemd, данные GUI,
-уведомления о лицензиях, `LICENSE`, `THIRD-PARTY-NOTICES.md`, `install.sh` и
+уведомления о лицензиях, тексты лицензий крейтов и стандартной библиотеки Rust (их пишет рядом с бинарями
+`tools/crate_licenses.py`), `LICENSE`, `THIRD-PARTY-NOTICES.md`, `install.sh` и
 `uninstall.sh`. Бинарь с путём checkout, target или `$HOME` отклоняется. Архив
 детерминирован при заданном `SOURCE_DATE_EPOCH` (иначе — время коммита HEAD).
 `aur-bin-update` записывает версию и SHA-256 архива в `packaging/aur/wallarium-bin`.
 
 ## Пакеты deb и rpm
 
-Собираются из готового архива (рядом лежит его `.sha256`), код второй раз не компилируется; нужен только
-`podman`:
+Собираются из готового архива (рядом лежит его `.sha256`), код второй раз не компилируется; для второй
+команды нужен только `podman`. Архив должен быть собран `build-archive.sh`: опубликованный архив 0.0.4 собран
+на Arch, и из него пакеты не получаются.
 
 ```sh
+tools/heavy.sh --exclusive packaging/linux/build-archive.sh
 tools/heavy.sh packaging/linux/build-packages.sh --archive dist-out/wallarium-0.0.4-x86_64-linux.tar.zst
 ```
 

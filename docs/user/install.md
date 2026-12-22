@@ -33,7 +33,7 @@ your session and removing it. For what you need first, see
    |---|---|
    | Arch, CachyOS, EndeavourOS, Manjaro | `vulkan-icd-loader`, a Vulkan driver (`vulkan-intel`, `vulkan-radeon` or `nvidia-utils`), `ffmpeg`, `bubblewrap`, `libpulse` (the AUR package pulls these in) |
    | Debian, Ubuntu | `libvulkan1`, `mesa-vulkan-drivers` (or the NVIDIA driver), `ffmpeg`, `bubblewrap`, `libpulse0` |
-   | Fedora | `vulkan-loader`, `mesa-vulkan-drivers` (or the NVIDIA driver), `ffmpeg-free`, or `ffmpeg` from RPM Fusion for H.264 and HEVC, `bubblewrap`, `pulseaudio-libs` |
+   | Fedora | `vulkan-loader`, `mesa-vulkan-drivers` (or the NVIDIA driver), `ffmpeg-free` with `openh264` for H.264, or `ffmpeg` from RPM Fusion for HEVC too, `bubblewrap`, `pulseaudio-libs` |
 
    Wallarium looks for `ffmpeg`, `ffprobe` and `bwrap` only in system directories (`/usr/bin` and
    similar), owned by root. A copy in your home directory is not used.
@@ -62,8 +62,10 @@ Continue with [First run](#first-run).
 
 ## Packages for Ubuntu, Debian and Fedora
 
-> Version 0.0.4 has no deb or rpm files; they come with the next release. Until then you can
-> [build them](../../packaging/linux/README.md) from a release archive.
+> Version 0.0.4 has no deb or rpm files; they come with the next release. They cannot be made from the
+> published 0.0.4 archive either, because its programs start only on Arch. To have packages now, first
+> build an archive from the sources and then the packages from it:
+> [both commands](../../packaging/linux/README.md#пакеты-deb-и-rpm) (that page is in Russian).
 
 The [releases page](https://github.com/wallarium/wallarium/releases/latest) has two packages for each
 family, for x86-64 only:
@@ -80,7 +82,11 @@ sudo apt install ./wallarium*.deb     # Ubuntu, Debian
 sudo dnf install ./wallarium*.rpm     # Fedora
 ```
 
-The files go under `/usr` as [described for Arch](#arch-linux-aur), and nothing is started or enabled.
+The files go under `/usr` as [described for Arch](#arch-linux-aur), and installing starts nothing.
+One thing starts by itself later: at the next login to Cinnamon, MATE or XFCE on X11 the service starts
+through `/etc/xdg/autostart/wallarium.desktop`. In other sessions you
+[set that up yourself](#start-with-your-session).
+
 The packages come from the release page and not from a package repository, so the system does not update
 them by itself.
 
@@ -89,8 +95,13 @@ them by itself.
 - **Ubuntu and web wallpapers:** the deb package brings an AppArmor profile, `/etc/apparmor.d/wallarium`,
   that lets the engine start the browser sandbox. The step [described below](#web-wallpapers-on-ubuntu)
   is not needed, and Ubuntu's own rules for bubblewrap stay as they are.
-- **Fedora:** `ffmpeg-free` from the Fedora repositories satisfies the dependency; install `ffmpeg`
-  from RPM Fusion for H.264 and HEVC videos.
+- **Fedora:** the package brings `ffmpeg-free`, which plays H.264 through Fedora's `openh264` package but
+  not HEVC. For HEVC, replace it with the full FFmpeg from RPM Fusion:
+
+  ```sh
+  sudo dnf install https://mirrors.rpmfusion.org/free/fedora/rpmfusion-free-release-$(rpm -E %fedora).noarch.rpm
+  sudo dnf swap ffmpeg-free ffmpeg --allowerasing
+  ```
 
 Continue with [First run](#first-run).
 

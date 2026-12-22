@@ -34,7 +34,7 @@
    |---|---|
    | Arch, CachyOS, EndeavourOS, Manjaro | `vulkan-icd-loader`, драйвер Vulkan (`vulkan-intel`, `vulkan-radeon` или `nvidia-utils`), `ffmpeg`, `bubblewrap`, `libpulse` (пакет из AUR подтягивает их сам) |
    | Debian, Ubuntu | `libvulkan1`, `mesa-vulkan-drivers` (или драйвер NVIDIA), `ffmpeg`, `bubblewrap`, `libpulse0` |
-   | Fedora | `vulkan-loader`, `mesa-vulkan-drivers` (или драйвер NVIDIA), `ffmpeg-free` или `ffmpeg` из RPM Fusion для H.264 и HEVC, `bubblewrap`, `pulseaudio-libs` |
+   | Fedora | `vulkan-loader`, `mesa-vulkan-drivers` (или драйвер NVIDIA), `ffmpeg-free` с `openh264` для H.264 или `ffmpeg` из RPM Fusion ещё и для HEVC, `bubblewrap`, `pulseaudio-libs` |
 
    Wallarium ищет `ffmpeg`, `ffprobe` и `bwrap` только в системных каталогах (`/usr/bin` и
    подобных), и владельцем файлов должен быть root. Копия в домашнем каталоге не используется.
@@ -63,8 +63,10 @@ cd wallarium/packaging/aur/wallarium-bin && makepkg -si
 
 ## Пакеты для Ubuntu, Debian и Fedora
 
-> У версии 0.0.4 файлов deb и rpm нет, они появятся со следующим выпуском. До него пакеты можно
-> [собрать](../../../packaging/linux/README.md) из архива релиза.
+> У версии 0.0.4 файлов deb и rpm нет, они появятся со следующим выпуском. Из опубликованного архива
+> 0.0.4 их тоже не собрать: его программы запускаются только на Arch. Если пакеты нужны сейчас, сначала
+> соберите архив из исходников, а затем пакеты из него:
+> [обе команды](../../../packaging/linux/README.md#пакеты-deb-и-rpm).
 
 На [странице выпусков](https://github.com/wallarium/wallarium/releases/latest) для каждого семейства
 лежат два пакета, только для x86-64:
@@ -81,8 +83,12 @@ sudo apt install ./wallarium*.deb     # Ubuntu, Debian
 sudo dnf install ./wallarium*.rpm     # Fedora
 ```
 
-Файлы ставятся в `/usr`, как [описано для Arch](#arch-linux-aur); ничего не запускается и не
-включается. Пакеты берутся со страницы выпусков, а не из репозитория, поэтому сама система их не
+Файлы ставятся в `/usr`, как [описано для Arch](#arch-linux-aur); при установке ничего
+не запускается. Позже само запускается одно: при следующем входе в Cinnamon, MATE или XFCE на X11
+службу запускает `/etc/xdg/autostart/wallarium.desktop`. В других сеансах запуск
+[настраиваете вы](#запуск-вместе-с-сеансом).
+
+Пакеты берутся со страницы выпусков, а не из репозитория, поэтому сама система их не
 обновляет.
 
 - **Если раньше вы ставили архив,** сначала запустите его `./uninstall.sh`. Копия в домашнем
@@ -90,8 +96,13 @@ sudo dnf install ./wallarium*.rpm     # Fedora
 - **Ubuntu и веб-обои:** пакет deb приносит профиль AppArmor `/etc/apparmor.d/wallarium`, который
   разрешает движку запускать песочницу браузера. Шаг, [описанный ниже](#веб-обои-в-ubuntu), не нужен,
   а собственные правила Ubuntu для bubblewrap остаются как есть.
-- **Fedora:** зависимости хватает `ffmpeg-free` из репозиториев Fedora; для видео H.264 и HEVC
-  поставьте `ffmpeg` из RPM Fusion.
+- **Fedora:** пакет ставит `ffmpeg-free`: он показывает H.264 через пакет Fedora `openh264`, но не HEVC.
+  Для HEVC замените его полным FFmpeg из RPM Fusion:
+
+  ```sh
+  sudo dnf install https://mirrors.rpmfusion.org/free/fedora/rpmfusion-free-release-$(rpm -E %fedora).noarch.rpm
+  sudo dnf swap ffmpeg-free ffmpeg --allowerasing
+  ```
 
 Дальше — [Первый запуск](#первый-запуск).
 
