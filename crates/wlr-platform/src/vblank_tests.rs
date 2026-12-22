@@ -252,3 +252,89 @@ fn divisor_on_the_timer_floor_drifts_into_longer_holds() {
         );
     }
 }
+
+/// A stamp made `late` after its vblank, as measured on a driver without a counter:
+/// about half of them on time, the rest up to 0.45 of a period late.
+fn stamped_late(rng: &mut Lcg, period: Duration) -> Duration {
+    let late = rng.next();
+    period.mul_f64((late - 0.5).max(0.0) * 0.9)
+}
+
+#[test]
+fn stamps_number_vblanks_despite_lateness_and_period_error() {
+    let reported = Duration::from_nanos(5_555_568);
+    // 20 ppm off the reported period.
+    let real_ns = 5_555_679_u64;
+    let base = Instant::now();
+    let mut rng = Lcg(0x2545_f491);
+    let mut clock = VblankClock::default();
+    let mut vblank = 0_u64;
+    let mut offset = None;
+    for frame in 0..20_000 {
+        // A missed vblank now and then, and a pause of three seconds.
+        vblank += match frame % 1_000 {
+            999 => 540,
+            step if step % 13 == 0 => 4,
+            _ => 3,
+        };
+        let at = base + Duration::from_nanos(vblank * real_ns);
+        let seen = clock
+            .number(at + stamped_late(&mut rng, reported), None, Some(reported))
+            .unwrap();
+        // The first accurate stamp fixes the phase and the number.
+        if frame < 16 {
+            continue;
+        }
+        let first = *offset.get_or_insert(vblank - seen.seq);
+        assert_eq!(vblank - seen.seq, first, "frame {frame}");
+        // One stamp after the pause says nothing of its own lateness.
+        if (17..999).contains(&(frame % 1_000)) {
+            let error = signed_ns(seen.vblank, at).abs();
+            assert!(error < 400_000, "frame {frame}: {error} ns off");
+        }
+    }
+}
+
+#[test]
+fn stamps_off_the_grid_give_no_number() {
+    let period = Duration::from_millis(8);
+    let mut at = Instant::now();
+    let mut rng = Lcg(0x2545_f491);
+    let mut clock = VblankClock::default();
+    let mut numbered = 0;
+    for frame in 0..1_000 {
+        at += period * 2 + period.mul_f64(rng.next());
+        if frame >= 16 && clock.number(at, None, Some(period)).is_some() {
+            numbered += 1;
+        }
+    }
+    assert!(
+        numbered < 100,
+        "{numbered} of 984 free-running stamps numbered"
+    );
+    assert_eq!(clock.number(at, None, None), None, "unknown refresh");
+}
+
+#[test]
+fn numbers_go_on_between_counters_and_stamps() {
+    let start = Instant::now();
+    let period = Duration::from_millis(8);
+    let mut clock = VblankClock::default();
+    let mut number = |refreshes: u32, counter, grid| {
+        let at = start + period * refreshes;
+        let anchor = clock.number(at, counter, grid).unwrap();
+        assert_eq!(anchor.vblank, at);
+        anchor.seq
+    };
+    assert_eq!(number(0, Some(1_000), None), 1_000);
+    assert_eq!(number(3, Some(1_003), None), 1_003);
+    // The counter is gone, the stamps are on the grid.
+    assert_eq!(number(6, None, Some(period)), 1_006);
+    // A counter of frames does not override them.
+    assert_eq!(number(9, Some(7), Some(period)), 1_009);
+    // It counts alone once the refresh is unknown, and numbers never go back.
+    assert_eq!(number(12, Some(10), None), 1_012);
+    // Two frames never share a number, and a new period counts its own refreshes.
+    assert_eq!(number(12, None, Some(period)), 1_013);
+    assert_eq!(number(16, None, Some(period * 2)), 1_015);
+}

@@ -197,3 +197,90 @@ fn a_mode_change_from_an_exact_cap_to_a_divisor_keeps_the_interval() {
         "{label}: {intervals:?}"
     );
 }
+
+/// Stamps of a driver without a counter: half on time, the others late by up to
+/// 0.45 of a refresh at 180 Hz.
+fn late_stamps(_: u64, sample: u32) -> Duration {
+    Duration::from_nanos(u64::from((sample % 5_000_001).saturating_sub(2_500_000)))
+}
+
+#[test]
+fn hardware_stamps_without_a_vblank_counter_hold_every_frame_evenly() {
+    for (mode_mhz, n) in [
+        (60_000, 2),
+        (120_000, 2),
+        (144_000, 3),
+        (180_000, 2),
+        (180_000, 3),
+        (180_000, 6),
+    ] {
+        let period = refresh_period(Some(mode_mhz)).unwrap();
+        for ((name, native), counts_frames) in NATIVES
+            .into_iter()
+            .flat_map(|native| [(native, false), (native, true)])
+        {
+            let label =
+                format!("{mode_mhz} mHz / {n}, {name}, late stamps, counts_frames={counts_frames}");
+            let result = simulate(
+                &label,
+                Scenario {
+                    mode_mhz,
+                    reported_refresh_ns: u32::try_from(period.as_nanos()).unwrap(),
+                    cap: 240,
+                    fps_mode: FpsMode::RefreshDivisor(RefreshDivisor::new(n).unwrap()),
+                    work: |_, sample| Duration::from_nanos(800_000 + u64::from(sample % 400_001)),
+                    native,
+                    latch: LATCH,
+                    jitter: true,
+                    held: true,
+                    counter: |_| false,
+                    counts_frames,
+                    stamps: Some(late_stamps),
+                    duration: Duration::from_secs(30),
+                    ..Scenario::cap_30()
+                },
+            );
+            result.assert_commit_floors(|_, _| Some((n, period)));
+            assert!(
+                result.metrics.off_share <= 0.002,
+                "{label}: {}",
+                result.metrics
+            );
+        }
+    }
+}
+
+/// A variable refresh shows a frame as soon as it is committed. If the output still
+/// reports a fixed refresh, the stamps follow the commits and the cap must hold.
+#[test]
+fn stamps_that_follow_the_commits_keep_the_cap() {
+    let refresh_ns = 5_555_556;
+    let period = Duration::from_nanos(u64::from(refresh_ns));
+    for block in [Duration::from_micros(200), Duration::from_millis(5)] {
+        let base = Instant::now();
+        let mut schedule = Schedule::new(base, 60);
+        schedule.set_period(Some(period));
+        schedule.set_pacing(pacing(60, FpsMode::Cap, Some(180_000), None), true);
+        schedule.held_commit = true;
+        let mut feedback = PresentationFeedback::default();
+        feedback.new_target();
+        let mut now = base;
+        let mut seed = 0x2545_f491;
+        let frames = 3_000;
+        for frame in 0..frames {
+            let jitter = Duration::from_nanos(u64::from(lcg(&mut seed) % 500_001));
+            let release = schedule.commit_deadline().unwrap().max(now) + jitter;
+            let commit = release + block;
+            let tag = feedback.tag(frame);
+            feedback.committed(frame, true);
+            assert!(schedule.completed(release, commit, PresentOutcome::Presented));
+            now = commit + LATCH;
+            let (seq, vblank) = feedback.vblank(tag, 0, refresh_ns, Some(now), true);
+            feedback.presented(tag, seq, refresh_ns, vblank);
+            feedback.take().unwrap().apply(&mut schedule, now);
+        }
+        let fps = f64::from(u32::try_from(frames).unwrap()) / (now - base).as_secs_f64();
+        // The lock may run ahead by the 1 % clock tolerance of a cap.
+        assert!((57.0..=60.6).contains(&fps), "{block:?}: {fps:.2} fps");
+    }
+}

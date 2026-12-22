@@ -122,6 +122,106 @@ pub(crate) struct Anchor {
     pub(crate) seq: u64,
 }
 
+/// Presentation stamps the phase is taken from.
+const STAMPS: usize = 16;
+
+/// Numbers the vblanks of presented frames (decision `power/vblank-number-from-stamps`).
+///
+/// Hardware stamps on a fixed refresh are enough. A compositor without a counter
+/// sends zero, or counts frames instead of vblanks, so its counter is used only
+/// where the stamps give no number.
+///
+/// A driver can stamp a vblank late, by up to half a period, but never early.
+/// Folded into one period, the recent stamps then leave a gap that ends at the
+/// vblank itself. Without such a gap the stamps follow no grid and give nothing.
+#[derive(Debug, Default)]
+pub(crate) struct VblankClock {
+    stamps: [Option<Instant>; STAMPS],
+    next: usize,
+    period: Duration,
+    last: Option<Anchor>,
+    /// The compositor's counter at the last frame, if it sent one.
+    counter: Option<u64>,
+}
+
+impl VblankClock {
+    /// The vblank of a new frame stamped at `stamp`, with the compositor's
+    /// `counter` if it sent one. `grid` is the fixed refresh period hardware
+    /// stamps follow.
+    pub(crate) fn number(
+        &mut self,
+        stamp: Instant,
+        counter: Option<u64>,
+        grid: Option<Duration>,
+    ) -> Option<Anchor> {
+        let previous = std::mem::replace(&mut self.counter, counter);
+        let on_grid = grid.and_then(|period| Some((self.on_grid(stamp, period)?, period)));
+        let anchor = if let Some((vblank, period)) = on_grid {
+            let seq = match self.last {
+                Some(last) => {
+                    let ahead = i128::from(signed_ns(vblank, last.vblank));
+                    let period_ns = i128::from(nanos(period));
+                    // Two frames never share a vblank.
+                    let periods = ((ahead + period_ns / 2) / period_ns).max(1);
+                    last.seq.saturating_add(u64::try_from(periods).ok()?)
+                }
+                None => counter.unwrap_or(1),
+            };
+            Anchor { vblank, seq }
+        } else {
+            let counter = counter?;
+            let seq = match (self.last, previous) {
+                (Some(last), Some(previous)) => {
+                    last.seq.saturating_add(counter.saturating_sub(previous))
+                }
+                (Some(last), None) => counter.max(last.seq.saturating_add(1)),
+                (None, _) => counter,
+            };
+            Anchor { vblank: stamp, seq }
+        };
+        self.last = Some(anchor);
+        Some(anchor)
+    }
+
+    /// The vblank `stamp` reports on a grid of `period`.
+    fn on_grid(&mut self, stamp: Instant, period: Duration) -> Option<Instant> {
+        if self.period != period {
+            self.stamps = [None; STAMPS];
+            self.period = period;
+        }
+        self.stamps[self.next] = Some(stamp);
+        self.next = (self.next + 1) % STAMPS;
+        stamp.checked_sub(self.lateness(stamp)?)
+    }
+
+    /// How long after its vblank the newest stamp was made. `None` if the widest
+    /// gap between the folded stamps is under a third of the period.
+    fn lateness(&self, newest: Instant) -> Option<Duration> {
+        let period = i64::try_from(self.period.as_nanos()).ok()?;
+        let mut phases = [0; STAMPS];
+        let mut count = 0;
+        for stamp in self.stamps.iter().flatten() {
+            let from_newest = signed_ns(*stamp, newest);
+            // An older stamp would show the error of the reported period.
+            if from_newest >= -nanos(FRESH) {
+                phases[count] = from_newest.rem_euclid(period);
+                count += 1;
+            }
+        }
+        let phases = &mut phases[..count];
+        phases.sort_unstable();
+        let wrap = phases.first()? + period - phases.last()?;
+        let (gap, vblank) = phases
+            .windows(2)
+            .map(|pair| (pair[1] - pair[0], pair[1]))
+            .fold((wrap, phases[0]), |widest, next| {
+                if next.0 > widest.0 { next } else { widest }
+            });
+        (gap * 3 >= period)
+            .then(|| Duration::from_nanos((-vblank).rem_euclid(period).unsigned_abs()))
+    }
+}
+
 /// When to start the next attempt and the vblank it is for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Plan {
