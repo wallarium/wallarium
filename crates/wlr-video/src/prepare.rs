@@ -230,6 +230,7 @@ mod tests {
         let owner = PrepareCancel::new();
         let other = owner.clone();
         assert_eq!(owner.deadline, other.deadline);
+        assert_eq!(owner.deadline - owner.started, Duration::from_secs(5));
         other.cancel();
         assert!(matches!(owner.check(), Err(VideoError::Cancelled)));
     }
