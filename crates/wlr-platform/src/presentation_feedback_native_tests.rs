@@ -101,49 +101,58 @@ fn a_blocking_present_keeps_the_refresh_divisor() {
     }
 }
 
-/// Every 13th frame blocks longer, from a fraction of a refresh to several. The frames after it are not caught up:
-/// commits stay (n - 1/2) periods apart and frames are not held for less than n refreshes.
+const DIVISORS: [(u32, u32); 5] = [
+    (120_000, 2),
+    (144_000, 2),
+    (144_000, 3),
+    (180_000, 2),
+    (180_000, 3),
+];
+
+/// A divisor whose native present blocks for `native`, with the commit floor checked.
+fn blocked(label: &str, (mode_mhz, n): (u32, u32), counter: bool, native: Work) -> Simulation {
+    let period = refresh_period(Some(mode_mhz)).unwrap();
+    let result = simulate(
+        label,
+        Scenario {
+            mode_mhz,
+            reported_refresh_ns: u32::try_from(period.as_nanos()).unwrap(),
+            cap: 240,
+            fps_mode: FpsMode::RefreshDivisor(RefreshDivisor::new(n).unwrap()),
+            work: |_, _| Duration::from_millis(1),
+            native,
+            latch: LATCH,
+            jitter: true,
+            held: true,
+            counter: constant_counter(counter),
+            duration: Duration::from_secs(30),
+            ..Scenario::cap_30()
+        },
+    );
+    result.assert_commit_floors(|_, _| Some((n, period)));
+    result
+}
+
+/// Every 13th frame blocks longer, from a fraction of a refresh to several. The
+/// frames after it are not caught up: commits stay (n - 1/2) periods apart and
+/// frames are not held for less than n refreshes.
 #[test]
 fn a_rare_heavy_frame_is_not_caught_up() {
-    for (mode_mhz, n) in [
-        (120_000, 2),
-        (144_000, 2),
-        (144_000, 3),
-        (180_000, 2),
-        (180_000, 3),
-    ] {
-        let period = refresh_period(Some(mode_mhz)).unwrap();
-        let heavy: [Work; 5] = [
-            |frame, _| Duration::from_millis(if frame % 13 == 12 { 4 } else { 1 }),
-            |frame, _| Duration::from_millis(if frame % 13 == 12 { 5 } else { 1 }),
-            |frame, _| Duration::from_millis(if frame % 13 == 12 { 7 } else { 1 }),
-            |frame, _| Duration::from_millis(if frame % 13 == 12 { 9 } else { 1 }),
-            |frame, _| Duration::from_millis(if frame % 13 == 12 { 14 } else { 1 }),
-        ];
+    let heavy: [Work; 5] = [
+        |frame, _| Duration::from_millis(if frame % 13 == 12 { 4 } else { 1 }),
+        |frame, _| Duration::from_millis(if frame % 13 == 12 { 5 } else { 1 }),
+        |frame, _| Duration::from_millis(if frame % 13 == 12 { 7 } else { 1 }),
+        |frame, _| Duration::from_millis(if frame % 13 == 12 { 9 } else { 1 }),
+        |frame, _| Duration::from_millis(if frame % 13 == 12 { 14 } else { 1 }),
+    ];
+    for (mode_mhz, n) in DIVISORS {
         for (has_counter, native) in [true, false]
             .into_iter()
             .flat_map(|counter| heavy.map(|native| (counter, native)))
         {
             let block = native(12, 0);
             let label = format!("{mode_mhz} mHz / {n}, rare {block:?} (counter={has_counter})");
-            let result = simulate(
-                &label,
-                Scenario {
-                    mode_mhz,
-                    reported_refresh_ns: u32::try_from(period.as_nanos()).unwrap(),
-                    cap: 240,
-                    fps_mode: FpsMode::RefreshDivisor(RefreshDivisor::new(n).unwrap()),
-                    work: |_, _| Duration::from_millis(1),
-                    native,
-                    latch: LATCH,
-                    jitter: true,
-                    held: true,
-                    counter: constant_counter(has_counter),
-                    duration: Duration::from_secs(30),
-                    ..Scenario::cap_30()
-                },
-            );
-            result.assert_commit_floors(|_, _| Some((n, period)));
+            let result = blocked(&label, (mode_mhz, n), has_counter, native);
             // A block that ends right at the edge of the planned window can leave
             // the lock's estimate of it wrong for a frame.
             let holds: Vec<_> = result
@@ -157,6 +166,21 @@ fn a_rare_heavy_frame_is_not_caught_up() {
                 "{label}: {short} short holds, {}",
                 result.metrics
             );
+        }
+    }
+}
+
+/// Every second frame blocks for more than a refresh longer. No plan can be even
+/// then, but a commit still counts its distance from the last commit, not from the
+/// release of the frame that blocked.
+#[test]
+fn alternating_blocks_keep_the_commit_floor() {
+    for (mode_mhz, n) in DIVISORS {
+        for has_counter in [true, false] {
+            let label = format!("{mode_mhz} mHz / {n}, alternating (counter={has_counter})");
+            blocked(&label, (mode_mhz, n), has_counter, |frame, _| {
+                Duration::from_millis(if frame % 2 == 0 { 7 } else { 1 })
+            });
         }
     }
 }
