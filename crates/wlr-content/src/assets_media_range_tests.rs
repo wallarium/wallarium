@@ -4,6 +4,18 @@ use std::os::unix::fs::{FileExt, MetadataExt};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+impl Assets {
+    /// [`Assets::media_range_optional`] of a name the test expects to exist.
+    pub(crate) fn media_range(&self, name: &str) -> Result<OwnedMediaRange, ContentError> {
+        self.media_range_optional(name)?.ok_or_else(|| {
+            invalid(
+                name,
+                "asset not found in project, package, or shared assets",
+            )
+        })
+    }
+}
+
 static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
 
 struct Temp(PathBuf);

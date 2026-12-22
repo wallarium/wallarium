@@ -438,8 +438,7 @@ pub fn load_scene_from_resolved_indexed(
     check_preparation(bounded.as_ref(), "project.json")?;
     let mut bindings = Vec::new();
     let (scene, _) = load_scene_indexed(
-        resolved.base_root(),
-        assets_dir,
+        &open_scene_assets(resolved.base_root(), assets_dir, resolved.project())?,
         resolved.project(),
         bounded.as_ref(),
         Some(resolved),
@@ -551,7 +550,7 @@ pub(crate) struct ScriptLoad<'a> {
 /// `image_objects` receives the image binding produced by every object.
 pub(crate) fn load_scene_scripted(
     resolved: &crate::ResolvedProject,
-    assets: Option<&Path>,
+    assets: &Assets,
     budget: crate::SceneCpuBudget,
     options: Option<&crate::SceneLoadOptions<'_>>,
     script: ScriptLoad<'_>,
@@ -566,7 +565,6 @@ pub(crate) fn load_scene_scripted(
     });
     check_preparation(bounded.as_ref(), "project.json")?;
     load_scene_indexed(
-        resolved.base_root(),
         assets,
         resolved.project(),
         bounded.as_ref(),
@@ -601,8 +599,7 @@ fn load_scene_inner(
     script: Option<ScriptLoad<'_>>,
 ) -> Result<Scene, ContentError> {
     load_scene_indexed(
-        project_dir,
-        assets_dir,
+        &open_scene_assets(project_dir, assets_dir, metadata)?,
         metadata,
         options,
         resolved,
@@ -617,21 +614,14 @@ fn load_scene_inner(
 /// The prefetch plan of a scripted scene, read the way the loader reads it.
 pub(crate) fn plan_scripted(
     resolved: &crate::ResolvedProject,
-    assets_dir: Option<&Path>,
+    assets: &Assets,
     budget: crate::SceneCpuBudget,
     options: &crate::SceneLoadOptions<'_>,
     script: ScriptLoad<'_>,
 ) -> Result<Plan, ContentError> {
     let metadata = resolved.project();
     let (props, name) = (metadata.properties(), metadata.file());
-    let (assets, data, dynamic_alpha) = open_scene(
-        resolved.base_root(),
-        assets_dir,
-        metadata,
-        budget,
-        None,
-        Some(script),
-    )?;
+    let (assets, data, dynamic_alpha) = read_scene(assets, metadata, budget, None, Some(script))?;
     let (_, layers) = scene_layers(&assets, &data, &dynamic_alpha, props, name, Some(script))?;
     shader_prefetch::plan(&assets, &layers, props, name, options)
 }
@@ -640,8 +630,7 @@ pub(crate) fn plan_scripted(
 /// object the binding of the image it produced (live SceneScript).
 #[allow(clippy::too_many_arguments)]
 fn load_scene_indexed(
-    project_dir: &Path,
-    assets_dir: Option<&Path>,
+    assets: &Assets,
     metadata: &crate::Project,
     options: Option<&crate::SceneLoadOptions<'_>>,
     resolved: Option<&crate::ResolvedProject>,
@@ -651,14 +640,7 @@ fn load_scene_indexed(
     mut image_objects: Option<&mut Vec<Option<ScriptImage>>>,
 ) -> Result<(Scene, usize), ContentError> {
     let (props, name) = (metadata.properties(), metadata.file());
-    let (assets, data, dynamic_alpha) = open_scene(
-        project_dir,
-        assets_dir,
-        metadata,
-        budget,
-        text_inputs,
-        script,
-    )?;
+    let (assets, data, dynamic_alpha) = read_scene(assets, metadata, budget, text_inputs, script)?;
     let (scene, layers) = scene_layers(&assets, &data, &dynamic_alpha, props, name, script)?;
     if let Some(bindings) = image_objects.as_deref_mut() {
         bindings.clear();
@@ -708,28 +690,32 @@ fn load_scene_indexed(
     }
 }
 
-/// Opens the assets and reads the scene JSON the loader works on: the
-/// script snapshot when given, otherwise the authored file with unexecuted
-/// property scripts stripped and its dynamic-alpha objects.
-fn open_scene(
+/// Opens the asset namespace of one scene load.
+fn open_scene_assets(
     project_dir: &Path,
     assets_dir: Option<&Path>,
     metadata: &crate::Project,
-    budget: crate::SceneCpuBudget,
-    text_inputs: Option<&crate::scene_text::TextSceneInputs<'_>>,
-    script: Option<ScriptLoad<'_>>,
-) -> Result<(Assets, Value, BTreeSet<usize>), ContentError> {
+) -> Result<Assets, ContentError> {
     if metadata.kind() != crate::ProjectKind::Scene {
         return Err(unsupported(
             "project.json",
             "wallpaper type other than scene",
         ));
     }
-    let limits = Limits {
-        scene_decoded_bytes: budget.bytes(),
-        ..Limits::default()
-    };
-    let mut assets = Assets::open(project_dir, assets_dir, limits)?;
+    Assets::open(project_dir, assets_dir, Limits::default())
+}
+
+/// The loader's view of the assets and the scene JSON it works on: the
+/// script snapshot when given, otherwise the authored file with unexecuted
+/// property scripts stripped and its dynamic-alpha objects.
+fn read_scene(
+    assets: &Assets,
+    metadata: &crate::Project,
+    budget: crate::SceneCpuBudget,
+    text_inputs: Option<&crate::scene_text::TextSceneInputs<'_>>,
+    script: Option<ScriptLoad<'_>>,
+) -> Result<(Assets, Value, BTreeSet<usize>), ContentError> {
+    let mut assets = assets.view(scene_limits(budget));
     let name = metadata.file();
     let mut data = match script {
         Some(script) => script.applied.data.clone(),
@@ -754,6 +740,14 @@ fn open_scene(
         }
     }
     Ok((assets, data, dynamic_alpha))
+}
+
+/// Content limits of a scene prepared under `budget`.
+pub(crate) fn scene_limits(budget: crate::SceneCpuBudget) -> Limits {
+    Limits {
+        scene_decoded_bytes: budget.bytes(),
+        ..Limits::default()
+    }
 }
 
 /// The empty scene with its general settings and the planned layers.
@@ -1692,9 +1686,8 @@ impl ImageObject<'_> {
                 let base =
                     input::load_base_with_imports(assets, &stamp, &pass, &bindings, props, options)
                         .map_err(|error| unsupported(material_name, error.to_string()))?;
-                let plan = imports::BindingPlan::base(stamp, bindings);
+                let plan = imports::BindingPlan::base(stamp.path, bindings);
                 let mut base = crate::shader::pass::load_base_with_scene_snapshot(
-                    assets,
                     base,
                     options,
                     extent,
@@ -1776,8 +1769,7 @@ impl ImageObject<'_> {
                 // The resolved shader computes what the native image path draws.
                 // Every other one shares the generic authored Base preparation.
                 assets.diagnose_pass_constant_animations(material_name, &material);
-                let plan = imports::BindingPlan::base(stamp, bindings);
-                plan.verify(assets, options)?;
+                let plan = imports::BindingPlan::base(stamp.path, bindings);
                 match plan.binding(0)? {
                     crate::shader::input::TextureBinding::Import { property, relative } => {
                         let image = imports.load(property, relative, assets, budget, options)?;

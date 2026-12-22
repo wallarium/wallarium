@@ -572,7 +572,8 @@ impl SceneScriptPlan {
         budget: SceneCpuBudget,
         options: Option<&crate::SceneLoadOptions<'_>>,
     ) -> Result<LiveScene, ContentError> {
-        self.load_live_in(resolved, assets_dir, outcome, budget, options, None)
+        let assets = Assets::open(resolved.base_root(), assets_dir, Limits::default())?;
+        self.load_live_in(resolved, &assets, outcome, budget, options, None)
     }
 
     /// [`Self::load_live`] for an outcome `init` has yet to produce: the
@@ -602,9 +603,11 @@ impl SceneScriptPlan {
             let live = self.load_live(resolved, assets_dir, outcome(&state), budget, options)?;
             return Ok(Some((live, state)));
         };
+        // The guess and the load are one preparation and read one snapshot.
+        let assets = Assets::open(resolved.base_root(), assets_dir, Limits::default())?;
         // Planning is part of the preparation: an interruption it observed ends it.
         let guess = crate::scene::unless_interrupted(crate::warning::with_speculative(|| {
-            self.plan_authored(resolved, assets_dir, budget, options)
+            self.plan_authored(resolved, &assets, budget, options)
         }))?
         .unwrap_or_default();
         guess.load_extendable(options, helpers, |options, pool| {
@@ -613,7 +616,7 @@ impl SceneScriptPlan {
             };
             let live = self.load_live_in(
                 resolved,
-                assets_dir,
+                &assets,
                 outcome(&state),
                 budget,
                 Some(options),
@@ -627,16 +630,15 @@ impl SceneScriptPlan {
     fn plan_authored(
         &self,
         resolved: &ResolvedProject,
-        assets_dir: Option<&Path>,
+        assets: &Assets,
         budget: SceneCpuBudget,
         options: &crate::SceneLoadOptions<'_>,
     ) -> Result<Plan, ContentError> {
-        let assets = Assets::open(resolved.base_root(), assets_dir, Limits::default())?;
         let applied =
             self.apply_indexed(&self.authored_outcome(), |asset| assets.json(asset).is_ok())?;
         crate::scene::plan_scripted(
             resolved,
-            assets_dir,
+            assets,
             budget,
             options,
             crate::scene::ScriptLoad {
@@ -650,7 +652,7 @@ impl SceneScriptPlan {
     fn load_live_in(
         &self,
         resolved: &ResolvedProject,
-        assets_dir: Option<&Path>,
+        assets: &Assets,
         outcome: &SceneOutcome,
         budget: SceneCpuBudget,
         options: Option<&crate::SceneLoadOptions<'_>>,
@@ -659,11 +661,7 @@ impl SceneScriptPlan {
         if &self.project != resolved.project() {
             return Err(invalid("scene script", "snapshot project changed"));
         }
-        let limits = Limits {
-            scene_decoded_bytes: budget.bytes(),
-            ..Limits::default()
-        };
-        let assets = Assets::open(resolved.base_root(), assets_dir, limits)?;
+        let assets = assets.view(crate::scene::scene_limits(budget));
         let applied = self.apply_indexed(outcome, |asset| assets.json(asset).is_ok())?;
         let validate_hidden = |assets: &Assets, position, image: &SceneImage| {
             if scripted_uniforms(image, self.project.file())?.is_empty() {
@@ -680,7 +678,7 @@ impl SceneScriptPlan {
         let mut image_objects = Vec::new();
         let (mut scene, decoded_bytes) = crate::scene::load_scene_scripted(
             resolved,
-            assets_dir,
+            &assets,
             budget,
             options,
             crate::scene::ScriptLoad {
@@ -846,7 +844,7 @@ impl SceneScriptPlan {
             layers: LiveLayers {
                 targets,
                 tree,
-                assets,
+                assets: assets.into_live(),
                 props,
                 scene_asset: name.to_owned(),
                 scene_size: [scene.width, scene.height],

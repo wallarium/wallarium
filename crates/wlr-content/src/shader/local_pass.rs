@@ -196,7 +196,6 @@ pub(crate) fn load_graph_with_texture_resolver(
             pixel_quad,
         };
         let mut pass = prepare(
-            assets,
             draw.source,
             options,
             Preparation {

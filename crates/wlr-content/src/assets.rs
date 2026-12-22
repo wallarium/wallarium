@@ -3,20 +3,145 @@ use std::fs::{File, Metadata};
 use std::io::Read;
 use std::ops::Range;
 use std::path::{Component, Path};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::SystemTime;
 
-use crate::fs_beneath::{self, OpenError};
+use crate::fs_beneath::{self, ChangeStamp, OpenError};
 use crate::{ContentError, Limits, invalid};
 
+/// Encoded bytes of one asset, shared between its readers and the snapshot.
+pub(crate) type AssetBytes = Arc<Vec<u8>>;
+
+/// The asset namespace of one load: project files, then packages, then shared
+/// assets. The first read of a name settles what the name is for every view of
+/// the same load (see [`Snapshot`]).
 pub(crate) struct Assets {
+    sources: Arc<Sources>,
+    /// `None` reads the sources anew every time, for an owner that outlives the load.
+    snapshot: Option<Arc<Mutex<Snapshot>>>,
+    pub limits: Limits,
+    animation_diagnostics: Option<Mutex<AnimationDiagnostics>>,
+}
+
+struct Sources {
     root: File,
     shared: Option<File>,
     /// Mounted packages in lookup order: `scene.pkg`, then `gifscene.pkg`.
     packages: Vec<Package>,
-    pub limits: Limits,
-    animation_diagnostics: Option<Mutex<AnimationDiagnostics>>,
 }
+
+/// Assets up to this size (sources, JSON, small textures) share one budget and
+/// larger payloads another, so that textures cannot push out the shaders and
+/// definitions a load reads most often.
+const SMALL_ASSET_BYTES: usize = 1 << 20;
+const SMALL_HELD_BYTES: usize = 16 << 20;
+const LARGE_HELD_BYTES: usize = 32 << 20;
+
+/// What every name read so far turned out to be. Failures are not recorded:
+/// they repeat or end the load. Names come from content already in memory, so
+/// only the payloads need a bound.
+#[derive(Default)]
+struct Snapshot {
+    names: BTreeMap<String, Option<Seen>>,
+    small_held: usize,
+    large_held: usize,
+}
+
+impl Snapshot {
+    /// Charges a payload to its budget; false when it does not fit.
+    fn retain(&mut self, bytes: usize) -> bool {
+        let (held, budget) = if bytes <= SMALL_ASSET_BYTES {
+            (&mut self.small_held, SMALL_HELD_BYTES)
+        } else {
+            (&mut self.large_held, LARGE_HELD_BYTES)
+        };
+        let fits = bytes <= budget - *held;
+        if fits {
+            *held += bytes;
+        }
+        fits
+    }
+}
+
+struct Seen {
+    source: Source,
+    /// `None` once the payload is not retained: a repeated read goes to
+    /// `source`, which refuses a file that is no longer the one first read.
+    bytes: Option<AssetBytes>,
+}
+
+/// Where an asset was found, with what proves that a later read of the source
+/// sees the same file. A package carries its own stamp.
+#[derive(Clone, Copy)]
+enum Source {
+    Project(ChangeStamp),
+    /// Index in [`Sources::packages`].
+    Package(usize),
+    Shared(ChangeStamp),
+}
+
+impl Source {
+    fn origin(self) -> &'static str {
+        match self {
+            Self::Project(_) => "project",
+            Self::Package(_) => "package",
+            Self::Shared(_) => "shared",
+        }
+    }
+
+    /// Applies one caller's bound to an asset of `len` bytes from this source.
+    fn check_limit(self, name: &str, len: u64, limit: usize) -> Result<(), ContentError> {
+        match self {
+            Self::Project(_) | Self::Shared(_) => check_file_length(name, len, limit),
+            Self::Package(_) => check_entry_length(name, len, limit),
+        }
+    }
+}
+
+impl Sources {
+    fn read(&self, name: &str, limit: usize) -> Result<Option<(Vec<u8>, Source)>, ContentError> {
+        if let Some((data, stamp)) = read_stamped_file(&self.root, name, limit)? {
+            return Ok(Some((data, Source::Project(stamp))));
+        }
+        for (index, package) in self.packages.iter().enumerate() {
+            if let Some(data) = package.read(name, limit)? {
+                return Ok(Some((data, Source::Package(index))));
+            }
+        }
+        if let Some(root) = &self.shared
+            && let Some((data, stamp)) = read_stamped_file(root, name, limit)?
+        {
+            return Ok(Some((data, Source::Shared(stamp))));
+        }
+        Ok(None)
+    }
+
+    /// Reads again an asset whose payload the snapshot does not retain.
+    fn read_again(
+        &self,
+        name: &str,
+        limit: usize,
+        source: Source,
+    ) -> Result<Vec<u8>, ContentError> {
+        let (root, expected) = match source {
+            Source::Project(stamp) => (Some(&self.root), stamp),
+            Source::Shared(stamp) => (self.shared.as_ref(), stamp),
+            Source::Package(index) => {
+                return self.packages[index]
+                    .read(name, limit)?
+                    .ok_or_else(|| invalid(name, CHANGED));
+            }
+        };
+        root.map(|root| read_stamped_file(root, name, limit))
+            .transpose()?
+            .flatten()
+            .filter(|(_, stamp)| *stamp == expected)
+            .map(|(data, _)| data)
+            .ok_or_else(|| invalid(name, CHANGED))
+    }
+}
+
+const CHANGED: &str = "asset changed during preparation";
 
 #[derive(Default)]
 struct AnimationDiagnostics {
@@ -50,22 +175,45 @@ impl Assets {
             }
         }
         Ok(Self {
-            root,
-            shared,
-            packages,
+            sources: Arc::new(Sources {
+                root,
+                shared,
+                packages,
+            }),
+            snapshot: Some(Arc::default()),
             limits,
             animation_diagnostics: None,
         })
     }
 
-    pub fn read(&self, name: &str) -> Result<Vec<u8>, ContentError> {
+    /// Another view of the same load: same sources and snapshot, own limits
+    /// and diagnostics.
+    pub(crate) fn view(&self, limits: Limits) -> Self {
+        Self {
+            sources: Arc::clone(&self.sources),
+            snapshot: self.snapshot.clone(),
+            limits,
+            animation_diagnostics: None,
+        }
+    }
+
+    /// Ends this view's part in the load: later reads see the sources as they
+    /// are then, and the snapshot goes with the last view that uses it.
+    pub(crate) fn into_live(self) -> Self {
+        Self {
+            snapshot: None,
+            ..self
+        }
+    }
+
+    pub fn read(&self, name: &str) -> Result<AssetBytes, ContentError> {
         self.read_with_origin(name).map(|(bytes, _)| bytes)
     }
 
     pub(crate) fn read_with_origin(
         &self,
         name: &str,
-    ) -> Result<(Vec<u8>, &'static str), ContentError> {
+    ) -> Result<(AssetBytes, &'static str), ContentError> {
         self.read_with_origin_bounded(name, self.limits.asset_bytes)
     }
 
@@ -73,7 +221,7 @@ impl Assets {
         &self,
         name: &str,
         limit: usize,
-    ) -> Result<(Vec<u8>, &'static str), ContentError> {
+    ) -> Result<(AssetBytes, &'static str), ContentError> {
         self.read_optional_with_origin_bounded(name, limit)?
             .ok_or_else(|| {
                 invalid(
@@ -89,34 +237,42 @@ impl Assets {
         &self,
         name: &str,
         limit: usize,
-    ) -> Result<Option<(Vec<u8>, &'static str)>, ContentError> {
+    ) -> Result<Option<(AssetBytes, &'static str)>, ContentError> {
         let _trace = crate::load_trace::span(crate::load_trace::Phase::PackageRead);
         let limit = limit.min(self.limits.asset_bytes);
         validate_name(name)?;
-        if let Some(data) = read_file(&self.root, name, limit)? {
-            return Ok(Some((data, "project")));
-        }
-        for package in &self.packages {
-            if let Some(data) = package.read(name, limit)? {
-                return Ok(Some((data, "package")));
+        let Some(snapshot) = &self.snapshot else {
+            let found = self.sources.read(name, limit)?;
+            return Ok(found.map(|(data, source)| (Arc::new(data), source.origin())));
+        };
+        // Held across the I/O, so that two threads cannot settle one name twice.
+        let mut snapshot = snapshot
+            .lock()
+            .expect("asset snapshot is only updated after a completed read");
+        match snapshot.names.get(name) {
+            None => {
+                let Some((data, source)) = self.sources.read(name, limit)? else {
+                    snapshot.names.insert(name.to_owned(), None);
+                    return Ok(None);
+                };
+                let data = Arc::new(data);
+                let bytes = snapshot.retain(data.capacity()).then(|| Arc::clone(&data));
+                let seen = Seen { source, bytes };
+                snapshot.names.insert(name.to_owned(), Some(seen));
+                Ok(Some((data, source.origin())))
+            }
+            Some(None) => Ok(None),
+            Some(Some(Seen { source, bytes })) => {
+                let data = match bytes {
+                    Some(bytes) => {
+                        source.check_limit(name, bytes.len() as u64, limit)?;
+                        Arc::clone(bytes)
+                    }
+                    None => Arc::new(self.sources.read_again(name, limit, *source)?),
+                };
+                Ok(Some((data, source.origin())))
             }
         }
-        if let Some(root) = &self.shared
-            && let Some(data) = read_file(root, name, limit)?
-        {
-            return Ok(Some((data, "shared")));
-        }
-        Ok(None)
-    }
-
-    /// Strict variant of [`Self::media_range_optional`]: absence is an error.
-    pub(crate) fn media_range(&self, name: &str) -> Result<OwnedMediaRange, ContentError> {
-        self.media_range_optional(name)?.ok_or_else(|| {
-            invalid(
-                name,
-                "asset not found in project, package, or shared assets",
-            )
-        })
     }
 
     /// Resolve an encoded media source without reading or allocating its payload.
@@ -127,21 +283,12 @@ impl Assets {
         &self,
         name: &str,
     ) -> Result<Option<OwnedMediaRange>, ContentError> {
-        self.media_range_with_origin(name)
-            .map(|found| found.map(|(range, _)| range))
-    }
-
-    /// [`Self::media_range_optional`] with the source that served the range,
-    /// named as [`Self::read_with_origin`] names it.
-    pub(crate) fn media_range_with_origin(
-        &self,
-        name: &str,
-    ) -> Result<Option<(OwnedMediaRange, &'static str)>, ContentError> {
         validate_name(name)?;
-        if let Some(file) = open_file(&self.root, name, MEDIA_SOURCE_BYTES as usize)? {
-            return OwnedMediaRange::whole_file(file, name).map(|range| Some((range, "project")));
+        if let Some(file) = open_file(&self.sources.root, name, MEDIA_SOURCE_BYTES as usize)? {
+            return OwnedMediaRange::whole_file(file, name).map(Some);
         }
         if let Some((package, range)) = self
+            .sources
             .packages
             .iter()
             .find_map(|package| package.entries.get(name).map(|range| (package, range)))
@@ -157,13 +304,12 @@ impl Assets {
                     asset: name.into(),
                     source,
                 })?;
-            return OwnedMediaRange::new(file, range.start, len, package.stamp, name)
-                .map(|range| Some((range, "package")));
+            return OwnedMediaRange::new(file, range.start, len, package.stamp, name).map(Some);
         }
-        if let Some(root) = &self.shared
+        if let Some(root) = &self.sources.shared
             && let Some(file) = open_file(root, name, MEDIA_SOURCE_BYTES as usize)?
         {
-            return OwnedMediaRange::whole_file(file, name).map(|range| Some((range, "shared")));
+            return OwnedMediaRange::whole_file(file, name).map(Some);
         }
         Ok(None)
     }
@@ -488,13 +634,31 @@ pub(crate) fn open_file(
     name: &str,
     limit: usize,
 ) -> Result<Option<File>, ContentError> {
+    Ok(open_bounded(root, name, limit)?.map(|(file, _)| file))
+}
+
+fn open_bounded(
+    root: &File,
+    name: &str,
+    limit: usize,
+) -> Result<Option<(File, Metadata)>, ContentError> {
     match open_regular(root, name)? {
         Opened::Missing => Ok(None),
-        Opened::Regular(file, metadata) if metadata.len() <= limit as u64 => Ok(Some(file)),
-        Opened::NotRegular | Opened::Regular(..) => {
-            Err(invalid(name, "not a regular file or exceeds byte limit"))
+        Opened::NotRegular => Err(invalid(name, FILE_LIMIT)),
+        Opened::Regular(file, metadata) => {
+            check_file_length(name, metadata.len(), limit)?;
+            Ok(Some((file, metadata)))
         }
     }
+}
+
+const FILE_LIMIT: &str = "not a regular file or exceeds byte limit";
+
+fn check_file_length(name: &str, len: u64, limit: usize) -> Result<(), ContentError> {
+    if len > limit as u64 {
+        return Err(invalid(name, FILE_LIMIT));
+    }
+    Ok(())
 }
 
 pub(crate) fn read_file(
@@ -502,10 +666,22 @@ pub(crate) fn read_file(
     name: &str,
     limit: usize,
 ) -> Result<Option<Vec<u8>>, ContentError> {
-    let Some(file) = open_file(root, name, limit)? else {
+    Ok(read_stamped_file(root, name, limit)?.map(|(data, _)| data))
+}
+
+/// Reads a whole file with the change stamp it was opened with.
+fn read_stamped_file(
+    root: &File,
+    name: &str,
+    limit: usize,
+) -> Result<Option<(Vec<u8>, ChangeStamp)>, ContentError> {
+    let Some((file, metadata)) = open_bounded(root, name, limit)? else {
         return Ok(None);
     };
     let mut data = Vec::new();
+    // Bounded by `limit`, which the length passed.
+    data.try_reserve_exact(metadata.len() as usize)
+        .map_err(|_| invalid(name, "asset allocation failed"))?;
     file.take(limit as u64 + 1)
         .read_to_end(&mut data)
         .map_err(|source| ContentError::Io {
@@ -515,7 +691,7 @@ pub(crate) fn read_file(
     if data.len() > limit {
         return Err(invalid(name, "file grew beyond byte limit"));
     }
-    Ok(Some(data))
+    Ok(Some((data, ChangeStamp::of(&metadata))))
 }
 
 pub(crate) fn validate_name(name: &str) -> Result<(), ContentError> {
@@ -617,12 +793,7 @@ impl Package {
     fn parse(file: File, name: &'static str) -> Result<Self, ContentError> {
         let _trace = crate::load_trace::span(crate::load_trace::Phase::PackageRead);
         let stamp = PackageStamp::read_named(&file, name)?;
-        let mut reader = PackageReader {
-            name,
-            file: &file,
-            pos: 0,
-            len: stamp.len,
-        };
+        let mut reader = PackageReader::new(&file, name, stamp.len);
         // PKGV uses one relative-u32 entry layout, not a per-version dispatch.
         // The family header alone never admits an asset: validate the whole index.
         let header = reader.string()?;
@@ -658,7 +829,7 @@ impl Package {
                 }
             }
         }
-        let base = reader.pos;
+        let base = reader.position();
         for (entry_name, range) in &mut entries {
             range.start = base
                 .checked_add(range.start)
@@ -686,9 +857,7 @@ impl Package {
             return Ok(None);
         };
         let length = range.end - range.start;
-        if length > limit as u64 {
-            return Err(invalid(name, "asset exceeds bounded read limit"));
-        }
+        check_entry_length(name, length, limit)?;
         self.check_unchanged()?;
         // The bound above guarantees that conversion and allocation fit usize.
         let length = length as usize;
@@ -711,24 +880,73 @@ impl Package {
     }
 }
 
+fn check_entry_length(name: &str, len: u64, limit: usize) -> Result<(), ContentError> {
+    if len > limit as u64 {
+        return Err(invalid(name, "asset exceeds bounded read limit"));
+    }
+    Ok(())
+}
+
+/// Bytes of the package index read ahead at once.
+const INDEX_BUFFER: usize = 64 << 10;
+
+/// Buffered positional reader of the index at the start of a package.
 struct PackageReader<'file> {
     name: &'static str,
     file: &'file File,
-    pos: u64,
     len: u64,
+    /// File offset just past `buffer`.
+    read: u64,
+    buffer: Vec<u8>,
+    /// Bytes of `buffer` already taken.
+    taken: usize,
 }
 
-impl PackageReader<'_> {
-    fn take(&mut self, bytes: &mut [u8]) -> Result<(), ContentError> {
-        let end = self
-            .pos
-            .checked_add(bytes.len() as u64)
-            .ok_or_else(|| invalid(self.name, "byte offset overflow"))?;
-        if end > self.len {
+impl<'file> PackageReader<'file> {
+    fn new(file: &'file File, name: &'static str, len: u64) -> Self {
+        Self {
+            name,
+            file,
+            len,
+            read: 0,
+            buffer: Vec::new(),
+            taken: 0,
+        }
+    }
+
+    fn position(&self) -> u64 {
+        self.read - (self.buffer.len() - self.taken) as u64
+    }
+
+    fn take(&mut self, mut bytes: &mut [u8]) -> Result<(), ContentError> {
+        if bytes.len() as u64 > self.len - self.position() {
             return Err(invalid(self.name, "truncated package index"));
         }
-        read_exact_at(self.file, bytes, self.pos, self.name)?;
-        self.pos = end;
+        while !bytes.is_empty() {
+            if self.taken == self.buffer.len() {
+                self.fill()?;
+            }
+            let ready = &self.buffer[self.taken..];
+            let count = ready.len().min(bytes.len());
+            let (now, rest) = bytes.split_at_mut(count);
+            now.copy_from_slice(&ready[..count]);
+            self.taken += count;
+            bytes = rest;
+        }
+        Ok(())
+    }
+
+    /// Replaces the consumed buffer with the next bytes of the file.
+    fn fill(&mut self) -> Result<(), ContentError> {
+        let ahead = (self.len - self.read).min(INDEX_BUFFER as u64) as usize;
+        // Taken out, so that a failed read leaves no unread bytes behind.
+        let mut buffer = std::mem::take(&mut self.buffer);
+        self.taken = 0;
+        buffer.resize(ahead, 0);
+        let count = read_some_at(self.file, &mut buffer, self.read, self.name)?;
+        buffer.truncate(count);
+        self.buffer = buffer;
+        self.read += count as u64;
         Ok(())
     }
 
@@ -756,14 +974,26 @@ fn read_exact_at(
     asset: &str,
 ) -> Result<(), ContentError> {
     while !bytes.is_empty() {
+        let count = read_some_at(file, bytes, offset, asset)?;
+        offset = offset
+            .checked_add(count as u64)
+            .ok_or_else(|| invalid(asset, "byte offset overflow"))?;
+        bytes = &mut bytes[count..];
+    }
+    Ok(())
+}
+
+/// One positional read of at least one byte into a non-empty buffer.
+fn read_some_at(
+    file: &File,
+    bytes: &mut [u8],
+    offset: u64,
+    asset: &str,
+) -> Result<usize, ContentError> {
+    loop {
         match fs_beneath::read_at(file, bytes, offset) {
             Ok(0) => return Err(invalid(asset, "truncated package read")),
-            Ok(count) => {
-                offset = offset
-                    .checked_add(count as u64)
-                    .ok_or_else(|| invalid(asset, "byte offset overflow"))?;
-                bytes = &mut bytes[count..];
-            }
+            Ok(count) => return Ok(count),
             Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
             Err(source) => {
                 return Err(ContentError::Io {
@@ -773,7 +1003,6 @@ fn read_exact_at(
             }
         }
     }
-    Ok(())
 }
 
 #[cfg(test)]

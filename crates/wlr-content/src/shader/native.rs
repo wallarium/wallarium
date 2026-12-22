@@ -10,7 +10,12 @@ use std::collections::BTreeMap;
 use serde_json::Value;
 
 use super::model::{Comparison, SourceProgram};
-use crate::{ContentError, SceneLoadOptions, assets::Assets, invalid, scene::check_preparation};
+use crate::{
+    ContentError, SceneLoadOptions,
+    assets::{AssetBytes, Assets},
+    invalid,
+    scene::check_preparation,
+};
 
 /// A shader with a native renderer path.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -122,7 +127,7 @@ impl NativeShader {
             Ok::<_, ContentError>(bytes)
         };
         let reference = self.reference();
-        let same = |bytes: Vec<u8>, reference: &str| {
+        let same = |bytes: AssetBytes, reference: &str| {
             // Line endings are not part of a source.
             std::str::from_utf8(&bytes).is_ok_and(|source| source.lines().eq(reference.lines()))
         };

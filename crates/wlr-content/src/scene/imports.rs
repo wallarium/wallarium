@@ -6,7 +6,9 @@ use crate::shader::{
 };
 use crate::{
     ContentError, PassTexture, RawImageSource, ResolvedProject, SceneLoadOptions, TextureAddress,
-    TextureFilter, TextureSampling, assets::Assets, invalid, unsupported,
+    TextureFilter, TextureSampling,
+    assets::{AssetBytes, Assets},
+    invalid, unsupported,
 };
 use serde_json::Value;
 use std::{collections::BTreeMap, fs::File};
@@ -49,15 +51,13 @@ impl FileStamp {
 /// Material and instance maps use the same sparse override precedence as input.
 pub(super) struct BindingPlan {
     bindings: BTreeMap<u32, TextureBinding>,
-    stamps: Vec<SourceStamp>,
     asset: String,
 }
 impl BindingPlan {
-    pub(super) fn base(stamp: SourceStamp, bindings: TextureBindings) -> Self {
+    pub(super) fn base(material: String, bindings: TextureBindings) -> Self {
         Self {
             bindings: bindings.textures,
-            asset: stamp.path.clone(),
-            stamps: vec![stamp],
+            asset: material,
         }
     }
     pub(super) fn effect_pass(
@@ -71,8 +71,7 @@ impl BindingPlan {
             .get("file")
             .and_then(Value::as_str)
             .ok_or_else(|| invalid("effect", "missing effect file"))?;
-        let mut stamps = Vec::new();
-        let definition = read_json(assets, name, Some(options), &mut stamps)?;
+        let definition = read_json(assets, name, Some(options))?;
         let draws = definition
             .get("passes")
             .and_then(Value::as_array)
@@ -87,7 +86,7 @@ impl BindingPlan {
             .get("material")
             .and_then(Value::as_str)
             .ok_or_else(|| invalid(name, "missing effect material"))?;
-        let material = read_json(assets, material_name, Some(options), &mut stamps)?;
+        let material = read_json(assets, material_name, Some(options))?;
         let mut bindings = bindings(one_pass(&material, material_name)?, props, material_name)?;
         let overrides = instance
             .get("passes")
@@ -99,7 +98,6 @@ impl BindingPlan {
         }
         Ok(Self {
             bindings: bindings.textures,
-            stamps,
             asset: format!("{name} pass{index}"),
         })
     }
@@ -115,8 +113,7 @@ impl BindingPlan {
             .get("file")
             .and_then(Value::as_str)
             .ok_or_else(|| invalid("effect", "missing effect file"))?;
-        let mut stamps = Vec::new();
-        let definition = read_json(assets, name, options, &mut stamps)?;
+        let definition = read_json(assets, name, options)?;
         let graph = one_pass(&definition, name)?;
         if graph.get("target").is_some() || graph.get("bind").is_some() {
             return Err(unsupported(name, "modified tint effect graph"));
@@ -125,12 +122,11 @@ impl BindingPlan {
             .get("material")
             .and_then(Value::as_str)
             .ok_or_else(|| invalid(name, "missing effect material"))?;
-        let material = read_json(assets, material_name, options, &mut stamps)?;
+        let material = read_json(assets, material_name, options)?;
         let mut map = bindings(one_pass(&material, material_name)?, props, material_name)?;
         map.apply_overrides(bindings(one_pass(instance, name)?, props, name)?);
         let plan = Self {
             bindings: map.textures,
-            stamps,
             asset: name.into(),
         };
         Ok((plan, material, material_name.into()))
@@ -155,7 +151,6 @@ impl BindingPlan {
         budget: &mut usize,
         options: Option<&SceneLoadOptions<'_>>,
     ) -> Result<crate::TintMaskSource, ContentError> {
-        self.verify(assets, options)?;
         let binding = self.bindings.get(&1);
         let name = binding
             .map(TextureBinding::name)
@@ -187,7 +182,6 @@ impl BindingPlan {
             ),
         };
         super::check_preparation(options, name)?;
-        self.verify(assets, options)?;
         Ok(source)
     }
     pub(super) fn binding(&self, slot: u32) -> Result<&TextureBinding, ContentError> {
@@ -198,25 +192,6 @@ impl BindingPlan {
             )
         })
     }
-    pub(super) fn verify(
-        &self,
-        assets: &Assets,
-        options: Option<&SceneLoadOptions<'_>>,
-    ) -> Result<(), ContentError> {
-        for stamp in &self.stamps {
-            super::check_preparation(options, &stamp.path)?;
-            let (bytes, origin) =
-                assets.read_with_origin_bounded(&stamp.path, assets.limits.json_bytes)?;
-            super::check_preparation(options, &stamp.path)?;
-            if origin != stamp.origin || crate::shader::input::digest(&bytes) != stamp.sha256 {
-                return Err(invalid(
-                    &stamp.path,
-                    "texture binding metadata changed during preparation",
-                ));
-            }
-        }
-        Ok(())
-    }
     pub(super) fn resolve(
         &self,
         imports: &mut TextureImports<'_>,
@@ -226,7 +201,6 @@ impl BindingPlan {
         budget: &mut usize,
         options: &SceneLoadOptions<'_>,
     ) -> Result<PassTexture, ContentError> {
-        self.verify(assets, Some(options))?;
         let Some(binding) = self.bindings.get(&slot) else {
             // An active shader metadata default has no material/property entry.
             // Preserve its ordinary TEX namespace; it grants no import authority.
@@ -275,11 +249,8 @@ fn read_json(
     assets: &Assets,
     name: &str,
     options: Option<&SceneLoadOptions<'_>>,
-    stamps: &mut Vec<SourceStamp>,
 ) -> Result<Value, ContentError> {
-    let (value, stamp) = read_stamped_json(assets, name, options)?;
-    stamps.push(stamp);
-    Ok(value)
+    read_json_source(assets, name, options).map(|(value, _, _)| value)
 }
 
 pub(super) fn read_stamped_json(
@@ -287,11 +258,7 @@ pub(super) fn read_stamped_json(
     name: &str,
     options: Option<&SceneLoadOptions<'_>>,
 ) -> Result<(Value, SourceStamp), ContentError> {
-    super::check_preparation(options, name)?;
-    let (bytes, origin) = assets.read_with_origin_bounded(name, assets.limits.json_bytes)?;
-    super::check_preparation(options, name)?;
-    let value = crate::assets::parse_json(&bytes, name)?;
-    super::check_preparation(options, name)?;
+    let (value, bytes, origin) = read_json_source(assets, name, options)?;
     let stamp = SourceStamp {
         path: name.into(),
         origin: origin.into(),
@@ -299,6 +266,19 @@ pub(super) fn read_stamped_json(
         bytes: bytes.len(),
     };
     Ok((value, stamp))
+}
+
+fn read_json_source(
+    assets: &Assets,
+    name: &str,
+    options: Option<&SceneLoadOptions<'_>>,
+) -> Result<(Value, AssetBytes, &'static str), ContentError> {
+    super::check_preparation(options, name)?;
+    let (bytes, origin) = assets.read_with_origin_bounded(name, assets.limits.json_bytes)?;
+    super::check_preparation(options, name)?;
+    let value = crate::assets::parse_json(&bytes, name)?;
+    super::check_preparation(options, name)?;
+    Ok((value, bytes, origin))
 }
 
 impl<'resolved> TextureImports<'resolved> {
@@ -618,12 +598,12 @@ mod tests {
     }
 
     #[test]
-    fn slot_name_is_not_import_authority_and_binding_metadata_is_rechecked() {
+    fn slot_name_is_not_import_authority() {
         let f = Fixture::new();
         let assets = f.assets(1024);
         let material = f.resolved.base_root().join("material.json");
         std::fs::write(
-            &material,
+            material,
             br#"{"passes":[{"textures":["old"],"usertextures":["picture"]}]}"#,
         )
         .unwrap();
@@ -632,7 +612,7 @@ mod tests {
         let bindings = pass
             .texture_bindings(f.resolved.project().properties())
             .unwrap();
-        let plan = BindingPlan::base(stamp, bindings);
+        let plan = BindingPlan::base(stamp.path, bindings);
         let mut imports = TextureImports::new(Some(&f.resolved));
         let mut budget = 0;
         let options = SceneLoadOptions {
@@ -642,10 +622,6 @@ mod tests {
         };
         assert!(
             matches!(plan.resolve(&mut imports,&assets,0,"old",&mut budget,&options),Err(ContentError::Invalid{reason,..}) if reason.contains("differs from host"))
-        );
-        std::fs::write(material, br#"{"passes":[{"textures":["changed"]}]}"#).unwrap();
-        assert!(
-            matches!(plan.resolve(&mut imports,&assets,0,"files/image.png",&mut budget,&options),Err(ContentError::Invalid{reason,..}) if reason.contains("metadata changed"))
         );
         assert_eq!(budget, 0);
         assert!(imports.cache.is_empty());
@@ -682,7 +658,6 @@ mod tests {
         let mut imports = TextureImports::new(Some(&f.resolved));
         let plan = BindingPlan {
             bindings: BTreeMap::new(),
-            stamps: Vec::new(),
             asset: "fixture.json".into(),
         };
         let options = SceneLoadOptions {
@@ -710,9 +685,9 @@ mod tests {
             [13, 29, 47, 61]
         );
         tex[75] = 99;
-        std::fs::write(base.join("materials/shared.tex"), &tex).unwrap();
+        std::fs::write(base.join("materials/other.tex"), &tex).unwrap();
         assert!(matches!(
-            plan.resolve(&mut imports, &assets, 1, "shared", &mut budget, &options),
+            plan.resolve(&mut imports, &assets, 1, "other", &mut budget, &options),
             Err(ContentError::Invalid { .. })
         ));
         assert_eq!(budget, 12);
@@ -727,13 +702,13 @@ mod tests {
         assert!(
             imports
                 .materials
-                .load(&assets, "shared", 0, &mut budget, &cancelled)
+                .load(&assets, "other", 0, &mut budget, &cancelled)
                 .is_err()
         );
         assert_eq!(budget, 12);
         let different = imports
             .materials
-            .load(&assets, "shared", 0, &mut budget, &options)
+            .load(&assets, "other", 0, &mut budget, &options)
             .unwrap();
         assert_eq!(
             budget, 24,

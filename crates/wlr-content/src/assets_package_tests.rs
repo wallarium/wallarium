@@ -183,12 +183,12 @@ fn sparse_package_beyond_512_mib_opens_and_reads_requested_range() {
     let assets = Assets::open(&temp.0, None, Limits::default()).unwrap();
     assert_eq!(
         assets.read_with_origin("tiny.bin").unwrap(),
-        (vec![73], "package")
+        (Arc::new(vec![73]), "package")
     );
     assert!(
         matches!(assets.read("large.bin"), Err(ContentError::Invalid { reason, .. }) if reason == "asset exceeds bounded read limit")
     );
-    let mut cursor = &assets.packages[0].file;
+    let mut cursor = &assets.sources.packages[0].file;
     assert_eq!(
         cursor.stream_position().unwrap(),
         0,
@@ -219,7 +219,7 @@ fn caller_bound_and_generic_bound_apply_before_package_payload_read() {
     assert!(assets.read_with_origin_bounded("b", 0).is_err());
     assert_eq!(
         assets.read_with_origin_bounded("b", 1).unwrap(),
-        (vec![4], "package")
+        (Arc::new(vec![4]), "package")
     );
 }
 
@@ -249,9 +249,9 @@ fn replacing_path_keeps_original_opened_package_and_new_open_sees_replacement() 
     let old = Assets::open(&temp.0, None, Limits::default()).unwrap();
     std::fs::rename(temp.0.join("scene.pkg"), temp.0.join("retired.pkg")).unwrap();
     temp.write("scene.pkg", &package(&[("x", 0, 1)], &[29]));
-    assert_eq!(old.read("x").unwrap(), [11]);
+    assert_eq!(*old.read("x").unwrap(), [11]);
     let new = Assets::open(&temp.0, None, Limits::default()).unwrap();
-    assert_eq!(new.read("x").unwrap(), [29]);
+    assert_eq!(*new.read("x").unwrap(), [29]);
 }
 
 #[test]
@@ -288,12 +288,7 @@ fn truncate_grow_and_in_place_change_refuse_stale_package_index() {
 fn positional_reader_rejects_eof_after_index_metadata_was_observed() {
     let temp = Temp::new();
     let file = temp.file(&[1, 2, 3, 4]);
-    let mut reader = PackageReader {
-        name: "scene.pkg",
-        file: &file,
-        pos: 0,
-        len: 4,
-    };
+    let mut reader = PackageReader::new(&file, "scene.pkg", 4);
     std::fs::OpenOptions::new()
         .write(true)
         .open(temp.0.join("scene.pkg"))
@@ -317,24 +312,34 @@ fn project_package_shared_precedence_and_no_error_fallback_are_unchanged() {
     shared.write("x", &[3]);
     shared.write("package-only", &[4]);
     shared.write("shared-only", &[5]);
-    let assets = Assets::open(&project.0, Some(&shared.0), Limits::default()).unwrap();
-    assert_eq!(assets.read_with_origin("x").unwrap(), (vec![1], "project"));
+    let open = || Assets::open(&project.0, Some(&shared.0), Limits::default()).unwrap();
+    let assets = open();
+    assert_eq!(
+        assets.read_with_origin("x").unwrap(),
+        (Arc::new(vec![1]), "project")
+    );
     std::fs::remove_file(project.0.join("x")).unwrap();
-    assert_eq!(assets.read_with_origin("x").unwrap(), (vec![2], "package"));
+    let assets = open();
+    assert_eq!(
+        assets.read_with_origin("x").unwrap(),
+        (Arc::new(vec![2]), "package")
+    );
     assert_eq!(
         assets.read_with_origin("package-only").unwrap(),
-        (vec![8], "package")
+        (Arc::new(vec![8]), "package")
     );
     assert_eq!(
         assets.read_with_origin("shared-only").unwrap(),
-        (vec![5], "shared")
+        (Arc::new(vec![5]), "shared")
     );
     project.write("x", &[1, 2]);
+    let assets = open();
     assert!(
         assets.read_with_origin_bounded("x", 1).is_err(),
         "oversize project does not fall back to package"
     );
     std::fs::remove_file(project.0.join("x")).unwrap();
+    let assets = open();
     assert!(
         assets.read_with_origin_bounded("package-only", 0).is_err(),
         "oversize package does not fall back to shared"
@@ -521,7 +526,7 @@ fn gifscene_package_is_mounted_after_scene_package() {
     let assets = Assets::open(&temp.0, None, Limits::default()).unwrap();
     assert_eq!(
         assets.read_with_origin("gifscene.json").unwrap(),
-        (b"{}".to_vec(), "package")
+        (Arc::new(b"{}".to_vec()), "package")
     );
     assert_eq!(assets.media_range("gifscene.json").unwrap().len(), 2);
 
@@ -532,12 +537,12 @@ fn gifscene_package_is_mounted_after_scene_package() {
     );
     let assets = Assets::open(&temp.0, None, Limits::default()).unwrap();
     assert_eq!(
-        assets.read("x").unwrap(),
+        *assets.read("x").unwrap(),
         [1],
         "scene.pkg is looked up first"
     );
-    assert_eq!(assets.read("y").unwrap(), [2]);
-    assert_eq!(assets.read("z").unwrap(), [8]);
+    assert_eq!(*assets.read("y").unwrap(), [2]);
+    assert_eq!(*assets.read("z").unwrap(), [8]);
 }
 
 #[test]
@@ -566,4 +571,129 @@ fn non_regular_package_and_asset_keep_their_own_refusals() {
         assets.json("value.json"),
         Err(ContentError::Invalid { asset, reason }) if asset == "value.json" && reason == "not a regular file or exceeds byte limit"
     ));
+}
+
+#[test]
+fn package_index_longer_than_the_read_buffer_parses_whole() {
+    let names: Vec<_> = (0..200).map(|n| format!("{n:0>1000}")).collect();
+    let entries: Vec<_> = names
+        .iter()
+        .enumerate()
+        .map(|(index, name)| (name.as_str(), index as u32, 1))
+        .collect();
+    let payload: Vec<u8> = (0..200).collect();
+    let bytes = package(&entries, &payload);
+    assert!(bytes.len() > 2 * INDEX_BUFFER);
+    let parsed = parse(&bytes).unwrap();
+    for (index, name) in names.iter().enumerate() {
+        assert_eq!(parsed.read(name, 1).unwrap().unwrap(), [index as u8]);
+    }
+    assert!(parse(&bytes[..bytes.len() - 1]).is_err());
+}
+
+/// A project directory where `x` comes from the named source.
+fn sourced(origin: &str, bytes: &[u8]) -> (Temp, Temp) {
+    let (project, shared) = (Temp::new(), Temp::new());
+    match origin {
+        "project" => project.write("x", bytes),
+        "package" => project.write(
+            "scene.pkg",
+            &package(&[("x", 0, bytes.len() as u32)], bytes),
+        ),
+        "shared" => shared.write("x", bytes),
+        _ => unreachable!(),
+    }
+    (project, shared)
+}
+
+#[test]
+fn repeated_read_serves_the_first_bytes_and_origin_without_the_source() {
+    for origin in ["project", "package", "shared"] {
+        let (project, shared) = sourced(origin, b"first");
+        let assets = Assets::open(&project.0, Some(&shared.0), Limits::default()).unwrap();
+        let view = assets.view(Limits::default());
+        let (first, found) = assets.read_with_origin("x").unwrap();
+        assert_eq!((first.as_slice(), found), (b"first".as_slice(), origin));
+
+        // Every source changes, and one of higher priority appears.
+        project.write("x", b"other");
+        project.write("scene.pkg", b"");
+        shared.write("x", b"other");
+        for assets in [&assets, &view] {
+            let (again, found) = assets.read_with_origin("x").unwrap();
+            assert!(Arc::ptr_eq(&again, &first), "{origin}");
+            assert_eq!(found, origin);
+        }
+        let live = assets.into_live();
+        assert_eq!(*live.read("x").unwrap(), b"other", "{origin}");
+    }
+}
+
+#[test]
+fn repeated_read_applies_its_own_limit_with_the_refusal_of_the_source() {
+    for origin in ["project", "package", "shared"] {
+        let (project, shared) = sourced(origin, b"four");
+        let open = || Assets::open(&project.0, Some(&shared.0), Limits::default()).unwrap();
+        let refusal = |assets: &Assets| match assets.read_with_origin_bounded("x", 3) {
+            Err(error) => error.to_string(),
+            Ok(_) => panic!("{origin}: limit ignored"),
+        };
+        let assets = open();
+        let first = refusal(&assets);
+        // A refusal settles nothing: a wider bound still reads the asset.
+        assert_eq!(*assets.read_with_origin_bounded("x", 4).unwrap().0, b"four");
+        assert_eq!(refusal(&assets), first, "{origin}");
+    }
+}
+
+#[test]
+fn absent_name_stays_absent_for_the_whole_load() {
+    let project = Temp::new();
+    let assets = Assets::open(&project.0, None, Limits::default()).unwrap();
+    let read = || assets.read_optional_with_origin_bounded("x", 8).unwrap();
+    assert!(read().is_none());
+    project.write("x", b"late");
+    assert!(read().is_none());
+    let error = assets.read("x").unwrap_err().to_string();
+    assert!(error.contains("asset not found"), "{error}");
+}
+
+#[test]
+fn payload_beyond_the_snapshot_budget_is_read_again_only_from_the_same_file() {
+    let large = vec![7; SMALL_ASSET_BYTES + 1];
+    for origin in ["project", "package", "shared"] {
+        let (project, shared) = sourced(origin, &large);
+        project.write("filler", &vec![1; LARGE_HELD_BYTES]);
+        project.write("small", b"small");
+        let assets = Assets::open(&project.0, Some(&shared.0), Limits::default()).unwrap();
+        assets.read("filler").unwrap();
+        let first = assets.read("x").unwrap();
+        let again = assets.read("x").unwrap();
+        assert!(!Arc::ptr_eq(&first, &again), "{origin}: payload retained");
+        assert_eq!(first, again);
+        // Textures leave the budget of small files alone.
+        let small = assets.read("small").unwrap();
+        assert!(Arc::ptr_eq(&small, &assets.read("small").unwrap()));
+
+        let (dir, name) = match origin {
+            "project" => (&project, "x"),
+            "package" => (&project, "scene.pkg"),
+            _ => (&shared, "x"),
+        };
+        let writer = std::fs::OpenOptions::new()
+            .append(true)
+            .open(dir.0.join(name))
+            .unwrap();
+        writer
+            .set_len(writer.metadata().unwrap().len() + 1)
+            .unwrap();
+        let error = assets.read("x").unwrap_err().to_string();
+        assert!(error.contains("changed"), "{origin}: {error}");
+        drop(writer);
+        if origin != "package" {
+            std::fs::remove_file(dir.0.join(name)).unwrap();
+            let error = assets.read("x").unwrap_err().to_string();
+            assert!(error.contains(CHANGED), "{origin}: {error}");
+        }
+    }
 }

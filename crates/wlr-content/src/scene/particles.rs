@@ -661,20 +661,10 @@ fn parse_renderer(renderer: &Value, props: &Value, name: &str) -> Result<Rendere
     })
 }
 
-/// Whether a material TEX is a spritesheet (flag 4), from its header only.
+/// Whether a material TEX is a spritesheet (flag 4).
 fn tex_is_spritesheet(assets: &Assets, texture_name: &str) -> Result<bool, ContentError> {
     let path = format!("materials/{texture_name}.tex");
-    let range = assets.media_range(&path)?;
-    let mut header = [0; 26];
-    let mut filled = 0;
-    while filled < header.len() {
-        let read = range.read_at(filled as u64, &mut header[filled..])?;
-        if read == 0 {
-            break;
-        }
-        filled += read;
-    }
-    is_spritesheet(&header[..filled], &path)
+    is_spritesheet(&assets.read(&path)?, &path)
 }
 
 fn refraction_normal(

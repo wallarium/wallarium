@@ -1,6 +1,5 @@
 //! Scene-local owned atlas resources. No global filename cache or pixel clones.
 use crate::{AtlasMetadata, ContentError, DecodedImage, MaterialTexture, assets::Assets, invalid};
-use sha2::{Digest, Sha256};
 use std::{collections::BTreeMap, sync::Arc};
 
 /// An index into the owning Scene's immutable particle-atlas arena.
@@ -110,19 +109,13 @@ impl ParticleTexture {
     }
 }
 
-#[derive(PartialEq, Eq, PartialOrd, Ord)]
-struct SourceKey {
-    name: String,
-    tex_origin: &'static str,
-    tex_sha: [u8; 32],
-    sidecar: Option<(&'static str, [u8; 32])>,
-}
 #[derive(Default)]
 pub(crate) struct AtlasRegistry {
-    // This registry belongs to exactly one Assets/Scene load. The same relative
-    // names in another project never reuse this arena, even with identical bytes.
-    keys: BTreeMap<SourceKey, AtlasId>,
-    static_keys: BTreeMap<SourceKey, PreparedStaticTexture>,
+    // This registry belongs to exactly one Assets/Scene load, which sees one
+    // content per asset path: the TEX path is the whole identity. The same names
+    // in another project never reuse this arena, even with identical bytes.
+    atlases: BTreeMap<String, AtlasId>,
+    statics: BTreeMap<String, PreparedStaticTexture>,
     resources: Vec<PreparedAtlas>,
 }
 /// Whether a TEX header (at least its first 26 bytes) marks a sprite sheet.
@@ -168,21 +161,17 @@ impl AtlasRegistry {
     ) -> Result<ParticleTexture, ContentError> {
         let path = format!("materials/{name}.tex");
         checkpoint()?;
-        let (bytes, tex_origin) = assets.read_with_origin(&path)?;
+        if let Some(&id) = self.atlases.get(&path) {
+            return Ok(ParticleTexture::Atlas(id));
+        }
+        // Fixed legacy static RGBA/mip0 policy has its own identity namespace.
+        if let Some(texture) = self.statics.get(&path) {
+            return Ok(ParticleTexture::SharedStatic(texture.clone()));
+        }
+        let bytes = assets.read(&path)?;
         checkpoint()?;
         if !is_spritesheet(&bytes, &path)? {
-            // Fixed legacy static RGBA/mip0 policy has its own identity namespace.
-            // Resolve and hash every reference before lookup, even after a prior hit.
-            let key = SourceKey {
-                name: path.clone(),
-                tex_origin,
-                tex_sha: Sha256::digest(&bytes).into(),
-                sidecar: None,
-            };
-            if let Some(texture) = self.static_keys.get(&key) {
-                return Ok(ParticleTexture::SharedStatic(texture.clone()));
-            }
-            if self.static_keys.len() >= 4096 {
+            if self.statics.len() >= 4096 {
                 return Err(invalid(
                     &path,
                     "scene static particle texture count exceeds4096",
@@ -199,7 +188,7 @@ impl AtlasRegistry {
                 .ok_or_else(|| invalid(&path, "scene decoded particle budget exceeded"))?;
             checkpoint()?;
             let texture = PreparedStaticTexture(Arc::new(image));
-            self.static_keys.insert(key, texture.clone());
+            self.statics.insert(path, texture.clone());
             *budget = charged;
             return Ok(ParticleTexture::SharedStatic(texture));
         }
@@ -213,17 +202,6 @@ impl AtlasRegistry {
             assets.limits.json_bytes.min(64 << 10),
         )?;
         checkpoint()?;
-        let key = SourceKey {
-            name: path.clone(),
-            tex_origin,
-            tex_sha: Sha256::digest(&bytes).into(),
-            sidecar: sidecar
-                .as_ref()
-                .map(|(b, origin)| (*origin, Sha256::digest(b).into())),
-        };
-        if let Some(&id) = self.keys.get(&key) {
-            return Ok(ParticleTexture::Atlas(id));
-        }
         if self.resources.len() >= 4096 {
             return Err(invalid(&path, "scene particle atlas count exceeds4096"));
         }
@@ -244,7 +222,7 @@ impl AtlasRegistry {
             .map_err(|_| invalid(&path, "scene atlas arena allocation"))?;
         let id = AtlasId(self.resources.len());
         self.resources.push(atlas);
-        self.keys.insert(key, id);
+        self.atlases.insert(path, id);
         *budget = charged;
         Ok(ParticleTexture::Atlas(id))
     }

@@ -415,8 +415,8 @@ mod tests {
         let assets =
             crate::assets::Assets::open(resolved.base_root(), Some(&shared), Limits::default())
                 .unwrap();
-        assert_eq!(assets.read("index.html").unwrap(), b"base");
-        assert_eq!(assets.read("only.txt").unwrap(), b"shared only");
+        assert_eq!(*assets.read("index.html").unwrap(), b"base");
+        assert_eq!(*assets.read("only.txt").unwrap(), b"shared only");
         for (origin, expected) in resolved.import_origins().iter().zip(["selected", "inner"]) {
             let mut value = String::new();
             resolved

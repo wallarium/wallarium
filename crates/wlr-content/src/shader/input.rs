@@ -104,28 +104,22 @@ impl Sources<'_, '_> {
             .assets
             .read_with_origin_bounded(name, limit)
             .map_err(|e| err("asset_read", e.to_string()))?;
-        if bytes.len() > limit {
-            return Err(err("source_bytes", name));
+        // A load reads one snapshot: a name already recorded has the same bytes.
+        if !self.stamps.contains_key(name) {
+            if self.stamps.len() >= FILES {
+                return Err(err("closure_files", "64"));
+            }
+            let stamp = SourceStamp {
+                path: name.into(),
+                origin: origin.into(),
+                sha256: digest(&bytes),
+                bytes: bytes.len(),
+            };
+            self.stamps.insert(name.into(), stamp);
         }
-        let stamp = SourceStamp {
-            path: name.into(),
-            origin: origin.into(),
-            sha256: digest(&bytes),
-            bytes: bytes.len(),
-        };
-        self.record_stamp(stamp)?;
-        String::from_utf8(bytes).map_err(|e| err("source_utf8", e.to_string()))
-    }
-    fn record_stamp(&mut self, stamp: SourceStamp) -> Result<(), SpikeError> {
-        let path = &stamp.path;
-        if self.stamps.get(path).is_some_and(|old| old != &stamp) {
-            return Err(err("source_changed", path));
-        }
-        if !self.stamps.contains_key(path) && self.stamps.len() >= FILES {
-            return Err(err("closure_files", "64"));
-        }
-        self.stamps.insert(stamp.path.clone(), stamp);
-        Ok(())
+        std::str::from_utf8(&bytes)
+            .map(str::to_owned)
+            .map_err(|e| err("source_utf8", e.to_string()))
     }
     fn json(&mut self, name: &str) -> Result<Value, SpikeError> {
         let value = self.material_json(name)?;
@@ -214,19 +208,6 @@ impl Sources<'_, '_> {
         Ok(output)
     }
 
-    fn verify(&self) -> Result<(), SpikeError> {
-        for (name, stamp) in &self.stamps {
-            self.check_deadline()?;
-            let (bytes, origin) = self
-                .assets
-                .read_with_origin_bounded(name, stamp.bytes)
-                .map_err(|e| err("source_verify", e.to_string()))?;
-            if origin != stamp.origin || digest(&bytes) != stamp.sha256 {
-                return Err(err("source_changed", name));
-            }
-        }
-        Ok(())
-    }
     fn stamps(&self) -> Vec<SourceStamp> {
         self.stamps.values().cloned().collect()
     }
@@ -243,7 +224,6 @@ pub(crate) fn load_stages(
         stamps: BTreeMap::new(),
     };
     let stages = [sources.stage(paths[0])?, sources.stage(paths[1])?];
-    sources.verify()?;
     Ok((stages, sources.stamps()))
 }
 fn string<'a>(value: &'a Value, key: &str) -> Result<&'a str, SpikeError> {
@@ -865,7 +845,6 @@ fn load_effect_inner(
     let media_thumbnails = media_thumbnail_slots(material.media_thumbnails, &overrides);
     let material_textures = textures.names(material.textures)?;
     let override_textures = textures.names(overrides.textures)?;
-    sources.verify()?;
     let material_values = pass.get("constantshadervalues");
     let override_values = over.get("constantshadervalues");
     Ok(AuthoredSource {
@@ -1137,14 +1116,8 @@ fn load_base_inner(
     validate_path(shader)?;
     let vertex_path = format!("shaders/{shader}.vert");
     let fragment_path = format!("shaders/{shader}.frag");
-    // Classify the shader closure alone. Verification also covers the material JSON.
-    let material_stamps = std::mem::take(&mut sources.stamps);
     let vertex = sources.stage(&vertex_path)?;
     let fragment = sources.stage(&fragment_path)?;
-    for stamp in material_stamps.into_values() {
-        sources.record_stamp(stamp)?;
-    }
-    sources.verify()?;
     let material_values = pass.get("constantshadervalues");
     let override_values = image_pass.instance_constants();
     Ok(BaseSource {
@@ -1165,28 +1138,6 @@ fn load_base_inner(
         media_thumbnails,
         blend_mode,
     })
-}
-
-pub(crate) fn verify_closure(
-    assets: &Assets,
-    stamps: &[SourceStamp],
-    options: &SceneLoadOptions<'_>,
-) -> Result<(), SpikeError> {
-    for stamp in stamps {
-        if (options.cancel)() || std::time::Instant::now() >= options.deadline {
-            return Err(err(
-                "cancelled_or_deadline",
-                "during source closure verification",
-            ));
-        }
-        let (bytes, origin) = assets
-            .read_with_origin_bounded(&stamp.path, stamp.bytes)
-            .map_err(|e| err("source_verify", e.to_string()))?;
-        if origin != stamp.origin || digest(&bytes) != stamp.sha256 {
-            return Err(err("source_changed", &stamp.path));
-        }
-    }
-    Ok(())
 }
 
 #[cfg(test)]
@@ -1471,7 +1422,7 @@ mod tests {
     }
 
     #[test]
-    fn source_closure_preserves_sparse_overrides_and_detects_changed_include() {
+    fn source_closure_preserves_sparse_overrides_and_stays_on_the_load_snapshot() {
         let root = Fixture::new();
         root.material(json!("normal"));
         let assets = root.assets();
@@ -1489,7 +1440,12 @@ mod tests {
             b"const vec3 original_color=vec3(0.9);",
         )
         .unwrap();
-        assert!(verify_closure(&assets, &source.closure, &options).is_err());
+        let again = load_effect(&assets, &instance, &json!({}), &options).unwrap();
+        assert_eq!(again.fragment, source.fragment);
+        assert_eq!(again.closure, source.closure);
+        let next = load_effect(&root.assets(), &instance, &json!({}), &options).unwrap();
+        assert!(next.fragment.contains("vec3(0.9)"));
+        assert_ne!(next.closure, source.closure);
     }
 
     #[test]
@@ -1566,12 +1522,6 @@ mod tests {
                 .iter()
                 .any(|stamp| stamp.path == "effect.json")
         );
-        std::fs::write(
-            root.0.join("shaders/common.glsl"),
-            b"const vec3 original_color=vec3(0.8);",
-        )
-        .unwrap();
-        assert!(verify_closure(&assets, &base.program.closure, &options).is_err());
     }
 
     #[test]
@@ -1687,12 +1637,6 @@ mod tests {
             graph.draws[0].source.program.closure,
             graph.draws[1].source.program.closure
         );
-        std::fs::write(
-            root.0.join("shaders/common.glsl"),
-            b"changed during local preparation",
-        )
-        .unwrap();
-        assert!(verify_closure(&assets, &graph.draws[0].source.program.closure, &options).is_err());
     }
 
     #[test]

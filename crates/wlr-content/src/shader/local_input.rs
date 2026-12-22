@@ -325,7 +325,6 @@ pub(crate) fn load(
             binds,
         });
     }
-    sources.verify()?;
     let closure = sources.stamps();
     for draw in &mut draws {
         // Each owned worker request must retain the complete immutable effect

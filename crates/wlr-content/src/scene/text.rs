@@ -1,6 +1,7 @@
 //! Static authored text compiled into an ordinary ordered scene image.
 
 use std::borrow::Cow;
+use std::sync::Arc;
 
 use serde_json::Value;
 
@@ -197,8 +198,8 @@ pub(super) fn load_configured<'text>(
     // operator alias wins, otherwise a host substitute is looked up.
     let font_bytes = if font.starts_with("systemfont_") {
         match font_aliases.and_then(|aliases| aliases.get(font)) {
-            Some(font_file) => super::system_font::read_font_file(font_file)?,
-            None => system_fonts.resolve(font, scene_asset)?,
+            Some(font_file) => Arc::new(super::system_font::read_font_file(font_file)?),
+            None => Arc::new(system_fonts.resolve(font, scene_asset)?),
         }
     } else {
         assets
@@ -633,6 +634,8 @@ mod tests {
         let props = json!({"caption":{"value":"AБ"},"size":{"value":32}});
         assert!(load(&assets, &object, &props, "scene.json", [320, 180], &mut 0).is_err());
         std::fs::remove_file(fixture.0.join("font.ttf")).unwrap();
+        // A load keeps the first answer for a name, so this is the next one.
+        let assets = Assets::open(&fixture.0, Some(&shared), crate::Limits::default()).unwrap();
         let image = load(&assets, &object, &props, "scene.json", [320, 180], &mut 0).unwrap();
         assert_eq!(
             image.source.as_texture().unwrap(),

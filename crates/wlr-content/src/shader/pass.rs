@@ -53,8 +53,6 @@ fn decode_texture_bytes(
     Ok(texture)
 }
 
-type MaterialKey = (String, &'static str, [u8; 32]);
-
 /// Decodes a spritesheet TEX into a timed raw source and charges its retained
 /// frames to the scene budget.
 pub(crate) fn decode_animated_source(
@@ -80,20 +78,15 @@ pub(crate) fn decode_animated_source(
     Ok(RawImageSource::new(image, sampling))
 }
 
-/// Identity of a material TEX: path, the source that served it and its digest.
-fn material_key(path: &str, origin: &'static str, bytes: &[u8]) -> MaterialKey {
-    use sha2::{Digest, Sha256};
-    (path.to_owned(), origin, Sha256::digest(bytes).into())
-}
-
 /// Every TEX a scene load prepared, shared by the native and authored image
-/// paths. Hidden-layer transactions snapshot and restore it whole.
+/// paths. Hidden-layer transactions snapshot and restore it whole. Its keys are
+/// asset paths: one load sees one content per path.
 #[derive(Clone, Default)]
 pub(crate) struct MaterialRegistry {
-    resources: BTreeMap<MaterialKey, crate::PreparedMaterialTexture>,
-    animated: BTreeMap<MaterialKey, RawImageSource>,
+    resources: BTreeMap<String, crate::PreparedMaterialTexture>,
+    animated: BTreeMap<String, RawImageSource>,
     /// Distinct scene videos; an entry's id is its registration ordinal.
-    videos: BTreeMap<MaterialKey, Arc<crate::SceneVideoTexture>>,
+    videos: BTreeMap<String, crate::VideoTextureBinding>,
     /// Encoded MP4 bytes across `videos`.
     video_bytes: u64,
 }
@@ -112,7 +105,7 @@ impl MaterialRegistry {
         super::input::validate_path(name).map_err(|error| invalid(name, error.to_string()))?;
         let path = crate::texture::asset_path(name);
         check_preparation(options, &path)?;
-        let (bytes, origin) = assets.read_with_origin(&path)?;
+        let bytes = assets.read(&path)?;
         check_preparation(options, &path)?;
         // Other slots reach the pixel decoder, which refuses a video TEX.
         if slot == 0
@@ -120,11 +113,10 @@ impl MaterialRegistry {
         {
             return self.video(assets, &path).map(PassTexture::Video);
         }
-        let key = material_key(&path, origin, &bytes);
         if slot == 0 && crate::texture::is_animated(&bytes) {
-            return self.load_animated(assets, &bytes, key, budget, options);
+            return self.load_animated(assets, &bytes, &path, budget, options);
         }
-        if let Some(texture) = self.resources.get(&key) {
+        if let Some(texture) = self.resources.get(&path) {
             check_preparation(options, &path)?;
             return Ok(PassTexture::SharedAsset(texture.clone()));
         }
@@ -144,7 +136,7 @@ impl MaterialRegistry {
         )?;
         check_preparation(options, &path)?;
         let texture = crate::PreparedMaterialTexture::new(texture);
-        self.resources.insert(key, texture.clone());
+        self.resources.insert(path, texture.clone());
         *budget = charged;
         Ok(PassTexture::SharedAsset(texture))
     }
@@ -164,20 +156,15 @@ impl MaterialRegistry {
         assets: &Assets,
         path: &str,
     ) -> Result<crate::VideoTextureBinding, ContentError> {
-        let (file, origin) = assets
-            .media_range_with_origin(path)?
+        if let Some(video) = self.videos.get(path) {
+            return Ok(video.clone());
+        }
+        let file = assets
+            .media_range_optional(path)?
             .ok_or_else(|| invalid(path, "video texture disappeared after it was read"))?;
         let bytes = file.read_all(assets.limits.asset_bytes)?;
         let payload = crate::texture::video::video_payload(&bytes, path, assets.limits)?
             .ok_or_else(|| invalid(path, "video texture changed after it was read"))?;
-        let key = material_key(path, origin, &bytes);
-        let binding = |texture: &Arc<crate::SceneVideoTexture>| crate::VideoTextureBinding {
-            texture: Arc::clone(texture),
-            sampling: payload.sampling,
-        };
-        if let Some(texture) = self.videos.get(&key) {
-            return Ok(binding(texture));
-        }
         if self.videos.len() >= crate::MAX_SCENE_VIDEO_TEXTURES {
             return Err(unsupported(
                 path,
@@ -194,38 +181,40 @@ impl MaterialRegistry {
             .filter(|total| *total <= crate::SCENE_VIDEO_BYTES)
             .ok_or_else(|| invalid(path, "scene encoded video exceeds 256 MiB budget"))?;
         let id = u32::try_from(self.videos.len()).expect("at most four videos are registered");
-        let texture = Arc::new(crate::SceneVideoTexture {
-            id: crate::VideoTextureId(id),
-            name: path.to_owned(),
-            source: file.subrange(payload.offset as u64, len)?,
-            extent: payload.logical,
-            storage: payload.storage,
-        });
-        self.videos.insert(key, Arc::clone(&texture));
+        let video = crate::VideoTextureBinding {
+            texture: Arc::new(crate::SceneVideoTexture {
+                id: crate::VideoTextureId(id),
+                name: path.to_owned(),
+                source: file.subrange(payload.offset as u64, len)?,
+                extent: payload.logical,
+                storage: payload.storage,
+            }),
+            sampling: payload.sampling,
+        };
+        self.videos.insert(path.to_owned(), video.clone());
         self.video_bytes = total;
-        Ok(binding(&texture))
+        Ok(video)
     }
 
     fn load_animated(
         &mut self,
         assets: &Assets,
         bytes: &[u8],
-        key: MaterialKey,
+        path: &str,
         budget: &mut usize,
         options: &SceneLoadOptions<'_>,
     ) -> Result<PassTexture, ContentError> {
-        let path = key.0.clone();
-        if let Some(source) = self.animated.get(&key) {
-            check_preparation(options, &path)?;
+        if let Some(source) = self.animated.get(path) {
+            check_preparation(options, path)?;
             return Ok(PassTexture::Raw(source.clone()));
         }
         if self.animated.len() >= 4096 {
-            return Err(invalid(&path, "scene animated texture count exceeds 4096"));
+            return Err(invalid(path, "scene animated texture count exceeds 4096"));
         }
-        let source = decode_animated_source(assets, bytes, &path, budget, &mut || {
-            check_preparation(options, &path)
+        let source = decode_animated_source(assets, bytes, path, budget, &mut || {
+            check_preparation(options, path)
         })?;
-        self.animated.insert(key, source.clone());
+        self.animated.insert(path.to_owned(), source.clone());
         Ok(PassTexture::Raw(source))
     }
 }
@@ -293,7 +282,6 @@ pub(crate) type TextureResolver<'resolver> = dyn FnMut(u32, &str, &mut usize, &S
     reason = "base preparation carries explicit host snapshot authority"
 )]
 pub(crate) fn load_base_with_scene_snapshot(
-    assets: &Assets,
     base: super::input::BaseSource,
     options: &SceneLoadOptions<'_>,
     extent: [u32; 2],
@@ -305,7 +293,6 @@ pub(crate) fn load_base_with_scene_snapshot(
 ) -> Result<LoadedBase, ContentError> {
     check_preparation(options, &base.program.label)?;
     let pass = prepare(
-        assets,
         super::input::AuthoredSource {
             program: base.program,
             animations: base.animations,
@@ -334,7 +321,6 @@ pub(crate) fn load_base_with_scene_snapshot(
 }
 
 fn prepare(
-    assets: &Assets,
     source: super::input::AuthoredSource,
     options: &SceneLoadOptions<'_>,
     preparation: Preparation<'_>,
@@ -477,8 +463,6 @@ fn prepare(
         &asset,
     )?;
     let (pipeline, program) = super::worker::compile_prepared_owned(prepared, policies, options)?;
-    super::input::verify_closure(assets, &pipeline.closure, options)
-        .map_err(|e| invalid(&asset, e.to_string()))?;
     check_preparation(options, &asset)?;
     let screen = preparation.snapshot.and_then(|s| s.screen);
     let uniforms = uniforms_lit(

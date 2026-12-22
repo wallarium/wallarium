@@ -190,7 +190,6 @@ pub(super) fn load(
         let source = plan.resolve_tint_mask(imports, assets, default, budget, options)?;
         tint.mask = Some(TintMask { source, amount });
     }
-    plan.verify(assets, options)?;
     Ok((tint, script))
 }
 
