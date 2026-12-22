@@ -62,7 +62,8 @@ Continue with [First run](#first-run).
 ## Release archive (Ubuntu, Debian, Fedora, Arch)
 
 The archive runs on x86-64 distributions with **glibc 2.39 or newer**: Ubuntu 24.04 and later,
-Debian 13 and later, current Fedora and Arch, and what is based on them. `getconf GNU_LIBC_VERSION`
+Debian 13 and later, current Fedora and Arch, and what is based on them. On Ubuntu, web wallpapers need
+[one more step](#web-wallpapers-on-ubuntu). `getconf GNU_LIBC_VERSION`
 prints your version; the installer checks it too. It does not run on Debian 12, Ubuntu 22.04 or
 musl distributions such as Alpine; on older glibc systems
 [build from source](../../README.md#building-from-source).
@@ -143,6 +144,38 @@ Web wallpapers also need a distribution with merged `/usr` (`/bin`, `/lib` and `
 into `/usr`). Nearly all current distributions qualify; on others the error names the entries that
 are in the way.
 
+### Web wallpapers on Ubuntu
+
+On Ubuntu 24.04 and 26.04 web wallpapers do not start until you add an AppArmor profile; scenes and
+videos are not affected. Ubuntu forbids unprivileged programs to use user namespaces, and the
+sandbox of web wallpapers (bubblewrap, and Chromium inside it) is built from them. Ubuntu's own
+`bwrap-userns-restrict` profile, active on 26.04, is not enough: it lets bubblewrap start but
+stops Chromium in it. `install.sh` tries the sandbox and warns when it is refused.
+
+This profile allows bubblewrap and what it starts to use user namespaces:
+
+```sh
+sudo tee /etc/apparmor.d/wallarium-bwrap >/dev/null <<'EOF'
+abi <abi/4.0>,
+include <tunables/global>
+
+profile wallarium-bwrap /usr/bin/bwrap flags=(unconfined) {
+  userns,
+}
+EOF
+if [ -e /etc/apparmor.d/bwrap-userns-restrict ]; then   # Ubuntu 26.04
+  sudo ln -sf /etc/apparmor.d/bwrap-userns-restrict /etc/apparmor.d/disable/
+  sudo apparmor_parser -R /etc/apparmor.d/bwrap-userns-restrict
+fi
+sudo apparmor_parser -r /etc/apparmor.d/wallarium-bwrap
+```
+
+The cost: any program of any user on this machine can then get user namespaces through `bwrap`, which
+Ubuntu restricts to make kernel bugs harder to exploit. On 26.04 this also turns off Ubuntu's own
+profile for everything started through `bwrap`. To undo it, run
+`sudo apparmor_parser -R /etc/apparmor.d/wallarium-bwrap`, delete that file and the link in
+`/etc/apparmor.d/disable/`, and restart.
+
 ## First run
 
 1. Start the service:
@@ -165,7 +198,7 @@ The picker works without the service too: you can browse the catalog, but applyi
 ## Start with your session
 
 The unit is not enabled on install, because a wallpaper service has to start after your compositor,
-inside your graphical session. Ask your compositor to run `wallarium-session start` at login. The
+inside your graphical session. Ask your compositor to run the launcher at login, as shown below. The
 service then restores the wallpapers you had.
 
 **niri** (`~/.config/niri/config.kdl`):
@@ -186,20 +219,51 @@ layer-rule {
 }
 ```
 
-**Hyprland** (`~/.config/hypr/hyprland.conf`). The first part lets the service see Hyprland's IPC,
-which it uses to pause under fullscreen windows:
+**Hyprland** (`~/.config/hypr/hyprland.lua`):
+
+```lua
+hl.on("hyprland.start", function()
+    hl.exec_cmd("wallarium-session session")
+    hl.exec_cmd("wallarium-tray --wait-for-host 30")
+end)
+
+hl.layer_rule({
+    name    = "wallarium",
+    match   = { namespace = "^wallarium$" },
+    no_anim = true,
+})
+```
+
+The layer rule is there because Hyprland fades every new background in: without it, Hyprland's own
+background shows through for a moment each time you change the wallpaper. Hyprland 0.57 reads only
+`hyprland.lua`; an older release that still uses `hyprland.conf` takes these lines instead (not
+tested):
 
 ```ini
-exec-once = systemctl --user import-environment HYPRLAND_INSTANCE_SIGNATURE && wallarium-session start
+exec-once = wallarium-session session
 exec-once = wallarium-tray --wait-for-host 30
 ```
 
 **Sway** (`~/.config/sway/config`):
 
 ```
-exec systemctl --user import-environment SWAYSOCK && wallarium-session start
+exec wallarium-session session
 exec wallarium-tray --wait-for-host 30
 ```
+
+Also remove or comment out the `output * bg ...` line of the default Sway config. It starts
+`swaybg`, which covers Wallarium after every `swaymsg reload`.
+
+**labwc** (`~/.config/labwc/autostart`) and other wlroots compositors with an autostart file:
+
+```sh
+wallarium-session session &
+wallarium-tray --wait-for-host 30 &
+```
+
+The `session` action starts the service with this session's display and stops it when you log out.
+Use it on every compositor that does not start systemd's `graphical-session.target`; niri and KDE
+Plasma do, so `start` is enough there.
 
 **KDE Plasma:** create `~/.config/autostart/wallarium-plasma.desktop` with the absolute path of the launcher
 (replace `/home/you`; with the AUR package it is `/usr/bin/wallarium-session`):
@@ -219,12 +283,48 @@ removes.
 
 Plasma draws its own picture, icons and widgets on the desktop. To see the icons on top of your
 wallpaper, right-click the desktop, open **Desktop and Wallpaper** and choose the wallpaper type
-**Wallarium** (the installer adds it; do this once per monitor and activity). With any other type the
-wallpaper covers the icons, and the picker says so on the Monitors page. While Wallarium is not
+**Wallarium** (the installer adds it; do this once per monitor and activity). The first time, the
+settings window closes by itself when you apply the type; your choice is saved. With any other type
+the wallpaper covers the icons, and the picker says so on the Monitors page. While Wallarium is not
 running, a desktop of the type Wallarium is black. Choose another type before you uninstall
 Wallarium.
 
-**Cinnamon, MATE, XFCE (X11, experimental):** the AUR package installs an autostart entry for these
+### GNOME
+
+**GNOME 49 or newer, Wayland, experimental.** GNOME lets no program draw behind the windows, so
+Wallarium comes with a small GNOME Shell extension that puts its window there and reports covered and
+fullscreen monitors. The release archive installs it when GNOME Shell is present
+(`~/.local/share/gnome-shell/extensions/wallarium@wallarium.github.io`), `wallarium-git` installs it
+system-wide.
+
+What has been tested: the whole desktop on GNOME 50 with one monitor (Ubuntu 26.04 in a virtual
+machine); the extension with two virtual monitors, different arrangements and scales on GNOME 49, 50
+and 51. Several real monitors and real hardware have not been tested yet.
+
+1. Log out and in once: GNOME finds new extensions only at login. The same is needed after an update
+   that changes the extension.
+2. Switch it on, in the Extensions app or with
+   `gnome-extensions enable wallarium@wallarium.github.io`.
+3. Start the service with `wallarium-session start` and choose a wallpaper.
+4. To start with your session, create `~/.config/autostart/wallarium.desktop` (replace `/home/you`;
+   with the AUR package the path is `/usr/bin/wallarium-session`):
+
+   ```ini
+   [Desktop Entry]
+   Type=Application
+   Name=Wallarium session
+   Exec=/home/you/.local/bin/wallarium-session start
+   OnlyShowIn=GNOME;
+   NoDisplay=true
+   ```
+
+Desktop icons stay above the wallpaper. With them switched on, as on Ubuntu, the wallpaper does not
+react to the mouse. Without them it does, but then a wallpaper that uses the mouse also takes the
+right click, and the desktop menu of GNOME does not open over it. The overview and the lock screen show the GNOME background.
+
+### Cinnamon, MATE, XFCE
+
+**X11, experimental:** the AUR package installs an autostart entry for these
 desktops. With the release archive, create `~/.config/autostart/wallarium.desktop` yourself, with
 the absolute path of the launcher (replace `/home/you`):
 
@@ -236,8 +336,6 @@ Exec=/home/you/.local/bin/wallarium-session session
 OnlyShowIn=X-Cinnamon;XFCE;MATE;
 NoDisplay=true
 ```
-
-The `session` action starts the service with this session's display and stops it when you log out.
 
 `--wait-for-host 30` lets the tray wait up to 30 seconds for your panel to appear. Without a panel
 that shows tray icons the tray exits with code 3 and a message; that is expected, and the picker is

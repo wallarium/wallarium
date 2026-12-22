@@ -29,11 +29,25 @@ use wayland_client::{
 /// one, advertises `org_kde_kwin_server_decoration_manager`.
 const KWIN_MARKER: &str = "org_kde_plasma_shell";
 
+/// Global of Mutter (GNOME) for GTK. Mutter is the compositor that has it and
+/// no layer shell.
+const MUTTER_MARKER: &str = "gtk_shell1";
+const LAYER_SHELL: &str = "zwlr_layer_shell_v1";
+
 /// Global of `wlr-foreign-toplevel-management`; version 2 adds the
 /// fullscreen state the desktop layout adapter needs (decision
 /// `platform/wlr-foreign-toplevel-layout`).
 #[cfg(target_os = "linux")]
 const FOREIGN_TOPLEVEL: &str = "zwlr_foreign_toplevel_manager_v1";
+
+/// Global of `xdg-toplevel-tag`, in Mutter since 49.
+#[cfg(target_os = "linux")]
+const WINDOW_TAGS: &str = "xdg_toplevel_tag_manager_v1";
+
+/// Protocol global that announces the session lock (decision
+/// `platform/hyprland-lock-notify`).
+#[cfg(target_os = "linux")]
+const LOCK_NOTIFY: &str = "hyprland_lock_notifier_v1";
 
 /// Namespace of the background surface outside KWin. User layer rules (niri
 /// `layer-rule`, for example) match on it, so it does not change.
@@ -53,6 +67,10 @@ pub enum CompositorProfile {
     KWin,
     /// Every other layer-shell compositor.
     Generic,
+    /// Mutter (GNOME). It has no layer shell: the background is an xdg window
+    /// that the engine's GNOME Shell extension keeps on the desktop (decision
+    /// `platform/gnome-desktop-window-and-extension`).
+    Mutter,
     /// An X11 session: the background is a `_NET_WM_WINDOW_TYPE_DESKTOP`
     /// window, no layer shell and no namespace (decisions `manager/layer-surface-namespace-profile`, `platform/x11-wayland-one-binary-runtime-choice`).
     X11,
@@ -72,18 +90,30 @@ pub enum ProfileSource {
 impl CompositorProfile {
     /// Profile of the compositor that advertises `interfaces`.
     pub fn from_globals<'a>(interfaces: impl IntoIterator<Item = &'a str>) -> Self {
-        if interfaces.into_iter().any(|name| name == KWIN_MARKER) {
+        let (mut kwin, mut mutter, mut layer_shell) = (false, false, false);
+        for name in interfaces {
+            kwin |= name == KWIN_MARKER;
+            mutter |= name == MUTTER_MARKER;
+            layer_shell |= name == LAYER_SHELL;
+        }
+        if kwin {
             Self::KWin
+        } else if mutter && !layer_shell {
+            Self::Mutter
         } else {
             Self::Generic
         }
     }
 
     /// Fallback profile from `XDG_CURRENT_DESKTOP` (a `:`-separated list):
-    /// KWin when it lists `KDE`. Only for a reader without a registry.
+    /// KWin when it lists `KDE`, Mutter when it lists `GNOME`. Only for a
+    /// reader without a registry.
     pub fn from_current_desktop(value: &str) -> Self {
-        if value.split(':').any(|desktop| desktop == "KDE") {
+        let lists = |name| value.split(':').any(|desktop| desktop == name);
+        if lists("KDE") {
             Self::KWin
+        } else if lists("GNOME") {
+            Self::Mutter
         } else {
             Self::Generic
         }
@@ -94,17 +124,18 @@ impl CompositorProfile {
         match self {
             Self::KWin => "kwin",
             Self::Generic => "generic",
+            Self::Mutter => "mutter",
             Self::X11 => "x11",
         }
     }
 
-    /// Layer-shell namespace of the background surface; `None` on X11, which
-    /// has no layer shell.
+    /// Layer-shell namespace of the background surface; `None` on Mutter and
+    /// X11, which have no layer shell.
     pub fn layer_namespace(self) -> Option<&'static str> {
         match self {
             Self::KWin => Some("desktop"),
             Self::Generic => Some(DEFAULT_NAMESPACE),
-            Self::X11 => None,
+            Self::Mutter | Self::X11 => None,
         }
     }
 
@@ -112,7 +143,7 @@ impl CompositorProfile {
     pub(crate) fn input_layer_namespace(self) -> Option<&'static str> {
         match self {
             Self::Generic => Some(INPUT_NAMESPACE),
-            Self::KWin | Self::X11 => None,
+            Self::KWin | Self::Mutter | Self::X11 => None,
         }
     }
 }
@@ -140,6 +171,36 @@ pub struct CompositorDetection {
     /// The registry advertised `zwlr_foreign_toplevel_manager_v1` version 2
     /// or later (false when it was not read).
     pub foreign_toplevel: bool,
+    /// The registry advertised `xdg_toplevel_tag_manager_v1`, which the
+    /// background needs on GNOME; `None` when it was not read.
+    pub window_tags: Option<bool>,
+    /// The registry advertised `hyprland_lock_notifier_v1` (false when it was
+    /// not read).
+    pub lock_notify: bool,
+}
+
+/// Whether a background could be shown now on a desktop with this profile and
+/// [`CompositorDetection::window_tags`]. Only GNOME can refuse: it needs
+/// version 49 and the engine's extension, which is looked up on the session
+/// bus. A registry that was not read refuses nothing.
+///
+/// # Errors
+/// [`crate::PlatformError`] naming what is missing.
+#[cfg_attr(
+    not(target_os = "linux"),
+    allow(unused_variables, reason = "only a Linux desktop can refuse")
+)]
+pub fn check_background(
+    profile: CompositorProfile,
+    window_tags: Option<bool>,
+) -> Result<(), crate::PlatformError> {
+    #[cfg(target_os = "linux")]
+    if profile == CompositorProfile::Mutter
+        && let Some(window_tags) = window_tags
+    {
+        crate::gnome::check(window_tags)?;
+    }
+    Ok(())
 }
 
 /// Profile of the compositor for a reader without its own connection: the
@@ -155,6 +216,8 @@ pub fn detect_compositor(timeout: Duration) -> CompositorDetection {
     let foreign_toplevel = probe
         .as_ref()
         .is_ok_and(|registry| registry.foreign_toplevel);
+    let lock_notify = probe.as_ref().is_ok_and(|registry| registry.lock_notify);
+    let window_tags = probe.as_ref().ok().map(|registry| registry.window_tags);
     let probe = probe.map(|registry| registry.profile);
     let current_desktop = probe
         .is_err()
@@ -162,6 +225,8 @@ pub fn detect_compositor(timeout: Duration) -> CompositorDetection {
         .flatten();
     CompositorDetection {
         foreign_toplevel,
+        window_tags,
+        lock_notify,
         ..resolve(probe, current_desktop.as_deref())
     }
 }
@@ -171,6 +236,8 @@ pub fn detect_compositor(timeout: Duration) -> CompositorDetection {
 struct Registry {
     profile: CompositorProfile,
     foreign_toplevel: bool,
+    window_tags: bool,
+    lock_notify: bool,
 }
 
 /// An X11 session is X11 whatever the probe said; the probe only explains a
@@ -182,6 +249,8 @@ fn x11_detection(probe: Result<CompositorProfile, ProbeError>) -> CompositorDete
         source: ProfileSource::X11Display,
         probe_error: probe.err(),
         foreign_toplevel: false,
+        window_tags: None,
+        lock_notify: false,
     }
 }
 
@@ -196,12 +265,16 @@ fn resolve(
             source: ProfileSource::Registry,
             probe_error: None,
             foreign_toplevel: false,
+            window_tags: None,
+            lock_notify: false,
         },
         Err(error) => CompositorDetection {
             profile: CompositorProfile::from_current_desktop(current_desktop.unwrap_or_default()),
             source: ProfileSource::CurrentDesktop,
             probe_error: Some(error),
             foreign_toplevel: false,
+            window_tags: None,
+            lock_notify: false,
         },
     }
 }
@@ -253,6 +326,8 @@ fn probe_registry(timeout: Duration) -> Result<Registry, ProbeError> {
         return probe_x11(timeout).map(|profile| Registry {
             profile,
             foreign_toplevel: false,
+            window_tags: false,
+            lock_notify: false,
         });
     }
     let deadline = Instant::now() + timeout;
@@ -284,6 +359,8 @@ fn probe_registry(timeout: Duration) -> Result<Registry, ProbeError> {
             .globals
             .iter()
             .any(|(name, version)| name == FOREIGN_TOPLEVEL && *version >= 2),
+        window_tags: state.globals.iter().any(|(name, _)| name == WINDOW_TAGS),
+        lock_notify: state.globals.iter().any(|(name, _)| name == LOCK_NOTIFY),
     })
 }
 
@@ -383,6 +460,39 @@ mod tests {
         assert_eq!(profile, CompositorProfile::Generic);
         assert_eq!(profile.layer_namespace(), Some("wallarium"));
         assert_eq!(DEFAULT_NAMESPACE, "wallarium");
+    }
+
+    /// Globals of Mutter 50.1 (subset), as an ordinary client sees them.
+    const MUTTER: &[&str] = &[
+        "wl_compositor",
+        "xdg_wm_base",
+        "gtk_shell1",
+        "mutter_x11_interop",
+        "xdg_toplevel_tag_manager_v1",
+    ];
+
+    #[test]
+    fn gtk_shell_without_layer_shell_selects_mutter() {
+        let profile = CompositorProfile::from_globals(MUTTER.iter().copied());
+        assert_eq!(profile, CompositorProfile::Mutter);
+        assert_eq!(profile.name(), "mutter");
+        assert_eq!(profile.layer_namespace(), None);
+        assert_eq!(profile.input_layer_namespace(), None);
+        // A compositor that offers a layer shell gets a layer surface, with or
+        // without GTK's shell and wherever the global stands in the registry.
+        for globals in [
+            ["gtk_shell1", "zwlr_layer_shell_v1"],
+            ["zwlr_layer_shell_v1", "gtk_shell1"],
+        ] {
+            assert_eq!(
+                CompositorProfile::from_globals(globals),
+                CompositorProfile::Generic
+            );
+        }
+        assert_eq!(
+            CompositorProfile::from_current_desktop("ubuntu:GNOME"),
+            CompositorProfile::Mutter
+        );
     }
 
     #[test]

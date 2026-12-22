@@ -5,9 +5,12 @@
 #   ~/.config/systemd/user/wallarium.service    user unit, not enabled
 #   ~/.local/share/wallarium/install.json       paths the manager, picker and tray read
 #   ~/.local/share/plasma/wallpapers/...        wallpaper type for KDE Plasma
+#   ~/.local/share/gnome-shell/extensions/wallarium@wallarium.github.io   only where GNOME Shell is installed
 #   ~/.local/share/wallarium/runtime/cef135-*   browser runtime for Web wallpapers (unless --no-cef)
 # Running it again, from this or a newer archive, updates the installation.
 set -eu
+# The engine runs programs only from directories nobody else can write to; Ubuntu's default umask is 002.
+umask 022
 
 CEF_VERSION=135.0.17
 CEF_DIST=cef_binary_135.0.17+gcbc1c5b+chromium-135.0.7049.52_linux64_minimal
@@ -15,6 +18,7 @@ CEF_URL=https://cef-builds.spotifycdn.com/cef_binary_135.0.17%2Bgcbc1c5b%2Bchrom
 CEF_SHA256=24ac1980e62be7b1aea2c337d6bd4bc770dccd8b37e47c6db94b397f13ec4dc6
 CEF_MARKER=.wallarium-cef-sha256
 UNIT=wallarium.service
+GNOME_EXTENSION=wallarium@wallarium.github.io
 GUI_LINKS='wallarium wallarium-picker wallarium-tray'
 
 say() { printf '%s\n' "$*"; }
@@ -98,6 +102,23 @@ find_lib() {
 	return 1
 }
 
+# The same tool the engine takes (WLR_TOOL_BWRAP overrides it there too).
+bwrap=${WLR_TOOL_BWRAP:-/usr/bin/bwrap}
+
+# Starts a program in the namespaces and mounts of the browser sandbox, and in it a second sandbox:
+# the browser isolates its own processes with nested namespaces, which AppArmor may refuse separately.
+# Only Web wallpapers need this, so a refusal is a warning.
+check_web_sandbox() {
+	refusal=$("$bwrap" --unshare-all --die-with-parent --new-session --clearenv --ro-bind /usr /usr \
+		--symlink usr/lib /lib --symlink usr/lib64 /lib64 --proc /proc --dev /dev --tmpfs /tmp \
+		--ro-bind "$bwrap" "$bwrap" "$bwrap" --unshare-user --unshare-pid --ro-bind / / /usr/bin/true 2>&1) && return
+	hint=''
+	if [ "$(cat /proc/sys/kernel/apparmor_restrict_unprivileged_userns 2>/dev/null)" = 1 ]; then
+		hint=" AppArmor restricts user namespaces here and bwrap needs a profile: see 'Web wallpapers on Ubuntu' in https://github.com/wallarium/wallarium/blob/main/docs/user/install.md"
+	fi
+	note "bubblewrap cannot create a sandbox ($(printf '%s' "${refusal:-no message}" | head -n1)): Web wallpapers will not start; scenes and videos are not affected.$hint"
+}
+
 check_dependencies() {
 	[ "$(uname -m)" = x86_64 ] || need "an x86_64 machine (this is $(uname -m))"
 	glibc=$(getconf GNU_LIBC_VERSION 2>/dev/null | sed -n 's/^glibc //p')
@@ -116,8 +137,10 @@ check_dependencies() {
 		[ -x /usr/bin/$tool ] ||
 			need "/usr/bin/$tool: video wallpapers and scene sound; the engine runs it from /usr/bin only (package ffmpeg; Fedora: ffmpeg-free or ffmpeg from RPM Fusion)"
 	done
-	[ -x /usr/bin/bwrap ] ||
-		need "/usr/bin/bwrap: sandbox of the browser and of the shader and script workers (package bubblewrap)"
+	if [ "$with_cef" = 1 ]; then
+		if [ -x "$bwrap" ]; then check_web_sandbox
+		else need "$bwrap: sandbox of the browser (package bubblewrap, or pass --no-cef to go without Web wallpapers)"; fi
+	fi
 	{ [ -x /usr/bin/timeout ] && [ -x /usr/bin/sh ]; } ||
 		need "/usr/bin/timeout and /usr/bin/sh (coreutils and a POSIX shell)"
 	if ! command -v "$sysctl" >/dev/null 2>&1; then
@@ -180,10 +203,30 @@ chmod 0700 "$data_home/wallarium"
 remove_leftovers "$data_home/wallarium"
 work=$(mktemp -d "$data_home/wallarium/.install.$$.XXXXXX")
 
+# Takes group and world write access off the user's own directories from HOME down to $1, which
+# is under it: under umask 002 any program may have created ~/.local writable by the group.
+protect_path() {
+	dir=$1
+	while :; do
+		if [ -d "$dir" ] && [ -O "$dir" ] && [ -n "$(find "$dir/" -maxdepth 0 -perm /022)" ]; then
+			chmod go-w "$dir"
+			say "removed group and world write access from $dir: the engine refuses to run programs below it otherwise"
+		fi
+		case $dir in "$HOME" | /) return ;; esac
+		dir=$(dirname "$dir")
+	done
+}
+
+own_dir() {
+	mkdir -p "$1"
+	case $1 in "$HOME"/*) protect_path "$1" ;; esac
+}
+
 # ---------------------------------------------------------------- CEF
 
 install_cef() {
 	if [ -f "$cef_dir/$CEF_MARKER" ] && [ "$(cat "$cef_dir/$CEF_MARKER")" = "$CEF_SHA256" ]; then
+		own_dir "$(dirname "$cef_dir")"
 		say "CEF $CEF_VERSION already installed: $cef_dir"
 		return
 	fi
@@ -192,9 +235,10 @@ install_cef() {
 		archive=$work/cef.tar.bz2
 		say "downloading CEF $CEF_VERSION (about 370 MB): $CEF_URL"
 		if command -v curl >/dev/null 2>&1; then
-			curl -fL --retry 3 --connect-timeout 20 --speed-limit 1024 --speed-time 30 -o "$archive" "$CEF_URL" || die "CEF download failed"
+			# A server that stops sending must not hold the installer for ever.
+			curl -fL --retry 3 --connect-timeout 30 --speed-limit 1024 --speed-time 60 -o "$archive" "$CEF_URL" || die "CEF download failed"
 		else
-			wget -O "$archive" "$CEF_URL" || die "CEF download failed"
+			wget --timeout=60 -O "$archive" "$CEF_URL" || die "CEF download failed"
 		fi
 	fi
 	[ -f "$archive" ] || die "CEF archive not found: $archive"
@@ -206,7 +250,7 @@ install_cef() {
 	tar -xjf "$archive" -C "$work/cef" "$CEF_DIST/Release" "$CEF_DIST/Resources" \
 		"$CEF_DIST/LICENSE.txt" "$CEF_DIST/CREDITS.html" || die "cannot unpack $archive"
 	from=$work/cef/$CEF_DIST
-	mkdir -p "$(dirname "$cef_dir")"
+	own_dir "$(dirname "$cef_dir")"
 	stage=$cef_dir.partial
 	rm -rf "$stage"
 	mkdir -m 0700 "$stage" "$stage/locales"
@@ -264,11 +308,12 @@ install_release() {
 	if [ -d "$release" ]; then
 		verify_release "$release" ||
 			die "$release exists but differs from this archive; run uninstall.sh or remove it by hand, then retry"
+		own_dir "$releases"
 		say "release $release_id already unpacked: $release"
 		return
 	fi
 	verify_release "$here" || die "the unpacked archive is damaged: unpack it again"
-	mkdir -p "$releases"
+	own_dir "$releases"
 	stage=$releases/.$release_id.partial
 	rm -rf "$stage"
 	mkdir -m 0755 "$stage"
@@ -289,6 +334,7 @@ launcher_release() {
 
 [ "$with_cef" = 0 ] || install_cef
 install_release
+own_dir "$bin_dir"
 previous=$(launcher_release)
 installer=$release/share/installer/package.py
 
@@ -339,7 +385,6 @@ set -- gui-install --release-dir "$release"
 [ "$start" = 1 ] || set -- "$@" --tray-autostart off --no-tray-restart
 "$python" -I -B "$installer" "$@" || die "gui-install failed"
 
-mkdir -p "$bin_dir"
 for name in $GUI_LINKS; do
 	link=$bin_dir/$name
 	if [ -e "$link" ] || [ -L "$link" ]; then
@@ -350,6 +395,20 @@ for name in $GUI_LINKS; do
 	fi
 	ln -sfn "$release/bin/$name" "$link"
 done
+
+# GNOME shows a wallpaper only through the extension. The Shell reads extensions at login, and
+# switching one on is the user's choice.
+gnome=''
+if command -v gnome-shell >/dev/null 2>&1; then
+	extension=$data_home/gnome-shell/extensions/$GNOME_EXTENSION
+	gnome=current
+	if ! diff -r "$release/share/gnome-shell/extensions/$GNOME_EXTENSION" "$extension" >/dev/null 2>&1; then
+		gnome=new
+		mkdir -p "$(dirname "$extension")"
+		rm -rf "$extension"
+		cp -R "$release/share/gnome-shell/extensions/$GNOME_EXTENSION" "$extension"
+	fi
+fi
 
 # Keep this release and the one it replaced.
 for dir in "$releases"/*; do
@@ -366,13 +425,22 @@ say "  launcher  $launcher"
 say "  unit      $config_home/systemd/user/$UNIT (not enabled)"
 if [ "$with_cef" = 1 ]; then say "  browser   $cef_dir"; else say "  browser   none (--no-cef): Web wallpapers are unavailable"; fi
 say "Start the service from your graphical session: wallarium-session start"
-say "  niri: spawn-at-startup \"wallarium-session\" \"start\" in the niri config starts it at login"
 case ":${XDG_CURRENT_DESKTOP:-}:" in
+*:niri:*) say "  at login, in the niri config: spawn-at-startup \"wallarium-session\" \"start\"" ;;
+*:Hyprland:*) say "  at login, in hyprland.lua: hl.on(\"hyprland.start\", function() hl.exec_cmd(\"wallarium-session session\") end)" ;;
+*:sway:*) say "  at login, in the Sway config: exec wallarium-session session" ;;
 *:KDE:*)
-	say "  KDE Plasma: to see the desktop icons over the wallpaper, right-click the desktop, open"
-	say "  \"Desktop and Wallpaper\" and choose the wallpaper type \"Wallarium\""
+	say "  at login: https://github.com/wallarium/wallarium/blob/main/docs/user/install.md#start-with-your-session"
+	say "  to see the desktop icons over the wallpaper, right-click the desktop, open \"Desktop and Wallpaper\""
+	say "  and choose the wallpaper type \"Wallarium\""
 	;;
+*) say "  at login: https://github.com/wallarium/wallarium/blob/main/docs/user/install.md#start-with-your-session" ;;
 esac
+if [ -n "$gnome" ]; then
+	say "GNOME (49 or newer) needs the Wallarium extension, installed in $extension:"
+	[ "$gnome" = current ] || say "  log out and in, so that GNOME loads it"
+	say "  gnome-extensions enable $GNOME_EXTENSION"
+fi
 say "Choose wallpapers in Wallarium from the applications menu (wallarium-picker)."
 say "Remove: ./uninstall.sh"
 case ":$PATH:" in *":$bin_dir:"*) ;; *) warn "$bin_dir is not in PATH; add it to run wallarium-session, wallarium-picker and wallarium-tray by name" ;; esac

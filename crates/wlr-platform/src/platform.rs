@@ -58,7 +58,7 @@ pub enum OutputMode {
         height: u32,
     },
     /// Covers one explicitly named output: a background layer surface on
-    /// Wayland, a `_NET_WM_WINDOW_TYPE_DESKTOP` window on X11.
+    /// Wayland (on GNOME a window its extension keeps on the desktop), a `_NET_WM_WINDOW_TYPE_DESKTOP` window on X11.
     Background {
         /// Platform output name: the Wayland output or RandR output, such as `eDP-1`.
         output: String,
@@ -808,6 +808,11 @@ pub enum PlatformError {
         /// Underlying diagnostic.
         message: String,
     },
+    /// GNOME cannot show the background: too old, or the extension is absent
+    /// (decision `platform/gnome-desktop-window-and-extension`).
+    #[cfg(target_os = "linux")]
+    #[error(transparent)]
+    Gnome(#[from] crate::GnomeRefusal),
     /// The X server lacks a required extension, refused a request or
     /// disconnected; `stage` names the failing operation (decision `platform/x11-wayland-one-binary-runtime-choice`).
     #[cfg(target_os = "linux")]

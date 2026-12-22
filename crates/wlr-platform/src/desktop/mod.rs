@@ -11,6 +11,8 @@ use x11rb::errors::{ConnectError, ConnectionError, ReplyError, ReplyOrIdError};
 #[cfg(target_os = "linux")]
 mod coverage;
 #[cfg(target_os = "linux")]
+mod gnome;
+#[cfg(target_os = "linux")]
 mod hyprland;
 #[cfg(target_os = "linux")]
 mod idle_watch;
@@ -23,6 +25,8 @@ mod ipc;
 mod kwin;
 #[cfg(target_os = "linux")]
 mod kwin_script;
+#[cfg(target_os = "linux")]
+mod mutter_idle;
 #[cfg(target_os = "linux")]
 mod niri;
 #[cfg(target_os = "linux")]
@@ -165,6 +169,9 @@ pub enum Adapter {
         /// The private directory for the script file.
         runtime: PathBuf,
     },
+    /// GNOME Shell with this engine's extension, over the D-Bus session bus
+    /// (the bus socket).
+    Gnome(PathBuf),
     /// An X11 display (`DISPLAY`) with an EWMH window manager.
     X11(String),
     /// `zwlr_foreign_toplevel_manager_v1` on the Wayland display of the
@@ -177,6 +184,16 @@ pub enum Adapter {
 pub enum IdleSource {
     /// The XSync `IDLETIME` counter of this X display.
     X11(String),
+    /// Mutter's idle monitor on the session bus at this socket (GNOME).
+    Mutter(PathBuf),
+}
+
+/// Connects to the session bus socket of this user.
+#[cfg(target_os = "linux")]
+pub(crate) fn connect_session_bus(
+    bus: &std::path::Path,
+) -> Result<std::os::unix::net::UnixStream, DesktopError> {
+    ipc::connect_owned(bus, "D-Bus session bus")
 }
 
 /// A KWin session whose wallpaper shares the desktop with plasmashell
@@ -214,6 +231,16 @@ pub mod test_support {
     pub fn niri_source(path: PathBuf) -> Box<dyn LayoutSource> {
         Box::new(niri::Monitor::spawn_at(path, None))
     }
+}
+
+/// The fake session bus and helpers for the tests of `crate::gnome`.
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) mod fixtures {
+    pub(crate) use super::{
+        gnome::EXTENSION as GNOME_FEED,
+        shell_feed::fake::{Answer, FakeSessionBus},
+        sway::tests::{temp_dir, wait_until},
+    };
 }
 
 /// An adapter could not start or communicate with the desktop session.

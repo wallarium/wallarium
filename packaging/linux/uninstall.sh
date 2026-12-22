@@ -98,6 +98,7 @@ if [ -z "$release" ] || [ "$purge" = 1 ]; then
 		remove "$data_home/icons/hicolor/${size}x${size}/apps/wallarium.png"
 	done
 fi
+remove "$data_home/gnome-shell/extensions/wallarium@wallarium.github.io"
 remove "$data_home/plasma/wallpapers/io.github.wallarium"
 # shellcheck source=packaging/linux/leftovers.sh
 . "$here/share/installer/leftovers.sh"

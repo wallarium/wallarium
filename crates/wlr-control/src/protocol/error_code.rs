@@ -54,6 +54,10 @@ pub enum ErrorCode {
     /// disconnected one can be forgotten. Nothing changed for any output of
     /// the set; the message names the connected one.
     OutputConnected,
+    /// This desktop cannot show a background now (GNOME without the engine's
+    /// extension or older than 49). Nothing changed; the message says what is
+    /// missing.
+    DesktopUnsupported,
 }
 
 impl ErrorCode {
@@ -82,6 +86,7 @@ impl ErrorCode {
             Self::Internal => "internal",
             Self::Conflict => "conflict",
             Self::OutputConnected => "output-connected",
+            Self::DesktopUnsupported => "desktop-unsupported",
         }
     }
 }

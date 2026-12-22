@@ -150,12 +150,14 @@ pub enum ErrorKey {
     CommandTimedOut,
     /// `resource-exhausted`.
     ResourceExhausted,
+    /// [`ErrorCode::DesktopUnsupported`].
+    DesktopUnsupported,
 }
 
 impl ErrorKey {
     /// Every key, in discriminant order (checked by a test against the UI table).
     /// A new variant goes last, here as well.
-    pub const ALL: [Self; 57] = [
+    pub const ALL: [Self; 58] = [
         Self::None,
         Self::Other,
         Self::Busy,
@@ -213,6 +215,7 @@ impl ErrorKey {
         Self::InternalProblem,
         Self::CommandTimedOut,
         Self::ResourceExhausted,
+        Self::DesktopUnsupported,
     ];
 
     /// The index the UI table is keyed by.
@@ -241,6 +244,7 @@ pub fn code_key(code: ErrorCode) -> ErrorKey {
         ErrorCode::Internal => ErrorKey::Internal,
         ErrorCode::Conflict => ErrorKey::Conflict,
         ErrorCode::OutputConnected => ErrorKey::OutputConnected,
+        ErrorCode::DesktopUnsupported => ErrorKey::DesktopUnsupported,
     }
 }
 
@@ -342,6 +346,7 @@ mod tests {
             ErrorCode::Internal,
             ErrorCode::Conflict,
             ErrorCode::OutputConnected,
+            ErrorCode::DesktopUnsupported,
         ]
     }
 
@@ -434,7 +439,7 @@ mod tests {
         let what = ui_indices("what");
         let todo = ui_indices("todo");
         assert_eq!(
-            ErrorKey::ResourceExhausted.index() + 1,
+            ErrorKey::DesktopUnsupported.index() + 1,
             ErrorKey::ALL.len() as i32,
             "ALL ends with the last variant"
         );

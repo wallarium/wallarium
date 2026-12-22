@@ -1,8 +1,9 @@
 # Build environment of the Linux release archive; packaging/linux/build-archive.sh uses it.
 #
 # Ubuntu 24.04 is the oldest supported distribution: its glibc 2.39 is the GLIBC_FLOOR that
-# tools/package_release.py enforces. Every input is pinned (image digest, package snapshot,
-# checksums), so the same commit gives the same binaries.
+# tools/package_release.py enforces. Everything that shapes the binaries is pinned: the image by
+# digest, the packages by snapshot, rustup and FFmpeg by checksum, Rust by version. Only
+# ca-certificates comes from the live archive; it serves the downloads.
 FROM docker.io/library/ubuntu:24.04@sha256:2cdbdced2e493da98397988c0b9d4da21e8d4e4294a9bda51ee17d2df95e246a
 
 ARG SNAPSHOT=20261220T000000Z

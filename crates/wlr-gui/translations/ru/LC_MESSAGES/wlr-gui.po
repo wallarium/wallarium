@@ -442,6 +442,12 @@ msgstr "Подождите, пока монитор остановится, и �
 msgid "Press “Recover” on the “Monitors” page."
 msgstr "Нажмите «Восстановить» на странице «Мониторы»."
 
+msgid "This desktop cannot show wallpapers yet."
+msgstr "Этот рабочий стол пока не может показывать обои."
+
+msgid "On GNOME 49 or newer, switch on the Wallarium extension in the Extensions app; if it is not there, log out and in first. Older versions of GNOME are not supported."
+msgstr "В GNOME 49 или новее включите расширение Wallarium в приложении «Расширения»; если его там нет, сначала выйдите из сеанса и войдите снова. Более старые версии GNOME не поддерживаются."
+
 msgid "Check that the project is intact and accessible; the reason is in the details."
 msgstr "Проверьте, что проект цел и доступен; причина — в подробностях."
 

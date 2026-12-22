@@ -10,8 +10,8 @@ use std::{
 
 use super::{Address, BUS, BUS_PATH, SNAPSHOT};
 use crate::dbus::{
-    ERROR, Header, METHOD_CALL, METHOD_RETURN, Message, SIGNAL, Writer, frame_len, message_from,
-    parse, strings,
+    Header, METHOD_CALL, METHOD_RETURN, Message, SIGNAL, Writer, error_from, frame_len,
+    message_from, parse, strings,
 };
 
 /// Unique names on the fake bus: this client and the feed's owner.
@@ -44,9 +44,13 @@ fn reply(serial: u32, to: u32, sender: &str, signature: &str, body: &[u8]) -> Ve
 
 /// An error reply to the call `to`.
 fn refusal(serial: u32, to: u32, sender: &str) -> Vec<u8> {
-    let mut error = reply(serial, to, sender, "", &[]);
-    error[1] = ERROR;
-    error
+    error_from(
+        serial,
+        to,
+        sender,
+        "org.freedesktop.DBus.Error.Failed",
+        "refused",
+    )
 }
 
 fn read_line(stream: &mut UnixStream) -> String {
@@ -89,6 +93,8 @@ pub(crate) struct Seen {
 pub(crate) enum Answer {
     Return(&'static str, Vec<u8>),
     Refuse,
+    /// An error reply with this name and text.
+    Error(&'static str, &'static str),
 }
 
 /// The owner's methods; `None` for a call that wants no reply.
@@ -191,6 +197,9 @@ impl FakeSessionBus {
                                 reply(serial, call.serial, OWNER, signature, &body)
                             }
                             Answer::Refuse => refusal(serial, call.serial, OWNER),
+                            Answer::Error(name, text) => {
+                                error_from(serial, call.serial, BUS, name, text)
+                            }
                         }),
                     };
                     if let Some(answer) = answer {
@@ -212,6 +221,12 @@ impl FakeSessionBus {
             serial: Mutex::new(1),
             peer: Some(peer),
         }
+    }
+    /// Whether the client has left the bus.
+    pub(crate) fn closed(&self) -> bool {
+        self.peer
+            .as_ref()
+            .is_some_and(thread::JoinHandle::is_finished)
     }
     fn write(&self, bytes: &[u8]) {
         self.writer
@@ -269,6 +284,22 @@ impl FakeSessionBus {
         let mut header = header(SIGNAL, serial, BUS_PATH, BUS, "NameOwnerChanged");
         header.destination = None;
         self.write(&message_from(&header, BUS, &signature, &body));
+    }
+    /// Signal `member(id)` of the owner, sent as `sender`.
+    pub(crate) fn signal_u32(
+        &self,
+        sender: &str,
+        (path, interface, member): (&str, &str, &str),
+        value: u32,
+    ) {
+        let mut body = Writer::default();
+        body.u32(value);
+        self.write(&message_from(
+            &header(SIGNAL, self.next_serial(), path, interface, member),
+            sender,
+            "u",
+            &body.bytes,
+        ));
     }
     pub(crate) fn seen<T>(&self, read: impl FnOnce(&Seen) -> T) -> T {
         read(&self.seen.lock().unwrap())

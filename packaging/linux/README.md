@@ -19,7 +19,8 @@ cd wallarium-0.0.4-x86_64-linux
 `install.sh` сначала проверяет зависимости и перечисляет все недостающие сразу:
 glibc 2.39 или новее, python3 (сам установщик), загрузчик Vulkan `libvulkan.so.1` и драйвер, `libpulse.so.0`,
 `/usr/bin/ffmpeg` и `/usr/bin/ffprobe`, `/usr/bin/bwrap` (bubblewrap), `/usr/bin/timeout`,
-работающий `systemctl --user`, cgroup v2. Без Web-обоев не нужны `curl`/`wget` и `bzip2`.
+работающий `systemctl --user`, cgroup v2. Пробный запуск `bwrap` с новыми пространствами имён
+проверяет песочницу Web-обоев; отказ — предупреждение, установка продолжается. Без Web-обоев не нужны `curl`/`wget` и `bzip2`.
 Затем он:
 
 1. Скачивает официальный CEF 135.0.17 (Linux x64, minimal, около 370 МБ), сверяет SHA-256 и
@@ -34,7 +35,10 @@ glibc 2.39 или новее, python3 (сам установщик), загру�
 4. Ставит окно выбора обоев и трей (`gui-install`): пункты меню и значки в
    `~/.local/share`, тип обоев «Wallarium» для KDE Plasma; трей запускается, если в сеансе
    есть область уведомлений.
-5. Создаёт ссылки `~/.local/bin/{wallarium,wallarium-picker,wallarium-tray}`.
+5. Если в системе есть GNOME Shell, кладёт расширение
+   `~/.local/share/gnome-shell/extensions/wallarium@wallarium.github.io` и пишет, как его
+   включить; сам не включает.
+6. Создаёт ссылки `~/.local/bin/{wallarium,wallarium-picker,wallarium-tray}`.
 
 Флаги:
 
@@ -81,8 +85,11 @@ tools/heavy.sh --exclusive packaging/linux/build-archive.sh
 tools/package.py aur-bin-update --archive dist-out/wallarium-0.0.4-x86_64-linux.tar.zst
 ```
 
-`build-archive.sh` собирает бинари в контейнере Ubuntu 24.04 (`build/Containerfile`): образ, пакеты,
-Rust и заголовки FFmpeg закреплены, поэтому один и тот же коммит даёт одинаковые бинари. Checkout
+`build-archive.sh` собирает бинари в контейнере Ubuntu 24.04 (`build/Containerfile`). Закреплено всё, от
+чего зависит результат компиляции: образ, снимок пакетов, Rust и заголовки FFmpeg; поэтому один и тот же
+коммит даёт одинаковые файлы в `target/portable/release`. Вне снимка ставится только
+`ca-certificates` для загрузок. Архив упаковывают `strip` и `zstd` самой машины, поэтому на
+машинах с другими их версиями он может отличаться. Checkout
 смонтирован в `/src`, и пути сборочной машины в бинари не попадают. Сборка лежит в
 `target/portable`, архив — в `dist-out/`; остальные аргументы передаются `release-archive`.
 

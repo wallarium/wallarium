@@ -28,7 +28,7 @@ impl PointerTarget {
             (
                 PointerPolicy::SurfaceLocal,
                 _,
-                CompositorProfile::KWin | CompositorProfile::Generic,
+                CompositorProfile::KWin | CompositorProfile::Generic | CompositorProfile::Mutter,
                 _,
             ) => Self::Visible,
         }
@@ -59,7 +59,7 @@ pub(super) fn matches_pointer_surface<T: PartialEq>(
 mod tests {
     use super::{OutputMode, PointerTarget, matches_pointer_surface};
     use crate::{
-        CompositorProfile::{Generic, KWin, X11},
+        CompositorProfile::{Generic, KWin, Mutter, X11},
         PointerPolicy::{Passthrough, SurfaceLocal},
     };
 
@@ -86,6 +86,8 @@ mod tests {
             (Passthrough, X11, [None; 4]),
             (SurfaceLocal, Generic, [Visible, Visible, Visible, Separate]),
             (SurfaceLocal, KWin, [Visible; 4]),
+            (Passthrough, Mutter, [None; 4]),
+            (SurfaceLocal, Mutter, [Visible; 4]),
             (SurfaceLocal, X11, [None; 4]),
         ] {
             for ((mode, has_viewporter), expected) in modes.into_iter().zip(expected_targets) {

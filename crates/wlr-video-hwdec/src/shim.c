@@ -2,8 +2,8 @@
  * The only code that touches libavformat/libavcodec structures (decision
  * `video/vaapi-decode`). It is compiled against the headers of the FFmpeg major
  * whose libraries it loads, so field layouts always match them; Rust sees only
- * the fixed structs below and the WlrHwShim table at the end. It runs in the hardware decode helper process, never in
- * the process that renders.
+ * the fixed structs below and the WlrHwShim table at the end. It runs in the
+ * hardware decode helper process, never in the process that renders.
  *
  * Ownership: one WlrHwDecoder owns its format/codec contexts, the VAAPI device
  * and every mapped frame until wlr_hw_release (or wlr_hw_close). Frames are

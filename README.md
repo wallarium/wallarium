@@ -67,7 +67,8 @@ cd wallarium/packaging/aur/wallarium-bin && makepkg -si   # prebuilt release
 [latest release](https://github.com/wallarium/wallarium/releases/latest), unpack it and run the
 installer. It installs into your home directory and needs no root. The 0.0.4 archive itself is an
 exception: it needs glibc 2.44 and starts only on Arch; until the next release,
-[build from source](#building-from-source) on the others.
+[build from source](#building-from-source) on the others. On Ubuntu, web wallpapers need
+[one more step](docs/user/install.md#web-wallpapers-on-ubuntu).
 
 ```sh
 tar --zstd -xf wallarium-0.0.4-x86_64-linux.tar.zst
@@ -95,17 +96,19 @@ Full instructions, including the optional web-wallpaper runtime and uninstalling
   release archive needs **glibc 2.39 or newer**: Ubuntu 24.04+, Debian 13+, current Fedora or Arch
   (the 0.0.4 archive needs glibc 2.44).
 - **A Wayland compositor with layer-shell:** niri (tested daily), Hyprland, Sway, KDE Plasma and
-  other wlroots compositors (see [desktop support](#what-works)). GNOME (Mutter) has no layer-shell,
-  so Wallarium cannot draw the background there.
+  other wlroots compositors (see [desktop support](#what-works)). GNOME has no
+  layer-shell; Wallarium works there through its own GNOME Shell extension and needs **GNOME 49 or
+  newer**.
 - **systemd** user session (the engine runs as a user service).
 - **FFmpeg** (`ffmpeg`, `ffprobe`) for video wallpapers and scene sound; hardware
   video decoding works with FFmpeg 6 to 9;
   **PulseAudio** or **PipeWire** (with its PulseAudio server) for sound.
-- **bubblewrap** for the sandboxes.
+- **bubblewrap** for the sandbox of web wallpapers.
 - **Wallpaper Engine on Steam.** Wallarium reads your Workshop subscriptions and the shared
   `assets` folder of Wallpaper Engine; many scenes need it.
 - Web wallpapers additionally need the **CEF 135** browser runtime and a distribution with merged
-  `/usr` (Arch, Fedora, Debian 12+, Ubuntu and most current distributions).
+  `/usr` (Arch, Fedora, Debian 12+, Ubuntu and most current distributions). On Ubuntu 24.04 and 26.04
+  they start only after you [add an AppArmor profile](docs/user/install.md#web-wallpapers-on-ubuntu).
 - The tray icon needs a panel that shows StatusNotifierItem icons (Waybar, KDE, DankMaterialShell
   and similar).
 
@@ -130,11 +133,11 @@ Desktop support:
 | Desktop | Status |
 |---|---|
 | niri | Supported, tested every day. |
-| Hyprland, Sway | Should work (standard layer-shell); fullscreen and covered-window detection through their IPC. Not yet tested live. |
+| Hyprland, Sway | Supported; fullscreen and covered-window detection through their IPC. Tested with Hyprland 0.57 and Sway 1.12 in a virtual machine, not yet in daily use. |
 | KDE Plasma (Wayland) | Works; tested on Plasma 6.8 in a virtual machine, not yet on real hardware. Desktop icons stay visible with the [Wallarium wallpaper type](docs/user/install.md#start-with-your-session). |
-| Other wlroots compositors | Should work; only fullscreen detection, no covered-window detection. |
+| Other wlroots compositors | Only fullscreen detection, no covered-window detection. Tested with labwc 0.20 in a virtual machine; others should work. |
 | Cinnamon, MATE, XFCE (X11) | Experimental. |
-| GNOME | Not supported: Mutter has no layer-shell. |
+| GNOME 49+ (Wayland) | Experimental, through the bundled [GNOME Shell extension](docs/user/install.md#gnome). Used as a real desktop only in a virtual machine with Ubuntu 26.04 and GNOME 50; the extension also passes an automated check on GNOME 49, 50 and 51. Not yet tested on real hardware. The overview and the lock screen show the GNOME background. |
 | macOS | **Coming soon.** The first build runs on a real Mac with a working tray; the wallpaper picker and process handling are still being finished. |
 
 Wallarium is developed on niri. If you run it elsewhere, reports (good or bad) are very welcome.
@@ -224,9 +227,9 @@ Pick the one that suits your desktop; the numbers above should help.
   is marked **Partially supported** and names what is not played. See
   [supported features](docs/user/features.md).
 - **Application wallpapers** (executables) are not supported and will not be.
-- **GNOME is not supported.** Hyprland and Sway should work but have not been tested on a
-  real desktop yet; KDE Plasma was tested in a virtual machine; niri is the only desktop tested
-  every day.
+- **GNOME needs an extension.** It comes with Wallarium and needs GNOME 49 or newer. GNOME, KDE
+  Plasma, Hyprland, Sway and labwc were tested in a virtual machine only; niri is the only desktop
+  tested every day.
 - **Upgrades start clean.** A new version does not carry over the previous version's saved state if
   its format changed: the old file is kept aside as `*.old-v<N>` and you pick your wallpapers again.
 - **Rare service crashes on shutdown or resume** are known and under investigation; the service

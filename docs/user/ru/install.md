@@ -63,7 +63,8 @@ cd wallarium/packaging/aur/wallarium-bin && makepkg -si
 ## Архив релиза (Ubuntu, Debian, Fedora, Arch)
 
 Архив работает на дистрибутивах x86-64 с **glibc 2.39 или новее**: Ubuntu 24.04 и новее, Debian 13
-и новее, актуальные Fedora и Arch и основанные на них. Свою версию покажет
+и новее, актуальные Fedora и Arch и основанные на них. Веб-обоям в Ubuntu нужен
+[ещё один шаг](#веб-обои-в-ubuntu). Свою версию покажет
 `getconf GNU_LIBC_VERSION`; установщик её тоже проверяет. На Debian 12, Ubuntu 22.04 и
 дистрибутивах с musl, например Alpine, архив не работает; на системах со старой glibc
 [соберите программу из исходников](../../../README.ru.md#сборка-из-исходников).
@@ -146,6 +147,38 @@ cd wallarium-0.0.4-x86_64-linux
 внутрь `/usr`). Так устроены почти все современные дистрибутивы; в остальных сообщение об ошибке
 называет мешающие записи.
 
+### Веб-обои в Ubuntu
+
+В Ubuntu 24.04 и 26.04 веб-обои не запускаются, пока вы не добавите профиль AppArmor; сцен и видео
+это не касается. Ubuntu запрещает обычным программам пространства имён пользователей, а
+песочница веб-обоев (bubblewrap и Chromium внутри него) построена на них. Собственного профиля
+Ubuntu `bwrap-userns-restrict`, включённого в 26.04, недостаточно: bubblewrap с ним запускается, а
+Chromium внутри — нет. `install.sh` пробует песочницу и предупреждает, если в ней отказано.
+
+Этот профиль разрешает пространства имён для bubblewrap и того, что он запускает:
+
+```sh
+sudo tee /etc/apparmor.d/wallarium-bwrap >/dev/null <<'EOF'
+abi <abi/4.0>,
+include <tunables/global>
+
+profile wallarium-bwrap /usr/bin/bwrap flags=(unconfined) {
+  userns,
+}
+EOF
+if [ -e /etc/apparmor.d/bwrap-userns-restrict ]; then   # Ubuntu 26.04
+  sudo ln -sf /etc/apparmor.d/bwrap-userns-restrict /etc/apparmor.d/disable/
+  sudo apparmor_parser -R /etc/apparmor.d/bwrap-userns-restrict
+fi
+sudo apparmor_parser -r /etc/apparmor.d/wallarium-bwrap
+```
+
+Цена: любая программа любого пользователя этой машины сможет получить пространства имён через `bwrap`,
+а Ubuntu ограничивает их, чтобы труднее было использовать ошибки ядра. На 26.04 это ещё и отключает
+штатный профиль Ubuntu для всего, что запущено через `bwrap`. Чтобы вернуть всё назад, выполните
+`sudo apparmor_parser -R /etc/apparmor.d/wallarium-bwrap`, удалите этот файл и ссылку в
+`/etc/apparmor.d/disable/` и перезагрузитесь.
+
 ## Первый запуск
 
 1. Запустите службу:
@@ -168,7 +201,7 @@ cd wallarium-0.0.4-x86_64-linux
 ## Запуск вместе с сеансом
 
 При установке юнит не включается: служба обоев должна стартовать после композитора, внутри
-графического сеанса. Попросите композитор выполнять `wallarium-session start` при входе. Тогда
+графического сеанса. Попросите композитор запускать её при входе, как показано ниже. Тогда
 служба вернёт обои, которые стояли до этого.
 
 **niri** (`~/.config/niri/config.kdl`):
@@ -189,20 +222,51 @@ layer-rule {
 }
 ```
 
-**Hyprland** (`~/.config/hypr/hyprland.conf`). Первая часть строки открывает службе доступ к IPC
-Hyprland, через который она встаёт на паузу под полноэкранными окнами:
+**Hyprland** (`~/.config/hypr/hyprland.lua`):
+
+```lua
+hl.on("hyprland.start", function()
+    hl.exec_cmd("wallarium-session session")
+    hl.exec_cmd("wallarium-tray --wait-for-host 30")
+end)
+
+hl.layer_rule({
+    name    = "wallarium",
+    match   = { namespace = "^wallarium$" },
+    no_anim = true,
+})
+```
+
+Правило для слоя нужно потому, что Hyprland плавно проявляет каждый новый фон: без него при каждой
+смене обоев на мгновение проступает собственный фон Hyprland. Hyprland 0.57 читает только
+`hyprland.lua`; более старому выпуску, который ещё использует `hyprland.conf`, нужны такие строки
+(не проверено):
 
 ```ini
-exec-once = systemctl --user import-environment HYPRLAND_INSTANCE_SIGNATURE && wallarium-session start
+exec-once = wallarium-session session
 exec-once = wallarium-tray --wait-for-host 30
 ```
 
 **Sway** (`~/.config/sway/config`):
 
 ```
-exec systemctl --user import-environment SWAYSOCK && wallarium-session start
+exec wallarium-session session
 exec wallarium-tray --wait-for-host 30
 ```
+
+Ещё удалите или закомментируйте строку `output * bg ...` из стандартной конфигурации Sway. Она
+запускает `swaybg`, который закрывает Wallarium после каждого `swaymsg reload`.
+
+**labwc** (`~/.config/labwc/autostart`) и другие композиторы на wlroots с файлом автозапуска:
+
+```sh
+wallarium-session session &
+wallarium-tray --wait-for-host 30 &
+```
+
+Действие `session` запускает службу с дисплеем этого сеанса и останавливает её при выходе из него.
+Используйте его в каждом композиторе, который не запускает `graphical-session.target` из systemd;
+niri и KDE Plasma запускают, поэтому там достаточно `start`.
 
 **KDE Plasma:** создайте `~/.config/autostart/wallarium-plasma.desktop` с абсолютным путём к запускателю
 (замените `/home/you`; у пакета из AUR это `/usr/bin/wallarium-session`):
@@ -223,11 +287,47 @@ OnlyShowIn=KDE;
 Plasma рисует на рабочем столе свою картинку, значки и виджеты. Чтобы значки были видны поверх
 обоев, щёлкните рабочий стол правой кнопкой, откройте «Настроить рабочий стол и обои» и выберите тип
 обоев **Wallarium** (его добавляет установщик; сделайте это один раз для каждого монитора и каждой
-комнаты). При любом другом типе обои закрывают значки, и окно выбора говорит об этом на странице
+комнаты). При первом выборе этого типа окно настроек рабочего стола закроется само, выбор
+сохраняется. При любом другом типе обои закрывают значки, и окно выбора говорит об этом на странице
 мониторов. Пока Wallarium не запущен, рабочий стол с типом Wallarium чёрный. Перед удалением
 Wallarium выберите другой тип.
 
-**Cinnamon, MATE, XFCE (X11, экспериментально):** пакет из AUR ставит для этих рабочих столов
+### GNOME
+
+**GNOME 49 или новее, Wayland, экспериментально.** GNOME не даёт программам рисовать позади окон,
+поэтому в комплекте Wallarium есть небольшое расширение GNOME Shell: оно ставит туда окно обоев и
+сообщает, какие мониторы закрыты окнами. Архив релиза ставит его, если в системе есть GNOME Shell
+(`~/.local/share/gnome-shell/extensions/wallarium@wallarium.github.io`), пакет `wallarium-git` — для
+всей системы.
+
+Что проверено: рабочий стол целиком — в GNOME 50 с одним монитором (Ubuntu 26.04 в виртуальной
+машине); расширение с двумя виртуальными мониторами, разным расположением и масштабом — в GNOME 49,
+50 и 51. Несколько настоящих мониторов и настоящее железо ещё не проверялись.
+
+1. Один раз выйдите из сеанса и войдите снова: новые расширения GNOME находит только при входе. То
+   же нужно после обновления, которое меняет расширение.
+2. Включите его в приложении «Расширения» или командой
+   `gnome-extensions enable wallarium@wallarium.github.io`.
+3. Запустите службу командой `wallarium-session start` и выберите обои.
+4. Чтобы служба стартовала вместе с сеансом, создайте `~/.config/autostart/wallarium.desktop`
+   (замените `/home/you`; с пакетом из AUR путь — `/usr/bin/wallarium-session`):
+
+   ```ini
+   [Desktop Entry]
+   Type=Application
+   Name=Wallarium session
+   Exec=/home/you/.local/bin/wallarium-session start
+   OnlyShowIn=GNOME;
+   NoDisplay=true
+   ```
+
+Значки рабочего стола остаются над обоями. Если они включены, как в Ubuntu, обои не реагируют на
+мышь. Без значков реагируют, но тогда обои, которым нужна мышь, забирают и правый щелчок: меню
+рабочего стола GNOME над ними не открывается. В обзоре и на экране блокировки виден фон GNOME.
+
+### Cinnamon, MATE, XFCE
+
+**X11, экспериментально:** пакет из AUR ставит для этих рабочих столов
 элемент автозапуска. С архивом релиза создайте `~/.config/autostart/wallarium.desktop` сами,
 с абсолютным путём к запускателю (замените `/home/you`):
 
@@ -239,9 +339,6 @@ Exec=/home/you/.local/bin/wallarium-session session
 OnlyShowIn=X-Cinnamon;XFCE;MATE;
 NoDisplay=true
 ```
-
-Действие `session` запускает службу с дисплеем этого сеанса и останавливает её при выходе из
-системы.
 
 `--wait-for-host 30` позволяет трею подождать появления панели до 30 секунд. Если панели, которая
 показывает значки в трее, нет, трей завершается с кодом 3 и сообщением; так и задумано, а окно

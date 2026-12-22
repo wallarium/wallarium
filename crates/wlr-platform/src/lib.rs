@@ -25,10 +25,13 @@ pub mod dbus;
 pub mod desktop;
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 mod desktop_stacking;
+mod display_hold;
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 mod frame_requests;
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 mod frame_stats;
+#[cfg(target_os = "linux")]
+mod gnome;
 mod idle;
 // Main-thread release of the AppKit window, portable so it is tested on
 // every OS (decision `platform/macos-target-release-never-waits`).
@@ -49,6 +52,8 @@ mod outputs;
 mod platform;
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 mod schedule;
+#[cfg(unix)]
+mod session_lock;
 #[cfg(feature = "sim")]
 pub mod sim;
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
@@ -60,16 +65,21 @@ mod vblank;
 mod visual;
 mod wake;
 #[cfg(target_os = "linux")]
+mod wayland_watch;
+#[cfg(target_os = "linux")]
 mod x11;
 #[cfg(target_os = "linux")]
 mod x11_desktop;
 
 pub use compositor::{
-    CompositorDetection, CompositorProfile, ProbeError, ProfileSource, detect_compositor,
-    probe_compositor,
+    CompositorDetection, CompositorProfile, ProbeError, ProfileSource, check_background,
+    detect_compositor, probe_compositor,
 };
 pub use desktop_stacking::{DesktopManager, DesktopStacking, StackingRule, StackingWarning};
+pub use display_hold::{DisplayHoldError, hold_display};
 pub use frame_stats::{FrameSource, FrameStats};
+#[cfg(target_os = "linux")]
+pub use gnome::GnomeRefusal;
 pub use idle::{IdleMonitor, IdleSnapshot};
 pub use native::NativeTarget;
 pub use output_watch::{OutputWatch, OutputsSnapshot};
@@ -89,6 +99,8 @@ pub use platform::{MeasurementSession, run_with_measurement};
 pub use toplevels::watch_toplevels;
 pub use toplevels::{MAX_TOPLEVELS, Toplevel, ToplevelError, ToplevelLayout};
 
+#[cfg(unix)]
+pub use session_lock::{SessionLockError, watch_session_lock};
 pub use surface_input::{
     PointerCancelReason, PointerPolicy, SurfaceInputEvent, SurfaceInputGeometry,
     SurfaceInputIdentity, SurfacePointerEvent, SurfacePointerKind,

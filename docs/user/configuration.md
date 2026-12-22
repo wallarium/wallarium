@@ -80,10 +80,15 @@ resumes exactly where it stopped.
   does not cause flicker.
 - A video player that keeps the screen awake also holds off the idle pause.
 - "Reduce" only shows fewer frames: animation time and sound keep running normally.
-- Covered and fullscreen windows are detected through niri, Hyprland and Sway IPC and through a
-  KWin script on KDE Plasma. Other wlroots compositors only report fullscreen windows. If
-  the window layout is unknown, the wallpaper runs at full speed.
-- The screen lock is read from logind (`LockedHint`, set by the compositor or the lock screen).
+- Covered and fullscreen windows are detected through niri, Hyprland and Sway IPC, through
+  a KWin script on KDE Plasma, and through the Wallarium extension on GNOME. Other wlroots
+  compositors only report fullscreen windows. If the window layout is unknown, the wallpaper runs at
+  full speed.
+- Hyprland shows the wallpaper through a transparent fullscreen window; there the pause is visible as
+  a still picture. Set the fullscreen rule to "Reduce" or "Off" if you use such windows.
+- The screen lock is read from logind (`LockedHint`, set by the compositor or the lock screen) and on
+  Hyprland from the compositor itself. Sway and labwc do not report a lock: they stop asking for
+  frames, so the picture costs nothing, but the wallpaper's sound keeps playing.
 - **Save power automatically** in Settings switches off all automatic rules at once; your manual
   pause stays. `wallarium manager desktop-policy` does the same from the command line until the next
   reboot.
@@ -117,9 +122,11 @@ switch the setting off: each monitor then runs its own browser.
 Scenes with parallax or cursor effects and interactive web wallpapers react to the mouse while the
 pointer is over the visible part of the wallpaper. Windows always stay on top and get their clicks
 as usual; wallpapers never get keyboard focus or global input. Turn it off per monitor on the Monitors
-page, or for the whole machine in Settings (**Wallpapers react to the mouse**). On KDE Plasma with the
-wallpaper type **Wallarium** the mouse belongs to Plasma's desktop, and wallpapers do not react to it. Turning it off can
+page, or for the whole machine in Settings (**Wallpapers react to the mouse**). Turning it off can
 save resources: identical scenes can then share one process.
+
+On KDE Plasma with the wallpaper type **Wallarium** the mouse belongs to Plasma's desktop, and
+wallpapers do not react to it.
 
 ## Sound
 
