@@ -33,6 +33,19 @@ fn damaged_and_foreign_files_are_another_build_and_never_panic() {
     }
 }
 
+/// Offsets the system would refuse with an error of its own, not with the end of the file.
+#[test]
+fn an_offset_beyond_any_file_is_another_build() {
+    let library = fixture_library(true);
+    for offset in [u64::MAX, 1 << 63, i64::MAX as u64, i64::MAX as u64 - 8] {
+        for at in [32, 64 + 56 + 8] {
+            let mut bytes = library.clone();
+            bytes[at..at + 8].copy_from_slice(&offset.to_le_bytes());
+            assert!(!check("offset", &bytes).unwrap(), "{offset:#x} at {at}");
+        }
+    }
+}
+
 #[test]
 fn a_missing_library_is_an_error_of_its_own() {
     let error = is_expected(&std::env::temp_dir().join("wlr-no-such-runtime")).unwrap_err();

@@ -34,10 +34,11 @@ pub(crate) fn is_expected(runtime: &Path) -> std::io::Result<bool> {
         .read(true)
         .custom_flags((rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::NONBLOCK).bits() as i32)
         .open(runtime.join("libcef.so"))?;
-    if !library.metadata()?.is_file() {
+    let metadata = library.metadata()?;
+    if !metadata.is_file() {
         return Err(Error::new(ErrorKind::InvalidData, "not a regular file"));
     }
-    match build_id(&library) {
+    match build_id(&library, metadata.len()) {
         Ok(found) => Ok(found.as_deref() == Some(&BUILD_ID)),
         // Too short for its own headers: some other file, not a read failure.
         Err(error) if error.kind() == ErrorKind::UnexpectedEof => Ok(false),
@@ -45,11 +46,23 @@ pub(crate) fn is_expected(runtime: &Path) -> std::io::Result<bool> {
     }
 }
 
-/// The GNU build ID note of a 64-bit little-endian ELF file; `None` when it has none or is
-/// something else.
-fn build_id(file: &File) -> std::io::Result<Option<Vec<u8>>> {
+/// Fills `buffer` from `offset` of a file of `length` bytes. An offset the file does not reach is
+/// the end of the file however large it is; the system has other errors for those near 2^63.
+fn read(file: &File, length: u64, buffer: &mut [u8], offset: u64) -> std::io::Result<()> {
+    if offset
+        .checked_add(buffer.len() as u64)
+        .is_none_or(|end| end > length)
+    {
+        return Err(ErrorKind::UnexpectedEof.into());
+    }
+    file.read_exact_at(buffer, offset)
+}
+
+/// The GNU build ID note of a 64-bit little-endian ELF file of `length` bytes; `None` when it has
+/// none or is something else.
+fn build_id(file: &File, length: u64) -> std::io::Result<Option<Vec<u8>>> {
     let mut header = [0; 64];
-    file.read_exact_at(&mut header, 0)?;
+    read(file, length, &mut header, 0)?;
     if header[..6] != *b"\x7fELF\x02\x01" || u16_at(&header, 54) != HEADER_LEN as u16 {
         return Ok(None);
     }
@@ -59,13 +72,13 @@ fn build_id(file: &File) -> std::io::Result<Option<Vec<u8>>> {
             return Ok(None);
         };
         let mut entry = [0; HEADER_LEN];
-        file.read_exact_at(&mut entry, offset)?;
+        read(file, length, &mut entry, offset)?;
         let size = u64_at(&entry, 32);
         if u32_at(&entry, 0) != PT_NOTE || size > MAX_NOTES {
             continue;
         }
         let mut notes = vec![0; size as usize];
-        file.read_exact_at(&mut notes, u64_at(&entry, 8))?;
+        read(file, length, &mut notes, u64_at(&entry, 8))?;
         if let Some(found) = gnu_build_id(&notes) {
             return Ok(Some(found.to_vec()));
         }
