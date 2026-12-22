@@ -20,6 +20,33 @@ struct Input {
     bind: wgpu::BindGroup,
 }
 
+/// What the outputs show: packed pixels the renderer owns, or 4:2:0 planes
+/// converted while they are placed.
+#[derive(Debug)]
+enum Shown {
+    Packed(Input),
+    Planes(ShownPlanes),
+}
+
+impl Shown {
+    fn packed(&self) -> Option<&Input> {
+        match self {
+            Self::Packed(input) => Some(input),
+            Self::Planes(_) => None,
+        }
+    }
+}
+
+#[derive(Debug)]
+struct ShownPlanes {
+    size: [u32; 2],
+    bind: wgpu::BindGroup,
+    /// The producer's surface; every submission that samples it holds it too.
+    /// `None` for planes the renderer owns (CPU uploads).
+    #[cfg(target_os = "linux")]
+    surface: Option<crate::dmabuf::SurfaceLease>,
+}
+
 /// Reuses an uploaded media texture and presents placed encoded SDR frames.
 #[derive(Debug)]
 pub struct FrameRenderer {
@@ -27,7 +54,7 @@ pub struct FrameRenderer {
     layout: wgpu::BindGroupLayout,
     uniform: wgpu::Buffer,
     sampler: wgpu::Sampler,
-    input: Option<Input>,
+    shown: Option<Shown>,
     converted: Vec<u8>,
     yuv420: Option<Yuv420Input>,
     cpu_yuv420: Option<CpuYuv420Planes>,
@@ -120,7 +147,7 @@ impl FrameRenderer {
             layout,
             uniform,
             sampler,
-            input: None,
+            shown: None,
             converted: Vec::new(),
             yuv420: None,
             cpu_yuv420: None,
@@ -262,11 +289,7 @@ impl FrameRenderer {
                     "Web canvas requires a matching single-sample BGRA8 D2 copy source".into(),
                 ));
             }
-            self.ensure_input(gpu, extent, PixelFormat::Bgra8)?;
-            let input = self
-                .input
-                .as_ref()
-                .expect("valid Web extent allocated input");
+            let input = self.ensure_input(gpu, extent, PixelFormat::Bgra8)?;
             let mut encoder = gpu.device.create_command_encoder(&Default::default());
             encoder.copy_texture_to_texture(
                 texture.as_image_copy(),
@@ -301,15 +324,16 @@ impl FrameRenderer {
             )));
         }
         let reused = self
-            .input
+            .shown
             .as_ref()
+            .and_then(Shown::packed)
             .is_some_and(|input| input.size == size && input.format == frame.format);
         self.ensure_input(gpu, size, frame.format)?;
         if let Some([x, y, width, height]) = region
             && reused
             && frame.alpha != AlphaMode::Straight
         {
-            let input = self.input.as_ref().expect("valid upload allocates input");
+            let input = self.packed();
             gpu.queue.write_texture(
                 wgpu::TexelCopyTextureInfo {
                     texture: &input.target.texture,
@@ -358,7 +382,7 @@ impl FrameRenderer {
         } else {
             (frame.pixels, frame.stride as u32)
         };
-        let input = self.input.as_ref().expect("valid upload allocates input");
+        let input = self.packed();
         gpu.queue.write_texture(
             wgpu::TexelCopyTextureInfo {
                 texture: &input.target.texture,
@@ -386,10 +410,11 @@ impl FrameRenderer {
         gpu: &Gpu,
         size: [u32; 2],
         format: PixelFormat,
-    ) -> Result<(), RenderError> {
+    ) -> Result<&Input, RenderError> {
         if self
-            .input
+            .shown
             .as_ref()
+            .and_then(Shown::packed)
             .is_none_or(|input| input.size != size || input.format != format)
         {
             let texture_format = match format {
@@ -423,15 +448,23 @@ impl FrameRenderer {
                     bind,
                 })
             })?;
-            self.input = Some(candidate);
+            self.shown = Some(Shown::Packed(candidate));
         }
-        Ok(())
+        Ok(self.packed())
     }
 
-    /// Convert an explicitly tagged opaque 4:2:0 frame into the same encoded-sRGB
-    /// intermediate used by packed frames, BEFORE existing crop/linear sampling.
-    /// Upload borrows end before return. Same-size textures/pipeline are reused;
-    /// a colour change rewrites only the conversion parameters.
+    /// The packed pixels a just finished [`Self::ensure_input`] prepared.
+    fn packed(&self) -> &Input {
+        self.shown
+            .as_ref()
+            .and_then(Shown::packed)
+            .expect("ensure_input prepared packed pixels")
+    }
+
+    /// Shows an explicitly tagged opaque 4:2:0 frame as encoded sRGB: the planes
+    /// are filtered and converted while they are placed on an output. Upload
+    /// borrows end before return. Same-size textures/pipeline are reused; a
+    /// colour change rewrites only the conversion parameters.
     /// # Errors
     /// Invalid planes, P010 on a device without 16-bit normalized textures, or
     /// GPU preparation/validation failure; no implicit CPU retry.
@@ -458,9 +491,13 @@ impl FrameRenderer {
             ));
         }
         let size = [frame.width, frame.height];
-        self.ensure_input(gpu, size, PixelFormat::Rgba8)?;
-        self.ensure_yuv420(gpu, frame.color, frame.format)?;
-        let input = self.yuv420.as_ref().expect("prepared 4:2:0 pipeline");
+        let input = Yuv420Input::prepared(
+            &mut self.yuv420,
+            gpu,
+            frame.color,
+            frame.format,
+            self.output_format,
+        )?;
         if self
             .cpu_yuv420
             .as_ref()
@@ -468,8 +505,12 @@ impl FrameRenderer {
         {
             self.cpu_yuv420 = Some(crate::preparation::checked(
                 gpu,
-                "YUV 4:2:0 conversion",
-                || CpuYuv420Planes::new(gpu, size, frame.format, input),
+                "YUV 4:2:0 planes",
+                || {
+                    CpuYuv420Planes::new(gpu, size, frame.format, |planes| {
+                        input.bind(gpu, planes, &self.uniform, &self.sampler)
+                    })
+                },
             )?);
         }
         let planes = self.cpu_yuv420.as_ref().expect("prepared 4:2:0 CPU planes");
@@ -509,12 +550,19 @@ impl FrameRenderer {
                 },
             );
         }
-        self.convert_yuv420(gpu, &planes.bind);
+        let shown = ShownPlanes {
+            size,
+            bind: planes.bind.clone(),
+            #[cfg(target_os = "linux")]
+            surface: None,
+        };
+        self.show_planes(gpu, shown, frame.color, frame.format);
         Ok(())
     }
 
-    /// Imports and converts a completed DRM PRIME NV12 or P010 frame. The lease
-    /// in `keep` is released after the GPU has finished sampling both planes.
+    /// Imports a completed DRM PRIME NV12 or P010 frame. The lease in `keep` is
+    /// released when the frame is no longer shown and the GPU has finished
+    /// sampling both planes.
     ///
     /// # Errors
     /// Returns a layout, Vulkan import or GPU preparation error before replacing
@@ -541,19 +589,26 @@ impl FrameRenderer {
         // SAFETY: The caller supplied the producer's completed planes and
         // retains their surface through the lease passed to this method.
         let pair = unsafe { self.dmabuf.import_pair(gpu, frame)? };
-        self.ensure_yuv420(gpu, frame.color, frame.format)?;
-        let input = self.yuv420.as_ref().expect("prepared 4:2:0 pipeline");
-        let bind =
-            self.dmabuf.bind(pair, &input.layout, |y, uv| {
-                crate::preparation::checked(gpu, "YUV 4:2:0 DMA-BUF bind", || {
-                    Ok(input.bind(gpu, y, uv))
-                })
-            })?;
-        // Every fallible import stage precedes the write to the RGBA intermediate,
-        // so a rejected frame leaves a previous publication available to compose.
-        self.ensure_input(gpu, frame.extent, PixelFormat::Rgba8)?;
-        self.convert_yuv420(gpu, &bind);
-        self.dmabuf.retain(&gpu.queue, keep);
+        let input = Yuv420Input::prepared(
+            &mut self.yuv420,
+            gpu,
+            frame.color,
+            frame.format,
+            self.output_format,
+        )?;
+        let bind = self.dmabuf.bind(pair, &input.layout, |y, uv| {
+            crate::preparation::checked(gpu, "YUV 4:2:0 DMA-BUF bind", || {
+                Ok(input.bind(gpu, [y, uv], &self.uniform, &self.sampler))
+            })
+        })?;
+        // Every fallible stage precedes the replacement of what is shown, so a
+        // rejected frame leaves a previous publication available to compose.
+        let shown = ShownPlanes {
+            size: frame.extent,
+            bind,
+            surface: Some(crate::dmabuf::SurfaceLease::new(keep)),
+        };
+        self.show_planes(gpu, shown, frame.color, frame.format);
         self.published(Ok(()))
     }
 
@@ -563,42 +618,20 @@ impl FrameRenderer {
         self.dmabuf.poll();
     }
 
-    /// Prepares the conversion pipeline and points its parameters at `color`
-    /// and `format`; the uniform is rewritten only when they change.
-    fn ensure_yuv420(
+    /// Makes `planes` the shown frame together with the parameters of its colour:
+    /// nothing can fail between them, so a rejected frame leaves both as they were.
+    fn show_planes(
         &mut self,
         gpu: &Gpu,
+        planes: ShownPlanes,
         color: Yuv420Color,
         format: Yuv420Format,
-    ) -> Result<(), RenderError> {
-        match &mut self.yuv420 {
-            Some(input) => input.select(gpu, color, format),
-            None => {
-                self.yuv420 = Some(crate::preparation::checked(
-                    gpu,
-                    "YUV 4:2:0 conversion",
-                    || Yuv420Input::new(gpu, color, format),
-                )?);
-            }
-        }
-        Ok(())
-    }
-
-    fn convert_yuv420(&self, gpu: &Gpu, bind: &wgpu::BindGroup) {
-        let mut encoder = gpu.device.create_command_encoder(&Default::default());
-        {
-            let target = self.input.as_ref().expect("prepared RGBA intermediate");
-            let input = self.yuv420.as_ref().expect("prepared 4:2:0 pipeline");
-            let mut pass = crate::begin_pass(
-                &mut encoder,
-                &target.target.view,
-                wgpu::LoadOp::Clear(wgpu::Color::BLACK),
-            );
-            pass.set_pipeline(&input.pipeline);
-            pass.set_bind_group(0, bind, &[]);
-            pass.draw(0..3, 0..1);
-        }
-        gpu.queue.submit([encoder.finish()]);
+    ) {
+        self.yuv420
+            .as_mut()
+            .expect("the planes were bound to the prepared 4:2:0 pipeline")
+            .select(gpu, color, format);
+        self.shown = Some(Shown::Planes(planes));
     }
 
     /// Places later frames on outputs by `placement` (cover by default).
@@ -617,8 +650,8 @@ impl FrameRenderer {
         view: &wgpu::TextureView,
         size: [u32; 2],
     ) -> Result<(), RenderError> {
-        let input = self
-            .input
+        let shown = self
+            .shown
             .as_ref()
             .ok_or_else(|| RenderError::Input("no CPU frame uploaded".into()))?;
         if size.contains(&0) || size.iter().any(|side| *side > 8192) {
@@ -626,7 +659,11 @@ impl FrameRenderer {
                 "CPU frame output extent outside 1..8192".into(),
             ));
         }
-        let (crop, shift) = self.placement.frame_window(input.size, size);
+        let frame = match shown {
+            Shown::Packed(input) => input.size,
+            Shown::Planes(planes) => planes.size,
+        };
+        let (crop, shift) = self.placement.frame_window(frame, size);
         let params = FrameParams { crop, shift };
         gpu.queue
             .write_buffer(&self.uniform, 0, bytemuck::bytes_of(&params));
@@ -634,11 +671,28 @@ impl FrameRenderer {
         {
             let mut pass =
                 crate::begin_pass(&mut encoder, view, wgpu::LoadOp::Clear(wgpu::Color::BLACK));
-            pass.set_pipeline(&self.pipeline);
-            pass.set_bind_group(0, &input.bind, &[]);
+            match shown {
+                Shown::Packed(input) => {
+                    pass.set_pipeline(&self.pipeline);
+                    pass.set_bind_group(0, &input.bind, &[]);
+                }
+                Shown::Planes(planes) => {
+                    let input = self.yuv420.as_ref().expect("prepared 4:2:0 pipeline");
+                    pass.set_pipeline(&input.pipeline);
+                    pass.set_bind_group(0, &planes.bind, &[]);
+                }
+            }
             pass.draw(0..3, 0..1);
         }
         gpu.queue.submit([encoder.finish()]);
+        #[cfg(target_os = "linux")]
+        if let Shown::Planes(ShownPlanes {
+            surface: Some(surface),
+            ..
+        }) = shown
+        {
+            surface.clone().release_after_submitted(&gpu.queue);
+        }
         Ok(())
     }
 
@@ -671,14 +725,21 @@ mod tests {
     fn cpu_uploads_clear_dmabuf_imports() {
         let gpu = Gpu::new(Gpu::instance(), None).expect("explicit Vulkan gate");
         let mut renderer = FrameRenderer::new(&gpu, wgpu::TextureFormat::Bgra8Unorm).unwrap();
-        renderer
-            .ensure_yuv420(&gpu, Yuv420Color::BT709_LIMITED, Yuv420Format::Nv12)
-            .unwrap();
+        Yuv420Input::prepared(
+            &mut renderer.yuv420,
+            &gpu,
+            Yuv420Color::BT709_LIMITED,
+            Yuv420Format::Nv12,
+            renderer.output_format,
+        )
+        .unwrap();
         let seed = |renderer: &mut FrameRenderer| {
             let input = renderer.yuv420.as_ref().unwrap();
             renderer
                 .dmabuf
-                .seed_import_cache(&gpu, &input.layout, |y, uv| input.bind(&gpu, y, uv));
+                .seed_import_cache(&gpu, &input.layout, |y, uv| {
+                    input.bind(&gpu, [y, uv], &renderer.uniform, &renderer.sampler)
+                });
             assert_eq!(renderer.dmabuf.import_cache_size(), (2, 1));
         };
 
@@ -737,7 +798,7 @@ mod tests {
         };
         renderer.upload(&gpu, frame).unwrap();
         // Retain only a GPU handle to assert identity, not a copy of frame pixels.
-        let original = renderer.input.as_ref().unwrap().target.texture.clone();
+        let original = renderer.packed().target.texture.clone();
         renderer
             .upload(
                 &gpu,
@@ -748,7 +809,7 @@ mod tests {
             )
             .unwrap();
         assert_eq!(
-            renderer.input.as_ref().unwrap().target.texture,
+            renderer.packed().target.texture,
             original,
             "same layout must reuse upload storage"
         );
@@ -765,7 +826,7 @@ mod tests {
             )
             .unwrap();
         assert_ne!(
-            renderer.input.as_ref().unwrap().target.texture,
+            renderer.packed().target.texture,
             original,
             "extent change must replace storage"
         );
@@ -838,7 +899,7 @@ mod tests {
         let mut full = FrameRenderer::new(&gpu, wgpu::TextureFormat::Bgra8Unorm).unwrap();
         full.upload(&gpu, bgra(&canvas, width, height)).unwrap();
         let read = |renderer: &FrameRenderer| {
-            let target = &renderer.input.as_ref().unwrap().target;
+            let target = &renderer.packed().target;
             crate::readback(&gpu, target, [width, height]).unwrap()
         };
         let expected = read(&full);
@@ -853,22 +914,57 @@ mod tests {
     }
 }
 
-/// The single 4:2:0 conversion pipeline and its colour parameters.
+/// The single 4:2:0 pipeline and its colour parameters.
 #[derive(Debug)]
 struct Yuv420Input {
     layout: wgpu::BindGroupLayout,
     pipeline: wgpu::RenderPipeline,
     uniform: wgpu::Buffer,
-    /// The colour and format whose parameters `uniform` holds.
+    /// Both lookup tables of an SDR colour (`yuv420::curves`).
+    curves: wgpu::Texture,
+    /// The colour and format whose parameters `uniform` and `curves` hold.
     selected: (Yuv420Color, Yuv420Format),
 }
 impl Yuv420Input {
-    fn new(gpu: &Gpu, color: Yuv420Color, format: Yuv420Format) -> Result<Self, RenderError> {
+    /// The pipeline in `slot`, built on the first 4:2:0 frame. An existing one
+    /// keeps the parameters of the shown frame until [`Self::select`].
+    fn prepared<'a>(
+        slot: &'a mut Option<Self>,
+        gpu: &Gpu,
+        color: Yuv420Color,
+        format: Yuv420Format,
+        output_format: wgpu::TextureFormat,
+    ) -> Result<&'a Self, RenderError> {
+        let input = match slot.take() {
+            Some(input) => input,
+            None => crate::preparation::checked(gpu, "YUV 4:2:0 frame", || {
+                Self::new(gpu, color, format, output_format)
+            })?,
+        };
+        Ok(slot.insert(input))
+    }
+
+    fn new(
+        gpu: &Gpu,
+        color: Yuv420Color,
+        format: Yuv420Format,
+        output_format: wgpu::TextureFormat,
+    ) -> Result<Self, RenderError> {
+        let uniform_entry = |binding, visibility| wgpu::BindGroupLayoutEntry {
+            binding,
+            visibility,
+            ty: wgpu::BindingType::Buffer {
+                ty: wgpu::BufferBindingType::Uniform,
+                has_dynamic_offset: false,
+                min_binding_size: None,
+            },
+            count: None,
+        };
         let plane = |binding| wgpu::BindGroupLayoutEntry {
             binding,
             visibility: wgpu::ShaderStages::FRAGMENT,
             ty: wgpu::BindingType::Texture {
-                sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                sample_type: wgpu::TextureSampleType::Float { filterable: true },
                 view_dimension: wgpu::TextureViewDimension::D2,
                 multisampled: false,
             },
@@ -881,13 +977,21 @@ impl Yuv420Input {
                 entries: &[
                     plane(0),
                     plane(1),
+                    uniform_entry(2, wgpu::ShaderStages::FRAGMENT),
+                    uniform_entry(3, wgpu::ShaderStages::VERTEX),
                     wgpu::BindGroupLayoutEntry {
-                        binding: 2,
+                        binding: 4,
                         visibility: wgpu::ShaderStages::FRAGMENT,
-                        ty: wgpu::BindingType::Buffer {
-                            ty: wgpu::BufferBindingType::Uniform,
-                            has_dynamic_offset: false,
-                            min_binding_size: None,
+                        ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                        count: None,
+                    },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 5,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Texture {
+                            sample_type: wgpu::TextureSampleType::Sint,
+                            view_dimension: wgpu::TextureViewDimension::D2,
+                            multisampled: false,
                         },
                         count: None,
                     },
@@ -902,13 +1006,7 @@ impl Yuv420Input {
             });
         let shader =
             gpu.create_shader_module("YUV 4:2:0 to encoded sRGB", include_str!("yuv420.wgsl"));
-        let pipeline = crate::scene_pipeline(
-            gpu,
-            &shader,
-            &pipeline_layout,
-            wgpu::TextureFormat::Rgba8Unorm,
-            None,
-        );
+        let pipeline = crate::scene_pipeline(gpu, &shader, &pipeline_layout, output_format, None);
         let uniform = buffer_init(
             &gpu.device,
             &wgpu::util::BufferInitDescriptor {
@@ -917,12 +1015,44 @@ impl Yuv420Input {
                 usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             },
         )?;
-        Ok(Self {
+        let curves = gpu.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("YUV 4:2:0 curves"),
+            size: wgpu::Extent3d {
+                width: crate::yuv420::CURVES_SIDE,
+                height: crate::yuv420::CURVES_SIDE,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::R16Sint,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        let input = Self {
             layout,
             pipeline,
             uniform,
+            curves,
             selected: (color, format),
-        })
+        };
+        input.write_curves(gpu);
+        Ok(input)
+    }
+
+    fn write_curves(&self, gpu: &Gpu) {
+        if let Some(tables) = crate::yuv420::curves(self.selected.0) {
+            gpu.queue.write_texture(
+                self.curves.as_image_copy(),
+                bytemuck::cast_slice(&tables),
+                wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(2 * crate::yuv420::CURVES_SIDE),
+                    rows_per_image: None,
+                },
+                self.curves.size(),
+            );
+        }
     }
 
     /// Queues new parameters before the next conversion when the colour or
@@ -935,10 +1065,18 @@ impl Yuv420Input {
                 bytemuck::bytes_of(&crate::yuv420::params(color, format)),
             );
             self.selected = (color, format);
+            self.write_curves(gpu);
         }
     }
 
-    fn bind(&self, gpu: &Gpu, y: &wgpu::TextureView, uv: &wgpu::TextureView) -> wgpu::BindGroup {
+    /// The planes of one frame with the placement and sampling shared by all frames.
+    fn bind(
+        &self,
+        gpu: &Gpu,
+        [y, uv]: [&wgpu::TextureView; 2],
+        placement: &wgpu::Buffer,
+        sampler: &wgpu::Sampler,
+    ) -> wgpu::BindGroup {
         gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("YUV 4:2:0 planes"),
             layout: &self.layout,
@@ -954,6 +1092,20 @@ impl Yuv420Input {
                 wgpu::BindGroupEntry {
                     binding: 2,
                     resource: self.uniform.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: placement.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 4,
+                    resource: wgpu::BindingResource::Sampler(sampler),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 5,
+                    resource: wgpu::BindingResource::TextureView(
+                        &self.curves.create_view(&Default::default()),
+                    ),
                 },
             ],
         })
@@ -974,13 +1126,13 @@ impl CpuYuv420Planes {
         gpu: &Gpu,
         size: [u32; 2],
         format: Yuv420Format,
-        input: &Yuv420Input,
+        bind: impl FnOnce([&wgpu::TextureView; 2]) -> wgpu::BindGroup,
     ) -> Result<Self, RenderError> {
         let [luma, chroma] = crate::yuv420::plane_formats(format);
         // 16-bit normalized formats need not be renderable: upload-only planes.
         let y = ImageTarget::upload_only(gpu, size[0], size[1], luma)?;
         let uv = ImageTarget::upload_only(gpu, size[0] / 2, size[1] / 2, chroma)?;
-        let bind = input.bind(gpu, &y.view, &uv.view);
+        let bind = bind([&y.view, &uv.view]);
         Ok(Self {
             size,
             format,

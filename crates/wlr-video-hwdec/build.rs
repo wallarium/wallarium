@@ -1,4 +1,4 @@
-//! Builds the VA-API decode shim (`src/shim.c`) on Linux, once per FFmpeg major
+//! Builds the hardware decode shim (`src/shim.c`) on Linux, once per FFmpeg major
 //! the helper supports (decisions `video/vaapi-decode`,
 //! `video/vaapi-ffmpeg-runtime-load`). Only headers are needed: the shim loads
 //! the libraries of its major at run time, nothing links them.
@@ -16,6 +16,7 @@ use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
 const INCLUDE_ENV: &str = "WLR_VIDEO_FFMPEG_INCLUDE";
+const VULKAN_ENV: &str = "WLR_VIDEO_VULKAN_INCLUDE";
 
 fn main() {
     println!("cargo:rustc-check-cfg=cfg(wlr_video_hwdec_shim)");
@@ -39,8 +40,13 @@ fn main() {
             }
         },
     };
+    let vulkan = vulkan_headers();
     for (index, includes) in majors.iter().enumerate() {
-        cc::Build::new()
+        let mut build = cc::Build::new();
+        if let Some(directory) = &vulkan {
+            build.include(directory).define("WLR_VULKAN_HEADERS", None);
+        }
+        build
             .file("src/shim.c")
             .includes(includes)
             .define("WLR_HW_SHIM", symbol(index).as_str())
@@ -52,6 +58,27 @@ fn main() {
     std::fs::write(Path::new(&output).join("shims.rs"), table(majors.len()))
         .expect("OUT_DIR is writable");
     println!("cargo:rustc-cfg=wlr_video_hwdec_shim");
+}
+
+/// The include directory of the Vulkan headers: `WLR_VIDEO_VULKAN_INCLUDE` (then
+/// their absence is a build error) or the system's. Without them the helper
+/// decodes through VA-API only.
+fn vulkan_headers() -> Option<PathBuf> {
+    println!("cargo:rerun-if-env-changed={VULKAN_ENV}");
+    let named = std::env::var_os(VULKAN_ENV).map(PathBuf::from);
+    let directory = named.clone().unwrap_or_else(|| "/usr/include".into());
+    if directory.join("vulkan/vulkan.h").is_file() {
+        return Some(directory);
+    }
+    assert!(
+        named.is_none(),
+        "{VULKAN_ENV}: {} does not hold vulkan/vulkan.h",
+        directory.display()
+    );
+    println!(
+        "cargo:warning=wlr-video-hwdec: no Vulkan headers, NVIDIA GPUs will decode through VA-API"
+    );
+    None
 }
 
 /// One directory of `WLR_VIDEO_FFMPEG_INCLUDE`. Without FFmpeg headers in it the

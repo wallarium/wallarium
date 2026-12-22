@@ -11,7 +11,7 @@ use rustix::fs::{SeekFrom, seek};
 use wgpu::hal::api::Vulkan;
 
 use super::{
-    DmabufBgra, ImportKey, PlaneFormat, duplicate, image_support, modifier_properties, plane_key,
+    DmabufBgra, ImportKey, PlaneFormat, image_support, import_image, modifier_properties, plane_key,
 };
 use crate::{Gpu, RenderError};
 
@@ -225,6 +225,7 @@ impl ImportedWebImage {
     pub(super) unsafe fn import(
         device: &wgpu::Device,
         source: &WebImageSource<'_>,
+        key: &ImportKey,
     ) -> Result<Self, RenderError> {
         let label = "Web BGRA DMA-BUF";
         let source_size = dma_buf_size(source.fd)?;
@@ -251,18 +252,8 @@ impl ImportedWebImage {
                 view_formats: Vec::new(),
             };
             // SAFETY: The kernel identified the fd as a DMA-BUF, the driver
-            // reported this modifier importable for this image description, and
-            // HAL consumes the duplicate on all paths.
-            let texture = unsafe {
-                hal.texture_from_dmabuf_fd(
-                    duplicate(source.fd)?,
-                    &desc,
-                    source.modifier,
-                    u64::from(source.layout.stride),
-                    u64::from(source.layout.offset),
-                )
-            }
-            .map_err(|error| RenderError::Input(format!("Web BGRA DMA-BUF import: {error}")))?;
+            // reported this modifier importable for this image description.
+            let texture = unsafe { import_image(&hal, source.fd, source_size, key, &desc, USAGE) }?;
             // SAFETY: The raw handle stays owned by the texture; this reads it only.
             let raw = unsafe { texture.raw_handle() };
             // SAFETY: The image was just created on this device.

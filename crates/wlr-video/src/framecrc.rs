@@ -2,7 +2,7 @@
 
 use std::{collections::VecDeque, time::Duration};
 
-use crate::VideoError;
+use crate::{VideoError, hw::protocol::Interface};
 
 #[derive(Debug)]
 pub(crate) struct Packet {
@@ -18,6 +18,7 @@ pub(crate) struct FrameCrc {
     packets: VecDeque<Packet>,
     dimensions: bool,
     sar: bool,
+    interface: Option<Interface>,
 }
 
 impl FrameCrc {
@@ -62,6 +63,11 @@ impl FrameCrc {
                 if !self.sar {
                     return Err(VideoError::Unsupported("non-square video pixels"));
                 }
+            } else if let Some(value) = text.strip_prefix("#interface 0: ") {
+                self.interface = Some(
+                    Interface::from_token(value)
+                        .ok_or(VideoError::Protocol("unknown decode interface"))?,
+                );
             } else if !text.starts_with('#') && !text.is_empty() {
                 if !self.dimensions || !self.sar || self.timebase.is_none() {
                     return Err(VideoError::Protocol("packet before frame headers"));
@@ -101,6 +107,11 @@ impl FrameCrc {
 
     pub(crate) fn timebase(&self) -> Option<(u64, u64)> {
         self.timebase
+    }
+
+    /// How the hardware decode helper reaches the driver; `None` for the CLI decoder.
+    pub(crate) fn interface(&self) -> Option<Interface> {
+        self.interface
     }
 
     pub(crate) fn has_packet(&self) -> bool {
@@ -151,6 +162,17 @@ mod tests {
             Duration::from_millis(80)
         );
         assert!(parser.is_empty());
+    }
+
+    #[test]
+    fn helper_header_names_the_decode_interface() {
+        let mut parser = FrameCrc::default();
+        assert_eq!(parser.interface(), None);
+        parser
+            .push(b"#interface 0: vulkan-video\n", 2, 2, 16)
+            .unwrap();
+        assert_eq!(parser.interface(), Some(Interface::VulkanVideo));
+        assert!(parser.push(b"#interface 0: nvdec\n", 2, 2, 16).is_err());
     }
 
     #[test]

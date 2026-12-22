@@ -77,7 +77,7 @@ fn production_capture_converts_literal_ten_bit_sdr_range_matrix_and_transfer() {
     let ffprobe = wlr_video::trusted_ffprobe().expect("trusted ffprobe");
     // Independent literal oracle from unsigned10-bit code normalization:
     // tv Y=(Y-64)/876, C=(C-512)/896; pc Y=Y/1023,C=(C-512)/1023.
-    // 601 includes inverse SMPTE170M OETF, SMPTE-C->709 primaries and sRGB OETF.
+    // 601 includes inverse SMPTE170M OETF, SMPTE-C->709 primaries and the same OETF.
     // These tuples were fixed before execution, not calculated from FFmpeg.
     for (id, range, matrix, transfer, primaries, black, white, expected) in [
         (
@@ -113,7 +113,7 @@ fn production_capture_converts_literal_ten_bit_sdr_range_matrix_and_transfer() {
             "smpte170m",
             64,
             940,
-            [[0, 0, 0], [255, 255, 255], [140, 140, 140], [218, 116, 55]],
+            [[0, 0, 0], [255, 255, 255], [128, 128, 128], [214, 102, 39]],
         ),
     ] {
         let root = dir.path().join(id);

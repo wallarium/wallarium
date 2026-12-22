@@ -291,21 +291,10 @@ fn malformed_empty_and_non_regular_inputs_are_errors() {
 }
 
 #[test]
-fn bt709_and_bt601_limited_gray_convert_to_full_srgb() {
-    // Independent transfer equation, not a second FFmpeg reference conversion.
+fn bt709_and_bt601_limited_gray_keep_encoded_values() {
+    /// The full-range code of a limited gray; the transfer function stays.
     fn expected(y: u8) -> u8 {
-        let encoded = (f64::from(y) - 16.0) / 219.0;
-        let linear = if encoded < 0.081 {
-            encoded / 4.5
-        } else {
-            ((encoded + 0.099) / 1.099).powf(1.0 / 0.45)
-        };
-        let srgb = if linear <= 0.0031308 {
-            12.92 * linear
-        } else {
-            1.055 * linear.powf(1.0 / 2.4) - 0.055
-        };
-        (srgb * 255.0).round() as u8
+        ((f64::from(y) - 16.0) / 219.0 * 255.0).round() as u8
     }
     let fixture = Fixture::new();
     let raw = fixture.0.join("gray.yuv");
@@ -370,7 +359,7 @@ fn bt709_and_bt601_limited_gray_convert_to_full_srgb() {
                 for channel in &pixel[..3] {
                     assert!(
                         channel.abs_diff(target) <= 3,
-                        "{standard} Y={y} expected sRGB={target}, actual={pixel:?}"
+                        "{standard} Y={y} expected={target}, actual={pixel:?}"
                     );
                 }
                 assert_eq!(pixel[3], 255);
@@ -378,6 +367,80 @@ fn bt709_and_bt601_limited_gray_convert_to_full_srgb() {
         }
         assert!(next(&mut decoder).is_none());
         decoder.stop().unwrap();
+    }
+}
+
+/// Full-range BT.709 4:4:4 is already the graph's intermediate: `colorspace` has
+/// nothing to convert and must not be asked to (it refuses yuvj444p).
+#[test]
+fn full_range_444_decodes_to_the_encoded_colour() {
+    const COLOR: [u8; 3] = [200, 60, 30];
+    let fixture = Fixture::new();
+    for codec in ["libx264", "mjpeg"] {
+        for (tags, height, matrix, params, expected) in [
+            (
+                "bt709",
+                720,
+                "bt709",
+                "colorspace=bt709:color_trc=bt709:color_primaries=bt709",
+                COLOR,
+            ),
+            (
+                "srgb",
+                720,
+                "bt709",
+                "colorspace=bt709:color_trc=iec61966-2-1:color_primaries=bt709",
+                COLOR,
+            ),
+            // 720 lines without tags are BT.709; JPEG itself says BT.601.
+            (
+                "untagged",
+                720,
+                if codec == "mjpeg" { "bt601" } else { "bt709" },
+                "colorspace=unknown:color_trc=unknown:color_primaries=unknown",
+                COLOR,
+            ),
+            // SD lines without tags are BT.601; its primaries are converted to BT.709
+            // in linear light (computed by hand, not by FFmpeg).
+            (
+                "untagged-sd",
+                64,
+                "bt601",
+                "colorspace=unknown:color_trc=unknown:color_primaries=unknown",
+                [194, 65, 29],
+            ),
+        ] {
+            let context = format!("{codec} {tags}");
+            let path = fixture.0.join(format!("{codec}-{tags}.mkv"));
+            let status = Command::new("/usr/bin/ffmpeg")
+                .args(["-nostdin", "-hide_banner", "-loglevel", "error"])
+                .args(["-f", "lavfi", "-i"])
+                .arg(format!("color=0xc83c1e:s=64x{height}:r=5:d=0.4"))
+                .args([
+                    "-vf",
+                    &format!(
+                        "scale=out_color_matrix={matrix}:out_range=pc,format=yuvj444p,setparams=range=pc:{params}"
+                    ),
+                ])
+                .args(["-c:v", codec, "-q:v", "1", "-threads", "1", "-y"])
+                .arg(&path)
+                .status()
+                .unwrap();
+            assert!(status.success(), "{context}: {status}");
+            let mut decoder = VideoDecoder::open(File::open(&path).unwrap()).unwrap();
+            let assumptions = decoder.info().color_assumptions.clone();
+            let frame = next(&mut decoder)
+                .unwrap_or_else(|| panic!("{context}: no frame ({assumptions:?})"));
+            let pixel = &frame.rgba[..4];
+            assert!(
+                pixel[..3]
+                    .iter()
+                    .zip(expected)
+                    .all(|(actual, expected)| actual.abs_diff(expected) <= 4),
+                "{context}: {pixel:?}, expected {expected:?} ({assumptions:?})"
+            );
+            decoder.stop().unwrap();
+        }
     }
 }
 

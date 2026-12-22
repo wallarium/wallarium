@@ -1,18 +1,18 @@
 // Explicit 4:2:0 Y'CbCr -> encoded sRGB. No automatic sRGB texture transfer.
 // SDR repeats the integer pipeline of FFmpeg n9.1 vf_colorspace for the CPU graph
-// `colorspace=...:all=bt709:trc=srgb:range=pc:format=yuv444p,scale=...,format=rgba`;
+// `colorspace=...:all=bt709:trc=<source>:range=pc:format=yuv444p,scale=...,format=rgba`;
 // HDR (BT.2100 PQ, HLG) is tone mapped in float by ITU-R BT.2390 (`hdr` below).
-// The source-dependent constants come from `yuv420.rs`.
+// The source-dependent constants come from `yuv420.rs`. The planes are filtered
+// before the conversion: one conversion per output pixel, no intermediate.
 struct Params {
     // yuv2rgb_coeffs (libavfilter/colorspacedsp_template.c:54-128).
     cy: i32, crv: i32, cgu: i32, cgv: i32, cbu: i32,
     y_offset: i32, uv_offset: i32, shift: u32,
-    // Stored code = round(unorm * code_max); sample code = stored >> code_shift.
-    code_max: f32, code_shift: u32,
-    // 0: rgb2rgb_passthrough, both lookup tables skipped (vf_colorspace.c:555-556, 366-372).
-    linearize: u32,
-    // Source linearisation (vf_colorspace.c:234-243).
-    alpha: f32, toe: f32, inv_gamma: f32, inv_delta: f32,
+    // Sample codes per unit of the plane textures.
+    code_scale: f32,
+    // 0: rgb2rgb_passthrough, equal primaries (vf_colorspace.c:555-556, 366-372).
+    // 1: table 0 linearises, lrgb2lrgb converts, table 1 delinearises.
+    convert_primaries: u32,
     // lrgb2lrgb_coeffs rows, 14-bit; scalars keep the uniform layout of `[i32; 9]`.
     m00: i32, m01: i32, m02: i32,
     m10: i32, m11: i32, m12: i32,
@@ -33,16 +33,16 @@ struct Params {
 @group(0) @binding(0) var luma: texture_2d<f32>;
 @group(0) @binding(1) var chroma: texture_2d<f32>;
 @group(0) @binding(2) var<uniform> params: Params;
-@vertex fn vertex(@builtin(vertex_index) id:u32) -> @builtin(position) vec4<f32> {
-    let points=array<vec2<f32>,3>(vec2(-1.,-1.),vec2(3.,-1.),vec2(-1.,3.));
-    return vec4(points[id],0.,1.);
+// One lookup in 15-bit codes: native index clipping, including negative/OOG.
+// This is NOT a [0,1] RGB clamp; the domain has a signed toe.
+fn curve(table:i32, v:i32) -> i32 {
+    let at=clamp(v+2048,0,32767);
+    return textureLoad(curves,vec2(at&255,(at>>8u)+128*table),0).r;
 }
-fn to_linear(v:f32) -> f32 {
-    if v <= -params.toe { return -pow((1.-params.alpha-v)/params.alpha,params.inv_gamma); }
-    if v < params.toe { return v*params.inv_delta; }
-    return pow((v+params.alpha-1.)/params.alpha,params.inv_gamma);
+fn curves3(table:i32, v:vec3<i32>) -> vec3<i32> {
+    return vec3(curve(table,v.r),curve(table,v.g),curve(table,v.b));
 }
-// Output delinearisation, always trc=srgb (vf_colorspace.c:222-231).
+// The sRGB encoding of tone mapped light.
 fn srgb(v:f32) -> f32 {
     if v <= -0.0031308 { return -1.055*pow(-v,1./2.4)+0.055; }
     if v < 0.0031308 { return v*12.92; }
@@ -119,46 +119,26 @@ fn hdr(y:f32, cb:f32, cr:f32) -> vec3<f32> {
         params.g20*sdr.r+params.g21*sdr.g+params.g22*sdr.b),vec3(0.),vec3(1.));
     return vec3(srgb(bt709.r),srgb(bt709.g),srgb(bt709.b));
 }
-fn roundEven(v:f32) -> f32 {
-    let lo=floor(v); let frac=v-lo;
-    if frac < 0.5 { return lo; }
-    if frac > 0.5 { return lo+1.; }
-    if i32(lo)%2 == 0 { return lo; }
-    return lo+1.;
-}
-// One lookup table entry: native index clipping and quantization, including
-// negative/OOG. This is NOT a [0,1] RGB clamp; the LUT domain has a signed toe.
-fn lut_input(v:vec3<i32>) -> vec3<f32> {
-    return vec3<f32>(clamp(v+vec3(2048),vec3(0),vec3(32767))-vec3(2048))/28672.;
-}
-fn quantize(v:vec3<f32>) -> vec3<i32> {
-    return vec3<i32>(clamp(vec3(roundEven(v.r*28672.),roundEven(v.g*28672.),roundEven(v.b*28672.)),
-        vec3(-32768.),vec3(32767.)));
-}
-@fragment fn fragment(@builtin(position) p:vec4<f32>) -> @location(0) vec4<f32> {
-    let at=vec2<i32>(p.xy);
-    let y=(i32(round(textureLoad(luma,at,0).r*params.code_max))>>params.code_shift)-params.y_offset;
-    // Pinned colorspacedsp 420 input shares each U/V across its 2x2 luma block.
-    let uv=(vec2<i32>(round(textureLoad(chroma,at/2,0).rg*params.code_max))>>vec2(params.code_shift))
-        -vec2(params.uv_offset);
+// Encoded sRGB of one luma and one chroma sample, in codes of the source depth.
+// Whole codes follow the integer chain; a filtered sample passes it unrounded.
+fn encoded_srgb(luma_code:f32, chroma_code:vec2<f32>) -> vec3<f32> {
+    let y=luma_code-f32(params.y_offset);
+    let uv=chroma_code-f32(params.uv_offset);
     if params.hdr != 0u {
-        let c=vec2<f32>(uv)/params.uv_range;
-        return vec4(hdr(f32(y)/params.y_range,c.x,c.y),1.);
+        return hdr(y/params.y_range,uv.x/params.uv_range,uv.y/params.uv_range);
     }
-    let rnd=1<<(params.shift-1u);
-    var rgb=clamp(vec3((y*params.cy+uv.y*params.crv+rnd)>>params.shift,
-        (y*params.cy+uv.x*params.cgu+uv.y*params.cgv+rnd)>>params.shift,
-        (y*params.cy+uv.x*params.cbu+rnd)>>params.shift),vec3(-32768),vec3(32767));
-    if params.linearize != 0u {
-        let encoded=lut_input(rgb);
-        let lin=quantize(vec3(to_linear(encoded.r),to_linear(encoded.g),to_linear(encoded.b)));
+    let unit=f32(1u<<params.shift);
+    var rgb=clamp(vec3<i32>(floor(vec3(y*f32(params.cy)+uv.y*f32(params.crv),
+        y*f32(params.cy)+uv.x*f32(params.cgu)+uv.y*f32(params.cgv),
+        y*f32(params.cy)+uv.x*f32(params.cbu))/unit+.5)),vec3(-32768),vec3(32767));
+    if params.convert_primaries != 0u {
+        rgb=curves3(0,rgb);
         // multiply3x3 (libavfilter/colorspacedsp.c:78-100).
         let mixed=clamp(vec3(
-            (params.m00*lin.r+params.m01*lin.g+params.m02*lin.b+8192)>>14u,
-            (params.m10*lin.r+params.m11*lin.g+params.m12*lin.b+8192)>>14u,
-            (params.m20*lin.r+params.m21*lin.g+params.m22*lin.b+8192)>>14u),vec3(-32768),vec3(32767));
-        let bounded=lut_input(mixed);
-        rgb=quantize(vec3(srgb(bounded.r),srgb(bounded.g),srgb(bounded.b)));
+            (params.m00*rgb.r+params.m01*rgb.g+params.m02*rgb.b+8192)>>14u,
+            (params.m10*rgb.r+params.m11*rgb.g+params.m12*rgb.b+8192)>>14u,
+            (params.m20*rgb.r+params.m21*rgb.g+params.m22*rgb.b+8192)>>14u),vec3(-32768),vec3(32767));
+        rgb=curves3(1,mixed);
     }
     // Exact quantized full-range YUV4448 intermediary, then native RGB8 order.
     let yuv=vec3<f32>(clamp(vec3(
@@ -168,5 +148,32 @@ fn quantize(v:vec3<f32>) -> vec3<i32> {
     let q=yuv/255.;
     let cb=(yuv.y-128.)/255.; let cr=(yuv.z-128.)/255.;
     let out=vec3(q.x+1.5748*cr,q.x-0.1873242729306488*cb-0.4681242729306488*cr,q.x+1.8556*cb);
-    return vec4(clamp(out,vec3(0.),vec3(1.)),1.);
+    return clamp(out,vec3(0.),vec3(1.));
+}
+struct Frame { crop: vec2<f32>, shift: vec2<f32> }
+@group(0) @binding(3) var<uniform> frame: Frame;
+@group(0) @binding(4) var linear: sampler;
+@group(0) @binding(5) var curves: texture_2d<i32>;
+struct Varying { @builtin(position) position: vec4<f32>, @location(0) uv: vec2<f32> }
+@vertex fn vertex(@builtin(vertex_index) id:u32) -> Varying {
+    let points=array<vec2<f32>,3>(vec2(-1.,-1.),vec2(3.,-1.),vec2(-1.,3.));
+    let position=points[id];
+    let uv=vec2(position.x*.5+.5,.5-position.y*.5);
+    return Varying(vec4(position,0.,1.),(uv-.5)*frame.crop+.5+frame.shift);
+}
+// Places the frame like `frame.wgsl`: linear filtering, black contain margins.
+@fragment fn fragment(i:Varying) -> @location(0) vec4<f32> {
+    let extent=vec2<f32>(textureDimensions(luma));
+    let y=textureSampleLevel(luma,linear,i.uv,0.).r;
+    // Pinned colorspacedsp 420 input shares each U/V across its 2x2 luma block:
+    // the filter blends chroma only where its two luma taps lie in different blocks.
+    let tap=i.uv*extent-.5;
+    let first=floor(tap);
+    let second_block=floor((first+1.)*.5);
+    let blend=select(vec2(0.),tap-first,second_block != floor(first*.5));
+    let at=(floor(first*.5)+blend+.5)*2./extent;
+    let uv=textureSampleLevel(chroma,linear,at,0.).rg;
+    let color=encoded_srgb(y*params.code_scale,uv*params.code_scale);
+    let inside=all(i.uv >= vec2(0.)) && all(i.uv <= vec2(1.));
+    return vec4(select(vec3(0.),color,inside),1.);
 }

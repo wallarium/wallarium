@@ -295,8 +295,21 @@ impl ResolvedYuvColor {
 }
 
 impl SdrYuvColor {
-    /// The CPU graph to RGBA.
-    fn cpu_filter(self) -> String {
+    /// The CPU graph to RGBA. The output keeps the source's transfer
+    /// characteristics: encoded SDR values are shown as they are (decision
+    /// `video/sdr-transfer-kept`).
+    fn cpu_filter(self, pixel_format: &str) -> String {
+        const TO_RGBA: &str =
+            "scale=in_color_matrix=bt709:in_range=full:out_range=full,format=rgba";
+        // `colorspace` has nothing to convert here, and its frame copy refuses
+        // yuvj444p for yuv444p (EINVAL, FFmpeg n9.1 vf_colorspace.c:840).
+        if matches!(pixel_format, "yuv444p" | "yuvj444p")
+            && self.matrix == YuvMatrix::Bt709
+            && self.primaries == YuvPrimaries::Bt709
+            && self.range == YuvRange::Full
+        {
+            return TO_RGBA.to_owned();
+        }
         let (matrix, transfer, primaries, range) = (
             self.matrix.token(),
             self.transfer.token(),
@@ -304,7 +317,7 @@ impl SdrYuvColor {
             self.range.token(),
         );
         format!(
-            "colorspace=ispace={matrix}:itrc={transfer}:iprimaries={primaries}:irange={range}:all=bt709:trc=srgb:range=pc:format=yuv444p,scale=in_color_matrix=bt709:in_range=full:out_range=full,format=rgba"
+            "colorspace=ispace={matrix}:itrc={transfer}:iprimaries={primaries}:irange={range}:all=bt709:trc={transfer}:range=pc:format=yuv444p,{TO_RGBA}"
         )
     }
 }
@@ -893,12 +906,13 @@ fn chosen<T: ColorToken>(
 /// colour, the alpha branch, then the geometry `suffix`.
 fn sdr_conversion(
     color: SdrYuvColor,
+    pixel_format: &str,
     semiplanar_color: Option<&str>,
     planar_alpha_color: Option<(&str, &str)>,
     vpx_alpha: bool,
     suffix: &str,
 ) -> Conversion {
-    let cpu = color.cpu_filter();
+    let cpu = color.cpu_filter(pixel_format);
     let graph = match semiplanar_color {
         // Closed same-depth layout unpack, before any existing8bit color output.
         Some(planar) => format!("format={planar},{cpu}"),
@@ -1191,6 +1205,7 @@ fn admit(json: &Value) -> Result<VideoInfo, VideoError> {
                 ResolvedYuvColor::Hdr(color) => Conversion::Hdr { color },
                 ResolvedYuvColor::Sdr(color) => sdr_conversion(
                     color,
+                    pixel_format,
                     semiplanar_color,
                     planar_alpha_color,
                     vpx_alpha,
@@ -1238,7 +1253,7 @@ fn admit(json: &Value) -> Result<VideoInfo, VideoError> {
 
 #[cfg(test)]
 mod tests {
-    const OLD_HD_FILTER: &str = "colorspace=ispace=bt709:itrc=bt709:iprimaries=bt709:irange=tv:all=bt709:trc=srgb:range=pc:format=yuv444p,scale=in_color_matrix=bt709:in_range=full:out_range=full,format=rgba,lut=a=255";
+    const OLD_HD_FILTER: &str = "colorspace=ispace=bt709:itrc=bt709:iprimaries=bt709:irange=tv:all=bt709:trc=bt709:range=pc:format=yuv444p,scale=in_color_matrix=bt709:in_range=full:out_range=full,format=rgba,lut=a=255";
 
     fn nv12_hd_facts() -> Value {
         serde_json::json!({"streams":[{"codec_name":"h264","profile":"High","width":64,"height":578,"pix_fmt":"yuv420p","field_order":"progressive","sample_aspect_ratio":"1:1","chroma_location":"left","color_space":null,"color_transfer":null,"color_primaries":null,"color_range":null}]})
@@ -1451,7 +1466,7 @@ mod tests {
         assert!(info.color_assumptions.is_empty());
         assert_eq!(
             info.rgba_filter().unwrap(),
-            "colorspace=ispace=bt2020nc:itrc=bt2020-10:iprimaries=bt2020:irange=tv:all=bt709:trc=srgb:range=pc:format=yuv444p,scale=in_color_matrix=bt709:in_range=full:out_range=full,format=rgba,lut=a=255"
+            "colorspace=ispace=bt2020nc:itrc=bt2020-10:iprimaries=bt2020:irange=tv:all=bt709:trc=bt2020-10:range=pc:format=yuv444p,scale=in_color_matrix=bt709:in_range=full:out_range=full,format=rgba,lut=a=255"
         );
         assert_eq!(
             yuv420_candidate(&raw, &info, true),
@@ -1825,7 +1840,7 @@ mod tests {
                 assert_eq!(
                     info.rgba_filter().unwrap(),
                     format!(
-                        "split=2[yuvacolor][yuvasourcealpha];[yuvasourcealpha]alphaextract,scale=w=iw:h=ih:in_range=full:out_range=full:flags=bilinear+accurate_rnd+bitexact,format=gray[yuvaalpha];[yuvacolor]format={opaque},colorspace=ispace=bt709:itrc=bt709:iprimaries=bt709:irange=tv:all=bt709:trc=srgb:range=pc:format=yuv444p,scale=in_color_matrix=bt709:in_range=full:out_range=full,format=rgba[yuvargb];[yuvargb][yuvaalpha]alphamerge,format=rgba"
+                        "split=2[yuvacolor][yuvasourcealpha];[yuvasourcealpha]alphaextract,scale=w=iw:h=ih:in_range=full:out_range=full:flags=bilinear+accurate_rnd+bitexact,format=gray[yuvaalpha];[yuvacolor]format={opaque},colorspace=ispace=bt709:itrc=bt709:iprimaries=bt709:irange=tv:all=bt709:trc=bt709:range=pc:format=yuv444p,scale=in_color_matrix=bt709:in_range=full:out_range=full,format=rgba[yuvargb];[yuvargb][yuvaalpha]alphamerge,format=rgba"
                     )
                 );
                 assert_eq!(info.libvpx_alpha_decoder(), None);
@@ -1895,7 +1910,7 @@ mod tests {
                 assert_eq!(
                     info.rgba_filter().unwrap(),
                     format!(
-                        "split=2[yuvacolor][yuvasourcealpha];[yuvasourcealpha]alphaextract[yuvaalpha];[yuvacolor]format={opaque},colorspace=ispace=bt709:itrc=bt709:iprimaries=bt709:irange=tv:all=bt709:trc=srgb:range=pc:format=yuv444p,scale=in_color_matrix=bt709:in_range=full:out_range=full,format=rgba[yuvargb];[yuvargb][yuvaalpha]alphamerge,format=rgba"
+                        "split=2[yuvacolor][yuvasourcealpha];[yuvasourcealpha]alphaextract[yuvaalpha];[yuvacolor]format={opaque},colorspace=ispace=bt709:itrc=bt709:iprimaries=bt709:irange=tv:all=bt709:trc=bt709:range=pc:format=yuv444p,scale=in_color_matrix=bt709:in_range=full:out_range=full,format=rgba[yuvargb];[yuvargb][yuvaalpha]alphamerge,format=rgba"
                     )
                 );
                 assert_eq!(info.libvpx_alpha_decoder(), None);
@@ -1992,7 +2007,7 @@ mod tests {
             assert_eq!(opaque.libvpx_alpha_decoder(), None);
             assert_eq!(
                 opaque.rgba_filter().unwrap(),
-                "colorspace=ispace=bt709:itrc=iec61966-2-1:iprimaries=bt709:irange=tv:all=bt709:trc=srgb:range=pc:format=yuv444p,scale=in_color_matrix=bt709:in_range=full:out_range=full,format=rgba,lut=a=255"
+                "colorspace=ispace=bt709:itrc=iec61966-2-1:iprimaries=bt709:irange=tv:all=bt709:trc=iec61966-2-1:range=pc:format=yuv444p,scale=in_color_matrix=bt709:in_range=full:out_range=full,format=rgba,lut=a=255"
             );
         }
     }
@@ -2071,7 +2086,7 @@ mod tests {
         assert_eq!(info.alpha, VideoAlphaMode::Opaque);
         assert_eq!(
             info.rgba_filter().unwrap(),
-            "colorspace=ispace=bt709:itrc=iec61966-2-1:iprimaries=bt709:irange=tv:all=bt709:trc=srgb:range=pc:format=yuv444p,scale=in_color_matrix=bt709:in_range=full:out_range=full,format=rgba,lut=a=255"
+            "colorspace=ispace=bt709:itrc=iec61966-2-1:iprimaries=bt709:irange=tv:all=bt709:trc=iec61966-2-1:range=pc:format=yuv444p,scale=in_color_matrix=bt709:in_range=full:out_range=full,format=rgba,lut=a=255"
         );
         let mut command = Command::new("/usr/bin/ffmpeg");
         info.configure_input_decoder(&mut command);
@@ -2443,7 +2458,7 @@ mod tests {
             assert_eq!(
                 info.rgba_filter().unwrap(),
                 format!(
-                    "format={planar},colorspace=ispace=bt709:itrc=bt709:iprimaries=bt709:irange=pc:all=bt709:trc=srgb:range=pc:format=yuv444p,scale=in_color_matrix=bt709:in_range=full:out_range=full,format=rgba,lut=a=255"
+                    "format={planar},colorspace=ispace=bt709:itrc=bt709:iprimaries=bt709:irange=pc:all=bt709:trc=bt709:range=pc:format=yuv444p,scale=in_color_matrix=bt709:in_range=full:out_range=full,format=rgba,lut=a=255"
                 )
             );
             assert_eq!(info.color_assumptions.len(), 3);
@@ -2491,7 +2506,7 @@ mod tests {
                 assert_eq!(
                     info.rgba_filter().unwrap(),
                     format!(
-                        "colorspace=ispace={matrix}:itrc={matrix}:iprimaries={matrix}:irange=tv:all=bt709:trc=srgb:range=pc:format=yuv444p,scale=in_color_matrix=bt709:in_range=full:out_range=full,format=rgba,lut=a=255"
+                        "colorspace=ispace={matrix}:itrc={matrix}:iprimaries={matrix}:irange=tv:all=bt709:trc={matrix}:range=pc:format=yuv444p,scale=in_color_matrix=bt709:in_range=full:out_range=full,format=rgba,lut=a=255"
                     )
                 );
                 assert_eq!(
@@ -2520,7 +2535,7 @@ mod tests {
                 assert_eq!(
                     info.decode_filter(Some(100_000_000)).unwrap(),
                     format!(
-                        "trim=start=0.100000000,colorspace=ispace=bt709:itrc=bt709:iprimaries=bt709:irange={range}:all=bt709:trc=srgb:range=pc:format=yuv444p,scale=in_color_matrix=bt709:in_range=full:out_range=full,format=rgba,lut=a=255,scale=w=128:h=8:flags=bicubic,setsar=1"
+                        "trim=start=0.100000000,colorspace=ispace=bt709:itrc=bt709:iprimaries=bt709:irange={range}:all=bt709:trc=bt709:range=pc:format=yuv444p,scale=in_color_matrix=bt709:in_range=full:out_range=full,format=rgba,lut=a=255,scale=w=128:h=8:flags=bicubic,setsar=1"
                     )
                 );
                 assert_eq!(info.encoder_time_base(), "demux");
@@ -2795,7 +2810,7 @@ mod tests {
     fn color_metadata_is_checked_before_conversion() {
         let info = parse(&source(r#""color_space":"bt709","color_transfer":"bt709","color_primaries":"bt709","color_range":"tv""#)).unwrap();
         assert!(info.color_assumptions.is_empty());
-        assert!(info.rgba_filter().unwrap().contains("trc=srgb"));
+        assert!(info.rgba_filter().unwrap().contains("trc=bt709"));
         assert!(parse(&source(r#""color_transfer":"smpte2084""#)).is_err());
         assert_eq!(
             parse(&source(r#""sample_aspect_ratio":"4:3""#))
@@ -2941,9 +2956,27 @@ mod tests {
 
     #[test]
     fn constructed_metadata_branch_yuvj_missing_colors_uses_source_height_and_full_range() {
-        for (height, standard, matrix_assumption) in [
-            (576, "smpte170m", "untagged SD matrix assumed BT.601"),
-            (578, "bt709", "untagged HD matrix assumed BT.709"),
+        // Full-range BT.709 is the RGBA step's own input; BT.601 is converted to it first.
+        let to_rgba = "scale=in_color_matrix=bt709:in_range=full:out_range=full,format=rgba";
+        for (height, matrix, transfer, primaries, filter, matrix_assumption) in [
+            (
+                576,
+                YuvMatrix::Smpte170m,
+                YuvTransfer::Smpte170m,
+                YuvPrimaries::Smpte170m,
+                format!(
+                    "colorspace=ispace=smpte170m:itrc=smpte170m:iprimaries=smpte170m:irange=pc:all=bt709:trc=smpte170m:range=pc:format=yuv444p,{to_rgba}"
+                ),
+                "untagged SD matrix assumed BT.601",
+            ),
+            (
+                578,
+                YuvMatrix::Bt709,
+                YuvTransfer::Bt709,
+                YuvPrimaries::Bt709,
+                to_rgba.to_owned(),
+                "untagged HD matrix assumed BT.709",
+            ),
         ] {
             for fields in [
                 None,
@@ -2952,9 +2985,21 @@ mod tests {
             ] {
                 let facts = constructed_color_facts(height, "yuvj444p", fields);
                 let info = facts.admit_sdr().expect("constructed 8-bit SDR admitted");
-                assert!(info.rgba_filter().unwrap().starts_with(&format!(
-                    "colorspace=ispace={standard}:itrc={standard}:iprimaries={standard}:irange=pc:"
-                )), "source height {height}: {}", info.rgba_filter().unwrap());
+                assert_eq!(
+                    info.yuv_color(),
+                    Some(ResolvedYuvColor::Sdr(SdrYuvColor {
+                        matrix,
+                        transfer,
+                        primaries,
+                        range: YuvRange::Full,
+                    })),
+                    "source height {height}"
+                );
+                assert_eq!(
+                    info.rgba_filter().unwrap(),
+                    format!("{filter},lut=a=255"),
+                    "source height {height}"
+                );
                 assert_eq!(
                     info.color_assumptions,
                     [
