@@ -7,6 +7,7 @@ the fake systemctl answers every call itself and logs it.
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
@@ -186,6 +187,92 @@ class LinuxInstall(unittest.TestCase):
                     record.unlink()
                 self.assertEqual(self.install().returncode, 0)
                 self.assertEqual({path.name for path in releases.iterdir()}, {self.release_id, "0.0.0-a", "0.0.0-b"})
+
+    def browser_runtime(self, name, marker="another archive"):
+        """An installed browser runtime, as install.sh leaves it."""
+        path = self.home / ".local/share/wallarium/runtime" / name
+        path.mkdir(parents=True, mode=0o700)
+        (path / "libcef.so").write_text(name)
+        (path / ".wallarium-cef-sha256").write_text(marker + "\n")
+        return path
+
+    def script_value(self, name):
+        script = (self.archive / "install.sh").read_text()
+        return re.search(rf"^{name}=(\S+)$", script, re.M).group(1)
+
+    def installed_before_0_1_0(self):
+        """A complete installation of a release that does not name its runtime; its runtime directory."""
+        self.assertEqual(self.install().returncode, 0)
+        releases = self.release_copies("0.0.4-old")
+        info = releases / "0.0.4-old/release-info.json"
+        value = json.loads(info.read_text())
+        del value["cef"]
+        info.write_text(json.dumps(value, indent=2, sort_keys=True) + "\n")
+        shutil.rmtree(releases / self.release_id)
+        self.completed("0.0.4-old")
+        self.launch("0.0.4-old")
+        old = self.browser_runtime("cef135-135.0.17")
+        self.record_runtime(old)
+        return old
+
+    def record_runtime(self, path):
+        record = self.home / ".local/share/wallarium/install.json"
+        record.write_text(json.dumps({**json.loads(record.read_text()), "cef_runtime": str(path)}))
+
+    def recorded_runtime(self):
+        return json.loads((self.home / ".local/share/wallarium/install.json").read_text()).get("cef_runtime")
+
+    def test_an_update_keeps_the_browser_runtime_of_the_previous_release_only(self):
+        old = self.installed_before_0_1_0()
+        version = self.script_value("CEF_VERSION")
+        new = self.browser_runtime(f"cef158-{version}", self.script_value("CEF_SHA256"))
+        foreign = self.home / ".local/share/wallarium/runtime/cef-mine-1.0"
+        foreign.mkdir()
+        with_cef = ("install.sh", "--no-start", "--skip-checks")
+        done = self.run_script(*with_cef)
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        self.assertEqual(self.recorded_runtime(), str(new))
+        self.assertTrue(old.is_dir(), "the previous release needs it")
+        # The next update replaces a release that works with the new runtime.
+        self.release_copies("0.1.0-previous")
+        self.completed("0.1.0-previous")
+        done = self.run_script(*with_cef)
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        self.assertFalse(old.exists())
+        self.assertIn(f"removed the browser runtime of an earlier release: {old}", done.stdout)
+        self.assertTrue(new.is_dir() and foreign.is_dir())
+        gone = self.run_script("uninstall.sh")
+        self.assertEqual(gone.returncode, 0, gone.stdout + gone.stderr)
+        self.assertFalse(new.exists())
+        self.assertTrue(foreign.is_dir())
+
+    def test_an_update_without_the_browser_does_not_claim_a_runtime(self):
+        old = self.installed_before_0_1_0()
+        done = self.install()
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        # The manager refuses the recorded runtime of another build (manager_cef_runtime.rs).
+        self.assertEqual(self.recorded_runtime(), str(old))
+        self.assertIn(f"not changed (--no-cef): Web wallpapers work only with CEF {self.script_value('CEF_VERSION')}",
+                      done.stdout)
+        self.assertTrue(old.is_dir())
+        gone = self.run_script("uninstall.sh")
+        self.assertEqual(gone.returncode, 0, gone.stdout + gone.stderr)
+        self.assertFalse(old.exists())
+
+    def test_every_place_names_the_same_browser_runtime(self):
+        repo = TOOLS.parent
+        version = self.script_value("CEF_VERSION")
+        for path, pattern in (
+                ("packaging/linux/uninstall.sh", r"^CEF_VERSION=(\S+)$"),
+                ("packaging/aur/wallarium-cef158-bin/PKGBUILD", r"^pkgver=(\S+)$"),
+                ("crates/wlr-app/src/manager_cef_runtime.rs", r'^pub\(crate\) const VERSION: &str = "(\S+)";$')):
+            with self.subTest(path=path):
+                self.assertEqual(re.findall(pattern, (repo / path).read_text(), re.M), [version])
+        helper = (repo / "crates/wlr-web/src/cef/helper.rs").read_text()
+        numbers = re.search(r"^const VERSION: \[i32; 8\] = \[(\d+), (\d+), (\d+),", helper, re.M).groups()
+        self.assertEqual(".".join(numbers), version)
+        info = json.loads((self.archive / "release-info.json").read_text())
+        self.assertEqual(info["cef"], version)
 
     def test_the_installation_is_writable_only_by_its_owner_under_umask_002(self):
         def writable():

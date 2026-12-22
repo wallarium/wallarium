@@ -17,6 +17,8 @@ CEF_DIST=cef_binary_158.0.7+g8900448+chromium-158.0.8127.108_linux64_minimal
 CEF_URL=https://cef-builds.spotifycdn.com/cef_binary_158.0.7%2Bg8900448%2Bchromium-158.0.8127.108_linux64_minimal.tar.bz2
 CEF_SHA256=c3000d1c405d083ecc8607908a1c211a1ea069c208a129de32d1fdf462381085
 CEF_MARKER=.wallarium-cef-sha256
+# The browser runtime of releases before 0.1.0, which do not name it in release-info.json.
+CEF_BEFORE_0_1_0=135.0.17
 UNIT=wallarium.service
 GNOME_EXTENSION=wallarium@wallarium.github.io
 GUI_LINKS='wallarium wallarium-picker wallarium-tray'
@@ -415,12 +417,27 @@ if [ -n "$completed" ] && [ "$completed" != "$release" ] && [ -f "$completed/rel
 	done
 fi
 
+# Browser runtimes no remaining release works with. The one of the previous release stays, so that
+# going back to it needs no download.
+needed=' '
+for dir in "$releases"/*; do
+	[ -f "$dir/release-info.json" ] || continue
+	version=$(sed -n 's/^  "cef": "\([0-9.]*\)",\{0,1\}$/\1/p' "$dir/release-info.json")
+	needed="$needed${version:-$CEF_BEFORE_0_1_0} "
+done
+for dir in "$data_home"/wallarium/runtime/cef*-*; do
+	[ -f "$dir/$CEF_MARKER" ] || continue
+	case $needed in *" ${dir##*-} "*) continue ;; esac
+	rm -rf "$dir"
+	say "removed the browser runtime of an earlier release: $dir"
+done
+
 say ""
 say "Wallarium $release_id installed:"
 say "  release   $release"
 say "  launcher  $launcher"
 say "  unit      $config_home/systemd/user/$UNIT (not enabled)"
-if [ "$with_cef" = 1 ]; then say "  browser   $cef_dir"; else say "  browser   none (--no-cef): Web wallpapers are unavailable"; fi
+if [ "$with_cef" = 1 ]; then say "  browser   $cef_dir"; else say "  browser   not changed (--no-cef): Web wallpapers work only with CEF $CEF_VERSION"; fi
 say "Start the service from your graphical session: wallarium-session start"
 case ":${XDG_CURRENT_DESKTOP:-}:" in
 *:niri:*) say "  at login, in the niri config: spawn-at-startup \"wallarium-session\" \"start\"" ;;

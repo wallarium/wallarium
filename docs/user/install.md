@@ -402,12 +402,16 @@ still in the application menu.
 
 ## Updating
 
-- **AUR:** update as usual (rebuild the package from the new recipe with `makepkg -si`).
+- **AUR:** update as usual (rebuild the package from the new recipe with `makepkg -si`). Wallarium 0.1.0
+  uses a newer browser runtime: for web wallpapers install `wallarium-cef158-bin`. The old
+  `wallarium-cef135-bin` stays installed but is no longer used; remove it with
+  `sudo pacman -R wallarium-cef135-bin`.
 - **deb and rpm:** stop the service (`systemctl --user stop wallarium.service`), install the new files
   with the same command as the first time, and start it again with `wallarium-session start`.
 - **Release archive:** download the new archive and run its `install.sh`. It stops the running
   service, switches to the new version, keeps the previous one next to it and starts the service
-  again if it was running.
+  again if it was running. To go back, run `install.sh` of the previous archive. The browser runtime
+  of an earlier version is removed once neither of the two kept versions uses it.
 
 There are no migrations between versions: if the saved state format changed, the old file is moved
 aside as `<name>.old-v<N>`, the service starts clean and you choose your wallpapers again. Your

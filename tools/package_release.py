@@ -126,6 +126,14 @@ def leaked_path(path, needles):
     return None
 
 
+def cef_version(checkout):
+    """The browser runtime install.sh installs; a later install.sh keeps it while this release stays."""
+    script = pkg.read_small(os.path.join(checkout, "packaging/linux/install.sh"), 1 << 20, "install.sh")[0]
+    found = re.findall(r"^CEF_VERSION=([0-9.]+)$", script.decode("utf-8"), re.M)
+    require(len(found) == 1, "packaging/linux/install.sh: expected one CEF_VERSION= line")
+    return found[0]
+
+
 def git(checkout, *arguments):
     try:
         done = subprocess.run(["git", "-C", checkout, *arguments], capture_output=True, text=True,
@@ -217,7 +225,7 @@ def build(target_dir, out_dir, version=None, checkout=CHECKOUT, environ=None, st
         release = f"{version}-{identity.hexdigest()[:12]}"
         require(engine.RELEASE_ID.fullmatch(release) is not None, f"invalid release id {release!r}")
         info = {"release": release, "version": version, "target": TARGET, "glibc": dotted(GLIBC_FLOOR),
-                "control_protocol": protocol,
+                "control_protocol": protocol, "cef": cef_version(checkout),
                 "commit": git(checkout, "rev-parse", "HEAD"), "sha256": {name: digests[name] for name in release_files}}
         generated["release-info.json"] = (json.dumps(info, indent=2, sort_keys=True) + "\n").encode()
 
