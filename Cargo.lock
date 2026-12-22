@@ -5845,7 +5845,6 @@ dependencies = [
  "wlr-shader-worker",
  "wlr-video",
  "wlr-web",
- "x11rb",
  "zbus",
 ]
 
@@ -5927,6 +5926,7 @@ dependencies = [
  "windows-sys 0.61.2",
  "wlr-control",
  "wlr-host-env",
+ "wlr-platform",
  "zbus",
 ]
 

@@ -122,16 +122,22 @@ class SessionLauncher(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0)
         self.assertEqual(lines, [])
 
-    def test_session_under_wayland_is_the_start_action(self):
+    def test_wayland_session_imports_restarts_holds_and_stops_its_invocation(self):
         result, lines = self.run_launcher("session", WAYLAND_DISPLAY="wayland-1", DISPLAY=":0",
-                                          NIRI_SOCKET="/run/niri", XDG_CURRENT_DESKTOP="niri",
+                                          SWAYSOCK="/run/sway.sock", XDG_CURRENT_DESKTOP="sway",
                                           XDG_SESSION_TYPE="wayland")
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(lines[0], "systemctl --user unset-environment SWAYSOCK HYPRLAND_INSTANCE_SIGNATURE")
-        self.assertEqual(lines[1], "systemctl --user import-environment WAYLAND_DISPLAY "
-                                   "XDG_CURRENT_DESKTOP XDG_SESSION_TYPE NIRI_SOCKET")
-        self.assertEqual(lines[-1], "systemctl --user start wallarium.service")
-        self.assertFalse(any("hold-display" in line for line in lines))
+        self.assertEqual(lines, [
+            "systemctl --user unset-environment NIRI_SOCKET HYPRLAND_INSTANCE_SIGNATURE",
+            "systemctl --user import-environment WAYLAND_DISPLAY XDG_CURRENT_DESKTOP XDG_SESSION_TYPE SWAYSOCK",
+            "env WAYLAND_DISPLAY=wayland-1", "env XDG_CURRENT_DESKTOP=sway",
+            "env XDG_SESSION_TYPE=wayland", "env SWAYSOCK=/run/sway.sock",
+            "systemctl --user restart wallarium.service",
+            "systemctl --user show -P InvocationID wallarium.service",
+            "engine manager hold-display DISPLAY=:0",
+            "systemctl --user show -P InvocationID wallarium.service",
+            "systemctl --user stop wallarium.service",
+        ])
 
     def test_start_passes_the_set_compositor_variables_and_clears_the_others(self):
         for compositor, value in (("HYPRLAND_INSTANCE_SIGNATURE", "abc_123"), ("SWAYSOCK", "/run/sway.sock")):

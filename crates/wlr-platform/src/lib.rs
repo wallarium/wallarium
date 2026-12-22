@@ -25,6 +25,7 @@ pub mod dbus;
 pub mod desktop;
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 mod desktop_stacking;
+mod display_hold;
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 mod frame_requests;
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
@@ -69,6 +70,7 @@ pub use compositor::{
     probe_compositor,
 };
 pub use desktop_stacking::{DesktopManager, DesktopStacking, StackingRule, StackingWarning};
+pub use display_hold::{DisplayHoldError, hold_display};
 pub use frame_stats::{FrameSource, FrameStats};
 pub use idle::{IdleMonitor, IdleSnapshot};
 pub use native::NativeTarget;
