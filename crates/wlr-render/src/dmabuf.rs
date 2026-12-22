@@ -8,11 +8,7 @@ use std::{
     collections::VecDeque,
     fmt,
     os::fd::{BorrowedFd, OwnedFd},
-    sync::{
-        Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
-    },
-    time::Duration,
+    sync::{Arc, Mutex},
 };
 
 use ash::vk;
@@ -111,8 +107,6 @@ const CACHE_ENTRIES: usize = 24;
 const BIND_CACHE_ENTRIES: usize = CACHE_ENTRIES / 2;
 // A full 4:2:0 surface ring revisits each plane within CACHE_ENTRIES / 2 frames.
 const STALE_FRAMES: usize = 2 * CACHE_ENTRIES;
-const MAX_PENDING: usize = 2;
-const GPU_WAIT: Duration = Duration::from_millis(250);
 
 #[derive(Debug, PartialEq, Eq)]
 struct ImportKey {
@@ -318,35 +312,29 @@ struct ModifierSupport {
     max_extent: Option<[u32; 2]>,
 }
 
-struct SurfaceHold {
-    done: AtomicBool,
-    // The queue callback also owns this guard so dropping the renderer cannot
-    // return the VA surface while GPU work is still in flight.
-    _keep: Mutex<Box<dyn Send>>,
-}
+/// The producer's lease on a surface, shared by the shown frame and by every
+/// submission that samples it; the last holder returns the surface.
+#[derive(Clone)]
+pub(super) struct SurfaceLease(Arc<Mutex<Box<dyn Send>>>);
 
-impl SurfaceHold {
-    fn new(keep: Box<dyn Send>) -> Self {
-        Self {
-            done: AtomicBool::new(false),
-            _keep: Mutex::new(keep),
-        }
+impl SurfaceLease {
+    pub(super) fn new(keep: Box<dyn Send>) -> Self {
+        Self(Arc::new(Mutex::new(keep)))
     }
 
-    fn complete(&self) {
-        self.done.store(true, Ordering::Release);
-    }
-
-    fn completed(&self) -> bool {
-        self.done.load(Ordering::Acquire)
+    /// Holds the surface until the work submitted so far has finished. The
+    /// queue owns the callback, so dropping the renderer cannot return the
+    /// surface while the GPU still samples it.
+    pub(super) fn release_after_submitted(self, queue: &crate::GpuQueue) {
+        queue.on_submitted_work_done(move || drop(self));
     }
 }
 
-impl fmt::Debug for SurfaceHold {
+impl fmt::Debug for SurfaceLease {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("SurfaceHold")
-            .field("completed", &self.completed())
-            .finish_non_exhaustive()
+        f.debug_tuple("SurfaceLease")
+            .field(&Arc::strong_count(&self.0))
+            .finish()
     }
 }
 
@@ -356,7 +344,6 @@ pub(super) struct DmabufInput {
     extent: [u32; 2],
     imports: ImportCache<ImportedPlane<wgpu::TextureView>, Yuv420Bind>,
     support: VecDeque<ModifierSupport>,
-    pending: Vec<Arc<SurfaceHold>>,
 }
 
 impl DmabufInput {
@@ -366,31 +353,18 @@ impl DmabufInput {
             extent: [0, 0],
             imports: ImportCache::new(),
             support: VecDeque::new(),
-            pending: Vec::new(),
         }
     }
 
-    pub(super) fn poll(&mut self) {
-        if !self.pending.is_empty() {
+    /// Runs the completions that return surfaces to their producer.
+    pub(super) fn poll(&self) {
+        if !self.imports.planes.is_empty() {
             let _ = self.device.poll(wgpu::PollType::Poll);
-            self.reap();
         }
     }
 
     pub(super) fn clear_imports(&mut self) {
         self.imports.clear();
-    }
-
-    fn reap(&mut self) {
-        self.pending.retain(|surface| !surface.completed());
-    }
-
-    pub(super) fn retain(&mut self, queue: &crate::GpuQueue, keep: Box<dyn Send>) {
-        debug_assert!(self.pending.len() < MAX_PENDING);
-        let surface = Arc::new(SurfaceHold::new(keep));
-        let completion = Arc::clone(&surface);
-        queue.on_submitted_work_done(move || completion.complete());
-        self.pending.push(surface);
     }
 
     /// Import both planes and return their cache identities for the next bind.
@@ -403,7 +377,6 @@ impl DmabufInput {
         gpu: &Gpu,
         frame: DmabufYuv420<'_>,
     ) -> Result<ImportedPair, RenderError> {
-        self.poll();
         if !gpu.dmabuf_import() || self.device != gpu.device {
             return Err(RenderError::Input(
                 "DMA-BUF import requires the renderer's Vulkan device".into(),
@@ -414,22 +387,6 @@ impl DmabufInput {
                 "P010 DMA-BUF import requires 16-bit normalized textures, which this GPU lacks"
                     .into(),
             ));
-        }
-        if self.pending.len() == MAX_PENDING {
-            // The callback can cover other submissions made between the
-            // conversion and registration, so wait up to the queue's current tail.
-            self.device
-                .poll(wgpu::PollType::Wait {
-                    submission_index: None,
-                    timeout: Some(GPU_WAIT),
-                })
-                .map_err(|error| RenderError::Input(format!("DMA-BUF conversion wait: {error}")))?;
-            self.reap();
-            if self.pending.len() == MAX_PENDING {
-                return Err(RenderError::Input(
-                    "DMA-BUF conversion is still in flight".into(),
-                ));
-            }
         }
         let [width, height] = frame.extent;
         let limit = gpu
@@ -651,7 +608,11 @@ fn query_support(
     }
     let count = modifiers.drm_format_modifier_count as usize;
     if !properties.iter().take(count).any(|entry| {
-        entry.drm_format_modifier == modifier && entry.drm_format_modifier_plane_count == 1
+        entry.drm_format_modifier == modifier
+            && entry.drm_format_modifier_plane_count == 1
+            && entry
+                .drm_format_modifier_tiling_features
+                .contains(vk::FormatFeatureFlags::SAMPLED_IMAGE_FILTER_LINEAR)
     }) {
         return Ok(None);
     }
@@ -769,7 +730,10 @@ unsafe fn import_texture(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::{cell::Cell, sync::atomic::AtomicUsize};
+    use std::{
+        cell::Cell,
+        sync::atomic::{AtomicUsize, Ordering},
+    };
 
     const Y: PlaneFormat = PlaneFormat::Luma(Yuv420Format::Nv12);
     const UV: PlaneFormat = PlaneFormat::Chroma(Yuv420Format::Nv12);
@@ -782,25 +746,27 @@ mod tests {
     }
 
     #[test]
-    fn retained_surface_survives_until_queue_completion_and_reap() {
+    #[ignore = "requires Vulkan"]
+    fn surface_returns_after_its_last_submission_and_replacement() {
+        let gpu = Gpu::new(Gpu::instance(), None).expect("explicit Vulkan gate");
         let releases = Arc::new(AtomicUsize::new(0));
-        let renderer = Arc::new(SurfaceHold::new(Box::new(Lease(Arc::clone(&releases)))));
-        let callback = Arc::clone(&renderer);
-        assert!(!renderer.completed());
-        callback.complete();
-        drop(callback);
-        assert!(renderer.completed());
-        assert_eq!(releases.load(Ordering::Relaxed), 0);
-        drop(renderer);
-        assert_eq!(releases.load(Ordering::Relaxed), 1);
-
-        let renderer = Arc::new(SurfaceHold::new(Box::new(Lease(Arc::clone(&releases)))));
-        let callback = Arc::clone(&renderer);
-        drop(renderer);
-        assert_eq!(releases.load(Ordering::Relaxed), 1);
-        callback.complete();
-        drop(callback);
-        assert_eq!(releases.load(Ordering::Relaxed), 2);
+        let released = || releases.load(Ordering::Relaxed);
+        let shown = SurfaceLease::new(Box::new(Lease(Arc::clone(&releases))));
+        for _ in 0..2 {
+            gpu.queue.submit([]);
+            shown.clone().release_after_submitted(&gpu.queue);
+        }
+        gpu.device
+            .poll(wgpu::PollType::wait_indefinitely())
+            .unwrap();
+        assert_eq!(released(), 0, "the frame is still shown");
+        gpu.queue.submit([]);
+        shown.clone().release_after_submitted(&gpu.queue);
+        drop(shown);
+        gpu.device
+            .poll(wgpu::PollType::wait_indefinitely())
+            .unwrap();
+        assert_eq!(released(), 1, "replaced and no longer sampled");
     }
 
     #[derive(Default)]

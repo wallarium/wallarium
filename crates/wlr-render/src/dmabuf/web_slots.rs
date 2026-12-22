@@ -1,14 +1,16 @@
 //! Host-owned GPU slots for CEF accelerated paint.
 
-use std::os::fd::BorrowedFd;
+use std::{os::fd::BorrowedFd, time::Duration};
 
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
 
 use super::{
-    DmabufPlane, GPU_WAIT,
+    DmabufPlane,
     web_buffer::{ImportedWebBuffer, WebBufferSource, WebBufferSupport},
 };
 use crate::{Gpu, MAX_TEXTURE_SIDE, RenderError, preparation};
+
+const GPU_WAIT: Duration = Duration::from_millis(250);
 
 /// Two outstanding publications plus the producer's pending and held paints.
 pub const WEB_GPU_SLOTS: usize = 4;
