@@ -153,6 +153,9 @@ package() {
   # to Cinnamon, XFCE and MATE; Exec=wallarium-session resolves through /usr/bin.
   install -Dm0644 dist/xdg/wallarium.desktop \
     "${pkgdir}/etc/xdg/autostart/wallarium.desktop"
+  # GNOME shows the wallpaper through this extension; each user enables it.
+  install -Dm0644 -t "${pkgdir}/usr/share/gnome-shell/extensions/wallarium@wallarium.github.io" \
+    dist/gnome/wallarium@wallarium.github.io/*
   install -Dm0644 crates/wlr-gui/data/wallarium.svg \
     "${pkgdir}/usr/share/icons/hicolor/scalable/apps/wallarium.svg"
   local size

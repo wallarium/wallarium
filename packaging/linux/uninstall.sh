@@ -96,6 +96,7 @@ if [ -z "$release" ] || [ "$purge" = 1 ]; then
 		remove "$data_home/icons/hicolor/${size}x${size}/apps/wallarium.png"
 	done
 fi
+remove "$data_home/gnome-shell/extensions/wallarium@wallarium.github.io"
 remove "$data_home/wallarium/install.json"
 remove "$data_home/wallarium/engine-install-pending.json"
 remove "$data_home/wallarium/gui-install.json"

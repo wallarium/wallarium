@@ -34,8 +34,16 @@ the picker, the tray and the service must come from the same release.
 
 ## No wallpaper on the screen
 
-- **Nothing on any monitor on GNOME.** GNOME has no layer-shell, so Wallarium cannot draw a desktop
-  background there.
+- **Nothing on any monitor on GNOME.** The reason is shown in the picker and in the service log:
+  - *"the Wallarium extension of GNOME Shell is not running"*: run
+    `gnome-extensions enable wallarium@wallarium.github.io`. If GNOME answers that the extension does
+    not exist, log out and in first: GNOME finds new extensions only at login. Then apply the
+    wallpaper again.
+  - *"needs GNOME 49 or newer"*: this GNOME cannot show Wallarium. Check with `gnome-shell --version`.
+  - After an update of GNOME itself, `gnome-extensions info wallarium@wallarium.github.io` may say
+    `OUT OF DATE`: this Wallarium does not know the new GNOME yet.
+- **GNOME shows its own background in the overview and on the lock screen.** That is expected:
+  Wallarium covers only the desktop.
 - **The wallpaper is hidden behind another background.** Close other wallpaper programs (`swaybg`,
   `hyprpaper`, `swww`, Waywallen, linux-wallpaperengine): they use the same background layer.
 - **The monitor shows "waiting for monitor".** The assignment is for a monitor name that is not

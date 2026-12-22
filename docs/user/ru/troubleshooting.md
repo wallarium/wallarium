@@ -36,8 +36,17 @@ wallarium manager status --state-dir "$S"           # состояние мон�
 
 ## На экране нет обоев
 
-- **В GNOME нет обоев ни на одном мониторе.** В GNOME нет layer-shell, поэтому Wallarium не может
-  рисовать там фон рабочего стола.
+- **В GNOME нет обоев ни на одном мониторе.** Причина написана в окне выбора и в журнале службы:
+  - *«the Wallarium extension of GNOME Shell is not running»* (расширение не запущено): выполните
+    `gnome-extensions enable wallarium@wallarium.github.io`. Если GNOME отвечает, что такого
+    расширения нет, сначала выйдите из сеанса и войдите снова: новые расширения GNOME находит
+    только при входе. Затем примените обои ещё раз.
+  - *«needs GNOME 49 or newer»*: в этой версии GNOME Wallarium работать не может. Версию показывает
+    `gnome-shell --version`.
+  - После обновления самого GNOME `gnome-extensions info wallarium@wallarium.github.io` может
+    показать `OUT OF DATE`: эта версия Wallarium ещё не знает новый GNOME.
+- **В обзоре и на экране блокировки GNOME виден его собственный фон.** Так и должно быть: Wallarium
+  закрывает только рабочий стол.
 - **Обои спрятаны за другим фоном.** Закройте другие программы для обоев (`swaybg`, `hyprpaper`,
   `swww`, Waywallen, linux-wallpaperengine): они используют тот же фоновый слой.
 - **Монитор показывает «Ждёт монитор».** Назначение сделано для монитора с именем, которое сейчас

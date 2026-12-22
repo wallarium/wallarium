@@ -4,6 +4,7 @@
 #   ~/.local/bin/wallarium-session              service launcher (engine-install)
 #   ~/.config/systemd/user/wallarium.service    user unit, not enabled
 #   ~/.local/share/wallarium/install.json       paths the manager, picker and tray read
+#   ~/.local/share/gnome-shell/extensions/wallarium@wallarium.github.io   only where GNOME Shell is installed
 #   ~/.local/share/wallarium/runtime/cef135-*   browser runtime for Web wallpapers (unless --no-cef)
 # Running it again, from this or a newer archive, updates the installation.
 set -eu
@@ -14,6 +15,7 @@ CEF_URL=https://cef-builds.spotifycdn.com/cef_binary_135.0.17%2Bgcbc1c5b%2Bchrom
 CEF_SHA256=24ac1980e62be7b1aea2c337d6bd4bc770dccd8b37e47c6db94b397f13ec4dc6
 CEF_MARKER=.wallarium-cef-sha256
 UNIT=wallarium.service
+GNOME_EXTENSION=wallarium@wallarium.github.io
 GUI_LINKS='wallarium wallarium-picker wallarium-tray'
 
 say() { printf '%s\n' "$*"; }
@@ -357,6 +359,20 @@ for name in $GUI_LINKS; do
 	ln -sfn "$release/bin/$name" "$link"
 done
 
+# GNOME shows a wallpaper only through the extension. The Shell reads extensions at login, and
+# switching one on is the user's choice.
+gnome=''
+if command -v gnome-shell >/dev/null 2>&1; then
+	extension=$data_home/gnome-shell/extensions/$GNOME_EXTENSION
+	gnome=current
+	if ! diff -r "$release/share/gnome-shell/extensions/$GNOME_EXTENSION" "$extension" >/dev/null 2>&1; then
+		gnome=new
+		mkdir -p "$(dirname "$extension")"
+		rm -rf "$extension"
+		cp -R "$release/share/gnome-shell/extensions/$GNOME_EXTENSION" "$extension"
+	fi
+fi
+
 # Keep this release and the one it replaced.
 for dir in "$releases"/*; do
 	{ [ -d "$dir" ] && [ -f "$dir/release-info.json" ]; } || continue
@@ -373,6 +389,11 @@ say "  unit      $config_home/systemd/user/$UNIT (not enabled)"
 if [ "$with_cef" = 1 ]; then say "  browser   $cef_dir"; else say "  browser   none (--no-cef): Web wallpapers are unavailable"; fi
 say "Start the service from your graphical session: wallarium-session start"
 say "  niri: spawn-at-startup \"wallarium-session\" \"start\" in the niri config starts it at login"
+if [ -n "$gnome" ]; then
+	say "GNOME (49 or newer) needs the Wallarium extension, installed in $extension:"
+	[ "$gnome" = current ] || say "  log out and in, so that GNOME loads it"
+	say "  gnome-extensions enable $GNOME_EXTENSION"
+fi
 say "Choose wallpapers in Wallarium from the applications menu (wallarium-picker)."
 say "Remove: ./uninstall.sh"
 case ":$PATH:" in *":$bin_dir:"*) ;; *) warn "$bin_dir is not in PATH; add it to run wallarium-session, wallarium-picker and wallarium-tray by name" ;; esac

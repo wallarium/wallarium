@@ -240,7 +240,37 @@ exec wallarium-tray --wait-for-host 30
 выберите небольшой скрипт, который выполняет `wallarium-session start`. Если нужен значок, добавьте
 в автозапуск приложение **Wallarium (значок в трее)**.
 
-**Cinnamon, MATE, XFCE (X11, экспериментально):** пакет из AUR ставит для этих рабочих столов
+### GNOME
+
+**GNOME 49 или новее, Wayland, экспериментально.** GNOME не даёт программам рисовать позади окон,
+поэтому в комплекте Wallarium есть небольшое расширение GNOME Shell: оно ставит туда окно обоев и
+сообщает, какие мониторы закрыты окнами. Архив релиза ставит его, если в системе есть GNOME Shell
+(`~/.local/share/gnome-shell/extensions/wallarium@wallarium.github.io`), пакет `wallarium-git` — для
+всей системы.
+
+1. Один раз выйдите из сеанса и войдите снова: новые расширения GNOME находит только при входе. То
+   же нужно после обновления, которое меняет расширение.
+2. Включите его в приложении «Расширения» или командой
+   `gnome-extensions enable wallarium@wallarium.github.io`.
+3. Запустите службу командой `wallarium-session start` и выберите обои.
+4. Чтобы служба стартовала вместе с сеансом, создайте `~/.config/autostart/wallarium.desktop`
+   (замените `/home/you`; с пакетом из AUR путь — `/usr/bin/wallarium-session`):
+
+   ```ini
+   [Desktop Entry]
+   Type=Application
+   Name=Wallarium session
+   Exec=/home/you/.local/bin/wallarium-session start
+   OnlyShowIn=GNOME;
+   NoDisplay=true
+   ```
+
+Значки рабочего стола остаются над обоями. Если они включены, как в Ubuntu, обои не реагируют на
+мышь. В обзоре и на экране блокировки виден фон GNOME.
+
+### Cinnamon, MATE, XFCE
+
+**X11, экспериментально:** пакет из AUR ставит для этих рабочих столов
 элемент автозапуска. С архивом релиза создайте `~/.config/autostart/wallarium.desktop` сами,
 с абсолютным путём к запускателю (замените `/home/you`):
 

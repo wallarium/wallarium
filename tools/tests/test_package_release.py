@@ -92,7 +92,9 @@ class ReleaseArchive(unittest.TestCase):
                      "release-info.json", "share/systemd/wallarium-session.in", "share/systemd/wallarium.service",
                      "share/installer/package.py", "share/installer/package_engine.py",
                      "share/gui/wallarium-picker.desktop", "share/gui/icons/wallarium-256.png",
-                     "share/licenses/CEF-bindings-LICENSE.txt", "share/xdg/wallarium.desktop"):
+                     "share/licenses/CEF-bindings-LICENSE.txt", "share/xdg/wallarium.desktop",
+                     "share/gnome-shell/extensions/wallarium@wallarium.github.io/metadata.json",
+                     "share/gnome-shell/extensions/wallarium@wallarium.github.io/extension.js"):
             self.assertIn(name, files)
         for name, (member, _) in entries.items():
             self.assertTrue(name == top or name.startswith(top + "/"), name)

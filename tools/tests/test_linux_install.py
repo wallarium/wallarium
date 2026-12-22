@@ -149,6 +149,23 @@ class LinuxInstall(unittest.TestCase):
                 done = self.run_script("install.sh", "--no-start", *options, WLR_TOOL_BWRAP=str(self.stub / "absent"))
                 self.assertEqual("package bubblewrap" in done.stderr, required, done.stderr)
 
+    def test_the_gnome_extension_goes_only_where_gnome_shell_is(self):
+        extension = self.home / ".local/share/gnome-shell/extensions/wallarium@wallarium.github.io"
+        (self.stub / "gnome-shell").write_text("#!/bin/sh\nexit 1\n")
+        (self.stub / "gnome-shell").chmod(0o755)
+        done = self.install()
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        self.assertEqual(json.loads((extension / "metadata.json").read_text())["uuid"], extension.name)
+        self.assertIn("log out and in", done.stdout)
+        self.assertIn(f"gnome-extensions enable {extension.name}", done.stdout)
+        # Unchanged files need no new login; a stale file does not survive.
+        self.assertNotIn("log out and in", self.install().stdout)
+        (extension / "old.js").touch()
+        self.assertIn("log out and in", self.install().stdout)
+        self.assertFalse((extension / "old.js").exists())
+        self.assertEqual(self.run_script("uninstall.sh").returncode, 0)
+        self.assertFalse(extension.exists())
+
     def test_a_cef_archive_with_a_wrong_sha256_installs_nothing(self):
         fake = self.dir / "fake-cef.tar.bz2"
         fake.write_bytes(b"not cef")

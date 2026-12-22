@@ -236,7 +236,37 @@ exec wallarium-tray --wait-for-host 30
 **KDE Plasma:** System Settings, Autostart, Add, Add Login Script, and pick a small script that runs
 `wallarium-session start`. Add **Wallarium tray** as an autostart application if you want the icon.
 
-**Cinnamon, MATE, XFCE (X11, experimental):** the AUR package installs an autostart entry for these
+### GNOME
+
+**GNOME 49 or newer, Wayland, experimental.** GNOME lets no program draw behind the windows, so
+Wallarium comes with a small GNOME Shell extension that puts its window there and reports covered and
+fullscreen monitors. The release archive installs it when GNOME Shell is present
+(`~/.local/share/gnome-shell/extensions/wallarium@wallarium.github.io`), `wallarium-git` installs it
+system-wide.
+
+1. Log out and in once: GNOME finds new extensions only at login. The same is needed after an update
+   that changes the extension.
+2. Switch it on, in the Extensions app or with
+   `gnome-extensions enable wallarium@wallarium.github.io`.
+3. Start the service with `wallarium-session start` and choose a wallpaper.
+4. To start with your session, create `~/.config/autostart/wallarium.desktop` (replace `/home/you`;
+   with the AUR package the path is `/usr/bin/wallarium-session`):
+
+   ```ini
+   [Desktop Entry]
+   Type=Application
+   Name=Wallarium session
+   Exec=/home/you/.local/bin/wallarium-session start
+   OnlyShowIn=GNOME;
+   NoDisplay=true
+   ```
+
+Desktop icons stay above the wallpaper. With them switched on, as on Ubuntu, the wallpaper does not
+react to the mouse. The overview and the lock screen show the GNOME background.
+
+### Cinnamon, MATE, XFCE
+
+**X11, experimental:** the AUR package installs an autostart entry for these
 desktops. With the release archive, create `~/.config/autostart/wallarium.desktop` yourself, with
 the absolute path of the launcher (replace `/home/you`):
 
