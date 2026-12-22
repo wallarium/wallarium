@@ -5,6 +5,7 @@ use super::*;
 use crate::frame_requests::{FeedbackUse, FrameRequests, RequestedFrame};
 use crate::frame_stats::{FrameMeter, FrameSource};
 use crate::schedule::FeedbackPeriodChange;
+use crate::vblank::VblankClock;
 use crate::visual::VisualLifecycle;
 use crate::{
     CompositorProfile, GnomeRefusal,
@@ -1996,6 +1997,7 @@ struct PresentationFeedback {
     /// Shown frames while pacing requests feedback, else committed ones.
     meter_source: FrameSource,
     meter: FrameMeter,
+    vblank_clock: VblankClock,
 }
 
 impl Default for PresentationFeedback {
@@ -2008,6 +2010,7 @@ impl Default for PresentationFeedback {
             counted: None,
             meter_source: FrameSource::Commit,
             meter: FrameMeter::new(FrameSource::Commit),
+            vblank_clock: VblankClock::default(),
         }
     }
 }
@@ -2022,6 +2025,7 @@ impl PresentationFeedback {
         self.counted = None;
         self.meter_source = FrameSource::Commit;
         self.meter.reset(self.meter_source);
+        self.vblank_clock = VblankClock::default();
     }
 
     fn invalidate_request(&mut self) {
@@ -2082,14 +2086,37 @@ impl PresentationFeedback {
             ..self.tag(frame)
         }
     }
-    fn presented(&mut self, tag: FeedbackTag, seq: u64, refresh_ns: u32, vblank: Option<Instant>) {
-        // Repeated feedback for a frame keeps the first event's held count.
-        if tag.generation != self.generation
+    /// Repeated feedback for a frame, or feedback of an earlier surface.
+    fn stale(&self, tag: FeedbackTag) -> bool {
+        tag.generation != self.generation
             || self
                 .last
                 .as_ref()
                 .is_some_and(|last| last.frame == tag.frame)
-        {
+    }
+
+    /// The number and time of the vblank the event reports, number zero if unknown.
+    fn vblank(
+        &mut self,
+        tag: FeedbackTag,
+        seq: u64,
+        refresh_ns: u32,
+        stamp: Option<Instant>,
+        hardware: bool,
+    ) -> (u64, Option<Instant>) {
+        let Some(at) = stamp.filter(|_| !self.stale(tag)) else {
+            return (seq, stamp);
+        };
+        let grid =
+            (hardware && refresh_ns != 0).then(|| Duration::from_nanos(u64::from(refresh_ns)));
+        self.vblank_clock
+            .number(at, (seq != 0).then_some(seq), grid)
+            .map_or((0, stamp), |vblank| (vblank.seq, Some(vblank.vblank)))
+    }
+
+    fn presented(&mut self, tag: FeedbackTag, seq: u64, refresh_ns: u32, vblank: Option<Instant>) {
+        // Repeated feedback for a frame keeps the first event's held count.
+        if self.stale(tag) {
             return;
         }
         if self.first_for(tag) {
@@ -2166,7 +2193,7 @@ impl Dispatch<WpPresentationFeedback, FeedbackRequest> for State {
                 refresh,
                 seq_hi,
                 seq_lo,
-                ..
+                flags,
             } => {
                 let seq = (u64::from(seq_hi) << 32) | u64::from(seq_lo);
                 let stamp = ((u128::from(tv_sec_hi) << 32) | u128::from(tv_sec_lo)) * 1_000_000_000
@@ -2181,10 +2208,17 @@ impl Dispatch<WpPresentationFeedback, FeedbackRequest> for State {
                 if tag.probe_only {
                     return;
                 }
-                let vblank = state
+                let stamp = state
                     .presentation_clock
                     .filter(|clock| *clock == CLOCK_MONOTONIC)
                     .and_then(|_| monotonic_instant(stamp));
+                let hardware = flags.into_result().is_ok_and(|flags| {
+                    flags.contains(
+                        wp_presentation_feedback::Kind::Vsync
+                            | wp_presentation_feedback::Kind::HwClock,
+                    )
+                });
+                let (seq, vblank) = state.feedback.vblank(tag, seq, refresh, stamp, hardware);
                 state.feedback.presented(tag, seq, refresh, vblank);
             }
             wp_presentation_feedback::Event::Discarded => {
@@ -2332,6 +2366,8 @@ mod presentation_feedback_tests {
 
     #[path = "presentation_feedback_backlog_tests.rs"]
     mod backlog_tests;
+    #[path = "presentation_feedback_native_tests.rs"]
+    mod native_tests;
 
     #[test]
     fn invalidated_feedback_leaves_the_retried_frame_eligible() {
@@ -2462,8 +2498,17 @@ mod presentation_feedback_tests {
         fps_mode: FpsMode,
         work: Work,
         hidden: Work,
+        /// How long the native present blocks before it commits.
+        native: Work,
+        /// How long the GPU works on a frame once it is ready. The native
+        /// present blocks for what is left of it.
+        gpu: Work,
         held: bool,
         counter: fn(u64) -> bool,
+        /// The counter counts frames instead of vblanks.
+        counts_frames: bool,
+        /// Hardware stamps, and how late each is. Its events are as late.
+        stamps: Option<Work>,
         callbacks: CallbackTiming,
         latch: Duration,
         jitter: bool,
@@ -2481,8 +2526,12 @@ mod presentation_feedback_tests {
                 fps_mode: FpsMode::Cap,
                 work: |_, _| Duration::from_millis(10),
                 hidden: |_, _| Duration::ZERO,
+                native: |_, _| Duration::ZERO,
+                gpu: |_, _| Duration::ZERO,
                 held: false,
                 counter: |_| true,
+                counts_frames: false,
+                stamps: None,
                 callbacks: CallbackTiming::AtVblank,
                 latch: Duration::ZERO,
                 jitter: false,
@@ -2538,7 +2587,8 @@ mod presentation_feedback_tests {
 
     struct Presentation {
         tag: FeedbackTag,
-        vblank: Instant,
+        /// The reported time of the vblank.
+        stamp: Instant,
         seq: u64,
         refresh_ns: u32,
     }
@@ -2682,7 +2732,10 @@ mod presentation_feedback_tests {
         // Separate streams give paired scenarios the same work even if they wake at different times.
         let mut work_seed = 0x2545_f491;
         let mut hidden_seed = 0x4528_21e6;
+        let mut native_seed = 0x3c6e_f372;
+        let mut gpu_seed = 0x5be0_cd19;
         let mut wake_seed = 0x4471_9a53;
+        let mut stamp_seed = 0x1b87_3593;
         loop {
             let pacing_wake = now
                 + presentation_wait(
@@ -2696,7 +2749,7 @@ mod presentation_feedback_tests {
                 callback_at,
                 presentations
                     .front()
-                    .map(|event| event.vblank + feedback_delay),
+                    .map(|event| event.stamp + feedback_delay),
                 mode_change.map(|(at, _)| at),
                 pause_at,
                 resume_at,
@@ -2724,7 +2777,7 @@ mod presentation_feedback_tests {
             }
             if let Some((at, mhz)) = mode_change.filter(|&(at, _)| at <= now) {
                 // The switch is between flips. Keep counting physical vblanks across the mode change.
-                assert!(presentations.iter().all(|event| event.vblank < at));
+                assert!(presentations.iter().all(|event| event.stamp < at));
                 epoch_seq +=
                     u32::try_from((at - vblank_epoch).as_nanos() / real_period.as_nanos()).unwrap();
                 vblank_epoch = at;
@@ -2750,10 +2803,17 @@ mod presentation_feedback_tests {
             }
             while presentations
                 .front()
-                .is_some_and(|event| event.vblank + feedback_delay <= now)
+                .is_some_and(|event| event.stamp + feedback_delay <= now)
             {
                 let event = presentations.pop_front().unwrap();
-                feedback.presented(event.tag, event.seq, event.refresh_ns, Some(event.vblank));
+                let (seq, vblank) = feedback.vblank(
+                    event.tag,
+                    event.seq,
+                    event.refresh_ns,
+                    Some(event.stamp),
+                    scenario.stamps.is_some(),
+                );
+                feedback.presented(event.tag, seq, event.refresh_ns, vblank);
                 feedback
                     .take()
                     .expect("presentation feedback")
@@ -2770,14 +2830,21 @@ mod presentation_feedback_tests {
                 let ready = started + (scenario.work)(frame, lcg(&mut work_seed));
                 let interruption = hold_interruption.take_if(|(at, _)| *at == frame);
                 let present = presenter.present(ready, interruption.is_some());
-                let completed = present.returned_at;
+                let released = present.returned_at;
+                let native = (scenario.native)(frame, lcg(&mut native_seed));
+                let completed = if present.policy_changed_at.is_none() {
+                    let gpu_done = ready + (scenario.gpu)(frame, lcg(&mut gpu_seed));
+                    released.max(gpu_done) + native
+                } else {
+                    released
+                };
                 if present.policy_changed_at.is_none()
                     && let Some(deadline) = deadline
                 {
                     assert!(
-                        completed >= deadline,
-                        "{label}: frame {frame} committed before the pacing deadline at {:?}, due {:?}",
-                        completed - base,
+                        released >= deadline,
+                        "{label}: frame {frame} released before the pacing deadline at {:?}, due {:?}",
+                        released - base,
                         deadline - base,
                     );
                 }
@@ -2808,9 +2875,9 @@ mod presentation_feedback_tests {
                     }
                     continue;
                 }
-                let cap_anchor = if let Some(render_start) = schedule.render_start() {
+                let anchor = if let Some(render_start) = schedule.render_start() {
                     schedule.prepared(render_start.max(now), ready);
-                    completed
+                    released
                 } else {
                     started
                 };
@@ -2818,7 +2885,7 @@ mod presentation_feedback_tests {
                 feedback.committed(frame, requested);
                 requested_feedback = None;
                 assert!(
-                    schedule.completed(cap_anchor, completed, PresentOutcome::Presented),
+                    schedule.completed(anchor, completed, PresentOutcome::Presented),
                     "{label}: frame {frame} must request a callback"
                 );
                 now = completed;
@@ -2833,15 +2900,21 @@ mod presentation_feedback_tests {
                 );
                 let vblank = vblank_epoch + real_period * (vblank_number - epoch_seq);
                 last_vblank = Some(vblank_number);
+                let stamp = vblank
+                    + scenario
+                        .stamps
+                        .map_or(Duration::ZERO, |late| late(frame, lcg(&mut stamp_seed)));
                 callback_at = match scenario.callbacks {
-                    CallbackTiming::AtVblank | CallbackTiming::Paused { .. } => Some(vblank),
+                    CallbackTiming::AtVblank | CallbackTiming::Paused { .. } => Some(stamp),
                     CallbackTiming::OncePerSecond => {
                         Some(base + Duration::from_secs((completed - base).as_secs() + 1))
                     }
                     CallbackTiming::Never => None,
                 };
                 if requested {
-                    let seq = if (scenario.counter)(frame) {
+                    let seq = if scenario.counts_frames {
+                        frame + 1
+                    } else if (scenario.counter)(frame) {
                         had_counter = true;
                         u64::from(vblank_number)
                     } else {
@@ -2849,7 +2922,7 @@ mod presentation_feedback_tests {
                     };
                     presentations.push_back(Presentation {
                         tag,
-                        vblank,
+                        stamp,
                         seq,
                         refresh_ns: reported_refresh_ns,
                     });

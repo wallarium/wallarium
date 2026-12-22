@@ -103,6 +103,11 @@ impl Latch {
         }
     }
 
+    /// Whether the frame could have been shown a vblank earlier.
+    fn missed(self, lead_ns: i64, period_ns: i64) -> bool {
+        lead_ns - period_ns > self.estimate()
+    }
+
     /// Best estimate of d: the middle of what is known.
     pub(crate) fn estimate(self) -> i64 {
         self.lo + (self.hi - self.lo) / 2
@@ -120,6 +125,106 @@ impl Latch {
 pub(crate) struct Anchor {
     pub(crate) vblank: Instant,
     pub(crate) seq: u64,
+}
+
+/// Presentation stamps the phase is taken from.
+const STAMPS: usize = 16;
+
+/// Numbers the vblanks of presented frames (decision `power/vblank-number-from-stamps`).
+///
+/// Hardware stamps on a fixed refresh are enough. A compositor without a counter
+/// sends zero, or counts frames instead of vblanks, so its counter is used only
+/// where the stamps give no number.
+///
+/// A driver can stamp a vblank late, by up to half a period, but never early.
+/// Folded into one period, the recent stamps then leave a gap that ends at the
+/// vblank itself. Without such a gap the stamps follow no grid and give nothing.
+#[derive(Debug, Default)]
+pub(crate) struct VblankClock {
+    stamps: [Option<Instant>; STAMPS],
+    next: usize,
+    period: Duration,
+    last: Option<Anchor>,
+    /// The compositor's counter at the last frame, if it sent one.
+    counter: Option<u64>,
+}
+
+impl VblankClock {
+    /// The vblank of a new frame stamped at `stamp`, with the compositor's
+    /// `counter` if it sent one. `grid` is the fixed refresh period hardware
+    /// stamps follow.
+    pub(crate) fn number(
+        &mut self,
+        stamp: Instant,
+        counter: Option<u64>,
+        grid: Option<Duration>,
+    ) -> Option<Anchor> {
+        let previous = std::mem::replace(&mut self.counter, counter);
+        let on_grid = grid.and_then(|period| Some((self.on_grid(stamp, period)?, period)));
+        let anchor = if let Some((vblank, period)) = on_grid {
+            let seq = match self.last {
+                Some(last) => {
+                    let ahead = i128::from(signed_ns(vblank, last.vblank));
+                    let period_ns = i128::from(nanos(period));
+                    // Two frames never share a vblank.
+                    let periods = ((ahead + period_ns / 2) / period_ns).max(1);
+                    last.seq.saturating_add(u64::try_from(periods).ok()?)
+                }
+                None => counter.unwrap_or(1),
+            };
+            Anchor { vblank, seq }
+        } else {
+            let counter = counter?;
+            let seq = match (self.last, previous) {
+                (Some(last), Some(previous)) => {
+                    last.seq.saturating_add(counter.saturating_sub(previous))
+                }
+                (Some(last), None) => counter.max(last.seq.saturating_add(1)),
+                (None, _) => counter,
+            };
+            Anchor { vblank: stamp, seq }
+        };
+        self.last = Some(anchor);
+        Some(anchor)
+    }
+
+    /// The vblank `stamp` reports on a grid of `period`.
+    fn on_grid(&mut self, stamp: Instant, period: Duration) -> Option<Instant> {
+        if self.period != period {
+            self.stamps = [None; STAMPS];
+            self.period = period;
+        }
+        self.stamps[self.next] = Some(stamp);
+        self.next = (self.next + 1) % STAMPS;
+        stamp.checked_sub(self.lateness(stamp)?)
+    }
+
+    /// How long after its vblank the newest stamp was made. `None` if the widest
+    /// gap between the folded stamps is under a third of the period.
+    fn lateness(&self, newest: Instant) -> Option<Duration> {
+        let period = i64::try_from(self.period.as_nanos()).ok()?;
+        let mut phases = [0; STAMPS];
+        let mut count = 0;
+        for stamp in self.stamps.iter().flatten() {
+            let from_newest = signed_ns(*stamp, newest);
+            // An older stamp would show the error of the reported period.
+            if from_newest >= -nanos(FRESH) {
+                phases[count] = from_newest.rem_euclid(period);
+                count += 1;
+            }
+        }
+        let phases = &mut phases[..count];
+        phases.sort_unstable();
+        let wrap = phases.first()? + period - phases.last()?;
+        let (gap, vblank) = phases
+            .windows(2)
+            .map(|pair| (pair[1] - pair[0], pair[1]))
+            .fold((wrap, phases[0]), |widest, next| {
+                if next.0 > widest.0 { next } else { widest }
+            });
+        (gap * 3 >= period)
+            .then(|| Duration::from_nanos((-vblank).rem_euclid(period).unsigned_abs()))
+    }
 }
 
 /// When to start the next attempt and the vblank it is for.
@@ -165,11 +270,21 @@ pub(crate) fn plan(
     })
 }
 
+/// The vblank a commit made at `at` is expected to be shown at.
+fn predicted(at: Instant, anchor: Anchor, latch: Latch, period: Duration) -> Option<u64> {
+    let period_ns = i128::from(nanos(period).max(1));
+    let ahead = i128::from(signed_ns(at, anchor.vblank)) + i128::from(latch.estimate());
+    let periods = ((ahead + period_ns - 1) / period_ns).max(1);
+    Some(anchor.seq.saturating_add(u64::try_from(periods).ok()?))
+}
+
 /// A planned vblank on a particular clock.
 #[derive(Clone, Copy, Debug)]
 struct Target {
     seq: u64,
     period: Duration,
+    /// When the frame was to be committed.
+    commit: Instant,
 }
 
 /// A committed frame awaiting or having its presentation feedback.
@@ -196,6 +311,9 @@ const FRESH: Duration = Duration::from_secs(1);
 #[derive(Debug, Default)]
 pub(crate) struct VblankLock {
     latch: Option<Latch>,
+    /// The last frame was committed in time and still missed its vblank. Once,
+    /// that is a hitch of the compositor. More in a row mean that d grew.
+    missed: bool,
     anchor: Option<Anchor>,
     commits: [Option<Commit>; COMMITS],
     work: [Duration; WORK],
@@ -205,9 +323,21 @@ pub(crate) struct VblankLock {
 }
 
 impl VblankLock {
-    /// Forgets everything: a new divisor, period or surface.
+    /// Forgets the vblank clock: a new divisor, period or surface. The time
+    /// from an attempt to its commit does not depend on that clock and stays
+    /// until [`Self::forget_work`].
     pub(crate) fn reset(&mut self) {
-        *self = Self::default();
+        *self = Self {
+            work: self.work,
+            works: self.works,
+            ..Self::default()
+        };
+    }
+
+    /// Forgets the work durations: attempts now start at another point of the frame.
+    pub(crate) fn forget_work(&mut self) {
+        self.work = [Duration::ZERO; WORK];
+        self.works = 0;
     }
 
     pub(crate) fn has_plan(&self) -> bool {
@@ -240,13 +370,27 @@ impl VblankLock {
             .as_mut()
             .filter(|commit| commit.frame == frame)
         {
-            commit.shown = Some(seq);
             let lead = signed_ns(vblank, commit.at);
             let period_ns = nanos(period);
-            self.latch = Some(match self.latch {
-                Some(latch) => latch.observe(lead, period_ns),
-                None => Latch::from_lead(lead, period_ns),
+            let in_time = commit
+                .target
+                .filter(|target| commit.at <= target.commit + period / 4);
+            let missed = in_time.filter(|_| {
+                self.latch
+                    .is_some_and(|latch| latch.missed(lead, period_ns))
             });
+            if let Some(target) = missed.filter(|_| !self.missed) {
+                // A hitch says nothing of d and moves no later frame: they keep
+                // their vblanks, and so their distance from each other.
+                commit.shown = Some(target.seq.min(seq));
+            } else {
+                commit.shown = Some(seq);
+                self.latch = Some(match self.latch {
+                    Some(latch) => latch.observe(lead, period_ns),
+                    None => Latch::from_lead(lead, period_ns),
+                });
+            }
+            self.missed = missed.is_some();
         }
         if self.anchor.is_none_or(|anchor| seq >= anchor.seq) {
             self.anchor = Some(Anchor { vblank, seq });
@@ -260,6 +404,12 @@ impl VblankLock {
         let recent = &mut recent[..len];
         recent.sort_unstable();
         recent.get(len / 2).copied().unwrap_or_default()
+    }
+
+    /// Work every one of the last [`WORK`] frames needed; zero until there are
+    /// that many, so a slow first frame counts for nothing.
+    pub(crate) fn least_work(&self) -> Duration {
+        self.work.into_iter().min().unwrap_or_default()
     }
 
     /// The vblank the newest committed frame is, or will be, shown at: the
@@ -279,14 +429,27 @@ impl VblankLock {
             (Some(shown), Some(target)) => shown.max(target),
             (Some(shown), None) => shown,
             (None, Some(target)) => target,
-            (None, None) => {
-                let period_ns = i128::from(nanos(period).max(1));
-                let ahead =
-                    i128::from(signed_ns(newest.at, anchor.vblank)) + i128::from(latch.estimate());
-                let periods = ((ahead + period_ns - 1) / period_ns).max(1);
-                anchor.seq.saturating_add(u64::try_from(periods).ok()?)
-            }
+            (None, None) => predicted(newest.at, anchor, latch, period)?,
         })
+    }
+
+    /// Drops the plan of the newest frame if its commit came too late for it.
+    /// The next plan then counts from where the frame will be shown, without
+    /// waiting for its feedback.
+    pub(crate) fn void_missed_plan(&mut self, period: Duration) {
+        let (Some(anchor), Some(latch)) = (self.anchor, self.latch) else {
+            return;
+        };
+        if let Some(newest) = self
+            .commits
+            .iter_mut()
+            .flatten()
+            .max_by_key(|commit| commit.frame)
+            && let Some(target) = newest.target
+            && predicted(newest.at, anchor, latch, period).is_some_and(|seq| seq > target.seq)
+        {
+            newest.target = None;
+        }
     }
 
     /// When to start the next attempt for a steady n refreshes per frame on
@@ -300,17 +463,19 @@ impl VblankLock {
             return None;
         }
         let earliest = self.newest_shown(anchor, latch, period)?.saturating_add(n);
+        let work = self.work();
         let plan = plan(
             anchor,
             earliest,
             period,
             latch.aim(nanos(period)),
-            self.work(),
+            work,
             now,
         )?;
         self.next_target = Some(Target {
             seq: plan.seq,
             period,
+            commit: plan.start + work,
         });
         Some(plan.start)
     }
