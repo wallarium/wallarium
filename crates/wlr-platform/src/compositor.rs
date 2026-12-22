@@ -44,6 +44,11 @@ const FOREIGN_TOPLEVEL: &str = "zwlr_foreign_toplevel_manager_v1";
 #[cfg(target_os = "linux")]
 const WINDOW_TAGS: &str = "xdg_toplevel_tag_manager_v1";
 
+/// Protocol global that announces the session lock (decision
+/// `platform/hyprland-lock-notify`).
+#[cfg(target_os = "linux")]
+const LOCK_NOTIFY: &str = "hyprland_lock_notifier_v1";
+
 /// Namespace of the background surface outside KWin. User layer rules (niri
 /// `layer-rule`, for example) match on it, so it does not change.
 const DEFAULT_NAMESPACE: &str = "wallarium";
@@ -169,6 +174,9 @@ pub struct CompositorDetection {
     /// The registry advertised `xdg_toplevel_tag_manager_v1`, which the
     /// background needs on GNOME; `None` when it was not read.
     pub window_tags: Option<bool>,
+    /// The registry advertised `hyprland_lock_notifier_v1` (false when it was
+    /// not read).
+    pub lock_notify: bool,
 }
 
 /// Whether a background could be shown now on a desktop with this profile and
@@ -208,6 +216,7 @@ pub fn detect_compositor(timeout: Duration) -> CompositorDetection {
     let foreign_toplevel = probe
         .as_ref()
         .is_ok_and(|registry| registry.foreign_toplevel);
+    let lock_notify = probe.as_ref().is_ok_and(|registry| registry.lock_notify);
     let window_tags = probe.as_ref().ok().map(|registry| registry.window_tags);
     let probe = probe.map(|registry| registry.profile);
     let current_desktop = probe
@@ -217,6 +226,7 @@ pub fn detect_compositor(timeout: Duration) -> CompositorDetection {
     CompositorDetection {
         foreign_toplevel,
         window_tags,
+        lock_notify,
         ..resolve(probe, current_desktop.as_deref())
     }
 }
@@ -227,6 +237,7 @@ struct Registry {
     profile: CompositorProfile,
     foreign_toplevel: bool,
     window_tags: bool,
+    lock_notify: bool,
 }
 
 /// An X11 session is X11 whatever the probe said; the probe only explains a
@@ -239,6 +250,7 @@ fn x11_detection(probe: Result<CompositorProfile, ProbeError>) -> CompositorDete
         probe_error: probe.err(),
         foreign_toplevel: false,
         window_tags: None,
+        lock_notify: false,
     }
 }
 
@@ -254,6 +266,7 @@ fn resolve(
             probe_error: None,
             foreign_toplevel: false,
             window_tags: None,
+            lock_notify: false,
         },
         Err(error) => CompositorDetection {
             profile: CompositorProfile::from_current_desktop(current_desktop.unwrap_or_default()),
@@ -261,6 +274,7 @@ fn resolve(
             probe_error: Some(error),
             foreign_toplevel: false,
             window_tags: None,
+            lock_notify: false,
         },
     }
 }
@@ -313,6 +327,7 @@ fn probe_registry(timeout: Duration) -> Result<Registry, ProbeError> {
             profile,
             foreign_toplevel: false,
             window_tags: false,
+            lock_notify: false,
         });
     }
     let deadline = Instant::now() + timeout;
@@ -345,6 +360,7 @@ fn probe_registry(timeout: Duration) -> Result<Registry, ProbeError> {
             .iter()
             .any(|(name, version)| name == FOREIGN_TOPLEVEL && *version >= 2),
         window_tags: state.globals.iter().any(|(name, _)| name == WINDOW_TAGS),
+        lock_notify: state.globals.iter().any(|(name, _)| name == LOCK_NOTIFY),
     })
 }
 

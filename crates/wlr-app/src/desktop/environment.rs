@@ -164,6 +164,18 @@ pub(crate) enum IdleEndpoint {
     Desktop(IdleSource),
 }
 
+/// Where the lock comes from on desktops that do not set logind's
+/// `LockedHint`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum LockEndpoint {
+    /// The screensaver of an X11 session, on this session bus socket
+    /// (decision `platform/x11-lock-logind-or-screensaver`).
+    Screensaver(PathBuf),
+    /// `hyprland-lock-notify` on the Wayland display (decision
+    /// `platform/hyprland-lock-notify`).
+    Compositor,
+}
+
 /// What this process can reach on the desktop it runs in, read once at
 /// startup ([`Environment::detect`]). Tests substitute [`Environment::none`]
 /// so that no unit test reaches the live compositor, display or system bus.
@@ -175,9 +187,8 @@ pub(crate) struct Environment {
     pub(crate) idle: Option<IdleEndpoint>,
     /// The system bus socket and the session whose `LockedHint` is watched.
     pub(crate) system_bus: Option<(PathBuf, String)>,
-    /// The session bus socket of an X11 session, where its screensaver
-    /// announces the lock (decision `platform/x11-lock-logind-or-screensaver`).
-    pub(crate) session_bus: Option<PathBuf>,
+    /// Where the desktop announces the lock besides logind.
+    pub(crate) desktop_lock: Option<LockEndpoint>,
     /// sysfs `power_supply` class (`None`: no battery source on this OS)
     /// and whether kernel uevents trigger re-reads.
     pub(crate) power_supply: Option<PathBuf>,
@@ -201,6 +212,8 @@ pub(crate) struct Compositor {
     foreign_toplevel: bool,
     /// The registry advertised `xdg_toplevel_tag_manager_v1`.
     window_tags: Option<bool>,
+    /// The registry advertised `hyprland_lock_notifier_v1`.
+    lock_notify: bool,
 }
 
 impl Compositor {
@@ -232,6 +245,7 @@ impl From<wlr_platform::CompositorDetection> for Compositor {
                 .map(|error| format!("{:#}", anyhow::Error::from(error))),
             foreign_toplevel: detection.foreign_toplevel,
             window_tags: detection.window_tags,
+            lock_notify: detection.lock_notify,
         }
     }
 }
@@ -254,11 +268,19 @@ impl Environment {
             .as_ref()
             .is_some_and(|compositor| compositor.foreign_toplevel);
         let profile = compositor.as_ref().map(|compositor| compositor.profile);
+        let desktop_lock = if compositor
+            .as_ref()
+            .is_some_and(|compositor| compositor.lock_notify)
+        {
+            Some(LockEndpoint::Compositor)
+        } else {
+            session_bus.map(LockEndpoint::Screensaver)
+        };
         Self {
             layout: select_layout(var, profile, foreign_toplevel),
             idle: select_idle(var, profile),
             system_bus: Some((session_lock::system_bus(), session_lock::session_id())),
-            session_bus,
+            desktop_lock,
             power_supply: Some(PathBuf::from(power_supply::SYSFS)),
             uevents: true,
             other_audio: true,
@@ -284,7 +306,7 @@ impl Environment {
             layout: None,
             idle: None,
             system_bus: None,
-            session_bus: None,
+            desktop_lock: None,
             power_supply: None,
             uevents: false,
             other_audio: false,

@@ -266,6 +266,7 @@ fn a_gnome_that_cannot_show_a_background_refuses_the_request() {
         probe_error: None,
         foreign_toplevel: false,
         window_tags: Some(false),
+        lock_notify: false,
     }));
     fixture.server.signals = Signals::new(environment);
     let assignment = wire(&fixture.assignment("DP-1"));

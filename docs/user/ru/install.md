@@ -200,7 +200,7 @@ sudo apparmor_parser -r /etc/apparmor.d/wallarium-bwrap
 ## Запуск вместе с сеансом
 
 При установке юнит не включается: служба обоев должна стартовать после композитора, внутри
-графического сеанса. Попросите композитор выполнять `wallarium-session start` при входе. Тогда
+графического сеанса. Попросите композитор запускать её при входе, как показано ниже. Тогда
 служба вернёт обои, которые стояли до этого.
 
 **niri** (`~/.config/niri/config.kdl`):
@@ -221,20 +221,51 @@ layer-rule {
 }
 ```
 
-**Hyprland** (`~/.config/hypr/hyprland.conf`). Первая часть строки открывает службе доступ к IPC
-Hyprland, через который она встаёт на паузу под полноэкранными окнами:
+**Hyprland** (`~/.config/hypr/hyprland.lua`):
+
+```lua
+hl.on("hyprland.start", function()
+    hl.exec_cmd("wallarium-session session")
+    hl.exec_cmd("wallarium-tray --wait-for-host 30")
+end)
+
+hl.layer_rule({
+    name    = "wallarium",
+    match   = { namespace = "^wallarium$" },
+    no_anim = true,
+})
+```
+
+Правило для слоя нужно потому, что Hyprland плавно проявляет каждый новый фон: без него при каждой
+смене обоев на мгновение проступает собственный фон Hyprland. Hyprland 0.57 читает только
+`hyprland.lua`; более старому выпуску, который ещё использует `hyprland.conf`, нужны такие строки
+(не проверено):
 
 ```ini
-exec-once = systemctl --user import-environment HYPRLAND_INSTANCE_SIGNATURE && wallarium-session start
+exec-once = wallarium-session session
 exec-once = wallarium-tray --wait-for-host 30
 ```
 
 **Sway** (`~/.config/sway/config`):
 
 ```
-exec systemctl --user import-environment SWAYSOCK && wallarium-session start
+exec wallarium-session session
 exec wallarium-tray --wait-for-host 30
 ```
+
+Ещё удалите или закомментируйте строку `output * bg ...` из стандартной конфигурации Sway. Она
+запускает `swaybg`, который закрывает Wallarium после каждого `swaymsg reload`.
+
+**labwc** (`~/.config/labwc/autostart`) и другие композиторы на wlroots с файлом автозапуска:
+
+```sh
+wallarium-session session &
+wallarium-tray --wait-for-host 30 &
+```
+
+Действие `session` запускает службу с дисплеем этого сеанса и останавливает её при выходе из него.
+Используйте его в каждом композиторе, который не запускает `graphical-session.target` из systemd;
+niri и KDE Plasma запускают, поэтому там достаточно `start`.
 
 **KDE Plasma:** «Параметры системы» → «Автозапуск» → «Добавить» → «Добавить сценарий входа» и
 выберите небольшой скрипт, который выполняет `wallarium-session start`. Если нужен значок, добавьте
@@ -287,9 +318,6 @@ Exec=/home/you/.local/bin/wallarium-session session
 OnlyShowIn=X-Cinnamon;XFCE;MATE;
 NoDisplay=true
 ```
-
-Действие `session` запускает службу с дисплеем этого сеанса и останавливает её при выходе из
-системы.
 
 `--wait-for-host 30` позволяет трею подождать появления панели до 30 секунд. Если панели, которая
 показывает значки в трее, нет, трей завершается с кодом 3 и сообщением; так и задумано, а окно

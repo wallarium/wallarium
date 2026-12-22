@@ -8,10 +8,10 @@
 //! wlr-foreign-toplevel on another wlroots compositor),
 //! idle from `ext-idle-notify` through `wlr_platform` on a Wayland display,
 //! from Mutter's idle monitor in GNOME or from the XSync `IDLETIME` counter in
-//! an X11 session, the lock from logind
-//! over the system bus and, in an X11 session, also from the desktop's
-//! screensaver over the session bus, the battery from sysfs and kernel
-//! uevents. None depends on another: idle, lock and battery
+//! an X11 session, the lock from logind over the system bus and, where the
+//! desktop announces it itself, also from the X11 screensaver or the
+//! compositor's lock protocol, the battery from sysfs and kernel uevents.
+//! None depends on another: idle, lock and battery
 //! work under any compositor. A source that is not running reports
 //! `Unavailable`, one that runs without an answer `Unknown`; neither sets a
 //! reason (open, full rate).
@@ -49,7 +49,7 @@ pub(crate) mod screensaver;
     )
 )]
 mod environment;
-pub(crate) use environment::{Compositor, Environment, IdleEndpoint};
+pub(crate) use environment::{Compositor, Environment, IdleEndpoint, LockEndpoint};
 
 /// Which sources the configuration can act on. Automatic reasons off
 /// (`desktop-policy off`) want none; otherwise a source is wanted while its
@@ -176,11 +176,48 @@ impl Idle {
     }
 }
 
-/// The running lock sources: logind's `LockedHint` and, in an X11 session,
-/// the screensaver; at least one runs.
+impl LockEndpoint {
+    /// Status name of the source.
+    fn name(&self) -> &'static str {
+        match self {
+            Self::Screensaver(_) => "screensaver",
+            Self::Compositor => "compositor",
+        }
+    }
+
+    fn start(self, waker: std::task::Waker) -> Result<session_lock::Monitor> {
+        let name = self.name();
+        session_lock::Monitor::watch(
+            name,
+            session_lock::RETRY,
+            Some(waker),
+            move |stop, publish| match &self {
+                Self::Screensaver(bus) => screensaver::connect_and_watch(bus, stop, publish),
+                Self::Compositor => watch_compositor_lock(stop, publish),
+            },
+        )
+    }
+}
+
+/// One connection to the compositor's lock protocol.
+fn watch_compositor_lock(
+    stop: &UnixStream,
+    publish: session_lock::Publish<'_>,
+) -> session_lock::End {
+    use wlr_platform::SessionLockError::{Io, NoDisplay, Unavailable, Unsupported};
+    match wlr_platform::watch_session_lock(stop, |locked| publish(Some(locked), "connected")) {
+        Ok(()) => session_lock::End::Stop,
+        Err(NoDisplay | Io(_)) => session_lock::End::Retry("disconnected"),
+        Err(Unavailable | Unsupported) => session_lock::End::Retry("unavailable"),
+    }
+}
+
+/// The running lock sources: logind's `LockedHint` and what the desktop
+/// itself announces; at least one runs.
 struct Lock {
     logind: Option<session_lock::Monitor>,
-    screensaver: Option<session_lock::Monitor>,
+    /// The source with its status name.
+    desktop: Option<(&'static str, session_lock::Monitor)>,
 }
 
 impl Lock {
@@ -188,16 +225,13 @@ impl Lock {
     /// either moves) and value.
     fn read(&self) -> (u64, Signal<bool>) {
         let logind = self.logind.as_ref().map(session_lock::Monitor::snapshot);
-        let screensaver = self
-            .screensaver
-            .as_ref()
-            .map(session_lock::Monitor::snapshot);
+        let desktop = self.desktop.as_ref().map(|(_, source)| source.snapshot());
         let revision = |snapshot: Option<session_lock::Snapshot>| {
             snapshot.map_or(0, |snapshot| snapshot.revision)
         };
         (
-            revision(logind).wrapping_add(revision(screensaver)),
-            lock_signal(logind, screensaver),
+            revision(logind).wrapping_add(revision(desktop)),
+            lock_signal(logind, desktop),
         )
     }
 }
@@ -223,7 +257,7 @@ impl OtherAudio {
 /// one may still answer, unavailable when neither can.
 pub(crate) fn lock_signal(
     logind: Option<session_lock::Snapshot>,
-    screensaver: Option<session_lock::Snapshot>,
+    desktop: Option<session_lock::Snapshot>,
 ) -> Signal<bool> {
     let signal = |snapshot: session_lock::Snapshot, absent: &[&str]| match snapshot.locked {
         Some(locked) => Signal::Known(locked),
@@ -232,7 +266,7 @@ pub(crate) fn lock_signal(
     };
     let values = [
         logind.map(|snapshot| signal(snapshot, &["no-bus", "no-session"])),
-        screensaver.map(|snapshot| signal(snapshot, &["no-bus", "no-screensaver"])),
+        desktop.map(|snapshot| signal(snapshot, &["no-bus", "no-screensaver", "unavailable"])),
     ];
     let values = values.iter().flatten();
     if values.clone().any(|value| *value == Signal::Known(true)) {
@@ -284,10 +318,10 @@ impl Signals {
             .as_mut()
             .and_then(|lock| lock.logind.as_mut())
             .and_then(session_lock::Monitor::request_close);
-        let screensaver = locked
+        let desktop_lock = locked
             .as_mut()
-            .and_then(|lock| lock.screensaver.as_mut())
-            .and_then(session_lock::Monitor::request_close);
+            .and_then(|lock| lock.desktop.as_mut())
+            .and_then(|(name, source)| Some((*name, Ok(source.request_close()?))));
         let battery = self
             .battery
             .monitor
@@ -297,7 +331,7 @@ impl Signals {
         // native audio calls can run outside the respective stop polls.
         [
             logind.map(|join| ("logind", Ok(join))),
-            screensaver.map(|join| ("screensaver", Ok(join))),
+            desktop_lock,
             battery.map(|join| ("power supply", Ok(join))),
             self.layout
                 .take()
@@ -365,22 +399,16 @@ impl Signals {
                     .map_err(|error| failed(error.context("starting session-lock watcher")))
                     .ok()
             });
-            let screensaver = environment.session_bus.as_ref().and_then(|bus| {
-                let bus = bus.clone();
-                session_lock::Monitor::watch(
-                    "screensaver",
-                    session_lock::RETRY,
-                    Some(waker.task()),
-                    move |stop, publish| screensaver::connect_and_watch(&bus, stop, publish),
-                )
-                .map_err(|error| failed(error.context("starting screensaver watcher")))
-                .ok()
+            let desktop = environment.desktop_lock.clone().and_then(|endpoint| {
+                let name = endpoint.name();
+                endpoint
+                    .start(waker.task())
+                    .map_err(|error| failed(error.context(format!("starting {name} lock watcher"))))
+                    .ok()
+                    .map(|source| (name, source))
             });
-            if logind.is_some() || screensaver.is_some() {
-                self.locked.run(Lock {
-                    logind,
-                    screensaver,
-                });
+            if logind.is_some() || desktop.is_some() {
+                self.locked.run(Lock { logind, desktop });
             }
         }
         if !wants.battery {
@@ -542,17 +570,17 @@ impl Signals {
     }
 
     /// Session-lock watcher state for status; `null` while not watched:
-    /// logind's hint and how it is watched, and the screensaver's state in
-    /// an X11 session (`null` elsewhere).
+    /// logind's hint and how it is watched, and what the desktop itself
+    /// announces (`null` where logind is the only source).
     pub(crate) fn lock_status(&self) -> Value {
         self.locked.monitor.as_ref().map_or(Value::Null, |lock| {
             let logind = lock.logind.as_ref().map(session_lock::Monitor::snapshot);
-            let screensaver = lock.screensaver.as_ref().map(|source| {
+            let desktop = lock.desktop.as_ref().map(|(name, source)| {
                 let snapshot = source.snapshot();
-                json!({"active":snapshot.locked,"watch":snapshot.watch})
+                json!({"source":name,"locked":snapshot.locked,"watch":snapshot.watch})
             });
             json!({"locked":logind.and_then(|snapshot| snapshot.locked),
-                "watch":logind.map(|snapshot| snapshot.watch),"screensaver":screensaver})
+                "watch":logind.map(|snapshot| snapshot.watch),"desktop":desktop})
         })
     }
 

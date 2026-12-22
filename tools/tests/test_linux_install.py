@@ -112,6 +112,26 @@ class LinuxInstall(unittest.TestCase):
         self.assertEqual(purged.returncode, 0, purged.stdout + purged.stderr)
         self.assertFalse((self.home / ".config/wallarium").exists())
 
+    def test_the_installation_is_writable_only_by_its_owner_under_umask_002(self):
+        def writable():
+            top = self.home / ".local"
+            return [str(path) for path in (self.home, top, top / "bin", *top.joinpath("opt").rglob("*"), top / "opt")
+                    if not path.is_symlink() and path.stat().st_mode & 0o022]
+
+        self.addCleanup(os.umask, os.umask(0o002))
+        for path in (".local", ".local/opt", ".local/bin"):  # as another program leaves them
+            (self.home / path).mkdir()
+        self.assertTrue(writable())
+        done = self.install()
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        self.assertEqual(writable(), [])
+        self.assertIn(f"write access from {self.home}/.local/opt:", done.stdout)
+        # An installation left group-writable by an older installer is repaired by installing again.
+        (self.home / ".local/opt/wallarium/releases").chmod(0o775)
+        again = self.install()
+        self.assertEqual(again.returncode, 0, again.stdout + again.stderr)
+        self.assertEqual(writable(), [])
+
     def test_an_older_glibc_is_refused_before_anything_is_installed(self):
         getconf = self.stub / "getconf"
         for answer, refused in (("glibc 2.36", True), ("", True), ("glibc 2.39", False), ("glibc 2.100", False)):

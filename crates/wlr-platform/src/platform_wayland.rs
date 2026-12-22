@@ -11,6 +11,7 @@ use crate::{
     gnome::{Claim, window_tag},
     native::Role,
 };
+use rustix::event::{PollFd, PollFlags, Timespec};
 use std::num::NonZeroU64;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -279,19 +280,8 @@ fn connection_error(
     stage: &'static str,
     message: impl std::fmt::Display,
 ) -> PlatformError {
-    use std::io::ErrorKind;
-
     match connection.backend().last_error() {
-        Some(WaylandError::Io(error))
-            if matches!(
-                error.kind(),
-                ErrorKind::BrokenPipe
-                    | ErrorKind::ConnectionAborted
-                    | ErrorKind::ConnectionReset
-                    | ErrorKind::NotConnected
-                    | ErrorKind::UnexpectedEof
-            ) =>
-        {
+        Some(error) if crate::wayland_watch::closed(&error) => {
             PlatformError::WaylandCompositorLost {
                 stage,
                 message: message.to_string(),
@@ -299,6 +289,55 @@ fn connection_error(
         }
         _ => wayland(stage, message),
     }
+}
+
+/// A presenter error on a connection the compositor has closed is the loss of
+/// the compositor: the driver uses the same connection and reports its end as
+/// some GPU error (Mesa refuses to configure the surface, for example). A
+/// compositor that refused a request closes the connection too, after saying
+/// so: that stays a presenter error and carries the compositor's words.
+fn presenter_or_connection_error(connection: &Connection, error: PlatformError) -> PlatformError {
+    match error {
+        PlatformError::Presenter { stage, message } if hung_up(connection) => {
+            let end = drain(connection);
+            if crate::wayland_watch::closed(&end) {
+                PlatformError::WaylandCompositorLost { stage, message }
+            } else {
+                PlatformError::Presenter {
+                    stage,
+                    message: format!("{message}; the compositor closed the connection: {end}"),
+                }
+            }
+        }
+        error => error,
+    }
+}
+
+/// Reads what the compositor sent before it closed the connection and returns
+/// the error the connection ended with. Never waits: the closed socket always
+/// has either data or its end.
+fn drain(connection: &Connection) -> WaylandError {
+    loop {
+        let read = match connection.prepare_read() {
+            Some(guard) => guard.read(),
+            // Events already read come first.
+            None => connection.backend().dispatch_inner_queue(),
+        };
+        if let Err(error) = read {
+            return error;
+        }
+    }
+}
+
+/// Whether the compositor closed its end of the connection.
+fn hung_up(connection: &Connection) -> bool {
+    let backend = connection.backend();
+    let mut ends = [PollFd::from_borrowed_fd(
+        backend.poll_fd(),
+        PollFlags::empty(),
+    )];
+    rustix::event::poll(&mut ends, Some(&Timespec::default())).is_ok()
+        && ends[0].revents().contains(PollFlags::HUP)
 }
 
 /// The first connect never reports `WaylandCompositorLost`: a missing or wrong
@@ -1215,7 +1254,8 @@ where
             elapsed: started.elapsed(),
             reason,
         })
-    })();
+    })()
+    .map_err(|error| presenter_or_connection_error(&connection, error));
     crate::cadence_probe::finish();
     if let Some(trace) = &mut state.trace {
         let end = match &result {
@@ -2223,6 +2263,63 @@ mod connect_error_tests {
                 "first connect must stay a Wayland setup error"
             );
         }
+    }
+
+    #[test]
+    fn presenter_error_on_a_closed_connection_is_a_lost_compositor() {
+        let (client, server) = std::os::unix::net::UnixStream::pair().expect("socket pair");
+        let connection = Connection::from_socket(client).expect("client connection");
+        let refused = || PlatformError::Presenter {
+            stage: "resize",
+            message: "surface configure".into(),
+        };
+        assert!(matches!(
+            presenter_or_connection_error(&connection, refused()),
+            PlatformError::Presenter { .. }
+        ));
+        drop(server);
+        assert!(matches!(
+            presenter_or_connection_error(&connection, refused()),
+            PlatformError::WaylandCompositorLost {
+                stage: "resize",
+                ..
+            }
+        ));
+        assert!(matches!(
+            presenter_or_connection_error(&connection, PlatformError::Geometry),
+            PlatformError::Geometry
+        ));
+    }
+
+    /// The refusal can be about the object of any interface; libwayland keeps
+    /// an error of `wl_display` itself as an I/O error.
+    #[test]
+    fn presenter_error_after_a_refused_request_is_not_a_lost_compositor() {
+        use std::io::Write;
+
+        let (client, mut server) = std::os::unix::net::UnixStream::pair().expect("socket pair");
+        let connection = Connection::from_socket(client).expect("client connection");
+        // Events of more than one read precede the refusal:
+        // wl_display.delete_id (opcode 1) of an unused id, 12 bytes each.
+        let mut events = [1_u32, 12 << 16 | 1, 40].repeat(400);
+        // wl_display.error (opcode 0): object 1, code 0, "bad".
+        events.extend([1, 24 << 16, 1, 0, 4, u32::from_ne_bytes(*b"bad\0")]);
+        let events: Vec<u8> = events.into_iter().flat_map(u32::to_ne_bytes).collect();
+        // One write: the socket buffer has no room for a thousand small ones.
+        server.write_all(&events).expect("events");
+        drop(server);
+        let error = presenter_or_connection_error(
+            &connection,
+            PlatformError::Presenter {
+                stage: "resize",
+                message: "surface configure".into(),
+            },
+        );
+        assert!(
+            matches!(&error, PlatformError::Presenter { stage: "resize", message }
+                if message.starts_with("surface configure; the compositor closed")),
+            "{error}"
+        );
     }
 }
 

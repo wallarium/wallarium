@@ -8,6 +8,8 @@
 #   ~/.local/share/wallarium/runtime/cef135-*   browser runtime for Web wallpapers (unless --no-cef)
 # Running it again, from this or a newer archive, updates the installation.
 set -eu
+# The engine runs programs only from directories nobody else can write to; Ubuntu's default umask is 002.
+umask 022
 
 CEF_VERSION=135.0.17
 CEF_DIST=cef_binary_135.0.17+gcbc1c5b+chromium-135.0.7049.52_linux64_minimal
@@ -187,10 +189,30 @@ trap cleanup EXIT
 trap 'exit 130' INT TERM
 work=$(mktemp -d "${TMPDIR:-/tmp}/wallarium-install.XXXXXX")
 
+# Takes group and world write access off the user's own directories from HOME down to $1, which
+# is under it: under umask 002 any program may have created ~/.local writable by the group.
+protect_path() {
+	dir=$1
+	while :; do
+		if [ -d "$dir" ] && [ -O "$dir" ] && [ -n "$(find "$dir/" -maxdepth 0 -perm /022)" ]; then
+			chmod go-w "$dir"
+			say "removed group and world write access from $dir: the engine refuses to run programs below it otherwise"
+		fi
+		case $dir in "$HOME" | /) return ;; esac
+		dir=$(dirname "$dir")
+	done
+}
+
+own_dir() {
+	mkdir -p "$1"
+	case $1 in "$HOME"/*) protect_path "$1" ;; esac
+}
+
 # ---------------------------------------------------------------- CEF
 
 install_cef() {
 	if [ -f "$cef_dir/$CEF_MARKER" ] && [ "$(cat "$cef_dir/$CEF_MARKER")" = "$CEF_SHA256" ]; then
+		own_dir "$(dirname "$cef_dir")"
 		say "CEF $CEF_VERSION already installed: $cef_dir"
 		return
 	fi
@@ -199,9 +221,10 @@ install_cef() {
 		archive=$work/cef.tar.bz2
 		say "downloading CEF $CEF_VERSION (about 370 MB): $CEF_URL"
 		if command -v curl >/dev/null 2>&1; then
-			curl -fL --retry 3 -o "$archive" "$CEF_URL" || die "CEF download failed"
+			# A server that stops sending must not hold the installer for ever.
+			curl -fL --retry 3 --connect-timeout 30 --speed-limit 1024 --speed-time 60 -o "$archive" "$CEF_URL" || die "CEF download failed"
 		else
-			wget -O "$archive" "$CEF_URL" || die "CEF download failed"
+			wget --timeout=60 -O "$archive" "$CEF_URL" || die "CEF download failed"
 		fi
 	fi
 	[ -f "$archive" ] || die "CEF archive not found: $archive"
@@ -213,7 +236,7 @@ install_cef() {
 	tar -xjf "$archive" -C "$work/cef" "$CEF_DIST/Release" "$CEF_DIST/Resources" \
 		"$CEF_DIST/LICENSE.txt" "$CEF_DIST/CREDITS.html" || die "cannot unpack $archive"
 	from=$work/cef/$CEF_DIST
-	mkdir -p "$(dirname "$cef_dir")"
+	own_dir "$(dirname "$cef_dir")"
 	chmod 0700 "$data_home/wallarium"
 	stage=$cef_dir.partial
 	rm -rf "$stage"
@@ -272,11 +295,12 @@ install_release() {
 	if [ -d "$release" ]; then
 		verify_release "$release" ||
 			die "$release exists but differs from this archive; run uninstall.sh or remove it by hand, then retry"
+		own_dir "$releases"
 		say "release $release_id already unpacked: $release"
 		return
 	fi
 	verify_release "$here" || die "the unpacked archive is damaged: unpack it again"
-	mkdir -p "$releases"
+	own_dir "$releases"
 	stage=$releases/.$release_id.partial
 	rm -rf "$stage"
 	mkdir -m 0755 "$stage"
@@ -297,6 +321,7 @@ launcher_release() {
 
 [ "$with_cef" = 0 ] || install_cef
 install_release
+own_dir "$bin_dir"
 previous=$(launcher_release)
 installer=$release/share/installer/package.py
 
@@ -347,7 +372,6 @@ set -- gui-install --release-dir "$release"
 [ "$start" = 1 ] || set -- "$@" --tray-autostart off --no-tray-restart
 "$python" -I -B "$installer" "$@" || die "gui-install failed"
 
-mkdir -p "$bin_dir"
 for name in $GUI_LINKS; do
 	link=$bin_dir/$name
 	if [ -e "$link" ] || [ -L "$link" ]; then
@@ -388,7 +412,12 @@ say "  launcher  $launcher"
 say "  unit      $config_home/systemd/user/$UNIT (not enabled)"
 if [ "$with_cef" = 1 ]; then say "  browser   $cef_dir"; else say "  browser   none (--no-cef): Web wallpapers are unavailable"; fi
 say "Start the service from your graphical session: wallarium-session start"
-say "  niri: spawn-at-startup \"wallarium-session\" \"start\" in the niri config starts it at login"
+case ":${XDG_CURRENT_DESKTOP:-}:" in
+*:niri:*) say "  at login, in the niri config: spawn-at-startup \"wallarium-session\" \"start\"" ;;
+*:Hyprland:*) say "  at login, in hyprland.lua: hl.on(\"hyprland.start\", function() hl.exec_cmd(\"wallarium-session session\") end)" ;;
+*:sway:*) say "  at login, in the Sway config: exec wallarium-session session" ;;
+*) say "  at login: https://github.com/wallarium/wallarium/blob/main/docs/user/install.md#start-with-your-session" ;;
+esac
 if [ -n "$gnome" ]; then
 	say "GNOME (49 or newer) needs the Wallarium extension, installed in $extension:"
 	[ "$gnome" = current ] || say "  log out and in, so that GNOME loads it"

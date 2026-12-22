@@ -133,9 +133,9 @@ Desktop support:
 | Desktop | Status |
 |---|---|
 | niri | Supported, tested every day. |
-| Hyprland, Sway | Should work (standard layer-shell); fullscreen and covered-window detection through their IPC. Not yet tested live. |
+| Hyprland, Sway | Supported; fullscreen and covered-window detection through their IPC. Tested with Hyprland 0.57 and Sway 1.12 in a virtual machine, not yet in daily use. |
 | KDE Plasma (Wayland) | Should work; fullscreen detection through a read-only KWin script. Tested in a nested session only. |
-| Other wlroots compositors | Should work; only fullscreen detection, no covered-window detection. |
+| Other wlroots compositors | Only fullscreen detection, no covered-window detection. Tested with labwc 0.20 in a virtual machine; others should work. |
 | Cinnamon, MATE, XFCE (X11) | Experimental. |
 | GNOME 49+ (Wayland) | Experimental, through the bundled [GNOME Shell extension](docs/user/install.md#gnome). Used as a real desktop only in a virtual machine with Ubuntu 26.04 and GNOME 50; the extension also passes an automated check on GNOME 49, 50 and 51. Not yet tested on real hardware. The overview and the lock screen show the GNOME background. |
 | macOS | **Coming soon.** The first build runs on a real Mac with a working tray; the wallpaper picker and process handling are still being finished. |
@@ -228,7 +228,8 @@ Pick the one that suits your desktop; the numbers above should help.
   [supported features](docs/user/features.md).
 - **Application wallpapers** (executables) are not supported and will not be.
 - **GNOME needs an extension.** It comes with Wallarium and needs GNOME 49 or newer. GNOME, Hyprland,
-  Sway and KDE should work but have not been tested on a real desktop yet; niri is the only desktop tested every day.
+  Sway and labwc were tested in a virtual machine only; KDE should work but has not been tested on a
+  real desktop yet. niri is the only desktop tested every day.
 - **Upgrades start clean.** A new version does not carry over the previous version's saved state if
   its format changed: the old file is kept aside as `*.old-v<N>` and you pick your wallpapers again.
 - **Rare service crashes on shutdown or resume** are known and under investigation; the service

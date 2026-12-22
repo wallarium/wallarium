@@ -571,6 +571,7 @@ fn desktop_signals_compositor_profile_is_visible_in_status() {
         probe_error: None,
         foreign_toplevel: false,
         window_tags: None,
+        lock_notify: false,
     }));
     assert_eq!(
         Signals::new(environment.clone()).compositor_status(),
@@ -583,6 +584,7 @@ fn desktop_signals_compositor_profile_is_visible_in_status() {
         probe_error: Some(wlr_platform::ProbeError::Timeout(Duration::from_secs(1))),
         foreign_toplevel: false,
         window_tags: None,
+        lock_notify: false,
     }));
     assert_eq!(
         Signals::new(environment).compositor_status(),
@@ -602,6 +604,7 @@ fn desktop_signals_x11_profile_is_visible_in_status_without_a_namespace() {
         probe_error: None,
         foreign_toplevel: false,
         window_tags: None,
+        lock_notify: false,
     }));
     assert_eq!(
         Signals::new(environment).compositor_status(),
@@ -910,7 +913,7 @@ fn desktop_signals_gnome_layout_comes_from_the_extension() {
 }
 
 #[test]
-fn desktop_signals_lock_is_locked_when_logind_or_the_screensaver_says_so() {
+fn desktop_signals_lock_is_locked_when_logind_or_the_desktop_says_so() {
     use Signal::{Known, Unavailable, Unknown};
     let snapshot = |locked, watch| session_lock::Snapshot {
         revision: 1,
@@ -954,12 +957,24 @@ fn desktop_signals_lock_is_locked_when_logind_or_the_screensaver_says_so() {
             Unavailable,
         ),
         (None, Some(snapshot(None, "no-bus")), Unavailable),
+        // Hyprland: hyprlock locks, nobody sets LockedHint.
+        (
+            Some(snapshot(Some(false), "logind")),
+            Some(snapshot(Some(true), "connected")),
+            Known(true),
+        ),
+        (
+            Some(snapshot(None, "no-session")),
+            Some(snapshot(None, "disconnected")),
+            Unknown,
+        ),
+        (None, Some(snapshot(None, "unavailable")), Unavailable),
     ];
-    for (logind, screensaver, expected) in cases {
+    for (logind, desktop, expected) in cases {
         assert_eq!(
-            lock_signal(logind, screensaver),
+            lock_signal(logind, desktop),
             expected,
-            "{logind:?} {screensaver:?}"
+            "{logind:?} {desktop:?}"
         );
     }
 }
@@ -971,7 +986,7 @@ fn desktop_signals_x11_session_also_watches_the_screensaver_for_the_lock() {
     let mut environment = Environment::none();
     environment.system_bus = Some((bus.path.clone(), "37".into()));
     // No session bus at that path: the screensaver watch reports no-bus.
-    environment.session_bus = Some(temp("session-bus").join("bus"));
+    environment.desktop_lock = Some(LockEndpoint::Screensaver(temp("session-bus").join("bus")));
     let mut signals = Signals::new(environment);
     let waker = crate::wake::Waker::new().unwrap();
     let wants = Wants {
@@ -986,14 +1001,14 @@ fn desktop_signals_x11_session_also_watches_the_screensaver_for_the_lock() {
         global(seen, Global::Locked) == Some(&Signal::Known(false))
     });
     let deadline = Instant::now() + Duration::from_secs(10);
-    while signals.lock_status()["screensaver"]["watch"] != "no-bus" {
+    while signals.lock_status()["desktop"]["watch"] != "no-bus" {
         assert!(Instant::now() < deadline, "{}", signals.lock_status());
         std::thread::sleep(Duration::from_millis(10));
     }
     assert_eq!(
         signals.lock_status(),
         json!({"locked":false,"watch":"logind",
-            "screensaver":{"active":null,"watch":"no-bus"}})
+            "desktop":{"source":"screensaver","locked":null,"watch":"no-bus"}})
     );
     bus.set_locked(true);
     poll_until(&mut signals, &mut policy, |seen| {
