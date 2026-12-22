@@ -890,6 +890,59 @@ fn a_crash_at_the_restart_limit_requires_recovery_for_the_limit() {
     assert_eq!(saved["A"]["recovery_required"]["code"], "restart-exhausted");
 }
 
+/// A blocked restart replaces only the doubt its own process left: one that
+/// another process owns is cleared or kept by that process.
+#[test]
+fn a_blocked_restart_leaves_the_requirement_of_another_owner() {
+    use crate::manager::{Output, PresentationCleanupBlocker, Ticket};
+    use wlr_control::protocol::ProblemCode;
+
+    const OTHER: Ticket = Ticket {
+        request: 7,
+        connection: 1,
+    };
+    let owners: [(&str, fn(&mut Output), ProblemCode); 4] = [
+        ("own process", |_| {}, ProblemCode::RestartBlocked),
+        (
+            "Shared member",
+            |output| output.group_cleanup_ticket = Some(OTHER),
+            ProblemCode::CleanupUnconfirmed,
+        ),
+        (
+            "superseded process",
+            |output| output.stale_cleanup_ticket = Some(OTHER),
+            ProblemCode::CleanupUnconfirmed,
+        ),
+        (
+            "displaced generation",
+            |output| {
+                output.presentation_cleanup =
+                    vec![PresentationCleanupBlocker::GroupRoot(OTHER.request)];
+            },
+            ProblemCode::CleanupUnconfirmed,
+        ),
+    ];
+    for (owner, record, expected) in owners {
+        let mut fixture = Fixture::new();
+        let assignment = fixture.assignment("A");
+        fixture.install(vec![assignment]);
+        let server = &mut fixture.server;
+        server.enabled.insert("A".into());
+        let intent = server.recovery.intents.get("A").copied().unwrap_or(0);
+        let mut blocked = episode(intent);
+        blocked.phase = RetryPhase::Blocked("test".into());
+        server.recovery.episodes.insert("A".into(), blocked);
+        server
+            .state
+            .cleanup_refused("A", ProblemCode::CleanupUnconfirmed, "doubt")
+            .unwrap();
+        record(server.state.outputs.get_mut("A").unwrap());
+        server.refuse_blocked_restart("A").unwrap();
+        let required = server.state.outputs["A"].recovery_required.as_ref();
+        assert_eq!(required.unwrap().code, expected, "{owner}");
+    }
+}
+
 /// A surviving browser is killed only after root reap and the force deadline.
 /// The kill write alone does not release the generation.
 #[cfg(target_os = "linux")]

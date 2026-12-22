@@ -4835,7 +4835,9 @@ fn a_rejected_crash_keeps_the_requirement_of_the_previous_assignment() {
         };
         let ticket = crashed_candidate(&mut fixture, &next, false);
         let server = &mut fixture.server;
-        // The rollback restored the previous requirement and its episode.
+        // The rejection ended the candidate and restored the previous
+        // requirement with its episode.
+        server.candidates.get_mut("A").unwrap().stage = Stage::Failed;
         server
             .state
             .cleanup_refused("A", ProblemCode::RestartExhausted, "gave up")
@@ -7485,6 +7487,7 @@ fn closed_recovery_worker_records_retirement_after_malformed_event() {
 }
 
 /// The only retirement receipt of `name`, from the diagnostics.
+#[cfg(target_os = "linux")]
 fn retirement_receipt(server: &Server, name: &str) -> Value {
     let status = server.recovery.status();
     let episode = status["episodes"]
