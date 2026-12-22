@@ -7549,6 +7549,21 @@ fn the_reason_of_a_crash_is_kept_whole() {
     assert_eq!(saved["failures"]["A"]["message"], reason);
 }
 
+/// `ContentError` shows its source in its own text and as its source.
+#[test]
+fn a_cause_is_told_once() {
+    let cause = std::io::Error::from_raw_os_error(2);
+    let error = anyhow::Error::new(wlr_content::ContentError::Io {
+        asset: "project directory".into(),
+        source: cause,
+    })
+    .context("wallpaper /w");
+    assert_eq!(
+        crate::manager::error_text(&error),
+        "wallpaper /w: project directory: No such file or directory (os error 2)"
+    );
+}
+
 #[test]
 fn a_cut_reason_ends_between_characters_with_a_mark() {
     assert_eq!(crate::manager::bounded_text("éé", 4), "éé");

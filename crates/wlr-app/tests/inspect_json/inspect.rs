@@ -261,7 +261,7 @@ fn cli_rejects_multiple_modes_or_shader_workers() {
 #[test]
 fn unreadable_project_is_an_error() {
     let error = inspect_project(Path::new("/nonexistent-wlr-inspect-json")).unwrap_err();
-    assert!(format!("{error:#}").contains("resolving selected local wallpaper"));
+    assert!(format!("{error:#}").contains("wallpaper /nonexistent-wlr-inspect-json"));
     let project = Project::new(json!({"type":"scene"}));
     assert!(inspect_project(&project.0).is_err());
 }

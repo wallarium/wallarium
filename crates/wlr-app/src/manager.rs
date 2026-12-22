@@ -63,6 +63,23 @@ pub(crate) fn bounded_text(text: &str, bytes: usize) -> String {
     format!("{}{CUT}", &text[..end])
 }
 
+/// `error` with its causes, outermost first. A cause that the text before it
+/// already ends with is not repeated: an error type may show its source both
+/// in its own text and as its source.
+pub(crate) fn error_text(error: &anyhow::Error) -> String {
+    let mut text = String::new();
+    for cause in error.chain() {
+        let cause = cause.to_string();
+        if text.is_empty() {
+            text = cause;
+        } else if !text.ends_with(&cause) {
+            text.push_str(": ");
+            text.push_str(&cause);
+        }
+    }
+    text
+}
+
 const PREPARE_LIMIT: Duration = Duration::from_secs(30);
 
 /// What a worker runs between `preparing-content` and its result. The
@@ -2782,7 +2799,7 @@ impl WorkerControl {
 }
 
 fn bounded_error(error: &anyhow::Error) -> String {
-    wire_reason(&format!("{error:#}"))
+    wire_reason(&error_text(error))
 }
 
 /// The reason a worker reports for its failure: complete up to this limit,

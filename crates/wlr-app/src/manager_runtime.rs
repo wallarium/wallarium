@@ -3400,7 +3400,7 @@ fn publish_runtime_link(socket: &Path) -> Option<wlr_control::discovery::Publish
 }
 
 fn bounded(error: &anyhow::Error) -> String {
-    bounded_reason(&format!("{error:#}"))
+    bounded_reason(&crate::manager::error_text(error))
 }
 
 fn bounded_reason(reason: &str) -> String {
@@ -4898,7 +4898,7 @@ impl Server {
         let resolved = crate::project_selection::resolve_assignment(assignment).context(
             control::Refusal::new(
                 ErrorCode::PreflightFailed,
-                "manager selected project preflight",
+                "cannot open the selected project",
             ),
         )?;
         let metadata = resolved.project();

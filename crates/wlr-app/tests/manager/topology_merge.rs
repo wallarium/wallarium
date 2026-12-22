@@ -554,7 +554,9 @@ fn restore_starts_the_outputs_next_to_a_missing_wallpaper() {
         let failure = server.state.outputs["C"].last_failure.as_ref().unwrap();
         assert_eq!(failure.code, ProblemCode::RestoreFailed);
         let message = failure.message.as_deref().unwrap();
-        assert!(message.contains("No such file"), "{message}");
+        assert_eq!(message.matches("No such file").count(), 1, "{message}");
+        let path = removed.display().to_string();
+        assert!(message.contains(&path), "{message}");
         assert!(server.state.outputs["C"].recovery_required.is_none());
         assert!(!server.candidates.contains_key("C"));
         assert!(server.last_error.is_none());
