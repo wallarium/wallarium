@@ -113,5 +113,10 @@ rm -rf "$work/cef"
 # As makepkg does: upstream leaves 1 GiB of debug information in, and the engine refuses a runtime
 # file above 512 MiB.
 strip --strip-unneeded "$work"/cef-stage/usr/lib/wallarium/cef158/*.so
+# The manager admits only the build with this ID.
+id=$(readelf -n "$work/cef-stage/usr/lib/wallarium/cef158/libcef.so" | sed -n 's/^ *Build ID: //p')
+expected=$(sed -n '/^const BUILD_ID/,/^];/p' /src/crates/wlr-app/src/manager_cef_runtime.rs |
+	grep -o '0x[0-9a-f]\{2\}' | sed 's/^0x//' | tr -d '\n')
+[ "$id" = "$expected" ] || { echo "libcef.so has build ID $id, manager_cef_runtime.rs expects $expected" >&2; exit 1; }
 make_deb wallarium-cef158 "$work/cef-stage" "$version"
 make_rpm wallarium-cef158 "$work/cef-stage" "$version"

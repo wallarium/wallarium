@@ -26,7 +26,8 @@ UNIT = "wallarium.service"
 LAUNCHER = "wallarium-session"
 LAUNCHER_TEMPLATE = "wallarium-session.in"
 RELEASE_TEMPLATES = "share/systemd"
-CHECKOUT_DIST = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "dist/systemd")
+CHECKOUT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+CHECKOUT_DIST = os.path.join(CHECKOUT, "dist/systemd")
 ENGINE_BINARIES = ("wallarium", "wlr-cef-helper", "wlr-shader-worker", "wlr-script-worker", "wlr-video-hwdec")
 GUI_BINARIES = ("wallarium-picker", "wallarium-tray")
 RELEASE_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._+-]{0,127}")
@@ -392,6 +393,17 @@ def check_release(release):
         pkg.check_elf(release + "/bin/" + name, "release binary")
 
 
+def cef_version(checkout):
+    """The CEF release the engine of this checkout works with, as its install.sh names it.
+
+    A release records it, and a later install.sh keeps that runtime while the release stays.
+    """
+    script, _ = read(os.path.join(checkout, "packaging/linux/install.sh"), "install.sh", absent=False)
+    found = re.findall(r"^CEF_VERSION=([0-9.]+)$", script.decode("utf-8"), re.M)
+    require(len(found) == 1, "packaging/linux/install.sh: expected one CEF_VERSION= line")
+    return found[0]
+
+
 def assemble_release(target_dir, release, licenses_from, out, templates):
     """Copy binaries from target/release and systemd templates into a new release."""
     require(not os.path.lexists(release), f"release already exists (releases are immutable): {release}")
@@ -411,7 +423,7 @@ def assemble_release(target_dir, release, licenses_from, out, templates):
         pkg.atomic_write(f"{staging}/{RELEASE_TEMPLATES}/{name}", data, 0o644)
     if licenses_from and os.path.isdir(licenses_from + "/licenses"):
         shutil.copytree(licenses_from + "/licenses", staging + "/licenses", symlinks=False)
-    info = {"release": os.path.basename(release),
+    info = {"release": os.path.basename(release), "cef": cef_version(CHECKOUT),
             "assembled": time.strftime("%Y-%m-%dT%H:%M:%S%z"), "sha256": digests}
     pkg.atomic_write(staging + "/release-info.json", pkg.encode(info), 0o644)
     os.rename(staging, release)
@@ -625,7 +637,7 @@ def switch_release(loc, release, engine, files, systemd, out, watch, sleep, proc
             log(out, f"aborted: {reason}")
             return {"status": "aborted", "release": release, "reason": reason}
         if result not in ("success", ""):
-            # The manager refuses an orderly stop when it cannot prove its cleanup; up to 0.1.0 also while
+            # The manager refuses an orderly stop when it cannot prove its cleanup; before 0.1.0 also while
             # a wallpaper needed recovery. systemd has ended every process of the unit all the same, so
             # the old release is out of the way.
             log(out, f"note: the old release did not stop cleanly (result {result}); it is stopped, going on")
