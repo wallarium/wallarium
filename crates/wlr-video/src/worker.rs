@@ -1649,6 +1649,9 @@ fn run_owned_decode(
                         }
                         if !published {
                             published = true;
+                            if let Some(interface) = decoder.metadata.interface() {
+                                eprintln!("video-decode interface={}", interface.token());
+                            }
                             if let Some(status) = queue
                                 .state
                                 .lock()

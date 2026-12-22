@@ -1,14 +1,16 @@
 //! Host-owned GPU slots for CEF accelerated paint.
 
-use std::os::fd::BorrowedFd;
+use std::{os::fd::BorrowedFd, time::Duration};
 
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
 
 use super::{
-    DmabufPlane, GPU_WAIT, ImportCache, ImportedPlane, duplicate,
+    DmabufPlane, ImportCache, ImportedPlane, duplicate,
     web_image::{ImportedWebImage, WebImageSource, WebImageSupport},
 };
 use crate::{Gpu, MAX_TEXTURE_SIDE, RenderError, preparation};
+
+const GPU_WAIT: Duration = Duration::from_millis(250);
 
 /// Two outstanding publications plus the producer's pending and held paints.
 pub const WEB_GPU_SLOTS: usize = 4;
@@ -128,13 +130,13 @@ impl WebGpuSlots {
             self.extent = Some(frame.extent);
         }
         self.imports.begin_frame();
-        let import = self.imports.import(source.key(frame)?, |_| {
+        let import = self.imports.import(source.key(frame)?, |key| {
             preparation::checked(gpu, "Web BGRA DMA-BUF import", || {
                 Ok(ImportedPlane {
                     // SAFETY: The caller holds the callback lease, we observed
                     // POLLIN on the DMA-BUF, and the source passed this device's
                     // support.
-                    image: unsafe { ImportedWebImage::import(&gpu.device, &source)? },
+                    image: unsafe { ImportedWebImage::import(&gpu.device, &source, key)? },
                     _fd: duplicate(frame.plane.fd)?,
                 })
             })

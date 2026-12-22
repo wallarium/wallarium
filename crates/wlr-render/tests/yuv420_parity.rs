@@ -64,8 +64,8 @@ impl Row {
             Yuv420Format::P010 => "format=yuv420p10le,",
         };
         format!(
-            "{prefix}colorspace=ispace={}:itrc={}:iprimaries={}:irange={}:all=bt709:trc=srgb:range=pc:format=yuv444p,scale=in_color_matrix=bt709:in_range=full:out_range=full,format=rgba",
-            self.space, self.trc, self.primaries, self.range
+            "{prefix}colorspace=ispace={}:itrc={}:iprimaries={}:irange={}:all=bt709:trc={}:range=pc:format=yuv444p,scale=in_color_matrix=bt709:in_range=full:out_range=full,format=rgba",
+            self.space, self.trc, self.primaries, self.range, self.trc
         )
     }
 }

@@ -185,7 +185,10 @@ impl SceneProducer {
             .transpose()
             .map_err(|error| RenderError::Initialization(error.to_string()))?;
         let mut sounds = sound
-            .map(|(options, group)| crate::scene_audio::SceneSounds::new(scene, options, group))
+            .map(|(options, group)| {
+                let cancel = wlr_video::PrepareCancel::new();
+                crate::scene_audio::SceneSounds::new(scene, options, group, cancel)
+            })
             .transpose()
             .map_err(|error| RenderError::Initialization(error.to_string()))?
             .flatten();

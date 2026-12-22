@@ -6208,6 +6208,7 @@ impl Server {
         let mut deferred: Result<()> = Ok(());
         let names: Vec<_> = self.active.keys().cloned().collect();
         for name in names {
+            self.keep_showing_worker(&name);
             let Some(mut worker) = self.active.remove(&name) else {
                 continue;
             };
@@ -6685,6 +6686,22 @@ impl Server {
         }
         self.quarantine = retained;
         crate::web::finish(deferred, self.poll_owned_recovery_saved())
+    }
+
+    /// A command gives its output a new intent before it is known whether
+    /// that needs another process. When the running worker alone shows what
+    /// the output wants (the change was rejected or taken back, or was
+    /// applied live), the intent is that worker's: its crash is restarted
+    /// (decision `manager/kept-process-holds-the-intent`).
+    fn keep_showing_worker(&mut self, name: &str) {
+        let Some(ticket) = self.active.get(name).map(|worker| worker.ticket) else {
+            return;
+        };
+        if self.recovery.holds_earlier_intent(ticket)
+            && self.independent_shows_wanted_assignment(name, ticket)
+        {
+            self.recovery.keep_for_current_intent(ticket);
+        }
     }
 
     /// The active worker on `name` left `active` for good after its exit,

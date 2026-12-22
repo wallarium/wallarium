@@ -505,12 +505,16 @@ impl Decoder {
         command.args(
             hw::protocol::Arguments {
                 node: tools::vaapi_node()?.to_path_buf(),
+                interfaces: tools::decode_interfaces()?,
                 max_held,
                 seek_ns: seek,
                 loop_ticks: looping.map(|period| period.ticks),
             }
             .to_args(),
         );
+        // NVIDIA's VA-API driver decodes through CUDA, which otherwise keeps the
+        // GPU at its highest clocks while a decoder is open.
+        command.env("CUDA_DISABLE_PERF_BOOST", "1");
         Ok(command)
     }
 

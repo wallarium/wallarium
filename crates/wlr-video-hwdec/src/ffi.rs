@@ -13,7 +13,7 @@ use std::marker::PhantomData;
 use std::os::fd::{BorrowedFd, RawFd};
 use std::path::Path;
 
-use wlr_video::Yuv420Format;
+use wlr_video::{Yuv420Format, hw::protocol::Interface};
 
 /// Shim result codes (`enum` at the top of `shim.c`).
 const OK: i32 = 0;
@@ -24,6 +24,14 @@ const ERR_LAYOUT: i32 = -6;
 /// Shim frame formats (`WLR_HW_NV12`, `WLR_HW_P010` in `shim.c`).
 const FORMAT_NV12: u32 = 0;
 const FORMAT_P010: u32 = 1;
+
+/// `WLR_HW_VAAPI` and `WLR_HW_VULKAN` in `shim.c`.
+fn interface_code(interface: Interface) -> i32 {
+    match interface {
+        Interface::Vaapi => 0,
+        Interface::VulkanVideo => 1,
+    }
+}
 
 #[repr(C)]
 struct WlrHwInfo {
@@ -63,6 +71,7 @@ struct Shim {
         path: *const c_char,
         formats: *const c_char,
         render_node: *const c_char,
+        interface: i32,
         extra_frames: i32,
         out: *mut *mut WlrHwDecoder,
         info: *mut WlrHwInfo,
@@ -212,6 +221,7 @@ impl HwDecoder {
         input: &str,
         formats: &str,
         render_node: &Path,
+        interface: Interface,
         extra_frames: i32,
     ) -> Result<(Self, StreamInfo), ShimError> {
         let c = |text: &str| CString::new(text).map_err(|_| ShimError::Other(-1));
@@ -234,6 +244,7 @@ impl HwDecoder {
                 input.as_ptr(),
                 formats.as_ptr(),
                 node.as_ptr(),
+                interface_code(interface),
                 extra_frames,
                 &raw mut raw,
                 &raw mut info,
@@ -365,6 +376,41 @@ mod tests {
         clip
     }
 
+    /// FFmpeg offers MPEG-4 through VA-API whether or not the driver decodes it
+    /// and finds out only while setting the hardware up. That refusal must be the
+    /// codec's, so that the next interface is tried, not a decoding fault.
+    #[test]
+    #[ignore = "requires FFmpeg with libx264 and VA-API H.264 decode"]
+    fn refused_hardware_setup_is_an_unsupported_codec() {
+        let node = wlr_host_env::drm::select_render_node()
+            .expect("selecting a DRM render node for the VA-API test")
+            .expect("the VA-API test requires a DRM render node");
+        let clip = File::from(memfd_create("wlr-video-mpeg4", MemfdFlags::CLOEXEC).unwrap());
+        let encoded = Command::new("/usr/bin/ffmpeg")
+            .args(["-nostdin", "-loglevel", "error", "-f", "lavfi", "-i"])
+            .args(["testsrc2=s=640x360:r=30:d=0.1", "-c:v", "mpeg4"])
+            .args(["-f", "matroska", "-y", "/proc/self/fd/1"])
+            .stdout(Stdio::from(clip.try_clone().unwrap()))
+            .status()
+            .unwrap();
+        assert!(encoded.success());
+        let path = format!("/proc/self/fd/{}", clip.as_raw_fd());
+        let ffmpeg = Ffmpeg::load().expect("loading the system FFmpeg libraries");
+        let first = HwDecoder::open(
+            ffmpeg,
+            &path,
+            wlr_video::hw::FORMATS,
+            &node,
+            super::Interface::Vaapi,
+            1,
+        )
+        .and_then(|(mut decoder, _)| decoder.next().map(|frame| frame.is_some()));
+        assert!(
+            matches!(first, Ok(true) | Err(super::ShimError::Codec)),
+            "{first:?}"
+        );
+    }
+
     #[test]
     #[ignore = "requires FFmpeg with libx264 and VA-API H.264 decode"]
     fn vaapi_and_cpu_decode_first_video_track_even_when_second_is_default() {
@@ -374,13 +420,20 @@ mod tests {
         let clip = two_color_tracks();
         let path = format!("/proc/self/fd/{}", clip.as_raw_fd());
         let ffmpeg = Ffmpeg::load().expect("loading the system FFmpeg libraries");
-        let (mut hw, _) = HwDecoder::open(ffmpeg, &path, wlr_video::hw::FORMATS, &node, 1)
-            .unwrap_or_else(|error| {
-                panic!(
-                    "opening the VA-API decoder on {}: {error:?}",
-                    node.display()
-                )
-            });
+        let (mut hw, _) = HwDecoder::open(
+            ffmpeg,
+            &path,
+            wlr_video::hw::FORMATS,
+            &node,
+            super::Interface::Vaapi,
+            1,
+        )
+        .unwrap_or_else(|error| {
+            panic!(
+                "opening the VA-API decoder on {}: {error:?}",
+                node.display()
+            )
+        });
         let id = hw
             .next()
             .expect("decoding the first H.264 frame with VA-API")

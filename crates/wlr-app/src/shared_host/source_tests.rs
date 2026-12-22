@@ -849,31 +849,19 @@ fn a_frame_does_not_repeat_a_recent_service() {
 fn one_participant_services_each_deadline() {
     let interval = 10 * MS;
     let started = Instant::now();
-    let clock = Mutex::new(ServiceClock::new(started));
-    let services = AtomicU64::new(0);
-    let run = 200 * MS;
-    std::thread::scope(|scope| {
-        for _ in 0..2 {
-            scope.spawn(|| {
-                while started.elapsed() < run {
-                    let now = Instant::now();
-                    let mut clock = clock.lock().expect("clock");
-                    if clock.due(now) {
-                        clock.serviced(now, interval);
-                        services.fetch_add(1, Ordering::Relaxed);
-                    }
-                    drop(clock);
-                    std::thread::yield_now();
-                }
-            });
+    let mut clock = ServiceClock::new(started);
+    let mut services = Vec::new();
+    for elapsed in (0..=200).map(|ms| ms * MS) {
+        // Both reach the source at the same time, one after the other.
+        for participant in 0..2 {
+            if clock.due(started + elapsed) {
+                clock.serviced(started + elapsed, interval);
+                services.push((participant, elapsed));
+            }
         }
-    });
-    let services = services.load(Ordering::Relaxed);
-    let deadlines = (run.as_millis() / interval.as_millis()) as u64 + 1;
-    assert!(
-        (deadlines - 2..=deadlines).contains(&services),
-        "{services} services for {deadlines} deadlines"
-    );
+    }
+    let deadlines: Vec<_> = (0..=20).map(|index| (0, index * interval)).collect();
+    assert_eq!(services, deadlines, "(participant, time) of each service");
 }
 
 /// Only a change other outputs must show wakes them: a static source's change

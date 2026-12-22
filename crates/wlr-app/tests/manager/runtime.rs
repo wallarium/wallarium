@@ -4865,6 +4865,152 @@ fn a_rejected_crash_keeps_the_requirement_of_the_previous_assignment() {
     }
 }
 
+/// `assignment` shows from an active worker that holds a removable scope.
+#[cfg(target_os = "linux")]
+fn showing_scene(fixture: &mut Fixture, assignment: &Assignment) -> Ticket {
+    let output = &assignment.output;
+    let (mut worker, peer) = fixture.failing_worker(output);
+    std::mem::forget(peer); // An open control channel, like a live worker.
+    let server = &mut fixture.server;
+    let ticket = prepare_independent_ticket(server, assignment.clone());
+    let state = &mut server.state;
+    state.activated(output, ticket, Instant::now()).unwrap();
+    state.retired_old(output, ticket).unwrap();
+    state.committed(output, ticket).unwrap();
+    worker.ticket = ticket;
+    worker.sequence = ticket.connection;
+    server
+        .recovery
+        .test_hold_removable_generation(output, ticket, &fixture.root);
+    server.active.insert(output.clone(), worker);
+    ticket
+}
+
+/// Polls until the generation of `ticket` is gone.
+#[cfg(target_os = "linux")]
+fn poll_until_released(server: &mut Server, ticket: Ticket) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while server.recovery.has_generation(ticket.request) {
+        assert!(Instant::now() < deadline, "the generation did not retire");
+        server.poll().unwrap();
+        thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// How a change of the output ended with the previous wallpaper still showing.
+#[cfg(target_os = "linux")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum KeptBy {
+    /// The new wallpaper crashed before its first frame and was rolled back.
+    Rejection,
+    /// The user chose the previous wallpaper again before the new one showed.
+    Return,
+    /// The change needed no new process, as one of the sound alone.
+    LiveChange,
+}
+
+/// The wallpaper that keeps showing after a change is again the one of the
+/// output: its later crash is restarted, and the crash of the other one asks
+/// for nothing.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_wallpaper_kept_after_a_change_restarts_after_its_crash() {
+    use wlr_control::protocol::ProblemCode;
+
+    for kept in [KeptBy::Rejection, KeptBy::Return, KeptBy::LiveChange] {
+        let mut fixture = Fixture::new();
+        let shown = fixture.scene_assignment("A");
+        let next = Assignment {
+            output: "A".into(),
+            ..fixture.scene_assignment("next")
+        };
+        fixture.install(vec![shown.clone()]);
+        fixture.server.enabled.insert("A".into());
+        let running = showing_scene(&mut fixture, &shown);
+
+        fixture.server.recovery.change_intent("A").unwrap();
+        if kept != KeptBy::LiveChange {
+            let server = &mut fixture.server;
+            let (previous, enabled) = (server.desired_edit(), server.enabled.clone());
+            server.desired.insert("A".into(), next.clone());
+            server.persist(None, true).unwrap();
+            server.arm_rejections(&previous, &enabled, &["A".to_owned()].into());
+            let candidate = crashed_candidate(&mut fixture, &next, false);
+            let server = &mut fixture.server;
+            if kept == KeptBy::Return {
+                server.desired.insert("A".into(), shown.clone());
+                server.persist(None, true).unwrap();
+                server.retire_stale_output_candidate("A");
+            }
+            poll_until_released(server, candidate);
+        }
+        let server = &mut fixture.server;
+        server.poll().unwrap();
+        assert_eq!(server.desired["A"], shown, "{kept:?}");
+        assert_eq!(server.active["A"].stage, Stage::Active, "{kept:?}");
+        assert!(
+            server.state.outputs["A"]
+                .recovery_required
+                .as_ref()
+                .is_none_or(|required| required.code != ProblemCode::RestartBlocked),
+            "{kept:?}: the showing wallpaper is not blocked"
+        );
+
+        let worker = server.active.get_mut("A").unwrap();
+        worker.owned.request_stop().unwrap();
+        revision_wait_unobserved(worker);
+        poll_until_released(server, running);
+        assert!(
+            server.recovery.awaiting_retry("A"),
+            "{kept:?}: {}",
+            server.recovery.status()
+        );
+        assert!(
+            server
+                .recovery
+                .retry_due("A", Instant::now() + Duration::from_secs(60), true),
+            "{kept:?}"
+        );
+    }
+}
+
+/// While another wallpaper prepares, the output's intent is the new one's:
+/// the showing one is on its way out, and its crash is not restarted.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_wallpaper_being_replaced_is_not_restarted() {
+    let mut fixture = Fixture::new();
+    let shown = fixture.scene_assignment("A");
+    let next = Assignment {
+        output: "A".into(),
+        ..fixture.scene_assignment("next")
+    };
+    fixture.install(vec![shown.clone()]);
+    fixture.server.enabled.insert("A".into());
+    let running = showing_scene(&mut fixture, &shown);
+    let (mut candidate, _peer) = fixture.cpu_worker("A");
+    let server = &mut fixture.server;
+    server.recovery.change_intent("A").unwrap();
+    server.desired.insert("A".into(), next.clone());
+    server.persist(None, true).unwrap();
+    candidate.ticket = server.state.begin(next, Instant::now()).unwrap();
+    candidate.stage = Stage::Preparing;
+    let preparing = candidate.ticket;
+    server
+        .recovery
+        .test_hold_removable_generation("A", preparing, &fixture.root);
+    server.candidates.insert("A".into(), candidate);
+    server.poll().unwrap();
+    assert!(!server.recovery.superseded(preparing));
+    assert!(server.recovery.holds_earlier_intent(running));
+
+    let worker = server.active.get_mut("A").unwrap();
+    worker.owned.request_stop().unwrap();
+    revision_wait_unobserved(worker);
+    poll_until_released(server, running);
+    assert!(!server.recovery.retry_pending("A"));
+}
+
 /// The final SIGTERM write carries a recovery requirement recorded before
 /// the stop, even if it was set after the last Store write.
 #[test]

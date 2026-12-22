@@ -30,6 +30,8 @@ pub const RESERVED: usize = 4;
 #[derive(Debug, PartialEq, Eq)]
 pub struct Arguments {
     pub node: PathBuf,
+    /// Driver interfaces to try until one gives a frame, best first.
+    pub interfaces: Vec<Interface>,
     /// How many frames the helper may hold before waiting for a release.
     pub max_held: usize,
     /// Absolute source PTS (ns) of the first frame to publish.
@@ -43,6 +45,13 @@ impl Arguments {
         let mut args = vec![
             "--node".into(),
             self.node.clone().into_os_string(),
+            "--interfaces".into(),
+            self.interfaces
+                .iter()
+                .map(|interface| interface.token())
+                .collect::<Vec<_>>()
+                .join(",")
+                .into(),
             "--max-held".into(),
             self.max_held.to_string().into(),
         ];
@@ -57,6 +66,7 @@ impl Arguments {
 
     pub fn parse(mut args: impl Iterator<Item = OsString>) -> Result<Self, String> {
         let mut node = None;
+        let mut interfaces = None;
         let mut max_held = None;
         let mut seek_ns = None;
         let mut loop_ticks = None;
@@ -72,6 +82,14 @@ impl Arguments {
             };
             match flag.to_str() {
                 Some("--node") => node = Some(PathBuf::from(value)),
+                Some("--interfaces") => {
+                    interfaces = Some(
+                        value
+                            .to_str()
+                            .and_then(|list| list.split(',').map(Interface::from_token).collect())
+                            .ok_or("--interfaces: unknown decode interface")?,
+                    );
+                }
                 Some("--max-held") => {
                     let held = usize::try_from(number(&value)?)
                         .ok()
@@ -91,10 +109,45 @@ impl Arguments {
         }
         Ok(Self {
             node: node.ok_or("--node is required")?,
+            interfaces: interfaces.ok_or("--interfaces is required")?,
             max_held: max_held.ok_or("--max-held is required")?,
             seek_ns,
             loop_ticks,
         })
+    }
+}
+
+/// The driver interface the helper decodes through, named by its
+/// `#interface 0:` header line (decision `video/nvidia-vulkan-video`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Interface {
+    Vaapi,
+    VulkanVideo,
+}
+
+impl Interface {
+    /// The interfaces of a kernel driver, best first. The NVIDIA driver has no
+    /// VA-API of its own, only a translation to CUDA with a copy of every
+    /// frame: Vulkan Video is its native interface.
+    pub(crate) fn of_driver(driver: &str) -> Vec<Self> {
+        match driver {
+            "nvidia" => vec![Self::VulkanVideo, Self::Vaapi],
+            _ => vec![Self::Vaapi],
+        }
+    }
+
+    /// Stable token of the header line and the journal.
+    pub fn token(self) -> &'static str {
+        match self {
+            Self::Vaapi => "vaapi",
+            Self::VulkanVideo => "vulkan-video",
+        }
+    }
+
+    pub(crate) fn from_token(token: &str) -> Option<Self> {
+        [Self::Vaapi, Self::VulkanVideo]
+            .into_iter()
+            .find(|interface| interface.token() == token)
     }
 }
 
@@ -243,6 +296,7 @@ mod tests {
     fn arguments_round_trip_and_refuse_malformed_input() {
         let arguments = Arguments {
             node: "/dev/dri/renderD128".into(),
+            interfaces: Interface::of_driver("nvidia"),
             max_held: 5,
             seek_ns: Some(-5),
             loop_ticks: Some(900_000),
@@ -253,10 +307,18 @@ mod tests {
         );
         assert!(Arguments::parse(std::iter::empty()).is_err());
         assert!(Arguments::parse(["--node".into()].into_iter()).is_err());
-        for (flag, value) in [("--seek-ns", "x"), ("--loop-ticks", "0"), ("--other", "1")] {
+        for (flag, value) in [
+            ("--seek-ns", "x"),
+            ("--loop-ticks", "0"),
+            ("--interfaces", "vaapi,nvdec"),
+            ("--interfaces", ""),
+            ("--other", "1"),
+        ] {
             let bad = [
                 "--node",
                 "/dev/dri/renderD128",
+                "--interfaces",
+                "vaapi",
                 "--max-held",
                 "5",
                 flag,
@@ -270,8 +332,19 @@ mod tests {
     }
 
     #[test]
+    fn only_the_nvidia_driver_starts_with_vulkan_video() {
+        assert_eq!(
+            Interface::of_driver("nvidia"),
+            [Interface::VulkanVideo, Interface::Vaapi]
+        );
+        for driver in ["i915", "xe", "amdgpu", "nouveau"] {
+            assert_eq!(Interface::of_driver(driver), [Interface::Vaapi]);
+        }
+    }
+
+    #[test]
     fn max_held_is_required_and_bounded() {
-        let node = ["--node", "/dev/dri/renderD128"];
+        let node = ["--node", "/dev/dri/renderD128", "--interfaces", "vaapi"];
         assert!(Arguments::parse(node.into_iter().map(OsString::from)).is_err());
         for max_held in [0, 1, MAX_HELD_LIMIT, MAX_HELD_LIMIT + 1] {
             let value = max_held.to_string();

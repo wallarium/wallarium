@@ -8,6 +8,7 @@ pkgbase = wallarium-git
 	license = GPL-3.0-or-later
 	makedepends = git
 	makedepends = cargo
+	makedepends = vulkan-headers
 	depends = libgcc
 	depends = glibc
 	depends = libpulse

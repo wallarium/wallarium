@@ -184,7 +184,7 @@ wallarium preview "$P" --assets "$A" $WORKERS \
 - `--pointer on|off` включает или выключает ввод мыши.
 - Веб-обоям нужны `--web-helper $BIN/wlr-cef-helper --web-runtime /path/to/cef158`; предпросмотр
   веб-обоев длится не больше 20 с.
-- Видео-обои декодируются на видеокарте (VA-API) с `--video-hwdec $BIN/wlr-video-hwdec`
+- Видео-обои декодируются на видеокарте с `--video-hwdec $BIN/wlr-video-hwdec`
   (`preview`, `background`); без него — на CPU. `capture` всегда декодирует на CPU.
 
 `wallarium background "$P" --monitor eDP-1 --forever` рисует обои на одном выходе без службы,
