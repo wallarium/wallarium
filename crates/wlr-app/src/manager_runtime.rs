@@ -4202,7 +4202,7 @@ impl Server {
     ) -> Result<()> {
         // Only restore_intent constructs this origin (decision
         // `manager/serve-starts-saved-intent`).
-        let (restore, startup_subset) = if let ManagerCommand::Apply {
+        let (restore, startup_subset, held) = if let ManagerCommand::Apply {
             config,
             origin: ApplyOrigin::Restore,
             ..
@@ -4223,11 +4223,17 @@ impl Server {
             };
             match decision {
                 service_recovery::StartupApply::Hold => return conn.finish(self),
-                service_recovery::StartupApply::Subset(enabled) => (true, Some(enabled)),
-                service_recovery::StartupApply::Ordinary => (true, None),
+                service_recovery::StartupApply::Subset(enabled) => {
+                    let held = self.held_at_restore(&enabled)?;
+                    (true, Some(enabled), held)
+                }
+                service_recovery::StartupApply::Ordinary => {
+                    let all = self.desired.keys().cloned().collect();
+                    (true, None, self.held_at_restore(&all)?)
+                }
             }
         } else {
-            (false, None)
+            (false, None, BTreeSet::new())
         };
         if matches!(command, ManagerCommand::Quiesce) {
             return self.accept_quiesce(conn, stop);
@@ -4352,6 +4358,7 @@ impl Server {
             stop,
             &command,
             startup_subset.as_ref(),
+            &held,
             blocked_sound_outputs,
         )? {
             return Ok(());
@@ -4422,9 +4429,7 @@ impl Server {
                     .as_ref()
                     .is_none_or(|enabled| enabled.contains(&assignment.output))
             })
-            // A saved independent recovery requirement holds that output's
-            // launch. Its assignment and enabled intent stay in the Store.
-            .filter(|assignment| !restore || !self.output_requires_recovery(&assignment.output))
+            .filter(|assignment| !held.contains(&assignment.output))
             .collect();
         if restore && assignments.is_empty() {
             return conn.finish(self);
@@ -4839,6 +4844,72 @@ impl Server {
         self.settle_transactions();
     }
 
+    /// Whether `assignment` can be shown here at all: its project and preset
+    /// resolve, the installation has the helpers of its kind, and it takes the
+    /// assignment's rate and placement. Independent of what runs now.
+    fn check_content(&self, assignment: &Assignment) -> Result<wlr_content::ProjectKind> {
+        let resolved = crate::project_selection::resolve_assignment(assignment).context(
+            control::Refusal::new(
+                ErrorCode::PreflightFailed,
+                "manager selected project preflight",
+            ),
+        )?;
+        let metadata = resolved.project();
+        // A rate the project cannot play is refused, never dropped or clamped
+        // (also when only the project changed and the rate was kept).
+        crate::playback_rate::check(assignment.rate(), metadata.kind()).map_err(|error| {
+            anyhow::Error::new(control::Refusal::new(
+                ErrorCode::InvalidRequest,
+                format!("output {}: {error}", assignment.output),
+            ))
+        })?;
+        // Scene and Web need the installation's helpers (decision `packaging/untrusted-path-type-unavailable`).
+        self.installation.check(metadata.kind()).map_err(|why| {
+            anyhow::Error::new(control::Refusal::new(
+                ErrorCode::PreflightFailed,
+                install::Installation::refusal(metadata.kind(), &why),
+            ))
+        })?;
+        // A placement the project cannot show is refused, never dropped
+        // (also when only the project changed and the placement was kept).
+        crate::placement::check(&assignment.fit, assignment.position, metadata.kind()).map_err(
+            |error| {
+                anyhow::Error::new(control::Refusal::new(
+                    ErrorCode::InvalidRequest,
+                    format!("output {}: {error}", assignment.output),
+                ))
+            },
+        )?;
+        Ok(metadata.kind())
+    }
+
+    /// The outputs among `enabled` whose launch the start-up restore holds:
+    /// one with a saved recovery requirement, and one whose wallpaper cannot
+    /// be shown now (an unsubscribed project, a preset without its base). The
+    /// latter gets its own failure. Every assignment and its enabled intent
+    /// stay in the Store, and the other outputs start (decision
+    /// `manager/restore-per-output`).
+    fn held_at_restore(&mut self, enabled: &BTreeSet<String>) -> Result<BTreeSet<String>> {
+        let mut held = BTreeSet::new();
+        for name in enabled {
+            if !self.output_requires_recovery(name) {
+                let Some(assignment) = self.desired.get(name) else {
+                    continue;
+                };
+                let Err(error) = self.check_content(assignment) else {
+                    continue;
+                };
+                let reason = bounded(&error);
+                eprintln!("manager output {name}: not started: {reason}");
+                self.state
+                    .failed(name, ProblemCode::RestoreFailed, &reason)?;
+                self.store_owed = true;
+            }
+            held.insert(name.clone());
+        }
+        Ok(held)
+    }
+
     /// Checks one independent assignment before an `apply`, `start` or
     /// `recover` offer: no incompatible launch or transaction holds the
     /// output, the project resolves for a background, and recovery is not
@@ -4890,38 +4961,7 @@ impl Server {
                 "output has a pending transaction; stop it before replacing"
             )
         );
-        let resolved = crate::project_selection::resolve_assignment(assignment).context(
-            control::Refusal::new(
-                ErrorCode::PreflightFailed,
-                "manager selected project preflight",
-            ),
-        )?;
-        let metadata = resolved.project();
-        // A rate the project cannot play is refused, never dropped or clamped
-        // (also when only the project changed and the rate was kept).
-        crate::playback_rate::check(assignment.rate(), metadata.kind()).map_err(|error| {
-            anyhow::Error::new(control::Refusal::new(
-                ErrorCode::InvalidRequest,
-                format!("output {}: {error}", assignment.output),
-            ))
-        })?;
-        // Scene and Web need the installation's helpers (decision `packaging/untrusted-path-type-unavailable`).
-        self.installation.check(metadata.kind()).map_err(|why| {
-            anyhow::Error::new(control::Refusal::new(
-                ErrorCode::PreflightFailed,
-                install::Installation::refusal(metadata.kind(), &why),
-            ))
-        })?;
-        // A placement the project cannot show is refused, never dropped
-        // (also when only the project changed and the placement was kept).
-        crate::placement::check(&assignment.fit, assignment.position, metadata.kind()).map_err(
-            |error| {
-                anyhow::Error::new(control::Refusal::new(
-                    ErrorCode::InvalidRequest,
-                    format!("output {}: {error}", assignment.output),
-                ))
-            },
-        )?;
+        let kind = self.check_content(assignment)?;
         // `renewed`: a new intent for the output, which clears its recovery
         // requirement like `recover` (`Server::commit_desired`).
         if activation != Activation::Recover && !renewed {
@@ -4936,7 +4976,7 @@ impl Server {
                     || (activation == Activation::Apply
                         && self.recovery.can_defer(&assignment.output)
                         && matches!(
-                            metadata.kind(),
+                            kind,
                             wlr_content::ProjectKind::Scene | wlr_content::ProjectKind::Video
                         ))
                     || self

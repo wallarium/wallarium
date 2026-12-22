@@ -1236,7 +1236,7 @@ Outputs с одинаковыми обоями manager может показыв
   | `restart-blocked` | Процесс падает до первого кадра, перезапуск повторил бы сбой (`restart.state: blocked`, или заблокированный автоперезапуск отдельного output, в том числе после единственной попытки при сбое после снятия прежних обоев): устранить причину и `recover` | `recovery` |
   | `audio-disabled-after-failures` | Звук обоев отказал слишком часто; картинка идёт без звука до apply, start, recover, других обоев или `set-wallpaper-audio`. Предупреждение: стадия не меняется, `wallpapers[].sound.state` — `disabled`. Код виден у каждого output с этими обоями | `last_failure`, `restart.reason` |
   | `audio-failed` | Звук отказал, и процесс показа без него продолжить не смог | `recovery`, `last_failure`, `restart.reason` |
-  | `restore-failed` | Восстановление сохранённого намерения при старте не удалось; manager работает и отвечает | `last_error` |
+  | `restore-failed` | Восстановление сохранённого намерения при старте не удалось; manager работает и отвечает. У output: его сохранённые обои сейчас нельзя показать (нет папки проекта или пресета, нет нужного helper); назначение сохраняется, остальные outputs запускаются | `last_error`, `last_failure` |
   | `desktop-policy-failed` | Применить политику рабочего стола не удалось | `last_error` |
   | `shutdown-incomplete` | При остановке manager не подтвердил завершение всех процессов | `last_error` |
   | `internal-error` | Внутренний сбой цикла manager (запись Store, опрос процесса); другие outputs продолжают работать | `last_error` |

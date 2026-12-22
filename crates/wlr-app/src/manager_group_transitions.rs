@@ -2604,6 +2604,7 @@ impl Server {
         stop: &wlr_platform::StopToken,
         command: &ManagerCommand,
         startup_subset: Option<&BTreeSet<String>>,
+        held: &BTreeSet<String>,
         blocked_sound_outputs: &BTreeSet<String>,
     ) -> Result<bool> {
         let selected = command.outputs();
@@ -2691,7 +2692,7 @@ impl Server {
             let launchable = (restore || !blocked_sound_outputs.is_empty()).then(|| {
                 enabled
                     .iter()
-                    .filter(|name| !restore || !self.output_requires_recovery(name))
+                    .filter(|name| !held.contains(*name))
                     .filter(|name| !blocked_sound_outputs.contains(*name))
                     .cloned()
                     .collect::<BTreeSet<_>>()

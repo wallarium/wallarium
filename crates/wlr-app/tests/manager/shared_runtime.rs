@@ -3507,8 +3507,8 @@ fn shared_execstop_quiesce_next_to_an_output_that_requires_recovery() {
             "five failures in a row; run recover",
         )
         .unwrap();
-    server.recovery.test_retired("C", Instant::now());
-    assert!(server.recovery.retry_pending("C"));
+    server.recovery.test_retired("D", Instant::now());
+    assert!(server.recovery.retry_pending("D"));
     server.launches.insert(Launch::Output("C".into()));
     server.last_error = Some(Problem::new(ProblemCode::RestoreFailed, "C did not start"));
     server.persist(None, true).unwrap();
