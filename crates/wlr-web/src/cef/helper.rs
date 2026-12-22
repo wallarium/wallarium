@@ -2569,9 +2569,13 @@ fn run_cef(arguments: &[String], abi_only: bool, browser_process: bool) -> Resul
         // GPU and differ in how frames reach the host (decision
         // `web/shm-frames-gpu-compositing`).
         let hardware = true;
-        let frames = crate::cef_gpu::BrowserProfile::select(accelerated, hardware).frames_label();
+        let profile = crate::cef_gpu::BrowserProfile::select(
+            crate::cef_gpu::Angle::of_launch(arguments),
+            hardware,
+        );
+        let (backend, frames) = (profile.backend_label(), profile.frames_label());
         diagnostic(format_args!(
-            "CEF hardware policy verified backend=angle-vulkan software_rasterizer=disabled compositing=gpu frames={frames} {}",
+            "CEF hardware policy verified backend={backend} software_rasterizer=disabled compositing=gpu frames={frames} {}",
             identity.label()
         ));
     }

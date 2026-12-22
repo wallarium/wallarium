@@ -768,7 +768,17 @@ fn accelerated_browser_entry_requires_exact_wayland_profile_and_path_switch() {
     assert!(validate(accelerated.clone()).is_err(), "missing path");
     accelerated.push(path.into());
     assert_eq!(validate(accelerated.clone()).unwrap(), Some(identity()));
+    let mut gl = args(&ACCELERATED_GL_FLAGS);
+    assert!(validate(gl.clone()).is_err(), "GL without the DMA-BUF path");
+    gl.push(path.into());
+    assert_eq!(validate(gl.clone()).unwrap(), Some(identity()));
+    assert_eq!(Angle::of_launch(&gl), Some(Angle::Gl));
+    assert_eq!(Angle::of_launch(&accelerated), Some(Angle::Vulkan));
+    assert_eq!(Angle::of_launch(&args(&HARDWARE_FLAGS)), None);
+    gl.push("--use-angle=vulkan".into());
+    assert!(validate(gl).is_err(), "two ANGLE backends");
     for flag in [
+        "--use-angle=gl-egl",
         "--disable-gpu-compositing",
         "--ozone-platform=headless",
         "--disable-gpu",
@@ -795,7 +805,7 @@ fn browser_profile_selects_flags_scope_and_frames() {
     use crate::sandbox::ScopeProfile;
     for (dmabuf_frames, hardware, profile, flags, scope, memory_max, arg, frames) in [
         (
-            false,
+            None,
             false,
             BrowserProfile::Cpu,
             CPU_FLAGS.as_slice(),
@@ -805,7 +815,7 @@ fn browser_profile_selects_flags_scope_and_frames() {
             "shared-memory",
         ),
         (
-            false,
+            None,
             true,
             BrowserProfile::GpuSharedMemory,
             HARDWARE_FLAGS.as_slice(),
@@ -815,9 +825,9 @@ fn browser_profile_selects_flags_scope_and_frames() {
             "shared-memory",
         ),
         (
-            true,
+            Some(Angle::Vulkan),
             false,
-            BrowserProfile::GpuDmabuf,
+            BrowserProfile::GpuDmabuf(Angle::Vulkan),
             ACCELERATED_FLAGS.as_slice(),
             ScopeProfile::GpuComposited,
             1792 * 1024 * 1024,
@@ -825,10 +835,20 @@ fn browser_profile_selects_flags_scope_and_frames() {
             "dmabuf",
         ),
         (
+            Some(Angle::Vulkan),
             true,
-            true,
-            BrowserProfile::GpuDmabuf,
+            BrowserProfile::GpuDmabuf(Angle::Vulkan),
             ACCELERATED_FLAGS.as_slice(),
+            ScopeProfile::GpuComposited,
+            1792 * 1024 * 1024,
+            "--wlr-scope-profile=gpu",
+            "dmabuf",
+        ),
+        (
+            Some(Angle::Gl),
+            true,
+            BrowserProfile::GpuDmabuf(Angle::Gl),
+            ACCELERATED_GL_FLAGS.as_slice(),
             ScopeProfile::GpuComposited,
             1792 * 1024 * 1024,
             "--wlr-scope-profile=gpu",
@@ -836,7 +856,7 @@ fn browser_profile_selects_flags_scope_and_frames() {
         ),
     ] {
         let selected = BrowserProfile::select(dmabuf_frames, hardware);
-        let case = format!("dmabuf_frames={dmabuf_frames} hardware={hardware}");
+        let case = format!("dmabuf_frames={dmabuf_frames:?} hardware={hardware}");
         assert_eq!(selected, profile, "{case}");
         assert_eq!(selected.flags(), flags, "{case}");
         assert_eq!(selected.scope(), scope, "{case}");
@@ -849,4 +869,41 @@ fn browser_profile_selects_flags_scope_and_frames() {
         assert_eq!(ScopeProfile::from_bootstrap_arg(arg), Some(scope), "{case}");
         assert_eq!(selected.frames_label(), frames, "{case}");
     }
+}
+
+#[test]
+fn the_gpu_is_listed_on_the_sandbox_pci_bus_by_a_link_to_its_bound_directory() {
+    let device = Path::new("/sys/devices/pci0000:20/0000:20:03.1/0000:26:00.0");
+    let mut command = Command::new("bwrap");
+    list_on_pci_bus(&mut command, device, "0000:26:00.0");
+    let args: Vec<_> = command
+        .get_args()
+        .map(|arg| arg.to_str().unwrap())
+        .collect();
+    assert_eq!(
+        args,
+        [
+            "--dir",
+            "/sys/bus/pci/devices",
+            "--symlink",
+            "/sys/devices/pci0000:20/0000:20:03.1/0000:26:00.0",
+            "/sys/bus/pci/devices/0000:26:00.0",
+        ]
+    );
+}
+
+#[test]
+fn angle_uses_gl_only_on_nvidia_with_its_egl_installed() {
+    let fixture = Fixture::new();
+    let egl = fixture.libraries.join("libEGL.so.1");
+    let vendor = fixture.libraries.join("libEGL_nvidia.so.0");
+    let choose = |nvidia| Angle::choose(&fixture.layout(), nvidia);
+    assert_eq!(choose(true), Angle::Vulkan, "no EGL");
+    std::fs::write(&egl, elf(true)).unwrap();
+    assert_eq!(choose(true), Angle::Vulkan, "no EGL of the driver");
+    std::fs::write(&vendor, elf(true)).unwrap();
+    assert_eq!(choose(true), Angle::Gl);
+    assert_eq!(choose(false), Angle::Vulkan, "another driver");
+    std::fs::write(&vendor, b"not an object").unwrap();
+    assert_eq!(choose(true), Angle::Vulkan, "an unusable library");
 }

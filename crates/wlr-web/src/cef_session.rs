@@ -34,7 +34,7 @@ pub use fixture::CefHelperFixture;
 use rustix::fs::OFlags;
 
 use crate::cef_caps::{self, ResourceCounts};
-use crate::cef_gpu::BrowserProfile;
+use crate::cef_gpu::{Angle, BrowserProfile};
 use crate::cef_gpu_frames::{self, CopyWorker, GpuFrameSink};
 use crate::cef_ipc::{self, HEADER_BYTES, Header, Kind, OwnedPaint};
 use crate::cef_scope_limits::{Budget, ScopeLimits, Usage, ViewCount};
@@ -1185,7 +1185,13 @@ impl CefInstance {
         writers: LaunchWriters,
     ) -> Result<LaunchCommand, WebError> {
         let accelerated = writers.gpu.is_some();
-        let profile = BrowserProfile::select(accelerated, config.hardware.is_some());
+        let profile = BrowserProfile::select(
+            accelerated.then(|| {
+                let hardware = config.hardware.as_deref();
+                hardware.map_or(Angle::Vulkan, |hardware| hardware.angle())
+            }),
+            config.hardware.is_some(),
+        );
         let scope_profile = profile.scope();
         // --disable-dev-shm-usage puts Chromium shared memory in /tmp. tmpfs pages
         // are charged to the scope's memory.max, which grows with the open views

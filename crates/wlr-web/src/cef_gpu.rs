@@ -17,6 +17,7 @@ use rustix::fs::{Mode, OFlags, ResolveFlags};
 const MAX_ICD: u64 = 64 * 1024;
 pub(crate) const EXPECTED_NODE: &str = "WLR_CEF_GPU_NODE";
 const ICD_DEST: &str = "/wlr-gpu/icd.json";
+const PCI_DEVICES: &str = "/sys/bus/pci/devices";
 /// WebGL, page raster and compositing on the GPU through ANGLE/Vulkan. Frames
 /// still reach the host through shared memory (OnPaint): this profile serves GPUs
 /// without the DMA-BUF frame path. Without GPU compositing Chromium rasterizes
@@ -28,12 +29,21 @@ pub(crate) const HARDWARE_FLAGS: [&str; 4] = [
     "--use-angle=vulkan",
     "--disable-software-rasterizer",
 ];
+/// The same with frames as DMA-BUF.
 pub(crate) const ACCELERATED_FLAGS: [&str; 4] = [
     "--ozone-platform=wayland",
     "--use-gl=angle",
     "--use-angle=vulkan",
     "--disable-software-rasterizer",
 ];
+/// [`ACCELERATED_FLAGS`] with ANGLE on the driver's GL ([`Angle::Gl`]).
+pub(crate) const ACCELERATED_GL_FLAGS: [&str; 4] = [
+    "--ozone-platform=wayland",
+    "--use-gl=angle",
+    ANGLE_GL,
+    "--disable-software-rasterizer",
+];
+const ANGLE_GL: &str = "--use-angle=gl-egl";
 pub(crate) const CPU_FLAGS: [&str; 5] = [
     "--ozone-platform=headless",
     "--disable-gpu",
@@ -41,6 +51,41 @@ pub(crate) const CPU_FLAGS: [&str; 5] = [
     "--use-gl=angle",
     "--use-angle=swiftshader",
 ];
+
+/// The driver interface under ANGLE on the DMA-BUF frame path (decision
+/// `web/angle-gl-on-nvidia`).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum Angle {
+    Vulkan,
+    /// EGL and OpenGL of NVIDIA's driver, whose Vulkan keeps the GPU at its highest
+    /// clock under a page the browser cannot draw at the full rate.
+    Gl,
+}
+
+impl Angle {
+    /// GL where it is measured to cost less, NVIDIA's own driver, and only with its
+    /// EGL installed: a missing or unusable library leaves Vulkan, not a refusal.
+    fn choose(layout: &Layout, nvidia: bool) -> Self {
+        let installed = |library| matches!(find_library(layout, library), Ok(Some(_)));
+        if nvidia && installed("libEGL.so.1") && installed("libEGL_nvidia.so.0") {
+            Self::Gl
+        } else {
+            Self::Vulkan
+        }
+    }
+
+    /// The interface of a DMA-BUF launch, by its flags; `None` for another launch.
+    pub(crate) fn of_launch(arguments: &[String]) -> Option<Self> {
+        let has = |flag: &str| arguments.iter().any(|argument| argument == flag);
+        has(crate::cef_gpu_frames::PATH_ARG).then(|| {
+            if has(ANGLE_GL) {
+                Self::Gl
+            } else {
+                Self::Vulkan
+            }
+        })
+    }
+}
 
 /// The one browser launch profile, chosen from whether the DMA-BUF frame path is
 /// configured and whether a hardware render node is admitted. Its launch flags,
@@ -52,14 +97,14 @@ pub(crate) enum BrowserProfile {
     /// GPU raster and composition; frames through shared memory.
     GpuSharedMemory,
     /// GPU raster and composition; frames exported as DMA-BUF.
-    GpuDmabuf,
+    GpuDmabuf(Angle),
 }
 
 impl BrowserProfile {
     /// The DMA-BUF frame path implies a hardware node and wins over shared memory.
-    pub(crate) fn select(dmabuf_frames: bool, hardware: bool) -> Self {
-        if dmabuf_frames {
-            Self::GpuDmabuf
+    pub(crate) fn select(dmabuf_frames: Option<Angle>, hardware: bool) -> Self {
+        if let Some(angle) = dmabuf_frames {
+            Self::GpuDmabuf(angle)
         } else if hardware {
             Self::GpuSharedMemory
         } else {
@@ -71,7 +116,8 @@ impl BrowserProfile {
         match self {
             Self::Cpu => &CPU_FLAGS,
             Self::GpuSharedMemory => &HARDWARE_FLAGS,
-            Self::GpuDmabuf => &ACCELERATED_FLAGS,
+            Self::GpuDmabuf(Angle::Vulkan) => &ACCELERATED_FLAGS,
+            Self::GpuDmabuf(Angle::Gl) => &ACCELERATED_GL_FLAGS,
         }
     }
 
@@ -81,7 +127,18 @@ impl BrowserProfile {
     pub(crate) fn scope(self) -> crate::sandbox::ScopeProfile {
         match self {
             Self::Cpu => crate::sandbox::ScopeProfile::SoftwareComposited,
-            Self::GpuSharedMemory | Self::GpuDmabuf => crate::sandbox::ScopeProfile::GpuComposited,
+            Self::GpuSharedMemory | Self::GpuDmabuf(_) => {
+                crate::sandbox::ScopeProfile::GpuComposited
+            }
+        }
+    }
+
+    /// ANGLE's backend, as named in the helper policy diagnostic.
+    pub(crate) fn backend_label(self) -> &'static str {
+        match self {
+            Self::Cpu => "angle-swiftshader",
+            Self::GpuSharedMemory | Self::GpuDmabuf(Angle::Vulkan) => "angle-vulkan",
+            Self::GpuDmabuf(Angle::Gl) => "angle-gl",
         }
     }
 
@@ -89,7 +146,7 @@ impl BrowserProfile {
     pub(crate) fn frames_label(self) -> &'static str {
         match self {
             Self::Cpu | Self::GpuSharedMemory => "shared-memory",
-            Self::GpuDmabuf => "dmabuf",
+            Self::GpuDmabuf(_) => "dmabuf",
         }
     }
 }
@@ -187,7 +244,10 @@ pub(crate) struct Hardware {
     identity: NodeIdentity,
     sysfs_parent: PathBuf,
     sysfs_render: PathBuf,
+    /// Name of the device on the PCI bus; `None` for a GPU that is not on it.
+    pci_address: Option<String>,
     nvidia: Option<nvidia::Nvidia>,
+    angle: Angle,
     description: String,
 }
 impl Hardware {
@@ -268,6 +328,7 @@ impl Hardware {
             &node.parent,
             node.pci.as_ref().map(|pci| pci.address.as_str()),
         )?;
+        let angle = Angle::choose(layout, nvidia.is_some());
         let pci = display_pci(&node).map_or_else(|_| "non-PCI".to_owned(), |pci| pci.to_string());
         let description = format!(
             "{} {pci} ICD {} driver {} loader {}",
@@ -284,13 +345,19 @@ impl Hardware {
             identity,
             sysfs_parent: node.parent,
             sysfs_render: node.render,
+            pci_address: node.pci.map(|pci| pci.address),
             nvidia,
+            angle,
             description,
         })
     }
     /// Chosen node, GPU identity, ICD, driver and loader, for diagnostics.
     pub(crate) fn description(&self) -> &str {
         &self.description
+    }
+    /// The interface ANGLE uses on the DMA-BUF frame path of this GPU.
+    pub(crate) fn angle(&self) -> Angle {
+        self.angle
     }
     /// The render node the browser is confined to.
     pub(crate) fn render_node(&self) -> PathBuf {
@@ -330,6 +397,12 @@ impl Hardware {
             .arg("--symlink")
             .arg(&self.sysfs_render)
             .arg(Path::new("/sys/class/drm").join(self.identity.name()));
+        // Other drivers were measured without it and keep Chromium's view of them.
+        if self.angle == Angle::Gl
+            && let Some(address) = &self.pci_address
+        {
+            list_on_pci_bus(command, &self.sysfs_parent, address);
+        }
         command
             .args(["--dir", "/wlr-gpu", "--ro-bind-data"])
             .arg(icd.as_raw_fd().to_string())
@@ -343,6 +416,17 @@ impl Hardware {
         // inode reuse, but only the early helper guard verifies the mounted node.
         Ok(files)
     }
+}
+
+/// Lists the GPU on the sandbox's PCI bus, where Chromium looks for its vendor:
+/// without it no workaround or exception of its GPU lists applies. The link leads to
+/// the `device` directory, which is bound already, and shows nothing else (decision
+/// `web/angle-gl-on-nvidia`).
+fn list_on_pci_bus(command: &mut Command, device: &Path, address: &str) {
+    command
+        .args(["--dir", PCI_DEVICES, "--symlink"])
+        .arg(device)
+        .arg(Path::new(PCI_DEVICES).join(address));
 }
 
 /// The hardware profile's loader confinement: only the retained private ICD, no
@@ -1075,12 +1159,13 @@ fn validate_entry(
     let path = crate::cef_gpu_frames::PATH_ARG;
     let accelerated = arguments.iter().any(|arg| arg == path);
     if !subprocess {
-        let flags = BrowserProfile::select(accelerated, expected.is_some()).flags();
+        let flags = BrowserProfile::select(Angle::of_launch(arguments), expected.is_some()).flags();
         let is_profile_flag = |arg: &str| {
             let name = arg.split('=').next().unwrap_or(arg);
             [
                 HARDWARE_FLAGS.as_slice(),
                 ACCELERATED_FLAGS.as_slice(),
+                ACCELERATED_GL_FLAGS.as_slice(),
                 CPU_FLAGS.as_slice(),
                 &[path],
             ]
@@ -1103,9 +1188,12 @@ fn validate_entry(
     let Some(expected) = expected else {
         // Without a hardware identity only the bundled SwiftShader ICD is admitted.
         if driver.is_some_and(|driver| driver != SOFTWARE_ICD)
-            || arguments
-                .iter()
-                .any(|a| a == "--use-angle=vulkan" || a == "--disable-software-rasterizer")
+            || arguments.iter().any(|a| {
+                matches!(
+                    a.as_str(),
+                    "--use-angle=vulkan" | ANGLE_GL | "--disable-software-rasterizer"
+                )
+            })
         {
             return Err(unavailable(
                 "hardware flags/environment missing identity guard",

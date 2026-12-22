@@ -5,7 +5,9 @@
 //! The expected argv is fixed here. Renderer projections owned by `cef_gpu`
 //! (runtime, GPU node) are taken from their own `mount` calls.
 use super::*;
-use crate::cef_gpu::{ACCELERATED_FLAGS, CPU_FLAGS, HARDWARE_FLAGS, Hardware, SoftwareRenderer};
+use crate::cef_gpu::{
+    ACCELERATED_FLAGS, BrowserProfile, CPU_FLAGS, HARDWARE_FLAGS, Hardware, SoftwareRenderer,
+};
 use crate::{GpuSelection, Viewport};
 
 struct Runtime(PathBuf);
@@ -500,7 +502,7 @@ fn hardware_launch_with_sink_adds_wayland_and_the_second_socket() {
             timeout: None,
             runtime: segment(|command| hardware.mount_runtime(command, &runtime.runtime())),
             gpu: segment(|command| hardware.mount(command)),
-            flags: &ACCELERATED_FLAGS,
+            flags: BrowserProfile::GpuDmabuf(hardware.angle()).flags(),
             accelerated: true,
             gpu_composited: true,
             session_ms: "0",
