@@ -1348,17 +1348,18 @@ impl Running {
             Path::Initial(reserve) => match fill(&mut self.active, reserve)? {
                 Fill::Serviced if !reserve.ended_at_origin() => {}
                 // Without sound, or with none left where the picture stands.
-                Fill::Serviced | Fill::NoSources => {
-                    self.emit(Event::NoSources(self.initial.request))?;
-                    self.stop();
-                    return Ok(());
-                }
+                Fill::Serviced | Fill::NoSources => return self.end_without_sources(),
                 // Before the native path exists there is nothing to restart:
                 // the source itself cannot be prepared.
                 Fill::Fault(error) => anyhow::bail!("CPU audio producer: {error}"),
             },
             Path::Started(started) => match fill(&mut self.active, started.handoff.active_mut())? {
                 Fill::Serviced => {}
+                // The answer came after `START_LIMIT`: the picture runs on
+                // the wall clock already, and there was nothing to wait for.
+                Fill::NoSources if started.handoff.never_played() => {
+                    return self.end_without_sources();
+                }
                 Fill::NoSources => anyhow::bail!("active CPU recipe disappeared"),
                 Fill::Fault(error) => {
                     let detail = format!("CPU audio producer: {error}");
@@ -1565,6 +1566,22 @@ impl Running {
                 })?;
             }
         }
+        Ok(())
+    }
+
+    /// The source has no sound to play: the actor ends, which is no failure.
+    /// A replacement prepared next to it goes with the actor.
+    fn end_without_sources(&mut self) -> Result<()> {
+        if let Some(candidate) = &self.candidate {
+            let request = candidate.key.request;
+            self.command(Command::CancelPreparation(request))?;
+            self.emit(Event::CandidateFailed {
+                request,
+                reason: "the running source has no sound to replace".into(),
+            })?;
+        }
+        self.emit(Event::NoSources(self.active_request))?;
+        self.stop();
         Ok(())
     }
 

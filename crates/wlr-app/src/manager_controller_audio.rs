@@ -346,11 +346,11 @@ impl Slot {
                     while let Some(event) = self.output.event() {
                         self.buffered_events.push_back(event);
                     }
-                    // Only an empty initial recipe ends the actor cleanly.
+                    // Only an empty recipe of its own source ends the actor cleanly.
                     let empty_recipe = self.no_sources
-                        || (self.phase == Phase::Initial && self.buffered_events.iter().any(|event| {
-                            matches!(event, AudioEvent::NoSources(request) if request.get() == self.request)
-                        }));
+                        || self.buffered_events.iter().any(|event| {
+                            matches!(event, AudioEvent::NoSources(request) if request.get() == self.active_request)
+                        });
                     let faulted = self
                         .buffered_events
                         .iter()
@@ -515,6 +515,12 @@ impl Slot {
     #[cfg(all(test, target_os = "linux"))]
     pub(super) fn test_actor_failed(&mut self, reason: &str) {
         self.output.cpu_retirement(Some(reason.into()));
+    }
+    /// CPU test view: the layers the stopped actor returned, once it joined.
+    #[cfg(all(test, target_os = "linux"))]
+    pub(super) fn test_returned_layers(&mut self) -> Option<audio::CarriedLayers> {
+        let retired = self.output.poll_join().expect("the actor joins cleanly");
+        retired.and_then(|retired| retired.layers.clone())
     }
     /// CPU test view: phase, the generation that plays, the generation whose
     /// source is in the slot, and whether a group handoff is underway.
@@ -1453,11 +1459,15 @@ impl Server {
                         slot.silent_candidate = true;
                         slot.cut_rate = None;
                     } else {
+                        // Later than `Initial` when the source answered only
+                        // after the actor let its picture go on alone.
                         ensure!(
-                            slot.phase == Phase::Initial && request.get() == slot.request,
+                            matches!(slot.phase, Phase::Initial | Phase::Live | Phase::Cancelling)
+                                && request.get() == slot.active_request,
                             "unexpected empty audio recipe"
                         );
                         slot.no_sources = true;
+                        slot.health = None;
                     }
                     // This also reaches a Shared candidate before promotion.
                     if let Some(worker) = self.generation_worker(name, request.get()) {

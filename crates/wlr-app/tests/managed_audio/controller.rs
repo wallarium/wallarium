@@ -627,6 +627,55 @@ fn a_picture_shows_and_commits_while_its_own_sound_still_prepares() {
     assert_eq!(launching.fixture.server.audio["A"].phase, Phase::Live);
 }
 
+/// A wallpaper without sound whose actor found that out only after it had let
+/// the picture go on: no failed sound in the status, the slot just goes.
+#[test]
+fn a_late_empty_recipe_is_no_sound_failure() {
+    let mut launching = Launching::new();
+    launching.prepared();
+    launching.confirmed();
+    let request = nonzero(launching.ticket.request).unwrap();
+    let cut = audio::CutReceipt::parse(
+        &json!({"request":request,"generation":1,"output_frame":0,
+            "epoch":request,"origin":0,"ordinal":1}),
+        request.get(),
+    )
+    .unwrap();
+    let health = audio::AudioHealth::Degraded {
+        reason: audio::DegradeReason::Starved,
+        since_ms: 0,
+        attempt: 1,
+    };
+    for event in [
+        AudioEvent::Cut(cut),
+        AudioEvent::AudioHealth { request, health },
+    ] {
+        launching.events.send(event).unwrap();
+    }
+    launching.fixture.server.poll().unwrap();
+    let server = &launching.fixture.server;
+    let status = server.output_sound_status("A").expect("sound status");
+    assert_eq!(status.state, wlr_control::protocol::AudioState::Degraded);
+
+    launching
+        .events
+        .send(AudioEvent::NoSources(request))
+        .unwrap();
+    let server = &mut launching.fixture.server;
+    server.audio.get_mut("A").unwrap().test_actor_retired();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while server.audio.contains_key("A") {
+        server.poll().unwrap();
+        assert!(Instant::now() < deadline, "the empty slot stays");
+        thread::sleep(Duration::from_millis(1));
+    }
+    let worker = &server.active["A"];
+    assert_eq!(worker.stage, Stage::Active);
+    assert!(!worker.audio_hosted && worker.audio_detached.is_none());
+    assert!(server.output_sound_status("A").is_none());
+    assert!(server.state.outputs["A"].recovery_required.is_none());
+}
+
 /// A sound that fails while it starts leaves the picture alone, whenever in
 /// the launch it fails.
 #[test]

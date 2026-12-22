@@ -727,6 +727,22 @@ fn a_sound_that_does_not_start_in_time_releases_its_picture() {
     assert!(rig.actor.path.handoff().unwrap().native_base() > 19_200);
 }
 
+/// A scene without sound that says so only after its picture went on alone
+/// ends the actor as an early answer does: there is no failure to report.
+#[test]
+fn a_source_without_sound_may_say_so_after_the_picture_went_on() {
+    let (mut rig, _sink) = Harness::unopened(intro_and_counter());
+    let _ = rig.gate.0.try_send(());
+    rig.starving = true;
+    rig.run_until(START_LIMIT + Duration::from_millis(100), 0.);
+    assert!(rig.actor.path.degraded(), "the picture runs");
+    let (silent, _gate) = Worker::cpu_no_sources(rig.actor.active.key());
+    rig.actor.active = silent;
+    rig.actor.tick(rig.base + rig.t).expect("not a fault");
+    assert!(matches!(rig.events.try_recv(), Ok(Event::NoSources(request)) if request.get() == 1));
+    assert!(rig.actor.stopped && rig.actor.fault.is_none());
+}
+
 /// A finite sound that is over where its picture stands has nothing to play:
 /// the actor says so instead of never becoming ready.
 #[test]

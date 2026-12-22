@@ -68,6 +68,28 @@ pub(crate) struct CarriedLayers {
     at: u64,
 }
 
+/// CPU test input and view only.
+#[cfg(test)]
+impl CarriedLayers {
+    /// A layer that a script started `starts` times before the layers attached.
+    pub(crate) fn test_started(layer: u64, starts: u32) -> Self {
+        let state = wlr_script::SoundState {
+            state: wlr_script::SoundPlayState::Playing,
+            volume: 1.,
+            starts,
+        };
+        Self {
+            states: vec![(LayerId(layer), state)],
+            ..Self::default()
+        }
+    }
+    /// The media frame it belongs to and the started layers.
+    pub(crate) fn test_view(&self) -> (u64, Vec<(u64, u32)>) {
+        let started = self.states.iter().map(|(id, state)| (id.0, state.starts));
+        (self.at, started.collect())
+    }
+}
+
 impl Reserve {
     pub(super) fn new(key: SourceKey, gain: Gain, cap: usize) -> Result<Self> {
         ensure!(
@@ -668,6 +690,10 @@ impl Handoff {
         self.placed = None;
     }
 
+    /// The output took no PCM yet, of any source.
+    pub(super) fn never_played(&self) -> bool {
+        self.accepted_ordinal == 0
+    }
     pub(super) fn stage(&self) -> Option<CutStage> {
         self.candidate.as_ref().map(|candidate| candidate.stage)
     }

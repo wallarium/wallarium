@@ -394,7 +394,7 @@ fn a_hosted_sound_starts_only_with_the_process_that_took_the_launch() {
         let old = fixture.server.active.get_mut("A").unwrap();
         old.launched.sound = sound;
         old.token = "0123456789abcdef0123456789abcdef".into();
-        old.sound_layers = Some(audio::CarriedLayers::default());
+        old.sound_layers = Some(audio::CarriedLayers::test_started(178, 3));
         switch(&mut fixture, &mut old_peer, &second);
 
         let server = &mut fixture.server;
@@ -416,8 +416,19 @@ fn a_hosted_sound_starts_only_with_the_process_that_took_the_launch() {
         assert!(worker.audio_hosted);
         server.candidates.insert("A".into(), worker);
         assert_eq!(read(&mut old_peer)["sound"]["controller_audio"], true);
-        assert!(server.audio.contains_key("A"), "its sound starts");
+        // Its actor returns what it was given: the source starts at the
+        // picture's frame, with the layers of the last show.
         server.stop_all_controller_audio();
+        let slot = server.audio.get_mut("A").expect("its sound starts");
+        let deadline = Instant::now() + DEADLINE;
+        let layers = loop {
+            if let Some(layers) = slot.test_returned_layers() {
+                break layers;
+            }
+            assert!(Instant::now() < deadline, "the actor did not end");
+            thread::sleep(Duration::from_millis(5));
+        };
+        assert_eq!(layers.test_view(), (1_234 * 48, vec![(178, 3)]));
         assert_eq!(server.release_controller_audio(DEADLINE), 0);
     }
 }
