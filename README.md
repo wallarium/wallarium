@@ -2,7 +2,7 @@
 
 English | [Русский](README.ru.md)
 
-**Your Wallpaper Engine library, live on the Linux desktop: scenes, videos and web wallpapers on Wayland, at a fraction of the CPU and memory.**
+**Your Wallpaper Engine library, live on the Linux desktop: scenes, videos and web wallpapers on GNOME, KDE Plasma, Hyprland, Sway and niri, at a fraction of the CPU and memory.**
 
 <p align="center">
   <img src="docs/images/hero.webp" alt="Two Wallpaper Engine scenes rendered by Wallarium: a snowy cabin by a pond, then waves rolling under a purple sunset" width="960">
@@ -18,6 +18,9 @@ on Steam, straight from your Steam library, and comes with a picker window and a
 - **Light on resources.** A 4K H.264 video across two monitors costs **8.5 % of one CPU core and
   108 MiB**, against 64 % and about 500 MiB for linux-wallpaperengine on the same machine. Scenes use
   about **half the CPU of Waywallen**. See [Performance](#performance), including where Wallarium loses.
+- **Your desktop, your distribution.** One engine for GNOME, KDE Plasma, Hyprland, Sway, niri and more, with
+  ready-made packages for Ubuntu, Debian and Fedora and an archive that also runs on Arch. See
+  [Supported systems](#supported-systems).
 - **A real picker.** Browse your Workshop subscriptions with animated previews, search, filters and
   compatibility badges. Pick monitors on a map that follows your real layout, tweak the wallpaper's
   own properties and presets, and set its sound.
@@ -31,6 +34,47 @@ on Steam, straight from your Steam library, and comes with a picker window and a
 
 > Wallarium 0.0.4 is an early public release. It runs every day on its developer's desktop, but
 > expect rough edges: see [Known limitations](#known-limitations).
+
+## Supported systems
+
+| | |
+|---|---|
+| ![Wallarium on Ubuntu 26.04 with GNOME 50, desktop icons on top of the wallpaper](docs/images/desktop-gnome.jpg) | ![Wallarium on Fedora 44 with KDE Plasma 6.8, desktop icons and panel on top of the wallpaper](docs/images/desktop-kde.jpg) |
+| Ubuntu 26.04, GNOME 50, [Abstract Landscape](https://steamcommunity.com/sharedfiles/filedetails/?id=1888636115) | Fedora 44, KDE Plasma 6.8, [Purple Ocean](https://steamcommunity.com/sharedfiles/filedetails/?id=1616639255) |
+
+**Desktops**
+
+| Desktop | Status | Checked on |
+|---|---|---|
+| **niri** | Supported | Real hardware, every day |
+| **GNOME 49, 50, 51** (Wayland) | Supported through the bundled [GNOME Shell extension](docs/user/install.md#gnome) | GNOME 50 on Ubuntu 26.04 in a virtual machine; the extension also passes an automated check with two monitors on 49, 50 and 51 |
+| **KDE Plasma 6** (Wayland) | Supported; desktop icons stay visible with the bundled [Wallarium wallpaper type](docs/user/install.md#start-with-your-session) | Plasma 6.8 on Fedora 44 in a virtual machine |
+| **Hyprland** | Supported | Hyprland 0.57 in a virtual machine |
+| **Sway** | Supported | Sway 1.12 in a virtual machine |
+| **labwc** and other wlroots compositors | Supported; covered windows are not detected, only fullscreen ones | labwc 0.20 in a virtual machine |
+| Cinnamon, MATE, XFCE (X11) | Experimental | Simulated window managers only |
+| macOS | Coming soon | The first build runs on a real Mac; the picker and process handling are still being finished |
+| Windows | Not supported | |
+
+GNOME shows its own background in the overview and on the lock screen. While desktop icons are shown on
+GNOME, or the Wallarium wallpaper type is chosen on Plasma, the wallpaper does not react to the mouse.
+
+**Distributions** (x86-64)
+
+| Distribution | How to install | Notes |
+|---|---|---|
+| **Ubuntu 26.04** | deb package or archive | |
+| **Ubuntu 24.04** | deb package or archive | Its GNOME 46 is too old for the extension; use another desktop |
+| **Debian 13** | deb package or archive | Its GNOME 48 is too old for the extension; use another desktop |
+| **Fedora 44** | rpm package or archive | HEVC video needs FFmpeg from RPM Fusion |
+| **Arch, CachyOS, EndeavourOS, Manjaro** | [Package recipe](docs/user/install.md#arch-linux-aur) or archive | |
+| Others with glibc 2.39 or newer and systemd | Archive | Not tested |
+
+**Graphics:** NVIDIA (the developer's daily machine) and Intel (Arc: 70 of 73 Workshop scenes drew, hardware
+video decoding works) are checked on real hardware. AMD should work through Mesa and has not been tested.
+
+If you run Wallarium on something marked "virtual machine" or "not tested",
+[tell us how it went](https://github.com/wallarium/wallarium/issues), good or bad.
 
 ## Gallery
 
@@ -50,7 +94,16 @@ belong to their authors; click a name to open its Steam Workshop page.
 ## Quick start
 
 You need Wallpaper Engine in your Steam library (it is a Windows app, but Steam downloads it and your
-Workshop subscriptions on Linux too), and a Wayland desktop. Details: [Requirements](#requirements).
+Workshop subscriptions on Linux too) and one of the [supported desktops](#supported-systems).
+
+**Ubuntu, Debian, Fedora.** Download the `wallarium` package for your distribution from the
+[latest release](https://github.com/wallarium/wallarium/releases/latest) into an empty folder, together
+with `wallarium-cef135` if you want web wallpapers, and install them from there:
+
+```sh
+sudo apt install ./wallarium*.deb     # Ubuntu 24.04, 26.04, Debian 13
+sudo dnf install ./wallarium*.rpm     # Fedora 44
+```
 
 **Arch Linux and derivatives.** The packages are not in the AUR yet; until they are, build the
 prebuilt-binary package from its recipe in this repository:
@@ -63,15 +116,8 @@ cd wallarium/packaging/aur/wallarium-bin && makepkg -si   # prebuilt release
 `packaging/aur/wallarium-git` builds the latest `main` from source instead. Web wallpapers additionally need
 `wallarium-cef135-bin` (the CEF browser runtime).
 
-**Ubuntu 24.04+, Debian 13+, Fedora and others with glibc 2.39 or newer.** Download `wallarium-0.0.4-x86_64-linux.tar.zst` from the
-[latest release](https://github.com/wallarium/wallarium/releases/latest), unpack it and run the
-installer. It installs into your home directory and needs no root. The 0.0.4 archive itself is an
-exception: it needs glibc 2.44 and starts only on Arch; until the next release,
-[build from source](#building-from-source) on the others. On Ubuntu, web wallpapers need
-[one more step](docs/user/install.md#web-wallpapers-on-ubuntu).
-From the next release on there are also
-[deb and rpm packages](docs/user/install.md#packages-for-ubuntu-debian-and-fedora) for Ubuntu 24.04 and
-26.04, Debian 13 and Fedora 44.
+**Any of them, without root.** The archive from the same release installs into your home directory. On
+Ubuntu, web wallpapers then need [one more step](docs/user/install.md#web-wallpapers-on-ubuntu).
 
 ```sh
 tar --zstd -xf wallarium-0.0.4-x86_64-linux.tar.zst
@@ -81,9 +127,8 @@ cd wallarium-0.0.4-x86_64-linux
 
 **Then:**
 
-1. The installer starts the service for you on a Wayland session (if it did not, run
-   `wallarium-session start`). By default it also downloads the CEF browser runtime for web
-   wallpapers and checks its SHA-256; `./install.sh --no-cef` skips that.
+1. Start the service from your graphical session: `wallarium-session start` (`install.sh` does it for you
+   on Wayland). On GNOME, first log out and in, then [switch on the extension](docs/user/install.md#gnome).
 2. Open **Wallarium** from your application menu (or run `wallarium-picker`). A short setup
    wizard finds your Steam library and the Wallpaper Engine assets, and offers a few wallpapers
    that are known to work.
@@ -95,13 +140,10 @@ Full instructions, including the optional web-wallpaper runtime and uninstalling
 
 ## Requirements
 
-- **Linux on x86-64** with a Vulkan driver (Mesa for Intel and AMD, or the NVIDIA driver). The
-  release archive needs **glibc 2.39 or newer**: Ubuntu 24.04+, Debian 13+, current Fedora or Arch
-  (the 0.0.4 archive needs glibc 2.44).
-- **A Wayland compositor with layer-shell:** niri (tested daily), Hyprland, Sway, KDE Plasma and
-  other wlroots compositors (see [desktop support](#what-works)). GNOME has no
-  layer-shell; Wallarium works there through its own GNOME Shell extension and needs **GNOME 49 or
-  newer**.
+- **Linux on x86-64** with **glibc 2.39 or newer** and a Vulkan driver (Mesa for Intel and AMD, or the
+  NVIDIA driver).
+- A [supported desktop](#supported-systems): a Wayland compositor with layer-shell, or GNOME 49 or newer
+  with the bundled extension.
 - **systemd** user session (the engine runs as a user service).
 - **FFmpeg** (`ffmpeg`, `ffprobe`) for video wallpapers and scene sound; hardware
   video decoding works with FFmpeg 6 to 9;
@@ -132,19 +174,7 @@ engine refuses the scene, the previous wallpaper stays in place and the picker s
 In the latest check of the developer's own library, 68 of 70 scenes loaded and drew. See
 [supported features](docs/user/features.md) and [compatibility](docs/user/compatibility.md).
 
-Desktop support:
-
-| Desktop | Status |
-|---|---|
-| niri | Supported, tested every day. |
-| Hyprland, Sway | Supported; fullscreen and covered-window detection through their IPC. Tested with Hyprland 0.57 and Sway 1.12 in a virtual machine, not yet in daily use. |
-| KDE Plasma (Wayland) | Works; tested on Plasma 6.8 in a virtual machine, not yet on real hardware. Desktop icons stay visible with the [Wallarium wallpaper type](docs/user/install.md#start-with-your-session). |
-| Other wlroots compositors | Only fullscreen detection, no covered-window detection. Tested with labwc 0.20 in a virtual machine; others should work. |
-| Cinnamon, MATE, XFCE (X11) | Experimental. |
-| GNOME 49+ (Wayland) | Experimental, through the bundled [GNOME Shell extension](docs/user/install.md#gnome). Used as a real desktop only in a virtual machine with Ubuntu 26.04 and GNOME 50; the extension also passes an automated check on GNOME 49, 50 and 51. Not yet tested on real hardware. The overview and the lock screen show the GNOME background. |
-| macOS | **Coming soon.** The first build runs on a real Mac with a working tray; the wallpaper picker and process handling are still being finished. |
-
-Wallarium is developed on niri. If you run it elsewhere, reports (good or bad) are very welcome.
+Desktops, distributions and graphics cards: [Supported systems](#supported-systems).
 
 ## Performance
 
@@ -238,7 +268,7 @@ Pick the one that suits your desktop; the numbers above should help.
   its format changed: the old file is kept aside as `*.old-v<N>` and you pick your wallpapers again.
 - **Rare service crashes on shutdown or resume** are known and under investigation; the service
   restarts itself after a crash.
-- **x86-64 Linux only** for now. macOS support is coming soon (see [desktop support](#what-works)); Windows is not supported.
+- **x86-64 Linux only** for now. macOS support is coming soon (see [supported systems](#supported-systems)); Windows is not supported.
 
 More symptoms and fixes: [docs/user/troubleshooting.md](docs/user/troubleshooting.md).
 

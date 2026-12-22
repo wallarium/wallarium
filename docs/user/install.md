@@ -340,7 +340,7 @@ Wallarium.
 
 ### GNOME
 
-**GNOME 49 or newer, Wayland, experimental.** GNOME lets no program draw behind the windows, so
+**GNOME 49 or newer, Wayland.** GNOME lets no program draw behind the windows, so
 Wallarium comes with a small GNOME Shell extension that puts its window there and reports covered and
 fullscreen monitors. The release archive installs it when GNOME Shell is present
 (`~/.local/share/gnome-shell/extensions/wallarium@wallarium.github.io`); the AUR, deb and rpm packages

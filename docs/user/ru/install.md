@@ -343,7 +343,7 @@ Wallarium выберите другой тип.
 
 ### GNOME
 
-**GNOME 49 или новее, Wayland, экспериментально.** GNOME не даёт программам рисовать позади окон,
+**GNOME 49 или новее, Wayland.** GNOME не даёт программам рисовать позади окон,
 поэтому в комплекте Wallarium есть небольшое расширение GNOME Shell: оно ставит туда окно обоев и
 сообщает, какие мониторы закрыты окнами. Архив релиза ставит его, если в системе есть GNOME Shell
 (`~/.local/share/gnome-shell/extensions/wallarium@wallarium.github.io`); пакеты AUR, deb и rpm ставят
