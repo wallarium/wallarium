@@ -244,6 +244,10 @@ fullscreen monitors. The release archive installs it when GNOME Shell is present
 (`~/.local/share/gnome-shell/extensions/wallarium@wallarium.github.io`), `wallarium-git` installs it
 system-wide.
 
+What has been tested: the whole desktop on GNOME 50 with one monitor (Ubuntu 26.04 in a virtual
+machine); the extension with two virtual monitors, different arrangements and scales on GNOME 49, 50
+and 51. Several real monitors and real hardware have not been tested yet.
+
 1. Log out and in once: GNOME finds new extensions only at login. The same is needed after an update
    that changes the extension.
 2. Switch it on, in the Extensions app or with
@@ -262,7 +266,8 @@ system-wide.
    ```
 
 Desktop icons stay above the wallpaper. With them switched on, as on Ubuntu, the wallpaper does not
-react to the mouse. The overview and the lock screen show the GNOME background.
+react to the mouse. Without them it does, but then a wallpaper that uses the mouse also takes the
+right click, and the desktop menu of GNOME does not open over it. The overview and the lock screen show the GNOME background.
 
 ### Cinnamon, MATE, XFCE
 

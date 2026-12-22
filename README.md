@@ -137,7 +137,7 @@ Desktop support:
 | KDE Plasma (Wayland) | Should work; fullscreen detection through a read-only KWin script. Tested in a nested session only. |
 | Other wlroots compositors | Should work; only fullscreen detection, no covered-window detection. |
 | Cinnamon, MATE, XFCE (X11) | Experimental. |
-| GNOME 49+ (Wayland) | Experimental, through the bundled [GNOME Shell extension](docs/user/install.md#gnome). Tested in a virtual machine with Ubuntu 26.04 and GNOME 50 only. The overview and the lock screen show the GNOME background. |
+| GNOME 49+ (Wayland) | Experimental, through the bundled [GNOME Shell extension](docs/user/install.md#gnome). Used as a real desktop only in a virtual machine with Ubuntu 26.04 and GNOME 50; the extension also passes an automated check on GNOME 49, 50 and 51. Not yet tested on real hardware. The overview and the lock screen show the GNOME background. |
 | macOS | **Coming soon.** The first build runs on a real Mac with a working tray; the wallpaper picker and process handling are still being finished. |
 
 Wallarium is developed on niri. If you run it elsewhere, reports (good or bad) are very welcome.

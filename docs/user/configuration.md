@@ -80,9 +80,10 @@ resumes exactly where it stopped.
   does not cause flicker.
 - A video player that keeps the screen awake also holds off the idle pause.
 - "Reduce" only shows fewer frames: animation time and sound keep running normally.
-- Covered and fullscreen windows are detected through niri, Hyprland and Sway IPC through a
-  read-only KWin script on KDE Plasma and through the Wallarium extension on GNOME. Other wlroots compositors only report fullscreen windows. If
-  the window layout is unknown, the wallpaper runs at full speed.
+- Covered and fullscreen windows are detected through niri, Hyprland and Sway IPC, through
+  a read-only KWin script on KDE Plasma, and through the Wallarium extension on GNOME. Other wlroots
+  compositors only report fullscreen windows. If the window layout is unknown, the wallpaper runs at
+  full speed.
 - The screen lock is read from logind (`LockedHint`, set by the compositor or the lock screen).
 - **Save power automatically** in Settings switches off all automatic rules at once; your manual
   pause stays. `wallarium manager desktop-policy` does the same from the command line until the next
