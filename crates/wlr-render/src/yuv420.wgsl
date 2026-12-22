@@ -10,8 +10,9 @@ struct Params {
     y_offset: i32, uv_offset: i32, shift: u32,
     // Sample codes per unit of the plane textures.
     code_scale: f32,
-    // How the SDR lookup tables apply (`Curve` in `yuv420.rs`).
-    curve: u32,
+    // 0: rgb2rgb_passthrough, equal primaries (vf_colorspace.c:555-556, 366-372).
+    // 1: table 0 linearises, lrgb2lrgb converts, table 1 delinearises.
+    convert_primaries: u32,
     // lrgb2lrgb_coeffs rows, 14-bit; scalars keep the uniform layout of `[i32; 9]`.
     m00: i32, m01: i32, m02: i32,
     m10: i32, m11: i32, m12: i32,
@@ -32,10 +33,6 @@ struct Params {
 @group(0) @binding(0) var luma: texture_2d<f32>;
 @group(0) @binding(1) var chroma: texture_2d<f32>;
 @group(0) @binding(2) var<uniform> params: Params;
-// 0: rgb2rgb_passthrough, both lookup tables skipped (vf_colorspace.c:555-556, 366-372).
-// 1: equal primaries, table 0 is the composition of both tables.
-// 2: table 0 linearises, lrgb2lrgb converts, table 1 delinearises.
-const CURVE_LINEAR: u32 = 2;
 // One lookup in 15-bit codes: native index clipping, including negative/OOG.
 // This is NOT a [0,1] RGB clamp; the domain has a signed toe.
 fn curve(table:i32, v:i32) -> i32 {
@@ -134,8 +131,8 @@ fn encoded_srgb(luma_code:f32, chroma_code:vec2<f32>) -> vec3<f32> {
     var rgb=clamp(vec3<i32>(floor(vec3(y*f32(params.cy)+uv.y*f32(params.crv),
         y*f32(params.cy)+uv.x*f32(params.cgu)+uv.y*f32(params.cgv),
         y*f32(params.cy)+uv.x*f32(params.cbu))/unit+.5)),vec3(-32768),vec3(32767));
-    if params.curve != 0u { rgb=curves3(0,rgb); }
-    if params.curve == CURVE_LINEAR {
+    if params.convert_primaries != 0u {
+        rgb=curves3(0,rgb);
         // multiply3x3 (libavfilter/colorspacedsp.c:78-100).
         let mixed=clamp(vec3(
             (params.m00*rgb.r+params.m01*rgb.g+params.m02*rgb.b+8192)>>14u,

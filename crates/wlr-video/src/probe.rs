@@ -295,7 +295,9 @@ impl ResolvedYuvColor {
 }
 
 impl SdrYuvColor {
-    /// The CPU graph to RGBA.
+    /// The CPU graph to RGBA. The output keeps the source's transfer
+    /// characteristics: encoded SDR values are shown as they are (decision
+    /// `video/sdr-transfer-kept`).
     fn cpu_filter(self) -> String {
         let (matrix, transfer, primaries, range) = (
             self.matrix.token(),
@@ -304,7 +306,7 @@ impl SdrYuvColor {
             self.range.token(),
         );
         format!(
-            "colorspace=ispace={matrix}:itrc={transfer}:iprimaries={primaries}:irange={range}:all=bt709:trc=srgb:range=pc:format=yuv444p,scale=in_color_matrix=bt709:in_range=full:out_range=full,format=rgba"
+            "colorspace=ispace={matrix}:itrc={transfer}:iprimaries={primaries}:irange={range}:all=bt709:trc={transfer}:range=pc:format=yuv444p,scale=in_color_matrix=bt709:in_range=full:out_range=full,format=rgba"
         )
     }
 }
@@ -1238,7 +1240,7 @@ fn admit(json: &Value) -> Result<VideoInfo, VideoError> {
 
 #[cfg(test)]
 mod tests {
-    const OLD_HD_FILTER: &str = "colorspace=ispace=bt709:itrc=bt709:iprimaries=bt709:irange=tv:all=bt709:trc=srgb:range=pc:format=yuv444p,scale=in_color_matrix=bt709:in_range=full:out_range=full,format=rgba,lut=a=255";
+    const OLD_HD_FILTER: &str = "colorspace=ispace=bt709:itrc=bt709:iprimaries=bt709:irange=tv:all=bt709:trc=bt709:range=pc:format=yuv444p,scale=in_color_matrix=bt709:in_range=full:out_range=full,format=rgba,lut=a=255";
 
     fn nv12_hd_facts() -> Value {
         serde_json::json!({"streams":[{"codec_name":"h264","profile":"High","width":64,"height":578,"pix_fmt":"yuv420p","field_order":"progressive","sample_aspect_ratio":"1:1","chroma_location":"left","color_space":null,"color_transfer":null,"color_primaries":null,"color_range":null}]})
@@ -1451,7 +1453,7 @@ mod tests {
         assert!(info.color_assumptions.is_empty());
         assert_eq!(
             info.rgba_filter().unwrap(),
-            "colorspace=ispace=bt2020nc:itrc=bt2020-10:iprimaries=bt2020:irange=tv:all=bt709:trc=srgb:range=pc:format=yuv444p,scale=in_color_matrix=bt709:in_range=full:out_range=full,format=rgba,lut=a=255"
+            "colorspace=ispace=bt2020nc:itrc=bt2020-10:iprimaries=bt2020:irange=tv:all=bt709:trc=bt2020-10:range=pc:format=yuv444p,scale=in_color_matrix=bt709:in_range=full:out_range=full,format=rgba,lut=a=255"
         );
         assert_eq!(
             yuv420_candidate(&raw, &info, true),
@@ -1825,7 +1827,7 @@ mod tests {
                 assert_eq!(
                     info.rgba_filter().unwrap(),
                     format!(
-                        "split=2[yuvacolor][yuvasourcealpha];[yuvasourcealpha]alphaextract,scale=w=iw:h=ih:in_range=full:out_range=full:flags=bilinear+accurate_rnd+bitexact,format=gray[yuvaalpha];[yuvacolor]format={opaque},colorspace=ispace=bt709:itrc=bt709:iprimaries=bt709:irange=tv:all=bt709:trc=srgb:range=pc:format=yuv444p,scale=in_color_matrix=bt709:in_range=full:out_range=full,format=rgba[yuvargb];[yuvargb][yuvaalpha]alphamerge,format=rgba"
+                        "split=2[yuvacolor][yuvasourcealpha];[yuvasourcealpha]alphaextract,scale=w=iw:h=ih:in_range=full:out_range=full:flags=bilinear+accurate_rnd+bitexact,format=gray[yuvaalpha];[yuvacolor]format={opaque},colorspace=ispace=bt709:itrc=bt709:iprimaries=bt709:irange=tv:all=bt709:trc=bt709:range=pc:format=yuv444p,scale=in_color_matrix=bt709:in_range=full:out_range=full,format=rgba[yuvargb];[yuvargb][yuvaalpha]alphamerge,format=rgba"
                     )
                 );
                 assert_eq!(info.libvpx_alpha_decoder(), None);
@@ -1895,7 +1897,7 @@ mod tests {
                 assert_eq!(
                     info.rgba_filter().unwrap(),
                     format!(
-                        "split=2[yuvacolor][yuvasourcealpha];[yuvasourcealpha]alphaextract[yuvaalpha];[yuvacolor]format={opaque},colorspace=ispace=bt709:itrc=bt709:iprimaries=bt709:irange=tv:all=bt709:trc=srgb:range=pc:format=yuv444p,scale=in_color_matrix=bt709:in_range=full:out_range=full,format=rgba[yuvargb];[yuvargb][yuvaalpha]alphamerge,format=rgba"
+                        "split=2[yuvacolor][yuvasourcealpha];[yuvasourcealpha]alphaextract[yuvaalpha];[yuvacolor]format={opaque},colorspace=ispace=bt709:itrc=bt709:iprimaries=bt709:irange=tv:all=bt709:trc=bt709:range=pc:format=yuv444p,scale=in_color_matrix=bt709:in_range=full:out_range=full,format=rgba[yuvargb];[yuvargb][yuvaalpha]alphamerge,format=rgba"
                     )
                 );
                 assert_eq!(info.libvpx_alpha_decoder(), None);
@@ -1992,7 +1994,7 @@ mod tests {
             assert_eq!(opaque.libvpx_alpha_decoder(), None);
             assert_eq!(
                 opaque.rgba_filter().unwrap(),
-                "colorspace=ispace=bt709:itrc=iec61966-2-1:iprimaries=bt709:irange=tv:all=bt709:trc=srgb:range=pc:format=yuv444p,scale=in_color_matrix=bt709:in_range=full:out_range=full,format=rgba,lut=a=255"
+                "colorspace=ispace=bt709:itrc=iec61966-2-1:iprimaries=bt709:irange=tv:all=bt709:trc=iec61966-2-1:range=pc:format=yuv444p,scale=in_color_matrix=bt709:in_range=full:out_range=full,format=rgba,lut=a=255"
             );
         }
     }
@@ -2071,7 +2073,7 @@ mod tests {
         assert_eq!(info.alpha, VideoAlphaMode::Opaque);
         assert_eq!(
             info.rgba_filter().unwrap(),
-            "colorspace=ispace=bt709:itrc=iec61966-2-1:iprimaries=bt709:irange=tv:all=bt709:trc=srgb:range=pc:format=yuv444p,scale=in_color_matrix=bt709:in_range=full:out_range=full,format=rgba,lut=a=255"
+            "colorspace=ispace=bt709:itrc=iec61966-2-1:iprimaries=bt709:irange=tv:all=bt709:trc=iec61966-2-1:range=pc:format=yuv444p,scale=in_color_matrix=bt709:in_range=full:out_range=full,format=rgba,lut=a=255"
         );
         let mut command = Command::new("/usr/bin/ffmpeg");
         info.configure_input_decoder(&mut command);
@@ -2443,7 +2445,7 @@ mod tests {
             assert_eq!(
                 info.rgba_filter().unwrap(),
                 format!(
-                    "format={planar},colorspace=ispace=bt709:itrc=bt709:iprimaries=bt709:irange=pc:all=bt709:trc=srgb:range=pc:format=yuv444p,scale=in_color_matrix=bt709:in_range=full:out_range=full,format=rgba,lut=a=255"
+                    "format={planar},colorspace=ispace=bt709:itrc=bt709:iprimaries=bt709:irange=pc:all=bt709:trc=bt709:range=pc:format=yuv444p,scale=in_color_matrix=bt709:in_range=full:out_range=full,format=rgba,lut=a=255"
                 )
             );
             assert_eq!(info.color_assumptions.len(), 3);
@@ -2491,7 +2493,7 @@ mod tests {
                 assert_eq!(
                     info.rgba_filter().unwrap(),
                     format!(
-                        "colorspace=ispace={matrix}:itrc={matrix}:iprimaries={matrix}:irange=tv:all=bt709:trc=srgb:range=pc:format=yuv444p,scale=in_color_matrix=bt709:in_range=full:out_range=full,format=rgba,lut=a=255"
+                        "colorspace=ispace={matrix}:itrc={matrix}:iprimaries={matrix}:irange=tv:all=bt709:trc={matrix}:range=pc:format=yuv444p,scale=in_color_matrix=bt709:in_range=full:out_range=full,format=rgba,lut=a=255"
                     )
                 );
                 assert_eq!(
@@ -2520,7 +2522,7 @@ mod tests {
                 assert_eq!(
                     info.decode_filter(Some(100_000_000)).unwrap(),
                     format!(
-                        "trim=start=0.100000000,colorspace=ispace=bt709:itrc=bt709:iprimaries=bt709:irange={range}:all=bt709:trc=srgb:range=pc:format=yuv444p,scale=in_color_matrix=bt709:in_range=full:out_range=full,format=rgba,lut=a=255,scale=w=128:h=8:flags=bicubic,setsar=1"
+                        "trim=start=0.100000000,colorspace=ispace=bt709:itrc=bt709:iprimaries=bt709:irange={range}:all=bt709:trc=bt709:range=pc:format=yuv444p,scale=in_color_matrix=bt709:in_range=full:out_range=full,format=rgba,lut=a=255,scale=w=128:h=8:flags=bicubic,setsar=1"
                     )
                 );
                 assert_eq!(info.encoder_time_base(), "demux");
@@ -2795,7 +2797,7 @@ mod tests {
     fn color_metadata_is_checked_before_conversion() {
         let info = parse(&source(r#""color_space":"bt709","color_transfer":"bt709","color_primaries":"bt709","color_range":"tv""#)).unwrap();
         assert!(info.color_assumptions.is_empty());
-        assert!(info.rgba_filter().unwrap().contains("trc=srgb"));
+        assert!(info.rgba_filter().unwrap().contains("trc=bt709"));
         assert!(parse(&source(r#""color_transfer":"smpte2084""#)).is_err());
         assert_eq!(
             parse(&source(r#""sample_aspect_ratio":"4:3""#))

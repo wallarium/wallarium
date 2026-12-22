@@ -24,7 +24,7 @@ use wlr_content::{
 use wlr_render::{DmabufPlane, DmabufYuv420, FrameRenderer, Gpu};
 use wlr_video::{
     DecodePath, DecodePoll, HdrYuvColor, HwdecSetting, ResolvedYuvColor, SdrYuvColor,
-    VideoDecodePolicy, VideoDecoder, VideoOutput, Yuv420Format,
+    VideoDecodePolicy, VideoDecoder, VideoDmabufFrame, VideoOutput, Yuv420Format,
 };
 
 const EXTENT: [u32; 2] = [640, 360];
@@ -136,44 +136,11 @@ fn content_format(format: Yuv420Format) -> wlr_content::Yuv420Format {
 #[test]
 #[ignore = "requires FFmpeg with libx264, libx265 and libsvtav1, VA-API H.264 decode, WLR_VIDEO_HWDEC_BIN and Vulkan DMA-BUF import"]
 fn vaapi_dmabuf_matches_cpu_yuv420() -> Result<()> {
-    // Only a missing render node or import skips the test, and a GPU without
-    // 16-bit textures skips the P010 clips; on a host that has them every clip
-    // must take the DMA-BUF path. The helper is the installation's
-    // `wlr-video-hwdec`, another package: the gate builds it and names it.
-    let helper = PathBuf::from(
-        std::env::var_os("WLR_VIDEO_HWDEC_BIN")
-            .context("WLR_VIDEO_HWDEC_BIN names the built wlr-video-hwdec binary")?,
-    );
-    let Some(node) = wlr_host_env::drm::select_render_node()? else {
-        eprintln!("skip: no DRM render node");
+    let Some(gpu) = gpu_of_the_helper()? else {
         return Ok(());
     };
-    let pci = wlr_host_env::drm::pci_address_of_node(&node)?;
-    let instance = Gpu::instance();
-    let adapter = pci
-        .as_deref()
-        .and_then(|address| Gpu::adapter_at_pci(&instance, address))
-        .with_context(|| format!("no Vulkan adapter at {}", node.display()))?;
-    let gpu = Gpu::open(instance, adapter)?;
-    if !gpu.dmabuf_import() {
-        eprintln!("skip: the Vulkan device does not import DMA-BUFs");
-        return Ok(());
-    }
     let p010 = gpu.yuv420_p010();
-    let info = gpu.adapter.get_info();
-    let (render_node, _) =
-        wlr_host_env::drm::render_node_for_gpu(&wlr_host_env::drm::GpuIdentity {
-            pci_address: gpu.pci_address(),
-            vendor: info.vendor,
-            device: info.device,
-        })?;
-    assert_eq!(render_node, node, "VA-API and Vulkan must use the same GPU");
-    wlr_video::use_vaapi_render_node(node)?;
-    wlr_video::use_hwdec_helper(helper)?;
-
-    let dir = tempfile::Builder::new()
-        .prefix("wlr-video-dmabuf-")
-        .tempdir_in(env!("CARGO_TARGET_TMPDIR"))?;
+    let dir = clip_dir()?;
     for clip in clips() {
         if clip.format == Yuv420Format::P010 && !p010 {
             eprintln!(
@@ -187,6 +154,147 @@ fn vaapi_dmabuf_matches_cpu_yuv420() -> Result<()> {
         compare(&gpu, &path, &clip, p010).with_context(|| clip.file)?;
     }
     Ok(())
+}
+
+/// An sRGB colour encoded as BT.709 limited video comes back as itself, dark
+/// ones included, through the hardware decoder with the renderer's conversion
+/// and through the CPU decoder's own RGBA graph (decision `video/sdr-transfer-kept`).
+#[test]
+#[ignore = "requires FFmpeg with libx264, VA-API H.264 decode, WLR_VIDEO_HWDEC_BIN and Vulkan DMA-BUF import"]
+fn known_colours_survive_both_decoders() -> Result<()> {
+    let Some(gpu) = gpu_of_the_helper()? else {
+        return Ok(());
+    };
+    let dir = clip_dir()?;
+    for color in [
+        [29_u8, 43, 48],
+        [128, 128, 128],
+        [200, 60, 30],
+        [20, 90, 220],
+    ] {
+        let [red, green, blue] = color;
+        let source = format!("color=0x{red:02x}{green:02x}{blue:02x}:s=640x360:r=30:d=0.2");
+        let path = dir.path().join(format!("{red}-{green}-{blue}.mp4"));
+        ffmpeg(
+            &source,
+            &[
+                "-vf",
+                "scale=out_color_matrix=bt709:out_range=tv,format=yuv420p,setparams=range=tv:color_primaries=bt709:color_trc=bt709:colorspace=bt709",
+                "-c:v",
+                "libx264",
+                "-crf",
+                "1",
+            ],
+            &path,
+        )?;
+        let output = VideoOutput::Yuv420 { p010: false };
+        let policy = VideoDecodePolicy::ZeroCopy {
+            setting: HwdecSetting::Auto,
+            dmabuf_import: gpu.dmabuf_import(),
+        };
+        let mut hw = VideoDecoder::open_with_output(File::open(&path)?, policy, output)?;
+        let DecodePoll::DmabufFrame(frame) = next_frame(&mut hw)? else {
+            bail!("{color:?}: decoder used {:?}", hw.backend_status());
+        };
+        let mut renderer = FrameRenderer::new(&gpu, wgpu::TextureFormat::Rgba8Unorm)?;
+        import(
+            &mut renderer,
+            &gpu,
+            Arc::new(frame),
+            Yuv420Color::BT709_LIMITED,
+        )?;
+        let shown = renderer.capture(&gpu, [320, 180])?;
+        hw.stop()?;
+        let mut cpu = VideoDecoder::open_with_output(
+            File::open(&path)?,
+            VideoDecodePolicy::Software,
+            VideoOutput::RgbaSrgb,
+        )?;
+        let DecodePoll::Frame(frame) = next_frame(&mut cpu)? else {
+            bail!("{color:?}: the CPU decoder gave no RGBA frame");
+        };
+        for (path, pixels) in [("hardware", &shown[..]), ("CPU", &frame.rgba[..])] {
+            let middle = &pixels[pixels.len() / 8 * 4..][..3];
+            assert!(
+                middle.iter().zip(color).all(|(a, b)| a.abs_diff(b) <= 3),
+                "{path}: {middle:?}, encoded {color:?}"
+            );
+        }
+        cpu.stop()?;
+    }
+    Ok(())
+}
+
+fn clip_dir() -> Result<tempfile::TempDir> {
+    Ok(tempfile::Builder::new()
+        .prefix("wlr-video-dmabuf-")
+        .tempdir_in(env!("CARGO_TARGET_TMPDIR"))?)
+}
+
+/// The GPU both the helper and the renderer use, or `None` on a host without one.
+fn gpu_of_the_helper() -> Result<Option<Gpu>> {
+    // Only a missing render node or import skips the test, and a GPU without
+    // 16-bit textures skips the P010 clips; on a host that has them every clip
+    // must take the DMA-BUF path. The helper is the installation's
+    // `wlr-video-hwdec`, another package: the gate builds it and names it.
+    let helper = PathBuf::from(
+        std::env::var_os("WLR_VIDEO_HWDEC_BIN")
+            .context("WLR_VIDEO_HWDEC_BIN names the built wlr-video-hwdec binary")?,
+    );
+    let Some(node) = wlr_host_env::drm::select_render_node()? else {
+        eprintln!("skip: no DRM render node");
+        return Ok(None);
+    };
+    let pci = wlr_host_env::drm::pci_address_of_node(&node)?;
+    let instance = Gpu::instance();
+    let adapter = pci
+        .as_deref()
+        .and_then(|address| Gpu::adapter_at_pci(&instance, address))
+        .with_context(|| format!("no Vulkan adapter at {}", node.display()))?;
+    let gpu = Gpu::open(instance, adapter)?;
+    if !gpu.dmabuf_import() {
+        eprintln!("skip: the Vulkan device does not import DMA-BUFs");
+        return Ok(None);
+    }
+    let info = gpu.adapter.get_info();
+    let (render_node, _) =
+        wlr_host_env::drm::render_node_for_gpu(&wlr_host_env::drm::GpuIdentity {
+            pci_address: gpu.pci_address(),
+            vendor: info.vendor,
+            device: info.device,
+        })?;
+    assert_eq!(render_node, node, "VA-API and Vulkan must use the same GPU");
+    wlr_video::use_vaapi_render_node(node)?;
+    wlr_video::use_hwdec_helper(helper)?;
+    Ok(Some(gpu))
+}
+
+/// Shows a frame of the helper through `renderer`.
+fn import(
+    renderer: &mut FrameRenderer,
+    gpu: &Gpu,
+    frame: Arc<VideoDmabufFrame>,
+    color: Yuv420Color,
+) -> Result<()> {
+    let plane = |i: usize| {
+        let layout = frame.planes[i];
+        DmabufPlane {
+            fd: frame.plane_fd(i).expect("helper returned both planes"),
+            offset: layout.offset,
+            pitch: layout.pitch,
+        }
+    };
+    let view = DmabufYuv420 {
+        extent: [frame.width, frame.height],
+        format: content_format(frame.format),
+        modifier: frame.modifier,
+        planes: [plane(0), plane(1)],
+        color,
+    };
+    // SAFETY: These exact layouts came from the helper's synchronized surface
+    // on the same GPU. Its release guard stays with the shown frame.
+    unsafe { renderer.upload_yuv420_dmabuf(gpu, view, Box::new(Arc::clone(&frame))) }
+        .with_context(|| format!("importing modifier {:#x}", frame.modifier))
 }
 
 /// Decodes the first three frames through the helper and the CPU decoder and
@@ -233,27 +341,8 @@ fn compare(gpu: &Gpu, path: &Path, clip: &Clip, p010: bool) -> Result<()> {
         assert_eq!((reference.format, reference.color), (clip.format, resolved));
 
         let modifier = frame.modifier;
-        let frame = Arc::new(frame);
-        let plane = |i: usize| {
-            let layout = frame.planes[i];
-            DmabufPlane {
-                fd: frame.plane_fd(i).expect("helper returned both planes"),
-                offset: layout.offset,
-                pitch: layout.pitch,
-            }
-        };
-        let view = DmabufYuv420 {
-            extent: EXTENT,
-            format,
-            modifier,
-            planes: [plane(0), plane(1)],
-            color,
-        };
-        // SAFETY: These exact layouts came from the helper's synchronized
-        // VA-API surface on the same GPU. Its release guard stays with the pass.
-        unsafe { imported.upload_yuv420_dmabuf(gpu, view, Box::new(Arc::clone(&frame))) }
-            .with_context(|| format!("importing frame {index}, modifier {modifier:#x}"))?;
-        drop(frame);
+        import(&mut imported, gpu, Arc::new(frame), color)
+            .with_context(|| format!("frame {index}"))?;
 
         let row = reference.width as usize * format.sample_bytes();
         let (y, uv) = reference.bytes.split_at(row * reference.height as usize);
@@ -308,24 +397,22 @@ fn compare(gpu: &Gpu, path: &Path, clip: &Clip, p010: bool) -> Result<()> {
 }
 
 fn encode(path: &Path, clip: &Clip) -> Result<()> {
+    ffmpeg("testsrc2=size=640x360:rate=30", clip.encode, path)
+}
+
+/// Encodes three frames of the lavfi `source` with `encode` arguments.
+fn ffmpeg(source: &str, encode: &[&str], path: &Path) -> Result<()> {
     let result = Command::new(wlr_video::trusted_ffmpeg()?)
-        .args([
-            "-nostdin",
-            "-hide_banner",
-            "-loglevel",
-            "error",
-            "-f",
-            "lavfi",
-        ])
-        .args(["-i", "testsrc2=size=640x360:rate=30", "-frames:v", "3"])
-        .args(clip.encode)
+        .args(["-nostdin", "-hide_banner", "-loglevel", "error"])
+        .args(["-f", "lavfi", "-i", source, "-frames:v", "3"])
+        .args(encode)
         .args(["-chroma_sample_location", "left", "-threads", "1", "-y"])
         .arg(path)
         .output()?;
     if !result.status.success() {
         bail!(
             "FFmpeg fixture {}: {}",
-            clip.file,
+            path.display(),
             String::from_utf8_lossy(&result.stderr)
         );
     }

@@ -291,21 +291,10 @@ fn malformed_empty_and_non_regular_inputs_are_errors() {
 }
 
 #[test]
-fn bt709_and_bt601_limited_gray_convert_to_full_srgb() {
-    // Independent transfer equation, not a second FFmpeg reference conversion.
+fn bt709_and_bt601_limited_gray_keep_encoded_values() {
+    /// The full-range code of a limited gray; the transfer function stays.
     fn expected(y: u8) -> u8 {
-        let encoded = (f64::from(y) - 16.0) / 219.0;
-        let linear = if encoded < 0.081 {
-            encoded / 4.5
-        } else {
-            ((encoded + 0.099) / 1.099).powf(1.0 / 0.45)
-        };
-        let srgb = if linear <= 0.0031308 {
-            12.92 * linear
-        } else {
-            1.055 * linear.powf(1.0 / 2.4) - 0.055
-        };
-        (srgb * 255.0).round() as u8
+        ((f64::from(y) - 16.0) / 219.0 * 255.0).round() as u8
     }
     let fixture = Fixture::new();
     let raw = fixture.0.join("gray.yuv");
@@ -370,7 +359,7 @@ fn bt709_and_bt601_limited_gray_convert_to_full_srgb() {
                 for channel in &pixel[..3] {
                     assert!(
                         channel.abs_diff(target) <= 3,
-                        "{standard} Y={y} expected sRGB={target}, actual={pixel:?}"
+                        "{standard} Y={y} expected={target}, actual={pixel:?}"
                     );
                 }
                 assert_eq!(pixel[3], 255);

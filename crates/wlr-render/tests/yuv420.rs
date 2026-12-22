@@ -6,19 +6,16 @@ use wlr_content::{
 use wlr_render::{FrameRenderer, Gpu};
 
 const UV: [[u8; 2]; 4] = [[84, 184], [168, 72], [128, 128], [96, 160]];
+// ITU-R BT.709-6 limited range by hand: R = Y + 1.5748 Cr, B = Y + 1.8556 Cb, the
+// encoded result shown as it is.
 const EXPECTED: [[[u8; 3]; 4]; 2] = [
     [
-        [230, 121, 50],
-        [43, 160, 217],
-        [140, 140, 140],
-        [194, 130, 77],
+        [228, 108, 35],
+        [28, 149, 213],
+        [128, 128, 128],
+        [185, 118, 60],
     ],
-    [
-        [207, 96, 21],
-        [2, 135, 193],
-        [115, 115, 115],
-        [169, 106, 50],
-    ],
+    [[202, 81, 8], [1, 123, 186], [101, 101, 101], [159, 91, 34]],
 ];
 fn palette_index(x: usize, y: usize) -> usize {
     if y < 2 { x / 2 } else { 3 - x / 2 }
@@ -26,7 +23,8 @@ fn palette_index(x: usize, y: usize) -> usize {
 #[test]
 fn nv12_oracle_rejects_wrong_transfer_and_interpolated_chroma() {
     let correct = EXPECTED[0][0];
-    for wrong in [[229_u8, 107, 35], [140, 140, 136]] {
+    // Transfer characteristics converted to sRGB; chroma of a neighbouring block.
+    for wrong in [[230_u8, 121, 50], [128, 128, 124]] {
         assert!(correct.iter().zip(wrong).any(|(&a, b)| a.abs_diff(b) >= 8));
     }
     assert_ne!(palette_index(1, 0), palette_index(2, 0));
@@ -77,19 +75,19 @@ fn nv12_conversion_preserves_420_edges_transfer_and_reupload() {
 }
 
 #[test]
-#[ignore = "requires Vulkan; signed LUT toe and out-of-gamut fixed literals"]
+#[ignore = "requires Vulkan; negative and out-of-gamut fixed literals"]
 fn nv12_negative_and_out_of_gamut_keep_native_clipping_order() {
     let gpu = Gpu::new(Gpu::instance(), None).unwrap();
     let mut renderer = FrameRenderer::new(&gpu, wgpu::TextureFormat::Rgba8Unorm).unwrap();
     for (codes, expected) in [
-        ([0, 0, 255], [214, 0, 0]),
-        ([255, 255, 0], [65, 255, 255]),
+        ([0, 0, 255], [200, 0, 0]),
+        ([255, 255, 0], [49, 255, 255]),
         ([16, 128, 128], [0, 0, 0]),
         ([235, 128, 128], [255, 255, 255]),
         ([15, 128, 128], [0, 0, 0]),
         ([236, 128, 128], [255, 255, 255]),
-        ([16, 127, 129], [5, 0, 0]),
-        ([64, 0, 0], [0, 162, 0]),
+        ([16, 127, 129], [2, 0, 0]),
+        ([64, 0, 0], [0, 140, 0]),
     ] {
         let y = [codes[0]; 4];
         let uv = [codes[1], codes[2]];

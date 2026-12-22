@@ -1,10 +1,13 @@
 //! Shader parameters for `yuv420.wgsl`, derived exactly as FFmpeg n9.1
 //! `vf_colorspace` derives its integer pipeline for the CPU graph
-//! `colorspace=ispace=…:itrc=…:iprimaries=…:irange=…:all=bt709:trc=srgb:range=pc:format=yuv444p`.
+//! `colorspace=ispace=…:itrc=…:iprimaries=…:irange=…:all=bt709:trc=…:range=pc:format=yuv444p`
+//! with the output transfer characteristics equal to the source's: encoded SDR
+//! values reach the screen unchanged, as players, browsers and Wallpaper Engine
+//! show them (decision `video/sdr-transfer-kept`).
 //!
 //! That graph always converts 4:2:0 to 4:4:4, so `yuv2yuv_fastmode` (and with it
 //! `yuv2yuv_passthrough`) never applies (FFmpeg n9.1 libavfilter/vf_colorspace.c:587-593).
-//! The output side (BT.709 full-range 8-bit `rgb2yuv` and the sRGB delinearisation)
+//! The output side (BT.709 full-range 8-bit `rgb2yuv`)
 //! is the same for every source and stays in the shader.
 //!
 //! HDR sources (BT.2100 PQ and HLG) have no CPU graph: the shader tone maps them
@@ -48,8 +51,8 @@ pub(crate) struct Yuv420Params {
     pub(crate) shift: u32,
     /// Sample codes per unit of the plane textures.
     pub(crate) code_scale: f32,
-    /// [`Curve`] of an SDR source.
-    pub(crate) curve: u32,
+    /// 1 when SDR primaries are converted through linear light by [`curves`].
+    pub(crate) convert_primaries: u32,
     /// `lrgb2lrgb_coeffs` rows, 14-bit fixed point (identity for equal primaries).
     pub(crate) lrgb2lrgb: [i32; 9],
     /// 0 for SDR (the integer chain above); [`HDR_PQ`] or [`HDR_HLG`] for the float tone mapping.
@@ -93,9 +96,9 @@ pub(crate) fn params(color: Yuv420Color, format: Yuv420Format) -> Yuv420Params {
         Yuv420Color::Sdr {
             matrix,
             range,
-            transfer: trc,
             primaries,
-        } => sdr(common, matrix, range, trc, primaries, depth),
+            ..
+        } => sdr(common, matrix, range, primaries, depth),
         Yuv420Color::Pq { source_peak, .. } => hdr(common, codes, HDR_PQ, f64::from(source_peak)),
         Yuv420Color::Hlg { .. } => hdr(common, codes, HDR_HLG, HLG_PEAK),
     }
@@ -106,7 +109,6 @@ fn sdr(
     common: Yuv420Params,
     matrix: YuvMatrix,
     range: YuvRange,
-    trc: YuvTransfer,
     primaries: YuvPrimaries,
     depth: u32,
 ) -> Yuv420Params {
@@ -118,37 +120,12 @@ fn sdr(
         cgv: c[1][2],
         cbu: c[2][1],
         shift: depth - 1,
-        curve: Curve::of(trc, primaries) as u32,
+        convert_primaries: converts_primaries(primaries).into(),
         lrgb2lrgb: lrgb2lrgb(primaries)
             .as_flattened()
             .try_into()
             .expect("3x3 matrix"),
         ..common
-    }
-}
-
-/// How the shader applies the two lookup tables of `vf_colorspace`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[repr(u32)]
-enum Curve {
-    /// Both are skipped: primaries and transfer characteristics equal the
-    /// output's (FFmpeg n9.1 libavfilter/vf_colorspace.c:555-556).
-    Skipped = 0,
-    /// Equal primaries: no matrix between the tables, one lookup applies both.
-    Composed = 1,
-    /// Linearise, convert the primaries, delinearise.
-    ThroughLinear = 2,
-}
-
-impl Curve {
-    fn of(trc: YuvTransfer, primaries: YuvPrimaries) -> Self {
-        if primaries != YuvPrimaries::Bt709 {
-            Self::ThroughLinear
-        } else if transfer(trc) != SRGB {
-            Self::Composed
-        } else {
-            Self::Skipped
-        }
     }
 }
 
@@ -158,8 +135,8 @@ const TABLE: usize = 32768;
 pub(crate) const CURVES_SIDE: u32 = 256;
 
 /// Both lookup tables of `color` in 15-bit codes, `fill_gamma_table` (FFmpeg n9.1
-/// libavfilter/vf_colorspace.c:209-251) with the tables of [`Curve::Composed`]
-/// already composed. `None` when the shader does not read them.
+/// libavfilter/vf_colorspace.c:209-251): linearise, then delinearise by the same
+/// transfer characteristics. `None` when the shader does not read them.
 pub(crate) fn curves(color: Yuv420Color) -> Option<Vec<i16>> {
     let Yuv420Color::Sdr {
         transfer: trc,
@@ -169,25 +146,23 @@ pub(crate) fn curves(color: Yuv420Color) -> Option<Vec<i16>> {
     else {
         return None;
     };
-    let table = |curve: fn(Transfer, f64) -> f64, trc: Transfer| -> Vec<i16> {
-        (0..TABLE)
-            .map(|index| {
-                let value = curve(trc, (index as f64 - 2048.) / 28672.) * 28672.;
-                lrint(value).clamp(i16::MIN.into(), i16::MAX.into()) as i16
-            })
-            .collect()
+    if !converts_primaries(primaries) {
+        return None;
+    }
+    let trc = transfer(trc);
+    let table = |curve: fn(Transfer, f64) -> f64| {
+        (0..TABLE).map(move |index| {
+            let value = curve(trc, (index as f64 - 2048.) / 28672.) * 28672.;
+            lrint(value).clamp(i16::MIN.into(), i16::MAX.into()) as i16
+        })
     };
-    let linear = table(linearise, transfer(trc));
-    let encoded = table(delinearise, SRGB);
-    let first = match Curve::of(trc, primaries) {
-        Curve::Skipped => return None,
-        Curve::ThroughLinear => linear,
-        Curve::Composed => linear
-            .into_iter()
-            .map(|code| encoded[(i32::from(code) + 2048).clamp(0, TABLE as i32 - 1) as usize])
-            .collect(),
-    };
-    Some([first, encoded].concat())
+    Some(table(linearise).chain(table(delinearise)).collect())
+}
+
+/// Both lookup tables and the matrix between them are skipped for the output's
+/// primaries (`rgb2rgb_passthrough`, FFmpeg n9.1 libavfilter/vf_colorspace.c:555-556).
+fn converts_primaries(primaries: YuvPrimaries) -> bool {
+    primaries != YuvPrimaries::Bt709
 }
 
 fn linearise(trc: Transfer, value: f64) -> f64 {
@@ -254,14 +229,6 @@ struct Transfer {
     delta: f64,
 }
 
-/// The output transfer `trc=srgb` (`AVCOL_TRC_IEC61966_2_1`).
-const SRGB: Transfer = Transfer {
-    alpha: 1.055,
-    beta: 0.0031308,
-    gamma: 1.0 / 2.4,
-    delta: 12.92,
-};
-
 /// `transfer_characteristics`, FFmpeg n9.1 libavfilter/vf_colorspace.c:178-189.
 fn transfer(trc: YuvTransfer) -> Transfer {
     let bt709 = Transfer {
@@ -278,7 +245,12 @@ fn transfer(trc: YuvTransfer) -> Transfer {
             gamma: 1.0 / 2.8,
             delta: 0.0,
         },
-        YuvTransfer::Srgb => SRGB,
+        YuvTransfer::Srgb => Transfer {
+            alpha: 1.055,
+            beta: 0.0031308,
+            gamma: 1.0 / 2.4,
+            delta: 12.92,
+        },
         YuvTransfer::Bt2020_12 => Transfer {
             alpha: 1.0993,
             beta: 0.0181,
@@ -496,7 +468,7 @@ mod tests {
             [16758, 25802, -3069, -7670, 30402, 16, 128]
         );
         assert_eq!((params.shift, params.code_scale), (7, 255.));
-        assert_eq!(params.curve, Curve::Composed as u32);
+        assert_eq!(params.convert_primaries, 0);
         assert_eq!(params.lrgb2lrgb, [16384, 0, 0, 0, 16384, 0, 0, 0, 16384]);
     }
 
@@ -550,7 +522,7 @@ mod tests {
             params.lrgb2lrgb,
             [27205, -9628, -1194, -2041, 18561, -137, -297, -1648, 18329]
         );
-        assert_eq!(params.curve, Curve::ThroughLinear as u32);
+        assert_eq!(params.convert_primaries, 1);
     }
 
     #[test]
@@ -566,55 +538,47 @@ mod tests {
     }
 
     #[test]
-    fn srgb_bt709_skips_lookup_tables_and_other_srgb_does_not() {
-        let srgb = color(
-            YuvMatrix::Bt709,
-            YuvRange::Limited,
+    fn equal_primaries_keep_encoded_values_for_every_transfer() {
+        for transfer in [
+            YuvTransfer::Bt709,
+            YuvTransfer::Smpte170m,
+            YuvTransfer::Gamma28,
             YuvTransfer::Srgb,
-            YuvPrimaries::Bt709,
-        );
-        assert_eq!(
-            params(srgb, Yuv420Format::Nv12).curve,
-            Curve::Skipped as u32
-        );
-        assert_eq!(curves(srgb), None);
-        let wide = color(
-            YuvMatrix::Bt709,
-            YuvRange::Limited,
-            YuvTransfer::Srgb,
-            YuvPrimaries::Bt2020,
-        );
-        assert_eq!(
-            params(wide, Yuv420Format::Nv12).curve,
-            Curve::ThroughLinear as u32
-        );
+        ] {
+            let source =
+                |primaries| color(YuvMatrix::Bt709, YuvRange::Limited, transfer, primaries);
+            let same = source(YuvPrimaries::Bt709);
+            assert_eq!(params(same, Yuv420Format::Nv12).convert_primaries, 0);
+            assert_eq!(curves(same), None);
+            let wide = source(YuvPrimaries::Bt2020);
+            assert_eq!(params(wide, Yuv420Format::Nv12).convert_primaries, 1);
+        }
     }
 
     #[test]
-    fn tables_follow_the_transfer_functions() {
+    fn tables_return_every_code_to_itself() {
         let entry = |tables: &[i16], table: usize, code: i32| {
-            tables[table * TABLE + usize::try_from(code + 2048).unwrap()]
+            i32::from(tables[table * TABLE + usize::try_from(code + 2048).unwrap()])
         };
-        // BT.709: the linear toe ends at 0.081; 0.5 decodes to 0.2596, which sRGB encodes as 0.5467.
-        let composed = curves(Yuv420Color::BT709_LIMITED).unwrap();
-        assert_eq!(composed.len(), 2 * TABLE);
-        assert_eq!(entry(&composed, 0, 0), 0);
-        assert_eq!(entry(&composed, 0, 28672), 28672);
-        assert!((entry(&composed, 0, 14336) - 15674).abs() < 12);
-        // A pure gamma has an empty toe.
-        let gamma = curves(color(
-            YuvMatrix::Bt601,
-            YuvRange::Limited,
-            YuvTransfer::Gamma28,
-            YuvPrimaries::Bt470bg,
-        ))
-        .unwrap();
-        assert_eq!(entry(&gamma, 0, 0), 0);
-        assert_eq!(
-            entry(&gamma, 0, 14336),
-            lrint(28672. * 0.5_f64.powf(2.8)) as i16
-        );
-        assert_eq!(entry(&gamma, 1, 28672), 28672);
+        for (transfer, linear_half) in [
+            // ((0.5 + 0.099) / 1.099)^(1 / 0.45) and 0.5^2.8.
+            (YuvTransfer::Smpte170m, 0.2596),
+            (YuvTransfer::Gamma28, 0.1436),
+        ] {
+            let tables = curves(color(
+                YuvMatrix::Bt601,
+                YuvRange::Limited,
+                transfer,
+                YuvPrimaries::Smpte170m,
+            ))
+            .unwrap();
+            assert_eq!(tables.len(), 2 * TABLE);
+            assert!((f64::from(entry(&tables, 0, 14336)) / 28672. - linear_half).abs() < 1e-4);
+            for code in (2867..=28672).step_by(983) {
+                let back = entry(&tables, 1, entry(&tables, 0, code));
+                assert!((back - code).abs() <= 28, "{transfer:?} {code}: {back}");
+            }
+        }
     }
 
     #[test]
@@ -656,7 +620,7 @@ mod tests {
                 1.6605, -0.5876, -0.0728, -0.1246, 1.1329, -0.0083, -0.0182, -0.1006, 1.1187,
             ],
         );
-        assert_eq!(pq.curve, Curve::Skipped as u32);
+        assert_eq!(pq.convert_primaries, 0);
 
         let hlg = params(
             Yuv420Color::Hlg {
