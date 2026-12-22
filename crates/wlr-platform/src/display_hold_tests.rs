@@ -1,11 +1,17 @@
-//! Both holds against a server played on the other end of a socket pair.
+//! Both holds against a server played by the test: on a socket pair, and for
+//! the reconnecting Wayland hold on a listening socket.
 
 use std::io::{Read, Write};
-use std::os::unix::net::UnixStream;
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::path::PathBuf;
+use std::sync::mpsc::{self, Receiver};
+use std::time::Duration;
 
 use x11rb::protocol::xproto::{Screen, Setup};
 use x11rb::rust_connection::{DefaultStream, RustConnection};
 use x11rb::x11_utils::Serialize;
+
+use wayland_client::{ConnectError, Connection};
 
 use super::{
     DisplayHoldError,
@@ -71,37 +77,143 @@ fn display_hold_x11_a_stray_event_does_not_end_the_hold() {
     closer.join().expect("closer");
 }
 
-fn wayland() -> (wayland_client::Connection, UnixStream) {
-    let (client, server) = UnixStream::pair().expect("socket pair");
-    let connection = wayland_client::Connection::from_socket(client).expect("client connection");
-    (connection, server)
+/// How long a hold that must go on is watched for returning.
+const STILL_HELD: Duration = Duration::from_millis(300);
+const WAIT: Duration = Duration::from_secs(10);
+
+/// A Wayland display in a directory of its own, and a hold on it.
+struct Held {
+    directory: PathBuf,
+    listener: UnixListener,
+    /// The first connection of the hold.
+    first: UnixStream,
+    ended: Receiver<Result<(), DisplayHoldError>>,
+}
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.directory);
+    }
+}
+
+fn hold(test: &str) -> Held {
+    let directory =
+        std::env::temp_dir().join(format!("wlr-display-hold-{test}-{}", std::process::id()));
+    std::fs::create_dir(&directory).expect("test directory");
+    let socket = directory.join("wayland-0");
+    let listener = UnixListener::bind(&socket).expect("listening socket");
+    let (sender, ended) = mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = sender.send(hold_wayland(|| {
+            // As `Connection::connect_to_env` reports any failed connect.
+            let stream = UnixStream::connect(&socket).map_err(|_| ConnectError::NoCompositor)?;
+            Connection::from_socket(stream).map_err(|_| ConnectError::NoCompositor)
+        }));
+    });
+    let (first, _) = listener.accept().expect("the hold connects");
+    Held {
+        directory,
+        listener,
+        first,
+        ended,
+    }
+}
+
+impl Held {
+    /// Closes the first connection as a compositor that crashed.
+    fn crash(&mut self) {
+        let (closed, _) = UnixStream::pair().expect("socket pair");
+        self.first = closed;
+    }
+
+    /// The listener closes too; its socket file stays, as after a crash.
+    fn end_session(&mut self) {
+        let other = self.directory.join("other");
+        self.listener = UnixListener::bind(other).expect("another socket");
+        assert!(self.directory.join("wayland-0").exists());
+        self.crash();
+    }
+
+    fn assert_held(&self) {
+        assert!(
+            self.ended.recv_timeout(STILL_HELD).is_err(),
+            "the hold ended in a live session"
+        );
+    }
+
+    fn assert_ended(&self) {
+        let ended = self.ended.recv_timeout(WAIT).expect("the hold ends");
+        assert!(ended.is_ok(), "{ended:?}");
+    }
 }
 
 #[test]
-fn display_hold_wayland_returns_when_the_compositor_closes_the_connection() {
-    let (connection, mut server) = wayland();
-    let closer = std::thread::spawn(move || {
-        // wl_display.delete_id (opcode 1) of an unused id: no lifetime meaning.
-        for word in [1_u32, 12 << 16 | 1, 40] {
-            server.write_all(&word.to_ne_bytes()).expect("event");
+fn display_hold_wayland_ends_when_nobody_listens_on_the_socket() {
+    let mut held = hold("ends");
+    // wl_display.delete_id (opcode 1) of an unused id: no lifetime meaning.
+    for word in [1_u32, 12 << 16 | 1, 40] {
+        held.first.write_all(&word.to_ne_bytes()).expect("event");
+    }
+    held.assert_held();
+    held.end_session();
+    held.assert_ended();
+}
+
+/// KWin's wrapper keeps the listening socket while it starts KWin again.
+#[test]
+fn display_hold_wayland_survives_a_compositor_restarted_on_the_same_socket() {
+    let mut held = hold("restart");
+    held.crash();
+    // The new compositor does not accept yet: the connection is queued.
+    held.assert_held();
+    held.listener
+        .set_nonblocking(true)
+        .expect("nonblocking listener");
+    let deadline = std::time::Instant::now() + WAIT;
+    held.first = loop {
+        match held.listener.accept() {
+            Ok((stream, _)) => break stream,
+            Err(error) => assert!(
+                std::time::Instant::now() < deadline,
+                "the hold does not connect again: {error}"
+            ),
         }
-        std::thread::sleep(std::time::Duration::from_millis(50));
-        drop(server);
-    });
-    hold_wayland(&connection).expect("a closed display ends the hold");
-    closer.join().expect("closer");
+        std::thread::sleep(Duration::from_millis(5));
+    };
+    held.assert_held();
+    held.end_session();
+    held.assert_ended();
+}
+
+/// The wrapper goes away with a connection nobody accepted.
+#[test]
+fn display_hold_wayland_ends_when_the_listener_closes_a_waiting_connection() {
+    let mut held = hold("queued");
+    held.crash();
+    held.assert_held();
+    held.end_session();
+    held.assert_ended();
 }
 
 #[test]
 fn display_hold_wayland_a_protocol_error_is_not_the_end_of_the_session() {
-    let (connection, mut server) = wayland();
+    let mut held = hold("refused");
     // wl_display.error (opcode 0): object 1, code 0, empty message.
     for word in [1_u32, 24 << 16, 1, 0, 1, 0] {
-        server.write_all(&word.to_ne_bytes()).expect("event");
+        held.first.write_all(&word.to_ne_bytes()).expect("event");
     }
-    let ended = hold_wayland(&connection);
+    let ended = held.ended.recv_timeout(WAIT).expect("the hold ends");
     assert!(
         matches!(ended, Err(DisplayHoldError::Wayland(_))),
+        "{ended:?}"
+    );
+}
+
+#[test]
+fn display_hold_wayland_an_unreachable_display_is_an_error() {
+    let ended = hold_wayland(|| Err(ConnectError::NoCompositor));
+    assert!(
+        matches!(ended, Err(DisplayHoldError::WaylandConnect(_))),
         "{ended:?}"
     );
 }

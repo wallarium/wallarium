@@ -645,3 +645,10 @@ path = "crates/wlr-web/src/cef_session.rs"
 reason = "CEF session constructors initialize a test-only injected fault field."
 debt = "architecture-test-seams-in-production-types"
 count = 3
+
+[[exception]]
+check = "sleep"
+path = "crates/wlr-platform/src/display_hold.rs"
+reason = "At most one reconnect a second to a compositor that crashes right after every start; the thread has nothing else to do."
+debt = "none"
+count = 1

@@ -1,5 +1,13 @@
 //! The end of a desktop session: [`hold_display`] keeps one idle connection
-//! to the session's display and returns when the server closes it.
+//! to the session's display and returns when that display is gone.
+//!
+//! A closed Wayland connection is not the end by itself. `kwin_wayland_wrapper`
+//! owns the listening socket and starts a crashed KWin again on it, and the
+//! other programs of the session carry on. So the holder connects again: while
+//! somebody listens the session lives, and a connection the new compositor has
+//! not accepted yet simply waits in the listener's queue. Nobody listening (a
+//! refused connection, the socket file left behind or not) is the end. An X
+//! server takes its session with it, so there the close is the end.
 //!
 //! Desktops that never start `graphical-session.target` (sway and other
 //! wlroots compositors, Cinnamon, XFCE, MATE) give systemd no sign of a
@@ -35,24 +43,46 @@ pub enum DisplayHoldError {
 mod linux {
     use super::DisplayHoldError;
     use crate::backend::Backend;
-    use std::io::ErrorKind;
-    use wayland_client::{Connection, DispatchError, backend::WaylandError};
+    use std::time::{Duration, Instant};
+    use wayland_client::{ConnectError, Connection, DispatchError};
     use x11rb::{errors::ConnectionError, rust_connection::RustConnection};
 
+    /// Least time between two connections. A compositor that crashes right
+    /// after every start must not turn the holder into a busy loop.
+    const RECONNECT_INTERVAL: Duration = Duration::from_secs(1);
+
     /// Connects to the display of this session (Wayland or X11, chosen as
-    /// for the wallpaper) and returns once the server closed the connection.
+    /// for the wallpaper) and returns once that display is gone.
     ///
     /// # Errors
-    /// The display was unreachable or the connection failed in another way
-    /// than being closed: the session may still be alive.
+    /// The display was unreachable at first or a connection failed in another
+    /// way than being closed: the session may still be alive.
     pub fn hold_display() -> Result<(), DisplayHoldError> {
         match Backend::from_env() {
             Backend::X11 => hold_x11(&RustConnection::connect(None)?.0),
-            Backend::Wayland => hold_wayland(&Connection::connect_to_env()?),
+            Backend::Wayland => hold_wayland(Connection::connect_to_env),
         }
     }
 
-    pub(super) fn hold_wayland(connection: &Connection) -> Result<(), DisplayHoldError> {
+    /// Holds one connection after another until `connect` finds no compositor.
+    pub(super) fn hold_wayland(
+        connect: impl Fn() -> Result<Connection, ConnectError>,
+    ) -> Result<(), DisplayHoldError> {
+        let mut connection = connect()?;
+        loop {
+            let connected = Instant::now();
+            wait_for_close(&connection)?;
+            std::thread::sleep(RECONNECT_INTERVAL.saturating_sub(connected.elapsed()));
+            connection = match connect() {
+                Ok(connection) => connection,
+                Err(ConnectError::NoCompositor) => return Ok(()),
+                Err(error) => return Err(error.into()),
+            };
+        }
+    }
+
+    /// `Ok` once the compositor closed the connection.
+    fn wait_for_close(connection: &Connection) -> Result<(), DisplayHoldError> {
         struct Nothing;
         // Only wl_display can send events here; a protocol error among them
         // is reported by the dispatch.
@@ -60,14 +90,7 @@ mod linux {
         loop {
             match queue.blocking_dispatch(&mut Nothing) {
                 Ok(_) => {}
-                // libwayland reports the end of the stream as EPIPE; its own
-                // refusals (EINVAL, ENOMEM, …) are I/O errors here too.
-                Err(DispatchError::Backend(WaylandError::Io(error)))
-                    if matches!(
-                        error.kind(),
-                        ErrorKind::BrokenPipe | ErrorKind::ConnectionReset
-                    ) =>
-                {
+                Err(DispatchError::Backend(error)) if crate::wayland_watch::closed(&error) => {
                     return Ok(());
                 }
                 Err(error) => return Err(DisplayHoldError::Wayland(error)),
