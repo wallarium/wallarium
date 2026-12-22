@@ -345,6 +345,7 @@ fn a_parked_process_sleeps_and_shows_the_new_request_through_the_ordinary_path()
     send(&json!({"command":"activate","sequence":prepared["sequence"]}));
     assert_eq!(until("first-present-submitted")["request"], 7);
 
+    control.note_picture_time(Duration::from_millis(1_234));
     send(&park(5));
     let parked = until("parked");
     assert_eq!(
@@ -354,7 +355,10 @@ fn a_parked_process_sleeps_and_shows_the_new_request_through_the_ordinary_path()
     );
     assert_eq!(parked["request"], 7);
     assert_eq!(parked["nonce"], 5);
-    assert_eq!(parked["report"], json!({"gpu_bytes":0,"sound":"released"}));
+    assert_eq!(
+        parked["report"],
+        json!({"gpu_bytes":0,"sound":"released","position_ns":1_234_000_000})
+    );
     assert!(!waited.get(), "a parked surface waits for no output");
     assert!(
         launch_clock.send(b"x").is_err(),

@@ -151,7 +151,7 @@ fn confirm_park(old_peer: &mut UnixStream, park: &Value, gpu_bytes: u64) {
     send(
         old_peer,
         &json!({"event":"parked","request":park["request"],"nonce":park["nonce"],
-            "report":{"gpu_bytes":gpu_bytes,"sound":"none"}}),
+            "report":{"gpu_bytes":gpu_bytes,"sound":"none","position_ns":1_234_000_000}}),
     )
     .unwrap();
 }
@@ -312,6 +312,31 @@ fn showing_a_parked_wallpaper_adopts_its_process() {
         panic!("one worker");
     };
     assert_eq!((worker.pid, worker.origin), (pid, latency::Origin::Parked));
+}
+
+/// The next sound of a parked wallpaper starts where its picture stands, its
+/// layers as the actor of the last show left them.
+#[test]
+fn a_parked_wallpaper_remembers_where_its_sound_goes_on() {
+    let mut fixture = fixture();
+    let first = scene(&fixture, "A", "first");
+    let second = scene(&fixture, "A", "second");
+    let mut old_peer = showing(&mut fixture, &first);
+    let old = fixture.server.active.get_mut("A").unwrap();
+    old.sound_layers = Some(audio::CarriedLayers::default());
+    switch(&mut fixture, &mut old_peer, &second);
+
+    let server = &mut fixture.server;
+    let ticket = server.state.begin(first.clone(), Instant::now()).unwrap();
+    let wants = server.launch_wants(&first);
+    let shown = server
+        .recovery
+        .adopt_parked(&first, ticket, &wants)
+        .unwrap()
+        .expect("the parked process serves it");
+    assert_eq!(shown.resume.position, Duration::from_millis(1_234));
+    assert!(shown.resume.layers.is_some());
+    drop(server.recovery.take_adopted_root(ticket));
 }
 
 /// A parked process that cannot take its show (its socket closed) is
@@ -518,7 +543,7 @@ fn a_refused_or_overdue_park_stops_the_process() {
             "refused" => Some(json!({"event":"park-refused","request":park["request"],
                 "nonce":park["nonce"],"reason":"test"})),
             "held" => Some(json!({"event":"parked","request":park["request"],
-                "nonce":park["nonce"],"report":{"gpu_bytes":0,"sound":"held"}})),
+                "nonce":park["nonce"],"report":{"gpu_bytes":0,"sound":"held","position_ns":0}})),
             _ => None,
         };
         if let Some(receipt) = receipt {

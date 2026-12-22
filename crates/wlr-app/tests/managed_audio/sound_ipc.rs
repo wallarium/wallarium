@@ -167,6 +167,11 @@ fn a_new_hosted_sound_receives_the_delivered_states_again() {
         })
     );
     process.sound_link().unwrap().store_ended(vec![(1, 1)]);
-    assert_eq!(control.take_ended(), [(1, 1)]);
+    assert!(
+        control.take_ended().is_empty(),
+        "an end the sound resumed from is not a new one"
+    );
+    process.sound_link().unwrap().store_ended(vec![(1, 2)]);
+    assert_eq!(control.take_ended(), [(1, 2)]);
     assert!(process.release_hosted_sound().unwrap());
 }

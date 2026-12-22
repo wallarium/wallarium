@@ -1791,6 +1791,9 @@ struct Worker {
     /// The worker's hosted sound failed and was detached in place: it runs
     /// without sound (decision `audio/independent-sound-failure-keeps-picture`).
     audio_detached: Option<controller_audio::Detached>,
+    /// The layers of its hosted sound as the ended actor left them: parked
+    /// with the process, for the actor of its next show.
+    sound_layers: Option<crate::managed_audio::CarriedLayers>,
     visual: VisualRecord,
     /// Presented-frame spacing the worker reported last (`frame-interval`).
     applied_interval: Option<Duration>,
@@ -5575,14 +5578,17 @@ impl Server {
         &mut self,
         assignment: &Assignment,
         ticket: Ticket,
-        source: owned_scope::LaunchSource,
+        mut source: owned_scope::LaunchSource,
     ) -> Result<Worker> {
-        let token = match &source {
-            owned_scope::LaunchSource::Exec => worker_token()?,
-            owned_scope::LaunchSource::Spare(spare) => spare.token.clone(),
-            owned_scope::LaunchSource::Parked(parked) => parked.token.clone(),
+        // Content launched anew starts from the beginning.
+        let (token, resume) = match &mut source {
+            owned_scope::LaunchSource::Exec => (worker_token()?, Default::default()),
+            owned_scope::LaunchSource::Spare(spare) => (spare.token.clone(), Default::default()),
+            owned_scope::LaunchSource::Parked(parked) => {
+                (parked.token.clone(), std::mem::take(&mut parked.resume))
+            }
         };
-        let audio_receiver = self.prepare_controller_audio(assignment, ticket, &token)?;
+        let audio_receiver = self.prepare_controller_audio(assignment, ticket, &token, resume)?;
         let audio_hosted = audio_receiver.is_some();
         let config = Config {
             assignments: vec![assignment.clone()],
@@ -5843,6 +5849,7 @@ impl Server {
             audio_hosted,
             audio_audible,
             audio_detached: None,
+            sound_layers: None,
             visual: VisualRecord::default(),
             applied_interval: None,
             frame_stats: None,

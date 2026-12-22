@@ -10,6 +10,7 @@ mod rate;
 pub(crate) mod sound_ipc;
 
 pub(crate) use output::{AudioHealth, Command, DegradeReason, Event, Output, Preparation, Start};
+pub(crate) use pcm::CarriedLayers;
 pub(crate) use producer::Recipe;
 
 use std::{num::NonZeroU64, time::Duration};
@@ -119,7 +120,26 @@ pub(crate) struct SourceKey {
     media_origin_frame: u64,
 }
 
+/// Where a shown source left off: its sound goes on from there instead of
+/// from the start (decision `manager/output-change-parked-processes`).
+#[derive(Debug, Clone, Default)]
+pub(crate) struct Resume {
+    /// The picture's media time, which the sound's clock counts from.
+    pub(crate) position: Duration,
+    /// The scene's sound layers as its last actor left them; `None` when the
+    /// source is mixed from its start, or its sound ended elsewhere.
+    pub(crate) layers: Option<CarriedLayers>,
+}
+
 impl SourceKey {
+    /// The source that starts at the picture's media time `position`.
+    pub(crate) fn starting_at(mut self, position: Duration) -> Self {
+        // Up to the next whole frame: the picture never steps back to its sound.
+        let frames = (position.as_nanos() * u128::from(RATE)).div_ceil(1_000_000_000);
+        self.media_origin_frame = u64::try_from(frames).unwrap_or(u64::MAX);
+        self
+    }
+
     pub(crate) fn new(request: u64, epoch: u64) -> Result<Self> {
         Ok(Self {
             request: NonZeroU64::new(request)
@@ -157,6 +177,17 @@ pub(crate) struct CutReceipt {
 }
 
 impl CutReceipt {
+    /// The first PCM of an actor's own source `key`: nothing precedes it.
+    fn initial(key: SourceKey, output_generation: NonZeroU64) -> Self {
+        Self {
+            request: key.request,
+            output_generation,
+            output_frame: 0,
+            producer_epoch: key.epoch,
+            media_origin_frame: key.media_origin_frame,
+            accepted_ordinal: 1,
+        }
+    }
     pub(crate) fn request(self) -> u64 {
         self.request.get()
     }

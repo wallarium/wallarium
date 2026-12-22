@@ -19,6 +19,7 @@ fn media_sample(position: Duration, projected_position: Duration) -> MediaTime {
     MediaTime {
         position,
         projected_position,
+        placed: true,
         advancing: true,
         queued_duration: ms(50),
     }
@@ -412,27 +413,40 @@ fn a_detached_picture_runs_at_the_rate_and_follows_a_change() {
     );
 }
 
-/// A parked picture shown again goes on at once from where it stood, though
-/// the new request's hosted sound counts from zero.
+/// A parked picture shown again stands where it stood until its new sound
+/// starts, and that sound starts there: its time already is the picture's.
 #[test]
-fn a_shown_picture_continues_while_its_new_sound_starts_from_zero() {
+fn a_shown_picture_continues_with_a_sound_that_starts_where_it_stood() {
     let start = Instant::now();
     let stood = ms(600_000);
     let sample = |position| media_sample(position, position);
+    let waiting = MediaTime {
+        placed: false,
+        ..sample(ms(0))
+    };
     let mut clock = SourceClock::new(start, HELD);
     clock.follow_request(7);
+    assert_eq!(clock.hosted_visual(waiting), ms(0));
     assert_eq!(clock.hosted_visual(sample(stood)), stood);
     clock.set_paused(start + stood, true);
     clock.follow_request(9);
-    assert_eq!(clock.hosted_visual(sample(ms(0))), stood);
+    assert_eq!(clock.hosted_visual(waiting), stood);
     clock.set_paused(start + stood + ms(5_000), false);
-    assert_eq!(clock.hosted_visual(sample(ms(40))), stood + ms(40));
-    assert_eq!(clock.hosted_visual(sample(ms(1_000))), stood + ms(1_000));
+    assert_eq!(clock.hosted_visual(waiting), stood);
+    assert_eq!(clock.hosted_visual(sample(stood)), stood);
+    assert_eq!(
+        clock.hosted_visual(sample(stood + ms(1_000))),
+        stood + ms(1_000)
+    );
     // Its sound is lost: local time goes on from there.
     let lost = start + stood + ms(9_000);
     assert_eq!(clock.local_elapsed(lost, true), stood + ms(1_000));
     assert_eq!(clock.local_elapsed(lost + ms(50), true), stood + ms(1_050));
     // Shown once more with sound, after local time drove the picture.
     clock.follow_request(11);
-    assert_eq!(clock.hosted_visual(sample(ms(16))), stood + ms(1_066));
+    assert_eq!(clock.hosted_visual(waiting), stood + ms(1_050));
+    // The sound of another output's process takes over at its own position,
+    // behind this picture, which follows it instead of standing still.
+    assert_eq!(clock.hosted_visual(sample(ms(40_000))), ms(40_000));
+    assert_eq!(clock.hosted_visual(sample(ms(39_990))), ms(40_000));
 }

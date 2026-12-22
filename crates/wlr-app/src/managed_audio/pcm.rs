@@ -58,6 +58,16 @@ pub(super) struct Reserve {
     recycle: Option<SyncSender<Vec<f32>>>,
 }
 
+/// The sound layers of a source between two producers of it.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct CarriedLayers {
+    layers: Vec<LayerCarry>,
+    /// Script states that came before the layers attached.
+    states: Vec<(LayerId, wlr_script::SoundState)>,
+    /// Media frame the layers' positions belong to.
+    at: u64,
+}
+
 impl Reserve {
     pub(super) fn new(key: SourceKey, gain: Gain, cap: usize) -> Result<Self> {
         ensure!(
@@ -151,42 +161,52 @@ impl Reserve {
     pub(super) fn set_gain(&mut self, gain: Gain) {
         self.gain = gain;
     }
-    /// Carry the layers of `replaced`, an earlier producer of the same
-    /// source, into this restarted one (decision `audio/stall-degradation-wallclock`);
-    /// playing layers seek once the restarted stream opens (`seek_layers`).
-    pub(super) fn carry_layers(&mut self, replaced: &Reserve) {
-        match &replaced.layers {
-            Layers::Mixer(mixer) => self.carried = mixer.carry().collect(),
-            // Replaced before its layers attached: carry what it was given.
-            Layers::Unknown(pending) => {
-                self.carried.clone_from(&replaced.carried);
-                for (id, state) in pending {
-                    self.layer_state(*id, state);
-                }
-            }
-            Layers::None => {}
-        }
-        self.carried_at = Some(
-            replaced
+    /// The layers of this source as another producer of it resumes them;
+    /// `None` for a source mixed without layers.
+    pub(super) fn carried_layers(&self) -> Option<CarriedLayers> {
+        let (layers, states) = match &self.layers {
+            Layers::Mixer(mixer) => (mixer.carry().collect(), Vec::new()),
+            // Its layers never attached: what it was given itself.
+            Layers::Unknown(pending) => (self.carried.clone(), pending.clone()),
+            Layers::None => return None,
+        };
+        Some(CarriedLayers {
+            layers,
+            states,
+            at: self
                 .carried_at
-                .or(replaced.mixed_to)
-                .unwrap_or(replaced.key.media_origin_frame),
-        );
+                .or(self.mixed_to)
+                .unwrap_or(self.key.media_origin_frame),
+        })
     }
 
-    /// The restarted stream opens at media frame `first`: playing layers go on
+    /// This producer resumes the layers an earlier one of the same source
+    /// left (decision `audio/stall-degradation-wallclock`); playing layers
+    /// seek once the stream's first frame is known (`seek_layers`).
+    pub(super) fn resume_layers(&mut self, carried: CarriedLayers) {
+        let CarriedLayers { layers, states, at } = carried;
+        self.carried = layers;
+        for (id, state) in &states {
+            self.layer_state(*id, state);
+        }
+        self.carried_at = Some(at);
+    }
+
+    /// The resumed stream starts at media frame `first`: playing layers go on
     /// from there, the picture's position, not from where they were heard.
     pub(super) fn seek_layers(&mut self, first: u64) {
         let Some(heard) = self.carried_at.take() else {
             return;
         };
-        let gap = first.saturating_sub(heard);
+        let gap = first
+            .checked_signed_diff(heard)
+            .unwrap_or(if first > heard { i64::MAX } else { i64::MIN });
         self.mixed_to = Some(first);
         match &mut self.layers {
             Layers::Mixer(mixer) => mixer.seek_playing(gap),
             Layers::Unknown(_) | Layers::None => {
                 for carried in &mut self.carried {
-                    carried.advance(gap);
+                    carried.seek(gap);
                 }
             }
         }
@@ -226,6 +246,11 @@ impl Reserve {
     }
     pub(super) fn ended(&self) -> bool {
         self.eof && self.frames == 0
+    }
+    /// The source ended before its first PCM: it has nothing to play from
+    /// where it starts.
+    pub(super) fn ended_at_origin(&self) -> bool {
+        self.eof && self.next_media_frame == self.key.media_origin_frame
     }
     pub(super) fn eof(&self) -> bool {
         self.eof
@@ -414,6 +439,7 @@ impl Handoff {
             native_generation: output_generation.get(),
             accepted_ordinal: 0,
             active_key: active.key,
+            timeline: Timeline::new(0, active.key.media_origin_frame, RATE_ONE),
             active,
             candidate: None,
             paused: false,
@@ -424,7 +450,6 @@ impl Handoff {
             stretcher: Stretcher::new(2),
             fed: None,
             flushed: false,
-            timeline: Timeline::new(0, 0, RATE_ONE),
             requested: None,
             heard: 0,
             pending_origin: None,

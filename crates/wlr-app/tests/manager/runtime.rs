@@ -443,6 +443,7 @@ impl Fixture {
             audio_hosted: false,
             audio_audible: false,
             audio_detached: None,
+            sound_layers: None,
             visual: VisualRecord::default(),
             applied_interval: None,
             frame_stats: None,
@@ -3474,7 +3475,7 @@ fn confirm_park_command(peer: &mut UnixStream) {
     send(
         peer,
         &json!({"event":"parked","request":park["request"],"nonce":park["nonce"],
-            "report":{"gpu_bytes":0,"sound":"none"}}),
+            "report":{"gpu_bytes":0,"sound":"none","position_ns":0}}),
     )
     .unwrap();
 }
@@ -6539,7 +6540,12 @@ mod audio_withdrawal {
         // The worker-launch seam bypasses the hosted audio bootstrap.
         let ticket = server.candidates["A"].ticket;
         let _clock = server
-            .prepare_controller_audio(&unmuted, ticket, "00000000000000000000000000000000")
+            .prepare_controller_audio(
+                &unmuted,
+                ticket,
+                "00000000000000000000000000000000",
+                Default::default(),
+            )
             .unwrap()
             .expect("hosted audio clock");
         server.candidates.get_mut("A").unwrap().audio_hosted = true;
@@ -6780,7 +6786,7 @@ mod audio_withdrawal {
         send(
             &mut handoff.old_peer,
             &json!({"event":"parked","request":old_ticket.request,"nonce":park["nonce"],
-                "report":{"gpu_bytes":0,"sound":"released"}}),
+                "report":{"gpu_bytes":0,"sound":"released","position_ns":0}}),
         )
         .unwrap();
         let server = &mut handoff.fixture.server;

@@ -113,8 +113,13 @@ const WALL_BOUND: Duration = Duration::from_secs(30);
 
 impl Harness {
     fn new(layers: Option<Vec<LayerSpec<Synth>>>) -> Self {
+        Self::resumed(layers, super::super::Resume::default())
+    }
+
+    /// The actor of a source shown again where `resume` says it stood.
+    fn resumed(layers: Option<Vec<LayerSpec<Synth>>>, resume: super::super::Resume) -> Self {
         let base = Instant::now();
-        let key = SourceKey::new(1, 1).unwrap();
+        let key = SourceKey::new(1, 1).unwrap().starting_at(resume.position);
         let identity = Identity::new(1, TOKEN).unwrap();
         let (active_clock, renderer) = Writer::pair(identity).unwrap();
         renderer.set_nonblocking(true).unwrap();
@@ -126,8 +131,13 @@ impl Harness {
         let generation = NonZeroU64::new(output.snapshot().generation).unwrap();
         let (active, release) = Worker::cpu_held(key);
         let (events, event_receiver) = mpsc::sync_channel(64);
-        let mut reserve =
-            Reserve::new(key, Gain::new(1., false).unwrap(), RESERVE_CAP_FRAMES).unwrap();
+        let mut reserve = source_reserve(
+            key,
+            Gain::new(1., false).unwrap(),
+            wlr_audio::tempo::RATE_ONE,
+            resume.layers,
+        )
+        .unwrap();
         let feeder = match layers {
             Some(layers) => {
                 let (mut feeder, setup) = Feeder::new(layers, 11).unwrap();
@@ -592,6 +602,62 @@ fn a_restart_keeps_an_ended_single_silent_and_the_loop_position() {
         assert!((step - 1e-6).abs() < 1e-7, "frame {offset}: step {step}");
     }
     assert_eq!(rig.ended.last().expect("end report"), &[(2, 0)]);
+}
+
+/// A parked scene shown again gets a new actor: its sound starts at the
+/// picture's media time, the ended single stays silent, the loop goes on from
+/// the picture's position and the old end is still the last one reported.
+#[test]
+fn a_new_actor_resumes_the_layers_where_the_picture_stands() {
+    let mut parked = Harness::new(Some(intro_and_counter()));
+    parked.run_until(Duration::from_millis(1_000), 0.);
+    let layers = parked.actor.path.active().carried_layers();
+    assert!(layers.is_some());
+    // The picture ran on without sound while its successor launched, or it
+    // stands behind the PCM already mixed for the device.
+    for stood in [1_300, 950] {
+        let resume = super::super::Resume {
+            position: Duration::from_millis(stood),
+            layers: layers.clone(),
+        };
+        let mut shown = Harness::resumed(Some(intro_and_counter()), resume);
+        shown.run_until(Duration::from_millis(500), 0.);
+        let origin = stood * 48;
+        let cut = shown.actor.active_clock.cut_receipt().expect("cut");
+        assert_eq!((cut.output_frame, cut.media_origin_frame), (0, origin));
+        assert_eq!(shown.actor.media_frame(480).unwrap(), origin + 480);
+        let heard = shown.left();
+        assert!(
+            heard.iter().all(|sample| *sample < 0.45),
+            "the ended single stays silent"
+        );
+        let ramp = RAMP_FRAMES as usize;
+        for at in [ramp, ramp + 5_000] {
+            let position = f64::from(heard[at]) / 1e-6;
+            let expected = origin as f64 + at as f64;
+            assert!(
+                (position - expected).abs() <= 2.,
+                "stood at {stood} ms, frame {at}: loop at {position}, expected {expected}"
+            );
+        }
+        assert_eq!(shown.ended.last().expect("end report"), &[(2, 0)]);
+    }
+}
+
+/// A finite sound that is over where its picture stands has nothing to play:
+/// the actor says so instead of never becoming ready.
+#[test]
+fn a_source_over_where_it_starts_reports_no_sources() {
+    let mut rig = Harness::new(None);
+    let key = rig.actor.initial.starting_at(Duration::from_secs(60));
+    let gain = Gain::new(1., false).unwrap();
+    let mut over = Reserve::new(key, gain, RESERVE_CAP_FRAMES).unwrap();
+    over.mark_eof();
+    rig.actor.path = Path::Initial(over);
+    rig.actor.initial_ready = false;
+    rig.actor.tick(rig.base).unwrap();
+    assert!(matches!(rig.events.try_recv(), Ok(Event::NoSources(_))));
+    assert!(rig.actor.stopped);
 }
 
 /// A loop counter long enough not to wrap within the run at 2x.

@@ -56,6 +56,7 @@ fn layer_commands_keep_the_hosted_clock_fresh_on_a_real_sink() -> Result<()> {
             clock,
             rate: wlr_audio::tempo::RATE_ONE,
             muted: false,
+            layers: None,
         },
         // Nothing waits on actor events here; the probe polls the clock.
         crate::wake::Waker::new()?,

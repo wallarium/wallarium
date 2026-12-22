@@ -116,6 +116,7 @@ fn actor_start_applies_desktop_mute_to_its_first_native_output() {
             clock,
             rate: wlr_audio::tempo::RATE_ONE,
             muted: true,
+            layers: None,
         },
         Events {
             sender,
@@ -253,6 +254,7 @@ impl HandoffRig {
                 recipe,
                 clock,
                 continuation,
+                layers: None,
             })))
             .unwrap();
         renderer

@@ -568,10 +568,12 @@ impl Server {
         assignment: &Assignment,
         ticket: Ticket,
         endpoint: &str,
+        resume: audio::Resume,
     ) -> Result<Option<std::os::unix::net::UnixDatagram>> {
         let sound = self.wallpaper_audio_for(assignment);
-        self.prepare_controller_audio_clock(assignment, &sound, ticket, endpoint, None)
+        self.prepare_controller_audio_clock(assignment, &sound, ticket, endpoint, None, resume)
     }
+    /// `resume`: where the renderer's picture stands, so where its sound starts.
     pub(super) fn prepare_controller_audio_clock(
         &mut self,
         assignment: &Assignment,
@@ -579,6 +581,7 @@ impl Server {
         ticket: Ticket,
         endpoint: &str,
         provided: Option<audio::ipc::Writer>,
+        resume: audio::Resume,
     ) -> Result<Option<std::os::unix::net::UnixDatagram>> {
         // Resolve the recipe and take the lease from the same selected directory.
         let project = crate::audio::canonical_project(&assignment.project)?;
@@ -622,7 +625,8 @@ impl Server {
             .map_or(ticket.request, |slot| slot.actor_epoch);
         self.recovery
             .bind_audio(&assignment.output, ticket.request, actor_epoch);
-        let key = audio::SourceKey::new(ticket.request, ticket.request)?;
+        let key =
+            audio::SourceKey::new(ticket.request, ticket.request)?.starting_at(resume.position);
         let audible = sound.audible() && !sound.mute;
         let gain = audio::Gain::new(f32::from(sound.volume) / 100., sound.mute)?;
         let paths = SourcePaths::with_project(project, assignment.assets.as_deref());
@@ -687,6 +691,7 @@ impl Server {
                 recipe,
                 clock,
                 continuation,
+                layers: resume.layers,
             })))?;
             slot.prepared_paths = Some(paths);
             slot.prepared_audible = Some(audible);
@@ -712,6 +717,7 @@ impl Server {
                     clock,
                     rate,
                     muted,
+                    layers: resume.layers,
                 },
                 self.waker.clone(),
             ) {
@@ -1005,6 +1011,13 @@ impl Server {
                         slot.actor_epoch,
                         retired.operational_fault.as_deref(),
                     );
+                    if let Some(worker) = self
+                        .active
+                        .get_mut(&name)
+                        .filter(|worker| worker.ticket.request == slot.active_request)
+                    {
+                        worker.sound_layers.clone_from(&retired.layers);
+                    }
                     if let Some(reason) = &retired.operational_fault {
                         slot.failure.get_or_insert_with(|| reason.clone());
                         if !matches!(slot.phase, Phase::Failed | Phase::Stopping) {

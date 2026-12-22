@@ -23,6 +23,7 @@
 
 use super::unshown::{Retirements, exited, memory_admits, scope_memory};
 use super::*;
+use crate::managed_audio as audio;
 
 /// How long the parked set lives after the last change of an output.
 pub(in crate::manager_runtime) const ACTIVITY_WINDOW: Duration = Duration::from_secs(10 * 60);
@@ -89,12 +90,13 @@ pub(in crate::manager_runtime) enum ParkedSound {
     Released,
 }
 
-/// The receipt of a park: the GPU budget of its content without surfaces
-/// and its sound. Its RAM is its scope's `memory.current`, never a report.
+/// The receipt of a park: the GPU budget of its content without surfaces,
+/// its sound and the media time its picture stands at. Its RAM is its scope's `memory.current`, never a report.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(in crate::manager_runtime) struct ParkedReport {
     pub(in crate::manager_runtime) gpu_bytes: u64,
     pub(in crate::manager_runtime) sound: ParkedSound,
+    pub(in crate::manager_runtime) position: Duration,
 }
 
 impl ParkedReport {
@@ -115,7 +117,14 @@ impl ParkedReport {
             Some("released") => ParkedSound::Released,
             _ => bail!("park receipt without a known sound state"),
         };
-        Ok(Self { gpu_bytes, sound })
+        let position = report["position_ns"]
+            .as_u64()
+            .context("park receipt without its picture position")?;
+        Ok(Self {
+            gpu_bytes,
+            sound,
+            position: Duration::from_nanos(position),
+        })
     }
 }
 
@@ -157,6 +166,8 @@ pub(in crate::manager_runtime) struct Leaving {
     pub(in crate::manager_runtime) token: String,
     pub(in crate::manager_runtime) key: ParkKey,
     pub(in crate::manager_runtime) report: ParkedReport,
+    /// Its sound layers as their actor left them.
+    pub(in crate::manager_runtime) layers: Option<audio::CarriedLayers>,
     pub(in crate::manager_runtime) media_sent: Option<u64>,
 }
 
@@ -168,6 +179,7 @@ struct ParkedWorker {
     token: String,
     key: ParkKey,
     report: ParkedReport,
+    layers: Option<audio::CarriedLayers>,
     media_sent: Option<u64>,
 }
 
@@ -177,6 +189,8 @@ pub(in crate::manager_runtime) struct Unparked {
     pub(in crate::manager_runtime) stream: UnixStream,
     /// The token the process presented at its launch; its audio nonce.
     pub(in crate::manager_runtime) token: String,
+    /// Where its picture stands: its next sound starts there.
+    pub(in crate::manager_runtime) resume: audio::Resume,
     /// The last media revision the process received.
     pub(in crate::manager_runtime) media_sent: Option<u64>,
 }
@@ -375,6 +389,7 @@ impl Recovery {
             token,
             key,
             report,
+            layers,
             media_sent,
         } = leaving;
         journal(&format!(
@@ -391,6 +406,7 @@ impl Recovery {
             token,
             key,
             report,
+            layers,
             media_sent,
         });
         self.parked.window = Some(now + ACTIVITY_WINDOW);
@@ -477,6 +493,10 @@ impl Recovery {
         Ok(Some(Unparked {
             stream: parked.stream,
             token: parked.token,
+            resume: audio::Resume {
+                position: parked.report.position,
+                layers: parked.layers,
+            },
             media_sent: parked.media_sent,
         }))
     }
@@ -754,6 +774,7 @@ impl Server {
             token: old.token,
             key,
             report,
+            layers: old.sound_layers,
             media_sent: old.media_sent,
         };
         self.recovery.park(ticket, leaving, now, &self.memory_roots);
@@ -864,7 +885,9 @@ impl Recovery {
             report: ParkedReport {
                 gpu_bytes,
                 sound: ParkedSound::None,
+                position: Duration::ZERO,
             },
+            layers: None,
             media_sent: None,
         };
         self.park(worker.ticket, leaving, Instant::now(), roots);

@@ -212,7 +212,8 @@ impl WorkerControl {
                 .scene_bytes()
         });
         self.emit(json!({"event":"parked","nonce":nonce,
-            "report":{"gpu_bytes":gpu_bytes,"sound":sound}}))
+            "report":{"gpu_bytes":gpu_bytes,"sound":sound,
+                "position_ns":u64::try_from(self.picture_time().as_nanos())?}}))
     }
 
     /// `show` of a parked process: the new request's transaction, desktop

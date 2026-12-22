@@ -4,12 +4,14 @@
 //! threads aside); a show brings the surface back on the running source with
 //! the new request's prepared and first present. The compiled pipelines are on
 //! disk by the time it parks, for the processes shown meanwhile.
+use crate::managed_audio::{CutReceipt, clock::monotonic_ns, ipc};
 use crate::manager::{Ticket, WorkerControl, parking::ShowTerms};
 use crate::output_sink::Backend;
 use crate::shared_host::{GroupStart, single};
 use serde_json::{Value, json};
 use std::{
     collections::BTreeMap,
+    os::unix::net::UnixDatagram,
     sync::{Arc, mpsc::Receiver},
     time::Duration,
 };
@@ -105,14 +107,75 @@ impl Drop for StopOnPanic {
     }
 }
 
+/// The manager's sound actor of one request, on real time: its endpoint is
+/// the renderer's, and its clock runs from its cut to its end.
+struct Actor {
+    clock: ipc::Writer,
+    request: u64,
+}
+
+impl Actor {
+    fn new(request: u64) -> (Self, UnixDatagram) {
+        let identity = ipc::Identity::new(request, TOKEN).expect("identity");
+        let (clock, endpoint) = ipc::Writer::pair(identity).expect("clock endpoint");
+        (Self { clock, request }, endpoint)
+    }
+
+    /// Plays from media time `origin` until the returned value is dropped.
+    fn play(mut self, origin: Duration) -> Playing {
+        let frames = |time: Duration| u64::try_from(time.as_nanos() * 48 / 1_000_000).unwrap();
+        let request = self.request;
+        let cut = json!({"request":request,"generation":1,"output_frame":0,
+            "epoch":request,"origin":frames(origin),"ordinal":1});
+        let cut = CutReceipt::parse(&cut, request).expect("cut");
+        self.clock.cut(cut).expect("one cut");
+        let (stop, stopped) = std::sync::mpsc::channel::<()>();
+        let thread = std::thread::spawn(move || {
+            let began = std::time::Instant::now();
+            while stopped.recv_timeout(Duration::from_millis(10))
+                == Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+            {
+                let frame = frames(began.elapsed());
+                let _ = self.clock.send(Some(ipc::Observation {
+                    generation: 1,
+                    frame,
+                    accepted: frame + 7_200,
+                    at: monotonic_ns().expect("clock"),
+                    running: true,
+                    detached: false,
+                    mapping: None,
+                }));
+            }
+        });
+        Playing {
+            stop: Some(stop),
+            thread: Some(thread),
+        }
+    }
+}
+
+struct Playing {
+    stop: Option<std::sync::mpsc::Sender<()>>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Drop for Playing {
+    fn drop(&mut self) {
+        drop(self.stop.take());
+        let _ = self.thread.take().expect("one drop").join();
+    }
+}
+
 /// Shows `start` as request 7, parks it, checks that nothing of ours wakes,
-/// then shows request 9 and stops. `sound` is the parked report's; its GPU
-/// bytes are the Scene's share of the budget, so other sources report none.
-pub(super) fn park_and_show(
+/// then shows request 9 and stops. The report's GPU bytes are the Scene's
+/// share of the budget, so other sources report none. With `sound`, the actor
+/// of request 7, the show is hosted by a new actor on a new endpoint, whose
+/// sound starts where the picture stood.
+fn park_and_show(
     start: GroupStart<'_>,
     control: &WorkerControl,
     events: Receiver<Value>,
-    sound: &str,
+    sound: Option<Actor>,
 ) {
     let scene = matches!(start, GroupStart::Scene(_));
     let [width, height] = SIZE;
@@ -164,7 +227,7 @@ pub(super) fn park_and_show(
         Backend::Sim(Arc::clone(&display)),
     );
     let manager = {
-        let (control, display, sound) = (control.clone(), Arc::clone(&display), sound.to_owned());
+        let (control, display) = (control.clone(), Arc::clone(&display));
         std::thread::spawn(move || {
             let _stop = StopOnPanic(control.clone());
             let next = |name: &str| loop {
@@ -185,6 +248,10 @@ pub(super) fn park_and_show(
             };
             activate(&next("prepared"));
             assert_eq!(next("first-present-submitted")["request"], 7);
+            // Far from its start, where a position added twice shows.
+            let origin = Duration::from_secs(60);
+            let hosted = sound.is_some();
+            let playing = sound.map(|actor| actor.play(origin));
             // Let the content run a while: its threads are all up.
             std::thread::sleep(Duration::from_millis(300));
             control
@@ -199,7 +266,15 @@ pub(super) fn park_and_show(
                 }
             };
             assert_eq!(parked["nonce"], 5);
-            assert_eq!(parked["report"]["sound"], sound.as_str());
+            drop(playing);
+            let released = if hosted { "released" } else { "none" };
+            assert_eq!(parked["report"]["sound"], released);
+            let stood =
+                Duration::from_nanos(parked["report"]["position_ns"].as_u64().expect("position"));
+            if hosted {
+                let ran = stood.checked_sub(origin).expect("the picture's time");
+                assert!(!ran.is_zero() && ran < Duration::from_secs(10), "{stood:?}");
+            }
             assert!(
                 std::fs::read_dir(&stored).expect("store").next().is_some(),
                 "the pipelines are stored while the process lives"
@@ -214,19 +289,39 @@ pub(super) fn park_and_show(
             let idle = display.stats().since(&stats);
             assert_eq!((idle.loop_iterations, idle.presents), (0, 0), "{idle:?}");
             assert!(woken.is_empty(), "threads woke while parked: {woken:?}");
+            let next_actor = hosted.then(|| Actor::new(9));
+            let (next_actor, endpoint) = next_actor.unzip();
             control
                 .show_for_test(
                     &json!({"command":"show","request":9,"connection":4,
                         "desktop":{"muted":false},
-                        "sound":{"audio":{},"controller_audio":false,"audio_endpoint":null},
+                        "sound":{"audio":{},"controller_audio":hosted,
+                            "audio_endpoint":hosted.then_some(TOKEN)},
                         "pointer":true}),
-                    Vec::new(),
+                    endpoint.into_iter().map(Into::into).collect(),
                 )
                 .expect("show");
             let prepared = next("prepared");
             assert_eq!(prepared["request"], 9);
             activate(&prepared);
             assert_eq!(next("first-present-submitted")["request"], 9);
+            if let Some(actor) = next_actor {
+                // The picture shows at once and stands until its sound starts,
+                // then goes on with it from there.
+                std::thread::sleep(Duration::from_millis(100));
+                assert_eq!(control.picture_time(), stood);
+                let began = std::time::Instant::now();
+                let _playing = actor.play(stood);
+                std::thread::sleep(Duration::from_millis(400));
+                let ran = control.picture_time().checked_sub(stood);
+                let ran = ran.expect("the picture never goes back");
+                assert!(
+                    ran > Duration::from_millis(100)
+                        && ran < began.elapsed() + Duration::from_millis(200),
+                    "the picture ran {ran:?} from {stood:?} in {:?}",
+                    began.elapsed()
+                );
+            }
             control
                 .command_for_test(&json!({"command":"stop"}))
                 .expect("stop after the shown frame");
@@ -239,7 +334,8 @@ pub(super) fn park_and_show(
 }
 
 /// A Scene with hosted sound (its clock reader) and a sound analysis
-/// capture: parking ends the reader and releases the capture.
+/// capture: parking ends the reader and releases the capture, and the show
+/// goes on with a new sound from where the picture stood.
 #[test]
 #[ignore = "needs a Vulkan GPU; run with --features bench -- --ignored"]
 fn a_parked_scene_with_hosted_sound_and_analysis_wakes_nothing() {
@@ -252,12 +348,9 @@ fn a_parked_scene_with_hosted_sound_and_analysis_wakes_nothing() {
         crate::scene_script_host::Factory::new(None, 60, None).expect("script factory");
     let (control, events) = control();
     control.set_controller_audio(true);
-    let (_actor, endpoint) = std::os::unix::net::UnixDatagram::pair().expect("clock endpoint");
+    let (actor, endpoint) = Actor::new(7);
     control
-        .attach_hosted_sound(
-            endpoint,
-            crate::managed_audio::ipc::Identity::new(7, TOKEN).expect("identity"),
-        )
+        .attach_hosted_sound(endpoint, ipc::Identity::new(7, TOKEN).expect("identity"))
         .expect("hosted sound");
     let stop = control.stop_token();
     let start = GroupStart::Scene(crate::scene_producer::Start {
@@ -269,7 +362,7 @@ fn a_parked_scene_with_hosted_sound_and_analysis_wakes_nothing() {
         sound: None,
         placement: wlr_render::Placement::default(),
     });
-    park_and_show(start, &control, events, "released");
+    park_and_show(start, &control, events, Some(actor));
 }
 
 /// A Scene whose scripts run in a live script session.
@@ -295,7 +388,7 @@ fn a_parked_scripted_scene_wakes_nothing() {
         sound: None,
         placement: wlr_render::Placement::default(),
     });
-    park_and_show(start, &control, events, "none");
+    park_and_show(start, &control, events, None);
 }
 
 /// A silent Video decoded on the CPU.
@@ -315,6 +408,6 @@ fn a_parked_video_wakes_nothing() {
         stop: &stop,
         placement: wlr_render::Placement::default(),
     });
-    park_and_show(start, &control, events, "none");
+    park_and_show(start, &control, events, None);
     let _ = std::fs::remove_dir_all(dir);
 }

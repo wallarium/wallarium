@@ -55,6 +55,7 @@ fn actual_actor_join_preserves_operational_failure_and_panic_across_repeated_pol
             assert!(!panics, "injected actor panic with no resource owners");
             Retirement {
                 operational_fault: Some("injected primary failure".into()),
+                layers: None,
             }
         });
         let mut output = Output {
@@ -748,6 +749,7 @@ fn output_that_retires_at_stop() -> Output {
         }
         Retirement {
             operational_fault: None,
+            layers: None,
         }
     }));
     output

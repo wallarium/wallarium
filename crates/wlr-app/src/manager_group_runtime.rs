@@ -2007,6 +2007,7 @@ impl Server {
                 candidate.worker.ticket,
                 &candidate.endpoint,
                 clock,
+                Default::default(),
             )?;
             candidate.audio_started = true;
         }
@@ -4757,6 +4758,7 @@ impl Server {
                         group.worker.ticket,
                         &group.endpoint,
                         clock,
+                        Default::default(),
                     )?;
                     group.audio_started = true;
                 }
@@ -4767,6 +4769,7 @@ impl Server {
                     group.worker.ticket,
                     &group.endpoint,
                     Some(clock),
+                    Default::default(),
                 )?;
                 group.audio_started = true;
             }

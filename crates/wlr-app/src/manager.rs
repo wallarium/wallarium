@@ -1247,6 +1247,9 @@ struct WorkerState {
     group: Mutex<Option<Arc<crate::manager_runtime::group_runtime::Control>>>,
     visual: Mutex<crate::manager_visual::State>,
     audio_clock: Mutex<crate::managed_audio::clock::MediaClock>,
+    /// Media time of the picture shown last, in nanoseconds: a parked source's
+    /// next sound starts from it.
+    picture_time: AtomicU64,
     properties: Mutex<crate::live_properties::PropertyInbox>,
     /// Woken after a `set-property` is queued: a Shared group source applies
     /// changes on its participants' loops, which may sleep until a deadline.
@@ -1868,6 +1871,7 @@ impl WorkerControl {
             group: Mutex::new(None),
             visual: Mutex::new(crate::manager_visual::State::default()),
             audio_clock: Mutex::new(crate::managed_audio::clock::MediaClock::default()),
+            picture_time: AtomicU64::new(0),
             properties: Mutex::new(crate::live_properties::PropertyInbox::default()),
             property_waker: Mutex::new(None),
             presentation_waker: Mutex::new(Weak::new()),
@@ -2119,6 +2123,15 @@ impl WorkerControl {
                 None
             }
         }
+    }
+    /// The source clock's media time of the picture, whichever clock drives it.
+    pub(crate) fn note_picture_time(&self, time: Duration) {
+        let nanos = u64::try_from(time.as_nanos()).unwrap_or(u64::MAX);
+        self.0.picture_time.store(nanos, Ordering::Release);
+    }
+    /// Where the picture shown last stands.
+    pub(crate) fn picture_time(&self) -> Duration {
+        Duration::from_nanos(self.0.picture_time.load(Ordering::Acquire))
     }
     /// The raw hosted clock sample. Presenters take [`Self::hosted_media_time`],
     /// which detaches a lost clock instead of failing the frame.

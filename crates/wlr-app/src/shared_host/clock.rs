@@ -35,9 +35,11 @@ pub(crate) struct SourceClock {
     hosted_excluded: Duration,
     /// The managed request whose sound the hosted fields describe.
     request: Option<u64>,
-    /// Picture position the current request's hosted sound starts from: zero,
-    /// or where the picture stood when a parked source was shown again.
-    hosted_base: Duration,
+    /// The current request's hosted sound has its place on the picture's
+    /// timeline: it drives the picture, which never goes back from then on.
+    /// Until then the picture stands at `last_hosted`. A sound that starts
+    /// with a source shown again starts where the picture stood.
+    placed: bool,
     /// Last visual time derived from the hosted clock, including any look-ahead.
     last_hosted: Option<Duration>,
     /// The hosted sound was detached (decision `groups/sound-failure-keeps-picture`):
@@ -69,7 +71,7 @@ impl SourceClock {
             hosted_pause_anchor: None,
             hosted_excluded: Duration::ZERO,
             request: None,
-            hosted_base: Duration::ZERO,
+            placed: false,
             last_hosted: None,
             detached: false,
             media,
@@ -130,7 +132,7 @@ impl SourceClock {
         let allowed = management.is_none_or(WorkerControl::audio_allowed);
         let predict_at =
             (!self.paused() && (!self.policy.hold_until_audio || allowed)).then_some(sample_at);
-        match management.and_then(|control| control.hosted_media_sample(predict_at)) {
+        let visual = match management.and_then(|control| control.hosted_media_sample(predict_at)) {
             Some(observed) => self.hosted_visual(observed),
             None => {
                 if let Some(control) = management {
@@ -139,31 +141,45 @@ impl SourceClock {
                 }
                 self.local_elapsed(sample_at, allowed)
             }
+        };
+        if let Some(control) = management {
+            control.note_picture_time(visual);
         }
+        visual
     }
 
-    /// A show of a parked source starts a new request, whose hosted sound
-    /// counts from zero: the picture goes on from where it stood, whichever
-    /// clock drove it, and the manager is told the rate again.
+    /// A show of a parked source starts a new request: the picture goes on
+    /// from where it stood, whichever clock drove it, and the manager is told
+    /// the rate again. Its hosted sound starts from there too (`parked`
+    /// reported the position), so nothing is added to that sound's time.
     fn follow_request(&mut self, request: u64) {
         let previous = self.request.replace(request);
         if previous.is_none_or(|previous| previous == request) {
             return;
         }
-        self.hosted_base = match self.last_hosted {
-            Some(hosted) if !self.detached => hosted,
-            _ => self.media.media(),
-        };
+        if self.detached || self.last_hosted.is_none() {
+            self.last_hosted = Some(self.media.media());
+        }
+        self.detached = false;
+        self.placed = false;
         self.hosted_pause_anchor = None;
         self.hosted_excluded = Duration::ZERO;
         self.rate_reported = false;
     }
 
     pub(crate) fn hosted_visual(&mut self, observed: MediaTime) -> Duration {
+        self.detached = false;
+        if !observed.placed {
+            return *self.last_hosted.get_or_insert_default();
+        }
+        if !std::mem::replace(&mut self.placed, true) {
+            // The sound of another output's process can take over this
+            // picture at its own position, behind it too (decision
+            // `audio/manager-sound-handover`).
+            self.last_hosted = None;
+        }
         let paused = self.paused();
-        let mut elapsed = self
-            .hosted_base
-            .saturating_add(self.hosted_elapsed(observed.position, paused));
+        let mut elapsed = self.hosted_elapsed(observed.position, paused);
         if !paused {
             let advance = observed
                 .projected_position
@@ -174,7 +190,6 @@ impl SourceClock {
         // visual position until the observed clock catches up.
         elapsed = elapsed.max(self.last_hosted.unwrap_or_default());
         self.last_hosted = Some(elapsed);
-        self.detached = false;
         elapsed
     }
 

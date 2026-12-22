@@ -33,6 +33,7 @@ fn controller_audio_classifies_selected_preset_with_the_same_explicit_local_allo
                 connection: 0,
             },
             "0123456789abcdef0123456789abcdef",
+            Default::default(),
         )
         .unwrap();
     assert!(
@@ -49,7 +50,8 @@ fn controller_audio_classifies_selected_preset_with_the_same_explicit_local_allo
                     request: 10,
                     connection: 0
                 },
-                "0123456789abcdef0123456789abcdef"
+                "0123456789abcdef0123456789abcdef",
+                Default::default(),
             )
             .is_err()
     );
@@ -824,6 +826,7 @@ fn reversible_candidate_failure_preserves_a_and_expired_visual_window_requires_r
                     connection: 0
                 },
                 "0123456789abcdef0123456789abcdef",
+                Default::default(),
             )
             .is_err(),
         "new producer remains blocked while cancelled B cleanup is unconfirmed"
@@ -945,7 +948,12 @@ fn recovery_revision_r5_full_pending_queue_refuses_prepare_without_fictitious_ow
     fixture.server.audio.insert("A".into(), live);
     let error = fixture
         .server
-        .prepare_controller_audio(&assignment, candidate, "0123456789abcdef0123456789abcdef")
+        .prepare_controller_audio(
+            &assignment,
+            candidate,
+            "0123456789abcdef0123456789abcdef",
+            Default::default(),
+        )
         .unwrap_err();
     assert!(error.to_string().contains("audio intent queue exceeded"));
     fixture
@@ -1011,7 +1019,8 @@ fn desktop_policy_audio_pause_retains_actor_and_blocks_destructive_replacement()
                     request: 101,
                     connection: 0
                 },
-                "0123456789abcdef0123456789abcdef"
+                "0123456789abcdef0123456789abcdef",
+                Default::default(),
             )
             .is_err()
     );
@@ -1098,14 +1107,14 @@ fn second_output_of_owned_audio_group_is_not_hosted_and_cannot_stall_confirmatio
     assert!(
         fixture
             .server
-            .prepare_controller_audio(&a, ticket(1), token)
+            .prepare_controller_audio(&a, ticket(1), token, Default::default())
             .unwrap()
             .is_some(),
         "first output owns the group and hosts its audio"
     );
     let second = fixture
         .server
-        .prepare_controller_audio(&b, ticket(2), token)
+        .prepare_controller_audio(&b, ticket(2), token, Default::default())
         .unwrap();
     let hosted_second = second.is_some() || fixture.server.audio.contains_key("B");
     for slot in fixture.server.audio.values_mut() {
@@ -1271,7 +1280,12 @@ impl SoundHandoverFixture {
         server.recovery.register(&self.successor, ticket).unwrap();
         server.recovery.launch_finished(ticket);
         let receiver = server
-            .prepare_controller_audio(&self.successor, ticket, "0123456789abcdef0123456789abcdef")
+            .prepare_controller_audio(
+                &self.successor,
+                ticket,
+                "0123456789abcdef0123456789abcdef",
+                Default::default(),
+            )
             .unwrap()
             .unwrap();
         let AudioCommand::Prepare(preparation) = self.commands.try_recv().unwrap() else {
@@ -1381,7 +1395,12 @@ fn changing_the_owners_assignment_hands_over_sound_before_preparing_its_replacem
         let _clock = handover.prepare(successor);
         let server = &mut handover.fixture.server;
         let clock = server
-            .prepare_controller_audio(&next, replacement, "0123456789abcdef0123456789abcdef")
+            .prepare_controller_audio(
+                &next,
+                replacement,
+                "0123456789abcdef0123456789abcdef",
+                Default::default(),
+            )
             .unwrap();
         // A change of assets alone leaves the playback lease with B.
         if change == "project" {
@@ -1493,7 +1512,12 @@ fn a_crashed_owner_hands_over_sound_and_its_restart_is_silent() {
         connection: 0,
     };
     let clock = server
-        .prepare_controller_audio(&owner, restart, "0123456789abcdef0123456789abcdef")
+        .prepare_controller_audio(
+            &owner,
+            restart,
+            "0123456789abcdef0123456789abcdef",
+            Default::default(),
+        )
         .unwrap();
     assert!(clock.is_none());
     assert!(!server.audio.contains_key("A"));
@@ -1999,7 +2023,12 @@ fn a_failed_handover_tries_the_next_output_and_stops_after_the_last_refusal() {
     server.recovery.register(&third, c).unwrap();
     server.recovery.launch_finished(c);
     let _clock = server
-        .prepare_controller_audio(&third, c, "0123456789abcdef0123456789abcdef")
+        .prepare_controller_audio(
+            &third,
+            c,
+            "0123456789abcdef0123456789abcdef",
+            Default::default(),
+        )
         .unwrap()
         .unwrap();
     let AudioCommand::Prepare(preparation) = handover.commands.try_recv().unwrap() else {
@@ -2322,7 +2351,12 @@ fn set_rate_reaches_the_actor_and_rate_applied_sets_the_status() {
     assignment.playback_rate = PlaybackRate::from_hundredths(150);
     fixture
         .server
-        .prepare_controller_audio(&assignment, ticket, "0123456789abcdef0123456789abcdef")
+        .prepare_controller_audio(
+            &assignment,
+            ticket,
+            "0123456789abcdef0123456789abcdef",
+            Default::default(),
+        )
         .unwrap();
     assert_eq!(
         drained(&commands),
@@ -2447,7 +2481,12 @@ fn an_independent_replacement_refused_before_retirement_sends_no_rate() {
         assignment.playback_rate = PlaybackRate::from_hundredths(150);
         fixture
             .server
-            .prepare_controller_audio(&assignment, ticket, "0123456789abcdef0123456789abcdef")
+            .prepare_controller_audio(
+                &assignment,
+                ticket,
+                "0123456789abcdef0123456789abcdef",
+                Default::default(),
+            )
             .unwrap();
         assert_eq!(drained(&commands), ["prepare"], "{refusal:?}");
         let request = nonzero(ticket.request).unwrap();
@@ -2532,6 +2571,7 @@ fn a_group_candidate_rate_waits_for_the_cut() {
                 connection: 0,
             },
             "0123456789abcdef0123456789abcdef",
+            Default::default(),
         )
         .unwrap();
     assert_eq!(
@@ -2612,6 +2652,7 @@ fn a_refused_group_candidate_keeps_the_running_rate() {
                     connection: 0,
                 },
                 "0123456789abcdef0123456789abcdef",
+                Default::default(),
             )
             .unwrap();
         assert_eq!(drained(&commands), ["prepare"]);

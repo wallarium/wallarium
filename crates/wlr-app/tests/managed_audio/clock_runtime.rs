@@ -72,6 +72,7 @@ fn hosted_clock_stays_fresh_on_a_real_sink_through_pause_cycles() -> Result<()> 
             clock,
             rate: wlr_audio::tempo::RATE_ONE,
             muted: false,
+            layers: None,
         },
         // Nothing waits on actor events here; the probe polls the clock.
         crate::wake::Waker::new()?,
@@ -324,6 +325,7 @@ fn cold_starts_survive_native_startup_on_a_real_stream() -> Result<()> {
                 clock,
                 rate: wlr_audio::tempo::RATE_ONE,
                 muted: false,
+                layers: None,
             },
             // Nothing waits on actor events here; the probe polls the clock.
             crate::wake::Waker::new()?,

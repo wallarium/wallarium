@@ -190,15 +190,15 @@ impl ManagedSoundControl {
         }
     }
 
-    /// The current hosted sound's link; a new one knows no states, has
-    /// reported no ends and has not failed.
+    /// The current hosted sound's link; a new one knows no states and has
+    /// not failed. An end is one play's, whichever sound reports it: a new
+    /// sound repeats the ends it resumed from.
     fn current_link(&mut self) -> Option<Arc<WorkerLink>> {
         let link = self.control.sound_link()?;
         if !std::ptr::eq(self.link.as_ptr(), Arc::as_ptr(&link)) {
             self.link = Arc::downgrade(&link);
             self.failed = false;
             self.unsent = self.states.keys().copied().collect();
-            self.delivered.clear();
         }
         Some(link)
     }

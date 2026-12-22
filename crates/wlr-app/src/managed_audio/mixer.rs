@@ -143,11 +143,12 @@ pub(crate) struct LayerCarry {
 }
 
 impl LayerCarry {
-    /// The media ran on for `frames` that were never mixed: a playing layer
-    /// resumes that much later, at the picture's position.
-    pub(crate) fn advance(&mut self, frames: u64) {
+    /// The source resumes `frames` of media away from where it was mixed to
+    /// (behind it when negative): a playing layer moves along, to the
+    /// picture's position.
+    pub(crate) fn seek(&mut self, frames: i64) {
         if self.state == Carried::Playing {
-            self.position = self.position.saturating_add(frames);
+            self.position = self.position.saturating_add_signed(frames);
         }
     }
 }
@@ -335,12 +336,15 @@ impl Mixer {
         self.send_rewinds();
     }
 
-    /// The media ran on for `frames` that were never mixed: every playing
-    /// layer goes that much further and is repositioned there.
-    pub(crate) fn seek_playing(&mut self, frames: u64) {
+    /// The source resumes `frames` of media away from where it was mixed to:
+    /// every playing layer moves along and is repositioned there.
+    pub(crate) fn seek_playing(&mut self, frames: i64) {
         for voice in &mut self.voices {
-            if voice.state == State::Playing && voice.position.saturating_add(frames) > 0 {
-                voice.position = voice.position.saturating_add(frames);
+            if voice.state != State::Playing {
+                continue;
+            }
+            voice.position = voice.position.saturating_add_signed(frames);
+            if voice.position > 0 {
                 Self::reposition(voice, &self.recycle);
             }
         }

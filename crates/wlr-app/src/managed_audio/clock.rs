@@ -97,11 +97,7 @@ impl CutReceipt {
             media_origin_frame: number("origin")?,
             accepted_ordinal: number("ordinal")?,
         };
-        ensure!(
-            receipt.accepted_ordinal != 0
-                && (receipt.output_frame != 0 || receipt.media_origin_frame == 0),
-            "invalid media cut"
-        );
+        ensure!(receipt.accepted_ordinal != 0, "invalid media cut");
         Ok(receipt)
     }
 }
@@ -160,6 +156,9 @@ pub(crate) struct MediaTime {
     pub(crate) position: Duration,
     /// Visual prediction through the queued rate map, without advancing the observed clock.
     pub(crate) projected_position: Duration,
+    /// The sound has its place on the media timeline (its cut). Before that
+    /// the position says nothing.
+    pub(crate) placed: bool,
     /// The native clock has started and can still advance through accepted PCM.
     #[cfg(test)]
     pub(crate) advancing: bool,
@@ -173,6 +172,7 @@ impl MediaTime {
         Self {
             position,
             projected_position: position,
+            placed: true,
             #[cfg(test)]
             advancing: false,
             #[cfg(test)]
@@ -313,7 +313,10 @@ impl MediaClock {
             return Ok(MediaTime::without_pcm(self.last));
         }
         let Some(cut) = self.cut else {
-            return Ok(MediaTime::without_pcm(Duration::ZERO));
+            return Ok(MediaTime {
+                placed: false,
+                ..MediaTime::without_pcm(Duration::ZERO)
+            });
         };
         let Some(observation) = self.observation else {
             return Ok(MediaTime::without_pcm(self.last));
@@ -406,6 +409,7 @@ impl MediaClock {
         Ok(MediaTime {
             position: self.last,
             projected_position,
+            placed: true,
             #[cfg(test)]
             advancing,
             #[cfg(test)]

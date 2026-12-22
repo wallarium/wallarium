@@ -23,7 +23,7 @@ use super::{
     SourceKey,
     ipc::{Boundary, End, MAX_PACKET, Observation, Writer},
     mixer::LayerId,
-    pcm::{Admission, CutStage, Handoff, Pump, Reserve},
+    pcm::{Admission, CarriedLayers, CutStage, Handoff, Pump, Reserve},
     producer::{Event as ProducerEvent, Recipe, Worker},
     rate::RateHint,
     reserve_cap_frames, sound_ipc,
@@ -80,6 +80,8 @@ pub(crate) struct Preparation {
     pub clock: Writer,
     /// Keep the live producer and its media position across the renderer cut.
     pub continuation: bool,
+    /// The source's layers from where it was shown last.
+    pub layers: Option<CarriedLayers>,
 }
 
 pub(crate) enum Command {
@@ -193,6 +195,8 @@ pub(crate) struct Start {
     pub rate: u16,
     /// Desktop mute from the first native open.
     pub muted: bool,
+    /// The source's layers from where it was shown last.
+    pub layers: Option<CarriedLayers>,
 }
 
 /// The controller retains this handle until actual output+producer joins. Saved
@@ -225,6 +229,8 @@ impl Events {
 
 pub(crate) struct Retirement {
     pub operational_fault: Option<String>,
+    /// The layers of the source the actor played last, for its next actor.
+    pub layers: Option<CarriedLayers>,
 }
 
 /// Restart of the audio path without the picture (decision `audio/stall-degradation-wallclock`).
@@ -456,6 +462,7 @@ impl Output {
         );
         self.join = Some(thread::spawn(move || Retirement {
             operational_fault: fault,
+            layers: Some(CarriedLayers::default()),
         }));
     }
 
@@ -468,6 +475,7 @@ impl Output {
             let _ = stuck.recv();
             Retirement {
                 operational_fault: None,
+                layers: None,
             }
         }));
         (output, release)
@@ -867,7 +875,7 @@ impl Running {
             "initial clock endpoint mismatch"
         );
         let rate = RateControl::new(super::rate::validate(start.rate)?);
-        let reserve = Reserve::new(start.key, start.gain, reserve_cap_frames(rate.target))?;
+        let reserve = source_reserve(start.key, start.gain, rate.target, start.layers)?;
         let clock_domain = super::clock::Domain::new()?;
         let recipe = Arc::new(start.recipe);
         Ok(Self {
@@ -1098,13 +1106,14 @@ impl Running {
                     gain,
                     recipe,
                     clock,
+                    layers,
                     ..
                 } = *preparation;
                 ensure!(
                     self.candidate.is_none() && self.retired.is_empty(),
                     "audio candidate/retirement already exists"
                 );
-                let reserve = Reserve::new(key, gain, reserve_cap_frames(self.rate.target))?;
+                let reserve = source_reserve(key, gain, self.rate.target, layers)?;
                 let handoff = self
                     .path
                     .handoff_mut()
@@ -1329,8 +1338,9 @@ impl Running {
         );
         match &mut self.path {
             Path::Initial(reserve) => match fill(&mut self.active, reserve)? {
-                Fill::Serviced => {}
-                Fill::NoSources => {
+                Fill::Serviced if !reserve.ended_at_origin() => {}
+                // Without sound, or with none left where the picture stands.
+                Fill::Serviced | Fill::NoSources => {
                     self.emit(Event::NoSources(self.initial.request))?;
                     self.stop();
                     return Ok(());
@@ -1368,14 +1378,16 @@ impl Running {
                 .candidate_mut()
                 .ok_or_else(|| anyhow::anyhow!("candidate reserve missing"))?;
             let result = match fill(&mut replacement.worker, reserve) {
-                Ok(Fill::Serviced) => Ok(()),
-                Ok(Fill::NoSources) if preparing => {
+                Ok(Fill::Serviced) if !reserve.ended_at_origin() => Ok(()),
+                Ok(Fill::Serviced | Fill::NoSources) if preparing => {
                     let request = candidate.key.request;
                     self.command(Command::CancelPreparation(request))?;
                     self.emit(Event::NoSources(request))?;
                     return Ok(());
                 }
-                Ok(Fill::NoSources) => Err(anyhow::anyhow!("replacement has no autoplay audio")),
+                Ok(Fill::Serviced | Fill::NoSources) => {
+                    Err(anyhow::anyhow!("replacement has no autoplay audio"))
+                }
                 Ok(Fill::Fault(error)) => Err(anyhow::anyhow!("CPU audio producer: {error}")),
                 Err(error) => Err(error),
             };
@@ -1630,14 +1642,8 @@ impl Running {
                     if handoff.next_output_frame() == frames as u64
                         && self.active_clock.cut_receipt().is_none()
                     {
-                        let receipt = CutReceipt {
-                            request: self.initial.request,
-                            output_generation: handoff.output_generation(),
-                            output_frame: 0,
-                            producer_epoch: self.initial.epoch,
-                            media_origin_frame: 0,
-                            accepted_ordinal: 1,
-                        };
+                        let receipt =
+                            CutReceipt::initial(self.initial, handoff.output_generation());
                         self.active_clock.cut(receipt)?;
                         let _ = self.active_clock.send(None)?;
                         self.events
@@ -1742,20 +1748,14 @@ impl Running {
     }
 
     /// A renderer degraded before its first native write still needs its
-    /// media cut: logical frame 0 is media frame 0, as on a normal start.
+    /// media cut: logical frame 0 is the source's first media frame, as on a
+    /// normal start.
     fn ensure_cut(&mut self) -> Result<()> {
         if self.active_clock.cut_receipt().is_some() {
             return Ok(());
         }
         let handoff = &self.path.started()?.handoff;
-        let receipt = CutReceipt {
-            request: self.initial.request,
-            output_generation: handoff.output_generation(),
-            output_frame: 0,
-            producer_epoch: self.initial.epoch,
-            media_origin_frame: 0,
-            accepted_ordinal: 1,
-        };
+        let receipt = CutReceipt::initial(self.initial, handoff.output_generation());
         self.active_clock.cut(receipt)?;
         let _ = self.active_clock.send(None)?;
         self.emit(Event::Cut(receipt))
@@ -1859,7 +1859,9 @@ impl Running {
             reserve_cap_frames(self.rate.target),
         )?;
         // Layers survive the restart (layers mode, decision `audio/mixing-in-output-actor`).
-        reserve.carry_layers(handoff.active());
+        if let Some(layers) = handoff.active().carried_layers() {
+            reserve.resume_layers(layers);
+        }
         handoff.replace_active(reserve)
     }
 
@@ -2391,6 +2393,7 @@ fn run(
             let _ = setup_events.try_send(Event::Fault(error.to_string()));
             return Retirement {
                 operational_fault: Some(error.to_string()),
+                layers: None,
             };
         }
     };
@@ -2421,6 +2424,7 @@ fn run(
                 Ok(true) => {
                     actor.group.finish(false);
                     return Retirement {
+                        layers: actor.path.active().carried_layers(),
                         operational_fault: actor.fault,
                     };
                 }
@@ -2491,6 +2495,22 @@ impl Stall {
     fn reset(&mut self) {
         self.since = None;
     }
+}
+
+/// The empty reserve of a source that starts at `key`'s media frame, its
+/// layers resumed there.
+fn source_reserve(
+    key: SourceKey,
+    gain: Gain,
+    rate: u16,
+    layers: Option<CarriedLayers>,
+) -> Result<Reserve> {
+    let mut reserve = Reserve::new(key, gain, reserve_cap_frames(rate))?;
+    if let Some(layers) = layers {
+        reserve.resume_layers(layers);
+        reserve.seek_layers(key.media_origin_frame);
+    }
+    Ok(reserve)
 }
 
 fn fill(worker: &mut Worker, reserve: &mut Reserve) -> Result<Fill> {
