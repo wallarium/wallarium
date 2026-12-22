@@ -45,7 +45,7 @@ The packages are not published in the AUR yet. Their recipes live in this reposi
 
 - **`wallarium-bin`**: the prebuilt release.
 - **`wallarium-git`**: builds the latest `main` from source (takes a while; needs `cargo`).
-- **`wallarium-cef135-bin`**: the CEF runtime for web wallpapers.
+- **`wallarium-cef158-bin`**: the CEF runtime for web wallpapers.
 
 ```sh
 git clone https://github.com/wallarium/wallarium.git
@@ -66,7 +66,7 @@ The [releases page](https://github.com/wallarium/wallarium/releases/latest) has 
 family, for x86-64 only:
 
 - `wallarium`: the engine, the picker and the tray;
-- `wallarium-cef135`: the browser runtime, needed only for web wallpapers (about 95 MB to download).
+- `wallarium-cef158`: the browser runtime, needed only for web wallpapers (about 125 MB to download).
 
 The deb files are for Ubuntu 24.04, Ubuntu 26.04 and Debian 13, the rpm files for Fedora 44. Put the
 files you want in an empty folder and install them from there; the package manager adds FFmpeg,
@@ -131,7 +131,7 @@ The installer works in your home directory without root and requires an absolute
 `XDG_RUNTIME_DIR`. It needs `python3` and, for the browser runtime, `bzip2` and `curl` or `wget`. It
 checks these and the other system dependencies and lists anything missing, then:
 
-- downloads the CEF 135.0.17 browser runtime for web wallpapers (about 370 MB), verifies its
+- downloads the CEF 158.0.7 browser runtime for web wallpapers (about 340 MB), verifies its
   SHA-256 and unpacks it into `~/.local/share/wallarium/runtime/` (skip with `--no-cef`);
 - puts the engine and its helpers in a versioned folder under `~/.local/opt/wallarium/releases/`;
 - installs the service launcher `~/.local/bin/wallarium-session` and the systemd user unit
@@ -155,27 +155,27 @@ launcher by its full path.
 ## Web wallpapers: the CEF runtime
 
 Scenes and videos work without it. Web wallpapers run in Chromium Embedded Framework, exactly
-version **CEF 135.0.17** (the system `cef` package of your distribution is a different version and
+version **CEF 158.0.7** (the system `cef` package of your distribution is a different version and
 will not work). If it is missing, the picker marks web wallpapers as unavailable and says why.
 
 - **AUR:** install the optional CEF runtime package that pacman suggests for `wallarium-bin` or
   `wallarium-git`.
-- **deb and rpm:** install the `wallarium-cef135` package.
+- **deb and rpm:** install the `wallarium-cef158` package.
 - **Release archive:** `install.sh` installs it unless you passed `--no-cef`; run it again
   without that flag to add it later (`--cef-archive FILE` uses an archive you already
   downloaded). Only if you need a custom location, set it up by hand:
 
-  1. Download `cef_binary_135.0.17+gcbc1c5b+chromium-135.0.7049.52_linux64_minimal.tar.bz2` from
-     <https://cef-builds.spotifycdn.com/index.html> (Linux 64-bit, version 135.0.17, "Minimal
+  1. Download `cef_binary_158.0.7+g8900448+chromium-158.0.8127.108_linux64_minimal.tar.bz2` from
+     <https://cef-builds.spotifycdn.com/index.html> (Linux 64-bit, version 158.0.7, "Minimal
      Distribution").
-  2. Copy its runtime files into one flat folder, for example `~/.local/opt/wallarium/cef135`:
+  2. Copy its runtime files into one flat folder, for example `~/.local/opt/wallarium/cef158`:
 
      ```sh
-     D=~/.local/opt/wallarium/cef135
-     tar -xjf cef_binary_135.0.17*_linux64_minimal.tar.bz2
-     cd cef_binary_135.0.17*_linux64_minimal
+     D=~/.local/opt/wallarium/cef158
+     tar -xjf cef_binary_158.0.7*_linux64_minimal.tar.bz2
+     cd cef_binary_158.0.7*_linux64_minimal
      mkdir -p "$D/locales"
-     cp Release/libcef.so Release/libEGL.so Release/libGLESv2.so Release/libvk_swiftshader.so \
+     cp Release/libcef.so Release/libvk_swiftshader.so \
         Release/v8_context_snapshot.bin Release/vk_swiftshader_icd.json \
         Resources/icudtl.dat Resources/resources.pak \
         Resources/chrome_100_percent.pak Resources/chrome_200_percent.pak "$D/"
@@ -186,7 +186,7 @@ will not work). If it is missing, the picker marks web wallpapers as unavailable
      Use real files, not symbolic links, and keep the folder writable only by you: Wallarium
      refuses a runtime that someone else could modify.
   3. Add the folder to `~/.local/share/wallarium/install.json` as `"cef_runtime"` (an absolute
-     path, for example `"cef_runtime": "/home/you/.local/opt/wallarium/cef135"`) and restart the
+     path, for example `"cef_runtime": "/home/you/.local/opt/wallarium/cef158"`) and restart the
      service: `systemctl --user restart wallarium.service`.
 
 Web wallpapers also need a distribution with merged `/usr` (`/bin`, `/lib` and `/sbin` are links
@@ -418,8 +418,8 @@ Steam library is never touched.
 1. Stop the service: `systemctl --user stop wallarium.service`, and remove the autostart lines you
    added.
 2. **AUR:** `sudo pacman -R wallarium-bin` (or `wallarium-git`).
-   **deb:** `sudo apt purge wallarium wallarium-cef135`.
-   **rpm:** `sudo dnf remove wallarium wallarium-cef135`.
+   **deb:** `sudo apt purge wallarium wallarium-cef158`.
+   **rpm:** `sudo dnf remove wallarium wallarium-cef158`.
    **Release archive:** run `./uninstall.sh` from the archive. It stops the service and removes the
    releases, launcher, unit, runtime Store, menu entries, icons and the CEF runtime. Your settings
    and saved wallpapers stay. `./uninstall.sh --purge` removes them too.
@@ -446,6 +446,6 @@ python3 tools/package.py gui-bundle --release-dir "$REL" \
 python3 tools/package.py gui-install --release-dir "$REL"
 ```
 
-Add `--cef-runtime /absolute/path/to/cef135` to `engine-install` to enable web wallpapers (see
+Add `--cef-runtime /absolute/path/to/cef158` to `engine-install` to enable web wallpapers (see
 [the CEF runtime](#web-wallpapers-the-cef-runtime) for the folder layout). For a newer build, run
 `engine-install` again with a new `--release-dir` name; `gui-uninstall` removes the menu entries.

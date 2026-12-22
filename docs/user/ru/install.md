@@ -46,7 +46,7 @@
 
 - **`wallarium-bin`** — готовая сборка выпуска.
 - **`wallarium-git`** — собирает свежий `main` из исходников (это небыстро; нужен `cargo`).
-- **`wallarium-cef135-bin`** — среда CEF для веб-обоев.
+- **`wallarium-cef158-bin`** — среда CEF для веб-обоев.
 
 ```sh
 git clone https://github.com/wallarium/wallarium.git
@@ -67,7 +67,7 @@ cd wallarium/packaging/aur/wallarium-bin && makepkg -si
 лежат два пакета, только для x86-64:
 
 - `wallarium` — движок, окно выбора и трей;
-- `wallarium-cef135` — браузерная среда, нужна только веб-обоям (скачать около 95 МБ).
+- `wallarium-cef158` — браузерная среда, нужна только веб-обоям (скачать около 125 МБ).
 
 Файлы deb — для Ubuntu 24.04, Ubuntu 26.04 и Debian 13, файлы rpm — для Fedora 44. Положите нужные
 файлы в пустой каталог и установите их оттуда; FFmpeg, загрузчик Vulkan и остальные
@@ -132,7 +132,7 @@ cd wallarium-0.1.0-x86_64-linux
 `XDG_RUNTIME_DIR`. Ему нужен `python3`, а для браузерной среды — `bzip2` и `curl` или `wget`. Сначала
 установщик проверяет их и остальные системные зависимости и перечисляет всё, чего не хватает, а затем:
 
-- скачивает браузерную среду CEF 135.0.17 для веб-обоев (около 370 МБ), проверяет её SHA-256 и
+- скачивает браузерную среду CEF 158.0.7 для веб-обоев (около 340 МБ), проверяет её SHA-256 и
   распаковывает в `~/.local/share/wallarium/runtime/` (пропустить — `--no-cef`);
 - кладёт движок и вспомогательные программы в каталог с номером версии внутри
   `~/.local/opt/wallarium/releases/`;
@@ -157,27 +157,27 @@ cd wallarium-0.1.0-x86_64-linux
 ## Веб-обои: среда CEF
 
 Сцены и видео работают и без неё. Веб-обои работают в Chromium Embedded Framework, причём нужна
-именно версия **CEF 135.0.17** (системный пакет `cef` вашего дистрибутива — другой версии и не
+именно версия **CEF 158.0.7** (системный пакет `cef` вашего дистрибутива — другой версии и не
 подойдёт). Если среды нет, окно выбора помечает веб-обои как недоступные и объясняет почему.
 
 - **AUR:** установите необязательный пакет со средой CEF, который pacman предлагает для
   `wallarium-bin` или `wallarium-git`.
-- **deb и rpm:** установите пакет `wallarium-cef135`.
+- **deb и rpm:** установите пакет `wallarium-cef158`.
 - **Архив релиза:** `install.sh` ставит её, если вы не передали `--no-cef`; чтобы добавить её
   позже, запустите его ещё раз без этого флага (`--cef-archive FILE` берёт уже скачанный архив).
   Вручную её стоит ставить, только если нужно своё расположение:
 
-  1. Скачайте `cef_binary_135.0.17+gcbc1c5b+chromium-135.0.7049.52_linux64_minimal.tar.bz2` с
-     <https://cef-builds.spotifycdn.com/index.html> (Linux 64-bit, версия 135.0.17, «Minimal
+  1. Скачайте `cef_binary_158.0.7+g8900448+chromium-158.0.8127.108_linux64_minimal.tar.bz2` с
+     <https://cef-builds.spotifycdn.com/index.html> (Linux 64-bit, версия 158.0.7, «Minimal
      Distribution»).
-  2. Скопируйте файлы среды в один плоский каталог, например `~/.local/opt/wallarium/cef135`:
+  2. Скопируйте файлы среды в один плоский каталог, например `~/.local/opt/wallarium/cef158`:
 
      ```sh
-     D=~/.local/opt/wallarium/cef135
-     tar -xjf cef_binary_135.0.17*_linux64_minimal.tar.bz2
-     cd cef_binary_135.0.17*_linux64_minimal
+     D=~/.local/opt/wallarium/cef158
+     tar -xjf cef_binary_158.0.7*_linux64_minimal.tar.bz2
+     cd cef_binary_158.0.7*_linux64_minimal
      mkdir -p "$D/locales"
-     cp Release/libcef.so Release/libEGL.so Release/libGLESv2.so Release/libvk_swiftshader.so \
+     cp Release/libcef.so Release/libvk_swiftshader.so \
         Release/v8_context_snapshot.bin Release/vk_swiftshader_icd.json \
         Resources/icudtl.dat Resources/resources.pak \
         Resources/chrome_100_percent.pak Resources/chrome_200_percent.pak "$D/"
@@ -188,7 +188,7 @@ cd wallarium-0.1.0-x86_64-linux
      Копируйте настоящие файлы, а не символические ссылки, и оставьте каталог доступным для записи
      только вам: Wallarium отказывается от среды, которую мог бы изменить кто-то другой.
   3. Добавьте каталог в `~/.local/share/wallarium/install.json` как `"cef_runtime"` (абсолютный
-     путь, например `"cef_runtime": "/home/you/.local/opt/wallarium/cef135"`) и перезапустите
+     путь, например `"cef_runtime": "/home/you/.local/opt/wallarium/cef158"`) и перезапустите
      службу: `systemctl --user restart wallarium.service`.
 
 Веб-обоям также нужен дистрибутив с объединённым `/usr` (`/bin`, `/lib` и `/sbin` — ссылки
@@ -420,8 +420,8 @@ NoDisplay=true
 1. Остановите службу: `systemctl --user stop wallarium.service` — и уберите добавленные строки
    автозапуска.
 2. **AUR:** `sudo pacman -R wallarium-bin` (или `wallarium-git`).
-   **deb:** `sudo apt purge wallarium wallarium-cef135`.
-   **rpm:** `sudo dnf remove wallarium wallarium-cef135`.
+   **deb:** `sudo apt purge wallarium wallarium-cef158`.
+   **rpm:** `sudo dnf remove wallarium wallarium-cef158`.
    **Архив релиза:** запустите `./uninstall.sh` из архива. Он остановит службу и удалит выпуски,
    запускатель, юнит, runtime-хранилище, пункты меню, значки и среду CEF. Ваши настройки
    и сохранённые обои останутся. `./uninstall.sh --purge` удалит и их.
@@ -449,6 +449,6 @@ python3 tools/package.py gui-bundle --release-dir "$REL" \
 python3 tools/package.py gui-install --release-dir "$REL"
 ```
 
-Чтобы включить веб-обои, добавьте к `engine-install` `--cef-runtime /absolute/path/to/cef135`
+Чтобы включить веб-обои, добавьте к `engine-install` `--cef-runtime /absolute/path/to/cef158`
 (как устроен каталог, см. [Среда CEF](#веб-обои-среда-cef)). Для более новой сборки снова
 запустите `engine-install` с новым именем `--release-dir`; `gui-uninstall` убирает пункты меню.

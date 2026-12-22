@@ -36,6 +36,16 @@ impl GpuPolicy {
         self.node.as_deref()
     }
 
+    /// DRM modifiers of the frames a browser on this GPU can hand to the renderer;
+    /// empty where it has no DMA-BUF support.
+    pub fn web_frame_modifiers(&self) -> Vec<u64> {
+        #[cfg(target_os = "linux")]
+        if let Ok(adapter) = &self.adapter {
+            return wlr_render::web_frame_modifiers(adapter);
+        }
+        Vec::new()
+    }
+
     /// Opens the renderer on the chosen adapter.
     ///
     /// # Errors

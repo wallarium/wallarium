@@ -43,7 +43,7 @@ make_deb() {
 	local elf shlibs private=() elves=()
 	while IFS= read -r elf; do elves+=("$elf"); done \
 		< <(find "$tree/usr/lib" -type f -exec sh -c 'head -c4 "$1" | grep -q ELF' _ {} \; -print | sort)
-	[ ! -d "$tree/usr/lib/wallarium/cef135" ] || private=("-l$tree/usr/lib/wallarium/cef135")
+	[ ! -d "$tree/usr/lib/wallarium/cef158" ] || private=("-l$tree/usr/lib/wallarium/cef158")
 	mkdir -p "$work/shlibs/debian"
 	: > "$work/shlibs/debian/control"
 	shlibs=$(cd "$work/shlibs" && dpkg-shlibdeps -O "${private[@]}" "${elves[@]}" | sed -n 's/^shlibs:Depends=//p')
@@ -94,9 +94,9 @@ bash "$here/stage.sh" "$work/wallarium-bin" "$work/src" "$work/stage" wallarium
 make_deb wallarium "$work/stage" "$version"
 make_rpm wallarium "$work/stage" "$version"
 
-# --- wallarium-cef135: the official CEF archive named and pinned by its AUR recipe.
+# --- wallarium-cef158: the official CEF archive named and pinned by its AUR recipe.
 [ "$with_cef" = 1 ] || exit 0
-recipe=$aur/wallarium-cef135-bin
+recipe=$aur/wallarium-cef158-bin
 # shellcheck source=/dev/null disable=SC2154,SC2034
 { read -r version; read -r source; read -r sum; } < <(. "$recipe/PKGBUILD"; printf '%s\n' "$pkgver" "${source[0]}" "${sha256sums[0]}")
 name=${source%%::*} cef_source=${source#*::}
@@ -108,10 +108,10 @@ fi
 mkdir "$work/cef"
 tar -xf "/sources/$name" --no-same-owner -C "$work/cef"
 SOURCE_DATE_EPOCH=$(stat -c %Y "$work/cef/${name%.tar.bz2}/LICENSE.txt")
-bash "$here/stage.sh" "$recipe" "$work/cef" "$work/cef-stage" wallarium-cef135
+bash "$here/stage.sh" "$recipe" "$work/cef" "$work/cef-stage" wallarium-cef158
 rm -rf "$work/cef"
 # As makepkg does: upstream leaves 1 GiB of debug information in, and the engine refuses a runtime
 # file above 512 MiB.
-strip --strip-unneeded "$work"/cef-stage/usr/lib/wallarium/cef135/*.so
-make_deb wallarium-cef135 "$work/cef-stage" "$version"
-make_rpm wallarium-cef135 "$work/cef-stage" "$version"
+strip --strip-unneeded "$work"/cef-stage/usr/lib/wallarium/cef158/*.so
+make_deb wallarium-cef158 "$work/cef-stage" "$version"
+make_rpm wallarium-cef158 "$work/cef-stage" "$version"

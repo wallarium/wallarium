@@ -5,7 +5,7 @@ Maintainer: Wallarium <wallarium@users.noreply.github.com>
 Installed-Size: @SIZE@
 Depends: @SHLIBS@, ffmpeg, libegl1, libgl1, libvulkan1, libwayland-client0, libwayland-egl1, libx11-6, libx11-xcb1, libxcursor1, libxi6, libxkbcommon-x11-0, libxkbcommon0, libxrender1, systemd
 Recommends: dbus-user-session, mesa-vulkan-drivers | vulkan-icd, pipewire-pulse | pulseaudio
-Suggests: wallarium-cef135
+Suggests: wallarium-cef158
 Section: graphics
 Priority: optional
 Homepage: https://github.com/wallarium/wallarium
@@ -18,4 +18,4 @@ Description: live wallpaper engine for Wayland desktops
  XFCE session on X11 starts the service at the next login, through
  /etc/xdg/autostart/wallarium.desktop.
  .
- Web wallpapers need the browser runtime from the wallarium-cef135 package.
+ Web wallpapers need the browser runtime from the wallarium-cef158 package.

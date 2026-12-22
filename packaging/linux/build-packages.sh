@@ -5,7 +5,7 @@
 # the directory of the archive unless --out-dir says otherwise.
 #   --out-dir DIR      where the packages go
 #   --release N        package release number (default 1): a new packaging of the same version
-#   --no-cef           do not build wallarium-cef135, the browser runtime of Web wallpapers
+#   --no-cef           do not build wallarium-cef158, the browser runtime of Web wallpapers
 #   --cef-archive FILE use a downloaded CEF archive (its SHA-256 is still checked)
 set -eu
 

@@ -27,7 +27,7 @@ fn fixture() -> PathBuf {
 
 fn configuration(seconds: u64) -> CefConfig {
     let runtime = PathBuf::from(
-        std::env::var_os("WLR_CEF_RUNTIME").expect("explicit exact CEF135 runtime is required"),
+        std::env::var_os("WLR_CEF_RUNTIME").expect("explicit exact CEF158 runtime is required"),
     );
     CefConfig::new(Path::new(env!("CARGO_BIN_EXE_wlr-cef-helper")), &runtime)
         .expect("exact trusted helper and runtime")
@@ -330,7 +330,7 @@ fn exact_authored_geometry_cases_and_static_fixture_are_bounded() {
 }
 
 #[test]
-#[ignore = "requires exact CEF135, scaled production frame transport and sandbox; explicit WLR_CEF_RUNTIME"]
+#[ignore = "requires exact CEF158, scaled production frame transport and sandbox; explicit WLR_CEF_RUNTIME"]
 fn exact_css_scale_and_static_resize_publish_final_new_generation() {
     let first = CefViewport::new(CASES[0].0, 150).expect("odd scaled geometry");
     let assets = WebAssets::open(&fixture(), "static.html").expect("authored static project");
@@ -406,7 +406,7 @@ fn exact_css_scale_and_static_resize_publish_final_new_generation() {
 }
 
 #[test]
-#[ignore = "120second coordinated native trial; exact CEF135 and production transport; explicit WLR_CEF_RUNTIME"]
+#[ignore = "120second coordinated native trial; exact CEF158 and production transport; explicit WLR_CEF_RUNTIME"]
 fn exact_edp_animation_delivers_observable_progress_for_120_seconds() {
     let viewport = CefViewport::new([2304, 1440], 150).expect("current eDP CSS/scale");
     let assets = WebAssets::open(&fixture(), "animated.html").expect("authored animated project");

@@ -10,15 +10,13 @@ use std::process::Command;
 // Native trusted runtime mounts, not authored assets or resource buffers.
 const MAX_FILE: u64 = 512 * 1024 * 1024;
 const MAX_LOADER: u64 = 16 * 1024 * 1024;
-const FILES: [&str; 10] = [
+const FILES: [&str; 8] = [
     "libcef.so",
     "icudtl.dat",
     "resources.pak",
     "chrome_100_percent.pak",
     "chrome_200_percent.pak",
     "v8_context_snapshot.bin",
-    "libEGL.so",
-    "libGLESv2.so",
     "libvk_swiftshader.so",
     "vk_swiftshader_icd.json",
 ];
@@ -88,8 +86,8 @@ pub(super) fn mount(
         .map_err(std::io::Error::from)?,
     );
     command.args(["--dir", "/runtime"]);
-    // Exactly10 required regular files + optional sandbox + locales + loader.
-    let mut files = Vec::with_capacity(13);
+    // Exactly 8 required regular files + optional sandbox + locales + loader.
+    let mut files = Vec::with_capacity(11);
     for name in FILES {
         bind(command, &mut files, regular(&root, name)?, name)?;
     }

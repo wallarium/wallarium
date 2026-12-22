@@ -14,7 +14,7 @@ fn fixture() -> PathBuf {
 fn config(fault: Option<&'static str>) -> CefConfig {
     let mut config = CefConfig::new(
         Path::new(&std::env::var_os("WLR_CEF_HELPER").expect("explicit frozen helper")),
-        Path::new(&std::env::var_os("WLR_CEF_RUNTIME").expect("exact CEF135 runtime")),
+        Path::new(&std::env::var_os("WLR_CEF_RUNTIME").expect("exact CEF158 runtime")),
     )
     .expect("trusted helper/runtime")
     .with_lifetime(CefLifetime::Bounded(
@@ -299,7 +299,7 @@ fn navigation_case(entry: &str, fault: Option<&'static str>) {
 }
 
 #[test]
-#[ignore = "coordinated CEF135/GPU native slot, explicit helper/runtime"]
+#[ignore = "coordinated CEF158/GPU native slot, explicit helper/runtime"]
 fn real_main_navigation_replaces_context_while_old_canvas_is_held() {
     navigation_case("nav-a.html", None);
 }
@@ -309,7 +309,7 @@ fn late_old_cdp_result_after_real_navigation_is_ignored() {
     navigation_case("nav-a.html", Some("--wlr-readiness-test=late-result"));
 }
 #[test]
-#[ignore = "coordinated CEF135/GPU native slot; real back-to-back local navigation"]
+#[ignore = "coordinated CEF158/GPU native slot; real back-to-back local navigation"]
 fn rapid_main_navigation_replaces_intermediate_context() {
     navigation_case("nav-rapid-a.html", None);
 }
@@ -470,12 +470,12 @@ fn failed_navigation(entry: &str, expected: &str) {
     }
 }
 #[test]
-#[ignore = "coordinated CEF135 native slot; authored missing-page navigation"]
+#[ignore = "coordinated CEF158 native slot; authored missing-page navigation"]
 fn missing_main_document_http404_never_becomes_ready() {
     failed_navigation("nav-missing.html", "unsuccessful HTTP status");
 }
 #[test]
-#[ignore = "coordinated CEF135 native slot; no external access is authorized"]
+#[ignore = "coordinated CEF158 native slot; no external access is authorized"]
 fn external_main_navigation_is_cancelled_inside_project_boundary() {
     failed_navigation("nav-external.html", "leaves isolated project origin");
 }
@@ -619,7 +619,7 @@ fn negative_capture_result_fails_without_ready_pixels() {
 }
 
 #[test]
-#[ignore = "requires coordinated exact CEF135 helper/native GPU slot"]
+#[ignore = "requires coordinated exact CEF158 helper/native GPU slot"]
 fn actual_navigation_ready_frame_has_immutable_document_identity() {
     fn ready(session: &mut CefInstance, until: Instant) -> OwnedPaint {
         loop {

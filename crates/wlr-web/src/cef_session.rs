@@ -136,6 +136,8 @@ impl RetainedProperties {
 }
 #[derive(Clone, Default)]
 struct GpuFrameConfig {
+    /// `None` without a layout both the browser's and the host's GPU use support.
+    modifiers: Option<cef_gpu_frames::FrameModifiers>,
     sink: Arc<Mutex<Option<Arc<dyn GpuFrameSink>>>>,
 }
 impl std::fmt::Debug for GpuFrameConfig {
@@ -154,7 +156,7 @@ impl std::fmt::Debug for GpuFrameConfig {
 }
 impl GpuFrameConfig {
     fn sink(&self, hardware: bool) -> Option<Arc<dyn GpuFrameSink>> {
-        if hardware {
+        if hardware && self.modifiers.is_some() {
             self.sink
                 .lock()
                 .expect("GPU sink config mutex poisoned")
@@ -183,6 +185,11 @@ impl GpuFrameConfig {
         }
     }
 }
+
+/// What fontconfig reads outside `/usr`: its configuration and the system cache
+/// of the fonts the sandbox already sees there. Without the cache every browser
+/// start scans every installed font again.
+const FONT_DIRECTORIES: [&str; 2] = ["/etc/fonts", "/var/cache/fontconfig"];
 
 /// Explicit trusted helper/runtime configuration; hardware WebGL requires opt-in authority.
 #[derive(Clone, Debug)]
@@ -305,15 +312,34 @@ impl CefConfig {
             .map(crate::cef_gpu::Hardware::description)
     }
 
-    /// Whether the hardware renderer can deliver frames on the DMA-BUF path, whose
-    /// buffers are LINEAR. False without hardware WebGL, and on a GPU that cannot
-    /// render into LINEAR images: such a session keeps WebGL on the GPU and hands
-    /// frames over through shared memory instead.
+    /// Names the GPU the host copies frames on and the DRM modifiers of the BGRA
+    /// buffers it can both render into and copy from. A browser on another GPU
+    /// keeps no modifiers: layouts are private to a device.
+    ///
+    /// # Errors
+    /// [`WebError::Limit`] for more modifiers than the frame path accepts.
+    pub fn with_frame_modifiers(
+        mut self,
+        render_node: &Path,
+        modifiers: Vec<u64>,
+    ) -> Result<Self, WebError> {
+        let same_gpu = self
+            .hardware
+            .as_deref()
+            .is_some_and(|hardware| hardware.render_node() == render_node);
+        self.gpu_frames.modifiers = (same_gpu && !modifiers.is_empty())
+            .then(|| cef_gpu_frames::FrameModifiers::new(modifiers))
+            .transpose()?;
+        Ok(self)
+    }
+
+    /// Whether the hardware renderer can deliver frames on the DMA-BUF path. False
+    /// without hardware WebGL and without a buffer layout both sides support
+    /// ([`Self::with_frame_modifiers`]): such a session keeps WebGL on the GPU and
+    /// hands frames over through shared memory instead.
     #[must_use]
     pub fn dmabuf_frames_supported(&self) -> bool {
-        self.hardware
-            .as_deref()
-            .is_some_and(crate::cef_gpu::Hardware::renders_to_linear)
+        self.hardware.is_some() && self.gpu_frames.modifiers.is_some()
     }
 
     /// Authorizes hardware ANGLE/Vulkan using one render node and one system ICD.
@@ -425,7 +451,7 @@ impl CefConfig {
         self
     }
 
-    /// Sets the CEF135 windowless paint cap, default30; actual delivery may be lower.
+    /// Sets the CEF158 windowless paint cap, default30; actual delivery may be lower.
     ///
     /// # Errors
     /// Rejects configured caps outside1..=240. Pinned CEF implementation accepts
@@ -577,7 +603,6 @@ struct Instance {
     supervisor: cef_caps::supervisor::Observed,
     final_pcm_deferred: bool,
     gpu_worker: Option<CopyWorker>,
-    gpu_ready: bool,
     gpu_fallback_selected: bool,
     gpu_fault: Option<String>,
     /// The view whose renderer ended, as the helper reported it.
@@ -1099,7 +1124,6 @@ impl CefInstance {
                 supervisor: cef_caps::supervisor::Observed::default(),
                 final_pcm_deferred: false,
                 gpu_worker,
-                gpu_ready: false,
                 gpu_fallback_selected: false,
                 gpu_fault: None,
                 renderer_terminated: None,
@@ -1185,12 +1209,7 @@ impl CefInstance {
             .args(["--dir", "/app", "--ro-bind"])
             .arg(&config.helper)
             .arg("/app/wlr-cef-helper");
-        for name in [
-            "libEGL.so",
-            "libGLESv2.so",
-            "libvk_swiftshader.so",
-            "vk_swiftshader_icd.json",
-        ] {
+        for name in ["libvk_swiftshader.so", "vk_swiftshader_icd.json"] {
             command
                 .arg("--symlink")
                 .arg(format!("/runtime/{name}"))
@@ -1202,8 +1221,10 @@ impl CefInstance {
             .map(|hardware| hardware.mount(&mut command))
             .transpose()?
             .unwrap_or_default();
-        if Path::new("/etc/fonts").is_dir() {
-            command.args(["--ro-bind", "/etc/fonts", "/etc/fonts"]);
+        for directory in FONT_DIRECTORIES {
+            if Path::new(directory).is_dir() {
+                command.args(["--ro-bind", directory, directory]);
+            }
         }
         command
             .arg("--ro-bind-fd")
@@ -1334,6 +1355,12 @@ impl CefInstance {
         sandbox::inherit_file(&mut command, writers.frame)?;
         if let Some(writer) = writers.gpu {
             command.arg(cef_gpu_frames::PATH_ARG);
+            let modifiers = config.gpu_frames.modifiers.as_ref();
+            command.arg(
+                modifiers
+                    .expect("a GPU frame writer is made only for a sink, which needs modifiers")
+                    .argument(),
+            );
             command.arg(format!(
                 "{}{fd}",
                 cef_gpu_frames::FD_ARG,
@@ -3082,7 +3109,7 @@ impl Instance {
         }
         let accelerated_startup_expired = startup_expired
             && self.gpu_worker.is_some()
-            && !self.gpu_ready
+            && self.first_paint.is_none()
             && !self.gpu_fallback_selected;
         let first_paint_expired = startup_expired && self.first_paint.is_none();
         let heartbeat_expired = self
@@ -3287,17 +3314,12 @@ impl Instance {
         }
         let mut clean_accelerated_ipc = false;
         if accelerated_startup_expired && self.caps_verified {
-            let pcm_drained = if first_paint_expired {
-                let drained = self.drain_pcm(views)?;
-                if self.disconnected_since.is_some() {
-                    // A clean EOF starts supervisor reconciliation, even when
-                    // the PCM parser has no partial record left to check.
-                    return Ok(());
-                }
-                drained
-            } else {
-                false
-            };
+            let pcm_drained = self.drain_pcm(views)?;
+            if self.disconnected_since.is_some() {
+                // A clean EOF starts supervisor reconciliation, even when
+                // the PCM parser has no partial record left to check.
+                return Ok(());
+            }
             let grace_deadline_ns = self
                 .startup_deadline_ns
                 .saturating_add(ACCELERATED_FIRST_PAINT_GRACE_NS);
@@ -3305,7 +3327,7 @@ impl Instance {
             let view = views.first_mut();
             if view.frames.is_some() && clock().1 < grace_deadline_ns {
                 // A queued publication may resolve the deadline or prove a
-                // protocol failure, including after a CPU seed was delivered.
+                // protocol failure.
                 // A staged paint holds the receiver's only canvas lease.
                 if view.pending_paint.is_none()
                     && let Some(frame) = self.receive_frame(view)?
@@ -3316,9 +3338,7 @@ impl Instance {
                     } else {
                         self.recycle_paint(view, frame)?;
                     }
-                    if first_paint_expired || self.gpu_ready {
-                        return Ok(());
-                    }
+                    return Ok(());
                 }
                 if self.frame_transport_closed || view.paint_update_waiting() {
                     // The bounded receiver may need another poll to finish.
@@ -3330,9 +3350,6 @@ impl Instance {
                 && pcm_drained
                 && self.pcm_header.is_none()
                 && self.pcm_header_bytes.is_empty();
-        }
-        if accelerated_startup_expired && !self.gpu_ready && self.first_paint.is_some() {
-            self.select_cpu_for_next_launch("no GPU frame delivered within the startup budget");
         }
         if first_paint_expired {
             let accelerated = clean_accelerated_ipc && self.host_within_limits();
@@ -3387,6 +3404,11 @@ impl Instance {
             ));
         }
         view.activity.acknowledge(reply)?;
+        if reply.paused
+            && let Some(worker) = &self.gpu_worker
+        {
+            worker.forget_sources(view.id);
+        }
         // A pause ACK proves the helper published Ready even if the ordered
         // frame channel has not delivered the barrier to the host yet.
         let now = Instant::now();
@@ -3460,7 +3482,6 @@ impl Instance {
     fn record_paint_progress(&mut self, view: &View, frame: &OwnedPaint) {
         // A fresh paint proves startup progress even while presentation is paused.
         if view.paint_proves_progress(frame) {
-            self.gpu_ready |= frame.gpu_slot().is_some();
             self.first_paint.get_or_insert_with(Instant::now);
         }
     }
@@ -3948,7 +3969,7 @@ mod tests {
         let helper = std::env::var_os("WLR_CEF_HELPER")
             .expect("set WLR_CEF_HELPER to built dedicated binary");
         let runtime = std::env::var_os("WLR_CEF_RUNTIME")
-            .expect("set WLR_CEF_RUNTIME to exact CEF135 directory");
+            .expect("set WLR_CEF_RUNTIME to exact CEF158 directory");
         CefConfig::new(Path::new(&helper), Path::new(&runtime)).expect("explicit helper/runtime")
     }
     /// The first-party timed red/green page as a rooted project.
@@ -4371,7 +4392,7 @@ mod tests {
         }
     }
     #[test]
-    #[ignore = "requires explicit CEF135 helper/runtime and capped sandbox"]
+    #[ignore = "requires explicit CEF158 helper/runtime and capped sandbox"]
     fn native_reloaded_context_rejects_old_notification_and_ack() {
         let mut config = configuration();
         config.injected_fault = Some("--wlr-audio-test-reload");
@@ -4458,7 +4479,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "requires explicit CEF135 helper/runtime and capped sandbox"]
+    #[ignore = "requires explicit CEF158 helper/runtime and capped sandbox"]
     fn native_missing_ack_fails_with_bounded_ticket() {
         let mut config = configuration();
         config.injected_fault = Some("--wlr-audio-test-no-ack");
@@ -4560,7 +4581,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "requires explicit CEF135 helper/runtime and capped sandbox"]
+    #[ignore = "requires explicit CEF158 helper/runtime and capped sandbox"]
     fn native_pcm_continues_with_actual_maximum_paint_pipe_backpressure() {
         let root =
             Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/web/audio-backpressure");
@@ -5177,7 +5198,6 @@ impl CefInstance {
                 supervisor: cef_caps::supervisor::Observed::default(),
                 final_pcm_deferred: false,
                 gpu_worker: None,
-                gpu_ready: false,
                 gpu_fallback_selected: false,
                 gpu_fault: None,
                 renderer_terminated: None,
@@ -5315,7 +5335,7 @@ impl CefInstance {
     /// Rejects a session without an active GPU worker or one that fails attestation.
     #[cfg(feature = "test-support")]
     pub fn expire_accelerated_startup_for_test(&mut self) -> Result<(), WebError> {
-        if self.instance.gpu_worker.is_none() || self.instance.gpu_ready {
+        if self.instance.gpu_worker.is_none() || self.instance.first_paint.is_some() {
             return Err(WebError::Limit(
                 "expected an unqualified accelerated session",
             ));
@@ -5541,7 +5561,7 @@ mod recovery_tests {
             && frame.pixels[bottom + right..bottom + right + 4] == [0, 255, 255, 255]
     }
     #[test]
-    #[ignore = "requires explicit CEF135 runtime/helper and coordinated native slot"]
+    #[ignore = "requires explicit CEF158 runtime/helper and coordinated native slot"]
     fn continuous_startup_can_exceed_steady_heartbeat_budget() {
         let mut config = native_config();
         config.injected_fault = Some("--wlr-startup-test-delay");
@@ -5572,7 +5592,7 @@ mod recovery_tests {
         );
     }
     #[test]
-    #[ignore = "requires explicit CEF135 runtime/helper and coordinated native slot"]
+    #[ignore = "requires explicit CEF158 runtime/helper and coordinated native slot"]
     fn continuous_recovery_retains_root_across_retryable_launch_and_path_replacement() {
         let path = std::env::temp_dir().join(format!("wlr-cef-recovery-{}", std::process::id()));
         let moved = path.with_extension("original");
@@ -5859,7 +5879,7 @@ mod recovery_tests {
         );
     }
     #[test]
-    #[ignore = "requires explicit CEF135 runtime/helper and coordinated native slot"]
+    #[ignore = "requires explicit CEF158 runtime/helper and coordinated native slot"]
     fn continuous_host_death_retires_scope_without_host_cleanup() {
         const CHILD: &str = "WLR_CEF_DAILY_HOST_CHILD";
         if std::env::var_os(CHILD).is_some() {

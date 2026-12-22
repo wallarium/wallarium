@@ -89,7 +89,7 @@ class LinuxInstall(unittest.TestCase):
     def test_uninstall_removes_a_half_copied_browser_runtime(self):
         self.assertEqual(self.install().returncode, 0)
         runtime = self.home / ".local/share/wallarium/runtime"
-        (runtime / "cef135-135.0.17.partial/locales").mkdir(parents=True)
+        (runtime / "cef158-158.0.7.partial/locales").mkdir(parents=True)
         gone = self.run_script("uninstall.sh")
         self.assertEqual(gone.returncode, 0, gone.stdout + gone.stderr)
         self.assertFalse(runtime.exists())

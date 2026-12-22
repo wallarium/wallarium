@@ -9,7 +9,7 @@ pub struct CefViewport {
 }
 impl CefViewport {
     /// Validates requested logical DIP dimensions and scale expressed in120ths.
-    /// Physical dimensions follow CEF135 ScaleToCeiledSize, which can exceed the
+    /// Physical dimensions follow CEF158 ScaleToCeiledSize, which can exceed the
     /// compositor nearest-pixel extent by one pixel on fractional dimensions.
     ///
     /// # Errors

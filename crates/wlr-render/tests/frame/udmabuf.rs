@@ -175,27 +175,14 @@ fn web_gpu_dmabuf_capture_reads_current_pixels_on_reuse() {
         backing.write_all_at(&padded, 0).unwrap();
         flush_cpu_caches(&backing, padded.len());
         sync_cpu_write(&dma_buf, true);
-        // Settle deferred destruction of earlier frames so the count only sees this copy.
-        gpu.device
-            .poll(wgpu::PollType::wait_indefinitely())
-            .expect("settle the device before counting buffers");
-        let buffers_before = gpu.device.get_internal_counters().hal.buffers.read();
-        assert!(buffers_before > 0, "the renderer's buffers must be counted");
         // SAFETY: CPU writes to the initialized DMA-BUF are complete, and the
         // test waits for each copy and release before touching the pages again.
         let outcome = unsafe { slots.copy_in(&gpu, 0, frame) }.unwrap();
         assert_eq!(outcome, CopyOutcome::Copied);
-        // copy_in's own poll may also retire internal wgpu staging buffers, so the
-        // count can drop; it must never grow by the per-frame import.
-        let buffers_after = gpu.device.get_internal_counters().hal.buffers.read();
-        assert!(
-            buffers_after <= buffers_before,
-            "copy_in must destroy the Vulkan buffer import before returning: {buffers_before} -> {buffers_after}"
-        );
         assert_eq!(
             open_descriptors_for(&dma_buf),
-            1,
-            "only the test producer's DMA-BUF fd may remain after copy_in"
+            2,
+            "one import of the buffer serves every frame it carries"
         );
         let slot = slots.texture(0).unwrap();
         assert_eq!(
@@ -204,4 +191,11 @@ fn web_gpu_dmabuf_capture_reads_current_pixels_on_reuse() {
         );
         assert_eq!(renderer.capture(&gpu, extent).unwrap(), rgba);
     }
+    slots.forget_imports();
+    assert_eq!(
+        open_descriptors_for(&dma_buf),
+        1,
+        "only the test producer's DMA-BUF fd may remain once the import is forgotten"
+    );
+    assert!(slots.texture(0).is_some(), "the copied frame stays");
 }

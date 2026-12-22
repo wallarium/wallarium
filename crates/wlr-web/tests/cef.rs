@@ -10,7 +10,7 @@ fn helper() -> PathBuf {
 fn runtime() -> PathBuf {
     std::env::var_os("WLR_CEF_RUNTIME")
         .map(PathBuf::from)
-        .expect("set WLR_CEF_RUNTIME to the exact installed CEF135 runtime directory")
+        .expect("set WLR_CEF_RUNTIME to the exact installed CEF158 runtime directory")
 }
 
 #[test]
@@ -23,7 +23,7 @@ fn direct_helper_without_owned_pipes_refuses_before_native_initialization() {
 }
 
 #[test]
-#[ignore = "requires exact installed CEF135 runtime, explicit WLR_CEF_RUNTIME"]
+#[ignore = "requires exact installed CEF158 runtime, explicit WLR_CEF_RUNTIME"]
 fn abi_mismatches_refuse_before_execute_or_initialize() {
     let library = runtime().join("libcef.so");
     for extra in [
@@ -82,7 +82,7 @@ fn frame(session: &mut CefInstance, until: Instant) -> wlr_web::OwnedPaint {
 }
 
 #[test]
-#[ignore = "requires exact installed CEF135 runtime and sandbox, explicit WLR_CEF_RUNTIME"]
+#[ignore = "requires exact installed CEF158 runtime and sandbox, explicit WLR_CEF_RUNTIME"]
 fn real_onpaint_temporal_frame_resize_and_clean_restart() {
     let config = CefConfig::new(&helper(), &runtime()).expect("matching runtime resource manifest");
     let mut session = CefInstance::launch_project(
@@ -173,7 +173,7 @@ fn real_onpaint_temporal_frame_resize_and_clean_restart() {
 }
 
 #[test]
-#[ignore = "requires exact CEF135, user resource manager and sandbox, explicit WLR_CEF_RUNTIME"]
+#[ignore = "requires exact CEF158, user resource manager and sandbox, explicit WLR_CEF_RUNTIME"]
 fn capped_project_root_survives_original_path_replacement() {
     let stamp = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)

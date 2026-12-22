@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 /// Shared part of one instance: browser, GPU process, zygote and network service.
 /// Below their measured share in one instance (about 348 MiB PSS), so each view
 /// gets no less than the page part of a separate browser. With one view the limits
-/// are the single-browser ones: 1 GiB, 1.75 GiB and 128 tasks.
+/// are the single-browser ones: 1 GiB, 1.75 GiB and 192 tasks.
 const BASE: u64 = 256 * 1024 * 1024;
 /// One view of a software-composited (CPU profile) browser.
 const PER_VIEW_SOFTWARE: u64 = 768 * 1024 * 1024;
@@ -17,8 +17,11 @@ const PER_VIEW_SOFTWARE: u64 = 768 * 1024 * 1024;
 /// the startup captures; with `BASE` one view leaves at least 30% headroom over that
 /// peak (decisions `web/cef-dmabuf-frame-path`, `web/shm-frames-gpu-compositing`).
 const PER_VIEW_GPU: u64 = 1536 * 1024 * 1024;
-/// Tasks of the shared part of one instance.
-const PIDS_BASE: u32 = 64;
+/// Tasks of the shared part of one instance: the launch chain, the browser, GPU,
+/// zygote and network processes, the audio service and Chromium's spare renderer.
+/// CEF 158 holds 121 tasks with one silent page on 16 threads; a page that decodes
+/// sound or video starts more, and a refused thread loses its sound silently.
+const PIDS_BASE: u32 = 128;
 /// Tasks of one view: its renderer and the threads it starts.
 const PIDS_PER_VIEW: u32 = 64;
 /// A pending lower reads the scope's usage at most this often.
@@ -202,14 +205,14 @@ mod tests {
             ScopeProfile::SoftwareComposited.limits(ViewCount::ONE),
             ScopeLimits {
                 memory_max: 1_073_741_824,
-                pids_max: 128
+                pids_max: 192
             }
         );
         assert_eq!(
             ScopeProfile::GpuComposited.limits(ViewCount::ONE),
             ScopeLimits {
                 memory_max: 1_879_048_192,
-                pids_max: 128
+                pids_max: 192
             }
         );
     }
@@ -236,7 +239,7 @@ mod tests {
             ScopeProfile::GpuComposited.limits(views(2)),
             ScopeLimits {
                 memory_max: 256 * 1024 * 1024 + 2 * 1536 * 1024 * 1024,
-                pids_max: 192
+                pids_max: 256
             }
         );
     }
@@ -287,7 +290,7 @@ mod tests {
         assert!(budget.due_lower(views(1), now));
         let busy = Usage {
             memory_current: profile.limits(views(1)).memory_max + 1,
-            pids_current: 129,
+            pids_current: 193,
         };
         assert_eq!(budget.lower(views(1), busy), None);
         // A view created meanwhile needs no write: the applied limits cover it.

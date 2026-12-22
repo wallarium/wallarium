@@ -6,7 +6,7 @@
 #                                                             symlinks for the shell
 # The launcher and the unit are generated from dist/systemd (the same templates
 # engine-install uses), only with the system paths substituted. The CEF runtime
-# for Web wallpapers is the separate package wallarium-cef135-bin.
+# for Web wallpapers is the separate package wallarium-cef158-bin.
 
 pkgname=wallarium-git
 _name=wallarium
@@ -35,7 +35,7 @@ depends=(
 )
 makedepends=('git' 'cargo')
 optdepends=(
-  'wallarium-cef135-bin: web wallpapers (CEF 135 runtime in /usr/lib/wallarium/cef135)'
+  'wallarium-cef158-bin: web wallpapers (CEF 158 runtime in /usr/lib/wallarium/cef158)'
 )
 provides=("${_name}")
 conflicts=("${_name}")
@@ -60,7 +60,7 @@ _absent() {
 # The package's install.json for libdir $1, from install.json.in (also read by the manager's test
 # `aur_package_install_json_admits_scene_and_web`). `workers` and `cef_runtime` are the manager's
 # trusted helper paths (decision `packaging/worker-paths-install-property`); without them Scene and Web
-# are unavailable. cef_runtime points into wallarium-cef135-bin (optional): without that
+# are unavailable. cef_runtime points into wallarium-cef158-bin (optional): without that
 # package the manager reports Web wallpapers unavailable with the reason, no path is guessed.
 # Run in the source checkout.
 _install_json() {

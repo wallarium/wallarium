@@ -7,7 +7,7 @@ use wlr_render::{FrameRenderer, Gpu};
 use wlr_web::{CefConfig, CefInstance, CefLifetime, CefPoll, CefViewport, WebAssets};
 
 #[test]
-#[ignore = "separate coordinated CEF135/GPU native slot after readiness acceptance"]
+#[ignore = "separate coordinated CEF158/GPU native slot after readiness acceptance"]
 fn spaces_unicode_and_literal_percent_resources_execute_in_their_exact_namespace() {
     let runtime =
         PathBuf::from(std::env::var_os("WLR_CEF_RUNTIME").expect("explicit matching CEF runtime"));

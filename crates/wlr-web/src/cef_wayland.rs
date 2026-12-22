@@ -280,7 +280,8 @@ pub(crate) struct WaylandStub {
 
 impl WaylandStub {
     /// Binds an absolute socket path in a private directory before starting the display,
-    /// whose output covers the first `view` of `physical` size.
+    /// whose output covers the first `view` of `physical` size and whose DMA-BUF
+    /// formats carry `modifiers`.
     ///
     /// # Errors
     /// Returns an error for an invalid output size, render node or socket path, or
@@ -290,6 +291,7 @@ impl WaylandStub {
         render_node: &Path,
         view: CefViewId,
         physical: [u32; 2],
+        modifiers: crate::cef_gpu_frames::FrameModifiers,
     ) -> Result<Self, WebError> {
         let output = output_size(physical)?;
 
@@ -312,7 +314,7 @@ impl WaylandStub {
             .into());
         }
 
-        let feedback = dmabuf::Feedback::new(device.st_rdev.to_ne_bytes().to_vec())?;
+        let feedback = dmabuf::Feedback::new(device.st_rdev.to_ne_bytes().to_vec(), modifiers)?;
         let display = Display::new().map_err(io::Error::other)?;
         let handle = display.handle();
         core::register(&handle);

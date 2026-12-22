@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Opt-in exact CEF 135 source-only codegen; no CEF initialization or SDK download."""
+"""Opt-in source-only codegen of the CEF API 13500 bindings from CEF 135; no CEF initialization or SDK download."""
 from __future__ import annotations
 
 import argparse
@@ -18,6 +18,9 @@ COMMIT = 'cbc1c5b766aec457ec3a565ea4c738bfc6066564'
 API = 13500
 API_HASH = '5b7c2284ed2542cf6212981d62ca9122fb2a4e88'
 VERSION = '135.0.17+gcbc1c5b+chromium-135.0.7049.52'
+# What the pinned source is, for its version header; the runtime is another build.
+SOURCE_VERSION = {'cef_major': 135, 'cef_minor': 0, 'cef_patch': 17, 'cef_commit_number': 3166,
+                  'chrome_major': 135, 'chrome_minor': 0, 'chrome_build': 7049, 'chrome_patch': 52}
 BINDINGS_SHA256 = '179898743bd526b7d739ddf9c919a2125326a09d4d5179f42b56729788acad77'
 INPUTS = {
     'cef-source.tar.gz': {
@@ -71,17 +74,18 @@ def query_runtime(runtime: pathlib.Path) -> dict:
     lib.cef_version_info.restype = ctypes.c_int
     result = {}
     # First CEF call configures the exact explicit API in this owned process.
-    for entry, name, expected in [(0, 'platform_hash', API_HASH), (2, 'commit_hash', COMMIT)]:
+    for entry, name in [(0, 'platform_hash'), (2, 'commit_hash')]:
         value = lib.cef_api_hash(API, entry)
-        if value is None or value.decode('ascii') != expected:
-            raise RuntimeError(f'installed CEF {name} mismatch')
-        result[name] = value.decode('ascii')
+        result[name] = None if value is None else value.decode('ascii')
+    # A later CEF keeps the hash of an API version it still supports.
+    if result['platform_hash'] != API_HASH:
+        raise RuntimeError(f'installed CEF does not provide API {API}')
     result['api_version'] = lib.cef_api_version()
     names = ['cef_major', 'cef_minor', 'cef_patch', 'cef_commit_number',
              'chrome_major', 'chrome_minor', 'chrome_build', 'chrome_patch']
     values = [lib.cef_version_info(i) for i in range(8)]
-    if result['api_version'] != API or values != [135, 0, 17, 3166, 135, 0, 7049, 52]:
-        raise RuntimeError('installed CEF version mismatch')
+    if result['api_version'] != API:
+        raise RuntimeError('installed CEF selected another API version')
     result['version'] = dict(zip(names, values, strict=True))
     return result
 
@@ -92,8 +96,7 @@ def run(command: list[str], *, timeout: int, log: pathlib.Path, env=None) -> Non
                        stderr=subprocess.STDOUT, env=env)
 
 
-def prepare_headers(source: pathlib.Path, net_errors: pathlib.Path, abi: dict,
-                    clang: str) -> dict:
+def prepare_headers(source: pathlib.Path, net_errors: pathlib.Path, clang: str) -> dict:
     # All imported generator/hash code comes from the checked official archive.
     sys.path.insert(0, str(source / 'tools'))
     from cef_parser import obj_header
@@ -128,13 +131,13 @@ def prepare_headers(source: pathlib.Path, net_errors: pathlib.Path, abi: dict,
     write_config_header(str(source / 'include/cef_config.h'), str(gn_config))
 
     # Official version template needs Chromium checkout/git history only for
-    # metadata. Supply independently queried exact runtime constants instead.
-    v = abi['version']
+    # metadata. Supply the pinned constants of that commit instead.
+    v = SOURCE_VERSION
     class VerifiedVersion:
         def get_version_string(self):
             return VERSION
         def get_cef_commit_components(self):
-            return {'HASH': abi['commit_hash'], 'NUMBER': v['cef_commit_number']}
+            return {'HASH': COMMIT, 'NUMBER': v['cef_commit_number']}
         def get_version_parts(self):
             return {key.upper(): v['cef_' + key] for key in ['major', 'minor', 'patch']}
         def get_chrome_version_components(self):
@@ -192,7 +195,7 @@ def main() -> None:
     clang = pathlib.Path(shutil.which(args.clang) or args.clang).resolve(strict=True)
     if any(char.isspace() for char in str(clang)):
         parser.error('official CEF hash adapter requires a clang executable path without whitespace')
-    hashes = prepare_headers(source, net_errors, abi, str(clang))
+    hashes = prepare_headers(source, net_errors, str(clang))
     write_json(cache / 'generated-hash.json', hashes)
     write_json(cache / 'source-provenance.json', INPUTS)
 

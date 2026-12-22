@@ -14,7 +14,7 @@ fn fixture() -> PathBuf {
 
 fn configuration() -> CefConfig {
     let runtime = PathBuf::from(
-        std::env::var_os("WLR_CEF_RUNTIME").expect("explicit exact CEF135 runtime is required"),
+        std::env::var_os("WLR_CEF_RUNTIME").expect("explicit exact CEF158 runtime is required"),
     );
     CefConfig::new(Path::new(env!("CARGO_BIN_EXE_wlr-cef-helper")), &runtime)
         .expect("trusted exact native helper and runtime")
@@ -175,19 +175,19 @@ fn authored_codec_assets_are_tiny_and_identify_their_containers() {
 }
 
 #[test]
-#[ignore = "requires exact CEF135, local audio callback and sandbox; explicit WLR_CEF_RUNTIME"]
+#[ignore = "requires exact CEF158, local audio callback and sandbox; explicit WLR_CEF_RUNTIME"]
 fn local_mp3_decodes_actual_independent_stereo_pcm() {
     decoded_stereo("mp3.html", "MP3");
 }
 
 #[test]
-#[ignore = "requires exact CEF135, local audio callback and sandbox; explicit WLR_CEF_RUNTIME"]
+#[ignore = "requires exact CEF158, local audio callback and sandbox; explicit WLR_CEF_RUNTIME"]
 fn local_ogg_vorbis_decodes_actual_independent_stereo_pcm() {
     decoded_stereo("vorbis.html", "Ogg Vorbis");
 }
 
 #[test]
-#[ignore = "requires exact CEF135, local audio callback and sandbox; explicit WLR_CEF_RUNTIME"]
+#[ignore = "requires exact CEF158, local audio callback and sandbox; explicit WLR_CEF_RUNTIME"]
 fn local_flac_decodes_actual_independent_stereo_pcm() {
     decoded_stereo("flac.html", "FLAC");
 }

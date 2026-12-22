@@ -663,11 +663,11 @@ class EngineInstall(InstallFixture):
 
     def test_cef_runtime_is_kept(self):
         record = json.loads(self.install_json.read_text())
-        record["cef_runtime"] = "/opt/cef135"
+        record["cef_runtime"] = "/opt/cef158"
         self.install_json.write_text(json.dumps(record))
         result, text = self.run_install()
         self.assertEqual(result["status"], "installed", text)
-        self.assertEqual(json.loads(self.install_json.read_text())["cef_runtime"], "/opt/cef135")
+        self.assertEqual(json.loads(self.install_json.read_text())["cef_runtime"], "/opt/cef158")
 
 
     def test_install_json_is_written_afresh(self):
@@ -682,14 +682,14 @@ class EngineInstall(InstallFixture):
 
     def test_missing_install_json_is_created_with_the_workers(self):
         self.install_json.unlink()
-        result, text = self.run_install(cef_runtime="/opt/cef135")
+        result, text = self.run_install(cef_runtime="/opt/cef158")
         self.assertEqual(result["status"], "installed", text)
         record = json.loads(self.install_json.read_text())
         self.assertEqual(set(record), {"version", "service_unit", "launcher", "engine", "workers", "cef_runtime"})
         self.assertEqual(record["version"], 2)
         self.assertEqual(record["service_unit"], "wallarium.service")
         self.assertEqual(record["workers"]["script"], self.bin(self.new, "wlr-script-worker"))
-        self.assertEqual(record["cef_runtime"], "/opt/cef135")
+        self.assertEqual(record["cef_runtime"], "/opt/cef158")
 
 
     def test_the_installed_release_has_nothing_to_install(self):
@@ -917,12 +917,12 @@ class FirstInstall(InstallFixture):
 
     def test_first_install_with_start_starts_and_checks_the_manager(self):
         self.make_release(self.new.name)
-        result, text = self.run_install(start=True, cef_runtime="/opt/cef135")
+        result, text = self.run_install(start=True, cef_runtime="/opt/cef158")
         self.assertEqual(result["status"], "installed", text)
         actions = {"stop", "daemon-reload", "reset-failed", "start"}
         calls = [call for call in self.calls() if call["verb"] in actions]
         self.assertEqual([call["verb"] for call in calls], ["daemon-reload", "reset-failed", "start"])
-        launcher, unit, record = self.new_release_files("/opt/cef135")
+        launcher, unit, record = self.new_release_files("/opt/cef158")
         for call in (calls[0], calls[-1]):
             self.assertEqual(call["launcher"], sha(launcher))
             self.assertEqual(call["unit"], sha(unit))
@@ -959,14 +959,14 @@ class FirstInstall(InstallFixture):
         self.unit.parent.mkdir(parents=True)
         self.unit.write_text("leftover unit")
         self.install_json.parent.mkdir(parents=True)
-        self.install_json.write_text(json.dumps({"version": 1, "cef_runtime": "/opt/cef135", "extra": "old"}))
+        self.install_json.write_text(json.dumps({"version": 1, "cef_runtime": "/opt/cef158", "extra": "old"}))
         state_files = (self.desired, self.intent, self.store / "manager.json")
         for path in state_files:
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_bytes(b"unread by the installer\n")
         result, text = self.run_install()
         self.assertEqual(result["status"], "installed-not-started", text)
-        _, unit, record = self.new_release_files("/opt/cef135")
+        _, unit, record = self.new_release_files("/opt/cef158")
         self.assertEqual(self.unit.read_bytes(), unit)
         self.assertEqual(self.install_json.read_bytes(), record)
         for path in (self.unit, self.install_json):

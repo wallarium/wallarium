@@ -27,6 +27,9 @@ pub const SLOTS: u32 = 4;
 pub(crate) const BGRA_8888: u32 = 1; // cef_color_type_t_CEF_COLOR_TYPE_BGRA_8888
 pub(crate) const PATH_ARG: &str = "--wlr-frame-path=gpu";
 pub(crate) const FD_ARG: &str = "--wlr-gpu-frame-fd=";
+const MODIFIERS_ARG: &str = "--wlr-frame-modifiers=";
+/// More layouts than any driver offers for one format.
+const MAX_MODIFIERS: usize = 256;
 pub(crate) const WAYLAND_DIR: &str = "/tmp/wlr-wayland";
 pub(crate) const WAYLAND_SOCKET: &str = "/tmp/wlr-wayland/wayland-0";
 pub(crate) const FAILURE_EXIT_CODE: u8 = 86;
@@ -52,7 +55,49 @@ pub(crate) fn exit_failure() -> WebError {
     failure(format_args!("helper exit code {FAILURE_EXIT_CODE}"))
 }
 
-/// One plane of a linear BGRA8 DMA-BUF borrowed for a synchronous copy.
+/// The DRM modifiers a frame may have: the browser's GPU renders into them and the
+/// host copies from them. The helper offers them to the browser and refuses others.
+/// Never empty: without a common layout there is no DMA-BUF path.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct FrameModifiers(Vec<u64>);
+
+impl FrameModifiers {
+    /// # Errors
+    /// [`WebError::Limit`] for no modifiers or more than the helper accepts.
+    pub(crate) fn new(modifiers: Vec<u64>) -> Result<Self, WebError> {
+        if modifiers.is_empty() || modifiers.len() > MAX_MODIFIERS {
+            return Err(WebError::Limit("invalid number of DMA-BUF frame modifiers"));
+        }
+        Ok(Self(modifiers))
+    }
+    pub(crate) fn admits(&self, modifier: u64) -> bool {
+        self.0.contains(&modifier)
+    }
+    pub(crate) fn iter(&self) -> impl Iterator<Item = u64> + '_ {
+        self.0.iter().copied()
+    }
+    /// The helper argument [`Self::from_arguments`] reads.
+    pub(crate) fn argument(&self) -> String {
+        let list: Vec<String> = self.0.iter().map(|value| format!("{value:x}")).collect();
+        format!("{MODIFIERS_ARG}{}", list.join(","))
+    }
+    /// # Errors
+    /// [`WebError::Limit`] when the argument is absent, empty or malformed.
+    pub(crate) fn from_arguments(arguments: &[String]) -> Result<Self, WebError> {
+        arguments
+            .iter()
+            .find_map(|argument| argument.strip_prefix(MODIFIERS_ARG))
+            .and_then(|list| {
+                list.split(',')
+                    .map(|value| u64::from_str_radix(value, 16).ok())
+                    .collect::<Option<Vec<_>>>()
+            })
+            .ok_or(WebError::Limit("invalid DMA-BUF frame modifiers"))
+            .and_then(Self::new)
+    }
+}
+
+/// One plane of a BGRA8 DMA-BUF borrowed for a synchronous copy.
 #[derive(Clone, Copy, Debug)]
 pub struct GpuFrame<'a> {
     /// Physical dimensions in pixels.
@@ -61,7 +106,7 @@ pub struct GpuFrame<'a> {
     pub stride: u32,
     /// Plane offset in bytes.
     pub offset: u32,
-    /// DRM modifier. The frame protocol admits LINEAR (zero).
+    /// DRM modifier; the sink refuses one its device cannot copy from.
     pub modifier: u64,
     /// Descriptor for the CEF-owned source buffer.
     pub fd: BorrowedFd<'a>,
@@ -110,6 +155,14 @@ pub trait GpuFrameSink: Send + Sync {
     /// no copy of `view` follows. Slots of other views stay, and their copies may
     /// run concurrently.
     fn release_view(&self, view: CefViewId);
+
+    /// The browser of `view` confirmed a pause and dropped its capture buffers; a
+    /// resumed one allocates others. Forget the sources kept for that view.
+    ///
+    /// Called on the session's thread. The confirmation leaves the helper's UI
+    /// thread, where the view's copies run synchronously, so each of them has
+    /// returned. The slots stay: the presenter may still show their frames.
+    fn forget_sources(&self, view: CefViewId);
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -191,7 +244,6 @@ impl Request {
         if self.slot >= SLOTS
             || self.plane_count != 1
             || self.format != BGRA_8888
-            || self.modifier != 0
             || self.stride < row
             || self.sequence == 0
             || self.sequence > SEQUENCE_MASK
@@ -794,6 +846,11 @@ impl CopyWorker {
         Ok(())
     }
 
+    /// The helper reports `view` paused: its browser dropped the capture buffers.
+    pub(crate) fn forget_sources(&self, view: CefViewId) {
+        self.sink.forget_sources(view);
+    }
+
     fn lock_tables(&self) -> std::sync::MutexGuard<'_, ViewSlotTables> {
         self.tables
             .lock()
@@ -970,6 +1027,35 @@ mod tests {
     }
 
     #[test]
+    fn modifiers_reach_the_helper_and_admit_only_themselves() {
+        let tiled = 0x0300_0000_0060_6010;
+        let modifiers = FrameModifiers::new(vec![0, tiled]).unwrap();
+        let argument = modifiers.argument();
+        assert_eq!(argument, "--wlr-frame-modifiers=0,300000000606010");
+        assert_eq!(
+            FrameModifiers::from_arguments(&[argument]).unwrap(),
+            modifiers
+        );
+        assert!(modifiers.admits(0) && modifiers.admits(tiled));
+        assert!(!modifiers.admits(tiled + 1));
+        for malformed in [
+            vec![],
+            vec![MODIFIERS_ARG.to_owned()],
+            vec!["--wlr-frame-modifiers=0,".into()],
+            vec!["--wlr-frame-modifiers=10000000000000000".into()],
+            vec![format!(
+                "{MODIFIERS_ARG}{}",
+                vec!["0"; MAX_MODIFIERS + 1].join(",")
+            )],
+        ] {
+            assert!(
+                FrameModifiers::from_arguments(&malformed).is_err(),
+                "{malformed:?}"
+            );
+        }
+    }
+
+    #[test]
     fn request_roundtrips_through_seqpacket_and_requires_one_cloexec_fd() {
         let (host, helper) = crate::cef_frames::pair().unwrap();
         let file = File::open("/dev/null").unwrap();
@@ -1010,10 +1096,6 @@ mod tests {
                 ..valid
             },
             Request { format: 0, ..valid },
-            Request {
-                modifier: 1,
-                ..valid
-            },
             Request {
                 extent: [0, 5],
                 ..valid
@@ -1104,6 +1186,9 @@ mod tests {
         fn release_view(&self, _: CefViewId) {
             unreachable!("no view closes");
         }
+        fn forget_sources(&self, _: CefViewId) {
+            unreachable!("no view pauses");
+        }
     }
 
     #[test]
@@ -1144,6 +1229,9 @@ mod tests {
             }
             fn release_view(&self, _: CefViewId) {
                 unreachable!("no view closes");
+            }
+            fn forget_sources(&self, _: CefViewId) {
+                unreachable!("no view pauses");
             }
         }
 
@@ -1212,6 +1300,9 @@ mod tests {
         }
         fn release_view(&self, _: CefViewId) {
             unreachable!("no view closes");
+        }
+        fn forget_sources(&self, _: CefViewId) {
+            unreachable!("no view pauses");
         }
     }
 
@@ -1401,6 +1492,7 @@ mod tests {
             Ok(())
         }
         fn release_view(&self, _: CefViewId) {}
+        fn forget_sources(&self, _: CefViewId) {}
     }
 
     fn view_request(view: CefViewId, slot: u32, extent: [u32; 2], sequence: u64) -> Request {

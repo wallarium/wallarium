@@ -2,7 +2,7 @@
 
 Готовый архив релиза ставится в домашний каталог без root. Для Arch Linux есть
 пакеты AUR: `wallarium-bin` (тот же архив), `wallarium-git` (сборка из исходников) и
-`wallarium-cef135-bin` (браузер для Web-обоев), рецепты — в [packaging/aur](../aur).
+`wallarium-cef158-bin` (браузер для Web-обоев), рецепты — в [packaging/aur](../aur).
 Файлы deb и rpm собираются [из того же архива](#пакеты-deb-и-rpm).
 
 ## Установка
@@ -24,8 +24,8 @@ glibc 2.39 или новее, python3 (сам установщик), загру�
 проверяет песочницу Web-обоев; отказ — предупреждение, установка продолжается. Без Web-обоев не нужны `curl`/`wget` и `bzip2`.
 Затем он:
 
-1. Скачивает официальный CEF 135.0.17 (Linux x64, minimal, около 370 МБ), сверяет SHA-256 и
-   раскладывает нужные файлы в `~/.local/share/wallarium/runtime/cef135-135.0.17`. Уже
+1. Скачивает официальный CEF 158.0.7 (Linux x64, minimal, около 340 МБ), сверяет SHA-256 и
+   раскладывает нужные файлы в `~/.local/share/wallarium/runtime/cef158-158.0.7`. Уже
    установленный CEF с той же суммой не скачивается заново.
 2. Копирует релиз в `~/.local/opt/wallarium/releases/<релиз>` и сверяет файлы с
    `release-info.json`.
@@ -124,7 +124,7 @@ tools/heavy.sh --exclusive packaging/linux/build-archive.sh
 tools/heavy.sh packaging/linux/build-packages.sh --archive dist-out/wallarium-0.1.0-x86_64-linux.tar.zst
 ```
 
-Рядом с архивом появляются `wallarium` и `wallarium-cef135` в `.deb` и `.rpm`, у каждого — `.sha256`; их
+Рядом с архивом появляются `wallarium` и `wallarium-cef158` в `.deb` и `.rpm`, у каждого — `.sha256`; их
 можно приложить к релизу. `--release N` — новая упаковка той же версии, `--no-cef` — без браузерной
 среды, `--cef-archive FILE` — уже скачанный архив CEF, `--out-dir DIR` — другой каталог. Один и тот же
 архив даёт одинаковые файлы.

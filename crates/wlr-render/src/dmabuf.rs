@@ -1,4 +1,4 @@
-//! Vulkan DMA-BUF imports for NV12/P010 video and LINEAR Web frames.
+//! Vulkan DMA-BUF imports for NV12/P010 video and single-plane BGRA Web frames.
 #![allow(
     unsafe_code,
     reason = "raw Vulkan capability queries and DMA-BUF import"
@@ -16,13 +16,14 @@ use std::{
 };
 
 use ash::vk;
-use wgpu::hal::api::Vulkan;
+use wgpu::hal::{api::Vulkan, vulkan};
 use wlr_content::Yuv420Format;
 
 use crate::{Gpu, RenderError};
 
-mod web_buffer;
+mod web_image;
 mod web_slots;
+pub use web_image::web_frame_modifiers;
 pub use web_slots::{CopyOutcome, DmabufBgra, WEB_GPU_SLOTS, WebGpuSlots};
 
 pub(super) fn open_with_foreign_queue(
@@ -179,12 +180,8 @@ impl<P, B> ImportCache<P, B> {
         }
     }
 
-    fn import_frame(
-        &mut self,
-        y_key: ImportKey,
-        uv_key: ImportKey,
-        mut create: impl FnMut(&ImportKey) -> Result<P, RenderError>,
-    ) -> Result<ImportedPair, RenderError> {
+    /// Counts a frame and evicts the imports no recent frame used.
+    fn begin_frame(&mut self) {
         self.frame = self.frame.wrapping_add(1);
         // Hits move to the back, so stale imports are always at the front.
         // Ages stay small even when the frame counter wraps.
@@ -195,6 +192,15 @@ impl<P, B> ImportCache<P, B> {
         {
             self.evict_oldest_plane();
         }
+    }
+
+    fn import_frame(
+        &mut self,
+        y_key: ImportKey,
+        uv_key: ImportKey,
+        mut create: impl FnMut(&ImportKey) -> Result<P, RenderError>,
+    ) -> Result<ImportedPair, RenderError> {
+        self.begin_frame();
         let y = self.import(y_key, &mut create)?;
         let uv = self.import(uv_key, create)?;
         Ok(ImportedPair { y, uv })
@@ -282,9 +288,11 @@ impl<P, B> ImportCache<P, B> {
     }
 }
 
-/// One imported plane of a 4:2:0 frame of the given sample layout.
+/// One imported plane: of a 4:2:0 frame of the given sample layout, or the packed
+/// plane of a BGRA8 Web frame.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PlaneFormat {
+    Bgra,
     Luma(Yuv420Format),
     Chroma(Yuv420Format),
 }
@@ -293,6 +301,9 @@ impl PlaneFormat {
     /// The sampled texture format (shared with CPU uploads) and its Vulkan twin.
     fn formats(self) -> (wgpu::TextureFormat, vk::Format) {
         let (format, index, vulkan) = match self {
+            Self::Bgra => {
+                return (wgpu::TextureFormat::Bgra8Unorm, vk::Format::B8G8R8A8_UNORM);
+            }
             Self::Luma(format @ Yuv420Format::Nv12) => (format, 0, vk::Format::R8_UNORM),
             Self::Chroma(format @ Yuv420Format::Nv12) => (format, 1, vk::Format::R8G8_UNORM),
             Self::Luma(format @ Yuv420Format::P010) => (format, 0, vk::Format::R16_UNORM),
@@ -302,12 +313,11 @@ impl PlaneFormat {
     }
 
     fn bytes_per_pixel(self) -> u32 {
-        let (Self::Luma(format) | Self::Chroma(format)) = self;
-        let samples = match self {
-            Self::Luma(_) => 1,
-            Self::Chroma(_) => 2,
-        };
-        samples * format.sample_bytes() as u32
+        match self {
+            Self::Bgra => 4,
+            Self::Luma(format) => format.sample_bytes() as u32,
+            Self::Chroma(format) => 2 * format.sample_bytes() as u32,
+        }
     }
 }
 
@@ -463,6 +473,7 @@ impl DmabufInput {
             let fd = match key.plane {
                 PlaneFormat::Luma(_) => y.fd,
                 PlaneFormat::Chroma(_) => uv.fd,
+                PlaneFormat::Bgra => unreachable!("a 4:2:0 frame has luma and chroma planes"),
             };
             crate::preparation::checked(gpu, "YUV 4:2:0 DMA-BUF plane", || {
                 // SAFETY: The caller supplies the producer's exact layout and surface lease.
@@ -615,14 +626,26 @@ fn query_support(
     // alive. This function only queries capabilities through those handles.
     let adapter = unsafe { gpu.adapter.as_hal::<Vulkan>() }
         .ok_or_else(|| RenderError::Input("DMA-BUF import requires a Vulkan adapter".into()))?;
+    // wgpu-hal passes exactly one VkSubresourceLayout to vkCreateImage.
+    if !modifier_properties(&adapter, format).iter().any(|entry| {
+        entry.drm_format_modifier == modifier && entry.drm_format_modifier_plane_count == 1
+    }) {
+        return Ok(None);
+    }
+    image_support(&adapter, format, modifier, vk::ImageUsageFlags::SAMPLED)
+}
+
+/// The DRM modifiers the driver reports for `format`; empty without Vulkan 1.1.
+fn modifier_properties(
+    adapter: &vulkan::Adapter,
+    format: vk::Format,
+) -> Vec<vk::DrmFormatModifierPropertiesEXT> {
     let shared = adapter.shared_instance();
     if shared.instance_api_version() < vk::API_VERSION_1_1 {
-        return Ok(None);
+        return Vec::new();
     }
     let instance = shared.raw_instance();
     let physical = adapter.raw_physical_device();
-
-    // wgpu-hal passes exactly one VkSubresourceLayout to vkCreateImage.
     let mut modifiers = vk::DrmFormatModifierPropertiesListEXT::default();
     // SAFETY: Vulkan 1.1 is available, and the output chain is writable for the call.
     unsafe {
@@ -637,7 +660,7 @@ fn query_support(
         modifiers.drm_format_modifier_count as usize
     ];
     if properties.is_empty() {
-        return Ok(None);
+        return properties;
     }
     let mut modifiers = vk::DrmFormatModifierPropertiesListEXT::default()
         .drm_format_modifier_properties(&mut properties);
@@ -650,12 +673,20 @@ fn query_support(
         );
     }
     let count = modifiers.drm_format_modifier_count as usize;
-    if !properties.iter().take(count).any(|entry| {
-        entry.drm_format_modifier == modifier && entry.drm_format_modifier_plane_count == 1
-    }) {
-        return Ok(None);
-    }
+    properties.truncate(count);
+    properties
+}
 
+/// The largest single-mip 2D image of `format` with one of its DRM modifiers and
+/// `usage` that the driver imports from a DMA-BUF; `None` when it does not.
+fn image_support(
+    adapter: &vulkan::Adapter,
+    format: vk::Format,
+    modifier: u64,
+    usage: vk::ImageUsageFlags,
+) -> Result<Option<[u32; 2]>, RenderError> {
+    let instance = adapter.shared_instance().raw_instance();
+    let physical = adapter.raw_physical_device();
     let handle = vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT;
     let mut drm = vk::PhysicalDeviceImageDrmFormatModifierInfoEXT::default()
         .drm_format_modifier(modifier)
@@ -665,7 +696,7 @@ fn query_support(
         .format(format)
         .ty(vk::ImageType::TYPE_2D)
         .tiling(vk::ImageTiling::DRM_FORMAT_MODIFIER_EXT)
-        .usage(vk::ImageUsageFlags::SAMPLED)
+        .usage(usage)
         .push_next(&mut drm)
         .push_next(&mut external);
     let mut external = vk::ExternalImageFormatProperties::default();
@@ -895,6 +926,12 @@ mod tests {
             assert_eq!(plane.formats(), (texture, vulkan), "{plane:?}");
             assert_eq!(plane.bytes_per_pixel(), bytes, "{plane:?}");
         }
+        let bgra = PlaneFormat::Bgra;
+        assert_eq!(
+            bgra.formats(),
+            (wgpu::TextureFormat::Bgra8Unorm, vk::Format::B8G8R8A8_UNORM)
+        );
+        assert_eq!(bgra.bytes_per_pixel(), 4);
         assert_eq!(Y, PlaneFormat::Luma(Nv12));
     }
 

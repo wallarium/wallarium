@@ -98,7 +98,7 @@ Workshop subscriptions on Linux too) and one of the [supported desktops](#suppor
 
 **Ubuntu, Debian, Fedora.** Download the `wallarium` package for your distribution from the
 [latest release](https://github.com/wallarium/wallarium/releases/latest) into an empty folder, together
-with `wallarium-cef135` if you want web wallpapers, and install them from there:
+with `wallarium-cef158` if you want web wallpapers, and install them from there:
 
 ```sh
 sudo apt install ./wallarium*.deb     # Ubuntu 24.04, 26.04, Debian 13
@@ -114,7 +114,7 @@ cd wallarium/packaging/aur/wallarium-bin && makepkg -si   # prebuilt release
 ```
 
 `packaging/aur/wallarium-git` builds the latest `main` from source instead. Web wallpapers additionally need
-`wallarium-cef135-bin` (the CEF browser runtime).
+`wallarium-cef158-bin` (the CEF browser runtime).
 
 **Any of them, without root.** The archive from the same release installs into your home directory. On
 Ubuntu, web wallpapers then need [one more step](docs/user/install.md#web-wallpapers-on-ubuntu).
@@ -151,7 +151,7 @@ Full instructions, including the optional web-wallpaper runtime and uninstalling
 - **bubblewrap** for the sandbox of web wallpapers.
 - **Wallpaper Engine on Steam.** Wallarium reads your Workshop subscriptions and the shared
   `assets` folder of Wallpaper Engine; many scenes need it.
-- Web wallpapers additionally need the **CEF 135** browser runtime and a distribution with merged
+- Web wallpapers additionally need the **CEF 158** browser runtime and a distribution with merged
   `/usr` (Arch, Fedora, Debian 12+, Ubuntu and most current distributions). On Ubuntu 24.04 and 26.04
   an installation from the archive starts them only after you
   [add an AppArmor profile](docs/user/install.md#web-wallpapers-on-ubuntu); the deb package brings its own.

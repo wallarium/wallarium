@@ -22,7 +22,7 @@ fn config() -> CefConfig {
         Path::new(env!("CARGO_BIN_EXE_wlr-cef-helper")),
         &PathBuf::from(
             std::env::var_os("WLR_CEF_RUNTIME")
-                .expect("set WLR_CEF_RUNTIME to the exact installed CEF135 runtime directory"),
+                .expect("set WLR_CEF_RUNTIME to the exact installed CEF158 runtime directory"),
         ),
     )
     .unwrap()
@@ -140,7 +140,7 @@ fn running(pid: u32) -> bool {
 }
 
 #[test]
-#[ignore = "requires exact installed CEF135 runtime and sandbox, explicit WLR_CEF_RUNTIME"]
+#[ignore = "requires exact installed CEF158 runtime and sandbox, explicit WLR_CEF_RUNTIME"]
 fn two_views_paint_their_own_extents() {
     let mut session = animated(first_viewport());
     let until = Instant::now() + Duration::from_secs(15);
@@ -171,7 +171,7 @@ fn two_views_paint_their_own_extents() {
 }
 
 #[test]
-#[ignore = "requires exact installed CEF135 runtime and sandbox, explicit WLR_CEF_RUNTIME"]
+#[ignore = "requires exact installed CEF158 runtime and sandbox, explicit WLR_CEF_RUNTIME"]
 fn resize_view_keeps_the_other_stream() {
     let mut session = animated(first_viewport());
     let until = Instant::now() + Duration::from_secs(15);
@@ -218,7 +218,7 @@ fn resize_view_keeps_the_other_stream() {
 }
 
 #[test]
-#[ignore = "requires exact installed CEF135 runtime and sandbox, explicit WLR_CEF_RUNTIME"]
+#[ignore = "requires exact installed CEF158 runtime and sandbox, explicit WLR_CEF_RUNTIME"]
 fn close_view_keeps_instance() {
     let mut session = animated(first_viewport());
     let until = Instant::now() + Duration::from_secs(20);
@@ -252,7 +252,7 @@ fn close_view_keeps_instance() {
 }
 
 #[test]
-#[ignore = "requires exact installed CEF135 runtime and sandbox, explicit WLR_CEF_RUNTIME"]
+#[ignore = "requires exact installed CEF158 runtime and sandbox, explicit WLR_CEF_RUNTIME"]
 fn paused_view_does_not_stall_the_other() {
     let mut session = animated(first_viewport());
     let until = Instant::now() + Duration::from_secs(20);
@@ -354,7 +354,7 @@ fn literal(paint: &OwnedPaint, physical: [u32; 2], bgra: [u8; 4]) {
 }
 
 #[test]
-#[ignore = "requires exact installed CEF135 runtime and sandbox, explicit WLR_CEF_RUNTIME"]
+#[ignore = "requires exact installed CEF158 runtime and sandbox, explicit WLR_CEF_RUNTIME"]
 fn property_update_reaches_every_view() {
     let directory =
         std::env::temp_dir().join(format!("wlr-views-properties-{}", std::process::id()));
@@ -423,7 +423,7 @@ fn property_update_reaches_every_view() {
 }
 
 #[test]
-#[ignore = "requires exact installed CEF135 runtime and sandbox, explicit WLR_CEF_RUNTIME"]
+#[ignore = "requires exact installed CEF158 runtime and sandbox, explicit WLR_CEF_RUNTIME"]
 fn stop_with_two_views_retires_cleanly() {
     let mut session = animated(first_viewport());
     let until = Instant::now() + Duration::from_secs(15);
@@ -476,14 +476,14 @@ fn scope_limits() -> (u64, u32) {
     )
 }
 
-/// The scope of a software-composited instance holds 256 MiB and 64 tasks plus
+/// The scope of a software-composited instance holds 256 MiB and 128 tasks plus
 /// 768 MiB and 64 tasks per open view: raised before a view is created, lowered
 /// after it closed once the scope's usage is under the lower limits.
 #[test]
-#[ignore = "requires exact installed CEF135 runtime and sandbox, explicit WLR_CEF_RUNTIME"]
+#[ignore = "requires exact installed CEF158 runtime and sandbox, explicit WLR_CEF_RUNTIME"]
 fn native_second_view_raises_scope_limits_and_closing_it_lowers_them() {
-    const ONE_VIEW: (u64, u32) = (1_073_741_824, 128);
-    const TWO_VIEWS: (u64, u32) = (1_879_048_192, 192);
+    const ONE_VIEW: (u64, u32) = (1_073_741_824, 192);
+    const TWO_VIEWS: (u64, u32) = (1_879_048_192, 256);
     let mut session = animated(first_viewport());
     let until = Instant::now() + Duration::from_secs(40);
     let paint = frame(&mut session, CefViewId::FIRST, until);
@@ -514,9 +514,9 @@ fn native_second_view_raises_scope_limits_and_closing_it_lowers_them() {
 /// may still be checking them: the instance starts and both views paint. The
 /// instance runs in a systemd scope (no contained service is configured).
 #[test]
-#[ignore = "requires exact installed CEF135 runtime and sandbox, explicit WLR_CEF_RUNTIME"]
+#[ignore = "requires exact installed CEF158 runtime and sandbox, explicit WLR_CEF_RUNTIME"]
 fn second_view_right_after_launch_keeps_the_instance() {
-    const TWO_VIEWS: (u64, u32) = (1_879_048_192, 192);
+    const TWO_VIEWS: (u64, u32) = (1_879_048_192, 256);
     let mut session = animated(first_viewport());
     let second = session.create_view(second_viewport()).unwrap();
     let until = Instant::now() + Duration::from_secs(40);
@@ -537,7 +537,7 @@ fn second_view_right_after_launch_keeps_the_instance() {
 /// gone: closing and creating in quick turns never exceeds the limit, and the
 /// instance and its other views go on.
 #[test]
-#[ignore = "requires exact installed CEF135 runtime and sandbox, explicit WLR_CEF_RUNTIME"]
+#[ignore = "requires exact installed CEF158 runtime and sandbox, explicit WLR_CEF_RUNTIME"]
 fn rapid_close_and_create_at_the_view_limit_keeps_the_instance() {
     let small = CefViewport::new([96, 64], 120).unwrap();
     let mut session = animated(small);
@@ -636,7 +636,7 @@ fn service_paints(session: &mut CefInstance) {
 }
 
 #[test]
-#[ignore = "requires exact CEF135/local audio capture, user scope and sandbox; explicit WLR_CEF_RUNTIME"]
+#[ignore = "requires exact CEF158/local audio capture, user scope and sandbox; explicit WLR_CEF_RUNTIME"]
 fn closing_the_sounding_view_moves_sound_to_the_next_view() {
     let root = support::audio_playback("wlr-cef-views-sound");
     let mut session = CefInstance::launch_project_scaled(

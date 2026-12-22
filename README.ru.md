@@ -100,7 +100,7 @@ Mesa, но не проверялась.
 
 **Ubuntu, Debian, Fedora.** Скачайте пакет `wallarium` для своего дистрибутива со страницы
 [последнего выпуска](https://github.com/wallarium/wallarium/releases/latest) в пустую папку, а если нужны
-веб-обои, то и `wallarium-cef135`, и установите оттуда:
+веб-обои, то и `wallarium-cef158`, и установите оттуда:
 
 ```sh
 sudo apt install ./wallarium*.deb     # Ubuntu 24.04, 26.04, Debian 13
@@ -116,7 +116,7 @@ cd wallarium/packaging/aur/wallarium-bin && makepkg -si   # готовая сб�
 ```
 
 Рецепт `packaging/aur/wallarium-git` вместо этого собирает свежий `main` из исходников. Для веб-обоев
-дополнительно нужен `wallarium-cef135-bin` (браузерная среда CEF).
+дополнительно нужен `wallarium-cef158-bin` (браузерная среда CEF).
 
 **Любой из них, без прав root.** Архив из того же выпуска ставится в домашний каталог. В Ubuntu веб-обоям
 тогда нужен [ещё один шаг](docs/user/ru/install.md#веб-обои-в-ubuntu).
@@ -153,7 +153,7 @@ cd wallarium-0.1.0-x86_64-linux
 - **bubblewrap** для песочницы веб-обоев.
 - **Wallpaper Engine в Steam.** Wallarium читает ваши подписки Мастерской и общий каталог
   `assets` из Wallpaper Engine; он нужен многим сценам.
-- Веб-обоям дополнительно нужны браузерная среда **CEF 135** и дистрибутив с объединённым
+- Веб-обоям дополнительно нужны браузерная среда **CEF 158** и дистрибутив с объединённым
   `/usr` (Arch, Fedora, Debian 12+, Ubuntu и большинство современных дистрибутивов). В Ubuntu 24.04 и
   26.04 при установке из архива они запускаются только после
   [добавления профиля AppArmor](docs/user/ru/install.md#веб-обои-в-ubuntu); пакет deb приносит свой.

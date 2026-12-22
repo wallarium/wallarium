@@ -11,42 +11,52 @@ use wayland_server::protocol::wl_buffer::WlBuffer;
 use wayland_server::{DisplayHandle, Resource};
 
 use super::{State, StubClient, reserve_object};
+use crate::cef_gpu_frames::FrameModifiers;
 
 // DRM fourcc codes, distinct from the wl_shm format enum values.
 const FORMATS: [u32; 2] = [u32::from_le_bytes(*b"AR24"), u32::from_le_bytes(*b"XR24")];
-const LINEAR: u64 = 0;
 const FORMAT_ENTRY_BYTES: u32 = 16;
-const FORMAT_TABLE_BYTES: u32 = FORMATS.len() as u32 * FORMAT_ENTRY_BYTES;
 const MAX_PLANES: usize = 4;
 
+/// The layouts the display admits: every format with each of the modifiers both
+/// GPUs of the frame path share.
 pub(super) struct Feedback {
     device: Vec<u8>,
+    modifiers: FrameModifiers,
     table: File,
 }
 
 impl Feedback {
-    pub(super) fn new(device: Vec<u8>) -> io::Result<Self> {
+    pub(super) fn new(device: Vec<u8>, modifiers: FrameModifiers) -> io::Result<Self> {
         let mut table = File::from(fs::memfd_create(
             "wlr-wayland-dmabuf",
             MemfdFlags::CLOEXEC | MemfdFlags::ALLOW_SEALING,
         )?);
         for format in FORMATS {
-            table.write_all(&format.to_ne_bytes())?;
-            table.write_all(&[0; 4])?;
-            table.write_all(&LINEAR.to_ne_bytes())?;
+            for modifier in modifiers.iter() {
+                table.write_all(&format.to_ne_bytes())?;
+                table.write_all(&[0; 4])?;
+                table.write_all(&modifier.to_ne_bytes())?;
+            }
         }
         fs::fcntl_add_seals(
             &table,
             SealFlags::WRITE | SealFlags::GROW | SealFlags::SHRINK | SealFlags::SEAL,
         )?;
-        Ok(Self { device, table })
+        Ok(Self {
+            device,
+            modifiers,
+            table,
+        })
     }
 
     fn send(&self, feedback: &feedback::ZwpLinuxDmabufFeedbackV1) {
-        feedback.format_table(self.table.as_fd(), FORMAT_TABLE_BYTES);
+        // At most MAX_MODIFIERS entries of each format, so the indices fit in u16.
+        let entries = (FORMATS.len() * self.modifiers.iter().count()) as u16;
+        feedback.format_table(self.table.as_fd(), u32::from(entries) * FORMAT_ENTRY_BYTES);
         feedback.main_device(self.device.clone());
         feedback.tranche_target_device(self.device.clone());
-        feedback.tranche_formats([0_u16, 1].into_iter().flat_map(u16::to_ne_bytes).collect());
+        feedback.tranche_formats((0..entries).flat_map(u16::to_ne_bytes).collect());
         feedback.tranche_flags(feedback::TrancheFlags::empty());
         feedback.tranche_done();
         feedback.done();
@@ -60,11 +70,11 @@ pub(super) struct Params {
 }
 
 impl Params {
-    fn add(&mut self, plane_idx: u32, modifier: u64) -> Result<(), buffer_params::Error> {
+    fn add(&mut self, plane_idx: u32, admitted: bool) -> Result<(), buffer_params::Error> {
         if self.used {
             return Err(buffer_params::Error::AlreadyUsed);
         }
-        if modifier != LINEAR {
+        if !admitted {
             return Err(buffer_params::Error::InvalidFormat);
         }
         let Some(plane) = self.planes.get_mut(plane_idx as usize) else {
@@ -97,12 +107,14 @@ pub(super) fn register(handle: &DisplayHandle) {
     handle.create_global::<State, dmabuf::ZwpLinuxDmabufV1, _>(4, ());
 }
 
-global!(dmabuf::ZwpLinuxDmabufV1, |_state, dmabuf| {
+global!(dmabuf::ZwpLinuxDmabufV1, |state, dmabuf| {
     if dmabuf.version() < 4 {
         for format in FORMATS {
             dmabuf.format(format);
             if dmabuf.version() >= 3 {
-                dmabuf.modifier(format, (LINEAR >> 32) as u32, LINEAR as u32);
+                for modifier in state.feedback.modifiers.iter() {
+                    dmabuf.modifier(format, (modifier >> 32) as u32, modifier as u32);
+                }
             }
         }
     }
@@ -144,7 +156,10 @@ dispatch!(
                 ..
             } => params.add(
                 plane_idx,
-                (u64::from(modifier_hi) << 32) | u64::from(modifier_lo),
+                state
+                    .feedback
+                    .modifiers
+                    .admits((u64::from(modifier_hi) << 32) | u64::from(modifier_lo)),
             ),
             buffer_params::Request::Create {
                 width,
