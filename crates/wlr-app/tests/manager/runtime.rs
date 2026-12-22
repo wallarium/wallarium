@@ -7655,6 +7655,7 @@ fn a_showing_process_reports_its_monitor_next_to_a_candidate() {
 /// nothing the stop has to finish: neither the kind of wallpaper, nor its
 /// sound, nor an earlier picture on that monitor refuses the stop, whether
 /// the manager has read the report already or it is still on the socket.
+#[cfg(target_os = "linux")]
 #[test]
 fn quiesce_certifies_workers_whose_monitor_is_unplugged() {
     for (read, preflight) in [

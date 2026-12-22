@@ -3028,6 +3028,7 @@ fn shared_execstop_quiesce_member_readiness_accepts_unbound_waiting_member_only(
 /// started: the root prepared its source and waits, no member ever showed
 /// and its sound was never permitted (decision
 /// `manager/quiesce-waits-for-output`).
+#[cfg(target_os = "linux")]
 #[test]
 fn shared_execstop_quiesce_accepts_a_root_that_never_showed() {
     let mut fixture = RuntimeFixture::new();
