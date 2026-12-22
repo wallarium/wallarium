@@ -2887,7 +2887,7 @@ impl Server {
                 // a Scene/Video group, the browser scope of a Web group whose
                 // root lies outside it (decision `shared/web-groups`).
                 && self.recovery.proves_extinction(group.worker.ticket)
-                && (!group.audio_started || self.group_audio_live_now(&group.owner.output))
+                && (!group.audio_started || self.group_audio_live(&group.owner.output))
                 && group
                     .members
                     .iter()

@@ -246,7 +246,6 @@ fn slot(output: audio::Output, assignment: &Assignment, request: u64) -> Slot {
         reserve_ready: false,
         cut: None,
         initial_presented: true,
-        confirmed_submit: false,
         withdrawal: None,
         critical_deadline: None,
         pending: VecDeque::new(),
@@ -500,6 +499,175 @@ fn replacement_requires_join_exact_withdrawal_fresh_submit_cut_and_actual_old_ex
     assert_eq!(fixture.server.audio["A"].phase, Phase::Live);
     assert!(fixture.server.state.outputs["A"].pending.is_none());
     assert_eq!(fixture.server.active["A"].stage, Stage::Active);
+}
+
+/// Output A launches a wallpaper with a sound of its own: its worker, still
+/// preparing its first frame, and the actor, whose source is not ready.
+struct Launching {
+    fixture: Fixture,
+    ticket: Ticket,
+    peer: UnixStream,
+    events: std::sync::mpsc::SyncSender<AudioEvent>,
+    commands: std::sync::mpsc::Receiver<AudioCommand>,
+}
+
+impl Launching {
+    fn new() -> Self {
+        let mut fixture = Fixture::new();
+        let assignment = fixture.assignment("A");
+        fixture.server.set_test_volume(&assignment, 100, false);
+        fixture.install(vec![assignment.clone()]);
+        let (mut worker, peer) = fixture.cpu_worker("A");
+        let now = Instant::now();
+        let server = &mut fixture.server;
+        let first = server.state.begin(assignment.clone(), now).unwrap();
+        let limit = crate::manager::worker_prepare_limit(None);
+        let ticket = server
+            .state
+            .observed_connection("A", first.request, 1, Some(now + limit))
+            .unwrap();
+        worker.ticket = ticket;
+        worker.audio_hosted = true;
+        worker.launched.sound = server.wallpaper_audio_for(&assignment);
+        worker.stage = Stage::Preparing;
+        server.enabled.insert("A".into());
+        server.candidates.insert("A".into(), worker);
+        let (output, events, commands) = audio::Output::cpu_channel();
+        let mut starting = slot(output, &assignment, ticket.request);
+        starting.actor_epoch = ticket.request;
+        starting.active_request = ticket.request;
+        starting.phase = Phase::Initial;
+        starting.initial_presented = false;
+        server.audio.insert("A".into(), starting);
+        Self {
+            fixture,
+            ticket,
+            peer,
+            events,
+            commands,
+        }
+    }
+
+    /// The worker reports `event` of this launch.
+    fn reports(&mut self, mut event: Value) {
+        event["request"] = json!(self.ticket.request);
+        event["sequence"] = json!(1);
+        send(&mut self.peer, &event).unwrap();
+        self.fixture.server.poll().unwrap();
+    }
+
+    fn prepared(&mut self) {
+        self.reports(json!({"event":"prepared","width":1,"height":1,"rgba_bytes":4}));
+    }
+
+    fn confirmed(&mut self) {
+        self.reports(json!({"event":"first-present-submitted","confirmation":0}));
+        self.reports(json!({"event":"first-present-submitted","confirmation":1}));
+    }
+
+    fn next_command(&mut self) -> Value {
+        receive(&mut self.peer, 4096).unwrap()["command"].take()
+    }
+
+    /// The change is committed, and its picture runs without sound.
+    fn assert_shows_without_sound(&self) {
+        let server = &self.fixture.server;
+        let worker = &server.active["A"];
+        assert_eq!(worker.stage, Stage::Active);
+        assert!(!worker.audio_hosted && worker.audio_detached.is_some());
+        let output = &server.state.outputs["A"];
+        assert!(output.pending.is_none() && output.recovery_required.is_none());
+        assert_eq!(
+            server.output_sound_status("A").expect("sound status").state,
+            wlr_control::protocol::AudioState::Disabled
+        );
+    }
+}
+
+/// The picture of a wallpaper never waits for the sound that starts with it:
+/// it activates, shows and commits while the source still prepares, and the
+/// sound starts only once the picture is confirmed.
+#[test]
+fn a_picture_shows_and_commits_while_its_own_sound_still_prepares() {
+    let mut launching = Launching::new();
+    launching.prepared();
+    assert_eq!(launching.next_command(), "activate");
+    launching.reports(json!({"event":"first-present-submitted","confirmation":0}));
+    assert_eq!(launching.next_command(), "confirm-active");
+    assert!(
+        drained(&launching.commands).is_empty(),
+        "no sound before the confirmed picture"
+    );
+    launching.reports(json!({"event":"first-present-submitted","confirmation":1}));
+    assert_eq!(launching.next_command(), "permit-audio");
+    let request = launching.ticket.request;
+    assert_eq!(
+        drained(&launching.commands),
+        [format!("initial-presented:{request}")]
+    );
+    let server = &launching.fixture.server;
+    assert_eq!(server.active["A"].stage, Stage::Active);
+    assert!(server.state.outputs["A"].pending.is_none(), "committed");
+    assert_eq!(server.audio["A"].phase, Phase::Initial);
+
+    // The desktop pauses the output meanwhile: the starting actor hears it.
+    let server = &mut launching.fixture.server;
+    server.set_desktop_controller_audio("A", true).unwrap();
+    assert_eq!(drained(&launching.commands), ["pause:true"]);
+
+    let cut = audio::CutReceipt::parse(
+        &json!({"request":request,"generation":1,"output_frame":0,
+            "epoch":request,"origin":0,"ordinal":1}),
+        request,
+    )
+    .unwrap();
+    launching.events.send(AudioEvent::Cut(cut)).unwrap();
+    launching.fixture.server.poll().unwrap();
+    assert_eq!(launching.next_command(), "audio-cut");
+    assert_eq!(launching.fixture.server.audio["A"].phase, Phase::Live);
+}
+
+/// A sound that fails while it starts leaves the picture alone, whenever in
+/// the launch it fails.
+#[test]
+fn a_sound_failing_as_it_starts_never_stops_its_picture() {
+    let fault = || AudioEvent::Fault("CPU audio producer: broken track".into());
+    // Before the picture is prepared.
+    let mut launching = Launching::new();
+    launching.events.send(fault()).unwrap();
+    launching.fixture.server.poll().unwrap();
+    assert_eq!(launching.next_command(), "audio-detach");
+    launching.prepared();
+    launching.confirmed();
+    launching.assert_shows_without_sound();
+
+    // Between its first and its confirmed frame.
+    let mut launching = Launching::new();
+    launching.prepared();
+    launching.reports(json!({"event":"first-present-submitted","confirmation":0}));
+    launching.events.send(fault()).unwrap();
+    launching.fixture.server.poll().unwrap();
+    launching.reports(json!({"event":"first-present-submitted","confirmation":1}));
+    launching.assert_shows_without_sound();
+
+    // The actor is gone when the confirmed picture starts it.
+    let mut launching = Launching::new();
+    launching.prepared();
+    launching.reports(json!({"event":"first-present-submitted","confirmation":0}));
+    drop(std::mem::replace(
+        &mut launching.commands,
+        std::sync::mpsc::channel().1,
+    ));
+    launching.reports(json!({"event":"first-present-submitted","confirmation":1}));
+    launching.assert_shows_without_sound();
+
+    // After the commit, while the source still prepares.
+    let mut launching = Launching::new();
+    launching.prepared();
+    launching.confirmed();
+    launching.events.send(fault()).unwrap();
+    launching.fixture.server.poll().unwrap();
+    launching.assert_shows_without_sound();
 }
 
 /// The sound of an independent output's candidate fails before the retirement

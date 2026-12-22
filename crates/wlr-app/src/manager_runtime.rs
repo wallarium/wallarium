@@ -7206,7 +7206,7 @@ impl Server {
                     );
                     self.latency.mark(worker, latency::Mark::Ready);
                     worker.stage = Stage::Prepared;
-                    if !self.controller_candidate_prepared(name, worker)? {
+                    if !self.controller_candidate_waits(name, worker)? {
                         worker.activate_once()?;
                     }
                 }
@@ -7255,14 +7255,13 @@ impl Server {
                             worker.command("confirm-active")?;
                             worker.deadline = Some(now + Duration::from_secs(10));
                         }
-                    } else if worker.stage == Stage::Confirming
-                        && event["confirmation"] == 1
-                        && !self.controller_confirmed_submit(name, worker)?
-                    {
+                    } else if worker.stage == Stage::Confirming && event["confirmation"] == 1 {
+                        self.start_candidate_sound(name, worker)?;
                         self.commit_output_frame(name, worker)?;
                         worker.command("permit-audio")?;
                         worker.stage = Stage::Active;
                         worker.deadline = None;
+                        self.settle_candidate_sound(name);
                     }
                 }
                 "retired" => {

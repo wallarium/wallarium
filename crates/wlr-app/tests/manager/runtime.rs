@@ -6072,6 +6072,13 @@ mod audio_withdrawal {
             receive(&mut handoff.candidate_peer, 4096).unwrap()["command"],
             "confirm-active"
         );
+        send(
+            &mut handoff.candidate_peer,
+            &json!({"event":"first-present-submitted", "request":request,
+                "sequence":sequence, "confirmation":1}),
+        )
+        .unwrap();
+        server.poll().unwrap();
         assert_eq!(
             receive(&mut handoff.candidate_peer, 4096).unwrap()["command"],
             "permit-audio"

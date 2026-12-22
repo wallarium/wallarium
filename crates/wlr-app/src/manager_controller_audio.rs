@@ -62,7 +62,6 @@ pub(super) struct Slot {
     reserve_ready: bool,
     cut: Option<audio::CutReceipt>,
     initial_presented: bool,
-    confirmed_submit: bool,
     /// The old owner crossed the withdrawal boundary. Its worker matches the receipt.
     withdrawal: Option<Ticket>,
     critical_deadline: Option<Instant>,
@@ -133,6 +132,35 @@ pub(super) fn detach_root_audio(worker: &mut Worker, reason: &str) -> Result<()>
     )?;
     worker.audio_hosted = false;
     Ok(())
+}
+
+/// Detaches the failed sound of the independent `worker` in place: the
+/// picture goes on without it and the status says why. `false` when the
+/// worker is failing itself or cannot take the command.
+fn detach_worker_audio(name: &str, worker: &mut Worker, reason: &str) -> bool {
+    if !worker.audio_hosted
+        || matches!(
+            worker.stage,
+            Stage::Retiring | Stage::Failed | Stage::CleanupUnconfirmed
+        )
+        || worker.error.is_some()
+        || worker.exit.is_some()
+    {
+        return false;
+    }
+    if let Err(error) = detach_root_audio(worker, reason) {
+        eprintln!("manager output {name}: sound detach failed: {error:#}");
+        return false;
+    }
+    worker.audio_detached = Some(Detached {
+        reason: reason.chars().take(512).collect(),
+        since: Instant::now(),
+    });
+    eprintln!(
+        "manager output {name}: {}: sound failed, the picture keeps running without sound: {reason}",
+        group_runtime::AUDIO_DISABLED_CODE
+    );
+    true
 }
 
 /// The actor recovers its audio path; the picture keeps running.
@@ -398,7 +426,6 @@ impl Slot {
             reserve_ready: false,
             cut: None,
             initial_presented: true,
-            confirmed_submit: true,
             withdrawal: None,
             critical_deadline: None,
             pending: VecDeque::new(),
@@ -430,12 +457,11 @@ impl Slot {
         slot.phase = Phase::Initial;
         slot.ready = false;
         slot.initial_presented = false;
-        slot.confirmed_submit = false;
         slot
     }
 
     /// CPU test input only: [`Self::test_live`] of generation `running` with
-    /// the source of its make-before-break candidate `candidate` prepared
+    /// the source of its replacement `candidate` prepared
     /// next to it, not ready yet.
     #[cfg(all(test, target_os = "linux"))]
     pub(super) fn test_group_candidate(
@@ -449,18 +475,6 @@ impl Slot {
         slot.phase = Phase::Preparing;
         slot.ready = false;
         slot.reserve_ready = false;
-        slot
-    }
-
-    #[cfg(all(test, target_os = "linux"))]
-    pub(super) fn test_output_candidate(
-        output: audio::Output,
-        project: &Path,
-        running: u64,
-        candidate: u64,
-    ) -> Self {
-        let mut slot = Self::test_group_candidate(output, project, running, candidate);
-        slot.confirmed_submit = false;
         slot
     }
 
@@ -680,7 +694,6 @@ impl Server {
             slot.phase = Phase::Preparing;
             slot.ready = false;
             slot.reserve_ready = false;
-            slot.confirmed_submit = false;
             slot.withdrawal = None;
         } else {
             let group = match owned_group {
@@ -729,7 +742,6 @@ impl Server {
                     reserve_ready: false,
                     cut: None,
                     initial_presented: false,
-                    confirmed_submit: false,
                     withdrawal: None,
                     critical_deadline: None,
                     pending: VecDeque::new(),
@@ -1084,7 +1096,9 @@ impl Server {
             self.refuse_output_audio_candidate(name, &reason);
             return Ok(true);
         }
-        let steady = slot.phase == Phase::Live;
+        // A new sound (`Initial`) holds nothing of the picture: its failure is
+        // that of a running one, before and after the first frame alike.
+        let steady = matches!(slot.phase, Phase::Initial | Phase::Live);
         let withdrawing = slot.phase == Phase::Withdrawing;
         let visual_handoff = self
             .candidates
@@ -1126,7 +1140,7 @@ impl Server {
             // under supervision until its actor joins.
             return Ok(false);
         }
-        if steady && self.detach_output_audio(name, &reason) {
+        if steady && self.detach_output_audio(name, slot.active_request, &reason) {
             // The worker keeps its picture; the slot is released once its
             // actor joins.
             slot.stop();
@@ -1176,39 +1190,26 @@ impl Server {
         Ok(())
     }
 
-    /// A sound failure of a running independent output never stops its
-    /// picture (decisions `groups/sound-failure-keeps-picture`, `audio/independent-sound-failure-keeps-picture`): its worker is told to detach the sound,
-    /// as the root of a Shared group is. `false` when the output is not
-    /// running steadily (a replacement in flight, not yet active, failed,
-    /// quiesce) or the worker cannot take the command: then the sound
-    /// failure stops the output as before.
-    fn detach_output_audio(&mut self, name: &str, reason: &str) -> bool {
-        if self.quiesce.is_some() || self.candidates.contains_key(name) {
+    /// A failure of the sound that generation `request` of an independent
+    /// output plays or starts never stops its picture (decisions
+    /// `groups/sound-failure-keeps-picture`, `audio/independent-sound-failure-keeps-picture`):
+    /// its worker is told to detach the sound, as the root of a Shared group
+    /// is. `false` when that generation is not showing or launching steadily
+    /// (a replacement of its sound in flight, failed, quiesce) or the worker
+    /// cannot take the command: then the sound failure stops the output.
+    fn detach_output_audio(&mut self, name: &str, request: u64, reason: &str) -> bool {
+        if self.quiesce.is_some() {
             return false;
         }
-        let Some(worker) = self.active.get_mut(name) else {
-            return false;
+        let worker = match self.candidates.get_mut(name) {
+            Some(candidate) if candidate.ticket.request == request => candidate,
+            Some(_) => return false,
+            None => match self.active.get_mut(name) {
+                Some(worker) if worker.stage == Stage::Active => worker,
+                _ => return false,
+            },
         };
-        if worker.stage != Stage::Active
-            || !worker.audio_hosted
-            || worker.error.is_some()
-            || worker.exit.is_some()
-        {
-            return false;
-        }
-        if let Err(error) = detach_root_audio(worker, reason) {
-            eprintln!("manager output {name}: sound detach failed: {error:#}");
-            return false;
-        }
-        worker.audio_detached = Some(Detached {
-            reason: reason.chars().take(512).collect(),
-            since: Instant::now(),
-        });
-        eprintln!(
-            "manager output {name}: {}: sound failed, the picture keeps running without sound: {reason}",
-            group_runtime::AUDIO_DISABLED_CODE
-        );
-        true
+        detach_worker_audio(name, worker, reason)
     }
 
     // Refuse the change while its old wallpaper still shows.
@@ -1490,6 +1491,9 @@ impl Server {
                     }
                     slot.critical_deadline = None;
                     slot.cut = Some(cut);
+                    if slot.phase == Phase::Initial {
+                        slot.phase = Phase::Live;
+                    }
                     if slot.phase == Phase::AwaitCut {
                         let retiring = slot
                             .handover_old_visual
@@ -1730,11 +1734,13 @@ impl Server {
         continued
     }
 
-    pub(super) fn controller_candidate_prepared(
-        &mut self,
-        name: &str,
-        worker: &mut Worker,
-    ) -> Result<bool> {
+    /// Whether the prepared candidate waits with its first frame for a sound
+    /// that plays now: a replacement in the running actor shows only once the
+    /// old producer retired and the old picture withdrew, so that picture and
+    /// sound change together. A sound of its own (`Phase::Initial`) holds
+    /// nothing: the first frame shows at once and stands until that sound
+    /// starts, which is never before the frame.
+    pub(super) fn controller_candidate_waits(&self, name: &str, worker: &Worker) -> Result<bool> {
         if !worker.audio_hosted {
             return Ok(false);
         }
@@ -1746,11 +1752,7 @@ impl Server {
             slot.request == worker.ticket.request,
             "hosted audio request changed"
         );
-        if slot.phase == Phase::Initial && slot.ready {
-            worker.activate_once()?;
-        }
-        // Readiness may arrive on the next manager poll.
-        Ok(true)
+        Ok(slot.phase != Phase::Initial)
     }
 
     pub(super) fn controller_candidate_submitted(
@@ -1781,13 +1783,12 @@ impl Server {
         Ok(true)
     }
 
-    pub(super) fn controller_confirmed_submit(
-        &mut self,
-        name: &str,
-        worker: &Worker,
-    ) -> Result<bool> {
+    /// The candidate's picture is confirmed on the output, with the old one
+    /// gone: a sound of its own may start. One whose actor already ended is
+    /// detached; the picture stays.
+    pub(super) fn start_candidate_sound(&mut self, name: &str, worker: &mut Worker) -> Result<()> {
         if !worker.audio_hosted {
-            return Ok(false);
+            return Ok(());
         }
         let muted = self.desktop.muted();
         let slot = self
@@ -1798,11 +1799,30 @@ impl Server {
             slot.request == worker.ticket.request,
             "hosted confirmation request changed"
         );
-        slot.confirmed_submit = true;
-        if slot.phase == Phase::Initial && !slot.initial_presented {
-            slot.initial_presented(muted)?;
+        if slot.phase != Phase::Initial || slot.initial_presented {
+            return Ok(());
         }
-        Ok(true)
+        if let Err(fault) = slot.initial_presented(muted) {
+            let reason = bounded(&fault);
+            slot.failure.get_or_insert_with(|| reason.clone());
+            slot.stop();
+            if !detach_worker_audio(name, worker, &reason) {
+                return Err(fault);
+            }
+        }
+        Ok(())
+    }
+
+    /// The candidate of `name` is committed: a sound that replaced the old
+    /// one in the running actor becomes the slot's only source.
+    pub(super) fn settle_candidate_sound(&mut self, name: &str) {
+        if let Some(slot) = self.audio.get_mut(name)
+            && slot.phase == Phase::RetiringOld
+        {
+            slot.failure = None;
+            slot.activate_request();
+            slot.phase = Phase::Live;
+        }
     }
 
     pub(super) fn advance_controller_candidate(
@@ -1815,15 +1835,12 @@ impl Server {
         }
         let slot = self
             .audio
-            .get_mut(name)
+            .get(name)
             .context("hosted candidate audio owner missing")?;
         ensure!(
             slot.request == worker.ticket.request,
             "hosted candidate request changed"
         );
-        if slot.phase == Phase::Initial && slot.ready && worker.stage == Stage::Prepared {
-            worker.activate_once()?;
-        }
         if slot.phase == Phase::RetiringOld && worker.stage == Stage::AudioHandoff {
             let released = self
                 .active
@@ -1860,20 +1877,6 @@ impl Server {
                 worker.deadline = Some(Instant::now() + Duration::from_secs(10));
             }
         }
-        let slot = self
-            .audio
-            .get(name)
-            .context("hosted candidate audio owner missing")?;
-        if slot.confirmed_submit && slot.cut.is_some() && worker.stage == Stage::Confirming {
-            self.commit_output_frame(name, worker)?;
-            worker.command("permit-audio")?;
-            worker.stage = Stage::Active;
-            worker.deadline = None;
-            let slot = self.audio.get_mut(name).expect("retained audio slot");
-            slot.failure = None;
-            slot.activate_request();
-            slot.phase = Phase::Live;
-        }
         Ok(())
     }
 
@@ -1905,26 +1908,15 @@ impl Server {
             );
             if !slot.initial_presented {
                 slot.initial_presented(muted)?;
-                slot.confirmed_submit = true;
             }
         }
         Ok(())
     }
-    pub(super) fn group_audio_live(&mut self, name: &str) -> bool {
-        self.audio.get_mut(name).is_none_or(|slot| {
-            if slot.phase == Phase::Initial && slot.initial_presented && slot.cut.is_some() {
-                slot.phase = Phase::Live;
-            }
-            slot.phase == Phase::Live
-        })
-    }
-    /// Read-only form of `group_audio_live`: reports whether the slot is live or
-    /// would be promoted to live, without performing the promotion.
-    pub(super) fn group_audio_live_now(&self, name: &str) -> bool {
-        self.audio.get(name).is_none_or(|slot| {
-            slot.phase == Phase::Live
-                || (slot.phase == Phase::Initial && slot.initial_presented && slot.cut.is_some())
-        })
+    /// The group's sound, if it has one, plays.
+    pub(super) fn group_audio_live(&self, name: &str) -> bool {
+        self.audio
+            .get(name)
+            .is_none_or(|slot| slot.phase == Phase::Live)
     }
     /// Recovery waits only for the audio owners of the outputs it recovers.
     /// Another output's live actor is not a leftover of this failure.
@@ -2181,7 +2173,10 @@ impl Server {
             return Ok(());
         };
         // Keep the departing actor running while it waits for recovery.
-        if slot.phase != Phase::Live || slot.handover_pending || slot.desktop_paused == paused {
+        if !matches!(slot.phase, Phase::Initial | Phase::Live)
+            || slot.handover_pending
+            || slot.desktop_paused == paused
+        {
             return Ok(());
         }
         slot.send(AudioCommand::Pause(paused))?;

@@ -2570,7 +2570,7 @@ impl AudioHandoffFixture {
         let (output, events, commands) = Output::cpu_channel();
         server.audio.insert(
             "A".into(),
-            Slot::test_output_candidate(
+            Slot::test_group_candidate(
                 output,
                 &incoming.project,
                 old_ticket.request,
