@@ -8,8 +8,8 @@
 The crates are the normal dependencies `cargo tree` selects for x86_64 Linux; build tools, tests and
 procedural macros are not in the binaries. For a crate that ships no text the toolchain's copy of its
 licence is used. The output depends only on Cargo.lock and the toolchain.
-packaging/linux/build-archive.sh runs this in the build container; the sources must already be
-downloaded.
+packaging/linux/build-archive.sh runs this in the build container. Cargo may download crates that the
+build did not need: `cargo metadata` reads the unused optional ones too.
 """
 
 import json
@@ -84,10 +84,9 @@ def main():
         fail("usage: crate_licenses.py OUT_DIR")
     out = Path(sys.argv[1]).resolve()
     os.chdir(Path(__file__).resolve().parents[1])
-    cargo = ("--locked", "--offline")
-    tree = run("cargo", "tree", *cargo, "--workspace", "--target", TARGET, "--edges", "normal,no-proc-macro",
+    tree = run("cargo", "tree", "--locked", "--workspace", "--target", TARGET, "--edges", "normal,no-proc-macro",
                "--prefix", "none", "--no-dedupe", "--format", "{p}")
-    metadata = json.loads(run("cargo", "metadata", *cargo, "--format-version", "1", "--filter-platform", TARGET))
+    metadata = json.loads(run("cargo", "metadata", "--locked", "--format-version", "1", "--filter-platform", TARGET))
     documentation = Path(run("rustc", "--print", "sysroot").strip()) / "share/doc/rust"
     out.mkdir(parents=True, exist_ok=True)
     text = render(linked_crates(tree, metadata["packages"]), documentation / "licenses")
