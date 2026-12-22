@@ -12,7 +12,11 @@ use std::time::Duration;
 
 use wlr_content::{ImageMesh, ImagePuppet, PoseScratch, SceneImage};
 
-use crate::{EntryPoint, Gpu, Pipeline, RenderError, ShaderModule, preparation::buffer_init};
+use crate::{
+    EntryPoint, Gpu, Pipeline, RenderError, ShaderModule,
+    pipeline_builds::{Builds, BuiltPipeline},
+    preparation::buffer_init,
+};
 
 /// Local XY per vertex, two f32.
 const POSITION_BYTES: u64 = 8;
@@ -256,12 +260,12 @@ fn upload(
 /// Opaque, translucent and additive composite pipelines for indexed meshes,
 /// indexed like the quad composite pipelines.
 pub(crate) fn pipelines(
-    gpu: &Gpu,
+    builds: &Builds<'_, '_>,
     shader: &ShaderModule,
     layout: &wgpu::PipelineLayout,
     format: wgpu::TextureFormat,
     write_mask: wgpu::ColorWrites,
-) -> Vec<wgpu::RenderPipeline> {
+) -> Vec<BuiltPipeline> {
     [
         None,
         Some(wgpu::BlendState::ALPHA_BLENDING),
@@ -269,43 +273,46 @@ pub(crate) fn pipelines(
     ]
     .into_iter()
     .map(|blend| {
-        let attributes = |location| {
-            [wgpu::VertexAttribute {
-                format: wgpu::VertexFormat::Float32x2,
-                offset: 0,
-                shader_location: location,
-            }]
-        };
-        let position = attributes(0);
-        let uv = attributes(1);
-        gpu.create_pipeline(&Pipeline {
-            label: "scene-puppet-composite",
-            layout,
-            vertex: EntryPoint {
-                module: shader,
-                entry: "puppet_vertex",
-            },
-            buffers: &[
-                Some(wgpu::VertexBufferLayout {
-                    array_stride: POSITION_BYTES,
-                    step_mode: wgpu::VertexStepMode::Vertex,
-                    attributes: &position,
-                }),
-                Some(wgpu::VertexBufferLayout {
-                    array_stride: UV_BYTES,
-                    step_mode: wgpu::VertexStepMode::Vertex,
-                    attributes: &uv,
-                }),
-            ],
-            fragment: EntryPoint {
-                module: shader,
-                entry: "fragment",
-            },
-            target: wgpu::ColorTargetState {
-                format,
-                blend,
-                write_mask,
-            },
+        let (shader, layout) = (shader.clone(), layout.clone());
+        builds.request("scene", move |gpu| {
+            let attributes = |location| {
+                [wgpu::VertexAttribute {
+                    format: wgpu::VertexFormat::Float32x2,
+                    offset: 0,
+                    shader_location: location,
+                }]
+            };
+            let position = attributes(0);
+            let uv = attributes(1);
+            gpu.create_pipeline(&Pipeline {
+                label: "scene-puppet-composite",
+                layout: &layout,
+                vertex: EntryPoint {
+                    module: &shader,
+                    entry: "puppet_vertex",
+                },
+                buffers: &[
+                    Some(wgpu::VertexBufferLayout {
+                        array_stride: POSITION_BYTES,
+                        step_mode: wgpu::VertexStepMode::Vertex,
+                        attributes: &position,
+                    }),
+                    Some(wgpu::VertexBufferLayout {
+                        array_stride: UV_BYTES,
+                        step_mode: wgpu::VertexStepMode::Vertex,
+                        attributes: &uv,
+                    }),
+                ],
+                fragment: EntryPoint {
+                    module: &shader,
+                    entry: "fragment",
+                },
+                target: wgpu::ColorTargetState {
+                    format,
+                    blend,
+                    write_mask,
+                },
+            })
         })
     })
     .collect()

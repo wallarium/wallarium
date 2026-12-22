@@ -356,8 +356,10 @@ fn fireworks_child_executes_at_exact_death_location_through_actual_renderer() {
         bloom: None,
     };
     let gpu = Gpu::new(Gpu::instance(), None).expect("explicit EventDeath GPU gate");
-    let mut renderer =
-        ParticleRenderer::new(&gpu, &scene, wgpu::TextureFormat::Rgba8Unorm).unwrap();
+    let mut renderer = crate::pipeline_builds::scope(&gpu, |builds| {
+        ParticleRenderer::new(&gpu, builds, &scene, wgpu::TextureFormat::Rgba8Unorm)
+    })
+    .unwrap();
     let mut render = |millis| {
         let prepared = renderer
             .prepare(&gpu, Duration::from_millis(millis))

@@ -22,12 +22,17 @@ use wlr_content::{
 
 use super::{
     EntryPoint, Gpu, ImageTarget, Pipeline, RenderError, begin_timed_pass, effect_cache,
-    preparation::buffer_init, scene_thumbnails, timed_image,
+    pipeline_builds::{Builds, BuiltPipeline},
+    preparation::buffer_init,
+    scene_thumbnails, timed_image,
 };
 
 #[path = "scratch_targets.rs"]
 mod scratch_targets;
 pub(super) use scratch_targets::Plan as ScratchPlan;
+
+/// The preparation stage errors of authored passes are reported under.
+pub(super) const STAGE: &str = "authored";
 
 fn input(reason: impl Into<String>) -> RenderError {
     RenderError::Input(reason.into())
@@ -918,7 +923,7 @@ pub(super) fn checked<T>(
     gpu: &Gpu,
     prepare: impl FnOnce() -> Result<T, RenderError>,
 ) -> Result<T, RenderError> {
-    crate::preparation::checked(gpu, "authored", prepare)
+    crate::preparation::checked(gpu, STAGE, prepare)
 }
 
 #[cfg(test)]
@@ -1213,7 +1218,7 @@ struct SamplerBindingAudit {
 
 #[derive(Debug)]
 pub(super) struct PreparedPass {
-    pipeline: wgpu::RenderPipeline,
+    pipeline: BuiltPipeline,
     bind: wgpu::BindGroup,
     media_bindings: Option<Box<MediaBindings>>,
     uniforms: BTreeMap<u32, Uniform>,
@@ -1435,6 +1440,7 @@ impl PreparedPass {
     )]
     pub(super) fn new_with_storage(
         gpu: &Gpu,
+        builds: &Builds<'_, '_>,
         pass: &AuthoredPass,
         current: Option<&ImageTarget>,
         output: usize,
@@ -1841,19 +1847,26 @@ impl PreparedPass {
                     usage: wgpu::BufferUsages::VERTEX,
                 },
             )?;
-            let pipeline = pipeline(
-                gpu,
-                &pass.program.vertex.wgsl,
-                &pass.program.vertex.entry_point,
-                &pass.program.fragment.wgsl,
-                &pass.program.fragment.entry_point,
-                &layout,
-                Some(wgpu::VertexBufferLayout {
-                    array_stride: pass.geometry.stride,
-                    step_mode: wgpu::VertexStepMode::Vertex,
-                    attributes: &attributes,
-                }),
-            );
+            let pipeline = {
+                let program = pass.program.clone();
+                let layout = layout.clone();
+                let array_stride = pass.geometry.stride;
+                builds.request(STAGE, move |gpu| {
+                    pipeline(
+                        gpu,
+                        &program.vertex.wgsl,
+                        &program.vertex.entry_point,
+                        &program.fragment.wgsl,
+                        &program.fragment.entry_point,
+                        &layout,
+                        Some(wgpu::VertexBufferLayout {
+                            array_stride,
+                            step_mode: wgpu::VertexStepMode::Vertex,
+                            attributes: &attributes,
+                        }),
+                    )
+                })
+            };
             Ok(Self {
                 pipeline,
                 bind,
@@ -2171,7 +2184,8 @@ impl PreparedPass {
                     },
                 ],
             });
-            let pipeline = pipeline(gpu, COPY, "vertex", COPY, "fragment", &layout, None);
+            // Built here: a copy may draw before the scene is complete.
+            let pipeline = pipeline(gpu, COPY, "vertex", COPY, "fragment", &layout, None).into();
             Ok(Self {
                 pipeline,
                 bind,
@@ -2390,7 +2404,7 @@ impl PreparedPass {
             wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
             timestamp_writes,
         );
-        draw.set_pipeline(&self.pipeline);
+        draw.set_pipeline(self.pipeline.get());
         draw.set_bind_group(0, &self.bind, &[]);
         if let Some(vertex) = &self.vertex {
             draw.set_vertex_buffer(0, vertex.slice(..));

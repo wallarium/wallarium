@@ -45,7 +45,10 @@ fn scene(blends: [ParticleBlend; 2]) -> Scene {
     }
 }
 fn draw(gpu: &Gpu, scene: &Scene, background: [u8; 4]) -> Vec<u8> {
-    let mut renderer = ParticleRenderer::new(gpu, scene, wgpu::TextureFormat::Rgba8Unorm).unwrap();
+    let mut renderer = crate::pipeline_builds::scope(gpu, |builds| {
+        ParticleRenderer::new(gpu, builds, scene, wgpu::TextureFormat::Rgba8Unorm)
+    })
+    .unwrap();
     assert_eq!(
         renderer.translucent_pipeline.is_some(),
         scene

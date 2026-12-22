@@ -45,7 +45,7 @@ pub unsafe trait PipelineStore: Send + Sync {
 }
 
 /// A shader module with the source that identifies it.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(crate) struct ShaderModule {
     pub(crate) module: wgpu::ShaderModule,
     pub(crate) source: Cow<'static, str>,

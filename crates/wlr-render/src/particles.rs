@@ -19,7 +19,9 @@ use wlr_cpu::{
 };
 
 use crate::{
-    EntryPoint, Gpu, ImageTarget, Pipeline, RenderError, gpu_timing::Timing,
+    EntryPoint, Gpu, ImageTarget, Pipeline, RenderError,
+    gpu_timing::Timing,
+    pipeline_builds::{Builds, BuiltPipeline},
     preparation::buffer_init,
 };
 
@@ -2420,10 +2422,10 @@ impl ParticleDraw {
 pub(crate) struct ParticleRenderer {
     systems: Vec<ParticleDraw>,
     atlases: Vec<atlas::Draw>,
-    pipeline: wgpu::RenderPipeline,
-    translucent_pipeline: Option<wgpu::RenderPipeline>,
-    refraction_pipeline: Option<wgpu::RenderPipeline>,
-    additive_refraction_pipeline: Option<wgpu::RenderPipeline>,
+    pipeline: BuiltPipeline,
+    translucent_pipeline: Option<BuiltPipeline>,
+    refraction_pipeline: Option<BuiltPipeline>,
+    additive_refraction_pipeline: Option<BuiltPipeline>,
     refraction_snapshot: Option<ImageTarget>,
     scene_size: [u32; 2],
     has_parallax: bool,
@@ -2495,15 +2497,17 @@ impl ParticleRenderer {
 
     pub(crate) fn new(
         gpu: &Gpu,
+        builds: &Builds<'_, '_>,
         scene: &Scene,
         format: wgpu::TextureFormat,
     ) -> Result<Self, RenderError> {
         reservation(scene)?;
-        crate::authored::checked(gpu, || Self::new_inner(gpu, scene, format))
+        crate::authored::checked(gpu, || Self::new_inner(gpu, builds, scene, format))
     }
 
     fn new_inner(
         gpu: &Gpu,
+        builds: &Builds<'_, '_>,
         scene: &Scene,
         format: wgpu::TextureFormat,
     ) -> Result<Self, RenderError> {
@@ -2634,10 +2638,12 @@ impl ParticleRenderer {
                     immediate_size: 0,
                 })
         });
-        let create_pipeline = |blend, label, pipeline_layout: &wgpu::PipelineLayout, fragment| {
+        let request_pipeline = |blend, label, layout: &wgpu::PipelineLayout, fragment| {
+            let (shader, layout) = (shader.clone(), layout.clone());
+            builds.request(crate::authored::STAGE, move |gpu| {
             gpu.create_pipeline(&Pipeline {
                 label,
-                layout: pipeline_layout,
+                layout: &layout,
                 vertex: EntryPoint {
                     module: &shader,
                     entry: "vertex",
@@ -2661,6 +2667,7 @@ impl ParticleRenderer {
                     },
                 },
             })
+            })
         };
         let sampler = gpu.device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("particle-linear-clamp"),
@@ -2668,7 +2675,7 @@ impl ParticleRenderer {
             min_filter: wgpu::FilterMode::Linear,
             ..Default::default()
         });
-        let pipeline = create_pipeline(
+        let pipeline = request_pipeline(
             crate::additive_blend(),
             "additive-perspective-sprites",
             &pipeline_layout,
@@ -2679,7 +2686,7 @@ impl ParticleRenderer {
             .iter()
             .any(|system| system.blend == ParticleBlend::Translucent)
             .then(|| {
-                create_pipeline(
+                request_pipeline(
                     wgpu::BlendState::ALPHA_BLENDING,
                     "translucent-straight-sprites",
                     &pipeline_layout,
@@ -2687,7 +2694,7 @@ impl ParticleRenderer {
                 )
             });
         let refraction_pipeline = refraction_pipeline_layout.as_ref().map(|layout| {
-            create_pipeline(
+            request_pipeline(
                 wgpu::BlendState::ALPHA_BLENDING,
                 "refractive-straight-sprites",
                 layout,
@@ -2703,7 +2710,7 @@ impl ParticleRenderer {
                 })
             })
             .map(|layout| {
-                create_pipeline(
+                request_pipeline(
                     crate::additive_blend(),
                     "refractive-additive-sprites",
                     layout,
@@ -3271,7 +3278,7 @@ impl ParticleRenderer {
                 }
             }
         };
-        pass.set_pipeline(pipeline);
+        pass.set_pipeline(pipeline.get());
         pass.set_vertex_buffer(0, system.instances.slice(..));
         if prepared.pages.is_empty() {
             pass.set_bind_group(0, &system.binds[0], &[]);

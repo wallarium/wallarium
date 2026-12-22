@@ -421,7 +421,7 @@ impl SceneRenderer {
                         .as_deref_mut()
                         .and_then(|timing| timing.pass("snapshot_present")),
                 );
-                draw.set_pipeline(&self.output_pipelines[0]);
+                draw.set_pipeline(self.output_pipelines[0].get());
                 draw.set_bind_group(0, &snapshot.present.bind, &[]);
                 draw.draw(0..6, 0..1);
             } else {
@@ -473,10 +473,10 @@ impl SceneRenderer {
                             );
                             draw.set_bind_group(0, &composite.bind, &[]);
                             if let Some(puppet) = &image.puppet {
-                                draw.set_pipeline(&self.puppet_pipelines[image.blend]);
+                                draw.set_pipeline(self.puppet_pipelines[image.blend].get());
                                 puppet.draw(&mut draw);
                             } else {
-                                draw.set_pipeline(&self.output_pipelines[image.blend]);
+                                draw.set_pipeline(self.output_pipelines[image.blend].get());
                                 draw.draw(0..6, 0..1);
                             }
                         }

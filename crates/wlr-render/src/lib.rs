@@ -21,6 +21,7 @@ mod gpu_budget;
 mod gpu_timing;
 mod layer_work;
 mod material_storage;
+mod pipeline_builds;
 mod pipeline_cache;
 mod production;
 #[cfg(test)]
@@ -31,6 +32,7 @@ mod puppet_tests;
 #[cfg(test)]
 mod scene_thumbnail_gpu_tests;
 mod scene_thumbnails;
+use pipeline_builds::{Builds, BuiltPipeline};
 pub use pipeline_cache::PipelineStore;
 use pipeline_cache::{EntryPoint, Pipeline, PipelineCaches, ShaderModule};
 pub use production::ProductionStatistics;
@@ -1805,14 +1807,14 @@ pub struct SceneRenderer {
     work: layer_work::LayerWork,
     layer_outputs: BTreeMap<usize, usize>,
     effect_cache: effect_cache::Cache,
-    effect_pipeline: wgpu::RenderPipeline,
-    output_pipelines: Vec<wgpu::RenderPipeline>,
+    effect_pipeline: BuiltPipeline,
+    output_pipelines: Vec<BuiltPipeline>,
     /// Fit and position of the scene on every output (cover by default).
     output_placement: Placement,
     /// Paints contain margins black after composition.
     margins: margins::Margins,
     /// Composite pipelines for skinned and static meshes.
-    puppet_pipelines: Vec<wgpu::RenderPipeline>,
+    puppet_pipelines: Vec<BuiltPipeline>,
     clear: wgpu::Color,
     scene_size: [u32; 2],
     /// Camera zoom of the prepared scene, applied on top of `output_placement`
@@ -1876,8 +1878,9 @@ struct AnimatedLayer {
     base: wlr_content::ImageLayerState,
     written: wlr_content::ImageLayerState,
 }
-struct ImagePreparation<'a> {
+struct ImagePreparation<'a, 'scope, 'env> {
     gpu: &'a Gpu,
+    builds: &'a Builds<'scope, 'env>,
     layout: &'a wgpu::BindGroupLayout,
     sampler: &'a wgpu::Sampler,
     repeat: &'a wgpu::Sampler,
@@ -1899,7 +1902,7 @@ struct ImagePreparation<'a> {
     timing_enabled: bool,
 }
 
-impl ImagePreparation<'_> {
+impl ImagePreparation<'_, '_, '_> {
     fn prepare(
         self,
         image: &wlr_content::SceneImage,
@@ -1911,6 +1914,7 @@ impl ImagePreparation<'_> {
     ) -> Result<(ImageDraw, effect_cache::Layer), RenderError> {
         let Self {
             gpu,
+            builds,
             layout,
             sampler,
             repeat,
@@ -2046,6 +2050,7 @@ impl ImagePreparation<'_> {
                 passes.push(PreparedPass::Authored(
                     authored::PreparedPass::new_with_storage(
                         gpu,
+                        builds,
                         pass,
                         if let Some(reflection) = reflection {
                             Some(&targets[reflection])
@@ -2202,6 +2207,7 @@ impl ImagePreparation<'_> {
                     passes.push(PreparedPass::Authored(
                         authored::PreparedPass::new_with_storage(
                             gpu,
+                            builds,
                             pass,
                             Some(&targets[current]),
                             output,
@@ -2618,14 +2624,14 @@ impl ImagePreparation<'_> {
 struct SnapshotComposition {
     target: usize,
     present: Pass,
-    prefix_pipelines: Vec<wgpu::RenderPipeline>,
-    puppet_prefix_pipelines: Vec<wgpu::RenderPipeline>,
+    prefix_pipelines: Vec<BuiltPipeline>,
+    puppet_prefix_pipelines: Vec<BuiltPipeline>,
     /// Composition group image -> its scene-sized transparent target.
     groups: BTreeMap<usize, usize>,
     /// Member composites over transparency: full RGBA writes (decision `text/group-buffer-blending`).
-    group_pipelines: Vec<wgpu::RenderPipeline>,
+    group_pipelines: Vec<BuiltPipeline>,
     /// Indexed member composites over transparency (decision `text/group-buffer-blending`).
-    puppet_group_pipelines: Vec<wgpu::RenderPipeline>,
+    puppet_group_pipelines: Vec<BuiltPipeline>,
 }
 impl SceneRenderer {
     /// Prepares a scene with zero bytes reserved for outputs or capture.
@@ -2684,7 +2690,17 @@ impl SceneRenderer {
     #[cfg(test)]
     fn force_bloom_snapshot_copy(&mut self, gpu: &Gpu, settings: wlr_content::BloomSettings) {
         self.bloom = Some(
-            bloom::Bloom::new(gpu, self.scene_size, settings, self.output_format, None).unwrap(),
+            pipeline_builds::scope(gpu, |builds| {
+                bloom::Bloom::new(
+                    gpu,
+                    builds,
+                    self.scene_size,
+                    settings,
+                    self.output_format,
+                    None,
+                )
+            })
+            .unwrap(),
         );
         self.prepared_bytes += authored::rgba_bytes(self.scene_size).unwrap();
     }
@@ -2772,7 +2788,16 @@ impl SceneRenderer {
                     return Err(RenderError::Input(error.to_string()));
                 }
                 match preparation::checked_scene(gpu, || {
-                    Self::build_scene(gpu, scene, output_format, &color_blend_paths, plan)
+                    pipeline_builds::scope(gpu, |builds| {
+                        Self::build_scene(
+                            gpu,
+                            builds,
+                            scene,
+                            output_format,
+                            &color_blend_paths,
+                            plan,
+                        )
+                    })
                 }) {
                     // A flush while building fails every shorter candidate as well.
                     Err(error @ RenderError::UploadFlush(_)) => {
@@ -2799,6 +2824,7 @@ impl SceneRenderer {
 
     fn build_scene(
         gpu: &Gpu,
+        builds: &Builds<'_, '_>,
         scene: &Scene,
         output_format: wgpu::TextureFormat,
         color_blend_paths: &[Option<ColorBlendPath>],
@@ -2925,24 +2951,24 @@ impl SceneRenderer {
                 bind_group_layouts: &[Some(&layout)],
                 immediate_size: 0,
             });
-        let effect_pipeline = scene_pipeline(
-            gpu,
+        let effect_pipeline = request_scene_pipeline(
+            builds,
             &shader,
             &pipeline_layout,
             wgpu::TextureFormat::Rgba8Unorm,
             None,
         );
         let output_pipelines = vec![
-            scene_pipeline(gpu, &shader, &pipeline_layout, composition_format, None),
-            scene_pipeline(
-                gpu,
+            request_scene_pipeline(builds, &shader, &pipeline_layout, composition_format, None),
+            request_scene_pipeline(
+                builds,
                 &shader,
                 &pipeline_layout,
                 composition_format,
                 Some(wgpu::BlendState::ALPHA_BLENDING),
             ),
-            scene_pipeline(
-                gpu,
+            request_scene_pipeline(
+                builds,
                 &shader,
                 &pipeline_layout,
                 composition_format,
@@ -2954,7 +2980,7 @@ impl SceneRenderer {
         });
         let puppet_pipelines = if has_meshes {
             puppet::pipelines(
-                gpu,
+                builds,
                 &shader,
                 &pipeline_layout,
                 composition_format,
@@ -3038,6 +3064,7 @@ impl SceneRenderer {
             };
             let (draw, cache_layer) = ImagePreparation {
                 gpu,
+                builds,
                 layout: &layout,
                 sampler: &sampler,
                 repeat: &repeat,
@@ -3095,24 +3122,24 @@ impl SceneRenderer {
             )?;
             let rgb = prefix_color_writes();
             let mut prefix_pipelines = vec![
-                scene_pipeline_with_mask(
-                    gpu,
+                request_scene_pipeline_with_mask(
+                    builds,
                     &shader,
                     &pipeline_layout,
                     wgpu::TextureFormat::Rgba8Unorm,
                     None,
                     rgb,
                 ),
-                scene_pipeline_with_mask(
-                    gpu,
+                request_scene_pipeline_with_mask(
+                    builds,
                     &shader,
                     &pipeline_layout,
                     wgpu::TextureFormat::Rgba8Unorm,
                     Some(wgpu::BlendState::ALPHA_BLENDING),
                     rgb,
                 ),
-                scene_pipeline_with_mask(
-                    gpu,
+                request_scene_pipeline_with_mask(
+                    builds,
                     &shader,
                     &pipeline_layout,
                     wgpu::TextureFormat::Rgba8Unorm,
@@ -3121,8 +3148,8 @@ impl SceneRenderer {
                 ),
             ];
             if color_blend_paths.contains(&Some(ColorBlendPath::HardwareMultiply)) {
-                prefix_pipelines.push(scene_pipeline_with_mask(
-                    gpu,
+                prefix_pipelines.push(request_scene_pipeline_with_mask(
+                    builds,
                     &shader,
                     &pipeline_layout,
                     wgpu::TextureFormat::Rgba8Unorm,
@@ -3132,7 +3159,7 @@ impl SceneRenderer {
             }
             let puppet_prefix_pipelines = if has_meshes {
                 puppet::pipelines(
-                    gpu,
+                    builds,
                     &shader,
                     &pipeline_layout,
                     wgpu::TextureFormat::Rgba8Unorm,
@@ -3143,7 +3170,7 @@ impl SceneRenderer {
             };
             let puppet_group_pipelines = if has_meshes && !group_targets.is_empty() {
                 puppet::pipelines(
-                    gpu,
+                    builds,
                     &shader,
                     &pipeline_layout,
                     wgpu::TextureFormat::Rgba8Unorm,
@@ -3162,8 +3189,8 @@ impl SceneRenderer {
                 ]
                 .into_iter()
                 .map(|blend| {
-                    scene_pipeline(
-                        gpu,
+                    request_scene_pipeline(
+                        builds,
                         &shader,
                         &pipeline_layout,
                         wgpu::TextureFormat::Rgba8Unorm,
@@ -3191,6 +3218,7 @@ impl SceneRenderer {
         };
         let particles = particles::ParticleRenderer::new(
             gpu,
+            builds,
             scene,
             if has_snapshot {
                 wgpu::TextureFormat::Rgba8Unorm
@@ -3208,6 +3236,7 @@ impl SceneRenderer {
                 // Live image rebuilds keep the renderer's snapshot slot intact.
                 bloom::Bloom::new(
                     gpu,
+                    builds,
                     [scene.width, scene.height],
                     settings,
                     output_format,
@@ -3232,7 +3261,7 @@ impl SceneRenderer {
             effect_pipeline,
             output_pipelines,
             output_placement: Placement::default(),
-            margins: margins::Margins::new(gpu, output_format),
+            margins: margins::Margins::new(gpu, builds, output_format),
             puppet_pipelines,
             clear: wgpu::Color {
                 r: c[0] as f64,
@@ -3914,29 +3943,32 @@ impl SceneRenderer {
         let mut retired = self.retired_source_uploads;
         let mut vec3_slots = self.vec3_slots.clone();
         let (mut candidate, cache_layer) = preparation::checked(gpu, "live text canvas", || {
-            let (mut draw, cache_layer) = ImagePreparation {
-                gpu,
-                layout: &self.pass_layout,
-                sampler: &self.linear_sampler,
-                repeat: &self.repeat_sampler,
-                targets: &mut targets,
-                timed_images: &mut timed_images,
-                histories: &mut histories,
-                retired_source_uploads: &mut retired,
-                layer_outputs: &self.layer_outputs,
-                external_targets: Some(&self.targets),
-                snapshot_target: None,
-                blend_prefix_target: old.blend_prefix,
-                group_targets: &BTreeMap::new(),
-                vec3_slots: &mut vec3_slots,
-                material_storage: &material_storage,
-                scene_size: self.scene_size,
-                parallax: self.parallax,
-                crop_scene: self.snapshot.is_none() && self.bloom.is_none(),
-                fixed_source: self.active_producers[image],
-                timing_enabled: self.timing.is_some(),
-            }
-            .prepare(input, image, blend_path, &plan, false, bytes)?;
+            let (mut draw, cache_layer) = pipeline_builds::scope(gpu, |builds| {
+                ImagePreparation {
+                    gpu,
+                    builds,
+                    layout: &self.pass_layout,
+                    sampler: &self.linear_sampler,
+                    repeat: &self.repeat_sampler,
+                    targets: &mut targets,
+                    timed_images: &mut timed_images,
+                    histories: &mut histories,
+                    retired_source_uploads: &mut retired,
+                    layer_outputs: &self.layer_outputs,
+                    external_targets: Some(&self.targets),
+                    snapshot_target: None,
+                    blend_prefix_target: old.blend_prefix,
+                    group_targets: &BTreeMap::new(),
+                    vec3_slots: &mut vec3_slots,
+                    material_storage: &material_storage,
+                    scene_size: self.scene_size,
+                    parallax: self.parallax,
+                    crop_scene: self.snapshot.is_none() && self.bloom.is_none(),
+                    fixed_source: self.active_producers[image],
+                    timing_enabled: self.timing.is_some(),
+                }
+                .prepare(input, image, blend_path, &plan, false, bytes)
+            })?;
             if timed_images.len() != old.timed_range.len() {
                 return Err(RenderError::Input(
                     "live text changed its timed bindings".into(),
@@ -4544,7 +4576,7 @@ impl SceneRenderer {
             if let Some([x, y, width, height]) = pass.scissor {
                 render.set_scissor_rect(x, y, width, height);
             }
-            render.set_pipeline(&self.effect_pipeline);
+            render.set_pipeline(self.effect_pipeline.get());
             render.set_bind_group(0, &pass.bind, &[]);
             render.draw(0..6, 0..1);
         }
@@ -4836,10 +4868,10 @@ impl SceneRenderer {
                         );
                         draw.set_bind_group(0, &composite.bind, &[]);
                         if let Some(puppet) = &image.puppet {
-                            draw.set_pipeline(&puppet_pipelines[image.blend]);
+                            draw.set_pipeline(puppet_pipelines[image.blend].get());
                             puppet.draw(&mut draw);
                         } else {
-                            draw.set_pipeline(&pipelines[image.blend]);
+                            draw.set_pipeline(pipelines[image.blend].get());
                             draw.draw(0..6, 0..1);
                         }
                     }
@@ -5261,6 +5293,36 @@ fn scene_pipeline_with_mask(
             blend,
             write_mask,
         },
+    })
+}
+/// Requests [`scene_pipeline`] for a renderer candidate.
+fn request_scene_pipeline(
+    builds: &Builds<'_, '_>,
+    shader: &ShaderModule,
+    layout: &wgpu::PipelineLayout,
+    format: wgpu::TextureFormat,
+    blend: Option<wgpu::BlendState>,
+) -> BuiltPipeline {
+    request_scene_pipeline_with_mask(
+        builds,
+        shader,
+        layout,
+        format,
+        blend,
+        wgpu::ColorWrites::ALL,
+    )
+}
+fn request_scene_pipeline_with_mask(
+    builds: &Builds<'_, '_>,
+    shader: &ShaderModule,
+    layout: &wgpu::PipelineLayout,
+    format: wgpu::TextureFormat,
+    blend: Option<wgpu::BlendState>,
+    write_mask: wgpu::ColorWrites,
+) -> BuiltPipeline {
+    let (shader, layout) = (shader.clone(), layout.clone());
+    builds.request("scene", move |gpu| {
+        scene_pipeline_with_mask(gpu, &shader, &layout, format, blend, write_mask)
     })
 }
 fn additive_blend() -> wgpu::BlendState {
@@ -6260,7 +6322,7 @@ mod tests {
                         &renderer.targets[pass.output].view,
                         wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
                     );
-                    rp.set_pipeline(&renderer.effect_pipeline);
+                    rp.set_pipeline(renderer.effect_pipeline.get());
                     rp.set_bind_group(0, &pass.bind, &[]);
                     rp.draw(0..6, 0..1);
                 }

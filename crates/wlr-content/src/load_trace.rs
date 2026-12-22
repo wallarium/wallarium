@@ -43,6 +43,8 @@ pub enum Phase {
     Text,
     GpuTexture,
     GpuShaderModule,
+    /// Building one pipeline. Pipelines are built on several threads: the total is
+    /// their work, not the time the load waits.
     GpuPipeline,
     /// A shader pair whose compiled pipelines the pipeline store held.
     GpuPipelineCacheHit,

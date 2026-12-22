@@ -1,6 +1,8 @@
 //! Synchronous GPU preparation transaction. Never publish a candidate before all
 //! error scopes have resolved. These scopes are thread-local in pinned wgpu30;
-//! callers must not move preparation to another thread or await inside it.
+//! callers must not move part of a preparation to another thread or await inside
+//! it. A pipeline built on another thread is a preparation of its own
+//! (`pipeline_builds`).
 use crate::{Gpu, RenderError, SceneRenderer};
 
 /// Creates a buffer with initial contents. wgpu's `create_buffer_init` panics

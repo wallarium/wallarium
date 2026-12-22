@@ -5,7 +5,11 @@
 //! paints the output pixels outside the camera window opaque black through
 //! scissor rectangles, after the bloom present too. A pipeline without bindings
 //! whose fragment is a constant: nothing to upload per frame.
-use crate::{Gpu, placement::ScenePlacement};
+use crate::{
+    Gpu,
+    pipeline_builds::{Builds, BuiltPipeline},
+    placement::ScenePlacement,
+};
 
 const SHADER: &str = "
 @vertex fn vertex(@builtin(vertex_index) id: u32) -> @builtin(position) vec4<f32> {
@@ -17,11 +21,11 @@ const SHADER: &str = "
 
 #[derive(Debug)]
 pub(crate) struct Margins {
-    pipeline: wgpu::RenderPipeline,
+    pipeline: BuiltPipeline,
 }
 
 impl Margins {
-    pub(crate) fn new(gpu: &Gpu, format: wgpu::TextureFormat) -> Self {
+    pub(crate) fn new(gpu: &Gpu, builds: &Builds<'_, '_>, format: wgpu::TextureFormat) -> Self {
         let module = gpu.create_shader_module("placement-margins", SHADER);
         let layout = gpu
             .device
@@ -30,7 +34,7 @@ impl Margins {
                 bind_group_layouts: &[],
                 immediate_size: 0,
             });
-        let pipeline = crate::scene_pipeline(gpu, &module, &layout, format, None);
+        let pipeline = crate::request_scene_pipeline(builds, &module, &layout, format, None);
         Self { pipeline }
     }
 
@@ -47,7 +51,7 @@ impl Margins {
             return;
         }
         let mut pass = crate::begin_pass(encoder, view, wgpu::LoadOp::Load);
-        pass.set_pipeline(&self.pipeline);
+        pass.set_pipeline(self.pipeline.get());
         for [x, y, width, height] in rects {
             pass.set_scissor_rect(x, y, width, height);
             pass.draw(0..3, 0..1);

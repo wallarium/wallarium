@@ -251,7 +251,10 @@ fn trail_velocity_basis_direct_profiles_and_snapshot_authority_are_bounded() {
     assert!(reservation(&refract).is_err());
 }
 fn draw(gpu: &Gpu, scene: &Scene, background: &[u8], time: Duration) -> Vec<u8> {
-    let mut renderer = ParticleRenderer::new(gpu, scene, wgpu::TextureFormat::Rgba8Unorm).unwrap();
+    let mut renderer = crate::pipeline_builds::scope(gpu, |builds| {
+        ParticleRenderer::new(gpu, builds, scene, wgpu::TextureFormat::Rgba8Unorm)
+    })
+    .unwrap();
     let prepared = renderer.prepare(gpu, time).unwrap();
     assert!(
         prepared

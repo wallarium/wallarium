@@ -4,9 +4,16 @@
 use bytemuck::{Pod, Zeroable};
 use wlr_content::BloomSettings;
 
-use super::{EntryPoint, Gpu, Pipeline, RenderError, gpu_timing::Timing, preparation::buffer_init};
+use super::{
+    EntryPoint, Gpu, Pipeline, RenderError,
+    gpu_timing::Timing,
+    pipeline_builds::{Builds, BuiltPipeline},
+    preparation::buffer_init,
+};
 
 const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
+/// The preparation stage errors of the bloom are reported under.
+const STAGE: &str = "global bloom";
 const MAX_TEXELS: u64 = 32_000_000;
 const TIMING_LABELS: [&str; 5] = [
     "bloom_extract",
@@ -103,7 +110,7 @@ pub(super) struct Bloom {
     eighth: Target,
     blurred: Target,
     combined: Target,
-    pipelines: [wgpu::RenderPipeline; 5],
+    pipelines: [BuiltPipeline; 5],
     groups: [wgpu::BindGroup; 5],
     _params: wgpu::Buffer,
     cover: wgpu::Buffer,
@@ -131,6 +138,7 @@ impl Bloom {
 
     pub(super) fn new(
         gpu: &Gpu,
+        builds: &Builds<'_, '_>,
         scene: [u32; 2],
         settings: BloomSettings,
         output_format: wgpu::TextureFormat,
@@ -138,13 +146,14 @@ impl Bloom {
     ) -> Result<Self, RenderError> {
         Self::reservation(scene, settings, snapshot.is_some())?;
         let sizes = extents(scene, settings)?;
-        crate::preparation::checked(gpu, "global bloom", || {
-            Self::prepare(gpu, sizes, settings, output_format, snapshot)
+        crate::preparation::checked(gpu, STAGE, || {
+            Self::prepare(gpu, builds, sizes, settings, output_format, snapshot)
         })
     }
 
     fn prepare(
         gpu: &Gpu,
+        builds: &Builds<'_, '_>,
         sizes: Extents,
         settings: BloomSettings,
         output_format: wgpu::TextureFormat,
@@ -236,23 +245,26 @@ impl Bloom {
             } else {
                 FORMAT
             };
-            gpu.create_pipeline(&Pipeline {
-                label: entry,
-                layout: &pipeline_layout,
-                vertex: EntryPoint {
-                    module: &shader,
-                    entry: "vertex",
-                },
-                buffers: &[],
-                fragment: EntryPoint {
-                    module: &shader,
-                    entry,
-                },
-                target: wgpu::ColorTargetState {
-                    format,
-                    blend: None,
-                    write_mask: wgpu::ColorWrites::ALL,
-                },
+            let (shader, layout) = (shader.clone(), pipeline_layout.clone());
+            builds.request(STAGE, move |gpu| {
+                gpu.create_pipeline(&Pipeline {
+                    label: entry,
+                    layout: &layout,
+                    vertex: EntryPoint {
+                        module: &shader,
+                        entry: "vertex",
+                    },
+                    buffers: &[],
+                    fragment: EntryPoint {
+                        module: &shader,
+                        entry,
+                    },
+                    target: wgpu::ColorTargetState {
+                        format,
+                        blend: None,
+                        write_mask: wgpu::ColorWrites::ALL,
+                    },
+                })
             })
         });
         let bind =
@@ -399,7 +411,7 @@ impl Bloom {
             occlusion_query_set: None,
             multiview_mask: None,
         });
-        pass.set_pipeline(&self.pipelines[index]);
+        pass.set_pipeline(self.pipelines[index].get());
         pass.set_bind_group(0, &self.groups[index], &[]);
         pass.draw(0..6, 0..1);
     }
