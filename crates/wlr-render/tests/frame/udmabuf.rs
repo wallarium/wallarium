@@ -105,6 +105,32 @@ fn open_descriptors_for(dma_buf: &OwnedFd) -> usize {
 #[test]
 #[ignore = "requires /dev/udmabuf, Vulkan DMA-BUF import and FOREIGN; gate"]
 fn web_gpu_dmabuf_capture_reads_current_pixels_on_reuse() {
+    capture_at_offset(0);
+    capture_at_offset(ALIGNED_OFFSET);
+}
+
+/// A plane may start at any pixel. The proprietary NVIDIA driver reads one only
+/// at the alignment of its image: it must refuse the others, never misplace them.
+#[test]
+#[ignore = "requires /dev/udmabuf, Vulkan DMA-BUF import and FOREIGN; gate"]
+fn web_gpu_dmabuf_plane_at_an_unaligned_offset_is_exact_or_refused() {
+    let gpu = Gpu::new(Gpu::instance(), None).expect("a Vulkan device");
+    if gpu.adapter.get_info().driver != "NVIDIA" {
+        return capture_at_offset(4);
+    }
+    let (_backing, dma_buf) = udmabuf();
+    let mut slots = WebGpuSlots::new(&gpu).expect("DMA-BUF import with FOREIGN");
+    // SAFETY: Nothing writes the initialized DMA-BUF.
+    let refused = unsafe { slots.copy_in(&gpu, 0, frame(&dma_buf, 4)) }.unwrap_err();
+    assert!(refused.to_string().contains("aligned"), "{refused}");
+}
+
+/// Above the image alignment of every driver.
+const ALIGNED_OFFSET: u32 = 65536;
+const STRIDE: u32 = 256;
+
+/// A DMA-BUF with room for a plane at [`ALIGNED_OFFSET`], and its CPU backing.
+fn udmabuf() -> (File, OwnedFd) {
     let device = OpenOptions::new()
         .read(true)
         .write(true)
@@ -116,7 +142,7 @@ fn web_gpu_dmabuf_capture_reads_current_pixels_on_reuse() {
         MemfdFlags::CLOEXEC | MemfdFlags::ALLOW_SEALING,
     )
     .unwrap();
-    let size = rustix::param::page_size() as u64;
+    let size = 8 * u64::from(ALIGNED_OFFSET);
     ftruncate(&memfd, size).unwrap();
     fcntl_add_seals(&memfd, SealFlags::SHRINK).unwrap();
     let backing = File::from(memfd);
@@ -129,24 +155,30 @@ fn web_gpu_dmabuf_capture_reads_current_pixels_on_reuse() {
     // SAFETY: The device is udmabuf and the live backing memfd is sized and
     // sealed as required by the ioctl.
     let dma_buf = unsafe { ioctl(&device, request) }.expect("create udmabuf");
+    (backing, dma_buf)
+}
 
+/// A LINEAR 2x2 frame at `offset`.
+fn frame(dma_buf: &OwnedFd, offset: u32) -> DmabufBgra<'_> {
+    DmabufBgra {
+        extent: [2, 2],
+        modifier: 0,
+        plane: DmabufPlane {
+            fd: dma_buf.as_fd(),
+            offset,
+            pitch: STRIDE,
+        },
+    }
+}
+
+fn capture_at_offset(offset: u32) {
+    let (backing, dma_buf) = udmabuf();
     let gpu =
         Gpu::new(Gpu::instance(), None).expect("DMA-BUF capture gate requires a Vulkan device");
     let mut slots = WebGpuSlots::new(&gpu)
         .expect("DMA-BUF capture gate requires Vulkan DMA-BUF import with FOREIGN support");
     let mut renderer = FrameRenderer::new(&gpu, wgpu::TextureFormat::Bgra8Unorm).unwrap();
-    const OFFSET: u32 = 4;
-    const STRIDE: u32 = 256;
-    let extent = [2, 2];
-    let frame = DmabufBgra {
-        extent,
-        modifier: 0,
-        plane: DmabufPlane {
-            fd: dma_buf.as_fd(),
-            offset: OFFSET,
-            pitch: STRIDE,
-        },
-    };
+    let frame = frame(&dma_buf, offset);
 
     for (bgra, rgba) in [
         (
@@ -166,9 +198,9 @@ fn web_gpu_dmabuf_capture_reads_current_pixels_on_reuse() {
             ],
         ),
     ] {
-        let mut padded = [0xa5; (OFFSET + STRIDE + 8) as usize];
+        let mut padded = vec![0xa5; (offset + STRIDE + 8) as usize];
         for (row, pixels) in bgra.as_chunks::<8>().0.iter().enumerate() {
-            let start = OFFSET as usize + STRIDE as usize * row;
+            let start = offset as usize + STRIDE as usize * row;
             padded[start..start + pixels.len()].copy_from_slice(pixels);
         }
         sync_cpu_write(&dma_buf, false);
@@ -186,10 +218,16 @@ fn web_gpu_dmabuf_capture_reads_current_pixels_on_reuse() {
         );
         let slot = slots.texture(0).unwrap();
         assert_eq!(
-            renderer.present_web_texture(&gpu, slot, extent).unwrap(),
+            renderer
+                .present_web_texture(&gpu, slot, frame.extent)
+                .unwrap(),
             16
         );
-        assert_eq!(renderer.capture(&gpu, extent).unwrap(), rgba);
+        assert_eq!(
+            renderer.capture(&gpu, frame.extent).unwrap(),
+            rgba,
+            "offset {offset}"
+        );
     }
     slots.forget_imports();
     assert_eq!(

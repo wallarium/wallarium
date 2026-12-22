@@ -692,8 +692,9 @@ fn image_support(
 enum PlaneOffset {
     /// The one of the explicit plane layout, as `VK_EXT_image_drm_format_modifier` says.
     Layout,
-    /// The one the image is bound at: for tiled layouts the proprietary NVIDIA
-    /// driver ignores the other and reads the start of the object, luma as chroma.
+    /// The one the image is bound at: the proprietary NVIDIA driver ignores the
+    /// other for every modifier and reads the start of the object, luma as chroma.
+    /// An offset below the image's alignment is then refused, not misread.
     Binding,
 }
 
@@ -709,19 +710,16 @@ impl PlaneOffset {
                 .raw_instance()
                 .get_physical_device_properties2(hal.raw_physical_device(), &mut properties);
         }
-        Self::choose(driver.driver_id, key.modifier, key.offset)
+        Self::choose(driver.driver_id, key.offset)
     }
 
-    fn choose(driver: vk::DriverId, modifier: u64, offset: u32) -> Self {
+    fn choose(driver: vk::DriverId, offset: u32) -> Self {
         match driver {
-            vk::DriverId::NVIDIA_PROPRIETARY if modifier != LINEAR && offset != 0 => Self::Binding,
+            vk::DriverId::NVIDIA_PROPRIETARY if offset != 0 => Self::Binding,
             _ => Self::Layout,
         }
     }
 }
-
-/// `DRM_FORMAT_MOD_LINEAR`.
-const LINEAR: u64 = 0;
 
 /// Imports the plane `key` of the DMA-BUF `fd` as the image `desc` describes, for
 /// the Vulkan `usage` equal to its own. The only way a plane becomes an image,
@@ -1057,26 +1055,21 @@ mod tests {
     }
 
     #[test]
-    fn only_the_proprietary_nvidia_driver_binds_tiled_planes_at_their_offset() {
-        const TILED: u64 = 0x0300_0000_0060_6014;
+    fn only_the_proprietary_nvidia_driver_binds_a_plane_at_its_offset() {
         let nvidia = vk::DriverId::NVIDIA_PROPRIETARY;
-        assert_eq!(
-            PlaneOffset::choose(nvidia, TILED, 65536),
-            PlaneOffset::Binding
-        );
-        for (driver, modifier, offset) in [
-            (nvidia, TILED, 0),
-            (nvidia, LINEAR, 65536),
-            (vk::DriverId::MESA_RADV, TILED, 65536),
-            (vk::DriverId::AMD_OPEN_SOURCE, TILED, 65536),
-            (vk::DriverId::INTEL_OPEN_SOURCE_MESA, TILED, 65536),
-            (vk::DriverId::MESA_NVK, TILED, 65536),
-            (vk::DriverId::default(), TILED, 65536),
+        assert_eq!(PlaneOffset::choose(nvidia, 65536), PlaneOffset::Binding);
+        for (driver, offset) in [
+            (nvidia, 0),
+            (vk::DriverId::MESA_RADV, 65536),
+            (vk::DriverId::AMD_OPEN_SOURCE, 65536),
+            (vk::DriverId::INTEL_OPEN_SOURCE_MESA, 65536),
+            (vk::DriverId::MESA_NVK, 65536),
+            (vk::DriverId::default(), 65536),
         ] {
             assert_eq!(
-                PlaneOffset::choose(driver, modifier, offset),
+                PlaneOffset::choose(driver, offset),
                 PlaneOffset::Layout,
-                "{driver:?} {modifier:#x} {offset}"
+                "{driver:?} {offset}"
             );
         }
     }
