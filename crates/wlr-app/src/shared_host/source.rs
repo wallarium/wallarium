@@ -835,7 +835,7 @@ impl SourceCore {
             self.service.repace(interval);
         }
         if activity_changed {
-            // Do not replay old deadlines or show a pre-pause production. A
+            // Do not replay old deadlines. A
             // resume services at once on a new cadence; a pause services once
             // to tell the producer, which then says what is left to finish.
             let paused = self.clock.paused();

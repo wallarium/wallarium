@@ -308,7 +308,7 @@ fn activation_is_recorded_only_for_an_accepted_present_of_the_capture_upload() {
 }
 
 /// A new source identity and a desktop resume each start a new generation
-/// (a new configure sequence); a pause and a repeated identity do not.
+/// (a new configure sequence); a repeated identity does not.
 #[test]
 fn source_generation_advances_on_identity_change_and_desktop_resume() {
     let identity = [1_u64, 2, 3, 4, 5];
@@ -330,15 +330,13 @@ fn source_generation_advances_on_identity_change_and_desktop_resume() {
 
     publisher.uploaded(Some(captured));
     publisher.presented(true, Some(captured));
-    publisher.desktop_toggled(true);
-    assert_eq!(publisher.generation(), navigated, "a pause keeps it");
-    assert!(
-        publisher.uploaded.is_none(),
-        "no stale upload after a pause"
-    );
-    publisher.desktop_toggled(false);
+    publisher.resumed();
     assert_ne!(publisher.generation(), navigated);
-    assert!(publisher.uploaded.is_none());
+    assert_eq!(
+        publisher.uploaded,
+        Some(captured),
+        "the page's last paint stays"
+    );
     assert_eq!(
         publisher.activated(),
         Some(700),
@@ -401,8 +399,8 @@ fn uploaded_future_source_does_not_relabel_previous_submission() {
 }
 
 /// The canvas claim of both admissions follows the same pause and viewport
-/// rules: a pause edge and a new viewport empty it, a physical-only resize
-/// keeps it.
+/// rules: a new viewport empties it, a physical-only resize and a resume
+/// keep it.
 #[test]
 fn canvas_claim_follows_pause_and_viewport_in_both_admissions() {
     let identity = [1_u64, 2, 3, 4, 5];
@@ -414,8 +412,8 @@ fn canvas_claim_follows_pause_and_viewport_in_both_admissions() {
         admission.surface_resized(true);
         assert!(admission.canvas().is_none(), "new viewport");
         admission.uploaded(Some(receipt(identity, 10, None)));
-        admission.desktop_toggled(true);
-        assert!(admission.canvas().is_none(), "pause edge");
+        admission.resumed();
+        assert!(admission.canvas().is_some(), "resume");
     }
 }
 
@@ -423,7 +421,7 @@ fn canvas_claim_follows_pause_and_viewport_in_both_admissions() {
 /// capture. `WebProducer::presented` finds the view by the publication its
 /// renderer holds, which needs a GPU and a browser; this covers what that
 /// view's admission sees once its canvas no longer holds the capture: a
-/// new viewport or a pause edge emptied it, and a late present of the old
+/// new viewport or another document emptied it, and a late present of the old
 /// capture paint must not count as its first submission.
 #[test]
 fn a_present_of_a_capture_the_canvas_no_longer_holds_records_nothing() {
@@ -431,7 +429,7 @@ fn a_present_of_a_capture_the_canvas_no_longer_holds_records_nothing() {
     let captured = receipt(identity, 9, Some(700));
     let emptied: [fn(&mut TestPublisher); 2] = [
         |publisher| publisher.surface_resized(true),
-        |publisher| publisher.desktop_toggled(true),
+        |publisher| assert!(publisher.observe(2)),
     ];
     for empty in emptied {
         let mut publisher = TestPublisher::default();
@@ -633,6 +631,77 @@ mod views {
     /// The page background of `fixtures/web/readiness/static.html`.
     pub(super) const BACKGROUND: [u8; 3] = [19, 79, 157];
 
+    pub(super) fn readiness_project() -> std::path::PathBuf {
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/web/readiness")
+    }
+
+    /// `static.html` of `project` in the browser `WLR_CEF_*` names.
+    pub(super) fn web_start<'source>(
+        project: &'source std::path::Path,
+        audio: &'source crate::audio::AudioOptions,
+        stop: &'source StopToken,
+    ) -> GroupStart<'source> {
+        let helper = std::env::var_os("WLR_CEF_HELPER").expect("WLR_CEF_HELPER required");
+        let runtime = std::env::var_os("WLR_CEF_RUNTIME").expect("WLR_CEF_RUNTIME required");
+        let policy = crate::web::WebAudioPolicy::new(audio, "background", 0);
+        let config = policy.configure(
+            crate::web::CefConfig::new(
+                std::path::Path::new(&helper),
+                std::path::Path::new(&runtime),
+            )
+            .expect("CEF configuration")
+            .with_timeout(WAIT)
+            .expect("CEF timeout"),
+        );
+        GroupStart::Web(Box::new(WebStart {
+            config,
+            frame_path: crate::web::WebFramePath::default(),
+            project,
+            entry: "static.html",
+            group: None,
+            policy,
+            completion: None,
+            management: None,
+            stop,
+        }))
+    }
+
+    /// A running Web source with a participant for each surface of `sizes`.
+    pub(super) fn web_source(
+        gpu: &Arc<Gpu>,
+        start: GroupStart<'_>,
+        sizes: &[SurfaceSize],
+    ) -> SharedSource {
+        let source = SharedSource::new(SourceCore::new(SourceSetup {
+            started: Instant::now(),
+            mode: crate::presentation::Mode::Source,
+            management: None,
+            control: None,
+            properties: None,
+            measurement: None,
+            caps: vec![120; sizes.len()],
+            signals: Arc::new(SourceSignals::default()),
+            rate: wlr_control::protocol::PlaybackRate::NORMAL,
+            clock: ClockPolicy::GROUP,
+        }));
+        let frame_rate = source.lock().frame_rate_cap();
+        let (producer, _) = GroupProducer::prepare(gpu, FORMAT, start, 0, sizes[0], frame_rate)
+            .expect("the browser launches");
+        let mut core = source.lock();
+        core.install(FORMAT, Some(producer), None)
+            .expect("install the Web source");
+        for (slot, &size) in sizes.iter().enumerate() {
+            source.join(slot).expect("a free slot");
+            let member = core.slot(slot);
+            member.attached = true;
+            member.active = true;
+            core.surface_size(slot, size)
+                .expect("the output's viewport");
+        }
+        drop(core);
+        source
+    }
+
     pub(super) fn surface(css_size: [u32; 2], scale120: u32) -> SurfaceSize {
         SurfaceSize {
             physical: PhysicalSize {
@@ -789,36 +858,12 @@ mod views {
 #[ignore = "requires WLR_CEF_HELPER/WLR_CEF_RUNTIME and a Vulkan adapter"]
 fn web_views_follow_output_viewports_in_one_browser() {
     use views::*;
-    let helper = std::env::var_os("WLR_CEF_HELPER").expect("WLR_CEF_HELPER required");
-    let runtime = std::env::var_os("WLR_CEF_RUNTIME").expect("WLR_CEF_RUNTIME required");
-    let project =
-        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/web/readiness");
+    let stop = StopToken::default();
     let audio = crate::audio::AudioOptions {
         volume: 0,
         ..Default::default()
     };
-    let policy = crate::web::WebAudioPolicy::new(&audio, "background", 0);
-    let config = policy.configure(
-        crate::web::CefConfig::new(
-            std::path::Path::new(&helper),
-            std::path::Path::new(&runtime),
-        )
-        .expect("CEF configuration")
-        .with_timeout(WAIT)
-        .expect("CEF timeout"),
-    );
-    let stop = StopToken::default();
-    let start = GroupStart::Web(Box::new(WebStart {
-        config,
-        frame_path: crate::web::WebFramePath::default(),
-        project: &project,
-        entry: "static.html",
-        group: None,
-        policy,
-        completion: None,
-        management: None,
-        stop: &stop,
-    }));
+    let project = readiness_project();
     let (wide, square, dense) = (
         surface([256, 144], 120),
         surface([128, 128], 120),
@@ -826,38 +871,12 @@ fn web_views_follow_output_viewports_in_one_browser() {
     );
     assert_eq!(dense.physical, wide.physical, "a scale change alone");
     let gpu = Arc::new(Gpu::new(Gpu::instance(), None).expect("Vulkan adapter"));
-    let source = SharedSource::new(SourceCore::new(SourceSetup {
-        started: Instant::now(),
-        mode: crate::presentation::Mode::Source,
-        management: None,
-        control: None,
-        properties: None,
-        measurement: None,
-        caps: vec![120; 3],
-        signals: Arc::new(SourceSignals::default()),
-        rate: wlr_control::protocol::PlaybackRate::NORMAL,
-        clock: ClockPolicy::GROUP,
-    }));
-    let frame_rate = source.lock().frame_rate_cap();
-    let (producer, _) = GroupProducer::prepare(&gpu, FORMAT, start, 0, wide, frame_rate)
-        .expect("the browser launches");
-    source
-        .lock()
-        .install(FORMAT, Some(producer), None)
-        .expect("install the Web source");
+    let source = web_source(
+        &gpu,
+        web_start(&project, &audio, &stop),
+        &[wide, wide, square],
+    );
     let mut outputs = [wide, wide, square].map(|size| output(&gpu, size));
-    {
-        let mut core = source.lock();
-        for (slot, size) in [wide, wide, square].into_iter().enumerate() {
-            source.join(slot).expect("a free slot");
-            let member = core.slot(slot);
-            member.attached = true;
-            member.active = true;
-            core.surface_size(slot, size)
-                .expect("the output's viewport");
-        }
-    }
-
     let mut shown = [None; 3];
     until(&source, "every output shows its view", |core| {
         for (slot, shown) in shown.iter_mut().enumerate() {
@@ -927,6 +946,77 @@ fn web_views_follow_output_viewports_in_one_browser() {
     let completion = source.take_completion().expect("completion");
     assert!(completion.result.is_ok(), "{:?}", completion.result.err());
     assert!(completion.cleanup_clean);
+}
+
+/// A surface that goes and comes back shows the page's last paint, also when
+/// the page never paints again: at once if the browser did not see the pause,
+/// and after a pause it did see.
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "requires WLR_CEF_HELPER/WLR_CEF_RUNTIME and a Vulkan adapter"]
+fn a_static_page_is_shown_on_a_returning_surface() {
+    use views::*;
+    let stop = StopToken::default();
+    let audio = crate::audio::AudioOptions {
+        volume: 0,
+        ..Default::default()
+    };
+    let project = readiness_project();
+    let size = surface([256, 144], 120);
+    let gpu = Arc::new(Gpu::new(Gpu::instance(), None).expect("Vulkan adapter"));
+    let source = web_source(&gpu, web_start(&project, &audio, &stop), &[size]);
+    let shown = output(&gpu, size);
+    until(&source, "the page shows", |core| {
+        compose(core, &gpu, 0, &shown).is_some()
+    });
+    let surface_leaves = |core: &mut SourceCore, leaves: bool| {
+        let member = core.slot(0);
+        member.attached = !leaves;
+        member.active = !leaves;
+        core.sync_pause(Instant::now()).expect("pause");
+    };
+
+    // Let the page's startup paints pass: only a page at rest tells.
+    for _ in 0..200 {
+        source
+            .lock()
+            .service(Instant::now(), None, 0)
+            .expect("service");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let returned = output(&gpu, size);
+    {
+        let mut core = source.lock();
+        surface_leaves(&mut core, true);
+        surface_leaves(&mut core, false);
+        // Nothing to wait for: the browser never paused and owes no paint.
+        core.service(Instant::now(), None, 0).expect("service");
+        assert!(
+            compose(&mut core, &gpu, 0, &returned).is_some(),
+            "the returned surface shows the last paint at once"
+        );
+    }
+    let colour = centre(&gpu, &returned);
+    assert!(near(colour, BACKGROUND), "back at once: {colour:?}");
+
+    surface_leaves(&mut source.lock(), true);
+    for _ in 0..400 {
+        source
+            .lock()
+            .service(Instant::now(), None, 0)
+            .expect("service");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    surface_leaves(&mut source.lock(), false);
+    let returned = output(&gpu, size);
+    until(&source, "the surface is back after a pause", |core| {
+        compose(core, &gpu, 0, &returned).is_some()
+    });
+    let colour = centre(&gpu, &returned);
+    assert!(near(colour, BACKGROUND), "back after a pause: {colour:?}");
+    source.leave(0).expect("the source retires");
+    let completion = source.take_completion().expect("completion");
+    assert!(completion.result.is_ok(), "{:?}", completion.result.err());
 }
 
 #[cfg(all(feature = "bench", target_os = "linux"))]

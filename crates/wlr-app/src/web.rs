@@ -1372,12 +1372,10 @@ impl WebPlayback {
         Ok(())
     }
 
-    pub(crate) fn set_desktop_paused(&mut self, paused: bool) -> Result<()> {
+    /// The next [`Self::update`] tells the browser; a pause taken back before
+    /// it never reaches the page, whose staged paint may be its only one.
+    pub(crate) fn set_desktop_paused(&mut self, paused: bool) {
         self.desktop.set(paused);
-        if paused {
-            self.discard_staged_pages()?;
-        }
-        Ok(())
     }
     /// Whether `page` may present: the browser confirmed its activity after a
     /// resume.

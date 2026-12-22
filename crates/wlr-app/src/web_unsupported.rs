@@ -262,7 +262,7 @@ impl WebPlayback {
         let _ = snapshot;
         match self.0 {}
     }
-    pub(crate) fn set_desktop_paused(&mut self, paused: bool) -> Result<()> {
+    pub(crate) fn set_desktop_paused(&mut self, paused: bool) {
         let _ = paused;
         match self.0 {}
     }
