@@ -33,8 +33,8 @@
    | Дистрибутив | Пакеты |
    |---|---|
    | Arch, CachyOS, EndeavourOS, Manjaro | `vulkan-icd-loader`, драйвер Vulkan (`vulkan-intel`, `vulkan-radeon` или `nvidia-utils`), `ffmpeg`, `bubblewrap`, `libpulse` (пакет из AUR подтягивает их сам) |
-   | Debian, Ubuntu | `libvulkan1`, `mesa-vulkan-drivers` (или драйвер NVIDIA), `ffmpeg`, `bubblewrap`, `libpulse0` |
-   | Fedora | `vulkan-loader`, `mesa-vulkan-drivers` (или драйвер NVIDIA), `ffmpeg-free` с `openh264` для H.264 или `ffmpeg` из RPM Fusion ещё и для HEVC, `bubblewrap`, `pulseaudio-libs` |
+   | Debian, Ubuntu | `libvulkan1`, `mesa-vulkan-drivers` (или драйвер NVIDIA), `ffmpeg`, `bubblewrap`, `libpulse0`, `bzip2` |
+   | Fedora | `vulkan-loader`, `mesa-vulkan-drivers` (или драйвер NVIDIA), `ffmpeg-free` с `openh264` для H.264 или `ffmpeg` из RPM Fusion ещё и для HEVC, `bubblewrap`, `pulseaudio-libs`, `bzip2` |
 
    Wallarium ищет `ffmpeg`, `ffprobe` и `bwrap` только в системных каталогах (`/usr/bin` и
    подобных), и владельцем файлов должен быть root. Копия в домашнем каталоге не используется.
@@ -99,6 +99,10 @@ sudo dnf install ./wallarium*.rpm     # Fedora
   sudo dnf swap ffmpeg-free ffmpeg --allowerasing
   ```
 
+**В GNOME** до первого запуска сделайте ещё один шаг, иначе обои не появятся: выйдите из сеанса и войдите
+снова, чтобы GNOME нашёл расширение Wallarium, и включите его командой
+`gnome-extensions enable wallarium@wallarium.github.io` ([подробнее о GNOME](#gnome)).
+
 Дальше — [Первый запуск](#первый-запуск).
 
 ## Архив релиза (Ubuntu, Debian, Fedora, Arch)
@@ -125,8 +129,8 @@ cd wallarium-0.1.0-x86_64-linux
 ```
 
 Установщик работает в домашнем каталоге без прав root. Для установки требуется абсолютный
-`XDG_RUNTIME_DIR`. Сначала установщик проверяет системные зависимости и перечисляет всё,
-чего не хватает, а затем:
+`XDG_RUNTIME_DIR`. Ему нужен `python3`, а для браузерной среды — `bzip2` и `curl` или `wget`. Сначала
+установщик проверяет их и остальные системные зависимости и перечисляет всё, чего не хватает, а затем:
 
 - скачивает браузерную среду CEF 135.0.17 для веб-обоев (около 370 МБ), проверяет её SHA-256 и
   распаковывает в `~/.local/share/wallarium/runtime/` (пропустить — `--no-cef`);
@@ -140,6 +144,12 @@ cd wallarium-0.1.0-x86_64-linux
 - создаёт ссылки на `wallarium`, `wallarium-picker` и `wallarium-tray` в `~/.local/bin`;
 - в сеансе Wayland запускает службу и трей (`--no-start` это пропускает;
   `--niri-autostart` также добавляет трей в конфигурацию niri).
+
+Если обои, которые стояли раньше, не могут запуститься (их папка удалена или веб-обои недоступны),
+установка всё равно доводится до конца, а в конце названы монитор и причина.
+
+**В GNOME** после первой установки выйдите из сеанса и войдите снова, затем включите расширение командой
+`gnome-extensions enable wallarium@wallarium.github.io` ([подробнее о GNOME](#gnome)).
 
 `./install.sh --help` перечисляет все параметры. Убедитесь, что `~/.local/bin` есть в `PATH`,
 или вызывайте запускатель по полному пути.
@@ -329,7 +339,8 @@ Plasma рисует на рабочем столе свою картинку, з
 обоев **Wallarium** (его добавляют установщик и пакеты; сделайте это один раз для каждого монитора и каждой
 комнаты). При первом выборе этого типа окно настроек рабочего стола закроется само, выбор
 сохраняется. При любом другом типе обои закрывают значки, и окно выбора говорит об этом на странице
-мониторов. Пока Wallarium не запущен, рабочий стол с типом Wallarium чёрный. Перед удалением
+мониторов. Если обои при этом реагируют на мышь, они забирают и правый щелчок: меню рабочего стола не
+открывается. Тогда выберите тип в **«Параметры системы» → «Обои»**. Пока Wallarium не запущен, рабочий стол с типом Wallarium чёрный. Перед удалением
 Wallarium выберите другой тип.
 
 ### GNOME
@@ -347,8 +358,8 @@ Wallarium выберите другой тип.
 
 1. Один раз выйдите из сеанса и войдите снова: новые расширения GNOME находит только при входе. То
    же нужно после обновления, которое меняет расширение.
-2. Включите его в приложении «Расширения» или командой
-   `gnome-extensions enable wallarium@wallarium.github.io`.
+2. Включите его в терминале командой `gnome-extensions enable wallarium@wallarium.github.io` или в
+   приложении «Расширения», если оно есть (в Ubuntu по умолчанию его нет).
 3. Запустите службу командой `wallarium-session start` и выберите обои.
 4. Чтобы служба стартовала вместе с сеансом, создайте
    `~/.config/autostart/wallarium-gnome.desktop` (замените `/home/you`; у пакетов AUR, deb и rpm путь —
@@ -362,6 +373,11 @@ Wallarium выберите другой тип.
    OnlyShowIn=GNOME;
    NoDisplay=true
    ```
+
+5. Если нужен значок в трее, создайте рядом `wallarium-gnome-tray.desktop` с теми же строками,
+   `Name=Wallarium tray` и `Exec=/home/you/.local/bin/wallarium-tray --wait-for-host 30` (у пакетов —
+   `/usr/bin/wallarium-tray`). GNOME показывает значки в трее только с расширением «AppIndicator and
+   KStatusNotifierItem Support»; в Ubuntu оно включено сразу.
 
 Значки рабочего стола остаются над обоями. Если они включены, как в Ubuntu, обои не реагируют на
 мышь. Без значков реагируют, но тогда обои, которым нужна мышь, забирают и правый щелчок: меню
