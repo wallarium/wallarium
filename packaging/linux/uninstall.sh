@@ -14,7 +14,7 @@ usage() {
 	cat <<'EOF'
 Usage: ./uninstall.sh [options]
 
-Stops the Wallarium service and removes the installed releases, the launcher,
+Stops the Wallarium service and the tray and removes the installed releases, the launcher,
 the user unit, menu entries, icons and the browser runtime. Settings, saved
 wallpaper choices and caches stay unless --purge is given.
 
@@ -136,5 +136,5 @@ else
 	rmdir "$data_home/wallarium" 2>/dev/null || true
 	say "kept settings and saved state (~/.config/wallarium, ~/.local/state/wallarium); --purge removes them"
 fi
-say "a running picker or tray is not stopped; quit it from its menu"
+say "a running picker is not stopped; close its window"
 say "Wallarium removed."

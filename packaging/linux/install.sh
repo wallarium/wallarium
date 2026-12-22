@@ -328,19 +328,15 @@ install_release() {
 	say "unpacked release $release_id: $release"
 }
 
-# The release directory the installed launcher runs, if any.
-launcher_release() {
-	[ -f "$launcher" ] || return 0
-	engine=$(sed -n "s/^engine='\(.*\)'$/\1/p" "$launcher")
-	case $engine in */bin/wallarium) printf '%s\n' "${engine%/bin/wallarium}" ;; esac
-}
-
 # ---------------------------------------------------------------- steps
 
 [ "$with_cef" = 0 ] || install_cef
 install_release
 own_dir "$bin_dir"
-previous=$(launcher_release)
+# The last release whose installation reached its end, as gui-install recorded it: the one to go back
+# to. The launcher may name a later release that never came up.
+completed=$("$python" -I -c 'import json, sys; print(json.load(open(sys.argv[1]))["release"])' \
+	"$data_home/wallarium/gui-install.json" 2>/dev/null || true)
 installer=$release/share/installer/package.py
 
 engine_start=$start
@@ -373,15 +369,8 @@ set -- engine-install --release-dir "$release"
 [ "$with_cef" = 0 ] || set -- "$@" --cef-runtime "$cef_dir"
 [ "$engine_start" = 0 ] || set -- "$@" --start
 if ! "$python" -I -B "$installer" "$@" 2>"$work/engine.err"; then
-	if [ "$previous" = "$release" ] && grep -q 'is already the installed release' "$work/engine.err"; then
-		say "engine: release $release_id is already installed"
-		if [ "$engine_start" = 1 ] && ! "$sysctl" --user is-active --quiet "$UNIT"; then
-			"$sysctl" --user start "$UNIT" || die "systemctl --user start $UNIT failed; see journalctl --user -u $UNIT -b"
-		fi
-	else
-		cat "$work/engine.err" >&2
-		die "engine-install failed"
-	fi
+	cat "$work/engine.err" >&2
+	die "engine-install failed"
 fi
 
 set -- gui-install --release-dir "$release"
@@ -415,13 +404,16 @@ if command -v gnome-shell >/dev/null 2>&1; then
 	fi
 fi
 
-# Keep this release and the one it replaced.
-for dir in "$releases"/*; do
-	{ [ -d "$dir" ] && [ -f "$dir/release-info.json" ]; } || continue
-	{ [ "$dir" = "$release" ] || [ "$dir" = "$previous" ]; } && continue
-	rm -rf "$dir"
-	say "removed old release $dir"
-done
+# Keep this release and the last one installed completely before it. Without a record of that one, or
+# when this release is installed again, it is not known which of the others to keep: all of them stay.
+if [ -n "$completed" ] && [ "$completed" != "$release" ] && [ -f "$completed/release-info.json" ]; then
+	for dir in "$releases"/*; do
+		{ [ -d "$dir" ] && [ -f "$dir/release-info.json" ]; } || continue
+		{ [ "$dir" = "$release" ] || [ "$dir" = "$completed" ]; } && continue
+		rm -rf "$dir"
+		say "removed old release $dir"
+	done
+fi
 
 say ""
 say "Wallarium $release_id installed:"
@@ -448,4 +440,9 @@ if [ -n "$gnome" ]; then
 fi
 say "Choose wallpapers in Wallarium from the applications menu (wallarium-picker)."
 say "Remove: ./uninstall.sh"
+# Wallpapers that are not shown, with what to do; the installation itself is complete.
+if [ -s "$work/engine.err" ]; then
+	cat "$work/engine.err" >&2
+	[ -z "$notes" ] || printf 'The system check before the installation found:%s\n' "$notes" >&2
+fi
 case ":$PATH:" in *":$bin_dir:"*) ;; *) warn "$bin_dir is not in PATH; add it to run wallarium-session, wallarium-picker and wallarium-tray by name" ;; esac

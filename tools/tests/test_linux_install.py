@@ -145,6 +145,48 @@ class LinuxInstall(unittest.TestCase):
         self.assertEqual(purged.returncode, 0, purged.stdout + purged.stderr)
         self.assertFalse((self.home / ".config/wallarium").exists())
 
+    def release_copies(self, *names):
+        """Unpack this release under other names; the release directory."""
+        releases = self.home / ".local/opt/wallarium/releases"
+        for name in names:
+            shutil.copytree(releases / self.release_id, releases / name)
+        return releases
+
+    def completed(self, name):
+        """Record `name` as the last completely installed release."""
+        record = self.home / ".local/share/wallarium/gui-install.json"
+        value = json.loads(record.read_text())
+        value["release"] = str(self.home / ".local/opt/wallarium/releases" / name)
+        record.write_text(json.dumps(value))
+
+    def launch(self, name):
+        launcher = self.home / ".local/bin/wallarium-session"
+        launcher.write_text(launcher.read_text().replace(self.release_id, name))
+
+    def test_the_last_completely_installed_release_is_kept_over_later_broken_ones(self):
+        self.assertEqual(self.install().returncode, 0)
+        releases = self.release_copies("0.0.0-works", "0.0.0-broken", "0.0.0-broken-too")
+        # Both broken releases switched the launcher, but their installation did not reach its end.
+        self.completed("0.0.0-works")
+        self.launch("0.0.0-broken-too")
+        for _ in range(2):  # Installing again removes nothing more.
+            done = self.install()
+            self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+            self.assertEqual({path.name for path in releases.iterdir()}, {self.release_id, "0.0.0-works"})
+
+    def test_without_a_record_of_a_complete_installation_no_release_is_removed(self):
+        self.assertEqual(self.install().returncode, 0)
+        record = self.home / ".local/share/wallarium/gui-install.json"
+        releases = self.release_copies("0.0.0-a", "0.0.0-b")
+        for lost in ("record", "release"):
+            with self.subTest(lost=lost):
+                self.completed("0.0.0-gone")
+                self.launch("0.0.0-b")
+                if lost == "record":
+                    record.unlink()
+                self.assertEqual(self.install().returncode, 0)
+                self.assertEqual({path.name for path in releases.iterdir()}, {self.release_id, "0.0.0-a", "0.0.0-b"})
+
     def test_the_installation_is_writable_only_by_its_owner_under_umask_002(self):
         def writable():
             top = self.home / ".local"
