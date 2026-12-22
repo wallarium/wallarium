@@ -385,7 +385,7 @@ impl DmabufInput {
         self.pending.retain(|surface| !surface.completed());
     }
 
-    pub(super) fn retain(&mut self, queue: &wgpu::Queue, keep: Box<dyn Send>) {
+    pub(super) fn retain(&mut self, queue: &crate::GpuQueue, keep: Box<dyn Send>) {
         debug_assert!(self.pending.len() < MAX_PENDING);
         let surface = Arc::new(SurfaceHold::new(keep));
         let completion = Arc::clone(&surface);

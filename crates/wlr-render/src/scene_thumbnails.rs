@@ -62,7 +62,7 @@ impl Slot {
     fn set(
         &mut self,
         device: &wgpu::Device,
-        queue: &wgpu::Queue,
+        queue: &crate::GpuQueue,
         uploads: &SourceUploadCounter,
         image: Option<MediaThumbnail<'_>>,
     ) -> bool {
@@ -120,7 +120,7 @@ impl Slot {
 #[derive(Debug)]
 pub(super) struct Thumbnails {
     pub(super) device: wgpu::Device,
-    pub(super) queue: wgpu::Queue,
+    pub(super) queue: crate::GpuQueue,
     slots: [Slot; 2],
     pub(super) uploads: SourceUploadCounter,
 }
