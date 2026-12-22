@@ -14,27 +14,15 @@ WallpaperItem {
         return view && "screenToFollow" in view ? view : null;
     }
 
-    // The view this item made transparent. An item on its way out has no
-    // window any more, so the view is kept to give its colour back.
-    property var clearedView: null
-
-    function clear(view) {
-        if (clearedView) {
-            // The colour DesktopView starts with.
-            clearedView.color = "black";
-        }
-        clearedView = view;
-        if (view) {
-            view.color = "transparent";
-        }
-    }
-
+    // The colour is never given back. One view serves the desktops of all
+    // activities, so an item on its way out may belong to another one than
+    // the desktop shown now. Under any other type it makes no difference: with
+    // nothing below, what that type leaves unpainted is black either way.
     onDesktopViewChanged: {
         if (desktopView) {
-            clear(desktopView);
+            desktopView.color = "transparent";
         }
     }
-    Component.onDestruction: clear(null)
 
     Loader {
         source: "Announce.qml"
