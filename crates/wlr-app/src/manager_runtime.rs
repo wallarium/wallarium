@@ -6226,6 +6226,7 @@ impl Server {
                 worker.stage = Stage::Waiting;
                 worker.deadline = None;
                 worker.preflight = preflight(event)?;
+                self.state.shown_connection(name, false);
             }
             Some("preparing-source") => {
                 worker.stage = Stage::Preparing;
@@ -6235,6 +6236,7 @@ impl Server {
                 worker.sequence = event["sequence"]
                     .as_u64()
                     .context("active worker generation missing")?;
+                self.state.shown_connection(name, true);
                 worker.stage = Stage::Preparing;
                 worker
                     .deadline

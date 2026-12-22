@@ -447,6 +447,43 @@ fn an_absent_output_is_not_merged() {
     assert!(shows(server, "A"));
 }
 
+/// The monitor of a running separate process goes away and B gets A's
+/// wallpaper: B is absent for the plan like any other gone output. It used to
+/// stay `Present`, and the merge waited for its frame until the timeout.
+#[test]
+fn an_output_unplugged_under_its_own_process_is_not_merged() {
+    runtime::assume_candidate_starts(true);
+    let mut fixture = fixture();
+    let a = fixture.assignment("A");
+    let other = fixture.assignment("B");
+    running(&mut fixture, &[a.clone(), other]);
+    let (worker, mut peer) = fixture.cpu_worker("B");
+    let (request, sequence) = (worker.ticket.request, worker.sequence + 1);
+    fixture.server.active.insert("B".into(), worker);
+    let (next, _next_peer) = fixture.cpu_worker("B");
+    runtime::hand_in_output_candidate(next);
+    let server = &mut fixture.server;
+    let mut report = |server: &mut Server, event: Value| {
+        crate::manager_runtime::send(&mut peer, &event).unwrap();
+        server.poll().unwrap();
+    };
+    let waiting =
+        json!({"event":"waiting-for-output","request":request,"preflight":"output went away"});
+    report(server, waiting.clone());
+    assert!(server.output_absent("B"));
+    report(
+        server,
+        json!({"event":"configuring","request":request,"sequence":sequence}),
+    );
+    assert!(!server.output_absent("B"), "the monitor is back");
+    report(server, waiting);
+
+    apply(server, Some("B"), &[on(&a, "B")]).expect("accepted");
+    assert!(groups(server).is_empty(), "B is not merged");
+    assert!(runtime::starts().is_empty(), "no candidate next to A");
+    assert!(shows(server, "A"));
+}
+
 /// An output a merge candidate joins from another process counts as
 /// connected even before any root bound it (`Unknown` since the start):
 /// the candidate does not give way for it (decision

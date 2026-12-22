@@ -392,6 +392,22 @@ impl Manager {
         Ok(pending.ticket)
     }
 
+    /// The process that shows `name` reported that its output went away or came
+    /// back. Next to another ticket it says nothing new: that ticket's own
+    /// process owns the connection.
+    pub(crate) fn shown_connection(&mut self, name: &str, connected: bool) {
+        if let Some(output) = self.outputs.get_mut(name)
+            && output.pending.is_none()
+            && output.candidate.is_none()
+        {
+            output.connection = if connected {
+                Connection::Present
+            } else {
+                Connection::Absent
+            };
+        }
+    }
+
     /// Only the concrete owner can attest that all failed owned scopes retired.
     pub fn recovered(&mut self, name: &str) -> Result<()> {
         let output = self.outputs.get_mut(name).context("unknown output")?;
