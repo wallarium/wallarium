@@ -63,6 +63,29 @@ class LinuxInstall(unittest.TestCase):
     def install(self, *arguments):
         return self.run_script("install.sh", "--no-cef", "--no-start", "--skip-checks", *arguments)
 
+    def test_leftovers_of_a_killed_installer_are_removed(self):
+        data = self.home / ".local/share/wallarium"
+        ended = subprocess.Popen(["/bin/true"])
+        ended.wait()
+        for run in (self.install, lambda: self.run_script("uninstall.sh")):
+            data.mkdir(parents=True, exist_ok=True)
+            killed = data / f".install.{ended.pid}.AbC123"
+            (killed / "cef").mkdir(parents=True)
+            living = data / f".install.{os.getpid()}.AbC123"
+            other = [data / ".install.notes.AbC123", data / f".install.{ended.pid}", living]
+            for path in other:
+                path.mkdir(exist_ok=True)
+            link = data / f".install.{ended.pid}.Link00"
+            target = self.home / "kept"
+            target.mkdir(exist_ok=True)
+            if not link.is_symlink():
+                link.symlink_to(target)
+            done = run()
+            self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+            self.assertFalse(killed.exists())
+            for path in (*other, link, target):
+                self.assertTrue(path.exists(), path)
+
     def test_install_reinstall_and_uninstall(self):
         done = self.install()
         self.assertEqual(done.returncode, 0, done.stdout + done.stderr)

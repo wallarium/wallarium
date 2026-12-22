@@ -69,7 +69,7 @@ cef_dir=$data_home/wallarium/runtime/cef135-$CEF_VERSION
 bin_dir=$HOME/.local/bin
 launcher=$bin_dir/wallarium-session
 
-[ -f "$here/release-info.json" ] && [ -d "$here/bin" ] && [ -f "$here/share/installer/package.py" ] ||
+[ -f "$here/release-info.json" ] && [ -d "$here/bin" ] && [ -f "$here/share/installer/package.py" ] && [ -f "$here/share/installer/leftovers.sh" ] ||
 	die "run install.sh from the unpacked wallarium archive ($here has no release-info.json, bin/ or share/installer/)"
 release_id=$(sed -n 's/^  "release": "\([A-Za-z0-9][A-Za-z0-9._+-]*\)",\{0,1\}$/\1/p' "$here/release-info.json")
 [ -n "$release_id" ] || die "$here/release-info.json has no release id"
@@ -175,7 +175,10 @@ trap 'exit 130' INT TERM
 # often a tmpfs of half the memory with a quota per user.
 mkdir -p "$data_home/wallarium"
 chmod 0700 "$data_home/wallarium"
-work=$(mktemp -d "${TMPDIR:-$data_home/wallarium}/.install.XXXXXX")
+# shellcheck source=packaging/linux/leftovers.sh
+. "$here/share/installer/leftovers.sh"
+remove_leftovers "$data_home/wallarium"
+work=$(mktemp -d "$data_home/wallarium/.install.$$.XXXXXX")
 
 # ---------------------------------------------------------------- CEF
 

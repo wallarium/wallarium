@@ -173,6 +173,7 @@ def payload(target_dir, checkout, staging, strip, allow_missing_notices, err, en
     rows["share/xdg/wallarium.desktop"] = (os.path.join(checkout, "dist/xdg/wallarium.desktop"), 0o644)
     for name in ("package.py", "package_engine.py"):
         rows["share/installer/" + name] = (os.path.join(checkout, "tools", name), 0o644)
+    rows["share/installer/leftovers.sh"] = (os.path.join(checkout, "packaging/linux/leftovers.sh"), 0o644)
     for name in ("install.sh", "uninstall.sh"):
         rows[name] = (os.path.join(checkout, "packaging/linux", name), 0o755)
     for name in NOTICES:
