@@ -32,7 +32,7 @@ on Steam, straight from your Steam library, and comes with a picker window and a
   by default and no access to your files. Shaders and scripts from scenes are compiled and run in
   separate sandboxed processes.
 
-> Wallarium 0.0.4 is an early public release. It runs every day on its developer's desktop, but
+> Wallarium 0.1.0 is an early public release. It runs every day on its developer's desktop, but
 > expect rough edges: see [Known limitations](#known-limitations).
 
 ## Supported systems
@@ -120,8 +120,8 @@ cd wallarium/packaging/aur/wallarium-bin && makepkg -si   # prebuilt release
 Ubuntu, web wallpapers then need [one more step](docs/user/install.md#web-wallpapers-on-ubuntu).
 
 ```sh
-tar --zstd -xf wallarium-0.0.4-x86_64-linux.tar.zst
-cd wallarium-0.0.4-x86_64-linux
+tar --zstd -xf wallarium-0.1.0-x86_64-linux.tar.zst
+cd wallarium-0.1.0-x86_64-linux
 ./install.sh
 ```
 

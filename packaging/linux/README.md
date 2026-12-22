@@ -11,9 +11,9 @@
 `wallarium-<версия>-x86_64-linux.tar.zst` и файл `.sha256` рядом с ним:
 
 ```sh
-sha256sum -c wallarium-0.0.4-x86_64-linux.tar.zst.sha256
-tar --zstd -xf wallarium-0.0.4-x86_64-linux.tar.zst
-cd wallarium-0.0.4-x86_64-linux
+sha256sum -c wallarium-0.1.0-x86_64-linux.tar.zst.sha256
+tar --zstd -xf wallarium-0.1.0-x86_64-linux.tar.zst
+cd wallarium-0.1.0-x86_64-linux
 ./install.sh
 ```
 
@@ -83,7 +83,7 @@ glibc 2.39 или новее, python3 (сам установщик), загру�
 
 ```sh
 tools/heavy.sh --exclusive packaging/linux/build-archive.sh
-tools/package.py aur-bin-update --archive dist-out/wallarium-0.0.4-x86_64-linux.tar.zst
+tools/package.py aur-bin-update --archive dist-out/wallarium-0.1.0-x86_64-linux.tar.zst
 ```
 
 `build-archive.sh` собирает бинари в контейнере Ubuntu 24.04 (`build/Containerfile`). Закреплено всё, от
@@ -112,12 +112,12 @@ tools/package.py aur-bin-update --archive dist-out/wallarium-0.0.4-x86_64-linux.
 ## Пакеты deb и rpm
 
 Собираются из готового архива (рядом лежит его `.sha256`), код второй раз не компилируется; для второй
-команды нужен только `podman`. Архив должен быть собран `build-archive.sh`: опубликованный архив 0.0.4 собран
-на Arch, и из него пакеты не получаются.
+команды нужен только `podman`. Архив должен быть собран `build-archive.sh`: выпуски до
+0.1.0 собраны на Arch, и из них пакеты не получаются.
 
 ```sh
 tools/heavy.sh --exclusive packaging/linux/build-archive.sh
-tools/heavy.sh packaging/linux/build-packages.sh --archive dist-out/wallarium-0.0.4-x86_64-linux.tar.zst
+tools/heavy.sh packaging/linux/build-packages.sh --archive dist-out/wallarium-0.1.0-x86_64-linux.tar.zst
 ```
 
 Рядом с архивом появляются `wallarium` и `wallarium-cef135` в `.deb` и `.rpm`, у каждого — `.sha256`; их

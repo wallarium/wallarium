@@ -62,11 +62,6 @@ Continue with [First run](#first-run).
 
 ## Packages for Ubuntu, Debian and Fedora
 
-> Version 0.0.4 has no deb or rpm files; they come with the next release. They cannot be made from the
-> published 0.0.4 archive either, because its programs start only on Arch. To have packages now, first
-> build an archive from the sources and then the packages from it:
-> [both commands](../../packaging/linux/README.md#пакеты-deb-и-rpm) (that page is in Russian).
-
 The [releases page](https://github.com/wallarium/wallarium/releases/latest) has two packages for each
 family, for x86-64 only:
 
@@ -114,21 +109,17 @@ prints your version; the installer checks it too. It does not run on Debian 12, 
 musl distributions such as Alpine; on older glibc systems
 [build from source](../../README.md#building-from-source).
 
-> **Version 0.0.4 is an exception.** Its archive was built on Arch and needs glibc 2.44, so it does
-> not start on Ubuntu, Debian or Fedora. The requirement above holds for later releases. Until
-> then, build from source there.
-
 Hardware video decoding uses the FFmpeg libraries of your distribution: FFmpeg 6, 7, 8 and 9 are
 supported, and the `ffmpeg` package brings them. With another FFmpeg version videos still play,
 decoded on the CPU.
 
-Download `wallarium-0.0.4-x86_64-linux.tar.zst` and the `.sha256` file next to it from the
+Download `wallarium-0.1.0-x86_64-linux.tar.zst` and the `.sha256` file next to it from the
 [releases page](https://github.com/wallarium/wallarium/releases/latest). Then:
 
 ```sh
-sha256sum -c wallarium-0.0.4-x86_64-linux.tar.zst.sha256
-tar --zstd -xf wallarium-0.0.4-x86_64-linux.tar.zst
-cd wallarium-0.0.4-x86_64-linux
+sha256sum -c wallarium-0.1.0-x86_64-linux.tar.zst.sha256
+tar --zstd -xf wallarium-0.1.0-x86_64-linux.tar.zst
+cd wallarium-0.1.0-x86_64-linux
 ./install.sh
 ```
 

@@ -98,7 +98,7 @@ manager он не заменяет (второй manager не уводит кл�
 Manager:
 
 ```json
-{"hello":{"protocol":3,"server":"wallarium/0.0.4",
+{"hello":{"protocol":3,"server":"wallarium/0.1.0",
   "capabilities":["status","subscribe","list-outputs","inspect","set-assignment","remove-assignment"]}}
 ```
 
