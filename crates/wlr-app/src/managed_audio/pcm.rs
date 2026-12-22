@@ -68,8 +68,8 @@ pub(crate) struct CarriedLayers {
     at: u64,
 }
 
-/// CPU test input and view only.
-#[cfg(test)]
+/// CPU test input and view only, for the parking tests.
+#[cfg(all(test, target_os = "linux"))]
 impl CarriedLayers {
     /// A layer that a script started `starts` times before the layers attached.
     pub(crate) fn test_started(layer: u64, starts: u32) -> Self {

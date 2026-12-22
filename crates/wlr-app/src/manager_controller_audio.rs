@@ -508,7 +508,7 @@ impl Slot {
     pub(super) fn test_set_cut_deadline(&mut self, deadline: Instant) {
         self.critical_deadline = Some(deadline);
     }
-    #[cfg(all(test, target_os = "linux"))]
+    #[cfg(test)]
     pub(super) fn test_actor_retired(&mut self) {
         self.output.cpu_retirement(None);
     }
