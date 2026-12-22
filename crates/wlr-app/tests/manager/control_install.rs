@@ -249,6 +249,43 @@ fn shared_process_change_needs_and_gets_the_installation_workers() {
     );
 }
 
+/// GNOME older than 49 has no window tags: the request is refused with the
+/// reason and starts no process (decision
+/// `platform/gnome-desktop-window-and-extension`).
+#[cfg(target_os = "linux")]
+#[test]
+fn a_gnome_that_cannot_show_a_background_refuses_the_request() {
+    use super::super::desktop_signals::{Compositor, Environment, Signals};
+
+    let mut fixture = Fixture::new();
+    fixture.server.engine = recording_engine(&fixture.root);
+    let mut environment = Environment::none();
+    environment.compositor = Some(Compositor::from(wlr_platform::CompositorDetection {
+        profile: wlr_platform::CompositorProfile::Mutter,
+        source: wlr_platform::ProfileSource::Registry,
+        probe_error: None,
+        foreign_toplevel: false,
+        window_tags: Some(false),
+        lock_notify: false,
+    }));
+    fixture.server.signals = Signals::new(environment);
+    let assignment = wire(&fixture.assignment("DP-1"));
+    let harness = serve(&mut fixture, ControlQueue::MANAGER, no_outputs());
+    let client = harness.client();
+    let error = refused(client.request(Request::set_assignment(assignment).unwrap()));
+    assert_eq!(error.code, ErrorCode::DesktopUnsupported, "{error:?}");
+    assert!(error.message.contains("GNOME 49 or newer"), "{error:?}");
+    fixture.server = harness.finish();
+    assert!(
+        fs::read_dir(&fixture.root).unwrap().all(|entry| !entry
+            .unwrap()
+            .file_name()
+            .to_string_lossy()
+            .starts_with("bootstrap-")),
+        "a refused request starts no worker"
+    );
+}
+
 /// An unavailable kind is a clear refusal and a status entry, never a worker
 /// that fails on its own (decision `packaging/untrusted-path-type-unavailable`).
 #[test]

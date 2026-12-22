@@ -55,13 +55,44 @@ class LinuxInstall(unittest.TestCase):
         self.systemctl.chmod(0o755)
 
     def run_script(self, name, *arguments, **environ):
-        env = {"HOME": str(self.home), "PATH": f"{self.stub}:/usr/bin:/bin", "TMPDIR": str(self.dir),
+        env = {"HOME": str(self.home), "PATH": f"{self.stub}:/usr/bin:/bin",
                "XDG_RUNTIME_DIR": str(self.runtime), **environ}
         return subprocess.run(["/bin/sh", str(self.archive / name), *arguments, "--systemctl", str(self.systemctl)],
                               env=env, capture_output=True, text=True, timeout=120, check=False)
 
     def install(self, *arguments):
         return self.run_script("install.sh", "--no-cef", "--no-start", "--skip-checks", *arguments)
+
+    def test_leftovers_of_a_killed_installer_are_removed(self):
+        data = self.home / ".local/share/wallarium"
+        ended = subprocess.Popen(["/bin/true"])
+        ended.wait()
+        for run in (self.install, lambda: self.run_script("uninstall.sh")):
+            data.mkdir(parents=True, exist_ok=True)
+            killed = data / f".install.{ended.pid}.AbC123"
+            (killed / "cef").mkdir(parents=True)
+            living = data / f".install.{os.getpid()}.AbC123"
+            other = [data / ".install.notes.AbC123", data / f".install.{ended.pid}", living]
+            for path in other:
+                path.mkdir(exist_ok=True)
+            link = data / f".install.{ended.pid}.Link00"
+            target = self.home / "kept"
+            target.mkdir(exist_ok=True)
+            if not link.is_symlink():
+                link.symlink_to(target)
+            done = run()
+            self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+            self.assertFalse(killed.exists())
+            for path in (*other, link, target):
+                self.assertTrue(path.exists(), path)
+
+    def test_uninstall_removes_a_half_copied_browser_runtime(self):
+        self.assertEqual(self.install().returncode, 0)
+        runtime = self.home / ".local/share/wallarium/runtime"
+        (runtime / "cef135-135.0.17.partial/locales").mkdir(parents=True)
+        gone = self.run_script("uninstall.sh")
+        self.assertEqual(gone.returncode, 0, gone.stdout + gone.stderr)
+        self.assertFalse(runtime.exists())
 
     def test_install_reinstall_and_uninstall(self):
         done = self.install()
@@ -73,6 +104,8 @@ class LinuxInstall(unittest.TestCase):
         self.assertTrue((self.home / ".config/systemd/user/wallarium.service").is_file())
         record = json.loads((self.home / ".local/share/wallarium/install.json").read_text())
         self.assertEqual(record["engine"], f"{release_dir}/bin/wallarium")
+        # The work directory was in the data directory, never in a small /tmp, and is gone.
+        self.assertEqual(list((self.home / ".local/share/wallarium").glob(".install.*")), [])
         self.assertEqual(set(record["workers"]), {"shader", "script", "cef_helper", "video_hwdec"})
         self.assertTrue(all(path.startswith(str(release_dir) + "/") for path in record["workers"].values()))
         self.assertNotIn("cef_runtime", record)
@@ -168,6 +201,23 @@ class LinuxInstall(unittest.TestCase):
             with self.subTest(options=options):
                 done = self.run_script("install.sh", "--no-start", *options, WLR_TOOL_BWRAP=str(self.stub / "absent"))
                 self.assertEqual("package bubblewrap" in done.stderr, required, done.stderr)
+
+    def test_the_gnome_extension_goes_only_where_gnome_shell_is(self):
+        extension = self.home / ".local/share/gnome-shell/extensions/wallarium@wallarium.github.io"
+        (self.stub / "gnome-shell").write_text("#!/bin/sh\nexit 1\n")
+        (self.stub / "gnome-shell").chmod(0o755)
+        done = self.install()
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        self.assertEqual(json.loads((extension / "metadata.json").read_text())["uuid"], extension.name)
+        self.assertIn("log out and in", done.stdout)
+        self.assertIn(f"gnome-extensions enable {extension.name}", done.stdout)
+        # Unchanged files need no new login; a stale file does not survive.
+        self.assertNotIn("log out and in", self.install().stdout)
+        (extension / "old.js").touch()
+        self.assertIn("log out and in", self.install().stdout)
+        self.assertFalse((extension / "old.js").exists())
+        self.assertEqual(self.run_script("uninstall.sh").returncode, 0)
+        self.assertFalse(extension.exists())
 
     def test_a_cef_archive_with_a_wrong_sha256_installs_nothing(self):
         fake = self.dir / "fake-cef.tar.bz2"

@@ -1,12 +1,12 @@
-//! The X11 desktop profile of a monitor (`outputs[].desktop`, decision
+//! The desktop profile of a monitor (`outputs[].desktop`, decision
 //! `platform/desktop-stacking-profile-event`)
 //! turned into what the picker shows: one notice per warning code and a quiet
 //! line naming the desktop manager.
 //!
-//! The profile says where the X11 background window stands relative to the
-//! window of the program that draws desktop icons (nemo-desktop, xfdesktop,
-//! caja) and what that costs. It is absent on Wayland and until the display
-//! process reports it: then nothing is shown. The texts live in
+//! The profile says where the background stands relative to the window of the
+//! program that draws desktop icons (nemo-desktop, xfdesktop, caja on X11,
+//! Plasma under KWin) and what that costs. It is absent on other Wayland
+//! compositors and until it is reported: then nothing is shown. The texts live in
 //! `ui/desktop_warning.slint`; here only the codes are chosen, so the
 //! choice is tested without a display.
 
@@ -96,7 +96,7 @@ impl DesktopView {
     }
 
     /// Slint code of the manager: -1 none, 0 nemo-desktop, 1 xfdesktop,
-    /// 2 caja, 3 unknown program.
+    /// 2 caja, 3 unknown program, 4 Plasma.
     pub fn manager_code(&self) -> i32 {
         match &self.manager {
             None => -1,
@@ -104,6 +104,7 @@ impl DesktopView {
             Some(DesktopManager::Xfdesktop) => 1,
             Some(DesktopManager::Caja) => 2,
             Some(DesktopManager::Unknown) => 3,
+            Some(DesktopManager::Plasma) => 4,
         }
     }
 
@@ -176,6 +177,22 @@ mod tests {
             view.codes,
             "manager=xfdesktop rule=above-manager held=true warnings=desktop-icons-hidden"
         );
+    }
+
+    #[test]
+    fn plasma_with_and_without_our_wallpaper_type() {
+        let opaque = wire(
+            json!({"manager":"plasma","rule":"above-manager","held":true,
+            "warnings":["desktop-icons-hidden"]}),
+        );
+        let view = DesktopView::of(opaque.as_ref()).expect("profile");
+        assert_eq!(view.notices, [Notice::IconsHidden]);
+        assert_eq!((view.manager_code(), view.rule_code()), (4, 1));
+        let through =
+            wire(json!({"manager":"plasma","rule":"below-manager","held":true,"warnings":[]}));
+        let view = DesktopView::of(through.as_ref()).expect("profile");
+        assert!(view.notices.is_empty());
+        assert_eq!((view.manager_code(), view.rule_code()), (4, 0));
     }
 
     #[test]

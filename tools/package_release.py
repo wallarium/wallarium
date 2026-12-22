@@ -24,6 +24,7 @@ from package import PackageError, require  # noqa: E402
 
 CHECKOUT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 TARGET = "x86_64-linux"
+GNOME_EXTENSION = "wallarium@wallarium.github.io"
 BINARIES = (*engine.ENGINE_BINARIES, *engine.GUI_BINARIES)
 NOTICES = ("LICENSE", "THIRD-PARTY-NOTICES.md")
 # Written next to the binaries by tools/crate_licenses.py.
@@ -173,8 +174,12 @@ def payload(target_dir, checkout, staging, strip, allow_missing_notices, err, en
     rows["share/licenses/CEF-bindings-LICENSE.txt"] = (
         os.path.join(checkout, "crates/wlr-web/tools/cef135/CEF-LICENSE.txt"), 0o644)
     rows["share/xdg/wallarium.desktop"] = (os.path.join(checkout, "dist/xdg/wallarium.desktop"), 0o644)
+    for name in ("metadata.json", "extension.js", "layoutFeed.js", "wallpaperWindows.js"):
+        rows[f"share/gnome-shell/extensions/{GNOME_EXTENSION}/{name}"] = (
+            os.path.join(checkout, "dist/gnome", GNOME_EXTENSION, name), 0o644)
     for name in ("package.py", "package_engine.py"):
         rows["share/installer/" + name] = (os.path.join(checkout, "tools", name), 0o644)
+    rows["share/installer/leftovers.sh"] = (os.path.join(checkout, "packaging/linux/leftovers.sh"), 0o644)
     for name in ("install.sh", "uninstall.sh"):
         rows[name] = (os.path.join(checkout, "packaging/linux", name), 0o755)
     notices = {name: os.path.join(checkout, name) for name in NOTICES}

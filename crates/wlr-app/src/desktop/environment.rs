@@ -12,7 +12,10 @@
 use std::{path::PathBuf, time::Duration};
 
 use serde_json::{Value, json};
-use wlr_platform::desktop::{Adapter, LayoutEndpoint, valid_display};
+use wlr_platform::{
+    CompositorProfile, dbus,
+    desktop::{Adapter, IdleSource, LayoutEndpoint, PlasmaEndpoint, valid_display},
+};
 
 /// An X11 session first (no `WAYLAND_DISPLAY`/`WAYLAND_SOCKET`, a
 /// `DISPLAY`: the background is an X11 window, decision `platform/x11-wayland-one-binary-runtime-choice`, so a stale
@@ -83,43 +86,57 @@ fn kwin(set: &dyn Fn(&str) -> Option<std::ffi::OsString>) -> Option<LayoutEndpoi
     if !kde {
         return None;
     }
+    let PlasmaEndpoint { bus, runtime } = kwin_scripts(set)?;
+    Some(LayoutEndpoint::Snapshot(Adapter::KWin { bus, runtime }))
+}
+
+/// What a script in KWin needs: the session bus and the private directory
+/// for the script file.
+fn kwin_scripts(set: &dyn Fn(&str) -> Option<std::ffi::OsString>) -> Option<PlasmaEndpoint> {
     let runtime = PathBuf::from(set("XDG_RUNTIME_DIR")?);
     if !runtime.is_absolute() {
         return None;
     }
-    let bus = session_bus(set)?;
-    Some(LayoutEndpoint::Snapshot(Adapter::KWin {
-        bus,
+    Some(PlasmaEndpoint {
+        bus: dbus::session_bus(set)?,
         runtime: runtime.join(wlr_control::discovery::RUNTIME_DIR_NAME),
-    }))
+    })
 }
 
-/// [`layout_from_vars`], else, on a Wayland display whose compositor
-/// advertises `zwlr_foreign_toplevel_manager_v1` version 2
-/// (`foreign_toplevel`, from the startup registry probe), the
-/// foreign-toplevel adapter (fullscreen only, decision
-/// `platform/wlr-foreign-toplevel-layout`). A compositor IPC always wins:
-/// it also reports occlusion.
+/// KWin's scripting for the wallpaper's place next to Plasma's desktop: by
+/// the compositor `profile`, which also types the wallpaper's surface, never
+/// by the session variables, which may be left over from another session.
+pub(crate) fn plasma(
+    var: impl Fn(&str) -> Option<std::ffi::OsString>,
+    profile: Option<CompositorProfile>,
+) -> Option<PlasmaEndpoint> {
+    if profile != Some(CompositorProfile::KWin) {
+        return None;
+    }
+    kwin_scripts(&|name: &str| var(name).filter(|value| !value.is_empty()))
+}
+
+/// GNOME (`profile` Mutter, from the startup registry probe): the engine's
+/// Shell extension on the session bus, whatever the variables of another
+/// session left behind say. Otherwise [`layout_from_vars`], else, on a Wayland
+/// display whose compositor advertises `zwlr_foreign_toplevel_manager_v1`
+/// version 2 (`foreign_toplevel`, from the same probe), the foreign-toplevel
+/// adapter (fullscreen only, decision `platform/wlr-foreign-toplevel-layout`).
+/// A compositor IPC wins over it: it also reports occlusion.
 pub(crate) fn select_layout(
     var: impl Fn(&str) -> Option<std::ffi::OsString>,
+    profile: Option<CompositorProfile>,
     foreign_toplevel: bool,
 ) -> Option<LayoutEndpoint> {
+    if profile == Some(CompositorProfile::Mutter) {
+        return dbus::session_bus(var).map(|bus| LayoutEndpoint::Snapshot(Adapter::Gnome(bus)));
+    }
     let wayland = ["WAYLAND_DISPLAY", "WAYLAND_SOCKET"]
         .iter()
         .any(|name| var(name).is_some_and(|value| !value.is_empty()));
     layout_from_vars(&var).or_else(|| {
         (wayland && foreign_toplevel).then_some(LayoutEndpoint::Snapshot(Adapter::ForeignToplevel))
     })
-}
-
-/// The session bus socket: the `unix:path=` entry of
-/// `DBUS_SESSION_BUS_ADDRESS`, else `$XDG_RUNTIME_DIR/bus`; `None` unless
-/// absolute.
-fn session_bus(set: &dyn Fn(&str) -> Option<std::ffi::OsString>) -> Option<PathBuf> {
-    set("DBUS_SESSION_BUS_ADDRESS")
-        .and_then(|address| wlr_platform::dbus::bus_path(address.to_str()?))
-        .or_else(|| Some(PathBuf::from(set("XDG_RUNTIME_DIR")?).join("bus")))
-        .filter(|bus| bus.is_absolute())
 }
 
 /// An X11 session (no Wayland display, a valid `DISPLAY`, the rule of
@@ -135,7 +152,26 @@ pub(crate) fn x11_session(
         .into_string()
         .ok()
         .filter(|display| valid_display(display))?;
-    Some((display, session_bus(&set)))
+    Some((display, dbus::session_bus(set)))
+}
+
+/// The idle source: Mutter's own monitor in GNOME (it has no
+/// `ext-idle-notify`), `ext-idle-notify` on any other Wayland display, else
+/// the XSync counter of an X11 session.
+pub(crate) fn select_idle(
+    var: impl Fn(&str) -> Option<std::ffi::OsString>,
+    profile: Option<CompositorProfile>,
+) -> Option<IdleEndpoint> {
+    if let Some((display, _)) = x11_session(&var) {
+        return Some(IdleEndpoint::Desktop(IdleSource::X11(display)));
+    }
+    if profile == Some(CompositorProfile::Mutter) {
+        return dbus::session_bus(&var).map(|bus| IdleEndpoint::Desktop(IdleSource::Mutter(bus)));
+    }
+    ["WAYLAND_DISPLAY", "WAYLAND_SOCKET"]
+        .iter()
+        .any(|name| var(name).is_some_and(|value| !value.is_empty()))
+        .then_some(IdleEndpoint::Wayland)
 }
 
 /// Where idle comes from.
@@ -143,8 +179,20 @@ pub(crate) fn x11_session(
 pub(crate) enum IdleEndpoint {
     /// `ext-idle-notify` on the Wayland display.
     Wayland,
-    /// The XSync `IDLETIME` counter of this X display.
-    X11(String),
+    /// A source of the desktop itself.
+    Desktop(IdleSource),
+}
+
+/// Where the lock comes from on desktops that do not set logind's
+/// `LockedHint`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum LockEndpoint {
+    /// The screensaver of an X11 session, on this session bus socket
+    /// (decision `platform/x11-lock-logind-or-screensaver`).
+    Screensaver(PathBuf),
+    /// `hyprland-lock-notify` on the Wayland display (decision
+    /// `platform/hyprland-lock-notify`).
+    Compositor,
 }
 
 /// What this process can reach on the desktop it runs in, read once at
@@ -154,15 +202,14 @@ pub(crate) enum IdleEndpoint {
 pub(crate) struct Environment {
     /// Compositor layout adapter.
     pub(crate) layout: Option<LayoutEndpoint>,
-    /// A Wayland display to ask for `ext-idle-notify`.
-    pub(crate) wayland: bool,
-    /// The X display of an X11 session, for the XSync idle counter.
-    pub(crate) x11: Option<String>,
+    /// KWin's scripting, when the compositor is KWin.
+    pub(crate) plasma: Option<PlasmaEndpoint>,
+    /// Where the user's idle time comes from.
+    pub(crate) idle: Option<IdleEndpoint>,
     /// The system bus socket and the session whose `LockedHint` is watched.
     pub(crate) system_bus: Option<(PathBuf, String)>,
-    /// The session bus socket of an X11 session, where its screensaver
-    /// announces the lock (decision `platform/x11-lock-logind-or-screensaver`).
-    pub(crate) session_bus: Option<PathBuf>,
+    /// Where the desktop announces the lock besides logind.
+    pub(crate) desktop_lock: Option<LockEndpoint>,
     /// sysfs `power_supply` class (`None`: no battery source on this OS)
     /// and whether kernel uevents trigger re-reads.
     pub(crate) power_supply: Option<PathBuf>,
@@ -179,11 +226,15 @@ pub(crate) struct Environment {
 /// surface and where the profile came from (decision `manager/layer-surface-namespace-profile`).
 #[derive(Debug, Clone)]
 pub(crate) struct Compositor {
-    profile: wlr_platform::CompositorProfile,
+    profile: CompositorProfile,
     source: wlr_platform::ProfileSource,
     probe_error: Option<String>,
     /// The registry advertised `zwlr_foreign_toplevel_manager_v1` (v2+).
     foreign_toplevel: bool,
+    /// The registry advertised `xdg_toplevel_tag_manager_v1`.
+    window_tags: Option<bool>,
+    /// The registry advertised `hyprland_lock_notifier_v1`.
+    lock_notify: bool,
 }
 
 impl Compositor {
@@ -192,6 +243,11 @@ impl Compositor {
 
     fn detect() -> Self {
         Self::from(wlr_platform::detect_compositor(Self::PROBE))
+    }
+
+    /// Whether a background can be shown now ([`wlr_platform::check_background`]).
+    pub(crate) fn check_background(&self) -> Result<(), wlr_platform::PlatformError> {
+        wlr_platform::check_background(self.profile, self.window_tags)
     }
 
     pub(crate) fn status(&self) -> Value {
@@ -209,6 +265,8 @@ impl From<wlr_platform::CompositorDetection> for Compositor {
                 .probe_error
                 .map(|error| format!("{:#}", anyhow::Error::from(error))),
             foreign_toplevel: detection.foreign_toplevel,
+            window_tags: detection.window_tags,
+            lock_notify: detection.lock_notify,
         }
     }
 }
@@ -224,17 +282,27 @@ impl Environment {
         let wayland = set("WAYLAND_DISPLAY") || set("WAYLAND_SOCKET");
         // wlr-platform picks X11 by the same rule (decision `platform/x11-wayland-one-binary-runtime-choice`).
         let x11 = !wayland && set("DISPLAY");
-        let (display, session_bus) = x11_session(|name| std::env::var_os(name)).unzip();
+        let var = |name: &str| std::env::var_os(name);
+        let session_bus = x11_session(var).and_then(|(_, bus)| bus);
         let compositor = (wayland || x11).then(Compositor::detect);
         let foreign_toplevel = compositor
             .as_ref()
             .is_some_and(|compositor| compositor.foreign_toplevel);
+        let profile = compositor.as_ref().map(|compositor| compositor.profile);
+        let desktop_lock = if compositor
+            .as_ref()
+            .is_some_and(|compositor| compositor.lock_notify)
+        {
+            Some(LockEndpoint::Compositor)
+        } else {
+            session_bus.map(LockEndpoint::Screensaver)
+        };
         Self {
-            layout: select_layout(|name| std::env::var_os(name), foreign_toplevel),
-            wayland,
-            x11: display,
+            plasma: plasma(var, profile),
+            layout: select_layout(var, profile, foreign_toplevel),
+            idle: select_idle(var, profile),
             system_bus: Some((session_lock::system_bus(), session_lock::session_id())),
-            session_bus: session_bus.flatten(),
+            desktop_lock,
             power_supply: Some(PathBuf::from(power_supply::SYSFS)),
             uevents: true,
             other_audio: true,
@@ -258,10 +326,10 @@ impl Environment {
     pub(crate) fn unsupported() -> Self {
         Self {
             layout: None,
-            wayland: false,
-            x11: None,
+            plasma: None,
+            idle: None,
             system_bus: None,
-            session_bus: None,
+            desktop_lock: None,
             power_supply: None,
             uevents: false,
             other_audio: false,
@@ -287,16 +355,6 @@ impl Environment {
         Self {
             power_supply: Some(PathBuf::from("/nonexistent/wlr-test-power-supply")),
             ..Self::unsupported()
-        }
-    }
-
-    /// The idle source: `ext-idle-notify` on a Wayland display, else the
-    /// XSync counter of an X11 session.
-    pub(crate) fn idle_endpoint(&self) -> Option<IdleEndpoint> {
-        if self.wayland {
-            Some(IdleEndpoint::Wayland)
-        } else {
-            self.x11.clone().map(IdleEndpoint::X11)
         }
     }
 }

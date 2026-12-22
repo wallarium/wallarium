@@ -37,6 +37,8 @@ done
 case ${systemctl:-/} in /*) ;; *) die "--systemctl needs an absolute path" ;; esac
 sysctl=${systemctl:-systemctl}
 
+here=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd -P)
+[ -f "$here/share/installer/leftovers.sh" ] || die "run uninstall.sh from the unpacked wallarium archive"
 case ${HOME:-} in /?*) ;; *) die "HOME must be an absolute path" ;; esac
 data_home=${XDG_DATA_HOME:-}
 case $data_home in /*) ;; *) data_home=$HOME/.local/share ;; esac
@@ -96,6 +98,11 @@ if [ -z "$release" ] || [ "$purge" = 1 ]; then
 		remove "$data_home/icons/hicolor/${size}x${size}/apps/wallarium.png"
 	done
 fi
+remove "$data_home/gnome-shell/extensions/wallarium@wallarium.github.io"
+remove "$data_home/plasma/wallpapers/io.github.wallarium"
+# shellcheck source=packaging/linux/leftovers.sh
+. "$here/share/installer/leftovers.sh"
+remove_leftovers "$data_home/wallarium"
 remove "$data_home/wallarium/install.json"
 remove "$data_home/wallarium/engine-install-pending.json"
 remove "$data_home/wallarium/gui-install.json"
@@ -114,6 +121,8 @@ fi
 
 remove "$opt"
 remove "$data_home/wallarium/runtime/cef135-$CEF_VERSION"
+# install.sh killed while it copied the browser runtime.
+remove "$data_home/wallarium/runtime/cef135-$CEF_VERSION.partial"
 rmdir "$data_home/wallarium/runtime" 2>/dev/null || true
 
 if [ "$purge" = 1 ]; then

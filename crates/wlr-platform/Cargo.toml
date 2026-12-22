@@ -27,6 +27,9 @@ rustix.workspace = true
 smithay-client-toolkit = { version = "=0.20.0", default-features = false, features = ["calloop"] }
 wayland-backend = { version = "=0.3.15", features = ["client_system"] }
 wayland-client = "=0.31.14"
+# Client code of the vendored `protocols/hyprland-lock-notify-v1.xml` (decision
+# `platform/hyprland-lock-notify`); already in Cargo.lock through wayland-client.
+wayland-scanner = "=0.31.11"
 # X11 backend (decision `platform/x11rb-direct-dependency`): `XCBConnection` hands wgpu-hal a real
 # xcb_connection_t; `dl-libxcb` opens libxcb.so.1 at run time, so building needs
 # no libxcb and a Wayland-only run never loads it.

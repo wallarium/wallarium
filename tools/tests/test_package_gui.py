@@ -180,6 +180,10 @@ class InstallTests(GuiFixture):
         self.assertEqual((self.data / "icons/hicolor/scalable/apps/wallarium.svg").read_bytes(),
                          (DATA / "wallarium.svg").read_bytes())
         self.assertTrue((self.data / "icons/hicolor/48x48/apps/wallarium.png").is_file())
+        plasma = self.data / "plasma/wallpapers/io.github.wallarium"
+        self.assertEqual(json.loads((plasma / "metadata.json").read_text())["KPlugin"]["Id"], plasma.name)
+        for name in ("main.qml", "Announce.qml"):
+            self.assertTrue((plasma / "contents/ui" / name).is_file(), name)
         self.assertTrue(self.config.is_symlink(), "the dotfiles symlink must survive")
         config = self.real_config.read_bytes()
         self.assertTrue(config.startswith(USER_CONFIG))
@@ -284,6 +288,7 @@ class UninstallTests(GuiFixture):
         self.assertEqual(self.real_config.read_bytes(), USER_CONFIG)
         self.assertFalse((self.data / "applications/wallarium-picker.desktop").exists())
         self.assertFalse((self.data / "icons/hicolor/22x22/apps/wallarium.png").exists())
+        self.assertFalse((self.data / "plasma/wallpapers/io.github.wallarium").exists())
         self.assertFalse((self.data / package.GUI_STATE).exists())
         self.assertTrue(self.config.is_symlink())
         self.assertFalse((self.data / "wallarium/rollback").exists())

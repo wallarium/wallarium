@@ -55,8 +55,8 @@ cd wallarium/packaging/aur/wallarium-bin && makepkg -si
 
 Пакет ставит всё в `/usr`: движок и вспомогательные программы — в `/usr/lib/wallarium`, команды
 `wallarium`, `wallarium-picker`, `wallarium-tray` и `wallarium-session` — в `/usr/bin`,
-пользовательский юнит systemd `wallarium.service` (не включён) и пункты меню для окна выбора и
-трея. Среда CEF для веб-обоев — отдельный пакет, pacman показывает его как необязательную
+пользовательский юнит systemd `wallarium.service` (не включён), пункты меню для окна выбора и
+трея, расширение GNOME Shell и тип обоев для KDE Plasma. Среда CEF для веб-обоев — отдельный пакет, pacman показывает его как необязательную
 зависимость; установите его, если нужны веб-обои.
 
 Дальше — [Первый запуск](#первый-запуск).
@@ -143,7 +143,8 @@ cd wallarium-0.0.4-x86_64-linux
   `~/.local/opt/wallarium/releases/`;
 - ставит запускатель службы `~/.local/bin/wallarium-session` и пользовательский юнит systemd
   `~/.config/systemd/user/wallarium.service`;
-- добавляет в меню приложений **Wallarium** (окно выбора) и **Wallarium (значок в трее)**;
+- добавляет в меню приложений **Wallarium** (окно выбора) и **Wallarium (значок в трее)**, а в KDE
+  Plasma — тип обоев **Wallarium**;
 - записывает сведения об установке в `~/.local/share/wallarium/install.json`;
 - создаёт ссылки на `wallarium`, `wallarium-picker` и `wallarium-tray` в `~/.local/bin`;
 - в сеансе Wayland запускает службу и трей (`--no-start` это пропускает;
@@ -249,7 +250,7 @@ sudo apparmor_parser -r /etc/apparmor.d/wallarium-bwrap
 ## Запуск вместе с сеансом
 
 При установке юнит не включается: служба обоев должна стартовать после композитора, внутри
-графического сеанса. Попросите композитор выполнять `wallarium-session start` при входе. Тогда
+графического сеанса. Попросите композитор запускать её при входе, как показано ниже. Тогда
 служба вернёт обои, которые стояли до этого.
 
 **niri** (`~/.config/niri/config.kdl`):
@@ -270,26 +271,114 @@ layer-rule {
 }
 ```
 
-**Hyprland** (`~/.config/hypr/hyprland.conf`). Первая часть строки открывает службе доступ к IPC
-Hyprland, через который она встаёт на паузу под полноэкранными окнами:
+**Hyprland** (`~/.config/hypr/hyprland.lua`):
+
+```lua
+hl.on("hyprland.start", function()
+    hl.exec_cmd("wallarium-session session")
+    hl.exec_cmd("wallarium-tray --wait-for-host 30")
+end)
+
+hl.layer_rule({
+    name    = "wallarium",
+    match   = { namespace = "^wallarium$" },
+    no_anim = true,
+})
+```
+
+Правило для слоя нужно потому, что Hyprland плавно проявляет каждый новый фон: без него при каждой
+смене обоев на мгновение проступает собственный фон Hyprland. Hyprland 0.57 читает только
+`hyprland.lua`; более старому выпуску, который ещё использует `hyprland.conf`, нужны такие строки
+(не проверено):
 
 ```ini
-exec-once = systemctl --user import-environment HYPRLAND_INSTANCE_SIGNATURE && wallarium-session start
+exec-once = wallarium-session session
 exec-once = wallarium-tray --wait-for-host 30
 ```
 
 **Sway** (`~/.config/sway/config`):
 
 ```
-exec systemctl --user import-environment SWAYSOCK && wallarium-session start
+exec wallarium-session session
 exec wallarium-tray --wait-for-host 30
 ```
 
-**KDE Plasma:** «Параметры системы» → «Автозапуск» → «Добавить» → «Добавить сценарий входа» и
-выберите небольшой скрипт, который выполняет `wallarium-session start`. Если нужен значок, добавьте
-в автозапуск приложение **Wallarium (значок в трее)**.
+Ещё удалите или закомментируйте строку `output * bg ...` из стандартной конфигурации Sway. Она
+запускает `swaybg`, который закрывает Wallarium после каждого `swaymsg reload`.
 
-**Cinnamon, MATE, XFCE (X11, экспериментально):** пакеты AUR, deb и rpm ставят для этих рабочих столов
+**labwc** (`~/.config/labwc/autostart`) и другие композиторы на wlroots с файлом автозапуска:
+
+```sh
+wallarium-session session &
+wallarium-tray --wait-for-host 30 &
+```
+
+Действие `session` запускает службу с дисплеем этого сеанса и останавливает её при выходе из него.
+Используйте его в каждом композиторе, который не запускает `graphical-session.target` из systemd;
+niri и KDE Plasma запускают, поэтому там достаточно `start`.
+
+**KDE Plasma:** создайте `~/.config/autostart/wallarium-plasma.desktop` с абсолютным путём к запускателю
+(замените `/home/you`; у пакетов AUR, deb и rpm это `/usr/bin/wallarium-session`):
+
+```ini
+[Desktop Entry]
+Type=Application
+Name=Wallarium
+Exec=/home/you/.local/bin/wallarium-session start
+OnlyShowIn=KDE;
+```
+
+Если нужен значок в трее, создайте рядом `wallarium-tray.desktop` с теми же строками,
+`Name=Wallarium tray` и `Exec=/home/you/.local/bin/wallarium-tray --wait-for-host 30` (у пакетов —
+`/usr/bin/wallarium-tray`). Если вы ставили архив релиза, не добавляйте трей из списка приложений
+в «Параметрах системы»: туда копируется путь установленной версии, а обновление её удаляет.
+
+Plasma рисует на рабочем столе свою картинку, значки и виджеты. Чтобы значки были видны поверх
+обоев, щёлкните рабочий стол правой кнопкой, откройте «Настроить рабочий стол и обои» и выберите тип
+обоев **Wallarium** (его добавляют установщик и пакеты; сделайте это один раз для каждого монитора и каждой
+комнаты). При первом выборе этого типа окно настроек рабочего стола закроется само, выбор
+сохраняется. При любом другом типе обои закрывают значки, и окно выбора говорит об этом на странице
+мониторов. Пока Wallarium не запущен, рабочий стол с типом Wallarium чёрный. Перед удалением
+Wallarium выберите другой тип.
+
+### GNOME
+
+**GNOME 49 или новее, Wayland, экспериментально.** GNOME не даёт программам рисовать позади окон,
+поэтому в комплекте Wallarium есть небольшое расширение GNOME Shell: оно ставит туда окно обоев и
+сообщает, какие мониторы закрыты окнами. Архив релиза ставит его, если в системе есть GNOME Shell
+(`~/.local/share/gnome-shell/extensions/wallarium@wallarium.github.io`); пакеты AUR, deb и rpm ставят
+его всегда и для всех пользователей
+(`/usr/share/gnome-shell/extensions/wallarium@wallarium.github.io`).
+
+Что проверено: рабочий стол целиком — в GNOME 50 с одним монитором (Ubuntu 26.04 в виртуальной
+машине); расширение с двумя виртуальными мониторами, разным расположением и масштабом — в GNOME 49,
+50 и 51. Несколько настоящих мониторов и настоящее железо ещё не проверялись.
+
+1. Один раз выйдите из сеанса и войдите снова: новые расширения GNOME находит только при входе. То
+   же нужно после обновления, которое меняет расширение.
+2. Включите его в приложении «Расширения» или командой
+   `gnome-extensions enable wallarium@wallarium.github.io`.
+3. Запустите службу командой `wallarium-session start` и выберите обои.
+4. Чтобы служба стартовала вместе с сеансом, создайте
+   `~/.config/autostart/wallarium-gnome.desktop` (замените `/home/you`; у пакетов AUR, deb и rpm путь —
+   `/usr/bin/wallarium-session`):
+
+   ```ini
+   [Desktop Entry]
+   Type=Application
+   Name=Wallarium session
+   Exec=/home/you/.local/bin/wallarium-session start
+   OnlyShowIn=GNOME;
+   NoDisplay=true
+   ```
+
+Значки рабочего стола остаются над обоями. Если они включены, как в Ubuntu, обои не реагируют на
+мышь. Без значков реагируют, но тогда обои, которым нужна мышь, забирают и правый щелчок: меню
+рабочего стола GNOME над ними не открывается. В обзоре и на экране блокировки виден фон GNOME.
+
+### Cinnamon, MATE, XFCE
+
+**X11, экспериментально:** пакеты AUR, deb и rpm ставят для этих рабочих столов
 элемент автозапуска. С архивом релиза создайте `~/.config/autostart/wallarium.desktop` сами,
 с абсолютным путём к запускателю (замените `/home/you`):
 
@@ -301,9 +390,6 @@ Exec=/home/you/.local/bin/wallarium-session session
 OnlyShowIn=X-Cinnamon;XFCE;MATE;
 NoDisplay=true
 ```
-
-Действие `session` запускает службу с дисплеем этого сеанса и останавливает её при выходе из
-системы.
 
 `--wait-for-host 30` позволяет трею подождать появления панели до 30 секунд. Если панели, которая
 показывает значки в трее, нет, трей завершается с кодом 3 и сообщением; так и задумано, а окно

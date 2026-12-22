@@ -1,0 +1,9 @@
+{
+  "uuid": "wallarium@wallarium.github.io",
+  "name": "Wallarium",
+  "description": "Keeps Wallarium live wallpapers on the desktop, below all windows, and tells Wallarium when windows cover them. It only works together with Wallarium.",
+  "url": "https://github.com/wallarium/wallarium",
+  "license": "GPL-3.0-or-later",
+  "shell-version": ["49", "50", "51"],
+  "session-modes": ["user", "unlock-dialog"]
+}

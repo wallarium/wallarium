@@ -448,6 +448,25 @@ impl<'start> Group<'start> {
     }
 }
 
+/// The error of a run whose outputs (at least one, by index) failed. A lone
+/// output fails with its own error; of `several`, one stands for all when each
+/// lost the compositor.
+fn outputs_error(mut failures: Vec<(usize, anyhow::Error)>, several: bool) -> anyhow::Error {
+    if !several
+        || failures
+            .iter()
+            .all(|(_, error)| WorkerFailureCause::from_error(error).is_some())
+    {
+        return failures.remove(0).1;
+    }
+    let diagnostic = failures
+        .iter()
+        .map(|(index, error)| format!("output {index}: {error}"))
+        .collect::<Vec<_>>()
+        .join("; ");
+    anyhow::Error::msg(diagnostic)
+}
+
 fn clean_compositor_loss(error: &anyhow::Error) -> bool {
     matches!(
         error.downcast_ref::<PlatformError>(),
@@ -716,25 +735,7 @@ pub(super) fn run(
         if failures.is_empty() {
             return Ok(());
         }
-        if failures
-            .iter()
-            .all(|(_, error)| WorkerFailureCause::from_error(error).is_some())
-        {
-            let (_, error) = failures.remove(0);
-            return Err(error);
-        }
-        let diagnostic = failures
-            .iter()
-            .map(|(index, error)| {
-                if group.several {
-                    format!("output {index}: {error}")
-                } else {
-                    error.to_string()
-                }
-            })
-            .collect::<Vec<_>>()
-            .join("; ");
-        Err(RenderError::Initialization(diagnostic).into())
+        Err(outputs_error(failures, group.several))
     });
     if let Some(summary) = summary.filter(|_| !independent) {
         summary.emit(result.is_err());
@@ -1018,5 +1019,20 @@ mod tests {
         );
         external.stop();
         assert!(stops.iter().all(StopToken::is_stopped));
+    }
+
+    #[test]
+    fn a_lone_output_fails_with_its_own_error() {
+        let unavailable = || anyhow::Error::from(PlatformError::OutputUnavailable("DP-1".into()));
+        let lone = outputs_error(vec![(0, unavailable())], false);
+        assert!(matches!(
+            lone.downcast_ref(),
+            Some(PlatformError::OutputUnavailable(name)) if name == "DP-1"
+        ));
+        let several = outputs_error(vec![(0, unavailable()), (2, unavailable())], true);
+        assert_eq!(
+            several.to_string(),
+            "output 0: output \"DP-1\" is not available; output 2: output \"DP-1\" is not available"
+        );
     }
 }

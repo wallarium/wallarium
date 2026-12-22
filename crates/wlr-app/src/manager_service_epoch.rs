@@ -151,6 +151,31 @@ fn normalize_optional_hooks(properties: &mut BTreeMap<String, String>) -> Result
     Ok(())
 }
 
+/// Refuses a loaded unit whose properties the manager does not rely on
+/// safely. Drop-ins are not a reason of their own: `systemctl show` reports
+/// the properties with every drop-in applied, so one that changes what is
+/// checked here is refused by that property, and distributions ship drop-ins
+/// for all services (Fedora's `service.d/10-timeout-abort.conf`).
+fn supported_policy(properties: &BTreeMap<String, String>) -> Result<()> {
+    let get = |key: &str| {
+        properties
+            .get(key)
+            .map(String::as_str)
+            .with_context(|| format!("missing service {key}"))
+    };
+    ensure!(
+        get("KillMode")? == "control-group"
+            && supported_restart(get("Restart")?)
+            && get("ExecStartPre")?.is_empty()
+            && get("ExecStopPost")?.is_empty()
+            && get("ExecCondition")?.is_empty()
+            && get("ExecReload")?.is_empty()
+            && matches!(get("Type")?, "exec" | "simple"),
+        "unsupported service admission policy"
+    );
+    Ok(())
+}
+
 impl Current {
     fn probe(store: &Store, directory: &Path, prior_pid: Option<u32>) -> Result<Self> {
         let pid = std::process::id();
@@ -216,17 +241,7 @@ impl Current {
                 && get("ControlGroup")? == path.to_str().context("nonUTF8 cgroup")?,
             "current service identity mismatch"
         );
-        ensure!(
-            get("KillMode")? == "control-group"
-                && supported_restart(get("Restart")?)
-                && get("DropInPaths")?.is_empty()
-                && get("ExecStartPre")?.is_empty()
-                && get("ExecStopPost")?.is_empty()
-                && get("ExecCondition")?.is_empty()
-                && get("ExecReload")?.is_empty()
-                && matches!(get("Type")?, "exec" | "simple"),
-            "unsupported service admission policy"
-        );
+        supported_policy(&unit_state)?;
         ensure!(
             matches!(get("ActiveState")?, "active" | "activating")
                 && matches!(get("SubState")?, "running" | "start" | "start-post"),
@@ -277,7 +292,6 @@ impl Current {
             "Delegate",
             "DelegateSubgroup",
             "FragmentPath",
-            "DropInPaths",
             "ExecStart",
             "ExecStartPre",
             "ExecStartPost",
@@ -661,8 +675,8 @@ impl Epoch {
         );
         // Decision `packaging/shared-execstop-unit-attestation`: the unit is attested by the properties systemd has
         // loaded (the policy loop above: Exec*, Delegate, Restart, KillMode,
-        // FragmentPath, DropInPaths), which is what it executes, also with
-        // NeedDaemonReload=yes; the launcher by the trust rules, read now.
+        // FragmentPath), which is what it executes with every drop-in
+        // applied, also with NeedDaemonReload=yes; the launcher by the trust rules, read now.
         // Their file bytes are identity for diagnostics, never a refusal.
         trusted_launcher(&launcher)?;
         let launcher_text = String::from_utf8(read_checked(&launcher, 65536)?)

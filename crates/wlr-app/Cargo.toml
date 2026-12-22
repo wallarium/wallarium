@@ -44,9 +44,6 @@ sha2.workspace = true
 # perf_event_open for bench counters and `siginfo_t` for the manager stop
 # origin (decision `manager/sigterm-sender-check`); rustix wraps neither.
 libc = "=0.2.191"
-# X11 display hold (display_hold.rs) over the pure-Rust `RustConnection`;
-# the version wlr-platform pins.
-x11rb = { version = "=0.13.2", default-features = false, features = ["randr", "sync"] }
 
 [target.'cfg(unix)'.dependencies]
 # Worker exit handles and parent watches (decision `platform/macos-manager`).

@@ -80,10 +80,15 @@ resumes exactly where it stopped.
   does not cause flicker.
 - A video player that keeps the screen awake also holds off the idle pause.
 - "Reduce" only shows fewer frames: animation time and sound keep running normally.
-- Covered and fullscreen windows are detected through niri, Hyprland and Sway IPC and through a
-  read-only KWin script on KDE Plasma. Other wlroots compositors only report fullscreen windows. If
-  the window layout is unknown, the wallpaper runs at full speed.
-- The screen lock is read from logind (`LockedHint`, set by the compositor or the lock screen).
+- Covered and fullscreen windows are detected through niri, Hyprland and Sway IPC, through
+  a KWin script on KDE Plasma, and through the Wallarium extension on GNOME. Other wlroots
+  compositors only report fullscreen windows. If the window layout is unknown, the wallpaper runs at
+  full speed.
+- Hyprland shows the wallpaper through a transparent fullscreen window; there the pause is visible as
+  a still picture. Set the fullscreen rule to "Reduce" or "Off" if you use such windows.
+- The screen lock is read from logind (`LockedHint`, set by the compositor or the lock screen) and on
+  Hyprland from the compositor itself. Sway and labwc do not report a lock: they stop asking for
+  frames, so the picture costs nothing, but the wallpaper's sound keeps playing.
 - **Save power automatically** in Settings switches off all automatic rules at once; your manual
   pause stays. `wallarium manager desktop-policy` does the same from the command line until the next
   reboot.
@@ -119,6 +124,9 @@ pointer is over the visible part of the wallpaper. Windows always stay on top an
 as usual; wallpapers never get keyboard focus or global input. Turn it off per monitor on the Monitors
 page, or for the whole machine in Settings (**Wallpapers react to the mouse**). Turning it off can
 save resources: identical scenes can then share one process.
+
+On KDE Plasma with the wallpaper type **Wallarium** the mouse belongs to Plasma's desktop, and
+wallpapers do not react to it.
 
 ## Sound
 
@@ -173,9 +181,9 @@ changes, with a message naming the field. `wallarium manager --help` describes e
 
 - The engine picks a GPU by itself, preferring the integrated one, and uses the same GPU for
   rendering, video decoding and the browser. To pick one explicitly, set
-  `WLR_RENDER_NODE=/dev/dri/renderD129` (for example) in the service's environment:
-  `systemctl --user edit wallarium.service` is not allowed (the service refuses drop-ins), so use
-  `systemctl --user set-environment WLR_RENDER_NODE=/dev/dri/renderD129` before starting it.
+  `WLR_RENDER_NODE=/dev/dri/renderD129` (for example) in the service's environment: run
+  `systemctl --user edit wallarium.service`, add the lines `[Service]` and
+  `Environment=WLR_RENDER_NODE=/dev/dri/renderD129`, and restart the service.
 - `ffmpeg`, `ffprobe`, `bwrap` and other tools are taken only from system directories and must be
   owned by root. To use another root-owned copy, set `WLR_TOOL_FFMPEG`, `WLR_TOOL_FFPROBE`,
   `WLR_TOOL_BWRAP` and so on to its absolute path.

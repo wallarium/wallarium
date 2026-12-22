@@ -4,13 +4,14 @@
 //! Each source runs only while the configuration can act on its value
 //! ([`Wants`]) and only where something provides it ([`Environment`]):
 //! layout from a compositor adapter (`LayoutEndpoint`: niri, sway or
-//! Hyprland IPC, a KWin script, EWMH, whichever the environment names, or
+//! Hyprland IPC, a KWin script, the GNOME Shell extension, EWMH, whichever the environment names, or
 //! wlr-foreign-toplevel on another wlroots compositor),
-//! idle from `ext-idle-notify` through `wlr_platform` on a Wayland display or
-//! from the XSync `IDLETIME` counter in an X11 session, the lock from logind
-//! over the system bus and, in an X11 session, also from the desktop's
-//! screensaver over the session bus, the battery from sysfs and kernel
-//! uevents. None depends on another: idle, lock and battery
+//! idle from `ext-idle-notify` through `wlr_platform` on a Wayland display,
+//! from Mutter's idle monitor in GNOME or from the XSync `IDLETIME` counter in
+//! an X11 session, the lock from logind over the system bus and, where the
+//! desktop announces it itself, also from the X11 screensaver or the
+//! compositor's lock protocol, the battery from sysfs and kernel uevents.
+//! None depends on another: idle, lock and battery
 //! work under any compositor. A source that is not running reports
 //! `Unavailable`, one that runs without an answer `Unknown`; neither sets a
 //! reason (open, full rate).
@@ -25,9 +26,9 @@
 //! (`desktop/environment.rs`) chooses the adapter. A running layout source
 //! is a [`LayoutSource`] (niri, snapshot adapters; `TestSource` in tests).
 //! The manager runtime sees a set of sources and the policy sees updates.
+use wlr_platform::desktop::{IdleWatch, LayoutEndpoint, LayoutSource, PlasmaDesktop, Size};
 #[cfg(test)]
 use wlr_platform::desktop::{Layout, Visibility};
-use wlr_platform::desktop::{LayoutEndpoint, LayoutSource, Size, X11IdleMonitor};
 
 use super::desktop_policy::{Global, Mode, Signal, SignalUpdate};
 use super::*;
@@ -48,7 +49,7 @@ pub(crate) mod screensaver;
     )
 )]
 mod environment;
-pub(crate) use environment::{Compositor, Environment, IdleEndpoint};
+pub(crate) use environment::{Compositor, Environment, IdleEndpoint, LockEndpoint};
 
 /// Which sources the configuration can act on. Automatic reasons off
 /// (`desktop-policy off`) want none; otherwise a source is wanted while its
@@ -63,6 +64,9 @@ pub(crate) struct Wants {
     pub(crate) locked: bool,
     pub(crate) battery: bool,
     pub(crate) other_audio: bool,
+    /// Some output has a wallpaper, whose place next to the desktop's own
+    /// window has to be held. No policy: independent of the mode.
+    pub(crate) stacking: bool,
 }
 
 impl Wants {
@@ -72,12 +76,17 @@ impl Wants {
         assignments: impl IntoIterator<Item = &'a OutputPower>,
         audible_playback: bool,
     ) -> Self {
+        let mut assignments = assignments.into_iter().peekable();
+        let stacking = assignments.peek().is_some();
         if mode != Mode::Auto {
-            return Self::default();
+            return Self {
+                stacking,
+                ..Self::default()
+            };
         }
         Self {
+            stacking,
             layout: assignments
-                .into_iter()
                 .any(|power| power.occluded != Action::Off || power.fullscreen != Action::Off),
             idle: (manager.idle != Action::Off)
                 .then(|| Duration::from_secs(u64::from(manager.idle_after_s))),
@@ -146,7 +155,7 @@ impl<M> Tracked<M> {
 /// A running idle source.
 enum Idle {
     Wayland(wlr_platform::IdleMonitor),
-    X11(X11IdleMonitor),
+    Desktop(IdleWatch),
 }
 
 impl Idle {
@@ -160,9 +169,9 @@ impl Idle {
                 wlr_platform::IdleMonitor::start(timeout, Some(waker.task()))
                     .context("starting idle watcher")?,
             ),
-            IdleEndpoint::X11(display) => Self::X11(
-                X11IdleMonitor::start(display, timeout, Some(waker.task()))
-                    .context("starting X11 idle watcher")?,
+            IdleEndpoint::Desktop(source) => Self::Desktop(
+                IdleWatch::start(source, timeout, Some(waker.task()))
+                    .context("starting desktop idle watcher")?,
             ),
         })
     }
@@ -170,16 +179,53 @@ impl Idle {
     fn snapshot(&self) -> wlr_platform::IdleSnapshot {
         match self {
             Self::Wayland(monitor) => monitor.snapshot(),
-            Self::X11(monitor) => monitor.snapshot(),
+            Self::Desktop(monitor) => monitor.snapshot(),
         }
     }
 }
 
-/// The running lock sources: logind's `LockedHint` and, in an X11 session,
-/// the screensaver; at least one runs.
+impl LockEndpoint {
+    /// Status name of the source.
+    fn name(&self) -> &'static str {
+        match self {
+            Self::Screensaver(_) => "screensaver",
+            Self::Compositor => "compositor",
+        }
+    }
+
+    fn start(self, waker: std::task::Waker) -> Result<session_lock::Monitor> {
+        let name = self.name();
+        session_lock::Monitor::watch(
+            name,
+            session_lock::RETRY,
+            Some(waker),
+            move |stop, publish| match &self {
+                Self::Screensaver(bus) => screensaver::connect_and_watch(bus, stop, publish),
+                Self::Compositor => watch_compositor_lock(stop, publish),
+            },
+        )
+    }
+}
+
+/// One connection to the compositor's lock protocol.
+fn watch_compositor_lock(
+    stop: &UnixStream,
+    publish: session_lock::Publish<'_>,
+) -> session_lock::End {
+    use wlr_platform::SessionLockError::{Io, NoDisplay, Unavailable, Unsupported};
+    match wlr_platform::watch_session_lock(stop, |locked| publish(Some(locked), "connected")) {
+        Ok(()) => session_lock::End::Stop,
+        Err(NoDisplay | Io(_)) => session_lock::End::Retry("disconnected"),
+        Err(Unavailable | Unsupported) => session_lock::End::Retry("unavailable"),
+    }
+}
+
+/// The running lock sources: logind's `LockedHint` and what the desktop
+/// itself announces; at least one runs.
 struct Lock {
     logind: Option<session_lock::Monitor>,
-    screensaver: Option<session_lock::Monitor>,
+    /// The source with its status name.
+    desktop: Option<(&'static str, session_lock::Monitor)>,
 }
 
 impl Lock {
@@ -187,16 +233,13 @@ impl Lock {
     /// either moves) and value.
     fn read(&self) -> (u64, Signal<bool>) {
         let logind = self.logind.as_ref().map(session_lock::Monitor::snapshot);
-        let screensaver = self
-            .screensaver
-            .as_ref()
-            .map(session_lock::Monitor::snapshot);
+        let desktop = self.desktop.as_ref().map(|(_, source)| source.snapshot());
         let revision = |snapshot: Option<session_lock::Snapshot>| {
             snapshot.map_or(0, |snapshot| snapshot.revision)
         };
         (
-            revision(logind).wrapping_add(revision(screensaver)),
-            lock_signal(logind, screensaver),
+            revision(logind).wrapping_add(revision(desktop)),
+            lock_signal(logind, desktop),
         )
     }
 }
@@ -222,7 +265,7 @@ impl OtherAudio {
 /// one may still answer, unavailable when neither can.
 pub(crate) fn lock_signal(
     logind: Option<session_lock::Snapshot>,
-    screensaver: Option<session_lock::Snapshot>,
+    desktop: Option<session_lock::Snapshot>,
 ) -> Signal<bool> {
     let signal = |snapshot: session_lock::Snapshot, absent: &[&str]| match snapshot.locked {
         Some(locked) => Signal::Known(locked),
@@ -231,7 +274,7 @@ pub(crate) fn lock_signal(
     };
     let values = [
         logind.map(|snapshot| signal(snapshot, &["no-bus", "no-session"])),
-        screensaver.map(|snapshot| signal(snapshot, &["no-bus", "no-screensaver"])),
+        desktop.map(|snapshot| signal(snapshot, &["no-bus", "no-screensaver", "unavailable"])),
     ];
     let values = values.iter().flatten();
     if values.clone().any(|value| *value == Signal::Known(true)) {
@@ -253,6 +296,7 @@ pub(crate) struct Signals {
     layout: Option<Box<dyn LayoutSource>>,
     layout_seen: Option<(u64, u64)>,
     layout_ended: bool,
+    plasma: Option<PlasmaDesktop>,
     idle: Tracked<Idle>,
     locked: Tracked<Lock>,
     battery: Tracked<power_supply::Monitor>,
@@ -267,6 +311,7 @@ impl Signals {
             layout: None,
             layout_seen: None,
             layout_ended: false,
+            plasma: None,
             idle: Tracked::default(),
             locked: Tracked::default(),
             battery: Tracked::default(),
@@ -275,7 +320,7 @@ impl Signals {
     }
 
     /// Requests stop for all desktop monitors and hands their joins to the manager.
-    pub(crate) fn request_close(&mut self) -> [Option<crate::thread_stop::ObserverThread>; 6] {
+    pub(crate) fn request_close(&mut self) -> [Option<crate::thread_stop::ObserverThread>; 7] {
         use crate::thread_stop::drop_observer;
 
         let mut locked = self.locked.monitor.take();
@@ -283,10 +328,10 @@ impl Signals {
             .as_mut()
             .and_then(|lock| lock.logind.as_mut())
             .and_then(session_lock::Monitor::request_close);
-        let screensaver = locked
+        let desktop_lock = locked
             .as_mut()
-            .and_then(|lock| lock.screensaver.as_mut())
-            .and_then(session_lock::Monitor::request_close);
+            .and_then(|lock| lock.desktop.as_mut())
+            .and_then(|(name, source)| Some((*name, Ok(source.request_close()?))));
         let battery = self
             .battery
             .monitor
@@ -296,11 +341,14 @@ impl Signals {
         // native audio calls can run outside the respective stop polls.
         [
             logind.map(|join| ("logind", Ok(join))),
-            screensaver.map(|join| ("screensaver", Ok(join))),
+            desktop_lock,
             battery.map(|join| ("power supply", Ok(join))),
             self.layout
                 .take()
                 .map(|source| ("layout", drop_observer(source))),
+            self.plasma
+                .take()
+                .map(|source| ("plasma desktop", drop_observer(source))),
             self.idle
                 .monitor
                 .take()
@@ -346,10 +394,23 @@ impl Signals {
                 Err(error) => failed(error),
             }
         }
+        if !wants.stacking {
+            self.plasma = None;
+        } else if !previous.stacking
+            && self.plasma.is_none()
+            && let Some(endpoint) = &environment.plasma
+        {
+            match PlasmaDesktop::start(endpoint.clone(), waker.task())
+                .context("starting Plasma desktop watcher")
+            {
+                Ok(plasma) => self.plasma = Some(plasma),
+                Err(error) => failed(error),
+            }
+        }
         // A new idle timeout needs a new notification: restart.
         if wants.idle != previous.idle {
             self.idle.stop();
-            if let (Some(timeout), Some(endpoint)) = (wants.idle, environment.idle_endpoint()) {
+            if let (Some(timeout), Some(endpoint)) = (wants.idle, environment.idle.clone()) {
                 match Idle::start(endpoint, timeout, waker) {
                     Ok(monitor) => self.idle.run(monitor),
                     Err(error) => failed(error),
@@ -364,22 +425,16 @@ impl Signals {
                     .map_err(|error| failed(error.context("starting session-lock watcher")))
                     .ok()
             });
-            let screensaver = environment.session_bus.as_ref().and_then(|bus| {
-                let bus = bus.clone();
-                session_lock::Monitor::watch(
-                    "screensaver",
-                    session_lock::RETRY,
-                    Some(waker.task()),
-                    move |stop, publish| screensaver::connect_and_watch(&bus, stop, publish),
-                )
-                .map_err(|error| failed(error.context("starting screensaver watcher")))
-                .ok()
+            let desktop = environment.desktop_lock.clone().and_then(|endpoint| {
+                let name = endpoint.name();
+                endpoint
+                    .start(waker.task())
+                    .map_err(|error| failed(error.context(format!("starting {name} lock watcher"))))
+                    .ok()
+                    .map(|source| (name, source))
             });
-            if logind.is_some() || screensaver.is_some() {
-                self.locked.run(Lock {
-                    logind,
-                    screensaver,
-                });
+            if logind.is_some() || desktop.is_some() {
+                self.locked.run(Lock { logind, desktop });
             }
         }
         if !wants.battery {
@@ -481,6 +536,13 @@ impl Signals {
         self.other_audio.seen = None;
     }
 
+    /// Where the wallpaper of `output` stands next to Plasma's desktop
+    /// window; `None` outside KWin and while it has no surface there.
+    pub(crate) fn stacking(&self, output: &str) -> Option<wlr_control::protocol::DesktopStacking> {
+        let stacking = self.plasma.as_ref()?.stacking(output)?;
+        Some(crate::manager::desktop_stacking_status(stacking))
+    }
+
     /// Whether a layout source runs (its reasons may change on their own).
     pub(crate) fn has_layout(&self) -> bool {
         self.layout.is_some()
@@ -523,6 +585,15 @@ impl Signals {
         idle_status(self.idle.monitor.as_ref().map(Idle::snapshot))
     }
 
+    /// Whether this desktop can show a background now; without a compositor
+    /// nothing refuses here.
+    pub(crate) fn check_background(&self) -> Result<(), wlr_platform::PlatformError> {
+        self.environment
+            .compositor
+            .as_ref()
+            .map_or(Ok(()), Compositor::check_background)
+    }
+
     /// Compositor profile for status; `null` without a Wayland or X display.
     pub(crate) fn compositor_status(&self) -> Value {
         self.environment
@@ -532,17 +603,17 @@ impl Signals {
     }
 
     /// Session-lock watcher state for status; `null` while not watched:
-    /// logind's hint and how it is watched, and the screensaver's state in
-    /// an X11 session (`null` elsewhere).
+    /// logind's hint and how it is watched, and what the desktop itself
+    /// announces (`null` where logind is the only source).
     pub(crate) fn lock_status(&self) -> Value {
         self.locked.monitor.as_ref().map_or(Value::Null, |lock| {
             let logind = lock.logind.as_ref().map(session_lock::Monitor::snapshot);
-            let screensaver = lock.screensaver.as_ref().map(|source| {
+            let desktop = lock.desktop.as_ref().map(|(name, source)| {
                 let snapshot = source.snapshot();
-                json!({"active":snapshot.locked,"watch":snapshot.watch})
+                json!({"source":name,"locked":snapshot.locked,"watch":snapshot.watch})
             });
             json!({"locked":logind.and_then(|snapshot| snapshot.locked),
-                "watch":logind.map(|snapshot| snapshot.watch),"screensaver":screensaver})
+                "watch":logind.map(|snapshot| snapshot.watch),"desktop":desktop})
         })
     }
 

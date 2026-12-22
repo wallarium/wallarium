@@ -3,21 +3,11 @@
 // of what KWin shows. It only reads: it never changes a window, an output or
 // a setting, and it decides nothing; the manager classifies the snapshot.
 //
-// Events only: a changed window, desktop, activity or output starts one
-// coalescing timer, and its expiry sends one snapshot. Nothing runs while the
-// desktop is idle. An interactive move or resize sends once, when it ends.
-//
-// The manager answers every snapshot. When an answer does not come, the
-// manager is gone (crashed, killed), and the script unloads itself so that a
-// stale copy does not keep calling a name nobody owns.
-"use strict";
-
-const PEER = "__PEER__";
-const PLUGIN = "__PLUGIN__";
+// Events only (`coalesced` in kwin_peer.js, which precedes this text): a
+// changed window, desktop, activity or output sends one snapshot. An
+// interactive move or resize sends once, when it ends.
 const PATH = "/io/github/wallarium/KWinLayout";
 const INTERFACE = "io.github.wallarium.KWinLayout1";
-const COALESCE_MS = 50;
-const ACK_TIMEOUT_MS = 10000;
 
 // KWin exposes no `hiddenByShowDesktop` property to scripts, only the change
 // signal, and it toggles every affected window together
@@ -88,30 +78,7 @@ function snapshot() {
     });
 }
 
-const ack = new QTimer();
-ack.singleShot = true;
-ack.interval = ACK_TIMEOUT_MS;
-ack.timeout.connect(() => {
-    callDBus("org.kde.KWin", "/Scripting", "org.kde.kwin.Scripting", "unloadScript", PLUGIN);
-});
-
-function send() {
-    callDBus(PEER, PATH, INTERFACE, "Snapshot", snapshot(), () => ack.stop());
-    if (!ack.active) {
-        ack.start();
-    }
-}
-
-const coalesce = new QTimer();
-coalesce.singleShot = true;
-coalesce.interval = COALESCE_MS;
-coalesce.timeout.connect(send);
-
-function schedule() {
-    if (!coalesce.active) {
-        coalesce.start();
-    }
-}
+const schedule = coalesced(() => deliver(PATH, INTERFACE, "Snapshot", snapshot()));
 
 function watch(window) {
     window.frameGeometryChanged.connect(() => {

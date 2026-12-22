@@ -1,4 +1,4 @@
-//! Desktop layout and X11 idle adapters.
+//! Desktop layout and idle adapters.
 
 use std::{
     borrow::Cow, collections::BTreeMap, io, num::TryFromIntError, path::PathBuf, task::Waker,
@@ -11,30 +11,48 @@ use x11rb::errors::{ConnectError, ConnectionError, ReplyError, ReplyOrIdError};
 #[cfg(target_os = "linux")]
 mod coverage;
 #[cfg(target_os = "linux")]
+mod gnome;
+#[cfg(target_os = "linux")]
 mod hyprland;
+#[cfg(target_os = "linux")]
+mod idle_watch;
+#[cfg(not(target_os = "linux"))]
+#[path = "idle_watch_unsupported.rs"]
+mod idle_watch;
 #[cfg(target_os = "linux")]
 mod ipc;
 #[cfg(target_os = "linux")]
 mod kwin;
 #[cfg(target_os = "linux")]
+mod kwin_script;
+#[cfg(target_os = "linux")]
+mod mutter_idle;
+#[cfg(target_os = "linux")]
 mod niri;
 #[cfg(target_os = "linux")]
+mod plasma;
+#[cfg(not(target_os = "linux"))]
+#[path = "plasma_unsupported.rs"]
+mod plasma;
+#[cfg(target_os = "linux")]
 mod reconnect;
+#[cfg(target_os = "linux")]
+mod shell_feed;
 #[cfg(target_os = "linux")]
 mod snapshot;
 #[cfg(target_os = "linux")]
 mod sway;
+#[cfg(target_os = "linux")]
+mod window_snapshot;
 #[cfg(target_os = "linux")]
 mod wlr;
 #[cfg(target_os = "linux")]
 mod x11;
 #[cfg(target_os = "linux")]
 mod x11_idle;
-#[cfg(not(target_os = "linux"))]
-#[path = "x11_idle_unsupported.rs"]
-mod x11_idle;
 
-pub use x11_idle::Monitor as X11IdleMonitor;
+pub use idle_watch::IdleWatch;
+pub use plasma::PlasmaDesktop;
 
 /// Wallpaper visibility of one output as a layout source classifies it.
 /// `Unknown` never sets a reason: the wallpaper counts as open and runs at
@@ -151,11 +169,41 @@ pub enum Adapter {
         /// The private directory for the script file.
         runtime: PathBuf,
     },
+    /// GNOME Shell with this engine's extension, over the D-Bus session bus
+    /// (the bus socket).
+    Gnome(PathBuf),
     /// An X11 display (`DISPLAY`) with an EWMH window manager.
     X11(String),
     /// `zwlr_foreign_toplevel_manager_v1` on the Wayland display of the
     /// process (decision `platform/wlr-foreign-toplevel-layout`).
     ForeignToplevel,
+}
+
+/// Where a desktop reports idle time when not through `ext-idle-notify`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum IdleSource {
+    /// The XSync `IDLETIME` counter of this X display.
+    X11(String),
+    /// Mutter's idle monitor on the session bus at this socket (GNOME).
+    Mutter(PathBuf),
+}
+
+/// Connects to the session bus socket of this user.
+#[cfg(target_os = "linux")]
+pub(crate) fn connect_session_bus(
+    bus: &std::path::Path,
+) -> Result<std::os::unix::net::UnixStream, DesktopError> {
+    ipc::connect_owned(bus, "D-Bus session bus")
+}
+
+/// A KWin session whose wallpaper shares the desktop with plasmashell
+/// ([`PlasmaDesktop`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlasmaEndpoint {
+    /// The session bus socket.
+    pub bus: PathBuf,
+    /// The private directory for the script file.
+    pub runtime: PathBuf,
 }
 
 /// Largest `DISPLAY` value accepted from the environment.
@@ -183,6 +231,16 @@ pub mod test_support {
     pub fn niri_source(path: PathBuf) -> Box<dyn LayoutSource> {
         Box::new(niri::Monitor::spawn_at(path, None))
     }
+}
+
+/// The fake session bus and helpers for the tests of `crate::gnome`.
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) mod fixtures {
+    pub(crate) use super::{
+        gnome::EXTENSION as GNOME_FEED,
+        shell_feed::fake::{Answer, FakeSessionBus},
+        sway::tests::{temp_dir, wait_until},
+    };
 }
 
 /// An adapter could not start or communicate with the desktop session.

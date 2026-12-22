@@ -4,6 +4,8 @@
 #   ~/.local/bin/wallarium-session              service launcher (engine-install)
 #   ~/.config/systemd/user/wallarium.service    user unit, not enabled
 #   ~/.local/share/wallarium/install.json       paths the manager, picker and tray read
+#   ~/.local/share/plasma/wallpapers/...        wallpaper type for KDE Plasma
+#   ~/.local/share/gnome-shell/extensions/wallarium@wallarium.github.io   only where GNOME Shell is installed
 #   ~/.local/share/wallarium/runtime/cef135-*   browser runtime for Web wallpapers (unless --no-cef)
 # Running it again, from this or a newer archive, updates the installation.
 set -eu
@@ -16,6 +18,7 @@ CEF_URL=https://cef-builds.spotifycdn.com/cef_binary_135.0.17%2Bgcbc1c5b%2Bchrom
 CEF_SHA256=24ac1980e62be7b1aea2c337d6bd4bc770dccd8b37e47c6db94b397f13ec4dc6
 CEF_MARKER=.wallarium-cef-sha256
 UNIT=wallarium.service
+GNOME_EXTENSION=wallarium@wallarium.github.io
 GUI_LINKS='wallarium wallarium-picker wallarium-tray'
 
 say() { printf '%s\n' "$*"; }
@@ -70,7 +73,7 @@ cef_dir=$data_home/wallarium/runtime/cef135-$CEF_VERSION
 bin_dir=$HOME/.local/bin
 launcher=$bin_dir/wallarium-session
 
-[ -f "$here/release-info.json" ] && [ -d "$here/bin" ] && [ -f "$here/share/installer/package.py" ] ||
+[ -f "$here/release-info.json" ] && [ -d "$here/bin" ] && [ -f "$here/share/installer/package.py" ] && [ -f "$here/share/installer/leftovers.sh" ] ||
 	die "run install.sh from the unpacked wallarium archive ($here has no release-info.json, bin/ or share/installer/)"
 release_id=$(sed -n 's/^  "release": "\([A-Za-z0-9][A-Za-z0-9._+-]*\)",\{0,1\}$/\1/p' "$here/release-info.json")
 [ -n "$release_id" ] || die "$here/release-info.json has no release id"
@@ -148,6 +151,12 @@ check_dependencies() {
 	[ "$(stat -fc %T /sys/fs/cgroup 2>/dev/null || true)" = cgroup2fs ] ||
 		need "cgroup v2 on /sys/fs/cgroup (unified hierarchy): the manager confines wallpaper processes with it"
 
+	# The loader is often installed without a driver: a minimal Fedora has no mesa-vulkan-drivers.
+	set -- /usr/share/vulkan/icd.d/*.json /etc/vulkan/icd.d/*.json /usr/local/share/vulkan/icd.d/*.json
+	found=0
+	for icd in "$@"; do [ ! -f "$icd" ] || found=1; done
+	[ "$found" = 1 ] ||
+		note "no Vulkan driver found in /usr/share/vulkan/icd.d: wallpapers do not start without one (Arch: vulkan-intel, vulkan-radeon or nvidia-utils, Debian/Ubuntu/Fedora: mesa-vulkan-drivers, or the NVIDIA driver)"
 	find_lib libwayland-client.so.0 || note "libwayland-client.so.0 not found: needed on Wayland (package wayland / libwayland-client0)"
 	find_lib libxkbcommon.so.0 || note "libxkbcommon.so.0 not found: the picker needs it (package libxkbcommon / libxkbcommon0)"
 	if [ -z "${WAYLAND_DISPLAY:-}" ]; then
@@ -190,7 +199,14 @@ work=''
 cleanup() { [ -z "$work" ] || rm -rf "$work"; }
 trap cleanup EXIT
 trap 'exit 130' INT TERM
-work=$(mktemp -d "${TMPDIR:-/tmp}/wallarium-install.XXXXXX")
+# Next to the installed files, not in /tmp: the unpacked browser runtime takes 1.5 GB, and /tmp is
+# often a tmpfs of half the memory with a quota per user.
+mkdir -p "$data_home/wallarium"
+chmod 0700 "$data_home/wallarium"
+# shellcheck source=packaging/linux/leftovers.sh
+. "$here/share/installer/leftovers.sh"
+remove_leftovers "$data_home/wallarium"
+work=$(mktemp -d "$data_home/wallarium/.install.$$.XXXXXX")
 
 # Takes group and world write access off the user's own directories from HOME down to $1, which
 # is under it: under umask 002 any program may have created ~/.local writable by the group.
@@ -224,9 +240,10 @@ install_cef() {
 		archive=$work/cef.tar.bz2
 		say "downloading CEF $CEF_VERSION (about 370 MB): $CEF_URL"
 		if command -v curl >/dev/null 2>&1; then
-			curl -fL --retry 3 -o "$archive" "$CEF_URL" || die "CEF download failed"
+			# A server that stops sending must not hold the installer for ever.
+			curl -fL --retry 3 --connect-timeout 30 --speed-limit 1024 --speed-time 60 -o "$archive" "$CEF_URL" || die "CEF download failed"
 		else
-			wget -O "$archive" "$CEF_URL" || die "CEF download failed"
+			wget --timeout=60 -O "$archive" "$CEF_URL" || die "CEF download failed"
 		fi
 	fi
 	[ -f "$archive" ] || die "CEF archive not found: $archive"
@@ -239,7 +256,6 @@ install_cef() {
 		"$CEF_DIST/LICENSE.txt" "$CEF_DIST/CREDITS.html" || die "cannot unpack $archive"
 	from=$work/cef/$CEF_DIST
 	own_dir "$(dirname "$cef_dir")"
-	chmod 0700 "$data_home/wallarium"
 	stage=$cef_dir.partial
 	rm -rf "$stage"
 	mkdir -m 0700 "$stage" "$stage/locales"
@@ -385,6 +401,20 @@ for name in $GUI_LINKS; do
 	ln -sfn "$release/bin/$name" "$link"
 done
 
+# GNOME shows a wallpaper only through the extension. The Shell reads extensions at login, and
+# switching one on is the user's choice.
+gnome=''
+if command -v gnome-shell >/dev/null 2>&1; then
+	extension=$data_home/gnome-shell/extensions/$GNOME_EXTENSION
+	gnome=current
+	if ! diff -r "$release/share/gnome-shell/extensions/$GNOME_EXTENSION" "$extension" >/dev/null 2>&1; then
+		gnome=new
+		mkdir -p "$(dirname "$extension")"
+		rm -rf "$extension"
+		cp -R "$release/share/gnome-shell/extensions/$GNOME_EXTENSION" "$extension"
+	fi
+fi
+
 # Keep this release and the one it replaced.
 for dir in "$releases"/*; do
 	{ [ -d "$dir" ] && [ -f "$dir/release-info.json" ]; } || continue
@@ -400,7 +430,22 @@ say "  launcher  $launcher"
 say "  unit      $config_home/systemd/user/$UNIT (not enabled)"
 if [ "$with_cef" = 1 ]; then say "  browser   $cef_dir"; else say "  browser   none (--no-cef): Web wallpapers are unavailable"; fi
 say "Start the service from your graphical session: wallarium-session start"
-say "  niri: spawn-at-startup \"wallarium-session\" \"start\" in the niri config starts it at login"
+case ":${XDG_CURRENT_DESKTOP:-}:" in
+*:niri:*) say "  at login, in the niri config: spawn-at-startup \"wallarium-session\" \"start\"" ;;
+*:Hyprland:*) say "  at login, in hyprland.lua: hl.on(\"hyprland.start\", function() hl.exec_cmd(\"wallarium-session session\") end)" ;;
+*:sway:*) say "  at login, in the Sway config: exec wallarium-session session" ;;
+*:KDE:*)
+	say "  at login: https://github.com/wallarium/wallarium/blob/main/docs/user/install.md#start-with-your-session"
+	say "  to see the desktop icons over the wallpaper, right-click the desktop, open \"Desktop and Wallpaper\""
+	say "  and choose the wallpaper type \"Wallarium\""
+	;;
+*) say "  at login: https://github.com/wallarium/wallarium/blob/main/docs/user/install.md#start-with-your-session" ;;
+esac
+if [ -n "$gnome" ]; then
+	say "GNOME (49 or newer) needs the Wallarium extension, installed in $extension:"
+	[ "$gnome" = current ] || say "  log out and in, so that GNOME loads it"
+	say "  gnome-extensions enable $GNOME_EXTENSION"
+fi
 say "Choose wallpapers in Wallarium from the applications menu (wallarium-picker)."
 say "Remove: ./uninstall.sh"
 case ":$PATH:" in *":$bin_dir:"*) ;; *) warn "$bin_dir is not in PATH; add it to run wallarium-session, wallarium-picker and wallarium-tray by name" ;; esac

@@ -377,7 +377,7 @@ Worker'ы Scene (компиляция шейдеров, SceneScript), helper б�
 | назначение | `power.occluded` | `reduce`, 15 | Окна закрывают почти весь output |
 | назначение | `power.fullscreen` | `pause` | Fullscreen-окно закрывает output |
 | `manager.power` | `idle` (+ `after_s` 30…86400) | `pause`, 600 с | Нет ввода пользователя `after_s` секунд (inhibitor'ы простоя, например видеоплеер, уважаются на Wayland; на X11 — счётчик `IDLETIME`, без inhibitor'ов) |
-| `manager.power` | `locked` | `pause` | Сеанс заблокирован: экран блокировки закрывает обои целиком. Признак — `LockedHint` сеанса в logind, его выставляет compositor (niri); в X11-сеансе ещё активный screensaver рабочего стола (D-Bus `ActiveChanged`); без источника причины нет |
+| `manager.power` | `locked` | `pause` | Сеанс заблокирован: экран блокировки закрывает обои целиком. Признак — `LockedHint` сеанса в logind, его выставляет compositor (niri); в Hyprland — его протокол `hyprland-lock-notify`, в X11-сеансе — ещё активный screensaver рабочего стола (D-Bus `ActiveChanged`); без источника причины нет |
 | `manager.power` | `battery` | `off` | Питание от батареи: системная батарея есть, и ни один внешний источник (сеть, USB, USB-C PD) не подключён. При `off` состояние питания не отслеживается |
 
 ```json
@@ -397,7 +397,7 @@ Worker'ы Scene (компиляция шейдеров, SceneScript), helper б�
   означает значения по умолчанию и побайтно не меняется.
 - Политики действуют, пока включены автоматические причины (по умолчанию да,
   см. [session](session.md#политики-питания)). `occluded` и `fullscreen` требуют
-  раскладки окон от compositor (niri, sway, Hyprland, KWin; на X11 — оконный менеджер по
+  раскладки окон от compositor (niri, sway, Hyprland, KWin, GNOME; на X11 — оконный менеджер по
   EWMH); без неё output считается открытым.
 - `apply` без раздела `manager` глобальные политики не меняет. Присутствующий
   раздел задаёт их целиком: отсутствующий в нём ключ — значение по умолчанию,

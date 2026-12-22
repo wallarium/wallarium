@@ -27,6 +27,8 @@ rustix = { workspace = true, features = ["fs", "net", "process"] }
 [target.'cfg(target_os = "linux")'.dependencies]
 ksni.workspace = true
 zbus.workspace = true
+# The tray ends with the session's display (decision `platform/session-ends-with-display`).
+wlr-platform.workspace = true
 # Submit the supplied xdg-activation token on the picker's existing Wayland connection.
 wayland-client.workspace = true
 wayland-backend.workspace = true

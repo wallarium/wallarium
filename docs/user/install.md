@@ -54,8 +54,8 @@ cd wallarium/packaging/aur/wallarium-bin && makepkg -si
 
 The package installs everything under `/usr`: the engine and helpers in `/usr/lib/wallarium`, the
 commands `wallarium`, `wallarium-picker`, `wallarium-tray` and `wallarium-session` in `/usr/bin`,
-the systemd user unit `wallarium.service` (not enabled), and menu entries for the picker and the
-tray. The CEF runtime for web wallpapers is a separate package that pacman lists as an optional
+the systemd user unit `wallarium.service` (not enabled), menu entries for the picker and the
+tray, the GNOME Shell extension and the KDE Plasma wallpaper type. The CEF runtime for web wallpapers is a separate package that pacman lists as an optional
 dependency; install it if you want web wallpapers.
 
 Continue with [First run](#first-run).
@@ -140,7 +140,8 @@ The installer works in your home directory without root and requires an absolute
 - puts the engine and its helpers in a versioned folder under `~/.local/opt/wallarium/releases/`;
 - installs the service launcher `~/.local/bin/wallarium-session` and the systemd user unit
   `~/.config/systemd/user/wallarium.service`;
-- adds **Wallarium** (the picker) and **Wallarium tray** to your application menu;
+- adds **Wallarium** (the picker) and **Wallarium tray** to your application menu, and the wallpaper
+  type **Wallarium** to KDE Plasma;
 - records the installation in `~/.local/share/wallarium/install.json`;
 - links `wallarium`, `wallarium-picker` and `wallarium-tray` into `~/.local/bin`;
 - on a Wayland session, starts the service and the tray (`--no-start` skips that;
@@ -246,7 +247,7 @@ The picker works without the service too: you can browse the catalog, but applyi
 ## Start with your session
 
 The unit is not enabled on install, because a wallpaper service has to start after your compositor,
-inside your graphical session. Ask your compositor to run `wallarium-session start` at login. The
+inside your graphical session. Ask your compositor to run the launcher at login, as shown below. The
 service then restores the wallpapers you had.
 
 **niri** (`~/.config/niri/config.kdl`):
@@ -267,25 +268,113 @@ layer-rule {
 }
 ```
 
-**Hyprland** (`~/.config/hypr/hyprland.conf`). The first part lets the service see Hyprland's IPC,
-which it uses to pause under fullscreen windows:
+**Hyprland** (`~/.config/hypr/hyprland.lua`):
+
+```lua
+hl.on("hyprland.start", function()
+    hl.exec_cmd("wallarium-session session")
+    hl.exec_cmd("wallarium-tray --wait-for-host 30")
+end)
+
+hl.layer_rule({
+    name    = "wallarium",
+    match   = { namespace = "^wallarium$" },
+    no_anim = true,
+})
+```
+
+The layer rule is there because Hyprland fades every new background in: without it, Hyprland's own
+background shows through for a moment each time you change the wallpaper. Hyprland 0.57 reads only
+`hyprland.lua`; an older release that still uses `hyprland.conf` takes these lines instead (not
+tested):
 
 ```ini
-exec-once = systemctl --user import-environment HYPRLAND_INSTANCE_SIGNATURE && wallarium-session start
+exec-once = wallarium-session session
 exec-once = wallarium-tray --wait-for-host 30
 ```
 
 **Sway** (`~/.config/sway/config`):
 
 ```
-exec systemctl --user import-environment SWAYSOCK && wallarium-session start
+exec wallarium-session session
 exec wallarium-tray --wait-for-host 30
 ```
 
-**KDE Plasma:** System Settings, Autostart, Add, Add Login Script, and pick a small script that runs
-`wallarium-session start`. Add **Wallarium tray** as an autostart application if you want the icon.
+Also remove or comment out the `output * bg ...` line of the default Sway config. It starts
+`swaybg`, which covers Wallarium after every `swaymsg reload`.
 
-**Cinnamon, MATE, XFCE (X11, experimental):** the AUR, deb and rpm packages install an autostart entry for these
+**labwc** (`~/.config/labwc/autostart`) and other wlroots compositors with an autostart file:
+
+```sh
+wallarium-session session &
+wallarium-tray --wait-for-host 30 &
+```
+
+The `session` action starts the service with this session's display and stops it when you log out.
+Use it on every compositor that does not start systemd's `graphical-session.target`; niri and KDE
+Plasma do, so `start` is enough there.
+
+**KDE Plasma:** create `~/.config/autostart/wallarium-plasma.desktop` with the absolute path of the launcher
+(replace `/home/you`; with an AUR, deb or rpm package it is `/usr/bin/wallarium-session`):
+
+```ini
+[Desktop Entry]
+Type=Application
+Name=Wallarium
+Exec=/home/you/.local/bin/wallarium-session start
+OnlyShowIn=KDE;
+```
+
+For the tray icon, create `wallarium-tray.desktop` next to it with the same lines, `Name=Wallarium tray`
+and `Exec=/home/you/.local/bin/wallarium-tray --wait-for-host 30` (`/usr/bin/wallarium-tray` with a
+package). With the release archive, do not add the tray from the application list in System Settings:
+that copies the path of the installed version, which an update removes.
+
+Plasma draws its own picture, icons and widgets on the desktop. To see the icons on top of your
+wallpaper, right-click the desktop, open **Desktop and Wallpaper** and choose the wallpaper type
+**Wallarium** (the installer and the packages add it; do this once per monitor and activity). The first time, the
+settings window closes by itself when you apply the type; your choice is saved. With any other type
+the wallpaper covers the icons, and the picker says so on the Monitors page. While Wallarium is not
+running, a desktop of the type Wallarium is black. Choose another type before you uninstall
+Wallarium.
+
+### GNOME
+
+**GNOME 49 or newer, Wayland, experimental.** GNOME lets no program draw behind the windows, so
+Wallarium comes with a small GNOME Shell extension that puts its window there and reports covered and
+fullscreen monitors. The release archive installs it when GNOME Shell is present
+(`~/.local/share/gnome-shell/extensions/wallarium@wallarium.github.io`); the AUR, deb and rpm packages
+always install it, for all users
+(`/usr/share/gnome-shell/extensions/wallarium@wallarium.github.io`).
+
+What has been tested: the whole desktop on GNOME 50 with one monitor (Ubuntu 26.04 in a virtual
+machine); the extension with two virtual monitors, different arrangements and scales on GNOME 49, 50
+and 51. Several real monitors and real hardware have not been tested yet.
+
+1. Log out and in once: GNOME finds new extensions only at login. The same is needed after an update
+   that changes the extension.
+2. Switch it on, in the Extensions app or with
+   `gnome-extensions enable wallarium@wallarium.github.io`.
+3. Start the service with `wallarium-session start` and choose a wallpaper.
+4. To start with your session, create `~/.config/autostart/wallarium-gnome.desktop` (replace
+   `/home/you`; with an AUR, deb or rpm package the path is `/usr/bin/wallarium-session`):
+
+   ```ini
+   [Desktop Entry]
+   Type=Application
+   Name=Wallarium session
+   Exec=/home/you/.local/bin/wallarium-session start
+   OnlyShowIn=GNOME;
+   NoDisplay=true
+   ```
+
+Desktop icons stay above the wallpaper. With them switched on, as on Ubuntu, the wallpaper does not
+react to the mouse. Without them it does, but then a wallpaper that uses the mouse also takes the
+right click, and the desktop menu of GNOME does not open over it. The overview and the lock screen show the GNOME background.
+
+### Cinnamon, MATE, XFCE
+
+**X11, experimental:** the AUR, deb and rpm packages install an autostart entry for these
 desktops. With the release archive, create `~/.config/autostart/wallarium.desktop` yourself, with
 the absolute path of the launcher (replace `/home/you`):
 
@@ -297,8 +386,6 @@ Exec=/home/you/.local/bin/wallarium-session session
 OnlyShowIn=X-Cinnamon;XFCE;MATE;
 NoDisplay=true
 ```
-
-The `session` action starts the service with this session's display and stops it when you log out.
 
 `--wait-for-host 30` lets the tray wait up to 30 seconds for your panel to appear. Without a panel
 that shows tray icons the tray exits with code 3 and a message; that is expected, and the picker is

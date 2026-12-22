@@ -1370,18 +1370,19 @@ Outputs с одинаковыми обоями manager может показыв
   Хранится отдельно для каждого output и очищается только первым кадром следующего
   назначения этого output (по таймеру — нет). Отказ общего процесса виден у каждого
   его output.
-- `desktop` (необязательное) — X11: где окно обоев стоит относительно окна менеджера
+- `desktop` (необязательное) — X11 и KDE Plasma: где окно обоев стоит относительно окна менеджера
   рабочего стола (иконок) и чего это стоит, например
   `{"manager":"xfdesktop","rule":"above-manager","held":true,"warnings":["desktop-icons-hidden"]}`.
   Все значения — коды, не текст. `manager` — `nemo-desktop`, `xfdesktop`, `caja`,
-  `unknown` (программа, которую сервер не называет) или `null` (менеджера на output нет);
+  `plasma` (plasmashell под KWin), `unknown` (программа, которую сервер не называет) или `null` (менеджера на output нет);
   `rule` — `below-manager` (сразу под ним, иконки видны), `above-manager` (над ним, иконки
   закрыты), `bottom` (менеджера нет); `held` — соответствует ли порядок окон правилу
   сейчас (кратко `false` бывает и пока перестановка ещё выполняется); `warnings` —
   `desktop-icons-hidden`, `unknown-desktop-manager`, `stacking-not-held` (правило
   нарушено, а бюджет перестановок исчерпан: движок больше не пытается), самое важное
-  первым. Поля нет на
-  Wayland, пока процесс показа не сообщил профиль (ожидание output) и на стадиях
+  первым. Поля нет в
+  прочих Wayland-compositor'ах, пока профиль не известен (ожидание output, KWin ещё не
+  ответил) и на стадиях
   `stopped`, `failed`, `recovery-required` (процесса показа нет или он упал).
   Подробности — [session](session.md).
 - `applied_playback_rate` (необязательное, число с шагом 0.01) у output —
@@ -1441,6 +1442,7 @@ Outputs с одинаковыми обоями manager может показыв
 | `not-accepted` | Offer не подтверждён (неверный token, тишина, обрыв) | нет |
 | `conflict` | Назначение output не равно `expected_assignment` или звук обоев не равен `expected_audio`. Текущее назначение приходит в `error.assignment` (`assignment-precondition`), текущий звук — в `error.audio` (`wallpaper-audio`) | нет |
 | `output-connected` | `forget-output` назвал подключённый монитор; набор не изменён | нет |
+| `desktop-unsupported` | Рабочий стол сейчас не может показать обои: GNOME без расширения «Wallarium» или старше 49. Отвечает на `set-assignment`, `apply`, `start` и `recover`; ничего не изменено | нет |
 | `deadline-exceeded` | Внутренняя операция не уложилась в срок | нет |
 | `internal` | Дефект manager | нет |
 

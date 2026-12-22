@@ -50,7 +50,7 @@ StatusNotifierItem host (KDE, waybar, DankMaterialShell, GNOME with the
                            for autostart, where the panel may start later
   WLR_GUI_BIN               path of wallarium-picker (default: next to this binary)
 
-Exit codes: 0 quit from the menu, 3 no StatusNotifierWatcher in the session
+Exit codes: 0 quit from the menu or the session ended, 3 no StatusNotifierWatcher in the session
 (nowhere to show the icon; not a crash, do not restart), 1 any other error.
 ";
 
@@ -61,6 +61,8 @@ enum Message {
     MenuOpened,
     Service(Action),
     ServiceDone(Action, Result<Outcome, ServiceError>),
+    /// The session's display closed: the user logged out.
+    SessionEnded,
 }
 
 struct Tray {
@@ -339,6 +341,22 @@ pub fn run() -> anyhow::Result<ExitCode> {
         },
     )?;
 
+    // The session bus and a tray on it outlive a logout from compositors without
+    // graphical-session.target; the next login starts a tray of its own.
+    let session_tx = tx.clone();
+    std::thread::Builder::new()
+        .name("session-display".into())
+        .spawn(move || match wlr_platform::hold_display() {
+            Ok(()) => {
+                let _ = session_tx.send(Message::SessionEnded);
+            }
+            Err(error) => eprintln!(
+                "wallarium-tray: the end of the session will go unnoticed: {:#}",
+                anyhow::Error::new(error)
+            ),
+        })
+        .context("starting the session watcher")?;
+
     let mut summary = Summary::offline();
     loop {
         // While the manager restarts a wallpaper, the badge spins; otherwise wait for news.
@@ -390,6 +408,7 @@ pub fn run() -> anyhow::Result<ExitCode> {
                 }
                 continue;
             }
+            Message::SessionEnded => break,
             Message::MenuOpened => {
                 let (Some(service), Some(state)) = (&service, &mut view) else {
                     continue;

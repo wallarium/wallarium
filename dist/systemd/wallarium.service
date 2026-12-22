@@ -1,7 +1,8 @@
 # Release user unit (decision `manager/release-unit-restart-policy`). Installed by hand as
 # ~/.config/systemd/user/wallarium.service, next to the launcher
 # ~/.local/bin/wallarium-session; not enabled (niri starts it).
-# The manager admits only Restart=no or Restart=on-failure, no drop-ins.
+# The manager admits only Restart=no or Restart=on-failure; drop-ins may change
+# what it does not check (decision `packaging/unit-drop-ins-admitted`).
 # No ExecStartPost (decision `manager/service-contract-no-execstartpost`): `serve` restores the saved intent itself
 # (decision `manager/serve-starts-saved-intent`); a unit that still has one is not an attested service.
 [Unit]

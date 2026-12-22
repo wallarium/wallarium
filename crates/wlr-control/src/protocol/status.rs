@@ -343,7 +343,7 @@ pub enum AnalysisState {
     },
 }
 
-/// The X11 desktop profile of an output: the desktop manager whose window
+/// The desktop profile of an output (X11, KDE Plasma): the desktop manager whose window
 /// the background is stacked against, the rule, whether the current
 /// stacking holds it and the warnings (all stable codes, not text).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -367,6 +367,8 @@ pub enum DesktopManager {
     Xfdesktop,
     /// MATE's `caja`.
     Caja,
+    /// Plasma's `plasmashell` under KWin.
+    Plasma,
     /// An unrecognized program draws the desktop icons.
     Unknown,
 }
@@ -375,6 +377,7 @@ closed_code_enum!(DesktopManager {
     NemoDesktop => "nemo-desktop",
     Xfdesktop => "xfdesktop",
     Caja => "caja",
+    Plasma => "plasma",
     Unknown => "unknown",
 });
 
