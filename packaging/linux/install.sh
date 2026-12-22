@@ -328,28 +328,15 @@ install_release() {
 	say "unpacked release $release_id: $release"
 }
 
-# The release directory the installed launcher runs, if any.
-launcher_release() {
-	[ -f "$launcher" ] || return 0
-	engine=$(sed -n "s/^engine='\(.*\)'$/\1/p" "$launcher")
-	case $engine in */bin/wallarium) printf '%s\n' "${engine%/bin/wallarium}" ;; esac
-}
-
 # ---------------------------------------------------------------- steps
 
 [ "$with_cef" = 0 ] || install_cef
 install_release
 own_dir "$bin_dir"
-previous=$(launcher_release)
-# A release whose service ended with an error or is restarted over and over did not work: the one
-# before it is worth keeping instead. An unclean stop alone (exit status 0) does not count.
-previous_works=1
-if [ -n "$previous" ]; then
-	case $("$sysctl" --user show -p ActiveState --value "$UNIT" 2>/dev/null || true) in
-	activating) previous_works=0 ;;
-	failed) [ "$("$sysctl" --user show -p ExecMainStatus --value "$UNIT" 2>/dev/null || true)" = 0 ] || previous_works=0 ;;
-	esac
-fi
+# The last release whose installation reached its end, as gui-install recorded it: the one to go back
+# to. The launcher may name a later release that never came up.
+completed=$("$python" -I -c 'import json, sys; print(json.load(open(sys.argv[1]))["release"])' \
+	"$data_home/wallarium/gui-install.json" 2>/dev/null || true)
 installer=$release/share/installer/package.py
 
 engine_start=$start
@@ -417,27 +404,16 @@ if command -v gnome-shell >/dev/null 2>&1; then
 	fi
 fi
 
-# Keep this release and the last one that worked: the replaced one, or the newest of the others when
-# that one did not work. Installing the same release again replaces nothing, and
-# which of the others came before it is not known then: they stay until the next update.
-keep=$previous
-if [ "$previous_works" = 0 ]; then
-	# shellcheck disable=SC2012 # release names have no special characters
-	for dir in $(cd "$releases" && ls -1td -- * 2>/dev/null); do
-		dir=$releases/$dir
-		if [ "$dir" != "$release" ] && [ "$dir" != "$previous" ] && [ -f "$dir/release-info.json" ]; then
-			keep=$dir
-			break
-		fi
+# Keep this release and the last one installed completely before it. Without a record of that one, or
+# when this release is installed again, it is not known which of the others to keep: all of them stay.
+if [ -n "$completed" ] && [ "$completed" != "$release" ] && [ -f "$completed/release-info.json" ]; then
+	for dir in "$releases"/*; do
+		{ [ -d "$dir" ] && [ -f "$dir/release-info.json" ]; } || continue
+		{ [ "$dir" = "$release" ] || [ "$dir" = "$completed" ]; } && continue
+		rm -rf "$dir"
+		say "removed old release $dir"
 	done
 fi
-for dir in "$releases"/*; do
-	[ "$previous" != "$release" ] || break
-	{ [ -d "$dir" ] && [ -f "$dir/release-info.json" ]; } || continue
-	{ [ "$dir" = "$release" ] || [ "$dir" = "$keep" ]; } && continue
-	rm -rf "$dir"
-	say "removed old release $dir"
-done
 
 say ""
 say "Wallarium $release_id installed:"

@@ -312,6 +312,8 @@ def wallpaper_report(value, store, journal):
         outputs = "".join(f" --output {name}" for name in recover)
         advice.append('Once the cause is gone, press "Recover" on the Monitors page of Wallarium or run: '
                       f"wallarium manager recover --state-dir {store}{outputs}")
+    if common:
+        advice.append("Choose the wallpapers again on the Monitors page of Wallarium.")
     if starting or any(output["stage"] == "active" for output in wanted):
         advice.append("Choose another wallpaper in Wallarium, or start this one again there once the cause is gone.")
     else:

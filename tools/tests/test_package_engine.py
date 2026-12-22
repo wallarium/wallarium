@@ -386,11 +386,12 @@ class EngineInstall(InstallFixture):
     def test_the_error_of_the_whole_start_names_no_monitor(self):
         gone = {"code": "restore-failed", "message": "project directory: No such file or directory (os error 2)"}
         own = {"code": "launch-failed", "message": "own reason"}
-        warnings, _, starting = self.report(status_reply(
+        warnings, advice, starting = self.report(status_reply(
             output_status("DP-1", "active"), output_status("DP-2", "stopped"), output_status("DP-3", "stopped"),
             output_status("DP-4", "failed", last_failure=own), last_error=gone))
         self.assertEqual(warnings, ["DP-4: /p/1: own reason",
                                     f"the saved wallpapers were not started: {gone['message']}"])
+        self.assertEqual(advice[0], "Choose the wallpapers again on the Monitors page of Wallarium.")
         self.assertFalse(starting)
 
     def test_when_no_wallpaper_starts_the_journal_is_named_and_not_another_wallpaper(self):
