@@ -4,29 +4,27 @@
 //! On Linux, a dedicated thread owns its own Wayland connection, binds every
 //! `wl_output` (and its `xdg_output`) as the compositor announces it, and
 //! publishes the described outputs after each batch of events that changed
-//! them. The latest state is a snapshot; dropping the watch stops and joins
-//! the thread. On macOS, CoreGraphics notifications trigger an AppKit screen
+//! them. When the compositor crashed and starts again on the same socket, the
+//! watch connects again (`crate::wayland_session`). The latest state is a
+//! snapshot; dropping the watch stops and joins the thread. On macOS, CoreGraphics notifications trigger an AppKit screen
 //! read on the main thread. Both watches are event-driven, so an idle desktop
 //! costs no wake. Other window systems have no watch ([`OutputWatch::start`]
 //! fails); the manager then learns outputs from one-shot enumerations.
 
 #[cfg(target_os = "linux")]
 use std::{
+    io,
+    net::Shutdown,
+    ops::ControlFlow,
+    os::unix::net::UnixStream,
     sync::{Arc, Mutex},
     thread::JoinHandle,
 };
 
 #[cfg(target_os = "linux")]
-use smithay_client_toolkit::reexports::{
-    calloop::{
-        EventLoop,
-        ping::{Ping, make_ping},
-    },
-    calloop_wayland_source::WaylandSource,
-    protocols::xdg::xdg_output::zv1::client::{
-        zxdg_output_manager_v1::{self, ZxdgOutputManagerV1},
-        zxdg_output_v1::{self, ZxdgOutputV1},
-    },
+use smithay_client_toolkit::reexports::protocols::xdg::xdg_output::zv1::client::{
+    zxdg_output_manager_v1::{self, ZxdgOutputManagerV1},
+    zxdg_output_v1::{self, ZxdgOutputV1},
 };
 #[cfg(target_os = "linux")]
 use wayland_client::{
@@ -38,7 +36,7 @@ use crate::OutputDescription;
 #[cfg(target_os = "linux")]
 use crate::outputs::{RawMode, RawOutput, describe, non_empty};
 #[cfg(target_os = "linux")]
-use crate::{OutputTransform, OutputsError};
+use crate::{OutputTransform, OutputsError, output_watch_rules, wayland_session::WaylandSession};
 
 #[cfg(target_os = "macos")]
 pub use crate::appkit_output_watch::OutputWatch;
@@ -55,15 +53,27 @@ const XDG_OUTPUT_MANAGER_MAX_VERSION: u32 = 3;
 pub struct OutputsSnapshot {
     /// Grows with every published change.
     pub revision: u64,
-    /// The connected outputs; `None` while unknown (before the first
-    /// complete round, after the connection was lost or the watch stopped).
-    pub outputs: Option<Vec<OutputDescription>>,
+    /// What is known about the outputs.
+    pub outputs: WatchedOutputs,
+}
+
+/// What a watch knows about the outputs.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub enum WatchedOutputs {
+    /// Nothing: before the first complete round, or after the watch failed.
+    #[default]
+    Unknown,
+    /// The compositor closed the connection and none has answered since: it
+    /// is starting again, or the session is over. Nothing can be shown.
+    CompositorLost,
+    /// The connected outputs.
+    Connected(Vec<OutputDescription>),
 }
 
 /// Owns the watch thread; dropping it stops the thread.
 #[cfg(target_os = "linux")]
 pub struct OutputWatch {
-    stop: Ping,
+    stop: UnixStream,
     join: Option<JoinHandle<()>>,
     latest: Arc<Mutex<OutputsSnapshot>>,
 }
@@ -82,8 +92,8 @@ impl OutputWatch {
     /// # Errors
     /// [`OutputsError::NoDisplay`] without a reachable Wayland display (an
     /// X11 session included: it has no watch), [`OutputsError::Io`] when the
-    /// event loop or the thread cannot be created. A connection lost later
-    /// shows as an unknown snapshot.
+    /// thread cannot be created. A connection lost later shows in the
+    /// snapshot.
     pub fn start(wake: Option<std::task::Waker>) -> Result<Self, OutputsError> {
         if crate::backend::Backend::from_env() == crate::backend::Backend::X11 {
             return Err(OutputsError::NoDisplay {
@@ -91,64 +101,39 @@ impl OutputWatch {
                 source: "an X11 session has no output watch".into(),
             });
         }
-        let connection = Connection::connect_to_env().map_err(|error| OutputsError::NoDisplay {
+        let session = WaylandSession::from_env().map_err(|error| OutputsError::NoDisplay {
             backend: "Wayland",
             source: Box::new(error),
         })?;
-        let (stop, stop_source) = make_ping().map_err(OutputsError::Io)?;
+        Self::watch(session, wake).map_err(OutputsError::Io)
+    }
+
+    fn watch(session: WaylandSession, wake: Option<std::task::Waker>) -> io::Result<Self> {
+        let (stop, stopped) = UnixStream::pair()?;
         let latest = Arc::new(Mutex::new(OutputsSnapshot::default()));
         let published = Arc::clone(&latest);
         let join = std::thread::Builder::new()
             .name("output-watch".into())
             .spawn(move || {
-                let publish = |outputs: Option<Vec<OutputDescription>>| {
+                let publish = |outputs: WatchedOutputs| {
                     let mut latest = published.lock().expect("output snapshot poisoned");
-                    if latest.outputs != outputs {
-                        latest.revision = latest.revision.saturating_add(1);
-                        latest.outputs = outputs;
+                    if output_watch_rules::publish(&mut latest, outputs) {
                         drop(latest);
                         if let Some(wake) = &wake {
                             wake.wake_by_ref();
                         }
                     }
                 };
-                // Lost, failed or stopped alike: nothing is known about the
-                // outputs afterwards.
-                let _ = (|| -> Result<(), ()> {
-                    let queue = connection.new_event_queue::<Watch>();
-                    let qh = queue.handle();
-                    let display = connection.display();
-                    let registry = display.get_registry(&qh, ());
-                    display.sync(&qh, SyncPhase::Globals);
-                    let mut events = EventLoop::<Watch>::try_new().map_err(drop)?;
-                    WaylandSource::new(connection.clone(), queue)
-                        .insert(events.handle())
-                        .map_err(drop)?;
-                    events
-                        .handle()
-                        .insert_source(stop_source, |(), (), state: &mut Watch| {
-                            state.stopped = true;
-                        })
-                        .map_err(drop)?;
-                    let mut state = Watch {
-                        registry,
-                        xdg_manager: None,
-                        outputs: Vec::new(),
-                        ready: false,
-                        dirty: false,
-                        stopped: false,
-                    };
-                    while !state.stopped {
-                        events.dispatch(None, &mut state).map_err(drop)?;
-                        if state.ready && std::mem::take(&mut state.dirty) {
-                            publish(Some(state.describe()));
-                        }
-                    }
-                    Ok(())
-                })();
-                publish(None);
-            })
-            .map_err(OutputsError::Io)?;
+                let ended = session.follow(&stopped, |connection| {
+                    watch_connection(connection, &stopped, |outputs| {
+                        publish(WatchedOutputs::Connected(outputs));
+                    })
+                    .inspect_err(|_| publish(WatchedOutputs::CompositorLost))
+                });
+                if ended.is_err() {
+                    publish(WatchedOutputs::Unknown);
+                }
+            })?;
         Ok(Self {
             stop,
             join: Some(join),
@@ -189,11 +174,37 @@ fn unsupported() -> crate::OutputsError {
 #[cfg(target_os = "linux")]
 impl Drop for OutputWatch {
     fn drop(&mut self) {
-        self.stop.ping();
+        let _ = self.stop.shutdown(Shutdown::Both);
         if let Some(join) = self.join.take() {
             let _ = join.join();
         }
     }
+}
+
+#[cfg(target_os = "linux")]
+/// Publishes the outputs of one connection until `stop` becomes readable.
+fn watch_connection(
+    connection: &Connection,
+    stop: &UnixStream,
+    mut publish: impl FnMut(Vec<OutputDescription>),
+) -> io::Result<()> {
+    let queue = connection.new_event_queue::<Watch>();
+    let qh = queue.handle();
+    let display = connection.display();
+    let mut state = Watch {
+        registry: display.get_registry(&qh, ()),
+        xdg_manager: None,
+        outputs: Vec::new(),
+        ready: false,
+        dirty: false,
+    };
+    display.sync(&qh, SyncPhase::Globals);
+    crate::wayland_watch::run(connection, queue, stop, &mut state, |state| {
+        if state.ready && std::mem::take(&mut state.dirty) {
+            publish(state.describe());
+        }
+        ControlFlow::Continue(())
+    })
 }
 
 #[cfg(target_os = "linux")]
@@ -223,7 +234,6 @@ struct Watch {
     ready: bool,
     /// Something changed since the last published snapshot.
     dirty: bool,
-    stopped: bool,
 }
 
 #[cfg(target_os = "linux")]
@@ -428,3 +438,7 @@ impl Dispatch<ZxdgOutputV1, u32> for Watch {
         }
     }
 }
+
+#[cfg(all(test, target_os = "linux"))]
+#[path = "output_watch_tests.rs"]
+mod tests;

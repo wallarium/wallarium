@@ -3,34 +3,39 @@
 //! A dedicated thread owns its own Wayland connection, binds `wl_seat` and
 //! `ext_idle_notifier_v1` and asks for one notification with the configured
 //! timeout. The version-1 request respects idle inhibitors, so a video player
-//! that inhibits idle keeps the session active. The latest state is a bounded
-//! snapshot; dropping the monitor stops and joins the thread.
+//! that inhibits idle keeps the session active. When the compositor crashed and
+//! starts again on the same socket, the monitor connects and asks again
+//! (`crate::wayland_session`). The latest state is a bounded snapshot; dropping
+//! the monitor stops and joins the thread.
 
 use std::time::Duration;
 #[cfg(target_os = "linux")]
 use std::{
+    io,
+    net::Shutdown,
+    ops::ControlFlow,
+    os::unix::net::UnixStream,
     sync::{Arc, Mutex},
     thread::JoinHandle,
 };
 
 #[cfg(target_os = "linux")]
-use smithay_client_toolkit::reexports::{
-    calloop::{
-        EventLoop,
-        ping::{Ping, make_ping},
-    },
-    calloop_wayland_source::WaylandSource,
-    protocols::ext::idle_notify::v1::client::{
-        ext_idle_notification_v1::{self, ExtIdleNotificationV1},
-        ext_idle_notifier_v1::ExtIdleNotifierV1,
-    },
+use smithay_client_toolkit::reexports::protocols::ext::idle_notify::v1::client::{
+    ext_idle_notification_v1::{self, ExtIdleNotificationV1},
+    ext_idle_notifier_v1::ExtIdleNotifierV1,
 };
 #[cfg(target_os = "linux")]
 use wayland_client::{
-    Connection, Dispatch, QueueHandle,
-    globals::{GlobalListContents, registry_queue_init},
-    protocol::{wl_registry::WlRegistry, wl_seat::WlSeat},
+    Connection, Dispatch, Proxy, QueueHandle,
+    protocol::{
+        wl_callback::{self, WlCallback},
+        wl_registry::{self, WlRegistry},
+        wl_seat::WlSeat,
+    },
 };
+
+#[cfg(target_os = "linux")]
+use crate::wayland_session::WaylandSession;
 
 /// Latest observation. `idle: None` means unknown (not connected, no global,
 /// connection lost): such a source sets no reason.
@@ -47,7 +52,7 @@ pub struct IdleSnapshot {
 /// Owns the idle thread; dropping it stops the thread.
 #[cfg(target_os = "linux")]
 pub struct IdleMonitor {
-    stop: Ping,
+    stop: UnixStream,
     join: Option<JoinHandle<()>>,
     latest: Arc<Mutex<IdleSnapshot>>,
     timeout: Duration,
@@ -55,8 +60,11 @@ pub struct IdleMonitor {
 
 #[cfg(target_os = "linux")]
 struct State {
-    idle: Option<bool>,
-    stopped: bool,
+    seat: Option<WlSeat>,
+    notifier: Option<ExtIdleNotifierV1>,
+    /// Every global of the start is announced.
+    announced: bool,
+    idle: bool,
 }
 
 #[cfg(target_os = "linux")]
@@ -67,7 +75,15 @@ impl IdleMonitor {
     /// # Errors
     /// Only thread or wake-up creation; Wayland failures are reported in the snapshot.
     pub fn start(timeout: Duration, wake: Option<std::task::Waker>) -> std::io::Result<Self> {
-        let (stop, stop_source) = make_ping()?;
+        Self::watch(WaylandSession::from_env, timeout, wake)
+    }
+
+    fn watch(
+        session: impl FnOnce() -> io::Result<WaylandSession> + Send + 'static,
+        timeout: Duration,
+        wake: Option<std::task::Waker>,
+    ) -> io::Result<Self> {
+        let (stop, stopped) = UnixStream::pair()?;
         let latest = Arc::new(Mutex::new(IdleSnapshot {
             state: "starting",
             ..IdleSnapshot::default()
@@ -89,41 +105,27 @@ impl IdleMonitor {
                         }
                     }
                 };
-                let result = (|| -> Result<(), &'static str> {
-                    let connection = Connection::connect_to_env().map_err(|_| "unavailable")?;
-                    let (globals, queue) =
-                        registry_queue_init::<State>(&connection).map_err(|_| "unavailable")?;
-                    let qh = queue.handle();
-                    let seat: WlSeat = globals.bind(&qh, 1..=1, ()).map_err(|_| "unavailable")?;
-                    let notifier: ExtIdleNotifierV1 =
-                        globals.bind(&qh, 1..=1, ()).map_err(|_| "unavailable")?;
-                    let notification = notifier.get_idle_notification(millis, &seat, &qh, ());
-                    let mut events = EventLoop::<State>::try_new().map_err(|_| "disconnected")?;
-                    WaylandSource::new(connection.clone(), queue)
-                        .insert(events.handle())
-                        .map_err(|_| "disconnected")?;
-                    events
-                        .handle()
-                        .insert_source(stop_source, |(), (), state: &mut State| {
-                            state.stopped = true;
-                        })
-                        .map_err(|_| "disconnected")?;
-                    let mut state = State {
-                        idle: Some(false),
-                        stopped: false,
-                    };
-                    publish(state.idle, "connected");
-                    while !state.stopped {
-                        events
-                            .dispatch(None, &mut state)
-                            .map_err(|_| "disconnected")?;
-                        publish(state.idle, "connected");
-                    }
-                    notification.destroy();
-                    notifier.destroy();
-                    Ok(())
-                })();
-                publish(None, result.err().unwrap_or("stopped"));
+                let Ok(session) = session() else {
+                    publish(None, "unavailable");
+                    return;
+                };
+                // The snapshot already tells how the last connection ended.
+                let _ = session.follow(&stopped, |connection| {
+                    watch_connection(connection, &stopped, millis, |idle| {
+                        publish(Some(idle), "connected");
+                    })
+                    .inspect_err(|error| {
+                        let missing = error.kind() == io::ErrorKind::Unsupported;
+                        publish(
+                            None,
+                            if missing {
+                                "unavailable"
+                            } else {
+                                "disconnected"
+                            },
+                        );
+                    })
+                });
             })?;
         Ok(Self {
             stop,
@@ -147,7 +149,7 @@ impl IdleMonitor {
 #[cfg(target_os = "linux")]
 impl Drop for IdleMonitor {
     fn drop(&mut self) {
-        self.stop.ping();
+        let _ = self.stop.shutdown(Shutdown::Both);
         if let Some(join) = self.join.take() {
             // A panicked monitor thread has already lost its state; nothing to recover.
             let _ = join.join();
@@ -155,16 +157,88 @@ impl Drop for IdleMonitor {
     }
 }
 
+/// Publishes the idle state of one connection until `stop` becomes readable.
+///
+/// # Errors
+/// `Unsupported` if the compositor offers no idle notification, any other
+/// kind if the connection or the local event loop failed.
 #[cfg(target_os = "linux")]
-impl Dispatch<WlRegistry, GlobalListContents> for State {
+fn watch_connection(
+    connection: &Connection,
+    stop: &UnixStream,
+    timeout_ms: u32,
+    mut publish: impl FnMut(bool),
+) -> io::Result<()> {
+    let queue = connection.new_event_queue::<State>();
+    let qh = queue.handle();
+    let display = connection.display();
+    display.get_registry(&qh, ());
+    display.sync(&qh, ());
+    let mut state = State {
+        seat: None,
+        notifier: None,
+        announced: false,
+        idle: false,
+    };
+    let mut notification = None;
+    // Never a blocking roundtrip: a compositor that is starting again answers
+    // late, and only the event loop is interrupted by `stop`.
+    crate::wayland_watch::run(connection, queue, stop, &mut state, |state| {
+        if !state.announced {
+            return ControlFlow::Continue(());
+        }
+        if notification.is_none() {
+            let (Some(seat), Some(notifier)) = (&state.seat, &state.notifier) else {
+                return ControlFlow::Break(());
+            };
+            notification = Some(notifier.get_idle_notification(timeout_ms, seat, &qh, ()));
+        }
+        publish(state.idle);
+        ControlFlow::Continue(())
+    })?;
+    if state.announced && notification.is_none() {
+        return Err(io::ErrorKind::Unsupported.into());
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+impl Dispatch<WlRegistry, ()> for State {
     fn event(
-        _: &mut Self,
-        _: &WlRegistry,
-        _: <WlRegistry as wayland_client::Proxy>::Event,
-        _: &GlobalListContents,
+        state: &mut Self,
+        registry: &WlRegistry,
+        event: wl_registry::Event,
+        (): &(),
+        _: &Connection,
+        qh: &QueueHandle<Self>,
+    ) {
+        let wl_registry::Event::Global {
+            name, interface, ..
+        } = event
+        else {
+            return;
+        };
+        if interface == WlSeat::interface().name && state.seat.is_none() {
+            state.seat = Some(registry.bind(name, 1, qh, ()));
+        } else if interface == ExtIdleNotifierV1::interface().name && state.notifier.is_none() {
+            state.notifier = Some(registry.bind(name, 1, qh, ()));
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Dispatch<WlCallback, ()> for State {
+    fn event(
+        state: &mut Self,
+        _: &WlCallback,
+        event: wl_callback::Event,
+        (): &(),
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
+        if let wl_callback::Event::Done { .. } = event {
+            state.announced = true;
+        }
     }
 }
 
@@ -205,8 +279,8 @@ impl Dispatch<ExtIdleNotificationV1, ()> for State {
         _: &QueueHandle<Self>,
     ) {
         state.idle = match event {
-            ext_idle_notification_v1::Event::Idled => Some(true),
-            ext_idle_notification_v1::Event::Resumed => Some(false),
+            ext_idle_notification_v1::Event::Idled => true,
+            ext_idle_notification_v1::Event::Resumed => false,
             _ => state.idle,
         };
     }
@@ -241,3 +315,7 @@ impl IdleMonitor {
         match self.never {}
     }
 }
+
+#[cfg(all(test, target_os = "linux"))]
+#[path = "idle_tests.rs"]
+mod tests;

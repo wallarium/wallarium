@@ -1,14 +1,12 @@
-//! Portable snapshot and refresh rules for the macOS output watch.
+//! Portable rules of the output watches: when a snapshot is new, and when
+//! macOS reads its screens again.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use crate::{OutputDescription, OutputsSnapshot};
+use crate::{OutputsSnapshot, WatchedOutputs};
 
 /// Replaces the snapshot and advances its revision when the outputs changed.
-pub(crate) fn publish(
-    latest: &mut OutputsSnapshot,
-    outputs: Option<Vec<OutputDescription>>,
-) -> bool {
+pub(crate) fn publish(latest: &mut OutputsSnapshot, outputs: WatchedOutputs) -> bool {
     if latest.outputs == outputs {
         return false;
     }
@@ -51,7 +49,7 @@ impl RefreshGate {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{OutputTransform, ScaleSource};
+    use crate::{OutputDescription, OutputTransform, ScaleSource};
 
     fn output(name: &str) -> OutputDescription {
         OutputDescription {
@@ -71,10 +69,13 @@ mod tests {
     #[test]
     fn identical_outputs_do_not_change_revision() {
         let mut latest = OutputsSnapshot::default();
-        assert!(publish(&mut latest, Some(vec![output("Built-in Display")])));
+        assert!(publish(
+            &mut latest,
+            WatchedOutputs::Connected(vec![output("Built-in Display")])
+        ));
         assert!(!publish(
             &mut latest,
-            Some(vec![output("Built-in Display")])
+            WatchedOutputs::Connected(vec![output("Built-in Display")])
         ));
         assert_eq!(latest.revision, 1);
     }
@@ -82,14 +83,23 @@ mod tests {
     #[test]
     fn new_outputs_and_unknown_snapshot_advance_revision() {
         let mut latest = OutputsSnapshot::default();
-        assert!(publish(&mut latest, Some(vec![output("Built-in Display")])));
-        assert!(publish(&mut latest, Some(vec![output("External Display")])));
-        assert_eq!(latest.outputs, Some(vec![output("External Display")]));
+        assert!(publish(
+            &mut latest,
+            WatchedOutputs::Connected(vec![output("Built-in Display")])
+        ));
+        assert!(publish(
+            &mut latest,
+            WatchedOutputs::Connected(vec![output("External Display")])
+        ));
+        assert_eq!(
+            latest.outputs,
+            WatchedOutputs::Connected(vec![output("External Display")])
+        );
         assert_eq!(latest.revision, 2);
 
-        assert!(publish(&mut latest, None));
-        assert_eq!(latest.outputs, None);
-        assert!(!publish(&mut latest, None));
+        assert!(publish(&mut latest, WatchedOutputs::Unknown));
+        assert_eq!(latest.outputs, WatchedOutputs::Unknown);
+        assert!(!publish(&mut latest, WatchedOutputs::Unknown));
         assert_eq!(latest.revision, 3);
     }
 
@@ -97,10 +107,10 @@ mod tests {
     fn revision_saturates_and_outputs_still_change() {
         let mut latest = OutputsSnapshot {
             revision: u64::MAX,
-            outputs: None,
+            outputs: WatchedOutputs::Unknown,
         };
-        assert!(publish(&mut latest, Some(vec![])));
-        assert_eq!(latest.outputs, Some(vec![]));
+        assert!(publish(&mut latest, WatchedOutputs::Connected(vec![])));
+        assert_eq!(latest.outputs, WatchedOutputs::Connected(vec![]));
         assert_eq!(latest.revision, u64::MAX);
     }
 

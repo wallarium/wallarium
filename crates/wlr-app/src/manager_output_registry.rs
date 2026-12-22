@@ -17,6 +17,8 @@ use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use wlr_control::protocol::{MAX_OUTPUT_NAME_BYTES, MAX_OUTPUTS, OutputInfo, PhysicalSize};
 
+use wlr_platform::WatchedOutputs;
+
 use crate::config::{OUTPUTS_FILE, Store, VersionedState};
 
 /// Current schema for the saved monitor registry.
@@ -340,12 +342,14 @@ impl super::Server {
         {
             self.output_source.watch_revision = snapshot.revision;
             match snapshot.outputs {
-                Some(outputs) => {
+                WatchedOutputs::Connected(outputs) => {
                     let outputs: Vec<OutputInfo> =
                         outputs.into_iter().map(crate::outputs::info).collect();
                     changed |= self.seen_outputs.observe(&outputs, true);
                 }
-                None => self.seen_outputs.lost(),
+                WatchedOutputs::Unknown | WatchedOutputs::CompositorLost => {
+                    self.seen_outputs.lost();
+                }
             }
         }
         if let Some(outputs) = self.output_source.offered.take() {

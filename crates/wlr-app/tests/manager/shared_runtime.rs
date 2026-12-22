@@ -5557,11 +5557,13 @@ fn retired_after_sound_failure(fixture: &mut RuntimeFixture) -> Instant {
 /// Deliver a compositor watch snapshot after a root releases its tickets.
 #[cfg(target_os = "linux")]
 fn poll_member_outputs(server: &mut Server) {
-    use wlr_platform::{OutputDescription, OutputTransform, OutputsSnapshot, ScaleSource};
+    use wlr_platform::{
+        OutputDescription, OutputTransform, OutputsSnapshot, ScaleSource, WatchedOutputs,
+    };
 
     server.output_source.watch_snapshot = Some(OutputsSnapshot {
         revision: server.output_source.watch_revision + 1,
-        outputs: Some(
+        outputs: WatchedOutputs::Connected(
             ["A", "B"]
                 .into_iter()
                 .map(|name| OutputDescription {
