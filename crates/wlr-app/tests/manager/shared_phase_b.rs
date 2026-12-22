@@ -429,6 +429,111 @@ fn a_merge_candidate_next_to_independent_outputs_does_not_refuse_quiesce() {
     assert!(server.shared_quiesce_state().is_err());
 }
 
+/// The process on output `index` of [`merge_candidate`] reports that its
+/// monitor is unplugged.
+fn unplug(server: &mut Server, peers: &mut [UnixStream], index: usize) {
+    let name = ["A", "B"][index];
+    let request = server.active[name].ticket.request;
+    super::super::send(
+        &mut peers[index],
+        &json!({"event":"waiting-for-output","request":request,"preflight":"monitor unplugged"}),
+    )
+    .unwrap();
+    server.poll().unwrap();
+    assert_eq!(server.active[name].stage, Stage::Waiting);
+}
+
+/// B's monitor goes away while the first Shared process prepares: its member
+/// there never had the output and reports nothing, B's own process does. The
+/// candidate goes on for A alone.
+#[test]
+fn a_monitor_unplugged_under_its_process_is_absent_for_the_merge_candidate() {
+    let (mut fixture, mut peers) = merge_candidate();
+    let server = &mut fixture.server;
+    assert!(server.group_output_present("desk", "B"));
+    unplug(server, &mut peers, 1);
+    assert!(!server.group_output_present("desk", "B"));
+    assert!(server.group_output_present("desk", "A"));
+    let output = &server.state.outputs["B"];
+    assert!(output.candidate.as_ref().unwrap().awaits_output());
+    assert!(!server.group_candidates["desk"].stopping);
+}
+
+/// Every monitor goes away while the first Shared process prepares: the
+/// candidate leaves, no group ever ran, and the owed launch waits for a
+/// monitor next to the two waiting processes. The service stops meanwhile.
+#[test]
+fn a_merge_whose_monitors_all_went_away_does_not_refuse_quiesce() {
+    let (mut fixture, mut peers) = merge_candidate();
+    let server = &mut fixture.server;
+    unplug(server, &mut peers, 0);
+    unplug(server, &mut peers, 1);
+    server.poll().unwrap();
+    let candidate = &server.group_candidates["desk"];
+    assert!(candidate.stopping);
+    let request = candidate.worker.ticket.request;
+    for receipt in [
+        json!({"event":"shared-source-retired","request":request,"clean":true}),
+        json!({"event":"retired","request":request,"clean":true,"ok":true,"error":null}),
+    ] {
+        super::super::send(&mut peers[2], &receipt).unwrap();
+    }
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !server.group_candidates.is_empty()
+        || server
+            .recovery
+            .group_generations(RESTART_KEY)
+            .next()
+            .is_some()
+    {
+        assert!(
+            Instant::now() < deadline,
+            "the candidate did not retire: {:?} {:?}",
+            server
+                .recovery
+                .group_generations(RESTART_KEY)
+                .collect::<Vec<_>>(),
+            server.audio.keys().collect::<Vec<_>>()
+        );
+        std::thread::sleep(Duration::from_millis(5));
+        server.poll().unwrap();
+    }
+    server.poll().unwrap();
+    assert!(server.groups.is_empty());
+    assert!(server.launches.contains(&Launch::Group("desk".into())));
+    assert!(server.shared_quiesce());
+    assert!(server.shared_quiesce_state().unwrap().is_some());
+}
+
+/// A member that left the running generation is wanted in the group again:
+/// the owed generation holds its intent, so what is left of it here does not
+/// refuse a quiesce, however long that launch waits for a monitor.
+#[test]
+fn a_member_that_joins_again_does_not_refuse_quiesce() {
+    let mut fixture = running();
+    let server = &mut fixture.base.server;
+    let mut group = server.groups.remove("desk").unwrap();
+    let member = &mut group.members[1];
+    member.stop_requested = true;
+    member.stage = MemberStage::CancelledUnbound;
+    member.expected.current = None;
+    member.deadline = None;
+    assert!(server.enabled.contains("B"));
+    assert_eq!(server.desired_group_of("B").as_deref(), Some("desk"));
+    assert!(
+        !server.member_quiesce_ready("desk", &group.members[1]),
+        "nobody holds B's intent"
+    );
+    server.launches.insert(Launch::Group("desk".into()));
+    assert!(server.member_quiesce_ready("desk", &group.members[1]));
+    group.members[1].stage = MemberStage::Detaching;
+    assert!(
+        !server.member_quiesce_ready("desk", &group.members[1]),
+        "the member still leaves"
+    );
+    server.groups.insert("desk".into(), group);
+}
+
 /// A and B show one wallpaper from their own processes; the candidate of
 /// the Shared process "desk" prepares next to them.
 fn merge_candidate() -> (crate::manager_runtime::tests::Fixture, Vec<UnixStream>) {
@@ -450,8 +555,9 @@ fn merge_candidate() -> (crate::manager_runtime::tests::Fixture, Vec<UnixStream>
     let mut peers: Vec<_> = ["A", "B"]
         .into_iter()
         .map(|name| {
-            let (worker, peer) = fixture.cpu_worker(name);
+            let (mut worker, peer) = fixture.cpu_worker(name);
             let server = &mut fixture.server;
+            worker.ticket = server.state.reserve_group_root().unwrap();
             server.active.insert(name.to_owned(), worker);
             server.enabled.insert(name.to_owned());
             let output = server.state.outputs.get_mut(name).unwrap();

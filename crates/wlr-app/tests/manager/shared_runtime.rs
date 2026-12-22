@@ -3060,6 +3060,46 @@ fn shared_execstop_quiesce_accepts_a_root_that_never_showed() {
     );
 }
 
+/// A running member loses its monitor next to a separate process that has
+/// not reported yet: the output is gone all the same. The surface of a
+/// member that leaves says nothing about the monitor.
+#[test]
+fn shared_member_reports_a_lost_monitor_next_to_another_ticket() {
+    use crate::manager::Connection;
+
+    for leaving in [false, true] {
+        let mut fixture = RuntimeFixture::new();
+        fixture.base.server.enabled = ["A", "B"].map(String::from).into();
+        fixture.activate_first();
+        let (server, group) = fixture.parts();
+        let member = &mut group.members[0];
+        let address = member.expected.address.clone();
+        let next = member.expected.assignment.clone();
+        if leaving {
+            member.stop_requested = true;
+            member.stage = MemberStage::Detaching;
+        }
+        server.state.begin_candidate(next, Instant::now()).unwrap();
+        assert_eq!(server.state.outputs["A"].connection, Connection::Present);
+        let event = json!({"event":"shared-member-unbound",
+            "request":group.worker.ticket.request,"output":address.output,
+            "member_request":address.ticket.request,
+            "member_connection":address.ticket.connection});
+        server
+            .group_event(group, event, WorkerEventBatchPhase::Normal)
+            .unwrap();
+        let expected = if leaving {
+            Connection::Present
+        } else {
+            Connection::Absent
+        };
+        assert_eq!(
+            server.state.outputs["A"].connection, expected,
+            "leaving={leaving}"
+        );
+    }
+}
+
 /// The monitor is unplugged as the service stops: the member's report is
 /// still on the socket when ExecStop asks.
 #[test]

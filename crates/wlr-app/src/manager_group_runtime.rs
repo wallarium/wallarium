@@ -2927,8 +2927,9 @@ impl Server {
         if member.stop_requested {
             // A member taken out of the group (set-group-members) may run
             // as an independent output now; it is not this group's intent.
+            // One that joins again is the intent of the owed generation.
             let removed = self.desired_group_of(output).as_deref() != Some(group);
-            return (!enabled || removed)
+            return (!enabled || removed || self.launch_owed_for(output))
                 && member.expected.current.is_none()
                 && member.deadline.is_none()
                 && match member.stage {
@@ -4695,6 +4696,27 @@ impl Server {
         self.owners(output).showing.is_some()
     }
 
+    /// The process that shows `name` lost its output. A member of a preparing
+    /// group that never had the output cannot report that itself: its ticket
+    /// waits for the output from here on.
+    pub(super) fn output_lost(&mut self, name: &str) -> Result<()> {
+        self.state.shown_connection(name, false);
+        let unbound = self
+            .group_candidates
+            .values()
+            .flat_map(|candidate| &candidate.members)
+            .find(|member| {
+                member.expected.address.output == name
+                    && member.stage == MemberStage::Waiting
+                    && !member.stop_requested
+            })
+            .map(|member| member.expected.address.ticket);
+        match unbound {
+            Some(ticket) => self.state.candidate_unbound(name, ticket),
+            None => Ok(()),
+        }
+    }
+
     fn release_member_binding(
         &mut self,
         preparing_candidate: bool,
@@ -4914,7 +4936,16 @@ impl Server {
                 // An unbound event cannot settle a pending visual retirement.
                 member.deadline = None;
             }
+            // The surface also goes when the member leaves; only a member
+            // that stays lost its output.
+            let lost = !member.stop_requested
+                && !member_detached(member)
+                && !group.stopping
+                && !group.crashed;
             let address = &member.expected.address;
+            if lost {
+                self.output_lost(&address.output)?;
+            }
             if owns_signal {
                 if candidate {
                     self.state
@@ -5321,6 +5352,9 @@ impl Server {
                     confirmation: 0,
                 });
                 member.expected.current_lane = None;
+                if !retiring {
+                    self.state.shown_connection(&address.output, true);
+                }
                 if owns_signal && self.quiesce.is_none() {
                     member.stage = MemberStage::Preparing;
                     member.deadline = Some(Instant::now() + Duration::from_secs(30));

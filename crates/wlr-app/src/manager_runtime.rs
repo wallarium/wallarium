@@ -5125,7 +5125,7 @@ impl Server {
                 .candidates
                 .get(name)
                 .is_some_and(|worker| self.candidate_waits_with_intent(name, worker)),
-            group_runtime::Launch::Group(id) => self.group_switch_waits_for_outputs(id),
+            group_runtime::Launch::Group(id) => self.group_launch_waits_for_outputs(id),
         }
     }
 
@@ -6226,7 +6226,7 @@ impl Server {
                 worker.stage = Stage::Waiting;
                 worker.deadline = None;
                 worker.preflight = preflight(event)?;
-                self.state.shown_connection(name, false);
+                self.output_lost(name)?;
             }
             Some("preparing-source") => {
                 worker.stage = Stage::Preparing;

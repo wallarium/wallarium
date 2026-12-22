@@ -375,11 +375,14 @@ impl Manager {
             .find(|pending| pending.ticket.request == request)
             .context("superseded worker connection")?;
         let connected = prepare_deadline.is_some();
-        output.connection = if connected {
-            Connection::Present
-        } else {
-            Connection::Absent
-        };
+        // A process that has not had its output yet cannot tell that it is
+        // gone: the one that shows there knows better.
+        let shown = output.running && output.connection == Connection::Present;
+        if connected {
+            output.connection = Connection::Present;
+        } else if sequence != 0 || !shown {
+            output.connection = Connection::Absent;
+        }
         output.generation = sequence;
         pending.ticket.connection = sequence;
         pending.phase = if connected {
@@ -393,13 +396,11 @@ impl Manager {
     }
 
     /// The process that shows `name` reported that its output went away or came
-    /// back. Next to another ticket it says nothing new: that ticket's own
-    /// process owns the connection.
+    /// back. Every process on an output reports each change, so the last
+    /// report stands. It is a fact about the output only: the phase of a
+    /// ticket next to it follows from the reports of that ticket's process.
     pub(crate) fn shown_connection(&mut self, name: &str, connected: bool) {
-        if let Some(output) = self.outputs.get_mut(name)
-            && output.pending.is_none()
-            && output.candidate.is_none()
-        {
+        if let Some(output) = self.outputs.get_mut(name) {
             output.connection = if connected {
                 Connection::Present
             } else {
@@ -702,11 +703,12 @@ impl Manager {
     }
 
     /// False means stale/cancelled: release that worker, never activate its result.
+    /// The ticket's own phase tells that its process has the output; the
+    /// connection may already hold a newer report of another process there.
     pub fn ready(&mut self, name: &str, receipt: RenderReceipt, now: Instant) -> Result<bool> {
         let Some(output) = self.outputs.get_mut(name) else {
             return Ok(false);
         };
-        let connected = output.connection == Connection::Present;
         let Some(pending) = output.slot_mut(receipt.ticket) else {
             return Ok(false);
         };
@@ -717,7 +719,6 @@ impl Manager {
             pending.deadline.is_some_and(|deadline| now < deadline),
             "candidate readiness timed out"
         );
-        ensure!(connected, "output is not connected");
         receipt.validate()?;
         pending.phase = Phase::Ready;
         Ok(true)
@@ -726,7 +727,6 @@ impl Manager {
     /// The production worker invokes this only after its native first-present ACK.
     pub fn activated(&mut self, name: &str, ticket: Ticket, now: Instant) -> Result<()> {
         let output = self.outputs.get_mut(name).context("unknown output")?;
-        let connected = output.connection == Connection::Present;
         let pending = output.slot_mut(ticket).context("no pending candidate")?;
         ensure!(
             pending.phase == Phase::Ready,
@@ -736,7 +736,6 @@ impl Manager {
             pending.deadline.is_some_and(|deadline| now < deadline),
             "candidate activation timed out"
         );
-        ensure!(connected, "output disconnected before activation");
         pending.phase = Phase::Activated;
         Ok(())
     }

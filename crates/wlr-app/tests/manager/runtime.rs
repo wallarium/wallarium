@@ -7552,6 +7552,85 @@ fn package_quiesce_settled_absent_preserves_intent_and_fences_late_readiness() {
     }
 }
 
+/// The report of the process that shows is a fact about the output, whatever
+/// ticket is next to it: it outlives a candidate that fails before its first
+/// report, and does not take back what a candidate has prepared. A candidate
+/// that has not had the output yet does not contradict it.
+#[test]
+fn a_showing_process_reports_its_monitor_next_to_a_candidate() {
+    use crate::manager::Connection;
+
+    let mut fixture = Fixture::new();
+    let a = fixture.assignment("A");
+    fixture.install(vec![a.clone()]);
+    let (active, mut active_peer) = fixture.cpu_worker("A");
+    let (mut candidate, candidate_peer) = fixture.cpu_worker("A");
+    let server = &mut fixture.server;
+    let request = active.ticket.request;
+    server.enabled.insert("A".into());
+    server.active.insert("A".into(), active);
+    let output = server.state.outputs.get_mut("A").unwrap();
+    output.connection = Connection::Present;
+    output.running = true;
+
+    let now = Instant::now();
+    let ticket = server.state.begin(a.clone(), now).unwrap();
+    let connection = |server: &Server| server.state.outputs["A"].connection;
+    server
+        .state
+        .observed_connection("A", ticket.request, 0, None)
+        .unwrap();
+    assert_eq!(connection(server), Connection::Present, "not had it yet");
+    let bound = server
+        .state
+        .observed_connection("A", ticket.request, 1, Some(now + Duration::from_secs(30)))
+        .unwrap();
+    server.state.shown_connection("A", false);
+    assert!(
+        server
+            .state
+            .ready(
+                "A",
+                RenderReceipt {
+                    ticket: bound,
+                    width: 1,
+                    height: 1,
+                    rgba_bytes: 4,
+                },
+                now,
+            )
+            .unwrap(),
+        "the candidate's own loss is still to be reported"
+    );
+    server
+        .state
+        .observed_connection("A", ticket.request, 1, None)
+        .unwrap();
+    assert_eq!(connection(server), Connection::Absent);
+    server.state.cancel("A");
+    server.state.shown_connection("A", true);
+
+    candidate.ticket = server.state.begin(a, now).unwrap();
+    candidate.sequence = 0;
+    candidate.stage = Stage::Launched;
+    server.candidates.insert("A".into(), candidate);
+    send(
+        &mut active_peer,
+        &json!({"event":"waiting-for-output","request":request,"preflight":"monitor unplugged"}),
+    )
+    .unwrap();
+    server.poll().unwrap();
+    assert_eq!(connection(server), Connection::Absent);
+    drop(candidate_peer);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while server.state.outputs["A"].pending.is_some() {
+        assert!(Instant::now() < deadline, "the candidate did not fail");
+        let _ = server.poll();
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(connection(server), Connection::Absent);
+}
+
 /// A monitor unplugged under a running wallpaper leaves its process waiting
 /// for the monitor (decision `manager/quiesce-waits-for-output`). It holds
 /// nothing the stop has to finish: neither the kind of wallpaper, nor its

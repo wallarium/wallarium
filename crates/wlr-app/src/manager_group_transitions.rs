@@ -1895,13 +1895,12 @@ impl Server {
         })
     }
 
-    /// The owed launch of group `id` changes its running process once one of
-    /// the group's outputs comes back (decision
-    /// `shared/group-candidate-output-lost`).
-    pub(crate) fn group_switch_waits_for_outputs(&self, id: &str) -> bool {
-        self.groups.contains_key(id)
-            && matches!(self.enabled_specification(id),
-                Ok(Some(specification)) if self.outputs_went_away(&specification))
+    /// The owed launch of group `id` waits until one of the group's outputs
+    /// comes back (decision `shared/group-candidate-output-lost`), whether
+    /// the group already runs or its outputs still have their own processes.
+    pub(crate) fn group_launch_waits_for_outputs(&self, id: &str) -> bool {
+        matches!(self.enabled_specification(id),
+            Ok(Some(specification)) if self.outputs_went_away(&specification))
     }
 
     /// `Ok(true)`: launched or no longer wanted; `Ok(false)`: still waiting.
