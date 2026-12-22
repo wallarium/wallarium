@@ -59,6 +59,31 @@ impl GpuPolicy {
     }
 }
 
+/// The variable that names the only EGL vendor files the GL dispatcher reads.
+#[cfg(target_os = "linux")]
+pub const EGL_VENDOR_ENV: &str = "__EGL_VENDOR_LIBRARY_FILENAMES";
+
+/// NVIDIA's EGL vendor file, if its driver is installed.
+///
+/// A display process renders with Vulkan alone; the one EGL user in it is NVIDIA's
+/// presentation on Wayland. Without a choice of vendor that loads the EGL of every
+/// installed driver, Mesa with its LLVM among them.
+#[cfg(target_os = "linux")]
+pub fn nvidia_egl_vendor() -> Option<PathBuf> {
+    find_nvidia_egl_vendor(&[
+        Path::new("/etc/glvnd/egl_vendor.d"),
+        Path::new("/usr/share/glvnd/egl_vendor.d"),
+    ])
+}
+
+#[cfg(target_os = "linux")]
+fn find_nvidia_egl_vendor(directories: &[&Path]) -> Option<PathBuf> {
+    directories
+        .iter()
+        .map(|directory| directory.join("10_nvidia.json"))
+        .find(|file| file.is_file())
+}
+
 /// Writes one policy line to the diagnostic stream. A display worker under the
 /// manager has stdout on `/dev/null` and stderr in the service journal, so a
 /// choice or a refused render node must go to stderr to be seen at all.
@@ -203,6 +228,22 @@ fn identity(pci_bus_id: &str, vendor: u32, device: u32) -> drm::GpuIdentity {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_egl_vendor_is_nvidia_or_left_to_the_dispatcher() {
+        let root = tempfile::tempdir().unwrap();
+        let [first, second] = ["etc", "usr"].map(|name| root.path().join(name));
+        for directory in [&first, &second] {
+            std::fs::create_dir(directory).unwrap();
+        }
+        std::fs::write(first.join("50_mesa.json"), "{}").unwrap();
+        let find = || super::find_nvidia_egl_vendor(&[&first, &second]);
+        assert_eq!(find(), None);
+        let file = second.join("10_nvidia.json");
+        std::fs::write(&file, "{}").unwrap();
+        assert_eq!(find(), Some(file));
+    }
+
     use super::*;
 
     #[test]

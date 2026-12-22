@@ -5866,6 +5866,12 @@ impl Server {
             // Retain panic/runtime diagnostics in the manager's configured sink
             // (the service journal), including failures before a wire receipt.
             .stderr(Stdio::inherit());
+        #[cfg(target_os = "linux")]
+        if std::env::var_os(crate::gpu_policy::EGL_VENDOR_ENV).is_none()
+            && let Some(vendor) = crate::gpu_policy::nvidia_egl_vendor()
+        {
+            command.env(crate::gpu_policy::EGL_VENDOR_ENV, vendor);
+        }
         Ok(command)
     }
 
