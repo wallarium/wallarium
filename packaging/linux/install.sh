@@ -7,6 +7,8 @@
 #   ~/.local/share/wallarium/runtime/cef135-*   browser runtime for Web wallpapers (unless --no-cef)
 # Running it again, from this or a newer archive, updates the installation.
 set -eu
+# The engine runs programs only from directories nobody else can write to; Ubuntu's default umask is 002.
+umask 022
 
 CEF_VERSION=135.0.17
 CEF_DIST=cef_binary_135.0.17+gcbc1c5b+chromium-135.0.7049.52_linux64_minimal
@@ -185,10 +187,30 @@ trap cleanup EXIT
 trap 'exit 130' INT TERM
 work=$(mktemp -d "${TMPDIR:-/tmp}/wallarium-install.XXXXXX")
 
+# Takes group and world write access off the user's own directories from HOME down to $1, which
+# is under it: under umask 002 any program may have created ~/.local writable by the group.
+protect_path() {
+	dir=$1
+	while :; do
+		if [ -d "$dir" ] && [ -O "$dir" ] && [ -n "$(find "$dir/" -maxdepth 0 -perm /022)" ]; then
+			chmod go-w "$dir"
+			say "removed group and world write access from $dir: the engine refuses to run programs below it otherwise"
+		fi
+		case $dir in "$HOME" | /) return ;; esac
+		dir=$(dirname "$dir")
+	done
+}
+
+own_dir() {
+	mkdir -p "$1"
+	case $1 in "$HOME"/*) protect_path "$1" ;; esac
+}
+
 # ---------------------------------------------------------------- CEF
 
 install_cef() {
 	if [ -f "$cef_dir/$CEF_MARKER" ] && [ "$(cat "$cef_dir/$CEF_MARKER")" = "$CEF_SHA256" ]; then
+		own_dir "$(dirname "$cef_dir")"
 		say "CEF $CEF_VERSION already installed: $cef_dir"
 		return
 	fi
@@ -211,7 +233,7 @@ install_cef() {
 	tar -xjf "$archive" -C "$work/cef" "$CEF_DIST/Release" "$CEF_DIST/Resources" \
 		"$CEF_DIST/LICENSE.txt" "$CEF_DIST/CREDITS.html" || die "cannot unpack $archive"
 	from=$work/cef/$CEF_DIST
-	mkdir -p "$(dirname "$cef_dir")"
+	own_dir "$(dirname "$cef_dir")"
 	chmod 0700 "$data_home/wallarium"
 	stage=$cef_dir.partial
 	rm -rf "$stage"
@@ -270,11 +292,12 @@ install_release() {
 	if [ -d "$release" ]; then
 		verify_release "$release" ||
 			die "$release exists but differs from this archive; run uninstall.sh or remove it by hand, then retry"
+		own_dir "$releases"
 		say "release $release_id already unpacked: $release"
 		return
 	fi
 	verify_release "$here" || die "the unpacked archive is damaged: unpack it again"
-	mkdir -p "$releases"
+	own_dir "$releases"
 	stage=$releases/.$release_id.partial
 	rm -rf "$stage"
 	mkdir -m 0755 "$stage"
@@ -295,6 +318,7 @@ launcher_release() {
 
 [ "$with_cef" = 0 ] || install_cef
 install_release
+own_dir "$bin_dir"
 previous=$(launcher_release)
 installer=$release/share/installer/package.py
 
@@ -345,7 +369,6 @@ set -- gui-install --release-dir "$release"
 [ "$start" = 1 ] || set -- "$@" --tray-autostart off --no-tray-restart
 "$python" -I -B "$installer" "$@" || die "gui-install failed"
 
-mkdir -p "$bin_dir"
 for name in $GUI_LINKS; do
 	link=$bin_dir/$name
 	if [ -e "$link" ] || [ -L "$link" ]; then
