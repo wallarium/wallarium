@@ -16,7 +16,7 @@ import stat
 import subprocess
 import sys
 import time
-from contextlib import ExitStack, suppress
+from contextlib import ExitStack
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import package as pkg  # noqa: E402  (shared file helpers; package.py dispatches here)
@@ -34,8 +34,6 @@ SET_ASIDE_NAME = re.compile(r"^.+\.old-v(?:-?[0-9]+|unknown)$")
 MAX_TEXT = 64 << 10
 MAX_JSON_FILE = 1 << 20
 DEFAULT_WATCH = 45
-# The manager cuts the reason in a process receipt to this many characters; the journal has all of it.
-RECEIPT_TEXT = 64
 # The control protocol the binaries of this checkout speak: wlr-control's PROTOCOL_VERSION, and the
 # desired-state format they accept: its DESIRED_VERSION. Tools run from the checkout (tools/ next to
 # crates/), so both are read from the source instead of literals that drift with every change;
@@ -188,16 +186,6 @@ class Systemd:
     def active(self):
         return self.run("is-active", UNIT, check=False).stdout.strip()
 
-    def journal(self):
-        """The last lines of the service in this boot, from the journalctl next to systemctl."""
-        try:
-            done = subprocess.run([os.path.join(os.path.dirname(self.systemctl), "journalctl"), "--user", "-u", UNIT,
-                                   "-b", "-n", "400", "-o", "cat", "--no-pager", "-q"],
-                                  capture_output=True, timeout=10, check=False)
-        except (OSError, subprocess.TimeoutExpired):
-            return ""
-        return done.stdout.decode("utf-8", errors="replace")
-
     def show(self, prop, timeout=90):
         return self.run("show", "-p", prop, "--value", UNIT, check=False, timeout=timeout).stdout.strip()
 
@@ -256,55 +244,46 @@ def status_problem(value):
     return None
 
 
-def failure_text(problem, journal):
-    """One line for a problem {"code", "message"} of the manager status."""
-    message = problem.get("message") or ""
-    with suppress(ValueError, RecursionError, KeyError, IndexError, TypeError):
-        # A failed start is reported as the receipts of its processes; the last one tells the outcome.
-        message = str(json.loads(message)["receipts"][-1]["failure"])
-        if len(message) == RECEIPT_TEXT:
-            message = whole_text(message, journal()) or message + "..."
-    lines = [line.strip() for line in message.splitlines() if line.strip()]
-    return lines[0][:600] if lines else str(problem.get("code"))
+def failure_text(problem):
+    """The first line of a problem {"code", "message"} of the manager status; the journal has the rest."""
+    lines = (problem.get("message") or "").strip().splitlines()
+    return lines[0] if lines else str(problem.get("code"))
 
 
-def whole_text(start, journal):
-    """The text that begins with `start` in the service journal, where it may stand in a quoted string."""
-    found = re.findall(re.escape(start) + r'(?:[^"\\\n]|\\["\\])*', journal)
-    # The journal also has the receipts themselves, with the cut text.
-    return re.sub(r'\\(["\\])', r"\1", max(found, key=len)) if found else None
-
-
-def wallpaper_report(value, store, journal):
+def wallpaper_report(value, store):
     """(warnings, advice, starting) of a valid status: what the user reads about wallpapers that are not shown.
 
     Only enabled wallpapers of connected monitors count. `starting` tells that one may still appear by
-    itself; the others have failed for good. `journal` returns the text of the service journal.
+    itself; the others have failed for good.
     """
-    warnings, recover, starting, common = [], [], False, False
+    warnings, gone, failed, recover, starting, common = [], [], [], [], False, False
     last_error = value.get("last_error") or {}
     start_error = last_error if last_error.get("code") in ("restore-failed", "launch-failed") else None
     wanted = [output for output in value["outputs"]
               if output["connected"] and output["enabled"] and output["desired"]]
     for output in wanted:
-        stage = output["stage"]
+        stage, name = output["stage"], output["name"]
         if stage == "active":
             continue
-        name = f"{output['name']}: {output['desired'].get('project')}"
+        line = f"{name}: {output['desired'].get('project')}"
         problem = output.get("recovery") or output.get("last_failure")
         ended = stage in ("stopped", "failed", "recovery-required") and not output.get("transition")
         if ended and problem:
-            warnings.append(f"{name}: {failure_text(problem, journal)}")
+            warnings.append(f"{line}: {failure_text(problem)}")
             if stage == "recovery-required":
-                recover.append(output["name"])
+                recover.append(name)
+            elif problem.get("code") == "restore-failed":
+                gone.append(name)
+            else:
+                failed.append(name)
         elif ended and start_error:
             common = True
         else:
             starting = True
-            warnings.append(f"{name}: still {stage}")
+            warnings.append(f"{line}: still {stage}")
     if common:
         # The manager gives one error for the whole start; it does not tell which monitor it is about.
-        warnings.append(f"the saved wallpapers were not started: {failure_text(start_error, journal)}")
+        warnings.append(f"the saved wallpapers were not started: {failure_text(start_error)}")
     if not warnings:
         return [], [], False
     advice = []
@@ -314,9 +293,12 @@ def wallpaper_report(value, store, journal):
                       f"wallarium manager recover --state-dir {store}{outputs}")
     if common:
         advice.append("Choose the wallpapers again on the Monitors page of Wallarium.")
-    if starting or any(output["stage"] == "active" for output in wanted):
-        advice.append("Choose another wallpaper in Wallarium, or start this one again there once the cause is gone.")
-    else:
+    works = starting or any(output["stage"] == "active" for output in wanted)
+    # When nothing is shown, another wallpaper helps only where the saved one itself is the cause.
+    for name in sorted(gone + failed if works else gone):
+        advice.append(f"{name}: choose another wallpaper in Wallarium, or start this one again on the Monitors page "
+                      "once the cause is gone.")
+    if not works:
         warnings.insert(0, "the service works, but no wallpaper starts")
         advice.append(f"See: journalctl --user -u {UNIT} -b")
     return warnings, advice, starting
@@ -385,7 +367,7 @@ def wait_for_manager(systemd, engine, store, protocol, seconds, sleep, proc, sta
             current_pid = systemd.show("MainPID", timeout())
             require(current_pid == pid and os.path.samefile(exe, engine),
                     f"main process changed during readiness checks (MainPID {current_pid!r})")
-            warnings, advice, starting = wallpaper_report(value, store, systemd.journal)
+            warnings, advice, starting = wallpaper_report(value, store)
             ready = int(pid), value["outputs"], (warnings, advice), None
             if not starting:
                 return ready
@@ -643,8 +625,9 @@ def switch_release(loc, release, engine, files, systemd, out, watch, sleep, proc
             log(out, f"aborted: {reason}")
             return {"status": "aborted", "release": release, "reason": reason}
         if result not in ("success", ""):
-            # The manager refuses an orderly stop while a wallpaper needs recovery. systemd has ended
-            # every process of the unit all the same, so the old release is out of the way.
+            # The manager refuses an orderly stop when it cannot prove its cleanup; up to 0.1.0 also while
+            # a wallpaper needed recovery. systemd has ended every process of the unit all the same, so
+            # the old release is out of the way.
             log(out, f"note: the old release did not stop cleanly (result {result}); it is stopped, going on")
     before = set_aside_files(loc)
     # Check for an external start before replacing the installation files (audit C5).

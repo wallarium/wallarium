@@ -368,9 +368,9 @@ class EngineInstall(InstallFixture):
         result, text = self.run_install(status=lambda *_: value)
         self.assertEqual(result["status"], "installed", text)
 
-    def report(self, value, journal=""):
+    def report(self, value):
         self.assertIsNone(engine.status_problem(value))
-        return engine.wallpaper_report(value, "/run/store", lambda: journal)
+        return engine.wallpaper_report(value, "/run/store")
 
     def test_a_wallpaper_that_failed_for_good_is_a_warning_without_waiting(self):
         value = status_reply(output_status("DP-1", "active"),
@@ -379,7 +379,7 @@ class EngineInstall(InstallFixture):
         self.assertEqual(result["status"], "installed", text)
         self.assertEqual(result["warnings"], ["DP-2: /p/1: no"])
         self.assertEqual(len(result["advice"]), 1)
-        self.assertIn("Choose another wallpaper", result["advice"][0])
+        self.assertIn("DP-2: choose another wallpaper", result["advice"][0])
         self.assertEqual(self.sleeps, [])
         self.assertFalse(self.pending.exists())
 
@@ -402,16 +402,17 @@ class EngineInstall(InstallFixture):
                                     "DP-1: /p/1: GPU initialization failed"])
         self.assertEqual(advice, [f"See: journalctl --user -u {engine.UNIT} -b"])
 
-    def test_a_reason_cut_in_the_receipt_is_completed_from_the_journal(self):
-        full = 'GPU initialization failed: GPU initialization failed: No suitable "adapter" found; vulkan not loaded'
-        cut = full[:engine.RECEIPT_TEXT]
-        message = json.dumps({"failures": 2, "receipts": [{"failure": "first"}, {"failure": cut}]})
-        value = status_reply(output_status("DP-1", "stopped", last_failure={"code": "x", "message": message}))
-        escaped = full.replace('"', '\\"')
-        for journal, expected in ((f'other\nfailed (blocked): "{escaped}"\n{{"failure":"{cut}"}}\n', full),
-                                  ("nothing about it\n", cut + "...")):
-            with self.subTest(expected=expected):
-                self.assertEqual(self.report(value, journal)[0][1], f"DP-1: /p/1: {expected}")
+    def test_a_wallpaper_whose_folder_is_gone_is_named_with_its_monitor(self):
+        gone = {"code": "restore-failed", "message": "project directory /p/1: No such file or directory\nmore"}
+        reply = [output_status("DP-1", "stopped", last_failure=gone), output_status("DP-2", "active")]
+        advice = ("DP-1: choose another wallpaper in Wallarium, or start this one again on the Monitors page "
+                  "once the cause is gone.")
+        self.assertEqual(self.report(status_reply(*reply)),
+                         (["DP-1: /p/1: project directory /p/1: No such file or directory"], [advice], False))
+        # The same advice holds when it is the only wallpaper: the cause is the wallpaper itself.
+        warnings, steps, _ = self.report(status_reply(reply[0]))
+        self.assertEqual(warnings[0], "the service works, but no wallpaper starts")
+        self.assertEqual(steps, [advice, f"See: journalctl --user -u {engine.UNIT} -b"])
 
     def test_recovery_names_the_button_and_the_command(self):
         blocked = {"recovery": {"code": "restart-blocked"}}
@@ -542,7 +543,7 @@ class EngineInstall(InstallFixture):
         self.assertEqual(self.probes, [])
 
     def test_an_unclean_stop_does_not_keep_the_old_release(self):
-        # The manager refuses quiesce while a wallpaper needs recovery; systemd then ends it itself.
+        # The manager may refuse quiesce; systemd then ends it itself.
         (self.fake / "stop-fails").touch()
         result, text = self.run_install()
         self.assertEqual(result["status"], "installed", text)
