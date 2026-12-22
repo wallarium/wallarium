@@ -127,6 +127,11 @@ tools/heavy.sh --exclusive packaging/linux/build-archive.sh
 tools/heavy.sh packaging/linux/build-packages.sh --archive dist-out/wallarium-0.1.0-x86_64-linux.tar.zst
 ```
 
+Порядок релиза: архив, затем оба пакета с CEF (без `--no-cef`), и только потом публикация архива.
+Сборка пакета CEF — единственное место, где build ID из `crates/wlr-app/src/manager_cef_runtime.rs`
+сверяется с настоящей `libcef.so`. Если после смены версии CEF его забыли обновить, архив всё равно
+собирается, но manager отвергает правильную среду (`wrong-version`), и Web-обои недоступны у всех.
+
 Рядом с архивом появляются `wallarium` и `wallarium-cef158` в `.deb` и `.rpm`, у каждого — `.sha256`; их
 можно приложить к релизу. `--release N` — новая упаковка той же версии, `--no-cef` — без браузерной
 среды, `--cef-archive FILE` — уже скачанный архив CEF, `--out-dir DIR` — другой каталог. Один и тот же
