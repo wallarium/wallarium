@@ -255,8 +255,8 @@ Waywallen — на каждом такте. Столбец niri тоже нел�
 ## Сборка из исходников
 
 Нужны `git`, компилятор C, Python 3.11+, [rustup](https://rustup.rs) и файлы для разработки
-PulseAudio и fontconfig (`libpulse-dev`, `libfontconfig-dev` в Debian и Ubuntu; в Arch они входят
-в обычные пакеты). Версия Rust закреплена в `rust-toolchain.toml`; `tools/bootstrap` ставит её
+PulseAudio, fontconfig и FFmpeg (`libpulse-dev`, `libfontconfig-dev`, `libavformat-dev`,
+`libavcodec-dev`, `libavutil-dev` в Debian и Ubuntu; в Arch они входят в обычные пакеты). Версия Rust закреплена в `rust-toolchain.toml`; `tools/bootstrap` ставит её
 вместе с локальными копиями CMake и Ninja в `.local/` (системные пакеты он не трогает), а
 `tools/dev` добавляет их в `PATH`.
 

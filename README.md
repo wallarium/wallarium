@@ -249,8 +249,8 @@ The [docs/](docs/README.md) folder also holds the design documents the project i
 ## Building from source
 
 You need `git`, a C compiler, Python 3.11+, [rustup](https://rustup.rs), and the development
-files of PulseAudio and fontconfig (`libpulse-dev`, `libfontconfig-dev` on Debian and Ubuntu;
-included in the regular packages on Arch). The Rust version is pinned in `rust-toolchain.toml`;
+files of PulseAudio, fontconfig and FFmpeg (`libpulse-dev`, `libfontconfig-dev`, `libavformat-dev`,
+`libavcodec-dev`, `libavutil-dev` on Debian and Ubuntu; included in the regular packages on Arch). The Rust version is pinned in `rust-toolchain.toml`;
 `tools/bootstrap` installs it together with local copies of CMake and Ninja under `.local/` (it
 does not touch system packages), and `tools/dev` puts them on `PATH`.
 
