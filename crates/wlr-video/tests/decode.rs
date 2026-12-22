@@ -377,29 +377,45 @@ fn full_range_444_decodes_to_the_encoded_colour() {
     const COLOR: [u8; 3] = [200, 60, 30];
     let fixture = Fixture::new();
     for codec in ["libx264", "mjpeg"] {
-        for (tags, matrix, params) in [
+        for (tags, height, matrix, params, expected) in [
             (
                 "bt709",
+                720,
                 "bt709",
                 "colorspace=bt709:color_trc=bt709:color_primaries=bt709",
+                COLOR,
             ),
             (
                 "srgb",
+                720,
                 "bt709",
                 "colorspace=bt709:color_trc=iec61966-2-1:color_primaries=bt709",
+                COLOR,
             ),
             // 720 lines without tags are BT.709; JPEG itself says BT.601.
             (
                 "untagged",
+                720,
                 if codec == "mjpeg" { "bt601" } else { "bt709" },
                 "colorspace=unknown:color_trc=unknown:color_primaries=unknown",
+                COLOR,
+            ),
+            // SD lines without tags are BT.601; its primaries are converted to BT.709
+            // in linear light (computed by hand, not by FFmpeg).
+            (
+                "untagged-sd",
+                64,
+                "bt601",
+                "colorspace=unknown:color_trc=unknown:color_primaries=unknown",
+                [194, 65, 29],
             ),
         ] {
             let context = format!("{codec} {tags}");
             let path = fixture.0.join(format!("{codec}-{tags}.mkv"));
             let status = Command::new("/usr/bin/ffmpeg")
                 .args(["-nostdin", "-hide_banner", "-loglevel", "error"])
-                .args(["-f", "lavfi", "-i", "color=0xc83c1e:s=64x720:r=5:d=0.4"])
+                .args(["-f", "lavfi", "-i"])
+                .arg(format!("color=0xc83c1e:s=64x{height}:r=5:d=0.4"))
                 .args([
                     "-vf",
                     &format!(
@@ -419,9 +435,9 @@ fn full_range_444_decodes_to_the_encoded_colour() {
             assert!(
                 pixel[..3]
                     .iter()
-                    .zip(COLOR)
-                    .all(|(actual, encoded)| actual.abs_diff(encoded) <= 4),
-                "{context}: {pixel:?}, encoded {COLOR:?} ({assumptions:?})"
+                    .zip(expected)
+                    .all(|(actual, expected)| actual.abs_diff(expected) <= 4),
+                "{context}: {pixel:?}, expected {expected:?} ({assumptions:?})"
             );
             decoder.stop().unwrap();
         }

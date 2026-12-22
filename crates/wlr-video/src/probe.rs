@@ -2956,9 +2956,27 @@ mod tests {
 
     #[test]
     fn constructed_metadata_branch_yuvj_missing_colors_uses_source_height_and_full_range() {
-        for (height, standard, matrix_assumption) in [
-            (576, "smpte170m", "untagged SD matrix assumed BT.601"),
-            (578, "bt709", "untagged HD matrix assumed BT.709"),
+        // Full-range BT.709 is the RGBA step's own input; BT.601 is converted to it first.
+        let to_rgba = "scale=in_color_matrix=bt709:in_range=full:out_range=full,format=rgba";
+        for (height, matrix, transfer, primaries, filter, matrix_assumption) in [
+            (
+                576,
+                YuvMatrix::Smpte170m,
+                YuvTransfer::Smpte170m,
+                YuvPrimaries::Smpte170m,
+                format!(
+                    "colorspace=ispace=smpte170m:itrc=smpte170m:iprimaries=smpte170m:irange=pc:all=bt709:trc=smpte170m:range=pc:format=yuv444p,{to_rgba}"
+                ),
+                "untagged SD matrix assumed BT.601",
+            ),
+            (
+                578,
+                YuvMatrix::Bt709,
+                YuvTransfer::Bt709,
+                YuvPrimaries::Bt709,
+                to_rgba.to_owned(),
+                "untagged HD matrix assumed BT.709",
+            ),
         ] {
             for fields in [
                 None,
@@ -2967,9 +2985,21 @@ mod tests {
             ] {
                 let facts = constructed_color_facts(height, "yuvj444p", fields);
                 let info = facts.admit_sdr().expect("constructed 8-bit SDR admitted");
-                assert!(info.rgba_filter().unwrap().starts_with(&format!(
-                    "colorspace=ispace={standard}:itrc={standard}:iprimaries={standard}:irange=pc:"
-                )), "source height {height}: {}", info.rgba_filter().unwrap());
+                assert_eq!(
+                    info.yuv_color(),
+                    Some(ResolvedYuvColor::Sdr(SdrYuvColor {
+                        matrix,
+                        transfer,
+                        primaries,
+                        range: YuvRange::Full,
+                    })),
+                    "source height {height}"
+                );
+                assert_eq!(
+                    info.rgba_filter().unwrap(),
+                    format!("{filter},lut=a=255"),
+                    "source height {height}"
+                );
                 assert_eq!(
                     info.color_assumptions,
                     [
