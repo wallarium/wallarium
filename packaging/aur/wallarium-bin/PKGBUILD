@@ -27,6 +27,8 @@ depends=(
   'fontconfig'            # linked by wallarium-picker
   'wayland'               # libwayland-client, loaded at run time
   'libxkbcommon'          # keyboard maps for the picker, loaded at run time
+  # The picker on X11, loaded at run time; without libxkbcommon-x11 it does not start there.
+  'libx11' 'libxcursor' 'libxi' 'libxkbcommon-x11' 'libxrender'
   'vulkan-icd-loader'     # libvulkan.so.1 for wgpu, loaded at run time
   'vulkan-driver'         # any system Vulkan ICD
   'libglvnd'              # EGL/GL for the picker (FemtoVG), loaded at run time

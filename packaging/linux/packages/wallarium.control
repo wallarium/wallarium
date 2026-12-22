@@ -3,7 +3,7 @@ Version: @VERSION@
 Architecture: amd64
 Maintainer: Wallarium <wallarium@users.noreply.github.com>
 Installed-Size: @SIZE@
-Depends: @SHLIBS@, ffmpeg, libegl1, libvulkan1, libwayland-client0, libwayland-egl1, libxkbcommon0, systemd
+Depends: @SHLIBS@, ffmpeg, libegl1, libgl1, libvulkan1, libwayland-client0, libwayland-egl1, libx11-6, libx11-xcb1, libxcursor1, libxi6, libxkbcommon-x11-0, libxkbcommon0, libxrender1, systemd
 Recommends: dbus-user-session, mesa-vulkan-drivers | vulkan-icd, pipewire-pulse | pulseaudio
 Suggests: wallarium-cef135
 Section: graphics
@@ -12,6 +12,10 @@ Homepage: https://github.com/wallarium/wallarium
 Description: live wallpaper engine for Wayland desktops
  Wallarium plays the scene, video and web wallpapers of a Wallpaper Engine
  library from Steam as the desktop background. It has a wallpaper picker, a
- tray icon and a systemd user service, which the package does not enable.
+ tray icon and a systemd user service.
+ .
+ The package starts nothing by itself, with one exception: a Cinnamon, MATE or
+ XFCE session on X11 starts the service at the next login, through
+ /etc/xdg/autostart/wallarium.desktop.
  .
  Web wallpapers need the browser runtime from the wallarium-cef135 package.

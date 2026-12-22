@@ -23,9 +23,11 @@ make_deb() {
 	rmdir "$tree/usr/share/licenses"
 	if [ "$name" = wallarium ]; then
 		rm "$doc/LICENSE"
-		cp "$here/copyright" "$doc/copyright"
+		cp "$here/$name.copyright" "$doc/copyright"
 	else
-		mv "$doc/LICENSE.txt" "$doc/copyright"
+		sed "s|@SOURCE@|$cef_source|" "$here/$name.copyright" > "$doc/copyright"
+		cat "$doc/LICENSE.txt" >> "$doc/copyright"
+		rm "$doc/LICENSE.txt"
 	fi
 	printf '%s (%s) stable; urgency=medium\n\n  * Release %s.\n\n -- %s  %s\n' "$name" "$version" "$3" \
 		"$(sed -n 's/^Maintainer: //p' "$here/$name.control")" "$(date -R -u -d "@$SOURCE_DATE_EPOCH")" |
@@ -68,7 +70,7 @@ make_deb() {
 make_rpm() {
 	local name=$1 file=$1-$3-$release.x86_64.rpm
 	rpmbuild -bb --quiet --define "_topdir $work/rpm" --define "stage $2" \
-		--define "pkg_version $3" --define "pkg_release $release" "$here/$name.spec"
+		--define "cef_source ${cef_source:-}" --define "pkg_version $3" --define "pkg_release $release" "$here/$name.spec"
 	mv "$work/rpm/RPMS/x86_64/$file" "/out/$file"
 	finish "/out/$file"
 }
@@ -95,10 +97,10 @@ make_rpm wallarium "$work/stage" "$version"
 recipe=$aur/wallarium-cef135-bin
 # shellcheck source=/dev/null disable=SC2154,SC2034
 { read -r version; read -r source; read -r sum; } < <(. "$recipe/PKGBUILD"; printf '%s\n' "$pkgver" "${source[0]}" "${sha256sums[0]}")
-name=${source%%::*}
+name=${source%%::*} cef_source=${source#*::}
 if ! echo "$sum  /sources/$name" | sha256sum --status -c - 2>/dev/null; then
 	echo "downloading $name"
-	curl -sSfL --retry 3 --connect-timeout 30 --speed-time 60 --speed-limit 1000 -o "/sources/$name" "${source#*::}"
+	curl -sSfL --retry 3 --connect-timeout 30 --speed-time 60 --speed-limit 1000 -o "/sources/$name" "$cef_source"
 	echo "$sum  /sources/$name" | sha256sum -c -
 fi
 mkdir "$work/cef"

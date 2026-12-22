@@ -1,0 +1,11 @@
+The files in /usr/lib/wallarium/cef135 come from the official minimal distribution of the Chromium
+Embedded Framework:
+
+  @SOURCE@
+
+Changed for this package: the debug symbols are removed from the libraries, and chrome-sandbox,
+Chromium's setuid sandbox helper, is left out because Wallarium does not use it.
+
+The framework has the licence below. Chromium and the third-party libraries compiled into libcef.so
+have their own licences; all of them, with their texts, are in CREDITS.html next to this file.
+

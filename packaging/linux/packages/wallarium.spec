@@ -20,9 +20,16 @@ Requires: /usr/bin/ffprobe
 Requires: systemd
 # Loaded at run time, so rpm does not see them.
 Requires: libglvnd-egl
+Requires: libglvnd-glx
 Requires: libwayland-client
 Requires: libwayland-egl
+Requires: libX11
+Requires: libX11-xcb
+Requires: libXcursor
+Requires: libXi
+Requires: libXrender
 Requires: libxkbcommon
+Requires: libxkbcommon-x11
 Requires: vulkan-loader
 Recommends: mesa-vulkan-drivers
 Recommends: pulseaudio-daemon
@@ -31,7 +38,11 @@ Suggests: wallarium-cef135
 %description
 Wallarium plays the scene, video and web wallpapers of a Wallpaper Engine
 library from Steam as the desktop background. It has a wallpaper picker, a tray
-icon and a systemd user service, which the package does not enable.
+icon and a systemd user service.
+
+The package starts nothing by itself, with one exception: a Cinnamon, MATE or
+XFCE session on X11 starts the service at the next login, through
+/etc/xdg/autostart/wallarium.desktop.
 
 Web wallpapers need the browser runtime from the wallarium-cef135 package.
 
