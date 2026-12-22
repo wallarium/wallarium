@@ -394,8 +394,7 @@ mod tests {
         );
     }
 
-    /// The first paint of `view` that passed readiness. Earlier paints are its
-    /// CPU readiness seed; they are recycled.
+    /// The first paint of `view` that passed readiness; earlier ones are recycled.
     fn ready_paint(
         session: &mut wlr_web::CefInstance,
         view: CefViewId,

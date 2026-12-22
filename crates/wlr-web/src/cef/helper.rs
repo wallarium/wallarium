@@ -1375,7 +1375,7 @@ fn startup_published(view: &View, sequence: u64) -> Option<u64> {
         .readiness
         .lock()
         .unwrap_or_else(|_| std::process::abort())
-        .published(sequence, super::readiness::now());
+        .published(sequence);
     if !ready {
         return None;
     }
@@ -1621,23 +1621,30 @@ unsafe extern "C" fn capture_result(
         )
         .map(|view| view.physical_size())
         .unwrap_or_else(|_| std::process::abort());
-        let mut bytes = view
-            .pool
-            .lock()
-            .unwrap_or_else(|_| std::process::abort())
-            .free
-            .pop();
-        let Some(mut bytes) = bytes.take() else {
-            view.readiness
-                .lock()
-                .unwrap_or_else(|_| std::process::abort())
-                .fail("CEF startup capture has no bounded pixel buffer");
-            return;
-        };
         // SAFETY: CEF documents size readable result bytes until callback return;
         // null and the independent JSON/base64/PNG cap were checked above.
         let json = unsafe { std::slice::from_raw_parts(result.cast::<u8>(), size) };
-        let decoded = super::readiness::decode_result(json, extent, &mut bytes);
+        // Only the Seed's pixels become a frame; the other captures are checked for
+        // their extent alone.
+        let mut bytes = None;
+        let decoded = if request.capture == Capture::Seed {
+            let buffer = view
+                .pool
+                .lock()
+                .unwrap_or_else(|_| std::process::abort())
+                .free
+                .pop();
+            let Some(buffer) = buffer else {
+                view.readiness
+                    .lock()
+                    .unwrap_or_else(|_| std::process::abort())
+                    .fail("CEF startup capture has no bounded pixel buffer");
+                return;
+            };
+            super::readiness::decode_result(json, extent, bytes.insert(buffer))
+        } else {
+            super::readiness::screenshot(json, extent).map(drop)
+        };
         let mut pool = view.pool.lock().unwrap_or_else(|_| std::process::abort());
         let mut readiness = view
             .readiness
@@ -1645,7 +1652,7 @@ unsafe extern "C" fn capture_result(
             .unwrap_or_else(|_| std::process::abort());
         let now = super::readiness::now();
         if let Err(error) = decoded {
-            pool.free.push(bytes);
+            pool.free.extend(bytes);
             if readiness.capture_decode_failed(id, error, now)
                 && let Some(paint) = pool.held.take()
             {
@@ -1656,11 +1663,11 @@ unsafe extern "C" fn capture_result(
         }
         readiness.check_deadline(now);
         if readiness.expected(id) != Some(request) {
-            pool.free.push(bytes);
+            pool.free.extend(bytes);
             return;
         }
-        match request.capture {
-            Capture::Seed => {
+        match bytes {
+            Some(bytes) => {
                 let [width, height] = extent;
                 let sequence = view.sequence.fetch_add(1, Ordering::Relaxed) + 1;
                 let paint = Paint {
@@ -1692,11 +1699,10 @@ unsafe extern "C" fn capture_result(
                 pool.damage = crate::cef_damage::Damage::Full;
                 readiness.seed_queued(id, sequence);
             }
-            Capture::Drain => {
+            None => {
                 // Q's PNG is validation-only. Using it as the base would place it
                 // ahead of possibly queued OnPaint callbacks again. Use the held
-                // Draw or request one if the copy was skipped.
-                pool.free.push(bytes);
+                // Draw or request one if none was held.
                 complete_startup_drain(view, &mut pool, &mut readiness, id);
             }
         }
@@ -4114,9 +4120,7 @@ fn tick_activation(
         "CEF activation capture id={id} kind={} document={} request_after_dispatch=true commit_feedback=unavailable",
         request.kind, snapshot.document
     ));
-    let json = format!(
-        "{{\"id\":{id},\"method\":\"Page.captureScreenshot\",\"params\":{{\"format\":\"png\",\"fromSurface\":true}}}}"
-    );
+    let json = super::readiness::capture_message(id);
     let mut sent = false;
     with_host(view, |host| {
         // SAFETY: live UI-thread host, borrowed bounded message for this call.
@@ -4850,7 +4854,8 @@ impl ViewLoop {
         };
         if let Some(request) = request {
             #[cfg(debug_assertions)]
-            if request.capture == Capture::Seed {
+            {
+                // Keeps the first request only.
                 let _ = view.readiness_fault.old_id.compare_exchange(
                     0,
                     request.id,
@@ -4866,10 +4871,7 @@ impl ViewLoop {
                 request.generation,
                 view.id.get()
             ));
-            let message = format!(
-                "{{\"id\":{},\"method\":\"Page.captureScreenshot\",\"params\":{{\"format\":\"png\",\"fromSurface\":true}}}}",
-                request.id
-            );
+            let message = super::readiness::capture_message(request.id);
             let mut sent = false;
             with_host(view, |host| {
                 // SAFETY: generated UI-thread host copies this bounded UTF8
@@ -6474,11 +6476,11 @@ mod tests {
             ready.loading(false);
             let seed = ready.request(Duration::ZERO, 0, 3).unwrap();
             ready.seed_queued(seed.id, 1);
-            ready.published(1, Duration::ZERO);
+            ready.published(1);
             let drain = ready.request(Duration::ZERO, 1, 3).unwrap();
             ready.drain_completed(drain.id);
             assert!(ready.catchup_queued(drain.revision, 2));
-            assert!(ready.published(2, Duration::ZERO));
+            assert!(ready.published(2));
         }
         view.sequence.store(2, Ordering::Relaxed);
         view
@@ -6910,7 +6912,7 @@ mod tests {
             readiness.loading(false);
             let seed = readiness.request(Duration::ZERO, 0, 3).unwrap();
             readiness.seed_queued(seed.id, 1);
-            readiness.published(1, Duration::ZERO);
+            readiness.published(1);
             readiness.request(Duration::ZERO, 1, 3).unwrap()
         };
         view.sequence.store(1, Ordering::Relaxed);
@@ -7079,11 +7081,11 @@ mod tests {
             ready.loading(false);
             let p = ready.request(Duration::ZERO, 0, 3).unwrap();
             ready.seed_queued(p.id, 1);
-            ready.published(1, Duration::ZERO);
+            ready.published(1);
             let q = ready.request(Duration::ZERO, 1, 3).unwrap();
             ready.drain_completed(q.id);
             assert!(ready.catchup_queued(q.revision, 2));
-            assert!(ready.published(2, Duration::ZERO));
+            assert!(ready.published(2));
             assert!(ready.ready());
         }
         let request = |millis| {

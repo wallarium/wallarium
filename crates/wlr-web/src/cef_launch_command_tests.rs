@@ -643,7 +643,7 @@ fn gpu_fault_status_requires_an_approved_final_to_select_cpu() {
             (Some(7), true, false),
         ] {
             let (mut owner, config, _copy_peer, _frame_peer) = gpu_owner(&runtime, Arc::new(Sink));
-            owner.instance.gpu_ready = ready;
+            owner.instance.first_paint = ready.then(Instant::now);
             owner.instance.caps_verified = true;
             resource_counters(&mut owner, exhausted);
             record_child_exit(&mut owner, "1");
@@ -1139,121 +1139,6 @@ fn assert_accelerated_first_paint_timeout(
 }
 
 #[test]
-fn queued_gpu_frame_at_the_startup_deadline_keeps_acceleration_after_cpu_seed() {
-    use crate::cef_frames::{GpuPaint, OneViewSender, Pixels};
-
-    let runtime = Runtime::new();
-    let (mut owner, config, copy_peer, frame_peer) = gpu_owner(&runtime, Arc::new(CopySink));
-    let (_status, _pcm_peer) = expire_first_paint_with_clean_status_and_pcm(&mut owner);
-    owner.instance.startup_deadline_ns = u64::MAX;
-
-    let mut sender = OneViewSender::new(frame_peer, owner.epoch());
-    let seed_header = Header {
-        kind: crate::cef_ipc::Kind::Frame,
-        generation: owner.view(crate::CefViewId::FIRST).unwrap().generation(),
-        sequence: 1,
-        nanos: 0,
-        width: 1,
-        height: 1,
-        payload: 4,
-    };
-    sender.begin(seed_header, vec![0x7f; 4]).unwrap();
-    send_paint(&mut sender, seed_header.sequence);
-    let until = Instant::now() + Duration::from_secs(1);
-    let seed = loop {
-        match owner
-            .view_mut(crate::CefViewId::FIRST)
-            .unwrap()
-            .poll_frame()
-            .unwrap()
-        {
-            CefPoll::Frame(seed) => break seed,
-            CefPoll::Pending => assert!(Instant::now() < until, "CPU seed was not delivered"),
-            CefPoll::Stopped => panic!("session stopped before the CPU seed was delivered"),
-        }
-    };
-    assert_eq!(seed.sequence, seed_header.sequence);
-    assert!(seed.gpu_slot().is_none());
-    assert!(owner.instance.first_paint.is_some());
-    assert!(!owner.instance.gpu_ready);
-    owner.views.open[0].activity.paint_floor = seed.sequence;
-    owner
-        .view_mut(crate::CefViewId::FIRST)
-        .unwrap()
-        .recycle_paint(seed)
-        .unwrap();
-
-    let request = cef_gpu_frames::Request {
-        generation: owner.view(crate::CefViewId::FIRST).unwrap().generation(),
-        sequence: seed_header.sequence + 1,
-        ..gpu_copy_request()
-    };
-    let source = File::open("/dev/null").unwrap();
-    assert_eq!(
-        cef_gpu_frames::copy(&copy_peer, request, source.as_fd()),
-        Ok(cef_gpu_frames::CopyOutcome::Copied)
-    );
-    sender
-        .begin_view_damage(
-            Header {
-                sequence: request.sequence,
-                payload: 0,
-                ..seed_header
-            },
-            Pixels::Gpu(GpuPaint {
-                slot: request.slot,
-                copy_sequence: request.sequence,
-            }),
-            crate::cef_damage::Damage::Full,
-            1,
-            0,
-            true,
-        )
-        .unwrap();
-    send_paint(&mut sender, request.sequence);
-    assert!(
-        owner.needs_frame_service(),
-        "the unread channel record needs service"
-    );
-    // An instance service reads the channel record into the inbox of its view.
-    assert!(owner.poll_audio().unwrap().is_none());
-    assert!(
-        owner
-            .view(crate::CefViewId::FIRST)
-            .unwrap()
-            .paint_update_waiting()
-    );
-    owner.instance.startup_deadline_ns = crate::audio::monotonic_nanos().saturating_sub(1);
-
-    let CefPoll::Frame(frame) = owner
-        .view_mut(crate::CefViewId::FIRST)
-        .unwrap()
-        .poll_frame()
-        .unwrap()
-    else {
-        panic!("expected the queued GPU frame at the startup deadline");
-    };
-    assert_eq!(
-        frame.generation,
-        owner.view(crate::CefViewId::FIRST).unwrap().generation()
-    );
-    assert_eq!(frame.sequence, request.sequence);
-    assert_eq!(frame.gpu_slot().map(|slot| slot.index), Some(0));
-    assert!(owner.instance.gpu_ready);
-    owner
-        .view_mut(crate::CefViewId::FIRST)
-        .unwrap()
-        .recycle_paint(frame)
-        .unwrap();
-    assert!(
-        config
-            .launch_frame_path(true, |sink| Ok(sink.is_some()))
-            .unwrap(),
-        "a queued GPU frame above the paint floor must prevent the next launch from falling back"
-    );
-}
-
-#[test]
 fn first_frame_queued_at_the_accelerated_deadline_survives_audio_polling() {
     let runtime = Runtime::new();
     let (mut owner, _config, _copy_peer, frame_peer) = gpu_owner(&runtime, Arc::new(Sink));
@@ -1372,69 +1257,6 @@ fn recreate_stops_when_retirement_records_a_late_task_limit() {
         recovery.retry(),
         Err(WebError::Limit("CEF recovery is not retryable"))
     ));
-}
-
-#[test]
-fn accelerated_startup_timeout_after_delivering_cpu_capture_keeps_the_session() {
-    let runtime = Runtime::new();
-    let (mut owner, config, _copy_peer, frame_peer) = gpu_owner(&runtime, Arc::new(Sink));
-    owner.instance.first_paint = None;
-    owner.instance.startup_deadline_ns = u64::MAX;
-    owner.instance.input = Some(File::options().write(true).open("/dev/null").unwrap());
-    resource_counters(&mut owner, false);
-    let mut status = status_pipe(&mut owner);
-    let (reader, keepalive) = std::io::pipe().unwrap();
-    owner.instance.child = Some(
-        Command::new("/usr/bin/cat")
-            .stdin(Stdio::from(reader))
-            .stdout(Stdio::null())
-            .spawn()
-            .unwrap(),
-    );
-    let mut sender = crate::cef_frames::OneViewSender::new(frame_peer, 0);
-    for sequence in 1..=2 {
-        let paint = Header {
-            kind: crate::cef_ipc::Kind::Frame,
-            generation: 1,
-            sequence,
-            nanos: 0,
-            width: 1,
-            height: 1,
-            payload: 4,
-        };
-        sender.begin(paint, vec![0, 0, 0, 255]).unwrap();
-        for _ in 0..4 {
-            sender.tick().unwrap();
-        }
-        status.write_all(&status_heartbeat().encode()).unwrap();
-        let CefPoll::Frame(frame) = owner
-            .view_mut(crate::CefViewId::FIRST)
-            .unwrap()
-            .poll_frame()
-            .unwrap()
-        else {
-            panic!("CPU paint {sequence} was not delivered");
-        };
-        assert_eq!(frame.sequence, sequence);
-        assert!(frame.gpu_slot().is_none());
-        owner
-            .view_mut(crate::CefViewId::FIRST)
-            .unwrap()
-            .recycle_paint(frame)
-            .unwrap();
-        if sequence == 1 {
-            assert!(!owner.cpu_frames_on_next_launch());
-            owner.instance.startup_deadline_ns = crate::audio::monotonic_nanos();
-        }
-    }
-
-    assert!(owner.gpu_frames_active());
-    assert_eq!(owner.epoch(), 0);
-    assert!(owner.recovery_reason().is_none());
-    assert!(owner.cpu_frames_on_next_launch());
-    assert!(config.gpu_frames.sink(true).is_none());
-    drop(keepalive);
-    owner.stop().unwrap();
 }
 
 #[test]
@@ -1690,7 +1512,6 @@ fn first_gpu_paint_while_pausing_prevents_startup_timeout_and_cpu_fallback() {
             ));
         }
         assert!(owner.instance.first_paint.is_some());
-        assert!(owner.instance.gpu_ready);
         sender.tick().unwrap();
         assert!(matches!(sender.take_recycled(), Some(Pixels::Gpu(_))));
 
@@ -2314,7 +2135,6 @@ fn frame_peer_close_after_ready_waits_for_final_before_selecting_cpu() {
         else {
             panic!("expected the qualifying GPU paint");
         };
-        assert!(owner.instance.gpu_ready);
         assert!(matches!(
             owner
                 .view(crate::CefViewId::FIRST)
@@ -2552,7 +2372,7 @@ fn exit_86_without_final_reports_the_code_and_cannot_recreate() {
     let runtime = Runtime::new();
     for attested in [false, true] {
         let (mut owner, config, _copy_peer, _frame_peer) = gpu_owner(&runtime, Arc::new(Sink));
-        owner.instance.gpu_ready = attested;
+        owner.instance.first_paint = attested.then(Instant::now);
         owner.instance.caps_verified = attested;
         if attested {
             resource_counters(&mut owner, false);
@@ -2716,7 +2536,7 @@ fn fourth_status_final_after_the_first_paint_budget_selects_cpu() {
 fn final_after_gpu_ready_waits_only_for_the_original_status_window() {
     let runtime = Runtime::new();
     let (mut owner, config, _copy_peer, _frame_peer) = gpu_owner(&runtime, Arc::new(Sink));
-    owner.instance.gpu_ready = true;
+    owner.instance.first_paint = Some(Instant::now());
     resource_counters(&mut owner, false);
     let pid = 123;
     owner.instance.supervisor.bind(pid);

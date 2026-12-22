@@ -582,7 +582,6 @@ struct Instance {
     supervisor: cef_caps::supervisor::Observed,
     final_pcm_deferred: bool,
     gpu_worker: Option<CopyWorker>,
-    gpu_ready: bool,
     gpu_fallback_selected: bool,
     gpu_fault: Option<String>,
     /// The view whose renderer ended, as the helper reported it.
@@ -1104,7 +1103,6 @@ impl CefInstance {
                 supervisor: cef_caps::supervisor::Observed::default(),
                 final_pcm_deferred: false,
                 gpu_worker,
-                gpu_ready: false,
                 gpu_fallback_selected: false,
                 gpu_fault: None,
                 renderer_terminated: None,
@@ -3089,7 +3087,7 @@ impl Instance {
         }
         let accelerated_startup_expired = startup_expired
             && self.gpu_worker.is_some()
-            && !self.gpu_ready
+            && self.first_paint.is_none()
             && !self.gpu_fallback_selected;
         let first_paint_expired = startup_expired && self.first_paint.is_none();
         let heartbeat_expired = self
@@ -3294,17 +3292,12 @@ impl Instance {
         }
         let mut clean_accelerated_ipc = false;
         if accelerated_startup_expired && self.caps_verified {
-            let pcm_drained = if first_paint_expired {
-                let drained = self.drain_pcm(views)?;
-                if self.disconnected_since.is_some() {
-                    // A clean EOF starts supervisor reconciliation, even when
-                    // the PCM parser has no partial record left to check.
-                    return Ok(());
-                }
-                drained
-            } else {
-                false
-            };
+            let pcm_drained = self.drain_pcm(views)?;
+            if self.disconnected_since.is_some() {
+                // A clean EOF starts supervisor reconciliation, even when
+                // the PCM parser has no partial record left to check.
+                return Ok(());
+            }
             let grace_deadline_ns = self
                 .startup_deadline_ns
                 .saturating_add(ACCELERATED_FIRST_PAINT_GRACE_NS);
@@ -3312,7 +3305,7 @@ impl Instance {
             let view = views.first_mut();
             if view.frames.is_some() && clock().1 < grace_deadline_ns {
                 // A queued publication may resolve the deadline or prove a
-                // protocol failure, including after a CPU seed was delivered.
+                // protocol failure.
                 // A staged paint holds the receiver's only canvas lease.
                 if view.pending_paint.is_none()
                     && let Some(frame) = self.receive_frame(view)?
@@ -3323,9 +3316,7 @@ impl Instance {
                     } else {
                         self.recycle_paint(view, frame)?;
                     }
-                    if first_paint_expired || self.gpu_ready {
-                        return Ok(());
-                    }
+                    return Ok(());
                 }
                 if self.frame_transport_closed || view.paint_update_waiting() {
                     // The bounded receiver may need another poll to finish.
@@ -3337,9 +3328,6 @@ impl Instance {
                 && pcm_drained
                 && self.pcm_header.is_none()
                 && self.pcm_header_bytes.is_empty();
-        }
-        if accelerated_startup_expired && !self.gpu_ready && self.first_paint.is_some() {
-            self.select_cpu_for_next_launch("no GPU frame delivered within the startup budget");
         }
         if first_paint_expired {
             let accelerated = clean_accelerated_ipc && self.host_within_limits();
@@ -3467,7 +3455,6 @@ impl Instance {
     fn record_paint_progress(&mut self, view: &View, frame: &OwnedPaint) {
         // A fresh paint proves startup progress even while presentation is paused.
         if view.paint_proves_progress(frame) {
-            self.gpu_ready |= frame.gpu_slot().is_some();
             self.first_paint.get_or_insert_with(Instant::now);
         }
     }
@@ -5184,7 +5171,6 @@ impl CefInstance {
                 supervisor: cef_caps::supervisor::Observed::default(),
                 final_pcm_deferred: false,
                 gpu_worker: None,
-                gpu_ready: false,
                 gpu_fallback_selected: false,
                 gpu_fault: None,
                 renderer_terminated: None,
@@ -5322,7 +5308,7 @@ impl CefInstance {
     /// Rejects a session without an active GPU worker or one that fails attestation.
     #[cfg(feature = "test-support")]
     pub fn expire_accelerated_startup_for_test(&mut self) -> Result<(), WebError> {
-        if self.instance.gpu_worker.is_none() || self.instance.gpu_ready {
+        if self.instance.gpu_worker.is_none() || self.instance.first_paint.is_some() {
             return Err(WebError::Limit(
                 "expected an unqualified accelerated session",
             ));

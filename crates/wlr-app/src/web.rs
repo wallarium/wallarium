@@ -2079,8 +2079,8 @@ impl WebPlayback {
     }
 
     fn capture_document_ready(&self) -> Result<bool> {
-        // The startup PNG seeds the transport while CEF waits for the authored
-        // paint. In a presented session, the Ready barrier carries that paint.
+        // With shared memory the startup PNG is the first paint and precedes Ready.
+        // On the DMA-BUF path the Ready barrier carries the first paint.
         Ok(!self.capture_waits_for_ready
             || matches!(
                 self.live_view(self.pages.first().number())?

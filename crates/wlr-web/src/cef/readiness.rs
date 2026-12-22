@@ -1,4 +1,10 @@
-//! Startup-only TWO-capture prototype, not a presentation-success certificate.
+//! Startup captures, not a presentation-success certificate.
+//!
+//! A finished capture proves that the compositor drew what the loaded document
+//! committed; a Draw captured after it shows that document. Shared-memory paints
+//! are partial and need a base: the Seed capture supplies its pixels, and a Draw
+//! held during the Drain capture continues them. Frames on the DMA-BUF path are
+//! complete: one Barrier capture, then the next Draw.
 //!
 //! Chromium135 ForceRedraw discards PresentationFeedback failure. Request identity
 //! and held-Draw ordering below cannot repair that upstream information loss.
@@ -29,6 +35,7 @@ pub(super) fn now() -> Duration {
 pub(super) enum Capture {
     Seed,
     Drain,
+    Barrier,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct Request {
@@ -52,13 +59,12 @@ pub(super) struct Tick {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Phase {
     Loading,
-    NeedSeed,
+    Need(Capture),
     Waiting(Request),
     Retry { capture: Capture, at: Duration },
     SeedQueued(u64),
     WaitingDraw(Request),
     CatchupQueued(Request, u64),
-    NeedDrain,
     Ready,
     Stopped,
 }
@@ -66,14 +72,12 @@ enum Phase {
 #[derive(Clone, Copy, Debug)]
 pub(super) enum Fault {
     Timeout,
-    ReadySequenceTimeout,
     Failed(&'static str),
 }
 impl Fault {
     pub(super) fn reason(self) -> &'static str {
         match self {
             Self::Timeout => "CEF startup capture deadline exceeded",
-            Self::ReadySequenceTimeout => "CEF startup Ready sequence deadline exceeded",
             Self::Failed(reason) => reason,
         }
     }
@@ -96,7 +100,6 @@ pub(super) struct Readiness {
     paused_since: Option<Duration>,
     initial: bool,
     accelerated: bool,
-    awaiting_startup_ready: bool,
     phase: Phase,
     fault: Option<Fault>,
     resize_retry: Option<ResizeRetry>,
@@ -113,7 +116,6 @@ impl Readiness {
             paused_since: None,
             initial: true,
             accelerated,
-            awaiting_startup_ready: false,
             phase: Phase::Loading,
             fault: None,
             resize_retry: None,
@@ -147,12 +149,7 @@ impl Readiness {
         })
     }
     pub fn defer_for_activity(&mut self, now: Duration) {
-        if !self.initial
-            && matches!(
-                self.phase,
-                Phase::Loading | Phase::NeedSeed | Phase::NeedDrain
-            )
-        {
+        if !self.initial && matches!(self.phase, Phase::Loading | Phase::Need(_)) {
             self.deadline = now + CEF_FIRST_PAINT_BUDGET;
         }
     }
@@ -171,7 +168,7 @@ impl Readiness {
     }
     pub fn terminal_fault(&self) -> Option<Fault> {
         // The host owns the initial GPU first-paint timeout and knows whether
-        // a frame was delivered. The Ready sequence has its own timeout.
+        // a frame was delivered.
         self.fault
             .filter(|fault| !(self.initial && self.accelerated && matches!(fault, Fault::Timeout)))
     }
@@ -235,7 +232,11 @@ impl Readiness {
     }
     fn maybe_loaded(&mut self) {
         if self.phase == Phase::Loading && self.main_loaded && !self.loading {
-            self.phase = Phase::NeedSeed;
+            self.phase = Phase::Need(if self.accelerated {
+                Capture::Barrier
+            } else {
+                Capture::Seed
+            });
         }
     }
     pub fn request(
@@ -249,8 +250,7 @@ impl Readiness {
             return None;
         }
         let capture = match self.phase {
-            Phase::NeedSeed => Capture::Seed,
-            Phase::NeedDrain => Capture::Drain,
+            Phase::Need(capture) => capture,
             Phase::Retry { capture, at } if now >= at => capture,
             _ => return None,
         };
@@ -309,6 +309,8 @@ impl Readiness {
             _ => None,
         }
     }
+    /// The capture that keeps the Draws arriving now. None during a Barrier: they
+    /// may precede what it proves.
     pub fn held_draw(&self) -> Option<Request> {
         match self.phase {
             Phase::Waiting(request) if request.capture == Capture::Drain => Some(request),
@@ -327,33 +329,22 @@ impl Readiness {
             self.phase = Phase::SeedQueued(sequence);
         }
     }
-    pub fn published(&mut self, sequence: u64, now: Duration) -> bool {
+    pub fn published(&mut self, sequence: u64) -> bool {
         if matches!(self.phase, Phase::SeedQueued(seed) if sequence == seed) {
-            if self.initial && self.accelerated && !self.awaiting_startup_ready {
-                // Give the host its full first-paint budget to select CPU for
-                // the next launch, then give Drain and Draw time to finish.
-                // During a pause the deadline clock is frozen at paused_since.
-                let published_at = self.paused_since.unwrap_or(now);
-                self.deadline = self
-                    .deadline
-                    .max(published_at)
-                    .saturating_add(CEF_FIRST_PAINT_BUDGET);
-                self.awaiting_startup_ready = true;
-            }
-            self.phase = Phase::NeedDrain;
+            self.phase = Phase::Need(Capture::Drain);
         }
         if matches!(self.phase, Phase::CatchupQueued(_, catchup) if sequence == catchup) {
             self.initial = false;
             self.paused_since = None;
-            self.awaiting_startup_ready = false;
             self.phase = Phase::Ready;
             self.resize_retry = None;
             return true;
         }
         false
     }
+    /// The capture whose pixels are not used finished; the next Draw is current.
     pub fn drain_completed(&mut self, id: i32) {
-        if let Some(request) = self.expected(id).filter(|r| r.capture == Capture::Drain) {
+        if let Some(request) = self.expected(id).filter(|r| r.capture != Capture::Seed) {
             self.phase = Phase::WaitingDraw(request);
         }
     }
@@ -373,28 +364,28 @@ impl Readiness {
             && !matches!(self.phase, Phase::Ready | Phase::Stopped)
             && now >= self.deadline
         {
-            // An in-flight seed can satisfy the host's first-paint watchdog.
-            let queued_startup_seed =
-                self.initial && self.accelerated && matches!(self.phase, Phase::SeedQueued(_));
-            let fault = if self.awaiting_startup_ready || queued_startup_seed {
-                Fault::ReadySequenceTimeout
-            } else {
-                Fault::Timeout
-            };
-            self.stop_with_fault(fault);
+            self.stop_with_fault(Fault::Timeout);
         }
     }
 }
 
-/// Decodes only a bounded, exact-extent opaque screenshot. No color is a readiness
-/// heuristic: legitimate all-black pixels are accepted. Unexpected transparency
-/// fails the existing opaque BGRA profile rather than changing alpha semantics.
-pub(super) fn decode_result(
-    json: &[u8],
-    extent: [u32; 2],
-    out: &mut Vec<u8>,
-) -> Result<(), WebError> {
-    let length = frame_bytes(extent[0], extent[1])?;
+/// The DevTools request of capture `id`. The PNG only crosses a pipe on this
+/// machine: `optimizeForSpeed` trades its size for encoding time, which every
+/// start waits for.
+pub(super) fn capture_message(id: i32) -> String {
+    serde_json::json!({
+        "id": id,
+        "method": "Page.captureScreenshot",
+        "params": {"format": "png", "fromSurface": true, "optimizeForSpeed": true},
+    })
+    .to_string()
+}
+
+/// The PNG of a bounded screenshot result whose header names `extent`.
+///
+/// # Errors
+/// [`WebError::Limit`] for a malformed or excessive result or another extent.
+pub(super) fn screenshot(json: &[u8], extent: [u32; 2]) -> Result<Vec<u8>, WebError> {
     if json.len() > MAX_RESULT_BYTES {
         return Err(WebError::Limit("CEF screenshot JSON budget"));
     }
@@ -423,6 +414,19 @@ pub(super) fn decode_result(
         frame_bytes(actual[0], actual[1])?;
         return Err(WebError::Limit(PNG_EXTENT_MISMATCH));
     }
+    Ok(png)
+}
+
+/// Decodes only a bounded, exact-extent opaque screenshot. No color is a readiness
+/// heuristic: legitimate all-black pixels are accepted. Unexpected transparency
+/// fails the existing opaque BGRA profile rather than changing alpha semantics.
+pub(super) fn decode_result(
+    json: &[u8],
+    extent: [u32; 2],
+    out: &mut Vec<u8>,
+) -> Result<(), WebError> {
+    let length = frame_bytes(extent[0], extent[1])?;
+    let png = screenshot(json, extent)?;
     let mut limits = image::Limits::default();
     limits.max_image_width = Some(extent[0]);
     limits.max_image_height = Some(extent[1]);
@@ -474,14 +478,20 @@ mod tests {
         state
     }
 
-    fn accelerated_startup_with_seed(published_at: Duration) -> Readiness {
-        let mut state = Readiness::new(1, CEF_FIRST_PAINT_BUDGET, true);
-        state.main_loaded();
-        state.loading(false);
-        let seed = state.request(Duration::ZERO, 0, 3).expect("startup seed");
-        state.seed_queued(seed.id, 1);
-        assert!(!state.published(1, published_at));
-        state
+    /// Takes a loaded state to its last capture: past the Seed with shared memory,
+    /// to the Barrier on the DMA-BUF path.
+    fn last_capture(state: &mut Readiness, at: Duration) -> Request {
+        let first = state.request(at, 0, 3).expect("first startup capture");
+        if state.accelerated {
+            assert_eq!(first.capture, Capture::Barrier);
+            return first;
+        }
+        assert_eq!(first.capture, Capture::Seed);
+        state.seed_queued(first.id, 1);
+        assert!(!state.published(1));
+        let drain = state.request(at, 1, 3).expect("drain after the seed");
+        assert_eq!(drain.capture, Capture::Drain);
+        drain
     }
 
     fn capture_tick(now: Duration) -> Tick {
@@ -512,12 +522,12 @@ mod tests {
         let p = s.request(Duration::ZERO, 0, 3).expect("seed request");
         s.seed_queued(p.id, 1);
         assert!(s.request(Duration::ZERO, 1, 3).is_none());
-        s.published(2, Duration::ZERO);
+        s.published(2);
         assert!(
             s.request(Duration::ZERO, 1, 3).is_none(),
             "unrelated publication is not P"
         );
-        s.published(1, Duration::ZERO);
+        s.published(1);
         assert!(
             s.request(Duration::ZERO, 1, 1).is_none(),
             "held Draw and PNG validation need two reusable buffers"
@@ -534,7 +544,7 @@ mod tests {
             !s.ready(),
             "do not unlock cached Invalidate before catch-up is sent"
         );
-        assert!(s.published(2, Duration::ZERO));
+        assert!(s.published(2));
         assert!(s.ready());
         assert!(
             s.request(Duration::ZERO, 2, 3).is_none(),
@@ -563,7 +573,7 @@ mod tests {
     }
 
     #[test]
-    fn startup_seed_can_be_published_after_a_confirmed_pause() {
+    fn startup_captures_after_a_confirmed_pause_keep_the_shifted_deadline() {
         for accelerated in [false, true] {
             let mut state = Readiness::new(1, CEF_FIRST_PAINT_BUDGET, accelerated);
             state.observe_pause(true, Duration::from_secs(1));
@@ -574,27 +584,15 @@ mod tests {
 
             state.main_loaded();
             state.loading(false);
-            let seed = state
-                .request(resumed_at, 0, 3)
-                .expect("startup seed after resume");
-            assert_eq!(seed.capture, Capture::Seed);
-            state.seed_queued(seed.id, 1);
-            assert!(!state.published(1, resumed_at));
-            let drain = state.request(resumed_at, 1, 3).expect("drain after seed");
-            assert_eq!(drain.capture, Capture::Drain);
-            state.drain_completed(drain.id);
+            let last = last_capture(&mut state, resumed_at);
+            state.drain_completed(last.id);
 
             let deadline = Duration::from_secs(69);
             state.check_deadline(deadline - Duration::from_millis(1));
             assert!(state.fault().is_none(), "accelerated={accelerated}");
             state.check_deadline(deadline);
-            if accelerated {
-                assert!(state.fault().is_none());
-                assert!(state.catchup_queued(drain.revision, 2));
-                assert!(state.published(2, deadline));
-            } else {
-                assert!(matches!(state.fault(), Some(Fault::Timeout)));
-            }
+            assert!(matches!(state.fault(), Some(Fault::Timeout)));
+            assert_eq!(state.terminal_fault().is_none(), accelerated);
         }
     }
 
@@ -630,20 +628,26 @@ mod tests {
             assert!(state.fault().is_none(), "accelerated={accelerated}");
 
             let mut resumed = capture_tick(resumed_at);
-            let seed = state.tick(resumed).expect("seed request after resume");
-            assert_eq!(seed.capture, Capture::Seed);
-            state.seed_queued(seed.id, 1);
-            assert!(!state.published(1, resumed_at));
-            resumed.paint_floor = 1;
-            let drain = state
-                .tick(resumed)
-                .expect("drain request after seed publication");
-            assert_eq!(drain.capture, Capture::Drain);
-            assert_eq!(drain.revision, seed.revision);
-            assert_eq!(drain.generation, seed.generation);
-            state.drain_completed(drain.id);
-            assert!(state.catchup_queued(drain.revision, 2));
-            assert!(state.published(2, resumed_at));
+            let first = state.tick(resumed).expect("capture request after resume");
+            let last = if accelerated {
+                assert_eq!(first.capture, Capture::Barrier);
+                first
+            } else {
+                assert_eq!(first.capture, Capture::Seed);
+                state.seed_queued(first.id, 1);
+                assert!(!state.published(1));
+                resumed.paint_floor = 1;
+                let drain = state
+                    .tick(resumed)
+                    .expect("drain request after seed publication");
+                assert_eq!(drain.capture, Capture::Drain);
+                assert_eq!(drain.revision, first.revision);
+                assert_eq!(drain.generation, first.generation);
+                drain
+            };
+            state.drain_completed(last.id);
+            assert!(state.catchup_queued(last.revision, 2));
+            assert!(state.published(2));
             assert!(state.ready());
         }
     }
@@ -696,110 +700,48 @@ mod tests {
             let retry = state
                 .request(decoded_at + RESIZE_RETRY_DELAY, 0, 3)
                 .expect("seed retry after resume");
-            assert_eq!(retry.capture, Capture::Seed);
+            assert_eq!(retry.capture, seed.capture);
             assert_ne!(retry.id, seed.id);
         }
     }
 
     #[test]
-    fn accelerated_cpu_seed_can_be_followed_by_a_late_ready_frame() {
+    fn accelerated_startup_is_ready_with_the_first_draw_after_one_capture() {
         let mut state = Readiness::new(1, CEF_FIRST_PAINT_BUDGET, true);
         state.main_loaded();
         state.loading(false);
-        let at = Duration::from_secs(29);
-        let seed = state.request(at, 0, 3).unwrap();
-        state.seed_queued(seed.id, 1);
-        assert!(!state.published(1, at));
-        let drain = state.request(at, 1, 3).unwrap();
-        state.drain_completed(drain.id);
+        let barrier = state.request(Duration::ZERO, 4, 3).expect("barrier");
+        assert_eq!(barrier.capture, Capture::Barrier);
+        // A Draw delivered during the capture may still show the previous document.
+        assert!(state.held_draw().is_none());
+        assert!(!state.catchup_queued(barrier.revision, 5));
 
-        let ready_at = Duration::from_secs(31);
-        state.check_deadline(ready_at);
-        assert!(state.fault().is_none());
-        assert!(state.catchup_queued(drain.revision, 2));
-        assert!(state.published(2, ready_at));
-    }
-
-    #[test]
-    fn accelerated_startup_expires_with_a_terminal_fault_while_the_seed_is_queued() {
-        let mut state = Readiness::new(1, CEF_FIRST_PAINT_BUDGET, true);
-        state.main_loaded();
-        state.loading(false);
-        let seed = state.request(Duration::ZERO, 0, 3).expect("startup seed");
-        state.seed_queued(seed.id, 1);
-
-        state.check_deadline(CEF_FIRST_PAINT_BUDGET);
-        assert!(!state.published(1, CEF_FIRST_PAINT_BUDGET + Duration::from_millis(1)));
-        assert!(matches!(
-            state.terminal_fault(),
-            Some(Fault::ReadySequenceTimeout)
-        ));
-        assert!(!state.ready());
-    }
-
-    #[test]
-    fn accelerated_startup_expires_while_waiting_for_the_drain_result() {
-        let published_at = Duration::from_secs(2);
-        let mut state = accelerated_startup_with_seed(published_at);
-        let drain = state.request(published_at, 1, 3).expect("drain request");
-        assert_eq!(drain.capture, Capture::Drain);
-
-        let deadline = CEF_FIRST_PAINT_BUDGET * 2;
-        state.check_deadline(deadline - Duration::from_nanos(1));
-        assert!(state.fault().is_none());
-        assert_eq!(state.expected(drain.id), Some(drain));
-        state.check_deadline(deadline);
-        assert_eq!(
-            state.terminal_fault().map(Fault::reason),
-            Some("CEF startup Ready sequence deadline exceeded")
-        );
-        assert!(state.expected(drain.id).is_none());
-    }
-
-    #[test]
-    fn accelerated_startup_expires_while_waiting_for_the_draw() {
-        // The frame sender can finish a queued seed after the tick's deadline check.
-        let published_at = CEF_FIRST_PAINT_BUDGET + Duration::from_millis(1);
-        let mut state = accelerated_startup_with_seed(published_at);
-        let drain = state.request(published_at, 1, 3).expect("drain request");
-        state.drain_completed(drain.id);
-
-        let deadline = published_at + CEF_FIRST_PAINT_BUDGET;
-        state.check_deadline(deadline - Duration::from_nanos(1));
-        assert!(state.fault().is_none());
+        state.drain_completed(barrier.id);
         assert!(state.waiting_for_draw());
-        state.check_deadline(deadline);
-        assert!(matches!(
-            state.terminal_fault(),
-            Some(Fault::ReadySequenceTimeout)
-        ));
-        assert!(!state.catchup_queued(drain.revision, 2));
+        assert!(!state.catchup_queued(barrier.revision, 4), "an old paint");
+        assert!(state.catchup_queued(barrier.revision, 5));
+        assert!(!state.ready(), "queued, not published");
+        assert!(state.published(5));
+        assert!(state.ready());
+        assert!(
+            state.request(Duration::ZERO, 5, 3).is_none(),
+            "one capture per document"
+        );
     }
 
     #[test]
-    fn accelerated_startup_tick_shifts_the_ready_deadline_after_seed_publication() {
-        let mut state = accelerated_startup_with_seed(Duration::from_secs(2));
-        let unpaused_deadline = CEF_FIRST_PAINT_BUDGET * 2;
-        let paused_at = CEF_FIRST_PAINT_BUDGET + Duration::from_secs(1);
-        let resumed_at = paused_at + Duration::from_secs(39);
-        assert!(state.tick(paused_tick(paused_at)).is_none());
-        assert!(state.tick(paused_tick(resumed_at)).is_none());
+    fn accelerated_startup_without_a_draw_leaves_the_timeout_to_the_host() {
+        let mut state = Readiness::new(1, CEF_FIRST_PAINT_BUDGET, true);
+        state.main_loaded();
+        state.loading(false);
+        let barrier = state.request(Duration::ZERO, 0, 3).expect("barrier");
+        state.drain_completed(barrier.id);
+        state.check_deadline(CEF_FIRST_PAINT_BUDGET - Duration::from_nanos(1));
         assert!(state.fault().is_none());
-
-        let mut resumed = capture_tick(resumed_at);
-        resumed.paint_floor = 1;
-        let drain = state.tick(resumed).expect("drain request after resume");
-        assert_eq!(drain.capture, Capture::Drain);
-        let deadline = unpaused_deadline + (resumed_at - paused_at);
-        resumed.now = deadline - Duration::from_nanos(1);
-        assert!(state.tick(resumed).is_none());
-        assert!(state.fault().is_none());
-        resumed.now = deadline;
-        assert!(state.tick(resumed).is_none());
-        assert!(matches!(
-            state.terminal_fault(),
-            Some(Fault::ReadySequenceTimeout)
-        ));
+        state.check_deadline(CEF_FIRST_PAINT_BUDGET);
+        assert!(matches!(state.fault(), Some(Fault::Timeout)));
+        assert!(state.terminal_fault().is_none());
+        assert!(!state.catchup_queued(barrier.revision, 1));
     }
 
     #[test]
@@ -808,7 +750,7 @@ mod tests {
             let mut state = loaded();
             let seed = state.request(Duration::ZERO, 0, 3).unwrap();
             state.seed_queued(seed.id, 1);
-            state.published(1, Duration::ZERO);
+            state.published(1);
             let before_deadline = CEF_FIRST_PAINT_BUDGET - Duration::from_millis(1);
             let drain = state.request(before_deadline, 1, 3).unwrap();
             state.drain_completed(drain.id);
@@ -821,13 +763,13 @@ mod tests {
             if draw_arrives {
                 assert!(state.catchup_queued(drain.revision, 2));
                 assert!(!state.ready());
-                assert!(state.published(2, before_deadline));
+                assert!(state.published(2));
                 assert!(state.ready());
             } else {
                 state.check_deadline(CEF_FIRST_PAINT_BUDGET + Duration::from_millis(1));
                 assert!(matches!(state.fault(), Some(Fault::Timeout)));
                 assert!(!state.catchup_queued(drain.revision, 2));
-                assert!(!state.published(2, CEF_FIRST_PAINT_BUDGET + Duration::from_millis(1)));
+                assert!(!state.published(2));
             }
         }
     }
@@ -885,12 +827,12 @@ mod tests {
         let mut late = loaded();
         let p = late.request(Duration::ZERO, 0, 3).expect("P");
         late.seed_queued(p.id, 1);
-        late.published(1, Duration::ZERO);
+        late.published(1);
         let q = late.request(Duration::ZERO, 1, 3).expect("Q");
         late.check_deadline(Duration::from_secs(31));
         late.drain_completed(q.id);
         assert!(!late.catchup_queued(q.revision, 2));
-        assert!(!late.published(2, Duration::from_secs(31)));
+        assert!(!late.published(2));
     }
     #[test]
     fn every_capture_phase_cancels_pending_identity_and_stays_terminal_after_stop() {
@@ -902,7 +844,7 @@ mod tests {
                 state.seed_queued(p.id, 1);
             }
             if phase >= 2 {
-                state.published(1, Duration::ZERO);
+                state.published(1);
             }
             if phase >= 3 {
                 let q = state.request(Duration::ZERO, 1, 3).unwrap();
@@ -914,14 +856,14 @@ mod tests {
                     assert!(state.catchup_queued(q.revision, 2));
                 }
                 if phase >= 6 {
-                    assert!(state.published(2, Duration::ZERO));
+                    assert!(state.published(2));
                 }
             }
             let old_revision = state.revision();
             state.navigate(Duration::from_secs(1));
             assert!(state.revision() > old_revision);
             assert!(state.expected(last_id).is_none());
-            assert!(!state.published(1, Duration::from_secs(1)));
+            assert!(!state.published(1));
             assert!(!state.ready());
             assert!(state.request(Duration::from_secs(1), 2, 3).is_none());
             state.main_loaded();
@@ -971,7 +913,7 @@ mod tests {
         decode_result(&new_png, extent, &mut pixels).unwrap();
         assert_eq!(pixels, [0, 0, 0, 255, 3, 2, 1, 255]);
         state.seed_queued(retry.id, 1);
-        state.published(1, retry_at);
+        state.published(1);
 
         let drain = state.request(retry_at, 1, 3).unwrap();
         let wrong_extent = decode_result(&old_png, extent, &mut pixels).unwrap_err();
