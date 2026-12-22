@@ -717,15 +717,15 @@ fn icd_driver_must_match_the_expected_vendor_drivers() {
     );
 }
 #[test]
-fn production_icd_handoff_reopens_independent_zero_offset_for_every_launch() {
+fn production_config_handoff_reopens_independent_zero_offset_for_every_launch() {
     let fixture = Fixture::new();
     let mut retained = fixture.open("valid.json").unwrap();
     let mut expected = Vec::new();
     retained.read_to_end(&mut expected).unwrap();
     assert!(!expected.is_empty());
     let retained_at_end = retained.stream_position().unwrap();
-    let mut first = icd_handoff(&retained).unwrap();
-    let mut second = icd_handoff(&retained).unwrap();
+    let mut first = config_handoff(&retained).unwrap();
+    let mut second = config_handoff(&retained).unwrap();
     assert_eq!(first.stream_position().unwrap(), 0);
     assert_eq!(second.stream_position().unwrap(), 0);
     let mut prefix = [0; 7];
@@ -739,7 +739,7 @@ fn production_icd_handoff_reopens_independent_zero_offset_for_every_launch() {
     let mut rest = Vec::new();
     first.read_to_end(&mut rest).unwrap();
     assert_eq!(rest, expected[7..]);
-    let mut recovery = icd_handoff(&retained).unwrap();
+    let mut recovery = config_handoff(&retained).unwrap();
     drop(retained);
     assert_eq!(recovery.stream_position().unwrap(), 0);
     let mut recovered = Vec::new();

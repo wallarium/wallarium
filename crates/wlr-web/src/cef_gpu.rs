@@ -17,6 +17,9 @@ use rustix::fs::{Mode, OFlags, ResolveFlags};
 const MAX_ICD: u64 = 64 * 1024;
 pub(crate) const EXPECTED_NODE: &str = "WLR_CEF_GPU_NODE";
 const ICD_DEST: &str = "/wlr-gpu/icd.json";
+const EGL_VENDOR_DEST: &str = "/wlr-gpu/egl.json";
+const EGL_VENDOR_ENV: &str = "__EGL_VENDOR_LIBRARY_FILENAMES";
+const NVIDIA_EGL: &str = "libEGL_nvidia.so.0";
 const PCI_DEVICES: &str = "/sys/bus/pci/devices";
 /// WebGL, page raster and compositing on the GPU through ANGLE/Vulkan. Frames
 /// still reach the host through shared memory (OnPaint): this profile serves GPUs
@@ -67,7 +70,7 @@ impl Angle {
     /// EGL installed: a missing or unusable library leaves Vulkan, not a refusal.
     fn choose(layout: &Layout, nvidia: bool) -> Self {
         let installed = |library| matches!(find_library(layout, library), Ok(Some(_)));
-        if nvidia && installed("libEGL.so.1") && installed("libEGL_nvidia.so.0") {
+        if nvidia && installed("libEGL.so.1") && installed(NVIDIA_EGL) {
             Self::Gl
         } else {
             Self::Vulkan
@@ -240,6 +243,9 @@ pub(crate) struct Hardware {
     render: File,
     sysfs: File,
     icd: File,
+    /// The one EGL vendor ANGLE's GL may load; without it every installed vendor is
+    /// loaded, Mesa with its LLVM among them.
+    egl_vendor: Option<File>,
     loader: File,
     identity: NodeIdentity,
     sysfs_parent: PathBuf,
@@ -341,6 +347,17 @@ impl Hardware {
             render,
             sysfs,
             icd,
+            egl_vendor: match angle {
+                Angle::Gl => Some(sealed(
+                    c"wlr-egl-vendor",
+                    &serde_json::to_vec(&serde_json::json!({
+                        "file_format_version": "1.0.0",
+                        "ICD": { "library_path": NVIDIA_EGL },
+                    }))
+                    .map_err(|_| unavailable("serialize private EGL vendor"))?,
+                )?),
+                Angle::Vulkan => None,
+            },
             loader: loader.file,
             identity,
             sysfs_parent: node.parent,
@@ -374,7 +391,7 @@ impl Hardware {
         self.identity.verify(&self.render.metadata()?)?;
         let render = super::cef_session::high_file(self.render.try_clone()?)?;
         let sysfs = super::cef_session::high_file(self.sysfs.try_clone()?)?;
-        let icd = super::cef_session::high_file(icd_handoff(&self.icd)?)?;
+        let icd = super::cef_session::high_file(config_handoff(&self.icd)?)?;
         command
             .args(["--dir", "/dev/dri", "--dev-bind"])
             .arg(format!("/proc/self/fd/{}", render.as_raw_fd()))
@@ -408,6 +425,14 @@ impl Hardware {
             .arg(icd.as_raw_fd().to_string())
             .arg(ICD_DEST);
         let mut files = vec![render, sysfs, icd];
+        if let Some(vendor) = &self.egl_vendor {
+            let vendor = super::cef_session::high_file(config_handoff(vendor)?)?;
+            command
+                .arg("--ro-bind-data")
+                .arg(vendor.as_raw_fd().to_string())
+                .args([EGL_VENDOR_DEST, "--setenv", EGL_VENDOR_ENV, EGL_VENDOR_DEST]);
+            files.push(vendor);
+        }
         if let Some(nvidia) = &self.nvidia {
             files.extend(nvidia.mount(command)?);
         }
@@ -1038,14 +1063,19 @@ fn open_icd(
     if bytes.len() as u64 > MAX_ICD {
         return Err(unavailable("rewritten ICD exceeds budget"));
     }
+    Ok((sealed(c"wlr-hardware-icd", &bytes)?, driver))
+}
+
+/// A private loader configuration that nobody can change after this call.
+fn sealed(name: &std::ffi::CStr, bytes: &[u8]) -> Result<File, WebError> {
     let mut retained = File::from(
         rustix::fs::memfd_create(
-            c"wlr-hardware-icd",
+            name,
             rustix::fs::MemfdFlags::CLOEXEC | rustix::fs::MemfdFlags::ALLOW_SEALING,
         )
         .map_err(std::io::Error::from)?,
     );
-    retained.write_all(&bytes)?;
+    retained.write_all(bytes)?;
     rustix::fs::fcntl_add_seals(
         &retained,
         rustix::fs::SealFlags::WRITE
@@ -1056,15 +1086,14 @@ fn open_icd(
     .map_err(std::io::Error::from)?;
     // Read-only description of the same fully sealed inode; no shared-cursor
     // mutation is needed by config/recovery or bwrap's fd mount.
-    let read_only = File::from(
+    Ok(File::from(
         rustix::fs::open(
             format!("/proc/self/fd/{}", retained.as_raw_fd()),
             OFlags::RDONLY | OFlags::CLOEXEC,
             Mode::empty(),
         )
         .map_err(std::io::Error::from)?,
-    );
-    Ok((read_only, driver))
+    ))
 }
 
 /// The bundled SwiftShader ICD inside the projected runtime; the only Vulkan
@@ -1127,7 +1156,7 @@ fn software_environment(command: &mut Command) {
 /// bwrap --ro-bind-data consumes the input offset. Reopening our owned sealed
 /// inode gives each launch/recovery its own read-only OFD at0. try_clone would
 /// share an offset and could mount an empty/truncated ICD after another launch.
-fn icd_handoff(retained: &File) -> Result<File, WebError> {
+fn config_handoff(retained: &File) -> Result<File, WebError> {
     Ok(File::from(
         rustix::fs::open(
             format!("/proc/self/fd/{}", retained.as_raw_fd()),
