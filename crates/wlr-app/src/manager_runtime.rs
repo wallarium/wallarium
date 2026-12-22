@@ -2985,6 +2985,7 @@ fn serve(directory: &Path, intent: Option<&Path>) -> Result<()> {
     eprintln!("{}", server.installation.summary());
     server.service_epoch = Some(service_epoch);
     server.recovery = recovery;
+    server.settle_previous_cleanup();
     // Everything `status` reports is set before the Hub's first snapshot:
     // `status` is answered from it outside the queue, so state set later would
     // change the status without any request (decision `power/desktop-policy-before-first-snapshot`).
@@ -3860,6 +3861,38 @@ impl Server {
         })
     }
 
+    /// The start-up census found nothing in the service older than this
+    /// manager, so no process of an earlier one is left. A saved requirement
+    /// that only doubted the end of such a process is answered by that; one
+    /// that waits for the user (a restart limit, a wallpaper that failed
+    /// before its first frame) stays (decision `manager/quiesce-refuses-by-fact`).
+    fn settle_previous_cleanup(&mut self) {
+        if self.unclean_owner
+            || !self
+                .service_epoch
+                .as_ref()
+                .is_some_and(service_recovery::Epoch::previous_processes_gone)
+        {
+            return;
+        }
+        for (name, output) in &mut self.state.outputs {
+            if !output.recovery_required.as_ref().is_some_and(|problem| {
+                matches!(
+                    problem.code,
+                    ProblemCode::CleanupUnconfirmed | ProblemCode::ObservationFailed
+                )
+            }) {
+                continue;
+            }
+            eprintln!(
+                "manager output {name}: no process of the previous service is left; its cleanup needs no recover"
+            );
+            output.clear_recovery();
+            self.saved_output_recovery.remove(name);
+            self.store_owed = true;
+        }
+    }
+
     /// Applies this boot's saved desired state through the ordinary command
     /// path on an internal connection: only the saved-enabled outputs start
     /// (`saved_intent_decision`, or the recovered epoch's exactly-once
@@ -3978,16 +4011,23 @@ impl Server {
                 .outputs
                 .iter()
                 .filter_map(|(name, output)| {
-                    Self::persistable_recovery_requirement(output)
+                    self.persistable_recovery_requirement(name, output)
                         .map(|problem| (name.clone(), problem.clone()))
                 })
                 .collect(),
         );
     }
 
-    fn persistable_recovery_requirement(
-        output: &crate::manager::Output,
-    ) -> Option<&wlr_control::protocol::Problem> {
+    /// The requirement the next manager keeps. One whose automatic restart
+    /// still waits needs nobody: the next start is that restart.
+    fn persistable_recovery_requirement<'a>(
+        &self,
+        name: &str,
+        output: &'a crate::manager::Output,
+    ) -> Option<&'a wlr_control::protocol::Problem> {
+        if self.recovery.retry_pending(name) {
+            return None;
+        }
         output.recovery_required.as_ref().filter(|problem| {
             output.group_cleanup_ticket.is_none()
                 && output.stale_cleanup_ticket.is_none()
@@ -4010,7 +4050,7 @@ impl Server {
                     match &self.stop_output_recovery {
                         Some(required) => required.get(name),
                         None if self.saved_output_recovery.contains(name) => {
-                            Self::persistable_recovery_requirement(output)
+                            self.persistable_recovery_requirement(name, output)
                         }
                         None => None,
                     }

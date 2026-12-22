@@ -755,6 +755,11 @@ impl Epoch {
         self.record["owner"]["policy"]["Delegate"] == "yes"
             && self.record["owner"]["policy"]["DelegateSubgroup"] == "manager"
     }
+    /// The start-up probe attested this service and its census: every process
+    /// in the service cgroup was born after this manager.
+    pub(crate) fn previous_processes_gone(&self) -> bool {
+        !self.record["owner"].is_null()
+    }
     pub(crate) fn recovered_previous(&self) -> bool {
         self.record["recovered_previous"] == true
     }

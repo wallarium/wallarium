@@ -4570,7 +4570,7 @@ fn quiesce_certifies_independent_output_in_recovery_required_without_worker() {
         .state
         .cleanup_refused(
             "A",
-            ProblemCode::CleanupUnconfirmed,
+            ProblemCode::RestartExhausted,
             "explicit recovery needed",
         )
         .unwrap();
@@ -4580,15 +4580,12 @@ fn quiesce_certifies_independent_output_in_recovery_required_without_worker() {
         .unwrap();
     let last_failure = server.state.outputs["A"].last_failure.clone().unwrap();
     let recovery_required = server.state.outputs["A"].recovery_required.clone().unwrap();
-    server.recovery.test_retired("A", Instant::now());
-    assert!(server.recovery.retry_pending("A"));
     assert!(server.owns_nothing());
 
     accept_independent_quiesce(server);
     server
         .terminate(None, &wlr_platform::StopToken::default())
         .unwrap();
-    assert!(!server.recovery.retry_pending("A"));
     let saved = recovery_state(&server.store.read().unwrap().unwrap()).unwrap();
     assert_eq!(saved["revision"], before["revision"].as_u64().unwrap() + 1);
     assert_eq!(saved["runtime_active"], false);
@@ -4622,6 +4619,68 @@ fn quiesce_certifies_independent_output_in_recovery_required_without_worker() {
     next.persist(None, false).unwrap();
     let rewritten = recovery_state(&next.store.read().unwrap().unwrap()).unwrap();
     assert_eq!(rewritten["failures"], saved["failures"]);
+}
+
+/// What a new service can answer itself does not survive the old one: a
+/// doubt about the end of a process, and a requirement whose automatic
+/// restart was only waiting. A restart limit still waits for the user.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_new_service_keeps_only_requirements_that_wait_for_the_user() {
+    use wlr_control::protocol::ProblemCode;
+
+    for attested in [true, false] {
+        let mut fixture = Fixture::new();
+        let assignments: Vec<_> = ["A", "B", "C"]
+            .map(|name| fixture.scene_assignment(name))
+            .into();
+        fixture.install(assignments);
+        let server = &mut fixture.server;
+        server.enabled = ["A", "B", "C"].map(String::from).into();
+        for (name, code) in [
+            ("A", ProblemCode::CleanupUnconfirmed),
+            ("B", ProblemCode::RestartExhausted),
+            ("C", ProblemCode::ProcessExited),
+        ] {
+            server
+                .state
+                .cleanup_refused(name, code, "before the stop")
+                .unwrap();
+        }
+        server.recovery.test_retired("C", Instant::now());
+        assert!(server.recovery.retry_pending("C"));
+        accept_independent_quiesce(server);
+        server
+            .terminate(None, &wlr_platform::StopToken::default())
+            .unwrap();
+
+        let directory = server.directory.clone();
+        let spare = fixture.root.join("spare-restore");
+        let placeholder = Server::restore(Store::open(&spare).unwrap(), &spare, false).unwrap();
+        drop(std::mem::replace(&mut fixture.server, placeholder));
+        let store = Store::reopen(&directory).unwrap();
+        let epoch = attested
+            .then(|| service_recovery::synthetic_bootstrap(&store, &directory, 100).unwrap());
+        let mut next = Server::restore(store, &directory, false).unwrap();
+        next.service_epoch = epoch;
+        next.settle_previous_cleanup();
+        let required = |name: &str| {
+            next.state.outputs[name]
+                .recovery_required
+                .as_ref()
+                .map(|problem| problem.code.clone())
+        };
+        assert_eq!(
+            required("A"),
+            (!attested).then_some(ProblemCode::CleanupUnconfirmed),
+            "without the census nobody proved the old process gone"
+        );
+        assert_eq!(required("B"), Some(ProblemCode::RestartExhausted));
+        assert_eq!(required("C"), None);
+        for name in ["A", "B", "C"] {
+            assert!(next.state.outputs[name].last_failure.is_some(), "{name}");
+        }
+    }
 }
 
 /// The final SIGTERM write carries a recovery requirement recorded before
@@ -5453,9 +5512,11 @@ fn quiesce_stops_live_failed_worker_and_certifies() {
         let saved = recovery_state(&server.store.read().unwrap().unwrap()).unwrap();
         assert_eq!(saved["runtime_active"], false);
         assert_eq!(saved["revision"], revision + 1);
+        // With its scope the output was about to restart by itself: the next
+        // start is that restart. Without one it waits for the user.
         assert_eq!(
             saved["failures"]["A"]["recovery_required"]["message"],
-            failure
+            json!((!fenced).then_some(failure))
         );
         let diagnostic = saved["failures"]["A"]["message"].as_str().unwrap();
         assert!(diagnostic.contains(failure), "{diagnostic}");
