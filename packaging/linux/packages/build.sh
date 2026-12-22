@@ -8,6 +8,7 @@ umask 022
 archive=$1 release=$2 with_cef=$3
 here=/src/packaging/linux/packages
 aur=/src/packaging/aur
+cef_source=''   # where the CEF archive comes from; only its package names it
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 
@@ -70,7 +71,8 @@ make_deb() {
 make_rpm() {
 	local name=$1 file=$1-$3-$release.x86_64.rpm
 	rpmbuild -bb --quiet --define "_topdir $work/rpm" --define "stage $2" \
-		--define "cef_source ${cef_source:-}" --define "pkg_version $3" --define "pkg_release $release" "$here/$name.spec"
+		${cef_source:+--define "cef_source $cef_source"} \
+		--define "pkg_version $3" --define "pkg_release $release" "$here/$name.spec"
 	mv "$work/rpm/RPMS/x86_64/$file" "/out/$file"
 	finish "/out/$file"
 }
