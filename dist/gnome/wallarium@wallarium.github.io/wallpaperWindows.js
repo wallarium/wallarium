@@ -8,6 +8,25 @@ import * as Main from 'resource:///org/gnome/shell/ui/main.js';
 // A wallpaper window is tagged with this and the connector of its output.
 const TAG_PREFIX = 'wallarium:';
 
+// Who may show a wallpaper: {sender, pid, tag}. GNOME Shell switches an
+// extension off and on again whenever one enabled before it is switched off.
+// The callers do not notice and will not ask again, so this list outlives
+// disable(). It is plain data: nothing runs or listens while the extension is
+// off, and enable() drops the claims of callers that have left the bus.
+let claims = [];
+
+export function addClaim(sender, pid, output) {
+    claims.push({sender, pid, tag: `${TAG_PREFIX}${output}`});
+}
+
+export function dropClaims(sender) {
+    claims = claims.filter(claim => claim.sender !== sender);
+}
+
+export function claimants() {
+    return new Set(claims.map(claim => claim.sender));
+}
+
 // Whether the wallpapers `own` (oldest first) are the lowest windows of `stack`
 // (bottom to top), in this order. A replacement wallpaper stands above the one
 // it replaces, or it would never be shown; other desktop windows are icons and
@@ -18,7 +37,6 @@ function isAtBottom(stack, own) {
 
 export class WallpaperWindows {
     constructor() {
-        this._claims = []; // {sender, pid, tag}
         this._windows = new Map(); // MetaWindow -> connector, oldest first
         this._settling = 0;
 
@@ -27,18 +45,10 @@ export class WallpaperWindows {
             'restacked', () => this._settle(),
             this);
         Main.layoutManager.connectObject(
-            'monitors-changed', () => {
-                for (const window of this._windows.keys())
-                    this._place(window);
-            }, this);
-    }
-
-    claim(sender, pid, output) {
-        this._claims.push({sender, pid, tag: `${TAG_PREFIX}${output}`});
-    }
-
-    release(sender) {
-        this._claims = this._claims.filter(claim => claim.sender !== sender);
+            'monitors-changed', () => this._settle(), this);
+        // A window may have been created while the extension was off.
+        for (const window of global.display.list_all_windows())
+            this._watch(window);
     }
 
     // The tag arrives right after the window is created and before its first
@@ -60,11 +70,12 @@ export class WallpaperWindows {
         if (!tag?.startsWith(TAG_PREFIX))
             return false;
         const pid = window.get_pid();
-        if (!this._claims.some(claim => claim.pid === pid && claim.tag === tag))
+        if (!claims.some(claim => claim.pid === pid && claim.tag === tag))
             return false;
         this._windows.set(window, tag.slice(TAG_PREFIX.length));
         window.connectObject(
-            'position-changed', () => this._place(window),
+            'position-changed', () => this._settle(),
+            'size-changed', () => this._settle(),
             'unmanaged', () => {
                 window.disconnectObject(this);
                 this._windows.delete(window);
@@ -72,6 +83,9 @@ export class WallpaperWindows {
         window.set_type(Meta.WindowType.DESKTOP);
         window.hide_from_window_list();
         window.stick();
+        // The size reaches Wallarium before its first frame. The position does
+        // not survive until then: a window without a frame has none, and Mutter
+        // places it when the frame comes.
         this._place(window);
         this._settle();
         return true;
@@ -89,13 +103,17 @@ export class WallpaperWindows {
             window.move_resize_frame(false, area.x, area.y, area.width, area.height);
     }
 
-    // Restores the order once before the next frame. Desktop icons lower their
-    // own window from time to time, which puts it below the wallpaper.
+    // Restores place and order, at most once a frame, before the next one is
+    // painted. A window that refuses its size asks for this again only when it
+    // changes, so nothing repeats by itself. Desktop icons lower their own
+    // window from time to time, which puts it below the wallpaper.
     _settle() {
         if (this._settling || this._windows.size === 0)
             return;
         this._settling = global.compositor.get_laters().add(Meta.LaterType.BEFORE_REDRAW, () => {
             this._settling = 0;
+            for (const window of this._windows.keys())
+                this._place(window);
             // A wallpaper without a frame yet is not in the desktop layer; the
             // stack changes again when it is shown.
             const own = [...this._windows.keys()]
@@ -127,6 +145,5 @@ export class WallpaperWindows {
             window.delete(global.display.get_current_time_roundtrip());
         }
         this._windows.clear();
-        this._claims = [];
     }
 }

@@ -156,16 +156,17 @@ export class LayoutFeed {
             sender, OBJECT_PATH, INTERFACE, 'Snapshot', new GLib.Variant('(s)', [text]),
             null, Gio.DBusCallFlags.NO_AUTO_START, ANSWER_TIMEOUT_MS, this._cancellable,
             (connection, result) => {
+                watcher.sending = false;
                 try {
                     connection.call_finish(result);
-                } catch {
-                    // Gone or stuck: Wallarium subscribes again when it is back.
-                    if (this._watchers.get(sender) === watcher)
-                        this.remove(sender);
-                    return;
+                } catch (error) {
+                    // No answer in time: Wallarium is slow or stopped and may
+                    // hold an old picture, so it gets a fresh one until it
+                    // answers. One that left the bus is removed by its watch.
+                    watcher.stale ||= error.matches?.(Gio.IOErrorEnum, Gio.IOErrorEnum.TIMED_OUT) ||
+                        error.matches?.(Gio.DBusError, Gio.DBusError.NO_REPLY);
                 }
-                watcher.sending = false;
-                if (watcher.stale)
+                if (watcher.stale && this._watchers.get(sender) === watcher)
                     this._schedule();
             });
     }

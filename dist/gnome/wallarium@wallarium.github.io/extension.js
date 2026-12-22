@@ -17,7 +17,7 @@ import GLib from 'gi://GLib';
 import {Extension} from 'resource:///org/gnome/shell/extensions/extension.js';
 
 import {LayoutFeed} from './layoutFeed.js';
-import {WallpaperWindows} from './wallpaperWindows.js';
+import {addClaim, claimants, dropClaims, WallpaperWindows} from './wallpaperWindows.js';
 
 const BUS_NAME = 'io.github.wallarium.GnomeShell';
 const OBJECT_PATH = '/io/github/wallarium/GnomeShell';
@@ -64,10 +64,11 @@ export default class WallariumExtension extends Extension {
         this._windows = new WallpaperWindows();
         this._feed = new LayoutFeed();
         this._callers = new Callers(sender => {
-            this._windows.release(sender);
+            dropClaims(sender);
             this._feed.remove(sender);
         });
-        this._cancellable = new Gio.Cancellable();
+        for (const sender of claimants())
+            this._callers.watch(sender);
         this._object = Gio.DBusExportedObject.wrapJSObject(INTERFACE_XML, this);
         this._object.export(Gio.DBus.session, OBJECT_PATH);
         // Last: whoever sees the name can call the object.
@@ -83,8 +84,6 @@ export default class WallariumExtension extends Extension {
         this._name = 0;
         this._object.unexport();
         this._object = null;
-        this._cancellable.cancel();
-        this._cancellable = null;
         this._callers.destroy();
         this._callers = null;
         this._feed.destroy();
@@ -100,7 +99,7 @@ export default class WallariumExtension extends Extension {
         Gio.DBus.session.call(
             'org.freedesktop.DBus', '/org/freedesktop/DBus', 'org.freedesktop.DBus',
             'GetConnectionUnixProcessID', new GLib.Variant('(s)', [sender]),
-            new GLib.VariantType('(u)'), Gio.DBusCallFlags.NONE, -1, this._cancellable,
+            new GLib.VariantType('(u)'), Gio.DBusCallFlags.NONE, -1, null,
             (connection, result) => {
                 let pid;
                 try {
@@ -109,8 +108,9 @@ export default class WallariumExtension extends Extension {
                     invocation.return_dbus_error(`${INTERFACE}.Error.UnknownCaller`, error.message);
                     return;
                 }
-                this._windows.claim(sender, pid, output);
-                this._callers.watch(sender);
+                addClaim(sender, pid, output);
+                // Switched off meanwhile: enable() watches every claimant.
+                this._callers?.watch(sender);
                 invocation.return_value(null);
             });
     }
